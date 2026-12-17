@@ -9190,6 +9190,565 @@ kernel_test_in!(
     smoke_pinned_walk_mount_attached_before_covering_root
 );
 
+// ── Mount crossing gates: d_mountpoint + the mount hash ─────────────────
+// Linux walks cross a mount only at a dentry marked `DCACHE_MOUNTED`
+// (`d_mountpoint`), asking `__lookup_mnt` for the mount keyed on the
+// covering mount and that dentry. NARF counts attachments on the dentry
+// (`MountpointRef`) and publishes the `(parent, mountpoint)` hash plus a
+// leaf-name and an inner-component index with every routing snapshot; the
+// walk's consults run only where those say a mount may be.
+
+/// The mount at exactly `path` in `ns`.
+fn mount_link_at(ns: &crate::MountNamespace, path: &str) -> Option<crate::MountLink> {
+    ns.mount_by_id(ns.mount_id_at(path)?)
+}
+
+/// The id of the mount follow-down crosses into at `dentry` on `covering`.
+fn follow_down_id(
+    ns: &crate::MountNamespace,
+    dentry: &crate::Dentry,
+    covering: &crate::MountLink,
+) -> Option<u64> {
+    use crate::PinnedMountLookup;
+    let link = ns.mount_to_follow_down(dentry, covering)?;
+    Some(link.id)
+}
+
+/// The id of the mount the child consult crosses into at child `name` of
+/// `covering`'s root.
+fn child_mount_id(
+    ns: &crate::MountNamespace,
+    covering: &crate::MountLink,
+    name: &str,
+) -> Option<u64> {
+    use crate::PinnedMountLookup;
+    let link = ns.mount_at_child(&covering.root, covering, name)?;
+    Some(link.id)
+}
+
+/// The count behind `d_mountpoint` follows every attachment at the dentry,
+/// in every namespace: a namespace copy is an attachment of its own, an
+/// unmount retires one, and the last one clears the mark. Each table still
+/// answers only for its own mounts.
+fn smoke_mount_dentry_mounted_counts_namespace_copies() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("mounted-count-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    if root.root.d_mountpoint() {
+        return TestResult::Fail("the root mount's root is marked mounted");
+    }
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("mounted-count-sub", &[]));
+    if ns.mount_arc(&auth, "/dir", sub).is_err() {
+        return TestResult::Fail("mounting at /dir failed");
+    }
+    let Some(mountpoint) = mount_link_at(&ns, "/dir").and_then(|link| link.mountpoint) else {
+        return TestResult::Fail("the mount at /dir recorded no mountpoint");
+    };
+    if !mountpoint.d_mountpoint() {
+        return TestResult::Fail("attaching did not mark the mountpoint mounted");
+    }
+    let copy = ns.snapshot();
+    if ns.unmount("/dir").is_err() {
+        return TestResult::Fail("unmounting /dir in the source namespace failed");
+    }
+    if !mountpoint.d_mountpoint() {
+        return TestResult::Fail("the namespace copy's attachment was not counted");
+    }
+    if ns.mount_at_dentry(&mountpoint).is_some() {
+        return TestResult::Fail("the source namespace still found its unmounted mount");
+    }
+    if copy.mount_at_dentry(&mountpoint).is_none() {
+        return TestResult::Fail("the copy lost its attachment at the shared dentry");
+    }
+    if copy.unmount("/dir").is_err() {
+        return TestResult::Fail("unmounting /dir in the copy failed");
+    }
+    if mountpoint.d_mountpoint() {
+        return TestResult::Fail("the last unmount left the dentry marked mounted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_mount_dentry_mounted_counts_namespace_copies
+);
+
+/// Moving a mount retires its attachment at the source dentry and counts
+/// one at the target (Linux `do_move_mount`: the old `struct mountpoint`
+/// is put, the new one got).
+fn smoke_mount_dentry_mounted_follows_a_move() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("mounted-move-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let Some(root_dir) = root.root.directory() else {
+        return TestResult::Fail("root mount has no directory");
+    };
+    if !matches!(poll_once_resolve(root_dir.mkdir("other")), Some(Ok(_))) {
+        return TestResult::Fail("creating the move target failed");
+    }
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("mounted-move-sub", &[]));
+    if ns.mount_arc(&auth, "/dir", sub).is_err() {
+        return TestResult::Fail("mounting at /dir failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/dir") else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    let Some(source) = ns.mount_by_id(sub_id).and_then(|link| link.mountpoint) else {
+        return TestResult::Fail("the mount at /dir recorded no mountpoint");
+    };
+    if ns.move_mount("/dir", "/other").is_err() {
+        return TestResult::Fail("moving the mount failed");
+    }
+    let Some(target) = ns.mount_by_id(sub_id).and_then(|link| link.mountpoint) else {
+        return TestResult::Fail("the moved mount recorded no mountpoint");
+    };
+    if Arc::ptr_eq(&source, &target) {
+        return TestResult::Fail("the moved mount kept its source mountpoint");
+    }
+    if source.d_mountpoint() || ns.mount_at_dentry(&source).is_some() {
+        return TestResult::Fail("the move left the source dentry mounted");
+    }
+    let at_target = ns.mount_at_dentry(&target).map(|link| link.id);
+    if !target.d_mountpoint() || at_target != Some(sub_id) {
+        return TestResult::Fail("the move did not mount the target dentry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_mount_dentry_mounted_follows_a_move);
+
+/// A pivot grafts copies of the old tree that share its mountpoint
+/// dentries. Each copy counts an attachment, and follow-down tells the
+/// copies from the originals by the covering mount, as `__lookup_mnt`
+/// keys its hash on `(parent mount, dentry)`.
+fn smoke_mount_dentry_mounted_counts_pivot_copies() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("mounted-pivot-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let lower = Arc::new(MemFs::with_seeds("mounted-pivot-lower", &[]));
+    let upper = Arc::new(MemFs::with_seeds("mounted-pivot-upper", &[]));
+    if !matches!(
+        poll_once_resolve(upper.root().mkdir("oldroot")),
+        Some(Ok(_))
+    ) {
+        return TestResult::Fail("creating put_old in the new root failed");
+    }
+    if ns.mount_arc(&auth, "/dir", lower).is_err() {
+        return TestResult::Fail("could not mount the lower filesystem");
+    }
+    let Some(lower) = mount_link_at(&ns, "/dir") else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    let Some(dir) = lower.mountpoint.clone() else {
+        return TestResult::Fail("the lower mount recorded no mountpoint");
+    };
+    if ns.mount_arc(&auth, "/dir", upper).is_err() {
+        return TestResult::Fail("could not stack the new root");
+    }
+    let Ok(old_root_id) = ns.attach_old_root("/", "/dir", "/dir/oldroot") else {
+        return TestResult::Fail("attaching the old root at put_old failed");
+    };
+    let Some(old_root) = ns.mount_by_id(old_root_id) else {
+        return TestResult::Fail("the old root's attachment disappeared");
+    };
+    let Some(put_old) = old_root.mountpoint.clone() else {
+        return TestResult::Fail("the old root's attachment recorded no mountpoint");
+    };
+    if !put_old.d_mountpoint() {
+        return TestResult::Fail("the pivot did not mark put_old mounted");
+    }
+    let Some(lower_copy) = mount_link_at(&ns, "/dir/oldroot/dir") else {
+        return TestResult::Fail("the pivot did not copy the lower mount");
+    };
+    let shares_dir = lower_copy
+        .mountpoint
+        .as_ref()
+        .is_some_and(|mp| Arc::ptr_eq(mp, &dir));
+    if !shares_dir {
+        return TestResult::Fail("the lower mount's copy does not share its mountpoint");
+    }
+    if follow_down_id(&ns, &dir, &root) != Some(lower.id)
+        || follow_down_id(&ns, &dir, &old_root) != Some(lower_copy.id)
+    {
+        return TestResult::Fail("follow-down did not key a shared dentry on its covering mount");
+    }
+    if ns.unmount("/dir/oldroot/dir").is_err() {
+        return TestResult::Fail("unmounting the lower mount's copy failed");
+    }
+    if !dir.d_mountpoint() || follow_down_id(&ns, &dir, &old_root).is_some() {
+        return TestResult::Fail("unmounting a copy disturbed the original's attachment");
+    }
+    if follow_down_id(&ns, &dir, &root) != Some(lower.id) {
+        return TestResult::Fail("the original mount stopped answering after its copy left");
+    }
+    if ns.unmount("/dir/oldroot").is_err() {
+        return TestResult::Fail("unmounting put_old failed");
+    }
+    if put_old.d_mountpoint() {
+        return TestResult::Fail("unmounting put_old left it marked mounted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_mount_dentry_mounted_counts_pivot_copies);
+
+/// Follow-down answers only where a mount is grafted on the covering
+/// mount: a directory nothing is mounted on, and a mountpoint asked
+/// about on another mount, cross nothing. Stacked mounts are each keyed
+/// on the mount below.
+fn smoke_pinned_walk_follow_down_only_where_mounted() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("follow-gate-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let Some(root_dir) = root.root.directory() else {
+        return TestResult::Fail("root mount has no directory");
+    };
+    if !matches!(poll_once_resolve(root_dir.mkdir("other")), Some(Ok(_))) {
+        return TestResult::Fail("creating the sibling directory failed");
+    }
+    let Some(dir) = pinned_walk(&ns, &root, root.root.clone(), &root, "dir") else {
+        return TestResult::Fail("the walk to dir did not complete");
+    };
+    if dir.dir.d_mountpoint() || follow_down_id(&ns, &dir.dir, &root).is_some() {
+        return TestResult::Fail("a directory nothing is mounted on followed down");
+    }
+    let auth = bootstrap_mount_authority();
+    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("follow-gate-lower", &[]));
+    let upper: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("follow-gate-upper", &[]));
+    if ns.mount_arc(&auth, "/dir", lower).is_err() {
+        return TestResult::Fail("mounting the lower filesystem failed");
+    }
+    let Some(lower) = mount_link_at(&ns, "/dir") else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    if ns.mount_arc(&auth, "/dir", upper).is_err() {
+        return TestResult::Fail("stacking the upper filesystem failed");
+    }
+    let Some(upper_id) = ns.mount_id_at("/dir") else {
+        return TestResult::Fail("no mount on top of /dir");
+    };
+    let Some(mountpoint) = lower.mountpoint.clone() else {
+        return TestResult::Fail("the lower mount recorded no mountpoint");
+    };
+    if !mountpoint.d_mountpoint() || follow_down_id(&ns, &mountpoint, &root) != Some(lower.id) {
+        return TestResult::Fail("the mountpoint did not follow down to the mount grafted there");
+    }
+    if follow_down_id(&ns, &mountpoint, &lower).is_some() {
+        return TestResult::Fail("a mountpoint followed down on a mount it is not grafted on");
+    }
+    if follow_down_id(&ns, &lower.root, &lower) != Some(upper_id) {
+        return TestResult::Fail("the lower mount's root did not follow down to the overmount");
+    }
+    let Some(other) = pinned_walk(&ns, &root, root.root.clone(), &root, "other") else {
+        return TestResult::Fail("the walk to the sibling did not complete");
+    };
+    if other.dir.d_mountpoint() || follow_down_id(&ns, &other.dir, &root).is_some() {
+        return TestResult::Fail("a sibling of the mountpoint followed down");
+    }
+    if ns.unmount("/dir").is_err() {
+        return TestResult::Fail("unmounting the overmount failed");
+    }
+    if lower.root.d_mountpoint() || follow_down_id(&ns, &lower.root, &lower).is_some() {
+        return TestResult::Fail("the unmounted overmount still answered follow-down");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_follow_down_only_where_mounted
+);
+
+/// A directory that stays out of the dcache, as procfs, sysfs, overlay and
+/// FUSE directories do: every lookup through it builds a fresh dentry.
+struct UncachedDir {
+    inner: alloc::sync::Arc<dyn crate::DirOps>,
+}
+
+impl crate::DirOps for UncachedDir {
+    fn lookup(&self, name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+        self.inner.lookup(name)
+    }
+
+    fn try_lookup(
+        &self,
+        name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::FileOps>, crate::FsError> {
+        self.inner.try_lookup(name)
+    }
+
+    fn lookup_dir(&self, name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+        self.inner.lookup_dir(name)
+    }
+
+    fn try_lookup_dir(
+        &self,
+        name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::DirOps>, crate::FsError> {
+        self.inner.try_lookup_dir(name)
+    }
+
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        self.inner.iter()
+    }
+}
+
+/// A filesystem over a MemFs it keeps alive, rooted at the MemFs root or
+/// a wrapper of it ([`RootWrap`]).
+struct WrappedRootFs {
+    _backing: alloc::sync::Arc<crate::MemFs>,
+    root: alloc::sync::Arc<dyn crate::DirOps>,
+}
+
+impl crate::FsInstance for WrappedRootFs {
+    fn root(&self) -> alloc::sync::Arc<dyn crate::DirOps> {
+        self.root.clone()
+    }
+
+    fn name(&self) -> &str {
+        "wrapped-root"
+    }
+}
+
+/// How [`wrapped_root_ns`] presents its MemFs root.
+#[derive(Clone, Copy)]
+enum RootWrap {
+    /// The MemFs root itself.
+    Plain,
+    /// Behind an [`UncachedDir`].
+    Uncached,
+    /// Behind a [`FoldingDir`].
+    Folding,
+}
+
+/// A namespace whose root filesystem is a MemFs holding the directory
+/// `dir_name`, its root presented as `wrap` says: `(namespace, root
+/// mount)`.
+fn wrapped_root_ns(
+    name: &'static str,
+    dir_name: &str,
+    wrap: RootWrap,
+) -> Option<(alloc::sync::Arc<crate::MountNamespace>, crate::MountLink)> {
+    use crate::{bootstrap_mount_authority, DirOps, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    let backing = Arc::new(MemFs::with_seeds(name, &[]));
+    let inner = backing.root();
+    poll_once_resolve(inner.mkdir(dir_name))?.ok()?;
+    let root: Arc<dyn DirOps> = match wrap {
+        RootWrap::Plain => inner,
+        RootWrap::Uncached => Arc::new(UncachedDir { inner }),
+        RootWrap::Folding => Arc::new(FoldingDir { inner }),
+    };
+    let root_fs: Arc<dyn FsInstance> = Arc::new(WrappedRootFs {
+        _backing: backing,
+        root,
+    });
+    let ns = MountNamespace::from_mounts(&[], None);
+    let auth = bootstrap_mount_authority();
+    ns.mount_arc(&auth, "/", root_fs).ok()?;
+    let root = mount_link_at(&ns, "/")?;
+    Some((ns, root))
+}
+
+/// A mountpoint the dcache never holds is reached through a fresh dentry
+/// on every walk, so no dentry identity can match it: the walk crosses by
+/// the mount's path. The mount-table gate must let that fallback through
+/// at the mountpoint's name, and only there.
+fn smoke_pinned_walk_crosses_an_uncached_mountpoint_by_path() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = wrapped_root_ns("uncached-root", "sub", RootWrap::Uncached) else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("uncached-sub", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/sub", sub).is_err() {
+        return TestResult::Fail("mounting at /sub failed");
+    }
+    let Some(sub) = mount_link_at(&ns, "/sub") else {
+        return TestResult::Fail("no mount at /sub");
+    };
+    if sub.mountpoint.as_ref().is_none_or(|mp| mp.is_cached()) {
+        return TestResult::Fail("the fixture's mountpoint is not an uncached dentry");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "sub/file") else {
+        return TestResult::Fail("the walk through the mountpoint did not complete");
+    };
+    if walk.mount.id != sub.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the walk did not cross the uncached mountpoint");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "sub") else {
+        return TestResult::Fail("the walk to the mountpoint did not complete");
+    };
+    if walk.mount.id != sub.id || !matches!(&walk.target, Some(PinnedTarget::Directory)) {
+        return TestResult::Fail("the walk stopped on the uncached mountpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_crosses_an_uncached_mountpoint_by_path
+);
+
+/// A directory whose names fold ASCII case, as FAT and exFAT directories
+/// do: lookups match any spelling of a stored name.
+struct FoldingDir {
+    inner: alloc::sync::Arc<dyn crate::DirOps>,
+}
+
+impl FoldingDir {
+    fn canonical_name(&self, name: &str) -> Option<alloc::string::String> {
+        self.inner
+            .enumerate(0, usize::MAX)
+            .into_iter()
+            .find(|(entry, _)| entry.eq_ignore_ascii_case(name))
+            .map(|(entry, _)| entry)
+    }
+}
+
+impl crate::DirOps for FoldingDir {
+    fn rcu_walkable(&self) -> bool {
+        // Not mutated after the fixture is built.
+        true
+    }
+
+    fn dcache_case_insensitive(&self) -> bool {
+        true
+    }
+
+    fn lookup(&self, name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+        self.inner.lookup(&self.canonical_name(name)?)
+    }
+
+    fn lookup_dir(&self, name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+        self.inner.lookup_dir(&self.canonical_name(name)?)
+    }
+
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        self.inner.iter()
+    }
+}
+
+/// The child consult matches a mount's name in another letter case only
+/// in a directory that folds case. The gate files leaves case folded and
+/// asks the directory's rule only for such a near match, so a folding
+/// directory still crosses under any spelling and a case-sensitive one
+/// under the exact name alone.
+fn smoke_pinned_walk_mount_at_child_folds_case_only_where_the_directory_folds() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let auth = bootstrap_mount_authority();
+    // Folding: the mount at `/Sub` answers `SUB` and `sub`.
+    let Some((ns, root)) = wrapped_root_ns("fold-root", "Sub", RootWrap::Folding) else {
+        return TestResult::Fail("folding fixture namespace failed to build");
+    };
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fold-sub", &[]));
+    if ns.mount_arc(&auth, "/Sub", sub).is_err() {
+        return TestResult::Fail("mounting at /Sub failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/Sub") else {
+        return TestResult::Fail("no mount at /Sub");
+    };
+    for spelling in ["Sub", "SUB", "sub"] {
+        if child_mount_id(&ns, &root, spelling) != Some(sub_id) {
+            return TestResult::Fail("a folding directory did not cross under every spelling");
+        }
+    }
+    if child_mount_id(&ns, &root, "Other").is_some() {
+        return TestResult::Fail("a folding directory crossed at an unrelated name");
+    }
+    // Case-sensitive: the mount at `/Sub` answers `Sub` alone.
+    let Some((ns, root)) = wrapped_root_ns("fold-exact-root", "Sub", RootWrap::Plain) else {
+        return TestResult::Fail("case-sensitive fixture namespace failed to build");
+    };
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fold-exact-sub", &[]));
+    if ns.mount_arc(&auth, "/Sub", sub).is_err() {
+        return TestResult::Fail("mounting at /Sub on the case-sensitive root failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/Sub") else {
+        return TestResult::Fail("no mount at /Sub on the case-sensitive root");
+    };
+    if child_mount_id(&ns, &root, "Sub") != Some(sub_id) {
+        return TestResult::Fail("a case-sensitive directory did not cross at the exact name");
+    }
+    if child_mount_id(&ns, &root, "SUB").is_some() {
+        return TestResult::Fail("a case-sensitive directory crossed under another spelling");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_mount_at_child_folds_case_only_where_the_directory_folds
+);
+
+/// The lock-free gates name exactly the components a mount path carries:
+/// its leaf (where `mount_at_child` may cross) and the names above it
+/// (where `has_mount_below_child` may descend a placeholder). Anything
+/// else is answered without a table scan, and answered no.
+fn smoke_pinned_walk_mount_gates_name_mount_path_components() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedMountLookup, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("gate-components-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    if ns.may_mount_at_or_below_child(&root, "dir") {
+        return TestResult::Fail("the gate passed with no mount below the root");
+    }
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("gate-components-sub", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/deep/er/leaf", sub).is_err() {
+        return TestResult::Fail("mounting at a deep fresh mountpoint failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/deep/er/leaf") else {
+        return TestResult::Fail("no mount at /deep/er/leaf");
+    };
+    for name in ["deep", "er", "leaf"] {
+        if !ns.may_mount_at_or_below_child(&root, name) {
+            return TestResult::Fail("the gate refused a component of the mount path");
+        }
+    }
+    for name in ["dir", "marker", "DEEP", "dee"] {
+        if ns.may_mount_at_or_below_child(&root, name) {
+            return TestResult::Fail("the gate passed a name no mount path carries");
+        }
+    }
+    if !ns.has_mount_below_child(&root.root, &root, "deep") {
+        return TestResult::Fail("the absent ancestor of the mount was not reported");
+    }
+    if ns.has_mount_below_child(&root.root, &root, "dir")
+        || ns.has_mount_below_child(&root.root, &root, "leaf")
+    {
+        return TestResult::Fail("a name with no mount below it reported one");
+    }
+    if child_mount_id(&ns, &root, "deep").is_some() {
+        return TestResult::Fail("an ancestor of the mount crossed as the mount itself");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "deep/er/leaf/file") else {
+        return TestResult::Fail("the walk to the deep mount did not complete");
+    };
+    if walk.mount.id != sub_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the walk did not reach the deep fresh mount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_mount_gates_name_mount_path_components
+);
+
 // Fd-install primitive (`IoctlContext::reserve_fd` +
 // `ReservedFd::install`, the `get_unused_fd_flags`/`fd_install`/
 // `put_unused_fd` trio), exercised in the `KVM_CREATE_VM` shape:

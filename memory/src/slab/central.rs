@@ -7,8 +7,13 @@
 //! The permanent PFN descriptor supplies the record: no allocator recursion,
 //! address tree, or per-object header is needed. A frame with every object on
 //! its central chain is on `empty`; other nonempty chains are on `partial`.
+//!
+//! The size classes' lists also keep [`empty_frames`], the frames on any
+//! `empty` list: what the shrinker can return to the buddy as they stand,
+//! which `/proc/meminfo` reports as `SReclaimable` with one load.
 
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{canary_check_free, class_size, FreeBlock, PAGE_SIZE_USIZE};
 
@@ -42,6 +47,17 @@ impl FrameState {
 
 const PARTIAL: usize = 1;
 const EMPTY: usize = 2;
+
+/// Frames on the size classes' `empty` lists. Changed under each class's
+/// lock as a frame enters or leaves its `empty` list; read without one.
+static EMPTY_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Slab frames whose every object is free on a central list: the pages
+/// the slab shrinker can return to the buddy as they stand. One load, a
+/// relaxed snapshot.
+pub(super) fn empty_frames() -> usize {
+    EMPTY_FRAMES.load(Ordering::Relaxed)
+}
 
 fn frame_of(node: NonNull<FreeBlock>) -> usize {
     node.as_ptr() as usize & !(PAGE_SIZE_USIZE - 1)
@@ -157,13 +173,41 @@ impl FrameList {
 pub(super) struct FrameLists {
     partial: FrameList,
     empty: FrameList,
+    /// A size class's lists, counted in [`empty_frames`]. Lists a test
+    /// builds over private frames are not.
+    accounted: bool,
 }
 
 impl FrameLists {
+    /// A size class's lists, counted in [`empty_frames`].
     pub const fn new() -> Self {
         Self {
             partial: FrameList::new(),
             empty: FrameList::new(),
+            accounted: true,
+        }
+    }
+
+    /// Lists over a test's private frames, which [`empty_frames`] does not
+    /// count.
+    #[cfg(feature = "kernel-test")]
+    pub(super) const fn new_private() -> Self {
+        Self {
+            partial: FrameList::new(),
+            empty: FrameList::new(),
+            accounted: false,
+        }
+    }
+
+    fn empty_entered(&self, frames: usize) {
+        if self.accounted && frames != 0 {
+            EMPTY_FRAMES.fetch_add(frames, Ordering::Relaxed);
+        }
+    }
+
+    fn empty_left(&self, frames: usize) {
+        if self.accounted && frames != 0 {
+            EMPTY_FRAMES.fetch_sub(frames, Ordering::Relaxed);
         }
     }
 
@@ -227,6 +271,7 @@ impl FrameLists {
                     self.partial.remove(frame, PARTIAL);
                 }
                 self.empty.push(frame, EMPTY);
+                self.empty_entered(1);
             } else if count == 0 {
                 self.partial.push(frame, PARTIAL);
             }
@@ -258,6 +303,7 @@ impl FrameLists {
             node.as_mut().next = None;
             if was_empty {
                 self.empty.remove(frame, EMPTY);
+                self.empty_left(1);
                 if (*record).count != 0 {
                     self.partial.push(frame, PARTIAL);
                 }
@@ -334,6 +380,7 @@ impl FrameLists {
                 }
                 assert!(current.is_none(), "long full-frame free chain");
                 self.empty.remove(frame, EMPTY);
+                self.empty_left(1);
                 *record = FrameState::empty();
             }
             frames[detached] = frame;
@@ -346,6 +393,13 @@ impl FrameLists {
     /// # Safety
     /// Quiescent same-class lists with disjoint frame memberships.
     pub unsafe fn append(&mut self, other: &mut Self) {
+        // The moved empty frames change count only between a class's lists
+        // and a test's private ones.
+        if self.accounted != other.accounted {
+            let moved = other.empty.len;
+            other.empty_left(moved);
+            self.empty_entered(moved);
+        }
         // SAFETY: caller owns both complete list states exclusively.
         unsafe {
             self.partial.append(&mut other.partial);
@@ -437,7 +491,7 @@ mod tests {
         {
             // Negative control: the prior FIFO search cannot complete its first
             // partial candidate within the same 2,048-node budget.
-            let mut legacy = super::super::CentralList::new();
+            let mut legacy = super::super::CentralList::new_private();
             for i in 0..=PARTIAL_FRAMES {
                 let count = if i == PARTIAL_FRAMES {
                     capacity
@@ -454,7 +508,7 @@ mod tests {
                 return TestResult::Fail("legacy negative control unexpectedly finished");
             }
         }
-        let mut tracked = super::super::CentralList::new();
+        let mut tracked = super::super::CentralList::new_private();
         for i in 0..=PARTIAL_FRAMES {
             // SAFETY: raw pages are exclusively owned; old private FIFO has
             // been discarded, so it retains no references to these objects.
@@ -486,7 +540,7 @@ mod tests {
             return TestResult::Fail("test frame allocation/metadata");
         };
         let _guard = super::super::CLASSES[class].head.lock();
-        let mut lists = FrameLists::new();
+        let mut lists = FrameLists::new_private();
         let capacity = PAGE_SIZE_USIZE / class_size(class);
         let mut output = [0usize; 1];
         // SAFETY: private raw frame under its class lock.
@@ -519,7 +573,7 @@ mod tests {
             return TestResult::Fail("test frame allocation/metadata");
         };
         let _guard = super::super::CLASSES[class].head.lock();
-        let mut lists = FrameLists::new();
+        let mut lists = FrameLists::new_private();
         let capacity = PAGE_SIZE_USIZE / class_size(class);
         // SAFETY: the class lock owns both private test frames.
         unsafe {
@@ -557,7 +611,7 @@ mod tests {
         for class in [6, 7, 8] {
             pages.class = class;
             let _guard = super::super::CLASSES[class].head.lock();
-            let mut lists = FrameLists::new();
+            let mut lists = FrameLists::new_private();
             // SAFETY: the preceding stage retired all private central objects;
             // this raw page remains exclusively owned throughout reuse.
             unsafe {
@@ -582,5 +636,74 @@ mod tests {
     kernel_test_in!(
         "memory/slab_frames",
         smoke_slab_detached_metadata_rebinds_to_another_class
+    );
+
+    /// One pass of `smoke_slab_empty_frame_count_follows_lists`: the change
+    /// in [`empty_frames`] after each step, or `None` when the frame could not
+    /// be detached (then it is moved to uncounted lists, so the counter is
+    /// not left skewed, and must not be registered again).
+    ///
+    /// # Safety
+    /// `base` is an exclusively owned raw page and class `class`'s lock is held.
+    unsafe fn empty_frame_count_pass(base: usize, class: usize) -> Option<[isize; 6]> {
+        let capacity = PAGE_SIZE_USIZE / class_size(class);
+        let start = empty_frames() as isize;
+        let delta = || empty_frames() as isize - start;
+        let mut lists = FrameLists::new();
+        let mut private = FrameLists::new_private();
+        let mut seen = [0isize; 6];
+        let mut output = [0usize; 1];
+        // SAFETY: caller contract; every node is a fresh object of this page.
+        unsafe {
+            lists.register(base, class);
+            for slot in 0..capacity {
+                lists.push(fresh_node(base, slot, class));
+            }
+            seen[0] = delta(); // the frame's chain filled: it is empty
+            let node = lists.pop().expect("an empty frame has an object");
+            seen[1] = delta(); // one object taken: partial
+            lists.push(node);
+            seen[2] = delta(); // back to empty
+            private.append(&mut lists);
+            seen[3] = delta(); // moved to uncounted lists
+            lists.append(&mut private);
+            seen[4] = delta(); // and back
+            if lists.detach(class, &mut output, capacity).0 != 1 {
+                private.append(&mut lists);
+                return None;
+            }
+            seen[5] = delta(); // detached for the buddy
+        }
+        Some(seen)
+    }
+
+    /// The size classes' lists count their empty frames in [`empty_frames`]
+    /// (`SReclaimable`) as frames enter and leave `empty`: a frame whose
+    /// chain fills, an object taken from it and given back, a move to lists
+    /// over private frames and back, and a detach. Lists over private frames
+    /// count nothing.
+    fn smoke_slab_empty_frame_count_follows_lists() -> TestResult {
+        const EXPECTED: [isize; 6] = [1, 0, 1, 0, 1, 0];
+        let class = 2;
+        let Some(pages) = Pages::<1>::new(class) else {
+            return TestResult::Fail("test frame allocation/metadata");
+        };
+        // Other CPUs' slab traffic moves the same counter: a pass that sees
+        // only its own changes settles it.
+        for _ in 0..16 {
+            let _guard = super::super::CLASSES[class].head.lock();
+            // SAFETY: private raw frame under its class lock; a pass that
+            // returns `Some` detached it, so the next may register it again.
+            match unsafe { empty_frame_count_pass(pages.base(0), class) } {
+                Some(seen) if seen == EXPECTED => return TestResult::Pass,
+                Some(_) => {}
+                None => return TestResult::Fail("the complete test frame did not detach"),
+            }
+        }
+        TestResult::Fail("empty_frames did not follow the frame through the lists")
+    }
+    kernel_test_in!(
+        "memory/slab_frames",
+        smoke_slab_empty_frame_count_follows_lists
     );
 }

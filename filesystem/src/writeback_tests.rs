@@ -1867,3 +1867,54 @@ kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_mkclean_seen_by_second_cpu
 );
+
+/// The per-CPU counters behind the node stats: an update below the batch
+/// stays in the updating CPU's cell, which the exact sum (over the possible
+/// CPUs) sees and the one-load read does not; a fold moves it into the
+/// global count without changing the sum; reaching the batch folds at once.
+fn smoke_writeback_percpu_counter_sum_and_fold() -> TestResult {
+    use crate::writeback::{PerCpuCounters, PERCPU_BATCH};
+    let counters = PerCpuCounters::<2>::new_boxed();
+    counters.add(0, 3);
+    counters.add(1, -2);
+    if counters.read(0) != 0 || counters.sum(0) != 3 || counters.sum(1) != -2 {
+        return TestResult::Fail("a delta below the batch must stay in its CPU's cell");
+    }
+    counters.fold();
+    if counters.read(0) != 3 || counters.read(1) != -2 {
+        return TestResult::Fail("a fold must move the pending deltas into the global count");
+    }
+    if counters.sum(0) != 3 || counters.sum(1) != -2 {
+        return TestResult::Fail("a fold must not change the exact sum");
+    }
+    counters.add(0, PERCPU_BATCH);
+    if counters.read(0) != 3 + PERCPU_BATCH {
+        return TestResult::Fail("reaching the batch must fold at once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_percpu_counter_sum_and_fold
+);
+
+/// The node-stat fold (`vmstat_shepherd` / `vmstat_update`) is queued
+/// once started, and starting it again queues nothing new. /proc/meminfo
+/// and /proc/vmstat read the global counts it keeps current.
+fn smoke_writeback_vmstat_fold_is_queued() -> TestResult {
+    writeback::start_vmstat_fold();
+    writeback::start_vmstat_fold();
+    // The work re-queues itself as it runs, so give a run in progress time
+    // to finish.
+    if !wait_until(100_000_000, writeback::__vmstat_fold_queued) {
+        return TestResult::Fail("the periodic node-stat fold is not queued");
+    }
+    if writeback::STAT_INTERVAL != HZ {
+        return TestResult::Fail("sysctl_stat_interval must default to one second");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_vmstat_fold_is_queued
+);

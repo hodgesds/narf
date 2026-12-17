@@ -46,6 +46,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_kernel_test::kernel_test_in;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
+use narf_lib::smp::cpu_id_bound;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::buddy::MAX_ORDER;
@@ -237,7 +238,7 @@ unsafe fn double_free_confirmed(
 ) -> bool {
     let class = &CLASSES[class_idx];
     let target = blk.as_ptr();
-    for mag in class.magazines.iter() {
+    for mag in class.possible_magazines() {
         // SAFETY: racy cross-CPU read of the magazine cell — see above.
         let inner = mag.inner.get();
         for si in 0..MAG_SIZE {
@@ -676,6 +677,8 @@ impl ReclaimScan {
 }
 
 impl CentralList {
+    /// A size class's list, whose empty frames count in
+    /// [`reclaimable_frames`].
     const fn new() -> Self {
         Self {
             head: None,
@@ -683,6 +686,18 @@ impl CentralList {
             len: 0,
             scan: ReclaimScan::new(),
             frames: central::FrameLists::new(),
+        }
+    }
+
+    /// A list over a test's private frames, not counted.
+    #[cfg(feature = "kernel-test")]
+    const fn new_private() -> Self {
+        Self {
+            head: None,
+            tail: None,
+            len: 0,
+            scan: ReclaimScan::new(),
+            frames: central::FrameLists::new_private(),
         }
     }
 
@@ -913,25 +928,36 @@ impl SizeClass {
         }
     }
 
+    /// The magazines of the CPU ids that can hold one (`nr_cpu_ids`): a
+    /// magazine is filled only by its own CPU, and every CPU that runs is
+    /// below [`cpu_id_bound`]. Scans stop here, not at `MAX_CPUS`.
+    fn possible_magazines(&self) -> &[Magazine] {
+        &self.magazines[..cpu_id_bound().min(MAX_CPUS)]
+    }
+
+    /// Free blocks parked in the magazines.
+    fn magazine_free(&self) -> usize {
+        self.possible_magazines().iter().fold(0usize, |free, mag| {
+            free.saturating_add(mag.available.load(Ordering::Relaxed))
+        })
+    }
+
     /// Approximate current allocation count from the allocator's block
     /// inventory. Each component is exact when quiescent; concurrent snapshots
     /// can momentarily cross an alloc/free publication boundary, so subtraction
     /// is deliberately saturating.
     fn in_use(&self, grown: usize) -> usize {
-        let magazine_free = self.magazines.iter().fold(0usize, |free, mag| {
-            free.saturating_add(mag.available.load(Ordering::Relaxed))
-        });
         grown.saturating_sub(
             self.central_free
                 .load(Ordering::Relaxed)
-                .saturating_add(magazine_free),
+                .saturating_add(self.magazine_free()),
         )
     }
 
     /// Sum per-CPU telemetry modulo 2^64, preserving the old global counter's
     /// wraparound semantics without putting a shared RMW on the fast path.
     fn magazine_counts(&self) -> (u64, u64) {
-        self.magazines.iter().fold((0, 0), |(hits, misses), mag| {
+        self.possible_magazines().iter().fold((0, 0), |(hits, misses), mag| {
             (
                 hits.wrapping_add(mag.hit_count.load(Ordering::Relaxed)),
                 misses.wrapping_add(mag.miss_count.load(Ordering::Relaxed)),
@@ -1646,7 +1672,7 @@ pub fn stats() -> SlabStats {
 }
 
 /// Magazine hit / miss totals summed across every size class.
-/// O(N_CLASSES * MAX_CPUS); cheap enough for periodic observability scrapes.
+/// O(N_CLASSES * nr_cpu_ids); cheap enough for periodic observability scrapes.
 pub fn magazine_stats() -> MagazineStats {
     let mut hits: u64 = 0;
     let mut misses: u64 = 0;
@@ -1718,9 +1744,7 @@ pub fn class_detail(c: usize) -> ClassDetail {
     };
     let grown = class.grown.load(Ordering::Relaxed);
     let bpf = blocks_per_frame(c);
-    let magazine_free = class.magazines.iter().fold(0usize, |free, mag| {
-        free.saturating_add(mag.available.load(Ordering::Relaxed))
-    });
+    let magazine_free = class.magazine_free();
     ClassDetail {
         block_size: class_size(c),
         objs_per_frame: bpf,
@@ -2076,6 +2100,15 @@ pub fn frames_held() -> usize {
     n
 }
 
+/// Slab frames whose every object is free on a central list: the pages
+/// [`shrink`] and the slab shrinker can return to the buddy as they stand.
+/// `/proc/meminfo` reports them as `SReclaimable` (Linux
+/// `NR_SLAB_RECLAIMABLE_B`). One load: the central lists keep the count as
+/// frames enter and leave their `empty` lists, under each class's lock.
+pub fn reclaimable_frames() -> usize {
+    central::empty_frames()
+}
+
 /// Shrinker `count`: an upper bound on reclaimable base pages. Free blocks are
 /// converted to whole-frame units per class before being added, so the global
 /// page reclaimer never mistakes (for example) 256 free 16-byte objects for
@@ -2365,6 +2398,9 @@ pub fn _test_magazine_top(class_idx: usize, cpu: usize) -> usize {
 pub unsafe fn _test_magazine_push(class_idx: usize, cpu: usize, ptr: NonNull<u8>) {
     assert!(class_idx < N_CLASSES);
     assert!(cpu < MAX_CPUS);
+    // A slot past the CPUs that exist holds live state now: keep it inside
+    // the bounded magazine scans.
+    narf_lib::smp::reserve_cpu_id(cpu as u32);
     // SAFETY: per-CPU access invariant — caller guarantees the
     // target slot is quiesced; tests run single-threaded.
     // SAFETY: Valid memory or trusted environment

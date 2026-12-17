@@ -802,24 +802,33 @@ impl InotifyState {
     }
 }
 
-static INOTIFY: IrqSafeSpinLock<Option<BTreeMap<u64, InotifyState>>> = IrqSafeSpinLock::new(None);
-static INOTIFY_NEXT_ID: AtomicU64 = AtomicU64::new(1);
-/// Set once an inotify instance exists. Like Linux's fsnotify static-key
-/// bypass, this keeps ordinary filesystem mutations off the notification
-/// machinery until a consumer has actually requested it.
-static INOTIFY_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-fn with_inotify<R>(f: impl FnOnce(&mut BTreeMap<u64, InotifyState>) -> R) -> R {
-    let mut g = INOTIFY.lock();
-    f(g.get_or_insert_with(BTreeMap::new))
+/// Every inotify instance, and the watches on each path across them.
+#[derive(Default)]
+struct InotifyRegistry {
+    instances: BTreeMap<u64, InotifyState>,
+    /// The watches attached to each watched object ([`MarkConnectors`]): a
+    /// dispatch visits the instances watching the object or its parent,
+    /// never every instance.
+    connectors: MarkConnectors,
 }
 
-/// Registry access that also hands the closure the `INOTIFY_ACTIVE` gate,
-/// for the two sites (init, release) that must keep flag and map contents
-/// consistent under one lock hold.
-fn with_inotify_active<R>(f: impl FnOnce(&mut BTreeMap<u64, InotifyState>, &AtomicBool) -> R) -> R {
+static INOTIFY: IrqSafeSpinLock<Option<InotifyRegistry>> = IrqSafeSpinLock::new(None);
+static INOTIFY_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn with_inotify_registry<R>(f: impl FnOnce(&mut InotifyRegistry) -> R) -> R {
     let mut g = INOTIFY.lock();
-    f(g.get_or_insert_with(BTreeMap::new), &INOTIFY_ACTIVE)
+    f(g.get_or_insert_with(InotifyRegistry::default))
+}
+
+fn with_inotify<R>(f: impl FnOnce(&mut BTreeMap<u64, InotifyState>) -> R) -> R {
+    with_inotify_registry(|registry| f(&mut registry.instances))
+}
+
+/// Retire the watch `instance` held: off its object's connector and out of
+/// the mark filter.
+fn unwatch(connectors: &mut MarkConnectors, instance: u64, watch: &Watch) {
+    connector_remove(connectors, &watch.path, instance);
+    mark_filter_update(&watch.path, MarkReach::ObjectAndChildren, watch.mask, 0);
 }
 
 // ── What a descriptor names ─────────────────────────────────────────
@@ -955,7 +964,7 @@ fn serialize_event(wd: i32, mask: u32, cookie: u32, name: &str) -> Vec<u8> {
 /// (MODIFY/CLOSE_WRITE/OPEN/MOVED/CREATE/DELETE) are numerically identical
 /// between the two ABIs, so one `mask` drives both.
 fn fs_notify(abs_path: &str, mask: u32, is_dir: bool) {
-    if !fs_notify_active() || !event_maybe_watched(abs_path) {
+    if !event_maybe_watched(abs_path, mask) {
         return;
     }
     // Each dispatch wakes ONLY the inotify/fanotify instances whose watch
@@ -974,15 +983,27 @@ fn fs_notify(abs_path: &str, mask: u32, is_dir: bool) {
     fanotify_dispatch(abs_path, mask as u64);
 }
 
-/// inotify half of [`fs_notify`]: for every instance, every watch whose
-/// mask includes `mask` and whose path is the object itself (no name) or
-/// its parent directory (name = leaf) gets a serialized event queued.
+/// inotify half of [`fs_notify`]: in every instance watching the object or
+/// its parent directory (the two connectors), every watch whose mask
+/// includes `mask` and whose path is the object itself (no name) or its
+/// parent directory (name = leaf) gets a serialized event queued. Linux
+/// visits the same two mark lists (`fsnotify()` → `send_to_group()` per
+/// mark on the inode and on its parent).
 fn inotify_dispatch(abs_path: &str, mask: u32, is_dir: bool) {
     let full_mask = if is_dir { mask | IN_ISDIR } else { mask };
     let (parent, base) = parent_and_base(abs_path);
-    let woken = with_inotify(|m| {
+    let woken = with_inotify_registry(|registry| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
-        for st in m.values_mut() {
+        let on_object = connector_groups(&registry.connectors, abs_path);
+        let on_parent = if parent == abs_path {
+            &[][..]
+        } else {
+            connector_groups(&registry.connectors, parent)
+        };
+        for id in union_ascending(on_object, on_parent) {
+            let Some(st) = registry.instances.get_mut(&id) else {
+                continue;
+            };
             let mut produced = false;
             for (wd, named) in st
                 .watches
@@ -1036,7 +1057,7 @@ pub(crate) fn notify_attrib(abs_path: &str, is_dir: bool) {
 /// IN_ATTRIB for the file behind `fd` (fchmod/fchown/futimens), looked up
 /// via the name its open file carries.
 pub(crate) fn notify_attrib_fd(task: u64, fd: u32) {
-    if !fs_notify_active() {
+    if !event_marked(IN_ATTRIB) {
         return;
     }
     if let Some(name) = fd_name(task, fd).filter(|name| !name.deleted) {
@@ -1052,7 +1073,7 @@ pub fn notify_modify_path(abs_path: &str) {
 
 /// IN_MODIFY for the file behind `fd`, looked up via the name it carries.
 pub(crate) fn notify_modify_fd(task: u64, fd: u32) {
-    if !fs_notify_active() {
+    if !event_marked(IN_MODIFY) {
         return;
     }
     if let Some(name) = fd_name(task, fd).filter(|name| !name.deleted) {
@@ -1064,7 +1085,7 @@ pub(crate) fn notify_modify_fd(task: u64, fd: u32) {
 /// the name is the description's own, so no second descriptor-table lookup
 /// runs between the write and its event.
 pub(crate) fn notify_modify_description(description: &crate::fd::OpenFileDescription) {
-    if !fs_notify_active() {
+    if !event_marked(IN_MODIFY) {
         return;
     }
     if let Some(name) = description.name().filter(|name| !name.deleted) {
@@ -1080,9 +1101,6 @@ pub(crate) fn flush_file(task: u64, handle_id: u64) {
 
 /// `fsnotify_close` for a description opened on `path`.
 pub(crate) fn notify_close(path: &str, writable: bool, is_dir: bool) {
-    if !fs_notify_active() {
-        return;
-    }
     let mask = if writable {
         IN_CLOSE_WRITE
     } else {
@@ -1093,15 +1111,28 @@ pub(crate) fn notify_close(path: &str, writable: bool, is_dir: bool) {
 
 /// Paired IN_MOVED_FROM/IN_MOVED_TO sharing a cookie, for a rename.
 pub(crate) fn notify_moved(from: &str, to: &str) {
-    if !fs_notify_active() || (!event_maybe_watched(from) && !event_maybe_watched(to)) {
+    if !event_maybe_watched(from, IN_MOVED_FROM) && !event_maybe_watched(to, IN_MOVED_TO) {
         return;
     }
     // Allocate one cookie per rename and stamp both legs with it.
     let (fp, fb) = parent_and_base(from);
     let (tp, tb) = parent_and_base(to);
-    let woken = with_inotify(|m| {
+    let woken = with_inotify_registry(|registry| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
-        for st in m.values_mut() {
+        // The instances watching either object or either parent.
+        let mut watching: Vec<u64> = Vec::new();
+        for (object, parent) in [(from, fp), (to, tp)] {
+            watching.extend_from_slice(connector_groups(&registry.connectors, object));
+            if parent != object {
+                watching.extend_from_slice(connector_groups(&registry.connectors, parent));
+            }
+        }
+        watching.sort_unstable();
+        watching.dedup();
+        for id in watching {
+            let Some(st) = registry.instances.get_mut(&id) else {
+                continue;
+            };
             let cookie = st.next_cookie.wrapping_add(1);
             st.next_cookie = cookie;
             let mut produced = false;
@@ -1151,23 +1182,21 @@ struct InotifyFile {
 
 /// `inotify_release`: the last close of an inotify fd destroys the whole
 /// instance — watches, queued events, readiness. Without this, every
-/// instance ever created stayed in the global registry forever and
-/// `INOTIFY_ACTIVE` never cleared, so every path-keyed open/close/rename
-/// in the system scanned the dead instances for the rest of the boot
-/// (stress-ng --close made this quadratic). The gate update happens under
-/// the registry lock: a concurrent `inotify_init` publishes its instance
-/// under the same lock, so the flag can never be cleared while a live
-/// instance exists.
+/// instance ever created stayed in the global registry forever, and its
+/// watches kept every event on their objects on the slow path for the rest
+/// of the boot (stress-ng --close made this quadratic). The watches leave
+/// their connectors and the mark filter under the registry lock, as
+/// `fsnotify_destroy_group` detaches every mark of the group.
 impl Drop for InotifyFile {
     fn drop(&mut self) {
-        let instance = with_inotify_active(|m, active| {
-            let instance = m.remove(&self.id);
+        let id = self.id;
+        let instance = with_inotify_registry(|registry| {
+            let instance = registry.instances.remove(&id);
             if let Some(st) = &instance {
                 for watch in st.watches.values() {
-                    watched_path_remove(&watch.path);
+                    unwatch(&mut registry.connectors, id, watch);
                 }
             }
-            active.store(!m.is_empty(), Ordering::Release);
             instance
         });
         // Queued records and watch strings are freed off the registry lock.
@@ -1414,11 +1443,9 @@ pub fn sys_inotify_init_no_flags(ctx: &mut dyn TrapContext) {
 
 fn inotify_init_common(ctx: &mut dyn TrapContext, flags: u64) {
     let id = INOTIFY_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    // Insert and publish the slow-path gate under one lock hold: a release
-    // of another instance clears the gate under this same lock, so a store
-    // outside it could be overwritten by a concurrent last-close and leave
-    // a live instance invisible to fs_notify.
-    with_inotify_active(|m, active| {
+    // An instance without watches takes no events: the mark filter, not the
+    // instance's existence, opens the dispatch path.
+    with_inotify(|m| {
         m.insert(
             id,
             InotifyState {
@@ -1431,7 +1458,6 @@ fn inotify_init_common(ctx: &mut dyn TrapContext, flags: u64) {
                 readiness: Arc::new(narf_lib::readiness::WaitQueue::new()),
             },
         );
-        active.store(true, Ordering::Release);
     });
     let file: Arc<dyn FileOps> = Arc::new(InotifyFile { id });
     let cloexec = if flags & IN_CLOEXEC != 0 {
@@ -1557,8 +1583,8 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     while path.len() > 1 && path.ends_with('/') {
         path.pop();
     }
-    let wd = with_inotify(|m| {
-        let st = m.get_mut(&id)?;
+    let wd = with_inotify_registry(|registry| {
+        let st = registry.instances.get_mut(&id)?;
         // Re-adding an already-watched path returns the existing wd and
         // replaces its mask (ORs into it under IN_MASK_ADD); IN_MASK_CREATE
         // refuses an existing watch.
@@ -1566,17 +1592,21 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
             if mask & IN_MASK_CREATE != 0 {
                 return Some(Err(EEXIST));
             }
+            let old = w.mask;
             if mask & IN_MASK_ADD != 0 {
                 w.mask |= mask;
             } else {
                 w.mask = mask;
             }
+            mark_filter_update(&path, MarkReach::ObjectAndChildren, old, w.mask);
             return Some(Ok(wd));
         }
         let Some(wd) = st.allocate_watch_descriptor() else {
             return Some(Err(ENOSPC));
         };
-        watched_path_add(&path);
+        // `fsnotify_add_mark`: attach to the object, then publish the mask.
+        connector_add(&mut registry.connectors, &path, id);
+        mark_filter_update(&path, MarkReach::ObjectAndChildren, 0, mask);
         st.watches.insert(wd, Watch { path, mask });
         Some(Ok(wd))
     });
@@ -1609,13 +1639,12 @@ pub fn sys_inotify_rm_watch(ctx: &mut dyn TrapContext) {
         }
     };
     let wd = a.arg1 as i32;
-    let removed = with_inotify(|m| {
-        m.get_mut(&id).map(|st| {
-            st.watches
-                .remove(wd)
-                .map(|watch| watched_path_remove(&watch.path))
-                .is_some()
-        })
+    let removed = with_inotify_registry(|registry| {
+        let watch = registry.instances.get_mut(&id)?.watches.remove(wd);
+        if let Some(watch) = &watch {
+            unwatch(&mut registry.connectors, id, watch);
+        }
+        Some(watch.is_some())
     });
     match removed {
         Some(true) => ctx.set_return(SyscallReturn::ok(0)),
@@ -1694,97 +1723,269 @@ struct FanGroup {
     readiness: Arc<narf_lib::readiness::WaitQueue>,
 }
 
-static FANOTIFY: IrqSafeSpinLock<Option<BTreeMap<u64, FanGroup>>> = IrqSafeSpinLock::new(None);
+/// Every fanotify group, and the inode marks on each path across them.
+#[derive(Default)]
+struct FanotifyRegistry {
+    groups: BTreeMap<u64, FanGroup>,
+    /// The inode marks attached to each marked object ([`MarkConnectors`]).
+    connectors: MarkConnectors,
+}
+
+static FANOTIFY: IrqSafeSpinLock<Option<FanotifyRegistry>> = IrqSafeSpinLock::new(None);
 static FANOTIFY_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Set once any fanotify group exists; lets the fs_notify dispatch and
 /// sys_read skip fanotify work entirely on the common path.
 static FANOTIFY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-#[inline]
-fn fs_notify_active() -> bool {
-    INOTIFY_ACTIVE.load(Ordering::Acquire) || FANOTIFY_ACTIVE.load(Ordering::Acquire)
+// ── Mark connectors and the no-watcher fast path ────────────────────
+//
+// Linux hangs every mark off the object it watches (the inode's, mount's or
+// superblock's `fsnotify_mark_connector`) and keeps the union of their event
+// masks beside it (`i_fsnotify_mask`, `mnt_fsnotify_mask`,
+// `s_fsnotify_mask`), with `DCACHE_FSNOTIFY_PARENT_WATCHED` set on the
+// children of a directory whose marks want their events. `fsnotify()` tests
+// the event against those masks before it takes any lock, and then walks
+// only the marks on the object and its parent.
+//
+// Every NARF notify site names its object by host path, and watches and
+// marks are keyed on that path, so the connector is keyed by it too:
+//
+// - `MarkConnectors`, one per subsystem registry: path to the instances or
+//   groups holding a mark there. A dispatch visits those, not every
+//   instance.
+// - `MARKED_EVENTS`: the union of every mark's event mask. An event no mark
+//   anywhere asks for returns on one load, before its path is even hashed.
+// - `MARKED_SELF[slot]` / `MARKED_CHILDREN[slot]`: per path-hash slot, the
+//   union of the event masks of the marks on paths hashing there, and of
+//   those that also report their children's events (every inotify watch;
+//   Linux sets `FS_EVENT_ON_CHILD` on each). An event passes only when its
+//   object's slot or its parent's children slot carries one of its bits;
+//   a slot collision only costs the connector lookup.
+//
+// The masks are rebuilt from exact per-bit counts under `MARK_FILTER`,
+// taken inside the registry lock that changes the mark. Without this, once
+// any inotify instance existed (every desktop session has dozens), each
+// open(2), close(2) and write(2) serialised on the global registry lock and
+// visited every instance.
+
+/// The paths marks are attached at, each to the ids (ascending) of the
+/// inotify instances or fanotify groups holding a mark there: the objects'
+/// `fsnotify_mark_connector`s.
+type MarkConnectors = BTreeMap<String, Vec<u64>>;
+
+/// Attach group `group`'s mark to the object at `path`.
+fn connector_add(connectors: &mut MarkConnectors, path: &str, group: u64) {
+    let groups = connectors.entry(String::from(path)).or_default();
+    if let Err(at) = groups.binary_search(&group) {
+        groups.insert(at, group);
+    }
 }
 
-// ── Watched-object filter ───────────────────────────────────────────
-//
-// Linux's `fsnotify()` returns before taking any lock when neither the
-// inode, its parent, the mount nor the superblock carries a mark
-// (`inode->i_fsnotify_marks`, `fsnotify_sb_has_watchers`). NARF keys watches
-// and marks by path, so its equivalent is a counting filter over every
-// watched path: each inotify watch and fanotify inode mark counts once in the
-// slot its path hashes to, adjusted under the registry lock that changes the
-// watch. A zero slot for both the object and its parent proves no watch can
-// match; a collision only costs the exact scan. Without it, once any
-// inotify instance existed (every desktop session has dozens), each write(2)
-// and open(2) in the system serialised on the global registry lock, scanned
-// every watch of every instance and allocated a match vector per instance.
+/// Detach group `group`'s mark from the object at `path`; the connector
+/// goes with its last mark.
+fn connector_remove(connectors: &mut MarkConnectors, path: &str, group: u64) {
+    if let Some(groups) = connectors.get_mut(path) {
+        if let Ok(at) = groups.binary_search(&group) {
+            groups.remove(at);
+        }
+        if groups.is_empty() {
+            connectors.remove(path);
+        }
+    }
+}
 
-const WATCHED_PATH_SLOTS: usize = 4096;
-static WATCHED_PATHS: [AtomicU32; WATCHED_PATH_SLOTS] =
-    [const { AtomicU32::new(0) }; WATCHED_PATH_SLOTS];
+/// The groups with a mark on the object at `path`, ascending.
+fn connector_groups<'a>(connectors: &'a MarkConnectors, path: &str) -> &'a [u64] {
+    connectors.get(path).map_or(&[][..], Vec::as_slice)
+}
+
+/// The ids in either ascending list, ascending, each once.
+fn union_ascending<'a>(a: &'a [u64], b: &'a [u64]) -> impl Iterator<Item = u64> + 'a {
+    let (mut i, mut j) = (0, 0);
+    core::iter::from_fn(move || {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) if x == y => {
+                i += 1;
+                j += 1;
+                x
+            }
+            (Some(&x), Some(&y)) if x < y => {
+                i += 1;
+                x
+            }
+            (_, Some(&y)) => {
+                j += 1;
+                y
+            }
+            (Some(&x), None) => {
+                i += 1;
+                x
+            }
+            (None, None) => return None,
+        };
+        Some(next)
+    })
+}
+
+/// Which events reach a mark: those on the marked object only (a fanotify
+/// inode mark), or those on the object's children too (an inotify watch).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkReach {
+    Object,
+    ObjectAndChildren,
+}
+
+/// The event bits a mark can ask for (`IN_ALL_EVENTS`; the `FAN_*` event
+/// bits NARF delivers share their values).
+const MARK_EVENT_BITS: usize = 12;
+const MARK_EVENT_MASK: u32 = (1 << MARK_EVENT_BITS) - 1;
+
+const MARK_SLOTS: usize = 4096;
+static MARKED_SELF: [AtomicU32; MARK_SLOTS] = [const { AtomicU32::new(0) }; MARK_SLOTS];
+static MARKED_CHILDREN: [AtomicU32; MARK_SLOTS] = [const { AtomicU32::new(0) }; MARK_SLOTS];
+static MARKED_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+/// Per event bit, how many marks ask for it: in the whole system, and per
+/// slot on the object itself and on its children. The published masks are
+/// these counts' nonzero bits.
+struct MarkFilter {
+    events: [u32; MARK_EVENT_BITS],
+    slots: BTreeMap<usize, SlotMarks>,
+}
+
+#[derive(Default)]
+struct SlotMarks {
+    on_self: [u32; MARK_EVENT_BITS],
+    on_children: [u32; MARK_EVENT_BITS],
+}
+
+static MARK_FILTER: IrqSafeSpinLock<MarkFilter> = IrqSafeSpinLock::new(MarkFilter {
+    events: [0; MARK_EVENT_BITS],
+    slots: BTreeMap::new(),
+});
 
 #[inline]
-fn watched_path_slot(path: &str) -> usize {
+fn mark_slot(path: &str) -> usize {
     // FNV-1a: cheap, and every byte of the path participates.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in path.as_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    (hash ^ (hash >> 32)) as usize & (WATCHED_PATH_SLOTS - 1)
+    (hash ^ (hash >> 32)) as usize & (MARK_SLOTS - 1)
 }
 
-fn watched_path_add(path: &str) {
-    WATCHED_PATHS[watched_path_slot(path)].fetch_add(1, Ordering::Release);
+/// The bits whose count is nonzero.
+fn counted_mask(counts: &[u32; MARK_EVENT_BITS]) -> u32 {
+    let mut mask = 0;
+    for (bit, &count) in counts.iter().enumerate() {
+        if count != 0 {
+            mask |= 1 << bit;
+        }
+    }
+    mask
 }
 
-fn watched_path_remove(path: &str) {
-    let previous = WATCHED_PATHS[watched_path_slot(path)].fetch_sub(1, Ordering::AcqRel);
-    debug_assert!(previous != 0, "fsnotify watched-path filter underflow");
+/// Move each bit's count by that bit's change from `old` to `new`.
+fn adjust_mark_counts(counts: &mut [u32; MARK_EVENT_BITS], old: u32, new: u32) {
+    for (bit, count) in counts.iter_mut().enumerate() {
+        let flag = 1 << bit;
+        match (old & flag != 0, new & flag != 0) {
+            (false, true) => *count += 1,
+            (true, false) => {
+                debug_assert!(*count != 0, "fsnotify mark filter underflow");
+                *count = count.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
 }
 
-/// False only when no inotify watch or fanotify mark is keyed by `path`.
+/// A mark on `path` that reaches `reach` changed its mask from `old` to
+/// `new` (0 for a mark being added or removed): adjust the counts and
+/// republish the masks the fast path reads (`fsnotify_recalc_mask`).
+/// Called under the registry lock that changes the mark.
+fn mark_filter_update(path: &str, reach: MarkReach, old: u32, new: u32) {
+    let (old, new) = (old & MARK_EVENT_MASK, new & MARK_EVENT_MASK);
+    if old == new {
+        return;
+    }
+    let slot = mark_slot(path);
+    let mut filter = MARK_FILTER.lock();
+    let MarkFilter { events, slots } = &mut *filter;
+    let marks = slots.entry(slot).or_default();
+    adjust_mark_counts(events, old, new);
+    adjust_mark_counts(&mut marks.on_self, old, new);
+    if reach == MarkReach::ObjectAndChildren {
+        adjust_mark_counts(&mut marks.on_children, old, new);
+    }
+    let on_self = counted_mask(&marks.on_self);
+    let on_children = counted_mask(&marks.on_children);
+    if on_self == 0 && on_children == 0 {
+        slots.remove(&slot);
+    }
+    MARKED_SELF[slot].store(on_self, Ordering::Release);
+    MARKED_CHILDREN[slot].store(on_children, Ordering::Release);
+    MARKED_EVENTS.store(counted_mask(events), Ordering::Release);
+}
+
+/// Whether any mark in the system asks for an event in `mask`. False
+/// proves no watch or mark can take it.
 #[inline]
-fn path_maybe_watched(path: &str) -> bool {
-    WATCHED_PATHS[watched_path_slot(path)].load(Ordering::Acquire) != 0
+fn event_marked(mask: u32) -> bool {
+    MARKED_EVENTS.load(Ordering::Acquire) & mask != 0
 }
 
-/// Could an event on `abs_path` match any watch: one on the object itself,
-/// or (inotify) one on its parent directory?
+/// Could an event in `mask` on `abs_path` reach a mark: one on the object
+/// itself, or (inotify) one on its parent directory? `fsnotify()`'s
+/// `marks_mask & test_mask` early return, before any lock.
 #[inline]
-fn event_maybe_watched(abs_path: &str) -> bool {
+fn event_maybe_watched(abs_path: &str, mask: u32) -> bool {
+    if !event_marked(mask) {
+        return false;
+    }
+    if MARKED_SELF[mark_slot(abs_path)].load(Ordering::Acquire) & mask != 0 {
+        return true;
+    }
+    // `/` is its own parent, and its watch is reported without a name.
     let (parent, _) = parent_and_base(abs_path);
-    path_maybe_watched(abs_path) || path_maybe_watched(parent)
+    parent != abs_path && MARKED_CHILDREN[mark_slot(parent)].load(Ordering::Acquire) & mask != 0
 }
 
 #[cfg(feature = "kernel-test")]
-pub(crate) fn __test_event_maybe_watched(abs_path: &str) -> bool {
-    event_maybe_watched(abs_path)
+pub(crate) fn __test_event_maybe_watched(abs_path: &str, mask: u32) -> bool {
+    event_maybe_watched(abs_path, mask)
+}
+
+fn with_fanotify_registry<R>(f: impl FnOnce(&mut FanotifyRegistry) -> R) -> R {
+    let mut g = FANOTIFY.lock();
+    f(g.get_or_insert_with(FanotifyRegistry::default))
 }
 
 fn with_fanotify<R>(f: impl FnOnce(&mut BTreeMap<u64, FanGroup>) -> R) -> R {
-    let mut g = FANOTIFY.lock();
-    f(g.get_or_insert_with(BTreeMap::new))
+    with_fanotify_registry(|registry| f(&mut registry.groups))
 }
 
-/// Registry access that also hands the closure the `FANOTIFY_ACTIVE` gate;
-/// see `with_inotify_active` for why init and release update it under the
-/// registry lock.
-fn with_fanotify_active<R>(f: impl FnOnce(&mut BTreeMap<u64, FanGroup>, &AtomicBool) -> R) -> R {
-    let mut g = FANOTIFY.lock();
-    f(g.get_or_insert_with(BTreeMap::new), &FANOTIFY_ACTIVE)
+/// Retire group `group`'s inode mark with mask `mask` on `path`.
+fn unmark(connectors: &mut MarkConnectors, group: u64, path: &str, mask: u64) {
+    connector_remove(connectors, path, group);
+    mark_filter_update(path, MarkReach::Object, mask as u32, 0);
 }
 
 /// fanotify half of [`fs_notify`]: queue an event on every group holding
-/// an inode mark for `abs_path` whose mark mask intersects the event.
+/// an inode mark for `abs_path` (its connector) whose mark mask intersects
+/// the event.
 fn fanotify_dispatch(abs_path: &str, mask: u64) {
     if !FANOTIFY_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     let pid = current_task_id() as i32;
-    let woken = with_fanotify(|m| {
+    let woken = with_fanotify_registry(|registry| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
-        for group in m.values_mut() {
+        for id in connector_groups(&registry.connectors, abs_path) {
+            let Some(group) = registry.groups.get_mut(id) else {
+                continue;
+            };
             if let Some(&mark_mask) = group.marks.get(abs_path) {
                 let hit = mark_mask & mask;
                 if hit != 0 {
@@ -1811,19 +2012,22 @@ struct FanotifyFile {
     id: u64,
 }
 
-/// `fanotify_release`: destroying the group on last close is what keeps
-/// `fanotify_dispatch`'s every-group scan bounded by the number of LIVE
-/// groups. See `InotifyFile::drop` for the gate-under-lock reasoning.
+/// `fanotify_release`: the last close destroys the group, detaching its
+/// marks from their connectors and the mark filter (`fsnotify_destroy_group`).
+/// `FANOTIFY_ACTIVE` is recomputed under the registry lock: a concurrent
+/// `fanotify_init` publishes its group under the same lock, so the flag is
+/// never cleared while a live group exists.
 impl Drop for FanotifyFile {
     fn drop(&mut self) {
-        let group = with_fanotify_active(|m, active| {
-            let group = m.remove(&self.id);
+        let id = self.id;
+        let group = with_fanotify_registry(|registry| {
+            let group = registry.groups.remove(&id);
             if let Some(g) = &group {
-                for path in g.marks.keys() {
-                    watched_path_remove(path);
+                for (path, &mask) in &g.marks {
+                    unmark(&mut registry.connectors, id, path, mask);
                 }
             }
-            active.store(!m.is_empty(), Ordering::Release);
+            FANOTIFY_ACTIVE.store(!registry.groups.is_empty(), Ordering::Release);
             group
         });
         drop(group);
@@ -2050,9 +2254,9 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
         return;
     }
     let id = FANOTIFY_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    // Insert + gate publish under one lock hold, mirroring inotify_init:
-    // a concurrent last-close recomputes the gate under this lock.
-    with_fanotify_active(|m, active| {
+    // Insert + gate publish under one lock hold: a concurrent last close
+    // recomputes the gate under this lock.
+    with_fanotify(|m| {
         m.insert(
             id,
             FanGroup {
@@ -2062,7 +2266,7 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
                 readiness: Arc::new(narf_lib::readiness::WaitQueue::new()),
             },
         );
-        active.store(true, Ordering::Relaxed);
+        FANOTIFY_ACTIVE.store(true, Ordering::Relaxed);
     });
     let file: Arc<dyn FileOps> = Arc::new(FanotifyFile { id });
     let cloexec = if flags & FAN_CLOEXEC != 0 {
@@ -2142,10 +2346,10 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
         // NARF keeps inode marks only; a mount/filesystem flush has none
         // of its kind to remove.
         if flags & FANOTIFY_MARK_TYPE_BITS == 0 {
-            with_fanotify(|m| {
-                if let Some(g) = m.get_mut(&id) {
-                    for path in g.marks.keys() {
-                        watched_path_remove(path);
+            with_fanotify_registry(|registry| {
+                if let Some(g) = registry.groups.get_mut(&id) {
+                    for (path, &mask) in &g.marks {
+                        unmark(&mut registry.connectors, id, path, mask);
                     }
                     g.marks.clear();
                 }
@@ -2211,20 +2415,25 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     };
-    let r = with_fanotify(|m| {
-        let g = m.get_mut(&id)?;
+    let r = with_fanotify_registry(|registry| {
+        let g = registry.groups.get_mut(&id)?;
         if cmd == FAN_MARK_ADD {
-            let e = g.marks.entry(path).or_insert_with_key(|path| {
-                watched_path_add(path);
-                0
-            });
-            *e |= mask;
+            let old = g.marks.get(&path).copied();
+            if old.is_none() {
+                connector_add(&mut registry.connectors, &path, id);
+            }
+            let old = old.unwrap_or(0);
+            mark_filter_update(&path, MarkReach::Object, old as u32, (old | mask) as u32);
+            g.marks.insert(path, old | mask);
             Some(Ok(()))
         } else if let Some(cur) = g.marks.get_mut(&path) {
+            let old = *cur;
             *cur &= !mask;
-            if *cur == 0 {
+            let new = *cur;
+            mark_filter_update(&path, MarkReach::Object, old as u32, new as u32);
+            if new == 0 {
                 g.marks.remove(&path);
-                watched_path_remove(&path);
+                connector_remove(&mut registry.connectors, &path, id);
             }
             Some(Ok(()))
         } else {

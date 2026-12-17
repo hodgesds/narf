@@ -2256,7 +2256,8 @@ fn smoke_abi_fsnotify_filter_follows_watch_lifetime() -> TestResult {
         "inofast",
         &[("a", b"...."), ("b", b"....")],
         || {
-            use crate::mqueue::__test_event_maybe_watched as watched;
+            use crate::mqueue::__test_event_maybe_watched;
+            let watched = |path: &str| __test_event_maybe_watched(path, IN_MODIFY as u32);
             if watched("/inofast/a") || watched("/inofast/b") {
                 return Err("unwatched files passed the watched-path filter");
             }
@@ -2401,6 +2402,245 @@ fn smoke_abi_fsnotify_object_and_parent_watch_index() -> TestResult {
 kernel_test_in!(
     "syscall_abi/fsnotify_fast",
     smoke_abi_fsnotify_object_and_parent_watch_index
+);
+
+/// The fast path tests the event against the marks' masks, as `fsnotify()`
+/// tests `marks_mask & test_mask` before taking a lock: a watch lets
+/// through only the events its mask asks for, on its object and (for a
+/// directory) its children. `IN_MASK_ADD` widens the published mask, a
+/// plain re-add replaces it, and the instance's last close clears it.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_fsnotify_mark_masks_gate_events() -> TestResult {
+    with_memfs("/inomask", "inomask", &[("a", b"....")], || {
+        use crate::mqueue::__test_event_maybe_watched as watched;
+        const IN_ATTRIB: u64 = 0x0000_0004;
+        const IN_OPEN: u64 = 0x0000_0020;
+        const IN_MASK_ADD: u64 = 0x2000_0000;
+        let (modify, attrib, open) = (IN_MODIFY as u32, IN_ATTRIB as u32, IN_OPEN as u32);
+        let (create, delete) = (IN_CREATE as u32, IN_DELETE as u32);
+        let (ifd, wd) = watch(b"/inomask/a\0", IN_MODIFY)?;
+        let add = |path: &[u8], mask: u64| {
+            call(
+                Syscall::InotifyAddWatch.raw(),
+                a2(ifd, path.as_ptr() as u64, mask),
+            )
+        };
+        if !watched("/inomask/a", modify) || watched("/inomask/a", open) {
+            return Err("a file watch did not let through exactly its own events");
+        }
+        if add(b"/inomask/a\0", IN_OPEN | IN_MASK_ADD) != Some(wd as i64)
+            || !watched("/inomask/a", modify)
+            || !watched("/inomask/a", open)
+        {
+            return Err("IN_MASK_ADD did not widen the watch's events");
+        }
+        if add(b"/inomask/a\0", IN_ATTRIB) != Some(wd as i64)
+            || watched("/inomask/a", modify)
+            || watched("/inomask/a", open)
+            || !watched("/inomask/a", attrib)
+        {
+            return Err("re-adding a watch did not replace its events");
+        }
+        let dir_wd = match add(b"/inomask\0", IN_CREATE) {
+            Some(wd) if wd >= 1 => wd as i32,
+            _ => return Err("directory watch failed"),
+        };
+        if !watched("/inomask/new", create) || watched("/inomask/new", delete) {
+            return Err("a directory watch did not let through exactly its children's events");
+        }
+        let fd = match call_open(c"/inomask/new".as_ptr() as u64, O_CREAT | O_WRONLY) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("creating a child failed"),
+        };
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        let created = match read_events(ifd).as_slice() {
+            [e] => e.wd == dir_wd && e.mask == create && e.name == "new",
+            _ => false,
+        };
+        if !created {
+            return Err("the create did not queue exactly the directory watch's IN_CREATE");
+        }
+        let _ = call(Syscall::Close.raw(), a0(ifd));
+        if watched("/inomask/a", attrib) || watched("/inomask/new", create) {
+            return Err("closing the instance left its events marked");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/fsnotify_fast",
+    smoke_abi_fsnotify_mark_masks_gate_events
+);
+
+/// Dispatch visits the instances whose marks hang off the object or its
+/// parent, and those only. One write reaches a file watch and its
+/// directory's watch, each in its own instance, while an instance watching
+/// a sibling gets nothing. A rename stamps both legs with one cookie in
+/// the instance watching the directory.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_fsnotify_dispatch_reaches_only_watching_instances() -> TestResult {
+    with_memfs(
+        "/inoconn",
+        "inoconn",
+        &[("a", b"...."), ("b", b"....")],
+        || {
+            let (file_fd, file_wd) = watch(b"/inoconn/a\0", IN_MODIFY)?;
+            let (dir_fd, dir_wd) = watch(b"/inoconn\0", IN_MODIFY)?;
+            let (sibling_fd, _) = watch(b"/inoconn/b\0", IN_MODIFY)?;
+            let (move_fd, move_wd) = watch(b"/inoconn\0", IN_MOVED_FROM | IN_MOVED_TO)?;
+            let fd = match call_open(c"/inoconn/a".as_ptr() as u64, O_WRONLY) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("open for write failed"),
+            };
+            let data = *b"XY";
+            let wrote = call(Syscall::Write.raw(), a2(fd, data.as_ptr() as u64, 2));
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if wrote != Some(2) {
+                return Err("write failed");
+            }
+            let modified = |ifd: u64| -> alloc::vec::Vec<Event> {
+                read_events(ifd)
+                    .into_iter()
+                    .filter(|e| e.mask & IN_MODIFY as u32 != 0)
+                    .collect()
+            };
+            let on_file = match modified(file_fd).as_slice() {
+                [e] => e.wd == file_wd && e.name.is_empty(),
+                _ => false,
+            };
+            let on_dir = match modified(dir_fd).as_slice() {
+                [e] => e.wd == dir_wd && e.name == "a",
+                _ => false,
+            };
+            if !on_file || !on_dir {
+                return Err("a write did not reach the file's and its directory's instances");
+            }
+            if !read_events(sibling_fd).is_empty() || !read_events(move_fd).is_empty() {
+                return Err("a write reached an instance with no matching watch");
+            }
+            let (old, new) = (c"/inoconn/a", c"/inoconn/c");
+            if call_rename(old.as_ptr() as u64, new.as_ptr() as u64).unwrap_or(-1) < 0 {
+                return Err("rename failed");
+            }
+            let moved = read_events(move_fd);
+            let from = moved.iter().find(|e| e.mask & IN_MOVED_FROM as u32 != 0);
+            let to = moved.iter().find(|e| e.mask & IN_MOVED_TO as u32 != 0);
+            match (from, to) {
+                (Some(f), Some(t))
+                    if f.wd == move_wd
+                        && t.wd == move_wd
+                        && f.name == "a"
+                        && t.name == "c"
+                        && f.cookie != 0
+                        && f.cookie == t.cookie => {}
+                _ => return Err("a rename did not pair its legs in the watching instance"),
+            }
+            if !read_events(sibling_fd).is_empty() {
+                return Err("a rename reached an instance with no matching watch");
+            }
+            for ifd in [file_fd, dir_fd, sibling_fd, move_fd] {
+                let _ = call(Syscall::Close.raw(), a0(ifd));
+            }
+            Ok(())
+        },
+    )
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/fsnotify_fast",
+    smoke_abi_fsnotify_dispatch_reaches_only_watching_instances
+);
+
+/// A fanotify inode mark joins the same filter as an inotify watch, on its
+/// object only: a mark on a directory does not let its children's events
+/// through, as NARF delivers fanotify events to the marked object alone.
+/// Removing the mark, flushing the group and closing it each clear it.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_fsnotify_fanotify_marks_gate_events() -> TestResult {
+    with_memfs("/fanmask", "fanmask", &[("f", b"x"), ("g", b"x")], || {
+        use crate::mqueue::__test_event_maybe_watched as watched;
+        const FAN_MARK_REMOVE: u64 = 0x0000_0002;
+        const FAN_MARK_FLUSH: u64 = 0x0000_0080;
+        const FAN_MODIFY: u64 = 0x0000_0002;
+        const FAN_OPEN: u64 = 0x0000_0020;
+        let fanfd = match call(Syscall::FanotifyInit.raw(), a1(0, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("fanotify_init failed"),
+        };
+        let task = crate::handlers::current_task_id();
+        let group = crate::mqueue::fanotify_instance_of(task, fanfd as u32)
+            .ok_or("the fanotify fd names no group")?;
+        let mark = |flags: u64, mask: u64, path: &[u8]| {
+            let args = SyscallArgs {
+                arg0: fanfd,
+                arg1: flags,
+                arg2: mask,
+                arg3: 0,
+                arg4: path.as_ptr() as u64,
+                arg5: 0,
+            };
+            call(Syscall::FanotifyMark.raw(), args)
+        };
+        let (modify, open) = (FAN_MODIFY as u32, FAN_OPEN as u32);
+        if mark(FAN_MARK_ADD, FAN_MODIFY, b"/fanmask/f\0") != Some(0)
+            || mark(FAN_MARK_ADD, FAN_MODIFY, b"/fanmask\0") != Some(0)
+        {
+            return Err("fanotify_mark(ADD) failed");
+        }
+        if !watched("/fanmask/f", modify) || watched("/fanmask/f", open) {
+            return Err("an inode mark did not let through exactly its own events");
+        }
+        if watched("/fanmask/g", modify) {
+            return Err("a directory's inode mark let its children's events through");
+        }
+        let write = |path: &[u8]| -> Result<(), &'static str> {
+            let fd = match call_open(path.as_ptr() as u64, O_WRONLY) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("open for write failed"),
+            };
+            let data = *b"y";
+            let wrote = call(Syscall::Write.raw(), a2(fd, data.as_ptr() as u64, 1));
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if wrote != Some(1) {
+                return Err("write failed");
+            }
+            Ok(())
+        };
+        write(b"/fanmask/f\0")?;
+        write(b"/fanmask/g\0")?;
+        let queued = match crate::mqueue::fanotify_drain(group, 8).as_slice() {
+            [(path, mask, _)] => path == "/fanmask/f" && *mask == FAN_MODIFY,
+            _ => false,
+        };
+        if !queued {
+            return Err("the writes did not queue exactly the marked file's FAN_MODIFY");
+        }
+        if mark(FAN_MARK_REMOVE, FAN_MODIFY, b"/fanmask/f\0") != Some(0)
+            || watched("/fanmask/f", modify)
+        {
+            return Err("removing the mark left its object marked");
+        }
+        if !watched("/fanmask", modify) {
+            return Err("removing one mark cleared another object's");
+        }
+        if mark(FAN_MARK_FLUSH, 0, b"\0") != Some(0) || watched("/fanmask", modify) {
+            return Err("flushing the group left its marks in the filter");
+        }
+        if mark(FAN_MARK_ADD, FAN_MODIFY, b"/fanmask/f\0") != Some(0) {
+            return Err("fanotify_mark(ADD) after the flush failed");
+        }
+        let _ = call(Syscall::Close.raw(), a0(fanfd));
+        if watched("/fanmask/f", modify) {
+            return Err("closing the group left its marks in the filter");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/fsnotify_fast",
+    smoke_abi_fsnotify_fanotify_marks_gate_events
 );
 
 /// A kernel-side `cgroup.events` transition must traverse the same inotify

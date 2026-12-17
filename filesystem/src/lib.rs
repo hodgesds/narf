@@ -4769,6 +4769,12 @@ pub trait PinnedMountLookup: Sync {
     /// intermediate placeholder towards it instead of reporting the
     /// absent ancestor missing.
     fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool;
+    /// Whether `mount_at_child` or `has_mount_below_child` could find
+    /// anything at child `name` on `covering` — the lock-free gate the
+    /// walk asks before it looks for a mountpoint placeholder at a
+    /// component (see [`VfsRegistry::may_mount_at_or_below_child`]).
+    /// `false` must prove both would come back empty.
+    fn may_mount_at_or_below_child(&self, covering: &MountLink, name: &str) -> bool;
     /// The visible mount covering host path `path`, other than
     /// `exclude_id` — follow-up's covering derivation for a mount
     /// attached before its covering mount existed (boot assembly),
@@ -4794,6 +4800,9 @@ impl PinnedMountLookup for MountNamespace {
     fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool {
         self.store().has_mount_below_child(parent, covering, name)
     }
+    fn may_mount_at_or_below_child(&self, covering: &MountLink, name: &str) -> bool {
+        self.store().may_mount_at_or_below_child(covering, name)
+    }
     fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
         self.store().covering_mount_of(path, exclude_id)
     }
@@ -4816,6 +4825,9 @@ impl PinnedMountLookup for VfsRegistry {
     }
     fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool {
         VfsRegistry::has_mount_below_child(self, parent, covering, name)
+    }
+    fn may_mount_at_or_below_child(&self, covering: &MountLink, name: &str) -> bool {
+        VfsRegistry::may_mount_at_or_below_child(self, covering, name)
     }
     fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
         VfsRegistry::covering_mount_of(self, path, exclude_id)
@@ -5303,9 +5315,12 @@ pub fn resolve_pinned_async<'a>(
             // table means the placeholder is another namespace's:
             // fall through to the reference walk, which misses in
             // the covering filesystem and reports NotFound without
-            // publishing a negative over the placeholder.
-            if pathwalk::cached_child(&current, &seg)
-                .is_some_and(|cached| cached.is_mountpoint_placeholder())
+            // publishing a negative over the placeholder. The table's
+            // lock-free gate goes first: where it proves no consult
+            // below can answer, the placeholder probe is moot.
+            if mounts.may_mount_at_or_below_child(&current_mount, &seg)
+                && pathwalk::cached_child(&current, &seg)
+                    .is_some_and(|cached| cached.is_mountpoint_placeholder())
             {
                 match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
                     Some(Ok(MountChildCross::Directory(root, link))) => {
@@ -6570,8 +6585,10 @@ pub struct Mount {
     /// trusting the placeholder. A mountpoint the dcache does not hold
     /// (or later evicts) is likewise matched by path
     /// ([`VfsRegistry::mount_at_child`]). Recorded by
-    /// [`VfsRegistry::mountpoint_for_attach`].
-    mountpoint: Option<Arc<Dentry>>,
+    /// [`VfsRegistry::mountpoint_for_attach`]. Held through a
+    /// [`pathwalk::MountpointRef`], which counts this attachment on the
+    /// dentry (`DCACHE_MOUNTED`) for as long as the mount exists.
+    mountpoint: Option<pathwalk::MountpointRef>,
     /// The covering mount's id at attach time — Linux's
     /// `mnt_parent->mnt_id`. `None` for the initial/root mount and
     /// for an attachment made before its covering mount existed.
@@ -6909,7 +6926,7 @@ impl Mount {
     /// whose mountpoint did not resolve at attach time. A fresh
     /// mountpoint's dentry is a marked placeholder.
     pub fn mountpoint(&self) -> Option<Arc<Dentry>> {
-        self.mountpoint.clone()
+        self.mountpoint.as_ref().map(|mp| mp.dentry().clone())
     }
 
     /// The covering mount's id at attach time (`mnt_parent->mnt_id`), or
@@ -6987,7 +7004,7 @@ impl MountLink {
         Self {
             id: mount.id,
             root: mount.root.clone(),
-            mountpoint: mount.mountpoint.clone(),
+            mountpoint: mount.mountpoint.as_ref().map(|mp| mp.dentry().clone()),
             parent: mount.parent,
             active: Arc::clone(&mount.active),
             path: mount.path.clone(),
@@ -7271,8 +7288,61 @@ struct MountLookup {
     active: Weak<super_active::SuperActive>,
 }
 
+/// The published routing snapshot plus the indexes a pathname walk asks
+/// per component, so the walk never takes the writer lock, scans the table
+/// or renders a path for a component nothing is mounted on.
+///
+/// Every index stores positions into `mounts`, which is in table order: the
+/// snapshot is rebuilt under [`VfsRegistry::inner`] at every mutation, so
+/// while that lock is held a position also names the same entry in the
+/// authoritative table (checked by id before use).
 struct MountLookupTable {
     mounts: Vec<MountLookup>,
+    /// Linux `mount_hashtable`: `(parent mount id, mountpoint dentry
+    /// address)` to the position of the topmost mount attached there,
+    /// sorted by key (`__lookup_mnt`).
+    by_mountpoint: Vec<((u64, usize), u32)>,
+    /// [`component_hash`] of each mount path's leaf, ASCII case folded, to
+    /// the mount's position, sorted by hash. A mountpoint that dentry
+    /// identity cannot reach (a fresh, evicted or never-cached mountpoint,
+    /// an orphan, a case-folded spelling) is only ever crossed at a
+    /// component carrying its leaf name.
+    by_leaf: Vec<(u64, u32)>,
+    /// Exact [`component_hash`] of every component above a mount path's
+    /// leaf, sorted and deduplicated: a walk descends an absent ancestor
+    /// of a mount only at one of these names.
+    inner_components: Vec<u64>,
+    /// Mount id to position, sorted by id.
+    by_id: Vec<(u64, u32)>,
+}
+
+/// FNV-1a over one path component, ASCII case folded when `fold`: the key
+/// [`MountLookupTable`] files leaf names and inner components under.
+fn component_hash(name: &str, fold: bool) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in name.as_bytes() {
+        let byte = if fold {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        };
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// A mount path's leaf component, as the mount-table consults name it:
+/// `""` for `/`.
+fn mount_path_leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
+
+/// Whether `parent`'s names fold ASCII case in the dcache.
+fn dcache_folds_case(parent: &Dentry) -> bool {
+    parent
+        .directory()
+        .is_some_and(|directory| directory.dcache_case_insensitive())
 }
 
 struct MountResolution {
@@ -7286,6 +7356,45 @@ struct MountResolution {
 
 impl MountLookupTable {
     fn from_mounts(mounts: &[Mount]) -> Self {
+        let mut by_mountpoint: Vec<((u64, usize), u32)> = Vec::new();
+        let mut by_leaf: Vec<(u64, u32)> = Vec::with_capacity(mounts.len());
+        let mut inner_components: Vec<u64> = Vec::new();
+        let mut by_id: Vec<(u64, u32)> = Vec::with_capacity(mounts.len());
+        for (position, mount) in mounts.iter().enumerate() {
+            let position = position as u32;
+            if let (Some(parent), Some(mountpoint)) = (mount.parent, mount.mountpoint.as_ref()) {
+                let address = Arc::as_ptr(mountpoint.dentry()) as usize;
+                by_mountpoint.push(((parent, address), position));
+            }
+            let leaf = mount_path_leaf(&mount.path);
+            by_leaf.push((component_hash(leaf, true), position));
+            // Every component followed by a `/`: the names a walk passes
+            // on its way down to this mount.
+            let above_leaf = &mount.path[..mount.path.len() - leaf.len()];
+            inner_components.extend(
+                above_leaf
+                    .split('/')
+                    .filter(|component| !component.is_empty())
+                    .map(|component| component_hash(component, false)),
+            );
+            by_id.push((mount.id, position));
+        }
+        // Topmost wins: of the entries sharing a key, keep the last
+        // attached (the highest position), as `__lookup_mnt` returns the
+        // mount on top of a stack.
+        by_mountpoint.sort_unstable();
+        by_mountpoint.dedup_by(|later, kept| {
+            if later.0 == kept.0 {
+                kept.1 = later.1;
+                true
+            } else {
+                false
+            }
+        });
+        by_leaf.sort_unstable();
+        inner_components.sort_unstable();
+        inner_components.dedup();
+        by_id.sort_unstable();
         Self {
             mounts: mounts
                 .iter()
@@ -7298,7 +7407,93 @@ impl MountLookupTable {
                     active: Arc::downgrade(&mount.active),
                 })
                 .collect(),
+            by_mountpoint,
+            by_leaf,
+            inner_components,
+            by_id,
         }
+    }
+
+    /// `__lookup_mnt(parent, mountpoint)`: the position of the topmost
+    /// mount attached at `mountpoint` whose covering mount is `parent`.
+    fn mount_at_mountpoint(&self, parent: u64, mountpoint: &Dentry) -> Option<usize> {
+        let key = (parent, mountpoint as *const Dentry as usize);
+        self.by_mountpoint
+            .binary_search_by_key(&key, |&(entry, _)| entry)
+            .ok()
+            .map(|slot| self.by_mountpoint[slot].1 as usize)
+    }
+
+    /// The mounts whose leaf hashes, case folded, to `hash`.
+    fn leaf_candidates(&self, hash: u64) -> impl Iterator<Item = &MountLookup> + '_ {
+        let start = self
+            .by_leaf
+            .partition_point(|&(candidate, _)| candidate < hash);
+        self.by_leaf[start..]
+            .iter()
+            .take_while(move |&&(candidate, _)| candidate == hash)
+            .map(move |&(_, position)| &self.mounts[position as usize])
+    }
+
+    /// Whether `name` is a component above some mount's leaf.
+    fn has_inner_component(&self, name: &str) -> bool {
+        self.inner_components
+            .binary_search(&component_hash(name, false))
+            .is_ok()
+    }
+
+    /// The position of mount `id`.
+    fn position_of_id(&self, id: u64) -> Option<usize> {
+        self.by_id
+            .binary_search_by_key(&id, |&(entry, _)| entry)
+            .ok()
+            .map(|slot| self.by_id[slot].1 as usize)
+    }
+
+    /// Whether follow-down's by-path match could find a mount grafted at
+    /// `dentry` on `covering`: a mount other than `covering`, at or below
+    /// its path, whose path is the one `dentry` renders to there. That
+    /// path's leaf is `dentry`'s own name, or `covering`'s leaf when
+    /// `dentry` is `covering`'s root, so only mounts filed under that leaf
+    /// are tested — no render, no allocation.
+    fn may_follow_down_by_path(&self, dentry: &Dentry, covering: &MountLink) -> bool {
+        let candidate = |leaf: &str, exact: Option<&str>| {
+            self.leaf_candidates(component_hash(leaf, true)).any(|m| {
+                m.id != covering.id
+                    && mount_covers_path(&covering.path, &m.path)
+                    && match exact {
+                        Some(path) => m.path == path,
+                        None => mount_path_leaf(&m.path) == leaf,
+                    }
+            })
+        };
+        if core::ptr::eq(dentry, Arc::as_ptr(&covering.root)) {
+            candidate(mount_path_leaf(&covering.path), Some(covering.path.as_str()))
+        } else {
+            // A dropped dentry renders nothing, so nothing can match it.
+            dentry
+                .with_name(|name| candidate(name, None))
+                .unwrap_or(false)
+        }
+    }
+
+    /// Whether a mount other than `covering`, strictly below its path,
+    /// has a leaf equal to `name` — ASCII case folded when `fold_case()`
+    /// says the directory folds. `fold_case` runs only for a candidate
+    /// whose leaf differs from `name` in case alone.
+    fn may_mount_at_child(
+        &self,
+        covering: &MountLink,
+        name: &str,
+        mut fold_case: impl FnMut() -> bool,
+    ) -> bool {
+        self.leaf_candidates(component_hash(name, true)).any(|m| {
+            if m.id == covering.id || !path_is_proper_descendant(&m.path, &covering.path) {
+                return false;
+            }
+            let leaf = mount_path_leaf(&m.path);
+            leaf == name || (leaf.eq_ignore_ascii_case(name) && fold_case())
+        })
     }
 }
 
@@ -8455,7 +8650,7 @@ impl MountNamespace {
                 // absent from the covering filesystem again. Other
                 // namespaces sharing the placeholder cross by their
                 // own table consult.
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint.dentry());
             }
         }
         // Linux removes the attachment under namespace_lock, then releases
@@ -9115,6 +9310,59 @@ impl VfsRegistry {
         self.lookup.store(next, &guard);
     }
 
+    /// Run `f` against the routing snapshot last published — the read
+    /// side of Linux's `mount_lock` for a walk: no lock, no allocation.
+    /// `None` before the first attach (the static registry starts with no
+    /// snapshot, and with no mounts).
+    fn with_lookup<R>(&self, f: impl FnOnce(&MountLookupTable) -> R) -> Option<R> {
+        let guard = narf_rcu::pin();
+        let table = self.lookup.load(&guard);
+        table.as_ref().map(f)
+    }
+
+    /// The entry of `q` at a snapshot position `find` picks, for a caller
+    /// holding `inner`: the snapshot last published under that lock
+    /// describes `q` exactly, which the id comparison confirms. `Err(())`
+    /// when the snapshot cannot answer for `q` (none published, or a
+    /// position that names another mount); the caller then scans `q`.
+    fn indexed_mount_locked<'q>(
+        &self,
+        q: &'q [Mount],
+        find: impl FnOnce(&MountLookupTable) -> Option<usize>,
+    ) -> Result<Option<&'q Mount>, ()> {
+        let indexed = self.with_lookup(|table| {
+            find(table).map(|position| (position, table.mounts[position].id))
+        });
+        match indexed {
+            Some(Some((position, id))) => match q.get(position) {
+                Some(mount) if mount.id == id => Ok(Some(mount)),
+                _ => Err(()),
+            },
+            Some(None) => Ok(None),
+            None => Err(()),
+        }
+    }
+
+    /// `__lookup_mnt(parent, mountpoint)` against `q`, with `inner` held:
+    /// the topmost mount attached at `mountpoint` whose covering mount is
+    /// `parent`, found through the snapshot's mountpoint hash.
+    fn mount_at_mountpoint_locked<'q>(
+        &self,
+        q: &'q [Mount],
+        parent: u64,
+        mountpoint: &Dentry,
+    ) -> Option<&'q Mount> {
+        self.indexed_mount_locked(q, |table| table.mount_at_mountpoint(parent, mountpoint))
+            .unwrap_or_else(|()| {
+                q.iter().rev().find(|m| {
+                    m.parent == Some(parent)
+                        && m.mountpoint
+                            .as_ref()
+                            .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp.dentry()), mountpoint))
+                })
+            })
+    }
+
     /// The mountpoint dentry and covering-mount id a new attachment of
     /// `fs` at `path` grafts onto, resolved against the CURRENT
     /// (pre-attach) table — Linux's `graft_tree` parent (`mnt_parent`)
@@ -9294,7 +9542,7 @@ impl VfsRegistry {
                 path: alloc::string::String::from(path),
                 fs: arc,
                 root,
-                mountpoint,
+                mountpoint: mountpoint.map(pathwalk::MountpointRef::new),
                 parent,
                 handle,
                 id: alloc_mount_id(),
@@ -9412,7 +9660,7 @@ impl VfsRegistry {
                 path: alloc::string::String::from(path),
                 fs,
                 root,
-                mountpoint,
+                mountpoint: mountpoint.map(pathwalk::MountpointRef::new),
                 parent,
                 handle,
                 id: alloc_mount_id(),
@@ -9792,7 +10040,7 @@ impl VfsRegistry {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
                 fs,
-                mountpoint: put_old_mountpoint,
+                mountpoint: put_old_mountpoint.clone().map(pathwalk::MountpointRef::new),
                 parent: put_old_parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
@@ -9821,7 +10069,8 @@ impl VfsRegistry {
                 // fresh name). Override whenever the graft point's
                 // covering mount resolved.
                 if put_old_parent.is_some() {
-                    root_copy.mountpoint = put_old_mountpoint.clone();
+                    root_copy.mountpoint =
+                        put_old_mountpoint.clone().map(pathwalk::MountpointRef::new);
                     root_copy.parent = put_old_parent;
                 }
                 root_copy
@@ -9968,13 +10217,17 @@ impl VfsRegistry {
     /// no mount in this table recorded `dentry` as its mountpoint —
     /// including mounts whose mountpoint did not resolve at attach time.
     fn mount_link_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        // `d_mountpoint`: no mount anywhere is attached at this dentry.
+        if !dentry.d_mountpoint() {
+            return None;
+        }
         let q = self.inner.lock();
         q.iter()
             .rev()
             .find(|m| {
                 m.mountpoint
                     .as_ref()
-                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp.dentry()), dentry))
             })
             .map(MountLink::from_mount)
     }
@@ -9985,7 +10238,10 @@ impl VfsRegistry {
     /// id at attach time.
     fn mount_link_by_id(&self, id: u64) -> Option<MountLink> {
         let q = self.inner.lock();
-        q.iter().find(|m| m.id == id).map(MountLink::from_mount)
+        let found = self
+            .indexed_mount_locked(&q, |table| table.position_of_id(id))
+            .unwrap_or_else(|()| q.iter().find(|m| m.id == id));
+        found.map(MountLink::from_mount)
     }
 
     /// Public form of [`Self::mount_link_at_dentry`] for the pinned walk
@@ -10010,29 +10266,53 @@ impl VfsRegistry {
     /// matched by its identity within `covering` — its path — which is
     /// the identity the path routing uses. Render outside the registry lock
     /// when an attachment in the walked subtree might need this fallback.
+    ///
+    /// Linux's `traverse_mounts` asks `__lookup_mnt` only for a dentry
+    /// with `DCACHE_MOUNTED` set. Here the gate is [`Dentry::d_mountpoint`]
+    /// plus this table's `(covering, dentry)` hash for the identity match,
+    /// and, for the path match, a mount in `covering`'s subtree filed
+    /// under the leaf `dentry` renders to. Both are read from the
+    /// published snapshot, so a component nothing is mounted on returns
+    /// without the writer lock, a table scan or a render.
     pub fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
+        let (direct_possible, path_possible) = self
+            .with_lookup(|table| {
+                (
+                    dentry.d_mountpoint()
+                        && table.mount_at_mountpoint(covering.id, dentry).is_some(),
+                    table.may_follow_down_by_path(dentry, covering),
+                )
+            })
+            .unwrap_or((false, false));
+        if !direct_possible && !path_possible {
+            return None;
+        }
         let at_dentry = |m: &Mount| {
             m.mountpoint
                 .as_ref()
-                .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+                .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp.dentry()), dentry))
         };
         // A pivot copy shares dentries with its original tree. Linux's
         // __lookup_mnt keys the direct hit on both the mount and the dentry.
         let direct = |mounts: &[Mount]| {
-            mounts
-                .iter()
-                .rev()
-                .find(|m| m.parent == Some(covering.id) && at_dentry(m))
+            self.mount_at_mountpoint_locked(mounts, covering.id, dentry)
                 .map(MountLink::from_mount)
         };
         let path_candidate = |m: &Mount| {
             m.id != covering.id
-                && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
+                && (at_dentry(m)
+                    || !m
+                        .mountpoint
+                        .as_ref()
+                        .is_some_and(|mp| mp.dentry().is_cached()))
         };
         {
             let q = self.inner.lock();
             if let Some(link) = direct(&q) {
                 return Some(link);
+            }
+            if !path_possible {
+                return None;
             }
             if !q
                 .iter()
@@ -10094,24 +10374,23 @@ impl VfsRegistry {
         covering: &MountLink,
         name: &str,
     ) -> Option<MountLink> {
-        // Cheap gate before rendering the child host path: no mount
-        // below the covering mount with this leaf name means no child
-        // mount to find, whatever the spelling.
-        let fold_case = parent
-            .directory()
-            .is_some_and(|directory| directory.dcache_case_insensitive());
-        {
-            let q = self.inner.lock();
-            if !q.iter().any(|m| {
-                m.id != covering.id
-                    && path_is_proper_descendant(&m.path, &covering.path)
-                    && m.path.rsplit('/').next().is_some_and(|leaf| {
-                        leaf == name || (fold_case && leaf.eq_ignore_ascii_case(name))
-                    })
-            }) {
-                return None;
-            }
+        // Gate before rendering the child host path, read from the
+        // published snapshot without the writer lock: no mount below the
+        // covering mount filed under this leaf name means no child mount
+        // to find, whatever the spelling. The directory's folding rule is
+        // asked only when a leaf differs from `name` in case alone.
+        let mut fold_case = None;
+        let possible = self
+            .with_lookup(|table| {
+                table.may_mount_at_child(covering, name, || {
+                    *fold_case.get_or_insert_with(|| dcache_folds_case(parent))
+                })
+            })
+            .unwrap_or(false);
+        if !possible {
+            return None;
         }
+        let fold_case = fold_case.unwrap_or_else(|| dcache_folds_case(parent));
         let parent_host = render_in_mount(parent, covering)?;
         let child_host = if parent_host == "/" {
             alloc::format!("/{name}")
@@ -10127,6 +10406,7 @@ impl VfsRegistry {
             if let Some(m) = q.iter().rev().find(|m| {
                 m.parent == Some(covering.id)
                     && m.mountpoint.as_ref().is_some_and(|mp| {
+                        let mp = mp.dentry();
                         mp.parent().is_some_and(|mp_parent| {
                             mp_parent.is_some_and(|mp_parent| {
                                 core::ptr::eq(Arc::as_ptr(&mp_parent), parent)
@@ -10149,6 +10429,7 @@ impl VfsRegistry {
         }
         if let Some(m) = candidates().find(|m| {
             m.mountpoint.as_ref().is_some_and(|mp| {
+                let mp = mp.dentry();
                 mp.parent().is_some_and(|mp_parent| {
                     mp_parent
                         .is_some_and(|mp_parent| core::ptr::eq(Arc::as_ptr(&mp_parent), parent))
@@ -10174,6 +10455,14 @@ impl VfsRegistry {
     /// the covering mount was assembled beneath, and no later
     /// overmount covers it.
     pub fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool {
+        // A mount strictly below the child has `name` as a component
+        // above its leaf; without one in the snapshot, nothing to render.
+        if !self
+            .with_lookup(|table| table.has_inner_component(name))
+            .unwrap_or(false)
+        {
+            return false;
+        }
         let Some(parent_host) = render_in_mount(parent, covering) else {
             return false;
         };
@@ -10210,6 +10499,19 @@ impl VfsRegistry {
             }
             false
         })
+    }
+
+    /// Whether [`Self::mount_at_child`] or [`Self::has_mount_below_child`]
+    /// could find anything at child `name` on `covering`: a mount below
+    /// `covering` whose leaf is `name` in any ASCII case, or a mount with
+    /// `name` above its leaf. Read from the published snapshot without the
+    /// writer lock; `false` proves both consults would come back empty,
+    /// so the walk skips looking for a mountpoint placeholder there.
+    pub fn may_mount_at_or_below_child(&self, covering: &MountLink, name: &str) -> bool {
+        self.with_lookup(|table| {
+            table.has_inner_component(name) || table.may_mount_at_child(covering, name, || true)
+        })
+        .unwrap_or(false)
     }
 
     /// The visible mount covering host path `path`, other than
@@ -10259,7 +10561,7 @@ impl VfsRegistry {
         drop(q);
         if last_at_path {
             if let Some(mountpoint) = &m.mountpoint {
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint.dentry());
             }
         }
         // Linux removes the attachment under namespace_lock, then releases
@@ -10303,12 +10605,12 @@ impl VfsRegistry {
             .iter()
             .rev()
             .find(|m| m.path == source)
-            .and_then(|m| m.mountpoint.clone());
+            .and_then(|m| m.mountpoint.as_ref().map(|mp| mp.dentry().clone()));
         // Overmount is allowed: moving onto an occupied path stacks (see `mount`).
         move_mount_tree(&mut q, source, target)?;
         if target_parent.is_some() {
             if let Some(moved) = q.iter_mut().rev().find(|m| m.path == target) {
-                moved.mountpoint = target_mountpoint;
+                moved.mountpoint = target_mountpoint.map(pathwalk::MountpointRef::new);
                 moved.parent = target_parent;
             }
         }
@@ -11194,6 +11496,14 @@ pub fn register_initcalls() {
             narf_scheduler::psi::set_enabled(on);
         }
         narf_scheduler::psi::start();
+        InitResult::Ok
+    });
+    // The per-CPU node-stat fold (`vmstat_shepherd` / `vmstat_update`,
+    // started by `start_shepherd_timer` in `init_mm_internals`): every
+    // `sysctl_stat_interval` once workqueues run, so /proc/meminfo and
+    // /proc/vmstat read folded global counts.
+    narf_init::register(Stage::Core, "vmstat-fold", || {
+        writeback::start_vmstat_fold();
         InitResult::Ok
     });
     // The NTP discipline's per-second step (`second_overflow()`): narf-time

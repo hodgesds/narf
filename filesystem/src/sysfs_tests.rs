@@ -3609,3 +3609,325 @@ fn smoke_sysfs_rtc_device() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);
+
+/// `DirOps::iter` on a kobject directory names its children and links
+/// with owned strings: each entry frees its name when dropped, so listing
+/// a directory any number of times leaks nothing. It used to leak every
+/// child and link name on every call.
+fn smoke_sysfs_iter_names_are_owned() -> TestResult {
+    use alloc::borrow::Cow;
+    use crate::DirOps;
+    let node = Kobject::new_root("iter-owned");
+    let _child = Kobject::new_child(node.clone(), "child");
+    node.add_symlink("link", "../target");
+    let dir = crate::sysfs::SysKobjDir { kobj: node };
+    let entries: Vec<_> = dir.iter().collect();
+    let owned = |name: &str| {
+        entries
+            .iter()
+            .any(|e| e.name == name && matches!(e.name, Cow::Owned(_)))
+    };
+    if owned("child") && owned("link") {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("iter() did not name the child and link with owned strings")
+    }
+}
+kernel_test_in!("filesystem/sysfs/index", smoke_sysfs_iter_names_are_owned);
+
+/// Read a sysfs file from offset 0 as text.
+fn read_text(file: &Arc<dyn crate::FileOps>) -> Option<String> {
+    let mut buf = [0u8; 64];
+    let n = narf_scheduler::block_on_spin(file.read(0, &mut buf)).ok()?;
+    core::str::from_utf8(&buf[..n]).ok().map(String::from)
+}
+
+/// One kobject directory holding every node kind, a duplicate child name
+/// and a name shared by a child and an attribute.
+fn index_fixture(root: &str) -> Arc<Kobject> {
+    let node = Kobject::new_root(String::from(root));
+    let first = Kobject::new_child(node.clone(), "dup");
+    kobject_add_attr(&first, "which", || "first\n".into());
+    let second = Kobject::new_child(node.clone(), "dup");
+    kobject_add_attr(&second, "which", || "second\n".into());
+    let _shared = Kobject::new_child(node.clone(), "shared");
+    kobject_add_attr(&node, "shared", || "attr\n".into());
+    kobject_add_attr(&node, "value", || "42\n".into());
+    crate::sysfs::kobject_add_bin_attr(
+        &node,
+        "blob",
+        crate::sysfs::bin_blob_read(b"bin".to_vec()),
+    );
+    node.add_symlink("link", "../target");
+    node
+}
+
+/// The questions `index_fixture` must answer the same way whether they are
+/// asked of the published name index or, after a change retired it, of the
+/// entries under the kobject's lock.
+fn check_index_answers(node: &Arc<Kobject>) -> Result<(), &'static str> {
+    if node.find_attr_key("value") != Some("value") || node.find_attr_key("blob").is_some() {
+        return Err("find_attr_key does not find exactly the text attribute");
+    }
+    if node.find_bin_attr_key("blob") != Some("blob") || node.find_bin_attr_key("value").is_some() {
+        return Err("find_bin_attr_key does not find exactly the binary attribute");
+    }
+    let dup = node.get_child("dup").ok_or("duplicate child name not found")?;
+    if dup.attr_show("which").as_deref() != Some("first\n") {
+        return Err("a duplicate child name must resolve to the first registered");
+    }
+    if node.get_child("shared").is_none() || node.attr_show("shared").as_deref() != Some("attr\n") {
+        return Err("a name shared by a child and an attribute lost one of them");
+    }
+    if node.get_symlink("link").as_deref() != Some("../target")
+        || node.get_child("link").is_some()
+    {
+        return Err("get_symlink / get_child mixed up the link");
+    }
+    if !node.has_attr("blob") || !node.has_attr("value") || node.has_attr("dup") {
+        return Err("has_attr does not cover exactly the text and binary attributes");
+    }
+    if node.get_child("missing").is_some() || node.find_attr_key("missing").is_some() {
+        return Err("a missing name was found");
+    }
+    Ok(())
+}
+
+/// `Kobject` lookups give the same answers from the published name index
+/// (`kernfs_find_ns`) as from the entries under the lock, and the VFS
+/// lookup resolves each kind of node with one search: the attribute wins
+/// a name it shares with a child, which `lookup_dir` still reaches.
+fn smoke_sysfs_index_lookup_resolves_every_kind() -> TestResult {
+    use crate::DirOps;
+    let node = index_fixture("index-kinds");
+    let r = (|| {
+        // No VFS access yet: the index has not been built.
+        check_index_answers(&node)?;
+        let dir = crate::sysfs::SysKobjDir { kobj: node.clone() };
+        // The VFS lookups build and publish it.
+        let value = dir.lookup("value").ok_or("lookup(value)")?;
+        if read_text(&value).as_deref() != Some("42\n") {
+            return Err("value reads wrong through the index");
+        }
+        check_index_answers(&node)?;
+        let blob = dir.lookup("blob").ok_or("lookup(blob)")?;
+        if read_text(&blob).as_deref() != Some("bin") {
+            return Err("binary attribute not reachable by lookup");
+        }
+        let link = dir.lookup("link").ok_or("lookup(link)")?;
+        if link.stat().mode.file_type != FileType::Symlink
+            || read_text(&link).as_deref() != Some("../target")
+        {
+            return Err("symlink lookup does not read its target");
+        }
+        let shared = dir.lookup("shared").ok_or("lookup(shared)")?;
+        if shared.stat().mode.file_type != FileType::File {
+            return Err("the attribute must win a name it shares with a child");
+        }
+        if dir.lookup_dir("shared").is_none() {
+            return Err("lookup_dir lost the child behind a shared name");
+        }
+        let dup = dir.lookup("dup").ok_or("lookup(dup)")?;
+        if dup.stat().mode.file_type != FileType::Dir {
+            return Err("child lookup must stat as a directory");
+        }
+        if dir.lookup("missing").is_some() || dir.lookup_dir("value").is_some() {
+            return Err("lookup found a missing name, or lookup_dir an attribute");
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/sysfs/index",
+    smoke_sysfs_index_lookup_resolves_every_kind
+);
+
+/// Adding, replacing and removing entries retires the published index, so
+/// the next VFS lookup sees the change: a removed duplicate exposes the
+/// next child of that name, a replaced link reads its new target.
+fn smoke_sysfs_index_follows_add_and_remove() -> TestResult {
+    use crate::DirOps;
+    let node = index_fixture("index-changes");
+    let dir = crate::sysfs::SysKobjDir { kobj: node.clone() };
+    let r = (|| {
+        dir.lookup("value").ok_or("fixture lookup")?;
+        kobject_add_attr(&node, "late", || "late\n".into());
+        let late = dir.lookup("late").ok_or("attribute added after the index was built")?;
+        if read_text(&late).as_deref() != Some("late\n") {
+            return Err("late attribute reads wrong");
+        }
+        crate::sysfs::kobject_remove_attr(&node, "late");
+        if dir.lookup("late").is_some() || node.find_attr_key("late").is_some() {
+            return Err("removed attribute still found");
+        }
+        if !node.remove_child("dup") {
+            return Err("remove_child(dup) found nothing");
+        }
+        let dup = dir.lookup_dir("dup").ok_or("second duplicate hidden")?;
+        let which = dup.lookup("which").ok_or("second duplicate's attribute")?;
+        if read_text(&which).as_deref() != Some("second\n") {
+            return Err("removing a duplicate name must expose the next child");
+        }
+        if !node.remove_child("dup") || dir.lookup_dir("dup").is_some() {
+            return Err("both duplicates removed and the name still resolves");
+        }
+        node.add_symlink("link", "../other");
+        let link = dir.lookup("link").ok_or("replaced link")?;
+        if read_text(&link).as_deref() != Some("../other") {
+            return Err("a replaced link must read its new target");
+        }
+        if !node.remove_symlink("link") || dir.lookup("link").is_some() {
+            return Err("removed link still found");
+        }
+        if node.child_names() != ["shared"] {
+            return Err("child_names must list the remaining children in order");
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/sysfs/index",
+    smoke_sysfs_index_follows_add_and_remove
+);
+
+/// readdir lists the index in kernfs order, (`kernfs_name_hash`, name),
+/// binary attributes included, and resumes at a returned position with the
+/// entries after it: what `readdir_by_name_hash` computes from the names.
+fn smoke_sysfs_index_readdir_in_hash_order() -> TestResult {
+    use crate::DirOps;
+    const MORE: [&str; 10] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"];
+    let node = index_fixture("index-readdir");
+    for name in MORE {
+        kobject_add_attr(&node, name, || "x\n".into());
+    }
+    let dir = crate::sysfs::SysKobjDir { kobj: node };
+    let names = dir.enumerate(0, usize::MAX);
+    if !names.iter().any(|(name, _)| name == "blob") {
+        return TestResult::Fail("enumerate must list binary attributes");
+    }
+    if dir.iter().count() != names.len() {
+        return TestResult::Fail("iter and enumerate list different entries");
+    }
+    let read = |pos, max| narf_scheduler::block_on_spin(dir.readdir_async(pos, max));
+    let Ok(all) = read(0, usize::MAX) else {
+        return TestResult::Fail("readdir failed");
+    };
+    let expected = crate::readdir_by_name_hash(names, 0, usize::MAX);
+    let same = |a: &[crate::ReaddirEntry], b: &[crate::ReaddirEntry]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.name == b.name && a.file_type == b.file_type && a.next == b.next
+            })
+    };
+    if !same(&all, &expected) {
+        return TestResult::Fail("readdir order differs from kernfs hash order");
+    }
+    // Resume after the fifth entry: the rest, in order, nothing repeated.
+    let Ok(rest) = read(all[4].next, usize::MAX) else {
+        return TestResult::Fail("resumed readdir failed");
+    };
+    if !same(&rest, &all[5..]) {
+        return TestResult::Fail("a resumed readdir must continue after the last entry");
+    }
+    match read(crate::KERNFS_DIR_POS_END, 8) {
+        Ok(end) if end.is_empty() => TestResult::Pass,
+        _ => TestResult::Fail("readdir at the end position must be empty"),
+    }
+}
+kernel_test_in!(
+    "filesystem/sysfs/index",
+    smoke_sysfs_index_readdir_in_hash_order
+);
+
+/// sysfs dentries are cached: a walk publishes them and the next RCU walk
+/// answers from the dentry cache without asking sysfs. Every change to a
+/// kobject directory's names unhashes the dentries it affects, the way
+/// `kernfs_dop_revalidate` drops them in Linux: a negative dentry goes when
+/// the attribute appears, a removed directory stops resolving, and a
+/// replaced link reads its new target.
+fn smoke_sysfs_dcache_caches_and_changes_invalidate() -> TestResult {
+    use crate::pathwalk::{resolve_file, Dentry, FastFile};
+    use crate::DirOps;
+    let top = Kobject::new_root("dcache-walk");
+    let dev = Kobject::new_child(top.clone(), "dev");
+    kobject_add_attr(&dev, "value", || "1\n".into());
+    top.add_symlink("link", "first");
+    let wrappers = (
+        crate::sysfs::SysKobjDir { kobj: top.clone() },
+        crate::sysfs::SysKobjDir { kobj: top.clone() },
+        crate::sysfs::SysKobjDir { kobj: dev.clone() },
+    );
+    if wrappers.0.dcache_identity() != wrappers.1.dcache_identity()
+        || wrappers.0.dcache_identity() == wrappers.2.dcache_identity()
+        || !wrappers.0.rcu_walkable()
+    {
+        return TestResult::Fail("a kobject directory's dcache identity must be the kobject's");
+    }
+    let root = Dentry::root(Arc::new(wrappers.0));
+    let walk = |path: &str| crate::resolve_dentry(root.clone(), path);
+    let cached = |path: &str| resolve_file(root.clone(), path);
+    let r = (|| {
+        if !matches!(cached("dev/value"), FastFile::Retry) {
+            return Err("a cold path must miss the dentry cache");
+        }
+        let value = walk("dev/value").map_err(|_| "walk to dev/value")?;
+        if read_text(&value).as_deref() != Some("1\n") {
+            return Err("dev/value reads wrong");
+        }
+        match cached("dev/value") {
+            FastFile::Hit(file) if read_text(&file).as_deref() == Some("1\n") => {}
+            _ => return Err("a walked sysfs path must be answered from the dentry cache"),
+        }
+        if walk("dev/late").is_ok() || !matches!(cached("dev/late"), FastFile::Negative) {
+            return Err("a missing sysfs name must leave a negative dentry");
+        }
+        kobject_add_attr(&dev, "late", || "late\n".into());
+        if matches!(cached("dev/late"), FastFile::Negative) {
+            return Err("adding an attribute must unhash its negative dentry");
+        }
+        let late = walk("dev/late").map_err(|_| "attribute added after a negative lookup")?;
+        if read_text(&late).as_deref() != Some("late\n") {
+            return Err("dev/late reads wrong");
+        }
+        crate::sysfs::kobject_remove_attr(&dev, "late");
+        if matches!(cached("dev/late"), FastFile::Hit(_)) || walk("dev/late").is_ok() {
+            return Err("a removed attribute must stop resolving");
+        }
+        let link = walk("link").map_err(|_| "walk to link")?;
+        if read_text(&link).as_deref() != Some("first") {
+            return Err("link reads wrong");
+        }
+        top.add_symlink("link", "second");
+        let link = walk("link").map_err(|_| "walk to the replaced link")?;
+        if read_text(&link).as_deref() != Some("second") {
+            return Err("a replaced link must not read its cached old target");
+        }
+        if !top.remove_child("dev") {
+            return Err("remove_child(dev) found nothing");
+        }
+        if matches!(cached("dev/value"), FastFile::Hit(_)) || walk("dev/value").is_ok() {
+            return Err("a removed directory must stop resolving");
+        }
+        let _again = Kobject::new_child(top.clone(), "dev");
+        if walk("dev").is_err() || walk("dev/value").is_ok() {
+            return Err("a directory re-added under the old name must be the new one");
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/sysfs/dcache",
+    smoke_sysfs_dcache_caches_and_changes_invalidate
+);

@@ -426,6 +426,35 @@ adapter or BAT0. Driver-owned supplies, their live attributes and writable
 uevents survive provider refresh. The power bridge owns hardware enumeration,
 units, cached firmware snapshots and unavailable-value errors.
 
+A kobject keeps its children, text attributes, binary attributes and links
+under one lock and publishes them as a name index sorted by
+(`kernfs_name_hash`, name, kind), as a kernfs directory's rbtree holds them.
+`SysKobjDir::lookup` (`kernfs_iop_lookup` / `kernfs_find_ns`), attribute
+reads and readdir read the published index under RCU, with one O(log n)
+search and no lock; readdir positions come straight from its order. A
+change retires the index and the next VFS access rebuilds it (copied under
+the lock, sorted outside it, published only if no change landed meanwhile).
+`Kobject::get_child`, `find_attr_key`, `find_bin_attr_key`, `get_symlink`
+and `has_attr` read the published index, or the maps under the lock while
+it is retired, so kernel code registering entries one by one never
+rebuilds it. A name a child shares with an attribute resolves to the
+attribute in `lookup` and to the child in `lookup_dir`; a duplicate child
+name resolves to the first registered until it is removed.
+
+sysfs directories are RCU-walkable and their dentries stay in the dentry
+cache. A kobject directory's `dcache_identity` is its kobject's, built from
+an id unique for the life of the system (a child's kernfs id; a fresh one
+for a root, since every root is inode 1), so the `SysKobjDir` wrappers
+`lookup_dir` makes are one directory. Every change of a name
+(`Kobject::new_child`, `remove_child`, `add_symlink`, `remove_symlink`,
+`kobject_add_*attr*`, `kobject_remove_attr`) runs under a
+`PathMutationGuard` for that name, taken with
+`pathwalk::begin_path_mutation_of(key, fold_case, names)` (the guard for a
+directory known by its identity rather than a `DirOps`): it unhashes the
+name's dentries and voids any racing lookup's right to cache. That is
+NARF's form of `kernfs_dop_revalidate` checking `kernfs_dir_changed`, done
+eagerly at the change instead of at the next walk.
+
 `sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
 attribute whose callback returns `Result<String, FsError>`. A nonempty file
 read propagates the callback error to the caller. Kernel callers can use
@@ -743,11 +772,17 @@ pub fn begin_path_mutation(
     parent: &dyn DirOps,
     names: &[&str],
 ) -> PathMutationGuard; // empty names invalidates every child
+pub(crate) fn begin_path_mutation_of(
+    parent_key: (usize, u64, u64), // the directory's DirOps::dcache_identity
+    fold_case: bool,               // its DirOps::dcache_case_insensitive
+    names: &[&str],
+) -> PathMutationGuard; // same guard, for a namespace changed outside the VFS (sysfs)
 
 impl Dentry {
     pub fn name(&self) -> Option<String>; // sequence-validated d_name
     pub fn parent(&self) -> Option<Option<Arc<Dentry>>>; // outer None = moved/unhashed
     pub fn d_path(from: &Dentry, root: &Dentry) -> Option<String>; // Linux d_path
+    pub fn d_mountpoint(&self) -> bool; // Linux d_mountpoint / DCACHE_MOUNTED
 }
 
 pub fn begin_path_rename(
@@ -2071,6 +2106,31 @@ the name is absent again rather than a fake empty directory.
 and the topmost attachment wins when several mounts stack at one
 mountpoint.
 
+A mount holds its mountpoint through a counted reference
+(`pathwalk::MountpointRef`, Linux's `struct mountpoint` `m_count`):
+attaching, a namespace or pivot copy, and a move onto a new mountpoint
+count an attachment on the dentry; an unmount (lazy or not), a move off
+it and dropping a namespace uncount it. `Dentry::d_mountpoint()` is the
+count's nonzero test (`DCACHE_MOUNTED`), over every namespace;
+`mount_at_dentry` answers `None` without taking the table lock when it
+is clear. Each routing snapshot a table publishes (under its writer lock, at every
+mutation) carries Linux's `mount_hashtable` — `(parent mount id,
+mountpoint dentry)` to the topmost mount there — plus the case-folded
+leaf name of every mount path, the components above each leaf, and an
+id index. The walk's mount consults read these lock-free first:
+`mount_to_follow_down` proceeds only when `d_mountpoint()` holds and
+the hash has the `(covering, dentry)` key, or when a mount in the
+covering subtree is filed under the leaf the dentry renders to (the
+by-path match below); `mount_at_child` only when such a mount carries
+the child's leaf name; `has_mount_below_child` only when the child's
+name sits above some mount's leaf; and the walk looks for a cached
+mountpoint placeholder only when `may_mount_at_or_below_child` says
+either consult could answer. A component nothing is mounted on
+therefore costs no writer lock, table scan, path render or
+allocation. A gate that passes runs the consult as before, with the
+direct hit and `mount_by_id` found through the snapshot's hash and id
+index under the writer lock.
+
 The pinned walk (`resolve_pinned_async`, Refs #3177) is the dentry
 resolver userspace's `resolve_from_pin` drives: it walks components
 from a start dentry (`PinnedStart { dentry, mount }`) bounded by a
@@ -2100,8 +2160,10 @@ Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders
 from the longest resolved prefix. `PinnedMountLookup` is the trait
 `MountNamespace` and `VfsRegistry` both implement for the walk's
-lookups. Dentry identity is not the only crossing: before honouring a
-negative dentry and before publishing one, and whenever a resolved
+lookups (`mount_to_follow_down`, `mount_by_id`, `mount_at_child`,
+`has_mount_below_child`, `may_mount_at_or_below_child`,
+`covering_mount_of`). Dentry identity is not the only crossing: before
+honouring a negative dentry and before publishing one, and whenever a resolved
 component did not cross by identity (an alias or evicted mountpoint,
 a placeholder, a moved mount), the walk consults the mount table by
 child path (`mount_at_child`), with attachment-order visibility — a
@@ -2908,6 +2970,13 @@ pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 pub async fn balance_dirty_pages_ratelimited(inode: &Arc<WbInode>);
 pub fn global_dirty_limits() -> (u64 /* background */, u64 /* dirty */); // pages
 
+// The page-cache node stats (`enum node_stat_item`): per-CPU deltas folded
+// into one global count per item.
+pub fn global_node_page_state(item: NodeStat) -> u64;   // one load (meminfo, vmstat)
+pub fn node_page_state_snapshot(item: NodeStat) -> u64; // exact: sums the possible CPUs
+pub const STAT_INTERVAL: u64 = HZ;                      // sysctl_stat_interval
+pub fn start_vmstat_fold(); // vmstat_shepherd/vmstat_update; Stage::Core initcall
+
 // page_cache.rs
 impl PageCache {
     pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool;
@@ -3086,6 +3155,22 @@ the inode is dirty). `writeback_inodes_sb` and `sync_inodes_sb` run the same
 pass in the calling task and return when it is done; `sync_inodes_sb` then
 waits for every folio under writeback on the superblock.
 
+**Node stats.** `NR_FILE_PAGES`, `NR_FILE_DIRTY`, `NR_WRITEBACK`,
+`NR_DIRTIED` and `NR_WRITTEN` are per-CPU counters: an update lands in the
+updating CPU's cell and moves to the global count once the cell reaches a
+batch. A deferrable work on `system_wq` (Linux's `vmstat_shepherd` and
+`vmstat_update` in one: the cells are atomics, so one worker folds every
+CPU's) moves every pending delta in each `STAT_INTERVAL`, so
+`global_node_page_state` is one load that lags by at most that.
+`/proc/meminfo` and `/proc/vmstat` read it, as Linux does. Every per-CPU
+sum or fold visits the CPU ids below `narf_lib::smp::cpu_id_bound()`
+(`nr_cpu_ids`), not every `MAX_CPUS` slot. The exact sums stay where Linux
+takes them: `node_page_state_snapshot` in reclaim's flusher wake
+(`skip_throttle_noprogress`) and `percpu_counter_sum` in the writeout
+proportions' period roll (`fprop_new_period`). A flusher pass's bound
+also sums exactly, per device (`wb_stat_sum`), where Linux's
+`get_nr_dirty_pages` reads the global count.
+
 **Throttling.** `balance_dirty_pages_ratelimited` charges the calling task
 for the folios it dirtied and, past its ratelimit, runs Linux
 `balance_dirty_pages`: below the freerun ceiling `(background + dirty) / 2`
@@ -3109,6 +3194,14 @@ watermark plus file pages) and the live knobs:
 `nr_dirtied`, `nr_written`, `nr_dirty_threshold` and
 `nr_dirty_background_threshold`; `/proc/meminfo` reports `Dirty:` and
 `Writeback:`.
+
+`/proc/meminfo`'s `SReclaimable` (and `KReclaimable`, with no other
+reclaimable kernel memory accounted) and `/proc/vmstat`'s
+`nr_slab_reclaimable` are `narf_memory::slab::reclaimable_frames()`, the
+heap frames whose every object is free, capped at the heap's frames;
+`SUnreclaim` and `nr_slab_unreclaimable` are the rest of `Slab`. A
+meminfo read is loads and short fixed sums: it asks no shrinker to count
+(`procfs::MemBreakdown` carries `slab_reclaimable_kb`, within `slab_kb`).
 
 **Mapped pages (`page_mkwrite` / `folio_mkclean`).** A folio of a hosted
 mapping handed to a `MAP_SHARED` mapping (`FileMapping::mmap_frame(&folio,

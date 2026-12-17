@@ -22,7 +22,7 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::bitmap::Bitmap;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -83,6 +83,14 @@ pub struct Dentry {
     /// root -- is never unhashed, so `hashed == false` does not mean it
     /// was dropped: it stays live for as long as it is referenced.
     in_dcache: bool,
+    /// How many mounts are attached at this dentry, in any namespace:
+    /// Linux's `struct mountpoint::m_count`, whose nonzero state is
+    /// `DCACHE_MOUNTED` ([`Self::d_mountpoint`]). Only [`MountpointRef`]
+    /// changes it, and every `Mount` holds one on its mountpoint, so a
+    /// namespace copy, a pivot copy, a move, an unmount and the last drop
+    /// of a lazily detached mount each adjust it with the attachment they
+    /// create or retire.
+    mounted: AtomicU32,
 }
 
 impl core::fmt::Debug for Dentry {
@@ -121,6 +129,7 @@ impl Dentry {
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(hashed),
             in_dcache: hashed,
+            mounted: AtomicU32::new(0),
         })
     }
 
@@ -150,6 +159,33 @@ impl Dentry {
     /// never make this dangle or tear.
     fn name_under<'g>(&self, guard: &'g ReadGuard<'static>) -> Option<&'g str> {
         self.name.load(guard).as_ref().map(String::as_str)
+    }
+
+    /// Run `f` on this dentry's current name without copying it: the
+    /// sequence-validated read [`Self::name`] makes, re-run when a
+    /// same-directory rename lands while `f` looks at the name. `None`
+    /// when the dentry was dropped from the dcache (or its sequence moved
+    /// while it was sampled), the cases in which [`Self::d_path`] renders
+    /// nothing either.
+    pub(crate) fn with_name<R>(&self, mut f: impl FnMut(&str) -> R) -> Option<R> {
+        loop {
+            let sequence = self.live_sequence()?;
+            let guard = narf_rcu::pin();
+            let result = f(self.name_under(&guard)?);
+            drop(guard);
+            if self.live_sequence_valid(sequence) {
+                return Some(result);
+            }
+        }
+    }
+
+    /// Whether any mount, in any namespace, is attached at this dentry —
+    /// Linux `d_mountpoint()` (`DCACHE_MOUNTED`). A walk tests this
+    /// before it asks a mount table for the mount keyed on
+    /// `(covering mount, dentry)` (`__lookup_mnt`), so a component
+    /// nothing is mounted on costs one load.
+    pub fn d_mountpoint(&self) -> bool {
+        self.mounted.load(Ordering::Acquire) != 0
     }
 
     /// Swap this dentry's name in place (Linux `d_move`'s name half).
@@ -304,6 +340,53 @@ impl Dentry {
             }
             // A sequence moved between sampling and validation; re-sample.
         }
+    }
+}
+
+/// A mount's hold on the dentry it is attached at: Linux's
+/// `struct mountpoint` reference (`get_mountpoint` / `put_mountpoint`),
+/// which keeps `DCACHE_MOUNTED` set while any mount, in any namespace, is
+/// attached there.
+///
+/// Creating one counts an attachment on the dentry, cloning one counts
+/// another (a namespace or pivot copy is a new attachment at the same
+/// dentry), and dropping one uncounts it (an unmount, a move to another
+/// mountpoint, the end of a lazily detached mount). The count is only a
+/// gate: a walk that sees it nonzero still asks its own mount table which
+/// attachment, if any, is keyed on the dentry.
+pub(crate) struct MountpointRef {
+    dentry: Arc<Dentry>,
+}
+
+impl MountpointRef {
+    /// Count a new attachment at `dentry`.
+    pub(crate) fn new(dentry: Arc<Dentry>) -> Self {
+        dentry.mounted.fetch_add(1, Ordering::AcqRel);
+        Self { dentry }
+    }
+
+    /// The mountpoint dentry (`mnt_mountpoint`).
+    pub(crate) fn dentry(&self) -> &Arc<Dentry> {
+        &self.dentry
+    }
+}
+
+impl Clone for MountpointRef {
+    fn clone(&self) -> Self {
+        Self::new(self.dentry.clone())
+    }
+}
+
+impl Drop for MountpointRef {
+    fn drop(&mut self) {
+        let previous = self.dentry.mounted.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous != 0, "dentry mount count underflow");
+    }
+}
+
+impl core::fmt::Debug for MountpointRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("MountpointRef").field(&self.dentry).finish()
     }
 }
 
@@ -487,8 +570,23 @@ fn mark_buckets_active(buckets: &Bitmap<DENTRY_BUCKET_COUNT>) {
 /// namespace can change. An empty name list invalidates every child of the
 /// directory. Unrelated hash chains remain available to RCU readers.
 pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationGuard {
-    let parent_key = directory_key(parent);
-    let fold_case = parent.dcache_case_insensitive();
+    begin_path_mutation_of(
+        directory_key(parent),
+        parent.dcache_case_insensitive(),
+        names,
+    )
+}
+
+/// [`begin_path_mutation`] for the directory whose
+/// [`DirOps::dcache_identity`] is `parent_key` and whose names fold case
+/// when `fold_case`. For a filesystem whose namespace changes from outside
+/// the VFS, with no `DirOps` in hand at the change: sysfs, where a driver
+/// adds an attribute to a kobject (`kernfs_add_one` / `kernfs_remove`).
+pub(crate) fn begin_path_mutation_of(
+    parent_key: (usize, u64, u64),
+    fold_case: bool,
+    names: &[&str],
+) -> PathMutationGuard {
     let mut buckets = if names.is_empty() {
         Bitmap::new_full()
     } else {
@@ -503,11 +601,12 @@ pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationG
     mark_buckets_active(&buckets);
     if names.is_empty() {
         for bucket in buckets.iter_set() {
-            invalidate_bucket(parent, None, bucket, false);
+            invalidate_bucket(parent_key, fold_case, None, bucket, false);
         }
     } else {
         for name in names {
-            invalidate_bucket(parent, Some(name), hash(parent_key, name, fold_case), false);
+            let bucket = hash(parent_key, name, fold_case);
+            invalidate_bucket(parent_key, fold_case, Some(name), bucket, false);
         }
     }
     PathMutationGuard { buckets }
@@ -529,7 +628,7 @@ pub fn begin_mountpoint_attach(parent: &dyn DirOps, name: &str) -> PathMutationG
     let mut buckets = Bitmap::new();
     buckets.set(bucket);
     mark_buckets_active(&buckets);
-    invalidate_bucket(parent, Some(name), bucket, true);
+    invalidate_bucket(parent_key, fold_case, Some(name), bucket, true);
     PathMutationGuard { buckets }
 }
 
@@ -551,7 +650,8 @@ pub fn begin_path_rename(parent: &dyn DirOps, old_name: &str, new_name: &str) ->
     buckets.set(hash(parent_key, new_name, fold_case));
     mark_buckets_active(&buckets);
     invalidate_bucket(
-        parent,
+        parent_key,
+        fold_case,
         Some(new_name),
         hash(parent_key, new_name, fold_case),
         false,
@@ -758,22 +858,34 @@ fn token_valid(parent: &Dentry, token: LookupToken) -> bool {
 }
 
 fn dentry_parent_directory_is(dentry: &Dentry, directory: &dyn DirOps) -> bool {
+    dentry_parent_key_is(dentry, directory_key(directory))
+}
+
+fn dentry_parent_key_is(dentry: &Dentry, key: (usize, u64, u64)) -> bool {
     let Some(parent) = dentry.parent.as_ref() else {
         return false;
     };
     let Some(parent_directory) = parent.directory_ref() else {
         return false;
     };
-    directory_key(parent_directory) == directory_key(directory)
+    directory_key(parent_directory) == key
 }
 
 fn invalidate_bucket(
-    parent: &dyn DirOps,
+    parent_key: (usize, u64, u64),
+    fold_case: bool,
     name: Option<&str>,
     bucket_index: usize,
     only_negative: bool,
 ) {
-    let fold_case = parent.dcache_case_insensitive();
+    let matches = |guard: &ReadGuard<'static>, dentry: &Dentry| {
+        name.is_none_or(|name| {
+            dentry
+                .name_under(guard)
+                .is_some_and(|cached| names_equal(fold_case, cached, name))
+        }) && dentry_parent_key_is(dentry, parent_key)
+            && (!only_negative || dentry.is_negative())
+    };
     loop {
         // Build the replacement snapshot before taking the IRQ-safe writer
         // lock. Linux likewise allocates dentries outside d_lock and keeps the
@@ -785,25 +897,18 @@ fn invalidate_bucket(
         };
         let generation = bucket.generation;
         let replace = bucket.replace;
-        let mut changed = false;
-        let mut next = Vec::with_capacity(bucket.entries.len());
-        for dentry in &bucket.entries {
-            let matches = name.is_none_or(|name| {
-                dentry
-                    .name_under(&guard)
-                    .is_some_and(|cached| names_equal(fold_case, cached, name))
-            }) && dentry_parent_directory_is(dentry, parent)
-                && (!only_negative || dentry.is_negative());
-            if matches {
-                changed = true;
-            } else {
-                next.push(dentry.clone());
-            }
-        }
-        drop(guard);
-        if !changed {
+        // Most mutations name an entry nobody looked up; find that out
+        // before allocating the replacement.
+        if !bucket.entries.iter().any(|dentry| matches(&guard, dentry)) {
             return;
         }
+        let next: Vec<Arc<Dentry>> = bucket
+            .entries
+            .iter()
+            .filter(|dentry| !matches(&guard, dentry))
+            .cloned()
+            .collect();
+        drop(guard);
         let next = RcuOwned::new(DentryBucket {
             entries: next,
             replace,
@@ -820,13 +925,7 @@ fn invalidate_bucket(
             continue;
         }
         for dentry in &bucket.entries {
-            let matches = name.is_none_or(|name| {
-                dentry
-                    .name_under(&guard)
-                    .is_some_and(|cached| names_equal(fold_case, cached, name))
-            }) && dentry_parent_directory_is(dentry, parent)
-                && (!only_negative || dentry.is_negative());
-            if matches {
+            if matches(&guard, dentry) {
                 dentry.unhash();
             }
         }
@@ -1037,6 +1136,7 @@ fn cache_with_token(
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(true),
             in_dcache: true,
+            mounted: AtomicU32::new(0),
         });
 
         let evicting = existing.is_none() && entries.len() == DENTRY_BUCKET_WAYS;
@@ -1246,6 +1346,7 @@ pub(crate) fn reference_directory(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
@@ -1329,6 +1430,7 @@ pub(crate) fn reference_mountpoint_placeholder(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
@@ -1352,6 +1454,7 @@ pub(crate) fn reference_file(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
@@ -1377,6 +1480,7 @@ pub(crate) fn reference_mountpoint_file(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
