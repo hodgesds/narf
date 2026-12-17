@@ -159,16 +159,6 @@ mod x86 {
         )
     }
 
-    /// The MXCSR_MASK field of the image: what an FXSAVE or XSAVE of it
-    /// stored, or, for an image no save has written yet, the CPU's
-    /// (`mxcsr_feature_mask`, which `init_fpstate` holds in Linux).
-    fn mxcsr_mask(area: &[u8]) -> u32 {
-        match get_u32(area, 28) {
-            0 => xsave::mxcsr_feature_mask(),
-            mask => mask,
-        }
-    }
-
     /// `__copy_xstate_to_uabi_buf`: what a debugger sees of the image `area`,
     /// with the components a mode takes and the init state of those not in
     /// use. PKRU is the thread's (`pkru`), which the image may not hold.
@@ -198,10 +188,12 @@ mod x86 {
                 xfeatures & !PKRU
             };
         }
-        // The init state: FCW 0x37f, MXCSR 0x1f80, the rest 0.
+        // The init state (`init_fpstate`, an FXSAVE of the reset FPU): FCW
+        // 0x37f, MXCSR 0x1f80 and the CPU's MXCSR_MASK, the rest 0. MXCSR and
+        // its mask come from the image only with SSE or YMM in use.
         out[0..2].copy_from_slice(&0x037fu16.to_ne_bytes());
         out[24..28].copy_from_slice(&0x1f80u32.to_ne_bytes());
-        out[28..32].copy_from_slice(&mxcsr_mask(area).to_ne_bytes());
+        out[28..32].copy_from_slice(&xsave::mxcsr_feature_mask().to_ne_bytes());
         if xfeatures & FP != 0 {
             out[0..24].copy_from_slice(&area[0..24]);
             out[32..160].copy_from_slice(&area[32..160]);

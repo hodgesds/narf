@@ -1927,6 +1927,22 @@ fn smoke_abi_ptrace_fp_regsets() -> TestResult {
             {
                 return Err("NT_X86_XSTATE did not write the image");
             }
+            // A component not in use reads as its init state
+            // (`init_fpstate`), whatever the image holds: MXCSR 0x1f80 and the
+            // CPU's MXCSR_MASK once neither SSE nor YMM is in use.
+            fx[28..32].copy_from_slice(&0x1234u32.to_ne_bytes());
+            let mut init = w.clone();
+            init[512..520].copy_from_slice(&0u64.to_ne_bytes());
+            if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, fx.as_ptr() as u64) != Some(0)
+                || setregset(NT_X86_XSTATE, &init).0 != Some(0)
+                || ptrace(PTRACE_GETFPREGS, SIB_TID, 0, fx.as_mut_ptr() as u64) != Some(0)
+                || fx[0..2] != [0x7f, 0x03]
+                || fx[24..28] != 0x1f80u32.to_ne_bytes()
+                || fx[28..32] != feature.to_ne_bytes()
+                || fx[160..176] != [0; 16]
+            {
+                return Err("components not in use do not read as init_fpstate");
+            }
             Ok(())
         })
     })
