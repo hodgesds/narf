@@ -357,6 +357,42 @@ pub fn task_xfeatures() -> u64 {
     FPU_XSAVE_MASK.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether PKRU is in use (`XINUSE[9]`, the bit an `XSAVE` stores in
+/// `XSTATE_BV`) for the thread running on this CPU, whose PKRU is `pkru`:
+/// `XGETBV` with ECX = 1 where the CPU has it and XCR0 holds PKRU; otherwise
+/// `pkru != 0` (PKRU's initial configuration is 0, and a PKRU that is not
+/// in it is in use).
+pub fn pkru_in_use(pkru: u32) -> bool {
+    static XGETBV1: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    let known = match XGETBV1.load(Ordering::Relaxed) {
+        0 => {
+            // XGETBV needs CR4.OSXSAVE, which a task mask with PKRU implies.
+            let has = task_xfeatures() & XSAVE_PKRU != 0 && caps().xgetbv1;
+            XGETBV1.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+            has
+        }
+        v => v == 2,
+    };
+    if !known {
+        return pkru != 0;
+    }
+    let lo: u32;
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: CR4.OSXSAVE is set and the CPU has XGETBV with ECX = 1
+    // (CPUID.(EAX=0DH,ECX=1):EAX[2]); it only reads XCR0 & XINUSE.
+    unsafe {
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 1u32,
+            out("eax") lo,
+            out("edx") _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    lo & (1 << 9) != 0
+}
+
 /// `mxcsr_feature_mask` (`fpu__init_system_mxcsr`): the MXCSR bits this CPU
 /// implements, which `FXSAVE` stores in the MXCSR_MASK field of a zeroed
 /// area, or `0xffbf` from a CPU that leaves the field 0. Read on the first

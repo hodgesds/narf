@@ -486,6 +486,10 @@ pub(crate) struct Segs {
     pub(crate) tls: [u64; 3],
     /// PKRU, which the FP/SIMD image does not hold for certain.
     pub(crate) pkru: u32,
+    /// Whether PKRU is in use: the `XSTATE_BV` bit an `XSAVE` of the thread
+    /// would store (`XINUSE[9]` at the trap), or what a tracer's
+    /// `NT_X86_XSTATE` header said (`copy_uabi_to_xstate`).
+    pub(crate) pkru_in_use: bool,
     /// The thread runs in compatibility mode: `cs` is `__USER32_CS`.
     pub(crate) compat: bool,
     /// The trap is inside an i386 system call, an `int 0x80` from either
@@ -510,6 +514,8 @@ impl Segs {
         Segs {
             tls,
             pkru,
+            pkru_in_use: narf_arch::x86_64::pku::enabled()
+                && narf_arch::x86_64::xsave::pkru_in_use(pkru),
             // SAFETY: CPL0, in the thread's own system call or trap; the user
             // bases are its own.
             fs_base: unsafe { narf_arch::x86_64::user_mode::user_fs_base() },

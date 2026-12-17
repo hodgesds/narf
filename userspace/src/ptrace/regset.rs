@@ -161,8 +161,9 @@ mod x86 {
 
     /// `__copy_xstate_to_uabi_buf`: what a debugger sees of the image `area`,
     /// with the components a mode takes and the init state of those not in
-    /// use. PKRU is the thread's (`pkru`), which the image may not hold.
-    pub(crate) fn uabi(area: &[u8], mode: Mode, pkru: u32) -> Vec<u8> {
+    /// use. PKRU is the thread's (`pkru`, in use or not as `pkru_in_use`
+    /// says), which the image may not hold.
+    pub(crate) fn uabi(area: &[u8], mode: Mode, pkru: u32, pkru_in_use: bool) -> Vec<u8> {
         let user = xsave::task_xfeatures();
         let size = match mode {
             Mode::Xsave => xstate_size(),
@@ -181,8 +182,8 @@ mod x86 {
                 Mode::Xsave => user,
             };
         if mode == Mode::Xsave && user & PKRU != 0 {
-            // PKRU is in use (XINUSE) unless it is 0.
-            xfeatures = if pkru != 0 {
+            // `XSTATE_BV` as the thread's next XSAVE would have it.
+            xfeatures = if pkru_in_use {
                 xfeatures | PKRU
             } else {
                 xfeatures & !PKRU
@@ -334,17 +335,17 @@ mod x86 {
                     .collect()
             }
             (false, NT_PRFPREG_NOTE) | (true, NT_PRXFPREG) => {
-                uabi(&image(pid), Mode::Fx, segs.pkru)
+                uabi(&image(pid), Mode::Fx, segs.pkru, segs.pkru_in_use)
             }
             (true, NT_PRFPREG_NOTE) => {
-                let fx = uabi(&image(pid), Mode::Fp, segs.pkru);
+                let fx = uabi(&image(pid), Mode::Fp, segs.pkru, segs.pkru_in_use);
                 i387_of(&fx, regs.cs, segs.ds).to_vec()
             }
             (_, NT_X86_XSTATE) => {
                 if xsave::task_xfeatures() == 0 {
                     return Err(ENODEV);
                 }
-                uabi(&image(pid), Mode::Xsave, segs.pkru)
+                uabi(&image(pid), Mode::Xsave, segs.pkru, segs.pkru_in_use)
             }
             (true, NT_386_TLS) => segs
                 .tls
@@ -418,8 +419,11 @@ mod x86 {
         })
         .unwrap_or(Err(ESRCH))?;
         if user & PKRU != 0 {
+            // `copy_uabi_to_xstate`: the header's PKRU bit is the image's,
+            // and a PKRU it leaves out is 0.
             with_row(pid, |row| {
                 row.segs.pkru = pkru.unwrap_or(0);
+                row.segs.pkru_in_use = pkru.is_some();
                 row.segs.written = true;
             });
         }
@@ -544,7 +548,7 @@ mod x86 {
         let Some(segs) = with_row(pid, |row| row.segs) else {
             return errno_ret(ESRCH);
         };
-        let fx = uabi(&image(pid), Mode::Fx, segs.pkru);
+        let fx = uabi(&image(pid), Mode::Fx, segs.pkru, segs.pkru_in_use);
         // SAFETY: the tracer's user pointer, range-checked by the copy.
         match unsafe { copy_to_user(data, &fx) } {
             Ok(_) => ok(0),

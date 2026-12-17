@@ -1943,6 +1943,33 @@ fn smoke_abi_ptrace_fp_regsets() -> TestResult {
             {
                 return Err("components not in use do not read as init_fpstate");
             }
+            // XSTATE_BV[9], PKRU's in-use bit, is what the tracer wrote
+            // (`copy_uabi_to_xstate`), not whether its PKRU is 0: set with a
+            // PKRU of 0 it stays set.
+            const PKRU: u64 = xsave::XSAVE_PKRU;
+            if mask & PKRU != 0 {
+                let (off, _) = xsave::component_layout(9);
+                for in_use in [true, false] {
+                    let bv = if in_use {
+                        xfeatures | PKRU
+                    } else {
+                        xfeatures & !PKRU
+                    };
+                    w[512..520].copy_from_slice(&bv.to_ne_bytes());
+                    w[off..off + 4].copy_from_slice(&[0; 4]);
+                    let mut r = alloc::vec![0u8; 4096];
+                    if setregset(NT_X86_XSTATE, &w).0 != Some(0)
+                        || getregset(NT_X86_XSTATE, &mut r).0 != Some(0)
+                    {
+                        return Err("NT_X86_XSTATE with PKRU in its header failed");
+                    }
+                    word.copy_from_slice(&r[512..520]);
+                    if (u64::from_ne_bytes(word) & PKRU != 0) != in_use || r[off..off + 4] != [0; 4]
+                    {
+                        return Err("XSTATE_BV[9] is not what the tracer wrote");
+                    }
+                }
+            }
             Ok(())
         })
     })
