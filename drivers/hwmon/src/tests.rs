@@ -493,6 +493,73 @@ kernel_test_in!(
     smoke_bridge_failed_reads_empty_genuine_zero_renders
 );
 
+/// Fake temp+humidity part (the sht3x/bme280 shape, #4113): one
+/// temperature channel and one humidity channel, 45.5 %RH.
+#[derive(Debug)]
+struct FakeHumidityDevice;
+
+impl crate::HwmonDevice for FakeHumidityDevice {
+    fn name(&self) -> &str {
+        "fakehumidity"
+    }
+    fn read_temp(&self, label: &str) -> Option<i32> {
+        (label == "temp1").then_some(21_500)
+    }
+    fn read_fan(&self, _label: &str) -> Option<u32> {
+        None
+    }
+    fn read_voltage(&self, _label: &str) -> Option<i32> {
+        None
+    }
+    fn read_humidity(&self, label: &str) -> Option<i32> {
+        (label == "humidity1").then_some(45_500)
+    }
+    fn set_fan(&self, _label: &str, _level: u8) -> bool {
+        false
+    }
+    fn list_labels(&self) -> alloc::vec::Vec<&str> {
+        alloc::vec!["temp1", "humidity1"]
+    }
+}
+
+/// #4113 slice 1: the humidity channel publishes
+/// `humidity1_input` in milli-percent beside `temp1_input`, with its
+/// label; a device without the channel publishes no humidity attrs.
+fn smoke_bridge_humidity_channel() -> TestResult {
+    use alloc::sync::Arc;
+    narf_filesystem::sysfs::__reset_for_test();
+    crate::registry::__reset_devices_for_test();
+    crate::registry::register_device(Arc::new(FakeHumidityDevice));
+    crate::registry::register_device(Arc::new(FakeZeroDevice));
+    crate::sysfs_bridge::populate_hwmon_class();
+    let class_hwmon = match narf_filesystem::sysfs::sysfs_root()
+        .get_child("class")
+        .and_then(|c| c.get_child("hwmon"))
+    {
+        Some(k) => k,
+        None => return TestResult::Fail("/sys/class/hwmon not found"),
+    };
+    let k = match class_hwmon.get_child("hwmon0") {
+        Some(k) => k,
+        None => return TestResult::Fail("hwmon0 (humidity device) not found"),
+    };
+    if k.attr_show("temp1_input").as_deref() != Some("21500\n")
+        || k.attr_show("humidity1_input").as_deref() != Some("45500\n")
+        || k.attr_show("humidity1_label").as_deref() != Some("humidity1\n")
+    {
+        return TestResult::Fail("humidity1 channel wrong");
+    }
+    let zero = match class_hwmon.get_child("hwmon1") {
+        Some(k) => k,
+        None => return TestResult::Fail("hwmon1 (zero device) not found"),
+    };
+    if zero.attr_show("humidity1_input").is_some() {
+        return TestResult::Fail("device without humidity published humidity1_input");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/hwmon/bridge", smoke_bridge_humidity_channel);
+
 /// Fake device with real hardware limits and one controllable fan
 /// channel. `set_fan` records the duty it was driven with;
 /// `read_pwm` reports it back — the shape a real PWM chip (nct6775,

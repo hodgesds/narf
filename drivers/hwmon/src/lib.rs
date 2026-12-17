@@ -85,6 +85,15 @@ pub trait HwmonDevice: core::fmt::Debug {
         None
     }
 
+    /// Read a humidity input by label. Returns milli-percent RH
+    /// (Linux `humidity<n>_input`: 45.5 %RH is 45500), or `None` as
+    /// [`HwmonDevice::read_current`]. Default: none. This is the
+    /// channel sht3x/bme280-class parts publish beside temperature
+    /// (#4113); the label convention is `humidity<n>`.
+    fn read_humidity(&self, _label: &str) -> Option<i32> {
+        None
+    }
+
     /// Set a fan PWM output level (0–255). Returns `false` if the label
     /// is not a controllable fan or the chip does not support fan control.
     ///

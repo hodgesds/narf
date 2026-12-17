@@ -26,6 +26,8 @@
 //! - `curr<i>_label`   — current label
 //! - `power<i>_input`  — power input in microwatts
 //! - `power<i>_label`  — power label
+//! - `humidity<i>_input` — relative humidity in milli-percent
+//! - `humidity<i>_label` — humidity label
 //! - `update_interval` — milliseconds between hardware reads (stub 1000)
 //!
 //! ## Thresholds, alarms and enable
@@ -90,6 +92,7 @@
 //! - voltage labels     → `in0_*`, `in1_*`, ...
 //! - current labels     → `curr1_*`, `curr2_*`, ...
 //! - power labels       → `power1_*`, `power2_*`, ...
+//! - humidity labels    → `humidity1_*`, `humidity2_*`, ...
 //!
 //! ## String interning
 //!
@@ -126,6 +129,7 @@ enum LabelKind {
     Voltage,
     Current,
     Power,
+    Humidity,
 }
 
 /// Classify a label by probing the device for each sensor type.
@@ -162,6 +166,9 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
     }
     if label.starts_with("power") {
         return Some(LabelKind::Power);
+    }
+    if label.starts_with("humidity") {
+        return Some(LabelKind::Humidity);
     }
     // Fall back to probing — `None` return from read_* still classifies
     // by whether the device *knows* the label (returns Some or None based
@@ -283,6 +290,7 @@ fn populate_one_device(
     let mut in_idx: u32 = 0;
     let mut curr_idx: u32 = 1;
     let mut power_idx: u32 = 1;
+    let mut humidity_idx: u32 = 1;
 
     for label in labels {
         let kind = match classify_label(dev.as_ref(), label) {
@@ -316,6 +324,10 @@ fn populate_one_device(
             LabelKind::Power => {
                 add_power_attrs(&kobj, dev.clone(), label, power_idx);
                 power_idx += 1;
+            }
+            LabelKind::Humidity => {
+                add_humidity_attrs(&kobj, dev.clone(), label, humidity_idx);
+                humidity_idx += 1;
             }
         }
     }
@@ -616,6 +628,34 @@ fn add_power_attrs(
     }
     {
         let attr_name = intern(format!("power{}_label", n));
+        kobject_add_attr(kobj, attr_name, move || format!("{}\n", label_owned));
+    }
+}
+
+/// Add `humidity<n>_input` and `humidity<n>_label` to `kobj`.
+///
+/// Linux ref: `hwmon_humidity_input` (drivers/hwmon/hwmon.c); the
+/// value is milli-percent RH
+/// (`Documentation/hwmon/sysfs-interface.rst`).
+fn add_humidity_attrs(
+    kobj: &narf_filesystem::sysfs::Kobject,
+    dev: Arc<dyn HwmonDevice + Send + Sync>,
+    label: &str,
+    n: u32,
+) {
+    let label_owned: &'static str = intern(String::from(label));
+    {
+        let attr_name = intern(format!("humidity{}_input", n));
+        let dev2 = dev.clone();
+        kobject_add_attr(kobj, attr_name, move || {
+            match dev2.read_humidity(label_owned) {
+                Some(mp) => format!("{}\n", mp),
+                None => String::new(),
+            }
+        });
+    }
+    {
+        let attr_name = intern(format!("humidity{}_label", n));
         kobject_add_attr(kobj, attr_name, move || format!("{}\n", label_owned));
     }
 }
