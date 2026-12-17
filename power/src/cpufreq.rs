@@ -113,7 +113,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_arch::x86_64::cpuid::cpuid;
@@ -1978,15 +1978,97 @@ pub fn target_perf(util_permille: u16, min: u8, max: u8) -> u8 {
     (min as u32 + scaled) as u8
 }
 
-/// Linux dbs defaults (`drivers/cpufreq/cpufreq_governor.c`):
+/// Linux dbs tunables (`drivers/cpufreq/cpufreq_governor.c`),
+/// published under the policy's `ondemand/` and `conservative/`
+/// sysfs groups (#4085 remainder). Percent units at the sysfs
+/// surface, permille in the decision cores. Defaults are Linux's:
 /// ondemand `up_threshold` 95, `down_differential` 10;
 /// conservative `up_threshold` 80, `down_threshold` 20,
-/// `freq_step` 5 (% of max). Permille here.
-const ONDEMAND_UP_PERMILLE: u32 = 950;
-const ONDEMAND_DOWN_DIFF_PERMILLE: u32 = 100;
-const CONSERVATIVE_UP_PERMILLE: u32 = 800;
-const CONSERVATIVE_DOWN_PERMILLE: u32 = 200;
-const CONSERVATIVE_STEP_PERCENT: u32 = 5;
+/// `freq_step` 5 (% of max). `sampling_rate` is in microseconds;
+/// NARF's governor tick is a fixed 100 ms deferrable timer, so the
+/// stored rate is the Linux ABI value (default 100000, matching
+/// the tick) and does not retime the tick.
+static ONDEMAND_UP_PERCENT: AtomicU32 = AtomicU32::new(95);
+static ONDEMAND_DOWN_DIFF_PERCENT: AtomicU32 = AtomicU32::new(10);
+static CONSERVATIVE_UP_PERCENT: AtomicU32 = AtomicU32::new(80);
+static CONSERVATIVE_DOWN_PERCENT: AtomicU32 = AtomicU32::new(20);
+static CONSERVATIVE_STEP_PERCENT: AtomicU32 = AtomicU32::new(5);
+static DBS_SAMPLING_RATE_US: AtomicU32 = AtomicU32::new(100_000);
+
+/// Which dbs governor a tunable belongs to (sysfs group).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DbsGovernor {
+    Ondemand,
+    Conservative,
+}
+
+/// Read one dbs tunable by its Linux sysfs name.
+pub fn dbs_tunable(gov: DbsGovernor, name: &str) -> Option<u32> {
+    let cell = match (gov, name) {
+        (DbsGovernor::Ondemand, "up_threshold") => &ONDEMAND_UP_PERCENT,
+        (DbsGovernor::Ondemand, "down_differential") => &ONDEMAND_DOWN_DIFF_PERCENT,
+        (DbsGovernor::Conservative, "up_threshold") => &CONSERVATIVE_UP_PERCENT,
+        (DbsGovernor::Conservative, "down_threshold") => &CONSERVATIVE_DOWN_PERCENT,
+        (DbsGovernor::Conservative, "freq_step") => &CONSERVATIVE_STEP_PERCENT,
+        (_, "sampling_rate") => &DBS_SAMPLING_RATE_US,
+        _ => return None,
+    };
+    Some(cell.load(Ordering::Relaxed))
+}
+
+/// Store one dbs tunable with Linux's validation
+/// (`cpufreq_governor.c` store handlers): thresholds are 1..=100,
+/// conservative keeps `down_threshold < up_threshold`, ondemand
+/// keeps `down_differential < up_threshold` (the decision core
+/// divides by their difference), `freq_step` is 0..=100, and
+/// `sampling_rate` is at least 1000 us (Linux floors it at
+/// `min_sampling_rate`). `Err(())` is EINVAL.
+pub fn store_dbs_tunable(gov: DbsGovernor, name: &str, value: u32) -> Result<(), ()> {
+    match (gov, name) {
+        (DbsGovernor::Ondemand, "up_threshold") => {
+            if !(1..=100).contains(&value)
+                || value <= ONDEMAND_DOWN_DIFF_PERCENT.load(Ordering::Relaxed)
+            {
+                return Err(());
+            }
+            ONDEMAND_UP_PERCENT.store(value, Ordering::Relaxed);
+        }
+        (DbsGovernor::Ondemand, "down_differential") => {
+            if value >= ONDEMAND_UP_PERCENT.load(Ordering::Relaxed) {
+                return Err(());
+            }
+            ONDEMAND_DOWN_DIFF_PERCENT.store(value, Ordering::Relaxed);
+        }
+        (DbsGovernor::Conservative, "up_threshold") => {
+            if !(1..=100).contains(&value)
+                || value <= CONSERVATIVE_DOWN_PERCENT.load(Ordering::Relaxed)
+            {
+                return Err(());
+            }
+            CONSERVATIVE_UP_PERCENT.store(value, Ordering::Relaxed);
+        }
+        (DbsGovernor::Conservative, "down_threshold") => {
+            if value == 0 || value >= CONSERVATIVE_UP_PERCENT.load(Ordering::Relaxed) {
+                return Err(());
+            }
+            CONSERVATIVE_DOWN_PERCENT.store(value, Ordering::Relaxed);
+        }
+        (DbsGovernor::Conservative, "freq_step") => {
+            if value > 100 {
+                return Err(());
+            }
+            CONSERVATIVE_STEP_PERCENT.store(value, Ordering::Relaxed);
+        }
+        (_, "sampling_rate") => {
+            if value < 1000 {
+                return Err(());
+            }
+            DBS_SAMPLING_RATE_US.store(value, Ordering::Relaxed);
+        }
+        _ => return Err(()),
+    }
+    Ok(())
+}
 
 /// Ondemand decision (`dbs_update`/`od_update` shape): load above
 /// the up-threshold jumps to max; otherwise the target is
@@ -1994,11 +2076,13 @@ const CONSERVATIVE_STEP_PERCENT: u32 = 5;
 /// the window. `cur` 0 (nothing written yet) reads as `min`.
 pub fn ondemand_target(load_permille: u16, cur: u8, min: u8, max: u8) -> u8 {
     let load = u32::from(load_permille.min(1000));
-    if load > ONDEMAND_UP_PERMILLE {
+    let up = ONDEMAND_UP_PERCENT.load(Ordering::Relaxed) * 10;
+    let down_diff = ONDEMAND_DOWN_DIFF_PERCENT.load(Ordering::Relaxed) * 10;
+    if load > up {
         return max;
     }
     let cur = u32::from(if cur == 0 { min } else { cur });
-    let target = load * cur / (ONDEMAND_UP_PERMILLE - ONDEMAND_DOWN_DIFF_PERMILLE);
+    let target = load * cur / (up - down_diff).max(1);
     target.clamp(u32::from(min), u32::from(max)) as u8
 }
 
@@ -2009,10 +2093,10 @@ pub fn ondemand_target(load_permille: u16, cur: u8, min: u8, max: u8) -> u8 {
 pub fn conservative_target(load_permille: u16, cur: u8, min: u8, max: u8) -> u8 {
     let load = u32::from(load_permille.min(1000));
     let cur = u32::from(if cur == 0 { min } else { cur });
-    let step = (u32::from(max) * CONSERVATIVE_STEP_PERCENT / 100).max(1);
-    let target = if load > CONSERVATIVE_UP_PERMILLE {
+    let step = (u32::from(max) * CONSERVATIVE_STEP_PERCENT.load(Ordering::Relaxed) / 100).max(1);
+    let target = if load > CONSERVATIVE_UP_PERCENT.load(Ordering::Relaxed) * 10 {
         cur + step
-    } else if load < CONSERVATIVE_DOWN_PERMILLE {
+    } else if load < CONSERVATIVE_DOWN_PERCENT.load(Ordering::Relaxed) * 10 {
         cur.saturating_sub(step)
     } else {
         cur
@@ -3205,6 +3289,28 @@ mod smoke_tests {
         {
             return TestResult::Fail("conservative must clamp to the window");
         }
+        // Tunables (#4085): defaults, a store that moves the
+        // decision, Linux validation, then restore defaults.
+        if dbs_tunable(DbsGovernor::Ondemand, "up_threshold") != Some(95)
+            || dbs_tunable(DbsGovernor::Conservative, "freq_step") != Some(5)
+            || dbs_tunable(DbsGovernor::Ondemand, "freq_step").is_some()
+        {
+            return TestResult::Fail("dbs tunable defaults wrong");
+        }
+        if store_dbs_tunable(DbsGovernor::Ondemand, "up_threshold", 50).is_err()
+            || ondemand_target(600, 50, 10, 200) != 200
+        {
+            return TestResult::Fail("ondemand up_threshold store must move the decision");
+        }
+        if store_dbs_tunable(DbsGovernor::Ondemand, "up_threshold", 0).is_ok()
+            || store_dbs_tunable(DbsGovernor::Ondemand, "up_threshold", 101).is_ok()
+            || store_dbs_tunable(DbsGovernor::Conservative, "down_threshold", 80).is_ok()
+            || store_dbs_tunable(DbsGovernor::Conservative, "freq_step", 101).is_ok()
+            || store_dbs_tunable(DbsGovernor::Ondemand, "sampling_rate", 999).is_ok()
+        {
+            return TestResult::Fail("dbs tunable validation must refuse out-of-range stores");
+        }
+        let _ = store_dbs_tunable(DbsGovernor::Ondemand, "up_threshold", 95);
         TestResult::Pass
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_dbs_governors);
