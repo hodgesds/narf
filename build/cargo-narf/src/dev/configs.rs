@@ -1964,6 +1964,10 @@ mod tests {
             ("platform", key) => format!("drivers/platform/{key}"),
             ("serial", key) => format!("drivers/serial/{key}"),
             ("wireless", key) => format!("drivers/wireless/{key}"),
+            ("usb", "cdc_acm") => "drivers/usb/cdc-acm".to_string(),
+            ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm".to_string(),
+            ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm".to_string(),
+            ("usb", key) => format!("drivers/usb/{key}"),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
