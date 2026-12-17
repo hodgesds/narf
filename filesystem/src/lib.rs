@@ -3072,6 +3072,13 @@ pub const POLL_NVAL: u32 = 0x0020;
 /// `POLLIN` wherever ordinary data is waiting (`devkmsg_poll`, sockets,
 /// pipes); the value is the uapi one, so it passes straight to `revents`.
 pub const POLL_RDNORM: u32 = 0x0040;
+/// `POLLWRNORM` — normal data writable without blocking. Linux reports
+/// it alongside `POLLOUT` wherever a stream socket's send buffer has
+/// room (`tcp_poll`, `unix_poll`); the value is the uapi one, so it
+/// passes straight to `revents`. The band bits (`POLLRDBAND` 0x0080,
+/// `POLLWRBAND` 0x0200) are deliberately absent: Linux TCP/unix do not
+/// report them for ordinary data (#4124).
+pub const POLL_WRNORM: u32 = 0x0100;
 
 /// Per-directory async op surface. `lookup` is synchronous because
 /// the only Stage-3 directory implementation (initramfs) is a flat
