@@ -2278,6 +2278,9 @@ impl PipelineInner {
         }
         self.at(Step::Stopping);
         let result = self.tear_down(tables, aux).await;
+        if result.is_ok() {
+            zero_streams(&mut self.clocks).await;
+        }
         self.state = match result {
             Ok(()) => State::At(Step::Stopped),
             Err(error) => State::Failed {
@@ -2287,6 +2290,23 @@ impl PipelineInner {
         };
         self.output = None;
         result
+    }
+}
+
+/// The bandwidth passes of `dc_commit_state_no_check` for the zero-stream
+/// context a completed teardown leaves: `dcn3_update_clocks` with no
+/// active display sends PMFW NumOfDisplays(0) from `optimize_bandwidth`,
+/// after the OTGs stopped. DC ignores DAL message failures
+/// (`dcn30_smu_send_msg_with_param` only logs), so a refusal is logged and
+/// the teardown stands; the next modeset's `prepare_bandwidth` reports its
+/// streams again before any clock floor.
+pub(crate) async fn zero_streams(clocks: &mut ClockManager) {
+    if let Err(error) = clocks.display_off().await {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: navi22 NumOfDisplays(0) after display off: {error:?}"
+        );
     }
 }
 

@@ -624,12 +624,13 @@ pub async unsafe fn recover() -> Result<boot::Report, crate::amdgpu_navi22_recov
 // ── Suspend / resume (#1760) ────────────────────────────────────────────
 //
 // Both go through the recovery shape: the services withdraw, IH is
-// disabled, and resume rebuilds the owner with `into_recovery`, as
-// recovery does. That rebuild needs a recoverable owner; a trained GDDR6
-// owner is one once its trainer finished, because `into_recovery` retains
-// the trainer and replays its cache (`PSP_MEM_TRAIN_RESUME`) before SOS
-// loads. An owner whose trainer never finished, failed, or was cancelled
-// mid-replay refuses rather than suspending into a lost device.
+// disabled, and resume rebuilds the owner with `into_resumed`, as
+// recovery does with `into_recovery`. That rebuild needs a recoverable
+// owner; a trained GDDR6 owner is one once its trainer finished, because
+// the rebuild retains the trainer and replays its cache
+// (`PSP_MEM_TRAIN_RESUME`) before SOS loads. An owner whose trainer never
+// finished, failed, or was cancelled mid-replay refuses rather than
+// suspending into a lost device.
 //
 // Runtime suspend is Linux's BACO: client VRAM is evicted first
 // (`amdgpu_device_evict_resources`), the SMU cleans up
@@ -1078,7 +1079,7 @@ async unsafe fn resume_rebuilt(suspended: &mut Suspended) -> Result<(), boot::Er
     // recovery must find no SMU, not the stale one.
     let _ = crate::amdgpu_smu_navi22::take().await;
     // SAFETY: quiesce completed; probe's PCI function for this GPU.
-    let new = match unsafe { old.into_recovery(device) } {
+    let new = match unsafe { old.into_resumed(device) } {
         Ok(new) => new,
         Err(error) => return Err(error),
     };

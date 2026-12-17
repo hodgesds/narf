@@ -203,7 +203,8 @@ pub enum Method {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
     pub method: Method,
-    /// Running PMFW version, when it answered GetSmuVersion.
+    /// Running PMFW version: the booted owner's cached copy in recovery,
+    /// else GetSmuVersion's answer when PMFW gave one.
     pub smu_version: Option<u32>,
     pub sos_before: u32,
     pub sos_after: u32,
@@ -557,6 +558,16 @@ struct Engine<I: Io> {
     scratch: u32,
     /// The post decision of a run that did not reset.
     post: Option<Post>,
+    /// `smu->smc_fw_version`: the PMFW version the booted SMU owner read,
+    /// for the recovery of an owner whose PMFW still runs. Recovery decides
+    /// on SMU mode1 from it (`smu_cmn_get_smc_version` returns the cached
+    /// copy) instead of asking a mailbox that may be what hung.
+    smu_version: Option<u32>,
+    /// `smu->smc_fw_state == SMU_FW_INIT`: the next message skips the
+    /// pre-poll of the previous response. True before any driver message
+    /// (reset on init, resume); recovery of an owner that messaged PMFW
+    /// runs with SMU_FW_RUNTIME.
+    fw_init: bool,
 }
 async fn sleep_ms(ms: u64) {
     narf_time::SleepUntil::new(narf_time::Deadline::after_ms(ms).as_instant()).await;
@@ -727,11 +738,48 @@ impl<I: Io> Engine<I> {
         }
         sleep_ms(1).await;
     }
-    /// smu_cmn_send_smc_msg_with_param. The first message after load ignores
-    /// the stale response register (SMU_FW_INIT), as every message here is.
-    /// `read_argument` is false for Mode1Reset: Linux passes no read_arg, and
-    /// the ASIC drops config space once the message is acknowledged.
+    /// smu_cmn_send_smc_msg_with_param (`smu_msg_v1_send_msg`): the
+    /// pre-poll, then the message. `read_argument` is false for Mode1Reset:
+    /// Linux passes no read_arg, and the ASIC drops config space once the
+    /// message is acknowledged.
     async fn command(
+        &mut self,
+        message: u32,
+        argument: u32,
+        read_argument: bool,
+    ) -> Result<u32, Error> {
+        self.pre_poll().await?;
+        self.send(message, argument, read_argument).await
+    }
+    /// `smu_msg_v1_send_msg`'s pre-poll. The first message after load
+    /// ignores the stale response register (SMU_FW_INIT); every later one
+    /// first waits for the previous message's response. A mailbox still
+    /// answering nothing (`SMU_RESP_NONE`: a message PMFW never finished)
+    /// or an undecodable response refuses the send (`-ETIME` /
+    /// `-EREMOTEIO`), and all ones is a lost device: nothing was sent.
+    async fn pre_poll(&mut self) -> Result<(), Error> {
+        if core::mem::take(&mut self.fw_init) {
+            return Ok(());
+        }
+        let began = self.io.now_ms();
+        loop {
+            match self.access(|io| io.mp1(RESPONSE))? {
+                u32::MAX => return Err(Error::DeviceGone),
+                0 => {}
+                // SMU_RESP_OK, CMD_FAIL, CMD_UNKNOWN, CMD_BAD_PREREQ and
+                // BUSY_OTHER: the previous message completed.
+                // linux-lit: 1=SMU_RESP_OK; 0xfc=SMU_RESP_BUSY_OTHER; 0xff=SMU_RESP_CMD_FAIL
+                1 | 0xfc..=0xff => return Ok(()),
+                status => return Err(Error::Rejected(status)),
+            }
+            if self.expired(began, MESSAGE_MS) {
+                return Err(Error::Timeout);
+            }
+            self.pace().await;
+        }
+    }
+    /// `__smu_msg_v1_send` and the post-poll.
+    async fn send(
         &mut self,
         message: u32,
         argument: u32,
@@ -807,8 +855,18 @@ impl<I: Io> Engine<I> {
             })?;
             (None, Method::Smu)
         } else {
-            let version = self.command(GET_SMU_VERSION, 0, true).await.ok();
-            let method = if version.is_some_and(|v| v >= SMU_MODE1_MIN_VERSION) {
+            // sienna_cichlid_is_mode1_reset_supported: the cached PMFW
+            // version, at least 58.26, and SOS alive (C2PMSG_81 != 0):
+            // "mode1 reset relies on PSP". Without a running PMFW whose
+            // version the owner read (reset on init, which resets only a
+            // live SOS; the rebuild after S3 or BACO, where Linux resets
+            // nothing), PMFW is asked and its version alone decides.
+            let (version, psp_alive) = match self.smu_version {
+                Some(version) => (Some(version), sos_before != 0),
+                None => (self.command(GET_SMU_VERSION, 0, true).await.ok(), true),
+            };
+            let smu_mode1 = psp_alive && version.is_some_and(|v| v >= SMU_MODE1_MIN_VERSION);
+            let method = if smu_mode1 {
                 // Mode1 clears the PCI BARs and command register. The reset
                 // can remove MMIO decoding before we observe its mailbox
                 // acknowledgement, so an all-ones response AFTER issuing
@@ -817,7 +875,10 @@ impl<I: Io> Engine<I> {
                 // Other commands, initial SOS reads, explicit rejection and
                 // timeout still fail normally; restore and bootloader checks
                 // below must succeed before this reset can report success.
-                match self.command(MODE1_RESET, 0, false).await {
+                // A busy or lost mailbox found by the pre-poll fails the
+                // reset before anything is sent.
+                self.pre_poll().await?;
+                match self.send(MODE1_RESET, 0, false).await {
                     Ok(_) | Err(Error::DeviceGone) => {}
                     Err(error) => return Err(error),
                 }
@@ -1188,25 +1249,40 @@ impl Reset {
                 vbios,
                 scratch,
                 post: None,
+                smu_version: None,
+                fw_init: true,
             },
         })
     }
     /// The mode1 reset of `amdgpu_device_gpu_recover` for a booted card,
     /// followed by the unconditional post of a full reset.
+    /// `smu_version` is the running PMFW version the booted SMU owner read
+    /// (`smu->smc_fw_version`); with it the reset follows
+    /// `amdgpu_device_mode1_reset`: SMU mode1 only with SOS alive, no
+    /// version query, and the mailbox pre-polled before Mode1Reset, so a
+    /// PMFW that never answered its last message fails the reset (Linux
+    /// `-ETIME`) rather than being sent Mode1Reset over a busy mailbox.
+    /// `None` (the rebuild after S3 or BACO resume, PMFW state unknown)
+    /// asks PMFW for its version with the first message unpolled.
     /// Constructs register windows only; performs no I/O.
     ///
     /// # Safety
     /// `new`'s exclusive-ownership contract, after recovery has quiesced
-    /// every NARF queue and interrupt source and no SMU mailbox command is
-    /// outstanding: the reset discards all device state, including scanout.
+    /// every NARF queue and interrupt source; no other SMU mailbox user
+    /// remains: the reset discards all device state, including scanout.
     pub unsafe fn new_recovery(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
         device: BusDevice,
+        smu_version: Option<u32>,
     ) -> Result<Self, Error> {
         // SAFETY: forwarded contract; construction performs no I/O.
         let mut reset = unsafe { Self::new(gpu, authority, device) }?;
         reset.engine.mode = Mode::Recovery;
+        reset.engine.smu_version = smu_version;
+        // The owner's first message (GetSmuVersion, smu_check_fw_version)
+        // is what cached the version and left SMU_FW_INIT.
+        reset.engine.fw_init = smu_version.is_none();
         Ok(reset)
     }
     /// Navi48's unconditional mode1 reset, PCI restore and ASIC_Init v2.1.
@@ -1276,6 +1352,8 @@ impl Reset {
                 vbios: Some(vbios),
                 scratch,
                 post: None,
+                smu_version: None,
+                fw_init: true,
             },
         })
     }

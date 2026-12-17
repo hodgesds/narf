@@ -12472,7 +12472,7 @@ enters D3hot. `runtime_resume`, after D0 and the config restore,
 runs `sienna_cichlid_baco_exit` (10 ms then ArmD3(BACO_SEQ_ULPS), or ExitBaco,
 BIOS_SCRATCH_6/7 cleared and `smu_v11_0_poll_baco_exit`'s 100 x 1 ms wait on
 THM_BACO_CNTL bit 8; errors logged and ignored, as Linux does), then rebuilds
-the owner through `into_recovery` (mode1, post, full bring-up, requested
+the owner through `into_resumed` (mode1, post, full bring-up, requested
 power saving re-applied, GFXOFF controller restarted) and puts the evicted
 buffers' domains back. Divergence: Linux resumes the IP blocks after
 `amdgpu_device_need_post`'s ASIC_Init; NARF rebuilds as recovery does. S3
@@ -13360,6 +13360,19 @@ This closes the race with enabling GFXOFF while a caller waits for OWNER.
 Failed/cancelled controller stop and device loss refuse GC access until
 reset; recovery calls `forget_for_reset`. `status()` is diagnostic. Physical
 GFXOFF transitions remain unverified.
+CPU accesses to GC after hw_init, audited against Linux's GFXOFF rules:
+submission writes ring memory, the NBIO-remapped HDP flush and the doorbell
+(which wakes GC) only; TDR samples fence writeback after an HDP invalidate;
+VM flushes, PASID mapping and GFXHUB TLB invalidations after boot are ring
+packets (`gmc_v10_0_emit_flush_gpu_tlb`); the timestamp counter is SMUIO;
+DCN modesets use the cached GB_ADDR_CONFIG; the VM fault service reads the
+GFXHUB fault status only when GC raised a fault, as
+`gmc_v10_0_process_interrupt`; `READ_MMR_REG`, the hang snapshot, SDMA rings
+and kernel SDMA staging hold a `Reference`. VCN and JPEG starts after boot
+(`begin_use` from the idle gate) program the tiling from the boot sample of
+GB_ADDR_CONFIG (`adev->gfx.config.gb_addr_config`, as `vcn_v3_0_start` and
+`jpeg_v3_0_start`), never a live GC read. A display turned off sends PMFW
+NumOfDisplays(0) like DC's zero-stream commit (Navi 22 DCN30 clocks).
 
 ### Navi 22 VCN 3.0 and JPEG 3.0
 
@@ -13486,8 +13499,12 @@ fence signalled (`amdgpu_jpeg_idle_work_handler`), it runs `jpeg_v3_0_stop`
 idle work and, when gated, sends PowerUpJpeg then runs `jpeg_v3_0_start`
 (`Engine::jpeg_start_hw`: UVDJ on, clock gating off, tiling, JMI and
 interrupt enables, ring registers with the ring restarted at zero and its
-fence sequence kept). A gated JPEG takes no job (`submit_client` is
-`Busy`). `Engine::idle_recheck` reports the sooner of the two idle works.
+fence sequence kept). The tiling is the GB_ADDR_CONFIG sampled once at boot
+(by the VCN start, or the JPEG start when VCN did not take it), as
+`jpeg_v3_0_start` programs `adev->gfx.config.gb_addr_config`: an ungate
+while GFXOFF is allowed reads no GC register. A gated JPEG takes no job
+(`submit_client` is `Busy`). `Engine::idle_recheck` reports the sooner of
+the two idle works.
 A JPEG gate or ungate that fails or is cancelled withdraws JPEG alone
 (`JpegState::Failed`; Linux ignores the idle gate's result), and VCN keeps
 serving. Model-tested; on the RX 6750 XT this is the first time UVDJ is
@@ -13938,7 +13955,18 @@ carries a grant into a new owner before its modeset); without it UCLK stays at
 the top level, as before memory DPM was opted into. `update_clocks(clocks,
 streams, safe_to_lower)` is the runtime pass for a plane update
 (`prepare_bandwidth` / `optimize_bandwidth`); DISPCLK and DPPCLK stay
-modeset-only. DCN30's bounding box uses DCFCLK as its fabric clock; separate
+modeset-only. `display_off()` is DC's commit of a zero-stream context (a
+CRTC turned off; `amdgpu_dm_commit_zero_streams` before a reset): both
+passes with `display_count` 0 over the running context's clocks, so the only
+message is NumOfDisplays(0) from the `safe_to_lower` pass ("pplib is notified
+if disp_num changed"); floors and p-state support stay, a later memory DPM
+grant re-applies the dark context with no display, and the next modeset's
+first pass reports its streams again. It is a no-op before the first
+modeset. `Pipeline::disable` and `Group::disable` run it
+(`modeset::zero_streams`) after a completed teardown, once every OTG is off;
+a refusal is logged and the teardown stands, as DC only logs DAL failures.
+Before this, PMFW still counted the stopped stream while the display was
+dark. DCN30's bounding box uses DCFCLK as its fabric clock; separate
 SOC/FCLK floors and the unused DF C-state message are not sent. Refused display-count/deep-sleep notifications are logged
 without aborting the modeset, as with Linux's void notification wrappers;
 transport errors and rejected, inadequate or out-of-range required floors
@@ -14000,7 +14028,25 @@ Navi: when MP0 C2PMSG_81 shows a running SOS, `amdgpu_reset_navi22::Reset`
 caches PCI state (type-0 header, PCIe DevCtl/LnkCtl/DevCtl2/LnkCtl2 and
 Resizable BAR controls), clears bus mastering, and issues a mode1 reset through
 PMFW (`Mode1Reset`, PMFW >= 58.26) or else through the PSP
-(`GFX_CTRL_CMD_ID_MODE1_RST` after TOS ready). After the 500 ms settle — with no
+(`GFX_CTRL_CMD_ID_MODE1_RST` after TOS ready). Every message follows
+`smu_msg_v1_send_msg`: the first after load skips the pre-poll (SMU_FW_INIT);
+every later one first waits up to the message timeout for the previous
+response and is not sent while the mailbox still answers nothing
+(`Error::Timeout`, Linux `-ETIME`) or answers an undecodable status. Reset on
+init asks `GetSmuVersion`. `Reset::new_recovery(.., Some(smu_version))`
+(`ColdBoot::into_recovery`, for `amdgpu_device_gpu_recover`) takes the
+version the booted SMU owner read (`smu->smc_fw_version`, which
+`smu_cmn_get_smc_version` returns cached), runs with SMU_FW_RUNTIME and
+chooses SMU mode1 only with SOS alive (C2PMSG_81 != 0, "mode1 reset relies
+on PSP", as `sienna_cichlid_is_mode1_reset_supported`). A recovery after a
+PMFW message timed out (a `DisallowGfxOff` that never completed) therefore
+fails at the Mode1Reset pre-poll before any reset, PCI restore or post, as
+Linux's "GPU mode1 reset failed", instead of falling back to a PSP mode1 on
+a version query that timed out and posting a card that was not reset. The
+rebuild after S3 or BACO resume (`ColdBoot::into_resumed`, `None`) has no
+running PMFW to trust: it asks `GetSmuVersion` with the first message
+unpolled and the version alone decides, as before; Linux resets nothing
+there (the runtime PM divergence). After the 500 ms settle — with no
 MMIO while config space is reset — it restores and verifies config space,
 waits up to 2 s for the PSP bootloader (C2PMSG_35 bit 31) and 100 ms for NBIO
 MEMSIZE, and brackets the reset with the ATOM BIOS_SCRATCH_3 engine-hung flag.
