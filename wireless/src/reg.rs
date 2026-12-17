@@ -9,6 +9,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 // The regulatory *rules* (domains, rules, WMM limits, 6 GHz power types) are
 // pure data. The database that holds the active domain and the policy that
 // loads the signed regdb are kernel state, behind `kernel`.
+/// Shared DFS CAC/NOP channel state (#4071 sequence (b)): pure
+/// logic, like the rules themselves; family wiring consumes it.
+#[path = "reg/dfs.rs"]
+pub mod dfs;
 #[cfg(feature = "kernel")]
 #[path = "reg/linux.rs"]
 pub(crate) mod linux;
