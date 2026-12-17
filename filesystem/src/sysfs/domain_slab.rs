@@ -17,7 +17,9 @@
 //!     `0` disables. Must not exceed a nonzero `limit_bytes` (EINVAL).
 //!   * `usage_bytes`, `footprint_bytes`, `peak_usage_bytes`,
 //!     `live_objects`, `pages`, `empty_pages`, `allocs`, `frees`,
-//!     `cross_domain_frees`, `quota_rejects`, `reclaim_pages`,
+//!     `cross_domain_frees`, `deferred_queued`, `deferred_drained`,
+//!     `deferred_overflow`, `deferred_pending`, `quota_rejects`,
+//!     `reclaim_pages`,
 //!     `large_live` (0444) — accounting snapshot.
 //!   * `reclaim` (0200, root write-only) — write `1` to return the
 //!     domain's empty slab pages to the buddy now.
@@ -189,6 +191,26 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         );
         kobject_add_attr(
             &sub,
+            "deferred_queued",
+            stat(domain, |s| format!("{}\n", s.deferred_queued)),
+        );
+        kobject_add_attr(
+            &sub,
+            "deferred_drained",
+            stat(domain, |s| format!("{}\n", s.deferred_drained)),
+        );
+        kobject_add_attr(
+            &sub,
+            "deferred_overflow",
+            stat(domain, |s| format!("{}\n", s.deferred_overflow)),
+        );
+        kobject_add_attr(
+            &sub,
+            "deferred_pending",
+            stat(domain, |s| format!("{}\n", s.deferred_pending)),
+        );
+        kobject_add_attr(
+            &sub,
             "quota_rejects",
             stat(domain, |s| format!("{}\n", s.quota_rejects)),
         );
@@ -231,6 +253,10 @@ fn smoke_sysfs_domain_slab_attrs() -> narf_kernel_test::TestResult {
         "empty_pages",
         "quota_rejects",
         "cross_domain_frees",
+        "deferred_queued",
+        "deferred_drained",
+        "deferred_overflow",
+        "deferred_pending",
     ] {
         if !sub.attr_show(name).unwrap_or_default().ends_with('\n') {
             return TestResult::Fail("a domain_slab accounting attr is missing");

@@ -26,9 +26,14 @@
 //!     from the permanent PFN frame record (see `central::frame_owner`),
 //!     never from whoever happens to be running, so a block allocated in
 //!     domain A and freed from domain B or frame context returns to A's
-//!     central list. Because pages are not keyed yet, that push writes the
-//!     free-list link into A's page directly; before slice 4 keys the
-//!     pages, this must become a deferred queue drained in A's scope.
+//!     central list — via a frame-owned deferred ring, never by touching
+//!     A's page from B's scope: enqueue records only `(ptr, class)` in
+//!     frame memory (no canary read, no link write), and the block is
+//!     pushed onto A's central list when the ring drains on A's next
+//!     allocation or reclaim. That is the shape slice 4 page keying
+//!     needs; the one remaining direct-write path is ring overflow,
+//!     counted in `deferred_overflow`, which must become leak/refuse
+//!     before pages are keyed.
 //!   * Large allocations (> largest class) in a domain get domain-owned
 //!     contiguous buddy pages recorded in a fixed registry — no vmalloc
 //!     scatter and no silent shared-heap fallback. If the registry is full
@@ -168,6 +173,110 @@ unsafe impl Sync for DomainClass {}
 static DOMAIN_CLASSES: [[DomainClass; N_CLASSES]; N_DOMAINS] =
     [const { [const { DomainClass::new() }; N_CLASSES] }; N_DOMAINS];
 
+/// Deferred cross-domain frees per domain. 128 entries x 16 domains
+/// of frame-owned `(ptr, class)` records: bounded BSS, no allocation
+/// on the free path, and — the point — enqueue never dereferences
+/// the block, so it stays sound when slice 4 keys the owner page
+/// against the freeing domain.
+const DEFERRED_CAP: usize = 128;
+
+#[derive(Copy, Clone)]
+struct DeferredFree {
+    ptr: usize,
+    class: u8,
+}
+
+struct DeferredRing {
+    entries: [DeferredFree; DEFERRED_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl DeferredRing {
+    const fn new() -> Self {
+        Self {
+            entries: [DeferredFree { ptr: 0, class: 0 }; DEFERRED_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn contains(&self, ptr: usize) -> bool {
+        (0..self.len).any(|i| self.entries[(self.head + i) % DEFERRED_CAP].ptr == ptr)
+    }
+
+    /// `false` when full (caller falls back, counted) or when `ptr`
+    /// is already queued (double free — caller panics).
+    fn push(&mut self, ptr: usize, class: usize) -> Result<(), DeferredPush> {
+        if self.contains(ptr) {
+            return Err(DeferredPush::DoubleFree);
+        }
+        if self.len == DEFERRED_CAP {
+            return Err(DeferredPush::Full);
+        }
+        let tail = (self.head + self.len) % DEFERRED_CAP;
+        self.entries[tail] = DeferredFree {
+            ptr,
+            class: class as u8,
+        };
+        self.len += 1;
+        Ok(())
+    }
+}
+
+enum DeferredPush {
+    DoubleFree,
+    Full,
+}
+
+static DEFERRED: [IrqSafeSpinLock<DeferredRing>; N_DOMAINS] =
+    [const { IrqSafeSpinLock::new(DeferredRing::new()) }; N_DOMAINS];
+
+/// Drain `domain`'s deferred cross-domain frees onto its central
+/// lists. Runs on the owner's next allocation and before reclaim,
+/// so a queued block becomes reusable/reclaimable without the
+/// freeing domain ever touching the owner page. Returns blocks
+/// drained. Lock order: the ring lock is released before any class
+/// lock is taken (batch copy-out), so enqueue (ring only) and the
+/// central paths (class only) cannot deadlock against it.
+pub fn drain_deferred(domain: DomainId) -> usize {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let mut batch = [DeferredFree { ptr: 0, class: 0 }; DEFERRED_CAP];
+    let n = {
+        let mut ring = DEFERRED[d].lock();
+        let n = ring.len;
+        for (i, slot) in batch.iter_mut().take(n).enumerate() {
+            *slot = ring.entries[(ring.head + i) % DEFERRED_CAP];
+        }
+        ring.head = 0;
+        ring.len = 0;
+        n
+    };
+    for entry in &batch[..n] {
+        // SAFETY: queued exactly once by dealloc_in_domain under
+        // its contract; accounting was settled at enqueue.
+        unsafe {
+            dealloc_direct(
+                NonNull::new_unchecked(entry.ptr as *mut u8),
+                domain,
+                usize::from(entry.class),
+                true,
+            )
+        };
+    }
+    if n > 0 {
+        state(domain)
+            .deferred_drained
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+    n
+}
+
+/// Blocks currently queued for `domain` (stats/sysfs).
+pub fn deferred_pending(domain: DomainId) -> usize {
+    DEFERRED[usize::from(domain.raw()) % N_DOMAINS].lock().len
+}
+
 /// Per-domain accounting and policy. All counters are relaxed atomics:
 /// exact when quiescent, a close snapshot under concurrency — the same
 /// contract as the shared slab's stats.
@@ -183,6 +292,9 @@ struct DomainState {
     allocs: AtomicU64,
     frees: AtomicU64,
     cross_domain_frees: AtomicU64,
+    deferred_queued: AtomicU64,
+    deferred_drained: AtomicU64,
+    deferred_overflow: AtomicU64,
     quota_rejects: AtomicU64,
     reclaim_pages: AtomicU64,
     wants_reclaim: AtomicBool,
@@ -254,6 +366,9 @@ impl DomainState {
             allocs: AtomicU64::new(0),
             frees: AtomicU64::new(0),
             cross_domain_frees: AtomicU64::new(0),
+            deferred_queued: AtomicU64::new(0),
+            deferred_drained: AtomicU64::new(0),
+            deferred_overflow: AtomicU64::new(0),
             quota_rejects: AtomicU64::new(0),
             reclaim_pages: AtomicU64::new(0),
             wants_reclaim: AtomicBool::new(false),
@@ -397,6 +512,11 @@ pub fn alloc_in_domain(layout: Layout, domain: DomainId) -> Result<NonNull<u8>, 
         return Err(SlabError::NoMemory);
     }
     EVER_USED.store(true, Ordering::Relaxed);
+    // Owner-scope drain: cross-domain frees queued against this
+    // domain become central-list blocks before we charge/grow, so
+    // deferred frees relieve quota and footprint pressure instead
+    // of stranding pages until reclaim.
+    let _ = drain_deferred(domain);
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     match class_for(need) {
         Some(c) => alloc_class(domain, c),
@@ -510,6 +630,61 @@ pub fn owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)> {
 /// `ptr` must be a live block from `alloc_in_domain` for this domain/class
 /// (or the dispatcher's equivalent), freed exactly once.
 pub unsafe fn dealloc_in_domain(ptr: NonNull<u8>, domain: DomainId, c: usize) {
+    if narf_lib::assert::current_domain() != domain {
+        // Cross-domain free: queue in frame-owned memory without
+        // touching the owner block (no canary read, no link
+        // write) — the only shape that survives slice-4 keying.
+        // Accounting settles now: the object is dead, so usage
+        // and live count drop at enqueue; footprint drops when
+        // the drained page is reclaimed.
+        let d = usize::from(domain.raw()) % N_DOMAINS;
+        let queued = DEFERRED[d].lock().push(ptr.as_ptr() as usize, c);
+        match queued {
+            Ok(()) => {
+                let st = state(domain);
+                st.live_objects.fetch_sub(1, Ordering::Relaxed);
+                st.frees.fetch_add(1, Ordering::Relaxed);
+                st.cross_domain_frees.fetch_add(1, Ordering::Relaxed);
+                st.deferred_queued.fetch_add(1, Ordering::Relaxed);
+                uncharge_usage(domain, class_size(c));
+                let wm = st.watermark_bytes.load(Ordering::Relaxed);
+                if wm != 0 && st.footprint() > wm {
+                    st.wants_reclaim.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            Err(DeferredPush::DoubleFree) => {
+                panic!(
+                    "domain slab: double free of block {:p} (domain {}, class {} B)",
+                    ptr.as_ptr(),
+                    d,
+                    class_size(c),
+                );
+            }
+            Err(DeferredPush::Full) => {
+                // Ring full: direct push writes into the owner
+                // page from foreign scope. Sound only while
+                // pages are unkeyed; counted so the overflow
+                // rate is visible, and this fallback must
+                // become leak/refuse before slice 4 keys pages.
+                state(domain)
+                    .deferred_overflow
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // SAFETY: same contract as this function.
+    unsafe { dealloc_direct(ptr, domain, c, false) }
+}
+
+/// Push a freed block onto its owner's central list. With
+/// `accounted`, usage/live/frees were already settled at deferred
+/// enqueue and only the list push (plus double-free scan against
+/// the central list) remains.
+///
+/// # Safety
+/// Same contract as [`dealloc_in_domain`].
+unsafe fn dealloc_direct(ptr: NonNull<u8>, domain: DomainId, c: usize, accounted: bool) {
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let class = &DOMAIN_CLASSES[d][c];
     let blk = ptr.cast::<FreeBlock>();
@@ -534,6 +709,9 @@ pub unsafe fn dealloc_in_domain(ptr: NonNull<u8>, domain: DomainId, c: usize) {
     }
     class.central_free.fetch_add(1, Ordering::Relaxed);
     drop(g);
+    if accounted {
+        return;
+    }
     let st = state(domain);
     st.live_objects.fetch_sub(1, Ordering::Relaxed);
     st.frees.fetch_add(1, Ordering::Relaxed);
@@ -682,6 +860,9 @@ pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
 /// on its class locks. Sleepable, lock-free context only — it calls the
 /// buddy.
 pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
+    // Queued cross-domain frees must land on the central lists
+    // first, or their pages look non-empty and never reclaim.
+    let _ = drain_deferred(domain);
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let mut freed = 0usize;
     for c in (0..N_CLASSES).rev() {
@@ -861,6 +1042,13 @@ pub struct DomainSlabStats {
     pub allocs: u64,
     pub frees: u64,
     pub cross_domain_frees: u64,
+    /// Cross-domain frees queued in the frame-owned ring.
+    pub deferred_queued: u64,
+    pub deferred_drained: u64,
+    /// Ring-full direct-write fallbacks (must reach zero /
+    /// become refuse before page keying).
+    pub deferred_overflow: u64,
+    pub deferred_pending: usize,
     pub quota_rejects: u64,
     pub reclaim_pages: u64,
 }
@@ -891,6 +1079,10 @@ pub fn stats(domain: DomainId) -> DomainSlabStats {
         allocs: st.allocs.load(Ordering::Relaxed),
         frees: st.frees.load(Ordering::Relaxed),
         cross_domain_frees: st.cross_domain_frees.load(Ordering::Relaxed),
+        deferred_queued: st.deferred_queued.load(Ordering::Relaxed),
+        deferred_drained: st.deferred_drained.load(Ordering::Relaxed),
+        deferred_overflow: st.deferred_overflow.load(Ordering::Relaxed),
+        deferred_pending: deferred_pending(domain),
         quota_rejects: st.quota_rejects.load(Ordering::Relaxed),
         reclaim_pages: st.reclaim_pages.load(Ordering::Relaxed),
     }
@@ -955,9 +1147,24 @@ fn smoke_domain_slab_segregation_and_cross_free() -> TestResult {
     if after.cross_domain_frees <= before.cross_domain_frees {
         return TestResult::Fail("cross-domain free was not counted");
     }
-    // Reclaim returns the now-empty page(s); footprint must fall.
+    // The cross-domain free queued in the frame-owned ring
+    // without touching the owner page; it is pending, not yet
+    // on the central list.
+    if after.deferred_queued != before.deferred_queued + 1
+        || after.deferred_pending != before.deferred_pending + 1
+        || after.deferred_overflow != before.deferred_overflow
+    {
+        return TestResult::Fail("cross-domain free did not defer through the ring");
+    }
+    // Reclaim drains the ring first, then returns the now-empty
+    // page(s); footprint must fall.
     let freed = reclaim_domain(domain, usize::MAX);
     let drained = stats(domain);
+    if drained.deferred_pending != before.deferred_pending
+        || drained.deferred_drained <= before.deferred_drained
+    {
+        return TestResult::Fail("reclaim did not drain the deferred ring");
+    }
     if freed > 0 && drained.footprint_bytes >= after.footprint_bytes {
         return TestResult::Fail("reclaim did not reduce footprint");
     }
