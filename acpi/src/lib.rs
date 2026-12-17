@@ -7696,10 +7696,11 @@ pub fn __test_parse_ras2_body(body: &[u8]) -> u32 {
 pub const MAX_NHLT_ENDPOINTS: usize = 16;
 
 /// One NHLT endpoint header (Linux `struct nhlt_endpoint`,
-/// `include/sound/intel-nhlt.h`). The specific-config blob after
-/// the 19-byte header (format configs, DMIC geometry) is not
-/// retained yet; DSP selection (#869) reads link/device type and
-/// virtual bus id, topology building will need the blob.
+/// `include/sound/intel-nhlt.h`), plus the specific-config facts
+/// topology building needs first (#4130 slice 1 remainder): the
+/// blob size, the DMIC array geometry when the blob is a mic-array
+/// config, and the format-config count. The blob bytes themselves
+/// (per-format specific configs) are still not retained.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct NhltEndpoint {
     pub link_type: u8,
@@ -7711,6 +7712,18 @@ pub struct NhltEndpoint {
     pub device_type: u8,
     pub direction: u8,
     pub virtual_bus_id: u8,
+    /// `nhlt_specific_cfg.size`: bytes of caps after the size word.
+    pub specific_config_size: u32,
+    /// DMIC array geometry (`NHLT_MIC_ARRAY_*`, 0x0a..=0x0f) when
+    /// the specific config is a mic-array config
+    /// (`config_type == NHLT_CONFIG_TYPE_MIC_ARRAY`); 0 = none or
+    /// not a mic array. Linux `intel_nhlt_get_dmic_geo` reads this.
+    pub dmic_geometry: u8,
+    /// Vendor-defined geometry's mic count
+    /// (`nhlt_vendor_dmic_array_config.nb_mics`); 0 = not stated.
+    pub dmic_nb_mics: u8,
+    /// `nhlt_fmt.formats_count` after the specific config.
+    pub format_count: u8,
 }
 
 struct NhltTables {
@@ -7730,6 +7743,10 @@ impl NhltTables {
             device_type: 0,
             direction: 0,
             virtual_bus_id: 0,
+            specific_config_size: 0,
+            dmic_geometry: 0,
+            dmic_nb_mics: 0,
+            format_count: 0,
         }; MAX_NHLT_ENDPOINTS],
         n_eps: 0,
     };
@@ -7777,6 +7794,41 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
         let device_type = entry[16];
         let direction = entry[17];
         let virtual_bus_id = entry[18];
+        // Specific config (Linux `struct nhlt_specific_cfg`):
+        //   19..23  size (caps byte count)
+        //   23..    caps[size]
+        // then `nhlt_fmt.formats_count` (1 byte). Every read is
+        // bounds-checked against the endpoint length; a truncated
+        // or oversized blob yields zeroes, never a guess.
+        let mut specific_config_size = 0u32;
+        let mut dmic_geometry = 0u8;
+        let mut dmic_nb_mics = 0u8;
+        let mut format_count = 0u8;
+        if entry.len() >= 23 {
+            specific_config_size = u32::from_le_bytes([entry[19], entry[20], entry[21], entry[22]]);
+            let caps_start = 23usize;
+            let caps_end = caps_start.saturating_add(specific_config_size as usize);
+            if caps_end <= entry.len() {
+                let caps = &entry[caps_start..caps_end];
+                // nhlt_dmic_array_config: device_config
+                // {virtual_slot, config_type}, array_type.
+                // config_type 1 = NHLT_CONFIG_TYPE_MIC_ARRAY.
+                if caps.len() >= 3 && caps[1] == 1 {
+                    dmic_geometry = caps[2];
+                    // Vendor-defined geometry (0x0f) carries nb_mics.
+                    if dmic_geometry == 0x0f && caps.len() >= 4 {
+                        dmic_nb_mics = caps[3];
+                    }
+                }
+                if caps_end < entry.len() {
+                    format_count = entry[caps_end];
+                }
+            } else {
+                // Declared blob runs past the endpoint: retain
+                // nothing from it.
+                specific_config_size = 0;
+            }
+        }
         if tables.n_eps < MAX_NHLT_ENDPOINTS {
             let i = tables.n_eps;
             tables.eps[i] = NhltEndpoint {
@@ -7789,6 +7841,10 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
                 device_type,
                 direction,
                 virtual_bus_id,
+                specific_config_size,
+                dmic_geometry,
+                dmic_nb_mics,
+                format_count,
             };
             tables.n_eps = i + 1;
             count += 1;
