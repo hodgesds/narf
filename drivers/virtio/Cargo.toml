@@ -36,6 +36,7 @@ narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-drivers-virtio-blk = { path = "blk" }
 narf-drivers-i2c = { path = "../i2c" }
+narf-drivers-gpio = { path = "../gpio" }
 async-trait       = "0.1"
 narf-console      = { path = "../../console" }
 zeroize           = { version = "1", default-features = false, features = ["alloc"] }

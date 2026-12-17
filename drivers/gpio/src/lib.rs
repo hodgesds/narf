@@ -80,6 +80,9 @@ pub enum GpioError {
     AlreadyRegistered,
     /// Hardware register read returned an impossible value.
     BadHardware,
+    /// The controller cannot do this at all (e.g. no interrupt
+    /// support on the device, direction not programmable).
+    Unsupported,
 }
 
 /// One GPIO controller. Methods take `&self` because each controller
@@ -101,6 +104,14 @@ pub trait GpioController: Send + Sync + core::fmt::Debug {
     /// Drive `pin` to `value`. Returns `WrongDirection` if the pin
     /// is currently configured as input.
     fn set_pin(&self, pin: u16, value: bool) -> Result<(), GpioError>;
+
+    /// Programme `pin`'s direction explicitly (Linux
+    /// `direction_input` / `direction_output`). Controllers whose
+    /// direction is fixed by firmware/ACPI keep the default refusal;
+    /// virtio-gpio overrides it with the wire request.
+    fn set_direction(&self, _pin: u16, _direction: GpioDirection) -> Result<(), GpioError> {
+        Err(GpioError::Unsupported)
+    }
 
     /// Configure `pin` as an interrupt input with the given pull
     /// configuration + trigger / polarity, then install `handler`.
