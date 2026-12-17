@@ -993,7 +993,12 @@ notifying ordinary observers once and selecting at most one exclusive waiter
 per ready direction.
 On connected AF_UNIX streams, poll and epoll expose receive shutdown as
 readable EOF and `EPOLLRDHUP` when requested. `EPOLLHUP` requires both
-directions to be closed. A peer's `SHUT_RD` leaves a read-only watcher quiet
+directions to be closed. An unconnected, merely bound, or stopped-listening
+stream socket is in TCP_CLOSE and polls `EPOLLHUP|EPOLLOUT`; shutting down a
+listener wakes waiters already armed on it with that terminal level. A Unix
+listener instead stays listening across `shutdown()`: a receive shutdown
+polls `EPOLLIN|EPOLLRDNORM|EPOLLRDHUP` (plus `EPOLLHUP` once both directions
+shut), refuses new connects, and keeps queued connections acceptable. A peer's `SHUT_RD` leaves a read-only watcher quiet
 until input, receive shutdown, or a pending error arrives. NARF also wakes
 a writer on a full, closed send ring with `POLLOUT` so it can observe
 `EPIPE`. Final close with unread data preserves the one-shot reset.

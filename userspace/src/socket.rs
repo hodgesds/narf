@@ -476,6 +476,13 @@ pub const SHUT_RD: u32 = 0;
 pub const SHUT_WR: u32 = 1;
 pub const SHUT_RDWR: u32 = 2;
 
+/// `sk_shutdown` bits (Linux `include/net/sock.h`): `shutdown(SHUT_RD)`
+/// sets `RCV_SHUTDOWN`, `SHUT_WR` sets `SEND_SHUTDOWN`, `SHUT_RDWR` both
+/// (`(how + 1) & SHUTDOWN_MASK`).
+const RCV_SHUTDOWN: u32 = 0b01;
+const SEND_SHUTDOWN: u32 = 0b10;
+const SHUTDOWN_MASK: u32 = RCV_SHUTDOWN | SEND_SHUTDOWN;
+
 /// `ioctl(fd, SIOCINQ, &int)` — bytes immediately readable. On Linux the
 /// value is shared with `FIONREAD`/`TIOCINQ` (0x541B). For a datagram
 /// socket it reports the size of the *next* pending datagram (0 when the
@@ -1512,6 +1519,12 @@ enum SocketState {
         /// haven't yet been picked up by `accept()`. The other
         /// half of each pair is given to the connecter.
         pending: VecDeque<Arc<SocketFile>>,
+        /// `sk_shutdown` bits (`RCV_SHUTDOWN`/`SEND_SHUTDOWN`) recorded by
+        /// `shutdown()` on the listener. Linux keeps the socket in
+        /// TCP_LISTEN: a receive shutdown refuses new connects and polls
+        /// `IN|RDNORM|RDHUP` (plus `HUP` once both directions shut), but
+        /// connections already queued stay acceptable.
+        shutdown: u32,
     },
     /// AF_UNIX listening socket whose last descriptor closed:
     /// `unregister()` removed its name from the registry and retired
@@ -4023,6 +4036,11 @@ impl SocketFile {
                 SocketState::InetListener { listening, .. }
                 | SocketState::Inet6Listener { listening, .. } => {
                     *listening = false;
+                    // Terminal level for any waiter still armed on the
+                    // accept cell (see `inet_stop_listening_locked`).
+                    let bits = narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP;
+                    self.set_listener_readiness_mask(bits);
+                    self.listener_readiness.notify(bits);
                 }
                 _ => {}
             }
@@ -4044,6 +4062,11 @@ impl SocketFile {
         let is_listener = matches!(&*self.state.lock(), SocketState::UnixListener { .. });
         if is_listener {
             *self.state.lock() = SocketState::UnixListenerClosed;
+            // Wake any waiter still armed on the accept cell with the
+            // terminal hangup; the closed state itself polls 0 because
+            // no fd remains to poll it through.
+            self.set_listener_readiness_mask(narf_filesystem::POLL_HUP);
+            self.listener_readiness.notify(narf_filesystem::POLL_HUP);
         }
     }
 }
@@ -4922,6 +4945,7 @@ impl FileOps for SocketFile {
             | SocketState::InetRaw { .. }
             | SocketState::Alg(_) => D::Dgram,
             SocketState::UnixListener { .. }
+            | SocketState::UnixListenerClosed
             | SocketState::InetListener { .. }
             | SocketState::Inet6Listener { .. } => D::Listener,
             SocketState::NetlinkUevent { .. } => D::Uevent,
@@ -5005,9 +5029,11 @@ impl SocketFile {
         let want_in = interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM) != 0;
         let want_out = interest & (narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM) != 0;
         // An interest naming neither direction can still be a real wait on a
-        // connected stream: EPOLLRDHUP alone, or the EPOLLERR/EPOLLHUP epoll
-        // always adds. Those states arm their cells below; everything else
-        // has nothing durable to wait for and keeps the rescan path.
+        // connected stream or a listener: EPOLLRDHUP alone, or the
+        // EPOLLERR/EPOLLHUP epoll always adds (a listener shutdown is the
+        // terminal event such a waiter is parked for). Those states arm
+        // their cells below; everything else has nothing durable to wait
+        // for and keeps the rescan path.
         if !want_in
             && !want_out
             && !matches!(
@@ -5017,6 +5043,9 @@ impl SocketFile {
                     | SocketState::Inet6Connected { .. }
                     | SocketState::InetWired { .. }
                     | SocketState::Inet6Wired { .. }
+                    | SocketState::UnixListener { .. }
+                    | SocketState::InetListener { .. }
+                    | SocketState::Inet6Listener { .. }
             )
         {
             return None;
@@ -5226,20 +5255,37 @@ impl SocketFile {
                 }
                 Some(ready)
             }
-            // Listener: only ever POLL_IN-ready (a pending connection to accept).
-            // A POLL_OUT-only interest has nothing durable to wait for.
+            // Listener: POLL_IN for a pending connection, plus the terminal
+            // bits a bound/stopped/shut-down listener reports (HUP|OUT for
+            // TCP_CLOSE, IN|RDNORM|RDHUP for a Unix receive shutdown). Arm
+            // ERR/HUP/RDHUP alongside the directions so an epoll parked on
+            // the listener wakes when another fd shuts it down, instead of
+            // only ever rescanning. Publish the waiter first, then sample
+            // and reconcile under the state lock: the connect enqueue and
+            // the shutdown/stop transitions publish the cell under that
+            // same lock, so no terminal edge can slip between the sample
+            // and the reconcile.
             Arm::Listener => {
-                if want_in {
-                    let ready = arm_one(&self.listener_readiness, narf_filesystem::POLL_IN);
-                    if ready != 0 {
-                        if let Some(id) = one_shot_id {
-                            self.listener_readiness.disarm(id);
-                        }
+                // ERR/HUP are always waited for, as epoll does: a blocking
+                // accept parked with a bare POLL_IN interest must still
+                // wake when the listener is shut down under it.
+                let interested = (interest & Self::LISTENER_POLL_MASK)
+                    | narf_filesystem::POLL_ERR
+                    | narf_filesystem::POLL_HUP;
+                let armed = arm_one(&self.listener_readiness, interested);
+                let bits = {
+                    let state = self.state.lock();
+                    let bits = self.listener_poll_bits(&state).unwrap_or(0);
+                    self.set_listener_readiness_mask(bits);
+                    bits
+                };
+                let ready = armed | (bits & interested);
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        self.listener_readiness.disarm(id);
                     }
-                    Some(ready)
-                } else {
-                    None
                 }
+                Some(ready)
             }
             // uevent monitor: only POLL_IN-ready (a queued event). poll_readiness
             // reconciled the cell against subscribed && reader.has_pending, and
@@ -5351,6 +5397,93 @@ impl SocketFile {
         );
     }
 
+    /// Every bit a listener (or bound/stopped stream socket) can report.
+    const LISTENER_POLL_MASK: u32 = narf_filesystem::POLL_IN
+        | narf_filesystem::POLL_OUT
+        | narf_filesystem::POLL_ERR
+        | narf_filesystem::POLL_HUP
+        | narf_filesystem::POLL_RDNORM
+        | crate::epoll::EPOLLRDHUP;
+
+    /// Reconcile the listener cell to exactly `bits`. Callers hold the
+    /// state lock (see the arm path), so a racing connect/shutdown that
+    /// publishes under that lock cannot be overwritten by a stale level.
+    #[inline]
+    fn set_listener_readiness_mask(&self, bits: u32) {
+        self.listener_readiness
+            .set(bits, Self::LISTENER_POLL_MASK & !bits);
+    }
+
+    /// Poll bits for a socket with no association yet. Linux
+    /// `tcp_poll`/`unix_poll` report `EPOLLHUP|EPOLLOUT` for a
+    /// stream/seqpacket socket in TCP_CLOSE — fresh or merely bound — so
+    /// poll/epoll on an unconnected socket returns at once instead of
+    /// parking forever; a fresh Unix datagram socket is simply writable
+    /// (`unix_dgram_poll`). EPOLLWRNORM beside EPOLLOUT is #4124's slice.
+    fn unconnected_poll_bits(&self) -> u32 {
+        match (self.domain, self.kind) {
+            (AF_INET | AF_INET6, SOCK_STREAM) | (AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET) => {
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP
+            }
+            (AF_UNIX, SOCK_DGRAM) => narf_filesystem::POLL_OUT,
+            _ => 0,
+        }
+    }
+
+    /// Poll bits for the listener states, or `None` for any other state.
+    /// A listening socket is `POLL_IN` while a connection waits to be
+    /// accepted (loopback/unix `pending`, or the kernel-stack accept
+    /// queue for a wired listen — without that check an epoll-driven
+    /// server never sees an incoming off-box connection). A bound or
+    /// stopped TCP socket is back in TCP_CLOSE: `HUP|OUT`. A Unix
+    /// listener keeps TCP_LISTEN across `shutdown()`: a receive shutdown
+    /// adds `IN|RDNORM|RDHUP`, and `HUP` once both directions shut.
+    fn listener_poll_bits(&self, state: &SocketState) -> Option<u32> {
+        match state {
+            SocketState::InetListener {
+                pending,
+                listen_id,
+                listening,
+                ..
+            }
+            | SocketState::Inet6Listener {
+                pending,
+                listen_id,
+                listening,
+                ..
+            } => Some(if !listening {
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP
+            } else if !pending.is_empty()
+                || listen_id
+                    .map(narf_net::tcp_stack::listen_has_pending)
+                    .unwrap_or(false)
+            {
+                narf_filesystem::POLL_IN
+            } else {
+                0
+            }),
+            SocketState::UnixListener {
+                pending, shutdown, ..
+            } => {
+                let mut bits = if pending.is_empty() {
+                    0
+                } else {
+                    narf_filesystem::POLL_IN
+                };
+                if shutdown & RCV_SHUTDOWN != 0 {
+                    bits |= narf_filesystem::POLL_IN
+                        | narf_filesystem::POLL_RDNORM
+                        | crate::epoll::EPOLLRDHUP;
+                }
+                if *shutdown == SHUTDOWN_MASK {
+                    bits |= narf_filesystem::POLL_HUP;
+                }
+                Some(bits)
+            }
+            _ => None,
+        }
+    }
+
     /// Per-state readiness bits (with durable-cell reconcile side-effects),
     /// factored out so `poll_readiness` computes the mask under a single `state`
     /// lock.
@@ -5375,55 +5508,25 @@ impl SocketFile {
             {
                 self.inet_dgram_poll_bits(false)
             }
-            SocketState::Fresh | SocketState::UnixBound { .. } => 0,
+            // Fresh or merely bound: TCP_CLOSE, which `tcp_poll`/
+            // `unix_poll` report as HUP|OUT (see `unconnected_poll_bits`)
+            // rather than never-ready.
+            SocketState::Fresh | SocketState::UnixBound { .. } => self.unconnected_poll_bits(),
             // A listener whose last descriptor closed is never ready:
             // its queue is gone and no fd can accept from it (#1103).
             SocketState::UnixListenerClosed => 0,
-            // An AF_INET listener is accept-ready (POLL_IN) when its
-            // loopback `pending` queue OR — for a wired (off-box) listen
-            // — the kernel-stack accept-queue has a completed connection.
-            // Without the kernel-queue check, an epoll-driven server like
-            // redis never sees an incoming off-box connection.
-            SocketState::InetListener {
-                pending, listen_id, ..
-            } => {
-                let ready = !pending.is_empty()
-                    || listen_id
-                        .map(narf_net::tcp_stack::listen_has_pending)
-                        .unwrap_or(false);
-                // Reconcile the durable accept cell against this level so it
-                // clears once accept drains the queue (else a re-arm spuriously
-                // returns Ready and a timed poll spins). The connect enqueue set
-                // the rising POLL_IN edge that fired the parked acceptor.
-                self.set_listener_readiness(ready);
-                if ready {
-                    narf_filesystem::POLL_IN
-                } else {
-                    0
-                }
-            }
-            SocketState::Inet6Listener {
-                pending, listen_id, ..
-            } => {
-                let ready = !pending.is_empty()
-                    || listen_id
-                        .map(narf_net::tcp_stack::listen_has_pending)
-                        .unwrap_or(false);
-                self.set_listener_readiness(ready);
-                if ready {
-                    narf_filesystem::POLL_IN
-                } else {
-                    0
-                }
-            }
-            SocketState::UnixListener { pending, .. } => {
-                let ready = !pending.is_empty();
-                self.set_listener_readiness(ready);
-                if ready {
-                    narf_filesystem::POLL_IN
-                } else {
-                    0
-                }
+            SocketState::InetListener { .. }
+            | SocketState::Inet6Listener { .. }
+            | SocketState::UnixListener { .. } => {
+                let bits = self.listener_poll_bits(state).unwrap_or(0);
+                // Reconcile the durable accept cell against this level so
+                // it clears once accept drains the queue (else a re-arm
+                // spuriously returns Ready and a timed poll spins) and so
+                // a stopped listener's terminal HUP|OUT replaces the
+                // accept-ready level. The connect enqueue / shutdown set
+                // the rising edge that fired the parked waiter.
+                self.set_listener_readiness_mask(bits);
+                bits
             }
             SocketState::UnixConnected { rx, tx, .. }
             | SocketState::InetConnected { rx, tx, .. }
@@ -10375,7 +10478,11 @@ impl SocketFile {
                 *state = SocketState::UnixListener {
                     addr: addr.clone(),
                     pending: VecDeque::new(),
+                    shutdown: 0,
                 };
+                // A fresh listener is not ready; drop any level a prior
+                // state left on the accept cell.
+                self.set_listener_readiness_mask(0);
                 #[cfg(feature = "unix-latency-trace")]
                 self.listen_owner_tid
                     .store(narf_scheduler::current_task_id().raw(), Ordering::Relaxed);
@@ -10601,7 +10708,20 @@ impl SocketFile {
                 *server_end.peer_unix_addr.lock() = local_addr.clone();
                 {
                     let mut lst = listener.state.lock();
-                    if let SocketState::UnixListener { pending, addr } = &mut *lst {
+                    // A listener whose receive side was shut down refuses
+                    // new connects (`unix_stream_connect` on a
+                    // RCV_SHUTDOWN listener is ECONNREFUSED), while
+                    // connections queued before the shutdown stay
+                    // acceptable.
+                    if let SocketState::UnixListener {
+                        pending,
+                        addr,
+                        shutdown,
+                    } = &mut *lst
+                    {
+                        if *shutdown & RCV_SHUTDOWN != 0 {
+                            return SocketOpResult::Err(SockError::ConnectionRefused);
+                        }
                         if let SocketState::UnixConnected { local_addr, .. } =
                             &mut *server_end.state.lock()
                         {
@@ -10757,14 +10877,37 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                let state = self.state.lock();
-                match &*state {
+                let mut state = self.state.lock();
+                match &mut *state {
                     SocketState::UnixConnected { tx, rx, .. } => {
                         let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
                         RingBuf::shutdown_unix(&rx, &tx, how);
                         // Explicit shutdown must wake an infinite-timeout
                         // poll/epoll waiter just like final descriptor close.
+                        narf_net::readiness::notify(0);
+                        SocketOpResult::Ok(0)
+                    }
+                    // A listening socket records the shutdown bits and
+                    // stays in TCP_LISTEN: a receive shutdown refuses new
+                    // connects and polls IN|RDNORM|RDHUP (HUP once both
+                    // directions shut), queued connections stay
+                    // acceptable, and a write shutdown alone changes
+                    // nothing observable. Publish and fire the new level
+                    // under the state lock so a waiter armed on the
+                    // listener wakes with the terminal bits.
+                    SocketState::UnixListener { shutdown, .. } => {
+                        *shutdown |= match how {
+                            SHUT_RD => RCV_SHUTDOWN,
+                            SHUT_WR => SEND_SHUTDOWN,
+                            _ => SHUTDOWN_MASK,
+                        };
+                        let bits = self.listener_poll_bits(&state).unwrap_or(0);
+                        self.set_listener_readiness_mask(bits);
+                        if bits != 0 {
+                            self.listener_readiness.notify(bits);
+                        }
+                        drop(state);
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -10856,12 +10999,19 @@ impl SocketFile {
                         addr,
                         port,
                         backlog: b,
+                        pending,
                         listen_id,
                         listening,
-                        ..
                     } => {
                         *b = backlog;
                         *listening = true;
+                        // Leaving TCP_CLOSE: drop the bound/stopped
+                        // terminal HUP|OUT level from the accept cell.
+                        self.set_listener_readiness_mask(if pending.is_empty() {
+                            0
+                        } else {
+                            narf_filesystem::POLL_IN
+                        });
                         let addr = *addr;
                         let port = *port;
                         // Non-loopback (0.0.0.0 / wired IP) binds also open a
@@ -11506,6 +11656,19 @@ impl SocketFile {
                 }
             }
             _ => {}
+        }
+        // Back in TCP_CLOSE: publish the terminal HUP|OUT level and fire
+        // it, so an epoll/poll waiter armed on the listener before the
+        // shutdown/disconnect wakes with the hangup instead of parking
+        // on a listener that will never accept again. Caller holds the
+        // state lock, as the arm path's reconcile expects.
+        if matches!(
+            state,
+            SocketState::InetListener { .. } | SocketState::Inet6Listener { .. }
+        ) {
+            let bits = narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP;
+            self.set_listener_readiness_mask(bits);
+            self.listener_readiness.notify(bits);
         }
     }
 
@@ -12245,13 +12408,20 @@ impl SocketFile {
                     addr,
                     port,
                     backlog: b,
+                    pending,
                     listen_id,
                     listening,
-                    ..
                 } = &mut *state
                 {
                     *b = backlog;
                     *listening = true;
+                    // Leaving TCP_CLOSE: drop the bound/stopped terminal
+                    // HUP|OUT level from the accept cell.
+                    self.set_listener_readiness_mask(if pending.is_empty() {
+                        0
+                    } else {
+                        narf_filesystem::POLL_IN
+                    });
                     if listen_id.is_none() {
                         if let Ok(id) = narf_net::tcp_stack::listen6_in(
                             self.net_ns_id(),
@@ -14243,7 +14413,7 @@ pub fn unix_listener_stall_sweep() {
         // time (abstract addresses), which is precisely the systemd/KDE
         // shape this sweep is aimed at.
         let (npend, addr) = match l.state.try_lock().as_deref() {
-            Some(SocketState::UnixListener { pending, addr }) => (
+            Some(SocketState::UnixListener { pending, addr, .. }) => (
                 pending.len(),
                 match addr {
                     UnixAddr::Path(p) => p.clone(),
@@ -15749,6 +15919,165 @@ kernel_test_in!(
     smoke_stream_wrnorm_only_interest_is_ready
 );
 
+/// An unconnected or stopped stream socket is in TCP_CLOSE, which
+/// `tcp_poll`/`unix_poll` report as HUP|OUT — never never-ready, or an
+/// epoll armed before `connect()` (or on a listener another fd then
+/// shuts down) parks forever. A Unix listener shutdown is the mirror
+/// image: it stays listening, polls IN|RDNORM|RDHUP, refuses new
+/// connects, and keeps queued connections acceptable.
+fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
+
+    // Fresh sockets: stream/seqpacket HUP|OUT, Unix datagram OUT.
+    for (domain, kind, want) in [
+        (AF_INET, SOCK_STREAM, POLL_OUT | POLL_HUP),
+        (AF_INET6, SOCK_STREAM, POLL_OUT | POLL_HUP),
+        (AF_UNIX, SOCK_STREAM, POLL_OUT | POLL_HUP),
+        (AF_UNIX, SOCK_SEQPACKET, POLL_OUT | POLL_HUP),
+        (AF_UNIX, SOCK_DGRAM, POLL_OUT),
+    ] {
+        if SocketFile::new(domain, kind).poll_readiness() != want {
+            return TestResult::Fail("fresh socket did not report its TCP_CLOSE poll mask");
+        }
+    }
+
+    // Bound-but-not-listening TCP: HUP|OUT, and an IN interest (epoll
+    // adds ERR|HUP) arms ready with the hangup instead of parking.
+    let bound = SocketFile::new(AF_INET, SOCK_STREAM);
+    *bound.state.lock() = SocketState::InetListener {
+        addr: 0x7f00_0001,
+        port: 41_220,
+        backlog: 0,
+        pending: VecDeque::new(),
+        listen_id: None,
+        listening: false,
+    };
+    if bound.poll_readiness() != POLL_OUT | POLL_HUP {
+        return TestResult::Fail("bound TCP socket did not poll HUP|OUT");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if bound.arm_readiness_persistent(9, POLL_IN | POLL_ERR | POLL_HUP, &counting_waker(&wakes))
+        != Some(POLL_HUP)
+    {
+        return TestResult::Fail("bound TCP socket did not arm ready with HUP");
+    }
+    bound.disarm_readiness(9);
+
+    // A listener armed before shutdown wakes with the terminal level.
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    *listener.state.lock() = SocketState::InetListener {
+        addr: 0x7f00_0001,
+        port: 41_221,
+        backlog: 5,
+        pending: VecDeque::new(),
+        listen_id: None,
+        listening: true,
+    };
+    if listener.poll_readiness() != 0
+        || listener.arm_readiness_persistent(
+            10,
+            POLL_IN | POLL_ERR | POLL_HUP,
+            &counting_waker(&wakes),
+        ) != Some(0)
+    {
+        return TestResult::Fail("idle listener was not pending before shutdown");
+    }
+    if !matches!(
+        listener.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("listener shutdown(SHUT_RD) failed");
+    }
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("stopped listener did not wake its armed waiter");
+    }
+    if listener.poll_readiness() != POLL_OUT | POLL_HUP
+        || !matches!(
+            listener.dispatch_op(SocketOp::Accept),
+            SocketOpResult::Err(SockError::InvalidArg)
+        )
+    {
+        return TestResult::Fail("stopped listener must poll HUP|OUT and refuse accept");
+    }
+    listener.disarm_readiness(10);
+
+    // Unix listener: shutdown keeps it listening for queued connections.
+    let addr = || SockAddr {
+        family: AF_UNIX,
+        body: b"\0poll-hup-4122".to_vec(),
+    };
+    let server = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    if !matches!(
+        server.dispatch_op(SocketOp::Bind { addr: addr() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        server.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("unix listener setup failed");
+    }
+    let queued = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    if !matches!(
+        queued.dispatch_op(SocketOp::Connect { addr: addr() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("unix connect before shutdown failed");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if server.arm_readiness_persistent(
+        11,
+        crate::epoll::EPOLLRDHUP | POLL_ERR | POLL_HUP,
+        &counting_waker(&wakes),
+    ) != Some(0)
+    {
+        return TestResult::Fail("RDHUP-only arm on a live unix listener was not pending");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("unix listener shutdown(SHUT_RD) failed");
+    }
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("unix listener shutdown did not wake its RDHUP waiter");
+    }
+    if server.poll_readiness() != POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP {
+        return TestResult::Fail("unix listener shutdown must poll IN|RDNORM|RDHUP");
+    }
+    let late = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    if !matches!(
+        late.dispatch_op(SocketOp::Connect { addr: addr() }),
+        SocketOpResult::Err(SockError::ConnectionRefused)
+    ) {
+        return TestResult::Fail("connect to a receive-shut unix listener was not refused");
+    }
+    let SocketOpResult::Accepted { socket: child, .. } = server.dispatch_op(SocketOp::Accept)
+    else {
+        return TestResult::Fail("connection queued before shutdown was not acceptable");
+    };
+    if server.poll_readiness() != POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP {
+        return TestResult::Fail("draining the queue cleared the shutdown level");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Shutdown { how: SHUT_WR }),
+        SocketOpResult::Ok(0)
+    ) || server.poll_readiness() != POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP | POLL_HUP
+    {
+        return TestResult::Fail("shutting both directions did not add HUP");
+    }
+    server.disarm_readiness(11);
+    child.unregister();
+    queued.unregister();
+    late.unregister();
+    server.unregister();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unconnected_and_stopped_sockets_report_hup
+);
+
 /// A blocked stream reader waits with its own entry on the ring. The write
 /// that wakes it takes the entry off, so a later write wakes the next sleeper
 /// and never the reader that is already runnable; with no sleeper left the
@@ -16159,6 +16488,7 @@ fn smoke_listener_accept_draining_queue_clears_durable_readiness() -> TestResult
     *listener.state.lock() = SocketState::UnixListener {
         addr: UnixAddr::Abstract(b"accept-readiness".to_vec()),
         pending,
+        shutdown: 0,
     };
     listener.set_listener_readiness(true);
 
