@@ -72,7 +72,7 @@ use crate::sysfs::{
 use crate::uevent::UeventAction;
 use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
-    POLL_OUT, POLL_RDNORM,
+    POLL_OUT, POLL_RDNORM, POLL_WRNORM,
 };
 
 /// The hidraw character major. Linux takes a dynamic one
@@ -86,9 +86,6 @@ pub const HIDRAW_MAX_DEVICES: usize = 64;
 /// ring. One slot always stays empty (`new_head == tail` is full), so an
 /// open holds at most 63 reports.
 pub const HIDRAW_BUFFER_SIZE: usize = 64;
-
-/// `EPOLLWRNORM` (`include/uapi/linux/eventpoll.h`).
-const POLL_WRNORM: u32 = 0x0100;
 
 // ── ioctls (`include/uapi/linux/hidraw.h`) ─────────────────────────────
 

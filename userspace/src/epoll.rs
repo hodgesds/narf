@@ -32,6 +32,10 @@ pub const EPOLLIN: u32 = 0x00000001;
 pub const EPOLLPRI: u32 = 0x00000002;
 /// Data can be written without blocking.
 pub const EPOLLOUT: u32 = 0x00000004;
+/// Normal data readable (`POLLRDNORM`).
+pub const EPOLLRDNORM: u32 = 0x00000040;
+/// Normal data writable (`POLLWRNORM`).
+pub const EPOLLWRNORM: u32 = 0x00000100;
 /// Stream peer half-closed (read half).
 pub const EPOLLRDHUP: u32 = 0x00002000;
 /// Error condition.
