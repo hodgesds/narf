@@ -8032,13 +8032,28 @@ fn get_file_caps(
 /// executed: its own xattr store, then the path-keyed side table that
 /// `setxattr` falls back to for a node without one. `None` is
 /// `-ENODATA` / `-EOPNOTSUPP` ("no data, that's ok").
+///
+/// The side table is consulted not only when the file has no xattr store
+/// (`Unsupported`) but also when a real store answers `NotFound` /
+/// `NoData`: the value may have been side-tabled while the path named a
+/// node without a store — a lower layer of an overlay, say — and an
+/// overlay copy-up then puts a store-backed upper file at the same path
+/// whose store has never heard of it. Linux overlayfs honours the lower
+/// `security.capability` and copy-up preserves it, so answering "no caps"
+/// here silently stripped the grant on copy-up. Only a side-table miss
+/// after that is `-ENODATA`.
 fn exec_file_caps_xattr(
     file: &dyn narf_filesystem::FileOps,
     mount_path: &str,
 ) -> Result<Option<alloc::vec::Vec<u8>>, i64> {
     match poll_blocking(file.get_xattr(XATTR_NAME_CAPS)) {
         Some(Ok(value)) => return Ok(Some(value)),
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
+        Some(Err(
+            narf_filesystem::FsError::Unsupported
+            | narf_filesystem::FsError::NotFound
+            | narf_filesystem::FsError::NoData,
+        ))
+        | None => {}
         Some(Err(error)) => {
             return match xattr_errno(error) {
                 Some(XE_NODATA | XE_OPNOTSUPP) | None => Ok(None),
@@ -8046,11 +8061,7 @@ fn exec_file_caps_xattr(
             };
         }
     }
-    let key = (
-        alloc::string::String::from(mount_path),
-        alloc::string::String::from(XATTR_NAME_CAPS),
-    );
-    Ok(XATTR_TABLE.lock().as_ref().and_then(|m| m.get(&key).cloned()))
+    Ok(xattr_side_get(mount_path, XATTR_NAME_CAPS))
 }
 
 /// `security/commoncap.c::rootid_owns_currentns`: the capability root id
@@ -8555,6 +8566,28 @@ fn cap_ndata(version: u32) -> Option<usize> {
 // Extended attributes, stored in a side table keyed by (resolved path,
 // attribute name). NARF's in-memory FSes have no on-disk xattr store,
 // so this gives a faithful round-trip without touching the inodes.
+//
+// The table is a fallback store, not a second authority: an entry is
+// created only when `setxattr` finds no real store (`Unsupported`, or no
+// xattr target at all), and the read paths consult it when the real
+// store is absent OR answers `NotFound` / `NoData` — the path may have
+// gained a store since the entry was written (overlay copy-up onto a
+// store-backed upper), and the entry is still the attribute's value.
+// That fallback is only sound while the write paths keep the two stores
+// coherent, so `xattr_set_core` / `xattr_remove_core` clear the side
+// entry whenever the real store accepts a set/remove, and a remove the
+// real store answers `NotFound` / `NoData` removes the side entry
+// instead: a deleted or replaced value must never resurrect through the
+// fallback.
+//
+// LINUX-GAP: entries are keyed by path, not inode, and nothing purges
+// them on unlink/rename. Unlinking a side-tabled file and recreating a
+// different file at the same path inherits the old entries (for
+// `security.capability`, the old grant), and a rename leaves entries
+// behind at the old path. That predates the `NotFound` fallback — it
+// already applied to every store-less filesystem — and fixing it wants
+// an inode-keyed store or purge hooks in the unlink/rename paths, which
+// is its own change.
 
 /// `(path, name) -> value` extended-attribute store.
 #[allow(clippy::type_complexity)]
@@ -8566,6 +8599,69 @@ static XATTR_TABLE: narf_lib::sync::IrqSafeSpinLock<
         >,
     >,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// The side-table value for `(path, name)`, if one was ever stored.
+fn xattr_side_get(path: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
+    let key = (
+        alloc::string::String::from(path),
+        alloc::string::String::from(name),
+    );
+    XATTR_TABLE.lock().as_ref().and_then(|m| m.get(&key).cloned())
+}
+
+/// Whether the side table holds `(path, name)` — the attribute exists
+/// for `XATTR_CREATE` / `XATTR_REPLACE` purposes even when the file's
+/// own store has never heard of it.
+fn xattr_side_contains(path: &str, name: &str) -> bool {
+    let key = (
+        alloc::string::String::from(path),
+        alloc::string::String::from(name),
+    );
+    XATTR_TABLE
+        .lock()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&key))
+}
+
+/// Drop the side-table entry for `(path, name)`; `true` if one existed.
+fn xattr_side_remove(path: &str, name: &str) -> bool {
+    let key = (
+        alloc::string::String::from(path),
+        alloc::string::String::from(name),
+    );
+    XATTR_TABLE
+        .lock()
+        .as_mut()
+        .is_some_and(|m| m.remove(&key).is_some())
+}
+
+/// The attribute names the side table holds for `path`.
+fn xattr_side_names(path: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let g = XATTR_TABLE.lock();
+    match g.as_ref() {
+        Some(m) => m
+            .keys()
+            .filter(|(p, _)| p == path)
+            .map(|(_, n)| n.clone())
+            .collect(),
+        None => alloc::vec::Vec::new(),
+    }
+}
+
+/// Seed a side-table entry directly. Staging the overlay copy-up state
+/// — a value side-tabled while the path had no xattr store, read back
+/// after a store-backed file took the path over — otherwise needs two
+/// filesystems and a copy-up; the entry itself is the state under test.
+#[doc(hidden)]
+pub fn __test_xattr_side_seed(path: &str, name: &str, value: &[u8]) {
+    let key = (
+        alloc::string::String::from(path),
+        alloc::string::String::from(name),
+    );
+    let mut g = XATTR_TABLE.lock();
+    g.get_or_insert_with(alloc::collections::BTreeMap::new)
+        .insert(key, alloc::vec::Vec::from(value));
+}
 
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
@@ -9340,6 +9436,14 @@ fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    // `XATTR_CREATE` against a side-tabled value: the attribute exists
+    // (the read paths fall back to the side table), so this is EEXIST
+    // even when the file's own store has never heard of it and would
+    // happily accept the create.
+    if flags & XATTR_CREATE != 0 && xattr_side_contains(&path, &name) {
+        ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
+        return;
+    }
     let stored = match target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.set_xattr(&name, &value, flags as u32)),
@@ -9347,9 +9451,19 @@ fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn
     };
     match stored {
         Some(Ok(())) => {
+            // The real store is authoritative now; a side entry left
+            // behind would resurrect through the read fallback the
+            // moment the real value is removed.
+            xattr_side_remove(&path, &name);
             ctx.set_return(SyscallReturn::ok(0));
             return;
         }
+        // `XATTR_REPLACE` of a side-tabled value the real store does
+        // not hold: the attribute exists, so the replace lands in the
+        // side table below instead of failing ENODATA.
+        Some(Err(
+            narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData,
+        )) if flags & XATTR_REPLACE != 0 && xattr_side_contains(&path, &name) => {}
         // `Unsupported` is ambiguous and the two readings need different
         // answers. For an ORDINARY xattr it means "this filesystem has no
         // xattr store", and falling through to the generic table below is
@@ -9412,6 +9526,14 @@ fn xattr_get_core(
         Some(Ok(value)) => {
             return xattr_copy_value(ctx, a.arg2, size, &value);
         }
+        // A real store answering `NotFound` / `NoData` does not settle
+        // it: the value may be side-tabled from when the path named a
+        // node without a store (overlay copy-up onto a store-backed
+        // upper). Fall through to the side table; only a miss there is
+        // ENODATA. Same shape as `exec_file_caps_xattr`.
+        Some(Err(
+            narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData,
+        )) => {}
         Some(Err(error)) => {
             if let Some(errno) = xattr_errno(error) {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -9420,14 +9542,11 @@ fn xattr_get_core(
         }
         None => {}
     }
-    let value = {
-        let g = XATTR_TABLE.lock();
-        match g.as_ref().and_then(|m| m.get(&(path, name)).cloned()) {
-            Some(v) => v,
-            None => {
-                ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-                return;
-            }
+    let value = match xattr_side_get(&path, &name) {
+        Some(v) => v,
+        None => {
+            ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
+            return;
         }
     };
     xattr_copy_value(ctx, a.arg2, size, &value);
@@ -9462,7 +9581,19 @@ fn xattr_list_core(path: alloc::string::String, ctx: &mut dyn TrapContext) {
         None => None,
     };
     match listed {
-        Some(Ok(names)) => {
+        Some(Ok(mut names)) => {
+            // Side-tabled names the real store does not hold are still
+            // readable through the get fallback, so they list too —
+            // otherwise `getcap` finds a value `listxattr` denies.
+            for name in xattr_side_names(&path) {
+                if !names
+                    .split(|byte| *byte == 0)
+                    .any(|listed| listed == name.as_bytes())
+                {
+                    names.extend_from_slice(name.as_bytes());
+                    names.push(0);
+                }
+            }
             return xattr_copy_value(ctx, a.arg1, size, &names);
         }
         Some(Err(error)) => {
@@ -9529,7 +9660,23 @@ fn xattr_remove_core(
     };
     match removed {
         Some(Ok(())) => {
+            // Clear any side entry too, or the read fallback would
+            // resurrect the value just removed.
+            xattr_side_remove(&path, &name);
             ctx.set_return(SyscallReturn::ok(0));
+            return;
+        }
+        // The real store does not hold it, but the side table may
+        // (overlay copy-up): removing that entry is the remove, and
+        // only a miss in both stores is ENODATA.
+        Some(Err(
+            narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData,
+        )) => {
+            if xattr_side_remove(&path, &name) {
+                ctx.set_return(SyscallReturn::ok(0));
+            } else {
+                ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
+            }
             return;
         }
         Some(Err(error)) => {

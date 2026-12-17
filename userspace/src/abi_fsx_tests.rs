@@ -1910,6 +1910,142 @@ fn smoke_abi_fsx_exec_file_capabilities() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_exec_file_capabilities);
 
+/// File capabilities side-tabled while the path had no xattr store
+/// survive the path gaining one (overlay copy-up onto a store-backed
+/// upper): the upper's store answers ENODATA, and both `getxattr` and
+/// the exec grant must fall back to the side table instead of reporting
+/// no caps. The seeded value is a HIGH-word capability (`CAP_SYSLOG`,
+/// bit 34) — the low-word `CAP_NET_RAW` case above never exercised the
+/// second permitted word. Removing the attribute then removes the side
+/// entry (no resurrection), and a later real-store set clears a stale
+/// side entry rather than leaving it to resurface.
+fn smoke_abi_fsx_exec_file_caps_side_table_fallback() -> TestResult {
+    const CALLER: u32 = 1711;
+    const CAP_SYSLOG: u64 = 1 << 34;
+    with_memfs(
+        "/abi-fcaps-side",
+        "abi-fcaps-side",
+        &[("prog", b"\x7fELF")],
+        || {
+            let task = crate::handlers::current_task_id();
+            let path = "/abi-fcaps-side/prog";
+            let cpath = b"/abi-fcaps-side/prog\0";
+            let name = b"security.capability\0";
+            // VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, permitted high
+            // word = CAP_SYSLOG (bit 34 - 32 = 2 of the second word).
+            let mut value = [0u8; 20];
+            value[0..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+            value[12..16].copy_from_slice(&((CAP_SYSLOG >> 32) as u32).to_le_bytes());
+            match stage_root_owned(cpath, 0o755) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            // The MemFs file has a real xattr store holding nothing: this
+            // is the post-copy-up state, the value only in the side table.
+            crate::handlers::__test_xattr_side_seed(path, "security.capability", &value);
+            // getxattr falls back instead of answering ENODATA.
+            let mut buf = [0u8; 20];
+            let got = call(
+                Syscall::Getxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: buf.as_mut_ptr() as u64,
+                    arg3: buf.len() as u64,
+                    ..Default::default()
+                },
+            );
+            if got != Some(value.len() as i64) || buf != value {
+                return Err("getxattr did not fall back to the side-tabled capability");
+            }
+            // The exec grant falls back too, high word intact.
+            match drop_to(CALLER, CALLER) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let secure = crate::handlers::__test_exec_credentials_result(task, path);
+            let permitted = crate::handlers::__test_caps_permitted(task);
+            creds_reset();
+            match secure {
+                Ok(true) => {}
+                Ok(false) => return Err("an exec gaining side-tabled caps was not AT_SECURE"),
+                Err(_) => return Err("an exec with side-tabled file caps failed"),
+            }
+            if permitted != CAP_SYSLOG {
+                return Err("the exec did not grant the side-tabled high-word capability");
+            }
+            // removexattr: the real store answers ENODATA, so the remove
+            // must land on the side entry — and afterwards the value is
+            // gone, not resurrected by the fallback.
+            let removed = call(
+                Syscall::Removexattr.raw(),
+                a1(cpath.as_ptr() as u64, name.as_ptr() as u64),
+            );
+            if removed != Some(0) {
+                return Err("removing a side-tabled capability failed");
+            }
+            let got = call(
+                Syscall::Getxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: buf.as_mut_ptr() as u64,
+                    arg3: buf.len() as u64,
+                    ..Default::default()
+                },
+            );
+            if got != Some(ENODATA) {
+                return Err("a removed side-tabled capability resurrected on getxattr");
+            }
+            // A real-store set clears a stale side entry: seed the side
+            // table again, set a (zero) value into the real store, remove
+            // it, and the side value must not come back.
+            crate::handlers::__test_xattr_side_seed(path, "security.capability", &value);
+            let mut zero = [0u8; 20];
+            zero[0..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+            let set = call(
+                Syscall::Setxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: zero.as_ptr() as u64,
+                    arg3: zero.len() as u64,
+                    arg4: 0,
+                    ..Default::default()
+                },
+            );
+            if set != Some(0) {
+                return Err("setting security.capability in the real store failed");
+            }
+            let removed = call(
+                Syscall::Removexattr.raw(),
+                a1(cpath.as_ptr() as u64, name.as_ptr() as u64),
+            );
+            if removed != Some(0) {
+                return Err("removing the real-store capability failed");
+            }
+            let got = call(
+                Syscall::Getxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: buf.as_mut_ptr() as u64,
+                    arg3: buf.len() as u64,
+                    ..Default::default()
+                },
+            );
+            if got != Some(ENODATA) {
+                return Err("a stale side entry resurfaced after a real-store set/remove");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_exec_file_caps_side_table_fallback
+);
+
 /// A traced task gains nothing from a set-user-ID binary unless its tracer
 /// holds CAP_SYS_PTRACE (`cap_bprm_creds_from_file`'s
 /// `!ptracer_capable(current, new->user_ns)` downgrade: without CAP_SETUID
