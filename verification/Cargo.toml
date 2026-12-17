@@ -32,6 +32,10 @@ narf-drivers-leds-transient     = { path = "../drivers/leds/transient", features
 narf-drivers-leds-narf-patterns = { path = "../drivers/leds/narf_patterns", features = ["kernel-test"] }
 narf-drivers-leds-gpio          = { path = "../drivers/leds/gpio_leds", features = ["kernel-test"] }
 narf-drivers-leds-pwm           = { path = "../drivers/leds/pwm_leds", features = ["kernel-test"] }
+narf-drivers-leds-activity      = { path = "../drivers/leds/activity", features = ["kernel-test"] }
+narf-drivers-leds-cpu           = { path = "../drivers/leds/cpu", features = ["kernel-test"] }
+narf-drivers-leds-input-events  = { path = "../drivers/leds/input_events", features = ["kernel-test"] }
+narf-drivers-leds-backlight     = { path = "../drivers/leds/backlight", features = ["kernel-test"] }
 narf-bus        = { path = "../bus" }
 narf-boot       = { path = "../boot" }
 narf-rcu        = { path = "../rcu" }

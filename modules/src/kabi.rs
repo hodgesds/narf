@@ -4800,6 +4800,33 @@ kernel_abi! {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
     }
 
+    /// Read one system activity counter for an LED trigger module
+    /// (the state Linux's `ledtrig-activity`, `ledtrig-cpu`,
+    /// `ledtrig-input-events` and `ledtrig-backlight` watch). `source`
+    /// picks the counter; `index` is a CPU id where the source takes
+    /// one and is ignored otherwise:
+    ///
+    /// - `0` possible CPUs: how many CPU ids the firmware reported.
+    /// - `1` CPU online: `1` when CPU `index` is online, else `0`.
+    /// - `2` CPU idle: CPU `index`'s accumulated idle time in ns
+    ///   (iowait included), `0` for an unknown CPU.
+    /// - `3` now: the monotonic clock in ns.
+    /// - `4` input events: a counter that moves on every key and
+    ///   pointer event (Linux counts `EV_KEY`, `EV_REL` and `EV_ABS`).
+    /// - `5` backlight: `1` when the panel backlight is lit, `0` when
+    ///   it is at zero, `2` when there is no panel.
+    ///
+    /// An unknown source reads `u64::MAX`. Cap-gated
+    /// `PlatformDriver:Read`, like the other platform state reads.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_activity(source: u32, index: u32) -> u64 {
+        crate::kabi_platform::led_activity(source, index)
+    }
+
     // ── Firmware LEDs (leds-gpio / leds-pwm) ─────────────────────────
     //
     // The kernel decodes `gpio-leds` / `pwm-leds` Devicetree nodes into
