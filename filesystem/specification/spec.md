@@ -4099,7 +4099,8 @@ type letter, and the `nm -C` name (Rust names demangled without the hash,
 at most `KSYM_NAME_LEN - 1` = 511 bytes). Text and data symbols are listed
 (`CONFIG_KALLSYMS_ALL`), including `_text`, `_stext`, `_etext`, `_sdata`,
 `_edata` and `_end`; addresses are runtime (KASLR-slid) addresses. There are
-no module symbols yet and no `\t[module]` suffix; `/proc/modules` is empty.
+no module symbols yet and no `\t[module]` suffix; `/proc/modules` lists
+loaded modules in Linux's format with the same address gate.
 An image linked without the patch step has an empty `/proc/kallsyms`.
 
 ```rust
@@ -4109,8 +4110,9 @@ pub fn kallsyms_show_value(cap_syslog: impl FnOnce() -> bool) -> bool;
 pub fn register_all();
 
 // procfs::sys_kernel
-pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2
-pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid
+pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2; boots 0
+pub const PERF_EVENT_PARANOID_DEFAULT: i32; // 1
+pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid; boots 1
 pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else InvalidData
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
@@ -4137,14 +4139,17 @@ continue, any other offset re-renders from the start).
 
 `kernel.kptr_restrict` is a 0644 sysctl, `proc_dointvec_minmax_sysadmin`
 over `[0, 2]`: a write needs `CAP_SYS_ADMIN` (`EPERM` otherwise, whatever the
-file mode allowed) and anything else is `EINVAL`. It boots at **1**, the
-value Linux distributions apply over the kernel's compiled-in 0 (systemd's
-`50-default.conf`); NARF has no sysctl.d pass, so the boot value is the
-distribution value. A `CAP_SYSLOG` holder (root) sees addresses — `perf
-record -a` as root records its kernel reference relocation symbol from
-`_stext` instead of warning that the kernel address maps are restricted —
-and an unprivileged reader sees zeros. **2** (hidden from everyone) is an
-administrator's explicit setting, never the boot state.
+file mode allowed) and anything else is `EINVAL`. It boots at **0**, Linux's
+compiled-in value, and `kernel.perf_event_paranoid` boots at **1**: the pair
+under which an unprivileged `perf record -p PID` sees `_stext`, records its
+kernel reference relocation symbol, and may take kernel samples for its own
+task. Linux distributions raise both from sysctl.d (systemd's
+`50-default.conf`: `kptr_restrict=1`, `perf_event_paranoid=3`) and give perf
+file capabilities instead; NARF has no sysctl.d pass, so booting at the
+distribution values left an ordinary user's perf with zeroed addresses. The
+distribution posture is an administrator's explicit
+`sysctl kernel.kptr_restrict=1 kernel.perf_event_paranoid=3`; **2** (hidden
+from everyone) likewise, never the boot state.
 
 `ProcFile` gains a per-open hook, the analogue of `proc_ops::proc_open`:
 

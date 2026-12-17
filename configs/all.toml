@@ -35,7 +35,10 @@ vmd = "y"
 nvme = "y"
 
 [drivers.platform]
+acpi_input = "y"
+samsung_hotkey = "y"
 system76_kbd = "y"
+thinkpad_hkey = "y"
 thinkpad_led = "y"
 [drivers.wireless]
 ath9k = "y"

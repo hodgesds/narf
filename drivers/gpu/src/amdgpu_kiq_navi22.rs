@@ -88,13 +88,23 @@ pub(crate) mod mqd {
 
 /// `gfx_v10_0_compute_mqd_init` for a kernel queue at the selected HQD.
 /// Register reads must run with GRBM selecting that queue.
+///
+/// The 2 KiB MQD is built on the heap, as Linux builds it in the MQD BO:
+/// `init_kiq` keeps it across an await, and returned by value it was copied
+/// through the `Result` and the register-access closure's return: up to
+/// three 2 KiB slots in one poll frame, which took the model-test instance
+/// past the 8 KiB kernel frame budget.
 pub(crate) fn compute_mqd<I: Io>(
     io: &mut I,
     l: Layout,
     queue: &Queue,
     active: bool,
-) -> Result<[u32; mqd::DWORDS], Error> {
-    let mut m = [0u32; mqd::DWORDS];
+) -> Result<alloc::boxed::Box<[u32; mqd::DWORDS]>, Error> {
+    let Ok(mut m) = alloc::boxed::Box::<[u32; mqd::DWORDS]>::try_from(
+        alloc::vec![0u32; mqd::DWORDS].into_boxed_slice(),
+    ) else {
+        unreachable!("the vector holds exactly DWORDS words");
+    };
     let read = |io: &mut I, r| checked(io.read(l.reg(r)));
     m[mqd::HEADER] = 0xc031_0800; // linux: n/a (literal in gfx_v10_0.c:gfx_v10_0_compute_mqd_init)
                                   // linux: n/a (literal in gfx_v10_0.c:gfx_v10_0_compute_mqd_init)

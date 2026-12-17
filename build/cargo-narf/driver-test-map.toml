@@ -202,3 +202,19 @@ tags = ["drivers/leds/leds-gpio"]
 [[leaf]]
 path = "drivers/leds/pwm_leds"
 tags = ["drivers/leds/leds-pwm"]
+# Linux system-state LED trigger modules over `narf_led_activity`.
+[[leaf]]
+path = "drivers/leds/activity"
+tags = ["drivers/leds/activity"]
+
+[[leaf]]
+path = "drivers/leds/cpu"
+tags = ["drivers/leds/cpu"]
+
+[[leaf]]
+path = "drivers/leds/input_events"
+tags = ["drivers/leds/input-events"]
+
+[[leaf]]
+path = "drivers/leds/backlight"
+tags = ["drivers/leds/backlight"]

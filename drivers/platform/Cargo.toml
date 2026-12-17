@@ -68,18 +68,26 @@ zeroize           = { version = "1", default-features = false, features = ["allo
 # `narf-aml/kernel-test` (backlight idiom). The ThinkPad LED fixture
 # smokes moved with the driver to `drivers/platform/thinkpad_led`.
 kernel-test = ["narf-power/wake-test", "narf-aml/kernel-test"]
+# Leave the ACPI lid/buttons input leaf to the loadable
+# `acpi-input` module (`narf-drivers-platform-acpi-input`,
+# `--features module`): the facade skips the builtin `acpi-input`
+# initcall, so the module owns the PNP0C0D/C/E notifies and each
+# event reports once. Selected by `[drivers.platform]
+# acpi_input = "m"` / `"n"`; never a default. The acpi-lid /
+# acpi-buttons power-service wiring stays builtin either way.
+acpi-input-module-only = []
 # Leave Samsung hotkeys to the loadable `samsung-hotkey` module
 # (`narf-drivers-platform-samsung-hotkey`, `--features module`): the
 # facade registry dispatch skips the builtin subscription, so the
-# module owns the ACPI notifies and each hotkey reports once. The
-# `[drivers.platform]` table landed in #3965; the `"m"` row that
-# sets this is the follow-up slice (tracker #3944), so the feature
-# is off in every normal build until then.
+# module owns the ACPI notifies and each hotkey reports once.
+# Selected by `[drivers.platform] samsung_hotkey = "m"` / `"n"`;
+# never a default.
 samsung-hotkey-module-only = []
 # Leave ThinkPad HKEY hotkeys to the loadable `thinkpad-hkey` module
 # (`narf-drivers-platform-thinkpad-hkey`, `--features module`): same
 # suppression contract as `samsung-hotkey-module-only` above; the
-# fan/battery surface stays builtin either way.
+# fan/battery surface stays builtin either way. Selected by
+# `[drivers.platform] thinkpad_hkey = "m"` / `"n"`; never a default.
 thinkpad-hkey-module-only = []
 # Suppress the built-in ThinkPad LED initcall so an early-loaded
 # thinkpad-led.ko owns the LEDs (the ath11k-module-only precedent).

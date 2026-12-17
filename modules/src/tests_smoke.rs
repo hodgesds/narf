@@ -1291,6 +1291,51 @@ fn smoke_kabi_ambient_exports_are_pinned() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_ambient_exports_are_pinned);
 
+/// #4165 slice 1: `narf_kmalloc` has no shared-heap fallback. Called
+/// in FRAME context (this smoke's context) it returns null and counts
+/// a `frame-context` refusal instead of handing back shared memory;
+/// `narf_kfree` of a pointer the domain heap does not own is refused
+/// by name and freed nowhere. Before this slice both silently used
+/// the ordinary kernel heap.
+fn smoke_kabi_kmalloc_refuses_without_fallback() -> TestResult {
+    use narf_lib::assert::current_domain;
+    use narf_lib::id::DomainId;
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
+
+    if current_domain() != DomainId::FRAME {
+        return TestResult::Skip("smoke is not running in FRAME context");
+    }
+    let before = refusal_count(AllocRefusal::FrameContext);
+    // SAFETY: the export's blanket contract; invalid/FRAME requests
+    // return null rather than allocating.
+    let p = unsafe { crate::kabi::narf_kmalloc(64, 8) };
+    if !p.is_null() {
+        return TestResult::Fail("FRAME-context narf_kmalloc returned a pointer");
+    }
+    if refusal_count(AllocRefusal::FrameContext) != before + 1 {
+        return TestResult::Fail("FRAME-context refusal was not counted by name");
+    }
+
+    // A stack address is foreign to the domain heap: refused, counted,
+    // and — the assertion that matters — not forwarded to any
+    // allocator's dealloc, which would corrupt it.
+    let mut foreign = 0u64;
+    let foreign_before = refusal_count(AllocRefusal::ForeignPointer);
+    // SAFETY: deliberately foreign pointer; the export must refuse it
+    // without dereferencing or freeing it.
+    unsafe {
+        crate::kabi::narf_kfree(core::ptr::addr_of_mut!(foreign) as *mut u8, 8, 8);
+    }
+    if refusal_count(AllocRefusal::ForeignPointer) != foreign_before + 1 {
+        return TestResult::Fail("foreign-pointer free was not refused by name");
+    }
+    if foreign != 0 {
+        return TestResult::Fail("foreign-pointer free touched the memory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_kmalloc_refuses_without_fallback);
+
 fn smoke_domain_placement_resolves_text_domain() -> TestResult {
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
@@ -2040,8 +2085,15 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
     crate::domain::install_standard_domains();
     let abi = crate::symbols::kernel_abi();
 
-    // Stand in for a symbol another module exported during its init.
-    let provider = crate::symbols::alloc_module_id();
+    // Stand in for a symbol another module exported during its init. The
+    // relocator pins the provider when it resolves the symbol, and a pin
+    // needs a live module in the registry, so register one.
+    let provider_module = arc_test_module("provider", abi);
+    *provider_module.state.lock() = ModuleState::Live;
+    let provider = provider_module.id;
+    if !crate::registry::insert_unique(provider_module.clone()) {
+        return TestResult::Fail("could not register the providing module");
+    }
     crate::symbols::register_export_owned_by(
         provider,
         crate::symbols::KernelExport {
@@ -2069,13 +2121,19 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
             // SAFETY: the module never entered the registry and its init
             // never ran, so nothing references its image.
             unsafe { crate::loader::release_image(&m) };
+            // Drop the pin the load took on the provider.
+            provider_module.refcount.put();
+            crate::registry::__reset_for_test();
             if recorded {
                 TestResult::Pass
             } else {
                 TestResult::Fail("load did not record a dependency on the providing module")
             }
         }
-        Err(_) => TestResult::Fail("load_image rejected a reference to a module-owned export"),
+        Err(_) => {
+            crate::registry::__reset_for_test();
+            TestResult::Fail("load_image rejected a reference to a module-owned export")
+        }
     }
 }
 kernel_test_in!("modules/deps", smoke_load_records_dependency_on_provider);
@@ -2164,6 +2222,49 @@ fn smoke_imported_addend_escape_rejected() -> TestResult {
     }
 }
 kernel_test_in!("modules/deps", smoke_imported_addend_escape_rejected);
+
+/// A module-local x86_64 PC32 reference whose instruction ends in a
+/// 32-bit immediate (`movq $-1, sym(%rip)`) carries addend -8 against a
+/// symbol at section offset 0; rustc emits it for a store of a constant
+/// to a static. The local addend gate must load it, and must still
+/// refuse an addend that reaches before the section.
+#[cfg(target_arch = "x86_64")]
+fn smoke_local_pc32_immediate_addend_loads() -> TestResult {
+    use crate::elf::reloc::R_X86_64_PC32;
+    let image = |addend: i64| {
+        ElfBuilder::new_native()
+            .modinfo(&modinfo_text("pc32-imm", crate::symbols::kernel_abi()))
+            .text(&[0u8; 16])
+            .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
+            .local_sym("state", 0, (1 << 4) | 1, 5)
+            .add_rela(5, 8, 2, R_X86_64_PC32, addend)
+            .build()
+    };
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    match crate::loader::load_image(&image(-8)) {
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+        }
+        Err(_) => return TestResult::Fail("PC32 with an imm32 after the field (-8) refused"),
+    }
+    match crate::loader::load_image(&image(-9)) {
+        Err(crate::loader::LoadError::Relocator(crate::relocator::RelocatorError::BadAddend(
+            _,
+        ))) => TestResult::Pass,
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+            TestResult::Fail("PC32 reaching before its section (-9) loaded")
+        }
+        Err(_) => TestResult::Fail("PC32 at -9 refused for the wrong reason"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/deps", smoke_local_pc32_immediate_addend_loads);
 
 /// `insert_unique` must be the only way in, and must refuse a duplicate name.
 fn smoke_registry_insert_unique_refuses_duplicate() -> TestResult {

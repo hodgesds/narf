@@ -60,7 +60,6 @@
 //! `DESIGN.md` deferred CRC generation to "build-system integration". It turns
 //! out none is needed.
 
-use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
 
 /// Required-right bits for `requires (CapKind::X, CAP_WRITE);` entries.
@@ -239,11 +238,19 @@ kernel_abi! {
         }
     }
 
-    /// Allocate `size` bytes with `align` from the kernel heap. Returns null
-    /// on failure or on an invalid layout.
+    /// Allocate `size` bytes with `align` from the calling domain's
+    /// protected heap. Returns null on failure or on an invalid layout.
+    ///
+    /// There is no shared-heap fallback (#4165 slice 1): a module
+    /// allocation either lands in its own domain's window — which grows
+    /// on demand up to its capacity — or it is refused by name
+    /// (`narf_memory::domain_heap::AllocRefusal`, counted there, first
+    /// occurrence logged here) and null is returned. FRAME context and
+    /// machines with no protection backend (no MTE / PKS inactive)
+    /// refuse rather than serve unprotected memory.
     ///
     /// Paired strictly with [`narf_kfree`], which must be given the same size
-    /// and alignment — the kernel heap is not `malloc` and does not record
+    /// and alignment — the domain heap is not `malloc` and does not record
     /// the layout for you.
     ///
     /// # Safety
@@ -255,23 +262,21 @@ kernel_abi! {
         let Ok(layout) = Layout::from_size_align(size, align) else {
             return core::ptr::null_mut();
         };
-        if layout.size() == 0 {
-            return core::ptr::null_mut();
-        }
-        // Module allocations come from the calling domain's tagged heap when
-        // one can serve them, so a buffer a module allocates is reachable only
-        // through a pointer carrying that domain's tag — the same property its
-        // image already has. Falls through to the ordinary kernel heap
-        // whenever the tagged path declines (no MTE, FRAME, oversized, or the
-        // window full), which is a capacity answer and not an error.
-        {
-            let domain = narf_lib::assert::current_domain();
-            if let Some(p) = narf_memory::domain_heap::alloc(layout, domain) {
-                return p;
+        let domain = narf_lib::assert::current_domain();
+        match narf_memory::domain_heap::alloc_result(layout, domain) {
+            Ok(p) => p,
+            Err(reason) => {
+                // First occurrence only: a module retrying in a loop
+                // must not turn the refusal log into a console flood.
+                // The running total stays in the refusal census.
+                if narf_memory::domain_heap::refusal_count(reason) == 1 {
+                    narf_console::write_str("narf_kmalloc: refused (");
+                    narf_console::write_str(reason.name());
+                    narf_console::write_str("); no shared-heap fallback\n");
+                }
+                core::ptr::null_mut()
             }
         }
-        // SAFETY: the layout is non-zero-sized and valid, as `alloc` requires.
-        unsafe { alloc(layout) }
     }
 
     /// Release an allocation from [`narf_kmalloc`].
@@ -279,9 +284,12 @@ kernel_abi! {
     /// # Safety
     /// `ptr` must have come from [`narf_kmalloc`], must not have been freed
     /// already, and `size`/`align` must be exactly the values it was
-    /// allocated with — the kernel heap does not record the layout, so a
+    /// allocated with — the domain heap does not record the layout, so a
     /// mismatch corrupts the allocator rather than failing. A null `ptr` is a
-    /// no-op.
+    /// no-op. A pointer the domain heap does not own is refused by name
+    /// (`foreign-pointer`) and freed nowhere: no `narf_kmalloc`
+    /// allocation lives in the shared heap any more, so forwarding it
+    /// there would corrupt that allocator.
     fn narf_kfree(ptr: *mut u8, size: usize, align: usize) {
         if ptr.is_null() {
             return;
@@ -300,9 +308,12 @@ kernel_abi! {
             unsafe { narf_memory::domain_heap::free(ptr, layout) };
             return;
         }
-        // SAFETY: forwarded from the module's contract — `ptr` came from
-        // `narf_kmalloc` with this exact layout.
-        unsafe { dealloc(ptr, layout) }
+        let reason = narf_memory::domain_heap::AllocRefusal::ForeignPointer;
+        if narf_memory::domain_heap::record_refusal(reason) == 1 {
+            narf_console::write_str("narf_kfree: refused (");
+            narf_console::write_str(reason.name());
+            narf_console::write_str("); pointer not freed\n");
+        }
     }
 
     /// Nanoseconds on the monotonic clock. The one every driver needs first,
@@ -4798,6 +4809,33 @@ kernel_abi! {
     requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
     fn narf_led_audio_mic_muted() -> u8 {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
+    }
+
+    /// Read one system activity counter for an LED trigger module
+    /// (the state Linux's `ledtrig-activity`, `ledtrig-cpu`,
+    /// `ledtrig-input-events` and `ledtrig-backlight` watch). `source`
+    /// picks the counter; `index` is a CPU id where the source takes
+    /// one and is ignored otherwise:
+    ///
+    /// - `0` possible CPUs: how many CPU ids the firmware reported.
+    /// - `1` CPU online: `1` when CPU `index` is online, else `0`.
+    /// - `2` CPU idle: CPU `index`'s accumulated idle time in ns
+    ///   (iowait included), `0` for an unknown CPU.
+    /// - `3` now: the monotonic clock in ns.
+    /// - `4` input events: a counter that moves on every key and
+    ///   pointer event (Linux counts `EV_KEY`, `EV_REL` and `EV_ABS`).
+    /// - `5` backlight: `1` when the panel backlight is lit, `0` when
+    ///   it is at zero, `2` when there is no panel.
+    ///
+    /// An unknown source reads `u64::MAX`. Cap-gated
+    /// `PlatformDriver:Read`, like the other platform state reads.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_activity(source: u32, index: u32) -> u64 {
+        crate::kabi_platform::led_activity(source, index)
     }
 
     // ── Firmware LEDs (leds-gpio / leds-pwm) ─────────────────────────

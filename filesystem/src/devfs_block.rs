@@ -464,6 +464,16 @@ impl FileOps for BlockFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
+        // NVMe namespace ioctls ('N' magic, Linux `nvme_ns_ioctl`)
+        // on the whole-namespace block fd; partitions have no
+        // handler registered and fall through to Unsupported.
+        if (cmd >> 8) & 0xff == 0x4e {
+            if let Some(name) = self.name.as_deref() {
+                if let Some(fut) = crate::devfs::nvme_ns_ioctl(name, cmd, arg, context) {
+                    return fut;
+                }
+            }
+        }
         let result = self.blk_ioctl(cmd, arg, context);
         Box::pin(async move { result })
     }

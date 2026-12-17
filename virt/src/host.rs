@@ -44,6 +44,8 @@ use crate::abi::*;
 use crate::clock::VmClock;
 use crate::irq::{validate_vector, IrqState, MsiDelivery, MsiDest, PendingIrq, RoutingEntry};
 use crate::memslot::{Memslot, MemslotRegistry, NoPinValidator, PinValidator, MAX_MEMSLOTS};
+#[cfg(target_arch = "x86_64")]
+use crate::vcpu::supported_cpuid_entries;
 use crate::vcpu::{
     filter_cpuid, ExitReason, NoBackend, Regs, Sregs, Vcpu, VcpuBackend, MAX_CPUID_ENTRIES,
     VCPU_MMAP_SIZE,
@@ -385,6 +387,11 @@ impl Vm {
                 self.clock
                     .set_clock_at(clock, host_tsc, (now_ns != 0).then_some(now_ns));
                 self.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
+                // realtime (offset 16) anchors the pvclock
+                // wall-clock page when the VMM supplies it.
+                if flags & KVM_CLOCK_REALTIME != 0 {
+                    self.clock.set_realtime(get_u64(buf, 16));
+                }
                 Ok(0)
             }
             KVM_GET_CLOCK => {
@@ -458,6 +465,10 @@ impl Vm {
         backend: &mut dyn VcpuBackend,
         now_ns: u64,
     ) -> KvmResult<i64> {
+        // PV production anchor for this run (#4155).
+        if cmd == KVM_RUN {
+            backend.set_run_clock(self.clock, now_ns, self.host_tsc_khz);
+        }
         // Split borrow: KVM_RUN hands the backend the VM's
         // memslot registry alongside the vCPU.
         let Vm {
@@ -883,8 +894,17 @@ impl KvmHost {
                 Some(buf) => write_msr_list(buf),
                 None => Err(Errno::Efault),
             },
-            KVM_GET_SUPPORTED_CPUID | KVM_GET_EMULATED_CPUID => match buf {
+            KVM_GET_SUPPORTED_CPUID => match buf {
                 Some(buf) => write_supported_cpuid(buf),
+                None => Err(Errno::Efault),
+            },
+            // Linux lists the leaves KVM emulates in software
+            // (for nested guests). Nothing is emulated here —
+            // nested is off and every answered leaf is the
+            // dispatch policy — so the honest list is empty,
+            // not a copy of the supported template.
+            KVM_GET_EMULATED_CPUID => match buf {
+                Some(buf) => write_cpuid_entries(buf, &[]),
                 None => Err(Errno::Efault),
             },
             // Known VM/vCPU ioctls on the system fd: wrong kind.
@@ -991,13 +1011,26 @@ fn write_msr_list(buf: &mut [u8]) -> KvmResult<i64> {
 }
 
 /// `kvm_cpuid2` header (nent, padding) + 40-byte entries.
-/// Supported-CPUID template: only the hypervisor leaves are
-/// claimed until a backend supplies host CPUID filtering. A
-/// VMM that needs more must install its own table with
-/// SET_CPUID2 (which is filtered, not trusted).
+/// Supported-CPUID template: the dispatch-policy leaves with
+/// feature bits masked from this host's CPUID
+/// ([`supported_cpuid_entries`]), so a VMM can install the
+/// template verbatim with SET_CPUID2 and the guest sees
+/// exactly what dispatch answers. Off x86_64 there is no
+/// backend (aarch64 EL2 absent), so only the hypervisor
+/// leaves are claimed there.
 fn write_supported_cpuid(buf: &mut [u8]) -> KvmResult<i64> {
-    let mut entries = Vec::new();
-    filter_cpuid(&mut entries);
+    #[cfg(target_arch = "x86_64")]
+    let entries = supported_cpuid_entries(&|leaf, subleaf| {
+        // SAFETY: CPUID is unprivileged and defined for
+        // every leaf (unknown leaves return zeros/max).
+        unsafe { narf_arch::x86_64::cpuid::cpuid(leaf, subleaf) }
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    let entries = {
+        let mut entries = Vec::new();
+        filter_cpuid(&mut entries);
+        entries
+    };
     write_cpuid_entries(buf, &entries)
 }
 
@@ -1689,10 +1722,26 @@ mod tests {
         host.dispatch(Fd::System, KVM_GET_MSR_INDEX_LIST, 0, Some(&mut buf))
             .unwrap();
         assert_eq!(get_u32(&buf, 0) as usize, crate::vcpu::MSR_ALLOWLIST.len());
-        let mut cpuid = [0u8; 8 + 4 * 40];
+        let mut cpuid = [0u8; 8 + 16 * 40];
         host.dispatch(Fd::System, KVM_GET_SUPPORTED_CPUID, 0, Some(&mut cpuid))
             .unwrap();
-        assert_eq!(get_u32(&cpuid, 0), 2); // hypervisor leaves only
+        if cfg!(target_arch = "x86_64") {
+            // Dispatch-policy leaves + hypervisor leaves.
+            assert_eq!(get_u32(&cpuid, 0), 8);
+            assert_eq!(get_u32(&cpuid, 8), 0); // leaf 0 first
+            assert_eq!(get_u32(&cpuid, 8 + 40), 1); // then leaf 1
+                                                    // Leaf 1 ECX (entry offset 20): VMX hidden,
+                                                    // hypervisor bit set, whatever the host has.
+            let ecx = get_u32(&cpuid, 8 + 40 + 20);
+            assert_eq!(ecx & (1 << 5), 0);
+            assert_ne!(ecx & (1 << 31), 0);
+        } else {
+            assert_eq!(get_u32(&cpuid, 0), 2); // hypervisor leaves only
+        }
+        // Nothing is software-emulated for nested guests.
+        host.dispatch(Fd::System, KVM_GET_EMULATED_CPUID, 0, Some(&mut cpuid))
+            .unwrap();
+        assert_eq!(get_u32(&cpuid, 0), 0);
     }
 
     #[test]

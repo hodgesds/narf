@@ -223,6 +223,12 @@ pub struct VmClock {
     /// before that return the stored value, never a
     /// fabricated epoch.
     pub host_ns_at_set: Option<u64>,
+    /// Realtime (ns since epoch) at the SET instant, when
+    /// the VMM supplied `KVM_CLOCK_REALTIME`. The wall-clock
+    /// page is the epoch at `system_time == 0`, i.e. this
+    /// minus `clock_ns`; without it the wall page is zero
+    /// (epoch at VM-clock zero, ticking but unset).
+    pub realtime_ns_at_set: Option<u64>,
     pub version: u32,
     pub tsc_stable: bool,
 }
@@ -239,9 +245,20 @@ impl VmClock {
         self.clock_ns = clock_ns;
         self.host_tsc_at_set = host_tsc;
         self.host_ns_at_set = now_ns;
+        // A new guest epoch invalidates any realtime anchor
+        // from the previous one; the caller re-supplies it
+        // via `set_realtime` when the SET carried one.
+        self.realtime_ns_at_set = None;
         // Bump by 2: version stays even in the stored image;
         // the odd intermediate is produced during page writes.
         self.version = self.version.wrapping_add(2);
+    }
+
+    /// Record the realtime anchor of the last SET
+    /// (`KVM_CLOCK_REALTIME`): realtime ns at the instant
+    /// `clock_ns` was valid.
+    pub fn set_realtime(&mut self, realtime_ns: u64) {
+        self.realtime_ns_at_set = Some(realtime_ns);
     }
 
     /// Anchor a never-set clock at VM creation (guest time
@@ -276,11 +293,18 @@ impl VmClock {
     /// protocol: first the same image with `version | 1`, a
     /// barrier, then this image. [`Self::page_images`] returns
     /// both so the ordering cannot be forgotten.
-    pub fn page_image(&self, host_tsc: u64, scaling: TscScaling) -> PvclockVcpuTimeInfo {
+    pub fn page_image(
+        &self,
+        host_tsc: u64,
+        guest_tsc: u64,
+        scaling: TscScaling,
+    ) -> PvclockVcpuTimeInfo {
         PvclockVcpuTimeInfo {
             version: self.version,
             pad0: 0,
-            tsc_timestamp: host_tsc,
+            // The guest reads its own TSC (host + offset);
+            // system_time is anchored on the host TSC.
+            tsc_timestamp: guest_tsc,
             system_time: self.clock_at(host_tsc, scaling),
             tsc_to_system_mul: scaling.tsc_to_system_mul,
             tsc_shift: scaling.tsc_shift,
@@ -296,9 +320,37 @@ impl VmClock {
     pub fn page_images(
         &self,
         host_tsc: u64,
+        guest_tsc: u64,
         scaling: TscScaling,
     ) -> (PvclockVcpuTimeInfo, PvclockVcpuTimeInfo) {
-        let stable = self.page_image(host_tsc, scaling);
+        let stable = self.page_image(host_tsc, guest_tsc, scaling);
+        let mut updating = stable;
+        updating.version |= 1;
+        (updating, stable)
+    }
+
+    /// Advance the shared version counter for one page
+    /// production. Every production must move the version:
+    /// reusing it would let a guest snapshot bracket an
+    /// update with equal even versions and accept torn
+    /// fields. Stays even in the stable image.
+    pub fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(2);
+    }
+
+    /// Wall-clock page images (updating, stable): epoch at
+    /// `system_time == 0` (see `realtime_ns_at_set`), under
+    /// the same version protocol as the pvclock page.
+    pub fn wall_clock_images(&self) -> (PvclockWallClock, PvclockWallClock) {
+        let epoch0 = self
+            .realtime_ns_at_set
+            .map(|r| r.saturating_sub(self.clock_ns))
+            .unwrap_or(0);
+        let stable = PvclockWallClock {
+            version: self.version,
+            sec: (epoch0 / 1_000_000_000) as u32,
+            nsec: (epoch0 % 1_000_000_000) as u32,
+        };
         let mut updating = stable;
         updating.version |= 1;
         (updating, stable)
@@ -393,7 +445,7 @@ mod tests {
         let scaling = TscScaling::from_tsc_khz(3_000_000).unwrap();
         let mut clock = VmClock::default();
         clock.set_clock(1_000_000_000, 3_000_000_000);
-        let (updating, stable) = clock.page_images(3_000_000_000, scaling);
+        let (updating, stable) = clock.page_images(3_000_000_000, 3_000_000_000, scaling);
         assert_eq!(updating.version & 1, 1);
         assert_eq!(stable.version & 1, 0);
         // Mid-update page: guest must retry, not read torn time.
@@ -425,6 +477,31 @@ mod tests {
         assert_eq!(clock.clock_at_ns(11_250_000), 5_001_250_000);
         assert_eq!(clock.clock_at_ns(9_000_000), 5_000_000_000);
         assert_eq!(clock.host_tsc_at_set, 123);
+    }
+
+    #[test]
+    fn wall_clock_is_epoch_at_system_time_zero() {
+        let mut clock = VmClock::default();
+        // No realtime supplied: zero epoch, still versioned.
+        let (updating, stable) = clock.wall_clock_images();
+        assert_eq!((stable.sec, stable.nsec), (0, 0));
+        assert_eq!(updating.version & 1, 1);
+        // SET clock 2.5s with realtime 1_700_000_002.5s: the
+        // wall page is the epoch 1_700_000_000.0, and the
+        // guest adds system_time back to reach realtime.
+        clock.set_clock_at(2_500_000_000, 0, Some(10_000_000));
+        clock.set_realtime(1_700_000_002_500_000_000);
+        let (_, stable) = clock.wall_clock_images();
+        assert_eq!((stable.sec, stable.nsec), (1_700_000_000, 0));
+        // A fresh SET without realtime clears the anchor.
+        clock.set_clock_at(0, 0, Some(20_000_000));
+        let (_, stable) = clock.wall_clock_images();
+        assert_eq!((stable.sec, stable.nsec), (0, 0));
+        // Production bumps the version by 2, staying even.
+        let v = clock.version;
+        clock.bump_version();
+        assert_eq!(clock.version, v.wrapping_add(2));
+        assert_eq!(clock.version & 1, 0);
     }
 
     #[test]

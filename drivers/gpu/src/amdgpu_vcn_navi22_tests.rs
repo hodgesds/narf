@@ -120,6 +120,10 @@ struct Model {
     /// The VCPU never returned from an encode IB whose packages did not
     /// parse: no ring of the instance runs again and it stays powered up.
     wedged: [bool; 2],
+    /// GFX is in GFXOFF: GC registers read as zero and every read counts
+    /// in `gc_reads_off`.
+    gfx_off: bool,
+    gc_reads_off: u32,
 }
 fn mc(map: MmioRegion, offset: u64) -> u64 {
     map.phys.raw() - PHYS + MC + offset
@@ -171,6 +175,8 @@ impl Model {
             pause_stuck: false,
             power_held: [false; 2],
             wedged: [false; 2],
+            gfx_off: false,
+            gc_reads_off: 0,
         }
     }
     fn reg(&self, address: u64) -> u32 {
@@ -541,6 +547,10 @@ impl Io for Model {
         }
         if self.gone {
             return u32::MAX;
+        }
+        if self.gfx_off && address == GC + u64::from(GB_ADDR_CONFIG) * 4 {
+            self.gc_reads_off += 1;
+            return 0;
         }
         for i in [0, 1] {
             let power = self.reg(v(i, POWER_STATUS));
@@ -3144,6 +3154,47 @@ fn jpeg3_idle_gates_and_begin_use_ungates() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/vcn-navi22",
     jpeg3_idle_gates_and_begin_use_ungates
+);
+
+/// `amdgpu_jpeg_ring_begin_use` runs `jpeg_v3_0_start` at any time after
+/// boot, including while GFX is in GFXOFF: like Linux it programs the
+/// JPEG tiling from `adev->gfx.config.gb_addr_config`, the boot sample,
+/// and reads no GC register. Before #4006 made GFXOFF the default the live
+/// read was harmless; with GC power-gated it returns nothing valid.
+fn jpeg3_begin_use_during_gfxoff_reads_no_gc_register() -> TestResult {
+    let (_pool, mut e, mut pm) = runtime_engine(StartMode::Dpg, true);
+    if e.hw.io.reg(v(0, JPEG_DEC_GFX10_ADDR_CONFIG)) != GB_ADDR
+        || run(e.idle(&mut pm, 0)).is_err()
+        || run(e.idle(&mut pm, 1_000_000_000)) != Ok(true)
+        || e.runtime.jpeg.phase != idle::Phase::Asleep
+    {
+        return TestResult::Fail("JPEG not gated by its idle work");
+    }
+    // Scribble the programmed tiling so the restart must write it again.
+    for reg in [JPEG_DEC_GFX10_ADDR_CONFIG, JPEG_ENC_GFX10_ADDR_CONFIG] {
+        e.hw.io.regs.insert(v(0, reg), 0);
+    }
+    e.hw.io.gfx_off = true;
+    e.hw.io.regs.insert(v(0, JRBC_RB_WPTR), 0);
+    if run(e.begin_use(&mut pm, MediaRing::Jpeg, 2_000_000_000)).is_err()
+        || e.runtime.jpeg.phase != idle::Phase::Awake
+    {
+        return TestResult::Fail("JPEG begin_use failed with GFX off");
+    }
+    let m = &e.hw.io;
+    if m.gc_reads_off != 0 {
+        return TestResult::Fail("jpeg_v3_0_start read GB_ADDR_CONFIG with GFX off");
+    }
+    if m.reg(v(0, JPEG_DEC_GFX10_ADDR_CONFIG)) != GB_ADDR
+        || m.reg(v(0, JPEG_ENC_GFX10_ADDR_CONFIG)) != GB_ADDR
+    {
+        return TestResult::Fail("JPEG tiling is not the boot GB_ADDR_CONFIG");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vcn-navi22",
+    jpeg3_begin_use_during_gfxoff_reads_no_gc_register
 );
 
 /// A JPEG fence still outstanding keeps JPEG up and the idle work looks

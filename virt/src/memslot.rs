@@ -341,6 +341,30 @@ impl MemslotRegistry {
             .find(|s| s.contains_gpa(gpa))
     }
 
+    /// Host-physical address of `gpa..gpa+len` through the
+    /// pinned set, or `None` when the range is not wholly
+    /// inside one slot, the slot is read-only and
+    /// `writable_only`, its pins were invalidated, or the
+    /// range crosses a page (callers split; PV pages and
+    /// instruction fetches never cross). This is the only
+    /// GPA→HPA path host page production may use: the HPA
+    /// comes from the pin token, never from guest input.
+    pub fn hpa_for_gpa(&self, gpa: u64, len: u64, writable_only: bool) -> Option<u64> {
+        if len == 0 || (gpa & 0xFFF) + len > PAGE_SIZE {
+            return None;
+        }
+        let entry = self.entries.iter().find(|e| {
+            e.slot.contains_gpa(gpa)
+                && gpa + len <= e.slot.guest_end()
+                && !(writable_only && e.slot.readonly())
+                && !e.pin.is_invalidated()
+        })?;
+        let offset = gpa - entry.slot.guest_phys_addr;
+        let page = (offset / PAGE_SIZE) as usize;
+        let hpa = *entry.pin.hpas().get(page)?;
+        Some(hpa + offset % PAGE_SIZE)
+    }
+
     /// Install, replace or delete a slot, following api.rst
     /// §4.35: `memory_size == 0` deletes the slot; reusing a
     /// slot id replaces its mapping; a new slot must not overlap

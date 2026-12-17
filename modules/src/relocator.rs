@@ -221,9 +221,15 @@ pub fn apply_one_rela_section(
             // (the one-past-the-end address is allowed, as for a C array
             // end pointer). A defined symbol in no placed section is the
             // SHN_ABS case, rejected separately (#4019).
-            // The x86_64 PC-relative forms carry the canonical `-4`
-            // field-size adjustment, so a reference to a symbol at
-            // section offset 0 legitimately sums to -4.
+            // The x86_64 PC-relative forms are relative to the end of
+            // the instruction, not of the 4-byte displacement, so the
+            // assembler folds in minus the bytes from the field to the
+            // end of the instruction: -4 with nothing after it, and down
+            // to -8 when an immediate of up to 32 bits follows (`movq
+            // $-1, sym(%rip)`, `cmpq $0, sym(%rip)`). x86_64 has no
+            // RIP-relative form with a wider immediate, so a reference
+            // to a symbol at section offset 0 legitimately sums to as
+            // low as -8.
             let floor = if hdr.e_machine == EM_X86_64
                 && matches!(
                     r.ty(),
@@ -233,7 +239,7 @@ pub fn apply_one_rela_section(
                         | R_X86_64_GOTPCRELX
                         | R_X86_64_REX_GOTPCRELX
                 ) {
-                -4
+                -8
             } else {
                 0
             };

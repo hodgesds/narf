@@ -38,8 +38,12 @@ System: `GET_API_VERSION` (=12, arg ignored as in Linux),
 (12288 = run + PIO + coalesced pages, Linux x86 layout),
 `GET_MSR_INDEX_LIST` / `GET_MSR_FEATURE_INDEX_LIST` (the
 default-deny allowlist; `E2BIG` + needed count when short),
-`GET_SUPPORTED_CPUID` / `GET_EMULATED_CPUID` (hypervisor
-leaves only until a backend supplies host CPUID filtering).
+`GET_SUPPORTED_CPUID` (the dispatch-policy leaves —
+0/1/7/0x80000000/0x80000001/0x80000008 + KVM hypervisor
+leaves — feature bits whitelist-masked from host CPUID;
+hypervisor leaves only off x86_64, where no backend exists),
+`GET_EMULATED_CPUID` (empty: nothing is software-emulated
+for nested guests, nested is off).
 
 VM: `CREATE_VCPU` (id < 128, duplicates `EEXIST`),
 `SET_USER_MEMORY_REGION` (slot < 128, alignment, overlap,
@@ -69,7 +73,11 @@ architectural validation; full guest-state checks belong to
 the VMX/SVM lanes), `GET/SET_MSRS` (default-deny allowlist,
 Linux count-processed semantics, paravirt page registration),
 `SET_CPUID2` / `GET_CPUID2` (nested VMX/SVM stripped, KVM
-signature + implemented-feature mask forced), `INTERRUPT`
+signature + implemented-feature mask forced — kvmclock both
+generations + steal time claimed since #4155, the rest
+masked; SVM dispatch consults
+the installed table first, arch policy filter as fallback,
+leaf 1 OSXSAVE patched from guest CR4), `INTERRUPT`
 (vector < 256), `NMI`, `GET/SET_MP_STATE` (RUNNABLE/HALTED
 only), `GET/SET_TSC_KHZ`, `GET/SET_FPU`, `GET/SET_XSAVE`,
 `GET/SET_XCRS`, `GET/SET_DEBUGREGS` (slice 3 state
@@ -161,13 +169,27 @@ in-kernel LAPIC state to read (`GET/SET_LAPIC`,
 wiring (poll/wait queues) is the follow-up that calls
 `signal_irqfd` / `match_ioeventfd`.
 
-kvmclock: `pvclock_vcpu_time_info` + wall-clock production
-under the version seqlock protocol, `MSR_KVM_SYSTEM_TIME`
-(both generations) registration, steal-time production
-matching the guest half in `memory/src/kvm_pv.rs` (preempted
-byte, `KVM_VCPU_FLUSH_TLB` honoured on schedule-in), TSC
-offset/scaling types (`tsc_to_system_mul`/`tsc_shift` maths
-fixture-checked).
+kvmclock (#4155, guest path live): both vendor dispatches
+accept the PV MSR registrations (`MSR_KVM_SYSTEM_TIME` /
+`WALL_CLOCK` both generations, `MSR_KVM_STEAL_TIME`),
+validating an enabled registration names a whole page in
+writable guest RAM (`#GP` otherwise; disable always
+accepted). The backends produce `pvclock_vcpu_time_info` +
+wall-clock (epoch at `system_time == 0`, anchored by
+`KVM_SET_CLOCK` realtime when supplied) + steal-time pages
+into the registered guest pages through the pin token on
+every entry under the version seqlock protocol (version
+advances per production), mark steal preempted on exit to
+the VMM, accumulate steal across the out interval, and
+honour the guest's `KVM_VCPU_FLUSH_TLB` CAS on schedule-in
+with a vendor TLB flush. CPUID leaf `0x40000001` claims
+exactly `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME`
+(`KVM_FEATURES_IMPLEMENTED`, mirrored in both arch CPUID
+filters). TSC offset/scaling types
+(`tsc_to_system_mul`/`tsc_shift` maths fixture-checked);
+the pvclock scaling uses the platform/calibrated TSC
+frequency and the page is not produced while that is
+unknown. Hardware untested.
 
 ## CHECK_EXTENSION honesty table
 

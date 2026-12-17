@@ -208,6 +208,12 @@ pub mod guest_msr {
     pub const GS_BASE: u32 = 0xC000_0101;
     pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
     pub const TSC_AUX: u32 = 0xC000_0103;
+    // KVM paravirt MSRs (asm/kvm_para.h), SVM parity.
+    pub const KVM_WALL_CLOCK: u32 = 0x0000_0011;
+    pub const KVM_SYSTEM_TIME: u32 = 0x0000_0012;
+    pub const KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
+    pub const KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
+    pub const KVM_STEAL_TIME: u32 = 0x4B56_4D03;
 }
 
 /// CR0 bits the guest owns: writes to them do not exit and
@@ -1250,6 +1256,13 @@ pub struct SoftMsrs {
     pub sfmask: u64,
     pub kernel_gs_base: u64,
     pub tsc_aux: u64,
+    /// KVM paravirt page registrations (bit 0 enable, rest
+    /// GPA); the virt layer produces the pages (#4155).
+    pub pv_wall_clock: u64,
+    pub pv_system_time: u64,
+    pub pv_wall_clock_new: u64,
+    pub pv_system_time_new: u64,
+    pub pv_steal_time: u64,
 }
 
 /// A decoded I/O exit.
@@ -1878,6 +1891,9 @@ impl GuestVcpu {
                 } else {
                     0
                 },
+                // PV registrations are guest state, not host
+                // MSRs to swap.
+                ..SoftMsrs::default()
             };
             msr::wrmsr(guest_msr::STAR, self.msrs.star);
             msr::wrmsr(guest_msr::LSTAR, self.msrs.lstar);
@@ -2267,7 +2283,21 @@ const fn canonical(addr: u64) -> bool {
 /// set the SVM dispatch emulates, plus TSC_AUX when the
 /// guest has RDTSCP). Unlisted MSRs, denied writes and
 /// non-canonical bases inject #GP.
-fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool) {
+fn pv_registration_ok(value: u64, env: &dyn GuestEnv) -> bool {
+    // SVM parity: disable always; enable only a whole
+    // page inside writable RAM.
+    if value & 1 == 0 {
+        return true;
+    }
+    let gpa = value & !1;
+    gpa & 0xFFF == 0
+        && gpa.checked_add(0xFFF).is_some_and(|last| {
+            env.gpa_kind(gpa) == GpaKind::Ram { writable: true }
+                && env.gpa_kind(last) == GpaKind::Ram { writable: true }
+        })
+}
+
+fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env: &dyn GuestEnv) {
     let index = vcpu.regs.rcx as u32;
     let rdtscp = vcpu.controls.rdtscp;
     if !write {
@@ -2286,6 +2316,11 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool) {
             guest_msr::SYSENTER_ESP => Some(vmcs.read(field::GUEST_IA32_SYSENTER_ESP)),
             guest_msr::SYSENTER_EIP => Some(vmcs.read(field::GUEST_IA32_SYSENTER_EIP)),
             guest_msr::PAT => Some(vmcs.read(field::GUEST_IA32_PAT)),
+            guest_msr::KVM_WALL_CLOCK => Some(vcpu.msrs.pv_wall_clock),
+            guest_msr::KVM_SYSTEM_TIME => Some(vcpu.msrs.pv_system_time),
+            guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.msrs.pv_wall_clock_new),
+            guest_msr::KVM_SYSTEM_TIME_NEW => Some(vcpu.msrs.pv_system_time_new),
+            guest_msr::KVM_STEAL_TIME => Some(vcpu.msrs.pv_steal_time),
             _ => None,
         };
         match v {
@@ -2353,6 +2388,26 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool) {
             vmcs.write(field::GUEST_IA32_PAT, value);
             true
         }
+        guest_msr::KVM_WALL_CLOCK if pv_registration_ok(value, env) => {
+            vcpu.msrs.pv_wall_clock = value;
+            true
+        }
+        guest_msr::KVM_SYSTEM_TIME if pv_registration_ok(value, env) => {
+            vcpu.msrs.pv_system_time = value;
+            true
+        }
+        guest_msr::KVM_WALL_CLOCK_NEW if pv_registration_ok(value, env) => {
+            vcpu.msrs.pv_wall_clock_new = value;
+            true
+        }
+        guest_msr::KVM_SYSTEM_TIME_NEW if pv_registration_ok(value, env) => {
+            vcpu.msrs.pv_system_time_new = value;
+            true
+        }
+        guest_msr::KVM_STEAL_TIME if pv_registration_ok(value, env) => {
+            vcpu.msrs.pv_steal_time = value;
+            true
+        }
         _ => false,
     };
     if ok {
@@ -2377,6 +2432,23 @@ pub fn guest_cpuid(
     subleaf: u32,
     cr4_v: u64,
 ) -> (u32, u32, u32, u32) {
+    // Hypervisor leaves are forced, table or no table
+    // (SVM `filter_cpuid` parity): KVM signature, and the
+    // PV features the guest path honours (#4155) —
+    // kvmclock both generations + steal time, matching
+    // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
+    match leaf {
+        0x4000_0000 => {
+            return (
+                0x4000_0001,
+                u32::from_le_bytes(*b"KVMK"),
+                u32::from_le_bytes(*b"VMKV"),
+                u32::from_le_bytes(*b"M\0\0\0"),
+            )
+        }
+        0x4000_0001 => return ((1 << 0) | (1 << 3) | (1 << 5), 0, 0, 0),
+        _ => {}
+    }
     let (eax, mut ebx, mut ecx, mut edx) = env.cpuid(leaf, subleaf);
     let mut eax = eax;
     match leaf {
@@ -2730,7 +2802,7 @@ pub fn dispatch_exit(
             Dispatch::Exit(Exit::Io(io))
         }
         BasicExitReason::Rdmsr | BasicExitReason::Wrmsr => {
-            emulate_msr(vcpu, vmcs, reason.basic == BasicExitReason::Wrmsr);
+            emulate_msr(vcpu, vmcs, reason.basic == BasicExitReason::Wrmsr, env);
             Dispatch::Reenter
         }
         BasicExitReason::Xsetbv => {
@@ -3473,6 +3545,28 @@ mod tests {
         exit(&mut vmcs, 32, 0, 2);
         dispatch_exit(&mut v, &mut vmcs, &env);
         assert_eq!(vmcs.read(field::GUEST_IA32_EFER), efer::LME | efer::SCE);
+        // PV MSRs (#4155): in-RAM registration stored, MMIO
+        // and read-only registrations #GP.
+        let (mut v, mut vmcs) = loaded(&flat32());
+        v.regs.rcx = u64::from(guest_msr::KVM_SYSTEM_TIME_NEW);
+        v.regs.rax = 0x2001;
+        v.regs.rdx = 0;
+        exit(&mut vmcs, 32, 0, 2);
+        dispatch_exit(&mut v, &mut vmcs, &env);
+        assert_eq!(v.msrs.pv_system_time_new, 0x2001);
+        assert!(v.pending_event().is_none());
+        for bad in [0x10_0001u64, 0x8_0001] {
+            // MMIO hole, then the read-only range.
+            v.regs.rax = bad;
+            exit(&mut vmcs, 32, 0, 2);
+            dispatch_exit(&mut v, &mut vmcs, &env);
+            assert!(v.pending_event().is_some(), "bad PV GPA {bad:#x}");
+            assert_eq!(v.msrs.pv_system_time_new, 0x2001);
+            v.pending_event = None;
+        }
+        // Hypervisor leaves forced with no table installed.
+        let c = controls();
+        assert_eq!(guest_cpuid(&env, c, 0x4000_0001, 0, 0), (0x29, 0, 0, 0));
     }
 
     #[test]

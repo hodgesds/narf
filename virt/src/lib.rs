@@ -70,9 +70,14 @@
 //!   `KVM_INTERRUPT`, irqfd/ioeventfd tables and matching, GSI
 //!   routing to decoded MSI delivery on the addressed vCPU
 //!   (irqchip-pin routes refused `ENXIO`; no in-kernel LAPIC).
-//! - [`clock`]: kvmclock pvclock page production,
-//!   steal-time production (guest half in
+//! - [`clock`]: kvmclock pvclock/wall-clock page images,
+//!   steal-time accounting (guest half in
 //!   `memory/src/kvm_pv.rs`), TSC offset/scaling types.
+//!   Guest path (#4155): both vendor dispatches accept the
+//!   PV MSR registrations (whole page in writable RAM or
+//!   `#GP`) and the backends produce the pages into guest
+//!   memory on entry, steal preempted on exit; CPUID
+//!   claims `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME`.
 //! - [`chardev`]: the `/dev/kvm` bridge contract — node spec
 //!   (misc 10:232), capability-gated open, ioctl marshalling
 //!   plans, fd-creation rollback, run-area mmap validation.

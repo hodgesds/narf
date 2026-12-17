@@ -26,13 +26,9 @@
 # registers or allocates until a matching ACPI device is probed
 # (the module build never allocates — statics only).
 #
-# Remainder (tracker #3944): no `[drivers.platform]` config `"m"`
-# row yet — that table is draft #3965, and this lane sequences
-# after it rather than stacking. The facade's
-# `samsung-hotkey-module-only` feature already suppresses the
-# builtin subscription, so the config row only has to stage the
-# `.ko` and set that feature; loading the `.ko` while the builtin
-# leaf is also subscribed would report each hotkey twice.
+# `[drivers.platform] samsung_hotkey = "m"` stages this `.ko` and
+# sets the facade's `samsung-hotkey-module-only` suppression, so
+# each hotkey reports once (tracker #3944).
 
 [package]
 name         = "narf-drivers-platform-samsung-hotkey"
