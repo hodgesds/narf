@@ -786,9 +786,16 @@ pub(crate) fn thread_regset_notes(
             } else {
                 0
             };
-            notes.push((&b"CORE"[..], 2, uabi(&image, Mode::Fx, pkru)));
+            let in_use = running
+                && narf_arch::x86_64::pku::enabled()
+                && narf_arch::x86_64::xsave::pkru_in_use(pkru);
+            notes.push((&b"CORE"[..], 2, uabi(&image, Mode::Fx, pkru, in_use)));
             if narf_arch::x86_64::xsave::task_xfeatures() != 0 {
-                notes.push((&b"LINUX"[..], 0x202, uabi(&image, Mode::Xsave, pkru)));
+                notes.push((
+                    &b"LINUX"[..],
+                    0x202,
+                    uabi(&image, Mode::Xsave, pkru, in_use),
+                ));
             }
         }
     }

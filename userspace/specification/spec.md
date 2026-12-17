@@ -1813,9 +1813,10 @@ length that is not a whole number of its elements, is `EINVAL`; a longer one is
 cut to the regset, and the length used goes back to `iov_len`. The x86_64 view
 has `NT_PRSTATUS`, `NT_PRFPREG` (the 512-byte legacy region),
 `NT_X86_XSTATE` (the standard-format XSAVE image of the enabled components,
-XCR0 at byte 464, components not in use at their init state; a write must be
-the whole image, `EFAULT`, with a standard header naming only enabled user
-components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
+XCR0 at byte 464, components not in use at their init state; PKRU's
+`XSTATE_BV` bit is `XINUSE[9]` at the stop, or what the tracer's header last
+said; a write must be the whole image, `EFAULT`, with a standard header naming
+only enabled user components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
 `EOPNOTSUPP`). An i386 thread's view has `user_regs_struct32` for
 `NT_PRSTATUS`, the i387 `NT_PRFPREG` (108 bytes, written whole),
 `NT_PRXFPREG`, `NT_X86_XSTATE`, `NT_386_TLS` and `NT_386_IOPERM`. A legacy
