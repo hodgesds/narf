@@ -276,6 +276,72 @@ kernel_test_in!(
     smoke_btrfs_operations_join_the_next_transaction_during_a_write_out
 );
 
+/// The commits `syncfs`, the commit timer and an `fsync` the log cannot
+/// serve start (`commit_through`) hand over too: the transaction is closed
+/// for the freeze only, and a write and an `fsync` of another file go on
+/// while the commit's write-out is held (Linux: writers start the next
+/// transaction at `TRANS_STATE_UNBLOCKED`, before
+/// `btrfs_write_and_wait_transaction`).
+fn commit_through_hands_over() -> Result<(), &'static str> {
+    use narf_filesystem::{FileOps, FsInstance};
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount_writable(device.clone()).map_err(|_| "fixture did not mount")?;
+    let root = vol.root();
+    let other: Arc<dyn FileOps> = poll_once(root.create("other"))
+        .and_then(|r| r.ok())
+        .ok_or("create other failed")?;
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return Err("setup sync failed");
+    }
+    let base = vol.superblock().generation;
+    if !matches!(poll_once(root.create("synced")), Some(Ok(_))) {
+        return Err("create failed");
+    }
+    let hold = HoldWriteOut::new();
+    let mut sync = alloc::boxed::Box::pin(vol.sync_to_disk_exclusive());
+    if poll_n(sync.as_mut(), 64).is_some() || !HoldWriteOut::held() {
+        return Err("the sync did not reach its write-out, or finished with it held");
+    }
+    if vol.superblock().generation != base + 1 || vol.durable_gen() != base {
+        return Err("the held commit was not published, or was reported durable");
+    }
+    // Beside the held write-out: a write joins the next transaction.
+    match poll_once(other.write(0, b"beside the write-out")) {
+        Some(Ok(20)) => {}
+        Some(_) => return Err("a write beside a held write-out failed"),
+        None => return Err("a write waited for a commit's write-out"),
+    }
+    // Its fsync logs, and waits for the commit its log hangs off.
+    let mut fsync = alloc::boxed::Box::pin(other.fsync(false));
+    if poll_n(fsync.as_mut(), 64).is_some() {
+        return Err("an fsync returned before the commit it logs over was durable");
+    }
+    drop(hold);
+    match poll_n(sync.as_mut(), 1 << 22) {
+        Some(Ok(())) => {}
+        _ => return Err("the released sync did not finish"),
+    }
+    match poll_n(fsync.as_mut(), 1 << 22) {
+        Some(Ok(())) => {}
+        _ => return Err("the fsync did not finish after the write-out"),
+    }
+    if vol.durable_gen() != base + 1 {
+        return Err("the fsync committed instead of logging");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_commit_through_hands_over_to_the_next_transaction() -> TestResult {
+    match commit_through_hands_over() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/commit",
+    smoke_btrfs_commit_through_hands_over_to_the_next_transaction
+);
+
 /// A write-out that fails with a later transaction already open aborts the
 /// filesystem: the later operations were built on trees that never became
 /// durable. Nothing is lost silently — the abort is loud, later writes get

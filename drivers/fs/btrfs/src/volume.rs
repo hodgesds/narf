@@ -5080,6 +5080,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 }
             }
             (Ok(Logged::Commit), _joined) => {}
+            // This `fsync` commits; the generation is not marked for the
+            // others. Linux marks it on any logging error
+            // (`btrfs_log_inode_parent`) because a failed `btrfs_log_inode`
+            // can leave the shared log tree with the inode's old items
+            // dropped and its new ones partly added, for another task's
+            // `btrfs_sync_log` to write. `log_inode` installs nothing in the
+            // log before the new log root is written, so an error leaves the
+            // log as the last logging left it.
             (Err(_), _joined) => {}
         }
         match self.dirty_generation(tree, ino) {

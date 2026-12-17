@@ -577,8 +577,16 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
         return Ok(Logged::Commit);
     }
     // From here a log of this generation names extents: one the batch
-    // drops is pinned, not reused (`batch_stage_refs`). Under the batch's
-    // lock, so no operation stages between the sample above and this.
+    // drops is pinned, not reused (`batch_stage_refs`). Marked under the
+    // hold of the batch's lock that `born` was read under. The tree the
+    // items were derived from was sampled under an earlier hold, and
+    // operations staged in between, but none can have dropped and freed an
+    // extent the items name. `ino`'s own are kept by its lock, which the
+    // caller holds and every operation that drops a file's extents takes
+    // (an open inode is not evicted). Every other inode logged here is in
+    // this generation's log already, so the generation was marked when that
+    // log was written: an extent dropped since is pinned, in neither `born`
+    // nor the committed extent tree, and the check above commits instead.
     vol.note_log_written(gen);
     for (addr, _) in &nodes {
         vol.pin_extent(gen, *addr, nodesize);
