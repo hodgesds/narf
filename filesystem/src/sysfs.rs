@@ -784,6 +784,23 @@ pub fn class_device_register(class: Arc<Kobject>, name: &str) -> Arc<Kobject> {
     get_or_create_child(&class, name)
 }
 
+/// Unregister a device from `/sys/class/<class>/<name>/`: remove the
+/// class-directory entry, whether it is the device directory itself
+/// (legacy [`class_device_register`] placement) or the link to a
+/// device placed elsewhere (`class_glue` placement). Returns whether
+/// an entry was removed; unregistering twice is a no-op `false`, so
+/// teardown paths need no presence check. The device kobject itself
+/// survives in any `Arc` a reader still holds — only its sysfs name
+/// goes away, as in Linux.
+/// Linux ref: `device_unregister` → `device_del` → `kobject_del`
+/// (drivers/base/core.c), which removes the class link and the
+/// device directory from sysfs.
+pub fn class_device_unregister(class: &Arc<Kobject>, name: &str) -> bool {
+    let removed_dir = class.remove_child(name);
+    let removed_link = class.remove_symlink(name);
+    removed_dir || removed_link
+}
+
 /// Register a `/sys/dev/char/<major>:<minor>` symlink pointing at the
 /// canonical `/sys/class/<class>/<name>` node (and ensure `/sys/dev/block`
 /// exists so a udev scandir of it doesn't fail).
