@@ -154,6 +154,31 @@ UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network
 administration permission for hardware binding and truthful `XDP_OPTIONS`.
 
+`AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
+`EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
+`rng` to an algorithm or driver name through the crypto API (templates such
+as `hmac(sha256)` instantiate; at restriction level 1 Linux's per-type
+allowlists apply and a refused bind is `ENOENT`). `setsockopt(SOL_ALG)` on
+the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
+`ENOMEM`), `ALG_SET_KEY_BY_KEY_SERIAL` (user and logon keys),
+`ALG_SET_AEAD_AUTHSIZE` (value = optlen) and `ALG_SET_DRBG_ENTROPY`
+(`CAP_SYS_ADMIN`, once, ≤ 128 bytes); options are `EBUSY` once a keyed
+operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
+when an address is requested); accepted before the key, it answers `ENOKEY`
+until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
+short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
+sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
+messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
+is short; a full queue is `EAGAIN`/blocks), process whole chunks while
+`MSG_MORE` keeps a request open, and carry the IV forward (CBC, CTR). AEAD
+input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
+sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
+`af_alg_poll` for cipher sockets and reports nothing for hash and rng
+sockets. Two concurrent requests on one operation socket: the second is
+`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
+`/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+
 The file-backed ELF loader returns `LoadedElf` (address space, entry, load
 bias, parsed image). `load_elf_into_at_file` returns the entry; the
 byte-only wrappers retain their existing return types. Demand-paged PT_LOAD
@@ -4212,6 +4237,51 @@ them with `high2lowuid` (65534 past 16 bits): chown (182), lchown (16), fchown (
 setuid (23), setgid (46), setreuid / setregid (70/71), setresuid /
 setresgid (164/170), setfsuid / setfsgid (138/139), getresuid / getresgid
 (165/171), getgroups (80) and setgroups (81).
+
+### 3.8 Kernel TLS (`TCP_ULP "tls"`, `SOL_TLS`)
+
+`socket/ktls.rs` attaches Linux's `tls` upper-layer protocol to an
+AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
+
+- `setsockopt(IPPROTO_TCP, TCP_ULP, name)`: `optlen < 1` → `EINVAL`; any
+  name but `tls` → `ENOENT`; an attached ULP → `EEXIST`; a socket that is
+  not ESTABLISHED (fresh, listening, closing) → `ENOTCONN`.
+  `getsockopt(TCP_ULP)` returns `min(len, 16)` bytes of the NUL-padded
+  name, or length 0 with no ULP. A ULP cannot be detached;
+  `connect(AF_UNSPEC)` is `EOPNOTSUPP`.
+- `SOL_TLS` without the ULP is `ENOPROTOOPT`. With it: `TLS_TX` / `TLS_RX`
+  take `tls12_crypto_info_{aes_gcm_128, aes_gcm_256, aes_ccm_128,
+  chacha20_poly1305}` (and SM4 / ARIA when the crypto API has them) for
+  TLS 1.2 and 1.3, with `narf_net::ktls::validate_conf`'s errnos; a TLS 1.3
+  direction may be set again (rekey, same cipher). `getsockopt` returns the
+  4-byte header or the whole struct with the live IV / sequence (`EBUSY`
+  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored, no device
+  offload), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
+  `TLS_TX_MAX_PAYLOAD_LEN` (64, or 63 on TLS 1.3, up to 16384; `EBUSY`
+  with an open record) follow `tls_main.c`.
+- Transmit (`send`, `sendmsg`, `write`, `writev`, `sendfile`, `splice`
+  from a pipe): flags beyond `tls_sw_sendmsg`'s set → `EOPNOTSUPP`;
+  `MSG_MORE` keeps the record open; `MSG_MORE | MSG_EOR` → `EINVAL`; a
+  `SOL_TLS`/`TLS_SET_RECORD_TYPE` cmsg closes the open record and sends
+  one record of that type (`EINVAL` with `MSG_MORE`, or when the control
+  buffer has no valid `SOL_TLS` record). A wrapped sequence fails the send
+  with `EBADMSG` and latches it. Sealed bytes TCP cannot take yet are
+  pushed by later operations on the socket, including poll and close.
+- Receive (`recv`, `recvmsg`, `read`, `readv`, `splice` to a pipe): one
+  content type per call, reported as `SOL_TLS`/`TLS_GET_RECORD_TYPE`;
+  a non-data record without room for that cmsg is `EIO`; `MSG_EOR` when a
+  whole record was consumed; `MSG_PEEK`, `MSG_WAITALL` and `SO_RCVLOWAT`
+  as `tls_sw_recvmsg`. Decrypt failure → `EBADMSG` (sticky); a bad header
+  → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
+  after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
+  Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
+  record. A blocking receive that must wait consumes nothing and parks
+  until another whole record arrives.
+- `read(2)` / `write(2)` on a TLS socket report protocol errors through
+  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
+  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+- `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
+  network namespace.
 
 ## 4. Invariants & safety properties
 

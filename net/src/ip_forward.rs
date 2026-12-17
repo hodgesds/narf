@@ -128,6 +128,10 @@ pub fn try_forward_from(
     // onto the next link, count it against the egress MTU, and — once
     // fragmented — splice it into the datagram as payload.
     let packet = &packet[..total_len];
+    // `xfrm4_policy_check(NULL, XFRM_POLICY_FWD, skb)`.
+    if crate::xfrm::active() && !crate::xfrm::input::forward_check4(net_ns_id, packet) {
+        return true;
+    }
     let icmp_ok = icmp_error_permitted(packet, ihl);
     let src = Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]);
     let dst = Ipv4Addr([packet[16], packet[17], packet[18], packet[19]]);
@@ -253,6 +257,14 @@ pub fn try_forward_from(
     owned[CHECKSUM_OFF..CHECKSUM_OFF + 2].copy_from_slice(&[0, 0]);
     let cs = ip_checksum(&owned[..hdr_len]);
     owned[CHECKSUM_OFF..CHECKSUM_OFF + 2].copy_from_slice(&cs.to_be_bytes());
+
+    // IPsec: a forwarded packet an outbound policy covers leaves
+    // transformed (`xfrm_lookup` on the forward route).
+    if crate::xfrm::active()
+        && crate::xfrm::output::forward(net_ns_id, &owned) == crate::xfrm::output::Out::Consumed
+    {
+        return true;
+    }
 
     // ── Emit ──
     // `ip_finish_output2` → `neigh_output`: forwarding runs in the RX path, so

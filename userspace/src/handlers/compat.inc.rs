@@ -3212,6 +3212,14 @@ impl narf_filesystem::FileOps for DirFdFile {
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
         self.dir.ioctl_async(cmd, arg, input, out_size)
     }
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> narf_filesystem::FsFuture<'a, u64> {
+        self.dir.ioctl_user(cmd, arg, context)
+    }
     /// A directory fd has no readable/writable stream (read/write are
     /// EISDIR; enumeration is getdents64). Report NOT ready so a poll/epoll
     /// consumer never spuriously wakes on it — the always-ready FileOps
@@ -17711,6 +17719,13 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
             // name is reported through `move_addr_to_user` BEFORE the new fd
             // is installed; a faulting addrlen/address (-EFAULT) or a negative
             // *addrlen (-EINVAL) fails the call and the connection is dropped.
+            // AF_ALG has no getname (`sock_no_getname`): asking for the
+            // peer fails the accept with -ECONNABORTED and drops the new
+            // socket.
+            if addr_out != 0 && socket.domain == crate::socket::AF_ALG {
+                ctx.set_return(errno_ret(ECONNABORTED));
+                return;
+            }
             if addr_out != 0 {
                 let peer = peer.or_else(|| socket.peer_addr()).or_else(|| {
                     // `unix_getname(peer=2)` of an unbound client: family only.
@@ -17815,6 +17830,9 @@ struct ScmSendAncillary {
     ts_opt_id: Option<u32>,
     /// `sockc.priority` from an `SO_PRIORITY` cmsg (`__sock_cmsg_send`).
     priority: Option<u32>,
+    /// kTLS `tls_process_cmsg`: the last `TLS_SET_RECORD_TYPE`, or the
+    /// -EINVAL of the first malformed `SOL_TLS` record.
+    tls: Option<Result<u8, i64>>,
 }
 
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
@@ -17843,6 +17861,7 @@ fn parse_scm_send_ancillary(
         tsflags: None,
         ts_opt_id: None,
         priority: None,
+        tls: None,
     };
     if ctrl_len == 0 {
         return Ok(out);
@@ -17965,6 +17984,18 @@ fn parse_scm_send_ancillary(
                 out.udp_gso = Some(
                     if ctype as u32 == narf_net::udp_gso::UDP_SEGMENT && cmsg_len == 16 + 2 {
                         Ok(u16::from_ne_bytes([ctrl[off + 16], ctrl[off + 17]]))
+                    } else {
+                        Err(EINVAL)
+                    },
+                );
+            }
+        } else if level == narf_net::ktls::SOL_TLS as i32 {
+            // `tls_process_cmsg`: TLS_SET_RECORD_TYPE needs CMSG_LEN(1);
+            // any other SOL_TLS type is -EINVAL.
+            if !matches!(out.tls, Some(Err(_))) {
+                out.tls = Some(
+                    if ctype == narf_net::ktls::TLS_SET_RECORD_TYPE && cmsg_len > 16 {
+                        Ok(ctrl[off + 16])
                     } else {
                         Err(EINVAL)
                     },

@@ -1,0 +1,1287 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2016-2017, Mellanox Technologies. All rights reserved.
+// Copyright (c) 2016-2017, Dave Watson <davejwatson@fb.com>. All rights reserved.
+// Copyright (c) 2016-2017, Lance Chao <lancerchao@fb.com>. All rights reserved.
+// Copyright (c) 2016, Fridolin Pokorny <fridolin.pokorny@gmail.com>. All rights reserved.
+// Copyright (c) 2016, Nikos Mavrogiannopoulos <nmav@gnutls.org>. All rights reserved.
+// Copyright (c) 2018, Covalent IO, Inc. http://covalent.io
+// Linux sources for portions of this file:
+// - net/tls/tls_main.c (GPL-2.0 OR Linux-OpenIB)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/tls/tls_main.c
+//   Original authors: Mellanox Technologies, Dave Watson
+//   tls_init / tls_setsockopt / tls_getsockopt option rules and errnos, rekey and statistics accounting, tls_disconnect.
+// - net/tls/tls_sw.c (GPL-2.0 OR Linux-OpenIB)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/tls/tls_sw.c
+//   Original authors: Mellanox Technologies, Dave Watson, Lance Chao, Fridolin Pokorny, Nikos Mavrogiannopoulos, Covalent IO
+//   tls_sw_sendmsg / tls_sw_recvmsg / tls_sw_splice_read / tls_sk_poll semantics, tls_process_cmsg, tls_rx_rec_wait, tls_check_pending_rekey.
+// - net/ipv4/tcp_ulp.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/tcp_ulp.c
+//   Original authors: Mellanox Technologies, Dave Watson
+//   tcp_set_ulp lookup and attach errnos.
+// The net/tls files above are dual-licensed; this file takes their GPL-2.0
+// option. Related Linux source (v7.3-rc4): net/ipv4/tcp.c (TCP_ULP
+// getsockopt), Documentation/networking/tls.rst.
+// Modified for NARF (Rust rewrite). 2026-12-15.
+// Linux kernel credits: see LICENSES.md.
+
+//! Kernel TLS on a TCP socket: the `tls` upper-layer protocol.
+//!
+//! `setsockopt(IPPROTO_TCP, TCP_ULP, "tls")` on an established TCP socket
+//! attaches a [`Ktls`] context; `setsockopt(SOL_TLS, TLS_TX / TLS_RX)`
+//! then installs one direction's keys ([`narf_net::ktls::RecordCipher`]).
+//! From there the socket's send and receive operations go through this
+//! file instead of straight to TCP:
+//!
+//! - **TX** (`tls_sw_sendmsg`): plaintext fills an open record up to
+//!   `TLS_TX_MAX_PAYLOAD_LEN`; a record is sealed when full or when the send
+//!   ends without `MSG_MORE`. `TLS_SET_RECORD_TYPE` sends one record of
+//!   another content type after closing the open one. Sealed bytes TCP has
+//!   not taken yet wait in `pending` and are pushed by every later TLS
+//!   operation (send, receive, poll, shutdown, close).
+//! - **RX** (`tls_sw_recvmsg`): ciphertext is pulled from TCP into `raw`,
+//!   cut at record boundaries with Linux's header checks, and decrypted into
+//!   `list` (Linux's `rx_list` plus its strparser record). A receive returns
+//!   records of one content type, reports it with `TLS_GET_RECORD_TYPE`,
+//!   stops after a non-data record, fails a non-data record with `EIO` when
+//!   the caller has no room for the control message, and sets `MSG_EOR` when
+//!   it consumed a whole record. Decrypt failures are `EBADMSG` and stay
+//!   (the record is never skipped); parser failures are reported once
+//!   (`EMSGSIZE` / `EBADMSG` / `EINVAL`) and stop the parser. After a TLS 1.3
+//!   KeyUpdate handshake message, receives fail with `EKEYEXPIRED` until
+//!   `TLS_RX` is set again.
+//! - **poll**: `POLLIN` only with a whole record buffered (or a decrypted
+//!   one waiting), never for a partial one (`tls_sk_poll`).
+//!
+//! A blocking receive cannot sleep inside the socket operation here: the
+//! syscall layer parks on readiness and re-dispatches. A receive that would
+//! have to wait mid-way (`MSG_WAITALL`, `SO_RCVLOWAT`) therefore consumes
+//! nothing, returns `WouldBlock`, and leaves a mark so readiness reports
+//! `POLLIN` only once another whole record has arrived.
+//!
+//! Keys, IVs and decrypted plaintext live in `Zeroizing` buffers, scrubbed
+//! when the context is dropped (socket close) or a direction is rekeyed.
+
+use super::*;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
+use narf_lib::errno;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_net::ktls::{
+    self as k,
+    stats::{self, Stat},
+    RecordCipher, Zeroizing,
+};
+
+/// The control messages (`(level, type, data)`) and `msg_flags` bits a
+/// TLS `recvmsg` adds.
+pub(crate) type RecvCmsgs = (Vec<(i32, i32, Vec<u8>)>, u32);
+
+const MSG_DONTWAIT_: u32 = 0x40;
+const MSG_WAITALL_: u32 = 0x100;
+const MSG_EOR_: u32 = 0x80;
+const MSG_MORE_: u32 = 0x8000;
+const MSG_SENDPAGE_NOPOLICY: u32 = 0x10000;
+const MSG_SPLICE_PAGES: u32 = 0x0800_0000;
+const MSG_CMSG_COMPAT: u32 = 0x8000_0000;
+const MSG_ERRQUEUE_: u32 = 0x2000;
+/// `CMSG_LEN(1)`: room `put_cmsg` needs for the record-type byte.
+const CMSG_LEN_1: usize = 17;
+/// Ciphertext pulled ahead of the reader: about four maximal records.
+const RAW_CAP: usize = 4 * (k::TLS_HEADER_SIZE + k::TLS_MAX_PAYLOAD_SIZE + 64);
+/// `TCP_ULP_NAME_MAX`.
+const TCP_ULP_NAME_MAX: usize = 16;
+
+fn err(e: i64) -> SockError {
+    SockError::from_stack(e as i32)
+}
+
+/// The `SocketFile` field: the attached TLS context, if any.
+pub(crate) struct KtlsSlot {
+    /// Fast path: a ULP is attached (never cleared; Linux cannot detach).
+    on: AtomicBool,
+    ctx: IrqSafeSpinLock<Option<Arc<Ktls>>>,
+}
+
+impl KtlsSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            on: AtomicBool::new(false),
+            ctx: IrqSafeSpinLock::new(None),
+        }
+    }
+
+    fn get(&self) -> Option<Arc<Ktls>> {
+        if !self.on.load(Ordering::Acquire) {
+            return None;
+        }
+        self.ctx.lock().clone()
+    }
+}
+
+/// What the receive that ran on a task reports to `recvmsg`.
+#[derive(Clone, Copy, Default)]
+struct RecvMeta {
+    /// `TLS_GET_RECORD_TYPE` value, if a record was looked at.
+    record_type: Option<u8>,
+    /// `MSG_EOR`: a whole record was returned.
+    eor: bool,
+}
+
+/// One decrypted record.
+struct RxRec {
+    content_type: u8,
+    data: Zeroizing<Vec<u8>>,
+    off: usize,
+    /// On Linux's `rx_list` (peeked or partly read) rather than at the
+    /// strparser: `process_rx_list` handles it.
+    listed: bool,
+    /// A TLS 1.3 KeyUpdate; `seen` once a reader decrypted it on Linux.
+    key_update: bool,
+    seen: bool,
+}
+
+impl RxRec {
+    fn left(&self) -> usize {
+        self.data.len() - self.off
+    }
+}
+
+/// What follows the decrypted records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RxStop {
+    /// Need more bytes.
+    More,
+    /// The record at the head of `raw` fails to decrypt (`EBADMSG`).
+    Decrypt,
+    /// The parser stopped with this errno; `reported` once returned.
+    Strp { errno: i32, reported: bool },
+}
+
+struct TxState {
+    cipher: Option<RecordCipher>,
+    /// Plaintext of the open (`MSG_MORE`) record.
+    open: Zeroizing<Vec<u8>>,
+    /// Sealed bytes TCP has not taken.
+    pending: VecDeque<u8>,
+    /// `tx_max_payload_len`.
+    max_payload: usize,
+}
+
+struct RxState {
+    cipher: Option<RecordCipher>,
+    raw: Vec<u8>,
+    list: VecDeque<RxRec>,
+    stop: RxStop,
+    eof: bool,
+    /// A TCP error the pull hit, reported when the reader reaches it.
+    transport: Option<SockError>,
+    key_update_pending: bool,
+    /// Decryption stopped after a KeyUpdate record (later records use the
+    /// next key).
+    ku_blocked: bool,
+    no_pad: bool,
+    /// Records decrypted so far, and the count a parked reader saw.
+    records: u64,
+    wait_mark: Option<u64>,
+}
+
+/// One socket's TLS context (`struct tls_context` + the software
+/// contexts).
+pub(crate) struct Ktls {
+    ns: u64,
+    /// `prot_info.version`: set by the first configured direction.
+    version: AtomicU16,
+    tx_on: AtomicBool,
+    rx_on: AtomicBool,
+    zc_ro: AtomicBool,
+    /// `sk->sk_err` as TLS latches it.
+    sk_err: AtomicI32,
+    tx: IrqSafeSpinLock<TxState>,
+    rx: IrqSafeSpinLock<RxState>,
+    /// `recvmsg` control-buffer room, per task, for the call in flight.
+    recv_room: IrqSafeSpinLock<BTreeMap<u64, usize>>,
+    recv_meta: IrqSafeSpinLock<BTreeMap<u64, RecvMeta>>,
+    /// The `SOL_TLS` part of a `sendmsg` control buffer, per task.
+    send_cmsg: IrqSafeSpinLock<BTreeMap<u64, Result<u8, i32>>>,
+}
+
+impl Ktls {
+    fn new(ns: u64) -> Self {
+        Self {
+            ns,
+            version: AtomicU16::new(0),
+            tx_on: AtomicBool::new(false),
+            rx_on: AtomicBool::new(false),
+            zc_ro: AtomicBool::new(false),
+            sk_err: AtomicI32::new(0),
+            tx: IrqSafeSpinLock::new(TxState {
+                cipher: None,
+                open: Zeroizing::new(Vec::new()),
+                pending: VecDeque::new(),
+                max_payload: k::TLS_MAX_PAYLOAD_SIZE,
+            }),
+            rx: IrqSafeSpinLock::new(RxState {
+                cipher: None,
+                raw: Vec::new(),
+                list: VecDeque::new(),
+                stop: RxStop::More,
+                eof: false,
+                transport: None,
+                key_update_pending: false,
+                ku_blocked: false,
+                no_pad: false,
+                records: 0,
+                wait_mark: None,
+            }),
+            recv_room: IrqSafeSpinLock::new(BTreeMap::new()),
+            recv_meta: IrqSafeSpinLock::new(BTreeMap::new()),
+            send_cmsg: IrqSafeSpinLock::new(BTreeMap::new()),
+        }
+    }
+
+    fn tls13(&self) -> bool {
+        self.version.load(Ordering::Acquire) == k::TLS_1_3_VERSION
+    }
+}
+
+impl Drop for Ktls {
+    fn drop(&mut self) {
+        // `tls_sk_proto_close` → `tls_sk_proto_cleanup`: the gauges drop
+        // and the keys are scrubbed (Zeroizing / RecordCipher drop).
+        if self.tx_on.load(Ordering::Acquire) {
+            stats::dec(self.ns, Stat::CurrTxSw);
+        }
+        if self.rx_on.load(Ordering::Acquire) {
+            stats::dec(self.ns, Stat::CurrRxSw);
+        }
+    }
+}
+
+impl RxState {
+    /// A whole record (or a parser error) at the head of `raw`.
+    fn raw_ready(&self) -> bool {
+        let Some(c) = &self.cipher else {
+            return false;
+        };
+        match k::parse_header(&c.prot(), &self.raw) {
+            Ok(Some(n)) => self.raw.len() >= n,
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// `tls_strp_msg_ready` past the decrypted records a reader walked.
+    fn msg_ready_after(&self, j: usize) -> bool {
+        j < self.list.len() || self.stop == RxStop::Decrypt || (self.ku_blocked && self.raw_ready())
+    }
+}
+
+impl SocketFile {
+    fn ktls(&self) -> Option<Arc<Ktls>> {
+        self.ktls.get()
+    }
+
+    /// The kernel-TCP connection id for the syscall fast paths that read and
+    /// write TCP directly, `None` once the TLS ULP owns the data path.
+    pub(crate) fn kernel_tcb_stream_id(&self) -> Option<u32> {
+        if self.ktls.on.load(Ordering::Acquire) {
+            None
+        } else {
+            self.kernel_tcb_id()
+        }
+    }
+
+    /// The TLS receive path owns `recv` (TLS_RX configured).
+    pub(crate) fn ktls_rx_active(&self) -> bool {
+        self.ktls().is_some_and(|c| c.rx_on.load(Ordering::Acquire))
+    }
+
+    /// Whether the TCP connection is ESTABLISHED (`tls_init`).
+    fn ktls_established(&self) -> bool {
+        let wired = match &*self.state.lock() {
+            SocketState::InetConnected { tx, rx, .. }
+            | SocketState::Inet6Connected { tx, rx, .. } => {
+                return !rx.is_closed() && !tx.is_closed();
+            }
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                *tcb_id
+            }
+            _ => return false,
+        };
+        narf_net::tcp_stack::lookup_tcb(wired)
+            .is_some_and(|t| t.lock().state == narf_net::tcp_stack::TcpState::Established)
+    }
+
+    /// `setsockopt` hook: `TCP_ULP` and `SOL_TLS`. `None` = not ours.
+    pub(super) fn ktls_setsockopt(
+        &self,
+        level: u32,
+        name: u32,
+        value: &[u8],
+    ) -> Option<SocketOpResult> {
+        let inet_stream = matches!(self.domain, AF_INET | AF_INET6) && self.kind == SOCK_STREAM;
+        if level == IPPROTO_TCP && name == TCP_ULP && inet_stream {
+            return Some(match self.ktls_set_ulp(value) {
+                Ok(()) => SocketOpResult::Ok(0),
+                Err(e) => SocketOpResult::Err(e),
+            });
+        }
+        if level != SOL_TLS {
+            return None;
+        }
+        // No ULP: the foreign level reaches `ip_setsockopt`.
+        let Some(ctx) = self.ktls() else {
+            return Some(SocketOpResult::Err(SockError::NoProtoOpt));
+        };
+        Some(match self.ktls_set_tls_opt(&ctx, name, value) {
+            Ok(()) => SocketOpResult::Ok(0),
+            Err(e) => SocketOpResult::Err(e),
+        })
+    }
+
+    /// `do_tcp_setsockopt(TCP_ULP)` → `tcp_set_ulp` → `tls_init`.
+    fn ktls_set_ulp(&self, value: &[u8]) -> Result<(), SockError> {
+        if value.is_empty() {
+            return Err(SockError::InvalidArg);
+        }
+        let raw = &value[..value.len().min(TCP_ULP_NAME_MAX - 1)];
+        let name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+        // NARF registers one ULP; `__tcp_ulp_find_autoload` misses others.
+        if name != b"tls" {
+            return Err(SockError::NoEntry);
+        }
+        let mut slot = self.ktls.ctx.lock();
+        if slot.is_some() {
+            return Err(err(errno::EEXIST));
+        }
+        drop(slot);
+        if !self.ktls_established() {
+            return Err(SockError::NotConnected);
+        }
+        slot = self.ktls.ctx.lock();
+        if slot.is_some() {
+            return Err(err(errno::EEXIST));
+        }
+        *slot = Some(Arc::new(Ktls::new(self.net_ns_id())));
+        self.ktls.on.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// `do_tls_setsockopt`.
+    fn ktls_set_tls_opt(&self, ctx: &Ktls, name: u32, value: &[u8]) -> Result<(), SockError> {
+        match name {
+            k::TLS_TX | k::TLS_RX => self.ktls_set_conf(ctx, value, name == k::TLS_TX),
+            k::TLS_TX_ZEROCOPY_RO => {
+                if value.len() != 4 {
+                    return Err(SockError::InvalidArg);
+                }
+                let v = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+                if v > 1 {
+                    return Err(SockError::InvalidArg);
+                }
+                ctx.zc_ro.store(v == 1, Ordering::Release);
+                Ok(())
+            }
+            k::TLS_RX_EXPECT_NO_PAD => {
+                if !ctx.tls13() || value.len() < 4 {
+                    return Err(SockError::InvalidArg);
+                }
+                let v = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+                if v > 1 || value[4..].iter().any(|&b| b != 0) {
+                    return Err(SockError::InvalidArg);
+                }
+                let mut rx = ctx.rx.lock();
+                if rx.cipher.is_none() {
+                    return Err(SockError::InvalidArg);
+                }
+                rx.no_pad = v == 1;
+                Ok(())
+            }
+            k::TLS_TX_MAX_PAYLOAD_LEN => {
+                let mut tx = ctx.tx.lock();
+                if tx.cipher.is_some() && !tx.open.is_empty() {
+                    return Err(SockError::Busy);
+                }
+                if value.len() != 2 {
+                    return Err(SockError::InvalidArg);
+                }
+                let v = usize::from(u16::from_ne_bytes([value[0], value[1]]));
+                let min = k::TLS_MIN_RECORD_SIZE_LIM - usize::from(ctx.tls13());
+                if !(min..=k::TLS_MAX_PAYLOAD_SIZE).contains(&v) {
+                    return Err(SockError::InvalidArg);
+                }
+                tx.max_payload = v;
+                Ok(())
+            }
+            _ => Err(SockError::NoProtoOpt),
+        }
+    }
+
+    /// `do_tls_setsockopt_conf` with `tls_set_sw_offload`.
+    fn ktls_set_conf(&self, ctx: &Ktls, value: &[u8], tx_dir: bool) -> Result<(), SockError> {
+        let (rekey_ok, rekey_err) = if tx_dir {
+            (Stat::TxRekeyOk, Stat::TxRekeyError)
+        } else {
+            (Stat::RxRekeyOk, Stat::RxRekeyError)
+        };
+        // Lock order: tx before rx.
+        let mut tx = ctx.tx.lock();
+        let mut rx = ctx.rx.lock();
+        let (this, alt) = if tx_dir {
+            (
+                tx.cipher.as_ref().map(|c| c.id()),
+                rx.cipher.as_ref().map(|c| c.id()),
+            )
+        } else {
+            (
+                rx.cipher.as_ref().map(|c| c.id()),
+                tx.cipher.as_ref().map(|c| c.id()),
+            )
+        };
+        let (desc, update) = match k::validate_conf(value, this, alt) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.rekey {
+                    stats::inc(ctx.ns, rekey_err);
+                }
+                return Err(err(e.errno.into()));
+            }
+        };
+        let cipher = match RecordCipher::new(desc, value) {
+            Ok(c) => c,
+            Err(e) => {
+                if update {
+                    stats::inc(ctx.ns, rekey_err);
+                }
+                return Err(err(e.into()));
+            }
+        };
+        let version = cipher.prot().version;
+        if tx_dir {
+            tx.cipher = Some(cipher);
+        } else {
+            rx.cipher = Some(cipher);
+            // `tls_finish_key_update`: the reader may continue.
+            rx.key_update_pending = false;
+            rx.ku_blocked = false;
+        }
+        ctx.version.store(version, Ordering::Release);
+        if update {
+            stats::inc(ctx.ns, rekey_ok);
+        } else if tx_dir {
+            ctx.tx_on.store(true, Ordering::Release);
+            stats::inc(ctx.ns, Stat::TxSw);
+            stats::inc(ctx.ns, Stat::CurrTxSw);
+        } else {
+            ctx.rx_on.store(true, Ordering::Release);
+            stats::inc(ctx.ns, Stat::RxSw);
+            stats::inc(ctx.ns, Stat::CurrRxSw);
+        }
+        Ok(())
+    }
+
+    /// `getsockopt` hook: `TCP_ULP` and `SOL_TLS`. `None` = not ours.
+    pub(super) fn ktls_getsockopt(
+        &self,
+        level: u32,
+        name: u32,
+        buf: &mut [u8],
+    ) -> Option<SocketOpResult> {
+        let inet_stream = matches!(self.domain, AF_INET | AF_INET6) && self.kind == SOCK_STREAM;
+        if level == IPPROTO_TCP && name == TCP_ULP && inet_stream {
+            // `do_tcp_getsockopt(TCP_ULP)`: `min(len, TCP_ULP_NAME_MAX)`
+            // bytes of the NUL-padded name, or an empty answer.
+            if self.ktls().is_none() {
+                return Some(SocketOpResult::OptValue { n: 0 });
+            }
+            let n = buf.len().min(TCP_ULP_NAME_MAX);
+            let mut name = [0u8; TCP_ULP_NAME_MAX];
+            name[..3].copy_from_slice(b"tls");
+            buf[..n].copy_from_slice(&name[..n]);
+            return Some(SocketOpResult::OptValue { n });
+        }
+        if level != SOL_TLS {
+            return None;
+        }
+        let Some(ctx) = self.ktls() else {
+            return Some(SocketOpResult::Err(SockError::NoProtoOpt));
+        };
+        Some(match Self::ktls_get_tls_opt(&ctx, name, buf) {
+            Ok(n) => SocketOpResult::OptValue { n },
+            Err(e) => SocketOpResult::Err(e),
+        })
+    }
+
+    /// `do_tls_getsockopt`.
+    fn ktls_get_tls_opt(ctx: &Ktls, name: u32, buf: &mut [u8]) -> Result<usize, SockError> {
+        match name {
+            k::TLS_TX | k::TLS_RX => {
+                if buf.len() < k::CRYPTO_INFO_HDR {
+                    return Err(SockError::InvalidArg);
+                }
+                let info = if name == k::TLS_TX {
+                    ctx.tx.lock().cipher.as_ref().map(|c| c.crypto_info())
+                } else {
+                    ctx.rx.lock().cipher.as_ref().map(|c| c.crypto_info())
+                };
+                let info = info.ok_or(SockError::Busy)?;
+                if buf.len() == k::CRYPTO_INFO_HDR {
+                    buf.copy_from_slice(&info[..k::CRYPTO_INFO_HDR]);
+                    return Ok(k::CRYPTO_INFO_HDR);
+                }
+                if buf.len() != info.len() {
+                    return Err(SockError::InvalidArg);
+                }
+                buf.copy_from_slice(&info);
+                Ok(info.len())
+            }
+            k::TLS_TX_ZEROCOPY_RO => {
+                if buf.len() != 4 {
+                    return Err(SockError::InvalidArg);
+                }
+                let v = u32::from(ctx.zc_ro.load(Ordering::Acquire));
+                buf.copy_from_slice(&v.to_ne_bytes());
+                Ok(4)
+            }
+            k::TLS_RX_EXPECT_NO_PAD => {
+                if !ctx.tls13() || buf.len() < 4 {
+                    return Err(SockError::InvalidArg);
+                }
+                let rx = ctx.rx.lock();
+                if rx.cipher.is_none() {
+                    return Err(SockError::InvalidArg);
+                }
+                buf[..4].copy_from_slice(&u32::from(rx.no_pad).to_ne_bytes());
+                Ok(4)
+            }
+            k::TLS_TX_MAX_PAYLOAD_LEN => {
+                if buf.len() < 2 {
+                    return Err(SockError::InvalidArg);
+                }
+                let v = ctx.tx.lock().max_payload as u16;
+                buf[..2].copy_from_slice(&v.to_ne_bytes());
+                Ok(2)
+            }
+            _ => Err(SockError::NoProtoOpt),
+        }
+    }
+
+    /// `dispatch_op` hook: send / receive / disconnect / shutdown of a TLS
+    /// socket. Hands back the op when TLS does not own it.
+    pub(super) fn ktls_dispatch<'a>(
+        &self,
+        op: SocketOp<'a>,
+    ) -> Result<SocketOpResult, SocketOp<'a>> {
+        let Some(ctx) = self.ktls() else {
+            return Err(op);
+        };
+        match op {
+            SocketOp::Send { buf, flags, .. } if ctx.tx_on.load(Ordering::Acquire) => {
+                Ok(match self.ktls_send(&ctx, buf, flags) {
+                    Ok(n) => SocketOpResult::Ok(n as u64),
+                    Err(e) => SocketOpResult::Err(e),
+                })
+            }
+            SocketOp::Recv { buf, flags }
+                if ctx.rx_on.load(Ordering::Acquire) && flags & MSG_ERRQUEUE_ == 0 =>
+            {
+                let _ = self.ktls_flush(&ctx);
+                Ok(match self.ktls_recv(&ctx, buf, flags) {
+                    Ok(n) => SocketOpResult::Received { n, peer: None },
+                    Err(e) => SocketOpResult::Err(e),
+                })
+            }
+            // `tls_disconnect`: `connect(AF_UNSPEC)` is refused.
+            SocketOp::Connect { addr } if addr.family == 0 => {
+                Ok(SocketOpResult::Err(SockError::NotSupported))
+            }
+            SocketOp::Shutdown { how } => {
+                let _ = self.ktls_flush(&ctx);
+                Err(SocketOp::Shutdown { how })
+            }
+            other => {
+                let _ = self.ktls_flush(&ctx);
+                Err(other)
+            }
+        }
+    }
+
+    /// Push sealed bytes TCP has not taken. `Ok(true)` when none remain.
+    fn ktls_flush(&self, ctx: &Ktls) -> Result<bool, SockError> {
+        let mut tx = ctx.tx.lock();
+        self.ktls_flush_locked(&mut tx)
+    }
+
+    fn ktls_flush_locked(&self, tx: &mut TxState) -> Result<bool, SockError> {
+        while !tx.pending.is_empty() {
+            let (head, _) = tx.pending.as_slices();
+            match self.do_send(head, MSG_NOSIGNAL, None) {
+                Ok(0) | Err(SockError::WouldBlock) => return Ok(false),
+                Ok(n) => {
+                    tx.pending.drain(..n);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Seal the open record as `content_type` and queue it. A wrapped
+    /// sequence number drops the record and latches `EBADMSG`
+    /// (`tls_advance_record_sn` → `tls_err_abort`); returns the bytes lost.
+    fn ktls_push_open(&self, ctx: &Ktls, tx: &mut TxState, content_type: u8) -> Result<(), usize> {
+        let Some(cipher) = tx.cipher.as_mut() else {
+            return Ok(());
+        };
+        let lost = tx.open.len();
+        let sealed = cipher.seal(content_type, &tx.open);
+        tx.open.fill(0);
+        tx.open.clear();
+        match sealed {
+            Ok(s) if !s.seq_wrapped => {
+                tx.pending.extend(s.wire);
+                let _ = self.ktls_flush_locked(tx);
+                Ok(())
+            }
+            _ => {
+                ctx.sk_err.store(errno::EBADMSG as i32, Ordering::Release);
+                Err(lost)
+            }
+        }
+    }
+
+    /// `tls_sw_sendmsg`.
+    fn ktls_send(&self, ctx: &Ktls, buf: &[u8], flags: u32) -> Result<usize, SockError> {
+        let allowed = MSG_MORE_
+            | MSG_DONTWAIT_
+            | MSG_NOSIGNAL
+            | MSG_CMSG_COMPAT
+            | MSG_SPLICE_PAGES
+            | MSG_EOR_
+            | MSG_SENDPAGE_NOPOLICY;
+        let cmsg = ctx
+            .send_cmsg
+            .lock()
+            .remove(&crate::handlers::current_task_id());
+        if flags & !allowed != 0 {
+            return Err(SockError::NotSupported);
+        }
+        let more = flags & MSG_MORE_ != 0;
+        if more && flags & MSG_EOR_ != 0 {
+            return Err(SockError::InvalidArg);
+        }
+        let mut tx = ctx.tx.lock();
+        let mut content_type = k::TLS_RECORD_TYPE_DATA;
+        if let Some(c) = cmsg {
+            // `tls_process_cmsg`: no SOL_TLS record, a short one, an unknown
+            // type, or one with MSG_MORE is EINVAL; the open record is
+            // closed first (`tls_handle_open_record`).
+            let t = c.map_err(|e| err(e.into()))?;
+            if more {
+                return Err(SockError::InvalidArg);
+            }
+            if !tx.open.is_empty()
+                && self
+                    .ktls_push_open(ctx, &mut tx, k::TLS_RECORD_TYPE_DATA)
+                    .is_err()
+            {
+                return Err(err(errno::EBADMSG));
+            }
+            content_type = t;
+        }
+        let mut copied = 0usize;
+        let mut failure = None;
+        while copied < buf.len() {
+            let sk_err = ctx.sk_err.load(Ordering::Acquire);
+            if sk_err != 0 {
+                failure = Some(err(sk_err.into()));
+                break;
+            }
+            match self.ktls_flush_locked(&mut tx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    failure = Some(SockError::WouldBlock);
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+            let room = tx.max_payload.saturating_sub(tx.open.len());
+            let take = room.min(buf.len() - copied);
+            tx.open.extend_from_slice(&buf[copied..copied + take]);
+            copied += take;
+            let full = tx.open.len() >= tx.max_payload;
+            if full || (copied == buf.len() && !more) {
+                if let Err(lost) = self.ktls_push_open(ctx, &mut tx, content_type) {
+                    copied = copied.saturating_sub(lost);
+                    failure = Some(err(errno::EBADMSG));
+                    break;
+                }
+            }
+        }
+        if copied > 0 || buf.is_empty() {
+            return Ok(copied);
+        }
+        // `sk_stream_error`: EPIPE becomes the pending socket error.
+        Err(failure.unwrap_or(SockError::WouldBlock))
+    }
+
+    /// Pull ciphertext from TCP into `raw`.
+    fn ktls_pull(&self, rx: &mut RxState) {
+        if rx.eof || rx.transport.is_some() {
+            return;
+        }
+        let mut tmp = Zeroizing::new(alloc::vec![0u8; 0]);
+        while rx.raw.len() < RAW_CAP {
+            tmp.resize(RAW_CAP - rx.raw.len(), 0);
+            match self.do_recv(&mut tmp, 0) {
+                Ok((0, _)) => {
+                    rx.eof = true;
+                    break;
+                }
+                Ok((n, _)) => rx.raw.extend_from_slice(&tmp[..n]),
+                Err(SockError::WouldBlock) => break,
+                Err(e) => {
+                    rx.transport = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Cut and decrypt every whole record in `raw` into `list`, stopping at
+    /// a parser or decrypt failure or after a KeyUpdate.
+    fn ktls_prefetch(ctx: &Ktls, rx: &mut RxState) {
+        while rx.stop == RxStop::More && !rx.ku_blocked {
+            let Some(cipher) = rx.cipher.as_mut() else {
+                return;
+            };
+            let prot = cipher.prot();
+            let n = match k::parse_header(&prot, &rx.raw) {
+                Ok(Some(n)) if rx.raw.len() >= n => n,
+                Ok(_) => return,
+                Err(e) => {
+                    // `tls_strp_abort_strp`.
+                    ctx.sk_err.store(e, Ordering::Release);
+                    rx.stop = RxStop::Strp {
+                        errno: e,
+                        reported: false,
+                    };
+                    return;
+                }
+            };
+            let opened = match cipher.open(&rx.raw[..n]) {
+                Ok(o) => o,
+                Err(_) => {
+                    rx.stop = RxStop::Decrypt;
+                    return;
+                }
+            };
+            rx.raw[..n].fill(0);
+            rx.raw.drain(..n);
+            if prot.tls13() && rx.no_pad {
+                // The optimistic no-padding decrypt had to be redone.
+                if opened.content_type != k::TLS_RECORD_TYPE_DATA || opened.padded {
+                    if opened.padded {
+                        stats::inc(ctx.ns, Stat::RxNoPadViolation);
+                    }
+                    stats::inc(ctx.ns, Stat::DecryptRetry);
+                }
+            }
+            let key_update = opened.content_type == k::TLS_RECORD_TYPE_HANDSHAKE
+                && opened.data.first() == Some(&k::TLS_HANDSHAKE_KEYUPDATE);
+            rx.list.push_back(RxRec {
+                content_type: opened.content_type,
+                data: Zeroizing::new(opened.data),
+                off: 0,
+                listed: false,
+                key_update,
+                seen: false,
+            });
+            rx.records += 1;
+            if key_update {
+                rx.ku_blocked = true;
+            }
+        }
+    }
+
+    /// `sock_rcvlowat`.
+    fn ktls_target(&self, len: usize, waitall: bool) -> usize {
+        let lowat = if waitall {
+            len
+        } else {
+            (self.options.lock().ext.rcvlowat.max(1) as usize).min(len)
+        };
+        lowat.max(1)
+    }
+
+    /// A blocking receive would sleep before it reached `target`: every
+    /// decrypted record is data and they fall short, with nothing that
+    /// would end the wait (an error, EOF, KeyUpdate).
+    fn ktls_would_wait(ctx: &Ktls, rx: &RxState, target: usize) -> bool {
+        if rx
+            .list
+            .iter()
+            .any(|r| r.content_type != k::TLS_RECORD_TYPE_DATA)
+        {
+            return false;
+        }
+        let have: usize = rx.list.iter().map(RxRec::left).sum();
+        have < target
+            && !rx.key_update_pending
+            && !rx.ku_blocked
+            && rx.stop == RxStop::More
+            && rx.transport.is_none()
+            && !rx.eof
+            && ctx.sk_err.load(Ordering::Acquire) == 0
+    }
+
+    /// `tls_sw_recvmsg`.
+    fn ktls_recv(&self, ctx: &Ktls, buf: &mut [u8], flags: u32) -> Result<usize, SockError> {
+        let task = crate::handlers::current_task_id();
+        let room = ctx.recv_room.lock().remove(&task);
+        ctx.recv_meta.lock().remove(&task);
+        let peek = flags & MSG_PEEK != 0;
+        let nonblock = flags & MSG_DONTWAIT_ != 0 || self.is_nonblock();
+        let len = buf.len();
+        let target = self.ktls_target(len, flags & MSG_WAITALL_ != 0);
+        let mut rx = ctx.rx.lock();
+        rx.wait_mark = None;
+        self.ktls_pull(&mut rx);
+        Self::ktls_prefetch(ctx, &mut rx);
+        if len == 0 {
+            return Ok(0);
+        }
+        if !nonblock && Self::ktls_would_wait(ctx, &rx, target) {
+            rx.wait_mark = Some(rx.records);
+            return Err(SockError::WouldBlock);
+        }
+        let mut meta = RecvMeta::default();
+        // `tls_record_content_type` with `put_cmsg` into `room`.
+        let control_ok = room.is_some_and(|r| r >= CMSG_LEN_1);
+        let content = |meta: &mut RecvMeta, ty: u8| -> Result<bool, SockError> {
+            match meta.record_type {
+                None => {
+                    meta.record_type = Some(ty);
+                    if ty != k::TLS_RECORD_TYPE_DATA && !control_ok {
+                        return Err(err(errno::EIO));
+                    }
+                    Ok(true)
+                }
+                Some(c) => Ok(c == ty),
+            }
+        };
+        let mut copied = 0usize;
+        let mut failure: Option<SockError> = None;
+        // `process_rx_list`: records already on Linux's rx_list.
+        let mut i = 0usize;
+        let mut more = false;
+        while copied < len && i < rx.list.len() && rx.list[i].listed {
+            match content(&mut meta, rx.list[i].content_type) {
+                Err(e) => {
+                    more = true;
+                    if copied == 0 {
+                        failure = Some(e);
+                    }
+                    break;
+                }
+                Ok(false) => {
+                    more = true;
+                    break;
+                }
+                Ok(true) => {}
+            }
+            let rec = &mut rx.list[i];
+            let chunk = rec.left().min(len - copied);
+            buf[copied..copied + chunk].copy_from_slice(&rec.data[rec.off..rec.off + chunk]);
+            copied += chunk;
+            if peek {
+                meta.eor = true;
+                i += 1;
+                continue;
+            }
+            rec.off += chunk;
+            if rec.left() > 0 {
+                break;
+            }
+            meta.eor = true;
+            rx.list.remove(i);
+        }
+        let control = meta.record_type;
+        if let Some(e) = failure {
+            if meta.record_type.is_some() {
+                ctx.recv_meta.lock().insert(task, meta);
+            }
+            return Err(e);
+        }
+        if copied >= len || more || control.is_some_and(|c| c != k::TLS_RECORD_TYPE_DATA) {
+            ctx.recv_meta.lock().insert(task, meta);
+            return Ok(copied);
+        }
+        // The decrypt loop: fresh records, while short of `target` or while
+        // another whole record is ready.
+        let mut j = i;
+        let mut decrypted = 0usize;
+        let mut eor = false;
+        while copied + decrypted < len && (copied + decrypted < target || rx.msg_ready_after(j)) {
+            let has_copied = copied + decrypted > 0;
+            if j >= rx.list.len() {
+                // `tls_rx_rec_wait`.
+                if rx.key_update_pending {
+                    failure = Some(err(errno::EKEYEXPIRED));
+                    break;
+                }
+                match rx.stop {
+                    RxStop::Decrypt => {
+                        stats::inc(ctx.ns, Stat::DecryptError);
+                        ctx.sk_err.store(errno::EBADMSG as i32, Ordering::Release);
+                        failure = Some(err(errno::EBADMSG));
+                        break;
+                    }
+                    RxStop::Strp {
+                        errno: e,
+                        reported: false,
+                    } => {
+                        if !has_copied {
+                            rx.stop = RxStop::Strp {
+                                errno: e,
+                                reported: true,
+                            };
+                            ctx.sk_err.store(0, Ordering::Release);
+                            failure = Some(err(e.into()));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                let sk_err = ctx.sk_err.load(Ordering::Acquire);
+                if sk_err != 0 {
+                    // `sock_error` consumes it unless bytes were copied.
+                    if !has_copied {
+                        ctx.sk_err.store(0, Ordering::Release);
+                        failure = Some(err(sk_err.into()));
+                    }
+                    break;
+                }
+                if let Some(e) = rx.transport {
+                    if !has_copied {
+                        rx.transport = None;
+                        rx.eof = true;
+                        failure = Some(e);
+                    }
+                    break;
+                }
+                if !rx.eof {
+                    failure = Some(SockError::WouldBlock);
+                }
+                break;
+            }
+            // Decrypting a KeyUpdate arms `key_update_pending`
+            // (`tls_check_pending_rekey`).
+            let rec = &mut rx.list[j];
+            let fresh_ku = rec.key_update && !rec.seen;
+            rec.seen = true;
+            if fresh_ku {
+                rx.key_update_pending = true;
+                stats::inc(ctx.ns, Stat::RxRekeyReceived);
+            }
+            let rec = &mut rx.list[j];
+            let ty = rec.content_type;
+            match content(&mut meta, ty) {
+                Err(e) => {
+                    rec.listed = true;
+                    if !has_copied {
+                        failure = Some(e);
+                    }
+                    break;
+                }
+                Ok(false) => {
+                    rec.listed = true;
+                    break;
+                }
+                Ok(true) => {}
+            }
+            let at = copied + decrypted;
+            let chunk = rec.left().min(len - at);
+            buf[at..at + chunk].copy_from_slice(&rec.data[rec.off..rec.off + chunk]);
+            decrypted += chunk;
+            if peek {
+                rec.listed = true;
+                j += 1;
+            } else if chunk < rec.left() {
+                // Partly read: back on rx_list; `len` is exhausted.
+                rec.off += chunk;
+                rec.listed = true;
+            } else {
+                rx.list.remove(j);
+                eor = true;
+            }
+            if ty != k::TLS_RECORD_TYPE_DATA {
+                break;
+            }
+        }
+        meta.eor |= eor;
+        let total = copied + decrypted;
+        ctx.recv_meta.lock().insert(task, meta);
+        if total > 0 {
+            return Ok(total);
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(0),
+        }
+    }
+
+    /// The control messages and `msg_flags` bits a TLS `recvmsg` adds:
+    /// `TLS_GET_RECORD_TYPE` and `MSG_EOR`. `None` when TLS RX is off.
+    pub(crate) fn ktls_recv_cmsgs(&self) -> Option<RecvCmsgs> {
+        let ctx = self.ktls()?;
+        if !ctx.rx_on.load(Ordering::Acquire) {
+            return None;
+        }
+        let meta = ctx
+            .recv_meta
+            .lock()
+            .remove(&crate::handlers::current_task_id())
+            .unwrap_or_default();
+        let mut records = Vec::new();
+        if let Some(t) = meta.record_type {
+            records.push((SOL_TLS as i32, k::TLS_GET_RECORD_TYPE, alloc::vec![t]));
+        }
+        Some((records, if meta.eor { MSG_EOR_ } else { 0 }))
+    }
+
+    /// Record the caller's `recvmsg` control buffer before the receive
+    /// runs (`put_cmsg` needs `CMSG_LEN(1)` for a non-data record).
+    pub(crate) fn ktls_recv_control(&self, control: u64, controllen: u64) {
+        let Some(ctx) = self.ktls() else {
+            return;
+        };
+        let room = if control == 0 { 0 } else { controllen as usize };
+        ctx.recv_room
+            .lock()
+            .insert(crate::handlers::current_task_id(), room);
+    }
+
+    /// `sendmsg` with a control buffer on a TLS transmit socket: stash
+    /// what `tls_process_cmsg` makes of it for the send about to run.
+    /// `tls` is the record type of the last `TLS_SET_RECORD_TYPE`, or the
+    /// errno of the first bad `SOL_TLS` record; `None` with no `SOL_TLS`
+    /// record. Returns whether anything was stashed.
+    pub(crate) fn ktls_send_control(
+        &self,
+        controllen: usize,
+        tls: Option<Result<u8, i64>>,
+    ) -> bool {
+        let Some(ctx) = self.ktls() else {
+            return false;
+        };
+        if controllen == 0 || !ctx.tx_on.load(Ordering::Acquire) {
+            return false;
+        }
+        let v = match tls {
+            Some(Ok(t)) => Ok(t),
+            Some(Err(e)) => Err(e as i32),
+            None => Err(errno::EINVAL as i32),
+        };
+        ctx.send_cmsg
+            .lock()
+            .insert(crate::handlers::current_task_id(), v);
+        true
+    }
+
+    /// Drop a stash [`ktls_send_control`](Self::ktls_send_control) left.
+    pub(crate) fn ktls_send_control_done(&self) {
+        if let Some(ctx) = self.ktls() {
+            ctx.send_cmsg
+                .lock()
+                .remove(&crate::handlers::current_task_id());
+        }
+    }
+
+    /// `tls_sw_splice_read`: move up to `max` bytes of the next data record
+    /// into `sink`. Control records cannot be spliced (`EINVAL`).
+    pub(crate) fn ktls_splice_read(
+        &self,
+        max: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, SockError>,
+    ) -> Result<usize, SockError> {
+        let ctx = self.ktls().ok_or(SockError::InvalidArg)?;
+        let _ = self.ktls_flush(&ctx);
+        let mut rx = ctx.rx.lock();
+        rx.wait_mark = None;
+        self.ktls_pull(&mut rx);
+        Self::ktls_prefetch(&ctx, &mut rx);
+        if rx.list.is_empty() {
+            if rx.key_update_pending {
+                return Err(err(errno::EKEYEXPIRED));
+            }
+            match rx.stop {
+                RxStop::Decrypt => {
+                    stats::inc(ctx.ns, Stat::DecryptError);
+                    ctx.sk_err.store(errno::EBADMSG as i32, Ordering::Release);
+                    return Err(err(errno::EBADMSG));
+                }
+                RxStop::Strp {
+                    errno: e,
+                    reported: false,
+                } => {
+                    rx.stop = RxStop::Strp {
+                        errno: e,
+                        reported: true,
+                    };
+                    ctx.sk_err.store(0, Ordering::Release);
+                    return Err(err(e.into()));
+                }
+                _ => {}
+            }
+            if let Some(e) = rx.transport.take() {
+                rx.eof = true;
+                return Err(e);
+            }
+            if rx.eof || max == 0 {
+                return Ok(0);
+            }
+            return Err(SockError::WouldBlock);
+        }
+        let rec = &mut rx.list[0];
+        let fresh_ku = rec.key_update && !rec.seen;
+        rec.seen = true;
+        rec.listed = true;
+        if fresh_ku {
+            rx.key_update_pending = true;
+            stats::inc(ctx.ns, Stat::RxRekeyReceived);
+        }
+        let rec = &mut rx.list[0];
+        if rec.content_type != k::TLS_RECORD_TYPE_DATA {
+            return Err(SockError::InvalidArg);
+        }
+        let chunk = rec.left().min(max);
+        let n = sink(&rec.data[rec.off..rec.off + chunk])?;
+        rec.off += n.min(chunk);
+        if rec.left() == 0 {
+            rx.list.pop_front();
+        }
+        Ok(n)
+    }
+
+    /// `tls_sk_poll` over the TCP mask `base`.
+    pub(super) fn ktls_poll_adjust(&self, base: u32) -> u32 {
+        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_RDNORM};
+        let Some(ctx) = self.ktls() else {
+            return base;
+        };
+        let _ = self.ktls_flush(&ctx);
+        let mut mask = base;
+        if ctx.sk_err.load(Ordering::Acquire) != 0 {
+            mask |= POLL_ERR;
+        }
+        if !ctx.rx_on.load(Ordering::Acquire) || base & (POLL_HUP | crate::epoll::EPOLLRDHUP) != 0 {
+            return mask;
+        }
+        let mut rx = ctx.rx.lock();
+        self.ktls_pull(&mut rx);
+        let head = rx
+            .cipher
+            .as_ref()
+            .map(|c| k::parse_header(&c.prot(), &rx.raw));
+        if let Some(head) = head {
+            if let (Err(e), RxStop::More) = (head, rx.stop) {
+                if rx.list.is_empty() {
+                    ctx.sk_err.store(e, Ordering::Release);
+                    rx.stop = RxStop::Strp {
+                        errno: e,
+                        reported: false,
+                    };
+                    mask |= POLL_ERR;
+                }
+            }
+        }
+        let decrypted = !rx.list.is_empty() && rx.wait_mark.is_none();
+        let fresh_record = rx.raw_ready() && !matches!(rx.stop, RxStop::Strp { .. });
+        let ended = rx.eof || rx.transport.is_some();
+        if (decrypted || fresh_record || ended) && !rx.key_update_pending {
+            mask |= POLL_IN | POLL_RDNORM;
+        } else {
+            mask &= !(POLL_IN | POLL_RDNORM);
+        }
+        mask
+    }
+
+    /// `arm_cells` hook for a TLS receiver: register on the transport's cells
+    /// for wakeups, but report readiness from [`ktls_poll_adjust`], so a
+    /// partial record never reads as `POLLIN`.
+    pub(super) fn ktls_arm(
+        &self,
+        interest: u32,
+        arm_one: &mut dyn FnMut(&narf_lib::readiness::Readiness, u32) -> u32,
+        one_shot_id: Option<u64>,
+    ) -> Option<u32> {
+        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
+        let ctx = self.ktls()?;
+        if !ctx.rx_on.load(Ordering::Acquire) && ctx.tx.lock().pending.is_empty() {
+            return None;
+        }
+        enum Cells {
+            Rings(Arc<RingBuf>, Arc<RingBuf>),
+            Tcb(u32),
+        }
+        let cells = match &*self.state.lock() {
+            SocketState::InetConnected { tx, rx, .. }
+            | SocketState::Inet6Connected { tx, rx, .. } => Cells::Rings(rx.clone(), tx.clone()),
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                Cells::Tcb(*tcb_id)
+            }
+            _ => return None,
+        };
+        // Sealed bytes waiting on TCP room must wake this waiter too.
+        let out = POLL_OUT | POLL_ERR | POLL_HUP;
+        let tcb_cell;
+        let registered: [(&narf_lib::readiness::Readiness, u32); 2] = match &cells {
+            Cells::Rings(rx, tx) => [(rx.readiness(), POLL_IN | POLL_HUP), (tx.readiness(), out)],
+            Cells::Tcb(id) => {
+                tcb_cell = crate::handlers::tcb_cell(*id);
+                [(&*tcb_cell, POLL_IN | out), (&*tcb_cell, 0)]
+            }
+        };
+        for (cell, mask) in registered {
+            if mask != 0 {
+                let _ = arm_one(cell, mask);
+            }
+        }
+        let live = self.poll_readiness() & (interest | POLL_ERR | POLL_HUP);
+        if live != 0 {
+            if let Some(id) = one_shot_id {
+                for (cell, mask) in registered {
+                    if mask != 0 {
+                        cell.disarm(id);
+                    }
+                }
+            }
+        }
+        Some(live)
+    }
+
+    /// Close: push what TCP will take now and drop the context (keys and
+    /// buffered plaintext are scrubbed; an open `MSG_MORE` record is
+    /// discarded, as `tls_sw_release_resources_tx` does).
+    pub(super) fn ktls_release(&self) {
+        if !self.ktls.on.load(Ordering::Acquire) {
+            return;
+        }
+        let ctx = self.ktls.ctx.lock().take();
+        if let Some(ctx) = ctx {
+            let _ = self.ktls_flush(&ctx);
+        }
+    }
+}
+
+/// `/proc/net/tls_stat` for one network namespace.
+pub(crate) fn render_tls_stat(namespace: u64) -> Vec<u8> {
+    stats::render(namespace)
+}

@@ -91,6 +91,7 @@ pub mod csprng;
 pub mod debugfs;
 pub mod devfs;
 pub mod devfs_block;
+pub mod devfs_hwrng;
 pub mod devfs_input;
 pub mod devfs_kvm;
 pub mod devfs_misc;
@@ -104,6 +105,7 @@ pub mod dynamic_debug;
 pub mod efivarfs;
 pub mod fifo;
 pub mod fs_registry;
+pub mod fscrypt;
 pub mod fsopts;
 pub mod fuse;
 pub mod fuse_conn;
@@ -1000,6 +1002,12 @@ pub enum FsError {
     /// lookup that ends this way must not be remembered as a miss: the name
     /// may well exist, and only the killed caller gets the error.
     Interrupted,
+    /// The operation needs an encryption key that is not available: an
+    /// encrypted file opened, created in, or linked into while its master
+    /// key is absent, or a key the keyring does not hold
+    /// (`fscrypt_require_key`, `FS_IOC_REMOVE_ENCRYPTION_KEY`). Linux
+    /// returns `-ENOKEY`. Maps to `ENOKEY`.
+    NoKey,
 }
 
 impl FsError {
@@ -1185,6 +1193,18 @@ pub trait IoctlContext: Sync {
     }
     /// Linux `capable(cap)` for the calling task. Fail-closed default.
     fn capable(&self, _cap: u32) -> bool {
+        false
+    }
+    /// Linux `current_fsuid()` of the calling task: the user an fscrypt v2
+    /// key claim is recorded for. `None` when the context has no task
+    /// credentials (no claim then matches).
+    fn fsuid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
+    /// `uid`/`gid`: the caller's fsuid owns it, or it holds `CAP_FOWNER`
+    /// over it. Fail-closed default.
+    fn inode_owner_or_capable(&self, _uid: u32, _gid: u32) -> bool {
         false
     }
     /// GUP-style lifetime holds on `pages` resident pages from `address` in
@@ -3350,6 +3370,20 @@ pub trait DirOps: Send + Sync {
         _input: &'a [u8],
         _out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::ioctl_user`] for an open directory descriptor: guarded
+    /// user-memory access through `context`, for ioctls whose argument is
+    /// not a fixed `_IOC_SIZE` image (fscrypt's `FS_IOC_ADD_ENCRYPTION_KEY`
+    /// reads a variable-length key after its struct). `Unsupported` falls
+    /// back to [`Self::ioctl_async`].
+    fn ioctl_user<'a>(
+        &'a self,
+        _cmd: u32,
+        _arg: u64,
+        _context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
@@ -11158,6 +11192,7 @@ pub fn register_initcalls() {
         procfs::sys_kernel::register_all();
         procfs::sys_vm::register_all();
         procfs::sys_net::register_all();
+        procfs::sys_crypto::register_all();
         procfs::aggregate::register_all();
         procfs::irq::init();
         procfs::kallsyms::register_all();

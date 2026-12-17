@@ -69,7 +69,7 @@ stricter whole-encryption-sector rule before calling these primitives.
 | MAC       | HMAC-SHA-256                      |
 | Sig       | Ed25519 (primary), ECDSA P-256 (interop) |
 | KDF       | HKDF-SHA-256                      |
-| XOF       | SHAKE-128, SHAKE-256              |
+| XOF       | SHAKE-128, SHAKE-256; four streams in lock step (`sha3x4`) |
 | Stream    | ChaCha20 (via AEAD, not standalone exposed) |
 | Disk      | AES-256-XTS, 512-byte data units, `plain64` little-endian sector tweak |
 | Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data) |
@@ -122,6 +122,14 @@ refuses an empty key or one longer than 256 octets; both wipe their state on
 drop. Tests: `crypto/md5` (RFC 1321 A.5 suite, RFC 2202 cases 1-3 and 6),
 `crypto/rc4` (RFC 6229 40-bit key at offsets 0/16/240/256, the ARC4
 examples).
+
+`blake2::{blake2s, blake2b, Blake2s, Blake2b}` are BLAKE2s and BLAKE2b
+(RFC 7693) in the shape of Linux's `lib/crypto` BLAKE2 API: keyed (up to 32
+/ 64 bytes) or unkeyed, any digest length from 1 to 32 / 64 bytes, one-shot
+or streaming; keys and state are wiped on drop. The crypto API names are
+Linux's `blake2b-{160,256,384,512}` and, for BLAKE2s, `blake2s-{128,160,224,256}`.
+Tests: RFC 7693 Appendix A/B and the Appendix E self-test, keyed reference
+KATs.
 
 Post-quantum: algorithm choice left as an open question (§8).
 
@@ -212,6 +220,33 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   irrevocably sealed (memory zeroed, function pointer redirected to
   a trap stub). The root key is then accessible only via the normal
   cap path. This closes the ambient-key gap during early boot.
+- **Hardware RNG core** (`narf_crypto::hwrng`, Linux
+  `drivers/char/hw_random/core.c`). Device sources (virtio-rng, TPM,
+  SMCCC TRNG, SoC RNG blocks, CCP, module-provided `narf_hwrng_*`
+  sources) register with a quality (entropy bits per 1024 output bits;
+  0 means the default, 1024):
+
+  ```rust
+  pub trait HwRng: Send + Sync { /* read(buf, wait), init, cleanup */ }
+  pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError>;
+  pub fn unregister(name: &str) -> bool;
+  pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // /dev/hwrng
+  pub fn store_current(name: &str) -> Result<(), HwRngError>;            // rng_current
+  pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
+  pub fn set_entropy_sink(sink: EntropySink);
+  ```
+
+  The best-quality source is current unless the user chose one. A
+  feeder task moves the current source's output into the kernel pool
+  with `bytes × quality / 1024` bits of credit (Linux `hwrng_fillfn`),
+  on a reseed interval that lengthens with uptime. The pool records a
+  pool seeded this way as the `HwRng` seed class (`filesystem/` spec),
+  never as architectural entropy.
+- **Crypto API RNGs.** `stdrng` resolves to the SP 800-90A DRBGs
+  (`api::drbg`: Linux's 18 `drbg_{pr,nopr}_{ctr_aes*,sha*,hmac_sha*}`
+  drivers and priorities, CAVP-tested); `jitterentropy_rng`
+  (`api::jent`, SP 800-90B jitter collector with its power-up, RCT
+  and APT tests) is the DRBG's seed source where Linux uses it.
 
 ### 3.3 Keys as capabilities
 
@@ -255,12 +290,15 @@ Invariants on `Cap<Key, _>`:
 pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 ```
 
-| Feature                    | x86_64 path     | aarch64 path              |
-| -------------------------- | --------------- | ------------------------- |
-| AES block + AEAD           | AES-NI + CLMUL  | ARMv8 AES + PMULL         |
-| SHA-2                      | SHA-NI          | ARMv8 SHA-2 extension     |
-| ChaCha20                   | AVX2 / AVX-512  | NEON                      |
-| RNG                        | `RDSEED`        | `RNDR` / `RNDRRS` (ARMv8.5) |
+| Feature                    | x86_64 path                                  | aarch64 path                                   |
+| -------------------------- | -------------------------------------------- | ---------------------------------------------- |
+| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; bit-sliced NEON without CE |
+| SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
+| SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
+| ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
+| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
+| CRC32C / CRC32 / CRC-T10DIF | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ folding | CRC32 instructions; PMULL folding           |
+| RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
 
 HW accel is capability-gated via `Cap<HwCrypto, Use>`. Absence of a
 given accelerator never silently changes the algorithm exposed — only
@@ -275,8 +313,23 @@ pub fn unregister(driver: &str) -> bool;
 pub fn alloc_hash(name: &str) -> Result<HashTfm, CryptoError>;      // "sha256", "hmac(sha256)", "cmac(aes)"
 pub fn alloc_skcipher(name: &str) -> Result<SkcipherTfm, CryptoError>; // "cbc(aes)", "ctr(aes)", "xts(aes)"
 pub fn alloc_aead(name: &str) -> Result<AeadTfm, CryptoError>;      // "gcm(aes)", "rfc7539(chacha20,poly1305)"
+pub fn alloc_aead_sync(name: &str) -> Result<AeadTfm, CryptoError>; // offload engines masked (CRYPTO_ALG_ASYNC)
+pub fn alloc_sig(name: &str) -> Result<SigTfm, CryptoError>;        // "ed25519", "ecdsa-nist-p256", ML-DSA, SLH-DSA
+pub fn alloc_kpp(name: &str) -> Result<KppTfm, CryptoError>;        // "ecdh-nist-p256", "curve25519"
+pub fn alloc_akcipher(name: &str) -> Result<AkcipherTfm, CryptoError>; // "rsa"
+pub fn alloc_rng(name: &str) -> Result<RngTfm, CryptoError>;        // "stdrng" (SP 800-90A DRBG)
+pub fn alloc_kem(name: &str) -> Result<KemTfm, CryptoError>;        // ML-KEM and hybrids (NARF type)
+pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError>;
 pub fn list() -> Vec<AlgRecord>;                                    // /proc/crypto
 ```
+
+Each `alloc_*` has an `alloc_*_driver(driver)` twin that names one
+implementation. The kinds follow Linux's types (`ahash`, `skcipher`,
+`aead`, `sig`, `kpp`, `akcipher`, `rng`); `kem` is NARF's own, since
+Linux has no key-encapsulation type. Signature requests carry a context
+string and explicit randomness (FIPS 204 / 205), KEM requests their
+seed and encapsulation randomness, so self-tests can pin outputs; the
+handles supply fresh kernel entropy for ordinary callers.
 
 - Each implementation carries an algorithm name, a unique driver name
   and a priority: the portable set at 100 (`*-generic`, registered on
@@ -289,26 +342,249 @@ pub fn list() -> Vec<AlgRecord>;                                    // /proc/cry
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- The network templates (`api::templates_net`) are instantiated the
+  same way: `authenc(<hmac>,<skcipher>)` and `authencesn(...)` (keyed
+  with the `crypto_authenc_extractkeys` blob, `authenc_key_blob` /
+  `authenc_extract_keys`; tags 1..digest), `rfc3686(<ctr>)`,
+  `rfc7539esp(chacha20,poly1305)`, and the IV generators
+  `seqiv(<aead>)` / `echainiv(<authenc over cbc>)`. For the ESP AEADs
+  the request AAD is the ESP header without the IV; the IV generators
+  take the sequence number as the request IV and return
+  `IV ‖ ciphertext ‖ tag`. An AEAD that declares no key lengths takes an
+  encoded key its implementation validates.
+- `alloc_aead_sync` returns the best tested implementation that is not
+  an offload engine, for callers that run a request to completion where
+  they stand (MACsec's datapath; Linux masks `CRYPTO_ALG_ASYNC`).
+- A hash whose `AlgInfo::key_sizes` contains 0 takes an optional key
+  (Linux `CRYPTO_ALG_OPTIONAL_KEY`: `blake2b-*`, `blake2s-*`, `crc32`,
+  `crc32c`): without `setkey` it digests unkeyed instead of failing with
+  `NoKey`.
+- An implementation registered above the generic priority must also
+  agree with the generic implementation of its algorithm on pseudorandom
+  keys, IVs, AAD and lengths (`testmgr::fuzz`, Linux's
+  `CONFIG_CRYPTO_SELFTESTS_FULL` comparison). Lengths are drawn to land
+  on the block strides the SIMD loops branch on. For `hmac(<hash>)`,
+  which the generic set does not register, the reference is the
+  template over the generic `<hash>` (Linux's `hmac-<hash>-lib`).
+- CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
+  registered after the generic set, under Linux's driver names
+  (`gcm-aes-aesni`, `sha256-ce`, …). Where Linux v7.3 dispatches inside
+  `lib/crypto` behind one `*-lib` driver, x86 registers each
+  instruction-set variant under the name Linux used before
+  (`sha256-ni`, `sha512-avx2`, `blake2s-256-ssse3`, `chacha20-avx2`,
+  `crc32c-intel`, `crc32-pclmul`, `nhpoly1305-avx2`, `curve25519-x86`),
+  ranked within the CPU band, so each is tested and reachable by driver
+  name. The `*-generic` drivers call only portable code (never a
+  library function with a CPU fast path), so the fuzz compares two
+  independent implementations. The plain library functions
+  (`gcm`, `aes_ctr`, `sha256`, …) dispatch to the same code, as Linux's
+  `lib/crypto` arch dispatch does.
+- x86 vector code runs only inside `simd::section` (legacy SSE) or
+  `simd::section_wide` (VEX/EVEX, via `narf_arch::x86_64::kernel_fpu`):
+  the kernel is soft-float and the register file belongs to user tasks.
+  aarch64 needs no section — exception entry saves the FP/SIMD file.
+- The post-quantum schemes use vector code below their own boundaries,
+  not through the registry: ML-KEM's `ntt` / `invntt` / `basemul_acc`
+  and ML-DSA's `ntt` / `invntt_tomont` / `pointwise_montgomery` reach
+  `arch::pq`, which checks the vector code against the portable
+  functions before first use and falls back to them whenever the vector
+  unit is unusable or `simd::force_portable_for_test` is on. Outputs are
+  bit-identical either way. Matrix and vector sampling reads four
+  SHAKE streams at once through `sha3x4`:
+
+  ```rust
+  pub struct Shake128x4; pub struct Shake256x4;   // new([&[u8]; 4]), squeeze([&mut [u8]; 4])
+  pub fn shake128x4(inputs: [&[u8]; 4], out: [&mut [u8]; 4]);
+  pub fn shake256x4(inputs: [&[u8]; 4], out: [&mut [u8]; 4]);
+  pub fn keccak_f1600_x4(s: &mut State4);       // best checked back end
+  ```
 - `hwaccel_status()` reports the CPU features probed by `accel` and the
   `(algorithm, driver)` pairs currently selected above the generic set.
+- Offload drivers queue requests per device the way Linux's CCP does:
+  idle engine queues are taken round-robin, then up to 100 requests
+  wait for one, then requests that may backlog are accepted with
+  `-EBUSY` and the rest refused with `-ENOSPC`.
+- Loadable modules provide algorithms and hwrng sources through the
+  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`,
+  ABI version 1: hash, skcipher and AEAD kinds; synchronous callback).
+  The self-test of a module algorithm runs from a kernel task after
+  the module is Live.
+- A lookup by name resolves in this order: a registered algorithm or
+  driver name; an `hmac(...)` instance; a generic implementation
+  registered on demand (`generic::on_demand`, the analogue of Linux's
+  `crypto_larval_lookup` module load: SLH-DSA, whose self-tests are
+  slow, registers on the first lookup of its name rather than at
+  boot); a template instance (`templates_net`, the asymmetric
+  templates below). Otherwise `NotFound`.
+- Asymmetric algorithms follow Linux 7.3's names and encodings
+  (`api::asym`): `rsa` (DER `RSAPublicKey` / `RSAPrivateKey`, 512 to
+  4096-bit moduli, CRT with a fault check, constant-time Montgomery
+  exponentiation and blinding); `pkcs1pad(rsa)` (encrypt / decrypt);
+  `pkcs1(rsa,<hash>)` signatures; `ecdsa-nist-p256` / `-p384` / `-p521`
+  over raw `r ‖ s`, with any digest length (FIPS 186-5 `bits2int`);
+  `ecdh-nist-p256` / `-p384`; and the encoding templates
+  `x962(ecdsa-nist-p*)` (DER `Ecdsa-Sig-Value`, decoded strictly) and
+  `p1363(ecdsa-nist-p*)`. A template instance takes its inner
+  algorithm's priority, is named `tmpl(<inner driver>)`, and goes away
+  with its inner algorithm. ECDSA signing is behind the `ecdsa-sign`
+  feature (RFC 6979 nonces).
+- Disk encryption submits a run of data units in one request:
+
+  ```rust
+  impl SkcipherTfm {
+      pub fn crypt_units_sync(&self, encrypt: bool, data: &mut [u8], unit: usize,
+                              ivs: &[u8]) -> Result<(), CryptoError>;
+  }
+  ```
+
+  Unit `i` is `data[i * unit..]` under the IV at `ivs[i * iv_size..]`.
+  Implementations with a multi-unit path (`SkcipherImpl::crypt_units`:
+  the generic modes and XTS, the AES-NI / VAES ECB, CBC and XTS
+  drivers) process the run in one call; others get one request per
+  unit. Registration checks that the multi-unit path matches single
+  requests.
+- The user-space interfaces (`AF_ALG`, `NETLINK_CRYPTO`; `userspace/`
+  and `net/` specs) reach the registry through `api::user`:
+  `registered()` (with live user counts, which `/proc/crypto`'s
+  `refcnt` reports), `instantiate(name, kind)` for template instances,
+  `set_priority`, `unregister_unused`, and `alloc_*_user` handles that
+  can be duplicated (`accept(2)` on a hash socket clones its state).
+- Host builds of the crate (its unit tests, and other crates' host
+  tests that link it with `kernel`) enter no kernel boundary in
+  `simd::section`: the kernel path is compiled for `target_os = "none"`
+  only. In host unit tests `force_portable_for_test` is per thread,
+  so tests running in parallel do not switch each other's back ends.
+- `/proc/crypto` is `list()`.
+- The parity ledger against Linux's hardware crypto is
+  `crypto/research/linux-hw-crypto-gaps.tsv`.
 
 ### 3.6 SecureRing — authenticated IPC channel
 
+Implemented in `crypto/src/secure_ring/` (`kernel` feature). Protocol
+version 1; module docs carry the byte layouts.
+
 ```rust
-pub struct SecureRing<T>;                     // wraps ipc::Ring<T> with AEAD + replay protection
+pub struct SecureRingKey;                                  // KeyAlg::SecureRing (0x40), PQ_SECURE
+pub type KeyCap = Cap<Key<SecureRingKey>, Invoke>;
+
+pub enum Frame { Hello(Vec<u8>), Inline(InlineRecord), Bulk(BulkRecord) }  // impl Retag
+pub struct RingEnd<const N: usize> { /* Producer<Frame, N>, Consumer<Frame, N> */ }
+pub fn ring_pair<const N: usize>() -> (RingEnd<N>, RingEnd<N>);
+
+pub enum Kem { XWing, X25519MlKem768 }                     // crypto API "xwing" / "x25519-mlkem768"
+pub enum Aead { ChaCha20Poly1305, Aes256Gcm }               // "rfc7539(chacha20,poly1305)" / "gcm(aes)"
+pub enum SigAlg { Ed25519, MlDsa65 }                        // "ed25519" / "mldsa65", 32-byte seeds
+pub struct Config { kems, aeads, rekey_after: u64, max_auth_failures: u32 }
+pub struct LocalIdentity;   // signing seeds (Zeroizing); add / generate / public
+pub struct PeerIdentity;    // pinned public keys; pin
+
+impl<const N: usize> Handshake<N> {
+    pub fn initiate(end: RingEnd<N>, cap: KeyCap, local: &LocalIdentity,
+                    peer: &PeerIdentity, cfg: &Config) -> Result<Self, Error>;
+    pub fn respond(/* same */) -> Result<Self, Error>;
+    pub fn poll(&mut self) -> Result<Progress, Error>;          // non-blocking step
+    pub async fn complete(self) -> Result<SecureRing<N>, Error>;
+    pub fn into_ring(self) -> Result<SecureRing<N>, Error>;      // after Established
+}
+impl<const N: usize> SecureRing<N> {
+    pub fn co_trusted_pair(cap: &KeyCap, measurement: &[u8; 32], cfg: &Config)
+        -> Result<(Self, Self), Error>;
+    pub fn from_direct_key(end: RingEnd<N>, cap: KeyCap, role: Role,
+                           direct_key: &[u8; 32], measurement: &[u8; 32],
+                           cfg: &Config) -> Result<Self, Error>;
+    pub fn try_send(&mut self, msg: &[u8]) -> Result<(), Error>;  // Error::Full on a full ring
+    pub async fn send(&mut self, msg: &[u8]) -> Result<(), Error>;    // waits on the ring's waker
+    pub fn try_recv(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, Error>;
+    pub async fn recv(&mut self) -> Result<Zeroizing<Vec<u8>>, Error>;
+    pub fn close(&mut self) -> Result<(), Error>;
+}
 ```
 
-- Handshake establishes a per-direction AEAD key using an X25519-ish
-  exchange *if peers are not already co-trusted*; co-trusted peers
-  (same TCB, same kernel image) skip handshake and use a direct key.
-- Per-message nonce = epoch counter + direction bit; replay detection
-  via a sliding window on the receive side.
-- Fast-path: inline AEAD over the ring slot. For large payloads, the
-  slot carries a capability + `Tag`, payload in a separate
-  domain-tagged buffer.
-- Primary use cases: cross-machine Narf-Rings (post-Stage-4),
-  cross-trust-boundary userspace ↔ kernel channels, audited tracing
-  streams.
+Transport: two Narf-Rings of `Frame`, one per direction, used
+unchanged (release/acquire indices, waker back-pressure, `Result` on
+receive; `Frame` implements `Retag`, a no-op today because no frame
+carries a cross-domain pointer).
+
+**Handshake** (unless co-trusted). The initiator sends `Hello`
+(version, KEM id, offered AEADs, 32-byte nonce, a fresh ephemeral
+encapsulation key); the responder picks the first AEAD of its own list
+the initiator offered, encapsulates and answers `Reply` (version, KEM,
+AEAD, nonce, ciphertext), then sends `Auth ‖ Finished` under its
+handshake keys; the initiator verifies and answers with its own `Auth
+‖ Finished`. `Auth` carries one signature per identity key of the
+sender over `"NARF SecureRing v1 " ‖ "initiator auth"|"responder
+auth" ‖ 0 ‖ alg ‖ SHA-256(public key) ‖ SHA-256(transcript so far)`;
+the receiver requires exactly one valid signature from each key it
+pinned for the peer and no other. Mutual authentication is Ed25519,
+ML-DSA-65, or both (hybrid identities: both must verify). `Finished`
+is HMAC-SHA-256 over the transcript hash under a finished key.
+
+KEM choice: **X-Wing** (draft-connolly-cfrg-xwing-kem: ML-KEM-768 +
+X25519, SHA3-256 combiner over both shared secrets and the X25519
+ciphertext and public key) is the default; `X25519MLKEM768` (the TLS
+group's KEM, `ss_M ‖ ss_X`) is the alternative. X-Wing is preferred
+because it is a stand-alone IND-CCA KEM whose combiner binds the
+classical ciphertext itself, so the channel's security does not depend
+on its own transcript binding the way the TLS group's concatenation
+depends on TLS's; it is the CFRG's general-purpose hybrid; and its
+decapsulation key is a 32-byte seed. `Config::default()` lists X-Wing
+then X25519MLKEM768 and the initiator uses the first one the crypto
+API provides, so a build without X-Wing (the FIPS policy approves only
+X25519MLKEM768) still handshakes; the KEM id is in the signed
+transcript, so it cannot be downgraded in flight. Either keeps the
+channel confidential if ML-KEM-768 or X25519 holds (§9.4).
+
+**Key schedule** (HKDF-SHA-256, TLS 1.3-style `Expand-Label` with the
+label prefix `"nsr1 "`): `hs = Extract("NARF SecureRing v1", ss)`;
+`i hs` / `r hs` secrets from `hs` over `H(Hello ‖ Reply)`; `master =
+Extract(Expand-Label(hs, "derived", ""), 0^32)`; `i ap` / `r ap`
+traffic secrets from `master` over the full transcript hash;
+`"finished"`, `"key"`, `"iv"` and `"upd"` (next epoch) expansions.
+Co-trusted peers (same kernel image and TCB) skip the handshake: `prk
+= Extract(measurement, direct_key)`, traffic secrets `"i direct"` /
+`"r direct"`; the measured-boot digest as salt keeps endpoints of
+different images apart.
+
+**Records.** Header `(content type, direction, epoch u32, sequence
+u64, length u32)` travels in clear and is the AEAD's AAD (with a
+`"NSR1"` prefix). Nonce = per-direction IV ⊕ (direction bit ‖ 31-bit
+epoch ‖ 64-bit sequence), so the two directions and all epochs use
+disjoint nonces under any key. Receive side: a 128-record sliding
+window (RFC 4303 style) rejects duplicates and records older than the
+window; the window commits only after the tag verifies. Rekey: after
+`Config::rekey_after` records (default 2^24, under RFC 8446 §5.5's
+AES-GCM limit) the sender ratchets to `Expand-Label(secret, "upd")`
+and epoch + 1; the receiver follows only when a record of epoch + 1
+authenticates, and rejects any other epoch. Epoch 2^31 − 1 exhausted
+fails with `Error::Exhausted` (the peers must re-handshake). Wrong
+direction, epoch or replay are errors returned to the caller; more than
+`max_auth_failures` authentication failures poison the channel.
+
+**Inline vs large payloads.** Payloads up to `INLINE_MAX` (192 bytes)
+are sealed inline in the slot (`InlineRecord`, fixed-size body). Larger
+payloads (up to 16 MiB) are sealed into a separate buffer; the slot
+carries the header and the 16-byte tag (`BulkRecord`). Within one
+domain the buffer is an owned heap allocation moved through the ring.
+Across domains it becomes a `Cap<SharedRegion, Read>` plus length in
+place of the `Vec`: the sender seals into the region before publishing
+the slot, revokes its own write right, and the receiver retags the
+region pointer in `Retag::retag` (aarch64) and opens from it; the tag
+and header in the slot authenticate the region's contents, so a peer
+that keeps write access can only cause an `Auth` failure. That
+cross-domain form needs the ipc §8.2 bulk-message path and is not
+implemented yet; today `SecureRing` endpoints live in one domain.
+
+**Keys.** Each endpoint holds a `KeyCap`; every operation calls
+`Cap::invoke`, so revoking the key object stops the channel and wipes
+its keys at the next operation (`Error::KeyRevoked`). The shared
+secret, handshake and traffic secrets, IVs, AEAD keys (`setkey` with
+zeros on wipe) and identity seeds live in `Zeroizing` storage; close,
+failure, revocation and drop wipe them, and the handshake drops its
+secrets once the traffic secrets exist.
+
+Use cases: cross-trust-boundary userspace ↔ kernel channels, audited
+tracing streams, cross-machine Narf-Rings (post-Stage-4, over a
+transport that carries `Frame`s).
 
 ### 3.7 Attestation / measured boot (Stage 4 outline)
 
@@ -505,9 +781,23 @@ The default algorithm selections at v1.0:
 **Hybrid mode** is the recommended default for cross-system
 communication during the migration window: combine a
 classical primitive with a PQ primitive so the connection is
-secure if **either** holds. NARF's `SecureRing` handshake
-(see `ipc/spec` §8.4 + `crypto/`'s ring spec) defaults to
-hybrid X25519+ML-KEM-768.
+secure if **either** holds. Both in-tree hybrids pair ML-KEM-768
+with X25519:
+
+- **X-Wing** (`"xwing"`, draft-connolly-cfrg-xwing-kem): a
+  stand-alone KEM whose SHA3-256 combiner hashes both shared
+  secrets with the X25519 ciphertext and public key. The
+  `SecureRing` handshake (§3.6; `ipc/spec` §8.4) uses it by
+  default because its IND-CCA security does not depend on the
+  surrounding protocol binding the classical ciphertext.
+- **X25519MLKEM768** (`"x25519-mlkem768"`,
+  draft-ietf-tls-ecdhe-mlkem, TLS group 0x11ec): ML-KEM part
+  first, shared secret `ss_M ‖ ss_X` fed to the TLS 1.3 key
+  schedule, whose transcript hash binds both shares. The TLS
+  client (`net/src/tls_client.rs`) offers it first with an
+  X25519 share alongside, and handles a HelloRetryRequest to
+  either group. `SecureRing` accepts it as its alternative
+  KEM.
 
 For module signing, the kernel CA can issue **either** an
 Ed25519-only cert (legacy vendor compat) or an ML-DSA cert
@@ -537,19 +827,40 @@ impl KeyAlg for Hybrid<X25519, MlKem768>  { const PQ_SECURE: bool = true; ... }
 The `PQ_SECURE` flag lets policy code reject PQ-insecure caps
 in security-sensitive contexts at compile time.
 
-**Implementation status** at v1.0: the audited
-implementations consumed are:
+The `KeyAlg` ids are grouped by family: `0x01..=0x07` classical
+(Ed25519, AES-GCM-256, ChaCha20-Poly1305, HKDF, AES-XTS), `0x10..=0x15`
+KEMs (ML-KEM-512/768/1024, X25519, X25519MLKEM768, X-Wing),
+`0x20..=0x25` ML-DSA-44/65/87 verify and sign, `0x30..` the SLH-DSA
+parameter sets, and `0x40` the SecureRing session key (§3.6).
 
-- **ML-KEM**: the `pqcrypto-mlkem` reference impl, vendored +
-  audited at the FIPS 203 final draft commit.
-- **ML-DSA**: the `pqcrypto-mldsa` reference impl, similarly
-  vendored.
-- **Hybrid combiners**: implemented in-tree (~50 LoC each),
-  composing classical + PQ KEM outputs via HKDF-Expand.
+`narf_crypto::pq` is the typed façade over these schemes:
 
-Both PQ libraries are larger than the classical equivalents
-(~100 KB code, vs ~10 KB for Ed25519). This is acceptable;
-the kernel image budget already accounts for it.
+```rust
+pub trait Kem: KeyAlgorithm { /* sizes */ }
+pub trait PqSecure: Kem {}
+pub type Hybrid<C, P> = <(C, P) as HybridOf>::Scheme;   // Hybrid<X25519, MlKem768>
+pub fn kem_keypair<A: Kem>(..); pub fn kem_encapsulate<A: Kem>(..); pub fn kem_decapsulate<A: Kem>(..);
+pub fn mldsa_generate<P: MlDsaParams>(..); pub fn mldsa_sign<P: MlDsaParams>(..);
+pub fn mldsa_sign_deterministic<P: MlDsaParams>(..); pub fn mldsa_verify<P: MlDsaParams>(..);
+pub fn slhdsa_sign<A: SlhDsaSet>(..); pub fn slhdsa_verify<A: SlhDsaSet>(..);
+pub enum HybridMode { .. }  pub enum PqAlg { .. }
+pub const fn fips_mode() -> bool;               // false: no FIPS build yet
+pub const fn fips_allowed(alg: PqAlg) -> bool;  // X-Wing is not FIPS-approved; X25519MLKEM768 is
+```
+
+Signing and decapsulation take `Cap<Key<..>, Invoke>`; verification
+and encapsulation take public keys.
+
+**Implementation status:** no external PQ crates are vendored.
+ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205) and both
+hybrid combiners are clean-room in-tree implementations written
+from the FIPS documents and the IETF drafts, checked against the
+NIST ACVP vectors and registered with the crypto API (§3.5) like
+every other algorithm, so hardware or SIMD back ends can register
+under the same names. The hybrid combiners are the drafts' own
+(X-Wing's SHA3-256 combiner; the TLS group's concatenation), not
+an HKDF construction of NARF's. PQ code is larger than the
+classical equivalents; the kernel image budget accounts for it.
 
 **Performance** at v1.0 (Cascade Lake, KVM):
 - Ed25519 sign: ~50 µs; verify: ~150 µs.

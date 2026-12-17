@@ -29,15 +29,20 @@
 //! instruction run inside a section is legacy-SSE encoded: those
 //! instructions leave the upper YMM/ZMM bits, `xmm16`-`xmm31`, the mask
 //! registers and MXCSR untouched. VEX/EVEX-encoded code (AVX, VAES) would
-//! zero the upper bits and must never run in a section.
+//! zero the upper bits and must never run in a [`section`]; it runs in a
+//! [`section_wide`] instead, which saves the whole XSAVE image through
+//! the kernel's FPU guard (`narf_arch::x86_64::kernel_fpu`).
 //!
 //! Sections are meant to be short. Callers split long work so that
 //! interrupts stay masked for tens of microseconds at most.
 //!
 //! Loadable modules link this crate without the `kernel` feature and have
 //! no scheduler to ask, so there [`available`] is false and every caller
-//! takes its portable path. Host unit tests run in user mode, where the
-//! process owns its registers: the section only saves and restores them.
+//! takes its portable path. Host builds (this crate's unit tests, and
+//! other crates' host tests that link it with `kernel`) run in user mode,
+//! where the process owns its registers: the section only saves and
+//! restores them. The kernel boundary is taken on `target_os = "none"`
+//! only, as `narf_lib::sync` gates its interrupt masking.
 
 // A loadable module (no `kernel` feature) and aarch64 never enter a section,
 // so their builds read none of this.
@@ -47,27 +52,75 @@
 )]
 
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-/// The SSE extensions the accelerated paths need.
+/// The x86 extensions the accelerated paths need. Every field is
+/// false where no section can be entered ([`available`]); the VEX /
+/// EVEX fields are also false unless the OS enabled the register
+/// state in `XCR0` (they run only in [`section_wide`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Caps {
     /// AES-NI (CPUID.01H:ECX bit 25).
     pub aes: bool,
     /// SHA-NI (CPUID.(EAX=07H,ECX=0):EBX bit 29) together with SSSE3
     /// (`pshufb`, `palignr`; CPUID.01H:ECX bit 9) and SSE4.1 (`pblendw`;
-    /// CPUID.01H:ECX bit 19).
+    /// CPUID.01H:ECX bit 19). Covers SHA-1 and SHA-256.
     pub sha256: bool,
+    /// PCLMULQDQ (CPUID.01H:ECX bit 1).
+    pub pclmul: bool,
+    /// SSSE3 (CPUID.01H:ECX bit 9).
+    pub ssse3: bool,
+    /// SSE4.1 (CPUID.01H:ECX bit 19).
+    pub sse41: bool,
+    /// SSE4.2 `crc32` (CPUID.01H:ECX bit 20).
+    pub sse42: bool,
+    /// AVX2 (CPUID.(7,0):EBX bit 5) with YMM state enabled.
+    pub avx2: bool,
+    /// BMI2 (CPUID.(7,0):EBX bit 8). Scalar; usable outside a section.
+    pub bmi2: bool,
+    /// ADX (CPUID.(7,0):EBX bit 19). Scalar; usable outside a section.
+    pub adx: bool,
+    /// VAES (CPUID.(7,0):ECX bit 9) with AVX2 usable.
+    pub vaes: bool,
+    /// VPCLMULQDQ (CPUID.(7,0):ECX bit 10) with AVX2 usable.
+    pub vpclmulqdq: bool,
+    /// GFNI (CPUID.(7,0):ECX bit 8).
+    pub gfni: bool,
+    /// AVX-512 F + VL + BW (CPUID.(7,0):EBX bits 16, 31, 30) with the
+    /// opmask / ZMM_Hi256 / Hi16_ZMM state enabled.
+    pub avx512: bool,
+    /// SHA512 extension (CPUID.(7,1):EAX bit 0) with AVX2 usable.
+    pub sha512: bool,
+    /// AVX (CPUID.01H:ECX bit 28) with YMM state enabled: the VEX
+    /// 128-bit encodings without AVX2 (Sandy Bridge, Bulldozer).
+    pub avx: bool,
 }
 
-/// 0: not probed yet; otherwise 0x80 | aes | sha256 << 1.
+/// Bit layout of [`CAPS`]: bit `i` is the `i`-th field of [`Caps`]
+/// in declaration order; bit 31 marks "probed".
 #[cfg(target_arch = "x86_64")]
-static CAPS: AtomicU8 = AtomicU8::new(0);
+static CAPS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_arch = "x86_64")]
+const PROBED: u32 = 1 << 31;
 
 /// Test hook: force the portable paths even where the CPU has the
-/// extensions, so both paths can be compared on one machine.
-#[cfg(target_arch = "x86_64")]
+/// extensions, so both paths can be compared on one machine. Kernel
+/// tests run one at a time, so one flag serves them.
+#[cfg(not(test))]
 static FORCE_PORTABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+extern crate std;
+
+// Host unit tests run in parallel threads: a shared flag set by one test
+// would turn a vector path off under another test mid-run (an x25519
+// ladder returning `None` between two rounds). Each test thread gets
+// its own.
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_PORTABLE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
 
 /// What this CPU offers, probed once. All false where no section can be
 /// entered ([`available`]).
@@ -77,44 +130,108 @@ pub(crate) fn caps() -> Caps {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if FORCE_PORTABLE.load(Ordering::Relaxed) {
+        if portable_forced() {
             return Caps::default();
         }
         let mut bits = CAPS.load(Ordering::Relaxed);
         if bits == 0 {
-            bits = 0x80 | probe();
+            bits = PROBED | probe();
             CAPS.store(bits, Ordering::Relaxed);
         }
+        let b = |i: u32| bits & (1 << i) != 0;
         Caps {
-            aes: bits & 1 != 0,
-            sha256: bits & 2 != 0,
+            aes: b(0),
+            sha256: b(1),
+            pclmul: b(2),
+            ssse3: b(3),
+            sse41: b(4),
+            sse42: b(5),
+            avx2: b(6),
+            bmi2: b(7),
+            adx: b(8),
+            vaes: b(9),
+            vpclmulqdq: b(10),
+            gfni: b(11),
+            avx512: b(12),
+            sha512: b(13),
+            avx: b(14),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     Caps::default()
 }
 
+/// `XGETBV(0)` when the OS has set `CR4.OSXSAVE` (CPUID.01H:ECX bit
+/// 27), else 0. `XGETBV` is unprivileged once `OSXSAVE` is on.
 #[cfg(target_arch = "x86_64")]
-fn probe() -> u8 {
+fn xcr0(leaf1_ecx: u32) -> u64 {
+    if leaf1_ecx & (1 << 27) == 0 {
+        return 0;
+    }
+    let (lo, hi): (u32, u32);
+    // SAFETY: CPUID reported OSXSAVE, so XGETBV with ECX = 0 is defined
+    // at any privilege level and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn probe() -> u32 {
     // SAFETY: CPUID leaves 0, 1 and 7 exist on every x86_64 CPU (leaf 7 is
     // checked against the maximum leaf first). `__cpuid_count` saves and
     // restores rbx around the instruction.
-    let (max_leaf, leaf1_ecx, leaf7_ebx) = unsafe {
+    let (ecx1, ebx7, ecx7, eax7_1) = unsafe {
         let max = core::arch::x86_64::__cpuid_count(0, 0).eax;
         let ecx = core::arch::x86_64::__cpuid_count(1, 0).ecx;
-        let ebx = if max >= 7 {
-            core::arch::x86_64::__cpuid_count(7, 0).ebx
+        let (ebx7, ecx7, sub_max) = if max >= 7 {
+            let l = core::arch::x86_64::__cpuid_count(7, 0);
+            (l.ebx, l.ecx, l.eax)
+        } else {
+            (0, 0, 0)
+        };
+        let eax7_1 = if max >= 7 && sub_max >= 1 {
+            core::arch::x86_64::__cpuid_count(7, 1).eax
         } else {
             0
         };
-        (max, ecx, ebx)
+        (ecx, ebx7, ecx7, eax7_1)
     };
-    let _ = max_leaf;
-    let aes = leaf1_ecx & (1 << 25) != 0;
-    let ssse3 = leaf1_ecx & (1 << 9) != 0;
-    let sse41 = leaf1_ecx & (1 << 19) != 0;
-    let sha = leaf7_ebx & (1 << 29) != 0;
-    u8::from(aes) | (u8::from(sha && ssse3 && sse41) << 1)
+    let xcr0 = xcr0(ecx1);
+    // XCR0: SSE (1), AVX (2); AVX-512 opmask (5), ZMM_Hi256 (6),
+    // Hi16_ZMM (7).
+    let os_avx = xcr0 & 0b110 == 0b110;
+    let os_avx512 = os_avx && xcr0 & 0xE0 == 0xE0;
+    let bit = |r: u32, i: u32| r & (1 << i) != 0;
+    let aes = bit(ecx1, 25);
+    let pclmul = bit(ecx1, 1);
+    let ssse3 = bit(ecx1, 9);
+    let sse41 = bit(ecx1, 19);
+    let sse42 = bit(ecx1, 20);
+    let avx = bit(ecx1, 28) && os_avx;
+    let sha = bit(ebx7, 29) && ssse3 && sse41;
+    let avx2 = avx && bit(ebx7, 5);
+    let bmi2 = bit(ebx7, 8);
+    let adx = bit(ebx7, 19);
+    let vaes = avx2 && bit(ecx7, 9);
+    let vpclmulqdq = avx2 && bit(ecx7, 10);
+    let gfni = bit(ecx7, 8);
+    let avx512 = avx2 && os_avx512 && bit(ebx7, 16) && bit(ebx7, 31) && bit(ebx7, 30);
+    let sha512 = avx2 && bit(eax7_1, 0);
+    [
+        aes, sha, pclmul, ssse3, sse41, sse42, avx2, bmi2, adx, vaes, vpclmulqdq, gfni, avx512,
+        sha512, avx,
+    ]
+    .iter()
+    .enumerate()
+    .fold(0u32, |acc, (i, &on)| acc | (u32::from(on) << i))
 }
 
 /// Whether this build may enter a section at all: the kernel with its
@@ -124,13 +241,24 @@ pub(crate) const fn available() -> bool {
 }
 
 /// Test hook: while set, [`caps`] reports nothing, so every caller takes
-/// its portable path.
+/// its portable path. The aarch64 NEON paths, which need no section,
+/// consult [`portable_forced`] instead.
 #[doc(hidden)]
 pub fn force_portable_for_test(on: bool) {
-    #[cfg(target_arch = "x86_64")]
-    FORCE_PORTABLE.store(on, Ordering::Relaxed);
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = on;
+    #[cfg(not(test))]
+    FORCE_PORTABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    FORCE_PORTABLE.with(|f| f.set(on));
+}
+
+/// Whether [`force_portable_for_test`] is in effect, on every arch.
+/// Scalar fast paths that need no section (the radix-2^64 Poly1305) and
+/// the aarch64 NEON paths honour it too.
+pub(crate) fn portable_forced() -> bool {
+    #[cfg(not(test))]
+    return FORCE_PORTABLE.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    return FORCE_PORTABLE.with(|f| f.get());
 }
 
 /// Sixteen saved XMM registers. 16-byte aligned for `movdqa`.
@@ -142,7 +270,7 @@ struct XmmSave([u8; 256]);
 /// Only call it when [`caps`] reported the extension `f` uses.
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(all(feature = "kernel", not(test)))]
+    #[cfg(all(feature = "kernel", not(test), target_os = "none"))]
     {
         narf_lib::sync::without_interrupts(|| {
             // Clears CR0.TS through the scheduler, keeping its mirror in
@@ -151,9 +279,45 @@ pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
             run_saved(f)
         })
     }
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "none")))]
     {
         run_saved(f)
+    }
+}
+
+/// Run `f` with the whole SIMD register file free for this crate's
+/// VEX / EVEX assembly: `xmm`/`ymm` 0–15, and with `avx512` also
+/// `zmm` 0–31 and `k0`–`k7`. Returns `None`, without running `f`, when
+/// the level cannot be granted. Only call it when [`caps`] reported the
+/// extensions `f` uses (`avx2`, `vaes`, `vpclmulqdq`, `avx512`, …).
+///
+/// In the kernel this is `narf_arch::x86_64::kernel_fpu::with_simd`: the
+/// full enabled XSAVE image is saved to the stack and restored with
+/// `XRSTOR`, interrupts stay masked throughout, `CR0.TS` comes back as
+/// found, and nested sections save only once. Like [`section`], keep
+/// each call short: split bulk work into chunks of a few KiB.
+///
+/// The assembly inside names its registers in the template and declares
+/// the `xmm` aliases it clobbers. The kernel target is soft-float and
+/// host tests build without AVX, so the compiler never allocates the
+/// upper halves or `zmm16`–`zmm31` itself.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+#[allow(dead_code)] // Entered by the AVX2 / VAES / AVX-512 back ends.
+pub(crate) fn section_wide<R>(avx512: bool, f: impl FnOnce() -> R) -> Option<R> {
+    #[cfg(all(feature = "kernel", not(test), target_os = "none"))]
+    {
+        use narf_arch::x86_64::kernel_fpu::{with_simd, SimdLevel};
+        let level = if avx512 {
+            SimdLevel::Avx512
+        } else {
+            SimdLevel::Avx
+        };
+        with_simd(level, f).ok()
+    }
+    #[cfg(any(test, not(target_os = "none")))]
+    {
+        let _ = avx512;
+        Some(f())
     }
 }
 

@@ -8,7 +8,10 @@
 //! (IEEE 802.11-2020 §12.7.2: "HMAC-MD5 is the EAPOL-Key MIC and the
 //! RC4 stream cipher encrypts the Key Data field", used with a TKIP
 //! pairwise cipher). The standard fixes that construction; MD5 is not
-//! collision resistant and must not be used for anything else.
+//! collision resistant and must not be used for anything else. The one
+//! other caller is dm-crypt's `lmk` IV generator, which reads loop-AES
+//! volumes and needs the raw chaining state ([`Md5::chaining_state`]);
+//! the format fixes that too.
 //!
 //! ## References
 //!
@@ -194,6 +197,21 @@ impl Md5 {
         let rest = blocks.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
+    }
+
+    /// The chaining state A, B, C, D (little-endian) after the absorbed
+    /// input, without the §3.1–§3.2 padding: the loop-AES "LMK" IV that
+    /// Linux dm-crypt computes by exporting its MD5 transform state.
+    /// `None` unless a whole number of 64-byte blocks has been absorbed.
+    pub fn chaining_state(&self) -> Option<[u8; DIGEST_LEN]> {
+        if self.buf_len != 0 {
+            return None;
+        }
+        let mut out = [0u8; DIGEST_LEN];
+        for (o, w) in out.chunks_exact_mut(4).zip(self.state.iter()) {
+            o.copy_from_slice(&w.to_le_bytes());
+        }
+        Some(out)
     }
 
     /// RFC 1321 §3.1–§3.2 padding (`0x80`, zeros, 64-bit little-endian bit

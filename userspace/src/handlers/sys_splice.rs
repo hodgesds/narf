@@ -94,6 +94,21 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    // kTLS `tls_sw_splice_read`: decrypted data records into a pipe.
+    if !in_is_pipe && out_is_pipe {
+        if let Some(sock) = socket_from_file_ops(input.ops.clone()) {
+            if sock.ktls_rx_active() {
+                // `do_splice`: an input offset needs FMODE_PREAD.
+                if explicit_in.is_some() {
+                    ctx.set_return(errno_ret(EINVAL));
+                    return;
+                }
+                let nonblock = flags & SPLICE_F_NONBLOCK != 0 || input.nonblocking();
+                ktls_splice_to_pipe(ctx, task, &sock, output.ops.as_ref(), requested, nonblock);
+                return;
+            }
+        }
+    }
     if !in_is_pipe
         && !matches!(
             input_type,
@@ -281,5 +296,57 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             }
             ctx.set_return(SyscallReturn::ok(total as u64));
         }
+    }
+}
+
+/// Splice from a kTLS receive socket into a pipe: wait for pipe room, then
+/// move one record's worth (`tls_sw_splice_read`).
+fn ktls_splice_to_pipe(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    pipe: &dyn narf_filesystem::FileOps,
+    requested: usize,
+    nonblock: bool,
+) {
+    use crate::socket::SockError;
+    if pipe.poll_readiness() & narf_filesystem::POLL_OUT == 0 && pipe.write_should_block() {
+        if nonblock {
+            ctx.set_return(errno_ret(EAGAIN));
+        } else if !park_reexecute_on_fd(
+            ctx,
+            pipe,
+            narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
+        ) {
+            ctx.set_return(SyscallReturn::ok(0));
+        }
+        return;
+    }
+    let result = sock.ktls_splice_read(requested, &mut |bytes| {
+        match poll_blocking(pipe.write(0, bytes)) {
+            Some(Ok(n)) => Ok(n),
+            Some(Err(narf_filesystem::FsError::BrokenPipe)) => Err(SockError::Pipe),
+            Some(Err(narf_filesystem::FsError::WouldBlock)) | None => Err(SockError::WouldBlock),
+            Some(Err(_)) => Err(SockError::InvalidArg),
+        }
+    });
+    match result {
+        Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
+        Err(SockError::WouldBlock) => {
+            if nonblock {
+                ctx.set_return(errno_ret(EAGAIN));
+            } else if !park_reexecute_on_fd(
+                ctx,
+                &**sock,
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
+            ) {
+                ctx.set_return(SyscallReturn::ok(0));
+            }
+        }
+        Err(SockError::Pipe) => {
+            raise_signal_pending(task, 13); // SIGPIPE
+            ctx.set_return(errno_ret(EPIPE));
+        }
+        Err(e) => ctx.set_return(errno_ret(e.errno() as i64)),
     }
 }

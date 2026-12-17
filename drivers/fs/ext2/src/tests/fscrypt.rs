@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): include/uapi/linux/fscrypt.h,
+// fs/ext4/crypto.c, Documentation/filesystems/fscrypt.rst.
+// Linux kernel credits: see LICENSES.md.
+
+//! fscrypt on an ext4 volume (subsystem `filesystem/fscrypt`).
+//!
+//! The on-disk bytes are checked against the independent reference model in
+//! `filesystem/testdata/fscrypt/` (`gen_vectors.py`, "ext4 volume test"):
+//! a v2 policy (AES-256-XTS contents, AES-256-CTS names, `PAD_16`) under
+//! the master key `00 01 .. 3f`, with directory nonce `b0 .. bf` and file
+//! nonce `a0 .. af`, the nonces fixed by writing the contexts directly. The
+//! vectors are NARF's own. What the volume writes is the layout Linux
+//! writes (fscrypt.rst, ext4 `encryption` docs): an `EXT4_ENCRYPT_FL`
+//! inode, its context in xattr index 9 name `c`, ciphertext names in the
+//! directory and ciphertext blocks; a fresh mount then reads it back, with
+//! and without the key.
+
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use narf_block::ram::RamBlockDevice;
+use narf_filesystem::fscrypt::fname::sha256;
+use narf_filesystem::{DirOps, FsError, FsInstance, IoctlContext};
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::id::DomainId;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::{build_ext4_extent_image_sized, poll_once, put_u32};
+use crate::volume::Ext2Volume;
+
+type Volume = Arc<Ext2Volume<RamBlockDevice>>;
+
+const ADD_KEY: u32 = 0xc050_6617;
+const REMOVE_KEY: u32 = 0xc040_6618;
+const KEY_STATUS: u32 = 0xc080_661a;
+const SET_POLICY: u32 = 0x800c_6613;
+const GET_POLICY_EX: u32 = 0xc009_6616;
+const GET_NONCE: u32 = 0x8010_661b;
+const GET_PWSALT: u32 = 0x4010_6614;
+const ENOTEMPTY: i64 = 39;
+
+const KEY_IDENTIFIER: [u8; 16] = hex16("8699c2c53707405da5aba5ae4d8583c0");
+const NAME_CT: [u8; 16] = hex16("7ef345a3ece72d8afe8e91ca600beafe");
+const NOKEY_NAME: &str = "AAAAAAAAAAB-80Wj7Octiv6OkcpgC-r-";
+const DATA_CT_HEAD: [u8; 16] = hex16("1831017e98b6398a9d49d573b3b42a59");
+const DATA_CT_SHA256: [u8; 32] = {
+    let a = hex16("0bc9157531f2b1dbee574ee5a6ddb8d4");
+    let b = hex16("f270b2f61a3d0d25f44de628a3d1d67b");
+    let mut out = [0; 32];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = a[i];
+        out[16 + i] = b[i];
+        i += 1;
+    }
+    out
+};
+
+const fn hex16(s: &str) -> [u8; 16] {
+    const fn nib(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            _ => c - b'a' + 10,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = nib(b[2 * i]) << 4 | nib(b[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+
+fn master_key() -> Vec<u8> {
+    (0u8..64).collect()
+}
+
+fn plaintext() -> Vec<u8> {
+    (0..1024u32).map(|i| ((7 * i + 3) & 0xff) as u8).collect()
+}
+
+/// A v2 context: AES-256-XTS / AES-256-CTS, `PAD_16`, the test key.
+fn context(nonce_base: u8) -> Vec<u8> {
+    let mut ctx = vec![2, 1, 4, 0x02, 0, 0, 0, 0];
+    ctx.extend_from_slice(&KEY_IDENTIFIER);
+    ctx.extend((0..16).map(|i| nonce_base + i));
+    ctx
+}
+
+const BASE: u64 = 0x1_0000;
+
+/// A caller's user memory and fsuid 0 without capabilities.
+struct Cx(IrqSafeSpinLock<Vec<u8>>);
+
+impl core::fmt::Debug for Cx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Cx")
+    }
+}
+
+impl Cx {
+    fn new() -> Self {
+        Self(IrqSafeSpinLock::new(vec![0; 256]))
+    }
+    fn set(&self, bytes: &[u8]) {
+        let mut m = self.0.lock();
+        m.fill(0);
+        m[..bytes.len()].copy_from_slice(bytes);
+    }
+    fn get(&self, off: usize, len: usize) -> Vec<u8> {
+        self.0.lock()[off..off + len].to_vec()
+    }
+}
+
+impl IoctlContext for Cx {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
+        let m = self.0.lock();
+        let src = m
+            .get(off..off + destination.len())
+            .ok_or(FsError::BadAddress)?;
+        destination.copy_from_slice(src);
+        Ok(())
+    }
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
+        let mut m = self.0.lock();
+        let dst = m
+            .get_mut(off..off + source.len())
+            .ok_or(FsError::BadAddress)?;
+        dst.copy_from_slice(source);
+        Ok(())
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+    fn capable(&self, _cap: u32) -> bool {
+        false
+    }
+    fn fsuid(&self) -> Option<u32> {
+        Some(0)
+    }
+    fn inode_owner_or_capable(&self, uid: u32, _gid: u32) -> bool {
+        uid == 0
+    }
+}
+
+fn ioctl(dir: &dyn DirOps, cx: &Cx, cmd: u32, arg: &[u8]) -> Result<u64, FsError> {
+    cx.set(arg);
+    poll_once(dir.ioctl_user(cmd, BASE, cx))
+        .unwrap_or(Err(FsError::Io(narf_block::BlockError::IOError)))
+}
+
+/// `struct fscrypt_key_specifier` naming the test key by identifier.
+fn key_spec() -> Vec<u8> {
+    let mut spec = vec![0u8; 40];
+    spec[0] = 2; // FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER
+    spec[8..24].copy_from_slice(&KEY_IDENTIFIER);
+    spec
+}
+
+fn add_key(dir: &dyn DirOps, cx: &Cx) -> Result<Vec<u8>, FsError> {
+    let mut arg = key_spec();
+    arg[8..24].fill(0);
+    arg.resize(80, 0);
+    arg[40..44].copy_from_slice(&64u32.to_le_bytes());
+    arg.extend_from_slice(&master_key());
+    ioctl(dir, cx, ADD_KEY, &arg)?;
+    Ok(cx.get(8, 16))
+}
+
+fn key_status(dir: &dyn DirOps, cx: &Cx) -> Option<u32> {
+    let mut arg = key_spec();
+    arg.resize(128, 0);
+    ioctl(dir, cx, KEY_STATUS, &arg).ok()?;
+    Some(u32::from_le_bytes(cx.get(64, 4).try_into().ok()?))
+}
+
+/// The test image: ext4 extents, 256-byte inodes, `INCOMPAT_ENCRYPT`.
+fn image() -> Vec<u8> {
+    let mut img = build_ext4_extent_image_sized(b"j", 256);
+    let incompat = u32::from_le_bytes(img[1024 + 96..1024 + 100].try_into().unwrap_or([0; 4]));
+    put_u32(&mut img, 1024 + 96, incompat | 0x1_0000);
+    img
+}
+
+fn mount(device: Arc<RamBlockDevice>) -> Result<Volume, &'static str> {
+    match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => Ok(v),
+        _ => Err("the encrypt-feature image did not mount"),
+    }
+}
+
+fn dir(volume: &Volume, parent: &Arc<dyn DirOps>, name: &str) -> Option<Arc<dyn DirOps>> {
+    let _ = volume;
+    poll_once(parent.lookup_dir_async(name))?.ok()
+}
+
+fn ino_of(volume: &Volume, dir_ino: u32, disk_name: &[u8]) -> Option<u32> {
+    let inode = poll_once(volume.read_inode(dir_ino))?.ok()?;
+    let (ino, _) = poll_once(volume.dir_lookup(dir_ino, &inode, disk_name))?.ok()?;
+    (ino != 0).then_some(ino)
+}
+
+fn set_context(volume: &Volume, ino: u32, ctx: &[u8]) -> bool {
+    matches!(
+        poll_once(async {
+            let _update = volume.lock_inode_updates().await?;
+            volume.set_crypt_context_locked(ino, ctx).await
+        }),
+        Some(Ok(()))
+    )
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn names(dir: &Arc<dyn DirOps>) -> Vec<alloc::string::String> {
+    poll_once(dir.readdir_async(0, 64))
+        .and_then(Result::ok)
+        .map(|v| v.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default()
+}
+
+/// Write the encrypted tree: `/enc` (directory nonce fixed) holding
+/// `hello.txt` (file nonce fixed, one block of the plaintext), and
+/// `/plain/p` unencrypted. Returns `/enc`'s inode number.
+fn populate(volume: &Volume, cx: &Cx) -> Result<u32, &'static str> {
+    let root = volume.root();
+    match add_key(&*root, cx) {
+        Ok(id) if id == KEY_IDENTIFIER => {}
+        Ok(_) => return Err("ADD_ENCRYPTION_KEY returned the wrong identifier"),
+        Err(_) => return Err("ADD_ENCRYPTION_KEY failed"),
+    }
+    if poll_once(root.mkdir("enc")).and_then(Result::ok).is_none() {
+        return Err("mkdir /enc failed");
+    }
+    let enc_ino = ino_of(volume, crate::EXT2_ROOT_INO, b"enc").ok_or("no /enc")?;
+    if !set_context(volume, enc_ino, &context(0xb0)) {
+        return Err("storing /enc's context failed");
+    }
+    let enc = dir(volume, &root, "enc").ok_or("lookup /enc failed")?;
+    if poll_once(enc.create("hello.txt"))
+        .and_then(Result::ok)
+        .is_none()
+    {
+        return Err("create /enc/hello.txt failed");
+    }
+    // The name on disk is the reference model's ciphertext.
+    let file_ino = ino_of(volume, enc_ino, &NAME_CT)
+        .ok_or("hello.txt's encrypted name is not the reference ciphertext")?;
+    if !set_context(volume, file_ino, &context(0xa0)) {
+        return Err("storing hello.txt's context failed");
+    }
+    let file = poll_once(enc.lookup_async("hello.txt"))
+        .and_then(Result::ok)
+        .ok_or("lookup of hello.txt by its plaintext name failed")?;
+    let pt = plaintext();
+    if poll_once(file.write(0, &pt)).and_then(Result::ok) != Some(pt.len()) {
+        return Err("writing hello.txt failed");
+    }
+    if poll_once(file.fsync(false)).and_then(Result::ok).is_none() {
+        return Err("fsync of hello.txt failed");
+    }
+    let plain = poll_once(root.mkdir("plain"))
+        .and_then(Result::ok)
+        .ok_or("mkdir /plain failed")?;
+    if poll_once(plain.create("p")).and_then(Result::ok).is_none() {
+        return Err("create /plain/p failed");
+    }
+    // `fscrypt_prepare_link` / `_rename`: an unencrypted inode cannot
+    // enter an encrypted directory.
+    if !matches!(
+        poll_once(plain.link_to("p", &*enc, "q")),
+        Some(Err(FsError::CrossDevice))
+    ) {
+        return Err("linking an unencrypted file into /enc was not EXDEV");
+    }
+    if !matches!(
+        poll_once(plain.rename_to("p", &*enc, "q", 0)),
+        Some(Err(FsError::CrossDevice))
+    ) {
+        return Err("renaming an unencrypted file into /enc was not EXDEV");
+    }
+    let listed = names(&enc);
+    if !listed.iter().any(|n| n == "hello.txt") {
+        return Err("an unlocked listing of /enc does not show hello.txt");
+    }
+    Ok(enc_ino)
+}
+
+/// The volume writes Linux's on-disk format (checked byte for byte against
+/// the reference model) and a fresh mount reads it back: locked, it shows
+/// and resolves no-key names and refuses to open or create; unlocked, the
+/// plaintext.
+fn smoke_ext4_fscrypt_disk_format_and_remount() -> TestResult {
+    let device = RamBlockDevice::from_image(512, image());
+    let volume = match mount(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let cx = Cx::new();
+    if let Err(e) = populate(&volume, &cx) {
+        return TestResult::Fail(e);
+    }
+    drop(volume);
+    let disk = device.snapshot();
+    let Some(at) = find(&disk, &DATA_CT_HEAD) else {
+        return TestResult::Fail("hello.txt's block is not the reference ciphertext");
+    };
+    if disk.len() < at + 1024 || sha256(&disk[at..at + 1024]) != DATA_CT_SHA256 {
+        return TestResult::Fail("hello.txt's block differs from the reference ciphertext");
+    }
+    if find(&disk, b"hello.txt").is_some() || find(&disk, &plaintext()[..64]).is_some() {
+        return TestResult::Fail("plaintext reached the disk");
+    }
+
+    // Locked: a fresh mount has no keys.
+    let volume = match mount(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let root = volume.root();
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after remount failed");
+    };
+    if key_status(&*root, &cx) != Some(1) {
+        return TestResult::Fail("a fresh mount's key status is not ABSENT");
+    }
+    if !names(&enc).iter().any(|n| n == NOKEY_NAME) {
+        return TestResult::Fail("a locked listing does not show the reference no-key name");
+    }
+    let Some(Ok(locked)) = poll_once(enc.lookup_async(NOKEY_NAME)) else {
+        return TestResult::Fail("lookup by the no-key name failed");
+    };
+    if !matches!(locked.open_instance_checked(false), Err(FsError::NoKey)) {
+        return TestResult::Fail("opening a locked file was not ENOKEY");
+    }
+    if !matches!(poll_once(enc.create("new")), Some(Err(FsError::NoKey))) {
+        return TestResult::Fail("creating in a locked directory was not ENOKEY");
+    }
+    if !matches!(
+        poll_once(enc.lookup_async("hello.txt")),
+        Some(Err(FsError::NotFound))
+    ) {
+        return TestResult::Fail("a plaintext name resolved without the key");
+    }
+    drop(locked);
+
+    // Unlocked.
+    if add_key(&*root, &cx).ok().as_deref() != Some(&KEY_IDENTIFIER[..]) {
+        return TestResult::Fail("re-adding the key failed");
+    }
+    if key_status(&*root, &cx) != Some(2) {
+        return TestResult::Fail("the key status after adding is not PRESENT");
+    }
+    let Some(Ok(file)) = poll_once(enc.lookup_async("hello.txt")) else {
+        return TestResult::Fail("lookup of hello.txt with the key failed");
+    };
+    let mut buf = vec![0u8; 1024];
+    if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(1024) || buf != plaintext() {
+        return TestResult::Fail("hello.txt did not decrypt to the plaintext");
+    }
+    drop(file);
+
+    // Removing the key locks the files it unlocked.
+    let mut arg = key_spec();
+    arg.resize(64, 0);
+    if ioctl(&*root, &cx, REMOVE_KEY, &arg).is_err() || key_status(&*root, &cx) != Some(1) {
+        return TestResult::Fail("REMOVE_ENCRYPTION_KEY did not make the key ABSENT");
+    }
+    if !matches!(
+        poll_once(enc.lookup_async("hello.txt")),
+        Some(Err(FsError::NotFound))
+    ) {
+        return TestResult::Fail("a plaintext name still resolved after the key was removed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_disk_format_and_remount
+);
+
+/// The policy ioctls on a real volume: SET on an empty directory, GET_EX
+/// returns it, GET_NONCE a nonce, a second SET with another policy is
+/// EEXIST, and the password salt is generated once and then stable. SET on
+/// the root follows `fscrypt_ioctl_set_policy`: a non-empty root is
+/// ENOTEMPTY before `ext4_set_context` is reached, an empty one is EPERM
+/// there.
+fn smoke_ext4_fscrypt_policy_ioctls() -> TestResult {
+    let device = RamBlockDevice::from_image(512, image());
+    let volume = match mount(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let cx = Cx::new();
+    let root = volume.root();
+    if add_key(&*root, &cx).is_err() {
+        return TestResult::Fail("ADD_ENCRYPTION_KEY failed");
+    }
+    let mut policy = vec![2u8, 1, 4, 0x02, 0, 0, 0, 0];
+    policy.extend_from_slice(&KEY_IDENTIFIER);
+    // The image's root holds only `data` (no lost+found): with it gone the
+    // root is empty, and ext4 itself refuses to encrypt it.
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink /data failed");
+    }
+    if !matches!(
+        ioctl(&*root, &cx, SET_POLICY, &policy),
+        Err(FsError::OperationNotPermitted)
+    ) {
+        return TestResult::Fail("setting a policy on the empty root was not EPERM");
+    }
+    let Some(Ok(d)) = poll_once(root.mkdir("d")) else {
+        return TestResult::Fail("mkdir /d failed");
+    };
+    if ioctl(&*d, &cx, SET_POLICY, &policy) != Ok(0) {
+        return TestResult::Fail("SET_ENCRYPTION_POLICY on an empty directory failed");
+    }
+    let mut ex = 24u64.to_le_bytes().to_vec();
+    ex.resize(8 + 24, 0);
+    if ioctl(&*d, &cx, GET_POLICY_EX, &ex) != Ok(0) || cx.get(8, 24) != policy {
+        return TestResult::Fail("GET_ENCRYPTION_POLICY_EX did not return the policy");
+    }
+    if ioctl(&*d, &cx, GET_NONCE, &[]) != Ok(0) || cx.get(0, 16) == [0; 16] {
+        return TestResult::Fail("GET_ENCRYPTION_NONCE failed");
+    }
+    let mut other = policy.clone();
+    other[3] = 0x03;
+    if !matches!(
+        ioctl(&*d, &cx, SET_POLICY, &other),
+        Err(FsError::AlreadyExists)
+    ) {
+        return TestResult::Fail("changing a directory's policy was not EEXIST");
+    }
+    // The root now holds /d: the empty-directory check comes first.
+    if ioctl(&*root, &cx, SET_POLICY, &policy) != Ok(ENOTEMPTY.wrapping_neg() as u64) {
+        return TestResult::Fail("setting a policy on a non-empty root was not ENOTEMPTY");
+    }
+    if ioctl(&*root, &cx, GET_PWSALT, &[]) != Ok(0) {
+        return TestResult::Fail("GET_ENCRYPTION_PWSALT failed");
+    }
+    let salt = cx.get(0, 16);
+    if salt == [0; 16] || ioctl(&*root, &cx, GET_PWSALT, &[]) != Ok(0) || cx.get(0, 16) != salt {
+        return TestResult::Fail("the password salt is not generated once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/fscrypt", smoke_ext4_fscrypt_policy_ioctls);
+
+/// `test_dummy_encryption` needs the feature, and new inodes under it are
+/// encrypted (and readable) without any key being added.
+fn smoke_ext4_fscrypt_test_dummy_encryption() -> TestResult {
+    use narf_filesystem::fscrypt::DummyPolicy;
+    let policy = crate::mount_opts::PolicyOptions {
+        dummy_encryption: Some(Some(DummyPolicy::V2)),
+        ..Default::default()
+    };
+    let mount = |img: Vec<u8>| {
+        let device = RamBlockDevice::from_image(512, img);
+        poll_once(Ext2Volume::mount_with_options(
+            device,
+            DomainId::DRIVER_0,
+            false,
+            false,
+            policy,
+        ))
+    };
+    if mount(build_ext4_extent_image_sized(b"j", 256)).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("test_dummy_encryption mounted without the encrypt feature");
+    }
+    let volume = match mount(image()) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("test_dummy_encryption mount failed"),
+    };
+    let root = volume.root();
+    let Some(Ok(file)) = poll_once(root.create("x")) else {
+        return TestResult::Fail("create under test_dummy_encryption failed");
+    };
+    let Some(ino) = ino_of(&volume, crate::EXT2_ROOT_INO, b"x") else {
+        return TestResult::Fail("the root's names must stay plain");
+    };
+    let encrypted = poll_once(volume.read_inode(ino))
+        .and_then(Result::ok)
+        .is_some_and(|i| i.flags & 0x800 != 0);
+    if !encrypted {
+        return TestResult::Fail("a new file under test_dummy_encryption is not encrypted");
+    }
+    let data = b"dummy";
+    let mut back = [0u8; 5];
+    if poll_once(file.write(0, data)).and_then(Result::ok) != Some(5)
+        || poll_once(file.read(0, &mut back)).and_then(Result::ok) != Some(5)
+        || &back != data
+    {
+        return TestResult::Fail("a dummy-encrypted file did not round-trip");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_test_dummy_encryption
+);

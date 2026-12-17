@@ -182,6 +182,14 @@ pub struct Poly1305 {
     s: [u32; 4],
     buffer: [u8; 16],
     buffer_len: usize,
+    /// The radix-2^64 x86_64 path, which replaces the limbs above when
+    /// set (`crate::arch::x86_64::poly1305`).
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    fast: Option<crate::arch::x86_64::poly1305::Poly64>,
+    /// Whether `update` may take the aarch64 NEON block loop
+    /// (`crate::arch::aarch64::poly1305_blocks`); off for the portable twin.
+    #[cfg(target_arch = "aarch64")]
+    neon: bool,
 }
 
 /// SEC-C2 (#1551): `r` and `s` ARE the one-time key halves and
@@ -201,6 +209,18 @@ impl fmt::Debug for Poly1305 {
 }
 
 impl Poly1305 {
+    /// [`Poly1305::new`] on the 26-bit limbs on every CPU (no CPU fast
+    /// path): what the crypto API's generic drivers use.
+    pub(crate) fn new_portable(key: &[u8; 32]) -> Self {
+        let p = Self::new(key);
+        // Dropping the radix-2^64 state wipes it.
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        let p = Self { fast: None, ..p };
+        #[cfg(target_arch = "aarch64")]
+        let p = Self { neon: false, ..p };
+        p
+    }
+
     /// Initialize Poly1305 with a 32-byte key.
     /// The first 16 bytes are 'r', the second 16 bytes are 's'.
     pub fn new(key: &[u8; 32]) -> Self {
@@ -228,6 +248,11 @@ impl Poly1305 {
             s,
             buffer: [0; 16],
             buffer_len: 0,
+            #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+            fast: crate::arch::x86_64::poly1305::lib_enabled()
+                .then(|| crate::arch::x86_64::poly1305::Poly64::new(key)),
+            #[cfg(target_arch = "aarch64")]
+            neon: true,
         }
     }
 
@@ -245,7 +270,16 @@ impl Poly1305 {
 
     /// Update the state with variable-length data.
     pub fn update(&mut self, data: &[u8]) {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if let Some(f) = &mut self.fast {
+            f.update(data);
+            return;
+        }
         let mut pos = 0;
+        #[cfg(target_arch = "aarch64")]
+        if self.neon && self.buffer_len == 0 {
+            pos = crate::arch::aarch64::poly1305_blocks(&mut self.h.0, &self.r.0, data);
+        }
         while pos < data.len() {
             let take = core::cmp::min(16 - self.buffer_len, data.len() - pos);
             self.buffer[self.buffer_len..self.buffer_len + take]
@@ -262,6 +296,10 @@ impl Poly1305 {
 
     /// Finalize the authentication tag.
     pub fn finalize(mut self) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if let Some(f) = self.fast.take() {
+            return f.finalize();
+        }
         if self.buffer_len > 0 {
             let b = self.buffer[..self.buffer_len].to_vec();
             self.process_block(&b);
@@ -281,4 +319,13 @@ impl Poly1305 {
 
         tag
     }
+}
+
+/// The 26-bit-limb tag of `m`, whatever the CPU offers (host tests
+/// compare the x86_64 radix-2^64 path against it).
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn poly1305_portable_for_test(key: &[u8; 32], m: &[u8]) -> [u8; 16] {
+    let mut p = Poly1305::new_portable(key);
+    p.update(m);
+    p.finalize()
 }

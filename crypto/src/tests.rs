@@ -277,18 +277,19 @@ fn smoke_crypto_accel_features_probe_idempotent() -> TestResult {
 kernel_test_in!("crypto/accel", smoke_crypto_accel_features_probe_idempotent);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_crypto_accel_x86_sha1_always_false() -> TestResult {
-    // Intel never shipped a SHA-1 acceleration extension (only
-    // SHA-NI for SHA-256); on x86_64 the sha1 bit is always false.
-    // Pin the invariant from accel.rs:53.
+fn smoke_crypto_accel_x86_sha1_follows_sha_ni() -> TestResult {
+    // The x86 SHA extensions (CPUID.(7,0):EBX bit 29) carry the SHA-1
+    // instructions (SHA1RNDS4, SHA1NEXTE, SHA1MSG1, SHA1MSG2) as well
+    // as the SHA-256 ones, so one CPUID bit reports both.
     use crate::accel::Features;
-    if Features::probe().sha1 {
-        return TestResult::Fail("x86_64 sha1 should always be false");
+    let f = Features::probe();
+    if f.sha1 != f.sha2 {
+        return TestResult::Fail("x86_64 sha1 must equal sha2 (one SHA-NI bit)");
     }
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
-kernel_test_in!("crypto/accel", smoke_crypto_accel_x86_sha1_always_false);
+kernel_test_in!("crypto/accel", smoke_crypto_accel_x86_sha1_follows_sha_ni);
 
 fn smoke_crypto_accel_features_copy_eq_round_trip() -> TestResult {
     // Features is #[derive(Copy, Clone, PartialEq, Eq)] — pin the

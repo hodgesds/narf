@@ -216,6 +216,10 @@ fn get_or_create_cache<'g>(
 /// A usable mapping is returned immediately. Its first use after expiry arms
 /// DELAY_PROBE_TIME, after which the timer sends unicast probes to its MAC.
 pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
+    // `IFF_NOARP` (`arp_constructor`: NUD_NOARP with the device address).
+    if let Some(ha) = crate::wireguard::device::noarp_ha(iface_name) {
+        return Some(ha);
+    }
     let now = now_ns();
     let mut g = CACHES.lock();
     let entry = get_or_create_cache(&mut g, iface_name).get_mut(&ip)?;

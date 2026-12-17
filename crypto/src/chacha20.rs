@@ -36,11 +36,18 @@ fn quarter_round(a: &mut u32, b: &mut u32, c: &mut u32, d: &mut u32) {
 ///
 /// Transforms a 64-byte state into a 64-byte keystream block.
 pub fn chacha20_block(state: &[u32; 16], out: &mut [u8; 64]) {
+    chacha_block(state, 20, out);
+}
+
+/// The ChaCha block function with `rounds` rounds (an even count: 20,
+/// or 12 for Linux's `xchacha12` and Adiantum's XChaCha12; Bernstein,
+/// "ChaCha, a variant of Salsa20", 2008). Portable code on every CPU.
+pub(crate) fn chacha_block(state: &[u32; 16], rounds: u32, out: &mut [u8; 64]) {
     let mut x = *state;
 
-    // 10 iterations of 8 quarter-rounds each (20 rounds total)
+    // `rounds / 2` iterations of 8 quarter-rounds each
     // Reference: <https://datatracker.ietf.org/doc/html/rfc8439#section-2.3.1>
-    for _ in 0..10 {
+    for _ in 0..rounds / 2 {
         // Column rounds
         let (mut a, mut b, mut c, mut d) = (x[0], x[4], x[8], x[12]);
         quarter_round(&mut a, &mut b, &mut c, &mut d);
@@ -146,6 +153,32 @@ pub fn chacha20_init(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u32; 16
 /// ChaCha20 encryption/decryption function.
 /// Reference: <https://datatracker.ietf.org/doc/html/rfc8439#section-2.4>
 pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if crate::arch::aarch64::chacha20_xor(key, nonce, counter, data).is_some() {
+        return;
+    }
+    // SSSE3 / AVX2 / AVX-512VL past one block (`arch::x86_64::chacha`).
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    {
+        let mut state = chacha20_init(key, nonce, counter);
+        let done = crate::arch::x86_64::chacha::lib_xor(&mut state, data, 20);
+        zeroize::Zeroize::zeroize(&mut state);
+        if done {
+            return;
+        }
+    }
+    chacha20_xor_portable(key, nonce, counter, data);
+}
+
+/// [`chacha20_xor`] in portable code on every CPU: what the crypto
+/// API's generic drivers use, so the CPU paths are fuzzed against
+/// independent code.
+pub(crate) fn chacha20_xor_portable(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    counter: u32,
+    data: &mut [u8],
+) {
     let mut state = chacha20_init(key, nonce, counter);
     let mut block = [0u8; 64];
 

@@ -44,6 +44,7 @@
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
+//! | `net/core/optmem_max`          | `AF_ALG` key and control copies        |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,
@@ -92,6 +93,10 @@ static RMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
 static RMEM_MAX: AtomicU32 = AtomicU32::new(212992);
 static WMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
 static WMEM_MAX: AtomicU32 = AtomicU32::new(212992);
+/// `net.core.optmem_max`: the per-socket budget for option and ancillary
+/// memory (`sock_kmalloc`), 128 KiB by default as in Linux
+/// (`net/core/net_namespace.c`). Read through [`optmem_max`].
+static OPTMEM_MAX: AtomicU32 = AtomicU32::new(128 * 1024);
 static BPF_JIT_ENABLE: AtomicU32 = AtomicU32::new(0);
 static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
@@ -297,6 +302,13 @@ fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
 
+/// `net.core.optmem_max` in bytes: the largest option buffer a socket may
+/// allocate (`sock_kmalloc`'s `optmem` bound).
+#[inline]
+pub fn optmem_max() -> usize {
+    OPTMEM_MAX.load(Ordering::Relaxed) as usize
+}
+
 /// True iff IP forwarding is globally enabled.
 #[inline]
 pub fn ip_forward() -> bool {
@@ -369,6 +381,12 @@ pub fn register_all() {
         path: "net/core/wmem_max",
         read: || read_atomic(&WMEM_MAX),
         write: Some(|s| write_atomic(&WMEM_MAX, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/core/optmem_max",
+        read: || read_atomic(&OPTMEM_MAX),
+        write: Some(|s| write_uint_atomic(&OPTMEM_MAX, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {

@@ -185,8 +185,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 `device_mapper::Control` implements `/dev/mapper/control` (character device
 10:236, mode 0600) using Linux's `dm_ioctl` ABI. Every request also requires
 `caller_capable(CAP_SYS_ADMIN)` in the initial user namespace. The supported
-interface version is 4.26.0 and the `crypt` target reports 1.17.0; in
-particular, kernel keyring descriptors and deferred removal are not advertised.
+interface version is 4.26.0 and the `crypt` target reports 1.17.0 (keyring
+keys, which cryptsetup uses from crypt 1.15 on, are supported); deferred
+removal is not advertised.
 
 The initial command set supports VERSION, LIST_DEVICES, LIST_VERSIONS,
 DEV_CREATE, DEV_REMOVE, DEV_RENAME (including initial UUID assignment),
@@ -201,13 +202,22 @@ does suspension of such an active mapping (an unheld one reports the
 unimplemented live suspension as unsupported).
 
 `cryptsetup` performs LUKS parsing, key derivation and key authentication in
-userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
-`aes-xts-plain64` (or `capi:xts(aes)-plain64`), validated payload bounds and
-512/1024/2048/4096-byte encryption sectors. The ordinary single-segment
-LUKS1/LUKS2 activation path can therefore use the existing Linux tool.
-`sector_size`, `iv_large_sectors`, and explicit `allow_discards` are supported.
-The workqueue placement options are accepted by the synchronous crypt engine;
-unsupported ciphers, integrity profiles and options are rejected.
+userspace. TABLE_LOAD hands the target line to `narf_block::dm_crypt::crypt_ctr`
+(block `encrypted.md` §3.5): any cipher specification in either Linux syntax
+whose transforms the crypto API has (`aes-xts-plain64`,
+`capi:xts(aes)-plain64`, `aes-cbc-essiv:sha256`, `aes-cbc-lmk`, ...), a hex
+key or a `:<size>:logon|user:<desc>` key from the keyring `add_key` fills,
+validated payload bounds and 512/1024/2048/4096-byte encryption sectors. The
+ordinary single-segment LUKS1/LUKS2 activation path can therefore use the
+existing Linux tool. `sector_size`, `iv_large_sectors`, and explicit
+`allow_discards` are supported. The workqueue placement options are
+accepted by the synchronous crypt engine and reported in the status.
+Integrity profiles (`integrity:`, AEAD, the `random` IV) and unknown options
+are rejected. A refused table logs Linux's `device-mapper: table: 253:<minor>:
+crypt: <message>` and fails with its errno where the filesystem error set has
+it (ENOENT, ENOMEM, ENODEV, EROFS, EACCES; otherwise EINVAL). The status
+lists the features in Linux's fixed order and a keyring key by its
+description.
 
 Ioctl allocation is capped at 1 MiB and mapping count at 256. Copied table
 buffers and decoded keys use zeroizing storage. SECURE_DATA requests clear
@@ -316,9 +326,11 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   x86_64 / RNDR-RNDRRS on aarch64, SP 800-90B health-tested) whenever a
   seed-grade source is present, else — x86_64 only — the protocol adapter
   over RDRAND, recorded as the pool's **Conditioned** seed class, else —
-  when no architectural source exists at all — a registered virtio-rng
-  device draw (VirtIO 1.2 §5.4), recorded as the pool's **VirtioRng**
-  seed class. VirtioRng is host-provided entropy, not architectural
+  when no architectural source exists at all — 256 bits credited by
+  the hardware RNG core's feeder from a device source (virtio-rng,
+  VirtIO 1.2 §5.4; a TPM; the SMCCC TRNG; an SoC RNG block; crypto
+  spec §3.2), recorded as the pool's **HwRng** seed class. HwRng is
+  device-provided entropy, not architectural
   entropy: it is explicitly labelled wherever the class is observable
   and is never permitted to seed key generation. No other source
   exists: there is no cycle-counter or timer fallback, and a
@@ -335,7 +347,7 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   cryptographic interface.
 - The seed class is observable, never silent: `csprng::seed_class()`,
   the boot console line, and the kernel log announce a Conditioned or
-  VirtioRng seed or an unseeded pool; `RNDGETENTCNT` and
+  HwRng seed or an unseeded pool; `RNDGETENTCNT` and
   `/proc/sys/kernel/random/entropy_avail` report `entropy_avail_bits()`
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits
@@ -724,6 +736,8 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
+// directory changed while locked, a key the keyring does not hold). ENOKEY.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,
@@ -992,6 +1006,8 @@ pub trait DrmFence: Send + Sync {
 pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
+fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
     -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
 fn reserve_fd(&self, cloexec: bool)
@@ -4268,6 +4284,56 @@ there are no tasks (`ESRCH`).
 CPU has protection keys. `sched` has the load averages of the scheduler's `pelt` and what
 NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
+
+### 3.18 fscrypt (`filesystem/src/fscrypt/`)
+
+Linux-compatible per-file encryption (`Documentation/filesystems/fscrypt.rst`),
+byte-compatible with Linux on disk and at the ioctl ABI so a tree Linux
+encrypted unlocks here and the other way round.
+
+```rust
+pub mod policy;  // Policy::{V1, V2}, Context (28 / 40 bytes on disk), FsParams,
+                 // mode_info(num) -> ModeInfo { cipher, key_size, iv_size, .. },
+                 // Policy::supported(&FsParams) (fscrypt_supported_policy)
+pub mod kdf;     // Hkdf (HKDF-SHA512 over the crypto API's hmac(sha512)),
+                 // v1_derive (AES-128-ECB KDF), siphash24
+pub mod keyring; // Keyring (per superblock): add / begin_remove / finish_remove /
+                 // status / verify_added / clear; v2 user claims by fsuid
+pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
+                 //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
+                 // crypt_block (async, per data unit), encrypt_name /
+                 // decrypt_name, iv(index)
+pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of
+                 // {le32 hash[2]; bytes[149]; sha256[32]}), symlink_disk
+// DirOps::ioctl_user(cmd, arg, ctx) -> FsFuture<u64>: guarded user access for
+// directory fds (default Unsupported, which falls back to ioctl_async).
+pub mod ioctl;   // FS_IOC_{SET,GET}_ENCRYPTION_POLICY(_EX), _PWSALT, _NONCE,
+                 // {ADD,REMOVE}_ENCRYPTION_KEY(_ALL_USERS), _KEY_STATUS over
+                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>
+pub enum DummyPolicy { V1, V2 } // test_dummy_encryption
+```
+
+Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
+`cts(cbc(aes))`, `hctr2(aes)`, `essiv(cbc(aes),sha256)`,
+`adiantum(xchacha12,aes)`); a mode whose algorithm is not registered cannot be
+unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
+`ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
+ioctl's `Ok` value. Key removal wipes the secret and every key derived from it
+held by the keyring; the filesystem's `lock_files` drops inode keys and their
+plaintext page cache. LINUX-GAP: no hardware-wrapped keys, no `key_id` from
+process keyrings, no legacy `fscrypt:` session-keyring keys.
+
+ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
+with their context in xattr index 9 name `c`, per-block contents encryption
+in the page cache's read and write paths, ciphertext directory entries
+(linear and htree, hashed over the ciphertext), encrypted symlinks,
+`test_dummy_encryption[=v1|v2]`, and the password salt at superblock offset
+0x258. Without the key a directory lists and resolves no-key names, removal by
+no-key name works, and create / link / rename / open of a regular file are
+`ENOKEY`; linking or renaming an inode into a directory of another policy is
+`EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
+encrypted inodes, no `FILES_BUSY` reporting after key removal. UBIFS
+encryption is pending.
 
 ## 4. Invariants & safety properties
 

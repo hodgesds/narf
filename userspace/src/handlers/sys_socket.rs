@@ -150,7 +150,7 @@ pub(super) fn validate_socket_create(
     task: u64,
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
-        AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_XDP,
+        AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_XDP,
         BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, IPPROTO_ICMP,
         IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
@@ -225,6 +225,20 @@ pub(super) fn validate_socket_create(
                 return Err(EPROTONOSUPPORT);
             }
             Ok((domain, kind, protocol as u32))
+        }
+        AF_ALG => {
+            // `alg_create`: `crypto.af_alg_restrict = 2` disables the
+            // family outright.
+            if narf_filesystem::procfs::sys_crypto::af_alg_restrict() == 2 {
+                return Err(EAFNOSUPPORT);
+            }
+            if kind != SOCK_SEQPACKET {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            if protocol != 0 {
+                return Err(EPROTONOSUPPORT);
+            }
+            Ok((domain, kind, 0))
         }
         AF_PACKET => {
             // packet_create checks authority before type, and treats protocol

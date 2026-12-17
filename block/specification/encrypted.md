@@ -1,9 +1,10 @@
 # narf-block-encrypted — Specification
 
-> Status: **v0.3** (Stage 5 implementation).
+> Status: **v0.4** (Stage 5 implementation).
 > 
-> Transparent block-level encryption (AES-XTS) for native NARF volumes and
-> read/write interoperability with existing LUKS1/LUKS2 volumes.
+> Transparent block-level encryption for native NARF volumes, Linux
+> dm-crypt `crypt` targets (any cipher specification the crypto API can
+> serve) and read/write interoperability with existing LUKS1/LUKS2 volumes.
 
 ## 1. Purpose & scope
 
@@ -23,7 +24,9 @@
 **Does NOT own:**
 - Concrete block drivers (NVMe, VirtIO).
 - Filesystem-level encryption (e.g. per-file encryption).
-- Hardware-specific crypto offload (uses `narf-crypto` software primitives).
+- Cipher implementations: the data path allocates transforms by name from
+  the `narf-crypto` API (`crypto/specification/spec.md` §3), which selects
+  the highest-priority tested driver (AES-NI/VAES, offload, generic).
 - Keyslot creation/deletion, LUKS formatting, metadata repair, integrity
   profiles, or in-progress reencryption activation.
 - Passphrase acquisition policy (early console, keyfile, or TPM); boot owns it.
@@ -85,12 +88,23 @@ pub fn open_luks_with_provider(
 ) -> Result<EncryptedBlockDevice, LuksOpenError>;
 ```
 
-The supported compatibility profile is LUKS version 1, `aes`,
-`xts-plain64`, a 64-byte AES-256-XTS key, 512-byte encryption sectors, and
-PBKDF2-HMAC-SHA1/SHA256/SHA512. The fixed header is big-endian. Keyslot
-material is decrypted with a relative sector tweak beginning at zero, merged
-with the LUKS anti-forensic diffuser, then authenticated against `mkDigest`
-before the payload mapping becomes visible.
+The supported compatibility profile is LUKS version 1 with any
+`<cipherName>-<cipherMode>` the dm-crypt parser (§3.5) and the crypto API
+accept (`aes-xts-plain64`, `aes-cbc-essiv:sha256`, `aes-cbc-plain64`,
+`aes-ctr-benbi`, ...), a 1..64-byte key the cipher takes, 512-byte encryption
+sectors, and PBKDF2 over any hash the API has together with its `hmac()`
+(SHA-1/256/512 on dedicated code; others, e.g. SHA-384, through the API;
+cryptsetup's `ripemd160`/`whirlpool`/`stribog*` map to the kernel names).
+The cipher, hash and key length are checked before any PBKDF2 work:
+`UnsupportedCipher` (not in the API), `UnsupportedCipherMode` (malformed, or
+an IV mode cryptsetup keyslots cannot use: `lmk`, `tcw`, `elephant`,
+`random`), `UnsupportedHash`, `UnsupportedKeySize`. The fixed header is
+big-endian (LUKS1 On-Disk Format Specification 1.2.3, Clemens Fruhwirth).
+Keyslot material is decrypted as cryptsetup encrypts it in userspace: the
+header's cipher, 512-byte sectors from IV sector zero, `benbi` counting
+blocks of the cipher (not of the mode); it is merged with the LUKS
+anti-forensic diffuser, then authenticated against `mkDigest` before the
+payload mapping becomes visible.
 
 The default policy rejects any single PBKDF2 invocation over 50,000,000
 iterations, more than 125,000,000 aggregate iterations across the keyslots
@@ -109,12 +123,17 @@ read-only with respect to LUKS metadata.
 
 Both metadata copies are read and authenticated with their declared SHA-256
 or SHA-512 checksum; the valid copy with the greatest sequence ID is selected
-without modifying the disk. The supported activation profile is a single
-normal `crypt` segment using `aes-xts-plain64`, 512/1024/2048/4096-byte
-encryption sectors, and a 32-byte AES-128-XTS or 64-byte AES-256-XTS volume
-key. Keyslots use the LUKS1 AF layout with 4000 stripes and PBKDF2-HMAC or
-Argon2i/Argon2id. Candidate keys must pass their bound PBKDF2 digest before
-the mapping is returned.
+without modifying the disk (LUKS2 On-Disk Format Specification 1.0.0, Milan
+Broz). The supported activation profile is a single normal `crypt` segment
+whose `encryption` the dm-crypt parser and the crypto API accept (no
+`random` IV), 512/1024/2048/4096-byte encryption sectors with
+`iv_large_sectors`, and a 1..64-byte volume key that cipher takes. Keyslot
+areas may use any such specification with their own `area.key_size` (as
+cryptsetup's `aes-xts-plain64` area with a 64-byte key over a 32-byte
+volume key), decrypted as in §3.1. Keyslots use the LUKS1 AF layout with
+4000 stripes and PBKDF2-HMAC (any API hash) or Argon2i/Argon2id. The segment
+and area ciphers are allocated and checked before the KDF runs. Candidate
+keys must pass their bound PBKDF2 digest before the mapping is returned.
 
 Unknown mandatory requirements, integrity profiles, linear/multi-segment
 reencryption states, and priority-zero keyslots in automatic mode are rejected.
@@ -161,9 +180,10 @@ pub fn EncryptedBlockDevice::from_dm_crypt_hex(
 ) -> Result<EncryptedBlockDevice, DmCryptError>;
 ```
 
-This constructor implements the AES-XTS data path for Linux userspace that
-has already derived and authenticated the volume key. It accepts exactly
-32 or 64 key bytes, keeps its owned copy redacted and zeroized, and neither
+This constructor implements the `aes-xts-plain64` data path for Linux
+userspace that has already derived and authenticated the volume key (other
+cipher specifications go through `dm_crypt::crypt_ctr`, §3.5). It accepts
+exactly 32 or 64 key bytes, keeps its owned copy redacted and zeroized, and neither
 parses nor modifies LUKS metadata. Callers must authorize activation and
 zeroize the borrowed input storage themselves. Raw-key construction is not
 an authenticated LUKS open and cannot be used as the encrypted-root policy
@@ -192,15 +212,85 @@ policy guard. Device-mapper owns mapping suspension, table replacement,
 read-only activation and the optional `allow_discards` policy above this
 adapter. Those controls do not override the backing handle's restrictions.
 
+```rust
+impl EncryptedBlockDevice {
+    pub fn cipher(&self) -> &str;              // table cipher string
+    pub fn key_len(&self) -> usize;
+    pub fn engine(&self) -> &CryptEngine;      // driver, IV mode
+    pub fn table_info(&self) -> &CryptTableInfo;
+    pub fn table_status(&self, device: &str) -> String;
+}
+```
+
+`table_status` is `crypt_status(STATUSTYPE_TABLE)` for this adapter as a
+target on `device` (`major:minor`), the key printed as that many zero digits
+(Linux prints the key; cryptsetup compares only its length) or as
+`:<size>:<type>:<description>` for a keyring key, features in Linux's fixed
+order. LUKS opens report cryptsetup's table (`sector_size:<n>
+iv_large_sectors` when not 512).
+
+### 3.5 dm-crypt on the crypto API (`narf_block::dm_crypt`)
+
+```rust
+pub fn parse_cipher_spec(spec: &str, aead: bool) -> Result<CipherSpec<'_>, CtrError>;
+pub struct CryptOptions { pub sector_size: u32, pub iv_large_sectors: bool }
+impl CryptEngine {
+    pub fn prepare(spec: &str, key_size: usize, opts: CryptOptions) -> Result<Self, CtrError>;
+    pub fn set_key(&mut self, key: &[u8]) -> Result<(), CtrError>;
+    pub fn crypt(&self, dir: Dir, cc_sector: u64, data: &mut [u8]) -> Result<(), CryptoError>;
+    pub fn driver(&self) -> &str;
+    pub fn iv_mode(&self) -> Option<IvMode>;
+    pub fn needs_integrity(&self) -> bool;
+}
+pub fn crypt_ctr<D>(
+    params: &str,
+    len_sectors: u64,
+    lookup: impl FnOnce(&str) -> Result<(Arc<dyn BlockDeviceSync>, D), CtrError>,
+) -> Result<(EncryptedBlockDevice, D), CtrError>;
+pub struct CtrError { pub message: &'static str, pub errno: i32 }
+pub struct CryptFeatures { /* allow_discards ... integrity_key_size */ }
+pub struct CryptTableInfo { pub cipher: String, pub key_size: usize,
+                            pub key_string: Option<String>, pub features: CryptFeatures }
+pub type KeyringLookup = fn(&str, &str) -> Result<KeyPayload, i32>;
+pub fn install_keyring_lookup(lookup: Option<KeyringLookup>) -> Option<KeyringLookup>;
+```
+
+`crypt_ctr` constructs a target from Linux's table arguments
+(`<cipher> <key> <iv_offset> <device> <start> [<#opt> <opt>...]`), checking
+them in Linux `crypt_ctr`'s order and failing with its `ti->error` text and
+errno (`CtrError`; device-mapper logs `device-mapper: table: <dev>: crypt:
+<message>`). Cipher specifications: `cipher[:keycount]-chainmode-ivmode[:ivopts]`
+and `capi:<crypto API name>-ivmode[:ivopts]`. IV generators: `plain`,
+`plain64`, `plain64be`, `essiv:<hash>` (an IV generator: `ecb(<cipher>)`
+keyed with the hash of each sub-key, not the `essiv()` template), `benbi`,
+`null`, `eboiv`, `elephant`, `lmk` (v2/v3), `tcw`. `random`, AEAD and
+`integrity:` tables parse but are refused with "Integrity profile not
+supported." (no NARF device has an integrity profile; Linux also loads
+`integrity:<n>:none` without `random`, whose I/O then needs one). LMK and TCW
+require 512-byte sectors and an IV of at most 16 bytes. Keys: hex (`-` for
+none), or `:<size>:logon|user:<description>` from the keyring the userspace
+layer installs (refused as "Cannot parse key size" when none is installed,
+as Linux without `CONFIG_KEYS`). Feature flags are accepted and reported;
+the queueing flags change nothing (NARF encrypts in the submitting context).
+
+The engine allocates its transforms once per target (one per key of a
+multi-key specification) and transforms a request in runs of sectors that
+share a key: it generates each run's IVs (at most 512 bytes) into a
+zeroizing stack buffer and hands the run to the driver as one request
+(`SkcipherTfm::crypt_units_sync`), so no sector allocates and CPU drivers
+enter their SIMD section once per run. No lock is held across a request.
+Keys live only in the transforms' and IV generators' zeroizing storage,
+set inside a KEYS scope.
+
 ## 4. Operation: Read/Write Flow
 
 - **Read(LBA, N)**:
   1. Expose logical blocks of `max(inner LBA size, encryption-sector size)`;
      translate each visible block into the corresponding underlying LBAs at
      the authenticated segment offset.
-  2. Decrypt each encryption sector using AES-128-XTS or AES-256-XTS and the
-     `plain64` data-unit number derived from `iv_tweak` plus its 512-byte
-     dm-crypt sector offset.
+  2. Decrypt each encryption sector with the target's engine (§3.5), its IV
+     sector derived from `iv_tweak` plus its 512-byte dm-crypt sector offset
+     (divided by `sector_size/512` under `iv_large_sectors`).
   3. Return plaintext to the caller.
 - **Write(LBA, N)**:
   1. Encrypt each complete visible block with the same authenticated geometry
@@ -228,7 +318,8 @@ adapter. Those controls do not override the backing handle's restrictions.
 ## 6. Dependencies
 
 - `narf-block`: For `BlockDeviceSync` trait.
-- `narf-crypto`: For AES-128/256-XTS and SHA primitives.
+- `narf-crypto`: The crypto API (skcipher/hash/hmac by name, multi-unit
+  requests) and the SHA/PBKDF2/MD5 primitives.
 - `narf-tpm`: For PCR-based unsealing.
 - `capabilities`: For `TpmCap` and `BlockCap`.
 - `zeroize`: For passphrase-derived keys, decrypted AF material, and digest
@@ -238,8 +329,15 @@ adapter. Those controls do not override the backing handle's restrictions.
 
 ## 7. References
 
-- LUKS1 On-Disk Format Specification, cryptsetup project.
-- LUKS2 On-Disk Format Specification, cryptsetup project.
+- LUKS1 On-Disk Format Specification, version 1.2.3, Clemens Fruhwirth
+  (cryptsetup project).
+- LUKS2 On-Disk Format Specification, version 1.0.0, Milan Broz (cryptsetup
+  project).
 - cryptsetup `lib/luks1/af.c` for the interoperable AF merge/diffuse layout.
 - `~/git/linux/drivers/md/dm-crypt.c` for `plain64` little-endian sector IVs
   and the default 512-byte encryption-sector behavior.
+- Linux v7.3-rc4 `drivers/md/dm-crypt.c` (GPL-2.0-only; Jana Saout, Clemens
+  Fruhwirth, Red Hat, Milan Broz) and
+  `Documentation/admin-guide/device-mapper/dm-crypt.rst`: table syntax,
+  constructor order and messages, IV generators. `block/src/dm_crypt.rs` and
+  `dm_crypt_iv.rs` are derived from it and carry its notices.

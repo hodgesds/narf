@@ -8,6 +8,16 @@
 //! bounds-checked and authenticated, JSON-controlled allocations and KDF work
 //! are capped, and unknown mandatory requirements prevent activation. The
 //! implementation intentionally never repairs or mutates metadata.
+//!
+//! Keyslot areas and the data segment may use any cipher specification the
+//! dm-crypt parser and the crypto API take (`aes-xts-plain64`,
+//! `aes-cbc-essiv:sha256`, ...); the areas as cryptsetup encrypts them
+//! ([`CryptEngine::prepare_keyslot`]), the segment as dm-crypt does. The
+//! KDF, anti-forensic and digest hashes are any the API has.
+//!
+//! The binary header and JSON metadata (keyslot `area`/`kdf`/`af`, segment
+//! `encryption`/`sector_size`/`iv_tweak`, digests) follow the LUKS2 On-Disk
+//! Format Specification, version 1.0.0, by Milan Broz.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -15,17 +25,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
-use narf_capabilities::{Cap, Grant};
+use narf_crypto::api::Dir;
 use narf_crypto::sha256::Sha256;
 use narf_crypto::sha512::Sha512;
-use narf_crypto::{
-    aes_xts_128_decrypt, aes_xts_256_decrypt_with_sector_size, AesXts128, AesXts256, CryptoError,
-    Key,
-};
+use narf_crypto::CryptoError;
 use serde::de::{Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
+use crate::dm_crypt::{parse_cipher_spec, CryptEngine, CryptOptions};
 use crate::encrypted::VkBytes;
 use crate::luks1::{af_merge, constant_time_eq, pbkdf2, Luks1Hash};
 use crate::registry::{BlockDeviceSync, BlockIoError};
@@ -349,6 +357,11 @@ pub(crate) struct UnlockedLuks2 {
     pub(crate) data_size_bytes: Option<u64>,
     pub(crate) iv_tweak: u64,
     pub(crate) sector_size: usize,
+    /// The segment's cipher specification.
+    pub(crate) cipher: String,
+    /// The segment's engine, allocated and checked before the KDF ran, to
+    /// be keyed with the volume key.
+    pub(crate) engine: CryptEngine,
 }
 
 /// Probe a LUKS2 UUID from the fixed binary header without activating it.
@@ -400,6 +413,10 @@ pub(crate) fn unlock(
         .get(segment_id)
         .ok_or(Luks2Error::InvalidMetadata)?;
     let mapping = validate_segment(inner.as_ref(), segment)?;
+    let cipher = segment
+        .encryption
+        .clone()
+        .ok_or(Luks2Error::UnsupportedFeature)?;
 
     let mut slots: Vec<(&String, &Keyslot)> = header
         .metadata
@@ -443,6 +460,8 @@ pub(crate) fn unlock(
             }
         }
 
+        // The segment cipher must take this slot's key before its KDF runs.
+        let engine = segment_engine(&cipher, slot.key_size as usize, mapping.3)?;
         match unlock_slot(inner.as_ref(), passphrase, slot, digest, policy) {
             Ok(volume_key) => {
                 return Ok(UnlockedLuks2 {
@@ -452,6 +471,8 @@ pub(crate) fn unlock(
                     data_size_bytes: mapping.1,
                     iv_tweak: mapping.2,
                     sector_size: mapping.3,
+                    cipher,
+                    engine,
                 });
             }
             Err(Luks2Error::WrongPassphrase) => {}
@@ -622,10 +643,10 @@ fn validate_metadata(
             continue;
         }
         if !matches!(slot.priority, 0..=2)
-            || !matches!(slot.key_size, 32 | 64)
+            || !(1..=64).contains(&slot.key_size)
             || slot.area.kind != "raw"
-            || slot.area.encryption != "aes-xts-plain64"
-            || slot.area.key_size != slot.key_size
+            || parse_cipher_spec(&slot.area.encryption, false).is_err()
+            || !(1..=64).contains(&slot.area.key_size)
             || slot.af.kind != "luks1"
             || slot.af.stripes != 4000
         {
@@ -726,7 +747,10 @@ fn normal_segment_id(metadata: &Metadata) -> Result<&String, Luks2Error> {
     let (id, segment) = normal.next().ok_or(Luks2Error::UnsupportedFeature)?;
     if normal.next().is_some()
         || segment.integrity.is_some()
-        || segment.encryption.as_deref() != Some("aes-xts-plain64")
+        || segment
+            .encryption
+            .as_deref()
+            .is_none_or(|spec| parse_cipher_spec(spec, false).is_err())
         || !matches!(segment.sector_size, Some(512 | 1024 | 2048 | 4096))
     {
         return Err(Luks2Error::UnsupportedFeature);
@@ -797,6 +821,7 @@ fn unlock_slot(
     policy: Luks2UnlockPolicy,
 ) -> Result<VkBytes, Luks2Error> {
     let key_bytes = slot.key_size as usize;
+    let area_key_bytes = slot.area.key_size as usize;
     let area_offset = decimal_u64(&slot.area.offset)?;
     let area_size = decimal_u64(&slot.area.size)?;
     let material_bytes = key_bytes
@@ -805,10 +830,22 @@ fn unlock_slot(
     if area_size > MAX_KEYSLOT_BYTES as u64 || material_bytes > area_size as usize {
         return Err(Luks2Error::OutOfBounds);
     }
+    // The area's cipher, and a key of its length, before the KDF runs.
+    let mut area = CryptEngine::prepare_keyslot(&slot.area.encryption, area_key_bytes)
+        .map_err(|_| Luks2Error::UnsupportedFeature)?;
+    area.set_key(&Zeroizing::new(alloc::vec![0u8; area_key_bytes]))
+        .map_err(|_| Luks2Error::UnsupportedFeature)?;
+    if area_size % 512 != 0 {
+        return Err(Luks2Error::OutOfBounds);
+    }
     let salt = decode_base64(&slot.kdf.salt)?;
-    let derived = derive_key(passphrase, &salt, key_bytes, &slot.kdf, policy)?;
+    let derived = derive_key(passphrase, &salt, area_key_bytes, &slot.kdf, policy)?;
     let mut material = Zeroizing::new(read_aligned(inner, area_offset, area_size as usize)?);
-    decrypt_keyslot(&derived, &mut material)?;
+    // cryptsetup encrypts the whole area from IV sector 0, 512-byte units.
+    area.set_key(&derived)
+        .map_err(|_| Luks2Error::UnsupportedFeature)?;
+    area.crypt(Dir::Decrypt, 0, &mut material)
+        .map_err(|error| Luks2Error::Crypto(crate::luks1::api_crypto_error(error)))?;
     let volume_key = af_merge(
         parse_hash(&slot.af.hash)?,
         &material[..material_bytes],
@@ -895,40 +932,35 @@ fn derive_key(
     }
 }
 
-fn decrypt_keyslot(key: &[u8], material: &mut [u8]) -> Result<(), Luks2Error> {
-    match key.len() {
-        32 => {
-            let key: &[u8; 32] = key.try_into().map_err(|_| Luks2Error::InvalidMetadata)?;
-            aes_xts_128_decrypt(
-                &Cap::<Key<AesXts128>, Grant>::bootstrap(),
-                key,
-                0,
-                512,
-                material,
-            )?;
-        }
-        64 => {
-            let key: &[u8; 64] = key.try_into().map_err(|_| Luks2Error::InvalidMetadata)?;
-            aes_xts_256_decrypt_with_sector_size(
-                &Cap::<Key<AesXts256>, Grant>::bootstrap(),
-                key,
-                0,
-                512,
-                material,
-            )?;
-        }
-        _ => return Err(Luks2Error::UnsupportedFeature),
+/// The data segment's engine for a volume key of `key_bytes`, checked
+/// with a probe key (keyed again with the volume key on open).
+fn segment_engine(
+    spec: &str,
+    key_bytes: usize,
+    sector_size: usize,
+) -> Result<CryptEngine, Luks2Error> {
+    let mut engine = CryptEngine::prepare(
+        spec,
+        key_bytes,
+        CryptOptions {
+            sector_size: sector_size as u32,
+            iv_large_sectors: true,
+        },
+    )
+    .map_err(|_| Luks2Error::UnsupportedFeature)?;
+    engine
+        .set_key(&Zeroizing::new(alloc::vec![0u8; key_bytes]))
+        .map_err(|_| Luks2Error::UnsupportedFeature)?;
+    if engine.needs_integrity() {
+        return Err(Luks2Error::UnsupportedFeature);
     }
-    Ok(())
+    Ok(engine)
 }
 
 fn parse_hash(name: &str) -> Result<Luks1Hash, Luks2Error> {
-    match name {
-        "sha1" => Ok(Luks1Hash::Sha1),
-        "sha256" => Ok(Luks1Hash::Sha256),
-        "sha512" => Ok(Luks1Hash::Sha512),
-        _ => Err(Luks2Error::UnsupportedFeature),
-    }
+    Luks1Hash::from_name(name)
+        .filter(|hash| hash.available())
+        .ok_or(Luks2Error::UnsupportedFeature)
 }
 
 fn read_aligned(
@@ -1093,7 +1125,9 @@ pub const __FIXTURE_PASSPHRASE: &[u8] = b"correct horse battery staple";
 pub(crate) mod tests {
     use super::*;
     use alloc::format;
+    use narf_capabilities::{Cap, Grant};
     use narf_crypto::aes_xts_128_encrypt;
+    use narf_crypto::{AesXts128, Key};
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1146,7 +1180,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn encode_base64(input: &[u8]) -> String {
+    pub(crate) fn encode_base64(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut output = String::new();
@@ -1188,6 +1222,20 @@ pub(crate) mod tests {
         hasher.update(&header);
         header[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 32].copy_from_slice(&hasher.finalize());
         header
+    }
+
+    /// An image of `size` bytes whose primary and secondary headers carry
+    /// `json` (for fixtures built elsewhere).
+    pub(crate) fn image_with_json(json: &str, size: usize) -> Vec<u8> {
+        let mut image = alloc::vec![0u8; size];
+        image[..HEADER_SIZE].copy_from_slice(&serialized_header(MAGIC_PRIMARY, 0, 7, json));
+        image[HEADER_SIZE..2 * HEADER_SIZE].copy_from_slice(&serialized_header(
+            MAGIC_SECONDARY,
+            HEADER_SIZE as u64,
+            8,
+            json,
+        ));
+        image
     }
 
     fn luks2_fixture() -> (Arc<dyn BlockDeviceSync>, [u8; 4096]) {

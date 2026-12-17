@@ -488,8 +488,11 @@ TPM-unseal path described in `encrypted.md`; existing Linux installations use
 `EncryptedBlockDevice::open_luks1(inner, passphrase)` or
 `EncryptedBlockDevice::open_luks2(inner, passphrase)`. Both paths are
 read-only for metadata. LUKS2 authenticates and selects redundant metadata,
-supports PBKDF2 and Argon2i/Argon2id keyslots, and maps one normal
-AES-XTS/`plain64` crypt segment. `Luks1UnlockPolicy` and `Luks2UnlockPolicy`
+supports PBKDF2 and Argon2i/Argon2id keyslots, and maps one normal crypt
+segment. Keyslot areas and payloads of both versions use the header's cipher
+specification through `narf_block::dm_crypt` and the crypto API
+(`aes-xts-plain64`, `aes-cbc-essiv:sha256`, ...; `encrypted.md` §3.1–§3.2),
+and PBKDF2 any hash the API has. `Luks1UnlockPolicy` and `Luks2UnlockPolicy`
 bound header-controlled CPU, memory, and allocation work.
 The adapter exposes logical blocks of the greater of the underlying device's
 LBA size and the authenticated encryption-sector size, translating each
@@ -500,9 +503,10 @@ escape through the block trait.
 reader. Root orchestration publishes a successfully unlocked root as a
 device-mapper mapping (`dm-<minor>`, `/dev/mapper/<name>`; filesystem spec
 §3.0a.1). `EncryptedBlockDevice::dm_crypt_params()` reports the adapter's
-public `crypt` geometry (`DmCryptParams`, 512-byte sectors) and `key_len()`
-its volume-key length, so that mapping's table status matches Linux's
-without exposing key bytes.
+public `crypt` geometry (`DmCryptParams`, 512-byte sectors), `key_len()`
+its volume-key length, `cipher()` its cipher string and
+`table_status(device)` the whole `crypt_status` table line, so that
+mapping's table status matches Linux's without exposing key bytes.
 
 `install_luks_passphrase_provider_with_attempts(provider, attempts)` bounds
 retries to 1–5. Only `WrongPassphrase` retries; cancellation, timeout, metadata,
@@ -547,6 +551,19 @@ of a Linux table key. Decoding, key copying, cryptographic use and destruction
 enter KEYS using paired logical and hardware domain scopes, with preemption
 disabled; backing metadata queries and I/O remain in the caller's domain.
 The scopes restore caller state on success and error and never cross await.
+
+`dm_crypt::crypt_ctr(params, len_sectors, lookup)` constructs a target from a
+full Linux `crypt` table line: both cipher-specification syntaxes, the IV
+generators `plain`/`plain64`/`plain64be`/`essiv`/`benbi`/`null`/`eboiv`/
+`elephant`/`lmk`/`tcw`, multi-key specifications, hex or keyring
+(`:<size>:logon|user:<desc>`) keys, and the optional features, checked in
+Linux's order with Linux's `ti->error` messages and errnos (`CtrError`).
+`lookup` opens the device argument; device-mapper supplies it. The data path
+(`CryptEngine`) allocates its transforms once per target by crypto API name,
+so the highest-priority tested driver serves it, and issues one multi-unit
+request per run of sectors sharing a key. `encrypted.md` §3.5 has the
+interface and the deviations (integrity/AEAD tables refused; LMK/TCW limited
+to 16-byte IVs).
 
 ### 3.7 Module-backed disks
 

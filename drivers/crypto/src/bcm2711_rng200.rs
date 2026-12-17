@@ -1,12 +1,16 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2015 Broadcom Corporation
 // Linux sources for portions of this file:
-// - drivers/char/hw_random/iproc-rng200.c (GPL-2.0)
+// - drivers/char/hw_random/iproc-rng200.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/char/hw_random/iproc-rng200.c
 //   Original authors: Broadcom Corporation
 // - arch/arm/boot/dts/broadcom/bcm2711.dtsi (GPL-2.0)
 //   Node shapes and values mirrored in the fixture tests.
-// Modified for NARF. Attribution updated 2026-12-13.
+// Modified for NARF. Attribution updated 2026-12-13; registered with
+// the hwrng core (drivers/char/hw_random/core.c shape) 2026-12-15;
+// SPDX corrected to the upstream file's GPL-2.0-only and its
+// copyright line added 2026-12-15.
 
 //! Broadcom iProc RNG200 (`iproc-rng200.c`), the BCM2711 (Pi 4)
 //! hardware RNG at `rng@7e104000` (`brcm,bcm2711-rng200`,
@@ -37,20 +41,20 @@
 //! budget is a parameter and exhaustion returns what was read
 //! (possibly zero) rather than blocking.
 //!
-//! ## Trust: deliberately NOT wired into the CSPRNG pool yet
+//! ## Trust: through the hwrng core
 //!
-//! The pool's seed ladder (`narf_filesystem::csprng`) has named
-//! trust classes — seed-grade architectural, conditioned RDRAND,
-//! host-provided virtio-rng — and a new hardware source needs a
-//! class decision plus health-test discipline (SP 800-90B, as
-//! `narf_crypto::entropy` applies to RNDR/RDSEED) before its
-//! bytes may seed anything. That decision is not this slice's to
-//! smuggle in. This driver therefore registers the probed device
-//! in this crate's provider slot ([`provider`]) and exposes
-//! [`Rng200::read`]; nothing consumes it for key material or
-//! pool seeding yet. On a Pi 4 (Cortex-A72: no RNDR) this is the
-//! only hardware entropy source, so the follow-up matters — it
-//! is the named remainder of #3573, not an oversight.
+//! The probed device registers with the hwrng core
+//! (`narf_crypto::hwrng`) as `iproc-rng200`, Linux's name, at the
+//! default quality (Linux sets none). The core runs [`Rng200::init`]
+//! when the source becomes current and [`Rng200::cleanup`] when it
+//! stops being current, serves it on `/dev/hwrng`, and its feeder
+//! credits the bytes to the CSPRNG pool after the SP 800-90B
+//! continuous tests the core applies to every device source. On a
+//! Pi 4 (Cortex-A72: no RNDR) this is the only hardware entropy
+//! source, so the pool seeds from it as the labelled `HwRng` class
+//! (`narf_filesystem::csprng`), never as seed-grade key material.
+//! The device also stays in this crate's provider slot
+//! ([`provider`]).
 
 extern crate alloc;
 
@@ -274,8 +278,58 @@ impl<I: Mmio32> Rng200<I> {
     }
 }
 
-/// The probed provider, if any. See the module docs for why
-/// nothing seeds from it yet.
+/// The hwrng source name (Linux `priv->rng.name`).
+pub const HWRNG_NAME: &str = "iproc-rng200";
+
+/// Longest wait for the FIFO in a waiting read (Linux
+/// `MAX_IDLE_TIME`, one second of idle time).
+const MAX_IDLE_MS: u64 = 1_000;
+
+impl<I: Mmio32> Rng200<I> {
+    /// Whether a read can make progress: FIFO words are queued, or a
+    /// fail status asks for a restart.
+    fn ready(&self) -> bool {
+        self.io.read32(RNG_FIFO_COUNT) & FIFO_COUNT_MASK != 0
+            || self.io.read32(RNG_INT_STATUS) & (INT_MASTER_FAIL_LOCKOUT | INT_NIST_FAIL) != 0
+    }
+
+    /// The hwrng read (Linux `iproc_rng200_read`): drain the FIFO;
+    /// with `wait`, wait for more words, up to [`MAX_IDLE_MS`] of
+    /// idle time each, until `out` is full or the block stops
+    /// delivering (a fail that a restart does not clear).
+    pub fn hwrng_read(&self, out: &mut [u8], wait: bool) -> usize {
+        let mut done = self.read(out, 0);
+        while wait && done < out.len() {
+            if !narf_crypto::hwrng::wait_until(&mut || self.ready(), MAX_IDLE_MS) {
+                break;
+            }
+            let n = self.read(&mut out[done..], 0);
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        done
+    }
+}
+
+impl<I: Mmio32> narf_crypto::hwrng::HwRng for Rng200<I> {
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, narf_crypto::hwrng::HwRngError> {
+        Ok(self.hwrng_read(buf, wait))
+    }
+
+    fn init(&self) -> Result<(), narf_crypto::hwrng::HwRngError> {
+        Rng200::init(self);
+        Ok(())
+    }
+
+    fn cleanup(&self) {
+        Rng200::cleanup(self);
+    }
+}
+
+/// The probed provider, if any (also registered with the hwrng
+/// core, see the module docs).
 static PROVIDER: IrqSafeSpinLock<Option<Arc<Rng200<RealMmio>>>> = IrqSafeSpinLock::new(None);
 
 /// The registered RNG200 provider.
@@ -317,14 +371,22 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     };
     // SAFETY: mmio is the exclusively-claimed window above.
     let dev = Arc::new(Rng200::new(unsafe { RealMmio::new(mmio) }));
-    dev.init();
+    *PROVIDER.lock() = Some(dev.clone());
+    // The core enables the RBG (`init`) when the source becomes
+    // current (Linux `devm_hwrng_register`).
+    let registered = narf_crypto::hwrng::register(HWRNG_NAME, 0, dev);
     let _ = writeln!(
         narf_console::Writer,
-        "  iproc-rng200: {} @ {:#x} (provider registered; pool seeding not wired)",
+        "  iproc-rng200: {} @ {:#x} (hwrng source {}{})",
         path,
         dt.reg,
+        HWRNG_NAME,
+        if registered.is_ok() {
+            ""
+        } else {
+            ": registration failed"
+        },
     );
-    *PROVIDER.lock() = Some(dev);
     Ok(())
 }
 

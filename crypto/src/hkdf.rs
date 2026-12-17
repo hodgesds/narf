@@ -7,46 +7,41 @@
 //! Implementation of HMAC-based Key Derivation Function according to RFC 5869.
 //! Reference: <https://datatracker.ietf.org/doc/html/rfc5869>
 
+use zeroize::Zeroizing;
+
 use crate::sha256::Sha256;
 
 /// HMAC-SHA-256 implementation.
 /// Reference: <https://datatracker.ietf.org/doc/html/rfc2104>
+///
+/// The padded key, both pads and the inner digest are wiped on return:
+/// callers (TLS, SecureRing) pass traffic secrets as `key`.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
+    let mut k = Zeroizing::new([0u8; 64]);
     if key.len() > 64 {
         let mut hasher = Sha256::new();
         hasher.update(key);
-        let hash = hasher.finalize();
-        k[..32].copy_from_slice(&hash);
+        let hash = Zeroizing::new(hasher.finalize());
+        k[..32].copy_from_slice(&hash[..]);
     } else {
         k[..key.len()].copy_from_slice(key);
     }
 
-    let mut ipad = [0u32; 16];
-    let mut opad = [0u32; 16];
-    for i in 0..16 {
-        let word = u32::from_ne_bytes([k[i * 4], k[i * 4 + 1], k[i * 4 + 2], k[i * 4 + 3]]);
-        ipad[i] = word ^ 0x36363636;
-        opad[i] = word ^ 0x5c5c5c5c;
+    let mut pad = Zeroizing::new([0u8; 64]);
+    for (p, b) in pad.iter_mut().zip(k.iter()) {
+        *p = b ^ 0x36;
     }
-
-    // Note: The above XOR logic assumes 32-bit words for efficiency,
-    // but we can just use bytes for simplicity and to match the RFC exactly.
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-
     let mut inner_hasher = Sha256::new();
-    inner_hasher.update(&ipad);
+    inner_hasher.update(&pad[..]);
     inner_hasher.update(data);
-    let inner_hash = inner_hasher.finalize();
+    let inner_hash = Zeroizing::new(inner_hasher.finalize());
 
+    for (p, b) in pad.iter_mut().zip(k.iter()) {
+        *p = b ^ 0x5c;
+    }
     let mut outer_hasher = Sha256::new();
-    outer_hasher.update(&opad);
-    outer_hasher.update(&inner_hash);
+    outer_hasher.update(&pad[..]);
+    outer_hasher.update(&inner_hash[..]);
     outer_hasher.finalize()
 }
 

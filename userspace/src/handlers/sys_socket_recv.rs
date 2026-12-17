@@ -62,7 +62,7 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
     const MSG_WAITALL: u32 = 0x100;
     if flags & MSG_WAITALL != 0 && flags & crate::socket::MSG_PEEK == 0 && !nonblock && buf_len > 0
     {
-        if let Some(tcb) = sock.kernel_tcb_id() {
+        if let Some(tcb) = sock.kernel_tcb_stream_id() {
             match tcp_recv_waitall(ctx, &sock, tcb, buf_ptr, buf_len, resumed) {
                 None => {}
                 Some(Ok(n)) => {

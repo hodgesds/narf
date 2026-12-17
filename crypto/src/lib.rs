@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! narf-crypto — primitives, cap-gated keys, and the SecureRing skeleton.
+//! narf-crypto — primitives, cap-gated keys, and SecureRing.
 //!
 //! Spec: `crypto/specification/spec.md`. Stage-3 surface lands the
 //! cap-gated wrappers around RustCrypto primitives (Ed25519 verify,
 //! ChaCha20-Poly1305 AEAD, HKDF-SHA-256), the un-gated BLAKE3 content
-//! hash, and hardware-seeded `try_` entropy adapters. The full SecureRing impl
-//! is deferred to Stage 4 — see the `secure_ring` module for the
-//! handshake / replay-window deferrals.
+//! hash, and hardware-seeded `try_` entropy adapters. [`secure_ring`]
+//! is the authenticated Narf-Ring channel (spec §3.6): hybrid
+//! post-quantum handshake, per-direction AEAD keys, replay window.
 //!
 //! Non-goals for Stage 3:
 //!
@@ -23,7 +23,6 @@
 //!   producing typed `Cap<Key, _>`). Stage 3 covers verify + seal/open
 //!   plus KDF expand on caps the caller already holds; Stage 4 wires
 //!   the key-store and cap mint path.
-//! - X25519 handshake + replay-window for SecureRing (spec §3.6).
 //! - SP 800-90B health tests on the entropy source (spec §3.2).
 //!   <https://csrc.nist.gov/publications/sp800>
 //! - FIPS-mode decision (spec §9).
@@ -35,6 +34,7 @@
 pub mod accel;
 #[cfg(feature = "kernel")]
 pub mod api;
+pub(crate) mod arch;
 #[cfg(feature = "kernel")]
 pub mod pq;
 pub mod tpm;
@@ -43,6 +43,7 @@ pub mod tpm;
 // directly from its public specification (FIPS / RFC / paper) with the
 // authoritative reference linked in-module. See `crypto/specification/
 // spec.md` §9.2.1 for the licensing posture and reference table.
+pub mod adiantum;
 pub mod aead;
 pub mod aes_ccm;
 pub mod aes_ctr;
@@ -50,12 +51,17 @@ pub mod aes_kw;
 pub mod aes_siv;
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 mod aes_xts_ni;
+pub mod bignum;
 pub mod bip;
 pub mod bip_cmac;
+pub mod blake2;
 pub mod chacha20;
 pub mod cmac_aes128;
 pub mod cmac_aes256;
 pub mod curve25519;
+pub mod des;
+pub mod drbg;
+pub mod ecc;
 pub mod ed25519;
 #[cfg(feature = "kernel")]
 mod entropy;
@@ -75,20 +81,34 @@ pub use entropy_hook::{
 pub mod gcm;
 pub mod hdcp;
 pub mod hkdf;
+#[cfg(feature = "kernel")]
+pub mod hwrng;
+pub mod hybrid;
+pub mod jitter;
 pub mod md5;
 pub mod michael_mic;
+pub mod mldsa;
+pub mod mlkem;
 pub mod p256;
 pub mod pbkdf2;
 pub mod pbkdf2_sha1;
 pub mod poly1305;
 pub mod rc4;
+pub mod rsa;
 pub mod rsaes_oaep;
 pub mod sha256;
+pub mod sha3;
+pub mod sha3x4;
 pub mod sha512;
 pub mod simd;
+pub mod slhdsa;
+pub mod x25519;
+pub mod xchacha;
 
 #[cfg(feature = "kernel")]
 mod e2e_tests;
+#[cfg(feature = "kernel")]
+mod pq_tests;
 #[cfg(test)]
 mod primitive_tests;
 #[cfg(feature = "kernel")]
@@ -128,6 +148,36 @@ pub enum KeyAlg {
     Hkdf = 0x05,
     AesXts256 = 0x06,
     AesXts128 = 0x07,
+    // Key establishment (`pq`): 0x10..0x1f.
+    MlKem512 = 0x10,
+    MlKem768 = 0x11,
+    MlKem1024 = 0x12,
+    X25519 = 0x13,
+    X25519MlKem768 = 0x14,
+    XWing = 0x15,
+    // ML-DSA (`pq`), verification and signing key per set: 0x20..0x2f.
+    MlDsa44Verify = 0x20,
+    MlDsa44Sign = 0x21,
+    MlDsa65Verify = 0x22,
+    MlDsa65Sign = 0x23,
+    MlDsa87Verify = 0x24,
+    MlDsa87Sign = 0x25,
+    // SLH-DSA (`pq`), FIPS 205 Table 2 order: 0x30..0x3b.
+    SlhDsaSha2_128s = 0x30,
+    SlhDsaShake128s = 0x31,
+    SlhDsaSha2_128f = 0x32,
+    SlhDsaShake128f = 0x33,
+    SlhDsaSha2_192s = 0x34,
+    SlhDsaShake192s = 0x35,
+    SlhDsaSha2_192f = 0x36,
+    SlhDsaShake192f = 0x37,
+    SlhDsaSha2_256s = 0x38,
+    SlhDsaShake256s = 0x39,
+    SlhDsaSha2_256f = 0x3a,
+    SlhDsaShake256f = 0x3b,
+    // Channel keys: 0x40..0x4f.
+    /// SecureRing endpoint key material (`secure_ring::SecureRingKey`).
+    SecureRing = 0x40,
 }
 
 /// Marker trait every algorithm tag implements; the constant lets the
@@ -135,6 +185,10 @@ pub enum KeyAlg {
 /// trait objects.
 pub trait KeyAlgorithm: 'static {
     const ALG: KeyAlg;
+    /// Whether the algorithm resists a quantum adversary (spec §9.4):
+    /// true for the ML-DSA key markers in the `pq` module, so policy
+    /// code can demand a post-quantum key at compile time.
+    const PQ_SECURE: bool = false;
 }
 
 /// Type-level marker: Ed25519 public-key verification.
@@ -394,6 +448,10 @@ pub fn aes_xts_128_encrypt(
     if aes_xts_ni::xts(true, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(true, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
 
     use aes::cipher::KeyInit;
     use aes::Aes128;
@@ -428,6 +486,10 @@ pub fn aes_xts_128_decrypt(
 
     #[cfg(target_arch = "x86_64")]
     if aes_xts_ni::xts(false, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(false, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
 
@@ -477,6 +539,10 @@ pub fn aes_xts_256_encrypt_with_sector_size(
 
     #[cfg(target_arch = "x86_64")]
     if aes_xts_ni::xts(true, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(true, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
 
@@ -531,6 +597,10 @@ pub fn aes_xts_256_decrypt_with_sector_size(
     if aes_xts_ni::xts(false, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(false, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
 
     use aes::cipher::KeyInit;
     use aes::Aes256;
@@ -548,6 +618,19 @@ pub fn aes_xts_256_decrypt_with_sector_size(
 }
 
 // ── BLAKE3 (un-gated content hash) ───────────────────────────────────
+
+/// `data` as whole `N`-byte blocks and the bytes after them:
+/// `<[u8]>::as_chunks`, which is newer than the workspace MSRV (1.85).
+pub(crate) fn as_blocks<const N: usize>(data: &[u8]) -> (&[[u8; N]], &[u8]) {
+    const { assert!(N > 0) };
+    let n = data.len() / N;
+    let (head, rest) = data.split_at(n * N);
+    // SAFETY: `[u8; N]` is `N` bytes with alignment 1, so the `n * N`
+    // initialized bytes of `head` are exactly `n` of them, borrowed for
+    // the same lifetime.
+    let blocks = unsafe { core::slice::from_raw_parts(head.as_ptr().cast::<[u8; N]>(), n) };
+    (blocks, rest)
+}
 
 /// BLAKE3 over a single message, returning the 32-byte default digest.
 /// Un-gated per spec — content hashes name reproducible build artefacts
@@ -571,41 +654,9 @@ pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
 // key material. The full system pool and per-task handle lifecycle
 // remain separate work.
 
-// ── SecureRing skeleton ──────────────────────────────────────────────
+// ── SecureRing ───────────────────────────────────────────────────────
 
-/// SecureRing — AEAD-on-each-slot wrapper over a Narf-Ring producer /
-/// consumer pair (spec §3.6).
-///
-/// **Stage 3 status: skeleton only.** The full impl needs:
-///
-/// 1. An X25519 (or co-trusted-peers shortcut) handshake to establish
-///    per-direction AEAD keys. This requires `Cap<Key<X25519>, _>` and
-///    a key-exchange surface that does not yet exist in `crypto/`.
-/// 2. A replay-detection sliding window on the receive side (spec §3.6),
-///    keyed off the per-message epoch counter + direction bit.
-/// 3. Two-mode payload handling: small payloads inline AEAD over the
-///    slot, large payloads hand off a `Cap<DmaBuffer, _>` + `Tag`.
-///    Today's `narf-ipc` ring is fixed-`T`; we will need either a
-///    `Ring<SecureFrame>` enum or a second ring for the cap+tag path.
-///
-/// The type alias here lets downstream Stage-4 consumers name the
-/// wrapper; the body is intentionally `()` until the dependencies land.
-pub mod secure_ring {
-    /// Placeholder marker type. Once the handshake + replay window are
-    /// implemented, this becomes `pub struct SecureRing<T, const N: usize> { ... }`.
-    /// The marker exists so docs and downstream module paths can stabilise.
-    #[derive(Debug, Default)]
-    pub struct SecureRing<T> {
-        _t: core::marker::PhantomData<fn() -> T>,
-    }
-
-    impl<T> SecureRing<T> {
-        /// Stub constructor. Stage 4 replaces the body with the full
-        /// handshake + AEAD-key-derivation path.
-        pub const fn new() -> Self {
-            Self {
-                _t: core::marker::PhantomData,
-            }
-        }
-    }
-}
+/// SecureRing — authenticated, encrypted channel over a Narf-Ring pair
+/// (spec §3.6).
+#[cfg(feature = "kernel")]
+pub mod secure_ring;
