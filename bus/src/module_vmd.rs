@@ -254,7 +254,7 @@ pub fn module_vmd_child_bus_publish(owner: u64, token: u64) -> Result<(u64, u16,
     });
     // Append last: a child probe in the same probe_all walk (or
     // the next one) observes the full domain.
-    crate::registry::append_devices(children);
+    crate::registry::append_devices_parked(children);
     Ok((generation, segment, child_count))
 }
 

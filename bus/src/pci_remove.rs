@@ -207,7 +207,10 @@ fn rescan_scope(scope: Scope, authority: &Cap<BusRegistryCap, Grant>) -> usize {
         // SAFETY: a function the registry does not hold has no owner.
         let _ = unsafe { crate::bar::assign_unprogrammed_bars(d) };
     }
-    crate::registry::append_devices(added.clone());
+    // Park inherited mastering on the new functions before
+    // any probe below (#4158): a rescan after kexec/hotplug
+    // can surface a function the previous owner left DMAing.
+    crate::registry::append_devices_parked(added.clone());
     // pci_read_bases' ROM sizing, before any driver can bind the functions.
     crate::pci_rom::size_at_enumeration(&added);
     for d in &added {

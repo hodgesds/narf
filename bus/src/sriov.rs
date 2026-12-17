@@ -731,7 +731,9 @@ pub fn enumerate_vfs(
         .map(|vf| vf.device)
         .filter(|dev| !present.iter().any(|p| p.addr == dev.addr))
         .collect();
-    crate::registry::append_devices(fresh);
+    // Park inherited mastering before a VF driver probes
+    // (#4158); the driver re-enables it once it owns rings.
+    crate::registry::append_devices_parked(fresh);
     Ok(vfs)
 }
 

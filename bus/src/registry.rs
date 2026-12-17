@@ -113,6 +113,58 @@ pub fn append_devices(extra: Vec<BusDevice>) {
     }
 }
 
+/// [`append_devices`] for real hardware discovery (hotplug
+/// rescan, VMD children, SR-IOV VFs, brcmstb enumeration):
+/// after appending, park inherited PCI bus mastering on the
+/// functions that were not already registered, before any
+/// driver can probe them (#4158 slice 2 remainder — the
+/// boot sweep in `park_inherited_mastering_all` only covers
+/// the initial enumeration). A function the previous owner
+/// (Linux, across kexec; firmware; a PF driver that left a
+/// VF mastering) left with `BUS_MASTER` set must not DMA
+/// into RAM this kernel has reused while it waits for
+/// probe; the probing driver re-enables mastering only
+/// after it owns its rings, the existing probe contract.
+///
+/// Already-registered addresses are never parked: a repeat
+/// append of a live, driver-owned function must not cut
+/// mastering under it. Synthetic/test appends keep plain
+/// [`append_devices`] — their `cfg_phys` is not real config
+/// space and must not be touched.
+pub fn append_devices_parked(extra: Vec<BusDevice>) {
+    let fresh: Vec<BusDevice> = {
+        let g = REGISTRY.lock();
+        let known: &[BusDevice] = g.as_deref().unwrap_or(&[]);
+        let mut fresh: Vec<BusDevice> = Vec::new();
+        for d in &extra {
+            if !known.iter().any(|k| k.addr == d.addr) && !fresh.iter().any(|f| f.addr == d.addr) {
+                fresh.push(*d);
+            }
+        }
+        fresh
+    };
+    append_devices(extra);
+    park_inherited_mastering_for(&fresh);
+}
+
+/// Park inherited bus mastering on `devices` (PCIe functions
+/// only; failures ignored — an absent function reads
+/// all-ones and is never written, see
+/// [`crate::pci::park_inherited_mastering`]). Callers must
+/// have appended the devices first: `claim_device_cap`
+/// resolves through the registry.
+fn park_inherited_mastering_for(devices: &[BusDevice]) {
+    let authority = bootstrap_registry_authority();
+    for device in devices {
+        if !matches!(device.kind, crate::BusKind::Pcie { .. }) {
+            continue;
+        }
+        if let Ok((_, cap)) = claim_device_cap(&authority, device.addr) {
+            let _ = crate::pci::park_inherited_mastering(&cap, device);
+        }
+    }
+}
+
 /// Remove the function at `addr` from the registry (`pci_destroy_dev`).
 /// Returns whether a record was removed. The caller has released its
 /// driver first (`crate::pci_remove`).
@@ -192,10 +244,9 @@ pub unsafe fn init(
 /// for probe. First `init` only: `init` may be re-called (test
 /// harness), and re-parking then would cut mastering under live
 /// drivers that legitimately enabled it after owning their rings.
-/// Functions discovered later (`append_devices`: VMD children,
-/// hotplug rescan, SR-IOV VFs) are not covered here; their probe
-/// path parks via `pci::prepare_memory_probe`, and extending the
-/// sweep to them is the remainder on #4158.
+/// Functions discovered later (VMD children, hotplug rescan,
+/// SR-IOV VFs, brcmstb) park at discovery via
+/// [`append_devices_parked`] instead.
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(dead_code)
@@ -206,15 +257,7 @@ fn park_inherited_mastering_all() {
     if PARKED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let authority = bootstrap_registry_authority();
-    for device in devices() {
-        if !matches!(device.kind, crate::BusKind::Pcie { .. }) {
-            continue;
-        }
-        if let Ok((_, cap)) = claim_device_cap(&authority, device.addr) {
-            let _ = crate::pci::park_inherited_mastering(&cap, &device);
-        }
-    }
+    park_inherited_mastering_for(&devices());
 }
 
 /// `pci_init_capabilities` → `pci_pm_init` for every enumerated PCI
