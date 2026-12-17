@@ -258,6 +258,35 @@ impl XfrmPolicy {
             && selector_match(&self.sel, fl, family)
     }
 
+    /// This policy with `tmpls` in place of its templates, keeping its
+    /// index, position and lifetimes: `xfrm_policy_migrate` rewrites the
+    /// templates in place, NARF swaps in this copy (see
+    /// [`NetXfrm::policy_replace`]).
+    pub(crate) fn with_tmpls(&self, tmpls: Vec<XfrmTmpl>) -> Arc<Self> {
+        let d = self.dynm.lock();
+        Arc::new(Self {
+            index: AtomicU32::new(self.index()),
+            dir: self.dir,
+            sel: self.sel,
+            family: self.family,
+            priority: self.priority,
+            action: self.action,
+            flags: self.flags,
+            share: self.share,
+            ptype: self.ptype,
+            mark: self.mark,
+            if_id: self.if_id,
+            lft: self.lft,
+            tmpls,
+            pos: AtomicU64::new(self.pos()),
+            dead: AtomicBool::new(false),
+            dynm: IrqSafeSpinLock::new(PolDyn {
+                curlft: d.curlft,
+                soft_warned: d.soft_warned,
+            }),
+        })
+    }
+
     /// Record a use (`curlft.use_time`).
     pub fn touch(&self) {
         let now = super::now_secs();
@@ -384,10 +413,11 @@ impl NetXfrm {
         Ok(old)
     }
 
-    /// `xfrm_policy_lookup_bytype` (main type): the first matching,
-    /// live policy of `dir` in priority order.
-    pub fn policy_lookup(
+    /// `xfrm_policy_lookup_bytype`: the first matching, live policy of
+    /// `ptype` and `dir` in priority order.
+    pub fn policy_lookup_bytype(
         &self,
+        ptype: u8,
         dir: u8,
         fl: &Flow,
         family: u16,
@@ -396,9 +426,22 @@ impl NetXfrm {
         let spd = self.spd.lock();
         spd.pols[usize::from(dir)]
             .iter()
-            .filter(|p| !p.is_dead() && p.matches(fl, family, XFRM_POLICY_TYPE_MAIN, if_id))
+            .filter(|p| !p.is_dead() && p.matches(fl, family, ptype, if_id))
             .min_by_key(|p| (p.priority, p.pos()))
             .cloned()
+    }
+
+    /// `xfrm_policy_lookup` (`CONFIG_XFRM_SUB_POLICY`): a sub policy
+    /// first, then a main one.
+    pub fn policy_lookup(
+        &self,
+        dir: u8,
+        fl: &Flow,
+        family: u16,
+        if_id: u32,
+    ) -> Option<Arc<XfrmPolicy>> {
+        self.policy_lookup_bytype(XFRM_POLICY_TYPE_SUB, dir, fl, family, if_id)
+            .or_else(|| self.policy_lookup_bytype(XFRM_POLICY_TYPE_MAIN, dir, fl, family, if_id))
     }
 
     fn policy_unlink(&self, dir: u8, pol: &Arc<XfrmPolicy>) -> bool {
@@ -448,6 +491,25 @@ impl NetXfrm {
             self.policy_unlink(dir, &found);
         }
         Ok(found)
+    }
+
+    /// Put `new` where `old` is in the SPD and retire `old`; `-ENOENT`
+    /// when `old` is no longer there.
+    pub(crate) fn policy_replace(
+        &self,
+        dir: u8,
+        old: &Arc<XfrmPolicy>,
+        new: &Arc<XfrmPolicy>,
+    ) -> Result<(), i32> {
+        let mut spd = self.spd.lock();
+        let slot = spd.pols[usize::from(dir)]
+            .iter_mut()
+            .find(|p| Arc::ptr_eq(p, old))
+            .ok_or(ENOENT)?;
+        *slot = new.clone();
+        drop(spd);
+        old.kill();
+        Ok(())
     }
 
     /// `xfrm_policy_bysel_ctx`.
@@ -680,12 +742,36 @@ pub fn policy_check(
         return Some(verified);
     };
     pol.touch();
+    // `CONFIG_XFRM_SUB_POLICY`: a sub policy is checked together with the
+    // main policy for the flow. Linux looks the main one up in the IN
+    // direction whatever `dir` is (a FWD check included).
+    let main = (pol.ptype != XFRM_POLICY_TYPE_MAIN)
+        .then(|| n.policy_lookup_bytype(XFRM_POLICY_TYPE_MAIN, XFRM_POLICY_IN, fl, family, if_id))
+        .flatten();
+    if let Some(m) = &main {
+        m.touch();
+    }
     if pol.action != XFRM_POLICY_ALLOW {
         n.inc(Mib::InPolBlock);
         return None;
     }
+    let mut tmpls: Vec<&XfrmTmpl> = Vec::with_capacity(XFRM_MAX_DEPTH);
+    for p in core::iter::once(&pol).chain(main.as_ref()) {
+        if !Arc::ptr_eq(p, &pol) && p.action != XFRM_POLICY_ALLOW {
+            n.inc(Mib::InPolBlock);
+            return None;
+        }
+        if tmpls.len() + p.tmpls.len() >= XFRM_MAX_DEPTH {
+            n.inc(Mib::InBufferError);
+            return None;
+        }
+        tmpls.extend(p.tmpls.iter());
+    }
+    if main.is_some() {
+        tmpls = sort6(tmpls, family, |t| tmpl_class6(t.mode));
+    }
     let mut k = 0i32;
-    for t in pol.tmpls.iter().rev() {
+    for t in tmpls.iter().rev() {
         k = policy_ok(t, sp, k, verified, if_id);
         if k < 0 {
             n.inc(Mib::InTmplMismatch);
@@ -697,6 +783,37 @@ pub fn policy_check(
         return None;
     }
     Some(k as usize)
+}
+
+/// `__xfrm6_tmpl_sort_cmp`: the processing class of an inbound template.
+fn tmpl_class6(mode: u8) -> u8 {
+    match mode {
+        XFRM_MODE_TRANSPORT => 1,
+        XFRM_MODE_ROUTEOPTIMIZATION | XFRM_MODE_IN_TRIGGER => 2,
+        XFRM_MODE_TUNNEL | XFRM_MODE_BEET | XFRM_MODE_IPTFS => 3,
+        _ => 4,
+    }
+}
+
+/// `__xfrm6_state_sort_cmp`: the processing class of an outbound SA.
+pub(crate) fn state_class6(mode: u8, proto: u8) -> u8 {
+    match mode {
+        XFRM_MODE_TRANSPORT if proto != IPPROTO_AH => 1,
+        XFRM_MODE_TRANSPORT => 3,
+        XFRM_MODE_ROUTEOPTIMIZATION | XFRM_MODE_IN_TRIGGER => 2,
+        XFRM_MODE_TUNNEL | XFRM_MODE_BEET | XFRM_MODE_IPTFS => 4,
+        _ => 5,
+    }
+}
+
+/// `xfrm_tmpl_sort` / `xfrm_state_sort` over the templates or SAs of a
+/// sub policy and its main policy: for IPv6, a stable sort by `class`
+/// (`__xfrm6_sort`); other families keep their order.
+pub(crate) fn sort6<T>(mut v: Vec<T>, family: u16, class: impl Fn(&T) -> u8) -> Vec<T> {
+    if family == AF_INET6 {
+        v.sort_by_key(|t| class(t));
+    }
+    v
 }
 
 #[cfg(test)]

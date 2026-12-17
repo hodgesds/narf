@@ -18,7 +18,10 @@
 //!   transport / tunnel / BEET modes, NAT-T encapsulation, soft and
 //!   hard lifetimes, anti-replay ([`replay`]), larval (ACQUIRE) states.
 //! - [`policy`]: the SPD — in / out / fwd policies by priority, selectors,
-//!   templates, socket policies, the per-namespace default actions.
+//!   templates, socket policies, the per-namespace default actions, and
+//!   sub policies checked ahead of the main ones.
+//! - [`migrate`]: `XFRM_MSG_MIGRATE` / `XFRM_MSG_MIGRATE_STATE`, moving
+//!   SAs and templates to new endpoints (MOBIKE).
 //! - [`netlink`]: `NETLINK_XFRM` (`ip xfrm`, strongSwan, libreswan).
 //! - [`esp`] / [`ah`]: RFC 4303 / RFC 4302 for IPv4 and IPv6 over the
 //!   crypto API ([`algo`]).
@@ -35,8 +38,10 @@
 
 pub mod ah;
 pub mod algo;
+pub mod dev;
 pub mod esp;
 pub mod input;
+pub mod migrate;
 pub mod netlink;
 pub mod output;
 pub mod policy;
@@ -46,6 +51,14 @@ pub mod sock;
 pub mod state;
 pub mod uapi;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod ah6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod dev_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod migrate_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
@@ -130,6 +143,7 @@ pub(crate) fn all_nets() -> Vec<Arc<NetXfrm>> {
 /// `xfrm_net_exit`: drop the namespace's SAs (keys wiped as the last
 /// reference goes), policies and sockets.
 pub fn remove_namespace(net_ns_id: u64) {
+    dev::netns_exit(net_ns_id);
     let Some(n) = NETS.lock().remove(&net_ns_id) else {
         return;
     };

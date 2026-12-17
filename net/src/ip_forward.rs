@@ -129,7 +129,7 @@ pub fn try_forward_from(
     // fragmented — splice it into the datagram as payload.
     let packet = &packet[..total_len];
     // `xfrm4_policy_check(NULL, XFRM_POLICY_FWD, skb)`.
-    if crate::xfrm::active() && !crate::xfrm::input::forward_check4(net_ns_id, packet) {
+    if crate::xfrm::active() && !crate::xfrm::input::forward_check4(net_ns_id, iface_in, packet) {
         return true;
     }
     let icmp_ok = icmp_error_permitted(packet, ihl);

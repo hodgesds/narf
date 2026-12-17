@@ -139,6 +139,12 @@ pub const XFRM_MSG_GETDEFAULT: u16 = 0x28;
 pub const XFRM_MSG_MIGRATE_STATE: u16 = 0x29;
 pub const XFRM_MSG_MAX: u16 = 0x29;
 
+/// `enum xfrm_migrate_state_flags`.
+pub const XFRM_MIGRATE_STATE_CLEAR_OFFLOAD: u32 = 1;
+pub const XFRM_MIGRATE_STATE_UPDATE_H2H_SEL: u32 = 2;
+pub const XFRM_MIGRATE_STATE_KNOWN_FLAGS: u32 =
+    XFRM_MIGRATE_STATE_CLEAR_OFFLOAD | XFRM_MIGRATE_STATE_UPDATE_H2H_SEL;
+
 /// `XFRMA_*` attributes.
 pub const XFRMA_ALG_AUTH: u16 = 1;
 pub const XFRMA_ALG_CRYPT: u16 = 2;
@@ -238,6 +244,9 @@ pub const ALGO_LEN: usize = 68;
 pub const ALGO_AUTH_LEN: usize = 72;
 pub const ALGO_AEAD_LEN: usize = 72;
 pub const USERPOLICY_TYPE_LEN: usize = 6;
+pub const USER_MIGRATE_LEN: usize = 76;
+pub const USER_KMADDRESS_LEN: usize = 40;
+pub const USER_MIGRATE_STATE_LEN: usize = 132;
 pub const USERPOLICY_DEFAULT_LEN: usize = 3;
 pub const ADDRESS_FILTER_LEN: usize = 36;
 pub const USER_OFFLOAD_LEN: usize = 8;
@@ -678,6 +687,125 @@ impl EncapTmpl {
         wr_be16(b, 2, self.sport);
         wr_be16(b, 4, self.dport);
         b[8..24].copy_from_slice(&self.oa);
+    }
+}
+
+/// `struct xfrm_user_migrate`: one SA endpoint change of
+/// `XFRM_MSG_MIGRATE` (`XFRMA_MIGRATE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserMigrate {
+    pub old_daddr: XAddr,
+    pub old_saddr: XAddr,
+    pub new_daddr: XAddr,
+    pub new_saddr: XAddr,
+    pub proto: u8,
+    pub mode: u8,
+    pub reqid: u32,
+    pub old_family: u16,
+    pub new_family: u16,
+}
+
+impl UserMigrate {
+    pub fn parse(b: &[u8]) -> Self {
+        Self {
+            old_daddr: rd_addr(b, 0),
+            old_saddr: rd_addr(b, 16),
+            new_daddr: rd_addr(b, 32),
+            new_saddr: rd_addr(b, 48),
+            proto: b[64],
+            mode: b[65],
+            reqid: rd_u32(b, 68),
+            old_family: rd_u16(b, 72),
+            new_family: rd_u16(b, 74),
+        }
+    }
+    pub fn write(&self, b: &mut [u8]) {
+        b[..USER_MIGRATE_LEN].fill(0);
+        b[0..16].copy_from_slice(&self.old_daddr);
+        b[16..32].copy_from_slice(&self.old_saddr);
+        b[32..48].copy_from_slice(&self.new_daddr);
+        b[48..64].copy_from_slice(&self.new_saddr);
+        b[64] = self.proto;
+        b[65] = self.mode;
+        wr_u32(b, 68, self.reqid);
+        wr_u16(b, 72, self.old_family);
+        wr_u16(b, 74, self.new_family);
+    }
+}
+
+/// `struct xfrm_user_kmaddress` (`XFRMA_KMADDRESS`): the key managers'
+/// own addresses, which a MIGRATE moves too.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserKmaddress {
+    pub local: XAddr,
+    pub remote: XAddr,
+    pub reserved: u32,
+    pub family: u16,
+}
+
+impl UserKmaddress {
+    pub fn parse(b: &[u8]) -> Self {
+        Self {
+            local: rd_addr(b, 0),
+            remote: rd_addr(b, 16),
+            reserved: rd_u32(b, 32),
+            family: rd_u16(b, 36),
+        }
+    }
+    pub fn write(&self, b: &mut [u8]) {
+        b[..USER_KMADDRESS_LEN].fill(0);
+        b[0..16].copy_from_slice(&self.local);
+        b[16..32].copy_from_slice(&self.remote);
+        wr_u32(b, 32, self.reserved);
+        wr_u16(b, 36, self.family);
+    }
+}
+
+/// `struct xfrm_user_migrate_state`: `XFRM_MSG_MIGRATE_STATE`, one SA
+/// by its triple.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserMigrateState {
+    pub id: UsersaId,
+    pub new_daddr: XAddr,
+    pub new_saddr: XAddr,
+    /// As sent: not masked.
+    pub old_mark: Mark,
+    pub new_sel: Selector,
+    pub new_reqid: u32,
+    pub flags: u32,
+    pub new_family: u16,
+    pub reserved: u16,
+}
+
+impl UserMigrateState {
+    pub fn parse(b: &[u8]) -> Self {
+        Self {
+            id: UsersaId::parse(&b[0..USERSA_ID_LEN]),
+            new_daddr: rd_addr(b, 24),
+            new_saddr: rd_addr(b, 40),
+            old_mark: Mark {
+                v: rd_u32(b, 56),
+                m: rd_u32(b, 60),
+            },
+            new_sel: Selector::parse(&b[64..120]),
+            new_reqid: rd_u32(b, 120),
+            flags: rd_u32(b, 124),
+            new_family: rd_u16(b, 128),
+            reserved: rd_u16(b, 130),
+        }
+    }
+    pub fn write(&self, b: &mut [u8]) {
+        b[..USER_MIGRATE_STATE_LEN].fill(0);
+        self.id.write(&mut b[0..USERSA_ID_LEN]);
+        b[24..40].copy_from_slice(&self.new_daddr);
+        b[40..56].copy_from_slice(&self.new_saddr);
+        wr_u32(b, 56, self.old_mark.v);
+        wr_u32(b, 60, self.old_mark.m);
+        self.new_sel.write(&mut b[64..120]);
+        wr_u32(b, 120, self.new_reqid);
+        wr_u32(b, 124, self.flags);
+        wr_u16(b, 128, self.new_family);
+        wr_u16(b, 130, self.reserved);
     }
 }
 

@@ -84,16 +84,16 @@ const CCM_ESP_PKT: &[u8] = &[
     0xc8, 0x13, 0xfd, 0x0f, 0xc6, 0x1d, 0x58, 0x5c,
 ];
 
-const NS_BASE: u64 = 0x1f5e_c000_0000;
-const A: [u8; 4] = [192, 0, 2, 1];
-const B: [u8; 4] = [192, 0, 2, 2];
-const O1: [u8; 4] = [198, 51, 100, 1];
-const O2: [u8; 4] = [198, 51, 100, 2];
-const A6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-const B6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-const NLM_F_ACK: u16 = 4;
-const NLM_F_DUMP: u16 = 0x300;
-const NLM_F_REPLACE: u16 = 0x100;
+pub(super) const NS_BASE: u64 = 0x1f5e_c000_0000;
+pub(super) const A: [u8; 4] = [192, 0, 2, 1];
+pub(super) const B: [u8; 4] = [192, 0, 2, 2];
+pub(super) const O1: [u8; 4] = [198, 51, 100, 1];
+pub(super) const O2: [u8; 4] = [198, 51, 100, 2];
+pub(super) const A6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub(super) const B6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+pub(super) const NLM_F_ACK: u16 = 4;
+pub(super) const NLM_F_DUMP: u16 = 0x300;
+pub(super) const NLM_F_REPLACE: u16 = 0x100;
 
 macro_rules! check {
     ($c:expr, $m:literal) => {
@@ -103,10 +103,10 @@ macro_rules! check {
     };
 }
 
-type R = core::result::Result<(), &'static str>;
+pub(super) type R = core::result::Result<(), &'static str>;
 
 /// Run `f` in a fresh namespace, removed afterwards.
-fn in_ns(k: u64, f: impl FnOnce(u64) -> R) -> TestResult {
+pub(super) fn in_ns(k: u64, f: impl FnOnce(u64) -> R) -> TestResult {
     let ns = NS_BASE + k;
     super::remove_namespace(ns);
     let r = f(ns);
@@ -118,7 +118,7 @@ fn in_ns(k: u64, f: impl FnOnce(u64) -> R) -> TestResult {
     }
 }
 
-fn msg(ty: u16, flags: u16, payload: &[u8], attrs: &[(u16, &[u8])]) -> Vec<u8> {
+pub(super) fn msg(ty: u16, flags: u16, payload: &[u8], attrs: &[(u16, &[u8])]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(&0u32.to_ne_bytes());
     v.extend_from_slice(&ty.to_ne_bytes());
@@ -138,12 +138,12 @@ fn msg(ty: u16, flags: u16, payload: &[u8], attrs: &[(u16, &[u8])]) -> Vec<u8> {
     v
 }
 
-fn req(ns: u64, m: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn req(ns: u64, m: &[u8]) -> Vec<Vec<u8>> {
     super::netlink::handle(ns, true, 777, m)
 }
 
 /// The errno of the last `NLMSG_ERROR` in `r` (0 for an ack, -1 none).
-fn errno(r: &[Vec<u8>]) -> i32 {
+pub(super) fn errno(r: &[Vec<u8>]) -> i32 {
     r.iter()
         .rev()
         .find(|m| rd_u16(m, 4) == 2)
@@ -151,7 +151,7 @@ fn errno(r: &[Vec<u8>]) -> i32 {
 }
 
 /// `struct xfrm_algo*`: name, key bits, [ICV / truncation bits], key.
-fn alg(name: &str, key: &[u8], extra: Option<u32>) -> Vec<u8> {
+pub(super) fn alg(name: &str, key: &[u8], extra: Option<u32>) -> Vec<u8> {
     let mut v = alloc::vec![0u8; 64];
     v[..name.len()].copy_from_slice(name.as_bytes());
     v.extend_from_slice(&((key.len() * 8) as u32).to_ne_bytes());
@@ -162,14 +162,14 @@ fn alg(name: &str, key: &[u8], extra: Option<u32>) -> Vec<u8> {
     v
 }
 
-fn addr(a: &[u8]) -> XAddr {
+pub(super) fn addr(a: &[u8]) -> XAddr {
     let mut x = [0u8; 16];
     x[..a.len()].copy_from_slice(a);
     x
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sa(
+pub(super) fn sa(
     proto: u8,
     spi: u32,
     mode: u8,
@@ -205,18 +205,18 @@ fn sa(
     }
 }
 
-fn add_sa(ns: u64, info: &UsersaInfo, attrs: &[(u16, &[u8])]) -> i32 {
+pub(super) fn add_sa(ns: u64, info: &UsersaInfo, attrs: &[(u16, &[u8])]) -> i32 {
     errno(&req(
         ns,
         &msg(XFRM_MSG_NEWSA, NLM_F_ACK, &info.to_vec(), attrs),
     ))
 }
 
-fn state(ns: u64, info: &UsersaInfo) -> Option<alloc::sync::Arc<XfrmState>> {
+pub(super) fn state(ns: u64, info: &UsersaInfo) -> Option<alloc::sync::Arc<XfrmState>> {
     super::net(ns).state_lookup(&info.id.daddr, info.id.spi, info.id.proto, info.family, 0)
 }
 
-fn udp4(src: [u8; 4], dst: [u8; 4], data: &[u8]) -> Vec<u8> {
+pub(super) fn udp4(src: [u8; 4], dst: [u8; 4], data: &[u8]) -> Vec<u8> {
     let mut p = alloc::vec![0u8; 28];
     p[0] = 0x45;
     p[6] = 0x40;
@@ -232,7 +232,7 @@ fn udp4(src: [u8; 4], dst: [u8; 4], data: &[u8]) -> Vec<u8> {
     p
 }
 
-fn udp6(src: [u8; 16], dst: [u8; 16], data: &[u8]) -> Vec<u8> {
+pub(super) fn udp6(src: [u8; 16], dst: [u8; 16], data: &[u8]) -> Vec<u8> {
     let mut p = alloc::vec![0u8; 48];
     p[0] = 0x60;
     p[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
@@ -248,7 +248,7 @@ fn udp6(src: [u8; 16], dst: [u8; 16], data: &[u8]) -> Vec<u8> {
 }
 
 /// The bytes in front of the transform of an output packet.
-fn outer_len(p: &[u8]) -> usize {
+pub(super) fn outer_len(p: &[u8]) -> usize {
     if p[0] >> 4 == 4 {
         usize::from(p[0] & 0x0f) * 4
     } else {
@@ -358,7 +358,7 @@ fn smoke_xfrm_netlink_sa_round_trip() -> TestResult {
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_netlink_sa_round_trip);
 
-fn policy_info(dir: u8, prio: u32, index: u32) -> Vec<u8> {
+pub(super) fn policy_info(dir: u8, prio: u32, index: u32) -> Vec<u8> {
     let p = UserpolicyInfo {
         sel: Selector {
             family: AF_INET,
@@ -474,8 +474,8 @@ fn smoke_xfrm_netlink_policy_round_trip() -> TestResult {
         );
         check!(super::net(ns).policies().is_empty(), "flushed");
         check!(
-            errno(&req(ns, &msg(XFRM_MSG_MIGRATE, NLM_F_ACK, &id, &[]))) == ENOPROTOOPT,
-            "MIGRATE is -ENOPROTOOPT"
+            errno(&req(ns, &msg(XFRM_MSG_MIGRATE, NLM_F_ACK, &id, &[]))) == EINVAL,
+            "MIGRATE without XFRMA_MIGRATE is -EINVAL"
         );
         Ok(())
     })

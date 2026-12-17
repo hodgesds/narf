@@ -13,7 +13,11 @@
 // - net/xfrm/xfrm_policy.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_policy.c
 //   Original authors: Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro, YOSHIFUJI Hideaki, Derek Atkins
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/xfrm/xfrm_interface_core.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_interface_core.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Copyright (C) 2018 secunet Security Networks AG
+// Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
 //! IPsec receive: ESP, AH and ESP-in-UDP (RFC 3948) for IPv4 and IPv6,
@@ -144,7 +148,7 @@ pub(crate) fn local_deliver4(
         }
         _ => {}
     }
-    !policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET)
+    !policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET, iface_in)
 }
 
 /// The IPv6 hook in `dispatch_l4`: `Some(true)` when consumed, `None` to
@@ -171,7 +175,7 @@ pub(crate) fn dispatch6(iface: &str, proto: u8, l4_len: usize, pkt: &[u8]) -> Op
         }
         _ => {}
     }
-    (!policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET6)).then_some(true)
+    (!policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET6, iface)).then_some(true)
 }
 
 /// `xfrm4_udp_encap_rcv` / `xfrm6_udp_encap_rcv` for a datagram to a
@@ -263,23 +267,25 @@ fn rcv(
         n.inc(Mib::InStateDirError);
         return;
     }
-    if !x.is_valid() {
-        n.inc(Mib::InStateInvalid);
-        return;
-    }
-    let sa_encap = x.dynm.lock().encap.map_or(0, |e| e.encap_type);
-    if sa_encap != encap.map_or(0, |e| e.ty) {
-        n.inc(Mib::InStateMismatch);
-        return;
-    }
-    if x.check_expire().is_err() {
-        n.inc(Mib::InStateExpired);
-        return;
-    }
-    let (inner, csum_unnecessary) = match decap_one(&x, pkt, family, off, proto, encap.is_some()) {
+    let checked = (|| {
+        if !x.is_valid() {
+            return Err(Mib::InStateInvalid);
+        }
+        let sa_encap = x.dynm.lock().encap.map_or(0, |e| e.encap_type);
+        if sa_encap != encap.map_or(0, |e| e.ty) {
+            return Err(Mib::InStateMismatch);
+        }
+        if x.check_expire().is_err() {
+            return Err(Mib::InStateExpired);
+        }
+        decap_one(&x, pkt, family, off, proto, encap.is_some())
+    })();
+    let (inner, csum_unnecessary) = match checked {
         Ok(r) => r,
         Err(m) => {
             n.inc(m);
+            // `xfrm_rcv_cb(…, -1)`: the SA is on the security path.
+            super::dev::rcv_err(n.net_ns_id, x.if_id());
             return;
         }
     };
@@ -293,9 +299,69 @@ fn rcv(
     }
     sp.xvec[sp.len] = SpEntry::of(&x);
     sp.len += 1;
+    // `xfrm_rcv_cb` → `xfrmi_rcv_cb`: an xfrm interface takes the packet.
+    let xfrmi = super::dev::rcv_lookup(n.net_ns_id, x.if_id());
     drop(x);
+    if let Some(d) = xfrmi {
+        rcv_xfrmi(n, &d, sp, inner, csum_unnecessary);
+        return;
+    }
     let _scope = SecPathScope::enter(&mut sp);
     reinject(n.net_ns_id, iface, eth, inner, csum_unnecessary);
+}
+
+/// The rest of `xfrmi_rcv_cb`: the packet is received on the xfrm
+/// interface `d`. When the interface is in another namespace than the
+/// SA (`xnet`), the inbound policy is checked here, in the SA's
+/// namespace with the interface ID, and the packet crosses without its
+/// security path (`xfrmi_scrub_packet`).
+fn rcv_xfrmi(
+    n: &NetXfrm,
+    d: &super::dev::RxDev,
+    mut sp: SecPath,
+    inner: Vec<u8>,
+    csum_unnecessary: bool,
+) {
+    let family = match inner.first().map(|b| b >> 4) {
+        Some(4) => AF_INET,
+        Some(6) => AF_INET6,
+        _ => {
+            n.inc(Mib::InStateModeError);
+            super::dev::rx_dropped(d);
+            return;
+        }
+    };
+    if d.xnet {
+        let fl = match family {
+            AF_INET => flow4(&inner),
+            _ => flow6(&inner),
+        };
+        let ok = fl.is_some_and(|fl| {
+            policy_check(
+                n,
+                XFRM_POLICY_IN,
+                &fl,
+                sp.entries(),
+                sp.verified,
+                None,
+                d.if_id,
+            )
+            .is_some()
+        });
+        if !ok {
+            super::dev::rx_dropped(d);
+            return;
+        }
+        sp = SecPath::default();
+    }
+    crate::iface::dev_sw_netstats_rx_add(&d.name, inner.len());
+    let eth = crate::pkt::EthHeader {
+        dst: d.mac,
+        src: d.mac,
+        ethertype: if family == AF_INET { 0x0800 } else { 0x86dd },
+    };
+    let _scope = SecPathScope::enter(&mut sp);
+    reinject(d.ns, &d.name, Some(&eth), inner, csum_unnecessary);
 }
 
 /// The protocol and mode part of `xfrm_input` for an SA already found:
@@ -518,9 +584,9 @@ fn beet_decap(
     Some(v)
 }
 
-/// `__xfrm_policy_check` for the packet `pkt` in direction `dir` with
-/// this CPU's security path: `false` to drop.
-pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16) -> bool {
+/// `__xfrm_policy_check` for the packet `pkt`, received on `iface`, in
+/// direction `dir` with this CPU's security path: `false` to drop.
+pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16, iface: &str) -> bool {
     let fl = match family {
         AF_INET => flow4(pkt),
         _ => flow6(pkt),
@@ -529,18 +595,29 @@ pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16) ->
         n.inc(Mib::InHdrError);
         return false;
     };
-    policy_check_flow(n, dir, &fl)
+    policy_check_flow(n, dir, &fl, decode_if_id(iface))
 }
 
-/// [`policy_check_pkt`] for a decoded flow.
-pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow) -> bool {
+/// The interface ID of the inbound check (`xfrm_if_cb->decode_session`):
+/// an xfrm interface's for a packet with a security path received on it,
+/// else 0.
+fn decode_if_id(iface: &str) -> u32 {
+    let sp = current();
+    sp.entries()
+        .last()
+        .and_then(|e| super::dev::decode_session(iface, e.if_id))
+        .unwrap_or(0)
+}
+
+/// [`policy_check_pkt`] for a decoded flow and interface ID.
+pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow, if_id: u32) -> bool {
     let sp = current();
     let sock_pol = if dir == XFRM_POLICY_IN {
-        super::sock::sock_policy(n.net_ns_id, dir, fl, 0)
+        super::sock::sock_policy(n.net_ns_id, dir, fl, if_id)
     } else {
         None
     };
-    match policy_check(n, dir, fl, sp.entries(), sp.verified, sock_pol, 0) {
+    match policy_check(n, dir, fl, sp.entries(), sp.verified, sock_pol, if_id) {
         Some(k) => {
             set_verified(k);
             true
@@ -550,10 +627,11 @@ pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow) -> bool {
 }
 
 /// The forwarding check (`xfrm4_route_forward`'s `__xfrm_policy_check(…,
-/// XFRM_POLICY_FWD, …)`) for an IPv4 packet: `false` to drop.
-pub(crate) fn forward_check4(net_ns_id: u64, pkt: &[u8]) -> bool {
+/// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`:
+/// `false` to drop.
+pub(crate) fn forward_check4(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool {
     let Some(n) = super::net_if_exists(net_ns_id) else {
         return true;
     };
-    policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET)
+    policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
 }

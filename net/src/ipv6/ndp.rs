@@ -109,7 +109,9 @@ pub fn neigh_lookup(iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
 
 pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
     // `IFF_NOARP` (`ndisc_constructor`: NUD_NOARP).
-    if let Some(ha) = crate::wireguard::device::noarp_ha(iface) {
+    if let Some(ha) =
+        crate::wireguard::device::noarp_ha(iface).or_else(|| crate::xfrm::dev::noarp_ha(iface))
+    {
         return Some(ha);
     }
     let g = NEIGH.lock();
