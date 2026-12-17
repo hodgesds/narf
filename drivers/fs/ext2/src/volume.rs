@@ -1031,6 +1031,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         volume.setup_system_zone().await?;
         let root_inode = volume.read_inode(super::EXT2_ROOT_INO).await?;
         *volume.root_inode.lock() = Some(root_inode);
+        if policy.inlinecrypt {
+            volume.enable_inlinecrypt();
+        }
         // `ext4_init_orphan_info`: a bad orphan block fails the mount (EIO).
         // Before anything is written.
         volume.init_orphan_info().await?;
@@ -3852,6 +3855,9 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         if let Some(dummy) = self.dummy_encryption {
             out.push_str(",test_dummy_encryption=");
             out.push_str(dummy.name());
+        }
+        if self.fscrypt.inline_crypt().is_some() {
+            out.push_str(",inlinecrypt");
         }
         out
     }

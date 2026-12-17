@@ -767,12 +767,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // (`__ext4_block_zero_page_range` decrypts the folio first).
         if let Some(key) = self.contents_key().await? {
             let logical = from / bs;
-            let mut ct = alloc::vec![0u8; bs as usize];
-            self.volume.read_byte_range(phys * bs, &mut ct).await?;
-            let mut pt = key.crypt_block(false, logical, ct).await?;
+            let mut pt = self.volume.read_crypt_block(&key, logical, phys).await?;
             pt[(from % bs) as usize..(from % bs + (to - from)) as usize].fill(0);
-            let ct = key.crypt_block(true, logical, pt).await?;
-            return self.volume.write_data_range(phys * bs, &ct).await;
+            return self.volume.write_crypt_block(&key, logical, phys, pt).await;
         }
         let zeros = alloc::vec![0u8; (to - from) as usize];
         self.volume
@@ -1029,7 +1026,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 // a page), encrypted under its logical number.
                 let logical =
                     ((folio.page() + index as u64) * PAGE_SIZE as u64 + in_page as u64) / bs;
-                bytes = key.crypt_block(true, logical, bytes).await?;
+                self.volume
+                    .write_crypt_block(key, logical, byte_off / bs, bytes)
+                    .await?;
+                continue;
             }
             self.volume.write_data_range(byte_off, &bytes).await?;
         }

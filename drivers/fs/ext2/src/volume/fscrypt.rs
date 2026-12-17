@@ -71,6 +71,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
+    /// `SB_INLINECRYPT`: encrypted files' contents go through blk-crypto on
+    /// the volume's device from now on, natively where its inline
+    /// encryption profile supports the file's configuration, else through
+    /// the blk-crypto fallback. Inodes already unlocked keep their keys.
+    pub(crate) fn enable_inlinecrypt(&self) {
+        if self.fscrypt.inline_crypt().is_none() {
+            self.fscrypt
+                .set_inline_crypt(Some(narf_filesystem::fscrypt::InlineCryptDev {
+                    profile: self.device.crypto_profile(),
+                }));
+        }
+    }
+
     /// Whether the volume can run fscrypt at all: blocks no larger than a
     /// page (a data unit is never split across folios here).
     pub(crate) fn fscrypt_usable(&self) -> bool {
