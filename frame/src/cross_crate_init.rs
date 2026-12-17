@@ -304,6 +304,30 @@ fn install_proc_ext_hooks() {
             })
             .collect()
     });
+    // /sys/bus/pci/devices/<PF>/sriov_numvfs: resolve the function
+    // to its netdev (the driver_info bus_info match the snapshot
+    // hook above uses for pci_parent) and drive the PF's
+    // NicControl SR-IOV admin path.
+    narf_filesystem::install_sriov_hook(|segment, bus, device, function, set| {
+        let address = narf_bus::PcieAddr {
+            segment,
+            bus,
+            device,
+            function,
+        };
+        let expected = alloc::format!("{address:?}");
+        let name = narf_net::iface::snapshot_all()
+            .into_iter()
+            .find_map(|nic| {
+                let (_, _, bus_info) = narf_net::iface::driver_info(&nic.name)?;
+                let bus_str = bus_info.strip_prefix("pcie:").unwrap_or(&bus_info);
+                (bus_str == expected).then_some(nic.name)
+            })?;
+        Some(match set {
+            None => narf_net::nic::sriov_num_vfs(&name),
+            Some(num_vfs) => narf_net::nic::set_sriov_num_vfs(&name, num_vfs).map(|()| num_vfs),
+        })
+    });
     // /proc/<pid>/fdinfo/<n> "Pid:"/"NSpid:" lines for pidfd fds —
     // systemd's pidfd_get_pid() fallback parses these after pidfd_spawn.
     narf_filesystem::procfs::set_fd_pidfd_pid_hook(narf_userspace::handlers::proc_fd_pidfd_pid);
