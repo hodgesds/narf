@@ -102,10 +102,28 @@ one logical CPU. What is *not* yet verified is the end-to-end
 result: that is the guest-kexec harness run (slice 6) at
 `--cpus 4`, then real hardware.
 
+## Device state after Linux quiesce
+
+Linux quiesces its drivers before `kexec -e`, but config space
+survives the handoff: a function it left with Bus Master Enable
+set — or one no NARF driver ever probes — could DMA into RAM
+this kernel has already reused, for the whole window between
+enumeration and that driver's probe-time reset. Enumeration
+therefore parks inherited mastering on every PCI function it
+finds (`pci::park_inherited_mastering`, first bus init only):
+`BUS_MASTER` clears, memory/IO decode and INTx state are left
+exactly as handed off, and each driver re-enables mastering
+only after it owns its DMA rings. Parking stops new DMA
+initiation; draining a transfer already in flight at handoff
+remains the probe-time device reset, and functions discovered
+after enumeration (VMD children, hotplug, SR-IOV VFs) still rely
+on that probe path alone (#4158).
+
 ## Remainder (#4008)
 
-Device-state tolerance after Linux quiesce (GPU/wifi/NVMe
-reset-first, IOMMU state; #4158 slice 2), Secure Boot signing
+Remaining device-state tolerance (per-driver reset-first audit,
+IOMMU state Linux leaves behind; #4158 slice 2 remainder),
+Secure Boot signing
 (slice 5), QEMU guest-kexec then real-hardware validation
 (slice 6), and the curl installer script (slice 7). Reverse
 kexec (NARF → Linux) and kdump are separate issues when those

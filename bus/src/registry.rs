@@ -148,6 +148,7 @@ pub unsafe fn init(
         let devs = unsafe { crate::x86_64::enumerate(ecam_base) };
         let n = devs.len();
         install(devs);
+        park_inherited_mastering_all();
         crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
         crate::vgaarb::enumerated();
@@ -171,6 +172,7 @@ pub unsafe fn init(
         }
         let n = devs.len();
         install(devs);
+        park_inherited_mastering_all();
         crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
         crate::vgaarb::enumerated();
@@ -179,6 +181,39 @@ pub unsafe fn init(
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         0
+    }
+}
+
+/// Park inherited PCI bus mastering on every enumerated function
+/// before any driver probes (#4158 slice 2, kexec device-state
+/// tolerance): after a Linux kexec handoff a function the previous
+/// kernel left mastering — or one no driver here ever claims —
+/// must not DMA into RAM this kernel has reused while it waits
+/// for probe. First `init` only: `init` may be re-called (test
+/// harness), and re-parking then would cut mastering under live
+/// drivers that legitimately enabled it after owning their rings.
+/// Functions discovered later (`append_devices`: VMD children,
+/// hotplug rescan, SR-IOV VFs) are not covered here; their probe
+/// path parks via `pci::prepare_memory_probe`, and extending the
+/// sweep to them is the remainder on #4158.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+fn park_inherited_mastering_all() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    if PARKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let authority = bootstrap_registry_authority();
+    for device in devices() {
+        if !matches!(device.kind, crate::BusKind::Pcie { .. }) {
+            continue;
+        }
+        if let Ok((_, cap)) = claim_device_cap(&authority, device.addr) {
+            let _ = crate::pci::park_inherited_mastering(&cap, &device);
+        }
     }
 }
 

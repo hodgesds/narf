@@ -375,6 +375,51 @@ pub fn clear_command(
     Ok(new)
 }
 
+/// Command image with inherited bus mastering parked: only
+/// `BUS_MASTER` clears. Memory/IO decode and INTx state are left
+/// exactly as firmware (or, after kexec, Linux) left them — decode
+/// is what lets the eventual driver read the device, and an
+/// INTx-only driver may never clear `INTX_DISABLE` itself, so
+/// parking must not set it.
+pub const fn parked_command(command: u16) -> u16 {
+    command & !cmd::BUS_MASTER
+}
+
+/// Park bus mastering inherited from the previous owner (#4158
+/// slice 2). On a firmware boot this is usually already clear; on
+/// the kexec path Linux quiesces its drivers, but a function it
+/// left mastering — or one no NARF driver ever probes — could
+/// otherwise DMA into RAM this kernel has already reused, for the
+/// whole window between enumeration and that driver's
+/// [`prepare_memory_probe`]. Clearing `BUS_MASTER` at enumeration
+/// closes the window for every enumerated function at once; the
+/// driver re-enables mastering only after it owns its DMA rings,
+/// which is the existing probe contract.
+///
+/// Returns whether mastering was actually parked (`false` = it
+/// was already clear, nothing written). An absent function
+/// (all-ones Command) is `NotReady` and is never written. This
+/// stops *new* DMA initiation; it is not proof that a transfer
+/// already in flight when the previous kernel handed off has
+/// drained — that remains the device reset in probe.
+pub fn park_inherited_mastering(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<bool, PciError> {
+    let command = read_command(cap, device)?;
+    if command == u16::MAX {
+        return Err(PciError::NotReady);
+    }
+    if command & cmd::BUS_MASTER == 0 {
+        return Ok(false);
+    }
+    clear_command(cap, device, cmd::BUS_MASTER)?;
+    if read_command(cap, device)? & cmd::BUS_MASTER != 0 {
+        return Err(PciError::NotReady);
+    }
+    Ok(true)
+}
+
 /// PCI capability ID for Power Management (PCI Bus PM Interface
 /// Spec rev 1.2 §3.2.1).
 const PM_CAP_ID: u8 = 0x01;

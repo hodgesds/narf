@@ -253,6 +253,15 @@ for a function without PM). A missing function or failed state/readback returns
 `PciError::NotReady`. It never enables mastering or memory decode, and is not
 a completion fence for previously published DMA.
 
+`pci::park_inherited_mastering(write_cap, device) -> Result<bool,
+PciError>` clears only `BUS_MASTER` (decode/INTx untouched, readback
+verified, absent function `NotReady` unwritten) and reports whether
+mastering was parked. First bus `init` runs it over every enumerated
+PCI function before ROM sizing/PM init, so a previous kernel's
+leftover mastering (kexec handoff, #4158) cannot DMA into reused RAM
+ahead of probe; re-`init` never re-parks under live drivers, and
+later-discovered functions (VMD/hotplug/SR-IOV) rely on probe parking.
+
 `pci::set_command` enables upstream bridge forwarding before granting
 endpoint memory decode or bus mastering. A memory-only probe can read BAR
 registers while the endpoint's bus mastering stays parked. Restoring a
