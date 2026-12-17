@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): net/mac80211/wpa.c (ieee80211_crypto_
+// ccmp_encrypt / _decrypt with IEEE80211_CCMP_256_MIC_LEN), net/mac80211/
+// key.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! AES-CCMP — CTR-with-CBC-MAC frame encryption (clean-room).
@@ -50,6 +53,14 @@
 //!
 //! AAD length is either 22 (no Address4 / no QoS), 24 (with QoS),
 //! 28 (with Address4), or 30 (with both).
+//!
+//! ## CCMP-256 (§12.5.3, selector 00-0F-AC:10)
+//!
+//! The same header, nonce and AAD with a 256-bit temporal key and a
+//! 16-octet MIC. [`protect`] / [`unprotect`] take an [`AesCcm`] backend
+//! for CCMP-128 keys; [`protect_tk`] / [`unprotect_tk`] take a [`Tk`] of
+//! either [`Suite`] and run `narf_crypto::aes_ccm` directly, as
+//! mac80211's software CCMP does for both suites.
 
 use alloc::vec::Vec;
 
@@ -59,6 +70,88 @@ pub const CCMP_HDR_LEN: usize = 8;
 pub const CCMP_MIC_LEN: usize = 8;
 /// Nonce length per §12.5.3.3.4.
 pub const CCMP_NONCE_LEN: usize = 13;
+/// CCMP-256 MIC byte length (mac80211 `IEEE80211_CCMP_256_MIC_LEN`).
+pub const CCMP_256_MIC_LEN: usize = 16;
+
+/// A CCMP cipher suite (IEEE 802.11-2020 Table 9-149).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Suite {
+    /// CCMP-128, 00-0F-AC:4.
+    Ccmp128,
+    /// CCMP-256, 00-0F-AC:10.
+    Ccmp256,
+}
+
+impl Suite {
+    /// The suite of a cfg80211 cipher selector (`WLAN_CIPHER_SUITE_*`).
+    pub const fn from_cipher_suite(selector: u32) -> Option<Self> {
+        match selector {
+            crate::CIPHER_SUITE_CCMP => Some(Self::Ccmp128),
+            crate::CIPHER_SUITE_CCMP_256 => Some(Self::Ccmp256),
+            _ => None,
+        }
+    }
+    /// The suite of an RSN element suite type (`rsn::CIPHER_*`).
+    pub const fn from_rsn_type(suite_type: u8) -> Option<Self> {
+        match suite_type {
+            crate::rsn::CIPHER_CCMP_128 => Some(Self::Ccmp128),
+            crate::rsn::CIPHER_CCMP_256 => Some(Self::Ccmp256),
+            _ => None,
+        }
+    }
+    /// The cfg80211 cipher selector.
+    pub const fn cipher_suite(self) -> u32 {
+        match self {
+            Self::Ccmp128 => crate::CIPHER_SUITE_CCMP,
+            Self::Ccmp256 => crate::CIPHER_SUITE_CCMP_256,
+        }
+    }
+    /// Temporal key length in octets.
+    pub const fn key_len(self) -> usize {
+        match self {
+            Self::Ccmp128 => 16,
+            Self::Ccmp256 => 32,
+        }
+    }
+    /// MIC length in octets.
+    pub const fn mic_len(self) -> usize {
+        match self {
+            Self::Ccmp128 => CCMP_MIC_LEN,
+            Self::Ccmp256 => CCMP_256_MIC_LEN,
+        }
+    }
+}
+
+/// A borrowed CCMP temporal key; its length fixes the [`Suite`].
+#[derive(Copy, Clone)]
+pub enum Tk<'a> {
+    Ccmp128(&'a [u8; 16]),
+    Ccmp256(&'a [u8; 32]),
+}
+
+/// Redacted: the key material.
+impl core::fmt::Debug for Tk<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Tk").field(&self.suite()).finish()
+    }
+}
+
+impl<'a> Tk<'a> {
+    /// `key` as a temporal key of `suite`; `None` when its length is not
+    /// the suite's.
+    pub fn new(suite: Suite, key: &'a [u8]) -> Option<Self> {
+        match suite {
+            Suite::Ccmp128 => key.try_into().ok().map(Self::Ccmp128),
+            Suite::Ccmp256 => key.try_into().ok().map(Self::Ccmp256),
+        }
+    }
+    pub const fn suite(&self) -> Suite {
+        match self {
+            Self::Ccmp128(_) => Suite::Ccmp128,
+            Self::Ccmp256(_) => Suite::Ccmp256,
+        }
+    }
+}
 
 /// Errors from the CCMP path.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -105,6 +198,80 @@ pub trait AesCcm {
         ciphertext: &mut [u8],
         tag: &[u8; CCMP_MIC_LEN],
     ) -> Result<(), CcmpError>;
+}
+
+/// The cipher behind `protect_inner` / `unprotect_inner`: a caller's
+/// CCMP-128 backend, or `narf_crypto::aes_ccm` for a [`Tk`].
+#[derive(Copy, Clone)]
+enum Cipher<'a> {
+    Backend(&'a dyn AesCcm, &'a [u8; 16]),
+    Tk(Tk<'a>),
+}
+
+fn crypto_error(error: narf_crypto::aes_ccm::Error) -> CcmpError {
+    match error {
+        narf_crypto::aes_ccm::Error::Length => CcmpError::TooLong,
+        narf_crypto::aes_ccm::Error::Authentication => CcmpError::AuthFailed,
+    }
+}
+
+impl Cipher<'_> {
+    fn mic_len(self) -> usize {
+        match self {
+            Self::Backend(..) => CCMP_MIC_LEN,
+            Self::Tk(tk) => tk.suite().mic_len(),
+        }
+    }
+    /// Seal; the MIC is the first [`Self::mic_len`] octets.
+    fn seal(
+        self,
+        nonce: &[u8; CCMP_NONCE_LEN],
+        aad: &[u8],
+        body: &mut [u8],
+    ) -> Result<[u8; CCMP_256_MIC_LEN], CcmpError> {
+        let mut mic = [0u8; CCMP_256_MIC_LEN];
+        match self {
+            Self::Backend(aes, key) => {
+                mic[..CCMP_MIC_LEN].copy_from_slice(&aes.encrypt(key, nonce, aad, body)?);
+            }
+            Self::Tk(Tk::Ccmp128(key)) => {
+                let tag =
+                    narf_crypto::aes_ccm::seal(key, nonce, aad, body).map_err(crypto_error)?;
+                mic[..CCMP_MIC_LEN].copy_from_slice(&tag);
+            }
+            Self::Tk(Tk::Ccmp256(key)) => {
+                mic =
+                    narf_crypto::aes_ccm::seal_256(key, nonce, aad, body).map_err(crypto_error)?;
+            }
+        }
+        Ok(mic)
+    }
+    /// Verify `mic` ([`Self::mic_len`] octets) and decrypt in place.
+    fn open(
+        self,
+        nonce: &[u8; CCMP_NONCE_LEN],
+        aad: &[u8],
+        body: &mut [u8],
+        mic: &[u8],
+    ) -> Result<(), CcmpError> {
+        match self {
+            Self::Backend(aes, key) => {
+                let tag: &[u8; CCMP_MIC_LEN] = mic.try_into().map_err(|_| CcmpError::TooShort)?;
+                aes.decrypt(key, nonce, aad, body, tag)
+            }
+            Self::Tk(Tk::Ccmp128(key)) => {
+                let tag: &[u8; CCMP_MIC_LEN] = mic.try_into().map_err(|_| CcmpError::TooShort)?;
+                narf_crypto::aes_ccm::open(key, nonce, aad, body, tag)
+                    .map_err(|_| CcmpError::AuthFailed)
+            }
+            Self::Tk(Tk::Ccmp256(key)) => {
+                let tag: &[u8; CCMP_256_MIC_LEN] =
+                    mic.try_into().map_err(|_| CcmpError::TooShort)?;
+                narf_crypto::aes_ccm::open_256(key, nonce, aad, body, tag)
+                    .map_err(|_| CcmpError::AuthFailed)
+            }
+        }
+    }
 }
 
 /// Build a CCMP header for `(packet_number, key_id)`.
@@ -276,7 +443,14 @@ pub fn protect(
     body: &mut [u8],
 ) -> Result<Vec<u8>, CcmpError> {
     protect_inner(
-        aes, mac_header, key, pn, key_id, priority, mgmt, false, body,
+        Cipher::Backend(aes, key),
+        mac_header,
+        pn,
+        key_id,
+        priority,
+        mgmt,
+        false,
+        body,
     )
 }
 
@@ -292,15 +466,65 @@ pub fn protect_spp_amsdu(
     body: &mut [u8],
 ) -> Result<Vec<u8>, CcmpError> {
     protect_inner(
-        aes, mac_header, key, pn, key_id, priority, false, true, body,
+        Cipher::Backend(aes, key),
+        mac_header,
+        pn,
+        key_id,
+        priority,
+        false,
+        true,
+        body,
+    )
+}
+
+/// [`protect`] for a temporal key of either [`Suite`] (CCMP-256 appends a
+/// 16-octet MIC), on `narf_crypto::aes_ccm`.
+pub fn protect_tk(
+    tk: Tk<'_>,
+    mac_header: &[u8],
+    pn: u64,
+    key_id: u8,
+    priority: u8,
+    mgmt: bool,
+    body: &mut [u8],
+) -> Result<Vec<u8>, CcmpError> {
+    protect_inner(
+        Cipher::Tk(tk),
+        mac_header,
+        pn,
+        key_id,
+        priority,
+        mgmt,
+        false,
+        body,
+    )
+}
+
+/// [`protect_spp_amsdu`] for a temporal key of either [`Suite`].
+pub fn protect_tk_spp_amsdu(
+    tk: Tk<'_>,
+    mac_header: &[u8],
+    pn: u64,
+    key_id: u8,
+    priority: u8,
+    body: &mut [u8],
+) -> Result<Vec<u8>, CcmpError> {
+    protect_inner(
+        Cipher::Tk(tk),
+        mac_header,
+        pn,
+        key_id,
+        priority,
+        false,
+        true,
+        body,
     )
 }
 
 #[allow(clippy::too_many_arguments)] // `protect` plus the SPP AAD selector
 fn protect_inner(
-    aes: &dyn AesCcm,
+    cipher: Cipher<'_>,
     mac_header: &[u8],
-    key: &[u8; 16],
     pn: u64,
     key_id: u8,
     priority: u8,
@@ -311,11 +535,12 @@ fn protect_inner(
     let hdr = build_ccmp_header(pn, key_id);
     let nonce = build_nonce(priority, mgmt, mac_header_a2(mac_header), pn);
     let aad = build_aad_inner(mac_header, spp_amsdu);
-    let mic = aes.encrypt(key, &nonce, &aad, body)?;
-    let mut out = Vec::with_capacity(CCMP_HDR_LEN + body.len() + CCMP_MIC_LEN);
+    let mic_len = cipher.mic_len();
+    let mic = cipher.seal(&nonce, &aad, body)?;
+    let mut out = Vec::with_capacity(CCMP_HDR_LEN + body.len() + mic_len);
     out.extend_from_slice(&hdr);
     out.extend_from_slice(body);
-    out.extend_from_slice(&mic);
+    out.extend_from_slice(&mic[..mic_len]);
     Ok(out)
 }
 
@@ -335,7 +560,13 @@ pub fn unprotect(
     protected: &mut [u8],
 ) -> Result<Vec<u8>, CcmpError> {
     unprotect_inner(
-        aes, mac_header, key, priority, mgmt, false, replay, protected,
+        Cipher::Backend(aes, key),
+        mac_header,
+        priority,
+        mgmt,
+        false,
+        replay,
+        protected,
     )
 }
 
@@ -349,22 +580,68 @@ pub fn unprotect_spp_amsdu(
     protected: &mut [u8],
 ) -> Result<Vec<u8>, CcmpError> {
     unprotect_inner(
-        aes, mac_header, key, priority, false, true, replay, protected,
+        Cipher::Backend(aes, key),
+        mac_header,
+        priority,
+        false,
+        true,
+        replay,
+        protected,
+    )
+}
+
+/// [`unprotect`] for a temporal key of either [`Suite`]: `protected` is
+/// `[ccmp_header || ciphertext || mic]` with the suite's MIC length.
+pub fn unprotect_tk(
+    tk: Tk<'_>,
+    mac_header: &[u8],
+    priority: u8,
+    mgmt: bool,
+    replay: &mut ReplayWindow,
+    protected: &mut [u8],
+) -> Result<Vec<u8>, CcmpError> {
+    unprotect_inner(
+        Cipher::Tk(tk),
+        mac_header,
+        priority,
+        mgmt,
+        false,
+        replay,
+        protected,
+    )
+}
+
+/// [`unprotect_spp_amsdu`] for a temporal key of either [`Suite`].
+pub fn unprotect_tk_spp_amsdu(
+    tk: Tk<'_>,
+    mac_header: &[u8],
+    priority: u8,
+    replay: &mut ReplayWindow,
+    protected: &mut [u8],
+) -> Result<Vec<u8>, CcmpError> {
+    unprotect_inner(
+        Cipher::Tk(tk),
+        mac_header,
+        priority,
+        false,
+        true,
+        replay,
+        protected,
     )
 }
 
 #[allow(clippy::too_many_arguments)] // `unprotect` plus the SPP AAD selector
 fn unprotect_inner(
-    aes: &dyn AesCcm,
+    cipher: Cipher<'_>,
     mac_header: &[u8],
-    key: &[u8; 16],
     priority: u8,
     mgmt: bool,
     spp_amsdu: bool,
     replay: &mut ReplayWindow,
     protected: &mut [u8],
 ) -> Result<Vec<u8>, CcmpError> {
-    if protected.len() < CCMP_HDR_LEN + CCMP_MIC_LEN {
+    let mic_len = cipher.mic_len();
+    if protected.len() < CCMP_HDR_LEN + mic_len {
         return Err(CcmpError::TooShort);
     }
     let hdr_bytes: [u8; CCMP_HDR_LEN] = protected[..CCMP_HDR_LEN]
@@ -377,11 +654,10 @@ fn unprotect_inner(
 
     let nonce = build_nonce(priority, mgmt, mac_header_a2(mac_header), pn);
     let aad = build_aad_inner(mac_header, spp_amsdu);
-    let body_len = protected.len() - CCMP_HDR_LEN - CCMP_MIC_LEN;
-    let mut tag = [0u8; CCMP_MIC_LEN];
-    tag.copy_from_slice(&protected[CCMP_HDR_LEN + body_len..]);
-    let body = &mut protected[CCMP_HDR_LEN..CCMP_HDR_LEN + body_len];
-    aes.decrypt(key, &nonce, &aad, body, &tag)?;
+    let body_len = protected.len() - CCMP_HDR_LEN - mic_len;
+    let (head, mic) = protected.split_at_mut(CCMP_HDR_LEN + body_len);
+    let body = &mut head[CCMP_HDR_LEN..];
+    cipher.open(&nonce, &aad, body, mic)?;
     *replay = candidate;
     Ok(body.to_vec())
 }
