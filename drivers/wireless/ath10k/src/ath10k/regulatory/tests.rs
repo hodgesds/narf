@@ -245,8 +245,8 @@ fn smoke_ath10k_2ghz_ht40_occupied_edges_and_stricter_overlap_power() -> TestRes
         freq_end_mhz: 2482,
         max_bandwidth_mhz: 40,
         max_power_dbm: 17,
-        flags: narf_wireless::reg::RegFlags::empty()
-            dfs_cac_ms: 0,
+        flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     }];
     for primary in (2412..=2462u16).step_by(5) {
         for secondary in [primary.saturating_sub(20), primary + 20] {

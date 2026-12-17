@@ -813,8 +813,8 @@ mod tests {
                 freq_end_mhz: 5250,
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 17,
-                flags: RegFlags::empty()
-                            dfs_cac_ms: 0,
+                flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         }
     }
