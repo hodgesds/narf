@@ -465,9 +465,12 @@ pub struct Kobject {
     name: String,
     /// The directory's kernfs node id, which is its `st_ino`.
     ino: u64,
-    /// Names this directory in the dentry cache: unique for the life of the
-    /// system, which `ino` is not for roots (every root is inode 1). A
-    /// child's is its `ino`; a root takes a fresh kernfs id.
+    /// Names this directory in the dentry cache, which `ino` cannot for
+    /// roots (every root is inode 1). A child's is its `ino`. The global
+    /// root's is 1 (`SYSFS_ROOT_INO`), which the kernfs counter never hands
+    /// out, so the mounted `/sys` directory's identity is a constant (a
+    /// root a test reset replaced keeps it too, which can only unhash
+    /// more); any other root takes a fresh kernfs id.
     id: u64,
     /// Kernfs ids of this directory's attribute and symlink nodes, keyed
     /// by entry name. Each is assigned from the same id space on first
@@ -510,12 +513,17 @@ impl fmt::Debug for Kobject {
 impl Kobject {
     /// Create a root kobject (no parent).
     pub fn new_root(name: impl Into<String>) -> Arc<Self> {
+        Self::root_with_id(name.into(), kernfs_next_ino())
+    }
+
+    /// A root kobject whose dcache identity is `id`.
+    fn root_with_id(name: String, id: u64) -> Arc<Self> {
         Arc::new(Self {
-            name: name.into(),
+            name,
             // `kernfs_create_root`: the root is the first node of its
             // hierarchy, id 1.
             ino: SYSFS_ROOT_INO,
-            id: kernfs_next_ino(),
+            id,
             node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             parent: None,
             nodes: IrqSafeSpinLock::new(KobjNodes::default()),
@@ -869,15 +877,10 @@ fn ensure_root() -> Arc<Kobject> {
     // second `sys` path component.  Device uevents derive DEVPATH by stripping
     // this mount prefix and must therefore become `/devices/...`, never
     // `/sys/devices/...`.
-    let root = Kobject::new_root("");
+    let root = Kobject::root_with_id(String::new(), SYSFS_ROOT_INO);
     *g = Some(root.clone());
-    SYSFS_ROOT_ID.store(root.id, Ordering::Release);
     root
 }
-
-/// The root kobject's `id`, for the `/sys` directory's dcache identity,
-/// which must be read without a lock; 0 until the root exists.
-static SYSFS_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The dcache identity of the kobject directory with `id`. The first
 /// field, the address of the sysfs id counter, keeps sysfs keys apart from
@@ -6098,13 +6101,11 @@ impl DirOps for SysRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
-    /// The root kobject's identity, read without the root lock once the
-    /// root exists.
+    /// The mounted root kobject's identity, a constant: the dentry
+    /// cache's writers ask for it under a bucket lock, so it must take no
+    /// sysfs lock (and never create the root there).
     fn dcache_identity(&self) -> (usize, u64, u64) {
-        match SYSFS_ROOT_ID.load(Ordering::Acquire) {
-            0 => get_root().dcache_key(),
-            id => sysfs_dcache_key(id),
-        }
+        sysfs_dcache_key(SYSFS_ROOT_INO)
     }
     fn rcu_walkable(&self) -> bool {
         true
@@ -6810,13 +6811,12 @@ kernel_test_in!(
 pub fn __reset_for_test() {
     BLOCK_ADDS_EMITTED.store(false, core::sync::atomic::Ordering::Release);
     BLOCK_PUBLICATION.lock().clear();
-    // A mounted `/sys` follows the root it finds; unhash every dentry the
-    // old root's directory cached first, while the mount root still has
-    // the old root's identity.
-    let old_root = SYSFS_ROOT_ID.load(Ordering::Acquire);
-    let _mutation = (old_root != 0)
-        .then(|| crate::pathwalk::begin_path_mutation_of(sysfs_dcache_key(old_root), false, &[]));
+    // A mounted `/sys` follows the root it finds, and every global root
+    // has the one identity: unhash every dentry the old root's directory
+    // cached, and refuse lookups that raced the reset the right to cache
+    // what the old root showed.
+    let root_key = sysfs_dcache_key(SYSFS_ROOT_INO);
+    let _mutation = crate::pathwalk::begin_path_mutation_of(root_key, false, &[]);
     *SYSFS_ROOT.lock() = None;
-    SYSFS_ROOT_ID.store(0, Ordering::Release);
     *PROVIDERS.lock() = None;
 }

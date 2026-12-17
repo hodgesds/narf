@@ -443,8 +443,10 @@ name resolves to the first registered until it is removed.
 
 sysfs directories are RCU-walkable and their dentries stay in the dentry
 cache. A kobject directory's `dcache_identity` is its kobject's, built from
-an id unique for the life of the system (a child's kernfs id; a fresh one
-for a root, since every root is inode 1), so the `SysKobjDir` wrappers
+an id no other directory shares (a child's kernfs id; for the global root
+the constant 1, which the kernfs counter never hands out, so the mounted
+`/sys` directory names itself without a lock; a fresh kernfs id for any
+other root, since every root is inode 1), so the `SysKobjDir` wrappers
 `lookup_dir` makes are one directory. Every change of a name
 (`Kobject::new_child`, `remove_child`, `add_symlink`, `remove_symlink`,
 `kobject_add_*attr*`, `kobject_remove_attr`) runs under a
