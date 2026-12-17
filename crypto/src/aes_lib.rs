@@ -17,7 +17,8 @@
 //!
 //! - x86_64: the AES-NI key of `arch::x86_64::modes` at
 //!   `arch::x86_64::lib_isa` (every block runs inside a SIMD section).
-//! - aarch64: `arch::aarch64::Engine::serial` (the Crypto Extensions),
+//! - aarch64: `arch::aarch64::Engine::serial` / `serial_decrypt` (the
+//!   Crypto Extensions, else the NEON-table AES on cores without FEAT_AES),
 //!   and for [`Aes::new_bulk`] `Engine::new`, which also takes the
 //!   bit-sliced NEON cipher on cores without FEAT_AES — eight blocks a
 //!   pass, so worth it only for bulk CTR.

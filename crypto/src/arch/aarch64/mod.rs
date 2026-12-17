@@ -236,10 +236,13 @@ impl Engine {
     }
 
     /// [`Engine::serial`] that can also decrypt (`crate::aes_lib`, for
-    /// RFC 3394 key unwrap and Adiantum's block).
+    /// RFC 3394 key unwrap and Adiantum's block). Without FEAT_AES the
+    /// NEON-table AES serves, which decrypts from its encryption schedule.
     pub(crate) fn serial_decrypt(key: &[u8]) -> Option<Self> {
         if cpu::lib_has(cpu::AES) {
             aes_ce::AesCe::new(key, true).map(Engine::Ce)
+        } else if cpu::lib_has(cpu::NEON) {
+            aes_neon::AesNeon::new(key).map(Engine::Neon)
         } else {
             None
         }
