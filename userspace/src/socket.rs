@@ -4038,7 +4038,9 @@ impl SocketFile {
                     *listening = false;
                     // Terminal level for any waiter still armed on the
                     // accept cell (see `inet_stop_listening_locked`).
-                    let bits = narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP;
+                    let bits = narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_WRNORM
+                        | narf_filesystem::POLL_HUP;
                     self.set_listener_readiness_mask(bits);
                     self.listener_readiness.notify(bits);
                 }
@@ -5403,6 +5405,7 @@ impl SocketFile {
         | narf_filesystem::POLL_ERR
         | narf_filesystem::POLL_HUP
         | narf_filesystem::POLL_RDNORM
+        | narf_filesystem::POLL_WRNORM
         | crate::epoll::EPOLLRDHUP;
 
     /// Reconcile the listener cell to exactly `bits`. Callers hold the
@@ -5423,9 +5426,11 @@ impl SocketFile {
     fn unconnected_poll_bits(&self) -> u32 {
         match (self.domain, self.kind) {
             (AF_INET | AF_INET6, SOCK_STREAM) | (AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET) => {
-                narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP
+                // `tcp_poll`/`unix_poll` in TCP_CLOSE: OUT|WRNORM|HUP
+                // (WRNORM is the normal-data spelling of OUT, #4193).
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM | narf_filesystem::POLL_HUP
             }
-            (AF_UNIX, SOCK_DGRAM) => narf_filesystem::POLL_OUT,
+            (AF_UNIX, SOCK_DGRAM) => narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM,
             _ => 0,
         }
     }
@@ -5452,13 +5457,14 @@ impl SocketFile {
                 listening,
                 ..
             } => Some(if !listening {
-                narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM | narf_filesystem::POLL_HUP
             } else if !pending.is_empty()
                 || listen_id
                     .map(narf_net::tcp_stack::listen_has_pending)
                     .unwrap_or(false)
             {
-                narf_filesystem::POLL_IN
+                // `inet_csk_listen_poll`: IN|RDNORM accept-ready.
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM
             } else {
                 0
             }),
@@ -5468,7 +5474,8 @@ impl SocketFile {
                 let mut bits = if pending.is_empty() {
                     0
                 } else {
-                    narf_filesystem::POLL_IN
+                    // `unix_poll` listener: IN|RDNORM accept-ready.
+                    narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM
                 };
                 if shutdown & RCV_SHUTDOWN != 0 {
                     bits |= narf_filesystem::POLL_IN
@@ -11666,7 +11673,9 @@ impl SocketFile {
             state,
             SocketState::InetListener { .. } | SocketState::Inet6Listener { .. }
         ) {
-            let bits = narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP;
+            let bits = narf_filesystem::POLL_OUT
+                | narf_filesystem::POLL_WRNORM
+                | narf_filesystem::POLL_HUP;
             self.set_listener_readiness_mask(bits);
             self.listener_readiness.notify(bits);
         }
@@ -15927,15 +15936,15 @@ kernel_test_in!(
 /// connects, and keeps queued connections acceptable.
 fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
-    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
+    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM};
 
     // Fresh sockets: stream/seqpacket HUP|OUT, Unix datagram OUT.
     for (domain, kind, want) in [
-        (AF_INET, SOCK_STREAM, POLL_OUT | POLL_HUP),
-        (AF_INET6, SOCK_STREAM, POLL_OUT | POLL_HUP),
-        (AF_UNIX, SOCK_STREAM, POLL_OUT | POLL_HUP),
-        (AF_UNIX, SOCK_SEQPACKET, POLL_OUT | POLL_HUP),
-        (AF_UNIX, SOCK_DGRAM, POLL_OUT),
+        (AF_INET, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
+        (AF_INET6, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
+        (AF_UNIX, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
+        (AF_UNIX, SOCK_SEQPACKET, POLL_OUT | POLL_WRNORM | POLL_HUP),
+        (AF_UNIX, SOCK_DGRAM, POLL_OUT | POLL_WRNORM),
     ] {
         if SocketFile::new(domain, kind).poll_readiness() != want {
             return TestResult::Fail("fresh socket did not report its TCP_CLOSE poll mask");
@@ -15953,7 +15962,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         listen_id: None,
         listening: false,
     };
-    if bound.poll_readiness() != POLL_OUT | POLL_HUP {
+    if bound.poll_readiness() != POLL_OUT | POLL_WRNORM | POLL_HUP {
         return TestResult::Fail("bound TCP socket did not poll HUP|OUT");
     }
     let wakes = Arc::new(AtomicU32::new(0));
@@ -15992,7 +16001,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
     if wakes.load(Ordering::Relaxed) == 0 {
         return TestResult::Fail("stopped listener did not wake its armed waiter");
     }
-    if listener.poll_readiness() != POLL_OUT | POLL_HUP
+    if listener.poll_readiness() != POLL_OUT | POLL_WRNORM | POLL_HUP
         || !matches!(
             listener.dispatch_op(SocketOp::Accept),
             SocketOpResult::Err(SockError::InvalidArg)
