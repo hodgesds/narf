@@ -61,3 +61,6 @@ pl2303 = "n"
 r8152 = "n"
 rndis = "n"
 storage = "n"
+
+[drivers.thunderbolt]
+nhi = "n"

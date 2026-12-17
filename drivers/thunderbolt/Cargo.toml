@@ -51,6 +51,10 @@ builtin = [
     "dep:narf-net", "dep:narf-ipc", "dep:narf-filesystem",
 ]
 module = []
+# With `builtin`: suppress the built-in NHI/CM initcalls so a
+# loaded .ko (or no NHI driver at all) owns the match
+# ([drivers.thunderbolt] nhi = "m"/"n", #4080).
+module-only = []
 # Declared so `#[cfg(feature = "kernel-test")]` in src/ doesn't trip the
 # unexpected_cfgs lint. Gating is at the source level; the harness pulls these
 # crates regardless. The optional deps below are the composed dock

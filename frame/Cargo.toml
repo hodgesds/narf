@@ -146,6 +146,9 @@ thinkpad-hkey-module-only = ["narf-drivers-platform/thinkpad-hkey-module-only"]
 # controller at all) owns the match. The narf-bluetooth host stack stays in.
 btintel-pcie-no-builtin = ["narf-drivers-bluetooth-btintel-pcie/module-only"]
 btusb-no-builtin = ["narf-drivers-bluetooth-btusb/module-only"]
+# [drivers.thunderbolt] nhi = "m"/"n": suppress the built-in NHI/CM
+# initcalls so the loaded .ko (or nothing) owns the match (#4080).
+thunderbolt-nhi-no-builtin = ["narf-drivers-thunderbolt/module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]
