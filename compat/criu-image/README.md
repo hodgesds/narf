@@ -3,7 +3,9 @@
 Userspace-side parser for a pinned subset of the CRIU checkpoint image
 format: framing/magics, `inventory` / `pstree` / `fdinfo` decode,
 `inet_sk_entry` head decode, `mm`/`core` decode + validation,
-`pagemap`/`pages` decode with a validated population plan, and
+`pagemap`/`pages` decode with a validated population plan, the
+slice-1 restore plan gate, the all-or-nothing executor core
+(backend seam; OS seams are the next sub-slice), and
 the restore refusal policy (GPU/device fds, io_uring rings, BPF maps, and connected TCP refuse
 with the fd named; io_uring/BPF support is not scoped).
 
