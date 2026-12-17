@@ -245,7 +245,10 @@ Block nodes implement `BLKROGET` using their effective read-only state, in
 addition to the existing size and sector-geometry queries used by cryptsetup.
 `BLKBSZGET` writes a four-byte C `int`, matching Linux's historical payload
 ABI even though its command number encodes an eight-byte `size_t`; bytes
-after that result remain untouched.
+after that result remain untouched. `BLKCRYPTOIMPORTKEY`,
+`BLKCRYPTOGENERATEKEY` and `BLKCRYPTOPREPAREKEY` go to
+`narf_block::blk_crypto::ioctl` with the device's crypto profile (a
+partition's is its disk's; `EOPNOTSUPP` without one).
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
@@ -3552,7 +3555,11 @@ sizes the on-demand read-ahead of files on the disk: a description's
 `posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
 act on that state as `generic_fadvise` does. `rq_affinity` picks the
 completion CPU (`block/` §3). `stable_writes` and `io_poll` are reported
-only. Disks also expose `inflight`, `alignment_offset`,
+only. A disk whose device has an inline encryption profile (block §3.9) also
+gets `queue/crypto/` (`blk-crypto-sysfs.c`): `max_dun_bits`, `num_keyslots`,
+`raw_keys` / `hw_wrapped_keys` for the supported key types, and
+`modes/<mode name>` with the data unit size bitmask of each supported mode.
+Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
