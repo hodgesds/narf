@@ -97,6 +97,9 @@ const OP_ADD_DEVICE: u16 = 0x0033;
 const OP_REMOVE_DEVICE: u16 = 0x0034;
 const OP_GET_CONN_INFO: u16 = 0x0031;
 const OP_LOAD_CONN_PARAM: u16 = 0x0035;
+const OP_READ_ADV_FEATURES: u16 = 0x003d;
+const OP_GET_ADV_SIZE_INFO: u16 = 0x0040;
+const OP_SET_APPEARANCE: u16 = 0x0043;
 const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
 // Events (mgmt.h MGMT_EV_*).
@@ -349,6 +352,19 @@ static DISCOV_TIMEOUT: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTr
 /// bitmap cannot distinguish 0x01 from 0x02.
 static ADVERTISING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// Appearance recorded by SET_APPEARANCE (0x0043), keyed by HCI
+/// index (`hdev->appearance`). Zero (absent) is Unknown and is not
+/// emitted; a nonzero value is carried in the legacy advertising
+/// scan response as the Appearance AD record (0x19), which is
+/// where the kernel's scan-response render puts it
+/// (`MGMT_ADV_FLAG_APPEARANCE`).
+static APPEARANCE: IrqSafeSpinLock<BTreeMap<u16, u16>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// The appearance recorded for controller `index` (0 = Unknown).
+pub(crate) fn appearance(index: u16) -> u16 {
+    APPEARANCE.lock().get(&index).copied().unwrap_or(0)
+}
+
 /// Static random address recorded by SET_STATIC_ADDRESS (0x002b),
 /// keyed by HCI index. Present only while a non-ANY address is
 /// configured; removing the entry disables it. The address is
@@ -421,6 +437,7 @@ pub fn __test_reset() {
     CLASS_SET.lock().clear();
     DISCOV_TIMEOUT.lock().clear();
     ADVERTISING.lock().clear();
+    APPEARANCE.lock().clear();
     STATIC_ADDR.lock().clear();
     PRIVACY.lock().clear();
     IRKS.lock().clear();
@@ -1897,15 +1914,24 @@ const ADV_MAX_DATA_LEN: usize = 31;
 /// the Core Spec requires only the Flags record in advertising
 /// data (Vol 3 Part C §11.1.3): advertising data carries Flags
 /// plus the complete local name when it fits, else a shortened
-/// name; the scan response then carries the complete name when
-/// it fits there (≤ 29 bytes of name); a name that fits nowhere
-/// is shortened in advertising data and omitted from the scan
+/// name; the scan response carries the Appearance record when
+/// SET_APPEARANCE recorded a nonzero value, then the complete
+/// name when it fits there; a name that fits nowhere complete is
+/// shortened in advertising data and omitted from the scan
 /// response. An unset (all-zero) name contributes no name record
 /// at all.
 fn build_adv_data(index: u16, settings: u32) -> (Vec<u8>, Vec<u8>) {
     let mut adv = Vec::with_capacity(ADV_MAX_DATA_LEN);
     crate::gap::append_flags(&mut adv, adv_flags(settings));
     let mut scan_rsp = Vec::new();
+    let appearance = appearance(index);
+    if appearance != 0 {
+        crate::gap::append_record(
+            &mut scan_rsp,
+            crate::gap::AD_APPEARANCE,
+            &appearance.to_le_bytes(),
+        );
+    }
     let Some(ctrl) = controller(index) else {
         return (adv, scan_rsp);
     };
@@ -1924,7 +1950,8 @@ fn build_adv_data(index: u16, settings: u32) -> (Vec<u8>, Vec<u8>) {
         return (adv, scan_rsp);
     }
     // Shortened name fills the advertising data; the complete
-    // name goes in the scan response when it fits there.
+    // name goes in the scan response when it fits there (after
+    // any Appearance record).
     let short_len = ADV_MAX_DATA_LEN - adv.len() - 2;
     if short_len > 0 {
         crate::gap::append_record(
@@ -1933,7 +1960,7 @@ fn build_adv_data(index: u16, settings: u32) -> (Vec<u8>, Vec<u8>) {
             &name[..short_len],
         );
     }
-    if name.len() + 2 <= ADV_MAX_DATA_LEN {
+    if scan_rsp.len() + name.len() + 2 <= ADV_MAX_DATA_LEN {
         crate::gap::append_record(&mut scan_rsp, crate::gap::AD_COMPLETE_LOCAL_NAME, name);
     }
     (adv, scan_rsp)
@@ -2222,6 +2249,160 @@ fn set_advertising(index: u16, params: &[u8]) -> Vec<u8> {
             cmd_status(index, OP_SET_ADVERTISING, status)
         }
     }
+}
+
+/// Advertising instance flags (mgmt.h `MGMT_ADV_FLAG_*`).
+const ADV_FLAG_CONNECTABLE: u32 = 1 << 0;
+const ADV_FLAG_DISCOV: u32 = 1 << 1;
+const ADV_FLAG_LIMITED_DISCOV: u32 = 1 << 2;
+const ADV_FLAG_MANAGED_FLAGS: u32 = 1 << 3;
+const ADV_FLAG_TX_POWER: u32 = 1 << 4;
+const ADV_FLAG_APPEARANCE: u32 = 1 << 5;
+const ADV_FLAG_LOCAL_NAME: u32 = 1 << 6;
+
+/// The instance flags whose managed records this stack actually
+/// renders into legacy advertising / scan response data
+/// (`get_supported_adv_flags`): connectable and discoverable
+/// advertising types, the managed Flags record, Appearance and
+/// Local Name in the scan response. Not claimed: limited
+/// discoverable (not tracked), TX power (no per-instance TX power
+/// readback in the render), secondary-channel PHYs, scan-response
+/// and TX-power-setting flags of extended advertising — there are
+/// no advertising instances yet (ADD_ADVERTISING is the next
+/// slice of #4064), so `max_instances` reports 0 rather than
+/// promising instances userspace cannot add.
+const ADV_SUPPORTED_FLAGS: u32 = ADV_FLAG_CONNECTABLE
+    | ADV_FLAG_DISCOV
+    | ADV_FLAG_MANAGED_FLAGS
+    | ADV_FLAG_APPEARANCE
+    | ADV_FLAG_LOCAL_NAME;
+
+/// READ_ADV_FEATURES (0x003d): `mgmt_rp_read_adv_features` —
+/// supported flags, the legacy 31-byte payload maxima
+/// (`HCI_MAX_AD_LENGTH`), and the instance counts (none: see
+/// [`ADV_SUPPORTED_FLAGS`]). LE off is NOT_SUPPORTED, as a
+/// controller without LE capability answers in the kernel.
+fn read_adv_features(index: u16) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_READ_ADV_FEATURES, STATUS_INVALID_INDEX);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_READ_ADV_FEATURES, STATUS_NOT_SUPPORTED);
+    }
+    let mut data = Vec::with_capacity(8);
+    data.extend_from_slice(&ADV_SUPPORTED_FLAGS.to_le_bytes());
+    data.push(ADV_MAX_DATA_LEN as u8); // max_adv_data_len
+    data.push(ADV_MAX_DATA_LEN as u8); // max_scan_rsp_len
+    data.push(0); // max_instances
+    data.push(0); // num_instances, then that many instance IDs
+    cmd_complete(index, OP_READ_ADV_FEATURES, STATUS_SUCCESS, &data)
+}
+
+/// The scan-response bytes the managed Local Name record takes
+/// (`calculate_name_len`): the 2-byte AD header plus the name
+/// truncated to the 10-byte short-name length
+/// (`HCI_MAX_SHORT_NAME_LENGTH`); an unset name takes none.
+fn adv_name_record_len(index: u16) -> usize {
+    let Some(ctrl) = controller(index) else {
+        return 0;
+    };
+    let name = ctrl.info().local_name;
+    let name_len = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    if name_len == 0 {
+        0
+    } else {
+        2 + name_len.min(10)
+    }
+}
+
+/// `tlv_data_max_len`: the user-data room left in a 31-byte legacy
+/// payload once the managed records `flags` asks for are rendered.
+/// Advertising data loses 3 bytes to the Flags record when any of
+/// discoverable/limited/managed-flags is set and 3 to TX power;
+/// the scan response loses the Local Name record and 4 bytes to
+/// Appearance. Flags outside the supported set still reserve
+/// their record here — the kernel computes from the flags as
+/// given — but READ_ADV_FEATURES does not advertise them.
+fn adv_data_max_len(index: u16, flags: u32, is_adv_data: bool) -> u8 {
+    let mut max_len = ADV_MAX_DATA_LEN;
+    if is_adv_data {
+        if flags & (ADV_FLAG_DISCOV | ADV_FLAG_LIMITED_DISCOV | ADV_FLAG_MANAGED_FLAGS) != 0 {
+            max_len -= 3;
+        }
+        if flags & ADV_FLAG_TX_POWER != 0 {
+            max_len -= 3;
+        }
+    } else {
+        if flags & ADV_FLAG_LOCAL_NAME != 0 {
+            max_len = max_len.saturating_sub(adv_name_record_len(index));
+        }
+        if flags & ADV_FLAG_APPEARANCE != 0 {
+            max_len = max_len.saturating_sub(4);
+        }
+    }
+    max_len as u8
+}
+
+/// GET_ADV_SIZE_INFO (0x0040): `instance (1) + flags (4)` in,
+/// the same echoed with the per-flag payload maxima out
+/// (`mgmt_rp_get_adv_size_info`). The instance is echoed, not
+/// validated: with no instances yet every ID is equally
+/// hypothetical, and the size math is what userspace is asking
+/// for before ADD_ADVERTISING exists.
+fn get_adv_size_info(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_ADV_SIZE_INFO, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 5 {
+        return cmd_status(index, OP_GET_ADV_SIZE_INFO, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_GET_ADV_SIZE_INFO, STATUS_NOT_SUPPORTED);
+    }
+    let instance = params[0];
+    let flags = u32::from_le_bytes([params[1], params[2], params[3], params[4]]);
+    let mut data = Vec::with_capacity(7);
+    data.push(instance);
+    data.extend_from_slice(&flags.to_le_bytes());
+    data.push(adv_data_max_len(index, flags, true));
+    data.push(adv_data_max_len(index, flags, false));
+    cmd_complete(index, OP_GET_ADV_SIZE_INFO, STATUS_SUCCESS, &data)
+}
+
+/// SET_APPEARANCE (0x0043): `appearance (2, LE)`, no return
+/// parameters. The value is recorded and, while legacy
+/// advertising is live, re-rendered into the scan response at
+/// once; while unpowered, discovering or connected it is recorded
+/// only and lands on the next advertising apply (the same
+/// record-only conditions as SET_ADVERTISING). A failed live
+/// re-render restores the previous value and reports the status.
+fn set_appearance(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_APPEARANCE, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 2 {
+        return cmd_status(index, OP_SET_APPEARANCE, STATUS_INVALID_PARAMS);
+    }
+    let value = u16::from_le_bytes([params[0], params[1]]);
+    let previous = appearance(index);
+    if value == previous {
+        return cmd_complete(index, OP_SET_APPEARANCE, STATUS_SUCCESS, &[]);
+    }
+    APPEARANCE.lock().insert(index, value);
+    let settings = current_settings(index);
+    let live = settings & SETTING_POWERED != 0
+        && advertising_mode(index) != 0
+        && !DISCOVERING.lock().contains_key(&index)
+        && !crate::pump::connections(index as usize)
+            .map(|conns| conns.iter().any(|c| c.le))
+            .unwrap_or(false);
+    if live {
+        if let Err(status) = apply_advertising_with(index, settings) {
+            APPEARANCE.lock().insert(index, previous);
+            return cmd_status(index, OP_SET_APPEARANCE, status);
+        }
+    }
+    cmd_complete(index, OP_SET_APPEARANCE, STATUS_SUCCESS, &[])
 }
 
 /// SET_BREDR (0x002a): `val` 0x00/0x01 (mgmt(7)). LE off →
@@ -3220,6 +3401,9 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_REMOVE_DEVICE,
                 OP_GET_CONN_INFO,
                 OP_LOAD_CONN_PARAM,
+                OP_READ_ADV_FEATURES,
+                OP_GET_ADV_SIZE_INFO,
+                OP_SET_APPEARANCE,
                 OP_SET_WIDEBAND_SPEECH,
             ];
             let events = [
@@ -3349,6 +3533,9 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 alloc::vec![set_mode(index, opcode, params, SETTING_WIDEBAND_SPEECH, 1)]
             }
         }
+        OP_READ_ADV_FEATURES => alloc::vec![read_adv_features(index)],
+        OP_GET_ADV_SIZE_INFO => alloc::vec![get_adv_size_info(index, params)],
+        OP_SET_APPEARANCE => alloc::vec![set_appearance(index, params)],
         OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
         OP_REMOVE_DEVICE => alloc::vec![remove_device(index, params)],
         OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
@@ -3412,6 +3599,7 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 pub fn forget_settings(index: u16) {
     SETTINGS.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
+    APPEARANCE.lock().remove(&index);
     DEVICE_ID.lock().remove(&index);
     BLOCKED.lock().remove(&index);
     STATIC_ADDR.lock().remove(&index);
@@ -5674,6 +5862,144 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_advertising_issues_hci);
+
+    /// #4064 slice 1: READ_ADV_FEATURES / GET_ADV_SIZE_INFO report
+    /// the honest legacy caps (31-byte payloads, supported managed
+    /// flags, zero instances) with `tlv_data_max_len` math, and
+    /// SET_APPEARANCE is carried in the legacy scan response —
+    /// recorded while unpowered, re-rendered live while
+    /// advertising.
+    fn smoke_mgmt_adv_features_and_appearance() -> TestResult {
+        let mut name = [0u8; 248];
+        name[..9].copy_from_slice(b"narf-mgmt");
+        let info = controller::ControllerInfo {
+            local_name: name,
+            ..controller::ControllerInfo::default()
+        };
+        let (lt, index) = setup_controller(info);
+        // LE off: both read ops are NOT_SUPPORTED.
+        let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[0]));
+        let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
+        let le_off = is_cmd_status(&r, OP_READ_ADV_FEATURES, STATUS_NOT_SUPPORTED);
+        let mut size_params = alloc::vec![1u8];
+        size_params.extend_from_slice(&0u32.to_le_bytes());
+        let r = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &size_params));
+        let le_off = le_off && is_cmd_status(&r, OP_GET_ADV_SIZE_INFO, STATUS_NOT_SUPPORTED);
+        let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[1]));
+        // READ_ADV_FEATURES: flags, 31/31, zero instances.
+        let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
+        let features = is_cmd_complete(&r, OP_READ_ADV_FEATURES, STATUS_SUCCESS)
+            && u32::from_le_bytes([r[0][9], r[0][10], r[0][11], r[0][12]]) == ADV_SUPPORTED_FLAGS
+            && r[0][13] == 31
+            && r[0][14] == 31
+            && r[0][15] == 0
+            && r[0][16] == 0
+            && r[0].len() == 17;
+        let bad = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, 0x00ff, &[]));
+        let bad_index = is_cmd_status(&bad, OP_READ_ADV_FEATURES, STATUS_INVALID_INDEX);
+        // GET_ADV_SIZE_INFO: no flags → 31/31; every supported flag
+        // → adv 31-3 (Flags record), scan 31-11 (name record for
+        // "narf-mgmt") -4 (Appearance); TX power reserves 3 more.
+        let size_info = |flags: u32| {
+            let mut params = alloc::vec![1u8];
+            params.extend_from_slice(&flags.to_le_bytes());
+            let r = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &params));
+            is_cmd_complete(&r, OP_GET_ADV_SIZE_INFO, STATUS_SUCCESS)
+                .then(|| (r[0][9], r[0][14], r[0][15]))
+        };
+        let sizes = size_info(0) == Some((1, 31, 31))
+            && size_info(ADV_SUPPORTED_FLAGS) == Some((1, 28, 16))
+            && size_info(ADV_FLAG_MANAGED_FLAGS | ADV_FLAG_TX_POWER) == Some((1, 25, 31));
+        let short = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &[1, 0]));
+        let short_ok = is_cmd_status(&short, OP_GET_ADV_SIZE_INFO, STATUS_INVALID_PARAMS);
+        // SET_APPEARANCE while unpowered records with no HCI; a
+        // short parameter is INVALID_PARAMS.
+        let sent_before = lt.sent_commands().len();
+        let r = handle(&mgmt_cmd(
+            OP_SET_APPEARANCE,
+            index,
+            &0x03c1u16.to_le_bytes(),
+        ));
+        let recorded = is_cmd_complete(&r, OP_SET_APPEARANCE, STATUS_SUCCESS)
+            && lt.sent_commands().len() == sent_before
+            && appearance(index) == 0x03c1;
+        let short = handle(&mgmt_cmd(OP_SET_APPEARANCE, index, &[0x01]));
+        let short_ok = short_ok && is_cmd_status(&short, OP_SET_APPEARANCE, STATUS_INVALID_PARAMS);
+        // Power-on with recorded advertising: the scan response
+        // carries the Appearance record (keyboard, 0x03c1).
+        let _ = handle(&mgmt_cmd(OP_SET_ADVERTISING, index, &[0x02]));
+        enqueue_power_on_ccs(&lt, &name, &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS);
+        let mut scan_params = [0u8; 32];
+        scan_params[0] = 4;
+        scan_params[1..5].copy_from_slice(&[0x03, 0x19, 0xc1, 0x03]);
+        let applied = lt
+            .sent_commands()
+            .iter()
+            .any(|c| c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params);
+        // Live change re-renders the scan response at once.
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(
+            OP_SET_APPEARANCE,
+            index,
+            &0x0080u16.to_le_bytes(),
+        ));
+        scan_params[3..5].copy_from_slice(&[0x80, 0x00]);
+        let live = is_cmd_complete(&r, OP_SET_APPEARANCE, STATUS_SUCCESS)
+            && lt
+                .sent_commands()
+                .last()
+                .is_some_and(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_ENABLE)
+            && lt
+                .sent_commands()
+                .iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params);
+        // READ_COMMANDS advertises the three new ops.
+        let r = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
+        let listed = [
+            OP_READ_ADV_FEATURES,
+            OP_GET_ADV_SIZE_INFO,
+            OP_SET_APPEARANCE,
+        ]
+        .iter()
+        .all(|op| {
+            r[0][13..]
+                .windows(2)
+                .any(|w| u16::from_le_bytes([w[0], w[1]]) == *op)
+        });
+        cleanup_mgmt();
+        if !le_off {
+            return TestResult::Fail("adv read ops with LE off not NOT_SUPPORTED");
+        }
+        if !features || !bad_index {
+            return TestResult::Fail("READ_ADV_FEATURES reply shape mismatch");
+        }
+        if !sizes || !short_ok {
+            return TestResult::Fail("GET_ADV_SIZE_INFO math mismatch");
+        }
+        if !recorded {
+            return TestResult::Fail("unpowered SET_APPEARANCE not recorded silently");
+        }
+        if !powered || !applied {
+            return TestResult::Fail("appearance not in power-on scan response");
+        }
+        if !live {
+            return TestResult::Fail("live SET_APPEARANCE did not re-render scan response");
+        }
+        if !listed {
+            return TestResult::Fail("READ_COMMANDS does not list the adv ops");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_adv_features_and_appearance);
 
     /// #815 (remainder tranche): SET_STATIC_ADDRESS validates the
     /// static-random shape and is rejected while powered;
