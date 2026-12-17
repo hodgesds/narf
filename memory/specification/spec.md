@@ -505,9 +505,9 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
 ) -> Option<u8>;
 pub fn swap_area_descs() -> Vec<SwapAreaDesc>;
 /// Bulk is the default unit: a folio is an order-aligned run of pages (order
-/// up to 9, a PMD's worth) swapped out or brought back whole, in requests of up
-/// to the batch knob's pages, through the swap cache as reclaim and the fault
-/// are. A fault still brings back the page it is for.
+/// up to 9, a PMD's worth) swapped out, brought back, or moved to another area
+/// whole, in requests of up to the batch knob's pages, through the swap cache
+/// as reclaim and the fault are. A fault still brings back the page it is for.
 /// The functions find the address space of `pml4_phys` (the root of its page
 /// tables) through the reverse map's resolver, `InvalidBatch` without it.
 /// x86_64 and aarch64.
@@ -520,6 +520,18 @@ impl SwapFolio {
 pub fn swap_out_folio(folio: SwapFolio) -> SwapBatchReport;
 /// Returns how many pages came back.
 pub fn swap_in_folio(folio: SwapFolio, access: PageAccess) -> Result<usize, SwapError>;
+/// A tier move takes pages that are in their slots only to a run of slots in
+/// area `target_type` without bringing them back: one read for each area, one
+/// write, and their leaves name the new slots. A slot whose page is in the swap
+/// cache, or that a leaf outside the request names (fork, KSM), stays. Returns
+/// the slots moved, which `SwapAreaDesc::pages_moved_in` and
+/// `SwapStats::pages_moved` count. NARF's own: Linux keeps a slot's swap entry
+/// and moves what is behind it (zswap and zram writeback).
+pub struct SwapMoveRequest { pub pml4_phys: PhysAddr, pub virt: VirtAddr }
+pub fn move_swap_batch(
+    requests: &[SwapMoveRequest], target_type: u8,
+) -> Result<usize, SwapError>;
+pub fn move_swap_folio(folio: SwapFolio, target_type: u8) -> SwapBatchReport;
 /// A slot has one owner for each leaf that names it: one when its page goes
 /// out and one more for each copy that fork makes (Linux
 /// `swap_dup_entry_direct`). It goes back to its area with the last one. The
@@ -3202,6 +3214,18 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   cgroup, or to the faulting task's if it is gone (`mem_cgroup_swapin_charge_folio`).
   The slot's charge is returned when the slot is freed; an offline cgroup is
   released only once it has no memory and no swap charged.
+- **A tier move never lets a fault see a slot that is gone.** It holds each
+  source slot as a read into the swap cache, of its contents into a frame that
+  nothing maps (`swap_cache_alloc_folio` in `zswap_writeback_entry`), so a
+  fault on it waits for the move; it leaves a slot whose page is in the swap
+  cache, being read or being written. It writes the contents to a run of slots
+  in the target area, then, under the region lock, makes the leaves that still
+  name a source name its new slot (`pte_same_as_swp` in `unuse_pte`), only if
+  they are all of the source's owners: those, and the memory cgroup's charge,
+  go to the new slot. Only then is the source given up and its faults woken;
+  they find the new entry. If the write fails, or a source has another owner
+  (fork, KSM), the source stays with its contents and its new slot is given
+  up.
 - Migration moves a page that is in the swap cache together with its place
   there (`__folio_migrate_mapping`); a page that is being written is busy
   (`Pinned`, move_pages -EBUSY). KSM does not merge a page in the swap cache.

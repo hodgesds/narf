@@ -1364,3 +1364,250 @@ fn smoke_swap_takes_a_ksm_page() -> TestResult {
     }
 }
 kernel_test_in!("memory/swap", smoke_swap_takes_a_ksm_page);
+
+// ── Folios, and moves to another area ──────────────────────────────────
+
+/// The slots that the leaves of the fixture's pages name, in order; `None` for
+/// a leaf that holds no swap entry.
+fn entries(space: &AddressSpace, base: u64, pages: u64) -> Vec<Option<crate::swap::SwapPte>> {
+    (0..pages)
+        .map(|page| crate::swap::swap_entry_at(space.root, va(base, page)))
+        .collect()
+}
+
+/// A fixture as [`filled_space`] makes it, with a second area that is a
+/// compressed-RAM tier of 64 pages at a higher priority than area 0, and the
+/// reverse map's resolver knowing the address space. Returns that area too.
+fn tiered_space(
+    base: u64,
+    patterns: &[u8],
+) -> Result<(Arc<AddressSpace>, Vec<PhysAddr>, u8), TestResult> {
+    let Some(fast) =
+        crate::add_swap_area_tiered(ZramBackend::new(), 100, crate::SwapTier::CompressedRam, 64)
+    else {
+        reset_areas();
+        return Err(TestResult::Fail("add_swap_area_tiered failed"));
+    };
+    let (space, frames) = filled_space(base, patterns).inspect_err(|_| reset_areas())?;
+    resolve_spaces(&[&space]);
+    Ok((space, frames, fast))
+}
+
+/// Unmap the fixture, and leave swap as `swap_ready` found it: area 0 only.
+fn tiered_cleanup(space: &AddressSpace, base: u64, result: Result<(), &'static str>) -> TestResult {
+    forget_spaces();
+    let unmapped = space.unmap_region(VirtAddr::new(base)).is_ok();
+    let left = resident();
+    reset_areas();
+    match result {
+        Err(why) => TestResult::Fail(why),
+        Ok(()) if !unmapped || left != 0 => TestResult::Fail("cleanup left swap slots"),
+        Ok(()) => TestResult::Pass,
+    }
+}
+
+fn reset_areas() {
+    crate::swap::__reset_for_test();
+    crate::install_swap_backend(ZramBackend::new());
+}
+
+/// A folio goes to swap in one batch, to the area with the highest priority,
+/// and moves to another area whole without coming back: its leaves name the
+/// new slots, the old ones are given up, and the moved pages are counted. A
+/// fault still brings back the page it is for, and the folio comes back
+/// through the swap cache with what the fault read ahead.
+fn smoke_swap_bulk_tier_move() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3260_0000;
+    if let Err(result) = swap_ready() {
+        return result;
+    }
+    let (space, _, fast) = match tiered_space(BASE, &[0xb1, 0xb2, 0xb3, 0xb4]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    let result = bulk_tier_move(&space, BASE, fast);
+    tiered_cleanup(&space, BASE, result)
+}
+kernel_test_in!("memory/swap", smoke_swap_bulk_tier_move);
+
+fn bulk_tier_move(space: &AddressSpace, base: u64, fast: u8) -> Result<(), &'static str> {
+    const N: u64 = 4;
+    let folio = crate::SwapFolio::new(space.root, VirtAddr::new(base), 2)
+        .ok_or("an aligned order-2 folio was refused")?;
+    let out = crate::swap_out_folio(folio);
+    if out.error.is_some() || out.swapped_pages != N as usize || out.submissions != 1 {
+        return Err("the folio did not go to swap in one batch");
+    }
+    let descs = crate::swap_area_descs();
+    if descs[fast as usize].resident != N || descs[0].resident != 0 {
+        return Err("the folio did not go to the area with the highest priority");
+    }
+    let reads = pages_in();
+    let moved = crate::move_swap_folio(folio, 0);
+    if moved.error.is_some() || moved.swapped_pages != N as usize {
+        return Err("the folio did not move whole");
+    }
+    let descs = crate::swap_area_descs();
+    if descs[0].resident != N
+        || descs[fast as usize].resident != 0
+        || descs[0].pages_moved_in != N
+        || crate::swap_stats().pages_moved != N
+    {
+        return Err("the slots or the count of moved pages are wrong after the move");
+    }
+    if entries(space, base, N)
+        .iter()
+        .any(|entry| !entry.is_some_and(|entry| entry.swap_type == 0))
+    {
+        return Err("a leaf does not name a slot of the target area");
+    }
+    if pages_in() != reads {
+        return Err("the move counted as pages read back");
+    }
+    // Pages that are in the target area already stay.
+    if crate::move_swap_folio(folio, 0).swapped_pages != 0 {
+        return Err("pages in the target area moved again");
+    }
+    if !load(space, VirtAddr::new(base)) || !shows(space, VirtAddr::new(base), 0xb1) {
+        return Err("the fault did not bring back its page from the new slot");
+    }
+    if (1..N).any(|page| !unmapped(space, va(base, page))) {
+        return Err("the fault mapped more than its page");
+    }
+    if crate::swap_in_folio(folio, crate::PageAccess::Read) != Ok(N as usize - 1) {
+        return Err("the rest of the folio did not come back");
+    }
+    if (0..N).any(|page| !shows(space, va(base, page), 0xb1 + page as u8)) {
+        return Err("a moved page came back wrong");
+    }
+    if resident() != 0 || cached() != 0 {
+        return Err("a slot stayed after the folio came back");
+    }
+    Ok(())
+}
+
+/// The slots of the move under way, for its hook.
+static MOVING: IrqSafeSpinLock<[Option<crate::swap::SwapPte>; 4]> = IrqSafeSpinLock::new([None; 4]);
+
+/// Runs once the move wrote the pages to their new slots, before any leaf
+/// names those: each slot on the move is held as one that is being read, so a
+/// fault on it waits; then page 3 is unmapped and the address space forks.
+fn unmap_and_fork_during_move() {
+    let Some(race) = race() else {
+        return;
+    };
+    let moving = *MOVING.lock();
+    if moving
+        .iter()
+        .flatten()
+        .any(|&entry| crate::swap::lookup(entry) != crate::swap::SwapLookup::Reading)
+    {
+        hook_fail("a slot on the move was not held as one that is being read");
+    }
+    if race.space.punch_fixed(va(race.base, 3), PAGE).is_err() {
+        hook_fail("munmap of a page on the move failed");
+    }
+    // SAFETY: fork's contract; nobody runs in the fixture.
+    match unsafe { race.space.clone_for_fork() } {
+        Ok(child) => *CHILD.lock() = Some(Arc::new(child)),
+        Err(_) => hook_fail("fork failed while its pages were on the move"),
+    }
+}
+
+/// A move gives the leaves of a slot to its new slot only if they are all of
+/// its owners, under the region lock, and gives the old slot up only after
+/// that, so no fault meets a slot that is gone (`unuse_pte`). Pages that fork
+/// shares while they are on the move stay where they are, in both processes,
+/// and their new slots are given up; a page unmapped meanwhile gives its slot
+/// up when the move is over. Both processes read back what they had.
+fn smoke_swap_tier_move_leaves_slots_that_gain_owners() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3280_0000;
+    if let Err(result) = swap_ready() {
+        return result;
+    }
+    // The target, area 0, runs the hook after its write.
+    crate::install_swap_backend(HookedBackend(ZramBackend::new()));
+    let (space, frames, fast) = match tiered_space(BASE, &[0xd1, 0xd2, 0xd3, 0xd4]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    let result = tier_move_during_fork(&space, BASE, &frames, fast);
+    tiered_cleanup(&space, BASE, result)
+}
+kernel_test_in!(
+    "memory/swap",
+    smoke_swap_tier_move_leaves_slots_that_gain_owners
+);
+
+fn tier_move_during_fork(
+    space: &Arc<AddressSpace>,
+    base: u64,
+    frames: &[PhysAddr],
+    fast: u8,
+) -> Result<(), &'static str> {
+    const N: u64 = 4;
+    if swap_out(space, base, N as usize) != Ok(N as usize) {
+        return Err("the pages did not go to swap");
+    }
+    let before = entries(space, base, N);
+    if before
+        .iter()
+        .any(|entry| !entry.is_some_and(|entry| entry.swap_type == fast))
+    {
+        return Err("the pages did not go to the area with the highest priority");
+    }
+    let mut moving = [None; 4];
+    moving.copy_from_slice(&before);
+    *MOVING.lock() = moving;
+    arm(space, base, frames);
+    *AFTER_WRITE.lock() = Some(unmap_and_fork_during_move);
+    let requests: Vec<crate::SwapMoveRequest> = (0..N)
+        .map(|page| crate::SwapMoveRequest {
+            pml4_phys: space.root,
+            virt: va(base, page),
+        })
+        .collect();
+    let moved = crate::move_swap_batch(&requests, 0);
+    *MOVING.lock() = [None; 4];
+    if let Err(result) = disarm() {
+        return Err(match result {
+            TestResult::Fail(why) | TestResult::Skip(why) => why,
+            TestResult::Pass => "the hook failed",
+        });
+    }
+    let child = take_child().ok_or("the hook did not fork")?;
+    if moved != Ok(0) {
+        return Err("a slot moved that another leaf names");
+    }
+    let after = entries(space, base, N);
+    if after[..3] != before[..3] || after[3].is_some() {
+        return Err("a leaf changed although its slot stayed");
+    }
+    if entries(&child, base, 3) != before[..3] {
+        return Err("the child's leaves do not name the slots that stayed");
+    }
+    let descs = crate::swap_area_descs();
+    if descs[0].resident != 0 || descs[fast as usize].resident != 3 {
+        return Err("a new slot, or the slot of the unmapped page, stayed");
+    }
+    let held = before[..3].iter().flatten().any(|&entry| {
+        !matches!(
+            crate::swap::lookup(entry),
+            crate::swap::SwapLookup::Absent(_)
+        )
+    });
+    if held {
+        return Err("a slot stayed held after the move");
+    }
+    for page in 0..3 {
+        let byte = 0xd1 + page as u8;
+        if !load(space, va(base, page))
+            || !shows(space, va(base, page), byte)
+            || !load(&child, va(base, page))
+            || !shows(&child, va(base, page), byte)
+        {
+            return Err("a page that stayed did not come back to both processes");
+        }
+    }
+    Ok(())
+}

@@ -639,4 +639,134 @@ impl AddressSpace {
         }
         Ok(back)
     }
+
+    /// [`crate::swap::move_swap_batch`] for `pages` of this address space.
+    ///
+    /// The slots that their leaves name are held as if read into the swap
+    /// cache, so that a fault on one waits till the move is over, read and
+    /// written to a run of slots in `target`. Then, under the region lock, the
+    /// leaves that still name a slot that no other leaf names are made to name
+    /// its new slot, and the old slots are given up.
+    ///
+    /// # Safety
+    /// `self.root` is live.
+    pub(crate) unsafe fn move_swap_pages(
+        &self,
+        pages: &[VirtAddr],
+        target: u8,
+    ) -> Result<usize, SwapError> {
+        if pages.len() > crate::swap::swap_batch_pages() {
+            return Err(SwapError::InvalidBatch);
+        }
+        for (index, page) in pages.iter().enumerate() {
+            if page.as_u64() & 0xfff != 0 || pages[..index].contains(page) {
+                return Err(SwapError::InvalidBatch);
+            }
+        }
+        // The slots that the leaves name now, each once, in order.
+        let mut sources: Vec<SwapPte> = Vec::new();
+        sources
+            .try_reserve_exact(pages.len())
+            .map_err(|_| SwapError::InvalidBatch)?;
+        {
+            let table = self.regions.lock();
+            let _guard = crate::paging::pt_lock_for(self.root).lock();
+            for &page in pages {
+                if !table.swap_pages.contains(&page.as_u64()) {
+                    continue;
+                }
+                if let Some(entry) = crate::swap::swap_entry_at(self.root, page)
+                    .filter(|entry| entry.swap_type != target)
+                {
+                    sources.push(entry);
+                }
+            }
+        }
+        sources.sort_unstable_by_key(|entry| (entry.swap_type, entry.offset));
+        sources.dedup();
+        if sources.is_empty() {
+            return Ok(0);
+        }
+        // The frames that their pages are read into, which nothing maps.
+        let mut frames: Vec<PhysAddr> = Vec::new();
+        frames
+            .try_reserve_exact(sources.len())
+            .map_err(|_| SwapError::InvalidBatch)?;
+        for _ in 0..sources.len() {
+            match crate::mempolicy::alloc_frame_policied_uncharged(crate::frame::local_node()) {
+                Ok(frame) => frames.push(frame.start_address()),
+                Err(error) => {
+                    for &frame in &frames {
+                        crate::frame::free_frame(crate::frame::PhysFrame::new(frame));
+                    }
+                    return Err(match error {
+                        crate::FrameAllocError::ReservePressure(ticket) => {
+                            SwapError::ReclaimPressure(ticket)
+                        }
+                        _ => SwapError::MapFailed,
+                    });
+                }
+            }
+        }
+        let mut mv = crate::swap::begin_tier_move(&sources, &frames, target)?;
+        let copied = crate::swap::copy_tier_move(&mv);
+        if copied.is_ok() {
+            let table = self.regions.lock();
+            // SAFETY: the live root under its region lock, which `in_swap`
+            // reads.
+            unsafe {
+                crate::swap::commit_tier_move(
+                    self.root,
+                    pages,
+                    |page| table.swap_pages.contains(&page.as_u64()),
+                    &mut mv,
+                )
+            };
+        }
+        let moved = crate::swap::end_tier_move(mv);
+        copied.map(|()| moved)
+    }
+
+    /// [`crate::swap::move_swap_folio`] for this address space, whose root
+    /// `folio` names.
+    ///
+    /// # Safety
+    /// `self.root` is live.
+    pub(crate) unsafe fn move_swap_folio(&self, folio: SwapFolio, target: u8) -> SwapBatchReport {
+        let mut report = SwapBatchReport {
+            planned_pages: folio.pages(),
+            ..SwapBatchReport::default()
+        };
+        if folio.pml4_phys != self.root {
+            report.error = Some(SwapError::InvalidBatch);
+            return report;
+        }
+        let batch_pages = crate::swap::swap_batch_pages();
+        let mut pages: Vec<VirtAddr> = Vec::new();
+        if pages
+            .try_reserve_exact(folio.pages().min(batch_pages))
+            .is_err()
+        {
+            report.error = Some(SwapError::InvalidBatch);
+            return report;
+        }
+        let mut index = 0;
+        while index < folio.pages() {
+            let chunk = (folio.pages() - index).min(batch_pages);
+            pages.clear();
+            pages.extend((index..index + chunk).map(|page| folio.virt_at(page)));
+            report.attempted_pages += chunk;
+            report.submissions += 1;
+            // SAFETY: forwarded.
+            match unsafe { self.move_swap_pages(&pages, target) } {
+                Ok(moved) => report.swapped_pages += moved,
+                Err(error) => {
+                    report.error = Some(error);
+                    return report;
+                }
+            }
+            index += chunk;
+        }
+        report
+    }
 }

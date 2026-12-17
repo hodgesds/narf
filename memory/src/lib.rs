@@ -268,5 +268,7 @@ pub use swap::{
     SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use swap::{swap_in_folio, swap_out_folio, SwapFolio};
+pub use swap::{
+    move_swap_batch, move_swap_folio, swap_in_folio, swap_out_folio, SwapFolio, SwapMoveRequest,
+};
 pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};

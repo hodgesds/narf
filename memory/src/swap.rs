@@ -39,10 +39,13 @@
 //! `/proc/swaps` reads [`swap_area_descs`].
 //!
 //! The bulk unit is a **folio** ([`SwapFolio`]): an order-aligned run of
-//! pages that goes to swap ([`swap_out_folio`]) or comes back
-//! ([`swap_in_folio`]) as one, in requests of up to the batch knob's pages,
-//! through the same swap cache as reclaim and the fault. A fault still brings
-//! back the page it is for.
+//! pages that goes to swap ([`swap_out_folio`]), comes back
+//! ([`swap_in_folio`]) or moves to another area ([`move_swap_folio`]) as one,
+//! in requests of up to the batch knob's pages, through the same swap cache as
+//! reclaim and the fault. A fault still brings back the page it is for. A
+//! move ([`move_swap_batch`]) takes pages that are in their slots only to a run
+//! of slots in another area without bringing them back, which Linux does not
+//! do: see `begin_tier_move`.
 //!
 //! # Backend choice: compressed-RAM
 //!
@@ -891,6 +894,8 @@ pub struct SwapAreaDesc {
     pub resident: u64,
     pub pages_out: u64,
     pub pages_in: u64,
+    /// Pages that tier moves ([`move_swap_batch`]) brought into this area.
+    pub pages_moved_in: u64,
 }
 
 /// One swap area: a backing store, its own slot allocator, a priority, and
@@ -906,6 +911,8 @@ struct SwapArea {
     pages_out: u64,
     /// Total pages ever read back, for `swap_stats`.
     pages_in: u64,
+    /// Total pages tier moves brought in, for `swap_stats`.
+    pages_moved_in: u64,
 }
 
 impl SwapArea {
@@ -929,6 +936,7 @@ impl SwapArea {
             priority,
             pages_out: 0,
             pages_in: 0,
+            pages_moved_in: 0,
         }
     }
 }
@@ -1036,6 +1044,8 @@ pub struct SwapStats {
     pub pages_out: u64,
     /// Total pages read back since boot.
     pub pages_in: u64,
+    /// Total pages moved between areas since boot, without being read back.
+    pub pages_moved: u64,
     /// Sum of bounded areas' capacities; `None` if any area is
     /// unbounded (total swap size is then not a finite number).
     pub capacity_pages: Option<u64>,
@@ -1157,6 +1167,7 @@ pub fn swap_area_descs() -> Vec<SwapAreaDesc> {
                 resident: area.slots.used,
                 pages_out: area.pages_out,
                 pages_in: area.pages_in,
+                pages_moved_in: area.pages_moved_in,
             });
         }
     }
@@ -1205,6 +1216,7 @@ pub fn swap_stats() -> SwapStats {
         stats.slots_free += free;
         stats.pages_out += area.pages_out;
         stats.pages_in += area.pages_in;
+        stats.pages_moved += area.pages_moved_in;
         capacity = match (capacity, area.slots.capacity) {
             (Some(total), Some(area_capacity)) => Some(total + area_capacity),
             _ => None,
@@ -1291,6 +1303,13 @@ fn uncharge_swap(memcg: MemcgId) {
 /// Give slots up that no leaf names and whose page is not in memory, with what
 /// the backend has for them. Sorts `entries` and allocates nothing.
 pub(crate) fn free_slots(entries: &mut [SwapPte]) {
+    release_slots(entries, true);
+}
+
+/// [`free_slots`], and `uncharge` says whether the memory cgroups of the slots
+/// get their charges back. Not so for a slot that a tier move gave its charge
+/// away from ([`end_tier_move`]), or one that never had one.
+fn release_slots(entries: &mut [SwapPte], uncharge: bool) {
     entries.sort_unstable_by_key(|entry| (entry.swap_type, entry.offset));
     for area in entries.chunk_by(|a, b| a.swap_type == b.swap_type) {
         let ty = area[0].swap_type;
@@ -1316,8 +1335,10 @@ pub(crate) fn free_slots(entries: &mut [SwapPte]) {
                     *memcg = area.slots.free_slot(slot.raw()).unwrap_or(0);
                 }
             }
-            for memcg in &memcgs[..window.len()] {
-                uncharge_swap(*memcg);
+            if uncharge {
+                for memcg in &memcgs[..window.len()] {
+                    uncharge_swap(*memcg);
+                }
             }
         }
     }
@@ -1515,6 +1536,12 @@ pub(crate) fn begin_read(entry: SwapPte, frame: PhysAddr) -> bool {
 /// Read the pages of `reads`, for which [`begin_read`] was true, in one request
 /// for each area. All or none.
 pub(crate) fn read_pages(reads: &[(SwapPte, PhysAddr)]) -> Result<(), SwapError> {
+    read_by_area(reads, true)
+}
+
+/// [`read_pages`]; `count` says whether the pages count as read back
+/// (`pages_in`), which those that a tier move reads do not.
+fn read_by_area(reads: &[(SwapPte, PhysAddr)], count: bool) -> Result<(), SwapError> {
     let mut handled = [false; MAX_SWAP_AREAS];
     for (first, _) in reads {
         let ty = first.swap_type;
@@ -1527,7 +1554,7 @@ pub(crate) fn read_pages(reads: &[(SwapPte, PhysAddr)]) -> Result<(), SwapError>
         backend_of(ty)
             .ok_or(SwapError::SlotNotFound)?
             .read_batch_into(&slots, &pages)?;
-        if let Some(area) = SWAP.lock().area_mut(ty) {
+        if let Some(area) = SWAP.lock().area_mut(ty).filter(|_| count) {
             area.pages_in += slots.len() as u64;
         }
     }
@@ -1863,6 +1890,290 @@ pub(crate) fn cache_refs(frame: PhysAddr) -> Option<u32> {
     }
 }
 
+// ── Moves between areas ────────────────────────────────────────────
+//
+// A page that is in its slot only moves to a slot of another area without
+// coming back into memory. Linux has no such move: zswap writeback
+// (`zswap_writeback_entry`) and zram writeback keep the swap entry and move
+// what is behind it, and swapoff (`try_to_unuse`, `unuse_pte`) brings every
+// page back. The move here takes from them what keeps a fault right: the
+// source slot is held by a read into the swap cache, as
+// `zswap_writeback_entry` holds the folio that `swap_cache_alloc_folio` gave
+// it, so a fault on it waits; a slot that is in the swap cache already is
+// left, as `zswap_writeback_entry` leaves one that a fault brought in; and a
+// leaf changes only under the lock of its address space, after checking that
+// it still names the slot, as `unuse_pte` does with `pte_same_as_swp`. A slot
+// moves only if every leaf that names it is one of the move's, for NARF has
+// no list of the address spaces that have swap entries (`init_mm.mmlist`).
+
+/// A move of slots to another area, under way ([`begin_tier_move`]).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[must_use = "a tier move holds its slots until end_tier_move"]
+pub(crate) struct TierMove {
+    /// The area that the slots move to.
+    target: u8,
+    /// The first slot of the run there that takes them, in order.
+    base: u64,
+    /// The slots held, and the frames that their contents are read into.
+    sources: Vec<(SwapPte, PhysAddr)>,
+    /// Which sources gave their leaves to their slots in the target.
+    committed: Vec<bool>,
+    /// Room for what [`end_tier_move`] gives up, so that it allocates nothing.
+    release: Vec<SwapPte>,
+    free: Vec<SwapPte>,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl TierMove {
+    /// The slot in the target area of the `index`th source.
+    fn target_of(&self, index: usize) -> SwapPte {
+        SwapPte {
+            swap_type: self.target,
+            offset: self.base + index as u64,
+        }
+    }
+}
+
+/// Hold each of `sources`, which are sorted, for a move to area `target`: its
+/// page is read into the frame of `frames` beside it, and it is in the swap
+/// cache, being read, till [`end_tier_move`]. A slot that is in `target`
+/// already, whose page is in the swap cache, being read or written, or that
+/// nothing names any more is left where it is. A run of slots in `target` is
+/// taken up for those held. The frames are the move's; those not used are
+/// freed.
+///
+/// `SlotNotFound` if there is no area `target`, `NoSlots` if it has no run for
+/// them; nothing is held then, and every frame is freed.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn begin_tier_move(
+    sources: &[SwapPte],
+    frames: &[PhysAddr],
+    target: u8,
+) -> Result<TierMove, SwapError> {
+    debug_assert_eq!(sources.len(), frames.len());
+    let n = sources.len();
+    let mut mv = TierMove {
+        target,
+        base: 0,
+        sources: Vec::new(),
+        committed: Vec::new(),
+        release: Vec::new(),
+        free: Vec::new(),
+    };
+    let mut spare = Vec::new();
+    let reserved = mv.sources.try_reserve_exact(n).is_ok()
+        && mv.committed.try_reserve_exact(n).is_ok()
+        && mv.release.try_reserve_exact(2 * n).is_ok()
+        && mv.free.try_reserve_exact(n).is_ok()
+        && spare.try_reserve_exact(n).is_ok();
+    if !reserved {
+        free_frames(frames);
+        return Err(SwapError::InvalidBatch);
+    }
+    let run = {
+        let mut swap = SWAP.lock();
+        if swap.area_mut(target).is_some() {
+            for (&entry, &frame) in sources.iter().zip(frames) {
+                let Some(mut record) = swap.record(entry).filter(|record| {
+                    entry.swap_type != target && record.owners != 0 && record.frame().is_none()
+                }) else {
+                    spare.push(frame);
+                    continue;
+                };
+                // `swap_cache_alloc_folio`: the frame is the page's, locked and
+                // not up to date.
+                record.page = frame.raw() | SlotRecord::IN_USE | SlotRecord::READING;
+                swap.set_record(entry, record);
+                crate::page_flags::set_swap_entry(frame, Some(entry));
+                mv.sources.push((entry, frame));
+                mv.committed.push(false);
+            }
+        } else {
+            spare.extend_from_slice(frames);
+        }
+        let run = match swap.area_mut(target) {
+            None => Err(SwapError::SlotNotFound),
+            Some(_) if mv.sources.is_empty() => Ok(0),
+            Some(area) => area.slots.alloc_run(mv.sources.len()),
+        };
+        if run.is_err() {
+            // Nobody saw them held: the lock was not let go meanwhile.
+            for &(entry, frame) in &mv.sources {
+                if let Some(record) = swap.record(entry) {
+                    swap.forget_page(entry, record);
+                }
+                spare.push(frame);
+            }
+            mv.sources.clear();
+        }
+        run
+    };
+    free_frames(&spare);
+    mv.base = run?;
+    Ok(mv)
+}
+
+/// Read the pages of the sources of `mv` and write them to their slots in the
+/// target area: one request for each area read from, and one write.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn copy_tier_move(mv: &TierMove) -> Result<(), SwapError> {
+    if mv.sources.is_empty() {
+        return Ok(());
+    }
+    read_by_area(&mv.sources, false)?;
+    let slots: Vec<SwapSlot> = (0..mv.sources.len())
+        .map(|index| SwapSlot(mv.target_of(index).offset))
+        .collect();
+    let frames: Vec<PhysAddr> = mv.sources.iter().map(|&(_, frame)| frame).collect();
+    backend_of(mv.target)
+        .ok_or(SwapError::SlotNotFound)?
+        .write_batch(&slots, &frames)
+}
+
+/// The leaves of `pages` that name a source of `mv` name its slot in the target
+/// area from now on, if no other leaf names the source: it gives its owners to
+/// that slot, and the charge of its memory cgroup too. A source that another
+/// leaf names as well, one that fork copied or one that is on its way with
+/// mremap, stays where it is. `in_swap` says which pages the address space has
+/// in swap. No CPU caches a translation of a leaf that maps nothing, so nothing
+/// is flushed.
+///
+/// # Safety
+/// `root` is the live root of an address space whose region lock is held, and
+/// `in_swap` reads its region table.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) unsafe fn commit_tier_move(
+    root: PhysAddr,
+    pages: &[crate::VirtAddr],
+    in_swap: impl Fn(crate::VirtAddr) -> bool,
+    mv: &mut TierMove,
+) {
+    if mv.sources.is_empty() {
+        return;
+    }
+    // The source that the leaf of each page names, if any, and how many of
+    // these leaves name each source.
+    let mut named: Vec<Option<usize>> = Vec::new();
+    let mut leaves: Vec<u32> = Vec::new();
+    if named.try_reserve_exact(pages.len()).is_err()
+        || leaves.try_reserve_exact(mv.sources.len()).is_err()
+    {
+        return;
+    }
+    leaves.resize(mv.sources.len(), 0);
+    {
+        let _guard = crate::paging::pt_lock_for(root).lock();
+        for &page in pages {
+            let source = swap_entry_at(root, page)
+                .filter(|_| in_swap(page))
+                .and_then(|entry| {
+                    mv.sources
+                        .binary_search_by_key(&(entry.swap_type, entry.offset), |(source, _)| {
+                            (source.swap_type, source.offset)
+                        })
+                        .ok()
+                });
+            if let Some(index) = source {
+                leaves[index] += 1;
+            }
+            named.push(source);
+        }
+    }
+    {
+        let mut swap = SWAP.lock();
+        for (index, &(source, frame)) in mv.sources.iter().enumerate() {
+            let Some(mut record) = swap.record(source).filter(|record| {
+                record.frame() == Some(frame)
+                    && leaves[index] != 0
+                    && record.owners == leaves[index]
+            }) else {
+                continue;
+            };
+            let target = mv.target_of(index);
+            let Some(mut moved) = swap.record(target) else {
+                continue;
+            };
+            moved.owners = record.owners;
+            moved.memcg = record.memcg;
+            swap.set_record(target, moved);
+            record.owners = 0;
+            swap.set_record(source, record);
+            mv.committed[index] = true;
+        }
+    }
+    // The region lock kept every leaf as it was read above.
+    let _guard = crate::paging::pt_lock_for(root).lock();
+    for (&page, &source) in pages.iter().zip(&named) {
+        let Some(index) = source.filter(|&index| mv.committed[index]) else {
+            continue;
+        };
+        // SAFETY: forwarded; the leaf of a live table of `root`, under its lock.
+        let Some(leaf) = (unsafe { crate::paging::leaf_slot(root, page) }) else {
+            continue;
+        };
+        // SAFETY: an aligned u64 of a live table, under the root lock.
+        unsafe {
+            debug_assert_eq!(core::ptr::read_volatile(leaf), mv.sources[index].0.encode());
+            core::ptr::write_volatile(leaf, mv.target_of(index).encode());
+        }
+    }
+}
+
+/// End `mv`: each source leaves the swap cache with the frame that it was read
+/// into, and the faults that waited for it go on. A source that gave its leaves
+/// away is given up with what its area has of it, without its charge, which
+/// its slot in the target has now; so is a slot in the target that took no
+/// leaf. Returns how many slots moved.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn end_tier_move(mut mv: TierMove) -> usize {
+    let mut moved = 0;
+    {
+        let mut swap = SWAP.lock();
+        for (index, &(source, frame)) in mv.sources.iter().enumerate() {
+            if let Some(mut record) = swap
+                .record(source)
+                .filter(|record| record.frame() == Some(frame))
+            {
+                record.page &= !SlotRecord::READING;
+                swap.forget_page(source, record);
+                // Its last leaf went while it was held, or to the target.
+                if record.owners == 0 {
+                    if mv.committed[index] {
+                        mv.release.push(source);
+                    } else {
+                        mv.free.push(source);
+                    }
+                }
+            }
+            let target = mv.target_of(index);
+            if mv.committed[index] {
+                moved += 1;
+            } else {
+                mv.release.push(target);
+            }
+        }
+        if let Some(area) = swap.area_mut(mv.target) {
+            area.pages_moved_in += moved as u64;
+        }
+    }
+    for &(source, _) in &mv.sources {
+        crate::address_space::notify_swap_read(source);
+    }
+    release_slots(&mut mv.release, false);
+    free_slots(&mut mv.free);
+    for &(_, frame) in &mv.sources {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(frame));
+    }
+    moved
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn free_frames(frames: &[PhysAddr]) {
+    for &frame in frames {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(frame));
+    }
+}
+
 /// Give area `ty` another backend and keep its slots, for a test whose backend
 /// failed and that wants the pages it kept written now.
 #[cfg(feature = "kernel-test")]
@@ -1911,13 +2222,13 @@ pub struct SwapBatchReport {
     pub error: Option<SwapError>,
 }
 
-// ── Folios ─────────────────────────────────────────────────────────
+// ── Folios and moves between tiers ─────────────────────────────────
 
 /// A folio of swap: the order-aligned run of `2^order` pages at `base` in the
 /// address space whose page tables `pml4_phys` roots (the PML4 on x86_64, the
-/// TTBR0 table on aarch64). It goes to swap or comes back as one unit, in
-/// requests of up to the batch knob's pages. A fault still brings back the page
-/// it is for, and the pages that its read-ahead reads.
+/// TTBR0 table on aarch64). It goes to swap, comes back, or moves to another
+/// area as one unit, in requests of up to the batch knob's pages. A fault still
+/// brings back the page it is for, and the pages that its read-ahead reads.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SwapFolio {
@@ -1962,6 +2273,14 @@ impl SwapFolio {
     }
 }
 
+/// A page in swap named for a move to another area ([`move_swap_batch`]).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SwapMoveRequest {
+    pub pml4_phys: PhysAddr,
+    pub virt: crate::VirtAddr,
+}
+
 /// The address space whose page tables `root` roots, as the reverse map finds
 /// it.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1994,6 +2313,50 @@ pub fn swap_in_folio(folio: SwapFolio, access: crate::PageAccess) -> Result<usiz
     let space = space_of(folio.pml4_phys)?;
     // SAFETY: as in `swap_out_folio`.
     unsafe { space.swap_in_folio(folio, access) }
+}
+
+/// Move the pages of `requests`, of one address space, that are in swap to area
+/// `target_type`, without bringing them back: one read for each area that they
+/// are in, one write to a run of slots there, and their leaves name the new
+/// slots. A page whose slot is in the swap cache, or is named by a leaf that is
+/// not one of these, stays. Returns how many slots moved.
+///
+/// This is NARF's own. Linux keeps the swap entry of a slot and moves what is
+/// behind it (zswap and zram writeback), or brings every page back (swapoff).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn move_swap_batch(requests: &[SwapMoveRequest], target_type: u8) -> Result<usize, SwapError> {
+    let Some(first) = requests.first() else {
+        return Ok(0);
+    };
+    if requests
+        .iter()
+        .any(|request| request.pml4_phys != first.pml4_phys)
+    {
+        return Err(SwapError::InvalidBatch);
+    }
+    let mut pages = Vec::new();
+    pages
+        .try_reserve_exact(requests.len())
+        .map_err(|_| SwapError::InvalidBatch)?;
+    pages.extend(requests.iter().map(|request| request.virt));
+    let space = space_of(first.pml4_phys)?;
+    // SAFETY: as in `swap_out_folio`.
+    unsafe { space.move_swap_pages(&pages, target_type) }
+}
+
+/// [`move_swap_batch`] for the pages of `folio`, in requests of up to the batch
+/// knob's pages.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn move_swap_folio(folio: SwapFolio, target_type: u8) -> SwapBatchReport {
+    match space_of(folio.pml4_phys) {
+        // SAFETY: as in `swap_out_folio`.
+        Ok(space) => unsafe { space.move_swap_folio(folio, target_type) },
+        Err(error) => SwapBatchReport {
+            planned_pages: folio.pages(),
+            error: Some(error),
+            ..SwapBatchReport::default()
+        },
+    }
 }
 
 // ── Swap entries in the page tables ────────────────────────────────
