@@ -21,7 +21,7 @@ use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{ina226, lm75, HwmonDevice};
+use crate::{ina226, lm75, sht3x, HwmonDevice};
 
 /// One modelled chip: 16-bit big-endian registers plus byte
 /// registers (the LM75 CONF byte).
@@ -30,6 +30,9 @@ struct Chip {
     addr: u8,
     words: [u16; 256],
     bytes: [u8; 256],
+    /// SHT3x measurement reply for raw-I2C transfers, if this chip
+    /// is one.
+    sht_reply: Option<[u8; 6]>,
 }
 
 /// An SMBus host carrying chip models. Word transfers carry the
@@ -71,8 +74,22 @@ impl ChipBus {
 
 #[async_trait]
 impl I2cBus for ChipBus {
-    async fn transfer(&self, _addr: u8, _ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
-        Err(I2cError::Unsupported)
+    async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
+        if self.nack.load(Ordering::SeqCst) {
+            return Err(I2cError::Nack);
+        }
+        let chips = self.chips.lock();
+        let chip = chips
+            .iter()
+            .find(|c| c.addr == addr)
+            .ok_or(I2cError::Nack)?;
+        let reply = chip.sht_reply.ok_or(I2cError::Unsupported)?;
+        for op in ops.iter_mut() {
+            if let I2cOp::Read(buf) = op {
+                buf.copy_from_slice(&reply[..buf.len().min(6)]);
+            }
+        }
+        Ok(())
     }
 
     fn name(&self) -> &str {
@@ -80,7 +97,7 @@ impl I2cBus for ChipBus {
     }
 
     fn functionality(&self) -> I2cFunc {
-        I2cFunc::SMBUS_BYTE_DATA | I2cFunc::SMBUS_WORD_DATA
+        I2cFunc::I2C | I2cFunc::SMBUS_BYTE_DATA | I2cFunc::SMBUS_WORD_DATA
     }
 
     async fn smbus_xfer(&self, addr: u8, op: SmbusOp<'_>) -> Result<(), I2cError> {
@@ -128,6 +145,7 @@ fn lm75_chip(addr: u8) -> Chip {
         addr,
         words: [0; 256],
         bytes: [0; 256],
+        sht_reply: None,
     };
     chip.words[usize::from(lm75::REG_TEMP)] = 0x1900; // 25.0 °C
     chip.words[usize::from(lm75::REG_MAX)] = 0x5000; // 80.0 °C Tos
@@ -191,6 +209,7 @@ fn ina226_chip(addr: u8) -> Chip {
         addr,
         words: [0; 256],
         bytes: [0; 256],
+        sht_reply: None,
     };
     chip.words[usize::from(ina226::REG_MANUFACTURER_ID)] = ina226::MANUFACTURER_ID;
     chip.words[usize::from(ina226::REG_DIE_ID)] = ina226::DIE_ID;
@@ -281,3 +300,42 @@ kernel_test_in!(
     "drivers/hwmon/ina226",
     smoke_ina226_calibrated_current_power
 );
+
+fn smoke_sht3x_bind_and_sysfs() -> TestResult {
+    teardown();
+    // 25.0 C / 40 %RH (raw 0x6666 both words), plus an impostor
+    // whose humidity CRC is wrong: it must not bind.
+    let mut good = lm75_chip(0x44);
+    let mut reply = [0x66, 0x66, 0, 0x66, 0x66, 0];
+    reply[2] = sht3x::crc8(&reply[0..2]);
+    reply[5] = sht3x::crc8(&reply[3..5]);
+    good.sht_reply = Some(reply);
+    let mut bad = lm75_chip(0x45);
+    reply[5] ^= 1;
+    bad.sht_reply = Some(reply);
+    let bus = ChipBus::new(alloc::vec![good, bad]);
+    client_on(&bus, 0x44, "sht31");
+    client_on(&bus, 0x45, "sht31");
+    let bound = sht3x::bind_clients();
+    crate::sysfs_bridge::populate_hwmon_class();
+    let result = (|| {
+        if bound != 1 {
+            return Err("exactly the CRC-valid sht31 must bind");
+        }
+        let k = hwmon0().ok_or("sht31 did not publish as hwmon0")?;
+        if k.attr_show("name").as_deref() != Some("sht31\n")
+            || k.attr_show("temp1_input").as_deref() != Some("25000\n")
+            || k.attr_show("humidity1_input").as_deref() != Some("40000\n")
+            || k.attr_show("temp1_label").is_some()
+        {
+            return Err("sht3x sysfs attributes differ from Linux sht3x.c");
+        }
+        Ok(())
+    })();
+    teardown();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/hwmon/sht3x", smoke_sht3x_bind_and_sysfs);
