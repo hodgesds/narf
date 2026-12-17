@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): include/crypto/hash.h, include/crypto/sig.h,
 // include/crypto/akcipher.h, crypto/ecdsa.c, crypto/ecdsa-p1363.c,
-// crypto/ecdsa-x962.c, crypto/rsassa-pkcs1.c, crypto/rsa.c, crypto/hkdf.c.
+// crypto/ecdsa-x962.c, crypto/rsassa-pkcs1.c, crypto/rsa.c, crypto/mldsa.c,
+// crypto/hkdf.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! The TLS client's hashing and signature checks on the crypto API.
@@ -24,8 +25,11 @@
 //!   akcipher and checks the EMSA-PSS encoding here (MGF1 and the
 //!   hashes on the API too). RSA keys are DER `RSAPublicKey`, and the
 //!   API takes the modulus sizes Linux's `rsa` does (512 … 4096 bits);
-//!   another size is [`SigError::Unsupported`]. A name the API cannot
-//!   find fails closed the same way. A new scheme is one more
+//!   another size is [`SigError::Unsupported`]. Pure ML-DSA (FIPS 204,
+//!   empty context) is the API's `mldsa44` / `mldsa65` / `mldsa87`
+//!   (Linux's names) over the whole message, for RFC 9881 certificates
+//!   and the draft-ietf-tls-mldsa SignatureSchemes. A name the API
+//!   cannot find fails closed the same way. A new scheme is one more
 //!   [`SigAlgorithm`] arm and, for TLS, one more [`TLS_SCHEMES`] row.
 //!
 //! Every request runs to completion where it is made (`*_sync`): the
@@ -36,12 +40,14 @@
 use alloc::vec::Vec;
 
 use narf_crypto::api::{alloc_akcipher, alloc_hash, alloc_sig, run_sync, CryptoError};
+use narf_crypto::mldsa::ParamSet;
 use zeroize::Zeroizing;
 
 use crate::tls::{
     SIG_ECDSA_SECP256R1_SHA256, SIG_ECDSA_SECP384R1_SHA384, SIG_ECDSA_SECP521R1_SHA512,
-    SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512,
-    SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512,
+    SIG_ED25519, SIG_MLDSA44, SIG_MLDSA65, SIG_MLDSA87, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384,
+    SIG_RSA_PKCS1_SHA512, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384,
+    SIG_RSA_PSS_RSAE_SHA512,
 };
 
 /// A secret of the key schedule (zeroed on drop).
@@ -216,6 +222,9 @@ pub enum PubKey<'a> {
     Ec { curve: Curve, point: &'a [u8] },
     /// An Ed25519 public key.
     Ed25519(&'a [u8]),
+    /// An ML-DSA public key (FIPS 204 `pkEncode`) of parameter set
+    /// `set`.
+    MlDsa { set: ParamSet, key: &'a [u8] },
 }
 
 /// How a signature is made.
@@ -230,6 +239,10 @@ pub enum SigAlgorithm {
     /// RSASSA-PSS with `hash`, MGF1 over the same hash, and `salt_len`
     /// (RFC 8017 §8.1).
     RsaPss { hash: SigHash, salt_len: usize },
+    /// Pure ML-DSA (FIPS 204 Algorithm 3) of the parameter set, over the
+    /// whole message with an empty context (RFC 9881 §3,
+    /// draft-ietf-tls-mldsa).
+    MlDsa(ParamSet),
 }
 
 /// Why a signature was not accepted.
@@ -304,6 +317,9 @@ pub const TLS_SCHEMES: &[(u16, SigAlgorithm, Option<Curve>)] = &[
         SigAlgorithm::RsaPkcs1(SigHash::Sha512),
         None,
     ),
+    (SIG_MLDSA44, SigAlgorithm::MlDsa(ParamSet::MlDsa44), None),
+    (SIG_MLDSA65, SigAlgorithm::MlDsa(ParamSet::MlDsa65), None),
+    (SIG_MLDSA87, SigAlgorithm::MlDsa(ParamSet::MlDsa87), None),
 ];
 
 /// The algorithm of TLS SignatureScheme `scheme`, if it is one this
@@ -314,6 +330,8 @@ pub fn tls_scheme(scheme: u16, key: &PubKey) -> Option<SigAlgorithm> {
         (SigAlgorithm::Ed25519, PubKey::Ed25519(_)) => true,
         (SigAlgorithm::Ecdsa(_), PubKey::Ec { curve: c, .. }) => curve == Some(*c),
         (SigAlgorithm::RsaPkcs1(_) | SigAlgorithm::RsaPss { .. }, PubKey::Rsa(_)) => true,
+        // draft-ietf-tls-mldsa: the scheme names the key's parameter set.
+        (SigAlgorithm::MlDsa(ps), PubKey::MlDsa { set, .. }) => ps == *set,
         _ => false,
     };
     fits.then_some(alg)
@@ -400,6 +418,19 @@ pub fn verify(alg: SigAlgorithm, key: &PubKey, msg: &[u8], sig: &[u8]) -> Result
         }
         (SigAlgorithm::RsaPss { hash, salt_len }, PubKey::Rsa(der)) => {
             rsa_pss_verify(hash, der, msg, sig, salt_len)
+        }
+        (SigAlgorithm::MlDsa(ps), PubKey::MlDsa { set, key }) => {
+            if ps != set || key.len() != ps.public_key_len() {
+                return Err(SigError::Unsupported);
+            }
+            let mut tfm = alloc_sig(ps.linux_name()).map_err(|_| SigError::Unsupported)?;
+            if sig.len() != ps.signature_len() {
+                return Err(SigError::Malformed);
+            }
+            tfm.set_pub_key(key);
+            // `verify` is the empty context: pure ML-DSA as RFC 9881
+            // and the TLS draft specify.
+            tfm.verify_sync(msg, sig).map_err(|_| SigError::Invalid)
         }
         _ => Err(SigError::Unsupported),
     }

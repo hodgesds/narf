@@ -18,8 +18,9 @@
 //! `hmac(sha384)` and the transcript hash `sha256` / `sha384`
 //! ([`crate::tls_crypto`]); signatures go through `alloc_sig`
 //! (`ed25519`, `ecdsa-nist-p256` / `-p384` / `-p521`,
-//! `pkcs1(rsa,sha256|sha384|sha512)`; RSASSA-PSS, which Linux has no
-//! algorithm for, on the API's `rsa` akcipher). Whichever
+//! `pkcs1(rsa,sha256|sha384|sha512)`, `mldsa44` / `mldsa65` /
+//! `mldsa87`; RSASSA-PSS, which Linux has no algorithm for, on the
+//! API's `rsa` akcipher). Whichever
 //! implementation the API selects runs, CPU instructions or an offload
 //! engine (any implementation, as Linux's software TLS path takes),
 //! each request run to completion in place: the client runs in task
@@ -29,7 +30,10 @@
 //! still completes in one round trip, and a HelloRetryRequest may
 //! select either. The hybrid is the crypto API's `x25519-mlkem768` KEM
 //! and is not offered when that is not registered. The signature
-//! schemes offered are `rsa_pkcs1_sha256`, `ecdsa_secp256r1_sha256`,
+//! schemes offered are `mldsa44`, `mldsa65`, `mldsa87`
+//! (draft-ietf-tls-mldsa: pure ML-DSA, empty context, with an RFC 9881
+//! certificate of the same parameter set), `rsa_pkcs1_sha256`,
+//! `ecdsa_secp256r1_sha256`,
 //! `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512`,
 //! `rsa_pss_rsae_sha256` / `_sha384` / `_sha512`, `ed25519` and
 //! `rsa_pkcs1_sha384` / `_sha512` (every row of
@@ -57,6 +61,8 @@
 //! - draft-ietf-tls-ecdhe-mlkem-05 §4 — X25519MLKEM768 share and
 //!   shared-secret layout (ML-KEM part first).
 //!   <https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/05/>
+//! - draft-ietf-tls-mldsa — the ML-DSA SignatureSchemes (0x0904–0x0906).
+//! - RFC 9881 — ML-DSA in X.509 certificates.
 //!
 //! Remainders (not implemented, fail closed where a peer offers them):
 //! - PSK / session resumption / 0-RTT / early data: the client offers
@@ -86,14 +92,15 @@ use crate::tls::{
     HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
     HS_KEY_UPDATE, HS_MESSAGE_HASH, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, MAX_PLAINTEXT_LEN,
     SIG_ECDSA_SECP256R1_SHA256, SIG_ECDSA_SECP384R1_SHA384, SIG_ECDSA_SECP521R1_SHA512,
-    SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512,
-    SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, TLS_VERSION_TLS_1_0,
-    TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
+    SIG_ED25519, SIG_MLDSA44, SIG_MLDSA65, SIG_MLDSA87, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384,
+    SIG_RSA_PKCS1_SHA512, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384,
+    SIG_RSA_PSS_RSAE_SHA512, TLS_VERSION_TLS_1_0, TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
 };
 use crate::tls_crypto::{self as tc, Curve, PubKey, Secret, SigError, SuiteHash};
 use crate::tls_x25519::{x25519, x25519_public};
 use crate::tls_x509::{parse_certificate, Certificate, RootStore, Spki, X509Error};
 use narf_crypto::api::{alloc_kem, KemTfm};
+use narf_crypto::mldsa::ParamSet;
 use zeroize::Zeroizing;
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
@@ -420,11 +427,16 @@ impl<'a> ClientConfig<'a> {
 }
 
 /// The signature schemes a default [`ClientConfig`] offers, in
-/// preference order: every row of [`crate::tls_crypto::TLS_SCHEMES`].
+/// preference order: every row of [`crate::tls_crypto::TLS_SCHEMES`],
+/// the post-quantum ML-DSA schemes first (as X25519MLKEM768 leads the
+/// groups).
 /// The crypto API registers a generic implementation of each, so the
 /// list is not trimmed at run time; a scheme whose implementation is
 /// missing (failed its self-test) fails closed when a server uses it.
 pub const DEFAULT_SIG_ALGS: &[u16] = &[
+    SIG_MLDSA44,
+    SIG_MLDSA65,
+    SIG_MLDSA87,
     SIG_RSA_PKCS1_SHA256,
     SIG_ECDSA_SECP256R1_SHA256,
     SIG_ECDSA_SECP384R1_SHA384,
@@ -903,6 +915,10 @@ enum LeafKey {
     Ed25519 {
         point: [u8; 32],
     },
+    MlDsa {
+        set: ParamSet,
+        key: Vec<u8>,
+    },
 }
 
 impl LeafKey {
@@ -914,6 +930,7 @@ impl LeafKey {
                 point,
             },
             LeafKey::Ed25519 { point } => PubKey::Ed25519(point),
+            LeafKey::MlDsa { set, key } => PubKey::MlDsa { set: *set, key },
         }
     }
 }
@@ -1899,6 +1916,10 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Certificate<'_>>, LeafK
             p.copy_from_slice(point);
             LeafKey::Ed25519 { point: p }
         }
+        Spki::MlDsa { set, key } => LeafKey::MlDsa {
+            set: *set,
+            key: key.to_vec(),
+        },
     };
     Ok((chain, leaf))
 }

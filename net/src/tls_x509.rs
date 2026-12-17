@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): crypto/asymmetric_keys/x509_cert_parser.c,
-// crypto/asymmetric_keys/public_key.c, include/linux/oid_registry.h.
+// crypto/asymmetric_keys/public_key.c, include/linux/oid_registry.h,
+// crypto/mldsa.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! X.509 certificate parsing and chain verification (RFC 5280).
@@ -31,6 +32,12 @@
 //!   P-256, P-384 or P-521 (RFC 5480), via the API's `ecdsa-nist-p256` /
 //!   `-p384` / `-p521`.
 //! - Ed25519, via the API's `ed25519`.
+//! - ML-DSA-44/65/87 (RFC 9881: `id-ml-dsa-44/65/87`,
+//!   2.16.840.1.101.3.4.3.17/18/19, parameters absent), keys and
+//!   signatures, pure ML-DSA over the tbsCertificate with an empty
+//!   context, via the API's `mldsa44` / `mldsa65` / `mldsa87` — what
+//!   Linux `x509_cert_parser.c` accepts. Parameters present (even NULL)
+//!   or a key of the wrong length are malformed.
 //!
 //! Deliberately NOT supported: DSA, MD5/SHA-1, SHA-224, SHA-3. A
 //! server chain using them is rejected, not silently accepted.
@@ -44,9 +51,12 @@
 //! - RFC 6125 §6.4 — hostname matching (single-label wildcard).
 //! - RFC 4055 §3.1, §5 — RSASSA-PSS parameters, RSA signature OIDs.
 //! - RFC 5480, RFC 5758 §3.2 — EC keys and ECDSA signature OIDs.
+//! - RFC 9881 §2–§4 — ML-DSA algorithm identifiers, keys, signatures.
 //! - RFC 8446 §4.4.2 — the TLS Certificate message and its chain.
 
 use alloc::vec::Vec;
+
+use narf_crypto::mldsa::ParamSet;
 
 use crate::tls_crypto::SigHash;
 
@@ -147,6 +157,14 @@ pub enum Spki<'a> {
         /// Public key.
         point: &'a [u8],
     },
+    /// ML-DSA (RFC 9881): the FIPS 204 public key of `set` (1312 /
+    /// 1952 / 2592 bytes).
+    MlDsa {
+        /// The parameter set the key's OID names.
+        set: ParamSet,
+        /// The public key (`pkEncode`).
+        key: &'a [u8],
+    },
 }
 
 /// Signature algorithms this module verifies.
@@ -169,6 +187,9 @@ pub enum SigAlg {
     Ecdsa(SigHash),
     /// Ed25519 (1.3.101.112).
     Ed25519,
+    /// `id-ml-dsa-44` / `-65` / `-87` (2.16.840.1.101.3.4.3.17 / .18 /
+    /// .19): pure ML-DSA of that parameter set.
+    MlDsa(ParamSet),
     /// Anything else — rejected, never verified.
     Unsupported,
 }
@@ -292,9 +313,22 @@ const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_SECP521R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
+const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
+const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+const OID_ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+
+/// The ML-DSA parameter set an `id-ml-dsa-*` OID names.
+fn mldsa_set(oid: &[u8]) -> Option<ParamSet> {
+    match oid {
+        OID_ML_DSA_44 => Some(ParamSet::MlDsa44),
+        OID_ML_DSA_65 => Some(ParamSet::MlDsa65),
+        OID_ML_DSA_87 => Some(ParamSet::MlDsa87),
+        _ => None,
+    }
+}
 
 /// The parameters of an AlgorithmIdentifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,7 +579,15 @@ fn parse_spki(content: &[u8]) -> Result<Spki<'_>, X509Error> {
             }
             Ok(Spki::Ed25519 { point: key })
         }
-        _ => Err(X509Error::UnsupportedAlgorithm),
+        _ => match mldsa_set(oid) {
+            // RFC 9881 §4: parameters absent; the BIT STRING holds the
+            // raw public key, whose length the set fixes.
+            Some(set) if params == Params::Absent && key.len() == set.public_key_len() => {
+                Ok(Spki::MlDsa { set, key })
+            }
+            Some(_) => Err(X509Error::Malformed),
+            None => Err(X509Error::UnsupportedAlgorithm),
+        },
     }
 }
 
@@ -668,7 +710,12 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate<'_>, X509Error> {
         OID_ECDSA_WITH_SHA384 => SigAlg::Ecdsa(SigHash::Sha384),
         OID_ECDSA_WITH_SHA512 => SigAlg::Ecdsa(SigHash::Sha512),
         OID_ED25519 => SigAlg::Ed25519,
-        _ => SigAlg::Unsupported,
+        // RFC 9881 §3: parameters MUST be absent.
+        _ => match mldsa_set(sig_oid) {
+            Some(_) if sig_params != Params::Absent => return Err(X509Error::Malformed),
+            Some(set) => SigAlg::MlDsa(set),
+            None => SigAlg::Unsupported,
+        },
     };
     let issuer_start = t.pos;
     let _ = t.read_tlv()?; // issuer Name
@@ -700,8 +747,11 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate<'_>, X509Error> {
     // Outer signatureAlgorithm must match the one inside tbs (RFC 5280
     // §4.1.1.2); a mismatch means the cert is malformed.
     let outer_alg = c.expect_sequence()?;
-    let (outer_oid, _) = parse_alg_id(outer_alg.buf)?;
+    let (outer_oid, outer_params) = parse_alg_id(outer_alg.buf)?;
     if outer_oid != sig_oid {
+        return Err(X509Error::Malformed);
+    }
+    if matches!(signature_alg, SigAlg::MlDsa(_)) && outer_params != Params::Absent {
         return Err(X509Error::Malformed);
     }
     let sig_bits = c.expect(TAG_BIT_STRING)?;
@@ -741,6 +791,7 @@ pub fn verify_cert_signature(issuer: &Certificate, subject: &Certificate) -> boo
         SigAlg::RsaPss { hash, salt_len } => SigAlgorithm::RsaPss { hash, salt_len },
         SigAlg::Ecdsa(hash) => SigAlgorithm::Ecdsa(hash),
         SigAlg::Ed25519 => SigAlgorithm::Ed25519,
+        SigAlg::MlDsa(set) => SigAlgorithm::MlDsa(set),
         SigAlg::Unsupported => return false,
     };
     verify(alg, &issuer.spki.key(), subject.tbs, subject.signature).is_ok()
@@ -765,6 +816,7 @@ impl Spki<'_> {
                 point,
             },
             Spki::Ed25519 { point } => PubKey::Ed25519(point),
+            Spki::MlDsa { set, key } => PubKey::MlDsa { set, key },
         }
     }
 }

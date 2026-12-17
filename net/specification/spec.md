@@ -3481,7 +3481,11 @@ its Ethernet driver brings up a link. References (public-only):
   **RFC 7748** — §5.2 X25519 (Montgomery ladder, all-zero shared
   secret rejected). **draft-ietf-tls-ecdhe-mlkem-05** — §4
   X25519MLKEM768 (group 0x11ec): shares and shared secret ML-KEM-768
-  part first.
+  part first. **draft-ietf-tls-mldsa** — SignatureSchemes mldsa44 /
+  mldsa65 / mldsa87 (0x0904–0x0906): pure ML-DSA, empty context, key
+  of the scheme's parameter set. **RFC 9881** — ML-DSA in X.509
+  (`id-ml-dsa-44/65/87` = 2.16.840.1.101.3.4.3.17/18/19, parameters
+  absent, raw key / signature in the BIT STRINGs).
 - Surfaced: `TlsClient::connect` / `send_app_data` /
   `recv_app_data` / `close` / `negotiated_cipher` over a
   `Transport` trait (`SliceTransport` for fixtures, `TcpTransport`
@@ -3503,7 +3507,9 @@ its Ethernet driver brings up a link. References (public-only):
   signatures through `tls_crypto::verify` (`SigAlgorithm` over
   `SigHash` SHA-256/384/512; `PubKey::Rsa` is a DER `RSAPublicKey`):
   `alloc_sig` `ed25519`, `ecdsa-nist-p256|p384|p521`,
-  `pkcs1(rsa,sha256|sha384|sha512)`; RSASSA-PSS (no Linux algorithm)
+  `pkcs1(rsa,sha256|sha384|sha512)`, `mldsa44|mldsa65|mldsa87`
+  (`SigAlgorithm::MlDsa(ParamSet)` / `PubKey::MlDsa { set, key }`, the
+  scheme's set must be the key's); RSASSA-PSS (no Linux algorithm)
   is RSAVP1 on `alloc_akcipher("rsa")` with EMSA-PSS-VERIFY and MGF1
   in `tls_crypto` over the API's hashes. RSA moduli are the sizes the
   API's `rsa` takes (Linux `rsa_check_key_length`: 512–4096 bits);
@@ -3515,16 +3521,19 @@ its Ethernet driver brings up a link. References (public-only):
   ClientHello carries a share for both, so a server without the hybrid
   completes in one round trip; a HelloRetryRequest may select either
   offered group that has no share yet, and the ServerHello must then
-  answer that group. Signature schemes offered: rsa_pkcs1_sha256,
-  ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+  answer that group. Signature schemes offered: mldsa44, mldsa65,
+  mldsa87, rsa_pkcs1_sha256, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
   ecdsa_secp521r1_sha512, rsa_pss_rsae_sha256/384/512, ed25519,
   rsa_pkcs1_sha384/512. X.509 (`tls_x509`): `Spki::Rsa { n, e, der }`,
   `EcP256` / `EcP384` / `EcP521`, `Ed25519`; `SigAlg::RsaPkcs1(hash)`
   (sha256/384/512WithRSAEncryption), `SigAlg::RsaPss { hash, salt_len
   }` (RFC 4055 parameters read: SHA-256/384/512 with MGF1 over the same
   hash, trailer 1; absent / SHA-1 defaults unsupported),
-  `SigAlg::Ecdsa(hash)` (ecdsa-with-SHA256/384/512), `SigAlg::Ed25519`;
-  an AlgorithmIdentifier with trailing elements is malformed. Cert validity uses
+  `SigAlg::Ecdsa(hash)` (ecdsa-with-SHA256/384/512), `SigAlg::Ed25519`,
+  `SigAlg::MlDsa(ParamSet)` and `Spki::MlDsa { set, key }` (RFC 9881;
+  parameters present — even NULL — in the key or either signature
+  algorithm, or a key of the wrong length, are malformed); an
+  AlgorithmIdentifier with trailing elements is malformed. Cert validity uses
   an injected `now_unix`; the caller owns clock accuracy (no SNTP/NTP
   client in tree).
 
