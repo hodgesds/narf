@@ -87,8 +87,9 @@ pub struct LinkSummary {
     /// Bitmask of SSP virtual bus ids with an NHLT endpoint
     /// (Linux `intel_nhlt_ssp_endpoint_mask` shape).
     pub ssp_mask: u32,
-    /// SoundWire link mask from the ACPI `SNDW` scan; 0 until
-    /// that scan exists (#869 remainder), which is also Linux's
+    /// SoundWire link mask from the ACPI `SNDW` scan
+    /// ([`sdw_link_mask`]); 0 when no `SNDW` controller or no
+    /// usable link property is present, which is also Linux's
     /// answer when `CONFIG_SND_SOC_SOF_INTEL_SOUNDWIRE` is off.
     pub sdw_link_mask: u32,
 }
@@ -113,6 +114,47 @@ impl LinkSummary {
             }
         }
         summary
+    }
+}
+
+/// Max Intel SoundWire links (`SDW_INTEL_MAX_LINKS`, Linux
+/// `include/linux/soundwire/sdw_intel.h`: 4 on older platforms,
+/// 5 on newer ones).
+pub const SDW_MAX_LINKS: u32 = 5;
+
+/// `_ADR` link-type field of the SoundWire controller device
+/// (`SDW_LINK_TYPE`, Linux `sound/hda/core/intel-sdw-acpi.c`):
+/// the `SNDW` device under `HDAS` carries `_ADR` `0x40000000`,
+/// bits 31..28 naming the link type, which is how the scan
+/// tells it from HDAS's other children.
+pub fn is_sdw_controller_adr(adr: u64) -> bool {
+    (adr >> 28) & 0xF == 4
+}
+
+/// Link mask from the `SNDW` device's `_DSD` properties (Linux
+/// `sdw_intel_scan_controller`): `mipi-sdw-manager-list` is the
+/// mask itself (DisCo for SoundWire 2.0); without it,
+/// `mipi-sdw-master-count` N means links `0..N` exist
+/// (`GENMASK(N - 1, 0)`). A count of 0 or over
+/// [`SDW_MAX_LINKS`] — by popcount for the list form — is a
+/// firmware error and yields no links, never a wrapped mask.
+/// The per-link `mipi-sdw-link-N-subproperties` quirk gate
+/// (`intel-quirk-mask` BUS_DISABLE) is not applied: those are
+/// `_DSD` hierarchical data nodes, which the ACPI property
+/// layer does not parse yet, so this mask is the
+/// controller-advertised set selection needs; the transport
+/// slice (#4130 item 4) owns the quirk gate.
+pub fn sdw_link_mask(manager_list: Option<u32>, master_count: Option<u32>) -> u32 {
+    if let Some(list) = manager_list {
+        let count = list.count_ones();
+        if count == 0 || count > SDW_MAX_LINKS {
+            return 0;
+        }
+        return list;
+    }
+    match master_count {
+        Some(count) if (1..=SDW_MAX_LINKS).contains(&count) => (1u32 << count) - 1,
+        _ => 0,
     }
 }
 
@@ -630,6 +672,24 @@ mod tests {
         assert_eq!(s.ssp_mask, 0b100);
         let empty = LinkSummary::from_endpoints(&[]);
         assert!(empty.nhlt_known && !empty.dmic && empty.ssp_mask == 0);
+    }
+
+    #[test]
+    fn sdw_mask_from_acpi_properties() {
+        // Manager-list is the mask; master-count is GENMASK.
+        assert_eq!(sdw_link_mask(Some(0b101), Some(4)), 0b101);
+        assert_eq!(sdw_link_mask(None, Some(1)), 0b1);
+        assert_eq!(sdw_link_mask(None, Some(4)), 0b1111);
+        assert_eq!(sdw_link_mask(None, Some(5)), 0b11111);
+        // Firmware errors yield no links, never a wrapped mask.
+        assert_eq!(sdw_link_mask(Some(0), None), 0);
+        assert_eq!(sdw_link_mask(Some(0b111111), None), 0);
+        assert_eq!(sdw_link_mask(None, Some(0)), 0);
+        assert_eq!(sdw_link_mask(None, Some(6)), 0);
+        assert_eq!(sdw_link_mask(None, None), 0);
+        assert!(is_sdw_controller_adr(0x4000_0000));
+        assert!(!is_sdw_controller_adr(0x0000_0000));
+        assert!(!is_sdw_controller_adr(0x3000_0000));
     }
 
     #[test]
