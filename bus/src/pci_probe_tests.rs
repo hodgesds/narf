@@ -137,6 +137,62 @@ kernel_test_in!(
     pci_park_inherited_mastering_only_clears_bme
 );
 
+fn pci_park_inherited_interrupts_disables_msi_and_msix() -> TestResult {
+    let cfg = FakeWindow::new(4096);
+    // SAFETY: the owned page outlives this scoped ECAM registration.
+    let _mapping = unsafe {
+        crate::ecam::__test_windows(&[(narf_memory::PhysAddr::new(cfg.phys), cfg.ptr, 4096)])
+    };
+    let device = fake_pcie(0x7f32, 5, 0x8086, 0x15f3, 0x020000, cfg.phys);
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    // Linux left decode+mastering on, CAP_LIST set, MSI enabled
+    // (64-bit, per-vector mask, MME=2) and MSI-X enabled unmasked
+    // with 8 table entries.
+    cfg.write32(0x04, 0x0010_0007);
+    cfg.write32(0x34, 0x80);
+    cfg.write32(0x80, 0x01ab_a005); // MSI cap -> next 0xa0, control 0x01ab
+    cfg.write32(0xa0, 0x8007_0011); // MSI-X cap, control 0x8007
+    if pci::park_inherited_interrupts(&cap, &device) != Ok(true)
+        || cfg.read32(0x80) != 0x01aa_a005
+        || cfg.read32(0xa0) != 0x4007_0011
+        || cfg.read32(0x04) != 0x0010_0007
+        || pci::parked_msi_control(0x01ab) != 0x01aa
+        || pci::parked_msix_control(0x8007) != 0x4007
+    {
+        return TestResult::Fail("inherited MSI/MSI-X park touched caps, size, or command");
+    }
+    // Already parked: no write, reported as such.
+    if pci::park_inherited_interrupts(&cap, &device) != Ok(false)
+        || cfg.read32(0x80) != 0x01aa_a005
+        || cfg.read32(0xa0) != 0x4007_0011
+    {
+        return TestResult::Fail("already-parked interrupts were rewritten or misreported");
+    }
+    // Probe re-parks a function a previous driver left enabled, and
+    // parks mastering/decode + INTx with it.
+    cfg.write32(0x80, 0x01ab_a005);
+    cfg.write32(0xa0, 0x8007_0011);
+    if pci::prepare_memory_probe(&cap, &device) != Ok(None)
+        || cfg.read32(0x80) != 0x01aa_a005
+        || cfg.read32(0xa0) != 0x4007_0011
+        || cfg.read16(0x04) != 0x0401
+    {
+        return TestResult::Fail("probe did not park inherited MSI/MSI-X with mastering");
+    }
+    // Absent function: refused, never written.
+    cfg.write32(0x04, u32::MAX);
+    if pci::park_inherited_interrupts(&cap, &device) != Err(PciError::NotReady)
+        || cfg.read32(0x04) != u32::MAX
+    {
+        return TestResult::Fail("absent function was accepted or written by interrupt park");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/pci-probe",
+    pci_park_inherited_interrupts_disables_msi_and_msix
+);
+
 fn bridge_fixture(
     cfg: &FakeWindow,
     segment: u16,

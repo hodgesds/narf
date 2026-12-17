@@ -256,11 +256,18 @@ a completion fence for previously published DMA.
 `pci::park_inherited_mastering(write_cap, device) -> Result<bool,
 PciError>` clears only `BUS_MASTER` (decode/INTx untouched, readback
 verified, absent function `NotReady` unwritten) and reports whether
-mastering was parked. First bus `init` runs it over every enumerated
-PCI function before ROM sizing/PM init, so a previous kernel's
-leftover mastering (kexec handoff, #4158) cannot DMA into reused RAM
-ahead of probe; re-`init` never re-parks under live drivers, and
-later-discovered functions (VMD/hotplug/SR-IOV) rely on probe parking.
+mastering was parked. `pci::park_inherited_interrupts(write_cap,
+device) -> Result<bool, PciError>` is its IRQ twin (#4268): it clears
+MSI Enable and sets MSI-X Function Mask while clearing MSI-X Enable
+(config-space only, readback verified, absent function `NotReady`
+unwritten, no MSI caps `Ok(false)`), so re-enabling mastering for DMA
+cannot re-arm a message the previous owner programmed. First bus
+`init` runs both over every enumerated PCI function before ROM
+sizing/PM init, so a previous kernel's leftover mastering or MSI
+delivery (kexec handoff, #4158) cannot DMA or interrupt into reused
+state ahead of probe; re-`init` never re-parks under live drivers,
+later-discovered functions (VMD/hotplug/SR-IOV/brcmstb) park at
+discovery, and `prepare_memory_probe` parks both again at probe.
 
 `pci::set_command` enables upstream bridge forwarding before granting
 endpoint memory decode or bus mastering. A memory-only probe can read BAR

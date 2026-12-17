@@ -130,7 +130,12 @@ brcmstb) are parked the same way on registration, fresh
 functions only, so a live driver's mastering is never cut
 (#4243). What remains in the audit is per-driver reset-first
 behaviour and the IOMMU translation state Linux leaves
-behind (#4158).
+behind (#4158). The same sweeps park inherited MSI/MSI-X
+delivery (`pci::park_inherited_interrupts`, #4268): MSI
+Enable clears, MSI-X Function Mask sets and Enable clears,
+so re-enabling mastering for DMA cannot re-arm a message
+naming Linux's APIC/vector; probe (`prepare_memory_probe`)
+parks both again.
 
 Before a load attempt on real hardware,
 `packaging/kexec-preflight.sh --init-size <bytes>` reports

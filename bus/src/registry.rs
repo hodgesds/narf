@@ -118,7 +118,7 @@ pub fn append_devices(extra: Vec<BusDevice>) {
 /// after appending, park inherited PCI bus mastering on the
 /// functions that were not already registered, before any
 /// driver can probe them (#4158 slice 2 remainder — the
-/// boot sweep in `park_inherited_mastering_all` only covers
+/// boot sweep in `park_inherited_state_all` only covers
 /// the initial enumeration). A function the previous owner
 /// (Linux, across kexec; firmware; a PF driver that left a
 /// VF mastering) left with `BUS_MASTER` set must not DMA
@@ -144,16 +144,17 @@ pub fn append_devices_parked(extra: Vec<BusDevice>) {
         fresh
     };
     append_devices(extra);
-    park_inherited_mastering_for(&fresh);
+    park_inherited_state_for(&fresh);
 }
 
-/// Park inherited bus mastering on `devices` (PCIe functions
-/// only; failures ignored — an absent function reads
-/// all-ones and is never written, see
-/// [`crate::pci::park_inherited_mastering`]). Callers must
+/// Park inherited bus mastering and MSI/MSI-X delivery on
+/// `devices` (PCIe functions only; failures ignored — an absent
+/// function reads all-ones and is never written, see
+/// [`crate::pci::park_inherited_mastering`] and
+/// [`crate::pci::park_inherited_interrupts`]). Callers must
 /// have appended the devices first: `claim_device_cap`
 /// resolves through the registry.
-fn park_inherited_mastering_for(devices: &[BusDevice]) {
+fn park_inherited_state_for(devices: &[BusDevice]) {
     let authority = bootstrap_registry_authority();
     for device in devices {
         if !matches!(device.kind, crate::BusKind::Pcie { .. }) {
@@ -161,6 +162,7 @@ fn park_inherited_mastering_for(devices: &[BusDevice]) {
         }
         if let Ok((_, cap)) = claim_device_cap(&authority, device.addr) {
             let _ = crate::pci::park_inherited_mastering(&cap, device);
+            let _ = crate::pci::park_inherited_interrupts(&cap, device);
         }
     }
 }
@@ -200,7 +202,7 @@ pub unsafe fn init(
         let devs = unsafe { crate::x86_64::enumerate(ecam_base) };
         let n = devs.len();
         install(devs);
-        park_inherited_mastering_all();
+        park_inherited_state_all();
         crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
         crate::vgaarb::enumerated();
@@ -224,7 +226,7 @@ pub unsafe fn init(
         }
         let n = devs.len();
         install(devs);
-        park_inherited_mastering_all();
+        park_inherited_state_all();
         crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
         crate::vgaarb::enumerated();
@@ -236,7 +238,8 @@ pub unsafe fn init(
     }
 }
 
-/// Park inherited PCI bus mastering on every enumerated function
+/// Park inherited PCI bus mastering and MSI/MSI-X delivery on
+/// every enumerated function
 /// before any driver probes (#4158 slice 2, kexec device-state
 /// tolerance): after a Linux kexec handoff a function the previous
 /// kernel left mastering — or one no driver here ever claims —
@@ -251,13 +254,13 @@ pub unsafe fn init(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(dead_code)
 )]
-fn park_inherited_mastering_all() {
+fn park_inherited_state_all() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static PARKED: AtomicBool = AtomicBool::new(false);
     if PARKED.swap(true, Ordering::AcqRel) {
         return;
     }
-    park_inherited_mastering_for(&devices());
+    park_inherited_state_for(&devices());
 }
 
 /// `pci_init_capabilities` → `pci_pm_init` for every enumerated PCI
