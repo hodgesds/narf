@@ -1304,6 +1304,12 @@ impl<B: BlockDevice> VolCore<B> {
         self.free_view.lock().take()
     }
 
+    /// The cached block-group table of the space accounting
+    /// ([`crate::space_info::groups`]).
+    pub(crate) fn space_groups(&self) -> &IrqSafeSpinLock<Option<crate::space_info::GroupTable>> {
+        &self.space_groups
+    }
+
     /// Where the last tree block was allocated (its end), for the next
     /// allocator to carry on from ([`crate::allocator::Allocator`]).
     pub(crate) fn node_cursor(&self) -> u64 {
@@ -1827,6 +1833,11 @@ pub struct VolCore<B: BlockDevice> {
     /// it ([`crate::allocator::FreeView`]). `None` until then, and again
     /// whenever it may no longer match the tree.
     free_view: IrqSafeSpinLock<Option<Arc<crate::allocator::FreeView>>>,
+    /// The committed block groups with their `used` bytes, once something
+    /// has asked for the space accounting ([`crate::space_info`]): `None`
+    /// until then, and again whenever a commit the table did not follow
+    /// has moved them.
+    space_groups: IrqSafeSpinLock<Option<crate::space_info::GroupTable>>,
     /// End of the last tree block allocated (0: none yet). A hint only.
     node_cursor: core::sync::atomic::AtomicU64,
     /// A commit of this mount summed the block groups into the superblock's
@@ -3924,6 +3935,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             fs_batch: Mutex::new(None),
             stats: crate::stats::CommitStats::default(),
             free_view: IrqSafeSpinLock::new(None),
+            space_groups: IrqSafeSpinLock::new(None),
             node_cursor: core::sync::atomic::AtomicU64::new(0),
             bytes_used_summed: core::sync::atomic::AtomicBool::new(false),
             last_view_dropped: commit_on_last_drop::<B>,
@@ -5311,6 +5323,16 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         ranges
     }
 
+    /// The extents freed by commits whose superblocks are not on the device
+    /// yet, and the tree-log's blocks (Linux `bytes_pinned`): `(start, len)`.
+    pub(crate) fn pinned_extents(&self) -> alloc::vec::Vec<(u64, u64)> {
+        self.pinned
+            .lock()
+            .iter()
+            .map(|&(_, start, len)| (start, len))
+            .collect()
+    }
+
     /// Enter the lock-free read side. Call before sampling any root: nothing
     /// freed from that moment on is reallocated until the guard drops.
     pub(crate) fn begin_reader(&self) -> ReaderGuard<B> {
@@ -6011,6 +6033,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let mut g = self.state.lock();
         g.superblock.chunk_root = root;
         g.superblock.chunk_root_level = level;
+    }
+
+    /// Record the `bytes_used` a commit wrote into the superblock, so the
+    /// live superblock does not keep the value the mount read.
+    pub(crate) fn set_superblock_bytes_used(&self, bytes_used: u64) {
+        self.state.lock().superblock.bytes_used = bytes_used;
     }
 
     pub(crate) fn set_superblock_levels(&self, root_level: u8, chunk_root_level: Option<u8>) {

@@ -7112,6 +7112,14 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
         txn.incompat_flags_add,
     );
     vol.set_superblock_levels(root_root_level, None);
+    vol.set_superblock_bytes_used(bytes_used);
+    // The space accounting follows the block groups' `used` this commit
+    // wrote (`btrfs_update_block_group`).
+    let new_group = txn
+        .chunk_alloc
+        .as_ref()
+        .map(|chunk| (chunk.logical, chunk.length, chunk.bg_item.as_slice()));
+    crate::space_info::note_commit(vol, gen, &bg_net, new_group);
     for (owner, root, level) in published_extra {
         if owner != vol.fs_tree_id() {
             vol.publish_subvol_root(owner, root, level);
@@ -11846,6 +11854,7 @@ async fn grow_or_balance<B: BlockDevice + 'static>(
         incompat_add,
     );
     vol.set_superblock_levels(root_root_level, Some(chunk_root_level));
+    vol.set_superblock_bytes_used(bytes_used);
     vol.commit_sys_chunk_array(sys_array)?;
     for relocation in &relocations {
         vol.replace_chunk_item_mapping(relocation.new.logical, &relocation.new.item)

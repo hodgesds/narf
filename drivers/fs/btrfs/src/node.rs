@@ -2208,19 +2208,24 @@ impl<B: BlockDevice + 'static> FsInstance for BtrfsVolume<B> {
         Some(u64::from(val0) | (u64::from(val1) << 32))
     }
 
+    /// `statfs` (Linux `btrfs_statfs`): the device size over the data
+    /// profile's copies; free, everything the space infos do not hold in
+    /// use less the global reserve; available, what the data block groups
+    /// still hold plus what new data chunks could take of the unallocated
+    /// device space ([`crate::space_info::statfs_blocks`]). Read from the
+    /// block groups of the last commit, so a deletion shows once the commit
+    /// that frees its extents publishes. `f_files` and `f_ffree` are 0, as
+    /// btrfs has no inode table to count.
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move {
             let block_size = self.sectorsize();
-            let bs = u64::from(block_size.max(1));
-            let blocks = self.total_bytes() / bs;
-            // `bytes_used` from the superblock is the allocated (data+metadata)
-            // total — a reasonable df approximation for free space.
-            let used = self.superblock().bytes_used / bs;
-            let free = blocks.saturating_sub(used);
+            let report = crate::space_info::report(self).await?;
+            let (blocks, blocks_free, blocks_available) =
+                crate::space_info::statfs_blocks(&report, block_size.max(1).trailing_zeros());
             Ok(FsStat {
                 blocks,
-                blocks_free: free,
-                blocks_available: free,
+                blocks_free,
+                blocks_available,
                 files: 0,
                 files_free: 0,
                 block_size,
