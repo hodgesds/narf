@@ -468,10 +468,27 @@ fn schedout(prev: &TaskCputime, mm: &MmCid, cpu: usize) {
     }
 }
 
+/// What [`switch_to`] found for the task arriving on the CPU.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Arrival {
+    /// The CPU it had: `u32::MAX` before its first run, and the switching
+    /// CPU itself when there is no arriving task.
+    pub(crate) from: u32,
+    /// Its CID changed hands here (`mm_cid_update_task_cid`, which marks
+    /// the ids changed).
+    pub(crate) cid_changed: bool,
+}
+
 /// `mm_cid_switch_to` for the switch on `cpu` from `prev` to `next` (either
 /// null), with `install` publishing `next` as the CPU's current task.
-/// Records `next`'s CPU and returns the one it had (`u32::MAX` before its
-/// first run).
+/// Records `next`'s CPU and reports the one it had and whether its CID
+/// changed.
+///
+/// Linux runs this only for a real context switch, so a CID never changes
+/// without `rseq_sched_switch_event` following. NARF's switch point also
+/// sees a task leave for the executor and come back with nothing run in
+/// between, where a fixup made meanwhile can hand it another CID; the
+/// caller treats such an arrival as a switch.
 ///
 /// # Safety
 /// Interrupts masked on `cpu`, the calling CPU; `prev` and `next` are null
@@ -483,7 +500,7 @@ pub(crate) unsafe fn switch_to(
     prev: *const TaskCputime,
     next: *const TaskCputime,
     install: impl FnOnce(),
-) -> u32 {
+) -> Arrival {
     // SAFETY: caller contract.
     let prev = unsafe { prev.as_ref() };
     // SAFETY: caller contract.
@@ -493,7 +510,10 @@ pub(crate) unsafe fn switch_to(
     let here = cpu as u32;
     if prev_mm.is_null() && next_mm.is_null() {
         install();
-        return next.map_or(here, |n| n.cpu_swap(here));
+        return Arrival {
+            from: next.map_or(here, |n| n.cpu_swap(here)),
+            cid_changed: false,
+        };
     }
     let _rq = CPU_LOCKS[cpu].0.lock();
     let from = match next {
@@ -513,11 +533,16 @@ pub(crate) unsafe fn switch_to(
         // being switched.
         schedout(p, unsafe { &*prev_mm }, cpu);
     }
+    let mut cid_changed = false;
     if let Some(n) = next.filter(|_| !next_mm.is_null()) {
+        // Only this CPU changes the CID of the task it holds the lock of and
+        // has just made current (module note), so the comparison is exact.
+        let before = n.mm_cid.raw();
         // SAFETY: as for `prev`.
         schedin(n, unsafe { &*next_mm }, cpu);
+        cid_changed = n.mm_cid.raw() != before;
     }
-    from
+    Arrival { from, cid_changed }
 }
 
 /// `__mm_update_max_cids`.
@@ -968,14 +993,14 @@ mod tests {
         let first = narf_lib::sync::without_interrupts(|| {
             let cpu = narf_lib::percpu::current_cpu();
             // SAFETY: interrupts masked; the task is the test's own.
-            unsafe { switch_to(cpu, core::ptr::null(), &*task, || {}) }
+            unsafe { switch_to(cpu, core::ptr::null(), &*task, || {}) }.from
         });
         let again = narf_lib::sync::without_interrupts(|| {
             let cpu = narf_lib::percpu::current_cpu();
             // SAFETY: as above.
             unsafe {
                 switch_to(cpu, &*task, core::ptr::null(), || {});
-                switch_to(cpu, core::ptr::null(), &*task, || {})
+                switch_to(cpu, core::ptr::null(), &*task, || {}).from
             }
         });
         switch(Some(&task), None);
@@ -989,4 +1014,51 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/mm_cid", smoke_mm_cid_switch_reports_migration);
+
+    /// A thread that leaves its CPU and comes back with nothing run in
+    /// between keeps its CID, and the switch says so; but if a mode change
+    /// took its CID back while it was away, the switch reports the CID it
+    /// is handed, which `transition` raises as a switch for rseq (Linux
+    /// changes a CID only in a context switch).
+    fn smoke_mm_cid_return_reports_a_new_cid() -> TestResult {
+        let mm = MmCid::new(CpuMask::single(0));
+        let first = Arc::new(TaskCputime::new());
+        let second = Arc::new(TaskCputime::new());
+        let (kept, taken, handed) = narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            let none = core::ptr::null();
+            attach(&first, &mm);
+            // SAFETY: interrupts masked on `cpu`; the tasks are the test's
+            // own and run nowhere.
+            unsafe {
+                switch_to(cpu, none, &*first, || {});
+                switch_to(cpu, &*first, none, || {});
+                let kept = switch_to(cpu, none, &*first, || {});
+                switch_to(cpu, &*first, none, || {});
+                // A second thread on the one allowed CPU turns the space to
+                // CPU mode, which takes the absent thread's CID back.
+                attach(&second, &mm);
+                let taken = first.mm_cid.raw();
+                let handed = switch_to(cpu, none, &*first, || {});
+                switch_to(cpu, &*first, none, || {});
+                (kept, taken, handed)
+            }
+        });
+        detach(&second);
+        detach(&first);
+        if kept.cid_changed || kept.from == u32::MAX {
+            return TestResult::Fail("a thread back with its own CID reports no change");
+        }
+        if taken != MM_CID_UNSET {
+            return TestResult::Fail("the switch to CPU mode takes back an absent thread's CID");
+        }
+        if !handed.cid_changed || handed.from != kept.from {
+            return TestResult::Fail("a CID handed over on return is reported, without a move");
+        }
+        if mm.users() != 0 {
+            return TestResult::Fail("both threads left");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/mm_cid", smoke_mm_cid_return_reports_a_new_cid);
 }

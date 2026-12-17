@@ -284,7 +284,7 @@ mod tests {
     /// changed id, and a task without one is left alone.
     fn smoke_rseq_switch_event_by_abi_version() -> TestResult {
         let t = TaskCputime::new();
-        let cases: [(u8, bool, bool, u8); 7] = [
+        let cases: [(u8, bool, bool, u8); 8] = [
             (0, true, true, 0),
             (HAS_V1, true, false, HAS_V1 | IDS_CHANGED | SCHED_SWITCH),
             (HAS_V1, false, false, HAS_V1),
@@ -297,6 +297,13 @@ mod tests {
             ),
             (HAS_V2, true, true, HAS_V2 | IDS_CHANGED | SCHED_SWITCH),
             (HAS_V2, false, true, HAS_V2 | IDS_CHANGED),
+            // A CID handed over at the switch (`mm_cid_update_task_cid`).
+            (
+                HAS_V2 | IDS_CHANGED,
+                true,
+                false,
+                HAS_V2 | IDS_CHANGED | SCHED_SWITCH,
+            ),
         ];
         for (word, switched, moved, want) in cases {
             set(&t, word);

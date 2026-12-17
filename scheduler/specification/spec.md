@@ -1855,7 +1855,10 @@ pub fn task_mm_cid(id: TaskId) -> Option<Arc<mm_cid::MmCid>>;
 - **Events.** `transition` (§3.4.1) is the single switch point. When a task
   arrives on a CPU it records that CPU (`__set_task_cpu`); a different CPU
   than its last one sets `IDS_CHANGED`. If the CPU ran something else since
-  this task, or the task moved, the switch is `rseq_sched_switch_event`:
+  this task, the task moved, or the CID hand-over gave it another CID (a
+  task back from the executor with nothing run in between keeps its own
+  otherwise, but a fixup made meanwhile can replace it; Linux changes a CID
+  only in a context switch), the switch is `rseq_sched_switch_event`:
   a V2 registration gets `SCHED_SWITCH` only when `USER_IRQ` or
   `IDS_CHANGED` is set, a legacy one always gets both. `frame/` sets
   `USER_IRQ` at an interrupt or exception from user mode (not a system call

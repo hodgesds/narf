@@ -762,16 +762,19 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         // The concurrency ids of the tasks leaving and arriving change hands
         // together with the CPU's current task (Linux `mm_cid_switch_to`),
         // and the arriving task's CPU is recorded with them.
-        let moved = if task != prev {
+        let (moved, cid_changed) = if task != prev {
             // SAFETY: caller contract — interrupts masked on `cpu`; `prev`
             // was installed until now and `task` is live while installed.
-            let from = unsafe {
+            let arrival = unsafe {
                 crate::mm_cid::switch_to(cpu, prev, task, || cell.cur.store(new, Ordering::Relaxed))
             };
-            !task.is_null() && from != cpu as u32
+            (
+                !task.is_null() && arrival.from != cpu as u32,
+                arrival.cid_changed,
+            )
         } else {
             cell.cur.store(new, Ordering::Relaxed);
-            false
+            (false, false)
         };
         #[cfg(target_arch = "x86_64")]
         if task != prev && crate::cache_allocation::active() {
@@ -785,9 +788,11 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
             // `rseq_sched_switch_event(next)`, after the migration and the
             // concurrency id above have marked the ids changed. A task that
             // comes back to this CPU with nothing run in between was not
-            // switched, as `__schedule` picking `prev` again is not.
+            // switched, as `__schedule` picking `prev` again is not, unless
+            // it was handed another CID meanwhile: Linux changes a CID only
+            // in a context switch, which always raises the event.
             // SAFETY: caller contract — `task` is live while installed.
-            unsafe { (*task).rseq.switch_in(switched || moved, moved) };
+            unsafe { (*task).rseq.switch_in(switched || moved || cid_changed, moved) };
             // SAFETY: caller contract — `task` is live while installed.
             unsafe { (*task).note_arrive(switched, now, cpu, excluded_cycles(cell)) };
             // Speculative Store Bypass follows the task (Linux
