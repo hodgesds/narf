@@ -7144,6 +7144,10 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
         ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
         ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+        ("usb", "cdc_acm") => "drivers/usb/cdc-acm/Cargo.toml".to_string(),
+        ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm/Cargo.toml".to_string(),
+        ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm/Cargo.toml".to_string(),
+        ("usb", key) => format!("drivers/usb/{key}/Cargo.toml"),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
              add it to `config_module_manifest` with the translator row",
@@ -7342,6 +7346,10 @@ mod config_module_tests {
                 ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
                 ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+                ("usb", "cdc_acm") => "drivers/usb/cdc-acm/Cargo.toml".to_string(),
+                ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm/Cargo.toml".to_string(),
+                ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm/Cargo.toml".to_string(),
+                ("usb", key) => format!("drivers/usb/{key}/Cargo.toml"),
                 ("bluetooth", "btintel_pcie") => {
                     "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()
                 }
