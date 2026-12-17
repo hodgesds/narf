@@ -18,6 +18,7 @@
 //! | /proc/key-users                    | ""        | no keyring subsystem |
 //! | /proc/sys/kernel/keys/maxkeys      | "200\n"   | no keyring subsystem |
 //! | /proc/sys/user/max_*_namespaces    | "0\n"     | namespace support disabled in this build |
+//! | (container builds)                 | INT_MAX   | real ucount limits, writable (#4120) |
 //!
 //! NOTE: `/proc/<pid>/cgroup` is a per-task stub that lives in `pid_ext.rs`
 //! because it is served through the per-pid `DirOps` path.
@@ -125,16 +126,59 @@ fn read_maxkeys() -> String {
 // Linux: per-user limits on namespace counts. These are meaningful
 // only when the corresponding namespace type exists in the kernel.
 // In builds without the `container` feature none of these namespace types
-// is compiled, so all limits are 0. Container-enabled builds omit these
-// entries until userspace exports authoritative per-user limits; publishing
-// zero there would incorrectly tell Linux software that namespaces are
-// disabled.
+// is compiled, so all limits are 0. Container-enabled builds publish
+// the real limits: Linux `init_user_ns.ucount_max[]` defaults to
+// `INT_MAX` for every type, mode 0644, writes range-checked
+// 0..=INT_MAX (`proc_dointvec_minmax`, `kernel/ucount.c`).
+//
+// LINUX-GAP (#4120 remainder): the limits are stored and writable
+// but not yet enforced — per-real-uid counting across namespace
+// creation (`inc_ucount`) and the `kernel/unprivileged_userns_clone`
+// sysctl are the follow-on. Publishing the surface first is what
+// container runtimes probe; a stored limit is not claimed as an
+// enforced one.
 //
 // Linux ref: kernel/ucount.c::create_user_ns_sysctl_table.
 
 #[cfg(not(feature = "container"))]
 fn read_zero() -> String {
     String::from("0\n")
+}
+
+/// `init_user_ns.ucount_max[]`: `INT_MAX` per type by default.
+#[cfg(feature = "container")]
+static UCOUNT_MAX: [core::sync::atomic::AtomicI32; 7] = [
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(i32::MAX),
+];
+
+#[cfg(feature = "container")]
+fn ucount_read<const I: usize>() -> String {
+    alloc::format!(
+        "{}\n",
+        UCOUNT_MAX[I].load(core::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+#[cfg(feature = "container")]
+fn ucount_write<const I: usize>(value: &str) -> Result<(), crate::FsError> {
+    // proc_dointvec_minmax with extra1=0, extra2=INT_MAX: a value
+    // outside 0..=INT_MAX (including negatives and overflow) is
+    // -EINVAL and leaves the limit unchanged.
+    let parsed: i64 = value
+        .trim()
+        .parse()
+        .map_err(|_| crate::FsError::InvalidData)?;
+    if !(0..=i64::from(i32::MAX)).contains(&parsed) {
+        return Err(crate::FsError::InvalidData);
+    }
+    UCOUNT_MAX[I].store(parsed as i32, core::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 // ── Registration ─────────────────────────────────────────────────
@@ -200,6 +244,28 @@ pub fn register_all() {
             perms: 0o444,
         });
     }
+
+    #[cfg(feature = "container")]
+    {
+        // Linux mode 0644 (UCOUNT_ENTRY), writable by root.
+        macro_rules! ucount_entry {
+            ($path:literal, $i:literal) => {
+                register_sysctl(SysctlEntry {
+                    path: $path,
+                    read: ucount_read::<$i>,
+                    write: Some(ucount_write::<$i>),
+                    perms: 0o644,
+                })
+            };
+        }
+        ucount_entry!("user/max_user_namespaces", 0);
+        ucount_entry!("user/max_pid_namespaces", 1);
+        ucount_entry!("user/max_net_namespaces", 2);
+        ucount_entry!("user/max_mnt_namespaces", 3);
+        ucount_entry!("user/max_ipc_namespaces", 4);
+        ucount_entry!("user/max_uts_namespaces", 5);
+        ucount_entry!("user/max_cgroup_namespaces", 6);
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────
@@ -244,19 +310,33 @@ kernel_test_in!(
 );
 
 #[cfg(feature = "container")]
-fn smoke_namespace_limits_absent_when_enabled() -> TestResult {
+fn smoke_namespace_limits_ucount_defaults() -> TestResult {
     register_all();
-    let user_limit = lookup_registry(&["sys", "user", "max_user_namespaces"]);
-    if user_limit.is_none() {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("container build published a false zero namespace limit")
+    // Default INT_MAX (not the false zero), writable within
+    // 0..=INT_MAX, out-of-range writes refused and unchanged.
+    let snap = lookup_registry(&["sys", "user", "max_user_namespaces"]);
+    let Some(ProcNodeSnapshot::File(f)) = snap else {
+        return TestResult::Fail("container build missing max_user_namespaces");
+    };
+    if f.read() != b"2147483647\n" {
+        return TestResult::Fail("ucount default is not INT_MAX");
     }
+    if f.write(b"15000\n").is_err() || f.read() != b"15000\n" {
+        return TestResult::Fail("ucount write within range refused");
+    }
+    if f.write(b"-1\n").is_ok() || f.write(b"2147483648\n").is_ok() || f.read() != b"15000\n" {
+        return TestResult::Fail("ucount out-of-range write accepted");
+    }
+    // Restore the default for later tests.
+    if f.write(b"2147483647\n").is_err() {
+        return TestResult::Fail("ucount restore refused");
+    }
+    TestResult::Pass
 }
 #[cfg(feature = "container")]
 kernel_test_in!(
     "filesystem/procfs/stubs",
-    smoke_namespace_limits_absent_when_enabled
+    smoke_namespace_limits_ucount_defaults
 );
 
 fn smoke_proc_keys_empty() -> TestResult {
