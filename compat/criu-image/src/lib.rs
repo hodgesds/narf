@@ -34,6 +34,7 @@
 extern crate alloc;
 
 pub mod mm_core;
+pub mod pagemap;
 pub mod restore;
 
 use alloc::string::String;
