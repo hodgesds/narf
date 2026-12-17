@@ -1,11 +1,16 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2006-2008 Nokia Corporation.
 // Linux sources for portions of this file:
 // - fs/ubifs/super.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/fs/ubifs/super.c
 //   Original authors: Artem Bityutskiy, Adrian Hunter
-// Modified for NARF (Rust rewrite). 2026-12-15.
+// - fs/ubifs/crypto.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/fs/ubifs/crypto.c
+//   Original authors: not named in the file (no copyright or author notice)
+// Modified for NARF (Rust rewrite). 2026-12-15. The fscrypt operations
+// (`ubifs_crypt_operations`) follow crypto.c; attribution updated 2026-12-16.
+// The licence is GPL-2.0-only, as the Linux files it derives from are.
 // Linux kernel credits: see LICENSES.md.
 
 //! UBIFS, the flash filesystem that runs on a UBI volume.
@@ -29,8 +34,10 @@
 //! - `statfs` counts space from the master node's totals; the LEB
 //!   properties tree is not read, so journal changes since the last
 //!   commit are not counted.
-//! - No authentication (`auth.c`) or fscrypt (`crypto.c`): such images
-//!   are refused.
+//! - No authentication (`auth.c`): such images are refused. fscrypt
+//!   (`crypto.c`) is read-only like the rest: encrypted images mount and
+//!   unlock with `FS_IOC_ADD_ENCRYPTION_KEY`, nothing is encrypted anew
+//!   (setting a policy is `EROFS`).
 //! - No bulk read (`bulk_read` is accepted and shown); data CRCs are
 //!   always checked, whatever `chk_data_crc` says.
 //! - Extended attributes are served by name; no ACL or security-label
@@ -53,15 +60,17 @@ mod tests;
 
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 
 use narf_drivers_storage_mtd::ubi::{self, UbiVolumeDesc, VolumeMode};
 use narf_filesystem::fs_registry::MountRequest;
+use narf_filesystem::fscrypt::{FsParams, Keyring, MasterKey};
 use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, FsStat};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::format::{
-    UBIFS_BLOCK_SIZE, UBIFS_COMPR_LZO, UBIFS_COMPR_NONE, UBIFS_COMPR_ZLIB, UBIFS_COMPR_ZSTD,
-    UBIFS_MAX_NLEN, UBIFS_ROOT_INO, UBIFS_SUPER_MAGIC,
+    UBIFS_BLOCK_SHIFT, UBIFS_BLOCK_SIZE, UBIFS_COMPR_LZO, UBIFS_COMPR_NONE, UBIFS_COMPR_ZLIB,
+    UBIFS_COMPR_ZSTD, UBIFS_MAX_NLEN, UBIFS_ROOT_INO, UBIFS_SUPER_MAGIC,
 };
 use crate::fs::Ubifs;
 use crate::scan::ubi_err;
@@ -150,6 +159,10 @@ pub struct UbifsVolume {
     pub(crate) dev: u64,
     opts: IrqSafeSpinLock<MountOpts>,
     self_weak: Weak<UbifsVolume>,
+    /// The fscrypt master keys added on this filesystem (`s_master_keys`).
+    pub(crate) fscrypt: Keyring,
+    /// Inodes unlocked with an fscrypt key, for key removal to lock.
+    unlocked: IrqSafeSpinLock<Vec<Weak<node::UbifsNode>>>,
 }
 
 impl core::fmt::Debug for UbifsVolume {
@@ -176,7 +189,55 @@ impl UbifsVolume {
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             opts: IrqSafeSpinLock::new(opts),
             self_weak: weak.clone(),
+            fscrypt: Keyring::new(),
+            unlocked: IrqSafeSpinLock::new(Vec::new()),
         }))
+    }
+
+    /// The filesystem properties fscrypt checks policies against
+    /// (`ubifs_crypt_operations`: no stable or 32-bit inode numbers, no
+    /// sub-block data units; `s_maxbytes`).
+    pub(crate) fn fscrypt_params(&self) -> FsParams {
+        FsParams {
+            block_bits: UBIFS_BLOCK_SHIFT as u8,
+            max_file_bytes: self.fs.max_inode_sz,
+            stable_inodes: false,
+            inodes_32bit: false,
+            subblock_data_units: false,
+            page_bits: narf_filesystem::PAGE_SIZE.trailing_zeros() as u8,
+            casefolded: false,
+        }
+    }
+
+    /// Remember a node that unlocked its key.
+    pub(crate) fn track_unlocked(&self, node: Weak<node::UbifsNode>) {
+        let mut list = self.unlocked.lock();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(node);
+    }
+
+    /// `try_to_lock_encrypted_files`: drop the cached dentries pinning the
+    /// inodes `mk` unlocked, then lock each one nothing else holds. One
+    /// still in use keeps its key (`FILES_BUSY`) until it goes.
+    pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
+        let nodes: Vec<Arc<node::UbifsNode>> = {
+            let list = self.unlocked.lock();
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        let nodes: Vec<_> = nodes.into_iter().filter(|n| n.fscrypt_uses(mk)).collect();
+        let targets: Vec<usize> = nodes
+            .iter()
+            .map(|n| Arc::as_ptr(n) as *const () as usize)
+            .collect();
+        narf_filesystem::evict_inode_dentries(&targets).await;
+        for n in nodes {
+            // This walk's reference is the only one left on an inode
+            // nothing uses.
+            if Arc::strong_count(&n) == 1 {
+                n.fscrypt_lock(mk);
+            }
+        }
+        Ok(())
     }
 
     fn arc(&self) -> Arc<Self> {
@@ -191,6 +252,13 @@ impl UbifsVolume {
     /// The options in force.
     pub fn options(&self) -> MountOpts {
         *self.opts.lock()
+    }
+}
+
+/// `fscrypt_destroy_keyring` at unmount.
+impl Drop for UbifsVolume {
+    fn drop(&mut self) {
+        self.fscrypt.clear();
     }
 }
 

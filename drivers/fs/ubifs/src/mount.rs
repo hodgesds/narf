@@ -237,6 +237,7 @@ fn init_constants_early(vol: UbiVolumeDesc) -> Result<Ubifs, FsError> {
         time_gran: 1,
         default_compr: UBIFS_COMPR_NONE,
         double_hash: false,
+        encrypted: false,
         big_lpt: false,
         space_fixup: false,
         max_leb_cnt: 0,
@@ -325,9 +326,9 @@ fn read_superblock(c: &mut Ubifs) -> Result<(), FsError> {
     c.big_lpt = flags & UBIFS_FLG_BIGLPT != 0;
     c.space_fixup = flags & UBIFS_FLG_SPACE_FIXUP != 0;
     c.double_hash = flags & UBIFS_FLG_DOUBLE_HASH != 0;
-    let encrypted = flags & UBIFS_FLG_ENCRYPTION != 0;
-    // LINUX-GAP: no authentication (`auth.c`) and no fscrypt.
-    if flags & UBIFS_FLG_AUTHENTICATION != 0 || flags & !UBIFS_FLG_MASK != 0 || encrypted {
+    c.encrypted = flags & UBIFS_FLG_ENCRYPTION != 0;
+    // LINUX-GAP: no authentication (`auth.c`).
+    if flags & UBIFS_FLG_AUTHENTICATION != 0 || flags & !UBIFS_FLG_MASK != 0 {
         return inval();
     }
     let vol_size = c.vol_size;
@@ -402,6 +403,9 @@ fn read_superblock(c: &mut Ubifs) -> Result<(), FsError> {
         return inval();
     }
     if !c.double_hash && c.fmt_version >= 5 {
+        return inval();
+    }
+    if c.encrypted && c.fmt_version < 5 {
         return inval();
     }
     Ok(())

@@ -27,6 +27,8 @@ use crate::format::*;
 use crate::fs::{Inode, S_IFCHR, S_IFIFO, S_IFLNK, S_IFMT};
 use crate::{open_ubi, parse_options, AssertAction, MountOpts, UbifsVolume};
 
+mod crypt;
+
 const FIXTURE: &[u8] = include_bytes!("../testdata/fixture.lebs");
 const ERASE: u32 = 16 * 1024;
 const LEB: usize = 16256;
@@ -668,13 +670,22 @@ fn smoke_ubifs_bad_images() -> TestResult {
     kt_assert_eq!(fails(&lebs), None);
     patch_sb(&mut lebs, sb::RO_COMPAT_VERSION, 1);
     kt_assert!(fails(&lebs).is_some());
-    // Encryption and authentication are not supported, nor flags that are
-    // not known.
-    for flag in [UBIFS_FLG_ENCRYPTION, UBIFS_FLG_AUTHENTICATION, 0x100] {
+    // Authentication is not supported, nor flags that are not known.
+    for flag in [UBIFS_FLG_AUTHENTICATION, 0x100] {
         let mut lebs = base.clone();
         patch_sb(&mut lebs, sb::FLAGS, UBIFS_FLG_DOUBLE_HASH | flag);
         kt_assert_eq!(fails(&lebs), Some(FsError::InvalidData));
     }
+    // Encryption is (read-only), from format 5 on.
+    let mut lebs = base.clone();
+    patch_sb(
+        &mut lebs,
+        sb::FLAGS,
+        UBIFS_FLG_DOUBLE_HASH | UBIFS_FLG_ENCRYPTION,
+    );
+    kt_assert_eq!(fails(&lebs), None);
+    patch_sb(&mut lebs, sb::FMT_VERSION, 4);
+    kt_assert_eq!(fails(&lebs), Some(FsError::InvalidData));
     // Format 5 needs the double hash.
     let mut lebs = base.clone();
     patch_sb(&mut lebs, sb::FLAGS, 0);

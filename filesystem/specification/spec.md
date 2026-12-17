@@ -4380,8 +4380,12 @@ blk-crypto request), and the password salt at superblock offset
 no-key name works, and create / link / rename / open of a regular file are
 `ENOKEY`; linking or renaming an inode into a directory of another policy is
 `EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
-encrypted inodes. UBIFS
-encryption is pending.
+encrypted inodes. UBIFS (read-only) serves encrypted images the same way
+for reading: contents per data node through
+`InodeKey::crypt_data_unit_sync`, ciphertext-hashed names with long no-key
+names resolved by hash and cookie, encrypted symlinks, the hidden `c`
+context attribute, and the fscrypt ioctls (`SET_ENCRYPTION_POLICY` is
+`EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
 
 ## 4. Invariants & safety properties
 
