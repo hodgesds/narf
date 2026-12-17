@@ -973,6 +973,18 @@ kernel_test_in!(
     smoke_cgroup_memory_limit_files_read_clean
 );
 
+/// The `MAJ:MIN` of a registered block device, for `io.max` /
+/// `io.latency` writes: blkcg refuses a device that does not exist
+/// (`ENODEV`), so the round-trips must name a real disk. `None` when
+/// no disk registered (the caller then only checks the refusal).
+#[cfg(feature = "cgroup-io")]
+fn registered_dev() -> Option<String> {
+    narf_block::registry::block_devices()
+        .iter()
+        .find_map(|entry| crate::cgroupfs::io::unit_dev(entry.name))
+        .map(|dev| alloc::format!("{}:{}", dev >> 20, dev & 0xf_ffff))
+}
+
 #[cfg(feature = "cgroup-io")]
 fn smoke_cgroup_io() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::io::IoController));
@@ -984,23 +996,40 @@ fn smoke_cgroup_io() -> TestResult {
             return TestResult::Fail("set io.weight failed");
         }
         let w = read_attr(cg, "io.weight").unwrap_or_default();
-        if write_attr(cg, "io.max", b"8:0 wbps=1048576").is_err() {
+        if !w.contains("200") {
+            return TestResult::Fail("io.weight round-trip failed");
+        }
+        // A device that does not exist is refused (ENODEV), and no
+        // inert row is kept for it.
+        if write_attr(cg, "io.max", b"8:0 wbps=1048576").is_ok()
+            || write_attr(cg, "io.latency", b"8:0 target=75000").is_ok()
+            || !read_attr(cg, "io.max").unwrap_or_default().is_empty()
+        {
+            return TestResult::Fail("io.max/io.latency accepted a nonexistent device");
+        }
+        let Some(dev) = registered_dev() else {
+            return TestResult::Pass;
+        };
+        let row = alloc::format!("{dev} wbps=1048576");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("set io.max failed");
         }
         let m = read_attr(cg, "io.max").unwrap_or_default();
-        if !w.contains("200") || !m.contains("8:0") || !m.contains("wbps=1048576") {
-            return TestResult::Fail("io.weight/io.max round-trip failed");
+        if !m.contains(&dev) || !m.contains("wbps=1048576") {
+            return TestResult::Fail("io.max round-trip failed");
         }
         // io.latency (systemd IODeviceLatencyTargetSec=) round-trips;
         // target=0 clears the entry.
-        if write_attr(cg, "io.latency", b"8:0 target=75000").is_err() {
+        let row = alloc::format!("{dev} target=75000");
+        if write_attr(cg, "io.latency", row.as_bytes()).is_err() {
             return TestResult::Fail("set io.latency failed");
         }
         let lat = read_attr(cg, "io.latency").unwrap_or_default();
-        if !lat.contains("8:0 target=75000") {
+        if !lat.contains(&alloc::format!("{dev} target=75000")) {
             return TestResult::Fail("io.latency round-trip failed");
         }
-        if write_attr(cg, "io.latency", b"8:0 target=0").is_err()
+        let row = alloc::format!("{dev} target=0");
+        if write_attr(cg, "io.latency", row.as_bytes()).is_err()
             || !read_attr(cg, "io.latency").unwrap_or_default().is_empty()
         {
             return TestResult::Fail("io.latency clear failed");
@@ -2329,12 +2358,21 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
         if !read_attr(cg, "io.stat").unwrap_or_default().is_empty() {
             return TestResult::Fail("fresh io.stat not empty");
         }
+        let Some(dev) = registered_dev() else {
+            // No disk to name: only the ENODEV refusal is checkable.
+            return if write_attr(cg, "io.max", b"8:16 rbps=1000").is_err() {
+                TestResult::Pass
+            } else {
+                TestResult::Fail("io.max accepted a nonexistent device")
+            };
+        };
         // Multi-field per-device write.
-        if write_attr(cg, "io.max", b"8:16 rbps=1000 wbps=2000 riops=30").is_err() {
+        let row = alloc::format!("{dev} rbps=1000 wbps=2000 riops=30");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("multi-field io.max write failed");
         }
         let m1 = read_attr(cg, "io.max").unwrap_or_default();
-        if !m1.contains("8:16")
+        if !m1.contains(&dev)
             || !m1.contains("rbps=1000")
             || !m1.contains("wbps=2000")
             || !m1.contains("riops=30")
@@ -2343,7 +2381,8 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
         }
         // Partial write merges into the existing row: only wbps changes,
         // the others persist.
-        if write_attr(cg, "io.max", b"8:16 wbps=9999").is_err() {
+        let row = alloc::format!("{dev} wbps=9999");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("io.max merge write failed");
         }
         let m2 = read_attr(cg, "io.max").unwrap_or_default();
@@ -2351,7 +2390,8 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
             return TestResult::Fail("io.max merge did not preserve prior fields");
         }
         // "max" clears a single field (it renders back as key=max).
-        if write_attr(cg, "io.max", b"8:16 rbps=max").is_err() {
+        let row = alloc::format!("{dev} rbps=max");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("io.max rbps=max write failed");
         }
         let m3 = read_attr(cg, "io.max").unwrap_or_default();
@@ -2359,10 +2399,11 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
             return TestResult::Fail("io.max did not clear a single field to 'max'");
         }
         // A bad field key is rejected.
-        if write_attr(cg, "io.max", b"8:16 bogus=1").is_ok() {
+        let row = alloc::format!("{dev} bogus=1");
+        if write_attr(cg, "io.max", row.as_bytes()).is_ok() {
             return TestResult::Fail("io.max accepted an unknown field key");
         }
-        if write_attr(cg, "io.max", b"8:16").is_ok() {
+        if write_attr(cg, "io.max", dev.as_bytes()).is_ok() {
             return TestResult::Fail("io.max accepted a device with no limits");
         }
         if write_attr(cg, "io.weight", b"bogus 100").is_ok() {
