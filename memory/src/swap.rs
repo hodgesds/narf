@@ -38,6 +38,12 @@
 //! decides the fill order; a bounded area reports full at its size.
 //! `/proc/swaps` reads [`swap_area_descs`].
 //!
+//! The bulk unit is a **folio** ([`SwapFolio`]): an order-aligned run of
+//! pages that goes to swap ([`swap_out_folio`]) or comes back
+//! ([`swap_in_folio`]) as one, in requests of up to the batch knob's pages,
+//! through the same swap cache as reclaim and the fault. A fault still brings
+//! back the page it is for.
+//!
 //! # Backend choice: compressed-RAM
 //!
 //! v1 targets a **compressed-RAM** backend (`ZramBackend`) built on the
@@ -1905,6 +1911,91 @@ pub struct SwapBatchReport {
     pub error: Option<SwapError>,
 }
 
+// ── Folios ─────────────────────────────────────────────────────────
+
+/// A folio of swap: the order-aligned run of `2^order` pages at `base` in the
+/// address space whose page tables `pml4_phys` roots (the PML4 on x86_64, the
+/// TTBR0 table on aarch64). It goes to swap or comes back as one unit, in
+/// requests of up to the batch knob's pages. A fault still brings back the page
+/// it is for, and the pages that its read-ahead reads.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SwapFolio {
+    pub pml4_phys: PhysAddr,
+    /// Order-aligned base virtual address.
+    pub base: crate::VirtAddr,
+    pub order: u8,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl SwapFolio {
+    /// A PMD's worth, 2 MiB: Linux swaps a folio out whole up to a cluster of
+    /// `SWAPFILE_CLUSTER` (`HPAGE_PMD_NR`) slots (`folio_alloc_swap`).
+    pub const MAX_ORDER: u8 = 9;
+
+    /// `None` if `order` is above [`Self::MAX_ORDER`] or `base` is not aligned
+    /// to the folio's size.
+    pub fn new(pml4_phys: PhysAddr, base: crate::VirtAddr, order: u8) -> Option<Self> {
+        if order > Self::MAX_ORDER {
+            return None;
+        }
+        let folio = Self {
+            pml4_phys,
+            base,
+            order,
+        };
+        let bytes = (folio.pages() as u64).checked_mul(ZPAGE_SIZE as u64)?;
+        if base.as_u64() % bytes != 0 {
+            return None;
+        }
+        base.as_u64().checked_add(bytes)?;
+        Some(folio)
+    }
+
+    pub const fn pages(self) -> usize {
+        1usize << self.order
+    }
+
+    /// The address of the `index`th page.
+    pub(crate) fn virt_at(self, index: usize) -> crate::VirtAddr {
+        crate::VirtAddr::new(self.base.as_u64() + index as u64 * ZPAGE_SIZE as u64)
+    }
+}
+
+/// The address space whose page tables `root` roots, as the reverse map finds
+/// it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn space_of(root: PhysAddr) -> Result<Arc<crate::AddressSpace>, SwapError> {
+    crate::migrate::resolve_address_space(root).ok_or(SwapError::InvalidBatch)
+}
+
+/// Swap the pages of `folio` that are in memory out, in requests of up to the
+/// batch knob's pages, each one run of slots and one write
+/// ([`crate::AddressSpace::swap_out_private_batch`]). Partial progress is
+/// reported, never lost.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn swap_out_folio(folio: SwapFolio) -> SwapBatchReport {
+    match space_of(folio.pml4_phys) {
+        // SAFETY: the address space keeps its root while the `Arc` lives.
+        Ok(space) => unsafe { space.swap_out_folio(folio) },
+        Err(error) => SwapBatchReport {
+            planned_pages: folio.pages(),
+            error: Some(error),
+            ..SwapBatchReport::default()
+        },
+    }
+}
+
+/// Bring the pages of `folio` that are in swap back, as faults for `access`
+/// would, and return how many came back. The first fault of a run reads ahead
+/// the rest of it in one request for each area.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn swap_in_folio(folio: SwapFolio, access: crate::PageAccess) -> Result<usize, SwapError> {
+    let space = space_of(folio.pml4_phys)?;
+    // SAFETY: as in `swap_out_folio`.
+    unsafe { space.swap_in_folio(folio, access) }
+}
+
 // ── Swap entries in the page tables ────────────────────────────────
 //
 // `map_4kb`, `unmap_4kb` and `translate` know leaves that map a page. These
@@ -2284,9 +2375,9 @@ mod tests {
     }
     kernel_test_in!("memory/swap", smoke_zram_handle_index_crosses_page_chunks);
 
-    // ── 4c. Tiered, capacity-bounded areas ───────────────────────
+    // ── 4c. Tiered, capacity-bounded areas, and folios ───────────
 
-    fn smoke_swap_tier_capacity() -> TestResult {
+    fn smoke_swap_tier_capacity_and_folio() -> TestResult {
         // Capacity-bounded allocator reports full at its size.
         let mut a = SlotAllocator::with_capacity(4);
         if a.alloc_run(4) != Ok(FIRST_SLOT) || a.alloc_run(1).is_ok() {
@@ -2300,6 +2391,22 @@ mod tests {
             || SwapTier::FastBlock.rank() >= SwapTier::RemoteMemory.rank()
         {
             return TestResult::Fail("tier ranks not ordered fast to slow");
+        }
+        // A folio is order-aligned and at most a PMD's worth.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let root = PhysAddr::new(0x1000);
+            let at = crate::VirtAddr::new;
+            let folio = SwapFolio::new(root, at(0x20_0000), 4);
+            if folio.map(SwapFolio::pages) != Some(16)
+                || folio.map(|folio| folio.virt_at(15)) != Some(at(0x20_f000))
+                || SwapFolio::new(root, at(0x20_1000), 4).is_some()
+                || SwapFolio::new(root, at(0), SwapFolio::MAX_ORDER + 1).is_some()
+                || SwapFolio::new(root, at(0x20_0000), SwapFolio::MAX_ORDER).map(SwapFolio::pages)
+                    != Some(512)
+            {
+                return TestResult::Fail("folio alignment/order validation wrong");
+            }
         }
         __reset_for_test();
         install_backend(ZramBackend::new());
@@ -2319,7 +2426,7 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("memory/swap", smoke_swap_tier_capacity);
+    kernel_test_in!("memory/swap", smoke_swap_tier_capacity_and_folio);
 
     // ── 5. Batch knob clamps + round-trips ───────────────────────
 

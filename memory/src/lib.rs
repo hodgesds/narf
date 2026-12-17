@@ -267,4 +267,6 @@ pub use swap::{
     SwapBatchReport, SwapError, SwapPte, SwapStats, SwapTier, ZramBackend, MAX_SWAP_AREAS,
     SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use swap::{swap_in_folio, swap_out_folio, SwapFolio};
 pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};

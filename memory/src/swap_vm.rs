@@ -22,7 +22,7 @@ use super::{
     is_device_mapping, leaf_for_access, leaf_marks, take_leaf, AddressSpace, AddressSpaceError,
     PageAccess, PageMarks, RegionPerms, RegionTable,
 };
-use crate::swap::{SwapBatchReport, SwapError, SwapLookup, SwapPte};
+use crate::swap::{SwapBatchReport, SwapError, SwapFolio, SwapLookup, SwapPte};
 use crate::{PhysAddr, VirtAddr};
 
 /// Whether reclaim may take the pages of a region with these permissions to
@@ -577,5 +577,66 @@ impl AddressSpace {
             offset += chunk;
         }
         true
+    }
+
+    /// [`crate::swap::swap_out_folio`] for this address space, whose root
+    /// `folio` names.
+    ///
+    /// # Safety
+    /// As [`Self::swap_out_private_batch`].
+    pub(crate) unsafe fn swap_out_folio(&self, folio: SwapFolio) -> SwapBatchReport {
+        let mut report = SwapBatchReport {
+            planned_pages: folio.pages(),
+            ..SwapBatchReport::default()
+        };
+        if folio.pml4_phys != self.root {
+            report.error = Some(SwapError::InvalidBatch);
+            return report;
+        }
+        // SAFETY: forwarded.
+        unsafe { self.swap_out_run(folio.base, folio.pages(), &mut report) };
+        report
+    }
+
+    /// [`crate::swap::swap_in_folio`] for this address space: each page of
+    /// `folio` that is in swap is faulted in as [`Self::swap_fault`] does for
+    /// `access`, again while its swap entry changed under the fault or another
+    /// fault was reading it (`__get_user_pages` after `VM_FAULT_RETRY`). The
+    /// fault for the first page of a run reads the rest of it ahead.
+    ///
+    /// # Safety
+    /// `self.root` is live. The fault path is the one that a remote access
+    /// takes, which the owner may run beside.
+    pub(crate) unsafe fn swap_in_folio(
+        &self,
+        folio: SwapFolio,
+        access: PageAccess,
+    ) -> Result<usize, SwapError> {
+        if folio.pml4_phys != self.root {
+            return Err(SwapError::InvalidBatch);
+        }
+        let mut back = 0;
+        for index in 0..folio.pages() {
+            let v = folio.virt_at(index).as_u64();
+            let mut was_in_swap = false;
+            loop {
+                let in_swap = self.regions.lock().swap_pages.contains(&v);
+                if !in_swap {
+                    break;
+                }
+                was_in_swap = true;
+                // SAFETY: forwarded.
+                if let Some(Err(error)) = unsafe { self.swap_fault(v, access, false, 0) } {
+                    return Err(match error {
+                        AddressSpaceError::ReclaimPressure(ticket) => {
+                            SwapError::ReclaimPressure(ticket)
+                        }
+                        _ => SwapError::MapFailed,
+                    });
+                }
+            }
+            back += usize::from(was_in_swap);
+        }
+        Ok(back)
     }
 }

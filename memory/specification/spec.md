@@ -504,6 +504,22 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
     backend: B, priority: i32, tier: SwapTier, capacity_pages: u64,
 ) -> Option<u8>;
 pub fn swap_area_descs() -> Vec<SwapAreaDesc>;
+/// Bulk is the default unit: a folio is an order-aligned run of pages (order
+/// up to 9, a PMD's worth) swapped out or brought back whole, in requests of up
+/// to the batch knob's pages, through the swap cache as reclaim and the fault
+/// are. A fault still brings back the page it is for.
+/// The functions find the address space of `pml4_phys` (the root of its page
+/// tables) through the reverse map's resolver, `InvalidBatch` without it.
+/// x86_64 and aarch64.
+pub struct SwapFolio { pub pml4_phys: PhysAddr, pub base: VirtAddr, pub order: u8 }
+impl SwapFolio {
+    pub const MAX_ORDER: u8 = 9;
+    pub fn new(pml4_phys: PhysAddr, base: VirtAddr, order: u8) -> Option<Self>;
+    pub const fn pages(self) -> usize;
+}
+pub fn swap_out_folio(folio: SwapFolio) -> SwapBatchReport;
+/// Returns how many pages came back.
+pub fn swap_in_folio(folio: SwapFolio, access: PageAccess) -> Result<usize, SwapError>;
 /// A slot has one owner for each leaf that names it: one when its page goes
 /// out and one more for each copy that fork makes (Linux
 /// `swap_dup_entry_direct`). It goes back to its area with the last one. The
