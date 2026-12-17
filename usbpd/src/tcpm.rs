@@ -30,10 +30,14 @@
 //! PR_Swap / DR_Swap / VConn_Swap are answered per the swap policy
 //! (default: reject all), SoftReset is answered with Accept
 //! followed by a fresh negotiation from Startup, Get_Revision is
-//! answered with the Revision data message, and any other control
-//! message gets the negotiated-revision unsupported reply
-//! (Not_Supported at Rev 3.0, Reject below — Linux tcpm's rule);
-//! unexpected data messages are a protocol error, mirroring the
+//! answered with the Revision data message, a fresh
+//! Source_Capabilities starts a renegotiation (the source's caps
+//! changed — Linux tcpm `SNK_READY` + `PD_CTRL_SRC_CAP` — with the
+//! explicit contract kept until the new one lands, and restored if
+//! the new Request is rejected), Alert is accepted, any other
+//! control message gets the negotiated-revision unsupported reply
+//! (Not_Supported at Rev 3.0, Reject below — Linux tcpm's rule),
+//! and any other data message is a protocol error, mirroring the
 //! source engine's Ready handling.
 //!
 //! The negotiated revision (`negotiated_rev`, Linux tcpm's field
@@ -181,6 +185,11 @@ pub struct SinkPort {
     next_msg_id: AtomicU8,
     /// Latest contract; only meaningful in `SinkState::Ready`.
     contract: IrqSafeSpinLock<Option<Contract>>,
+    /// The explicit contract a renegotiation started from, kept so
+    /// a rejected/waited new Request falls back to it (the old
+    /// contract is still in force on the wire until the new
+    /// PS_RDY). `None` outside a renegotiation.
+    renegotiating_from: IrqSafeSpinLock<Option<Contract>>,
     /// Swap policy (configuration, not session state: `reset()` on
     /// detach intentionally keeps it).
     swap_policy: IrqSafeSpinLock<SinkSwapPolicy>,
@@ -206,6 +215,7 @@ impl SinkPort {
             last_source_caps: IrqSafeSpinLock::new(Vec::new()),
             next_msg_id: AtomicU8::new(0),
             contract: IrqSafeSpinLock::new(None),
+            renegotiating_from: IrqSafeSpinLock::new(None),
             swap_policy: IrqSafeSpinLock::new(SinkSwapPolicy::default()),
             is_dfp: AtomicU8::new(0),
             is_vconn_supplier: AtomicU8::new(0),
@@ -288,6 +298,7 @@ impl SinkPort {
     pub fn reset(&self) {
         *self.last_source_caps.lock() = Vec::new();
         *self.contract.lock() = None;
+        *self.renegotiating_from.lock() = None;
         self.next_msg_id.store(0, Ordering::Release);
         self.is_dfp.store(0, Ordering::Release);
         self.is_vconn_supplier.store(0, Ordering::Release);
@@ -443,6 +454,7 @@ impl SinkPort {
         self.next_msg_id.store(0, Ordering::Release);
         self.last_source_caps.lock().clear();
         *self.contract.lock() = None;
+        *self.renegotiating_from.lock() = None;
         self.set_state(SinkState::Startup);
         Ok(StepOutcome::Advanced(SinkState::Startup))
     }
@@ -560,10 +572,21 @@ impl SinkPort {
             }
             Some(CtrlMsg::PsRdy) => {
                 self.set_state(SinkState::Ready);
+                *self.renegotiating_from.lock() = None;
                 let contract = self.contract.lock().ok_or(SinkError::Protocol)?;
                 Ok(StepOutcome::Ready { contract })
             }
             Some(CtrlMsg::Reject) | Some(CtrlMsg::Wait) => {
+                // A renegotiation's new Request refused: the old
+                // explicit contract never stopped being in force,
+                // so fall back to it in Ready (Linux tcpm keeps
+                // `explicit_contract` across a failed renegotiation)
+                // instead of hard-resetting a working contract.
+                if let Some(old) = self.renegotiating_from.lock().take() {
+                    *self.contract.lock() = Some(old);
+                    self.set_state(SinkState::Ready);
+                    return Ok(StepOutcome::Ready { contract: old });
+                }
                 self.set_state(SinkState::HardReset);
                 Err(SinkError::Rejected)
             }
@@ -574,7 +597,8 @@ impl SinkPort {
     // ── Ready-state inbound handling ───────────────────────────────
 
     /// In `Ready` the partner may send PR_Swap, DR_Swap, VConn_Swap,
-    /// SoftReset or Get_Revision. Drain at most one inbound message
+    /// SoftReset, Get_Revision, fresh Source_Capabilities
+    /// (renegotiation) or Alert. Drain at most one inbound message
     /// per step; if there is nothing we idle. Any other control
     /// message gets the negotiated-revision unsupported reply
     /// (Linux tcpm: Not_Supported at Rev 3.0, Reject below);
@@ -586,11 +610,43 @@ impl SinkPort {
             Err(TcpcError::NoMessage) => return Ok(StepOutcome::Idle(SinkState::Ready)),
             Err(e) => return Err(SinkError::Tcpc(e)),
         };
-        let (h, _) = decode_message(&buf).ok_or(SinkError::Protocol)?;
+        let (h, objs) = decode_message(&buf).ok_or(SinkError::Protocol)?;
         if h.num_data_objects > 0 {
-            // No data message is legal in Ready on the sink side.
-            self.set_state(SinkState::HardReset);
-            return Err(SinkError::Protocol);
+            match DataMsg::from_u8(h.msg_type) {
+                Some(DataMsg::SourceCapabilities) => {
+                    // The source's caps changed under an explicit
+                    // contract: renegotiate (Linux tcpm SNK_READY
+                    // on PD_CTRL_SRC_CAP goes to evaluate_caps).
+                    // The old contract stays recorded as the
+                    // fallback until the new PS_RDY lands.
+                    let Some(rev) = SpecRev::R3_0.negotiate(h.spec_rev) else {
+                        self.set_state(SinkState::HardReset);
+                        return Err(SinkError::Protocol);
+                    };
+                    let pdos: Vec<SourcePdo> = objs.iter().map(|o| SourcePdo::decode(*o)).collect();
+                    if pdos.is_empty() {
+                        return Err(SinkError::NoPdos);
+                    }
+                    self.negotiated_rev.store(rev as u8, Ordering::Release);
+                    *self.last_source_caps.lock() = pdos;
+                    *self.renegotiating_from.lock() = *self.contract.lock();
+                    self.set_state(SinkState::EvaluateCaps);
+                    return Ok(StepOutcome::Advanced(SinkState::EvaluateCaps));
+                }
+                Some(DataMsg::Alert) => {
+                    // §6.4.5: the source is reporting a condition
+                    // (OCP/OTP/battery). Nothing to answer; the
+                    // contract is unaffected. Mirrors the source
+                    // engine accepting Alert/Battery_Status in Ready.
+                    return Ok(StepOutcome::Idle(SinkState::Ready));
+                }
+                _ => {
+                    // Any other data message in Ready is a protocol
+                    // error (AMS rules), as on the source side.
+                    self.set_state(SinkState::HardReset);
+                    return Err(SinkError::Protocol);
+                }
+            }
         }
         match CtrlMsg::from_u8(h.msg_type) {
             Some(CtrlMsg::PrSwap) => self.handle_inbound_pr_swap(),
