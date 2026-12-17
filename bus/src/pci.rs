@@ -420,6 +420,106 @@ pub fn park_inherited_mastering(
     Ok(true)
 }
 
+/// MSI Message Control bit 0: MSI Enable (PCIe spec \u00a77.7.1).
+const MSI_CONTROL_ENABLE: u16 = 1 << 0;
+/// MSI-X Message Control bit 14: Function Mask (PCIe spec \u00a77.7.2).
+const MSIX_CONTROL_MASK_ALL: u16 = 1 << 14;
+/// MSI-X Message Control bit 15: MSI-X Enable.
+const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
+
+/// MSI Message Control with inherited delivery parked: only Enable
+/// clears. Multi-Message Enable / Capable and the 64-bit / masking
+/// capability bits are the function's own description and stay.
+pub const fn parked_msi_control(control: u16) -> u16 {
+    control & !MSI_CONTROL_ENABLE
+}
+
+/// MSI-X Message Control with inherited delivery parked: Function
+/// Mask set, Enable clear, table size untouched. The mask is what
+/// stops an entry the previous owner left unmasked from delivering
+/// if a driver flips Enable before programming the table.
+pub const fn parked_msix_control(control: u16) -> u16 {
+    (control | MSIX_CONTROL_MASK_ALL) & !MSIX_CONTROL_ENABLE
+}
+
+/// Park MSI / MSI-X delivery inherited from the previous owner
+/// (#4268, the IRQ half of #4158 slice 2). Config space survives a
+/// Linux kexec handoff: a function left with MSI Enable set holds a
+/// message address/data naming Linux's APIC/vector (or an
+/// interrupt-remapping entry Linux owned), and one left with MSI-X
+/// enabled may hold unmasked table entries with the same. Parking
+/// `BUS_MASTER` ([`park_inherited_mastering`]) stops delivery only
+/// while mastering stays off \u2014 the probing driver re-enables
+/// mastering for its DMA rings, and if that precedes reprogramming
+/// MSI(-X), or the driver never touches the MSI caps (INTx/polling),
+/// a pending interrupt fires as a DMA write to the inherited
+/// address/vector. Clearing both enables (and setting the MSI-X
+/// function mask) at enumeration and at probe closes that window;
+/// drivers re-enable only through `msi::enable` /
+/// `MsixTable::enable` after programming their own message/table.
+///
+/// Config-space only: no BAR or MSI-X table mapping is needed, so
+/// this runs before any driver maps the function. INTx state is
+/// deliberately untouched here \u2014 enumeration leaves it as handed
+/// off and [`prepare_memory_probe`] sets `INTX_DISABLE`.
+///
+/// Returns whether anything was actually parked. An absent function
+/// (all-ones Command) is `NotReady` and is never written; a function
+/// without MSI/MSI-X caps is `Ok(false)`.
+pub fn park_inherited_interrupts(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<bool, PciError> {
+    cap.check_live()?;
+    if read_command(cap, device)? == u16::MAX {
+        return Err(PciError::NotReady);
+    }
+    let cfg = pcie_cfg_phys(device)?;
+    let mut parked = false;
+    // SAFETY: `device` is a live PCIe function (Command read back
+    // above); the walker only does bounded aligned cfg reads.
+    let msi = unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI) };
+    if let Ok(Some(off)) = msi {
+        // SAFETY: cap offset + 2 is Message Control, inside the
+        // 256-byte standard config window at `cfg`.
+        let control = unsafe { cfg_read16(cfg, off + 2) };
+        if control == u16::MAX {
+            return Err(PciError::NotReady);
+        }
+        let want = parked_msi_control(control);
+        if want != control {
+            // SAFETY: same register; caller owns the function.
+            unsafe { cfg_write16(cfg, off + 2, want) };
+            // SAFETY: readback of the same register.
+            if unsafe { cfg_read16(cfg, off + 2) } & MSI_CONTROL_ENABLE != 0 {
+                return Err(PciError::NotReady);
+            }
+            parked = true;
+        }
+    }
+    // SAFETY: as above.
+    let msix = unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI_X) };
+    if let Ok(Some(off)) = msix {
+        // SAFETY: cap offset + 2 is Message Control, as above.
+        let control = unsafe { cfg_read16(cfg, off + 2) };
+        if control == u16::MAX {
+            return Err(PciError::NotReady);
+        }
+        let want = parked_msix_control(control);
+        if want != control {
+            // SAFETY: same register; caller owns the function.
+            unsafe { cfg_write16(cfg, off + 2, want) };
+            // SAFETY: readback of the same register.
+            let back = unsafe { cfg_read16(cfg, off + 2) };
+            if back & MSIX_CONTROL_ENABLE != 0 || back & MSIX_CONTROL_MASK_ALL == 0 {
+                return Err(PciError::NotReady);
+            }
+            parked = true;
+        }
+    }
+    Ok(parked)
+}
+
 /// PCI capability ID for Power Management (PCI Bus PM Interface
 /// Spec rev 1.2 §3.2.1).
 const PM_CAP_ID: u8 = 0x01;
@@ -609,6 +709,10 @@ fn prepare_memory_probe_current(
         {
             return Err(PciError::NotReady);
         }
+        // Inherited MSI/MSI-X enable parks with mastering (#4268):
+        // re-enabling BME for DMA rings must not re-arm a message
+        // the previous owner programmed.
+        park_inherited_interrupts(cap, device)?;
         Ok(())
     };
     park()?;
