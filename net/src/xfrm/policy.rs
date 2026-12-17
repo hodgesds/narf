@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2002 David S. Miller (davem@redhat.com)
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_policy.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_policy.c
@@ -11,7 +12,10 @@
 // - include/net/xfrm.h (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
-// Modified for NARF. Attribution updated 2026-12-16.
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! The Security Policy Database (RFC 4301 §4.4.1, Linux
@@ -179,6 +183,10 @@ pub struct XfrmPolicy {
     pos: AtomicU64,
     dead: AtomicBool,
     pub dynm: IrqSafeSpinLock<PolDyn>,
+    /// `xp->xdo`: packet offload to a device (`XFRMA_OFFLOAD_DEV`), set
+    /// before the policy is inserted; cleared by
+    /// [`super::device::policy_release`].
+    pub xdo: IrqSafeSpinLock<Option<super::device::DevOffload>>,
 }
 
 impl XfrmPolicy {
@@ -214,6 +222,7 @@ impl XfrmPolicy {
                 },
                 soft_warned: 0,
             }),
+            xdo: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -287,7 +296,19 @@ impl XfrmPolicy {
                 curlft: d.curlft,
                 soft_warned: d.soft_warned,
             }),
+            // Moved over by `policy_replace`.
+            xdo: IrqSafeSpinLock::new(None),
         })
+    }
+
+    /// The policy's device binding (`xp->xdo`), if offloaded.
+    pub fn offload(&self) -> Option<super::device::DevOffload> {
+        *self.xdo.lock()
+    }
+
+    /// `xp->xdo.type == XFRM_DEV_OFFLOAD_PACKET`.
+    pub fn packet_offload(&self) -> bool {
+        self.offload().is_some_and(|o| o.is_packet())
     }
 
     /// Record a use (`curlft.use_time`).
@@ -400,15 +421,21 @@ impl NetXfrm {
             spd.pols[d].retain(|p| !Arc::ptr_eq(p, o));
             o.kill();
         }
-        // After every policy of a priority not above this one.
-        let at = spd.pols[d]
-            .iter()
-            .position(|p| p.priority > pol.priority)
-            .unwrap_or(spd.pols[d].len());
+        // After every policy of a priority not above this one; a
+        // packet-offload policy at the head ("to speed-up lookups").
+        let at = if pol.packet_offload() {
+            0
+        } else {
+            spd.pols[d]
+                .iter()
+                .position(|p| p.priority > pol.priority)
+                .unwrap_or(spd.pols[d].len())
+        };
         spd.pols[d].insert(at, pol.clone());
         drop(spd);
-        if old.is_none() {
-            super::active_add(1);
+        match &old {
+            Some(o) => super::device::policy_release(o),
+            None => super::active_add(1),
         }
         if pol.lft.has_time() {
             super::state::arm_tick();
@@ -427,11 +454,17 @@ impl NetXfrm {
         if_id: u32,
     ) -> Option<Arc<XfrmPolicy>> {
         let spd = self.spd.lock();
-        spd.pols[usize::from(dir)]
-            .iter()
-            .filter(|p| !p.is_dead() && p.matches(fl, family, ptype, if_id))
-            .min_by_key(|p| (p.priority, p.pos()))
-            .cloned()
+        let live = || {
+            spd.pols[usize::from(dir)]
+                .iter()
+                .filter(|p| !p.is_dead() && p.matches(fl, family, ptype, if_id))
+        };
+        // Packet-offload policies sit at the head of their chain, newest
+        // first, and a match among them ends the lookup.
+        if let Some(p) = live().find(|p| p.packet_offload()) {
+            return Some(p.clone());
+        }
+        live().min_by_key(|p| (p.priority, p.pos())).cloned()
     }
 
     /// `xfrm_policy_lookup` (`CONFIG_XFRM_SUB_POLICY`): a sub policy
@@ -456,6 +489,7 @@ impl NetXfrm {
         drop(spd);
         if removed {
             pol.kill();
+            super::device::policy_release(pol);
             super::active_sub(1);
         }
         removed
@@ -510,6 +544,9 @@ impl NetXfrm {
             .find(|p| Arc::ptr_eq(p, old))
             .ok_or(ENOENT)?;
         *slot = new.clone();
+        // The device keeps the policy: `xfrm_policy_migrate` rewrites the
+        // templates in place.
+        *new.xdo.lock() = old.xdo.lock().take();
         drop(spd);
         old.kill();
         Ok(())
@@ -557,6 +594,7 @@ impl NetXfrm {
         }
         for p in &gone {
             p.kill();
+            super::device::policy_release(p);
         }
         super::active_sub(gone.len());
         gone.len()

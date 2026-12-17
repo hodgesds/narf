@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2002 David S. Miller (davem@redhat.com)
 // Copyright (c) 2002 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_user.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
@@ -9,7 +10,10 @@
 // - net/xfrm/xfrm_algo.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_algo.c
 //   Original authors: James Morris
-// Modified for NARF. Attribution updated 2026-12-16.
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! `NETLINK_XFRM` (protocol 6): the key-manager interface `ip xfrm`,
@@ -32,6 +36,7 @@ use alloc::vec::Vec;
 use zeroize::Zeroizing;
 
 use super::algo::{by_name, AlgKind, AlgSpec};
+use super::device::UserOffload;
 use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy, XfrmTmpl};
 use super::state::*;
 use super::uapi::*;
@@ -592,13 +597,6 @@ fn attach(kind: AlgKind, d: &[u8], hdr: usize) -> Result<AlgSpec, i32> {
 
 /// `xfrm_state_construct`.
 fn construct(n: &NetXfrm, p: &UsersaInfo, a: &Attrs) -> Result<Arc<XfrmState>, i32> {
-    if a.get(XFRMA_OFFLOAD_DEV)
-        .is_some_and(|o| o[4] & XFRM_OFFLOAD_PACKET != 0)
-    {
-        // Packet offload needs a NIC that does IPsec; crypto offload
-        // falls back to software, as Linux does without driver support.
-        return Err(EINVAL);
-    }
     let aead = a
         .get(XFRMA_ALG_AEAD)
         .map(|d| attach(AlgKind::Aead, d, ALGO_AEAD_LEN))
@@ -654,7 +652,15 @@ fn construct(n: &NetXfrm, p: &UsersaInfo, a: &Attrs) -> Result<Arc<XfrmState>, i
         pcpu_num,
         x6spi: None,
     };
-    XfrmState::build(n.net_ns_id, cfg)
+    let x = XfrmState::build(n.net_ns_id, cfg)?;
+    // "configure the hardware if offload is requested".
+    if let Some(o) = a.get(XFRMA_OFFLOAD_DEV) {
+        if let Err(e) = super::device::state_add(n, &x, &UserOffload::parse(o)) {
+            x.kill();
+            return Err(e);
+        }
+    }
+    Ok(x)
 }
 
 /// `xfrm_add_sa` (NEWSA / UPDSA).
@@ -662,13 +668,16 @@ fn add_sa(r: &Req) -> Result<(), i32> {
     let p = UsersaInfo::parse(r.body);
     verify_newsa(&p, &r.attrs)?;
     let x = construct(&r.n, &p, &r.attrs)?;
-    let x = if r.ty == XFRM_MSG_NEWSA {
-        r.n.state_add(&x)?;
-        x
+    let added = if r.ty == XFRM_MSG_NEWSA {
+        r.n.state_add(&x)
     } else {
-        r.n.state_update(&x)?;
-        x
+        r.n.state_update(&x).map(|_| ())
     };
+    if let Err(e) = added {
+        x.kill();
+        super::device::state_release(&x);
+        return Err(e);
+    }
     notify_sa(r.n.net_ns_id, &x, r.ty, r.req_pid, r.seq);
     Ok(())
 }
@@ -774,6 +783,10 @@ fn put_state_extra(m: &mut Msg, x: &XfrmState) {
         Some(e) => m.attr(XFRMA_REPLAY_ESN_VAL, &e.to_vec()),
         None => m.attr(XFRMA_REPLAY_VAL, &d.replay.legacy_state().to_vec()),
     };
+    drop(d);
+    if let Some(o) = x.offload() {
+        m.attr(XFRMA_OFFLOAD_DEV, &o.to_user().to_bytes());
+    }
     if x.if_id() != 0 {
         m.u32(XFRMA_IF_ID, x.if_id());
     }
@@ -802,6 +815,8 @@ fn put_mark(m: &mut Msg, mark: &Mark) {
 
 /// `dump_one_state` / `xfrm_state_netlink`.
 fn state_msg(x: &XfrmState, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    // `copy_to_user_state`: an offloaded SA's counters from its device.
+    super::device::state_update_stats(x);
     let mut m = Msg::new(ty, flags, seq, pid, &x.usersa_info().to_vec());
     put_state_extra(&mut m, x);
     m.finish()
@@ -1187,7 +1202,13 @@ fn add_policy(r: &Req) -> Result<(), i32> {
         r.attrs.mark(),
         r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
     );
-    r.n.policy_insert(p.dir, &pol, r.ty == XFRM_MSG_NEWPOLICY)?;
+    if let Some(o) = r.attrs.get(XFRMA_OFFLOAD_DEV) {
+        super::device::policy_add(&r.n, &pol, &UserOffload::parse(o), p.dir)?;
+    }
+    if let Err(e) = r.n.policy_insert(p.dir, &pol, r.ty == XFRM_MSG_NEWPOLICY) {
+        super::device::policy_release(&pol);
+        return Err(e);
+    }
     notify_policy(r.n.net_ns_id, &pol, p.dir, r.ty, false, r.req_pid, r.seq);
     Ok(())
 }
@@ -1288,6 +1309,9 @@ fn put_policy_extra(m: &mut Msg, pol: &XfrmPolicy) {
     put_mark(m, &pol.mark);
     if pol.if_id != 0 {
         m.u32(XFRMA_IF_ID, pol.if_id);
+    }
+    if let Some(o) = pol.offload() {
+        m.attr(XFRMA_OFFLOAD_DEV, &o.to_user().to_bytes());
     }
 }
 
@@ -1502,10 +1526,9 @@ fn add_acquire(r: &Req) -> Result<(), i32> {
 
 // ── migration ──────────────────────────────────────────────────────────
 
-/// Whether `XFRMA_OFFLOAD_DEV` asks for packet offload.
-fn packet_offload(a: &Attrs) -> bool {
-    a.get(XFRMA_OFFLOAD_DEV)
-        .is_some_and(|o| o[4] & XFRM_OFFLOAD_PACKET != 0)
+/// `XFRMA_OFFLOAD_DEV`.
+fn user_offload(a: &Attrs) -> Option<UserOffload> {
+    a.get(XFRMA_OFFLOAD_DEV).map(UserOffload::parse)
 }
 
 /// `xfrm_do_migrate` + `copy_from_user_migrate`.
@@ -1531,7 +1554,7 @@ fn do_migrate(r: &Req) -> Result<(), i32> {
         k.as_ref(),
         r.attrs.get(XFRMA_ENCAP).map(EncapTmpl::parse),
         r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
-        packet_offload(&r.attrs),
+        user_offload(&r.attrs),
     )
 }
 
@@ -1610,7 +1633,7 @@ fn do_migrate_state(r: &Req) -> Result<(), i32> {
             v,
             m: r.attrs.u32(XFRMA_SET_MARK_MASK).unwrap_or(u32::MAX),
         }),
-        packet_offload: packet_offload(&r.attrs),
+        xuo: user_offload(&r.attrs),
     };
     let moved = super::migrate::migrate_state(&r.n, &req)?;
     // `xfrm_send_migrate_state` (`build_migrate_state`).
@@ -1629,8 +1652,8 @@ fn do_migrate_state(r: &Req) -> Result<(), i32> {
         e.write(&mut b);
         m.attr(XFRMA_ENCAP, &b);
     }
-    if let Some(o) = r.attrs.get(XFRMA_OFFLOAD_DEV) {
-        m.attr(XFRMA_OFFLOAD_DEV, &o[..USER_OFFLOAD_LEN]);
+    if let Some(o) = moved.xuo {
+        m.attr(XFRMA_OFFLOAD_DEV, &o.to_bytes());
     }
     if let Some(d) = r.attrs.get(XFRMA_MARK) {
         m.attr(XFRMA_MARK, &d[..MARK_LEN]);

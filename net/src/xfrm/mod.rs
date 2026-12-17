@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: (GPL-2.0-only WITH Linux-syscall-note) AND GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C)2006-2007 USAGI/WIDE Project
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - include/uapi/linux/snmp.h (GPL-2.0-only WITH Linux-syscall-note)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/uapi/linux/snmp.h
@@ -8,7 +9,10 @@
 // - net/xfrm/xfrm_proc.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_proc.c
 //   Original authors: USAGI/WIDE Project, Masahide NAKAMURA
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! IPsec: the xfrm framework (RFC 4301 architecture) with Linux's
@@ -34,6 +38,8 @@
 //! - [`sock`]: `IP_XFRM_POLICY` / `IPV6_XFRM_POLICY` / `IP_IPSEC_POLICY`
 //!   socket policies and `UDP_ENCAP` sockets.
 //! - [`dev`]: xfrm interfaces (`IFLA_INFO_KIND` `"xfrm"`, `if_id`).
+//! - [`device`]: IPsec hardware offload (`XFRMA_OFFLOAD_DEV`,
+//!   `xfrmdev_ops`): crypto offload and packet offload on NICs.
 //!
 //! Every table is per network namespace ([`net`]). The hooks cost one
 //! relaxed load while no namespace has any xfrm configuration
@@ -42,6 +48,7 @@
 pub mod ah;
 pub mod algo;
 pub mod dev;
+pub mod device;
 pub mod esp;
 pub mod espintcp;
 pub mod input;
@@ -66,6 +73,8 @@ mod espintcp_tests;
 mod ipcomp_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod migrate_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod offload_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -159,6 +168,7 @@ pub fn remove_namespace(net_ns_id: u64) {
     let states = core::mem::take(&mut n.sad.lock().states);
     for x in &states {
         x.kill();
+        device::state_release(x);
     }
     active_sub(states.len());
     let pols = {
@@ -169,6 +179,9 @@ pub fn remove_namespace(net_ns_id: u64) {
         }
         all
     };
+    for p in &pols {
+        device::policy_release(p);
+    }
     active_sub(pols.len());
     sock::remove_namespace(net_ns_id);
 }
@@ -224,9 +237,13 @@ pub enum Mib {
     AcquireError,
     OutStateDirError,
     InStateDirError,
+    /// IP-TFS is not implemented: always 0.
+    InIptfsError,
+    /// IP-TFS is not implemented: always 0.
+    OutNoQueueSpace,
 }
 
-const MIB_COUNT: usize = 30;
+const MIB_COUNT: usize = 32;
 
 /// The `/proc/net/xfrm_stat` names, in `xfrm_mib_list` order.
 pub const MIB_NAMES: [&str; MIB_COUNT] = [
@@ -260,11 +277,18 @@ pub const MIB_NAMES: [&str; MIB_COUNT] = [
     "XfrmAcquireError",
     "XfrmOutStateDirError",
     "XfrmInStateDirError",
+    "XfrmInIptfsError",
+    "XfrmOutNoQueueSpace",
 ];
 
 /// `/proc/net/xfrm_stat` for a namespace (`xfrm_statistics_seq_show`).
 pub fn stat_snapshot(net_ns_id: u64) -> Vec<(&'static str, u64)> {
     let n = net_if_exists(net_ns_id);
+    // `xfrm_state_update_stats`: packet-offload SAs pull their device
+    // counters first.
+    if let Some(n) = &n {
+        device::update_net_stats(n);
+    }
     MIB_NAMES
         .iter()
         .enumerate()

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_policy.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_policy.c
@@ -11,7 +12,10 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
 //   Original authors: David S. Miller; changes by Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro
 // Copyright (C) 2002 David S. Miller (davem@redhat.com)
-// Modified for NARF. Attribution updated 2026-12-16.
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! `CONFIG_XFRM_MIGRATE`: moving SAs, and the policy templates that lead
@@ -34,6 +38,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::device::UserOffload;
 use super::policy::{XfrmPolicy, XfrmTmpl};
 use super::selector::{addr_any, addr_equal, Flow};
 use super::state::{StateConfig, XfrmState, EEXIST, EINVAL, ENOENT, ESRCH};
@@ -57,19 +62,20 @@ pub(crate) struct CloneArgs {
     /// Taken only with `encap`, as Linux does.
     pub mapping_maxage: u32,
     pub nat_keepalive_interval: u32,
-    /// `XFRMA_OFFLOAD_DEV` asked for packet offload, which needs an
-    /// IPsec NIC NARF does not have.
-    pub packet_offload: bool,
+    /// `m->xuo`: offload the new SA (`XFRMA_OFFLOAD_DEV`, or the old
+    /// SA's binding a `XFRM_MSG_MIGRATE_STATE` inherits).
+    pub xuo: Option<UserOffload>,
 }
 
 /// `xfrm_state_clone_and_setup` + `xfrm_init_state`: `x` on new
 /// addresses, with its algorithms and keys, mode, flags, lifetimes,
 /// care-of address, `if_id`, direction and thresholds. The new SA is
 /// not in the SAD yet; [`sync`] copies the counters.
-pub(crate) fn clone_state(x: &XfrmState, a: &CloneArgs) -> Result<Arc<XfrmState>, i32> {
-    if a.packet_offload {
-        return Err(EINVAL);
-    }
+pub(crate) fn clone_state(
+    n: &NetXfrm,
+    x: &XfrmState,
+    a: &CloneArgs,
+) -> Result<Arc<XfrmState>, i32> {
     let (coaddr, replay_maxdiff, replay_maxage) = {
         let d = x.dynm.lock();
         (d.coaddr, d.replay_maxdiff, d.replay_maxage)
@@ -107,6 +113,13 @@ pub(crate) fn clone_state(x: &XfrmState, a: &CloneArgs) -> Result<Arc<XfrmState>
     };
     let xc = XfrmState::build(x.net_ns_id, cfg)?;
     xc.set_km_state(x.km_state());
+    // "configure the hardware if offload is requested".
+    if let Some(xuo) = &a.xuo {
+        if let Err(e) = super::device::state_add(n, &xc, xuo) {
+            xc.kill();
+            return Err(e);
+        }
+    }
     Ok(xc)
 }
 
@@ -139,7 +152,11 @@ fn install(
         n.state_insert(xc);
         Ok(())
     } else {
-        n.state_add(xc).map_err(|_| EEXIST)
+        n.state_add(xc).map_err(|_| {
+            xc.kill();
+            super::device::state_release(xc);
+            EEXIST
+        })
     }
 }
 
@@ -264,7 +281,7 @@ pub fn migrate(
     k: Option<&UserKmaddress>,
     encap: Option<EncapTmpl>,
     if_id: u32,
-    packet_offload: bool,
+    xuo: Option<UserOffload>,
 ) -> Result<(), i32> {
     check(m)?;
     if dir >= XFRM_POLICY_MAX {
@@ -292,19 +309,29 @@ pub fn migrate(
             encap,
             mapping_maxage: x.mapping_maxage,
             nat_keepalive_interval: x.nat_keepalive_interval,
-            packet_offload,
+            xuo,
         };
-        let xc = clone_state(&x, &args).map_err(|_| ENODATA)?;
+        let xc = match clone_state(n, &x, &args) {
+            Ok(xc) => xc,
+            Err(_) => {
+                release_unused(&moves);
+                return Err(ENODATA);
+            }
+        };
         moves.push((x, xc, mp));
     }
-    let tmpls = migrate_tmpls(&pol, m).ok_or(ENODATA)?;
+    let Some(tmpls) = migrate_tmpls(&pol, m) else {
+        release_unused(&moves);
+        return Err(ENODATA);
+    };
     let mut installed: Vec<&Arc<XfrmState>> = Vec::new();
-    for (x, xc, mp) in &moves {
+    for (i, (x, xc, mp)) in moves.iter().enumerate() {
         sync(xc, x);
         if install(n, x, xc, mp.old_family, mp.new_family, &mp.new_daddr).is_err() {
             for y in installed {
                 n.state_delete(y);
             }
+            release_unused(&moves[i + 1..]);
             return Err(ENODATA);
         }
         installed.push(xc);
@@ -322,6 +349,14 @@ pub fn migrate(
     Ok(())
 }
 
+/// The copies [`migrate`] made but never installed leave their devices.
+fn release_unused(moves: &[(Arc<XfrmState>, Arc<XfrmState>, &UserMigrate)]) {
+    for (_, xc, _) in moves {
+        xc.kill();
+        super::device::state_release(xc);
+    }
+}
+
 /// One `XFRM_MSG_MIGRATE_STATE` request: the header and its optional
 /// attributes.
 pub(crate) struct StateMove {
@@ -334,7 +369,8 @@ pub(crate) struct StateMove {
     pub new_mark: Option<Mark>,
     /// `XFRMA_SET_MARK` / `XFRMA_SET_MARK_MASK`.
     pub smark: Option<Mark>,
-    pub packet_offload: bool,
+    /// `XFRMA_OFFLOAD_DEV` as sent.
+    pub xuo: Option<UserOffload>,
 }
 
 /// The SA [`migrate_state`] put in, and the encapsulation its
@@ -342,6 +378,9 @@ pub(crate) struct StateMove {
 pub(crate) struct Moved {
     pub xc: Arc<XfrmState>,
     pub encap: Option<EncapTmpl>,
+    /// `m->xuo`: the offload request the notification reports (the
+    /// attribute as sent, or the binding inherited from the old SA).
+    pub xuo: Option<UserOffload>,
 }
 
 /// `xfrm_do_migrate_state` after the header checks: move the SA `um.id`
@@ -380,6 +419,14 @@ pub(crate) fn migrate_state(n: &NetXfrm, r: &StateMove) -> Result<Moved, i32> {
     if r.nat_keepalive_interval.unwrap_or(0) != 0 && encap.is_none() {
         return Err(EINVAL);
     }
+    // `XFRMA_OFFLOAD_DEV`, else the old SA's binding unless
+    // `XFRM_MIGRATE_STATE_CLEAR_OFFLOAD`.
+    let xuo = r.xuo.or_else(|| {
+        if um.flags & XFRM_MIGRATE_STATE_CLEAR_OFFLOAD != 0 {
+            return None;
+        }
+        x.offload().map(|o| o.to_user())
+    });
     if um.new_family != um.id.family || !addr_equal(&um.new_daddr, &um.id.daddr, um.id.family) {
         let new_key = r.new_mark.map_or(key, |m| m.v & m.m);
         if n.state_lookup(
@@ -418,10 +465,12 @@ pub(crate) fn migrate_state(n: &NetXfrm, r: &StateMove) -> Result<Moved, i32> {
         encap,
         mapping_maxage: r.mtimer_thresh.unwrap_or(x.mapping_maxage),
         nat_keepalive_interval: r.nat_keepalive_interval.unwrap_or(x.nat_keepalive_interval),
-        packet_offload: r.packet_offload,
+        xuo,
     };
-    let xc = clone_state(&x, &args).map_err(|_| EINVAL)?;
+    let xc = clone_state(n, &x, &args).map_err(|_| EINVAL)?;
     if !x.is_valid() {
+        xc.kill();
+        super::device::state_release(&xc);
         return Err(ESRCH);
     }
     sync(&xc, &x);
@@ -432,5 +481,6 @@ pub(crate) fn migrate_state(n: &NetXfrm, r: &StateMove) -> Result<Moved, i32> {
     Ok(Moved {
         xc,
         encap: r.encap.or(encap0),
+        xuo,
     })
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2002 USAGI/WIDE Project
+// Copyright (C) 2016 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/ipv4/esp4.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4.c
@@ -9,7 +10,10 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv6/esp6.c
 //   Original authors: USAGI/WIDE Project (Mitsuru KANDA, Kazunori
 //   MIYAZAWA), Kunihiro Ishiguro
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/ipv4/esp4_offload.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4_offload.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! ESP (RFC 4303) over an SA's [`super::algo::EspCrypto`]: the
@@ -72,6 +76,46 @@ pub fn output(x: &XfrmState, nexthdr: u8, payload: &[u8], tfclen: usize) -> Resu
     Ok(out)
 }
 
+/// `esp_xmit` for a crypto-offloaded SA (`esp_output_head` without
+/// `esp_output_tail`): the ESP packet the device encrypts, `SPI ‖ seq ‖
+/// IV ‖ payload ‖ 1, 2, … ‖ padlen ‖ next header ‖ ICV room`, with the
+/// payload and trailer in the clear and the ICV room zeroed. The 8-byte
+/// IV is the 64-bit sequence number (`xo->seq`), big-endian. No TFC
+/// padding: such SAs are not offloaded.
+pub(crate) fn output_hw(x: &XfrmState, nexthdr: u8, payload: &[u8]) -> Result<Vec<u8>, Mib> {
+    let esp = x.esp.as_ref().ok_or(Mib::OutStateProtoError)?;
+    let (hi, lo, due) = {
+        let mut d = x.dynm.lock();
+        let (hi, lo) = d.replay.next_output().ok_or(Mib::OutStateSeqError)?;
+        (hi, lo, d.replay_update_due())
+    };
+    // `xfrm_replay_overflow_offload_esn`.
+    super::device::state_advance_esn(x);
+    if due {
+        super::netlink::notify_aevent(x.net_ns_id, x, XFRM_AE_CR);
+    }
+    let seq64 = (u64::from(if x.esn() { hi } else { 0 }) << 32) | u64::from(lo);
+    let blk = esp.block.max(4);
+    let clen = (payload.len() + 2).div_ceil(blk) * blk;
+    let plen = clen - payload.len();
+    let mut out = Vec::with_capacity(ESP_HDR_LEN + esp.iv_len + clen + esp.icv_len);
+    out.extend_from_slice(&x.spi().to_be_bytes());
+    out.extend_from_slice(&lo.to_be_bytes());
+    if esp.iv_len != 8 {
+        return Err(Mib::OutStateProtoError);
+    }
+    out.extend_from_slice(&seq64.to_be_bytes());
+    out.extend_from_slice(payload);
+    for i in 0..plen - 2 {
+        out.push((i + 1) as u8);
+    }
+    out.push((plen - 2) as u8);
+    out.push(nexthdr);
+    out.resize(out.len() + esp.icv_len, 0);
+    x.account(payload.len());
+    Ok(out)
+}
+
 /// The bytes ESP adds around a payload of `len` (`esp4_get_mtu`'s
 /// inverse): header, IV, worst-case padding and ICV.
 pub fn overhead(x: &XfrmState, len: usize) -> usize {
@@ -121,6 +165,40 @@ pub fn input(x: &XfrmState, esp: &[u8]) -> Result<(u8, Vec<u8>), Mib> {
             return Err(Mib::InStateProtoError);
         }
     };
+    input_done(x, esp.len(), seq, seq_hi, plain)
+}
+
+/// `xfrm_input` with `CRYPTO_DONE` and `CRYPTO_SUCCESS` (the device
+/// verified and decrypted `esp` in place): the replay check, then
+/// `esp_input_done2` strips the IV, the ICV and the trailer.
+pub(crate) fn input_hw(x: &XfrmState, esp: &[u8]) -> Result<(u8, Vec<u8>), Mib> {
+    let crypto = x.esp.as_ref().ok_or(Mib::InStateProtoError)?;
+    let (_, seq) = spi_seq(esp).ok_or(Mib::InHdrError)?;
+    let body = &esp[ESP_HDR_LEN..];
+    let seq_hi = {
+        let mut d = x.dynm.lock();
+        if let Err(e) = d.replay.check(seq) {
+            count_replay(&mut d.stats, e);
+            return Err(Mib::InStateSeqError);
+        }
+        d.replay.seqhi(seq)
+    };
+    let n = body.len();
+    if n < crypto.iv_len + crypto.icv_len {
+        return Err(Mib::InStateProtoError);
+    }
+    let plain = body[crypto.iv_len..n - crypto.icv_len].to_vec();
+    input_done(x, esp.len(), seq, seq_hi, plain)
+}
+
+/// `esp_remove_trailer` and the window advance after the ICV check.
+fn input_done(
+    x: &XfrmState,
+    esp_len: usize,
+    seq: u32,
+    seq_hi: u32,
+    plain: Vec<u8>,
+) -> Result<(u8, Vec<u8>), Mib> {
     // `esp_remove_trailer` (`-EINVAL`, counted as a protocol error)
     // before `xfrm_input` advances the window.
     let n = plain.len();
@@ -141,12 +219,14 @@ pub fn input(x: &XfrmState, esp: &[u8]) -> Result<(u8, Vec<u8>), Mib> {
         d.replay.advance(seq);
         d.replay_update_due()
     };
+    // `xfrm_replay_advance_esn` → `xfrm_dev_state_advance_esn`.
+    super::device::state_advance_esn(x);
     if due {
         super::netlink::notify_aevent(x.net_ns_id, x, XFRM_AE_CR);
     }
     let mut plain = plain;
     plain.truncate(n - 2 - padlen);
-    x.account(esp.len());
+    x.account(esp_len);
     Ok((nexthdr, plain))
 }
 

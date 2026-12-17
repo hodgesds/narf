@@ -843,6 +843,6 @@ fn migrate(sk: &Arc<PfkeySock>, _: &[u8], _: &Hdr, exts: &Exts<'_>) -> Result<()
         k.as_ref(),
         None,
         0,
-        false,
+        None,
     )
 }
