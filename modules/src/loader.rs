@@ -721,9 +721,11 @@ fn build_image(
         LoadError::Image(e)
     })?;
 
+    // Collect before `placements` moves into the image below.
+    let kallsyms = collect_kallsyms(&symbols, &placements);
     Ok(BuiltImage {
         placements,
-        kallsyms: collect_kallsyms(&symbols, &placements),
+        kallsyms,
         init_addr,
         exit_addr,
         params,
