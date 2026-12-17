@@ -172,9 +172,9 @@ mod tests {
             return TestResult::Fail("NVMe FRAME-close gate not disabled by default");
         }
         match nvme_frame_close_gate(true).decide(DomainId::DRIVER_1) {
-            FrameCloseDecision::Refused { missing_mask } if missing_mask == 0b011_1111 => {
-                TestResult::Pass
-            }
+            FrameCloseDecision::Refused {
+                missing_mask: 0b011_1111,
+            } => TestResult::Pass,
             _ => TestResult::Fail("NVMe FRAME-close gate did not refuse with the expected mask"),
         }
     }
