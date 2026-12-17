@@ -4123,6 +4123,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-drivers-backlight",
+ "narf-drivers-dma",
  "narf-drivers-hwmon",
  "narf-drivers-leds",
  "narf-drivers-serial",

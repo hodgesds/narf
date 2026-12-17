@@ -99,6 +99,19 @@ is Live; the module polls `narf_crypto_alg_state` for the outcome.
 Unregistering or unloading removes both kinds and fails transforms
 still held with `NotFound` rather than calling freed module text.
 
+DMA engine memcpy devices (`kabi_dmaengine.rs`, gated on `DmaBuffer`
+with Write: `narf_dmaengine_register_memcpy`,
+`narf_dmaengine_unregister`) let a module offer a copy engine to DMA
+engine clients, as Linux's CCP does through `ccp-dmaengine.c`. A
+registration names one of the module's live PCI device tokens, a
+device name, a channel count and a segment limit, plus one C-ABI
+callback `(cookie, ch, dst, src, len) -> i32` that the kernel's
+`Provider` runs synchronously for each descriptor, with the channel
+lock held, through the module call gate. Transfers fail rather than
+enter module text once the module is going away or the device context
+is retired; unregistering, device retirement and unload unregister the
+DMA device, so held channels fail with `Gone`.
+
 The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `0x008B`), added for ACPI platform drivers as loadable modules
 (tracker #2448): `narf_register_acpi_driver` / `narf_unregister_acpi_driver`,

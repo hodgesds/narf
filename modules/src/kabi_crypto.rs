@@ -293,7 +293,7 @@ static FLUSH_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// `callback` lies in `owner`'s module image. Kernel-owned
 /// registrations (tests) are trusted.
-fn callback_ok(owner: u64, callback: usize) -> bool {
+pub(crate) fn callback_ok(owner: u64, callback: usize) -> bool {
     if callback == 0 {
         return false;
     }

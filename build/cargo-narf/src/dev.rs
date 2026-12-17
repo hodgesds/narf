@@ -6737,14 +6737,16 @@ mod narf_versions_tests {
         // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
         // fixed-event, fs-geometry, LED multicolor and DT/clock/
         // PWM/serial leaf-framework exports, the narf_led_fw_*
-        // firmware-LED exports and the kabi_crypto exports
-        // (narf_crypto_register_alg and friends)) plus this PR's
-        // narf_led_activity. The hash folds the whole `kernel_abi!`
+        // firmware-LED exports, the kabi_crypto exports
+        // (narf_crypto_register_alg and friends) and
+        // narf_led_activity) plus this PR's kabi_dmaengine exports
+        // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister).
+        // The hash folds the whole `kernel_abi!`
         // table, so any export add/remove/signature change moves it —
         // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xaf47_fa06
+            0x8e81_110c
         );
     }
 

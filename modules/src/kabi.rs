@@ -1888,6 +1888,65 @@ kernel_abi! {
         crate::kabi_crypto::unregister_hwrng(crate::symbols::calling_owner().0, name)
     }
 
+    /// Register a DMA engine memcpy device served by this module for its
+    /// bound device `dev` (Linux `dma_async_device_register` with
+    /// `DMA_MEMCPY`, as `ccp-dmaengine.c` offers the CCP passthrough):
+    /// `channels` channels (1..=16), segments up to `max_segment` bytes,
+    /// named `name` (1..=64 printable ASCII bytes, unique among DMA
+    /// devices). The kernel runs each descriptor through `callback`
+    /// synchronously, with the channel lock held; it must return once
+    /// the copy has finished. The handle is written to `out_handle`.
+    /// `-EINVAL`, `-EEXIST` (name taken), `-ENODEV` (`dev` is not this
+    /// module's live device), `-EACCES` outside a module's init or
+    /// callbacks. The device goes away with `dev`, on
+    /// `narf_dmaengine_unregister` and at unload.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes and `out_handle`
+    /// writable storage. Callback is valid module text with signature
+    /// `extern "C" fn(u64, u32, u64, u64, u64) -> i32`
+    /// (`kabi_dmaengine::MemcpyCallback`), mapped until unregistered.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_dmaengine_register_memcpy(version: u32, dev: u64, name: *const u8, name_len: usize, channels: u32, max_segment: u64, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
+        if version != crate::kabi_dmaengine::VERSION
+            || name.is_null()
+            || name_len == 0
+            || name_len > crate::kabi_dmaengine::NAME_LEN
+            || out_handle.is_null()
+        {
+            return -22;
+        }
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registrations are never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        match crate::kabi_dmaengine::register_memcpy(owner, dev, name, channels, max_segment, callback, cookie) {
+            Ok(handle) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_handle.write_unaligned(handle) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Remove this module's memcpy device `handle` (Linux
+    /// `dma_async_device_unregister`); channels clients still hold fail
+    /// with `Gone` from then on.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_dmaengine_unregister(handle: u64) -> i32 {
+        crate::kabi_dmaengine::unregister(crate::symbols::calling_owner().0, handle)
+    }
+
     /// Copy the firmware's SMBIOS structure table, starting `off` bytes in,
     /// into `buf` (up to `len` bytes; `len` may be 0 to only size it). The
     /// table's total length is written through `out_total`. `-ENODATA` when
