@@ -1684,6 +1684,14 @@ pub fn current_address_space() -> Option<Arc<AddressSpace>> {
     active_user_as_slot().lock().clone()
 }
 
+/// [`current_address_space`] for NMI context: `None` as well when this CPU's
+/// slot lock is held, possibly by the code the NMI interrupted. The slot is
+/// per-CPU and only this CPU replaces it, so the reference taken here is
+/// never the last one and its drop frees nothing.
+pub fn try_current_address_space() -> Option<Arc<AddressSpace>> {
+    active_user_as_slot().slot.try_lock()?.clone()
+}
+
 /// A task's wake state, shared between its scheduler-owned slot and every
 /// `Waker` it has handed out. `flag` is the "needs-repoll" bit; `cpu` is
 /// the CPU whose runnable queue, parked map, or in-flight poll owns the slot —

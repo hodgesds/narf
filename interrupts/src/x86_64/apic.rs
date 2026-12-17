@@ -1088,6 +1088,30 @@ pub unsafe fn self_ipi(vector: u8) {
     }
 }
 
+/// [`self_ipi`] from NMI context, to hand work to a maskable vector (Linux
+/// `irq_work`). The x2APIC Self-IPI MSR is one write. The xAPIC ICR is two,
+/// and the NMI may have landed between an interrupted sender's high and low
+/// writes, so this leaves the high half (ignored by the self shorthand) alone
+/// and writes only the low half once the ICR is idle.
+///
+/// # Safety
+/// `init_bsp` must have run.
+pub unsafe fn self_ipi_from_nmi(vector: u8) {
+    if X2APIC_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        // SAFETY: MSR 0x83F is the x2APIC Self-IPI register.
+        unsafe { wrmsr(0x83F, vector as u64) };
+    } else {
+        let lo_reg = lapic_reg(0x300);
+        let icr_low: u32 = (vector as u32) | (1 << 14) | (1 << 18);
+        // SAFETY: LAPIC MMIO reached via `lapic_reg`; the low-half write is
+        // the architectural trigger of a self-shorthand IPI.
+        unsafe {
+            wait_icr_idle(lo_reg);
+            core::ptr::write_volatile(lo_reg, icr_low);
+        }
+    }
+}
+
 /// x2APIC ICR MSR (0x830). Writing this sends an IPI; the high 32
 /// bits of the value carry the destination APIC ID and the low 32
 /// bits carry the IPI fields (vector + delivery mode + level + etc).
@@ -1328,6 +1352,33 @@ pub unsafe fn program_current_lvt_pc(vector: u8, masked: bool) -> bool {
         // SAFETY: remap_mmio publishes a permanent, device-typed mapping;
         // zero is rejected before dereferencing any register.
         unsafe { program_xapic_lvt_pc(mapped_base, vector, masked) }
+    }
+}
+
+/// [`program_current_lvt_pc`] with NMI delivery (`APIC_DM_NMI`, as Linux's
+/// perf programs LVT-PC). The PMI then samples code running with interrupts
+/// masked, which a fixed vector can only report once they are unmasked.
+/// Lock-free and NMI-safe: the PMI handler re-arms the entry with it, since
+/// the APIC masks LVT-PC on every delivery.
+///
+/// # Safety
+/// As [`program_current_lvt_pc`].
+pub unsafe fn program_current_lvt_pc_nmi(masked: bool) -> bool {
+    if x2apic_active() {
+        const APIC_LVT_PC_MSR: u32 = 0x834;
+        const APIC_DM_NMI: u64 = 0x400;
+        let value = APIC_DM_NMI | if masked { LVT_MASKED } else { 0 };
+        // SAFETY: bring-up confirmed x2APIC, so this CPU has the LVT-PC MSR.
+        unsafe { wrmsr(APIC_LVT_PC_MSR, value) };
+        true
+    } else {
+        let mapped_base = LAPIC_VA.load(Ordering::Acquire);
+        if mapped_base == 0 {
+            return false;
+        }
+        // SAFETY: as `program_xapic_lvt_pc`; NMI delivery ignores the vector.
+        unsafe { narf_arch::x86_64::pmi::program_lvt_pc(mapped_base, 0, true, masked) };
+        true
     }
 }
 

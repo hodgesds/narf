@@ -87,6 +87,41 @@ static BSP_PERCPU: PerCpu = PerCpu::new(0);
 const IA32_GS_BASE: u32 = 0xC0000101;
 const IA32_KERNEL_GS_BASE: u32 = 0xC0000102;
 
+/// Each CPU's kernel GS base, indexed by its logical id (IA32_TSC_AUX), for
+/// the NMI entry in `trap_entry.S` (Linux's FSGSBASE `paranoid_entry` reads
+/// `__per_cpu_offset` the same way).
+///
+/// An ordinary trap decides `swapgs` from the interrupted CS, which is wrong
+/// for an NMI in the windows where the CPU is at CPL0 with the user's GS
+/// base live: the first instruction of `syscall_entry_x86_64`, and the
+/// `swapgs; sysretq` / `swapgs; iretq` exit tails. The handler would then
+/// read per-CPU state through a base the user chose (with FSGSBASE enabled,
+/// any canonical value). The NMI entry instead saves `IA32_GS_BASE`, loads
+/// this CPU's entry from here and restores the saved base on exit, which is
+/// right wherever the NMI landed.
+///
+/// An entry is published after its CPU's TSC_AUX and GS base are both set;
+/// a zero entry makes the NMI entry fall back to the CS rule.
+#[unsafe(no_mangle)]
+static NARF_X86_NMI_KERNEL_GS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// Bound for the TSC_AUX index into [`NARF_X86_NMI_KERNEL_GS`].
+#[unsafe(no_mangle)]
+static NARF_X86_NMI_KERNEL_GS_LEN: u64 = narf_lib::percpu::MAX_CPUS as u64;
+
+/// Non-zero once RDTSCP is known to exist, so the NMI entry may execute it
+/// to read TSC_AUX. Zero keeps every NMI on the CS rule.
+#[unsafe(no_mangle)]
+static NARF_X86_NMI_GS_READY: AtomicU64 = AtomicU64::new(0);
+
+/// Publish `cpu`'s kernel GS base for the NMI entry.
+fn publish_nmi_kernel_gs(cpu: u32, addr: u64) {
+    if let Some(slot) = NARF_X86_NMI_KERNEL_GS.get(cpu as usize) {
+        slot.store(addr, Ordering::Release);
+    }
+}
+
 /// Initialise per-CPU state for the BSP.
 ///
 /// After this:
@@ -124,6 +159,14 @@ pub unsafe fn init_bsp() {
         msr::wrmsr(IA32_GS_BASE, addr);
         msr::wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
+    publish_nmi_kernel_gs(0, addr);
+    if narf_arch::x86_64::cpu::rdtscp_supported() {
+        // The BSP is CPU 0 and `current_cpu` reads that from TSC_AUX, which
+        // nothing else writes on the BSP; firmware need not leave it zero.
+        // SAFETY: RDTSCP support implies IA32_TSC_AUX; this is the BSP.
+        unsafe { narf_arch::x86_64::cpu::set_current_cpu(0) };
+        NARF_X86_NMI_GS_READY.store(1, Ordering::Release);
+    }
 }
 
 /// Initialise per-CPU state for an application processor (AP).
@@ -158,6 +201,8 @@ pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) {
         msr::wrmsr(IA32_GS_BASE, addr);
         msr::wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
+    // AP bring-up wrote TSC_AUX = `cpu_id` before this call (smp.rs).
+    publish_nmi_kernel_gs(cpu_id, addr);
 }
 
 /// Current per-CPU address (reads `IA32_GS_BASE`).
@@ -259,3 +304,79 @@ pub fn kernel_stack_top() -> u64 {
     }
     top
 }
+
+// ── NMI entry GS ─────────────────────────────────────────────────────
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// `IA32_GS_BASE` as the test NMI handler saw it; 0 until it ran.
+static NMI_GS_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Set only for the test's own NMI, so other NMIs leave the record alone.
+static NMI_GS_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn record_nmi_gs(_cookie: u64) -> narf_interrupts::IrqStatus {
+    if !NMI_GS_ARMED.load(Ordering::Acquire) {
+        return narf_interrupts::IrqStatus::None;
+    }
+    // SAFETY: reads IA32_GS_BASE — always legal at CPL=0.
+    NMI_GS_SEEN.store(unsafe { msr::rdmsr(IA32_GS_BASE) }, Ordering::Release);
+    narf_interrupts::IrqStatus::Handled
+}
+
+/// An NMI landing at CPL0 while a user GS base is live (the first
+/// instruction of `syscall_entry_x86_64`, or between an exit `swapgs` and
+/// `sysretq`) runs its handler on this CPU's kernel GS base, and returns
+/// with the interrupted base back in place. The CS rule this replaces ran
+/// the handler on the user's base (the first check); the second guards the
+/// restore that the new exit path performs.
+fn smoke_x86_64_nmi_entry_loads_kernel_gs() -> TestResult {
+    if NARF_X86_NMI_GS_READY.load(Ordering::Acquire) == 0 {
+        return TestResult::Skip("no RDTSCP");
+    }
+    let Some(handler) = narf_interrupts::add_nmi_handler(record_nmi_gs, 0) else {
+        return TestResult::Skip("NMI handler chain full");
+    };
+    // A canonical user address, as `arch_prctl(ARCH_SET_GS)` could set.
+    const USER_GS: u64 = 0x0000_7f00_dead_0000;
+    const SPIN_CYCLES: u64 = 4_000_000_000;
+    let (kernel, seen, after) = narf_lib::sync::without_interrupts(|| {
+        // SAFETY: reads IA32_GS_BASE — always legal at CPL=0.
+        let kernel = unsafe { msr::rdmsr(IA32_GS_BASE) };
+        // SAFETY: the LAPIC is up before kernel tests run.
+        let apic = unsafe { narf_interrupts::x86_64::apic::apic_id() };
+        NMI_GS_SEEN.store(0, Ordering::Relaxed);
+        NMI_GS_ARMED.store(true, Ordering::Release);
+        // From here until the restore nothing may use GS: only statics,
+        // MSRs, the TSC and the APIC are touched, with IRQs masked.
+        // SAFETY: USER_GS is canonical; the kernel base is put back below.
+        unsafe { msr::wrmsr(IA32_GS_BASE, USER_GS) };
+        // SAFETY: an NMI to this CPU's own APIC.
+        unsafe { narf_interrupts::x86_64::apic::send_nmi_ipi(apic) };
+        // SAFETY: RDTSC is always available at CPL=0.
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
+        while NMI_GS_SEEN.load(Ordering::Acquire) == 0
+            // SAFETY: as above.
+            && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < SPIN_CYCLES
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: reads IA32_GS_BASE — always legal at CPL=0.
+        let after = unsafe { msr::rdmsr(IA32_GS_BASE) };
+        // SAFETY: restores the kernel base read above.
+        unsafe { msr::wrmsr(IA32_GS_BASE, kernel) };
+        NMI_GS_ARMED.store(false, Ordering::Release);
+        (kernel, NMI_GS_SEEN.load(Ordering::Acquire), after)
+    });
+    narf_interrupts::remove_nmi_handler(handler);
+    if seen == 0 {
+        return TestResult::Fail("the self-NMI was not delivered");
+    }
+    if seen != kernel {
+        return TestResult::Fail("the NMI handler ran on the interrupted (user) GS base");
+    }
+    if after != USER_GS {
+        return TestResult::Fail("the NMI exit did not restore the interrupted GS base");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("frame/x86_64", smoke_x86_64_nmi_entry_loads_kernel_gs);

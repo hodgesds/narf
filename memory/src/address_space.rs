@@ -10269,10 +10269,33 @@ impl AddressSpace {
     /// region ownership under the address-space locks and never dereferences
     /// the userspace virtual address directly.
     pub fn copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8]) -> usize {
+        self.copy_user_bytes_nofault_locked(vaddr, dst, false)
+    }
+
+    /// [`Self::copy_user_bytes_nofault`] for NMI context: every lock is only
+    /// tried, and the copy stops where one is held. An NMI may have landed
+    /// on code holding it on this CPU, which a spin would never let finish.
+    pub fn try_copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8]) -> usize {
+        self.copy_user_bytes_nofault_locked(vaddr, dst, true)
+    }
+
+    fn copy_user_bytes_nofault_locked(
+        &self,
+        vaddr: VirtAddr,
+        dst: &mut [u8],
+        try_only: bool,
+    ) -> usize {
         let mut copied = 0usize;
         while copied < dst.len() {
             let address = vaddr.as_u64().saturating_add(copied as u64);
-            let base_regions = self.regions.lock();
+            let base_regions = if try_only {
+                let Some(regions) = self.regions.try_lock() else {
+                    break;
+                };
+                regions
+            } else {
+                self.regions.lock()
+            };
             if let Some(region) = base_regions.containing(address) {
                 // A guard page reads as a fault (a guarded SHARED page still
                 // owns its frame, so the backing alone cannot say).
@@ -10292,8 +10315,15 @@ impl AddressSpace {
                 };
                 // A revoked device frame is not accessible (its device may be
                 // in D3); like an absent page, it ends the copy.
-                if region.perms.contains(RegionPerms::SHARED) && device_revoke::is_revoked(phys) {
-                    break;
+                if region.perms.contains(RegionPerms::SHARED) {
+                    let revoked = if try_only {
+                        device_revoke::try_is_revoked(phys).unwrap_or(true)
+                    } else {
+                        device_revoke::is_revoked(phys)
+                    };
+                    if revoked {
+                        break;
+                    }
                 }
                 let amount = (4096 - in_page).min(dst.len() - copied);
                 // SAFETY: the region lock retains ownership of this resident
@@ -10311,7 +10341,14 @@ impl AddressSpace {
             }
             drop(base_regions);
 
-            let huge_regions = self.huge_regions.lock();
+            let huge_regions = if try_only {
+                let Some(regions) = self.huge_regions.try_lock() else {
+                    break;
+                };
+                regions
+            } else {
+                self.huge_regions.lock()
+            };
             let Some(region) = huge_regions.iter().find(|region| {
                 address >= region.base.as_u64()
                     && address < region.base.as_u64().saturating_add(region.len)
