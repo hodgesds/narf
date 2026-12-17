@@ -2866,6 +2866,121 @@ fn smoke_aer_fatal_escalation_path() -> TestResult {
 }
 kernel_test_in!("bus/pcie_aer", smoke_aer_fatal_escalation_path);
 
+fn smoke_recovery_with_flr_reset_arm() -> TestResult {
+    // do_recovery_with_flr (#1850): the FLR reset arm runs only on
+    // the NeedReset/Frozen path, and fails honestly — missing device
+    // record or a non-PCIe function is ResetFailed, never a reported
+    // reset that did not happen. slot_reset/resume must not fire
+    // after a failed reset.
+    use crate::addr::{BusAddr, PcieAddr};
+    use crate::device::{BusDevice, BusKind, DeviceId};
+    use crate::pcie_recovery::{
+        __clear_error_callbacks, do_recovery_with_flr, register_error_callback, ErrorCallback,
+        PciChannelState, PciErrSeverity, PciErsResult, RecoveryOutcome,
+    };
+    use crate::registry::BusDeviceCap;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_capabilities::{Cap, Write};
+    use narf_memory::PhysAddr;
+
+    struct Driver {
+        vote: PciErsResult,
+        seq: AtomicU32,
+    }
+    impl ErrorCallback for Driver {
+        fn error_detected(&self, _s: PciErrSeverity, _st: PciChannelState) -> PciErsResult {
+            self.seq.fetch_or(0x01, Ordering::Relaxed);
+            self.vote
+        }
+        fn slot_reset(&self) -> PciErsResult {
+            self.seq.fetch_or(0x04, Ordering::Relaxed);
+            PciErsResult::Recovered
+        }
+        fn resume(&self) {
+            self.seq.fetch_or(0x08, Ordering::Relaxed);
+        }
+    }
+
+    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let bdf = BusAddr::Pcie(PcieAddr::new(0, 7, 8, 0));
+
+    // CanRecover: reset arm never runs, so an empty device table is
+    // fine and recovery succeeds without touching FLR.
+    __clear_error_callbacks();
+    let drv = Arc::new(Driver {
+        vote: PciErsResult::CanRecover,
+        seq: AtomicU32::new(0),
+    });
+    register_error_callback(bdf, drv.clone());
+    let outcome = do_recovery_with_flr(
+        &[bdf],
+        PciErrSeverity::NonFatal,
+        PciChannelState::Normal,
+        &cap,
+        &[],
+    );
+    if outcome != RecoveryOutcome::Recovered {
+        __clear_error_callbacks();
+        return TestResult::Fail("CanRecover path should not need FLR");
+    }
+
+    // NeedReset with no device record: honest ResetFailed, and the
+    // slot_reset/resume broadcasts do not fire.
+    __clear_error_callbacks();
+    let drv = Arc::new(Driver {
+        vote: PciErsResult::NeedReset,
+        seq: AtomicU32::new(0),
+    });
+    register_error_callback(bdf, drv.clone());
+    let outcome = do_recovery_with_flr(
+        &[bdf],
+        PciErrSeverity::Fatal,
+        PciChannelState::Frozen,
+        &cap,
+        &[],
+    );
+    if outcome != RecoveryOutcome::ResetFailed {
+        __clear_error_callbacks();
+        return TestResult::Fail("missing device record should fail the reset");
+    }
+    if drv.seq.load(Ordering::Relaxed) & 0x0c != 0 {
+        __clear_error_callbacks();
+        return TestResult::Fail("slot_reset/resume fired after failed FLR");
+    }
+
+    // NeedReset with a non-PCIe device record: FLR refuses
+    // (NotPcie) and the reset fails the same way.
+    let device = BusDevice {
+        addr: bdf,
+        id: DeviceId {
+            vendor: 0,
+            device: 0,
+            class: 0,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::VirtioMmio {
+            base: PhysAddr::new(0),
+            len: 0x200,
+            device_id: 1,
+        },
+    };
+    let outcome = do_recovery_with_flr(
+        &[bdf],
+        PciErrSeverity::Fatal,
+        PciChannelState::Frozen,
+        &cap,
+        &[device],
+    );
+    __clear_error_callbacks();
+    if outcome != RecoveryOutcome::ResetFailed {
+        return TestResult::Fail("non-PCIe function should fail FLR reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/pcie_aer", smoke_recovery_with_flr_reset_arm);
+
 fn smoke_aer_isr_aggregates_counters() -> TestResult {
     // Drive the ISR over the live ECAM. We can't inject AER events in
     // QEMU, but we CAN assert that the ISR walks without panicking and

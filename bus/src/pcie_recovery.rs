@@ -38,9 +38,12 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
+use crate::device::BusDevice;
+use crate::registry::BusDeviceCap;
 
 /// What kind of error the Root Port / DPC port saw. Mirrors Linux's
 /// `pci_channel_state_t`.
@@ -340,4 +343,43 @@ pub fn do_recovery(
     }
 
     RecoveryOutcome::Recovered
+}
+
+/// [`do_recovery`] with the reset arm backed by Function-Level Reset
+/// (#1850): when the broadcast votes `NeedReset` (or the channel is
+/// `Frozen`), every function in `subtree` is FLR'd through
+/// [`crate::pci_express::function_level_reset`] — PCIe Base §6.6.2,
+/// Linux `pcie_flr` (drivers/pci/pci.c) as the reset primitive under
+/// `pcie_do_recovery`'s slot-reset phase.
+///
+/// `devices` is the caller's addr → [`BusDevice`] lookup table for
+/// the subtree (the registry snapshot the AER/DPC owner enumerated);
+/// a subtree address with no device record fails the reset honestly
+/// ([`RecoveryOutcome::ResetFailed`]) rather than reporting a reset
+/// that never happened, as does an FLR-unsupported function or an
+/// FLR timeout. Devices are reset in subtree order and the first
+/// failure stops the sequence — later functions are not reset into
+/// a subtree already declared permanently failed.
+///
+/// FLR is per-function, not per-slot: the caller names exactly the
+/// functions to reset in `subtree`. A bridge whose link itself is
+/// wedged still wants the DPC/link-retrain reset, not this one.
+pub fn do_recovery_with_flr(
+    subtree: &[BusAddr],
+    severity: PciErrSeverity,
+    state: PciChannelState,
+    cap: &Cap<BusDeviceCap, Write>,
+    devices: &[BusDevice],
+) -> RecoveryOutcome {
+    do_recovery(subtree, severity, state, &mut || {
+        for addr in subtree {
+            let Some(device) = devices.iter().find(|d| d.addr == *addr) else {
+                return ResetResult::Failed;
+            };
+            if crate::pci_express::function_level_reset(cap, device).is_err() {
+                return ResetResult::Failed;
+            }
+        }
+        ResetResult::Recovered
+    })
 }

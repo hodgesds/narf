@@ -556,6 +556,12 @@ one MSI vector per root/downstream port to `pcie_aer::aer_isr`
 + `hotplug::hotplug_isr`, enables AER root-error reporting on
 root ports and Slot Control `HPIE|PDC` on hot-plug-capable
 slots. PME/DPC port services and INTx fallback remain unwired.
+Error recovery is `pcie_recovery::do_recovery` (Linux
+`pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
+slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm
+with per-function FLR (`pci_express::function_level_reset`, PCIe
+Base §6.6.2), failing the reset honestly when a subtree function
+has no device record, lacks FLR, or times out.
 The VMD LTR final fixup (`device_link::vmd_ltr_quirk_write`,
 Linux `quirk_intel_vmd` LTR half) also runs from
 `pci_fixup_final` before a storage endpoint binds.
