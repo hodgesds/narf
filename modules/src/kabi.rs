@@ -1772,7 +1772,8 @@ kernel_abi! {
     /// self-test runs after this call returns; poll
     /// `narf_crypto_alg_state`. `-EINVAL` for an unknown version, a bad
     /// descriptor or callback, `-EEXIST` for a driver name already
-    /// queued.
+    /// queued, `-EACCES` outside a module's init or callbacks (the
+    /// registration could not be swept on unload).
     ///
     /// # Safety
     /// `desc` must name `desc_len` readable bytes and `out_handle`
@@ -1786,7 +1787,11 @@ kernel_abi! {
         if desc.is_null() || out_handle.is_null() {
             return -22;
         }
-        let owner = crate::symbols::current_execution_id().0;
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registrations are never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
         let r = match version {
             VERSION_1 if desc_len == core::mem::size_of::<AlgDesc>() => {
                 // SAFETY: non-null, `desc_len` bytes promised readable;
@@ -1819,7 +1824,7 @@ kernel_abi! {
     /// None beyond the ABI's blanket contract; it holds the calling upcall.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_alg_state(handle: u64) -> i32 {
-        crate::kabi_crypto::alg_state(crate::symbols::current_execution_id().0, handle)
+        crate::kabi_crypto::alg_state(crate::symbols::calling_owner().0, handle)
     }
 
     /// Remove this module's algorithm `handle` from the crypto API
@@ -1830,12 +1835,13 @@ kernel_abi! {
     /// None beyond the ABI's blanket contract; it holds the calling upcall.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_unregister_alg(handle: u64) -> i32 {
-        crate::kabi_crypto::unregister_alg(crate::symbols::current_execution_id().0, handle)
+        crate::kabi_crypto::unregister_alg(crate::symbols::calling_owner().0, handle)
     }
 
     /// Register an entropy source (Linux `hwrng_register`); `quality`
     /// is entropy bits per 1024 bits, 0 for the default. Errors are
-    /// `-EEXIST` (name taken), `-EINVAL`, `-EIO` (its init failed).
+    /// `-EEXIST` (name taken), `-EINVAL`, `-EIO` (its init failed),
+    /// `-EACCES` outside a module's init or callbacks.
     ///
     /// # Safety
     /// `name` must name `name_len` readable UTF-8 bytes. Callback is
@@ -1857,7 +1863,12 @@ kernel_abi! {
             return -22;
         };
         let quality = u16::try_from(quality).unwrap_or(u16::MAX);
-        crate::kabi_crypto::register_hwrng(crate::symbols::current_execution_id().0, name, quality, callback, cookie)
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // As for narf_crypto_register_alg.
+            return -13; // -EACCES
+        }
+        crate::kabi_crypto::register_hwrng(owner, name, quality, callback, cookie)
     }
 
     /// Remove this module's entropy source `name`.
@@ -1874,7 +1885,7 @@ kernel_abi! {
         let Ok(name) = core::str::from_utf8(raw) else {
             return -22;
         };
-        crate::kabi_crypto::unregister_hwrng(crate::symbols::current_execution_id().0, name)
+        crate::kabi_crypto::unregister_hwrng(crate::symbols::calling_owner().0, name)
     }
 
     /// Copy the firmware's SMBIOS structure table, starting `off` bytes in,
