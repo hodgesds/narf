@@ -270,6 +270,9 @@ pub(crate) const OFF_INCOMPAT_FLAGS: usize = 188;
 const OFF_CSUM_TYPE: usize = 196;
 pub(crate) const OFF_ROOT_LEVEL: usize = 198;
 pub(crate) const OFF_CHUNK_ROOT_LEVEL: usize = 199;
+/// `label[BTRFS_LABEL_SIZE]`, NUL-terminated.
+pub(crate) const OFF_LABEL: usize = 299;
+pub(crate) const LABEL_SIZE: usize = 256;
 /// `metadata_uuid`, meaningful with `INCOMPAT_METADATA_UUID`.
 pub(crate) const OFF_METADATA_UUID: usize = 571;
 const OFF_FSID: usize = 32;

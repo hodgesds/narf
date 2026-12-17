@@ -1377,6 +1377,11 @@ impl<B: BlockDevice> VolCore<B> {
         &self.space_groups
     }
 
+    /// The registered sysfs directory ([`crate::sysfs`]).
+    pub(crate) fn sysfs_handle(&self) -> &IrqSafeSpinLock<Option<crate::sysfs::Handle<B>>> {
+        &self.sysfs
+    }
+
     /// Where the last tree block was allocated (its end), for the next
     /// allocator to carry on from ([`crate::allocator::Allocator`]).
     pub(crate) fn node_cursor(&self) -> u64 {
@@ -1924,6 +1929,9 @@ pub struct VolCore<B: BlockDevice> {
     /// until then, and again whenever a commit the table did not follow
     /// has moved them.
     space_groups: IrqSafeSpinLock<Option<crate::space_info::GroupTable>>,
+    /// `/sys/fs/btrfs/<fsid>/` and the mount its attributes read through,
+    /// once registered ([`crate::sysfs`]).
+    sysfs: IrqSafeSpinLock<Option<crate::sysfs::Handle<B>>>,
     /// End of the last tree block allocated (0: none yet). A hint only.
     node_cursor: core::sync::atomic::AtomicU64,
     /// A commit of this mount summed the block groups into the superblock's
@@ -2496,6 +2504,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             self.devices.lock().remove(&devid);
             return Err(error);
         }
+        crate::sysfs::sync_devinfo(self);
         Ok(devid)
     }
 
@@ -2734,6 +2743,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             self.select_live_superblock_source()?;
             return Err(error);
         }
+        crate::sysfs::sync_devinfo(self);
         let zero = vec![0u8; format::SUPERBLOCK_SIZE];
         for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
             if offset + format::SUPERBLOCK_SIZE as u64 <= removed.capacity {
@@ -4024,6 +4034,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             stats: crate::stats::CommitStats::default(),
             free_view: IrqSafeSpinLock::new(None),
             space_groups: IrqSafeSpinLock::new(None),
+            sysfs: IrqSafeSpinLock::new(None),
             node_cursor: core::sync::atomic::AtomicU64::new(0),
             bytes_used_summed: core::sync::atomic::AtomicBool::new(false),
             last_view_dropped: commit_on_last_drop::<B>,
@@ -4588,6 +4599,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 Ok(())
             },
         );
+        crate::sysfs::register(self, &dir);
     }
 
     /// Walk the chunk tree to complete the logical→physical map, then read the
@@ -6066,7 +6078,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Register a complete freshly allocated chunk item, including all member
     /// stripes and its RAID profile.
     pub(crate) fn add_chunk_item_mapping(&self, logical: u64, chunk: &[u8]) -> Result<(), FsError> {
-        self.state.lock().chunk_map.add_chunk_item(logical, chunk)
+        self.state.lock().chunk_map.add_chunk_item(logical, chunk)?;
+        crate::sysfs::sync_allocation(self);
+        Ok(())
+    }
+
+    /// The distinct block-group `type` values (type and profile bits) of
+    /// the mapped chunks: which `allocation/<type>/<profile>` exist.
+    pub(crate) fn block_group_kinds(&self) -> BTreeSet<u64> {
+        self.state.lock().chunk_map.chunk_types()
     }
 
     /// Publish replacement geometry for an existing logical chunk after its
@@ -6085,7 +6105,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.state
             .lock()
             .chunk_map
-            .replace_chunk_item(logical, chunk)
+            .replace_chunk_item(logical, chunk)?;
+        crate::sysfs::sync_allocation(self);
+        Ok(())
     }
 
     /// Publish per-member allocation accounting before the superblock copies

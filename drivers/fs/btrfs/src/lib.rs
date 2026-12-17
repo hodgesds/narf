@@ -59,6 +59,7 @@ pub mod roots;
 pub mod rw_gate;
 pub(crate) mod space_info;
 pub mod stats;
+pub(crate) mod sysfs;
 pub(crate) mod txn_gate;
 pub mod volume;
 pub(crate) mod workspace;
