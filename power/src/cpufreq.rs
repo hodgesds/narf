@@ -157,6 +157,17 @@ pub enum Policy {
     Powersave,
     /// Follow the userspace frequency request, with an autonomous default.
     Userspace,
+    /// Linux generic `ondemand` governor (dbs): jump to max above
+    /// the up-threshold, else scale proportionally. Only where the
+    /// OS picks the target (`acpi-cpufreq`/`_PSS`): the autonomous
+    /// HWP/CPPC drivers do not offer it in Linux either
+    /// (intel_pstate/amd-pstate active expose performance/powersave
+    /// setpolicy only), so selecting it there is `InvalidPolicy`.
+    Ondemand,
+    /// Linux generic `conservative` governor (dbs): step toward
+    /// the load by `freq_step` instead of jumping. Same backend
+    /// restriction as [`Policy::Ondemand`].
+    Conservative,
 }
 
 /// Errors from the governor entry points. Mirrors the pattern in
@@ -672,6 +683,8 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
     let target = match policy {
         Policy::Performance => max,
         Policy::Userspace => 0,
+        Policy::Ondemand => ondemand_target(sample_utilization(cpu), prev, min, max),
+        Policy::Conservative => conservative_target(sample_utilization(cpu), prev, min, max),
         Policy::Balanced | Policy::Powersave => match stored_hint(cpu) {
             Some(narf_scheduler::FreqHint::Util(u)) => target_perf(u, min, max),
             Some(narf_scheduler::FreqHint::TargetKhz(khz)) => {
@@ -712,6 +725,9 @@ pub fn set_policy_current(policy: Policy) -> Result<(), CpuFreqError> {
     if backend() == Backend::AmdCppc {
         return crate::amd_pstate::set_policy(cpu as u32, policy);
     }
+    if matches!(policy, Policy::Ondemand | Policy::Conservative) && backend() != Backend::AcpiPss {
+        return Err(CpuFreqError::InvalidPolicy);
+    }
     {
         let mut pc = PERCPU.lock();
         let s = &mut pc[cpu];
@@ -751,9 +767,12 @@ fn apply_policy_to_slot(s: &mut PerCpu, policy: Policy) {
             s.max_perf = s.nominal_perf;
             s.epp = cppc_epp::POWERSAVE;
         }
-        Policy::Userspace => {
+        Policy::Userspace | Policy::Ondemand | Policy::Conservative => {
             s.min_perf = s.hw_min_perf;
             s.max_perf = s.hw_max_perf;
+            if policy != Policy::Userspace {
+                s.epp = cppc_epp::BALANCED_PERFORMANCE;
+            }
         }
     }
 }
@@ -800,7 +819,8 @@ pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError> {
 // `#GP` on the request MSR) — the worker retries on its next tick.
 
 /// Linux name for a policy: `performance`, `schedutil` (Balanced),
-/// `powersave`, `userspace`. Only Linux names are accepted on
+/// `powersave`, `userspace`, `ondemand`, `conservative`. Only Linux
+/// names are accepted on
 /// store; there is no `balanced` alias. Which of them a backend
 /// has is [`available_governors`].
 pub fn policy_linux_name(policy: Policy) -> &'static str {
@@ -809,6 +829,8 @@ pub fn policy_linux_name(policy: Policy) -> &'static str {
         Policy::Balanced => "schedutil",
         Policy::Powersave => "powersave",
         Policy::Userspace => "userspace",
+        Policy::Ondemand => "ondemand",
+        Policy::Conservative => "conservative",
     }
 }
 
@@ -820,6 +842,8 @@ pub fn policy_from_linux_name(name: &str) -> Option<Policy> {
         "schedutil" => Some(Policy::Balanced),
         "powersave" => Some(Policy::Powersave),
         "userspace" => Some(Policy::Userspace),
+        "ondemand" => Some(Policy::Ondemand),
+        "conservative" => Some(Policy::Conservative),
         _ => None,
     }
 }
@@ -1083,6 +1107,9 @@ pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
     if backend() == Backend::AmdCppc {
         return crate::amd_pstate::set_policy(cpu, policy);
     }
+    if matches!(policy, Policy::Ondemand | Policy::Conservative) && backend() != Backend::AcpiPss {
+        return Err(CpuFreqError::InvalidPolicy);
+    }
     let cpu = cpu as usize;
     if cpu >= MAX_CPUS {
         return Err(CpuFreqError::NoSuchCpu);
@@ -1182,6 +1209,11 @@ pub fn set_window(cpu: u32, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqErr
 pub fn available_governors() -> &'static str {
     match backend() {
         Backend::AmdCppc => "performance powersave",
+        // acpi-cpufreq is a target driver: the generic dbs
+        // governors exist there (Linux registers conservative and
+        // ondemand for it), unlike the autonomous setpolicy
+        // drivers.
+        Backend::AcpiPss => "conservative ondemand userspace powersave performance schedutil",
         _ => "performance powersave schedutil userspace",
     }
 }
@@ -1946,6 +1978,48 @@ pub fn target_perf(util_permille: u16, min: u8, max: u8) -> u8 {
     (min as u32 + scaled) as u8
 }
 
+/// Linux dbs defaults (`drivers/cpufreq/cpufreq_governor.c`):
+/// ondemand `up_threshold` 95, `down_differential` 10;
+/// conservative `up_threshold` 80, `down_threshold` 20,
+/// `freq_step` 5 (% of max). Permille here.
+const ONDEMAND_UP_PERMILLE: u32 = 950;
+const ONDEMAND_DOWN_DIFF_PERMILLE: u32 = 100;
+const CONSERVATIVE_UP_PERMILLE: u32 = 800;
+const CONSERVATIVE_DOWN_PERMILLE: u32 = 200;
+const CONSERVATIVE_STEP_PERCENT: u32 = 5;
+
+/// Ondemand decision (`dbs_update`/`od_update` shape): load above
+/// the up-threshold jumps to max; otherwise the target is
+/// `load * cur / (up_threshold - down_differential)`, clamped to
+/// the window. `cur` 0 (nothing written yet) reads as `min`.
+pub fn ondemand_target(load_permille: u16, cur: u8, min: u8, max: u8) -> u8 {
+    let load = u32::from(load_permille.min(1000));
+    if load > ONDEMAND_UP_PERMILLE {
+        return max;
+    }
+    let cur = u32::from(if cur == 0 { min } else { cur });
+    let target = load * cur / (ONDEMAND_UP_PERMILLE - ONDEMAND_DOWN_DIFF_PERMILLE);
+    target.clamp(u32::from(min), u32::from(max)) as u8
+}
+
+/// Conservative decision (`cs_update` shape): load above the
+/// up-threshold steps up by `freq_step` % of max, below the
+/// down-threshold steps down by the same, between them holds.
+/// `cur` 0 (nothing written yet) reads as `min`.
+pub fn conservative_target(load_permille: u16, cur: u8, min: u8, max: u8) -> u8 {
+    let load = u32::from(load_permille.min(1000));
+    let cur = u32::from(if cur == 0 { min } else { cur });
+    let step = (u32::from(max) * CONSERVATIVE_STEP_PERCENT / 100).max(1);
+    let target = if load > CONSERVATIVE_UP_PERMILLE {
+        cur + step
+    } else if load < CONSERVATIVE_DOWN_PERMILLE {
+        cur.saturating_sub(step)
+    } else {
+        cur
+    };
+    target.clamp(u32::from(min), u32::from(max)) as u8
+}
+
 // ── MSR writes ─────────────────────────────────────────────────────
 
 /// Re-program `desired_perf` for the active backend. `min` and
@@ -2013,7 +2087,7 @@ fn hardware_target(slot: &PerCpu, capped_max: u8) -> u8 {
         Policy::Userspace => slot.userspace_speed.map_or(0, |(_, perf)| {
             perf.clamp(slot.min_perf.max(1).min(capped_max), capped_max)
         }),
-        Policy::Balanced | Policy::Powersave => 0,
+        Policy::Balanced | Policy::Powersave | Policy::Ondemand | Policy::Conservative => 0,
     }
 }
 
@@ -3040,7 +3114,7 @@ mod smoke_tests {
         smoke_cpufreq_processor_cooling_not_in_registry
     );
 
-    /// Linux governor/EPP name round-trips. Only the four Linux
+    /// Linux governor/EPP name round-trips. Only the six Linux
     /// governor names and the five EPP profile names (incl.
     /// `default`) are accepted; the NARF-internal `balanced` is
     /// not a Linux name.
@@ -3050,6 +3124,8 @@ mod smoke_tests {
             (Policy::Balanced, "schedutil"),
             (Policy::Powersave, "powersave"),
             (Policy::Userspace, "userspace"),
+            (Policy::Ondemand, "ondemand"),
+            (Policy::Conservative, "conservative"),
         ] {
             if policy_linux_name(policy) != name || policy_from_linux_name(name) != Some(policy) {
                 return TestResult::Fail("governor name round-trip");
@@ -3094,6 +3170,44 @@ mod smoke_tests {
         TestResult::Pass
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_linux_names);
+
+    /// dbs decision cores with Linux defaults: ondemand jumps to
+    /// max above 95% load and scales proportionally below it;
+    /// conservative steps by 5% of max outside the 20..80 band
+    /// and holds inside it. Both clamp to the window.
+    fn smoke_cpufreq_dbs_governors() -> TestResult {
+        // Window 10..200.
+        if ondemand_target(960, 50, 10, 200) != 200 {
+            return TestResult::Fail("ondemand above up-threshold must jump to max");
+        }
+        // 425 permille at cur 100: 425*100/850 = 50.
+        if ondemand_target(425, 100, 10, 200) != 50 {
+            return TestResult::Fail("ondemand proportional target wrong");
+        }
+        if ondemand_target(0, 100, 10, 200) != 10 {
+            return TestResult::Fail("ondemand idle must clamp to min");
+        }
+        if ondemand_target(850, 200, 10, 200) != 200 {
+            return TestResult::Fail("ondemand full-scale must clamp to max");
+        }
+        // Conservative: step = 5% of 200 = 10.
+        if conservative_target(900, 100, 10, 200) != 110 {
+            return TestResult::Fail("conservative step up wrong");
+        }
+        if conservative_target(100, 100, 10, 200) != 90 {
+            return TestResult::Fail("conservative step down wrong");
+        }
+        if conservative_target(500, 100, 10, 200) != 100 {
+            return TestResult::Fail("conservative must hold in the band");
+        }
+        if conservative_target(900, 195, 10, 200) != 200
+            || conservative_target(0, 15, 10, 200) != 10
+        {
+            return TestResult::Fail("conservative must clamp to the window");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_dbs_governors);
 
     /// Linux `cppc_perf_to_khz` conversion pins. Nominal 100 at
     /// 3_800_000 kHz (3.8 GHz base): highest 166 → 6_308_000 kHz.
