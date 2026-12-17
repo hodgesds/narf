@@ -358,7 +358,7 @@ fn smoke_xfrm_netlink_sa_round_trip() -> TestResult {
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_netlink_sa_round_trip);
 
-fn policy_info(dir: u8, prio: u32, index: u32) -> Vec<u8> {
+pub(super) fn policy_info(dir: u8, prio: u32, index: u32) -> Vec<u8> {
     let p = UserpolicyInfo {
         sel: Selector {
             family: AF_INET,

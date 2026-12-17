@@ -132,7 +132,9 @@ enum Resolved {
     States(Vec<Arc<XfrmState>>),
 }
 
-/// `xfrm_lookup` + `xfrm_tmpl_resolve`.
+/// `xfrm_lookup` + `xfrm_expand_policies` + `xfrm_tmpl_resolve`: with a
+/// sub policy, the main policy for the flow is applied as well and the
+/// SAs of both are put in processing order.
 fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Resolved {
     let Some(pol) = pol else {
         if n.spd.lock().default_for(dir) == XFRM_USERPOLICY_BLOCK {
@@ -141,15 +143,73 @@ fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Res
         }
         return Resolved::Pass;
     };
-    pol.touch();
-    if pol.action != XFRM_POLICY_ALLOW {
+    let mut pols = alloc::vec![pol];
+    if pols[0].action == XFRM_POLICY_ALLOW && pols[0].ptype != XFRM_POLICY_TYPE_MAIN {
+        let main = n.policy_lookup_bytype(
+            XFRM_POLICY_TYPE_MAIN,
+            XFRM_POLICY_OUT,
+            fl,
+            fl.family,
+            pols[0].if_id,
+        );
+        pols.extend(main);
+    }
+    for p in &pols {
+        p.touch();
+    }
+    if pols.iter().any(|p| p.action != XFRM_POLICY_ALLOW) {
         n.inc(Mib::OutPolBlock);
         return Resolved::Drop;
     }
-    if pol.tmpls.is_empty() {
+    if pols.iter().all(|p| p.tmpls.is_empty()) {
         return Resolved::Pass;
     }
-    let mut xs = Vec::with_capacity(pol.tmpls.len());
+    let mut xs = Vec::with_capacity(XFRM_MAX_DEPTH);
+    for p in &pols {
+        if xs.len() + p.tmpls.len() >= XFRM_MAX_DEPTH {
+            n.inc(Mib::OutPolError);
+            return Resolved::Drop;
+        }
+        if resolve_one(n, p, fl, &mut xs).is_err() {
+            n.inc(Mib::OutNoStates);
+            return Resolved::Drop;
+        }
+    }
+    if xs.is_empty() {
+        return Resolved::Pass;
+    }
+    if pols.len() > 1 {
+        xs = super::policy::sort6(xs, fl.family, |x| {
+            super::policy::state_class6(x.mode, x.proto)
+        });
+    }
+    Resolved::States(xs)
+}
+
+/// Kernel tests: the SAs `local_out` would apply to `fl` (in order;
+/// empty when the packet passes in the clear), `Err` when it is dropped.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn resolve_for_test(n: &NetXfrm, fl: &Flow) -> Result<Vec<Arc<XfrmState>>, ()> {
+    match resolve(
+        n,
+        n.policy_lookup(XFRM_POLICY_OUT, fl, fl.family, 0),
+        fl,
+        XFRM_POLICY_OUT,
+    ) {
+        Resolved::Pass => Ok(Vec::new()),
+        Resolved::Drop => Err(()),
+        Resolved::States(xs) => Ok(xs),
+    }
+}
+
+/// `xfrm_tmpl_resolve_one`: the SAs for `pol`'s templates, appended to
+/// `xs`; `Err` when a required one is missing (an ACQUIRE went out).
+fn resolve_one(
+    n: &NetXfrm,
+    pol: &Arc<XfrmPolicy>,
+    fl: &Flow,
+    xs: &mut Vec<Arc<XfrmState>>,
+) -> Result<(), ()> {
     let (mut daddr, mut saddr) = (fl.daddr, fl.saddr);
     for t in &pol.tmpls {
         let (mut remote, mut local) = (daddr, saddr);
@@ -157,7 +217,7 @@ fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Res
             remote = t.id.daddr;
             local = t.saddr;
         }
-        match n.state_find(&remote, &local, fl, t, &pol, fl.family, pol.if_id) {
+        match n.state_find(&remote, &local, fl, t, pol, fl.family, pol.if_id) {
             Found::Valid(x) => {
                 if matches!(t.mode, XFRM_MODE_TUNNEL | XFRM_MODE_BEET) {
                     daddr = x.daddr;
@@ -170,16 +230,10 @@ fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Res
                 xs.push(x);
             }
             Found::Pending | Found::None(_) if t.optional != 0 => {}
-            Found::Pending | Found::None(_) => {
-                n.inc(Mib::OutNoStates);
-                return Resolved::Drop;
-            }
+            Found::Pending | Found::None(_) => return Err(()),
         }
     }
-    if xs.is_empty() {
-        return Resolved::Pass;
-    }
-    Resolved::States(xs)
+    Ok(())
 }
 
 /// Split a TCP super-frame longer than `mtu` into segments

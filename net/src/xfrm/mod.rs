@@ -18,7 +18,8 @@
 //!   transport / tunnel / BEET modes, NAT-T encapsulation, soft and
 //!   hard lifetimes, anti-replay ([`replay`]), larval (ACQUIRE) states.
 //! - [`policy`]: the SPD — in / out / fwd policies by priority, selectors,
-//!   templates, socket policies, the per-namespace default actions.
+//!   templates, socket policies, the per-namespace default actions, and
+//!   sub policies checked ahead of the main ones.
 //! - [`netlink`]: `NETLINK_XFRM` (`ip xfrm`, strongSwan, libreswan).
 //! - [`esp`] / [`ah`]: RFC 4303 / RFC 4302 for IPv4 and IPv6 over the
 //!   crypto API ([`algo`]).
@@ -48,6 +49,8 @@ pub mod uapi;
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod ah6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 

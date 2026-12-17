@@ -2221,9 +2221,21 @@ encapsulations).
   attribute policy and acks. Every message needs `CAP_NET_ADMIN`
   (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE, NEWSA/DELSA,
   policy changes, NEWAE, MAPPING) go through the sink set by
-  `install_event_sink`. As on a kernel without `CONFIG_XFRM_SUB_POLICY`
-  and `CONFIG_XFRM_MIGRATE`, sub policies are `-EINVAL` and MIGRATE is
-  `-ENOPROTOOPT`.
+  `install_event_sink`. As on a kernel without `CONFIG_XFRM_MIGRATE`,
+  MIGRATE is `-ENOPROTOOPT`.
+- **Sub policies** (`CONFIG_XFRM_SUB_POLICY`). `XFRMA_POLICY_TYPE`
+  (`struct xfrm_userpolicy_type`) takes `XFRM_POLICY_TYPE_MAIN` and
+  `_SUB` (others `-EINVAL`) on NEWPOLICY/UPDPOLICY, GETPOLICY/DELPOLICY,
+  POLEXPIRE, FLUSHPOLICY and ACQUIRE, and every policy message
+  and the FLUSHPOLICY event carry it (after the templates).
+  `policy_lookup` tries sub policies first (`policy_lookup_bytype` takes
+  one type). Output with a sub policy adds the main OUT policy for the
+  flow; inbound checks add the main IN policy (in the IN direction for
+  a FWD check too, as Linux does); a non-ALLOW one of them blocks, more
+  than `XFRM_MAX_DEPTH - 1` templates together drop (`XfrmInBufferError`
+  / `XfrmOutPolError`, as for a single policy), and for IPv6 the SAs /
+  templates are sorted into Linux's processing order
+  (`__xfrm6_state_sort_cmp` / `__xfrm6_tmpl_sort_cmp`).
 - **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
   in transport, tunnel and BEET modes for IPv4 and IPv6. AH over IPv6
   covers the extension headers in front of it as Linux `ah6.c` does:

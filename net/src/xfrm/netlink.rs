@@ -15,10 +15,10 @@
 //! to queue on it (replies, dump parts, `NLMSG_DONE`, errors and acks in
 //! `netlink_ack`'s shape). Kernel events go out through
 //! [`super::multicast`] to the `XFRMNLGRP_*` groups. Every request needs
-//! `CAP_NET_ADMIN` (`-EPERM` otherwise), `GET`s included. Built without
-//! `CONFIG_XFRM_SUB_POLICY` and `CONFIG_XFRM_MIGRATE`, as most
-//! distribution kernels are: `XFRM_POLICY_TYPE_SUB` is `-EINVAL` and
-//! `XFRM_MSG_MIGRATE` `-ENOPROTOOPT`.
+//! `CAP_NET_ADMIN` (`-EPERM` otherwise), `GET`s included. Built as with
+//! `CONFIG_XFRM_SUB_POLICY` (`XFRMA_POLICY_TYPE` takes main and sub
+//! policies and is reported on every policy message) and without
+//! `CONFIG_XFRM_MIGRATE`: `XFRM_MSG_MIGRATE` is `-ENOPROTOOPT`.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -1103,13 +1103,24 @@ fn set_default(r: &Req) -> Result<(), i32> {
 
 // ── policies ───────────────────────────────────────────────────────────
 
-/// `copy_from_user_policy_type`.
+/// `copy_from_user_policy_type` + `verify_policy_type`
+/// (`CONFIG_XFRM_SUB_POLICY`: main and sub).
 fn policy_type(a: &Attrs) -> Result<u8, i32> {
-    match a.get(XFRMA_POLICY_TYPE) {
-        None => Ok(XFRM_POLICY_TYPE_MAIN),
-        Some(d) if d[0] == XFRM_POLICY_TYPE_MAIN => Ok(XFRM_POLICY_TYPE_MAIN),
-        Some(_) => Err(EINVAL),
+    match a
+        .get(XFRMA_POLICY_TYPE)
+        .map_or(XFRM_POLICY_TYPE_MAIN, |d| d[0])
+    {
+        t @ (XFRM_POLICY_TYPE_MAIN | XFRM_POLICY_TYPE_SUB) => Ok(t),
+        _ => Err(EINVAL),
     }
+}
+
+/// `copy_to_user_policy_type`: `struct xfrm_userpolicy_type`, its two
+/// holes zeroed.
+fn put_policy_type(m: &mut Msg, ptype: u8) {
+    let mut b = [0u8; USERPOLICY_TYPE_LEN];
+    b[0] = ptype;
+    m.attr(XFRMA_POLICY_TYPE, &b);
 }
 
 /// The templates of `XFRMA_TMPL`.
@@ -1207,13 +1218,14 @@ fn flush_policy(r: &Req) -> Result<(), i32> {
     if r.n.policy_flush(ptype) == 0 {
         return Ok(());
     }
-    let m = Msg::new(XFRM_MSG_FLUSHPOLICY, 0, r.seq, r.req_pid, &[]).finish();
-    super::multicast(r.n.net_ns_id, XFRMNLGRP_POLICY, &m);
+    let mut m = Msg::new(XFRM_MSG_FLUSHPOLICY, 0, r.seq, r.req_pid, &[]);
+    put_policy_type(&mut m, ptype);
+    super::multicast(r.n.net_ns_id, XFRMNLGRP_POLICY, &m.finish());
     Ok(())
 }
 
-/// A policy's attributes after its header (`copy_to_user_tmpl`, mark,
-/// `if_id`).
+/// A policy's attributes after its header (`copy_to_user_tmpl`, policy
+/// type, mark, `if_id`).
 fn put_policy_extra(m: &mut Msg, pol: &XfrmPolicy) {
     if !pol.tmpls.is_empty() {
         let mut b = alloc::vec![0u8; USER_TMPL_LEN * pol.tmpls.len()];
@@ -1222,6 +1234,7 @@ fn put_policy_extra(m: &mut Msg, pol: &XfrmPolicy) {
         }
         m.attr(XFRMA_TMPL, &b);
     }
+    put_policy_type(m, pol.ptype);
     put_mark(m, &pol.mark);
     if pol.if_id != 0 {
         m.u32(XFRMA_IF_ID, pol.if_id);
@@ -1398,10 +1411,11 @@ fn add_acquire(r: &Req) -> Result<(), i32> {
     let mut tmpls = parse_tmpls(r.attrs.get(XFRMA_TMPL));
     validate_tmpls(&mut tmpls, up.sel.family, up.dir)?;
     let mark = r.attrs.mark();
+    let ptype = policy_type(&r.attrs)?;
     let pol = XfrmPolicy::new(
         &up,
         &tmpls,
-        XFRM_POLICY_TYPE_MAIN,
+        ptype,
         mark,
         r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
     );
