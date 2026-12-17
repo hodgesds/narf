@@ -3051,6 +3051,9 @@ rec_seq sizes, crypto-info length, crypto API name).
 - `info` (`tls_get_info`): `TLS_INFO_*`, `TLS_CONF_{BASE,SW,HW,HW_RECORD}`,
   `TlsInfo`, `tls_get_info(&TlsInfo)` (the `INET_ULP_INFO_TLS` nest) and
   `ulp_info_attr` (the whole `INET_DIAG_ULP_INFO` attribute).
+  `netlink_diag::UserSockets::tcp_ulp_info` supplies it per TCP record
+  when the request asks for `INET_DIAG_INFO` (Linux reports it to
+  `CAP_NET_ADMIN` requesters only; the caller picks the function).
 
 TCP (`tcp_stack`): `Tcb::tls_tx` holds the TX offload context; every
 data segment's payload goes through `validate_xmit` in `build_tcb_frame`

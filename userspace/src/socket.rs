@@ -7936,10 +7936,17 @@ impl SocketFile {
                         inode: socket.inode,
                     })
                     .collect();
+                // `tcp_diag_get_aux` reports ULP info to `net_admin` only.
+                let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
                     udp4: &udp4,
                     udp6: &udp6,
                     tcp_identity: crate::handlers::tcb_socket,
+                    tcp_ulp_info: if net_admin {
+                        ktls::diag_ulp_info
+                    } else {
+                        |_| None
+                    },
                 };
                 let mut replies = match narf_net::netlink_diag::build_replies_in_with(
                     self.net_ns_id(),

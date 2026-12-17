@@ -893,3 +893,131 @@ fn smoke_ktls_splice() -> TestResult {
     })
 }
 kernel_test_in!("net/ktls", smoke_ktls_splice);
+
+/// An offload "engine" in front of `gcm-aes-generic` whose requests
+/// complete on their second poll: asynchronous, but with no interrupt to
+/// wait for.
+struct SecondPollGcm;
+
+struct SecondPoll {
+    polled: bool,
+    inner: narf_crypto::api::CryptoFuture,
+}
+
+impl core::future::Future for SecondPoll {
+    type Output = Result<Vec<u8>, narf_crypto::api::CryptoError>;
+
+    fn poll(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        if !self.polled {
+            self.polled = true;
+            cx.waker().wake_by_ref();
+            return core::task::Poll::Pending;
+        }
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+impl narf_crypto::api::AeadImpl for SecondPollGcm {
+    fn tag_ok(&self, tag_len: usize) -> bool {
+        matches!(tag_len, 4 | 8 | 12..=16)
+    }
+
+    fn crypt(
+        &self,
+        key: &[u8],
+        nonce: &[u8],
+        aad: Vec<u8>,
+        data: Vec<u8>,
+        tag_len: usize,
+        dir: narf_crypto::api::Dir,
+    ) -> narf_crypto::api::CryptoFuture {
+        use narf_crypto::api;
+        let tfm = api::alloc_aead_driver("gcm-aes-generic").and_then(|mut t| {
+            t.setkey(key)?;
+            t.set_tag_len(tag_len)?;
+            Ok(t)
+        });
+        let inner = match (tfm, dir) {
+            (Ok(t), api::Dir::Encrypt) => t.seal(nonce, aad, data),
+            (Ok(t), api::Dir::Decrypt) => t.open(nonce, aad, data),
+            (Err(e), _) => api::ready(Err(e)),
+        };
+        alloc::boxed::Box::pin(SecondPoll {
+            polled: false,
+            inner,
+        })
+    }
+}
+
+const ASYNC_ENGINE: &str = "gcm-aes-ktls-socket-async-test";
+
+/// `tls_sw` on an asynchronous AEAD (`async_capable`): with an offload
+/// engine outranking the software `gcm(aes)`, TLS 1.2 records still go out
+/// in order as the records the software path would build, the receiver
+/// batch-decrypts them, and close waits for the encryptions in flight
+/// before the last flush.
+fn smoke_ktls_async_engine_sockets() -> TestResult {
+    use narf_crypto::api;
+    let Ok(generic) = api::alloc_aead_driver("gcm-aes-generic") else {
+        return TestResult::Fail("gcm-aes-generic");
+    };
+    let mut ai = generic.info().clone();
+    ai.driver = alloc::string::String::from(ASYNC_ENGINE);
+    ai.priority = 10_000;
+    ai.offload = true;
+    if api::register(ai, api::Imp::Aead(alloc::sync::Arc::new(SecondPollGcm))).is_err() {
+        api::unregister(ASYNC_ENGINE);
+        return TestResult::Fail("the async engine failed registration");
+    }
+    let r = with_setup(|| {
+        let d = k::cipher_desc(k::TLS_CIPHER_AES_GCM_128).ok_or("desc")?;
+        let c =
+            RecordCipher::new(d, &info(V12, k::TLS_CIPHER_AES_GCM_128, 0)).map_err(|_| "cipher")?;
+        if !c.async_capable() || c.driver() != ASYNC_ENGINE {
+            return Err("RecordCipher did not take the best (async) gcm(aes)");
+        }
+        let (_l, c, s) = tls_pair(47440, V12, k::TLS_CIPHER_AES_GCM_128)?;
+        let msgs: [&[u8]; 3] = [b"first", &[0x5a; 3000], b"third"];
+        for m in msgs {
+            if send(&c, m, 0) != Some(m.len() as i64) {
+                return Err("send on the async engine failed");
+            }
+        }
+        let mut buf = vec![0u8; 4096];
+        for m in msgs {
+            let n = recv(&s, &mut buf, 0).ok_or("recv failed")?;
+            if buf[..n as usize] != *m {
+                return Err("async records did not arrive in order");
+            }
+        }
+        // The wire: what the software record layer builds.
+        let (_l2, c2, s2) = tcp_pair(47441)?;
+        let i = info(V12, k::TLS_CIPHER_AES_GCM_128, 0);
+        if ulp(&c2) != Some(0) || setopt(&c2, SOL_TLS, k::TLS_TX as u64, &i) != Some(0) {
+            return Err("TX setup failed");
+        }
+        if send(&c2, b"hello", 0) != Some(5) {
+            return Err("send failed");
+        }
+        // Close with the record possibly still in the engine.
+        drop(c2);
+        let mut raw = [0u8; 64];
+        let n = recv(&s2, &mut raw, 0).unwrap_or(0).max(0) as usize;
+        let expect = forge(
+            V12,
+            k::TLS_CIPHER_AES_GCM_128,
+            k::TLS_RECORD_TYPE_DATA,
+            b"hello",
+        )?;
+        if raw[..n] != expect[..] {
+            return Err("the async record on the wire is not the software one");
+        }
+        Ok(())
+    });
+    api::unregister(ASYNC_ENGINE);
+    r
+}
+kernel_test_in!("net/ktls/async", smoke_ktls_async_engine_sockets);

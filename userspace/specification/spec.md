@@ -4258,8 +4258,8 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   TLS 1.2 and 1.3, with `narf_net::ktls::validate_conf`'s errnos; a TLS 1.3
   direction may be set again (rekey, same cipher). `getsockopt` returns the
   4-byte header or the whole struct with the live IV / sequence (`EBUSY`
-  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored, no device
-  offload), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
+  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored; reported
+  in `TLS_INFO` for an offloaded TX), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
   `TLS_TX_MAX_PAYLOAD_LEN` (64, or 63 on TLS 1.3, up to 16384; `EBUSY`
   with an open record) follow `tls_main.c`.
 - Transmit (`send`, `sendmsg`, `write`, `writev`, `sendfile`, `splice`
@@ -4285,6 +4285,32 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
+- Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the
+  first `TLS_TX` / `TLS_RX` tries `narf_net::ktls::device` on the
+  connection's egress device (`tls_sock_info`) before software; TLS 1.2
+  AES-GCM on a device with `tls-hw-{tx,rx}-offload` and `TlsDevOps`
+  offloads (`TLS_CONF_HW`, `TlsTxDevice` / `TlsRxDevice` counted), anything
+  else falls back silently (`TLS_CONF_SW`). Offloaded TX sends plaintext
+  records through the record list (`tx_push`); TCP's transmit hook
+  (`set_tls_tx`) hands them to the device or the software fallback.
+  Offloaded RX tracks the TCP sequence of each record and decrypts through
+  `rx_record` (device-decrypted, mixed or encrypted). Close releases both
+  device contexts after the last flush.
+- Asynchronous AEAD (`async_capable`): TX records go through
+  `async_crypto::TxQueue` and leave in order as completions arrive; the
+  completion waker notifies the socket's readiness key and the next socket
+  operation or poll transmits them (Linux's `tx_work`); close waits for
+  them. TLS 1.2 RX submits the data records at hand as one
+  `async_crypto::RxBatch` and waits for all of them; a failed completion
+  stops the stream with `EBADMSG` (counted once). A failed asynchronous
+  encryption latches its errno on the socket.
+- `sock_diag`: a TCP dump asking for `INET_DIAG_INFO` from a socket opened
+  with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
+  `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
+  no-pad, max payload) for TLS sockets.
+- Sockmap seam: `ktls_psock_attached()` (always `false` until sockmap
+  exists) makes `TLS_TX` / `TLS_RX` `EINVAL` like Linux's psock check; the
+  `tls_sw` psock hooks belong next to `ktls_push_open` / `ktls_recv`.
 
 ## 4. Invariants & safety properties
 
