@@ -3226,6 +3226,49 @@ HW checksum offload and TLS RX without RX checksum offload.
 The socket glue (TCP_ULP, `SOL_TLS`, send/receive/poll/splice) is the
 userspace crate's (`userspace/specification/spec.md` §3.8).
 
+### 3.9 Stream parser and sockmap psocks (`strparser`, `skmsg`)
+
+`narf_net::strparser::StrParser` is Linux's `net/strparser` without the
+socket: `process(data, &mut dyn StrpCallbacks) -> usize` appends stream
+bytes and cuts them into messages, asking `parse_msg(head)` for the length
+of the one in progress (positive: its length, 0: more bytes needed,
+negative: an errno that aborts the parser) and handing each whole message
+to `rcv_msg`. A length past `max_msg_size`, or one not longer than the
+bytes already parsed (`EPROTO`), aborts it; `stopped()` / `error()` report
+that. `pause` / `unpause` / `stop` as Linux's. LINUX-GAP: no receive
+timeout (`sk_rcvtimeo` → `ETIMEDOUT`).
+
+`narf_net::skmsg` is `sk_psock`: the state of one TCP socket held by
+sockmaps (bpf §3.21), reached by the socket through `PsockSocket` and
+running programs through `PsockProg`, both traits so the module knows
+neither the socket layer nor the BPF runtime. `Psock::new(sock, cookie,
+listener)`; `Psock::link(map, key, progs)` takes a map's programs
+(`EBUSY` when the socket already runs a program of a kind they set,
+`sock_map_link`) and starts the receive side once a receive verdict is set
+(a stream parser with a stream verdict runs through the stream parser, a
+verdict alone judges each received chunk); `unlink_from` reverses one
+link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
+
+- `sendmsg(psock, buf, depth)` is `tcp_bpf_sendmsg` /
+  `tcp_bpf_send_verdict`: messages of at most `SK_MSG_MAX` bytes, the
+  verdict mapped by `sk_psock_map_verd`, `apply_bytes` and `cork_bytes`
+  accounting, pass to the socket's own egress, redirect to another
+  psock's ingress (`BPF_F_INGRESS`) or egress, drop as `EACCES` with the
+  application's count reduced by the dropped bytes and the program's size
+  change. One sender at a time runs the verdict; a concurrent one sees
+  `EAGAIN`.
+- `rx_input(psock, data, depth) -> Option<usize>` takes received stream
+  bytes while the receive side runs (`None` otherwise). Pass queues them
+  for the socket's own reader (`PsockSocket::psock_ingress`), redirect to
+  the target psock's backlog, drop discards. `pump(psock)` drains a
+  backlog stalled behind a full destination.
+- Bounds: one backlog per psock of at most `PSOCK_BACKLOG_MAX` bytes
+  (input past it is refused, a redirect into a full one is dropped and
+  counted in `PsockStats::drops`), redirect chains drained at most
+  `MAX_REDIRECT_DEPTH` psocks deep in one call, stream messages at most
+  `STRP_MAX_MSG` bytes. LINUX-GAP: no backlog work item; a backlog drains
+  when its psock is next touched.
+
 ## 4. Invariants & safety properties
 
 - A frame buffer is owned by exactly one holder at a time — either

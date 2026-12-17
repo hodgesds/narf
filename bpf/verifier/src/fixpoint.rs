@@ -1326,6 +1326,11 @@ impl Analysis<'_, '_> {
     /// stands for a Linux struct of `__u32` fields packed little-endian into
     /// the word, and a naturally aligned 1-, 2- or 4-byte load inside it reads
     /// those bytes as an unsigned value of the load's width.
+    ///
+    /// A packed word declared `Scalar { bits: 32 }` is stricter: its fields
+    /// admit only whole 4-byte loads, neither narrower nor the 8-byte load
+    /// across two of them. That is `sk_msg_is_valid_access()`, which refuses
+    /// any `struct sk_msg_md` scalar load whose size is not `sizeof(__u32)`.
     fn ctx_field(&self, at: u32, a: i64, size: Size) -> Result<AbsValue, VerifyError> {
         if a < 0 {
             return Err(VerifyError::OutOfBounds { at });
@@ -1333,6 +1338,15 @@ impl Analysis<'_, '_> {
         let Some(f) = self.prog.ctx_fields.get((a / 8) as usize) else {
             return Err(VerifyError::OutOfBounds { at });
         };
+        let word_only = f.flags.contains(ArgFlags::PACKED_CTX)
+            && matches!(f.kind, TypeKind::Scalar { bits: 32, .. });
+        if word_only {
+            return if size == Size::W && a % 4 == 0 {
+                Ok(AbsValue::Scalar(Scalar::unsigned_bits(32)))
+            } else {
+                Err(VerifyError::OutOfBounds { at })
+            };
+        }
         if size == Size::Dw && a % 8 == 0 {
             return Ok(value_of(f, NO_REF));
         }

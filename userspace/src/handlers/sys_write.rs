@@ -154,7 +154,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 );
                 return;
             }
-            if let Some(tcb) = sock.kernel_tcb_stream_id() {
+            if let Some(tcb) = sock.tcp_fast_path_id() {
                 handler_sys_socket_send::tcp_blocking_send(
                     ctx, fd_num, 0, &sock, tcb, user_ptr, count, resumed,
                 );
@@ -172,7 +172,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // Nonblocking write must do so too: FileOps::write cannot carry a TCP
     // reset/timeout and would otherwise collapse it into EINVAL.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-        if sock.kernel_tcb_stream_id().is_some() {
+        if sock.tcp_fast_path_id().is_some() {
             // SAFETY: the complete source range was validated above; this
             // bounded guarded copy still catches a racing unmap.
             let payload = match unsafe { copy_from_user_vec(user_ptr, count.min(1 << 20)) } {

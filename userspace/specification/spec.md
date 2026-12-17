@@ -4325,11 +4325,12 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
   `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
   no-pad, max payload) for TLS sockets.
-- Sockmap seam: TLS and sockmap are mutually exclusive (Linux v7.3).
-  `ktls_psock_attached()` (always `false` until sockmap exists) makes
-  `TLS_TX` / `TLS_RX` and TLS `recvmsg` `EINVAL` like Linux's psock checks
-  in `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; sockmap's
-  `sk_psock_init` must refuse a socket whose TLS ULP is set.
+- TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
+  sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
+  TLS `recvmsg` are `EINVAL`, like Linux's psock checks in
+  `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; `TCP_ULP "tls"` itself
+  still attaches. A socket with the TLS ULP cannot join a sockmap
+  (`EINVAL`, `sk_psock_init`).
 
 ### 3.9 ESP-in-TCP (`TCP_ULP "espintcp"`)
 
@@ -4340,7 +4341,8 @@ the kTLS hooks; `"espintcp"` is its one entry and `"tls"` can join it.
 - `setsockopt(IPPROTO_TCP, TCP_ULP, "espintcp")` on a kernel-TCP
   connection attaches `narf_net::xfrm::espintcp` (RFC 8229, net spec
   §3.6c). Any attached ULP, kTLS included, → `EEXIST` (and `"tls"` on an
-  ESP-in-TCP socket → `EEXIST`); not connected or listening →
+  ESP-in-TCP socket → `EEXIST`); a socket in a sockmap → `EBUSY`
+  (`espintcp_init_sk`); not connected or listening →
   `ENOTCONN` (Linux attaches before `connect` too); an in-process
   loopback connection → `EOPNOTSUPP`. `getsockopt(TCP_ULP)` reads back
   `espintcp`. Close detaches.
@@ -4353,6 +4355,44 @@ the kTLS hooks; `"espintcp"` is its one entry and `"tls"` can join it.
   still going out a blocking sender waits, a non-blocking one gets
   `EAGAIN`. The syscall fast paths that read and write the TCB directly
   stand aside (`kernel_tcb_stream_id` is `None`).
+
+### 3.10 Sockmap and sockhash (`BPF_MAP_TYPE_SOCKMAP` / `SOCKHASH`)
+
+`bpf(2)` (`handlers/sys_bpf.rs`, `handlers/sys_bpf_sockmap.rs`) takes
+`BPF_PROG_TYPE_SK_SKB` (14) and `BPF_PROG_TYPE_SK_MSG` (16) at load,
+creates sockmaps and sockhashes (only `BPF_F_RDONLY` / `BPF_F_WRONLY`
+map flags), and serves their elements with `sock_map_*`'s errnos:
+`BPF_MAP_UPDATE_ELEM` reads a 4- or 8-byte socket fd (`EINVAL` past
+`S32_MAX`, `EBADF`, `ENOTSOCK`, `EOPNOTSUPP` for a socket that is not an
+ESTABLISHED or LISTENing AF_INET / AF_INET6 TCP socket, `EINVAL` past
+`BPF_EXIST`, `E2BIG` past a sockmap's `max_entries` or a full sockhash,
+`EINVAL` for a socket with an upper-layer protocol — `"tls"` or
+`"espintcp"` — unless a map already holds it (`sk_psock_init`), `EBUSY` for a program
+conflict, `EEXIST` / `ENOENT` for the flags); lookup returns the 8-byte
+socket cookie (`ENOSPC` for a 4-byte value). `BPF_PROG_ATTACH`,
+`BPF_PROG_DETACH`, `BPF_PROG_QUERY` and `BPF_LINK_CREATE` with the
+attach types 4, 5, 7 and 38 take the map fd as target; `BPF_LINK_UPDATE`,
+`BPF_LINK_DETACH` and `BPF_OBJ_GET_INFO_BY_FD` (`BPF_LINK_TYPE_SOCKMAP`,
+`sockmap.map_id`, `sockmap.attach_type`) take a sockmap link fd.
+LINUX-GAP: a sockmap link is not in the link id table and cannot be
+pinned; `BPF_PROG_TEST_RUN` refuses both program types.
+
+`socket/sockmap.rs` is a socket's side (`narf_net::skmsg`, net §3.9):
+`SocketFile::psock_for_map` gives a socket one psock however many maps
+hold it, and `SocketFile` implements `PsockSocket`. A send on a socket
+whose psock has an SK_MSG verdict goes through `skmsg::sendmsg` from
+`dispatch_op`, and the syscall fast paths that write kernel TCP directly
+are closed to it (`SocketFile::tcp_fast_path_id`). On a loopback TCP
+connection, the bytes a peer writes for a socket whose psock runs a
+receive verdict go to that psock instead of its ring, and what the
+verdict passes is written into the ring, so `recv`, `poll` and splice see
+it as received data; a receive drains the socket's own backlog and the
+backlog of the socket writing its ring. Closing a socket takes it out of
+every map. LINUX-GAP: receive programs run only on loopback connections
+(a kernel-TCP connection has no data-ready hook), a redirect to a
+kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
+sockets cannot be added, and a socket leaves its maps on close rather
+than when its connection ends.
 
 ## 4. Invariants & safety properties
 

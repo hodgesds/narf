@@ -17489,7 +17489,7 @@ fn current_socket(fd: u32) -> Option<alloc::sync::Arc<crate::socket::SocketFile>
 /// errors.  `current_socket()` predates exact errno reporting and returns
 /// `None` for both an absent slot and a live non-socket file; send-family
 /// syscalls must distinguish those as `EBADF` and `ENOTSOCK` respectively.
-fn current_socket_result(fd: u32) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
+pub(crate) fn current_socket_result(fd: u32) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
     let task = current_task_id();
     let file = fd::lookup(task, fd).ok_or(EBADF)?;
     socket_from_file_ops(file.ops).ok_or(ENOTSOCK)

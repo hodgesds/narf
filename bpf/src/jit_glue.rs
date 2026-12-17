@@ -564,6 +564,15 @@ pub fn try_compile(
     {
         return Err(JitSkip::Unsupported);
     }
+    // So are the SK_MSG message kfuncs (`bpf_msg_pull_data` / `_push_data` /
+    // `_pop_data`), for the same reason: they edit the message buffer and the
+    // context's `data` / `data_end` / `size` words.
+    if v.kfunc_calls
+        .iter()
+        .any(|c| crate::sockmap::is_msg_intrinsic(c.id))
+    {
+        return Err(JitSkip::Unsupported);
+    }
     scan_program(v)?;
 
     let map_imm64 = resolve_map_imm64(v, maps, map_indices);

@@ -162,8 +162,10 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod skmsg;
 pub mod sntp;
 pub mod stack;
+pub mod strparser;
 pub mod stun;
 pub mod tcp;
 pub mod tcp_stack;
@@ -210,6 +212,8 @@ mod protocol_coverage_tests;
 mod rps_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rx_meta_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod sockmap_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]

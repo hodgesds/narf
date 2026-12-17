@@ -484,7 +484,7 @@ impl SocketFile {
     }
 
     /// `sock_gen_cookie`: a stable, unique, non-zero id per socket.
-    fn sock_cookie(&self) -> u64 {
+    pub(crate) fn sock_cookie(&self) -> u64 {
         let mut o = self.options.lock();
         if o.ext.cookie == 0 {
             o.ext.cookie = NEXT_SOCK_COOKIE.fetch_add(1, Ordering::Relaxed);
