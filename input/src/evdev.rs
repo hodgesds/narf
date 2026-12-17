@@ -1768,6 +1768,9 @@ pub struct MtContactUpdate {
     /// device does not report a major (the emitter then sends nothing
     /// for the axis, as with pressure).
     pub touch_major: Option<i32>,
+    /// Contact height / touch minor (`ABS_MT_TOUCH_MINOR`),
+    /// same contract as `touch_major`.
+    pub touch_minor: Option<i32>,
     /// Hover distance (`ABS_MT_DISTANCE`: 0 = touching, 1 =
     /// hovering in range). `Some` only when the producing device
     /// carries the `HOVERING` quirk and the descriptor exposes an
@@ -1794,6 +1797,7 @@ struct MtSlotState {
     y: i32,
     pressure: Option<i32>,
     touch_major: Option<i32>,
+    touch_minor: Option<i32>,
     distance: Option<i32>,
     /// Last tool type reported for this slot (`ABS_MT_TOOL_TYPE`),
     /// `None` when the producer carries none. The emitter re-sends
@@ -2009,6 +2013,7 @@ impl MtEvdevState {
                 let moved = is_new || slot.x != u.x || slot.y != u.y;
                 let pressure_changed = is_new || slot.pressure != u.pressure;
                 let touch_major_changed = is_new || slot.touch_major != u.touch_major;
+                let touch_minor_changed = is_new || slot.touch_minor != u.touch_minor;
                 let distance_changed = is_new || slot.distance != u.distance;
                 // The tool type is reported only when the producer
                 // carries one and the node declares the axis (Linux
@@ -2021,6 +2026,7 @@ impl MtEvdevState {
                     && !moved
                     && !pressure_changed
                     && !touch_major_changed
+                    && !touch_minor_changed
                     && !distance_changed
                     && !tool_type_changed
                 {
@@ -2049,6 +2055,11 @@ impl MtEvdevState {
                         push(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR, m);
                     }
                 }
+                if touch_minor_changed {
+                    if let Some(m) = u.touch_minor {
+                        push(EventType::Abs, abs::ABS_MT_TOUCH_MINOR, m);
+                    }
+                }
                 if distance_changed {
                     if let Some(d) = u.distance {
                         push(EventType::Abs, abs::ABS_MT_DISTANCE, d);
@@ -2072,6 +2083,7 @@ impl MtEvdevState {
                     y: u.y,
                     pressure: u.pressure,
                     touch_major: u.touch_major,
+                    touch_minor: u.touch_minor,
                     distance: u.distance,
                     tool_type: u.tool_type,
                     age,

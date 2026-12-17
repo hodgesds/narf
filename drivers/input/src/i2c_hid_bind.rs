@@ -2009,6 +2009,7 @@ async fn pump_task_inner(
                         y: f.y as i32,
                         pressure: f.pressure as i32,
                         touch_major: Some(f.w_x.max(f.w_y) as i32),
+                        touch_minor: None,
                         tool_type: None,
                     })
                     .collect();
@@ -2593,6 +2594,7 @@ pub(crate) async fn pump_rmi_attn(
                             y,
                             pressure: o.z as i32,
                             touch_major: Some(o.w_x.max(o.w_y) as i32),
+                            touch_minor: None,
                             tool_type: o.tool_type(),
                         }
                     })
@@ -2669,6 +2671,7 @@ pub(crate) async fn pump_rmi_attn(
                             y,
                             pressure: f.z as i32,
                             touch_major: Some(f.w_x.max(f.w_y) as i32),
+                            touch_minor: None,
                             tool_type: None,
                         }
                     })

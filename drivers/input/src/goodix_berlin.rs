@@ -909,6 +909,7 @@ impl BerlinSink for BerlinEvdevSink {
                 y: c.y as i32,
                 pressure: None,
                 touch_major: Some(c.w as i32),
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             });
@@ -923,6 +924,7 @@ impl BerlinSink for BerlinEvdevSink {
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });

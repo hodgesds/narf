@@ -167,6 +167,15 @@ pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps
         caps.add_abs_info(abs::ABS_PRESSURE, p);
         caps.add_abs_info(abs::ABS_MT_PRESSURE, p);
     }
+    // Contact size axes when the descriptor carries them
+    // (Linux hid-multitouch: Width -> ABS_MT_TOUCH_MAJOR,
+    // Height -> ABS_MT_TOUCH_MINOR).
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.width.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(f.logical_min, f.logical_max));
+    }
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.height.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MINOR, axis(f.logical_min, f.logical_max));
+    }
     caps.add_key(evkey::BTN_TOUCH);
     if profile.button1.is_some() || profile.button2.is_some() {
         caps.add_key(evkey::BTN_LEFT);
@@ -193,6 +202,12 @@ pub fn build_touchscreen_caps(profile: &TouchscreenProfile, identity: &DeviceCap
         let p = axis(f.logical_min, f.logical_max);
         caps.add_abs_info(abs::ABS_PRESSURE, p);
         caps.add_abs_info(abs::ABS_MT_PRESSURE, p);
+    }
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.width.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(f.logical_min, f.logical_max));
+    }
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.height.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MINOR, axis(f.logical_min, f.logical_max));
     }
     caps.add_key(evkey::BTN_TOUCH);
     caps.add_prop(prop::DIRECT);
@@ -576,6 +591,7 @@ impl TouchPumpState {
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -732,7 +748,8 @@ fn pump_touchscreen_core(
                 x: c.x,
                 y: c.y,
                 pressure: c.pressure,
-                touch_major: None,
+                touch_major: c.width,
+                touch_minor: c.height,
                 distance,
                 tool_type: None,
             });
@@ -754,6 +771,7 @@ fn pump_touchscreen_core(
                 y: c.y,
                 pressure: None,
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             });
@@ -793,6 +811,7 @@ fn pump_touchscreen_core(
                 y: 0,
                 pressure: None,
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             });
@@ -993,6 +1012,7 @@ impl PtpPumpState {
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1096,6 +1116,7 @@ fn dispatch_ptp_frame(
                         y: 0,
                         pressure: None,
                         touch_major: None,
+                        touch_minor: None,
                         distance: None,
                         tool_type: None,
                     });
@@ -1140,7 +1161,8 @@ fn dispatch_ptp_frame(
                         x: c.x,
                         y: c.y,
                         pressure: c.pressure,
-                        touch_major: None,
+                        touch_major: c.width,
+                        touch_minor: c.height,
                         distance,
                         tool_type: None,
                     }),
@@ -1158,6 +1180,7 @@ fn dispatch_ptp_frame(
                     y: c.y,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1193,6 +1216,7 @@ fn dispatch_ptp_frame(
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1586,6 +1610,8 @@ pub fn __build_decoded_for_test(contacts: &[(u8, bool, i32, i32)]) -> DecodedTou
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;
@@ -1613,6 +1639,8 @@ pub fn __build_decoded_flags_for_test(
             pressure: None,
             in_range,
             confidence,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;

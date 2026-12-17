@@ -1212,6 +1212,7 @@ impl PumpState {
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: Some(MT_TOOL_FINGER),
                 });
@@ -1243,6 +1244,7 @@ impl PumpState {
                     y: ly,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });

@@ -4917,6 +4917,8 @@ mod i2c_hid_bind_smokes {
                 pressure: None,
                 in_range: tip,
                 confidence: true,
+                width: None,
+                height: None,
             }],
             contact_count: 1,
             scan_time: 0,
@@ -5073,6 +5075,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         let down = DecodedReport {
             contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
@@ -5179,6 +5183,8 @@ mod i2c_hid_bind_smokes {
                 pressure: None,
                 in_range: tip,
                 confidence: true,
+                width: None,
+                height: None,
             }],
             contact_count: 1,
             scan_time: 0,
@@ -5251,6 +5257,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         // Packet 1: declares a 2-contact frame, carries 1 — nothing
         // may reach the node yet.
@@ -5352,6 +5360,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         // Two contacts down + clickpad button, one frame.
         let down = DecodedReport {
@@ -5447,6 +5457,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         let down = DecodedReport {
             contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
@@ -5536,6 +5548,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         let down = DecodedReport {
             contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
@@ -5622,6 +5636,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range,
             confidence: true,
+            width: None,
+            height: None,
         };
         let has = |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>,
                    type_: EventType,
@@ -6953,6 +6969,7 @@ mod i2c_hid_touch_smokes {
                     y: f.y as i32,
                     pressure: f.pressure as i32,
                     touch_major: Some(f.w_x.max(f.w_y) as i32),
+                    touch_minor: None,
                     tool_type: None,
                 })
                 .collect();
@@ -10489,6 +10506,7 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         y,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let absent = Rmi4Contact {
@@ -10497,6 +10515,7 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let no_pointer = |what: &'static str| -> Option<TestResult> {
@@ -10624,6 +10643,7 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let drain = || {
@@ -10717,6 +10737,7 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     });
     if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
@@ -10804,6 +10825,7 @@ fn smoke_rmi4_f12_palm_stylus_tool_types() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
         tool_type: Some(tool),
     };
     pump.pump_contacts(
@@ -10877,6 +10899,7 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         y,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let absent = Rmi4Contact {
@@ -10885,6 +10908,7 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let drain = || {
@@ -11035,6 +11059,7 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let absent = Rmi4Contact {
@@ -11043,6 +11068,7 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        touch_minor: None,
         tool_type: None,
     };
     let down_id = |pump: &mut Rmi4PumpState| -> Option<i32> {

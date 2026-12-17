@@ -1946,6 +1946,8 @@ pub fn __build_ptp_decoded_full_for_test(
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         });
     }
     PtpDecoded {
@@ -1979,6 +1981,8 @@ pub fn __build_ptp_decoded_flags_for_test(
             pressure: None,
             in_range,
             confidence,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;
@@ -2017,6 +2021,8 @@ pub fn __build_screen_decoded_flags_for_test(
             pressure: None,
             in_range,
             confidence,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;
@@ -2045,6 +2051,8 @@ pub fn __build_screen_decoded_full_for_test(
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         });
     }
     DecodedTouchReport {
