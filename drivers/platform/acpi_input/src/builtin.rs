@@ -12,18 +12,83 @@
 //! keep the power-service subscribers and the s2idle wake latch —
 //! both subscribe to the same notifies; this one only reports the
 //! input events Linux would (`SW_LID`, `KEY_POWER`, `KEY_SLEEP`).
+//! The lid additionally registers a `Lid Switch` evdev device
+//! (Linux `drivers/acpi/button.c`): logind/libinput read `SW_LID`
+//! from `/dev/input/event*`, not the global ring, so without the
+//! node the switch is invisible to them (#4139). The fixed power
+//! button already has its node in `power::button`; the
+//! control-method buttons keep reporting through the ring here.
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
+use narf_input::evdev::{self, DeviceCaps, DeviceNode};
 use narf_input::{push_global, push_key, InputEvent, KeyCode, SwitchEvent};
+
+extern crate alloc;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 
 use crate::defs::{Kind, KINDS};
 use crate::driver::{self, Backend};
+
+/// The registered `Lid Switch` evdev node, leaked to `'static` on
+/// first registration (the device lives for the kernel's lifetime,
+/// as in Linux; there is no ACPI lid hot-unplug path). 0 = none yet.
+/// Allocation happens only when a lid device actually exists.
+static LID_NODE: AtomicUsize = AtomicUsize::new(0);
+
+/// The lid-switch input device, as `acpi_button_add` declares it:
+/// name `Lid Switch`, phys `PNP0C0D/button/input0`, `BUS_HOST`,
+/// `EV_SW` `SW_LID` (with `EV_SYN`). Product id is left 0 rather
+/// than inventing an `ACPI_BUTTON_TYPE_*` value not verified here.
+pub fn lid_switch_caps() -> DeviceCaps {
+    let mut caps = DeviceCaps::new();
+    caps.name = alloc::string::String::from("Lid Switch");
+    caps.phys = alloc::string::String::from("PNP0C0D/button/input0");
+    caps.id = evdev::InputId::new(evdev::bus::HOST, 0, 0, 0);
+    caps.add_sw(crate::defs::SW_LID);
+    caps
+}
+
+/// Register the `Lid Switch` evdev device (idempotent) and return
+/// its node. Called only when a `PNP0C0D` device exists, so a
+/// lidless machine allocates nothing.
+pub fn register_lid_switch() -> &'static Arc<DeviceNode> {
+    let existing = LID_NODE.load(Ordering::Acquire);
+    if existing != 0 {
+        // SAFETY: only ever stored from the leak below.
+        return unsafe { &*(existing as *const Arc<DeviceNode>) };
+    }
+    let (_id, node) = evdev::ROUTER.register_device(lid_switch_caps());
+    let leaked: &'static Arc<DeviceNode> = Box::leak(Box::new(node));
+    match LID_NODE.compare_exchange(
+        0,
+        leaked as *const Arc<DeviceNode> as usize,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => leaked,
+        // Lost a registration race: the winner's node is the one
+        // reports go to; ours stays registered but unused (the
+        // register() once-guard makes this unreachable in practice).
+        // SAFETY: as above.
+        Err(winner) => unsafe { &*(winner as *const Arc<DeviceNode>) },
+    }
+}
+
+/// The registered lid node, if a lid was found at registration.
+fn lid_node() -> Option<&'static Arc<DeviceNode>> {
+    match LID_NODE.load(Ordering::Acquire) {
+        0 => None,
+        // SAFETY: only ever stored from the leak in register_lid_switch.
+        ptr => Some(unsafe { &*(ptr as *const Arc<DeviceNode>) }),
+    }
+}
 
 /// The builtin backend: direct kernel calls.
 #[derive(Debug)]
@@ -37,6 +102,9 @@ impl Backend for BuiltinBackend {
 
     fn report_switch(&self, code: u16, on: bool) -> Result<(), ()> {
         push_global(InputEvent::Switch(SwitchEvent { code, on }));
+        if let Some(node) = lid_node() {
+            evdev::dispatch_sw_to_node(node, code, on);
+        }
         Ok(())
     }
 
@@ -85,6 +153,9 @@ pub fn register() {
             };
             register_notify_handler(&dev.path, handler);
             if kind == Kind::Lid {
+                // Node first, then prime: the primed state must land
+                // in the node's EVIOCGSW state, not just the ring.
+                register_lid_switch();
                 driver::refresh_lid(&BACKEND, &dev.path);
             }
         }

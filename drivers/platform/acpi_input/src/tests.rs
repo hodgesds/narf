@@ -190,3 +190,23 @@ kernel_test_in!(
     "drivers/platform/acpi-input",
     smoke_acpi_input_quad_lid_result
 );
+
+fn smoke_acpi_input_lid_switch_caps() -> TestResult {
+    // The Lid Switch evdev node logind/libinput read SW_LID from
+    // (#4139): name/phys identity, BUS_HOST, EV_SW SW_LID + EV_SYN,
+    // and no key caps (it is a switch, not a button).
+    let caps = crate::builtin::lid_switch_caps();
+    if caps.name != "Lid Switch"
+        || caps.phys != "PNP0C0D/button/input0"
+        || caps.id.bustype != narf_input::evdev::bus::HOST
+        || !caps.has(narf_input::evdev::EventType::Sw, SW_LID)
+        || caps.has(narf_input::evdev::EventType::Key, KEY_POWER)
+    {
+        return TestResult::Fail("Lid Switch caps mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/acpi-input",
+    smoke_acpi_input_lid_switch_caps
+);
