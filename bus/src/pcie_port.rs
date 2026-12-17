@@ -168,7 +168,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     // The hot-plug slot the interrupt hands its events to, as its cookie
     // (`request_threaded_irq(..., ctrl)`).
     let slot = if let (true, Some(off)) = (services.hotplug, pcie_off) {
-        Box::into_raw(Box::new(crate::hotplug::HotplugSlot::new(device, cfg_phys, off)))
+        Box::into_raw(Box::new(crate::hotplug::HotplugSlot::new(
+            device, cfg_phys, off,
+        )))
     } else {
         core::ptr::null_mut()
     };

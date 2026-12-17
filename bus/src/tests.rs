@@ -2291,7 +2291,11 @@ fn fake_hotplug_slot(bus: u8, present: bool) -> &'static crate::hotplug::Hotplug
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    Box::leak(Box::new(HotplugSlot::new(port, regs.as_ptr() as u64, PCIE_OFF)))
+    Box::leak(Box::new(HotplugSlot::new(
+        port,
+        regs.as_ptr() as u64,
+        PCIE_OFF,
+    )))
 }
 
 /// Run executor rounds on this CPU until `done`, for at most `ms`. A slot
@@ -2315,8 +2319,8 @@ fn hotplug_rounds_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
 fn smoke_hotplug_slot_isr_wakes_slot_thread() -> TestResult {
     use crate::hotplug::slot_bits::PRESENCE_DETECT_CHANGED;
     use crate::hotplug::{
-        __clear_listeners, latch_slot_events, register_listener, spawn_slot_thread,
-        HotplugEvent, HotplugListener, HOTPLUG_EVENT_COUNT, SLOT_STATUS_PRESENCE_DETECT_STATE,
+        __clear_listeners, latch_slot_events, register_listener, spawn_slot_thread, HotplugEvent,
+        HotplugListener, HOTPLUG_EVENT_COUNT, SLOT_STATUS_PRESENCE_DETECT_STATE,
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2472,8 +2476,9 @@ fn smoke_hotplug_slot_thread_probe_may_block_on() -> TestResult {
     });
     // The dispatch is over once it lets go of the rescan/remove lock. The
     // thread may be on this CPU, so keep running rounds while it holds it.
-    let released =
-        hotplug_rounds_until(2_000, || crate::pci_remove::try_lock_rescan_remove().is_some());
+    let released = hotplug_rounds_until(2_000, || {
+        crate::pci_remove::try_lock_rescan_remove().is_some()
+    });
     __clear_listeners();
     __reset_for_test();
 
