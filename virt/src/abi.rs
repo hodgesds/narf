@@ -244,19 +244,33 @@ pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
 
-/// Features a guest may be told about (#4155): kvmclock
-/// both generations and steal time. Both vendor dispatches
-/// accept and validate the PV MSR registrations, and the
-/// backends produce the pvclock/wall-clock/steal pages
-/// into the registered guest pages on entry (steal
-/// preempted on exit), so a Linux guest taking these paths
-/// finds them honoured. Everything else
-/// (PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH/POLL_CONTROL) stays
-/// masked out of any guest CPUID a VMM tries to install —
-/// no dispatch honours it. This mask is the single place
-/// that decides; the arch CPUID filters mirror it.
-pub const KVM_FEATURES_IMPLEMENTED: u32 =
-    KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME;
+/// KVM hypercall numbers (asm/kvm_para.h) the host dispatch
+/// honours in-kernel (#4171): `KVM_HC_KICK_CPU` is the
+/// PV_UNHALT wake (arg0 = target APIC id), `KVM_HC_SEND_IPI`
+/// is PV_SEND_IPI (args = bitmap low, bitmap high, min APIC
+/// id, ICR low word — Linux `__send_ipi_mask` order). Every
+/// other hypercall number still exits to the VMM.
+pub const KVM_HC_KICK_CPU: u64 = 5;
+pub const KVM_HC_SEND_IPI: u64 = 10;
+
+/// Features a guest may be told about (#4155, #4171):
+/// kvmclock both generations, steal time, and the two PV
+/// hypercalls above. Both vendor dispatches accept and
+/// validate the PV MSR registrations, the backends produce
+/// the pvclock/wall-clock/steal pages into the registered
+/// guest pages on entry (steal preempted on exit), and the
+/// host run loop services SEND_IPI/KICK_CPU without exiting
+/// to the VMM, so a Linux guest taking these paths finds
+/// them honoured. Everything else
+/// (PV_EOI/TLB_FLUSH/POLL_CONTROL) stays masked out of any
+/// guest CPUID a VMM tries to install — no dispatch honours
+/// it. This mask is the single place that decides; the arch
+/// CPUID filters mirror it.
+pub const KVM_FEATURES_IMPLEMENTED: u32 = KVM_FEATURE_CLOCKSOURCE
+    | KVM_FEATURE_CLOCKSOURCE2
+    | KVM_FEATURE_STEAL_TIME
+    | KVM_FEATURE_PV_UNHALT
+    | KVM_FEATURE_PV_SEND_IPI;
 
 /// `struct kvm_interrupt` (4 bytes): vector to inject.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -603,12 +617,19 @@ mod tests {
             | KVM_FEATURE_PV_SEND_IPI
             | KVM_FEATURE_POLL_CONTROL;
         assert_eq!(KVM_FEATURES_IMPLEMENTED & !named, 0);
-        // Exactly the guest-honoured set (#4155): kvmclock
-        // both generations + steal time. The rest need
+        // Exactly the guest-honoured set (#4155, #4171):
+        // kvmclock both generations + steal time + the
+        // SEND_IPI/KICK_CPU hypercalls. The rest need
         // dispatch/LAPIC stories that do not exist yet.
         assert_eq!(
             KVM_FEATURES_IMPLEMENTED,
-            KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME
+            KVM_FEATURE_CLOCKSOURCE
+                | KVM_FEATURE_CLOCKSOURCE2
+                | KVM_FEATURE_STEAL_TIME
+                | KVM_FEATURE_PV_UNHALT
+                | KVM_FEATURE_PV_SEND_IPI
         );
+        assert_eq!(KVM_HC_KICK_CPU, 5);
+        assert_eq!(KVM_HC_SEND_IPI, 10);
     }
 }

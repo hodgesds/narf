@@ -2434,8 +2434,9 @@ pub fn guest_cpuid(
 ) -> (u32, u32, u32, u32) {
     // Hypervisor leaves are forced, table or no table
     // (SVM `filter_cpuid` parity): KVM signature, and the
-    // PV features the guest path honours (#4155) —
-    // kvmclock both generations + steal time, matching
+    // PV features the guest path honours (#4155, #4171) —
+    // kvmclock both generations + steal time + the
+    // SEND_IPI/KICK_CPU hypercalls, matching
     // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
     match leaf {
         0x4000_0000 => {
@@ -2446,7 +2447,14 @@ pub fn guest_cpuid(
                 u32::from_le_bytes(*b"M\0\0\0"),
             )
         }
-        0x4000_0001 => return ((1 << 0) | (1 << 3) | (1 << 5), 0, 0, 0),
+        0x4000_0001 => {
+            return (
+                (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 11),
+                0,
+                0,
+                0,
+            )
+        }
         _ => {}
     }
     let (eax, mut ebx, mut ecx, mut edx) = env.cpuid(leaf, subleaf);
@@ -3566,7 +3574,7 @@ mod tests {
         }
         // Hypervisor leaves forced with no table installed.
         let c = controls();
-        assert_eq!(guest_cpuid(&env, c, 0x4000_0001, 0, 0), (0x29, 0, 0, 0));
+        assert_eq!(guest_cpuid(&env, c, 0x4000_0001, 0, 0), (0x8a9, 0, 0, 0));
     }
 
     #[test]

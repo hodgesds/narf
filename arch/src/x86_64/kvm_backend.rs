@@ -685,6 +685,8 @@ pub enum BackendExit {
         arg0: u64,
         arg1: u64,
         arg2: u64,
+        /// RSI: carries the ICR word of `KVM_HC_SEND_IPI`.
+        arg3: u64,
     },
     SystemEvent {
         event: SystemEvent,
@@ -746,11 +748,13 @@ pub fn translate_svm_exit(exit: SvmExit) -> BackendExit {
             arg0,
             arg1,
             arg2,
+            arg3,
         } => BackendExit::Hypercall {
             nr,
             arg0,
             arg1,
             arg2,
+            arg3,
         },
         SvmExit::Shutdown => BackendExit::Shutdown,
         SvmExit::Intr => BackendExit::Intr,

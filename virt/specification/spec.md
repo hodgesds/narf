@@ -182,8 +182,14 @@ every entry under the version seqlock protocol (version
 advances per production), mark steal preempted on exit to
 the VMM, accumulate steal across the out interval, and
 honour the guest's `KVM_VCPU_FLUSH_TLB` CAS on schedule-in
-with a vendor TLB flush. CPUID leaf `0x40000001` claims
-exactly `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME`
+with a vendor TLB flush. The host run loop services the
+`KVM_HC_SEND_IPI` (fixed-vector ICR only; other ICR bits
+`-EINVAL`; targets by APIC id == vCPU id, unknown bits
+skipped, return = delivered count) and `KVM_HC_KICK_CPU`
+(wake halted target) hypercalls in-kernel and re-enters,
+bounded per `KVM_RUN`; unclaimed hypercall numbers still
+exit to the VMM. CPUID leaf `0x40000001` claims exactly
+`CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|PV_SEND_IPI`
 (`KVM_FEATURES_IMPLEMENTED`, mirrored in both arch CPUID
 filters). TSC offset/scaling types
 (`tsc_to_system_mul`/`tsc_shift` maths fixture-checked);
