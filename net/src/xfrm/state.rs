@@ -7,7 +7,7 @@
 // - include/net/xfrm.h (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
-// Modified for NARF. Attribution updated 2026-12-15.
+// Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
 //! The Security Association Database (RFC 4301 §4.4.2, Linux
@@ -162,6 +162,13 @@ pub struct XfrmState {
     pub calgo: u8,
     pub esp: Option<EspCrypto>,
     pub ah: Option<AhCrypto>,
+    /// IPComp: the compressor and the tunnel SA (`x->data`, `x->tunnel`).
+    pub ipcomp: Option<super::ipcomp::IpcompData>,
+    /// `tunnel_users`: nonzero for a tunnel SA the kernel made for IPComp
+    /// (`xfrm_state_kern`).
+    pub(crate) tunnel_users: AtomicU32,
+    /// An IPv6 tunnel SA's hold on its peer's SPI.
+    _x6spi: Option<super::ipcomp::Spi6Ref>,
     km: AtomicU8,
     dying: AtomicBool,
     pub if_id: AtomicU32,
@@ -204,6 +211,8 @@ pub struct StateConfig {
     pub nat_keepalive_interval: u32,
     pub mapping_maxage: u32,
     pub pcpu_num: Option<u32>,
+    /// The SPI reference of an IPv6 tunnel SA (`xfrm6_tunnel_alloc_spi`).
+    pub x6spi: Option<super::ipcomp::Spi6Ref>,
 }
 
 impl XfrmState {
@@ -215,7 +224,7 @@ impl XfrmState {
         if sel.family == 0 && p.flags & XFRM_STATE_AF_UNSPEC == 0 {
             sel.family = p.family;
         }
-        let (mut esp, mut ah) = (None, None);
+        let (mut esp, mut ah, mut ipcomp) = (None, None, None);
         let (mut aalgo, mut ealgo, mut calgo) = (0u8, 0u8, 0u8);
         match p.id.proto {
             IPPROTO_ESP => {
@@ -251,15 +260,15 @@ impl XfrmState {
                     .map_or(0, |d| d.sadb_id);
             }
             IPPROTO_COMP => {
-                // IPComp: the SA is kept (key managers pair it with ESP),
-                // but NARF has no compressor; `xfrm_input` drops its
-                // packets and output never selects it (see the ledger).
+                ipcomp = Some(super::ipcomp::init_state(net_ns_id, &cfg, &sel)?);
                 if let Some(c) = &cfg.comp {
                     calgo = super::algo::by_name(super::algo::AlgKind::Comp, &c.name, None)
                         .ok_or(ENOSYS)?
                         .sadb_id;
                 }
             }
+            // The tunnel SAs IPComp makes (`ipcomp_tunnel_create`).
+            IPPROTO_IPIP | IPPROTO_IPV6 => super::ipcomp::tunnel_init_state(&cfg)?,
             _ => return Err(EPROTONOSUPPORT),
         }
         // `xfrm_init_replay`.
@@ -320,6 +329,9 @@ impl XfrmState {
             calgo,
             esp,
             ah,
+            ipcomp,
+            tunnel_users: AtomicU32::new(0),
+            _x6spi: cfg.x6spi,
             km: AtomicU8::new(KM_VALID),
             dying: AtomicBool::new(false),
             if_id: AtomicU32::new(cfg.if_id),
@@ -392,6 +404,9 @@ impl XfrmState {
             calgo: 0,
             esp: None,
             ah: None,
+            ipcomp: None,
+            tunnel_users: AtomicU32::new(0),
+            _x6spi: None,
             km: AtomicU8::new(KM_ACQ),
             dying: AtomicBool::new(false),
             if_id: AtomicU32::new(if_id),
@@ -453,6 +468,18 @@ impl XfrmState {
     }
     pub fn esn(&self) -> bool {
         self.flags & XFRM_STATE_ESN != 0
+    }
+    /// `xfrm_state_kern`: a tunnel SA in use by IPComp SAs, which the
+    /// user cannot delete, flush or update.
+    pub fn kern(&self) -> bool {
+        self.tunnel_users.load(Ordering::Acquire) > 0
+    }
+    /// The SA left the SAD: drop its tunnel SA reference
+    /// (`xfrm_state_delete_tunnel`). Never under the SAD lock.
+    fn delete_tunnel(&self) {
+        if let Some(d) = &self.ipcomp {
+            d.delete_tunnel();
+        }
     }
     /// The inner (selector) family; the outer one when `AF_UNSPEC`.
     pub fn inner_family(&self) -> u16 {
@@ -796,6 +823,9 @@ impl NetXfrm {
         let Some(x1) = Self::locate_locked(&sad, x) else {
             return Err(ESRCH);
         };
+        if x1.kern() {
+            return Err(EEXIST);
+        }
         if x1.km_state() == KM_ACQ {
             if x.dir() != 0 && x1.dir() != x.dir() {
                 return Err(ESRCH);
@@ -859,17 +889,19 @@ impl NetXfrm {
         let removed = Self::remove_locked(&mut self.sad.lock(), x);
         if removed {
             super::active_sub(1);
+            x.delete_tunnel();
         }
         removed
     }
 
-    /// `xfrm_state_flush`: every SA whose protocol matches `proto`.
+    /// `xfrm_state_flush`: every SA whose protocol matches `proto`, but
+    /// not the tunnel SAs IPComp SAs use (they go with the last of those).
     pub fn state_flush(&self, proto: u8) -> usize {
         let gone: Vec<Arc<XfrmState>> = {
             let mut sad = self.sad.lock();
             let (gone, keep): (Vec<_>, Vec<_>) = core::mem::take(&mut sad.states)
                 .into_iter()
-                .partition(|x| proto_match(x.proto, proto));
+                .partition(|x| !x.kern() && proto_match(x.proto, proto));
             sad.states = keep;
             gone
         };
@@ -877,7 +909,18 @@ impl NetXfrm {
             x.kill();
         }
         super::active_sub(gone.len());
+        for x in &gone {
+            x.delete_tunnel();
+        }
         gone.len()
+    }
+
+    /// Whether the namespace has a tunnel SA of protocol `proto`
+    /// (`IPPROTO_IPIP` / `IPPROTO_IPV6`), so that its tunnel packets go
+    /// to the xfrm input path (the `xfrm4_tunnel` / `xfrm6_tunnel`
+    /// handlers Linux registers with the first such SA).
+    pub fn has_tunnel(&self, proto: u8) -> bool {
+        self.sad.lock().states.iter().any(|x| x.proto == proto)
     }
 
     /// A snapshot of the SAD (dumps, the tick).

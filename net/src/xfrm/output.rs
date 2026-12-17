@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (c) 2007 Herbert Xu <herbert@gondor.apana.org.au>
+// Copyright (c) 2003 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2003-2025 Herbert Xu <herbert@gondor.apana.org.au>
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_output.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_output.c
@@ -11,7 +13,10 @@
 // - net/ipv4/esp4.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4.c
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/esp4.c
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/xfrm/xfrm_ipcomp.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_ipcomp.c
+//   Original authors: James Morris, Herbert Xu
+// Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
 //! IPsec transmit: the outbound policy lookup (`xfrm_lookup`), template
@@ -564,6 +569,28 @@ pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
                 fix_v4(&mut out[..hl], total, IPPROTO_AH);
             }
             super::ah::output(x, &mut out, hl, nexthdr, x.family)?;
+        }
+        IPPROTO_COMP => {
+            // `ipcomp_output`: compressed behind an IPComp header, or the
+            // payload unchanged (a tunnel-mode packet then goes out as
+            // IPIP / IPv6-in-IPv6, which the peer's tunnel SA takes).
+            x.account(payload.len());
+            let comp = super::ipcomp::output(x, nexthdr, payload);
+            let (proto, body) = match &comp {
+                Some(c) => (IPPROTO_COMP, &c[..]),
+                None => (nexthdr, payload),
+            };
+            out = Vec::with_capacity(hdr.len() + body.len());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(body);
+            let hl = hdr.len();
+            if outer_v6 {
+                let plen = out.len() - hl;
+                fix_v6(&mut out[..hl], plen, proto).ok_or(Mib::OutStateModeError)?;
+            } else {
+                let total = out.len();
+                fix_v4(&mut out[..hl], total, proto);
+            }
         }
         _ => return Err(Mib::OutStateProtoError),
     }

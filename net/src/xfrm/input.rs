@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2003 David S. Miller (davem@redhat.com)
+// Copyright (C)2003,2004 USAGI/WIDE Project
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_input.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_input.c
@@ -17,11 +19,18 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_interface_core.c
 //   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
 // Copyright (C) 2018 secunet Security Networks AG
+// - net/ipv4/xfrm4_tunnel.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/xfrm4_tunnel.c
+//   Original authors: David S. Miller
+// - net/ipv6/xfrm6_tunnel.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv6/xfrm6_tunnel.c
+//   Original authors: Mitsuru KANDA, YOSHIFUJI Hideaki (USAGI/WIDE Project)
 // Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
-//! IPsec receive: ESP, AH and ESP-in-UDP (RFC 3948) for IPv4 and IPv6,
-//! and the inbound policy check every locally delivered packet passes.
+//! IPsec receive: ESP, AH, IPComp (RFC 3173) and its IPIP / IPv6 tunnel
+//! SAs, and ESP-in-UDP (RFC 3948) for IPv4 and IPv6, and the inbound
+//! policy check every locally delivered packet passes.
 //!
 //! A decapsulated packet re-enters the IP receive path, as Linux's
 //! `xfrm_input` hands it back (`xfrm4_transport_finish`, `netif_rx`), so
@@ -133,7 +142,13 @@ pub(crate) fn local_deliver4(
         return false;
     };
     match pkt[9] {
-        IPPROTO_ESP | IPPROTO_AH => {
+        IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => {
+            rcv(&n, iface_in, Some(eth), pkt, AF_INET, ihl, pkt[9], None);
+            return true;
+        }
+        // `xfrm_tunnel_rcv` (IPv4 and IPv6 over IPv4) once IPComp made a
+        // tunnel SA.
+        IPPROTO_IPIP | IPPROTO_IPV6 if n.has_tunnel(IPPROTO_IPIP) => {
             rcv(&n, iface_in, Some(eth), pkt, AF_INET, ihl, pkt[9], None);
             return true;
         }
@@ -159,7 +174,12 @@ pub(crate) fn dispatch6(iface: &str, proto: u8, l4_len: usize, pkt: &[u8]) -> Op
     let n = super::net_if_exists(net_ns_id)?;
     let off = pkt.len().checked_sub(l4_len)?;
     match proto {
-        IPPROTO_ESP | IPPROTO_AH => {
+        IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => {
+            rcv(&n, iface, None, pkt, AF_INET6, off, proto, None);
+            return Some(true);
+        }
+        // `xfrm6_tunnel_rcv` (IPv6 and IPv4 over IPv6).
+        IPPROTO_IPV6 | IPPROTO_IPIP if n.has_tunnel(IPPROTO_IPV6) => {
             rcv(&n, iface, None, pkt, AF_INET6, off, proto, None);
             return Some(true);
         }
@@ -237,7 +257,8 @@ fn dst_addr(pkt: &[u8], family: u16) -> XAddr {
     a
 }
 
-/// `xfrm_input` for the ESP or AH header at `off` of `pkt`.
+/// `xfrm_input` for the ESP, AH or IPComp header, or the tunnelled
+/// packet, at `off` of `pkt`; `proto` is the packet's protocol.
 #[allow(clippy::too_many_arguments)]
 fn rcv(
     n: &NetXfrm,
@@ -250,16 +271,28 @@ fn rcv(
     encap: Option<Encap>,
 ) {
     let hdr = &pkt[off..];
-    let spi = match proto {
-        IPPROTO_ESP => super::esp::spi_seq(hdr).map(|s| s.0),
-        _ => super::ah::spi_seq(hdr).map(|s| s.0),
+    // `xfrm_parse_spi`; a tunnel SA is found by the peer's address
+    // (`xfrm4_rcv_spi(skb, IPPROTO_IPIP, saddr)`, IPv6 by the SPI
+    // `xfrm6_tunnel_spi_lookup` gave it).
+    let (sa_proto, spi) = match proto {
+        IPPROTO_ESP => (proto, super::esp::spi_seq(hdr).map(|s| s.0)),
+        IPPROTO_AH => (proto, super::ah::spi_seq(hdr).map(|s| s.0)),
+        IPPROTO_COMP => (proto, super::ipcomp::cpi_spi(hdr)),
+        _ if family == AF_INET => (
+            IPPROTO_IPIP,
+            Some(u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]])),
+        ),
+        _ => {
+            let spi = super::ipcomp::spi6_lookup(n.net_ns_id, &src_addr(pkt, family));
+            (IPPROTO_IPV6, (spi != 0).then_some(spi))
+        }
     };
     let Some(spi) = spi else {
         n.inc(Mib::InHdrError);
         return;
     };
     let daddr = dst_addr(pkt, family);
-    let Some(x) = n.state_lookup(&daddr, spi, proto, family, 0) else {
+    let Some(x) = n.state_lookup(&daddr, spi, sa_proto, family, 0) else {
         n.inc(Mib::InNoStates);
         return;
     };
@@ -365,8 +398,10 @@ fn rcv_xfrmi(
 }
 
 /// The protocol and mode part of `xfrm_input` for an SA already found:
-/// verify and strip ESP or AH at `off` of `pkt` (behind a UDP header when
-/// `encapsulated`) and undo the mode. Returns the inner packet and
+/// verify and strip ESP or AH, or decompress IPComp, at `off` of `pkt`
+/// (behind a UDP header when `encapsulated`), or take what follows the
+/// outer header of a tunnel SA's packet (`proto`, the packet's protocol,
+/// says what it is), and undo the mode. Returns the inner packet and
 /// whether its transport checksum needs no check (transport mode behind
 /// NAT-T, whose addresses the NAT rewrote).
 pub(crate) fn decap_one(
@@ -377,8 +412,14 @@ pub(crate) fn decap_one(
     proto: u8,
     encapsulated: bool,
 ) -> Result<(Vec<u8>, bool), Mib> {
-    let decoded = match proto {
+    let decoded = match x.proto {
         IPPROTO_ESP => super::esp::input(x, &pkt[off..]),
+        IPPROTO_COMP => super::ipcomp::input(x, &pkt[off..]),
+        // `ipip_xfrm_rcv` / `xfrm6_tunnel_input`: the packet's protocol.
+        IPPROTO_IPIP | IPPROTO_IPV6 => {
+            x.account(pkt.len() - off);
+            Ok((proto, pkt[off..].to_vec()))
+        }
         _ => {
             super::ah::input(x, pkt, off, family).map(|(nh, alen)| (nh, pkt[off + alen..].to_vec()))
         }

@@ -103,6 +103,7 @@ pub(crate) fn clone_state(x: &XfrmState, a: &CloneArgs) -> Result<Arc<XfrmState>
         nat_keepalive_interval: with_encap(a.nat_keepalive_interval),
         mapping_maxage: with_encap(a.mapping_maxage),
         pcpu_num: (x.pcpu_num != u32::MAX).then_some(x.pcpu_num),
+        x6spi: None,
     };
     let xc = XfrmState::build(x.net_ns_id, cfg)?;
     xc.set_km_state(x.km_state());

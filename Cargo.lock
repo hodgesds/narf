@@ -4144,6 +4144,7 @@ name = "narf-net"
 version = "7.0.0"
 dependencies = [
  "aes-gcm",
+ "miniz_oxide",
  "narf-boot",
  "narf-capabilities",
  "narf-console",
