@@ -36,6 +36,7 @@
 
 pub mod admin;
 pub mod apst;
+pub mod boundary;
 pub mod chardev;
 pub mod mi;
 pub mod mq;

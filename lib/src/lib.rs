@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod assert;
 pub mod bitmap;
+pub mod boundary;
 pub mod clockevent_scale;
 pub mod context;
 pub mod cpumask;

@@ -208,6 +208,19 @@ impl crate::DomainPrimitive for Pks {
     }
 
     #[inline]
+    unsafe fn enter_domain_only(domain: u8) -> Option<Self::SavedState> {
+        if pks::is_active() {
+            // SAFETY: CR4.PKS is on; caller gated on FrameCloseGate
+            // and does not touch FRAME memory inside the scope.
+            Some(unsafe { pks::enter_domain_only(domain) })
+        } else {
+            // PCID fallback: FRAME slots are shared into every
+            // clone, so FRAME cannot be closed. Refuse.
+            None
+        }
+    }
+
+    #[inline]
     unsafe fn exit_domain(saved: Self::SavedState) {
         if pks::is_active() {
             // SAFETY: CR4.PKS is on.

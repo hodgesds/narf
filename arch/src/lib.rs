@@ -199,6 +199,23 @@ pub trait DomainPrimitive {
     /// # Safety
     /// Same as `restore`.
     unsafe fn exit_domain(saved: Self::SavedState);
+
+    /// Enter a FRAME-closed scope (#4165 slice 4): allow only
+    /// `domain`, deny FRAME. Returns `None` when this backend
+    /// cannot express closure — PCID clones share FRAME slots by
+    /// construction, and MTE has no per-key rights register (FRAME
+    /// is untagged, so closure there is TCB tagging + TCF, not a
+    /// rights flip). Only PKS implements it today. `None` is a
+    /// refusal, never a silent FRAME-open scope.
+    ///
+    /// # Safety
+    /// Same as `save`, plus the caller must not touch FRAME-keyed
+    /// memory (including its stack) until the matching
+    /// `exit_domain`, and must gate on
+    /// `narf_lib::boundary::FrameCloseGate` first.
+    unsafe fn enter_domain_only(_domain: u8) -> Option<Self::SavedState> {
+        None
+    }
 }
 
 /// The active architecture's `DomainPrimitive` implementation. Type
