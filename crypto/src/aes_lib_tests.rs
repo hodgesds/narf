@@ -200,3 +200,18 @@ fn smoke_aes_lib_dispatch() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/aes_lib", smoke_aes_lib_dispatch);
+
+#[cfg(test)]
+mod host {
+    use narf_kernel_test::TestResult;
+
+    #[test]
+    fn kernel_smokes_pass_on_the_host() {
+        assert_eq!(super::smoke_aes_lib_fips197(), TestResult::Pass);
+        assert_eq!(
+            super::smoke_aes_lib_engines_match_portable(),
+            TestResult::Pass
+        );
+        assert_eq!(super::smoke_aes_lib_dispatch(), TestResult::Pass);
+    }
+}

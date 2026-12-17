@@ -271,4 +271,13 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("crypto/aes_kw", smoke_aes_kw_cpu_matches_portable);
+
+    #[cfg(test)]
+    #[test]
+    fn kernel_smokes_pass_on_the_host() {
+        assert_eq!(smoke_aes_kw_rfc3394_4_1(), TestResult::Pass);
+        assert_eq!(smoke_aes_kw_rejects(), TestResult::Pass);
+        assert_eq!(smoke_aes_kw_rfc3394_all_kek_sizes(), TestResult::Pass);
+        assert_eq!(smoke_aes_kw_cpu_matches_portable(), TestResult::Pass);
+    }
 }
