@@ -51,8 +51,9 @@
 //!   in/out edges from CPOL alone. Modes 1 and 3 are therefore
 //!   refused rather than silently run as modes 0/2.
 //! - Interrupts: parsed and recorded, not bound; transfers
-//!   poll. The AUX interrupt is shared with SPI2/SPI1 and the
-//!   mini-UART, so binding it belongs with that demux.
+//!   poll. The AUX demux (`bcm2835_aux_intc`) now exists
+//!   and the mini-UART binds child 0; binding SPI1/SPI2
+//!   children 1/2 is the next AUX slice.
 
 extern crate alloc;
 

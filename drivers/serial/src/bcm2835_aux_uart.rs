@@ -41,18 +41,27 @@
 //! defers before mapping or touching registers, the
 //! same posture as the AUX SPI probe (#3835).
 //!
+//! RX is interrupt-driven when the tree describes
+//! the nested AUX interrupt controller
+//! (`brcm,bcm2835-aux-intc`): the probe binds child 0
+//! through the demux, arms IER receive, and the
+//! handler drains the 8-deep FIFO into a ring
+//! [`MiniUart::read_byte`] pops before polling the
+//! FIFO. When the cascade does not resolve, IER
+//! stays masked and RX polls, exactly as before.
+//!
 //! What this slice does not do, by design / unresolved:
-//! - Interrupts: IER stays masked and I/O polls. The
-//!   AUX IRQ is shared with SPI1/SPI2; binding it
-//!   belongs with the nested AUX interrupt controller
-//!   slice, after which RX can go interrupt-driven.
+//! - TX interrupts: IER transmit stays masked and TX
+//!   polls LSR, as Linux's 8250 core drives this port
+//!   only once a tty layer owns the write path.
 //! - Console integration: `chosen/stdout-path` naming
 //!   the mini-UART (the Pi's default `serial0` when
 //!   Bluetooth owns the PL011) is honoured by the early
 //!   console, which preserves the firmware-programmed
 //!   baud until this probe re-derives the divisor from
-//!   the resolved aux clock. Console RX stays polled
-//!   (see interrupts above).
+//!   the resolved aux clock. Early console RX stays
+//!   polled; the probed port's RX is interrupt-driven
+//!   (above).
 //! - Flow control: CNTL auto-RTS/auto-CTS are left
 //!   off, as Linux `8250_bcm2835aux` leaves them.
 //! - Pin muxing: GPIO 14/15 ALT5 selection is the
@@ -113,6 +122,18 @@ const LSR_TX_EMPTY: u32 = 1 << 5;
 // CNTL bits (`8250_bcm2835aux.c`).
 const CNTL_RXEN: u32 = 1 << 0;
 const CNTL_TXEN: u32 = 1 << 1;
+// IER bits (BCM2835 ARM Peripherals 2.2): bit 0
+// enables the receive interrupt, bit 1 transmit.
+const IER_RX: u32 = 1 << 0;
+/// IRQ RX ring capacity. The FIFO is 8 deep; the ring
+/// absorbs a burst while the consumer is scheduled
+/// out, and overflow drops (counted, never blocking
+/// the handler).
+pub const RX_RING_CAPACITY: usize = 256;
+/// FIFO drains per IRQ delivery, bounded so a
+/// continuously arriving stream cannot pin the
+/// handler; the level source re-fires if bytes remain.
+const RX_DRAIN_MAX: usize = 64;
 
 /// BAUD divisor for `baud` from a `clock_hz` aux clock:
 /// baud = clock / (8 * (divisor + 1)), rounded to the
@@ -177,6 +198,44 @@ pub enum UartError {
     BadBaud,
 }
 
+/// IRQ RX ring: handler pushes, `read_byte` pops.
+/// Full drops the newest byte and counts it.
+#[derive(Debug)]
+struct RxRing {
+    buf: [u8; RX_RING_CAPACITY],
+    head: usize,
+    tail: usize,
+    dropped: u64,
+}
+
+impl RxRing {
+    const fn new() -> Self {
+        Self {
+            buf: [0; RX_RING_CAPACITY],
+            head: 0,
+            tail: 0,
+            dropped: 0,
+        }
+    }
+    fn push(&mut self, byte: u8) {
+        let next = (self.head + 1) % RX_RING_CAPACITY;
+        if next == self.tail {
+            self.dropped += 1;
+            return;
+        }
+        self.buf[self.head] = byte;
+        self.head = next;
+    }
+    fn pop(&mut self) -> Option<u8> {
+        if self.head == self.tail {
+            return None;
+        }
+        let byte = self.buf[self.tail];
+        self.tail = (self.tail + 1) % RX_RING_CAPACITY;
+        Some(byte)
+    }
+}
+
 /// One mini-UART port.
 #[derive(Debug)]
 pub struct MiniUart<I: UartIo> {
@@ -189,6 +248,7 @@ pub struct MiniUart<I: UartIo> {
     /// clear the `AUX_ENABLES` bit under a live port.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<Option<u32>>,
+    rx: IrqSafeSpinLock<RxRing>,
 }
 
 impl<I: UartIo> MiniUart<I> {
@@ -198,6 +258,7 @@ impl<I: UartIo> MiniUart<I> {
             clock_hz,
             clock,
             state: IrqSafeSpinLock::new(None),
+            rx: IrqSafeSpinLock::new(RxRing::new()),
         }
     }
 
@@ -220,7 +281,8 @@ impl<I: UartIo> MiniUart<I> {
 
     /// Program 8-bit, no-parity (the hardware has no
     /// parity) at `baud`: quiesce RX/TX while LCR/BAUD
-    /// change, keep IER masked (polled slice, module
+    /// change, keep IER masked (the probe arms receive
+    /// only after the demux child is bound, module
     /// docs), then enable RX and TX.
     pub fn configure(&self, baud: u32) -> Result<u32, UartError> {
         let divisor = divisor_for(self.clock_hz, baud).ok_or(UartError::BadBaud)?;
@@ -243,13 +305,49 @@ impl<I: UartIo> MiniUart<I> {
         self.io.write32(REG_IO, u32::from(byte));
     }
 
-    /// Read one received byte, when the RX FIFO holds
-    /// one.
+    /// Read one received byte: IRQ ring first, then
+    /// the RX FIFO directly (the polled fallback, and
+    /// bytes that arrived before IER was armed).
     pub fn read_byte(&self) -> Option<u8> {
+        if let Some(byte) = self.rx.lock().pop() {
+            return Some(byte);
+        }
         if self.io.read32(REG_LSR) & LSR_DATA_READY == 0 {
             return None;
         }
         Some(self.io.read32(REG_IO) as u8)
+    }
+
+    /// Arm the receive interrupt (IER bit 0). Call
+    /// only with the demux child bound; the child is
+    /// enabled after this, so no delivery can precede
+    /// the handler.
+    pub fn enable_rx_irq(&self) {
+        self.io.write32(REG_IER, IER_RX);
+    }
+
+    /// Mask every interrupt source (IER = 0), the
+    /// polled posture.
+    pub fn disable_irqs(&self) {
+        self.io.write32(REG_IER, 0);
+    }
+
+    /// Drain the RX FIFO into the ring; the IRQ
+    /// handler's whole job. Returns bytes moved.
+    /// Bounded by [`RX_DRAIN_MAX`] (module docs).
+    pub fn irq_rx_drain(&self) -> usize {
+        let mut moved = 0;
+        while moved < RX_DRAIN_MAX && self.io.read32(REG_LSR) & LSR_DATA_READY != 0 {
+            let byte = self.io.read32(REG_IO) as u8;
+            self.rx.lock().push(byte);
+            moved += 1;
+        }
+        moved
+    }
+
+    /// Bytes dropped on ring overflow since probe.
+    pub fn rx_dropped(&self) -> u64 {
+        self.rx.lock().dropped
     }
 
     /// Raw STAT word: FIFO levels and idle/full flags
@@ -266,8 +364,10 @@ pub struct DtUart {
     pub path: String,
     pub reg: u64,
     pub reg_size: u64,
-    /// Raw `interrupts` specifier cells (the shared AUX
-    /// IRQ), recorded for the demux slice.
+    /// Raw `interrupts` specifier cells (the one-cell
+    /// AUX child specifier when the tree describes the
+    /// demux), recorded for diagnostics; binding
+    /// resolves through `of_irq`, not these cells.
     pub interrupts: Vec<u32>,
     /// `clocks` provider phandle + specifier (the aux
     /// gate, specifier 0), when declared.
@@ -370,8 +470,27 @@ fn parse_props(
     })
 }
 
-static BOUND: IrqSafeSpinLock<Vec<(DtUart, Arc<MiniUart<Mmio>>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// One bound mini-UART: its DT node, the port, and
+/// the AUX demux child line retaining IRQ delivery
+/// (`None` when RX polls).
+type BoundMiniUart = (
+    DtUart,
+    Arc<MiniUart<Mmio>>,
+    Option<narf_interrupts::bcm2835_aux_intc::ChildLine>,
+);
+
+static BOUND: IrqSafeSpinLock<Vec<BoundMiniUart>> = IrqSafeSpinLock::new(Vec::new());
+
+/// AUX child 0 handler: drain the FIFO into the ring.
+/// `None` when the FIFO was empty (spurious or a
+/// sibling's delivery misrouted), so the demux/parent
+/// accounting stays honest.
+fn aux_uart_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    match port() {
+        Some(port) if port.irq_rx_drain() > 0 => narf_interrupts::IrqStatus::Handled,
+        _ => narf_interrupts::IrqStatus::None,
+    }
+}
 
 /// Whether a mini-UART is bound.
 pub fn bound() -> bool {
@@ -382,7 +501,7 @@ pub fn bound() -> bool {
 /// the hardware through this handle (or rebuild one
 /// from the registry entry's `virt`).
 pub fn port() -> Option<Arc<MiniUart<Mmio>>> {
-    BOUND.lock().first().map(|(_, port)| port.clone())
+    BOUND.lock().first().map(|(_, port, _)| port.clone())
 }
 
 /// Register the DT match. The Stage::Device
@@ -405,7 +524,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         DtError::NotOurs => narf_bus::ProbeError::NotForThisDriver,
         DtError::BadReg => narf_bus::ProbeError::BadDevice,
     })?;
-    if BOUND.lock().iter().any(|(n, _)| n.path == node.path) {
+    if BOUND.lock().iter().any(|(n, _, _)| n.path == node.path) {
         return Ok(());
     }
     // Clock first, before mapping or touching registers:
@@ -476,8 +595,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             // family rather than Uart8250.
             reg_shift: 2,
             clock_hz,
-            // The shared AUX IRQ is a GIC SPI bound by
-            // the demux slice, not an ISA-style line.
+            // The AUX child line is bound through the
+            // demux below, not an ISA-style line.
             irq: None,
             name: NAME,
             baud,
@@ -485,7 +604,44 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             virt: Some(region.va()),
         });
     }
-    BOUND.lock().push((node, port));
+    // Bind AUX child 0 through the demux when the tree
+    // describes it: request masked, publish the port
+    // (the handler reaches it through `port()`), arm
+    // IER receive, then enable the child. Any refusal
+    // leaves the polled posture with IER masked.
+    // SAFETY: the GIC/ARMCTRL cascade precedes device
+    // probes; the handler and the bound port live for
+    // the kernel's lifetime once pushed below, and the
+    // child stays software-masked until `enable`.
+    let child = unsafe {
+        narf_interrupts::bcm2835_aux_intc::request_child(
+            blob,
+            &node.path,
+            0,
+            "bcm2835-aux-uart",
+            0,
+            aux_uart_irq,
+            true,
+        )
+    }
+    .ok();
+    let irq_bound = child.is_some();
+    BOUND.lock().push((node, port.clone(), child));
+    if irq_bound {
+        port.enable_rx_irq();
+        if let Some((_, _, Some(line))) = BOUND.lock().last() {
+            line.enable();
+        }
+    }
+    let _ = writeln!(
+        narf_console::Writer,
+        "  bcm2835-aux-uart RX: {}",
+        if irq_bound {
+            "interrupt-driven via AUX demux child 0"
+        } else {
+            "polled (no AUX demux in tree)"
+        }
+    );
     Ok(())
 }
 
