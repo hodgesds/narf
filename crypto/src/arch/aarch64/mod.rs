@@ -213,6 +213,16 @@ impl Engine {
             None
         }
     }
+
+    /// [`Engine::serial`] that can also decrypt (`crate::aes_lib`, for
+    /// RFC 3394 key unwrap and Adiantum's block).
+    pub(crate) fn serial_decrypt(key: &[u8]) -> Option<Self> {
+        if cpu::lib_has(cpu::AES) {
+            aes_ce::AesCe::new(key, true).map(Engine::Ce)
+        } else {
+            None
+        }
+    }
 }
 
 macro_rules! engine_dispatch {
