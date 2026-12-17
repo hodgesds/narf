@@ -83,7 +83,7 @@ pub mod caller;
 pub mod killable;
 pub mod sync_wait;
 pub use super_active::{flush_deactivations, sync_filesystem, SuperActive};
-pub use sync_wait::wait_sync;
+pub use sync_wait::{wait_sync, wait_sync_can_complete};
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
 pub mod console_tty;

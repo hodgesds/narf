@@ -647,6 +647,12 @@ per call site, and it panics in kernel-test builds unless a test calls
 kernel tasks between polls (`poll_one_round_nested`, one level deep), so a
 lock handed to another task on the same CPU is still claimed.
 `spins_with_user_task()` counts spins that happen with a user task current.
+`wait_sync_can_complete()` reports whether `wait_sync` here can sleep to
+completion (stackful task, or no task current) rather than wait where
+waiting is not allowed (interrupt or trap handler, plain task poll, user
+task without a stackful continuation); a synchronous caller that may not
+start work it cannot finish — ext4's last-reference `mark_clean` in
+`Drop` — asks first and does not start the future when it is false.
 
 ### 3.1 Path and node types
 
