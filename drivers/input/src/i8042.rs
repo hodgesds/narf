@@ -441,6 +441,8 @@ pub unsafe fn init() -> Result<(), InitError> {
     caps.add_led(led::LED_NUML);
     caps.add_led(led::LED_CAPSL);
     caps.add_led(led::LED_SCROLLL);
+    // Autorepeat (EV_REP): PS/2 keyboard, Linux defaults 250/33ms.
+    caps.add_rep();
     let _ = key::KEY_A; // ensure import is used
     let (dev_id, node_arc) = ROUTER.register_device(caps);
     node_arc.set_led_sink(on_led_state);

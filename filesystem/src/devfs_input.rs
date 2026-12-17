@@ -345,6 +345,7 @@ const EV_VERSION: i32 = 0x01_0001;
 /// Fixed `nr` values for the non-parametric evdev ioctls.
 const EVIOC_NR_GVERSION: u32 = 0x01; // EVIOCGVERSION
 const EVIOC_NR_GID: u32 = 0x02; // EVIOCGID
+const EVIOC_NR_REP: u32 = 0x03; // EVIOCGREP (_IOR) / EVIOCSREP (_IOW), same nr
 const EVIOC_NR_GPHYS: u32 = 0x07; // EVIOCGPHYS(len) — physical location string
 const EVIOC_NR_GUNIQ: u32 = 0x08; // EVIOCGUNIQ(len) — unique id string
 const EVIOC_NR_GPROP: u32 = 0x09; // EVIOCGPROP(len) — INPUT_PROP_* bitmap
@@ -766,6 +767,39 @@ impl FileOps for InputEventFile {
                 let n = unsafe { copy_to_user_bytes(arg, &id)? };
                 Ok(n as u64)
             }
+            EVIOC_NR_REP => {
+                // EVIOCGREP/EVIOCSREP: unsigned int[2] {delay, period}
+                // ms. Linux returns -ENOSYS when EV_REP is not in
+                // evbit (evdev_do_ioctl; FsError::Unsupported is
+                // the closest mapping in this layer); direction (_IOC dir: 2=read,
+                // 1=write) distinguishes get from set at the same nr.
+                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
+                if caps.evbit & (1 << (EventType::Rep as u16)) == 0 {
+                    return Err(FsError::Unsupported);
+                }
+                if ioc::dir(cmd) == 1 {
+                    let mut buf = [0u8; 8];
+                    // SAFETY: `arg` is the user unsigned int[2] buffer.
+                    unsafe { copy_from_user_bytes(arg, &mut buf)? };
+                    let delay = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                    let period = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    if !ROUTER.set_rep(self.device_id, delay, period) {
+                        return Err(FsError::NotFound);
+                    }
+                    Ok(0)
+                } else {
+                    let rep = ROUTER
+                        .device_state(self.device_id)
+                        .map(|st| st.rep)
+                        .ok_or(FsError::NotFound)?;
+                    let mut buf = [0u8; 8];
+                    buf[0..4].copy_from_slice(&rep[0].to_le_bytes());
+                    buf[4..8].copy_from_slice(&rep[1].to_le_bytes());
+                    // SAFETY: `arg` is the user unsigned int[2] buffer.
+                    let n = unsafe { copy_to_user_bytes(arg, &buf)? };
+                    Ok(n as u64)
+                }
+            }
             EVIOC_NR_GNAME => {
                 // EVIOCGNAME(len) → NUL-terminated device name, truncated
                 // to the requested length.  Returns the byte count copied.
@@ -928,6 +962,7 @@ impl FileOps for InputEventFile {
                         Some(EventType::Led) => caps.ledbit.as_bytes(),
                         Some(EventType::Sw) => caps.swbit.as_bytes(),
                         Some(EventType::Snd) => caps.sndbit.as_bytes(),
+                        Some(EventType::Rep) => caps.repbit.as_bytes(),
                         // No bitmap tracked for other types — report none.
                         _ => &[],
                     };
@@ -1848,3 +1883,35 @@ mod devfs_input_unit {
         );
     }
 }
+
+// ── EV_REP / EVIOCGREP+EVIOCSREP (kernel test, Refs #4139) ───────────────────
+fn smoke_evdev_rep_defaults_and_set() -> narf_kernel_test::TestResult {
+    use narf_input::evdev::{rep, DeviceCaps, EventType, ROUTER};
+    use narf_kernel_test::TestResult;
+    let mut caps = DeviceCaps::new();
+    caps.add_key(narf_input::evdev::key::KEY_A);
+    caps.add_rep();
+    if !caps.has(EventType::Rep, rep::REP_DELAY)
+        || !caps.has(EventType::Rep, rep::REP_PERIOD)
+        || caps.evbit & (1 << (EventType::Rep as u16)) == 0
+    {
+        return TestResult::Fail("add_rep must set repbit + EV_REP evbit");
+    }
+    let (id, _node) = ROUTER.register_device(caps);
+    let ok = ROUTER
+        .device_state(id)
+        .map(|st| st.rep == [rep::REP_DEFAULT_DELAY_MS, rep::REP_DEFAULT_PERIOD_MS])
+        .unwrap_or(false)
+        && ROUTER.set_rep(id, 500, 50)
+        && ROUTER
+            .device_state(id)
+            .map(|st| st.rep == [500, 50])
+            .unwrap_or(false);
+    ROUTER.unregister_device(id);
+    if ok {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("EV_REP defaults/set_rep round-trip failed")
+    }
+}
+narf_kernel_test::kernel_test_in!("filesystem/devfs_input", smoke_evdev_rep_defaults_and_set);

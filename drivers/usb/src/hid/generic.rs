@@ -129,6 +129,7 @@ pub static ATTACHED_GENERIC_COUNT: core::sync::atomic::AtomicU32 =
 /// they do not have.
 fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
+    let mut has_keyboard_keys = false;
     for field in descriptor
         .fields
         .iter()
@@ -162,6 +163,7 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
                         let kc = usage_to_keycode(usage as u8);
                         if kc != narf_input::KeyCode::Unknown && kc as u16 != 0 {
                             caps.add_key(kc as u16);
+                            has_keyboard_keys = true;
                         }
                     }
                 }
@@ -201,6 +203,11 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
             }
             _ => {}
         }
+    }
+    // Autorepeat (EV_REP) only for devices that actually present
+    // keyboard-page keys — not mice/touchpads/consumer-only nodes.
+    if has_keyboard_keys {
+        caps.add_rep();
     }
     caps
 }
