@@ -53,6 +53,7 @@ use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, Ph
 use crate::PAGE_SIZE;
 
 mod central;
+pub mod domain;
 pub mod site_audit;
 pub(crate) use central::FrameState;
 #[cfg(feature = "kernel-test")]
@@ -786,7 +787,7 @@ impl CentralList {
         // their own chains within the same total per-acquisition node budget.
         // SAFETY: the class lock owns every tracked frame; caller consumes output.
         let (mut detached_pages, mut examined) =
-            unsafe { self.frames.detach(c, frames, node_budget) };
+            unsafe { self.frames.detach(0, c, frames, node_budget) };
 
         while detached_pages < frames.len() && examined < node_budget {
             if self.scan.active && self.scan.pending_count == n_blocks {
@@ -984,6 +985,21 @@ static LARGE_LIVE_BY_ORDER: [AtomicUsize; MAX_ORDER as usize + 1] =
 static LARGE_VMALLOC_LIVE: AtomicUsize = AtomicUsize::new(0);
 static LARGE_VMALLOC_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
+/// Shared large-allocation accounting for the domain slab's large path, so
+/// `frames_held` / `large_detail` keep counting every buddy page the heap
+/// holds whichever slab served it.
+pub(crate) fn note_large_alloc(order: u8) {
+    LARGE_IN_USE.fetch_add(1, Ordering::Relaxed);
+    LARGE_FRAMES.fetch_add(1usize << order, Ordering::Relaxed);
+    LARGE_LIVE_BY_ORDER[order as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_large_free(order: u8) {
+    LARGE_IN_USE.fetch_sub(1, Ordering::Relaxed);
+    LARGE_FRAMES.fetch_sub(1usize << order, Ordering::Relaxed);
+    LARGE_LIVE_BY_ORDER[order as usize].fetch_sub(1, Ordering::Relaxed);
+}
+
 /// Why an allocation failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SlabError {
@@ -1034,6 +1050,21 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return Err(SlabError::LayoutUnsupported);
     }
 
+    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside a
+    // non-FRAME domain scope is served from that domain's own slab pages,
+    // with its quota charged and no shared-heap fallback. One relaxed load
+    // when the flag is off.
+    if domain::enabled() {
+        let dom = narf_lib::assert::current_domain();
+        if dom.raw() != 0 {
+            let p = domain::alloc_in_domain(layout, dom)?;
+            #[cfg(feature = "kasan")]
+            if let Some(c) = class_for(layout.size().max(layout.align()).max(MIN_BLOCK)) {
+                kasan_alloc(p, c);
+            }
+            return Ok(p);
+        }
+    }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let class = class_for(need);
     match class {
@@ -1069,6 +1100,34 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
 /// size class / large-alloc path). This is the standard
 /// `GlobalAlloc::dealloc` contract.
 pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
+    // Cross-domain free routing (#4165 slice 2): a domain block returns to
+    // its owner's central list whoever frees it. Gated on `ever_used` so
+    // kernels that never enabled domain slab pay nothing here; once used,
+    // routing stays live even if the flag is later turned off.
+    if domain::ever_used() {
+        let need0 = layout.size().max(layout.align()).max(MIN_BLOCK);
+        match class_for(need0) {
+            Some(c) => {
+                if let Some((dom, owner_class)) = domain::owner(ptr) {
+                    if dom.raw() != 0 {
+                        debug_assert_eq!(owner_class, c, "domain free class mismatch");
+                        #[cfg(feature = "kasan")]
+                        kasan_free(ptr, c);
+                        // SAFETY: owner record proves this is a domain block
+                        // of class `owner_class`; caller contract as above.
+                        unsafe { domain::dealloc_in_domain(ptr, dom, owner_class) };
+                        return;
+                    }
+                }
+            }
+            None => {
+                // SAFETY: caller contract as above; registry lookup decides.
+                if unsafe { domain::dealloc_large(ptr, layout) } {
+                    return;
+                }
+            }
+        }
+    }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let class = class_for(need);
     if site_audit::armed() && class.is_none_or(|c| c >= site_audit::SMALL_MIN_CLASS) {
@@ -1106,6 +1165,12 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
 /// path won't touch.
 pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    // Domain slab has no magazines yet, so there is no lock-free atomic
+    // path inside a domain scope; refuse rather than serve a shared block
+    // that would silently break segregation. Callers defer to sleepable.
+    if domain::enabled() && narf_lib::assert::current_domain().raw() != 0 {
         return None;
     }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
@@ -1173,6 +1238,16 @@ pub unsafe fn try_dealloc_atomic(
         Some(c) => c,
         None => return Err(AtomicDeallocFull),
     };
+    // A domain block's home is its owner's central list, which needs that
+    // lock; atomic context defers the free instead of parking the block in
+    // a shared magazine.
+    if domain::ever_used() {
+        if let Some((dom, _)) = domain::owner(ptr) {
+            if dom.raw() != 0 {
+                return Err(AtomicDeallocFull);
+            }
+        }
+    }
     let class = &CLASSES[c];
     // Mask IRQs across the whole magazine push — same reasoning as
     // `try_alloc_atomic`: the non-atomic `top`/`stack` update must
@@ -1782,7 +1857,7 @@ const SLAB_RECLAIM_BATCH_FRAMES: usize = 64;
 /// a search truncation.  At 2,048 simple pointer operations, an allocator CPU
 /// can never be trapped behind the multi-million-node, O(n log n) critical
 /// section that the former whole-list address sort created.
-const SLAB_RECLAIM_SCAN_BLOCKS: usize = 2_048;
+pub(crate) const SLAB_RECLAIM_SCAN_BLOCKS: usize = 2_048;
 
 /// Free-object watermark (in frames' worth of blocks, per size class) for the
 /// frames tracked frame lists cannot see: those on the legacy FIFO, grown
@@ -1919,6 +1994,12 @@ pub fn drain_over_watermark() {
             SLAB_WANTS_DRAIN.store(true, Ordering::Relaxed);
         }
     }
+    // Per-domain watermark drain (#4165 slice 2): claimed domains are
+    // disjoint across CPUs, so parallel maintenance ticks reclaim in
+    // parallel. Runs even when the shared slab wants no drain.
+    if domain::ever_used() {
+        domain::drain_over_watermark();
+    }
     if !SLAB_WANTS_DRAIN.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -2025,6 +2106,9 @@ pub fn shrink() -> usize {
             }
         }
     }
+    if domain::ever_used() {
+        freed += domain::reclaim_all_domains(usize::MAX);
+    }
     freed
 }
 
@@ -2067,7 +2151,9 @@ fn ensure_slab_shrinker_registered() {
 ///     serve here: it counts allocations, and one order-4 block is a
 ///     single allocation holding sixteen frames.
 pub fn frames_held() -> usize {
-    let mut n = LARGE_FRAMES.load(Ordering::Relaxed);
+    let mut n = LARGE_FRAMES
+        .load(Ordering::Relaxed)
+        .saturating_add(domain::slab_pages_held());
     for (class_index, class) in CLASSES.iter().enumerate() {
         let grown = class.grown.load(Ordering::Relaxed);
         let blocks_per_frame = PAGE_SIZE_USIZE / class_size(class_index);
@@ -2083,7 +2169,11 @@ pub fn frames_held() -> usize {
 /// reclaimable, so this can still over-estimate; the reclaimer tolerates a
 /// shrinker returning less than its proportional share.
 fn slab_reclaimable_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
-    let mut n = 0usize;
+    let mut n = if domain::ever_used() {
+        domain::reclaimable_pages()
+    } else {
+        0
+    };
     for (class_index, class) in CLASSES.iter().enumerate() {
         let grown = class.grown.load(Ordering::Relaxed);
         let in_use = class.in_use(grown);
@@ -2099,7 +2189,12 @@ fn slab_reclaimable_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
 /// reclaim opportunity on every pass without allowing it to consume the
 /// entire target while other classes hold reclaimable frames.
 fn slab_shrink(_ctx: &crate::reclaim::ReclaimCtx, target_pages: usize) -> usize {
-    slab_shrink_tallied(target_pages, &mut [0; N_CLASSES])
+    let freed = slab_shrink_tallied(target_pages, &mut [0; N_CLASSES]);
+    if freed < target_pages && domain::ever_used() {
+        freed + domain::reclaim_all_domains(target_pages - freed)
+    } else {
+        freed
+    }
 }
 
 /// [`slab_shrink`], also adding the pages each class gave up in this call to
@@ -2268,7 +2363,7 @@ unsafe fn detach_class_frames_locked(
 /// # Safety
 /// Every address must name a distinct page-aligned direct-map frame detached
 /// by [`detach_class_frames_keeping`], and must be passed exactly once.
-unsafe fn free_detached_slab_frames(frames: &[usize]) {
+pub(crate) unsafe fn free_detached_slab_frames(frames: &[usize]) {
     for &frame_base in frames {
         // SAFETY: the detacher proved this page has no allocated or magazine
         // blocks and removed every central-list reference before returning it.
