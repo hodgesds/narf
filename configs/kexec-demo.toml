@@ -1,0 +1,72 @@
+# Kexec demo: one statically linked kernel, no modules to stage.
+#
+# The demo path is `curl` a bzImage, `kexec -l`, `kexec -e` — there
+# is no module tree on the host to autoload from, and nothing in
+# the image may depend on a `.ko` arriving later. So every driver
+# selection key is explicitly "y": nothing is "m" (no module set
+# to stage) and nothing is "n" (the demo machine's hardware is
+# unknown until it boots). This includes [drivers.accel], which
+# configs/all.toml leaves to the default; here completeness is
+# expressed, not defaulted, and the
+# `kexec_demo_preset_is_statically_complete` test pins every key
+# in the raw text so a new selection surface cannot silently
+# default its way in or out.
+#
+# Groups with no selection surface yet (gpu, usb, bluetooth, fs,
+# sound, ...) have no keys to express and are always built in, as
+# in configs/all.toml. The resolved feature set is therefore
+# exactly the plain `cargo narf build` set, with an empty module
+# set — the largest composition, which is the point: the bzImage
+# emission (#4008 slice 1b) carries the whole kernel in one file,
+# and its syssize/init_size fields are where the image-size check
+# lives.
+#
+# Build the demo kernel with:
+#   cargo narf build build --arch=x86_64 --config kexec-demo
+
+[drivers.net]
+aqc1xx = "y"
+atheros = "y"
+bnxt = "y"
+cxgb4 = "y"
+e1000 = "y"
+enic = "y"
+forcedeth = "y"
+genet = "y"
+i40e = "y"
+igb = "y"
+igc = "y"
+ixgbe = "y"
+mlx4 = "y"
+mlx5 = "y"
+realtek = "y"
+rtl8139 = "y"
+tg3 = "y"
+vmxnet3 = "y"
+
+[drivers.storage]
+ahci = "y"
+megaraid = "y"
+mpt3sas = "y"
+rtsx = "y"
+sdhci = "y"
+smartpqi = "y"
+vmd = "y"
+nvme = "y"
+
+[drivers.accel]
+intel_npu = "y"
+
+[drivers.platform]
+system76_kbd = "y"
+thinkpad_led = "y"
+
+[drivers.wireless]
+ath9k = "y"
+ath10k = "y"
+ath11k = "y"
+brcm = "y"
+iwlwifi = "y"
+mt76 = "y"
+rtl = "y"
+rtw = "y"

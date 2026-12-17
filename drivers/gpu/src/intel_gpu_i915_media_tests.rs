@@ -187,7 +187,9 @@ fn smoke_i915_media_raw_bsd_selectors_and_vebox_preserve_independent_context_sta
                             seen = true;
                         }
                     }
-                    if fence.result().is_some() {
+                    // The fence signals at the breadcrumb; the context is
+                    // deregistered and its saved image captured afterwards.
+                    if fence.result().is_some() && gt.contexts_retired() {
                         break;
                     }
                 }

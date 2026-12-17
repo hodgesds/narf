@@ -1291,6 +1291,7 @@ dependencies = [
 name = "narf-drivers-audio-hda"
 version = "7.0.0"
 dependencies = [
+ "narf-acpi",
  "narf-aml",
  "narf-bus",
  "narf-capabilities",
@@ -3099,11 +3100,13 @@ dependencies = [
 name = "narf-drivers-virtio"
 version = "7.0.0"
 dependencies = [
+ "async-trait",
  "narf-arch",
  "narf-block",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers",
+ "narf-drivers-i2c",
  "narf-drivers-leds",
  "narf-drivers-net-core",
  "narf-drivers-sound",

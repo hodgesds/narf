@@ -1107,7 +1107,15 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
                 scheduler.submit_trusted_on_user_context(now, binding.context.clone(), job.words())
             } {
                 Ok((_, fence)) => Ok(fence),
-                Err(SchedulingError::Busy | SchedulingError::Full) => Err(FsError::WouldBlock),
+                // The bound context is still claimed by its previous job,
+                // which may have signalled its fence at the breadcrumb and
+                // still be retiring: the caller retries, as the exec ioctls
+                // do for the same claim.
+                Err(
+                    SchedulingError::Busy
+                    | SchedulingError::Full
+                    | SchedulingError::Residency(FsError::WouldBlock),
+                ) => Err(FsError::WouldBlock),
                 Err(_) => Err(FsError::NoDevice),
             }
         } else {
@@ -2024,6 +2032,22 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
             .ok_or(GtError::State)?
             .slpc_power_profile(profile, now)
             .map_err(GtError::Scheduling)
+    }
+
+    /// SchedulingReady and every submitted scheduler context retired
+    /// (disabled, deregistered, retire-invalidated and reclaimed). A
+    /// completion fence signals at its breadcrumb, before its context
+    /// retires (Linux xe_hw_fence / i915 HWSP breadcrumb), so callers that
+    /// need retirement wait for this rather than for the fence. Unlike
+    /// [`Self::idle`], it ignores OA, EU-stall, log and MERT owners and
+    /// holds before the default contexts are recorded.
+    pub fn contexts_retired(&self) -> bool {
+        self.state == GtState::SchedulingReady
+            && self
+                .parts
+                .scheduler
+                .as_ref()
+                .is_some_and(GuCScheduler::retired)
     }
 
     /// SchedulingReady with no registered, running or retiring context.

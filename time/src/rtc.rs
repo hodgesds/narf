@@ -4,7 +4,7 @@
 
 //! Real-Time Clock backstops — clean-room.
 //!
-//! Three register-layout codecs covering the RTC variants every
+//! Four register-layout codecs covering the RTC variants every
 //! consumer device exposes:
 //!
 //! - [`cmos`] — MC146818-compatible CMOS RTC on x86 (I/O ports
@@ -13,8 +13,10 @@
 //!   register window).
 //! - [`pmic`] — Qualcomm PMIC peripheral type 0x6000 RTC (SPMI-
 //!   addressed, 32-bit second counter).
+//! - [`ds1307`] — Maxim DS1307/DS1337/DS3231 I2C RTC family
+//!   (the Pi-HAT parts; codec only, bind is #4115 remainder).
 //!
-//! The three formats look completely different on the wire but
+//! The formats look completely different on the wire but
 //! produce the same logical "year / month / day / hour / minute /
 //! second" tuple, exposed as [`RtcDateTime`]. Higher-level code
 //! converts to [`crate::Instant`] / Unix epoch.
@@ -310,5 +312,249 @@ pub mod pmic {
     pub fn decode_snapshot(rdata: [u8; 4]) -> RtcDateTime {
         let s = u32::from_le_bytes(rdata);
         unix_seconds_to_datetime(s)
+    }
+}
+
+// ── Maxim DS1307-family I2C RTC ──────────────────────────────────
+
+/// DS1307 / DS1337 / DS3231 I2C RTCs (Linux `rtc-ds1307.c`).
+///
+/// All three share the time register block `0x00..=0x06`
+/// (seconds, minutes, hours, day-of-week, day, month, year; BCD,
+/// year offset from 2000) at I2C address `0x68`. They differ in
+/// the oscillator-stop indication and what follows the block:
+/// DS1307 has a CH (clock-halt) bit in the seconds register and
+/// battery RAM; DS1337/DS3231 have alarms + control/status at
+/// `0x07..=0x0f`, and DS3231 adds an OSF (oscillator-stop flag)
+/// in status, a month-register century bit, aging offset and a
+/// temperature sensor. This is the codec half of #4115; the
+/// I2C-client bind and multi-RTC class registration are the
+/// remainder, so nothing here touches a bus.
+pub mod ds1307 {
+    use super::cmos::{bcd_to_bin, bin_to_bcd};
+    use super::RtcDateTime;
+
+    /// Fixed I2C address of the family.
+    pub const I2C_ADDR: u8 = 0x68;
+
+    /// Time register block base; seven registers `0x00..=0x06`.
+    pub const REG_SECONDS: u8 = 0x00;
+    /// DS1307 control register (OUT/SQWE/RS); DS1337/DS3231 alarm 1
+    /// starts here instead.
+    pub const REG_CONTROL_DS1307: u8 = 0x07;
+    /// DS1337/DS3231 alarm 1 registers `0x07..=0x0a`.
+    pub const REG_ALARM1: u8 = 0x07;
+    /// DS1337/DS3231 alarm 2 registers `0x0b..=0x0d`.
+    pub const REG_ALARM2: u8 = 0x0b;
+    /// DS1337/DS3231 control register.
+    pub const REG_CONTROL: u8 = 0x0e;
+    /// DS1337/DS3231 status register.
+    pub const REG_STATUS: u8 = 0x0f;
+    /// DS3231 temperature registers `0x11..=0x12`.
+    pub const REG_TEMP: u8 = 0x11;
+
+    /// Seconds-register CH bit (DS1307 only): oscillator halted.
+    pub const SEC_CH: u8 = 1 << 7;
+    /// Hours-register 12-hour-mode bit (family-wide).
+    pub const HOUR_12H: u8 = 1 << 6;
+    /// Hours-register PM bit in 12-hour mode.
+    pub const HOUR_PM: u8 = 1 << 5;
+    /// Month-register century bit (DS3231 only).
+    pub const MONTH_CENTURY: u8 = 1 << 7;
+    /// Status-register OSF bit (DS3231): oscillator stopped, time
+    /// may be invalid. Linux clears it on set-time.
+    pub const STATUS_OSF: u8 = 1 << 7;
+    /// Status-register alarm flags (DS1337/DS3231).
+    pub const STATUS_A2F: u8 = 1 << 1;
+    pub const STATUS_A1F: u8 = 1 << 0;
+    /// Control-register alarm interrupt enables (DS1337/DS3231).
+    pub const CONTROL_A2IE: u8 = 1 << 1;
+    pub const CONTROL_A1IE: u8 = 1 << 0;
+    /// Alarm-register mask bit (A1M1..A1M4 / A2M2..A2M4): a set
+    /// mask bit means that field does not participate in matching.
+    pub const ALARM_MASK: u8 = 1 << 7;
+
+    /// Which family member a register block came from.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Chip {
+        Ds1307,
+        Ds1337,
+        Ds3231,
+    }
+
+    impl Chip {
+        /// Linux `i2c_device_id` name.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Self::Ds1307 => "ds1307",
+                Self::Ds1337 => "ds1337",
+                Self::Ds3231 => "ds3231",
+            }
+        }
+
+        /// Whether the chip has alarm registers (DS1337/DS3231).
+        pub const fn has_alarm(self) -> bool {
+            matches!(self, Self::Ds1337 | Self::Ds3231)
+        }
+    }
+
+    /// A decoded time block plus the oscillator-stop indication
+    /// for the chip (CH on DS1307; OSF is in status, so DS3231
+    /// callers pass it via [`oscillator_stopped`]).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Decoded {
+        pub datetime: RtcDateTime,
+        /// DS1307 CH bit was set: the clock is halted and the
+        /// reading is whatever was last written, not now.
+        pub halted: bool,
+    }
+
+    fn bcd_valid(b: u8) -> bool {
+        b & 0x0f <= 9 && b >> 4 <= 9
+    }
+
+    /// Decode the seven time registers. `None` on invalid BCD or
+    /// an out-of-range field (Linux `rtc_valid_tm` in
+    /// `ds1307_read_time`): a floating bus reading `0xff` must
+    /// not become a date.
+    pub fn decode(chip: Chip, regs: [u8; 7]) -> Option<Decoded> {
+        let halted = chip == Chip::Ds1307 && regs[0] & SEC_CH != 0;
+        let sec = regs[0] & 0x7f;
+        let min = regs[1] & 0x7f;
+        let (hour_raw, hour_mask) = if regs[2] & HOUR_12H != 0 {
+            (regs[2], 0x1f)
+        } else {
+            (regs[2], 0x3f)
+        };
+        let day = regs[4] & 0x3f;
+        let century = chip == Chip::Ds3231 && regs[5] & MONTH_CENTURY != 0;
+        let month = regs[5] & 0x1f;
+        let year = regs[6];
+        if ![sec, min, hour_raw & hour_mask, day, month, year]
+            .iter()
+            .all(|&b| bcd_valid(b))
+        {
+            return None;
+        }
+        let hour = if regs[2] & HOUR_12H != 0 {
+            let h = bcd_to_bin(hour_raw & hour_mask) % 12;
+            if regs[2] & HOUR_PM != 0 {
+                h + 12
+            } else {
+                h
+            }
+        } else {
+            bcd_to_bin(hour_raw & hour_mask)
+        };
+        let dt = RtcDateTime {
+            year: 2000 + u16::from(bcd_to_bin(year)) + if century { 100 } else { 0 },
+            month: bcd_to_bin(month),
+            day: bcd_to_bin(day),
+            hour,
+            minute: bcd_to_bin(min),
+            second: bcd_to_bin(sec),
+        };
+        if dt.second > 59
+            || dt.minute > 59
+            || dt.hour > 23
+            || dt.day == 0
+            || dt.day > 31
+            || dt.month == 0
+            || dt.month > 12
+        {
+            return None;
+        }
+        Some(Decoded {
+            datetime: dt,
+            halted,
+        })
+    }
+
+    /// Encode a date/time as the seven time registers in 24-hour
+    /// BCD, CH clear, DS3231 century bit set for years >= 2100
+    /// (Linux `ds1307_set_time`). Day-of-week is written as 1:
+    /// Linux computes it from the date; the register is not
+    /// validated on read, and the bind slice owns a real weekday
+    /// computation if a consumer needs it. `None` for a year the
+    /// chip cannot represent (before 2000, or >= 2100 off DS3231,
+    /// >= 2200 on it) or an out-of-range field.
+    pub fn encode(chip: Chip, dt: RtcDateTime) -> Option<[u8; 7]> {
+        if dt.second > 59
+            || dt.minute > 59
+            || dt.hour > 23
+            || dt.day == 0
+            || dt.day > 31
+            || dt.month == 0
+            || dt.month > 12
+            || dt.year < 2000
+        {
+            return None;
+        }
+        let (year, century) = if dt.year >= 2100 {
+            if chip != Chip::Ds3231 || dt.year >= 2200 {
+                return None;
+            }
+            (dt.year - 2100, MONTH_CENTURY)
+        } else {
+            (dt.year - 2000, 0)
+        };
+        Some([
+            bin_to_bcd(dt.second),
+            bin_to_bcd(dt.minute),
+            bin_to_bcd(dt.hour),
+            1,
+            bin_to_bcd(dt.day),
+            bin_to_bcd(dt.month) | century,
+            bin_to_bcd(year as u8),
+        ])
+    }
+
+    /// DS3231 status OSF: the oscillator stopped at some point
+    /// (battery loss), so the time may be invalid.
+    pub fn oscillator_stopped(status: u8) -> bool {
+        status & STATUS_OSF != 0
+    }
+
+    /// DS3231 temperature in millidegrees Celsius: signed 10-bit
+    /// count of 0.25 °C in `0x11` (integer part) and the top two
+    /// bits of `0x12`.
+    pub fn temp_mc(regs: [u8; 2]) -> i32 {
+        let raw = (i32::from(regs[0] as i8) << 2) | i32::from(regs[1] >> 6);
+        raw * 250
+    }
+
+    /// One decoded alarm field set (alarm 1: sec/min/hour/day;
+    /// alarm 2 has no seconds register, Linux writes minute
+    /// first). A field is `None` when its mask bit is set — it
+    /// does not participate in matching.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Alarm {
+        pub second: Option<u8>,
+        pub minute: Option<u8>,
+        pub hour: Option<u8>,
+        /// Day-of-month (the DY/DT bit selecting day-of-week
+        /// matching is reported in `day_is_weekday`).
+        pub day: Option<u8>,
+        pub day_is_weekday: bool,
+    }
+
+    fn alarm_field(reg: u8, mask: u8) -> Option<Option<u8>> {
+        if reg & ALARM_MASK != 0 {
+            return Some(None);
+        }
+        let b = reg & mask;
+        bcd_valid(b).then(|| Some(bcd_to_bin(b)))
+    }
+
+    /// Decode alarm 1 registers `0x07..=0x0a` (DS1337/DS3231).
+    /// `None` on invalid BCD in an unmasked field.
+    pub fn decode_alarm1(regs: [u8; 4]) -> Option<Alarm> {
+        Some(Alarm {
+            second: alarm_field(regs[0], 0x7f)?,
+            minute: alarm_field(regs[1], 0x7f)?,
+            hour: alarm_field(regs[2], 0x3f)?,
+            day: alarm_field(regs[3], 0x3f)?,
+            day_is_weekday: regs[3] & (1 << 6) != 0,
+        })
     }
 }

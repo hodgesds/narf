@@ -2584,3 +2584,83 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_pmuv3_frequency_adaptation_gate
 );
+
+/// `perf_check_permission`: paranoid gates kernel/CPU-wide/raw events and
+/// a named task needs ptrace access. The sysctl used to be stored but
+/// never consulted by `perf_event_open`, so an unprivileged task could
+/// open a system-wide kernel profile at the default level 2.
+fn smoke_abi_perf_paranoid_permission() -> TestResult {
+    with_setup(|| {
+        use narf_filesystem::procfs::sys_kernel::{perf_event_paranoid, set_perf_event_paranoid};
+        let saved_paranoid = perf_event_paranoid();
+        let open = |attr: &PerfEventAttr, pid: i32, cpu: i32| {
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(
+                    attr as *const _ as u64,
+                    pid as u64,
+                    cpu as u64,
+                    -1i32 as u64,
+                ),
+            )
+        };
+        let dummy = |flags: u64, sample_type: u64| PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_DUMMY,
+            flags,
+            sample_type,
+            ..PerfEventAttr::default()
+        };
+        // Unprivileged: ordinary uid, no CAP_PERFMON/CAP_SYS_ADMIN/
+        // CAP_SYS_PTRACE (the harness otherwise holds every capability).
+        let caps = u64::MAX & !((1u64 << 38) | (1u64 << 21) | (1u64 << 19));
+        crate::handlers::__test_set_caps(FAKE_TASK, caps, caps);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 1000, 1000);
+        let _ = set_perf_event_paranoid(2);
+
+        // Level 2: kernel-inclusive task event refused, user-only admitted.
+        if open(&dummy(0, 0), 0, -1) != Some(EACCES) {
+            return Err("paranoid 2 admitted a kernel-inclusive event unprivileged");
+        }
+        match open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 0), 0, -1) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("paranoid 2 refused a user-only task event"),
+        }
+        // Level 2 (and 1): CPU-wide refused even user-only.
+        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 0), -1, 0) != Some(EACCES) {
+            return Err("paranoid 2 admitted a CPU-wide event unprivileged");
+        }
+        // Raw samples refused at every level above -1.
+        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
+            return Err("paranoid 2 admitted PERF_SAMPLE_RAW unprivileged");
+        }
+        // Level 0: CPU-wide and kernel admitted, raw still refused.
+        let _ = set_perf_event_paranoid(0);
+        match open(&dummy(0, 0), -1, 0) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("paranoid 0 refused a CPU-wide kernel event"),
+        }
+        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
+            return Err("paranoid 0 admitted PERF_SAMPLE_RAW unprivileged");
+        }
+        // CAP_PERFMON alone bypasses level 2, at an ordinary uid.
+        let _ = set_perf_event_paranoid(2);
+        crate::handlers::__test_set_caps(FAKE_TASK, 1u64 << 38, 1u64 << 38);
+        match open(&dummy(0, 0), -1, 0) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("CAP_PERFMON did not bypass paranoid 2"),
+        }
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 0, 0);
+        let _ = set_perf_event_paranoid(saved_paranoid);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_paranoid_permission);

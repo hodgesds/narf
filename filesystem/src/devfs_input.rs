@@ -847,21 +847,66 @@ impl FileOps for InputEventFile {
                 let n = unsafe { copy_to_user_bytes(arg, &bytes)? };
                 Ok(n as u64)
             }
-            EVIOC_NR_GMTSLOTS | EVIOC_NR_GKEY | EVIOC_NR_GSND | EVIOC_NR_GSW => {
-                // Multitouch-slot state and current key/sound/switch
-                // state. We synthesise none of these, but libevdev
-                // (libinput's backend) issues them at device init and
-                // treats a FAILURE as fatal, rejecting the device.
-                // Report an all-zero buffer of the requested length: no
-                // keys/sounds/switches active. (LED state is real —
-                // see the GLED arm above; properties and the phys/uniq
-                // strings are real too — see the GPROP / GPHYS / GUNIQ
-                // arms.) Linux ref: `libevdev_set_fd`.
-                let zeros = alloc::vec![0u8; size];
+            EVIOC_NR_GKEY | EVIOC_NR_GSND | EVIOC_NR_GSW => {
+                // Current key/sound/switch state from the input
+                // core (`dev->key`/`dev->snd`/`dev->sw`), zero-padded
+                // to the requested length. libevdev issues these at
+                // device init and after SYN_DROPPED to resync; the
+                // old all-zero synthesis told it every held key,
+                // closed lid and live switch was at rest.
+                let state = ROUTER
+                    .device_state(self.device_id)
+                    .ok_or(FsError::NotFound)?;
+                let src: &[u8] = match nr {
+                    EVIOC_NR_GKEY => state.key.as_bytes(),
+                    EVIOC_NR_GSND => state.snd.as_bytes(),
+                    _ => state.sw.as_bytes(),
+                };
+                let mut bytes = alloc::vec![0u8; size];
+                let take = src.len().min(size);
+                bytes[..take].copy_from_slice(&src[..take]);
                 // SAFETY: `arg` is the user buffer of `size` bytes, validated
                 // by the syscall layer before dispatch.
-                let n = unsafe { copy_to_user_bytes(arg, &zeros)? };
+                let n = unsafe { copy_to_user_bytes(arg, &bytes)? };
                 Ok(n as u64)
+            }
+            EVIOC_NR_GMTSLOTS => {
+                // EVIOCGMTSLOTS(len): user passes
+                // `struct input_mt_request_layout { __u32 code;
+                // __s32 values[] }`; fill values[] with the
+                // per-slot state of that MT axis (Linux
+                // `evdev.c::handle_eviocgmtslots`). A non-MT code
+                // or a device with no MT slots is -EINVAL, as in
+                // Linux. libevdev uses this to resync contacts
+                // after SYN_DROPPED.
+                if size < 4 {
+                    return Err(FsError::InvalidData);
+                }
+                let mut code_bytes = [0u8; 4];
+                // SAFETY: `arg` is the user layout struct, validated
+                // by the syscall layer before dispatch.
+                unsafe { copy_from_user_bytes(arg, &mut code_bytes)? };
+                let code = u32::from_le_bytes(code_bytes) as u16;
+                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
+                let slots = caps
+                    .abs_info(narf_input::abs::ABS_MT_SLOT)
+                    .map(|info| (info.max + 1).max(0) as usize)
+                    .ok_or(FsError::InvalidData)?;
+                let state = ROUTER
+                    .device_state(self.device_id)
+                    .ok_or(FsError::NotFound)?;
+                let values = state
+                    .mt_slot_values(code, slots)
+                    .ok_or(FsError::InvalidData)?;
+                let capacity = (size - 4) / 4;
+                let mut bytes = Vec::with_capacity(values.len().min(capacity) * 4);
+                for v in values.iter().take(capacity) {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                // SAFETY: values[] follows the code word in the
+                // user buffer of `size` bytes.
+                unsafe { copy_to_user_bytes(arg + 4, &bytes)? };
+                Ok(0)
             }
             nr if (EVIOC_NR_GBIT_BASE..EVIOC_NR_GABS_BASE).contains(&nr) => {
                 // EVIOCGBIT(ev, len): nr = 0x20 + ev.  ev == 0 asks for
@@ -881,6 +926,8 @@ impl FileOps for InputEventFile {
                         Some(EventType::Rel) => caps.relbit.as_bytes(),
                         Some(EventType::Abs) => caps.absbit.as_bytes(),
                         Some(EventType::Led) => caps.ledbit.as_bytes(),
+                        Some(EventType::Sw) => caps.swbit.as_bytes(),
+                        Some(EventType::Snd) => caps.sndbit.as_bytes(),
                         // No bitmap tracked for other types — report none.
                         _ => &[],
                     };
@@ -900,7 +947,13 @@ impl FileOps for InputEventFile {
                 let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
                 let mut absinfo = [0u8; 24];
                 if let Some(info) = caps.abs_info(axis) {
-                    absinfo[0..4].copy_from_slice(&0i32.to_le_bytes()); // value
+                    // Current value from the input core, not a
+                    // synthesised 0 (Linux `input_absinfo.value`).
+                    let value = ROUTER
+                        .device_state(self.device_id)
+                        .and_then(|st| st.abs.get(axis as usize).copied())
+                        .unwrap_or(0);
+                    absinfo[0..4].copy_from_slice(&value.to_le_bytes());
                     absinfo[4..8].copy_from_slice(&info.min.to_le_bytes());
                     absinfo[8..12].copy_from_slice(&info.max.to_le_bytes());
                     absinfo[12..16].copy_from_slice(&info.fuzz.to_le_bytes());
@@ -942,6 +995,9 @@ const UI_SET_KEYBIT: u32 = 101; // _IOW('U', 101, int)
 const UI_SET_RELBIT: u32 = 102; // _IOW('U', 102, int)
 const UI_SET_ABSBIT: u32 = 103; // _IOW('U', 103, int)
 const UI_SET_MSCBIT: u32 = 104; // _IOW('U', 104, int)
+const UI_SET_LEDBIT: u32 = 105; // _IOW('U', 105, int)
+const UI_SET_SNDBIT: u32 = 106; // _IOW('U', 106, int)
+const UI_SET_SWBIT: u32 = 109; // _IOW('U', 109, int)
 const UI_SET_PHYS: u32 = 108; // _IOW('U', 108, char*)
 const UI_SET_PROPBIT: u32 = 110; // _IOW('U', 110, int)
 
@@ -1168,6 +1224,18 @@ impl FileOps for UinputControlFile {
             }
             UI_SET_MSCBIT => {
                 // Accept; misc bits aren't modelled in DeviceCaps.
+                Ok(0)
+            }
+            UI_SET_LEDBIT => {
+                g.caps.add_led(arg as u16);
+                Ok(0)
+            }
+            UI_SET_SNDBIT => {
+                g.caps.add_snd(arg as u16);
+                Ok(0)
+            }
+            UI_SET_SWBIT => {
+                g.caps.add_sw(arg as u16);
                 Ok(0)
             }
             // uinput is lenient about unknown setup-style requests.

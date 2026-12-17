@@ -137,6 +137,8 @@ pub mod mei_hdcp;
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub mod mei_model;
+/// PCC channels and the PCC OpRegion handler.
+pub mod pcc;
 /// Power-service composition: wires lid/button events, snapshot
 /// providers, and the action executor into `narf_power::service`.
 #[cfg(target_arch = "x86_64")]
@@ -495,6 +497,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "amd-asf", || {
         amd_asf::init();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "acpi-pcc", || {
+        pcc::init();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "ipmi", || {

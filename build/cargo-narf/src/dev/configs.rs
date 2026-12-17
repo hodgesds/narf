@@ -1008,6 +1008,48 @@ mod tests {
     }
 
     #[test]
+    fn kexec_demo_preset_is_statically_complete() {
+        // The kexec demo ships one bzImage with no module tree to
+        // autoload from (#4008), so its preset must express every
+        // selection key as "y" — including [drivers.accel], which
+        // `all.toml` leaves to the default. Resolved values cannot
+        // prove that (unspecified keys default to "y"), so the raw
+        // text is checked key by key: a new selection surface
+        // fails here until the preset names it.
+        let root = workspace_root();
+        let resolved = resolve("kexec-demo", &root).expect("configs/kexec-demo.toml resolves");
+        assert_eq!(resolved.features, all_features());
+        assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
+        assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
+        let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
+        let groups: [(&str, &[&str]); 5] = [
+            ("net", NET_KEYS),
+            ("storage", STORAGE_KEYS),
+            ("accel", &["intel_npu"]),
+            ("platform", PLATFORM_KEYS),
+            ("wireless", WIRELESS_KEYS),
+        ];
+        let mut expressed = 0;
+        for (group, keys) in groups {
+            assert!(
+                text.contains(&format!("[drivers.{group}]")),
+                "kexec-demo is missing [drivers.{group}]"
+            );
+            for key in keys {
+                assert!(
+                    text.contains(&format!("{key} = \"y\"")),
+                    "kexec-demo must express {key:?} = \"y\" in [drivers.{group}]"
+                );
+                expressed += 1;
+            }
+        }
+        // 18 net + 8 storage + 1 accel + 2 platform + 8 wireless.
+        assert_eq!(expressed, 37);
+        assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
+        assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
+    }
+
+    #[test]
     fn all_matches_default_build() {
         // The `all` translation must resolve to exactly frame's
         // `default` feature set (frame/Cargo.toml): core + both

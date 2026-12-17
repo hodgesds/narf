@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 use narf_input::{
     evdev::{
         dispatch_key_to_node, dispatch_rel_to_node, key, rel, DeviceCaps, DeviceId, DeviceNode,
-        ROUTER,
+        EvdevEvent, EventType, ROUTER,
     },
     push_global, push_key, AbsoluteEvent, ButtonEvent, InputEvent, PointerEvent, ScrollEvent,
 };
@@ -72,7 +72,12 @@ const GD_X: u16 = 0x30;
 const GD_Y: u16 = 0x31;
 const GD_Z: u16 = 0x32;
 const GD_WHEEL: u16 = 0x38;
-const GD_H_WHEEL: u16 = 0x37;
+/// Generic Desktop Dial (HID usage table 4-3). Linux maps it
+/// to `REL_DIAL`; it is not a horizontal wheel — that is
+/// Consumer AC Pan (0x0238) → `REL_HWHEEL`.
+const GD_DIAL: u16 = 0x37;
+/// Consumer AC Pan usage (HID table 15): horizontal scroll.
+const CONSUMER_AC_PAN: u16 = 0x0238;
 
 /// Maximum report size we'll allocate for a generic device's buffer.
 const MAX_GENERIC_REPORT: usize = 64;
@@ -113,62 +118,117 @@ pub fn hub_ports(controller: u8) -> Vec<(u8, u8)> {
 pub static ATTACHED_GENERIC_COUNT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-/// Build a `DeviceCaps` set for a generic HID device by inspecting the
-/// parsed descriptor. We declare EV_KEY for any Keyboard/Consumer/Button
-/// field, and EV_REL for any relative Generic-Desktop axis field.
-/// This gives the ROUTER enough information to filter events and expose
-/// a correctly-typed device node.
+/// Build a `DeviceCaps` set for a generic HID device from the
+/// usages its descriptor actually declares (tracker #3723):
+/// keyboard/consumer usages through the same maps dispatch
+/// uses, Button-page usages as `BTN_LEFT + n - 1`, and
+/// relative Generic-Desktop axes as their `REL_*` codes.
+/// The old caps were invented (full 1..=127 key range, fixed
+/// BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA, REL_X/Y for any relative
+/// field), so libinput classified devices by buttons and axes
+/// they do not have.
 fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     for field in descriptor
         .fields
         .iter()
-        .filter(|f| f.kind == FieldKind::Input)
+        .filter(|f| f.kind == FieldKind::Input && !f.flags.contains(FieldFlags::CONSTANT))
     {
+        // Every usage this field can report: the explicit list
+        // plus the usage min..=max range (bounded — a hostile
+        // descriptor must not make caps construction loop).
+        let mut usages: Vec<u16> = field.usages.iter().map(|(_, id)| *id).collect();
+        if let (Some(min), Some(max)) = (field.usage_min, field.usage_max) {
+            let mut id = min.1;
+            while id <= max.1 && usages.len() < 256 {
+                if !usages.contains(&id) {
+                    usages.push(id);
+                }
+                match id.checked_add(1) {
+                    Some(next) => id = next,
+                    None => break,
+                }
+            }
+        }
+        // Array fields carry usage ids as values, not in the
+        // usage list: the declared range bounds what can arrive.
         match field.usage_page {
             USAGE_PAGE_KEYBOARD => {
-                // Full boot-range keyboard usages.
-                for c in 1u16..=127 {
-                    caps.add_key(c);
+                // Variable fields list their usages; array
+                // fields declare the range values can take.
+                // Either way advertise only mapped codes.
+                for usage in usages {
+                    if usage <= 0xFF {
+                        let kc = usage_to_keycode(usage as u8);
+                        if kc != narf_input::KeyCode::Unknown && kc as u16 != 0 {
+                            caps.add_key(kc as u16);
+                        }
+                    }
                 }
             }
             USAGE_PAGE_CONSUMER => {
-                // Expose standard consumer codes.
-                for c in [
-                    key::BTN_LEFT,
-                    key::BTN_RIGHT,
-                    key::BTN_MIDDLE,
-                    // Media key placeholder range 0x70..=0x77 (volume etc.).
-                    0x71u16,
-                    0x72,
-                    0x73,
-                ] {
-                    caps.add_key(c);
+                for usage in usages {
+                    if usage == CONSUMER_AC_PAN {
+                        caps.add_rel(rel::REL_HWHEEL);
+                        continue;
+                    }
+                    let kc = consumer_usage_to_keycode(usage);
+                    if kc != narf_input::KeyCode::Unknown && kc as u16 != 0 {
+                        caps.add_key(kc as u16);
+                    }
                 }
             }
             USAGE_PAGE_BUTTON => {
-                // Up to 8 generic buttons.
-                for c in [
-                    key::BTN_LEFT,
-                    key::BTN_RIGHT,
-                    key::BTN_MIDDLE,
-                    key::BTN_SIDE,
-                    key::BTN_EXTRA,
-                ] {
-                    caps.add_key(c);
+                for usage in usages {
+                    if let Some(code) = button_usage_to_evdev(usage) {
+                        caps.add_key(code);
+                    }
                 }
             }
             USAGE_PAGE_GENERIC_DESKTOP => {
-                let is_relative = field.flags.contains(FieldFlags::RELATIVE);
-                if is_relative {
-                    caps.add_rel(rel::REL_X);
-                    caps.add_rel(rel::REL_Y);
+                if field.flags.contains(FieldFlags::RELATIVE) {
+                    for usage in usages {
+                        match usage {
+                            GD_X => caps.add_rel(rel::REL_X),
+                            GD_Y => caps.add_rel(rel::REL_Y),
+                            GD_Z => caps.add_rel(rel::REL_Z),
+                            GD_DIAL => caps.add_rel(rel::REL_DIAL),
+                            GD_WHEEL => caps.add_rel(rel::REL_WHEEL),
+                            _ => {}
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
     caps
+}
+
+/// Button-page usage → evdev button code (Linux hid-input:
+/// `BTN_MOUSE + usage - 1`, through `BTN_TASK`). Buttons past
+/// the eighth have no mouse code and stay on the legacy ring.
+fn button_usage_to_evdev(usage: u16) -> Option<u16> {
+    if (1..=8).contains(&usage) {
+        Some(key::BTN_LEFT + usage - 1)
+    } else {
+        None
+    }
+}
+
+/// Dispatch one `EV_REL` axis delta (+ SYN_REPORT) to `node`.
+fn dispatch_rel_axis_to_node(node: &DeviceNode, code: u16, value: i32) {
+    if value == 0 {
+        return;
+    }
+    let now = narf_time::monotonic_ns();
+    node.dispatch(EvdevEvent {
+        time: now,
+        type_: EventType::Rel,
+        code,
+        value,
+    });
+    node.dispatch(EvdevEvent::syn_report(now));
 }
 
 // ── Bind entry point ──────────────────────────────────────────────────
@@ -538,31 +598,33 @@ fn dispatch_usage_value(
         }
         USAGE_PAGE_GENERIC_DESKTOP => {
             match usage {
-                GD_X | GD_Y | GD_Z | GD_H_WHEEL if relative => {
-                    let (dx, dy) = if usage == GD_X {
-                        (val, 0)
-                    } else if usage == GD_Y {
-                        (0, val)
-                    } else {
-                        (0, 0)
-                    };
-                    if usage == GD_X || usage == GD_Y {
-                        use narf_input::PointerButtons;
-                        // Legacy ring.
-                        push_global(InputEvent::Pointer(PointerEvent {
-                            dx,
-                            dy,
-                            buttons: PointerButtons::EMPTY,
-                        }));
-                        // evdev ROUTER.
-                        dispatch_rel_to_node(node, dx, dy);
-                    } else {
-                        push_global(InputEvent::Scroll(ScrollEvent { dx: val, dy: 0 }));
-                    }
+                GD_X | GD_Y if relative => {
+                    let (dx, dy) = if usage == GD_X { (val, 0) } else { (0, val) };
+                    use narf_input::PointerButtons;
+                    // Legacy ring.
+                    push_global(InputEvent::Pointer(PointerEvent {
+                        dx,
+                        dy,
+                        buttons: PointerButtons::EMPTY,
+                    }));
+                    // evdev ROUTER.
+                    dispatch_rel_to_node(node, dx, dy);
+                    1
+                }
+                GD_Z if relative => {
+                    dispatch_rel_axis_to_node(node, rel::REL_Z, val);
+                    1
+                }
+                GD_DIAL if relative => {
+                    // Legacy ring saw this as horizontal scroll;
+                    // evdev gets the Linux REL_DIAL.
+                    push_global(InputEvent::Scroll(ScrollEvent { dx: val, dy: 0 }));
+                    dispatch_rel_axis_to_node(node, rel::REL_DIAL, val);
                     1
                 }
                 GD_WHEEL if relative => {
                     push_global(InputEvent::Scroll(ScrollEvent { dx: 0, dy: val }));
+                    dispatch_rel_axis_to_node(node, rel::REL_WHEEL, val);
                     1
                 }
                 _ => {
@@ -581,6 +643,19 @@ fn dispatch_usage_value(
                 code: usage,
                 pressed: val != 0,
             }));
+            // evdev ROUTER (tracker #3723): buttons previously
+            // never reached the node, so a generic mouse could
+            // move the pointer but not click in libinput.
+            if let Some(code) = button_usage_to_evdev(usage) {
+                dispatch_key_to_node(node, code, val != 0);
+            }
+            1
+        }
+        USAGE_PAGE_CONSUMER if usage == CONSUMER_AC_PAN => {
+            // AC Pan is horizontal scroll (Linux hid-input
+            // maps it to REL_HWHEEL), not a key.
+            push_global(InputEvent::Scroll(ScrollEvent { dx: val, dy: 0 }));
+            dispatch_rel_axis_to_node(node, rel::REL_HWHEEL, val);
             1
         }
         USAGE_PAGE_CONSUMER => {
@@ -902,6 +977,62 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/generic",
         smoke_generic_button_page_dispatch
+    );
+
+    /// Tracker #3723: generic mouse buttons and wheel reach
+    /// the evdev node (BTN_LEFT / REL_WHEEL), and caps are
+    /// derived from the descriptor (3 buttons, REL_X/Y/WHEEL —
+    /// no invented BTN_SIDE/EXTRA or key range).
+    fn smoke_generic_mouse_evdev_buttons_wheel_caps() -> TestResult {
+        use narf_input::evdev::EventType;
+        init_global_ring(64);
+        __reset_global_ring_for_test();
+        let desc = parse(MOUSE_DESC).expect("mouse parse failed");
+        let caps = generic_evdev_caps(&desc);
+        for code in [key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE] {
+            if !caps.has(EventType::Key, code) {
+                return TestResult::Fail("mouse caps must declare its 3 buttons");
+            }
+        }
+        if caps.has(EventType::Key, key::BTN_SIDE) || caps.has(EventType::Key, 30) {
+            return TestResult::Fail("mouse caps must not invent buttons/keys");
+        }
+        for code in [rel::REL_X, rel::REL_Y, rel::REL_WHEEL] {
+            if !caps.has(EventType::Rel, code) {
+                return TestResult::Fail("mouse caps must declare REL_X/Y/WHEEL");
+            }
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = match ROUTER.open_reader(id) {
+            Some(r) => r,
+            None => return TestResult::Fail("reader"),
+        };
+        // Button 1 pressed + wheel +2.
+        dispatch_report(
+            &desc,
+            &[0x01, 0x00, 0x00, 0x02],
+            &[0x00, 0x00, 0x00, 0x00],
+            &node,
+        );
+        let mut saw_btn = false;
+        let mut saw_wheel = false;
+        while let Some(ev) = reader.poll_event() {
+            if ev.type_ == EventType::Key && ev.code == key::BTN_LEFT && ev.value == 1 {
+                saw_btn = true;
+            }
+            if ev.type_ == EventType::Rel && ev.code == rel::REL_WHEEL && ev.value == 2 {
+                saw_wheel = true;
+            }
+        }
+        ROUTER.unregister_device(id);
+        if !saw_btn || !saw_wheel {
+            return TestResult::Fail("BTN_LEFT and REL_WHEEL must reach evdev node");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/generic",
+        smoke_generic_mouse_evdev_buttons_wheel_caps
     );
 
     // ── Test 6: extract_field_value basic coverage ───────────────────

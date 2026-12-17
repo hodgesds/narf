@@ -21,7 +21,7 @@
 //! | KILL_THREAD   | the thread exits with SIGSYS (the group too if it is last)|
 //! | TRAP          | syscall skipped, SIGSYS with `SYS_SECCOMP` and `si_errno` |
 //! | ERRNO         | syscall skipped, returns `-data` (capped at MAX_ERRNO)    |
-//! | USER_NOTIF    | queue `seccomp_notif`; listener answers `RECV` / `SEND`   |
+//! | USER_NOTIF    | queue `seccomp_notif`; listener `RECV`/`SEND`/`ADDFD`     |
 //! | TRACE         | ptrace event stop if the tracer asked, else `-ENOSYS`     |
 //! | LOG, ALLOW    | the syscall runs                                          |
 //!
@@ -81,11 +81,18 @@ const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 
 /// `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
 const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
-/// `SECCOMP_IOCTL_NOTIF_RECV` / `SEND` / `ID_VALID`. These use the common
-/// Linux `_IOC` layout on x86_64 and aarch64.
+/// `SECCOMP_IOCTL_NOTIF_RECV` / `SEND` / `ID_VALID` / `ADDFD`. These use
+/// the common Linux `_IOC` layout on x86_64 and aarch64.
 const SECCOMP_IOCTL_NOTIF_RECV: u32 = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: u32 = 0xc018_2101;
 const SECCOMP_IOCTL_NOTIF_ID_VALID: u32 = 0x4008_2102;
+const SECCOMP_IOCTL_NOTIF_ADDFD: u32 = 0x4018_2103;
+/// `SECCOMP_ADDFD_FLAG_SETFD`: install at the `newfd` number, replacing
+/// whatever descriptor the target holds there.
+const SECCOMP_ADDFD_FLAG_SETFD: u32 = 1 << 0;
+/// `SECCOMP_ADDFD_FLAG_SEND`: addfd plus the `NOTIF_SEND` response whose
+/// value is the installed descriptor number, as one operation.
+const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
 
 /// `MAX_ERRNO` (`include/linux/err.h`).
 const MAX_ERRNO: u32 = 4095;
@@ -924,6 +931,102 @@ impl UserNotifListener {
         notification.response = Some(response);
         Ok(())
     }
+
+    /// `SECCOMP_IOCTL_NOTIF_ADDFD` (`seccomp_do_addfd`): install the
+    /// supervisor's `srcfd` into the notified task's descriptor table,
+    /// sharing the open file description exactly as an `SCM_RIGHTS`
+    /// delivery does. This is how a supervisor emulates an fd-returning
+    /// syscall (`openat`, `socket`) for a sandboxed target — without it
+    /// the ioctl answered `-ENOTTY`/`-EINVAL` and the emulation could
+    /// only fail the call. Returns the descriptor number installed in
+    /// the target.
+    fn addfd(
+        &self,
+        supervisor: u64,
+        id: u64,
+        flags: u32,
+        srcfd: u32,
+        newfd: u32,
+        newfd_flags: u32,
+    ) -> Result<u32, FsError> {
+        if flags & !(SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND) != 0
+            || newfd_flags & !crate::fd::O_CLOEXEC != 0
+            || (flags & SECCOMP_ADDFD_FLAG_SETFD == 0 && newfd != 0)
+        {
+            return Err(FsError::InvalidData);
+        }
+        // The notification must still be live and unanswered; a stale id
+        // is -ENOENT, as `ID_VALID` reports it. Checked before anything
+        // is installed, so a refused addfd leaves both tables untouched.
+        let target = {
+            let state = self.state.lock();
+            state
+                .pending
+                .iter()
+                .find(|notification| {
+                    notification.id == id
+                        && notification.response.is_none()
+                        // The SEND half answers through `send`, which
+                        // requires the notification to have been received.
+                        && (flags & SECCOMP_ADDFD_FLAG_SEND == 0 || notification.delivered)
+                })
+                .map(|notification| notification.task)
+                .ok_or(FsError::NotFound)?
+        };
+        let Some((ops, description, status_flags)) =
+            crate::fd::with_table(supervisor, |t| t.export_description(srcfd)).flatten()
+        else {
+            return Err(FsError::BadFd);
+        };
+        let descriptor_flags = if newfd_flags & crate::fd::O_CLOEXEC != 0 {
+            crate::fd::FD_CLOEXEC
+        } else {
+            0
+        };
+        let installed = if flags & SECCOMP_ADDFD_FLAG_SETFD != 0 {
+            match crate::fd::with_table_alloc(target, |t| {
+                t.open_transferred_at(newfd, ops, description, status_flags, descriptor_flags)
+            }) {
+                Some(Some(replaced)) => {
+                    // The replaced descriptor is closed, as `do_dup2`
+                    // closes the file its target slot held.
+                    crate::fd::close_files(target, Vec::from_iter(replaced));
+                    newfd
+                }
+                // A named descriptor at/above the target's RLIMIT_NOFILE
+                // (or reserved) is -EBADF, not -EMFILE: the supervisor
+                // named the number.
+                Some(None) => return Err(FsError::BadFd),
+                None => return Err(FsError::NotFound),
+            }
+        } else {
+            match crate::fd::with_table_alloc(target, |t| {
+                t.open_transferred(ops, Some(description), status_flags, descriptor_flags)
+            })
+            .flatten()
+            {
+                Some(fd) => fd,
+                None => return Err(FsError::TooManyOpenFiles),
+            }
+        };
+        if flags & SECCOMP_ADDFD_FLAG_SEND != 0 {
+            // Install first, then answer: the target must never observe
+            // the response value before the descriptor exists. (Linux
+            // makes the pair atomic against a second supervisor thread
+            // racing a SEND on the same id; here that race answers
+            // -ENOENT after the install, which only a supervisor racing
+            // itself can arrange.)
+            self.send(
+                UserNotifResponse {
+                    value: i64::from(installed),
+                    error: 0,
+                    flags: 0,
+                },
+                id,
+            )?;
+        }
+        Ok(installed)
+    }
 }
 
 impl FileOps for UserNotifListener {
@@ -1031,6 +1134,25 @@ impl FileOps for UserNotifListener {
                     } else {
                         Err(FsError::NotFound)
                     }
+                }
+                SECCOMP_IOCTL_NOTIF_ADDFD => {
+                    // `struct seccomp_notif_addfd`: id, flags, srcfd,
+                    // newfd, newfd_flags — five fields, 24 bytes.
+                    let mut input = [0u8; 24];
+                    context.read(arg, &mut input)?;
+                    let field = |offset: usize| {
+                        u32::from_ne_bytes(input[offset..offset + 4].try_into().unwrap_or([0; 4]))
+                    };
+                    let id = u64::from_ne_bytes(input[0..8].try_into().unwrap_or([0; 8]));
+                    let installed = self.addfd(
+                        current_task_id(),
+                        id,
+                        field(8),
+                        field(12),
+                        field(16),
+                        field(20),
+                    )?;
+                    Ok(u64::from(installed))
                 }
                 _ => Err(FsError::Unsupported),
             }
@@ -2264,6 +2386,89 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/seccomp", smoke_seccomp_user_notification_queue);
+
+    /// `SECCOMP_IOCTL_NOTIF_ADDFD`: the supervisor's descriptor lands in
+    /// the notified task's table (lowest free, or the exact `SETFD`
+    /// number replacing what was there), `SEND` answers with that number,
+    /// and the refusal arms are Linux's: stale id `-ENOENT`, bad `srcfd`
+    /// `-EBADF`, unknown flags / a `newfd` without `SETFD` `-EINVAL`.
+    fn smoke_seccomp_user_notification_addfd() -> TestResult {
+        const SUPERVISOR: u64 = 0x5ECC_2000;
+        const TARGET: u64 = 0x5ECC_2001;
+        let listener = UserNotifListener::new();
+        // The file the supervisor emulates openat(2) with: any FileOps;
+        // a second listener is the nearest inert one.
+        let ops: Arc<dyn FileOps> = Arc::new(UserNotifListener::new());
+        let Some(srcfd) = crate::fd::install(
+            SUPERVISOR,
+            crate::fd::FdEntry {
+                ops,
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR,
+            },
+        ) else {
+            return TestResult::Fail("supervisor srcfd was not installed");
+        };
+        let request = sd(257);
+        if !matches!(
+            listener.wait_or_queue(TARGET, request),
+            UserNotifWait::Queued
+        ) {
+            return TestResult::Fail("notification was not queued");
+        }
+        let Ok((id, _)) = listener.receive() else {
+            return TestResult::Fail("notification was not received");
+        };
+        // Refusals first, while the id is live: none may install anything.
+        if listener.addfd(SUPERVISOR, id + 999, 0, srcfd, 0, 0) != Err(FsError::NotFound) {
+            return TestResult::Fail("addfd with a stale id was not -ENOENT");
+        }
+        if listener.addfd(SUPERVISOR, id, 0, 0x7fff, 0, 0) != Err(FsError::BadFd) {
+            return TestResult::Fail("addfd with a bad srcfd was not -EBADF");
+        }
+        if listener.addfd(SUPERVISOR, id, 0x8000, srcfd, 0, 0) != Err(FsError::InvalidData)
+            || listener.addfd(SUPERVISOR, id, 0, srcfd, 9, 0) != Err(FsError::InvalidData)
+            || listener.addfd(SUPERVISOR, id, 0, srcfd, 0, 0x1) != Err(FsError::InvalidData)
+        {
+            return TestResult::Fail("addfd flag validation was not -EINVAL");
+        }
+        // Plain addfd: lowest free descriptor in the target (stdio 0..=2
+        // are seeded, so this is >= 3), cloexec as asked.
+        let Ok(installed) = listener.addfd(SUPERVISOR, id, 0, srcfd, 0, crate::fd::O_CLOEXEC)
+        else {
+            return TestResult::Fail("plain addfd failed");
+        };
+        let in_target =
+            crate::fd::with_table(TARGET, |t| t.get(installed).map(|entry| entry.flags)).flatten();
+        if in_target != Some(crate::fd::FD_CLOEXEC) {
+            return TestResult::Fail("addfd descriptor is not in the target table cloexec");
+        }
+        // SETFD onto that same number replaces it; SEND answers with it.
+        let Ok(replaced) = listener.addfd(
+            SUPERVISOR,
+            id,
+            SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND,
+            srcfd,
+            installed,
+            0,
+        ) else {
+            return TestResult::Fail("SETFD|SEND addfd failed");
+        };
+        if replaced != installed {
+            return TestResult::Fail("SETFD addfd installed at the wrong number");
+        }
+        match listener.wait_or_queue(TARGET, request) {
+            UserNotifWait::Response(response)
+                if response.value == i64::from(installed) && response.error == 0 => {}
+            _ => return TestResult::Fail("SEND addfd did not answer with the descriptor"),
+        }
+        // Cleanup: the tables are keyed by these ids for the boot.
+        let _ = crate::fd::with_table(SUPERVISOR, |t| t.close(srcfd));
+        let _ = crate::fd::with_table(TARGET, |t| t.close(installed));
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/seccomp", smoke_seccomp_user_notification_addfd);
 
     /// An i386 call (x86_64 `int 0x80`, `TrapContext::in_ia32_syscall`)
     /// reaches the filter as Linux's compat entry presents it: with

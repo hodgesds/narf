@@ -45,6 +45,7 @@ pub mod reg;
 pub mod reorder;
 #[cfg(feature = "kernel")]
 pub mod rfkill;
+pub mod roam;
 pub mod rsn;
 pub mod sae;
 pub mod scan;

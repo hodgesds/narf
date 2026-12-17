@@ -67,17 +67,45 @@ impl RegulatoryDomain {
         }
         bandwidth
     }
+    /// True when the rules cover `low..high` with no gap: the union of the
+    /// rule ranges contains the whole span, so adjacent rules sharing an
+    /// edge (5170-5250, 5250-5330) cover 5170..5330 and a span reaching
+    /// past the last rule, or across a gap between rules, does not.
+    /// cfg80211 `cfg80211_chandef_usable` requires every constituent
+    /// channel to be covered before bandwidth or flags are considered.
+    pub fn covers_span(&self, low: u32, high: u32) -> bool {
+        if low >= high {
+            return false;
+        }
+        let mut covered = low;
+        while covered < high {
+            let next = self
+                .rules
+                .iter()
+                .filter(|r| r.freq_start_mhz <= covered && covered < r.freq_end_mhz)
+                .map(|r| r.freq_end_mhz)
+                .max();
+            match next {
+                Some(end) => covered = end,
+                None => return false,
+            }
+        }
+        true
+    }
     /// cfg80211 `cfg80211_chandef_usable` bandwidth test for a block of
-    /// `width` MHz occupying `low..high`: every rule overlapping the block
-    /// must allow `width` (`max_bandwidth`), so a 160 MHz channel crosses a
-    /// rule boundary only through AUTO_BW on both sides. Coverage and every
-    /// other restriction remain the caller's to check.
+    /// `width` MHz occupying `low..high`: the span must be covered
+    /// (`covers_span`) and every rule overlapping the block must allow
+    /// `width` (`max_bandwidth`), so a 160 MHz channel crosses a rule
+    /// boundary only through AUTO_BW on both sides. Every other
+    /// restriction remains the caller's to check.
     pub fn allows_bandwidth(&self, low: u32, high: u32, width: u32) -> bool {
-        self.rules
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.freq_start_mhz < high && low < r.freq_end_mhz)
-            .all(|(i, _)| self.max_bandwidth(i) >= width)
+        self.covers_span(low, high)
+            && self
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.freq_start_mhz < high && low < r.freq_end_mhz)
+                .all(|(i, _)| self.max_bandwidth(i) >= width)
     }
 }
 
@@ -772,6 +800,19 @@ mod tests {
         }
         if domain.max_bandwidth(9) != 0 {
             return TestResult::Fail("out-of-range rule index had bandwidth");
+        }
+        // Coverage is part of the bandwidth test: a span past the last
+        // rule, across the 5330-5490 gap, or with no overlapping rule at
+        // all is refused, never vacuously allowed.
+        domain.rules[1].freq_start_mhz = 5250;
+        if !domain.covers_span(5170, 5330)
+            || domain.covers_span(5170, 5400)
+            || domain.covers_span(5330, 5490)
+            || domain.covers_span(5250, 5250)
+            || domain.allows_bandwidth(5250, 5410, 160)
+            || domain.allows_bandwidth(5400, 5420, 20)
+        {
+            return TestResult::Fail("uncovered span admitted by bandwidth test");
         }
         TestResult::Pass
     }
