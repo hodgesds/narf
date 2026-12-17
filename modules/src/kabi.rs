@@ -1766,7 +1766,7 @@ kernel_abi! {
     /// `extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize,
     /// *mut usize) -> i32` (`kabi_crypto::AlgCallback`), mapped until
     /// the algorithm is unregistered.
-    requires narf_capabilities::CapKind::HwCrypto;
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_register_alg(version: u32, desc: *const u8, desc_len: usize, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
         if version != crate::kabi_crypto::VERSION
             || desc.is_null()
@@ -1794,7 +1794,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract; it holds the calling upcall.
-    requires narf_capabilities::CapKind::HwCrypto;
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_alg_state(handle: u64) -> i32 {
         crate::kabi_crypto::alg_state(crate::symbols::current_execution_id().0, handle)
     }
@@ -1805,7 +1805,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract; it holds the calling upcall.
-    requires narf_capabilities::CapKind::HwCrypto;
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_unregister_alg(handle: u64) -> i32 {
         crate::kabi_crypto::unregister_alg(crate::symbols::current_execution_id().0, handle)
     }
@@ -1819,7 +1819,7 @@ kernel_abi! {
     /// valid module text with signature
     /// `extern "C" fn(u64, *mut u8, usize, u32) -> i64`
     /// (`kabi_crypto::RngCallback`), mapped until unregistered.
-    requires narf_capabilities::CapKind::HwCrypto;
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_hwrng_register(version: u32, name: *const u8, name_len: usize, quality: u32, callback: usize, cookie: u64) -> i32 {
         if version != crate::kabi_crypto::VERSION || name.is_null() || name_len == 0 || name_len > 64 {
             return -22;
@@ -1837,7 +1837,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `name` must name `name_len` readable bytes.
-    requires narf_capabilities::CapKind::HwCrypto;
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_hwrng_unregister(name: *const u8, name_len: usize) -> i32 {
         if name.is_null() || name_len == 0 || name_len > 64 {
             return -22;
