@@ -59,6 +59,7 @@ fn five_ghz_policy() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 27,
             flags: narf_wireless::reg::RegFlags::empty(),
+                    dfs_cac_ms: 0,
         });
     }
     domain
@@ -781,6 +782,7 @@ fn smoke_ath10k_5ghz_policy_overlap_and_live_restriction_are_terminal() -> TestR
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 30,
                     flags: RegFlags::NO_IR,
+                                    dfs_cac_ms: 0,
                 }),
             }
         }

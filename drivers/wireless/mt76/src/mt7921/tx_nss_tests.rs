@@ -48,6 +48,7 @@ pub(super) fn prepared(
                     max_bandwidth_mhz: if matches!(mode, Mode::Ht40) { 40 } else { 20 },
                     max_power_dbm: 17,
                     flags: narf_wireless::reg::RegFlags::empty(),
+                    dfs_cac_ms: 0,
                 }],
             },
         ),
@@ -324,6 +325,7 @@ fn mt76_tx_nss2_power_headroom_occupied_rows_and_native_lower_bound() -> TestRes
         max_bandwidth_mhz: 160,
         max_power_dbm: 13,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     let p = TxPermission::from_domain160(&domain, 36, 50).unwrap();
     let b = p.rate_limits_for_paths(2).unwrap();

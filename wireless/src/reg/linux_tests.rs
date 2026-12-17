@@ -96,8 +96,9 @@ fn smoke_linux_regdb_upstream_world_jp_and_etsi() -> TestResult {
     if dfs != 2 || gb.wmm_rule_for(5180) != Some(WmmRule::ETSI) {
         return TestResult::Fail("Linux ETSI WMM floor/DFS region lost");
     }
-    // A different WMM floor and nonzero CAC cannot be represented by the
-    // existing driver contract: refuse the country instead of relaxing it.
+    // A different WMM floor cannot be represented by the existing driver
+    // contract: refuse the country instead of relaxing it. A nonzero CAC
+    // timeout is carried instead (#4071 slice a).
     let coll = collection(db, *b"GB").unwrap();
     let ptr = usize::from(be16(db, coll + 6).unwrap()) * 4;
     let wmm = usize::from(be16(db, ptr + 18).unwrap()) * 4;
@@ -107,9 +108,14 @@ fn smoke_linux_regdb_upstream_world_jp_and_etsi() -> TestResult {
         return TestResult::Fail("unsupported WMM floor silently erased");
     }
     let mut changed = db.to_vec();
-    changed[ptr + 17] = 1;
-    if country(&changed, *b"GB").is_ok() {
-        return TestResult::Fail("unsupported CAC timeout silently erased");
+    changed[ptr + 16..ptr + 18].copy_from_slice(&600u16.to_be_bytes());
+    let Ok((gb, _)) = country(&changed, *b"GB") else {
+        return TestResult::Fail("nonzero CAC timeout refused instead of carried");
+    };
+    if !gb.rules.iter().any(|rule| rule.dfs_cac_ms == 600_000)
+        || gb.rules.iter().filter(|rule| rule.dfs_cac_ms != 0).count() != 1
+    {
+        return TestResult::Fail("CAC timeout not carried as milliseconds");
     }
     TestResult::Pass
 }

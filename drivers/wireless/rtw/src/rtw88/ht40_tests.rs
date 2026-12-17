@@ -45,6 +45,7 @@ fn domain(start: u32, end: u32, bw: u32, flags: RegFlags) -> RegulatoryDomain {
             max_bandwidth_mhz: bw,
             max_power_dbm: 30,
             flags,
+            dfs_cac_ms: 0,
         }],
     }
 }

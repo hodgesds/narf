@@ -212,6 +212,7 @@ impl Harness {
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         }));
         let calibration = calibration(factory);
@@ -468,6 +469,7 @@ fn invalid() -> Result<(), &'static str> {
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     ensure!(
         drive(h.device.scan(h.scan(SSID)))?.is_err()
@@ -612,6 +614,7 @@ fn policy_loss() -> Result<(), &'static str> {
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     ensure!(
         drive(scan)?.is_err()

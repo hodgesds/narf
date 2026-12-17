@@ -1979,6 +1979,7 @@ impl SixGrant {
             max_bandwidth_mhz: self.rule[2],
             max_power_dbm: self.rule_power,
             flags: narf_wireless::reg::RegFlags::from_bits_retain(self.rule[3]),
+            dfs_cac_ms: 0,
         }
     }
     /// The plan this grant was derived from (same channel and power type).

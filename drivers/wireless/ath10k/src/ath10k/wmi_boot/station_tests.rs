@@ -335,6 +335,7 @@ pub(super) fn policy() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+                    dfs_cac_ms: 0,
         }],
     }
 }
@@ -520,6 +521,7 @@ fn smoke_ath10k_station_policy_and_cached_bss_precede_publication() -> TestResul
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 17,
                     flags: narf_wireless::reg::RegFlags::NO_IR,
+                                    dfs_cac_ms: 0,
                 });
             }
             _ => {}

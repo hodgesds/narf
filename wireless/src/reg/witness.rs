@@ -198,6 +198,7 @@ mod tests {
             max_bandwidth_mhz: 80,
             max_power_dbm: 23,
             flags,
+            dfs_cac_ms: 0,
         }
     }
 

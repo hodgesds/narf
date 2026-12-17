@@ -17,6 +17,7 @@ fn domain() -> RegulatoryDomain {
             max_bandwidth_mhz: 80,
             max_power_dbm: 24,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -230,6 +231,7 @@ fn radar_domain(extra: narf_wireless::reg::RegFlags) -> RegulatoryDomain {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 23,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5250,
@@ -237,6 +239,7 @@ fn radar_domain(extra: narf_wireless::reg::RegFlags) -> RegulatoryDomain {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 23,
                 flags: RegFlags::DFS | extra,
+                dfs_cac_ms: 0,
             },
         ],
     }
@@ -444,6 +447,7 @@ fn smoke_ath10k_vht160_direct_rule_upper_radar_span() -> TestResult {
                 max_bandwidth_mhz: 160,
                 max_power_dbm: 23,
                 flags: RegFlags::DFS,
+                dfs_cac_ms: 0,
             }],
         };
         let database = Arc::new(db::Database::new());

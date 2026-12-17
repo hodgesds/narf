@@ -8,7 +8,7 @@
 //! `narf_wireless::reg::db`: the signed deployment policy, a Linux-database
 //! country, or a domain `iw reg set` installed. A module cannot link that
 //! database. It copies the kernel's active domain through the shared KABI
-//! export `narf_wireless_regdomain` (one NRGD v1 record, decoded by the
+//! export `narf_wireless_regdomain` (one NRGD record, decoded by the
 //! kernel-free `narf_wireless::reg::parse_domain_record`: the policy loader's
 //! layout and rule checks, accepting the world domain "00" the kernel holds
 //! until a policy is installed, as the built-in database read does) and
@@ -46,7 +46,7 @@ const ENODATA: i32 = -61;
 static CACHE: IrqSafeSpinLock<Option<Arc<RegulatoryDomain>>> = IrqSafeSpinLock::new(None);
 
 /// The kernel's active domain: `Ok(None)` when none is installed. The only
-/// KABI call here (one NRGD v1 record, sized with a zero-length call).
+/// KABI call here (one NRGD record, sized with a zero-length call).
 fn read() -> Result<Option<RegulatoryDomain>, i32> {
     let mut needed = 0usize;
     // SAFETY: sizing call — null buffer, zero length, live `needed`.

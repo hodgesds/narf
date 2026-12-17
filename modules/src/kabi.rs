@@ -3811,7 +3811,7 @@ kernel_abi! {
     }
 
     /// Copy the kernel's installed regulatory domain (the one built-in
-    /// drivers read from `narf_wireless::reg::db`) into `buf` as one NRGD v1
+    /// drivers read from `narf_wireless::reg::db`) into `buf` as one NRGD
     /// record — `narf_wireless::reg::parse_policy`'s layout, with the world
     /// domain's country "00" allowed; decode it with
     /// `narf_wireless::reg::parse_domain_record` — and store its length through
@@ -6236,7 +6236,7 @@ kernel_test_in!("modules/kabi", smoke_kabi_netif_exports_require_cap);
 
 /// The softMAC exports (ath9k.ko) and the regulatory record: link-time cap
 /// gated like their neighbours, bounded to their fields, and the record
-/// (NRGD v1) parses back to the host's active domain, world domain included.
+/// (NRGD) parses back to the host's active domain, world domain included.
 fn smoke_kabi_softmac_exports() -> TestResult {
     use narf_wireless::reg::{db, RegFlags, RegRule, RegulatoryDomain};
     register_all();
@@ -6292,6 +6292,7 @@ fn smoke_kabi_softmac_exports() -> TestResult {
                 max_bandwidth_mhz: 40,
                 max_power_dbm: 20,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5250,
@@ -6299,6 +6300,7 @@ fn smoke_kabi_softmac_exports() -> TestResult {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 20,
                 flags: RegFlags::NO_IR | RegFlags::AUTO_BW,
+                dfs_cac_ms: 0,
             },
         ],
     };

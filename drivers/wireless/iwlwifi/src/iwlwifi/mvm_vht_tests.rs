@@ -38,6 +38,7 @@ fn five_ghz(bandwidth: u32) -> RegulatoryDomain {
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -209,6 +210,7 @@ fn vht160_harness(features: u16, bandwidth: u32) -> Result<Harness, &'static str
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     {

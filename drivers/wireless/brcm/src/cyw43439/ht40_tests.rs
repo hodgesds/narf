@@ -36,6 +36,7 @@ fn restricted(kind: u8) -> RegulatoryDomain {
             3 => RegFlags::from_bits_retain(16),
             _ => RegFlags::empty(),
         },
+        dfs_cac_ms: 0,
     });
     policy
 }

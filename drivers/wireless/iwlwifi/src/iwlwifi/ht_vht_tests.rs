@@ -198,6 +198,7 @@ fn smoke_ht_vht_regulatory_whole_channel() -> TestResult {
             max_bandwidth_mhz: 80,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let mut permissions = alloc::vec![5 | (1<<9) | (1<<10); 51];

@@ -116,6 +116,13 @@ pub struct RegRule {
     pub max_bandwidth_mhz: u32,
     pub max_power_dbm: i8,
     pub flags: RegFlags,
+    /// cfg80211 `ieee80211_reg_rule.dfs_cac_ms`: the DFS Channel
+    /// Availability Check time this rule requires, in milliseconds
+    /// (wireless-regdb carries it in seconds; Linux `fwdb` decode
+    /// multiplies by 1000). Zero means the database stated none —
+    /// the channel CAC floor (60 s, ETSI weather band 600 s) is
+    /// the shared DFS state's to apply, not this field's.
+    pub dfs_cac_ms: u32,
 }
 
 bitflags::bitflags! {
@@ -277,15 +284,21 @@ impl RegRule {
 
 /// Decode a deployment-selected regulatory policy. Callers must authenticate
 /// the enclosing blob before installing it; parsing does not establish trust.
-/// NRGD v1: magic[4], version:u16, country[2], count:u16, reserved:u16,
-/// followed by 16-byte rules (start/end/bandwidth:u32, power:i8,
-/// flags:u8, flags2:u8, reserved:u8), all integers little-endian. flags2
-/// carries `RegFlags` bits 8.. (AUTO_BW, NO_160MHZ); unknown bits reject.
+/// NRGD: magic[4], version:u16, country[2], count:u16, reserved:u16,
+/// followed by fixed-size rules, all integers little-endian. A v1 rule
+/// is 16 bytes (start/end/bandwidth:u32, power:i8, flags:u8, flags2:u8,
+/// reserved:u8) and carries no CAC (`dfs_cac_ms` decodes as 0); a v2
+/// rule appends `dfs_cac_ms:u32` for 20 bytes. flags2 carries
+/// `RegFlags` bits 8.. (AUTO_BW, NO_160MHZ); unknown bits reject. The
+/// encoder (`regdomain_record`) still emits v1 while every rule's CAC
+/// is zero, so a v1-only module consumer keeps working until a domain
+/// actually carries a CAC — then it fails closed on the version
+/// instead of silently dropping the timeout.
 pub fn parse_policy(bytes: &[u8]) -> Result<RegulatoryDomain, &'static str> {
     parse_nrgd(bytes, false)
 }
 
-/// Decode an NRGD v1 record of an installed domain, as the
+/// Decode an NRGD record of an installed domain, as the
 /// `narf_wireless_regdomain` module export copies it out. The layout and
 /// rule checks are [`parse_policy`]'s; the one difference is that the world
 /// domain's country `"00"` is accepted, since the database holds it until a
@@ -296,20 +309,24 @@ pub fn parse_domain_record(bytes: &[u8]) -> Result<RegulatoryDomain, &'static st
 
 fn parse_nrgd(bytes: &[u8], allow_world: bool) -> Result<RegulatoryDomain, &'static str> {
     let country_ok = |c: &[u8]| c.iter().all(u8::is_ascii_uppercase) || (allow_world && c == b"00");
+    let rule_len = match bytes.get(4..6) {
+        Some([1, 0]) => 16,
+        Some([2, 0]) => 20,
+        _ => return Err("invalid regulatory policy header"),
+    };
     if bytes.len() < 12
         || &bytes[..4] != b"NRGD"
-        || bytes[4..6] != [1, 0]
         || bytes[10..12] != [0; 2]
         || !country_ok(&bytes[6..8])
     {
         return Err("invalid regulatory policy header");
     }
     let count = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
-    if count == 0 || count > 64 || bytes.len() != 12 + count * 16 {
+    if count == 0 || count > 64 || bytes.len() != 12 + count * rule_len {
         return Err("invalid regulatory rule count");
     }
     let mut rules = Vec::new();
-    for raw in bytes[12..].chunks_exact(16) {
+    for raw in bytes[12..].chunks_exact(rule_len) {
         let start = u32::from_le_bytes(raw[..4].try_into().unwrap());
         let end = u32::from_le_bytes(raw[4..8].try_into().unwrap());
         let bandwidth = u32::from_le_bytes(raw[8..12].try_into().unwrap());
@@ -333,6 +350,11 @@ fn parse_nrgd(bytes: &[u8], allow_world: bool) -> Result<RegulatoryDomain, &'sta
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: raw[12] as i8,
             flags,
+            dfs_cac_ms: if rule_len == 20 {
+                u32::from_le_bytes(raw[16..20].try_into().unwrap())
+            } else {
+                0
+            },
         });
     }
     Ok(RegulatoryDomain {
@@ -674,6 +696,40 @@ mod tests {
     }
     kernel_test_in!("wireless/regulatory", smoke_regulatory_policy_boundaries);
 
+    /// NRGD v2 (#4071 slice a): the 20-byte rule carries `dfs_cac_ms`;
+    /// v1 still decodes with CAC 0, and a v2 record at v1 length (or a
+    /// v3 header) rejects instead of dropping the timeout.
+    fn smoke_nrgd_v2_cac() -> TestResult {
+        let mut bytes = alloc::vec![0; 32];
+        bytes[..4].copy_from_slice(b"NRGD");
+        bytes[4] = 2;
+        bytes[6..8].copy_from_slice(b"DE");
+        bytes[8] = 1;
+        bytes[12..16].copy_from_slice(&5600u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&5650u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&20u32.to_le_bytes());
+        bytes[24] = 23;
+        bytes[25] = RegFlags::DFS.bits() as u8;
+        bytes[28..32].copy_from_slice(&600_000u32.to_le_bytes());
+        let Ok(domain) = parse_policy(&bytes) else {
+            return TestResult::Fail("NRGD v2 record refused");
+        };
+        if domain.rules[0].dfs_cac_ms != 600_000 {
+            return TestResult::Fail("NRGD v2 CAC lost");
+        }
+        bytes.truncate(28);
+        if parse_policy(&bytes).is_ok() {
+            return TestResult::Fail("truncated NRGD v2 rule accepted");
+        }
+        bytes.resize(32, 0);
+        bytes[4] = 3;
+        if parse_policy(&bytes).is_ok() {
+            return TestResult::Fail("unknown NRGD version accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("wireless/regulatory", smoke_nrgd_v2_cac);
+
     /// cfg80211 `regulatory_hint_country_ie` / `regulatory_hint_disconnect`:
     /// the AP's country replaces a core (world) domain while connected and
     /// is restored on disconnect; a user country is never overridden; a
@@ -748,6 +804,7 @@ mod tests {
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: 23,
             flags,
+            dfs_cac_ms: 0,
         }
     }
 

@@ -358,6 +358,7 @@ fn refusal() -> Result<(), &'static str> {
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     ensure!(
         drive(h.device.scan(h.active_request(&[6], SSID)))?.is_err()

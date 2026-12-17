@@ -390,6 +390,7 @@ fn smoke_probe_regulatory_intersection() -> TestResult {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let mut flags = vec![0; 51];

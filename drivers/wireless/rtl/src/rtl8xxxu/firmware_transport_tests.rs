@@ -1261,6 +1261,7 @@ fn receive_permission() -> super::receive_runtime::Permission {
             max_bandwidth_mhz: 20,
             max_power_dbm: 0,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     })
     .unwrap()

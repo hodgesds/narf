@@ -24,6 +24,7 @@ fn started(cnm: bool) -> Result<(NativeSession, Fixture, Arc<RocModel>), &'stati
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::NO_IR | RegFlags::DFS | RegFlags::INDOOR_ONLY,
+            dfs_cac_ms: 0,
         }],
     });
     session.backend.tx_policy = Some(policy);

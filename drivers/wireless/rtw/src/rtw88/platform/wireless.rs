@@ -8,7 +8,7 @@
 //! - **Regulatory database** ([`reg::db`]): built in, the driver reads the
 //!   kernel's installed domain and refuses signed per-board records whose
 //!   country it does not match. The module reads that same domain through
-//!   `narf_wireless_regdomain` (an NRGD v1 record, decoded by the shared
+//!   `narf_wireless_regdomain` (an NRGD record, decoded by the shared
 //!   `narf_wireless::reg::parse_domain_record`) once per probe; the module
 //!   cannot install or change it.
 //! - **`WirelessNetIface`**: the station shell's cfg80211-shaped surface.
@@ -59,7 +59,7 @@ pub mod reg {
 
         /// Read the kernel's installed domain again.
         pub fn refresh() -> Result<Arc<RegulatoryDomain>, Error> {
-            let mut buf = alloc::vec![0u8; 12 + 64 * 16];
+            let mut buf = alloc::vec![0u8; 12 + 64 * 20];
             let mut len = 0usize;
             // SAFETY: `buf` names `buf.len()` writable bytes; `len` is a
             // live local.

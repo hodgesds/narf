@@ -313,6 +313,7 @@ fn smoke_ath10k_associated_scan_final_callback_rechecks_probe_permission() -> Te
                         max_bandwidth_mhz: 20,
                         max_power_dbm: 17,
                         flags: narf_wireless::reg::RegFlags::NO_IR,
+                                            dfs_cac_ms: 0,
                     });
                 } else if count != usize::MAX {
                     scripted.fetch_sub(1, Ordering::AcqRel);
@@ -497,6 +498,7 @@ fn smoke_ath10k_associated_scan_live_probe_or_home_restriction_quiesces_without_
                         max_bandwidth_mhz: 20,
                         max_power_dbm: 9,
                         flags: narf_wireless::reg::RegFlags::empty(),
+                                            dfs_cac_ms: 0,
                     }),
                     1 => domain.rules[0].flags = narf_wireless::reg::RegFlags::NO_IR,
                     2 => domain.country_code = *b"CA",

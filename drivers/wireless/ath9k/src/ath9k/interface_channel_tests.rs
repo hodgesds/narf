@@ -185,6 +185,7 @@ fn policy() -> ht::tests::Policy {
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     saved
@@ -475,6 +476,7 @@ fn smoke_ar9285_channel_v2_grants_bind_actual_calibration_and_all_occupied_rules
         max_bandwidth_mhz: 20,
         max_power_dbm: 7,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     reg::db::set_domain(domain);
     if grant.check().is_ok() {

@@ -509,7 +509,7 @@ pub mod power {
 /// Built in, this is the kernel's regulatory database (a signed deployment
 /// policy, else world `00` from the Linux database authenticated at image
 /// build). The module reads that same installed domain through
-/// `narf_wireless_regdomain` (one NRGD v1 record, decoded by
+/// `narf_wireless_regdomain` (one NRGD record, decoded by
 /// `narf_wireless::reg::parse_domain_record`), so its grants and power
 /// limits come from the policy the built-in driver would use. The record is
 /// read again on every query, as built in reads the database; an unchanged
@@ -529,8 +529,8 @@ pub mod reg_db {
         fn narf_wireless_regdomain(buf: *mut u8, len: usize, out_len: *mut usize) -> i32;
     }
 
-    /// Largest NRGD v1 record: 12-byte header, at most 64 16-byte rules.
-    const MAX_RECORD: usize = 12 + 64 * 16;
+    /// Largest NRGD record: 12-byte header, at most 64 20-byte (v2) rules.
+    const MAX_RECORD: usize = 12 + 64 * 20;
 
     struct Cached {
         record: Vec<u8>,

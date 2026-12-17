@@ -39,6 +39,7 @@ pub(super) fn policy() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -737,6 +738,7 @@ fn smoke_iwl_six_ghz_tpe_psd_and_current_host_nvm_mcc_ap_type_bounds() -> TestRe
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::NO_IR,
+            dfs_cac_ms: 0,
         });
         guard.policy_db.install(denied.clone());
         require(

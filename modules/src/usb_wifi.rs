@@ -228,16 +228,22 @@ pub fn retire_token(owner: u64, token: u64) {
         .retain(|&(o, t, _)| !(o == owner && t == token));
 }
 
-/// The installed regulatory domain as one NRGD v1 record (header 12 bytes,
-/// then 16 bytes per rule; see `narf_wireless::reg::parse_policy`).
+/// The installed regulatory domain as one NRGD record (header 12 bytes,
+/// then 16 bytes per rule at v1 or 20 at v2; see
+/// `narf_wireless::reg::parse_policy`). v2 is emitted only when some
+/// rule carries a nonzero `dfs_cac_ms`, so v1-only module consumers
+/// keep decoding today's domains and fail closed — rather than drop
+/// a CAC timeout — on one that has it.
 pub fn regdomain_record() -> Result<Vec<u8>, i32> {
     let domain = narf_wireless::reg::db::ensure_snapshot().map_err(|_| -61)?;
     if domain.rules.len() > 64 {
         return Err(-75);
     }
-    let mut out = Vec::with_capacity(12 + 16 * domain.rules.len());
+    let v2 = domain.rules.iter().any(|rule| rule.dfs_cac_ms != 0);
+    let rule_len = if v2 { 20 } else { 16 };
+    let mut out = Vec::with_capacity(12 + rule_len * domain.rules.len());
     out.extend_from_slice(b"NRGD");
-    out.extend_from_slice(&[1, 0]);
+    out.extend_from_slice(&[if v2 { 2 } else { 1 }, 0]);
     out.extend_from_slice(&domain.country_code);
     out.extend_from_slice(&(domain.rules.len() as u16).to_le_bytes());
     out.extend_from_slice(&[0, 0]);
@@ -253,6 +259,9 @@ pub fn regdomain_record() -> Result<Vec<u8>, i32> {
         out.push(flags as u8);
         out.push((flags >> 8) as u8);
         out.push(0);
+        if v2 {
+            out.extend_from_slice(&rule.dfs_cac_ms.to_le_bytes());
+        }
     }
     Ok(out)
 }

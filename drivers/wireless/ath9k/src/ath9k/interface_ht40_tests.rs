@@ -419,6 +419,7 @@ fn policy() -> ht::tests::Policy {
             max_bandwidth_mhz: 40,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     saved
@@ -822,6 +823,7 @@ fn smoke_ar9285_ht40_full_span_extension_policy_and_primary_factory_center_plans
         max_bandwidth_mhz: 40,
         max_power_dbm: 10,
         flags: RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     reg::db::set_domain(domain);
     if original

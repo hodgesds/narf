@@ -3315,6 +3315,7 @@ fn smoke_rtw8852b_dfs_channel_scanned_passively_without_probe() -> TestResult {
         max_bandwidth_mhz: 80,
         max_power_dbm: 23,
         flags,
+        dfs_cac_ms: 0,
     };
     *NEXT_REGULATORY.lock() = Some(Arc::new(RegulatoryDomain {
         country_code: *b"US",

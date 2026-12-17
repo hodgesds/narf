@@ -18,6 +18,7 @@ pub(in crate::rtlwifi::rtl8723ae) fn domain() -> RegulatoryDomain {
             max_bandwidth_mhz: 40,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

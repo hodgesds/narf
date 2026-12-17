@@ -513,6 +513,7 @@ fn mt76_wmm_current_policy_gates_edca_and_each_data_publication() -> TestResult 
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let permission = test_permission();
@@ -535,6 +536,7 @@ fn mt76_wmm_current_policy_gates_edca_and_each_data_publication() -> TestResult 
         max_bandwidth_mhz: 20,
         max_power_dbm: 18,
         flags: RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     if permission.current(&domain) {
         return TestResult::Fail("restrictive overlapping NO_IR ignored");
@@ -673,6 +675,7 @@ fn current_policy() -> Arc<CurrentPolicy> {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     current
