@@ -126,6 +126,14 @@ impl From<VersionsError> for LoadError {
     }
 }
 
+/// One retained module symbol for `/proc/kallsyms`.
+#[derive(Clone, Debug)]
+pub struct ModuleSymbol {
+    pub name: String,
+    pub addr: u64,
+    pub kind: u8,
+}
+
 /// A fully-loaded module.
 ///
 /// Storage in `text` / `rodata` / `data` / `bss` is owned by this
@@ -153,6 +161,12 @@ pub struct Module {
     /// Where each loadable section landed inside [`Module::image`]. Address
     /// and size only; the bytes live in the image.
     pub placements: Vec<SectionPlacement>,
+    /// Defined symbols retained for `/proc/kallsyms` (#4161):
+    /// name, runtime address and nm type letter, sorted by
+    /// address. Linux keeps the module symtab for the same reason
+    /// (`layout_symtab`); without it module samples do not
+    /// symbolise in perf.
+    pub kallsyms: Vec<ModuleSymbol>,
     /// Resolved init address — set during loading.
     pub init_addr: usize,
     /// Resolved exit address — `None` if module has no exit.
@@ -309,6 +323,7 @@ fn load_identified_elf(
     let built = build_image(image, &hdr, &manifest, &layout, &mut mem, symtab_pair);
     let BuiltImage {
         placements,
+        kallsyms,
         init_addr,
         exit_addr,
         params,
@@ -331,6 +346,7 @@ fn load_identified_elf(
         image_size: stored_size,
         image: IrqSafeSpinLock::new(Some(mem)),
         placements,
+        kallsyms,
         init_addr,
         exit_addr,
         params,
@@ -384,6 +400,7 @@ fn region_of(sh_flags: u64) -> Region {
 #[derive(Debug)]
 struct BuiltImage {
     placements: Vec<SectionPlacement>,
+    kallsyms: Vec<ModuleSymbol>,
     init_addr: usize,
     exit_addr: Option<usize>,
     params: Vec<ParamSlot>,
@@ -706,6 +723,7 @@ fn build_image(
 
     Ok(BuiltImage {
         placements,
+        kallsyms: collect_kallsyms(&symbols, &placements),
         init_addr,
         exit_addr,
         params,
@@ -795,6 +813,66 @@ fn find_symtab(
         return None;
     }
     Some((symtab, strtab))
+}
+
+/// Retain the module's defined symbols for `/proc/kallsyms`
+/// (#4161). Undefined references, section/file symbols and
+/// `SHN_ABS` symbols are skipped — an ABS value is an address the
+/// image merely claims, and publishing it would let a module
+/// forge a kernel-looking symbol. Kind letters follow `nm`:
+/// text/data/rodata/bss from the containing section, uppercase
+/// for global/weak binding. Names and count are capped so a
+/// hostile symtab cannot balloon kernel memory.
+fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> Vec<ModuleSymbol> {
+    use crate::elf::symbols::{STB_LOCAL, STT_FUNC, STT_NOTYPE, STT_OBJECT};
+    const MAX_SYMBOLS: usize = 65_536;
+    const MAX_NAME: usize = 512;
+    let mut out = Vec::new();
+    for i in 0..symbols.len() {
+        if out.len() >= MAX_SYMBOLS {
+            break;
+        }
+        let Some(sym) = symbols.get(i) else { continue };
+        if sym.is_undefined() || sym.st_shndx >= crate::elf::symbols::SHN_LORESERVE {
+            continue;
+        }
+        if !matches!(sym.ty(), STT_FUNC | STT_OBJECT | STT_NOTYPE) {
+            continue;
+        }
+        let name = symbols.name(&sym);
+        if name.is_empty() || name.len() > MAX_NAME {
+            continue;
+        }
+        let Some(addr) = resolve_local_address(&sym, placements) else {
+            continue;
+        };
+        let section = placements
+            .iter()
+            .find(|p| p.section_idx == sym.st_shndx as usize)
+            .map(|p| p.name.as_str())
+            .unwrap_or("");
+        let lower = if sym.ty() == STT_FUNC || section.starts_with(".text") {
+            b't'
+        } else if section.starts_with(".bss") {
+            b'b'
+        } else if section.starts_with(".rodata") {
+            b'r'
+        } else {
+            b'd'
+        };
+        let kind = if sym.bind() == STB_LOCAL {
+            lower
+        } else {
+            lower.to_ascii_uppercase()
+        };
+        out.push(ModuleSymbol {
+            name: String::from(name),
+            addr: addr as u64,
+            kind,
+        });
+    }
+    out.sort_by_key(|s| s.addr);
+    out
 }
 
 /// Locate `narf_module_init` (required) and `narf_module_exit`
