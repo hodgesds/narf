@@ -35,6 +35,7 @@ pub mod fc;
 pub mod fcoe;
 pub mod fdir;
 pub mod hic;
+pub mod ipsec;
 pub mod link;
 mod link_tests;
 pub mod mtu;
@@ -630,12 +631,21 @@ pub(crate) fn program_mtu_regs<B: RegBank>(
 /// (datasheet Table 7.35), so relying on the loaded one would
 /// checksum at the offsets of the last TSO/VLAN frame, or at the
 /// reset values.
+///
+/// `itd` is the frame's IPsec context ([`ipsec::TxData`]): its fields
+/// join the context descriptor, which `CC` makes mandatory, and the data
+/// descriptor asks for the security block (`ipsec::TX_OLINFO`). The
+/// stack segments no ESP, so TSO with IPsec is refused.
 fn tx_plan(
     phys: u64,
     frame_len: usize,
     head: &[u8],
     meta: &TxMeta,
+    itd: Option<ipsec::TxData>,
 ) -> Result<(Option<AdvTxCtxtDesc>, AdvTxDesc), IxgbeError> {
+    if itd.is_some() && meta.tso_mss.is_some() {
+        return Err(IxgbeError::Other("ixgbe: TSO of an ESP frame"));
+    }
     let tso = match meta.tso_mss {
         Some(0) => return Err(IxgbeError::Other("tso mss is zero")),
         Some(mss) => Some((mss, parse_tso_headers(head, frame_len)?)),
@@ -645,7 +655,7 @@ fn tx_plan(
         (None, Some(kind)) => Some(parse_csum_headers(head, frame_len, kind)?),
         _ => None,
     };
-    let ctxt = match (tso, csum, meta.vlan_tag) {
+    let mut ctxt = match (tso, csum, meta.vlan_tag) {
         (Some((mss, h)), _, tag) => Some(AdvTxCtxtDesc::new_tso_v4(
             h.mac_len, h.ip_len, h.l4_len, mss, tag,
         )),
@@ -653,6 +663,15 @@ fn tx_plan(
         (None, None, Some(tag)) => Some(AdvTxCtxtDesc::new_vlan(tag)),
         (None, None, None) => None,
     };
+    if let Some(d) = itd {
+        match ctxt.as_mut() {
+            Some(c) => d.apply(c),
+            None => {
+                let mac_len = narf_net::xfrm::device::l2_len(head);
+                ctxt = Some(d.bare_ctxt(mac_len as u8));
+            }
+        }
+    }
     let len = frame_len as u16;
     let mut desc = if let Some((_, h)) = tso {
         // PAYLEN is the TCP payload, not the frame (datasheet
@@ -672,6 +691,9 @@ fn tx_plan(
     };
     if meta.vlan_tag.is_some() {
         desc.cmd_type_len |= ADVTXD_DCMD_VLE;
+    }
+    if itd.is_some() {
+        desc.olinfo |= ipsec::TX_OLINFO;
     }
     Ok((ctxt, desc))
 }
@@ -963,6 +985,10 @@ pub struct Ixgbe {
     vlan_strip: IrqSafeSpinLock<u128>,
     /// Programmed VMDq config, if `configure_vmdq` ran.
     pub vmdq_cfg: IrqSafeSpinLock<Option<vmdq::VmdqConfig>>,
+    /// IPsec SA tables (Linux `adapter->ipsec`): `Some` once
+    /// [`Ixgbe::init_ipsec_offload`] found the security block. Taken
+    /// after `vf_table` and never held across another device lock.
+    pub(crate) ipsec: IrqSafeSpinLock<Option<ipsec::IpsecTables>>,
     /// Per-VF PF-side mailbox state, owned by the mailbox pump
     /// ([`Ixgbe::vt_mailbox_pump_step`]). Fresh at bring-up; reset
     /// by `configure_vmdq` so a VT re-enable starts from a clean
@@ -1534,6 +1560,7 @@ impl Ixgbe {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(vmdq::VfTable::new()),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
@@ -1632,6 +1659,15 @@ impl Ixgbe {
             return Err(IxgbeError::FrameTooLong);
         }
         let ring_len = self.queue_config.ring_len;
+        let itd = self.ipsec_tx_data(
+            meta,
+            frame,
+            frame
+                .len()
+                .checked_sub(18)
+                .and_then(|i| frame.get(i))
+                .copied(),
+        )?;
         // Frames reclaimed from completed posts; declared before the
         // tail lock so they drop after every lock is released.
         let mut released = Vec::new();
@@ -1648,7 +1684,7 @@ impl Ixgbe {
         // Pure descriptor planning (no I/O); safe under the tail lock.
         // It reads the caller's bytes, not the slot buffer, so it runs
         // before the ring-space check that guards the buffer copy.
-        let (ctxt, desc) = tx_plan(phys, frame.len(), frame, meta)?;
+        let (ctxt, desc) = tx_plan(phys, frame.len(), frame, meta, itd)?;
         let ring_phys = queue.tx_ring.dma_addr().raw();
         // Context first (if any), then the data descriptor; the tail
         // advances past both. DD is polled on the data descriptor
@@ -1806,6 +1842,11 @@ impl Ixgbe {
                 *slot = core::ptr::read_volatile(base.add(i));
             }
         }
+        let padlen = len
+            .checked_sub(18)
+            .and_then(|i| frame.payload().get(i))
+            .copied();
+        let itd = self.ipsec_tx_data(&meta, &head[..head_len], padlen)?;
         // Frames reclaimed from completed posts; declared before the
         // tail lock so they drop after every lock is released.
         let mut released = Vec::new();
@@ -1817,7 +1858,7 @@ impl Ixgbe {
         let slot = (*tail_g) as usize % ring_len;
         let ring_phys = queue.tx_ring.dma_addr().raw();
         // Pure descriptor planning (no I/O); safe under the tail lock.
-        let (ctxt, desc) = tx_plan(phys, len, &head[..head_len], &meta)?;
+        let (ctxt, desc) = tx_plan(phys, len, &head[..head_len], &meta, itd)?;
         // Context first (if any), then the data descriptor; the tail
         // advances past both. DD is polled on the data descriptor
         // only (context descriptors carry no DD write-back).
@@ -2026,6 +2067,17 @@ impl Ixgbe {
     /// when no frame is pending, when the refill allocation fails,
     /// or when `q` is not a configured RX queue.
     pub fn rx_recv_frame_on_queue(&self, q: usize) -> Option<Frame> {
+        self.rx_recv_frame_xfrm_on_queue(q).map(|(f, _)| f)
+    }
+
+    /// [`Self::rx_recv_frame_on_queue`], with the IPsec mark of a frame
+    /// the security block decrypted (descriptor `SECP`, Linux
+    /// `ixgbe_ipsec_rx`): deliver it inside
+    /// `narf_net::xfrm::device::netif_receive_xfrm`.
+    pub fn rx_recv_frame_xfrm_on_queue(
+        &self,
+        q: usize,
+    ) -> Option<(Frame, Option<narf_net::xfrm::device::XfrmRxOffload>)> {
         if *self.quiesced.lock() {
             return None;
         }
@@ -2066,9 +2118,18 @@ impl Ixgbe {
             self.mmio.write32(rxq.rdt, head as u32);
         }
         *head_g = ((head + 1) % ring_len) as u32;
+        drop(head_g);
         let mut frame = Frame::new(filled, len as u32);
         frame.set_rx_meta(meta);
-        Some(frame)
+        let mark = if desc.status_error & ipsec::RXDADV_STAT_SECP != 0 {
+            self.ipsec
+                .lock()
+                .as_mut()
+                .and_then(|t| t.rx_mark(desc.lo & 0xffff, frame.payload()))
+        } else {
+            None
+        };
+        Some((frame, mark))
     }
 
     /// Whether queue 0 has a completed RX descriptor. See
@@ -2680,9 +2741,12 @@ impl Ixgbe {
         if self.vmdq_cfg.lock().is_none() {
             return vmdq::MailboxPumpOutcome::default();
         }
+        let env = self.ipsec_env();
         let mut bank = queues::MmioBank::new(&self.mmio);
         let mut table = self.vf_table.lock();
-        vmdq::mailbox_pump_step(&mut bank, &mut table, vmdq::MAX_VFS)
+        let mut ipsec = self.ipsec.lock();
+        let mut vf_ipsec = ipsec.as_mut().map(|tables| ipsec::VfIpsec { tables, env });
+        vmdq::mailbox_pump_step_ipsec(&mut bank, &mut table, vmdq::MAX_VFS, vf_ipsec.as_mut())
     }
 
     /// Program FCoE (Ethertype filters for FCoE/FIP, FCRETA
@@ -3000,6 +3064,8 @@ impl Ixgbe {
         // stays quiesced rather than resuming with a silently
         // missing filter set.
         self.fdir_restore()?;
+        // 3c. Reload the IPsec SA tables (`ixgbe_ipsec_restore`).
+        self.ipsec_restore();
         // 4. Reset the pump cursors to the rebuilt state (no TX
         // post outstanding on the zeroed rings), then unquiesce last,
         // so no pump runs against a half-rebuilt ring.
@@ -3312,6 +3378,8 @@ impl Ixgbe {
             })?;
         }
         self.fdir_restore()?;
+        // The reset cleared the IPsec engine (`ixgbe_ipsec_restore`).
+        self.ipsec_restore();
         if let Some(enabled) = eee_enabled {
             self.configure_eee(enabled)?;
         }
@@ -3503,6 +3571,84 @@ impl Ixgbe {
     /// Prepare detach: suspend with no WoL + clear DRV_LOAD, and
     /// mark quiesced. The framework half (CONTROLLER slot, mirror
     /// note, iface unregister) is `detach_controller`.
+    /// The device facts an IPsec engine operation needs.
+    fn ipsec_env(&self) -> ipsec::Env {
+        ipsec::Env {
+            link_up: *self.link_up.lock(),
+            udelay: |us| link::Delay::udelay(&mut link::BusyDelay, us),
+            vfs_veb: self.sriov_num_vfs() > 0,
+        }
+    }
+
+    /// `ixgbe_init_ipsec_offload`: when the part has the security block,
+    /// stop its engine, scrub its tables, install the `xfrmdev_ops` and
+    /// advertise `esp-hw-offload` / `esp-tx-csum-hw-offload` on the
+    /// published interface.
+    pub fn init_ipsec_offload(self: &Arc<Self>) {
+        let env = self.ipsec_env();
+        {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            if !ipsec::supported(&bank) {
+                return;
+            }
+            let mut tables = ipsec::IpsecTables::new();
+            tables.init(&mut bank, env);
+            *self.ipsec.lock() = Some(tables);
+        }
+        let name = self.ifname();
+        let ops = Arc::new(ipsec::IxgbeXfrmOps::new(IxgbeIpsecPort {
+            dev: Arc::downgrade(self),
+        }));
+        if narf_net::xfrm::device::set_xfrmdev_ops(name, ops) {
+            let _ =
+                narf_net::iface::set_hw_features(name, ipsec::ESP_FEATURES, ipsec::ESP_FEATURES);
+        }
+    }
+
+    /// Reload the IPsec engine after a reset (`ixgbe_ipsec_restore`).
+    fn ipsec_restore(&self) {
+        let env = self.ipsec_env();
+        if let Some(t) = self.ipsec.lock().as_mut() {
+            t.restore(&mut queues::MmioBank::new(&self.mmio), env);
+        }
+    }
+
+    /// Let trusted VFs add IPsec SAs through the mailbox (Linux private
+    /// flag `vf-ipsec`, off by default). Returns `false` without an
+    /// IPsec engine.
+    pub fn set_vf_ipsec(&self, on: bool) -> bool {
+        match self.ipsec.lock().as_mut() {
+            Some(t) => {
+                t.vf_ipsec = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The IPsec context of a frame carrying `meta.xfrm`
+    /// (`ixgbe_ipsec_tx`). `head` starts at the Ethernet header;
+    /// `padlen` is the ESP pad-length byte, 18 bytes before the end. A
+    /// handle that names no TX SA fails the post, as Linux drops it.
+    fn ipsec_tx_data(
+        &self,
+        meta: &TxMeta,
+        head: &[u8],
+        padlen: Option<u8>,
+    ) -> Result<Option<ipsec::TxData>, IxgbeError> {
+        let Some(xo) = meta.xfrm else {
+            return Ok(None);
+        };
+        let l2 = narf_net::xfrm::device::l2_len(head);
+        let ipv4 = l2 >= 2 && head.get(l2 - 2..l2) == Some(&[0x08, 0x00][..]);
+        self.ipsec
+            .lock()
+            .as_mut()
+            .and_then(|t| t.tx_data(&xo, ipv4, padlen))
+            .map(Some)
+            .ok_or(IxgbeError::Other("ixgbe IPsec: no TX SA"))
+    }
+
     pub fn prepare_detach(&self) {
         let mut bank = queues::MmioBank::new(&self.mmio);
         pm::detach_plan(&mut bank);
@@ -3674,6 +3820,27 @@ impl narf_power::device_pm::DevicePmOps for Ixgbe {
 
 // ── MTU control hook ────────────────────────────────────────────────
 
+/// The live device behind its `xfrmdev_ops`. Weak: the ops stay in the
+/// xfrm registry until the interface goes, and must not keep a detached
+/// device alive.
+struct IxgbeIpsecPort {
+    dev: alloc::sync::Weak<Ixgbe>,
+}
+
+impl ipsec::IpsecPort for IxgbeIpsecPort {
+    fn with_engine<R>(
+        &self,
+        f: impl FnOnce(&mut dyn RegBank, &mut ipsec::IpsecTables, ipsec::Env) -> R,
+    ) -> Option<R> {
+        let dev = self.dev.upgrade()?;
+        let env = dev.ipsec_env();
+        let mut g = dev.ipsec.lock();
+        let tables = g.as_mut()?;
+        let mut bank = queues::MmioBank::new(&dev.mmio);
+        Some(f(&mut bank, tables, env))
+    }
+}
+
 /// `DeviceControl` adapter for the stack's MTU switch (issue #802):
 /// the hook only acts on MTU — MAC, promiscuous and multicast pass
 /// through untouched. Installed by `probe` after `iface::register`.
@@ -3695,8 +3862,15 @@ impl narf_net::iface::DeviceControl for IxgbeMtuControl {
 /// EOPNOTSUPP, as it was with no `NicControl`: the trait's defaults,
 /// and the two defaults that would otherwise succeed.
 impl narf_net::nic::NicControl for IxgbeMtuControl {
-    fn set_features(&self, _features: u64, _changed: u64) -> narf_net::nic::Result<()> {
-        Err(95)
+    /// Only the ESP offload bits toggle (`esp-hw-offload`,
+    /// `esp-tx-csum-hw-offload`): the xfrm layer reads them per packet,
+    /// so the device needs no reprogramming (Linux `ixgbe_set_features`
+    /// does nothing for them either).
+    fn set_features(&self, _features: u64, changed: u64) -> narf_net::nic::Result<()> {
+        if changed & !ipsec::ESP_FEATURES != 0 {
+            return Err(95);
+        }
+        Ok(())
     }
 
     fn kick_xsk(&self, _queue: u16) -> narf_net::nic::Result<()> {
@@ -4044,6 +4218,12 @@ pub fn detach_controller(index: usize) {
     if *dev.quiesced.lock() {
         return;
     }
+    // Delete every offloaded SA while the device still answers, then
+    // drop the tables (`ixgbe_stop_ipsec_offload`).
+    if !dev.ifname().is_empty() {
+        narf_net::xfrm::device::clear_xfrmdev_ops(dev.ifname());
+    }
+    *dev.ipsec.lock() = None;
     dev.prepare_detach();
     let name = dev.ifname();
     if !name.is_empty() {
@@ -4179,6 +4359,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         },
     );
     dev.ifname.set(name);
+    dev.init_ipsec_offload();
 
     // Device-PM registration (#793): system suspend fans out
     // through `Ixgbe::suspend(None)` / `Ixgbe::resume` via the
@@ -4469,8 +4650,8 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
                 crate::publish::publish_link(device.ifname(), sample);
             }
         }
-        match device.rx_recv_frame_on_queue(q) {
-            Some(mut frame) => {
+        match device.rx_recv_frame_xfrm_on_queue(q) {
+            Some((mut frame, mark)) => {
                 // RX fan-out (issue #784), e1000's `dispatch_rx_frame`
                 // shape via the shared helper: an attached ring
                 // consumer gets a pristine pre-dispatch copy; the
@@ -4479,14 +4660,22 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
                 // its copy, never the stack's packet. All RX pumps
                 // fan into the one mirror producer on the device.
                 let name = device.ifname();
-                crate::publish::dispatch_rx(
-                    name,
-                    &mut frame,
-                    crate::publish::rx_mirror_attached(name),
-                    |mirror| {
-                        let _ = device.rx_mirror.lock().try_send(mirror);
-                    },
-                );
+                let mut deliver = || {
+                    crate::publish::dispatch_rx(
+                        name,
+                        &mut frame,
+                        crate::publish::rx_mirror_attached(name),
+                        |mirror| {
+                            let _ = device.rx_mirror.lock().try_send(mirror);
+                        },
+                    )
+                };
+                // A frame the security block decrypted carries its SA
+                // for the stack's ESP input (`xo->flags = CRYPTO_DONE`).
+                match mark {
+                    Some(m) => narf_net::xfrm::device::netif_receive_xfrm(m, deliver),
+                    None => deliver(),
+                }
             }
             None => narf_scheduler::yield_now().await,
         }

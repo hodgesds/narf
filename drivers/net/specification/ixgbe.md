@@ -1225,6 +1225,72 @@ Status: verified against the emulated MAC in
 `ixgbe/link_tests.rs` (QEMU); not yet run on X520 or X540
 silicon.
 
+## 13n. IPsec crypto offload (`ixgbe/ipsec.rs`, ledger C05h)
+
+Ported from Linux v7.3-rc4 `ixgbe_ipsec.c` / `ixgbe_ipsec.h` (GPL-2.0;
+the module is GPL-2.0-only). Built-in driver only; the loadable module
+does not carry it.
+
+- **Probe** (`Ixgbe::init_ipsec_offload`): when `SECTXSTAT` /
+  `SECRXSTAT` show no `OFF_DIS`, allocate `ipsec::IpsecTables` (1024 RX
+  SAs, 1024 TX SAs, 128 RX IP rows), stop the engine, scrub the device
+  tables, install `ipsec::IxgbeXfrmOps` with
+  `narf_net::xfrm::device::set_xfrmdev_ops`, then advertise
+  `NETIF_F_HW_ESP | NETIF_F_HW_ESP_TX_CSUM` through
+  `iface::set_hw_features` (`NETIF_F_GSO_ESP` is not: the stack makes no
+  ESP GSO). `NicControl::set_features` accepts toggles of those bits
+  only.
+- **Registers**: `SECTXCTRL` 0x8800, `SECTXSTAT` 0x8804, `SECTXBUFFAF`
+  0x8808, `SECTXMINIFG` 0x8810, `SECRXCTRL` 0x8D00, `SECRXSTAT` 0x8D04;
+  TX table `IPSTXIDX` 0x8900 / `IPSTXSALT` 0x8904 / `IPSTXKEY(0..4)`
+  0x8908; RX tables `IPSRXIDX` 0x8E00 / `IPSRXIPADDR(0..4)` 0x8E04 /
+  `IPSRXSPI` 0x8E14 / `IPSRXIPIDX` 0x8E18 / `IPSRXKEY(0..4)` 0x8E1C /
+  `IPSRXSALT` 0x8E2C / `IPSRXMOD` 0x8E30. A row is staged and latched
+  with `index << 3 | WRITE` (RX: plus the table selector, IP=1, SPI=2,
+  KEY=3, in bits 2:1). Byte orders follow Linux: key register `i` holds
+  key bytes `4(3-i)..` big-endian, the salt big-endian, the SPI and IP
+  words as little-endian loads of the wire bytes (IPv4 in word 3).
+- **`xfrmdev_ops`** (`state_add` / `state_delete`; no ESN, packet offload
+  or policy ops): ESP or AH, transport mode, crypto offload,
+  `rfc4106(gcm(aes))` with a 128-bit ICV and a 160-bit (or 128-bit,
+  salt 0) key; RX SAs refuse compression; TX SAs are refused while
+  SR-IOV VFs are active (VEB). A destination the management controller
+  filters (`MANC` / `MFVAL` / `MIPAF` / `BMCIP`) is refused. Handles are
+  the RX row, or the TX row + 1024. Deletion rewrites the row with
+  zeros; the last SA stops the engine. **Deviation:** a UDP-encapsulated
+  SA gets `EOPNOTSUPP` (software ESP) — Linux accepts it although the
+  engine only parses ESP straight after the IP header.
+- **TX** (`tx_plan`): a frame whose `TxMeta::xfrm` names a TX row gets a
+  context descriptor carrying the row (`fceof_saidx`), `IPSEC_TYPE_ESP |
+  L4T_TCP | IPV4 (IPv4 only) | ENCRYPT_EN` and the trailer length (ICV 16
+  + 2 + pad length, read 18 bytes before the end); with no checksum or
+  VLAN context, MACLEN is the L2 header. The data descriptor gets
+  `POPTS_IPSEC | CC`. A handle naming no TX row fails the post (Linux
+  drops the frame). ESP with TSO is refused.
+- **RX**: a descriptor with `SECP` and an ESP/AH packet type is matched
+  by SPI, destination and protocol against the PF's RX rows (VF rows
+  never match); the pump delivers the frame inside
+  `xfrm::device::netif_receive_xfrm` with `CRYPTO_SUCCESS`. An ICV
+  failure sets `IPSEC_AUTH_FAILED` (= `ERR_PE | ERR_OSE`), part of
+  `ADV_RXD_ERR_FRAME_ERR_MASK`: the frame is dropped, as in Linux.
+- **Reset**: `recover` and `resume` call `IpsecTables::restore`, which
+  rewrites every PF row and drops VF rows (`ixgbe_ipsec_restore`).
+  Detach removes the ops (deleting every SA while the device answers)
+  before `prepare_detach`.
+- **VF mailbox**: `vmdq::dispatch_vf_message_ipsec` /
+  `mailbox_pump_step_ipsec` serve `IXGBE_VF_IPSEC_ADD` / `_DEL` for a
+  trusted VF once `Ixgbe::set_vf_ipsec(true)` (Linux private flag
+  `vf-ipsec`, default off; `EACCES` otherwise). RX only (`EOPNOTSUPP` for
+  TX); word 1 of the reply is the handle or the negative errno; a VF
+  RESET drops the VF's SAs. **Deviations:** Linux v7.3-rc4 never sets
+  `xso.type` on the VF's state, so `ixgbe_ipsec_add_sa` refuses every VF
+  request with `EINVAL` — here the request is a crypto-offload one; and
+  the reply does not echo the key words back into mailbox memory.
+- Tests: `drivers/net/ixgbe/ipsec` (`ixgbe/tests/ipsec_tests.rs`) run the
+  engine, `xfrmdev_ops`, TX descriptors, RX write-back, restore and the
+  VF mailbox against the fixture bank's model of the SA tables, and end
+  with no key in the model.
+
 ## 14. Sequenced follow-ups (not silently dropped)
 
 Per the v0.1 exclusion list, still open after this stream:
