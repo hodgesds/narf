@@ -1766,10 +1766,13 @@ kernel_abi! {
 
     /// Queue a crypto API algorithm served by this module (Linux
     /// `crypto_register_alg`). `desc` is a `kabi_crypto::AlgDesc` of
-    /// `desc_len` bytes; the handle is written to `out_handle`. The
+    /// `desc_len` bytes for `version` 1 (hash, skcipher, AEAD), or a
+    /// `kabi_crypto::AlgDescV2` for `version` 2 (adds kpp, akcipher and
+    /// the fallback flag); the handle is written to `out_handle`. The
     /// self-test runs after this call returns; poll
-    /// `narf_crypto_alg_state`. `-EINVAL` for a bad descriptor or
-    /// callback, `-EEXIST` for a driver name already queued.
+    /// `narf_crypto_alg_state`. `-EINVAL` for an unknown version, a bad
+    /// descriptor or callback, `-EEXIST` for a driver name already
+    /// queued.
     ///
     /// # Safety
     /// `desc` must name `desc_len` readable bytes and `out_handle`
@@ -1779,17 +1782,26 @@ kernel_abi! {
     /// the algorithm is unregistered.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_register_alg(version: u32, desc: *const u8, desc_len: usize, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
-        if version != crate::kabi_crypto::VERSION
-            || desc.is_null()
-            || out_handle.is_null()
-            || desc_len != core::mem::size_of::<crate::kabi_crypto::AlgDesc>()
-        {
+        use crate::kabi_crypto::{AlgDesc, AlgDescV2, VERSION_1, VERSION_2};
+        if desc.is_null() || out_handle.is_null() {
             return -22;
         }
-        // SAFETY: non-null, `desc_len` bytes promised readable; the
-        // descriptor is plain data, read unaligned.
-        let d = unsafe { desc.cast::<crate::kabi_crypto::AlgDesc>().read_unaligned() };
-        match crate::kabi_crypto::register_alg(crate::symbols::current_execution_id().0, &d, callback, cookie) {
+        let owner = crate::symbols::current_execution_id().0;
+        let r = match version {
+            VERSION_1 if desc_len == core::mem::size_of::<AlgDesc>() => {
+                // SAFETY: non-null, `desc_len` bytes promised readable;
+                // the descriptor is plain data, read unaligned.
+                let d = unsafe { desc.cast::<AlgDesc>().read_unaligned() };
+                crate::kabi_crypto::register_alg(owner, &d, callback, cookie)
+            }
+            VERSION_2 if desc_len == core::mem::size_of::<AlgDescV2>() => {
+                // SAFETY: as above, for the version-2 layout.
+                let d = unsafe { desc.cast::<AlgDescV2>().read_unaligned() };
+                crate::kabi_crypto::register_alg_v2(owner, &d, callback, cookie)
+            }
+            _ => return -22,
+        };
+        match r {
             Ok(handle) => {
                 // SAFETY: non-null; the module promises writable storage.
                 unsafe { out_handle.write_unaligned(handle) };
@@ -1832,7 +1844,11 @@ kernel_abi! {
     /// (`kabi_crypto::RngCallback`), mapped until unregistered.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_hwrng_register(version: u32, name: *const u8, name_len: usize, quality: u32, callback: usize, cookie: u64) -> i32 {
-        if version != crate::kabi_crypto::VERSION || name.is_null() || name_len == 0 || name_len > 64 {
+        if !(crate::kabi_crypto::VERSION_1..=crate::kabi_crypto::VERSION).contains(&version)
+            || name.is_null()
+            || name_len == 0
+            || name_len > 64
+        {
             return -22;
         }
         // SAFETY: non-null; the module promises `name_len` readable bytes.

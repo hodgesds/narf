@@ -86,8 +86,13 @@ Crypto offload modules register algorithms and entropy sources
 through the exports in `kabi_crypto.rs` gated on `HwCrypto` with Write
 (`narf_crypto_register_alg`, `narf_crypto_alg_state`,
 `narf_crypto_unregister_alg`, `narf_hwrng_register`,
-`narf_hwrng_unregister`): a plain-data `AlgDesc` or a name and quality,
-plus one C-ABI callback each. The kernel never calls a module from
+`narf_hwrng_unregister`): a plain-data `AlgDesc` (ABI version 1: hash,
+skcipher, AEAD) or `AlgDescV2` (version 2: adds kpp, akcipher and the
+`FLAG_NEED_FALLBACK` fallback to the best CPU implementation) or a
+name and quality, plus one C-ABI callback each. Key-agreement inputs
+are validated on the kernel side before a module sees them, and every
+request buffer, which carries the key, is zeroized after the call.
+The kernel never calls a module from
 inside one of that module's own export calls, so a registered
 algorithm's self-test runs later from a kernel task, once the module
 is Live; the module polls `narf_crypto_alg_state` for the outcome.

@@ -489,10 +489,22 @@ handles supply fresh kernel entropy for ordinary callers.
   wait for one, then requests that may backlog are accepted with
   `-EBUSY` and the rest refused with `-ENOSPC`.
 - Loadable modules provide algorithms and hwrng sources through the
-  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`,
-  ABI version 1: hash, skcipher and AEAD kinds; synchronous callback).
-  The self-test of a module algorithm runs from a kernel task after
-  the module is Live.
+  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`;
+  synchronous callback). ABI version 1 (`AlgDesc`) covers hash,
+  skcipher and AEAD kinds. Version 2 (`AlgDescV2`, the same fields plus
+  `flags`) adds kpp (`OP_PUBLIC_KEY`, `OP_SHARED_SECRET`) and akcipher
+  (`OP_ENCRYPT` under the DER public key, `OP_DECRYPT` under the
+  private key) and `FLAG_NEED_FALLBACK`: a callback answering
+  `ENOTSUPP` (-524) has that request run on the best self-tested CPU
+  implementation of the same name (Linux `CRYPTO_ALG_NEED_FALLBACK`).
+  Version-1 modules keep working unchanged. A module kpp is accepted
+  only for `ecdh-nist-p256`, `ecdh-nist-p384` and `curve25519`; the
+  kernel checks the secret (`1 <= d < n`, non-zero) and the peer value
+  (on the curve) before the module sees them, and refuses an all-zero
+  X25519 result, as the generic implementations do. A module akcipher
+  declares its largest output (at most 1024 bytes); the API sees its
+  output size as key-dependent. The self-test of a module algorithm
+  runs from a kernel task after the module is Live.
 - A lookup by name resolves in this order: a registered algorithm or
   driver name; an `hmac(...)` instance; a generic implementation
   registered on demand (`generic::on_demand`, the analogue of Linux's
