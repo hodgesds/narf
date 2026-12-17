@@ -393,11 +393,20 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
     // exactly the operations up to `seq`.
     let (seq, live, base) = {
         let guard = vol.fs_batch().lock().await;
-        (
-            vol.stage_seq(),
-            vol.fs_tree_root().0,
-            guard.as_ref().and_then(|batch| batch.log_base(tree_id)),
-        )
+        let base = guard.as_ref().and_then(|batch| batch.log_base(tree_id));
+        // From this sample on, a log of this generation may name what the
+        // sampled tree names, so an extent an operation drops after it is
+        // pinned, not handed out again once the commit is published
+        // (`batch_stage_refs`). Marked here, under the lock the sample is
+        // taken under, and not when the log is written: the lock is let go
+        // in between, and an inode logged from this sample (one logged
+        // earlier and changed since is logged without its lock) may lose
+        // an extent meanwhile. A sample that ends up logging nothing pins
+        // what it did not need to until the commit is durable, no longer.
+        if let Some((gen, _)) = base {
+            vol.note_log_written(gen);
+        }
+        (vol.stage_seq(), vol.fs_tree_root().0, base)
     };
     let Some((gen, base)) = base else {
         return Ok(Logged::Commit);
@@ -576,10 +585,6 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
         batch.alloc = snapshot;
         return Ok(Logged::Commit);
     }
-    // From here a log of this generation names extents: one the batch
-    // drops is pinned, not reused (`batch_stage_refs`). Under the batch's
-    // lock, so no operation stages between the sample above and this.
-    vol.note_log_written(gen);
     for (addr, _) in &nodes {
         vol.pin_extent(gen, *addr, nodesize);
     }

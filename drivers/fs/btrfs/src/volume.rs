@@ -1473,8 +1473,8 @@ pub struct VolCore<B: BlockDevice> {
     /// The generation whose `fsync`s must commit instead of logging (Linux
     /// `fs_info->last_trans_log_full_commit`).
     log_full_commit: core::sync::atomic::AtomicU64,
-    /// The generation log trees were last written for: what a log names
-    /// stays unallocated until the commit that replaces the log.
+    /// The newest generation a log tree may have been derived from: what a
+    /// log names stays unallocated until the commit that replaces the log.
     log_gen: core::sync::atomic::AtomicU64,
     /// `notreelog`.
     notreelog: core::sync::atomic::AtomicBool,
@@ -3918,13 +3918,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .store(gen, core::sync::atomic::Ordering::Release);
     }
 
-    /// The generation log trees were last written for, 0 if never.
+    /// The newest generation a log tree may have been derived from, 0 if
+    /// none.
     pub(crate) fn log_gen(&self) -> u64 {
         self.log_gen.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// A log tree of generation `gen` is about to be written. Called with
-    /// the batch locked, as [`Self::log_gen`] is read.
+    /// A log tree of generation `gen` may be derived from the tree as it
+    /// stands. Called with the batch locked, as [`Self::log_gen`] is read
+    /// by every operation that drops an extent.
     pub(crate) fn note_log_written(&self, gen: u64) {
         self.log_gen
             .store(gen, core::sync::atomic::Ordering::Release);
@@ -4711,7 +4713,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 }
             }
             (Ok(Logged::Commit), _joined) => {}
-            (Err(_), _joined) => {}
+            // Any error while logging: the rest of this transaction's
+            // `fsync`s commit too (`btrfs_log_inode_parent` ends in
+            // `btrfs_set_log_full_commit` on error).
+            (Err(_), _joined) => {
+                if let Some(gen) = self.dirty_generation(tree, ino) {
+                    self.set_log_full_commit(gen);
+                }
+            }
         }
         match self.dirty_generation(tree, ino) {
             Some(gen) => self.commit_through(gen).await,
