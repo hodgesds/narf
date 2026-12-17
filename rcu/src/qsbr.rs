@@ -206,6 +206,42 @@ pub fn report_quiescent() {
     if cell.active_readers.load(Ordering::Acquire) != 0 {
         return;
     }
+    note_quiescent(cell);
+    drain_local_bucket(cell, false);
+}
+
+/// Record a quiescent state for the context a scheduler tick interrupted:
+/// Linux `rcu_sched_clock_irq(user)` → `rcu_flavor_sched_clock_irq(user)` →
+/// `rcu_qs()` (`kernel/rcu/tree.c`, `kernel/rcu/tree_plugin.h`). The caller
+/// has established that the interrupted context holds no RCU reference: the
+/// scheduler's tick hook calls this for a tick from user mode, outside a
+/// nested executor round (spec §3.7).
+///
+/// Interrupt context, interrupts masked. Like `rcu_qs()` it only records:
+/// no destructor runs and this CPU's deferred-drop list is not touched. That
+/// waits for the next [`report_quiescent`] or [`report_idle`] on this CPU, as
+/// Linux's callbacks wait for `RCU_SOFTIRQ`. The same two gates as the other
+/// reports apply:
+///
+/// - a live guard on this CPU refuses the report;
+/// - an idle CPU (the inactive sentinel) is already in an extended quiescent
+///   state and stays there. Rejoining the census is [`exit_idle`]'s and
+///   [`exit_idle_from_interrupt`]'s, with their ordering handshake.
+pub fn report_quiescent_from_tick() {
+    let cell = this_cpu();
+    if cell.active_readers.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if cell.last_quiescent.load(Ordering::Relaxed) == u64::MAX {
+        return;
+    }
+    note_quiescent(cell);
+}
+
+/// Publish a quiescent state for this CPU: adopt the current epoch and stamp
+/// the stall detector's clock. The caller has checked `active_readers`.
+#[inline]
+fn note_quiescent(cell: &CpuCell) {
     let now = GLOBAL_EPOCH.load(Ordering::Acquire);
     let prev = cell.last_quiescent.load(Ordering::Relaxed);
     // Either we're behind (`prev < now`, regular progress) or we started
@@ -217,7 +253,6 @@ pub fn report_quiescent() {
     }
     cell.last_quiescent_ns
         .store(narf_time::monotonic_ns(), Ordering::Release);
-    drain_local_bucket(cell, false);
 }
 
 /// Return a bitmask of active CPUs whose latest QSBR quiescent report is at
@@ -770,11 +805,12 @@ pub fn sync_expedited_until(deadline_ns: u64) -> bool {
 // boundary, instead of whenever the running task happens to yield. A
 // halted CPU in a non-idle wait is woken to re-check.
 //
-// LINUX-GAP: the handler does not report a quiescent state directly when
-// it interrupted user mode or idle, as `rcu_exp_handler` does: an idle CPU
-// is already out of the census, and in NARF user code can run inside a
-// nested executor round whose outer kernel frame may hold raw RCU
-// pointers (rcu/ §3.7), which an interrupt cannot see.
+// LINUX-GAP: the handler does not report a quiescent state itself when it
+// interrupted user mode or idle, as `rcu_exp_handler` does: an idle CPU is
+// already out of the census, and a CPU running user code reports at its next
+// scheduler tick taken in user mode ([`report_quiescent_from_tick`]) or its
+// next poll boundary, whichever comes first. The kick's handler is not told
+// which mode it interrupted.
 
 /// Installed by `narf-interrupts`: interrupt every CPU in the mask.
 static EXPEDITE_KICK: AtomicUsize = AtomicUsize::new(0);

@@ -533,21 +533,28 @@ static CURRENT_STACKFUL_TASK: PerCpuTaskPtr = PerCpuTaskPtr {
 };
 
 /// Per-CPU flag: the most recent `poll_to_yield` on this CPU returned
-/// `Poll::Pending` because the task was INVOLUNTARILY PREEMPTED (a LAPIC-timer
-/// tick via `try_preempt`), NOT because it cooperatively yielded at an `.await`
-/// boundary. Set at the tail of `poll_to_yield`; read-and-cleared by the
-/// executor via [`take_preempted_return`] before it announces a QSBR quiescent
-/// state.
+/// `Poll::Pending` because a tick INVOLUNTARILY PREEMPTED a kernel continuation
+/// (`try_preempt` at CPL0, `try_preempt_aarch64_irq` at EL1), NOT because the
+/// task cooperatively yielded at an `.await` boundary. Set at the tail of
+/// `poll_to_yield`; read-and-cleared by the executor via
+/// [`take_preempted_return`] before it announces a QSBR quiescent state.
 ///
 /// The distinction is a QSBR-correctness invariant: a cooperative `.await`
 /// yield is a genuine quiescent point (the task holds no RCU references across
-/// it — see rcu/ §3.7), but a preemption is an arbitrary-PC context switch. A
-/// preempted task's continuation — saved in `task.ctx` and re-polled later —
-/// may hold raw references (e.g. into RCU-deferred memory) that never went
-/// through `pin()`, so `report_quiescent`'s `active_readers` gate can't see
-/// them. Announcing quiescence there would let a grace period complete and free
-/// an object the suspended task still points at. The executor therefore
+/// it — see rcu/ §3.7), but preempting kernel code is an arbitrary-PC context
+/// switch. A preempted task's continuation — saved in `task.ctx` and re-polled
+/// later — may hold raw references (e.g. into RCU-deferred memory) that never
+/// went through `pin()`, so `report_quiescent`'s `active_readers` gate can't
+/// see them. Announcing quiescence there would let a grace period complete and
+/// free an object the suspended task still points at. The executor therefore
 /// suppresses `report_quiescent` on a preemption return.
+///
+/// A preemption taken from user mode leaves the flag clear. The task's kernel
+/// stack then holds only the trap frame and the preemption path, neither
+/// holding an RCU reference, so the switch is a quiescent state, as Linux's
+/// context switch out of user mode is (`__schedule` →
+/// `rcu_note_context_switch` → `rcu_qs`, `kernel/sched/core.c`,
+/// `kernel/rcu/tree_plugin.h`).
 struct PerCpuBool {
     inner: [CacheLineCell<AtomicBool>; narf_lib::percpu::MAX_CPUS],
 }
@@ -2127,6 +2134,11 @@ unsafe fn try_direct_handoff(
 /// Restore the root task's software identity/address-space view immediately
 /// before the direct target switches to either the root task or its executor
 /// continuation.
+///
+/// `preempted`: a tick is switching the target out with its kernel
+/// continuation suspended. The root's in-flight poll then returns as a
+/// preemption, which the executor does not count as a quiescent state (see
+/// [`PREEMPTED_RETURN`]). False for a preemption from user mode.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted: bool) {
     let direct_state = &DIRECT_HANDOFF[cpu];
@@ -3045,10 +3057,11 @@ pub struct KernelTask {
     /// while kernel-mode syscall continuations remain run-to-completion
     /// (`no_preempt = true`).
     user_preempt: AtomicBool,
-    /// Set true by the trap-handler hook when it rewrites the
-    /// frame.rip to preempt_yield_stub. Read by
-    /// `kernel_switch` resume path to choose `kernel_switch`-restore
-    /// vs IRET-restore.
+    /// Set by a tick that preempts this task's kernel continuation (CPL0 /
+    /// EL1), or moved here from a direct target that was. `poll_to_yield`
+    /// consumes it into [`PREEMPTED_RETURN`], which keeps the executor from
+    /// reporting a QSBR quiescent state for that return. A preemption from
+    /// user mode leaves it clear.
     preempted: AtomicBool,
     /// This task parked from an interrupt-gate continuation whose live IRQ
     /// mask must remain disabled until the exact trap resumes. The executor
@@ -3768,8 +3781,8 @@ impl KernelTask {
         }
         self.exec_ctx
             .store(core::ptr::null_mut(), Ordering::Release);
-        // Publish whether this return was an involuntary preemption so the
-        // executor can suppress its QSBR quiescent-state announcement (a
+        // Publish whether this return preempted a kernel continuation so the
+        // executor can suppress its QSBR quiescent-state announcement (that
         // preemption is not a quiescent point — the suspended continuation may
         // hold raw RCU references). `try_preempt` set `preempted` before
         // switching out; consume it here so a later cooperative yield of the
@@ -4416,6 +4429,37 @@ const fn cpl_zero(cs: u64) -> bool {
     (cs & 3) == 0
 }
 
+/// The scheduler tick interrupted user mode: this CPU is in a quiescent
+/// state. Linux `update_process_times(user_tick)` → `rcu_sched_clock_irq(user)`
+/// → `rcu_flavor_sched_clock_irq(user)` → `rcu_qs()` (`kernel/time/timer.c`,
+/// `kernel/rcu/tree.c`, `kernel/rcu/tree_plugin.h`).
+///
+/// Without it a CPU-bound thread alone on its CPU passes no quiescent point
+/// until it blocks: nothing preempts it, so its executor never reaches a poll
+/// boundary, and every grace period and deferred drop waits on that CPU.
+///
+/// Entering user mode leaves no kernel continuation of the task behind: an
+/// own-stack task enters at its stack top and every trap lands there. Below
+/// the interrupted context are the executor's poll and, after a direct
+/// handoff, a root parked at a voluntary switch; neither holds an RCU
+/// reference there, which is what the executor's own poll-boundary reports
+/// rely on. The tick's handlers have returned before the trap path calls
+/// this. A nested executor round is the exception: the frame that drives it is
+/// suspended mid-execution and may hold raw RCU pointers (rcu/ §3.7), so
+/// nothing on its CPU reports until the round ends. `poll_one_round` runs no
+/// user task inside one; this gate does not depend on that.
+///
+/// `narf_rcu` refuses the report while a read guard is live on this CPU and
+/// leaves an idle CPU idle. It records the state only: reclamation waits for
+/// the executor, as Linux's callbacks wait for `RCU_SOFTIRQ`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn report_user_tick_quiescent() {
+    if !crate::in_nested_round(this_cpu()) {
+        narf_rcu::report_quiescent_from_tick();
+    }
+}
+
 /// Decide whether a timer tick that cannot preempt a user task's kernel-mode
 /// continuation should leave a sticky reschedule request for syscall exit.
 /// `tick_required` carries the core slice/budget decision; `fair_sibling`
@@ -4609,7 +4653,10 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     crate::kick_idle_balance_from_tick();
     crate::cputime::load_tick();
     if !cpl_zero(frame.cs) {
-        return false; // trapped from user mode; not our path
+        // A tick from user mode is a quiescent state. Preempting the user
+        // context is `try_preempt_user`'s job, later in the same trap.
+        report_user_tick_quiescent();
+        return false;
     }
     if !preempt_enabled() {
         return false;
@@ -4721,7 +4768,9 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
         drop(waker_guard);
     }
 
-    // Mark for debug visibility (consumed by the smoke tests).
+    // Not a quiescent point: this switch suspends kernel code that may hold
+    // raw RCU references. `poll_to_yield` hands the flag to the executor
+    // (see `PREEMPTED_RETURN`).
     // SAFETY: Same live-`KernelTask` invariant as above.
     unsafe {
         (*task_ptr).preempted.store(true, Ordering::Release);
@@ -4844,11 +4893,16 @@ pub unsafe fn try_preempt_aarch64(frame: &Aarch64TrapFrame) -> bool {
 /// Same live-frame and completed-EOI requirements as `try_preempt_aarch64`.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> bool {
+    let from_user = (frame.spsr & 0xF) == 0;
     if tick {
         // See `try_preempt`: the tick-side idle-balance kick is independent
         // of whether this CPU can be preempted right now.
         crate::kick_idle_balance_from_tick();
         crate::cputime::load_tick();
+        // A tick from EL0 is a quiescent state.
+        if from_user {
+            report_user_tick_quiescent();
+        }
     }
     if !preempt_enabled() {
         return false;
@@ -4860,7 +4914,6 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     }
     // SAFETY: CURRENT names the task whose in-flight poll keeps its Box live.
     let task = unsafe { &*task_ptr };
-    let from_user = (frame.spsr & 0xF) == 0;
     let user_preempt = task.user_preempt.load(Ordering::Acquire);
     let no_preempt = task.no_preempt.load(Ordering::Acquire);
     if !aarch64_preempt_mode_allowed(
@@ -4919,7 +4972,13 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
             waker.wake_by_ref();
         }
     }
-    task.preempted.store(true, Ordering::Release);
+    // Switching out an EL1 continuation suspends kernel code that may hold raw
+    // RCU references: not a quiescent point (see `PREEMPTED_RETURN`). An EL0
+    // preemption suspends only the user context and is one.
+    let kernel_continuation = !from_user;
+    if kernel_continuation {
+        task.preempted.store(true, Ordering::Release);
+    }
     if from_user {
         user_fpu_save();
     }
@@ -4930,7 +4989,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     stamp_depart(task);
     if direct_handoff_active(cpu) {
         // SAFETY: exception entry masks interrupts and task_ptr is current.
-        unsafe { finish_direct_handoff(cpu, task_ptr, true) };
+        unsafe { finish_direct_handoff(cpu, task_ptr, kernel_continuation) };
     }
     // SAFETY: exec_ctx was published by the in-flight poll_to_yield call and
     // stays live until this trap continuation switches back into the task.
@@ -5060,12 +5119,10 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
         }
         drop(g);
     }
-    // This Pending return suspended an arbitrary continuation. The executor
-    // must not report a QSBR quiescent state for the slot.
-    // SAFETY: `task_ptr` names the live current task (same pointer used above).
-    unsafe {
-        (*task_ptr).preempted.store(true, Ordering::Release);
-    }
+    // `preempted` stays clear: this switch suspends the user context, and on
+    // this kernel stack only the trap frame and this trap path, which hold no
+    // RCU reference. The executor counts the return as a quiescent state, as
+    // Linux counts a context switch out of user mode (see `PREEMPTED_RETURN`).
     // Save the user FPU before another task clobbers XMM/x87, and clear CURRENT
     // so a tick during the switch-out window can't re-preempt us.
     user_fpu_save();
@@ -5077,7 +5134,7 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
     stamp_depart(unsafe { &*task_ptr });
     if direct_handoff_active(cpu) {
         // SAFETY: timer entry masks interrupts and task_ptr is current.
-        unsafe { finish_direct_handoff(cpu, task_ptr, true) };
+        unsafe { finish_direct_handoff(cpu, task_ptr, false) };
     }
     // SAFETY: `task_ctx_ptr` is the save slot, `exec_ctx` the live executor ctx.
     guard_switch_into("preempt_yield:exec_ctx", unsafe { &*exec_ctx });
@@ -7027,6 +7084,275 @@ pub mod tests {
         }
         TestResult::Pass
     }
+
+    // ── QSBR quiescent states at the scheduler tick ──────────────────
+    //
+    // Linux reports a quiescent state from the tick when it interrupted user
+    // mode (`rcu_sched_clock_irq(user)` → `rcu_qs()`) and at a context switch
+    // out of user mode (`rcu_note_context_switch` → `rcu_qs()`). A tick or a
+    // preemption that interrupted kernel code reports nothing here: NARF
+    // kernel code may hold raw RCU references outside any read guard. These
+    // smokes drive the tick hooks the trap path calls, with synthetic frames.
+
+    /// Deliver a synthetic scheduler tick to this CPU's tick hooks, in the
+    /// order the trap path calls them after EOI, with interrupts masked.
+    /// `user` selects the interrupted mode. Returns whether a hook switched
+    /// the current task out; it has been resumed by the time this returns.
+    ///
+    /// # Safety
+    /// When this CPU has a current stackful task the tick may preempt it, so
+    /// the call must then run inside that task's poll, on its own stack.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    unsafe fn synthetic_tick(user: bool) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut frame = zero_trap_frame();
+            frame.vector = current_preempt_vector();
+            frame.cs = if user { 0x1b } else { 0x08 };
+            narf_lib::sync::without_interrupts(|| {
+                // SAFETY: caller contract; `frame` lives on the caller's stack.
+                let from_kernel = unsafe { try_preempt(&mut frame) };
+                // `dispatch_trap` offers a user-mode tick to `try_preempt_user`
+                // after `try_preempt`; it gates itself on the own-stack model.
+                // SAFETY: as above.
+                let from_user = user && unsafe { try_preempt_user(&mut frame) };
+                from_kernel || from_user
+            })
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: every field is an integer or a byte array, for which
+            // all-zero bits are a valid value.
+            let mut frame: Aarch64TrapFrame = unsafe { core::mem::zeroed() };
+            // SPSR.M: EL0t for user mode, EL1h for the kernel.
+            frame.spsr = if user { 0 } else { 0x5 };
+            narf_lib::sync::without_interrupts(|| {
+                // SAFETY: caller contract; `frame` lives on the caller's stack.
+                unsafe { try_preempt_aarch64_irq(&frame, true) }
+            })
+        }
+    }
+
+    /// Report a quiescent state on this CPU, then retire an object so the
+    /// next grace period opens without it: the CPU now lags the global epoch.
+    /// Returns the epoch it reported.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn rcu_fall_behind(cpu: usize) -> u64 {
+        narf_rcu::report_quiescent();
+        let reported = narf_rcu::__test_last_quiescent(cpu);
+        {
+            let guard = narf_rcu::pin();
+            narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+        }
+        narf_rcu::advance_epoch_if_pending();
+        reported
+    }
+
+    /// A scheduler tick that interrupted user mode is a quiescent state, and
+    /// only records it: nothing is reclaimed in interrupt context. Without it
+    /// a CPU-bound thread alone on its CPU held every grace period open until
+    /// it blocked; the stall watchdog reported an RCU quiescent-state timeout
+    /// during a parallel build with every CPU at CPL3 and every ready queue
+    /// empty.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_user_tick_reports_quiescent() -> TestResult {
+        let cpu = this_cpu();
+        // No current task: the tick has nothing to preempt.
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let reported = rcu_fall_behind(cpu);
+        let waiting = narf_rcu::qsbr::deferred_len_this_cpu();
+        // SAFETY: no stackful task is current on this CPU, so no hook switches.
+        let switched = unsafe { synthetic_tick(true) };
+        let after = narf_rcu::__test_last_quiescent(cpu);
+        let left = narf_rcu::qsbr::deferred_len_this_cpu();
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if switched {
+            return TestResult::Fail("a tick with no current task switched");
+        }
+        if after == u64::MAX || after <= reported {
+            return TestResult::Fail("a tick from user mode reported no quiescent state");
+        }
+        if left < waiting {
+            return TestResult::Fail("a tick from user mode reclaimed in interrupt context");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!("scheduler/rcu_qs", smoke_rcu_user_tick_reports_quiescent);
+
+    /// A tick that interrupted kernel code is not a quiescent state: the
+    /// interrupted code may hold raw RCU references outside any read guard,
+    /// so Linux's `preempt_count() == HARDIRQ_OFFSET` case has no equivalent.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_kernel_tick_is_not_quiescent() -> TestResult {
+        let cpu = this_cpu();
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let reported = rcu_fall_behind(cpu);
+        // SAFETY: no stackful task is current on this CPU, so no hook switches.
+        let switched = unsafe { synthetic_tick(false) };
+        let after = narf_rcu::__test_last_quiescent(cpu);
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if switched {
+            return TestResult::Fail("a tick with no current task switched");
+        }
+        if after != reported {
+            return TestResult::Fail("a tick from kernel mode reported a quiescent state");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!("scheduler/rcu_qs", smoke_rcu_kernel_tick_is_not_quiescent);
+
+    /// A tick from user mode keeps the gates of every other report: none
+    /// while a read guard is live on this CPU, and none while a nested
+    /// executor round is suspended beneath the interrupted context, whose
+    /// driving frame may hold raw RCU pointers (rcu/ §3.7).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_user_tick_respects_quiescent_gates() -> TestResult {
+        static TICKED: AtomicBool = AtomicBool::new(false);
+        let cpu = this_cpu();
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+
+        let reported = rcu_fall_behind(cpu);
+        {
+            let _guard = narf_rcu::pin();
+            // SAFETY: no stackful task is current on this CPU, so no hook
+            // switches.
+            let _ = unsafe { synthetic_tick(true) };
+        }
+        let reader_reported = narf_rcu::__test_last_quiescent(cpu) != reported;
+
+        let reported = rcu_fall_behind(cpu);
+        crate::__reset_queues_for_test();
+        TICKED.store(false, Ordering::Release);
+        crate::spawn(async {
+            // SAFETY: an async task makes no stackful task current, so no
+            // hook switches.
+            let _ = unsafe { synthetic_tick(true) };
+            TICKED.store(true, Ordering::Release);
+        });
+        let _ = crate::poll_one_round_nested();
+        let nested_reported = narf_rcu::__test_last_quiescent(cpu) != reported;
+        let ticked = TICKED.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if reader_reported {
+            return TestResult::Fail("a tick from user mode reported past a live read guard");
+        }
+        if !ticked {
+            return TestResult::Fail("the nested round did not poll the ticking task");
+        }
+        if nested_reported {
+            return TestResult::Fail("a tick from user mode reported inside a nested round");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/rcu_qs",
+        smoke_rcu_user_tick_respects_quiescent_gates
+    );
+
+    /// A tick that preempts a task's kernel continuation is not a quiescent
+    /// state: `poll_to_yield` raises the flag that keeps the executor from
+    /// reporting one. A tick that preempts the task in user mode is one, as
+    /// Linux's context switch out of user mode is: the flag stays clear and
+    /// the executor reports at that boundary. Both preemptions are real: the
+    /// tick runs on the task's own stack inside its poll, switches to the
+    /// executor, and is resumed by it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_preemption_is_quiescent_only_from_user_mode() -> TestResult {
+        static USER: AtomicBool = AtomicBool::new(false);
+        static SWITCHED: AtomicBool = AtomicBool::new(false);
+
+        struct TakeTick;
+        impl Future for TakeTick {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                let user = USER.load(Ordering::Acquire);
+                let switched = narf_lib::sync::without_interrupts(|| {
+                    // An expired hard budget window makes the tick decide to
+                    // preempt (`tick_preemption_required`), whatever else is
+                    // queued. Set with interrupts masked so a real tick cannot
+                    // act on it first; the executor side clears it.
+                    crate::CURRENT_BUDGET_HARD_END[this_cpu()].store(1, Ordering::Release);
+                    // SAFETY: this task is the CPU's current stackful task,
+                    // inside its own poll on its own stack.
+                    unsafe { synthetic_tick(user) }
+                });
+                SWITCHED.store(switched, Ordering::Release);
+                Poll::Ready(())
+            }
+        }
+
+        // `Ok(flagged)`: whether the preempted return kept the executor from
+        // reporting a quiescent state.
+        fn preempt_once(user: bool) -> Result<bool, &'static str> {
+            USER.store(user, Ordering::Release);
+            SWITCHED.store(false, Ordering::Release);
+            let cpu = this_cpu();
+            let _ = take_preempted_return();
+            let mut task = KernelTask::new(TakeTick);
+            // The user-mode preemption path only switches tasks that opted in.
+            task.set_user_preempt(true);
+            let mut exec_ctx = KernelContext::default();
+            let waker = KernelTask::no_op_waker();
+            let hard_end = crate::CURRENT_BUDGET_HARD_END[cpu].load(Ordering::Acquire);
+            let own_stack = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+            // SAFETY: single-threaded kernel smoke; the task, its stack, the
+            // executor context and the waker stay live across both round
+            // trips, and nothing else polls the task.
+            let first = unsafe { task.poll_to_yield(&mut exec_ctx, &waker) };
+            crate::CURRENT_BUDGET_HARD_END[cpu].store(hard_end, Ordering::Release);
+            let flagged = take_preempted_return();
+            let second = if first == Poll::Pending {
+                // SAFETY: as above; resumes the switched-out continuation.
+                unsafe { task.poll_to_yield(&mut exec_ctx, &waker) }
+            } else {
+                first
+            };
+            USE_OWN_STACK.store(own_stack, Ordering::Release);
+            let _ = take_preempted_return();
+            if first != Poll::Pending || second != Poll::Ready(()) {
+                return Err("the preempted task did not round trip");
+            }
+            if !SWITCHED.load(Ordering::Acquire) {
+                return Err("the synthetic tick did not preempt the task");
+            }
+            Ok(flagged)
+        }
+
+        let cpu = this_cpu();
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let kernel = preempt_once(false);
+        let user = preempt_once(true);
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        match kernel {
+            Err(why) => return TestResult::Fail(why),
+            Ok(false) => {
+                return TestResult::Fail("a preempted kernel continuation counted as quiescent");
+            }
+            Ok(true) => {}
+        }
+        match user {
+            Err(why) => TestResult::Fail(why),
+            Ok(true) => TestResult::Fail("a preemption from user mode did not count as quiescent"),
+            Ok(false) => TestResult::Pass,
+        }
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/rcu_qs",
+        smoke_rcu_preemption_is_quiescent_only_from_user_mode
+    );
 
     /// A wake that a preemption absorbs must still re-poll the task.
     ///

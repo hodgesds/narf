@@ -9278,9 +9278,10 @@ pub fn poll_one_round() -> usize {
             slot.account.add_debit(pending);
         }
         // Announce a QSBR quiescent state — UNLESS the task returned Pending
-        // because it was involuntarily preempted (a preemption is an
-        // arbitrary-PC context switch, not a quiescent point; its suspended
-        // continuation may still hold raw RCU references). `take_preempted_return`
+        // because a tick preempted its kernel continuation (an arbitrary-PC
+        // context switch, not a quiescent point; the suspended continuation
+        // may still hold raw RCU references). A preemption from user mode is
+        // a quiescent point and does not set the flag. `take_preempted_return`
         // reads-and-clears the per-CPU flag `poll_to_yield` set at switch-back.
         // Nor inside a nested round (see `poll_one_round_nested`): the frame
         // that called the pump is not at a quiescent point. The preempted flag
@@ -10017,12 +10018,13 @@ pub fn run_until_empty() {
             // back to the executor and holds no RCU read-guards across
             // the poll boundary (per rcu/ §3.7, read-guards may not
             // span awaits). Every cooperative poll return is therefore
-            // a grace-period tick for this CPU — but a task that
-            // returned Pending because it was involuntarily PREEMPTED
-            // is NOT at a quiescent point (its suspended continuation,
-            // saved in task.ctx and re-polled later, may still hold raw
-            // RCU references that never went through pin()). Suppress
-            // the announcement on a preemption return.
+            // a grace-period tick for this CPU — but a task whose kernel
+            // continuation was involuntarily PREEMPTED is NOT at a
+            // quiescent point (that continuation, saved in task.ctx and
+            // re-polled later, may still hold raw RCU references that
+            // never went through pin()). Suppress the announcement on
+            // such a return. A preemption from user mode suspends no
+            // kernel continuation and is announced like a yield.
             if !stackful::take_preempted_return() {
                 narf_rcu::report_quiescent();
             }

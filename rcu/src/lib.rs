@@ -456,6 +456,15 @@ pub fn report_quiescent() {
     qsbr::report_quiescent();
 }
 
+/// Declare a quiescent state from a scheduler tick that interrupted user
+/// mode: Linux `rcu_sched_clock_irq(user)`. Interrupt context; records the
+/// state only and runs no reclamation (spec §3.7). See
+/// [`qsbr::report_quiescent_from_tick`].
+#[inline]
+pub fn report_quiescent_from_tick() {
+    qsbr::report_quiescent_from_tick();
+}
+
 /// QSBR read guards live on the current CPU; zero outside every read
 /// section. The scheduler checks it wherever a continuation is about to leave
 /// its CPU, because a guard that is unpinned on another CPU corrupts both
