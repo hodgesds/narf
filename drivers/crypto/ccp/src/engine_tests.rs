@@ -673,10 +673,8 @@ fn smoke_ccp_engine_trng_and_memcpy() -> TestResult {
     kt_assert_eq!(eng.trng_read(&mut buf), Ok(10));
     // Through the module ABI body.
     // SAFETY: `buf` is a live, writable 10-byte buffer.
-    kt_assert_eq!(
-        unsafe { algs::rng_callback(&eng, buf.as_mut_ptr(), buf.len()) },
-        10
-    );
+    let got = unsafe { algs::rng_callback(&eng, buf.as_mut_ptr(), buf.len()) };
+    kt_assert_eq!(got, 10);
     // SAFETY: a null buffer with a length is refused before any access.
     kt_assert!(unsafe { algs::rng_callback(&eng, core::ptr::null_mut(), 4) } < 0);
 
