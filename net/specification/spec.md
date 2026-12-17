@@ -2243,12 +2243,17 @@ encapsulations).
   inbound policy check reads. A forwarded IPv4 tunnel packet with DF
   that no longer fits gets ICMP fragmentation-needed.
 - **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
-  `userspace/src/socket/xfrm.rs`. `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY`
-  set per-socket policies (`sock::user_policy`); `IP_IPSEC_POLICY`/
-  `IPV6_IPSEC_POLICY` answer `-EOPNOTSUPP` as Linux does without
-  `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
-  `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
-  `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
+  `userspace/src/socket/xfrm.rs`. `sock::user_policy` is
+  `xfrm_user_policy`: the netlink key manager compiles
+  `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY` (an `xfrm_userpolicy_info` and
+  templates), then PF_KEY's `key::compile_policy` compiles
+  `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
+  `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
+  else the last error stands (so a malformed `IP_XFRM_POLICY` is
+  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
+  reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
+  counters.
 - **PF_KEY v2.** `net/src/key/` is `net/key/af_key.c` (RFC 2367 with
   the KAME `SADB_X_*` extensions) over the same SAD and SPD.
   `key::PfkeySock::create(ns, rcvbuf, sndbuf)` is a socket past

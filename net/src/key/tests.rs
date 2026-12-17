@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source (v7.3-rc4): net/key/af_key.c, net/xfrm/xfrm_algo.c, include/uapi/linux/pfkeyv2.h, include/uapi/linux/ipsec.h
+// Related Linux source (v7.3-rc4): net/key/af_key.c, net/xfrm/xfrm_algo.c, include/uapi/linux/pfkeyv2.h, include/uapi/linux/ipsec.h, net/xfrm/xfrm_state.c (xfrm_user_policy)
 // Linux kernel credits: see LICENSES.md.
 
 //! PF_KEY v2 kernel tests: message validation with Linux's errnos, SAs and
 //! policies through PF_KEY seen by `NETLINK_XFRM` and the other way round,
 //! `SADB_REGISTER`'s algorithm lists, `SADB_ACQUIRE` / `SADB_EXPIRE` /
-//! `SADB_X_NAT_T_NEW_MAPPING` from the xfrm core, and dumps under flow
-//! control.
+//! `SADB_X_NAT_T_NEW_MAPPING` from the xfrm core, dumps under flow
+//! control, and `IP_IPSEC_POLICY` socket policies applied to traffic.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -17,7 +17,11 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::algs::{self, AALGS, EALGS};
 use super::uapi::*;
 use super::*;
+use crate::xfrm::policy::{policy_check, SpEntry};
 use crate::xfrm::selector::flow4;
+use crate::xfrm::sock::{
+    SockBinding, XfrmSock, IPV6_IPSEC_POLICY, IP_IPSEC_POLICY, IP_XFRM_POLICY,
+};
 use crate::xfrm::state::{Found, KM_ACQ, KM_ERROR};
 use crate::xfrm::uapi::{
     rd_u16, rd_u32, rd_u64, UserTmpl, UserpolicyInfo, UsersaInfo, XfrmId, AF_INET, AF_INET6,
@@ -25,7 +29,7 @@ use crate::xfrm::uapi::{
     XFRMA_ALG_AUTH_TRUNC, XFRMA_ALG_CRYPT, XFRMA_TMPL, XFRMNLGRP_ACQUIRE, XFRMNLGRP_POLICY,
     XFRMNLGRP_SA, XFRM_MODE_TRANSPORT, XFRM_MODE_TUNNEL, XFRM_MSG_ACQUIRE, XFRM_MSG_DELPOLICY,
     XFRM_MSG_DELSA, XFRM_MSG_FLUSHPOLICY, XFRM_MSG_FLUSHSA, XFRM_MSG_GETSA, XFRM_MSG_NEWPOLICY,
-    XFRM_MSG_NEWSA, XFRM_POLICY_IN, XFRM_POLICY_OUT,
+    XFRM_MSG_NEWSA, XFRM_POLICY_IN, XFRM_POLICY_MAX, XFRM_POLICY_OUT,
 };
 
 const NS_BASE: u64 = 0x1f5e_c100_0000;
@@ -33,6 +37,7 @@ const A: [u8; 4] = [192, 0, 2, 1];
 const B: [u8; 4] = [192, 0, 2, 2];
 const O1: [u8; 4] = [198, 51, 100, 1];
 const O2: [u8; 4] = [198, 51, 100, 2];
+const A6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const B6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 /// AES-128-CBC and HMAC-SHA-256 keys (test patterns, not secrets).
 const EKEY: &[u8] = &[
@@ -1553,7 +1558,15 @@ fn smoke_pfkey_spd_round_trip() -> TestResult {
 }
 kernel_test_in!("net/ipsec", smoke_pfkey_spd_round_trip);
 
-// ── helpers ──────────────────────────────────────────────────────────
+// ── IP_IPSEC_POLICY ────────────────────────────────────────────────────
+
+struct TestSock(SockBinding);
+
+impl XfrmSock for TestSock {
+    fn xfrm_binding(&self) -> Option<SockBinding> {
+        Some(self.0)
+    }
+}
 
 /// An IPv4 UDP datagram `src:sport` → `dst:dport`.
 fn udp4(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
@@ -1571,3 +1584,268 @@ fn udp4(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
     crate::xfrm::input::fix_v4(&mut p[..20], total, IPPROTO_UDP);
     p
 }
+
+/// `setsockopt(IP_IPSEC_POLICY)` compiles a KAME policy into a socket
+/// policy: outbound traffic of the socket asks the registered key manager
+/// for an SA (and gets one through GETSPI + UPDATE), inbound plaintext is
+/// refused until it arrives through an SA. Malformed values fail as on
+/// Linux with both key managers.
+fn smoke_pfkey_ip_ipsec_policy() -> TestResult {
+    in_ns(8, |ns| {
+        let n = crate::xfrm::net(ns);
+        let km = sock(ns);
+        send(&km, &pfmsg(SADB_REGISTER, SADB_SATYPE_ESP, 1, &[])).map_err(|_| "REGISTER")?;
+        drain(&km);
+        let s: Arc<dyn XfrmSock> = Arc::new(TestSock(SockBinding {
+            net_ns_id: ns,
+            family: AF_INET,
+            proto: IPPROTO_UDP,
+            addr: xaddr(&A),
+            port: 1000,
+        }));
+        let w: Weak<dyn XfrmSock> = Arc::downgrade(&s);
+        let set =
+            |name: i32, v: &[u8]| crate::xfrm::sock::user_policy(&w, ns, AF_INET, name, Some(v));
+        let esp = ipsecreq(
+            IPPROTO_ESP,
+            IPSEC_MODE_TRANSPORT,
+            IPSEC_LEVEL_REQUIRE,
+            0,
+            None,
+        );
+        let out = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_OUTBOUND, 0, &[esp.clone()]);
+        // Errors.
+        check!(
+            set(IP_XFRM_POLICY, &out) == Err(EOPNOTSUPP),
+            "KAME value under IP_XFRM_POLICY"
+        );
+        check!(
+            set(IPV6_IPSEC_POLICY, &out) == Err(EOPNOTSUPP),
+            "IPV6 option on an IPv4 socket"
+        );
+        check!(
+            crate::xfrm::sock::user_policy(&w, ns, 1, IP_IPSEC_POLICY, Some(&out)) == Err(EINVAL),
+            "AF_UNIX socket"
+        );
+        check!(
+            set(IP_IPSEC_POLICY, &out[..8]) == Err(EINVAL),
+            "shorter than sadb_x_policy"
+        );
+        let fwd = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_FWD, 0, &[esp.clone()]);
+        check!(
+            set(IP_IPSEC_POLICY, &fwd) == Err(EINVAL),
+            "forward direction"
+        );
+        let mut bad = out.clone();
+        bad[4..6].copy_from_slice(&5u16.to_ne_bytes());
+        check!(
+            set(IP_IPSEC_POLICY, &bad) == Err(EINVAL),
+            "policy type past BYPASS"
+        );
+        let mut long = out.clone();
+        long[0..2].copy_from_slice(&9u16.to_ne_bytes());
+        check!(
+            set(IP_IPSEC_POLICY, &long) == Err(EINVAL),
+            "length past the value"
+        );
+        let seven: Vec<Vec<u8>> = (0..7).map(|_| esp.clone()).collect();
+        let deep = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_OUTBOUND, 0, &seven);
+        check!(set(IP_IPSEC_POLICY, &deep) == Err(ELOOP), "seven templates");
+        let mut ctx = out.clone();
+        ctx.extend_from_slice(&ext(SADB_X_EXT_SEC_CTX, &[1, 1, 200, 0]));
+        check!(
+            set(IP_IPSEC_POLICY, &ctx) == Err(EINVAL),
+            "malformed security context"
+        );
+        check!(
+            crate::xfrm::sock::socket_policies(ns).is_empty(),
+            "nothing installed"
+        );
+        // Outbound.
+        check!(set(IP_IPSEC_POLICY, &out) == Ok(()), "IP_IPSEC_POLICY out");
+        let sp = crate::xfrm::sock::socket_policies(ns);
+        check!(
+            sp.len() == 1 && sp[0].0 == XFRM_POLICY_OUT,
+            "socket policy out"
+        );
+        let pol = sp[0].1.clone();
+        check!(
+            pol.family == AF_INET && pol.tmpls.len() == 1 && pol.tmpls[0].id.proto == IPPROTO_ESP,
+            "compiled template"
+        );
+        check!(
+            (pol.index() & 7) as u8 == 3 + XFRM_POLICY_OUT,
+            "socket policy index"
+        );
+        let pkt = udp4(A, 1000, B, 2000);
+        check!(
+            matches!(
+                crate::xfrm::output::local_out(ns, &pkt, 1500),
+                crate::xfrm::output::Out::Consumed
+            ),
+            "plaintext held back"
+        );
+        let r = drain(&km);
+        let acq = r
+            .iter()
+            .find(|m| m[1] == SADB_ACQUIRE)
+            .ok_or("SADB_ACQUIRE")?;
+        let pe = find_ext(acq, SADB_X_EXT_POLICY).ok_or("POLICY")?;
+        check!(
+            rd_u32(pe, 8) == pol.index(),
+            "ACQUIRE names the socket policy"
+        );
+        check!(
+            find_ext(acq, SADB_EXT_PROPOSAL).is_some_and(|p| p.len() == 8),
+            "KAME template: empty proposal, as on Linux"
+        );
+        let seq = rd_u32(acq, 8);
+        let gs = pfmsg(
+            SADB_GETSPI,
+            SADB_SATYPE_ESP,
+            seq,
+            &[
+                addr4(SADB_EXT_ADDRESS_SRC, A, 0, 32, 0),
+                addr4(SADB_EXT_ADDRESS_DST, B, 0, 32, 0),
+                spirange_ext(0x6000, 0x6fff),
+            ],
+        );
+        send(&km, &gs).map_err(|_| "GETSPI")?;
+        let r = drain(&km);
+        let sa = find_ext(&r[0], SADB_EXT_SA).ok_or("GETSPI SA")?;
+        let spi = u32::from_be_bytes([sa[4], sa[5], sa[6], sa[7]]);
+        check!((0x6000..=0x6fff).contains(&spi), "SPI from the range");
+        send(
+            &km,
+            &esp_sa(SADB_UPDATE, seq, spi, A, B, IPSEC_MODE_TRANSPORT),
+        )
+        .map_err(|_| "UPDATE")?;
+        let r = drain(&km);
+        check!(
+            r.len() == 1 && r[0][1] == SADB_UPDATE && r[0][2] == 0,
+            "UPDATE completes the larval SA"
+        );
+        let fl = flow4(&pkt).ok_or("flow")?;
+        let found = n.state_find(&fl.daddr, &fl.saddr, &fl, &pol.tmpls[0], &pol, AF_INET, 0);
+        check!(
+            matches!(found, Found::Valid(ref x) if x.spi() == spi),
+            "the socket's traffic now has its SA"
+        );
+        // Inbound.
+        let inb = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_INBOUND, 0, &[esp]);
+        check!(set(IP_IPSEC_POLICY, &inb) == Ok(()), "IP_IPSEC_POLICY in");
+        let back = flow4(&udp4(B, 2000, A, 1000)).ok_or("inbound flow")?;
+        let sock_pol = crate::xfrm::sock::sock_policy(ns, XFRM_POLICY_IN, &back, 0);
+        check!(sock_pol.is_some(), "inbound socket policy applies");
+        check!(
+            policy_check(&n, XFRM_POLICY_IN, &back, &[], 0, sock_pol.clone(), 0).is_none(),
+            "plaintext refused"
+        );
+        send(
+            &km,
+            &esp_sa(SADB_ADD, 1, 0x6100, B, A, IPSEC_MODE_TRANSPORT),
+        )
+        .map_err(|_| "ADD in")?;
+        let x = n
+            .state_lookup(&xaddr(&A), 0x6100, IPPROTO_ESP, AF_INET, 0)
+            .ok_or("inbound SA")?;
+        check!(
+            policy_check(
+                &n,
+                XFRM_POLICY_IN,
+                &back,
+                &[SpEntry::of(&x)],
+                0,
+                sock_pol,
+                0
+            )
+            .is_some(),
+            "ESP-protected traffic accepted"
+        );
+        // DISCARD drops; a null value clears both directions.
+        let discard = policy_ext(IPSEC_POLICY_DISCARD, IPSEC_DIR_OUTBOUND, 0, &[]);
+        check!(set(IP_IPSEC_POLICY, &discard) == Ok(()), "discard policy");
+        let blocked = n.stat(crate::xfrm::Mib::OutPolBlock);
+        check!(
+            matches!(
+                crate::xfrm::output::local_out(ns, &pkt, 1500),
+                crate::xfrm::output::Out::Consumed
+            ) && n.stat(crate::xfrm::Mib::OutPolBlock) == blocked + 1,
+            "discard drops"
+        );
+        let unique = ipsecreq(
+            IPPROTO_ESP,
+            IPSEC_MODE_TRANSPORT,
+            IPSEC_LEVEL_UNIQUE,
+            0,
+            None,
+        );
+        let uq = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_OUTBOUND, 0, &[unique]);
+        check!(set(IP_IPSEC_POLICY, &uq) == Ok(()), "unique policy");
+        let sp = crate::xfrm::sock::socket_policies(ns);
+        check!(
+            sp.iter()
+                .any(|(d, p)| *d == XFRM_POLICY_OUT && p.tmpls[0].reqid > IPSEC_MANUAL_REQID_MAX),
+            "generated reqid"
+        );
+        // SPDDUMP lists socket policies with directions 4 and 5.
+        drain(&km);
+        send(&km, &pfmsg(SADB_X_SPDDUMP, 0, 1, &[])).map_err(|_| "SPDDUMP")?;
+        let d = drain(&km);
+        let dirs: Vec<u8> = d
+            .iter()
+            .filter_map(|m| find_ext(m, SADB_X_EXT_POLICY).map(|p| p[6]))
+            .collect();
+        check!(
+            dirs.contains(&(XFRM_POLICY_MAX + XFRM_POLICY_IN + 1))
+                && dirs.contains(&(XFRM_POLICY_MAX + XFRM_POLICY_OUT + 1)),
+            "socket policies dumped"
+        );
+        check!(
+            crate::xfrm::sock::user_policy(&w, ns, AF_INET, IP_IPSEC_POLICY, None) == Ok(()),
+            "clear"
+        );
+        check!(crate::xfrm::sock::socket_policies(ns).is_empty(), "cleared");
+        // IPv6 sockets take IPV6_IPSEC_POLICY.
+        let s6: Arc<dyn XfrmSock> = Arc::new(TestSock(SockBinding {
+            net_ns_id: ns,
+            family: AF_INET6,
+            proto: IPPROTO_UDP,
+            addr: A6,
+            port: 1000,
+        }));
+        let w6: Weak<dyn XfrmSock> = Arc::downgrade(&s6);
+        let out6 = policy_ext(
+            IPSEC_POLICY_IPSEC,
+            IPSEC_DIR_OUTBOUND,
+            0,
+            &[ipsecreq(
+                IPPROTO_ESP,
+                IPSEC_MODE_TRANSPORT,
+                IPSEC_LEVEL_REQUIRE,
+                0,
+                None,
+            )],
+        );
+        check!(
+            crate::xfrm::sock::user_policy(&w6, ns, AF_INET6, IP_IPSEC_POLICY, Some(&out6))
+                == Err(EOPNOTSUPP),
+            "IPv4 option on an IPv6 socket"
+        );
+        check!(
+            crate::xfrm::sock::user_policy(&w6, ns, AF_INET6, IPV6_IPSEC_POLICY, Some(&out6))
+                == Ok(()),
+            "IPV6_IPSEC_POLICY"
+        );
+        check!(
+            crate::xfrm::sock::socket_policies(ns)
+                .iter()
+                .any(|(_, p)| p.family == AF_INET6),
+            "IPv6 socket policy"
+        );
+        crate::xfrm::sock::user_policy(&w6, ns, AF_INET6, IPV6_IPSEC_POLICY, None)
+            .map_err(|_| "clear v6")?;
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_pfkey_ip_ipsec_policy);
