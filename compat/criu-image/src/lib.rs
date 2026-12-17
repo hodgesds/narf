@@ -37,10 +37,12 @@
 extern crate alloc;
 
 pub mod executor;
+pub mod mapped_files;
 pub mod mm_core;
 pub mod pagemap;
 pub mod restore;
 pub mod restorer;
+pub mod sockets;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -838,6 +840,8 @@ pub const IPPROTO_TCP: u32 = 6;
 pub const TCP_ESTABLISHED: u32 = 1;
 /// Linux `TCP_LISTEN`.
 pub const TCP_LISTEN: u32 = 10;
+/// Linux `TCP_CLOSE` (unconnected).
+pub const TCP_CLOSE: u32 = 7;
 
 /// Decode the head fields of one `inet_sk_entry` payload. Remaining known
 /// fields are wire-validated and dropped; unknown fields refuse.
@@ -915,9 +919,10 @@ pub enum FdDisposition {
 ///   support is not scoped (standing skip).
 /// - `BPFMAP`: BPF is a standing skip; refuse by name.
 /// - `INETSK` connected TCP (`proto == IPPROTO_TCP` and state neither
-///   LISTEN nor a not-yet-connected state with no peer port): refuse
-///   until a TCP-repair seam exists (lean 5). Listening TCP and UDP are
-///   restorable in the socket slice.
+///   LISTEN nor CLOSE with no peer): refuse until a TCP-repair seam
+///   exists (lean 5). Listening TCP and UDP are restorable in the
+///   socket slice ([`crate::sockets`]). An INETSK fd with no resolved
+///   inet head refuses: it cannot be identified, let alone recreated.
 /// - `UND`: undefined type in a real image is corrupt; refuse.
 pub fn classify_fd(
     entry: &FdinfoEntry,
@@ -935,9 +940,19 @@ pub fn classify_fd(
         }),
         FdType::BpfMap => refuse(String::from("BPF map fd (BPFMAP)")),
         FdType::Und => refuse(String::from("fd with undefined type (UND)")),
+        // No resolved inet head: the socket cannot be identified,
+        // let alone recreated — refuse, never approximate (#4262).
         FdType::InetSk => match inet {
+            None => refuse(String::from(
+                "inet socket with no inet_sk_entry in the image set",
+            )),
+            // Connected TCP refuse-by-name v1 stands: any state
+            // other than LISTEN, or CLOSE with no peer, is a live
+            // connection whatever the recorded ports claim.
             Some(head)
-                if head.proto == IPPROTO_TCP && head.state != TCP_LISTEN && head.dst_port != 0 =>
+                if head.proto == IPPROTO_TCP
+                    && head.state != TCP_LISTEN
+                    && !(head.state == TCP_CLOSE && head.dst_port == 0) =>
             {
                 refuse(alloc::format!(
                     "connected TCP socket (state {}, {} -> {}); no TCP-repair seam yet",
@@ -946,7 +961,7 @@ pub fn classify_fd(
                     head.dst_port
                 ))
             }
-            _ => FdDisposition::Restorable,
+            Some(_) => FdDisposition::Restorable,
         },
         _ => FdDisposition::Restorable,
     }
