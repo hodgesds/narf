@@ -6248,12 +6248,11 @@ mod narf_versions_tests {
         // (incl. the LED trigger-attribute, uvcvideo, fs/input/
         // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
         // fixed-event, fs-geometry, LED multicolor and DT/clock/
-        // PWM/serial leaf-framework exports) plus this PR's
-        // narf_led_fw_* firmware-LED exports and narf_led_activity. The
-        // hash folds the
-        // whole `kernel_abi!` table, so any export add/remove/
-        // signature change moves it — update this in the same PR as
-        // the KABI change.
+        // PWM/serial leaf-framework exports, and #4057's
+        // narf_led_fw_* firmware-LED exports and narf_led_activity.
+        // The hash folds the whole `kernel_abi!` table, so any export
+        // add/remove/signature change moves it — update this in the
+        // same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
             0xed99_45f1
