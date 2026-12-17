@@ -708,13 +708,13 @@ fn smoke_pfkey_handler_errnos() -> TestResult {
             Some((O1, O2)),
         );
         check!(
-            e(pol(2, 2, &[use_tunnel.clone()]))? == EINVAL as u8,
+            e(pol(2, 2, core::slice::from_ref(&use_tunnel)))? == EINVAL as u8,
             "optional outbound tunnel"
         );
         check!(e(pol(2, 1, &[use_tunnel]))? == 0, "optional inbound tunnel");
         let seven: Vec<Vec<u8>> = (0..7).map(|_| esp_t.clone()).collect();
         check!(e(pol(2, 2, &seven))? == ELOOP as u8, "seven templates");
-        check!(e(pol(2, 2, &[esp_t.clone()]))? == 0, "SPDADD");
+        check!(e(pol(2, 2, core::slice::from_ref(&esp_t)))? == 0, "SPDADD");
         check!(e(pol(2, 2, &[esp_t]))? == EEXIST as u8, "SPDADD twice");
         let get = |ty: u8, id: u32| pfmsg(ty, 0, 1, &[policy_ext(0, 0, id, &[])]);
         check!(
@@ -1369,7 +1369,7 @@ fn smoke_pfkey_spd_round_trip() -> TestResult {
                 ],
             )
         };
-        send(&sk, &add(SADB_X_SPDADD, 7, &[tunnel.clone()])).map_err(|_| "SPDADD")?;
+        send(&sk, &add(SADB_X_SPDADD, 7, core::slice::from_ref(&tunnel))).map_err(|_| "SPDADD")?;
         let r = drain(&sk);
         check!(
             r.len() == 1 && r[0][1] == SADB_X_SPDADD && rd_u32(&r[0], 8) == 21,
@@ -1442,7 +1442,7 @@ fn smoke_pfkey_spd_round_trip() -> TestResult {
             "DST"
         );
         check!(
-            errno_of(&sk, &add(SADB_X_SPDADD, 7, &[tunnel.clone()]))? == EEXIST as u8,
+            errno_of(&sk, &add(SADB_X_SPDADD, 7, core::slice::from_ref(&tunnel)))? == EEXIST as u8,
             "SPDADD of the same selector"
         );
         drain(&other);
@@ -1613,7 +1613,12 @@ fn smoke_pfkey_ip_ipsec_policy() -> TestResult {
             0,
             None,
         );
-        let out = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_OUTBOUND, 0, &[esp.clone()]);
+        let out = policy_ext(
+            IPSEC_POLICY_IPSEC,
+            IPSEC_DIR_OUTBOUND,
+            0,
+            core::slice::from_ref(&esp),
+        );
         // Errors.
         check!(
             set(IP_XFRM_POLICY, &out) == Err(EOPNOTSUPP),
@@ -1631,7 +1636,12 @@ fn smoke_pfkey_ip_ipsec_policy() -> TestResult {
             set(IP_IPSEC_POLICY, &out[..8]) == Err(EINVAL),
             "shorter than sadb_x_policy"
         );
-        let fwd = policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_FWD, 0, &[esp.clone()]);
+        let fwd = policy_ext(
+            IPSEC_POLICY_IPSEC,
+            IPSEC_DIR_FWD,
+            0,
+            core::slice::from_ref(&esp),
+        );
         check!(
             set(IP_IPSEC_POLICY, &fwd) == Err(EINVAL),
             "forward direction"
