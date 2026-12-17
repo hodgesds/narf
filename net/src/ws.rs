@@ -14,6 +14,13 @@
 //!   <https://datatracker.ietf.org/doc/html/rfc6455>
 //!
 //! No GPL Linux source consulted.
+
+//! Validation (#4123): both directions reject fragmented control
+//! frames, reserved opcodes, RSV bits (no extension is negotiated
+//! anywhere in-tree), non-minimal length encodings, 1-byte Close
+//! payloads and reserved Close status codes. Masking direction and
+//! a payload cap are opt-in per call ([`Role`],
+//! [`Frame::decode_capped`]); there is still no streaming encoder.
 //!
 //! ## Frame layout (RFC 6455 §5.2)
 //!
@@ -44,6 +51,79 @@ pub enum WsError {
     BadLength,
     /// Control frame > 125 bytes (RFC 6455 §5.5).
     ControlFrameTooLong,
+    /// Control frame with FIN clear (RFC 6455 §5.5: control frames
+    /// MUST NOT be fragmented).
+    FragmentedControl,
+    /// Opcode 0x3..=0x7 or 0xB..=0xF (RFC 6455 §5.2, reserved).
+    ReservedOpcode,
+    /// RSV1/RSV2/RSV3 set with no extension negotiated (§5.2).
+    ReservedBits,
+    /// Length sent in a longer form than it needs (§5.2: the
+    /// minimal number of bytes MUST be used).
+    NonMinimalLength,
+    /// Close payload of exactly 1 byte (§5.5.1: empty, or a 2-byte
+    /// status code plus an optional reason).
+    BadClosePayload,
+    /// Close status code that must not appear on the wire (§7.4:
+    /// below 1000, 1004/1005/1006/1015, 1016..=2999, 5000+).
+    ReservedStatusCode,
+    /// Masking direction wrong for the endpoint's role (§5.1:
+    /// client frames are masked, server frames are not).
+    BadMasking,
+    /// Payload over the caller's cap ([`Frame::decode_capped`]).
+    TooBig,
+}
+
+/// Which end of the connection this codec instance is, for the
+/// masking-direction rule (RFC 6455 §5.1). Plain
+/// [`Frame::decode`]/[`Frame::encode`] are role-agnostic and leave
+/// masking to the caller; [`Frame::decode_as`]/[`Frame::encode_as`]
+/// enforce it here.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Role {
+    Client,
+    Server,
+}
+
+/// Is `opcode` one RFC 6455 §5.2 defines?
+fn opcode_known(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
+    )
+}
+
+/// Is `status` a Close code that may appear on the wire (§7.4)?
+fn status_on_wire(status: u16) -> bool {
+    matches!(status, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
+/// The validation both directions share, on the header fields and
+/// the (unmasked) payload. `payload` is only inspected for Close.
+fn validate(fin: bool, rsv: bool, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
+    if !opcode_known(opcode) {
+        return Err(WsError::ReservedOpcode);
+    }
+    if rsv {
+        return Err(WsError::ReservedBits);
+    }
+    if (opcode & 0x08) != 0 {
+        if !fin {
+            return Err(WsError::FragmentedControl);
+        }
+        if payload.len() > 125 {
+            return Err(WsError::ControlFrameTooLong);
+        }
+    }
+    if opcode == OP_CLOSE {
+        if payload.len() == 1 {
+            return Err(WsError::BadClosePayload);
+        }
+        if payload.len() >= 2 && !status_on_wire(u16::from_be_bytes([payload[0], payload[1]])) {
+            return Err(WsError::ReservedStatusCode);
+        }
+    }
+    Ok(())
 }
 
 // ── Opcodes (RFC 6455 §5.2) ────────────────────────────────────────
@@ -99,9 +179,12 @@ impl Frame {
     /// Encode this frame to wire bytes (with masking applied if `mask`
     /// is Some).
     pub fn encode(&self) -> Result<Vec<u8>, WsError> {
-        if self.is_control() && self.payload.len() > 125 {
-            return Err(WsError::ControlFrameTooLong);
-        }
+        validate(
+            self.fin,
+            self.rsv1 || self.rsv2 || self.rsv3,
+            self.opcode,
+            &self.payload,
+        )?;
         let mut out = Vec::with_capacity(2 + self.payload.len() + 12);
         let mut byte0 = self.opcode & 0x0F;
         if self.fin {
@@ -141,9 +224,48 @@ impl Frame {
         Ok(out)
     }
 
+    /// [`Self::encode`] with the §5.1 masking direction enforced
+    /// for `role`: a client frame must carry a mask, a server
+    /// frame must not.
+    pub fn encode_as(&self, role: Role) -> Result<Vec<u8>, WsError> {
+        if self.mask.is_some() != (role == Role::Client) {
+            return Err(WsError::BadMasking);
+        }
+        self.encode()
+    }
+
     /// Decode one frame from the start of `buf`. Returns the frame
     /// (with masking unwound) and the byte count consumed.
+    /// Role-agnostic: masking direction is the caller's to check
+    /// (or use [`Self::decode_as`]).
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), WsError> {
+        Self::decode_inner(buf, None, usize::MAX)
+    }
+
+    /// [`Self::decode`] with §5.1 enforced: a server rejects an
+    /// unmasked client frame, a client rejects a masked server
+    /// frame.
+    pub fn decode_as(buf: &[u8], role: Role) -> Result<(Self, usize), WsError> {
+        Self::decode_inner(buf, Some(role), usize::MAX)
+    }
+
+    /// [`Self::decode_as`] plus a payload cap, checked from the
+    /// header before the payload is copied, so a peer cannot make
+    /// the caller buffer an unbounded frame to survive a partial
+    /// `send`/`EAGAIN` cycle. Streaming encode stays a remainder.
+    pub fn decode_capped(
+        buf: &[u8],
+        role: Role,
+        max_payload: usize,
+    ) -> Result<(Self, usize), WsError> {
+        Self::decode_inner(buf, Some(role), max_payload)
+    }
+
+    fn decode_inner(
+        buf: &[u8],
+        role: Option<Role>,
+        max_payload: usize,
+    ) -> Result<(Self, usize), WsError> {
         if buf.len() < 2 {
             return Err(WsError::Short);
         }
@@ -155,6 +277,13 @@ impl Frame {
         let rsv3 = (byte0 & 0x10) != 0;
         let opcode = byte0 & 0x0F;
         let masked = (byte1 & MASK_BIT) != 0;
+        if let Some(role) = role {
+            // §5.1: frames from a client are masked, from a server
+            // are not; the peer is the other role.
+            if masked != (role == Role::Server) {
+                return Err(WsError::BadMasking);
+            }
+        }
         let len_field = byte1 & 0x7F;
         let mut p = 2;
         let length: usize = match len_field {
@@ -164,6 +293,9 @@ impl Frame {
                     return Err(WsError::Short);
                 }
                 let n = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+                if n <= 125 {
+                    return Err(WsError::NonMinimalLength);
+                }
                 p += 2;
                 n
             }
@@ -184,11 +316,17 @@ impl Frame {
                 if n & (1 << 63) != 0 {
                     return Err(WsError::BadLength);
                 }
+                if n <= 0xFFFF {
+                    return Err(WsError::NonMinimalLength);
+                }
                 p += 8;
                 n as usize
             }
             _ => unreachable!(),
         };
+        if length > max_payload {
+            return Err(WsError::TooBig);
+        }
         let mask = if masked {
             if buf.len() < p + 4 {
                 return Err(WsError::Short);
@@ -216,9 +354,7 @@ impl Frame {
                 *b ^= key[i & 3];
             }
         }
-        if (opcode & 0x08) != 0 && length > 125 {
-            return Err(WsError::ControlFrameTooLong);
-        }
+        validate(fin, rsv1 || rsv2 || rsv3, opcode, &payload)?;
         Ok((
             Self {
                 fin,

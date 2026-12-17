@@ -2771,6 +2771,51 @@ fn smoke_cov_ws_rejects_truncated_lengths() -> TestResult {
     if Frame::decode(&huge) != Err(WsError::Short) {
         return TestResult::Fail("WebSocket near-2^63 length was not Short");
     }
+    // RFC 6455 validation (#4123), one case per rule.
+    use crate::ws::{ping_frame, Role};
+    let cases: &[(&[u8], WsError)] = &[
+        // Fragmented Ping (FIN clear, control opcode).
+        (&[0x09, 0], WsError::FragmentedControl),
+        // Reserved data opcode 0x3 and reserved control opcode 0xB.
+        (&[0x83, 0], WsError::ReservedOpcode),
+        (&[0x8B, 0], WsError::ReservedOpcode),
+        // RSV1 set, no extension negotiated.
+        (&[0xC1, 0], WsError::ReservedBits),
+        // Length 5 in the 16-bit and 64-bit forms.
+        (
+            &[0x81, 126, 0, 5, b'h', b'e', b'l', b'l', b'o'],
+            WsError::NonMinimalLength,
+        ),
+        (
+            &[
+                0x81, 127, 0, 0, 0, 0, 0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o',
+            ],
+            WsError::NonMinimalLength,
+        ),
+        // Close with a 1-byte payload; Close with status 1005
+        // (reserved, must not appear on the wire).
+        (&[0x88, 1, 0x03], WsError::BadClosePayload),
+        (&[0x88, 2, 0x03, 0xED], WsError::ReservedStatusCode),
+    ];
+    for (wire, want) in cases {
+        if Frame::decode(wire) != Err(*want) {
+            return TestResult::Fail("WebSocket RFC 6455 validation case accepted");
+        }
+    }
+    // Encode refuses the same shapes a hand-built Frame can carry.
+    let mut frag = ping_frame(vec![]);
+    frag.fin = false;
+    if frag.encode() != Err(WsError::FragmentedControl) {
+        return TestResult::Fail("fragmented Ping encoded");
+    }
+    // Masking direction and the payload cap, per role.
+    if Frame::decode_as(&[0x81, 0], Role::Server) != Err(WsError::BadMasking)
+        || Frame::decode_as(&[0x81, 0x80, 1, 2, 3, 4], Role::Client) != Err(WsError::BadMasking)
+        || Frame::decode_capped(&[0x81, 5, b'h', b'e', b'l', b'l', b'o'], Role::Client, 4)
+            != Err(WsError::TooBig)
+    {
+        return TestResult::Fail("WebSocket masking/cap rule not enforced");
+    }
     TestResult::Pass
 }
 kernel_test_in!("net/coverage/ws", smoke_cov_ws_rejects_truncated_lengths);
