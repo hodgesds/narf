@@ -12,7 +12,7 @@
 # in the raw text so a new selection surface cannot silently
 # default its way in or out.
 #
-# Groups with no selection surface yet (gpu, usb, bluetooth, fs,
+# Groups with no selection surface yet (gpu, usb, fs,
 # sound, ...) have no keys to express and are always built in, as
 # in configs/all.toml. The resolved feature set is therefore
 # exactly the plain `cargo narf build` set, with an empty module
@@ -60,6 +60,12 @@ intel_npu = "y"
 [drivers.platform]
 system76_kbd = "y"
 thinkpad_led = "y"
+bcm2835_aux_clk = "y"
+bcm2835_i2s = "y"
+bcm2835_pwm = "y"
+
+[drivers.serial]
+bcm2835_aux_uart = "y"
 
 [drivers.wireless]
 ath9k = "y"
@@ -70,3 +76,7 @@ iwlwifi = "y"
 mt76 = "y"
 rtl = "y"
 rtw = "y"
+
+[drivers.bluetooth]
+btintel_pcie = "y"
+btusb = "y"
