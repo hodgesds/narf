@@ -470,13 +470,16 @@ fn parse_props(
     })
 }
 
-static BOUND: IrqSafeSpinLock<
-    Vec<(
-        DtUart,
-        Arc<MiniUart<Mmio>>,
-        Option<narf_interrupts::bcm2835_aux_intc::ChildLine>,
-    )>,
-> = IrqSafeSpinLock::new(Vec::new());
+/// One bound mini-UART: its DT node, the port, and
+/// the AUX demux child line retaining IRQ delivery
+/// (`None` when RX polls).
+type BoundMiniUart = (
+    DtUart,
+    Arc<MiniUart<Mmio>>,
+    Option<narf_interrupts::bcm2835_aux_intc::ChildLine>,
+);
+
+static BOUND: IrqSafeSpinLock<Vec<BoundMiniUart>> = IrqSafeSpinLock::new(Vec::new());
 
 /// AUX child 0 handler: drain the FIFO into the ring.
 /// `None` when the FIFO was empty (spurious or a
