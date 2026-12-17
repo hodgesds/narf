@@ -199,10 +199,10 @@ pub use posix_acl::{
 };
 pub use sysfs::{
     class_device_register, class_device_unregister, class_register, get_or_create_child, get_root,
-    install_net_snapshot_hook, kobject_add_attr, kobject_add_bin_attr, kobject_add_uevent_attr,
-    kobject_add_writable_attr, kobject_emit_uevent, sync_net_iface, sysfs_root,
-    unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject, NetDuplex, NetIfaceInfo,
-    NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
+    install_net_snapshot_hook, install_sriov_hook, kobject_add_attr, kobject_add_bin_attr,
+    kobject_add_uevent_attr, kobject_add_writable_attr, kobject_emit_uevent, sync_net_iface,
+    sysfs_root, unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject, NetDuplex,
+    NetIfaceInfo, NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
 };
 #[cfg(target_arch = "x86_64")]
 pub use sysfs::{install_perf_rdpmc_hooks, PerfRdpmcHooks};

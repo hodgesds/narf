@@ -1461,6 +1461,19 @@ pub fn hwtstamp_set(name: &str, c: HwTstampConfig) -> Result<HwTstampConfig> {
     }
     with_control(name, |d| d.hwtstamp_set(c))
 }
+/// Linux `sriov_numvfs` read for netdev `name`: VFs currently
+/// enabled on its PF (the sysfs attr's show, via the filesystem
+/// hook — filesystem must not depend on this crate).
+pub fn sriov_num_vfs(name: &str) -> Result<u16> {
+    with_control(name, |d| d.sriov_num_vfs())
+}
+
+/// Linux `sriov_numvfs` write for netdev `name`: enable `num_vfs`
+/// VFs, or disable SR-IOV with 0 (`.sriov_configure`).
+pub fn set_sriov_num_vfs(name: &str, num_vfs: u16) -> Result<()> {
+    with_control(name, |d| d.set_sriov_num_vfs(num_vfs))
+}
+
 /// SIOCGHWTSTAMP: the driver's `hwtstamp_get`.
 pub fn hwtstamp_get(name: &str) -> Result<HwTstampConfig> {
     with_control(name, |d| d.hwtstamp_get())

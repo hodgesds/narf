@@ -409,6 +409,40 @@ pub fn install_net_snapshot_hook(f: NetSnapshotFn) {
     NET_SNAPSHOT_HOOK.store(f as usize, Ordering::Release);
 }
 
+/// SR-IOV admin hook: `(segment, bus, device, function, set)` —
+/// `set: None` reads the PF netdev's enabled VF count, `Some(n)`
+/// enables `n` VFs (0 disables). `None` back means no netdev is
+/// bound to that function (the sysfs show then falls back to the
+/// capability's NumVFs, the store answers EOPNOTSUPP); `Some(Err)`
+/// is the driver's errno. Installed by frame, which resolves the
+/// function to its netdev — this crate keeps no `narf-net` dep,
+/// the `install_net_snapshot_hook` shape.
+pub type SriovFn = fn(u16, u8, u8, u8, Option<u16>) -> Option<Result<u16, i32>>;
+
+static SRIOV_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the SR-IOV admin hook. Called by frame at boot.
+pub fn install_sriov_hook(f: SriovFn) {
+    SRIOV_HOOK.store(f as usize, Ordering::Release);
+}
+
+pub(crate) fn sriov_hook(
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+    set: Option<u16>,
+) -> Option<Result<u16, i32>> {
+    let ptr = SRIOV_HOOK.load(Ordering::Acquire);
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: ptr was stored via SRIOV_HOOK, which only accepts
+    // function pointers matching the SriovFn signature.
+    let f: SriovFn = unsafe { core::mem::transmute(ptr) };
+    f(segment, bus, device, function, set)
+}
+
 fn net_snapshots() -> Vec<NetIfaceInfo> {
     let ptr = NET_SNAPSHOT_HOOK.load(Ordering::Acquire);
     if ptr == 0 {
