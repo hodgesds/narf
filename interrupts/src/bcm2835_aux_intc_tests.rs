@@ -51,20 +51,20 @@ fn smoke_bcm2835_aux_intc_xlate_and_pending() -> TestResult {
         return TestResult::Fail("aux xlate mismatch");
     }
     // Idle status reports nothing.
-    let (_pending, n) = pending_hwirqs(0);
+    let (_hwirqs, n) = pending_hwirqs(0);
     if n != 0 {
         return TestResult::Fail("idle AUX_IRQ reported pending");
     }
     // All three children, in child order; unknown bits
     // above bit 2 are ignored.
-    let (pending, n) = pending_hwirqs(0b111 | (1 << 31));
-    if pending[..n] != [IRQ_UART, IRQ_SPI1, IRQ_SPI2] {
+    let (hwirqs, n) = pending_hwirqs(0b111 | (1 << 31));
+    if hwirqs[..n] != [IRQ_UART, IRQ_SPI1, IRQ_SPI2] {
         return TestResult::Fail("AUX_IRQ pending decode mismatch");
     }
     // SPI2 alone, read through the register model.
     let mut fake = Fake { status: 1 << 2 };
-    let (pending, n) = pending(&mut fake);
-    if pending[..n] != [IRQ_SPI2] {
+    let (hwirqs, n) = pending(&mut fake);
+    if hwirqs[..n] != [IRQ_SPI2] {
         return TestResult::Fail("AUX_IRQ register decode mismatch");
     }
     TestResult::Pass
