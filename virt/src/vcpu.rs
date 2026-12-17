@@ -210,6 +210,13 @@ pub enum VcpuThreadState {
     RunningGuest,
     BlockedHlt,
     ExitedToUserspace,
+    /// `KVM_MP_STATE_STOPPED`: the VMM stopped this vCPU
+    /// (suspend). Unlike `BlockedHlt`, interrupt injection
+    /// and forced exit do not wake it — only an explicit
+    /// `KVM_SET_MP_STATE(RUNNABLE)` resumes it, and that
+    /// transition marks the VM clock guest-stopped so the
+    /// pvclock page warns the guest time may have jumped.
+    Stopped,
 }
 
 /// General-purpose registers in `kvm_regs` wire order
@@ -1260,6 +1267,15 @@ impl Vcpu {
             self.thread_state = VcpuThreadState::ExitedToUserspace;
             return Ok(ExitReason::Intr);
         }
+        if self.thread_state == VcpuThreadState::Stopped {
+            // Stopped by the VMM: never enter the guest, and
+            // pending interrupts do not change that (they
+            // deliver after an explicit resume). Report HLT
+            // like the halted path; the bridge sleeps rather
+            // than spinning here.
+            self.marshal_exit(&Exit::Hlt);
+            return Ok(ExitReason::Hlt);
+        }
         if self.thread_state == VcpuThreadState::BlockedHlt && self.pending.is_empty() {
             // Still halted with nothing to wake for: report HLT
             // again; the bridge sleeps on the wait queue rather
@@ -1622,6 +1638,27 @@ mod tests {
         assert_eq!(vcpu.xcrs.xcr0(), Some(1));
         assert_eq!(vcpu.debugregs.dr6, 0xffff_0ff0);
         assert_eq!(vcpu.debugregs.dr7, 0x400);
+    }
+
+    #[test]
+    fn stopped_vcpu_is_not_woken_by_inject_or_forced_exit() {
+        let mut vcpu = Vcpu::new(0);
+        vcpu.thread_state = VcpuThreadState::Stopped;
+        // Injection queues but does not resume a stopped vCPU.
+        assert!(!vcpu.inject(PendingIrq::Vector(0x41)));
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Stopped);
+        vcpu.request_forced_exit();
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Stopped);
+        // KVM_RUN never enters the guest while stopped, even
+        // with a pending interrupt: HLT exit, state kept.
+        vcpu.forced_exit = false;
+        let memslots = MemslotRegistry::new();
+        let mut backend = NoBackend;
+        assert_eq!(
+            vcpu.run_once(&mut backend, &memslots, 0),
+            Ok(ExitReason::Hlt)
+        );
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Stopped);
     }
 
     #[test]
