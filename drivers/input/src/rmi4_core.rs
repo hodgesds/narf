@@ -45,7 +45,7 @@ use narf_input::evdev::key::{BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_R
 use crate::rmi4_platform::RmiDevicePlatformData;
 use narf_input::{
     evdev::{dispatch_pointer_to_node, key, DeviceNode, MtContactUpdate, MtEvdevState},
-    mt::{MT_TOOL_FINGER, TRKID_MAX},
+    mt::{MT_TOOL_FINGER, MT_TOOL_PALM, MT_TOOL_PEN, TRKID_MAX},
     push_global, InputEvent, PointerButtons, PointerEvent, TouchEvent, TouchState,
 };
 
@@ -530,6 +530,26 @@ impl F12Object {
             self.object_type,
             f12_object::FINGER | f12_object::GLOVED_FINGER | f12_object::UNCLASSIFIED
         )
+    }
+
+    /// Linux `ABS_MT_TOOL_TYPE` for this object, or `None` when
+    /// the object is not tracked as a slot at all (cover, hand
+    /// edge, narrow/small debris). Linux
+    /// `rmi_f12_process_objects` (`rmi_f12.c:205`) slots palm
+    /// and stylus objects with their tool types so userspace
+    /// (libinput) sees the palm and can suppress it, instead of
+    /// the contact vanishing (issue #2772). Eraser rides the
+    /// pen tool type: there is no `MT_TOOL_ERASER` in
+    /// `input-event-codes.h`.
+    pub fn tool_type(&self) -> Option<i32> {
+        match self.object_type {
+            f12_object::FINGER | f12_object::GLOVED_FINGER | f12_object::UNCLASSIFIED => {
+                Some(MT_TOOL_FINGER)
+            }
+            f12_object::PALM => Some(MT_TOOL_PALM),
+            f12_object::STYLUS | f12_object::STYLUS_2 | f12_object::ERASER => Some(MT_TOOL_PEN),
+            _ => None,
+        }
     }
 }
 
@@ -2557,6 +2577,10 @@ pub struct Rmi4Contact {
     /// the sensor reports contact widths (F$11/F$12, Linux
     /// `rmi_2d_sensor_abs_process`), `None` when it does not.
     pub touch_major: Option<i32>,
+    /// `ABS_MT_TOOL_TYPE` (`MT_TOOL_FINGER`/`PEN`/`PALM`) when
+    /// the sensor classifies the object (F$12); `None` defaults
+    /// to finger in the pump (F$11/Elan carry no classification).
+    pub tool_type: Option<i32>,
 }
 
 /// Axis ranges the shared pump normalises contacts against.
@@ -2705,7 +2729,7 @@ impl Rmi4PumpState {
                     pressure: Some(c.pressure),
                     touch_major: c.touch_major,
                     distance: None,
-                    tool_type: Some(MT_TOOL_FINGER),
+                    tool_type: Some(c.tool_type.unwrap_or(MT_TOOL_FINGER)),
                 });
                 self.slots[i] = true;
                 self.last_pos[i] = (c.x, c.y);

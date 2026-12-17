@@ -6925,6 +6925,7 @@ mod i2c_hid_touch_smokes {
                     y: f.y as i32,
                     pressure: f.pressure as i32,
                     touch_major: Some(f.w_x.max(f.w_y) as i32),
+                    tool_type: None,
                 })
                 .collect();
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
@@ -10460,6 +10461,7 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         y,
         pressure: 10,
         touch_major: None,
+        tool_type: None,
     };
     let absent = Rmi4Contact {
         present: false,
@@ -10467,6 +10469,7 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        tool_type: None,
     };
     let no_pointer = |what: &'static str| -> Option<TestResult> {
         if pop_pointer().is_some() {
@@ -10593,6 +10596,7 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        tool_type: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10685,6 +10689,7 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        tool_type: None,
     });
     if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
         return TestResult::Fail("12-contact frame must push 12 TouchEvents");
@@ -10717,6 +10722,86 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_twelve_contacts);
+
+/// Issue #2772: F$12 palm/stylus objects are slotted with
+/// `MT_TOOL_PALM`/`MT_TOOL_PEN` (Linux `rmi_f12_process_objects`)
+/// instead of being dropped; cover/debris stay untracked.
+fn smoke_rmi4_f12_palm_stylus_tool_types() -> TestResult {
+    use crate::rmi4_core::{f12_object, F12Object, Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        evdev::{EventType, ROUTER},
+        init_global_ring, mt, AxisInfo,
+    };
+    let obj = |t: u8| F12Object {
+        object_type: t,
+        present: true,
+        ..Default::default()
+    };
+    if obj(f12_object::PALM).tool_type() != Some(mt::MT_TOOL_PALM)
+        || obj(f12_object::STYLUS).tool_type() != Some(mt::MT_TOOL_PEN)
+        || obj(f12_object::STYLUS_2).tool_type() != Some(mt::MT_TOOL_PEN)
+        || obj(f12_object::ERASER).tool_type() != Some(mt::MT_TOOL_PEN)
+        || obj(f12_object::FINGER).tool_type() != Some(mt::MT_TOOL_FINGER)
+        || obj(f12_object::COVER).tool_type().is_some()
+        || obj(f12_object::SMALL_OBJECT).tool_type().is_some()
+    {
+        return TestResult::Fail("F12 object -> MT_TOOL mapping wrong");
+    }
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut caps = narf_input::evdev::DeviceCaps::new();
+    caps.add_abs_info(
+        abs::ABS_MT_TOOL_TYPE,
+        AxisInfo {
+            min: 0,
+            max: mt::MT_TOOL_MAX,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut pump = Rmi4PumpState::new();
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contact = |x: i32, tool: i32| Rmi4Contact {
+        present: true,
+        x,
+        y: 200,
+        pressure: 10,
+        touch_major: None,
+        tool_type: Some(tool),
+    };
+    pump.pump_contacts(
+        Some(&node),
+        &[
+            contact(100, mt::MT_TOOL_PALM),
+            contact(400, mt::MT_TOOL_PEN),
+        ],
+        Some((false, false, false)),
+        bounds,
+    );
+    let mut palm = false;
+    let mut pen = false;
+    while let Some(ev) = reader.poll_event() {
+        if ev.type_ == EventType::Abs && ev.code == abs::ABS_MT_TOOL_TYPE {
+            palm |= ev.value == mt::MT_TOOL_PALM;
+            pen |= ev.value == mt::MT_TOOL_PEN;
+        }
+    }
+    ROUTER.unregister_device(id);
+    if !palm || !pen {
+        return TestResult::Fail("palm/pen slots must report their TOOL_TYPE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f12_palm_stylus_tool_types);
 
 /// Issue #2849: tracking ids are monotonic per new contact
 /// (Linux `input_mt_new_trkid`), never the slot index — a
@@ -10764,6 +10849,7 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         y,
         pressure: 10,
         touch_major: None,
+        tool_type: None,
     };
     let absent = Rmi4Contact {
         present: false,
@@ -10771,6 +10857,7 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        tool_type: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10920,6 +11007,7 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        tool_type: None,
     };
     let absent = Rmi4Contact {
         present: false,
@@ -10927,6 +11015,7 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        tool_type: None,
     };
     let down_id = |pump: &mut Rmi4PumpState| -> Option<i32> {
         pump.pump_contacts(None, &[contact], Some((false, false, false)), bounds);

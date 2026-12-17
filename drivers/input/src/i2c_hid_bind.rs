@@ -2009,6 +2009,7 @@ async fn pump_task_inner(
                         y: f.y as i32,
                         pressure: f.pressure as i32,
                         touch_major: Some(f.w_x.max(f.w_y) as i32),
+                        tool_type: None,
                     })
                     .collect();
                 // Delivery gate (issue #2824, G39):
@@ -2585,11 +2586,12 @@ pub(crate) async fn pump_rmi_attn(
                     .map(|o| {
                         let (x, y) = probe.align_contact(o.x as i32, o.y as i32);
                         Rmi4Contact {
-                            present: o.present && o.is_touching_finger(),
+                            present: o.present && o.tool_type().is_some(),
                             x,
                             y,
                             pressure: o.z as i32,
                             touch_major: Some(o.w_x.max(o.w_y) as i32),
+                            tool_type: o.tool_type(),
                         }
                     })
                     .collect();
@@ -2665,6 +2667,7 @@ pub(crate) async fn pump_rmi_attn(
                             y,
                             pressure: f.z as i32,
                             touch_major: Some(f.w_x.max(f.w_y) as i32),
+                            tool_type: None,
                         }
                     })
                     .collect();
