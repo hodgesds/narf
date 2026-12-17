@@ -85,8 +85,14 @@ exists to avoid competing with firmware for the same controller.
   `initiate_{pr,dr,vconn}_swap` for the source engine,
   `initiate_sink_{pr,dr,vconn}_swap` for the sink engine. A completed
   PR_Swap flips the port-level state (`AttachedSrc` ↔ `AttachedSnk`)
-  and the contract is renegotiated from scratch; data role and VConn
-  supply carry across the swap. Sink swap answers are policy-gated by
+  and the contract is renegotiated from scratch; data role, VConn
+  supply, and the negotiated PD revision carry across the swap. The
+  source engine negotiates that revision from the sink's Request
+  header (`SourcePort::negotiated_rev`, Rev 1.0 refused), stamps it
+  on every later header, and in `SRC_READY` answers Get_Revision
+  (RMDO) and Get_Source_Cap (caps re-send), accepts
+  Alert/Battery_Status, and answers any other control message with
+  Not_Supported at Rev 3.0 / Reject below it (Linux tcpm's rule). Sink swap answers are policy-gated by
   the `SinkPolicy` accept flags, wired into the sink engine at
   `TcpmPort` construction (default: reject all).
 - `cable_discovery::CableDiscoveryPort` drives SOP' / SOP'' cable discovery

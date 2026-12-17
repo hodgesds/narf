@@ -222,9 +222,12 @@ pub const HDA_INTEL_ICE_LAKE_LP_DEVICE: u16 = 0x34C8;
 /// Jasper Lake HD Audio (`PCI_DEVICE_ID_INTEL_HDA_JSL`).
 pub const HDA_INTEL_JASPER_LAKE_DEVICE: u16 = 0x4DC8;
 
-/// Comet Lake HD Audio — variant A.
+/// Kabylake HD Audio (`PCI_DEVICE_ID_INTEL_HDA_KBL`). The
+/// constant name predates the correction; the id is KBL, not
+/// Comet Lake (CML is 02c8/06c8/a3f0 above).
 pub const HDA_INTEL_COMET_LAKE_DEVICE: u16 = 0xA171;
-/// Comet Lake HD Audio — variant B.
+/// Tiger Lake-H HD Audio (`PCI_DEVICE_ID_INTEL_HDA_TGL_H`), a
+/// SOF platform (`crate::sof`), not Comet Lake.
 pub const HDA_INTEL_COMET_LAKE_DEVICE_B: u16 = 0x43C8;
 
 /// Tiger Lake PCH-LP HD Audio — variant A.

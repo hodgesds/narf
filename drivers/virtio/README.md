@@ -32,6 +32,7 @@ working.
 | `vsock_pci`    | 19 (`0x1053`)    | rx + tx + event queues, `VsockHdr` builders, `send` / `recv` / `drain_events` + MSI-X. |
 | `iommu_pci`    | 23 (`0x1057`)    | requestq + eventq, attach / detach / map / unmap with §5.16.6 tail-status decode + MSI-X. |
 | `fs_pci`       | 26 (`0x105A`)    | hiprio + request[0] queues, FUSE-on-virtio submit + `fuse_init` / `fuse_lookup` / `fuse_read` helpers + MSI-X. |
+| `i2c_pci`      | 34 (`0x1062`)    | requestq, combined transfers with FAIL_NEXT, zero-length probe, registered with the I2C core + MSI-X. |
 | `snd_pci`      | 25 (`0x1059`)    | controlq + eventq + tx + rx queues, `set_params` / `prepare` / `start` + `play_buffer` / `play_buffer_phys` PCM submit. |
 
 ## Shared infra

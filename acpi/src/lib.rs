@@ -4211,10 +4211,14 @@ fn parse_pcct_body(body: &[u8]) -> u32 {
     let mut tables = PCCT_DATA.lock();
     *tables = PcctTables::EMPTY;
     if body.len() < SDT_HEADER_SIZE + 12 {
+        *PCC_SUBSPACES.lock() = [None; MAX_PCC_SUBSPACES];
         return 0;
     }
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
+    let mut subspaces = PCC_SUBSPACES.lock();
+    *subspaces = [None; MAX_PCC_SUBSPACES];
+    let mut subspace_id = 0usize;
     while cur + 2 <= body.len() {
         let kind = body[cur];
         let len = body[cur + 1] as usize;
@@ -4222,6 +4226,13 @@ fn parse_pcct_body(body: &[u8]) -> u32 {
             break;
         }
         let entry = &body[cur..cur + len];
+        // Subspace IDs are the entries' positions in the table, whatever
+        // their type (ACPI 6.5 §14.1.2).
+        let id = subspace_id;
+        subspace_id += 1;
+        if id < MAX_PCC_SUBSPACES {
+            subspaces[id] = decode_pcc_subspace(entry);
+        }
 
         if matches!(kind, 0..=2) && entry.len() >= 62 {
             // Generic PCCT channel layout (offsets within entry):
@@ -4315,6 +4326,149 @@ pub fn copy_pcct_channels(out: &mut [PcctChannel]) -> usize {
     let n = t.n_chans.min(out.len());
     out[..n].copy_from_slice(&t.chans[..n]);
     n
+}
+
+/// Subspace IDs kept by [`pcc_subspace`].
+pub const MAX_PCC_SUBSPACES: usize = 32;
+
+/// A Generic Address Structure in a PCC subspace (ACPI 6.5 §5.2.3.2).
+/// `address == 0` means the register is absent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PccGas {
+    pub space_id: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    pub access_size: u8,
+    pub address: u64,
+}
+
+impl PccGas {
+    fn decode(b: &[u8]) -> Self {
+        Self {
+            space_id: b[0],
+            bit_width: b[1],
+            bit_offset: b[2],
+            access_size: b[3],
+            address: le_u64(&b[4..12]),
+        }
+    }
+
+    pub fn is_present(&self) -> bool {
+        self.address != 0
+    }
+}
+
+/// A register with the masks the PCC protocol applies to it (Linux
+/// `struct pcc_chan_reg`): a write keeps `preserve` bits of the old
+/// value and sets `set`; `status` selects the bits a check reads.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PccReg {
+    pub gas: PccGas,
+    pub preserve: u64,
+    pub set: u64,
+    pub status: u64,
+}
+
+/// One PCCT subspace of any type 0..=4 (ACPI 6.5 §14.1.3 to §14.1.7,
+/// Linux `pcc_parse_subspace_*`). Registers a type does not have stay
+/// absent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PccSubspace {
+    pub kind: u8,
+    pub shmem_base: u64,
+    pub shmem_length: u64,
+    pub doorbell: PccReg,
+    /// Nominal latency, microseconds.
+    pub latency_us: u32,
+    pub min_turnaround_us: u32,
+    pub platform_interrupt: u32,
+    pub platform_ack: PccReg,
+    pub cmd_complete: PccReg,
+    pub cmd_update: PccReg,
+    pub error_status: PccReg,
+}
+
+fn le_u64(b: &[u8]) -> u64 {
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&b[..8]);
+    u64::from_le_bytes(v)
+}
+
+fn le_u32(b: &[u8]) -> u32 {
+    let mut v = [0u8; 4];
+    v.copy_from_slice(&b[..4]);
+    u32::from_le_bytes(v)
+}
+
+fn decode_pcc_subspace(e: &[u8]) -> Option<PccSubspace> {
+    let kind = e[0];
+    let reg = |gas: usize, preserve: usize, set: usize| PccReg {
+        gas: PccGas::decode(&e[gas..gas + 12]),
+        preserve: le_u64(&e[preserve..]),
+        set: le_u64(&e[set..]),
+        status: 0,
+    };
+    match kind {
+        0..=2 => {
+            let need = if kind == 2 { 90 } else { 62 };
+            if e.len() < need {
+                return None;
+            }
+            let mut s = PccSubspace {
+                kind,
+                shmem_base: le_u64(&e[8..]),
+                shmem_length: le_u64(&e[16..]),
+                doorbell: reg(24, 36, 44),
+                latency_us: le_u32(&e[52..]),
+                min_turnaround_us: u32::from(u16::from_le_bytes([e[60], e[61]])),
+                ..PccSubspace::default()
+            };
+            if kind != 0 {
+                s.platform_interrupt = le_u32(&e[2..]);
+            }
+            if kind == 2 {
+                s.platform_ack = reg(62, 74, 82);
+            }
+            Some(s)
+        }
+        3 | 4 => {
+            if e.len() < 164 {
+                return None;
+            }
+            Some(PccSubspace {
+                kind,
+                platform_interrupt: le_u32(&e[2..]),
+                shmem_base: le_u64(&e[8..]),
+                shmem_length: u64::from(le_u32(&e[16..])),
+                doorbell: reg(20, 32, 40),
+                latency_us: le_u32(&e[48..]),
+                min_turnaround_us: le_u32(&e[56..]),
+                platform_ack: reg(60, 72, 80),
+                cmd_complete: PccReg {
+                    gas: PccGas::decode(&e[96..108]),
+                    status: le_u64(&e[108..]),
+                    ..PccReg::default()
+                },
+                cmd_update: reg(116, 128, 136),
+                error_status: PccReg {
+                    gas: PccGas::decode(&e[144..156]),
+                    status: le_u64(&e[156..]),
+                    // Linux clears the error bits it reports.
+                    preserve: !le_u64(&e[156..]),
+                    set: 0,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+static PCC_SUBSPACES: IrqSafeSpinLock<[Option<PccSubspace>; MAX_PCC_SUBSPACES]> =
+    IrqSafeSpinLock::new([None; MAX_PCC_SUBSPACES]);
+
+/// The PCCT subspace with this ID, once `parse_pcct` has run.
+pub fn pcc_subspace(id: u8) -> Option<PccSubspace> {
+    PCC_SUBSPACES.lock().get(usize::from(id)).copied().flatten()
 }
 
 #[doc(hidden)]
@@ -7507,13 +7661,22 @@ pub fn __test_parse_ras2_body(body: &[u8]) -> u32 {
 
 pub const MAX_NHLT_ENDPOINTS: usize = 16;
 
+/// One NHLT endpoint header (Linux `struct nhlt_endpoint`,
+/// `include/sound/intel-nhlt.h`). The specific-config blob after
+/// the 19-byte header (format configs, DMIC geometry) is not
+/// retained yet; DSP selection (#869) reads link/device type and
+/// virtual bus id, topology building will need the blob.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct NhltEndpoint {
     pub link_type: u8,
     pub instance_id: u8,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub revision_id: u16,
+    pub subsystem_id: u32,
+    pub device_type: u8,
     pub direction: u8,
+    pub virtual_bus_id: u8,
 }
 
 struct NhltTables {
@@ -7528,7 +7691,11 @@ impl NhltTables {
             instance_id: 0,
             vendor_id: 0,
             device_id: 0,
+            revision_id: 0,
+            subsystem_id: 0,
+            device_type: 0,
             direction: 0,
+            virtual_bus_id: 0,
         }; MAX_NHLT_ENDPOINTS],
         n_eps: 0,
     };
@@ -7571,7 +7738,11 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
         let instance_id = entry[5];
         let vendor_id = u16::from_le_bytes([entry[6], entry[7]]);
         let device_id = u16::from_le_bytes([entry[8], entry[9]]);
+        let revision_id = u16::from_le_bytes([entry[10], entry[11]]);
+        let subsystem_id = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+        let device_type = entry[16];
         let direction = entry[17];
+        let virtual_bus_id = entry[18];
         if tables.n_eps < MAX_NHLT_ENDPOINTS {
             let i = tables.n_eps;
             tables.eps[i] = NhltEndpoint {
@@ -7579,7 +7750,11 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
                 instance_id,
                 vendor_id,
                 device_id,
+                revision_id,
+                subsystem_id,
+                device_type,
                 direction,
+                virtual_bus_id,
             };
             tables.n_eps = i + 1;
             count += 1;

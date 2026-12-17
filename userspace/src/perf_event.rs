@@ -6707,6 +6707,36 @@ impl FileOps for PerfEventFile {
     }
 }
 
+/// `CAP_PERFMON` (`include/uapi/linux/capability.h`), split out of
+/// `CAP_SYS_ADMIN` in Linux 5.8 so perf tooling need not hold total
+/// authority; `perfmon_capable()` accepts either.
+const CAP_PERFMON: u32 = 38;
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// The paranoid half of Linux's `perf_check_permission`
+/// (`kernel/events/core.c`), as a pure predicate so the level table is
+/// testable without credentials:
+///
+/// * `perf_allow_kernel`: paranoid > 1 refuses a kernel-inclusive event;
+/// * `perf_allow_cpu`: paranoid > 0 refuses a CPU-wide event (no task:
+///   `pid == -1`, or a cgroup event, which lives in its CPU's context);
+/// * `perf_allow_tracepoint`: paranoid > -1 refuses `PERF_SAMPLE_RAW`.
+///
+/// `perfmon_capable()` bypasses all three. The ptrace-access half for a
+/// named task is checked at the call site, where the target is known.
+fn perf_paranoid_denied(
+    paranoid: i32,
+    perfmon_capable: bool,
+    cpu_wide: bool,
+    exclude_kernel: bool,
+    sample_raw: bool,
+) -> bool {
+    if perfmon_capable {
+        return false;
+    }
+    (!exclude_kernel && paranoid > 1) || (cpu_wide && paranoid > 0) || (sample_raw && paranoid > -1)
+}
+
 pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let attr_ptr = ctx.args().arg0;
     let pid = ctx.args().arg1 as i32;
@@ -6958,6 +6988,29 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             .is_some_and(|leader| (leader.attr.flags ^ attr.flags) & PERF_ATTR_FLAG_INHERIT != 0)
     {
         ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    // `perf_check_permission` (kernel/events/core.c): a named task needs
+    // `ptrace_may_access(PTRACE_MODE_READ_REALCRED)`, and the paranoid
+    // level gates kernel-inclusive, CPU-wide and raw-sample events for
+    // callers without CAP_PERFMON/CAP_SYS_ADMIN. Without this the sysctl
+    // was decorative: it was stored and read by kallsyms, but any task
+    // could open a system-wide kernel profile. Refusals are EACCES, as
+    // Linux's `perf_allow_*` return. This sits after the task/group
+    // lookups (a missing task is ESRCH first, as in Linux) and before
+    // `perf_event_alloc`'s own validation below.
+    if has_task && !crate::handlers::ptrace_may_access(task, target_task) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
+    if perf_paranoid_denied(
+        narf_filesystem::procfs::sys_kernel::perf_event_paranoid(),
+        crate::handlers::capable(CAP_PERFMON) || crate::handlers::capable(CAP_SYS_ADMIN),
+        !has_task,
+        attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0,
+        attr.sample_type & PERF_SAMPLE_RAW != 0,
+    ) {
+        ctx.set_return(errno_ret(EACCES));
         return;
     }
     // perf_event_alloc: the CPU, and a sigtrap event needs a task.

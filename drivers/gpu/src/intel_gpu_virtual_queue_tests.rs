@@ -172,7 +172,9 @@ fn smoke_virtual_queue_guc_selection_migration_and_saved_context() -> TestResult
                         saw = true;
                     }
                 }
-                if fence.result().is_some() {
+                // The fence signals at the breadcrumb; the virtual LRC is
+                // deregistered and its saved image captured afterwards.
+                if fence.result().is_some() && gt.contexts_retired() {
                     break;
                 }
             }
@@ -275,7 +277,11 @@ fn smoke_virtual_queue_queued_context_accepts_other_placement_progress() -> Test
         let (_, done) = gt
             .submit_user_batch(start, innocent.clone(), UserBatch(batch))
             .unwrap();
-        finish_policy(&mut gt, &w, &done, &mut registered, start + 1, 3);
+        // `pending` stays queued: wait for the innocent job's own
+        // retirement, which follows its breadcrumb fence.
+        finish_policy_until(&mut gt, &w, &done, &mut registered, start + 1, 3, |_| {
+            !innocent.busy()
+        });
         assert_eq!(good.verify(), Ok(()));
         assert!(pending.result().is_none() && !context.banned());
     }
