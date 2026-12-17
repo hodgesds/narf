@@ -412,8 +412,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   is off) and is re-applied on power-on. READ_ADV_FEATURES /
   GET_ADV_SIZE_INFO report the legacy advertising caps honestly
   (31-byte payloads, the managed-record flags the render supports,
-  zero instances — ADD/REMOVE_ADVERTISING do not exist yet) with
-  the kernel's `tlv_data_max_len` size math; SET_APPEARANCE records
+  one instance — the single legacy set) with the kernel's
+  `tlv_data_max_len` size math; ADD/REMOVE_ADVERTISING carry that
+  one instance (managed Flags/Appearance/Local Name rendering,
+  ADVERTISING_ADDED/REMOVED events; a second instance is BUSY and
+  nonzero duration/timeout is NOT_SUPPORTED — no mgmt timer yet,
+  extended-advertising multi-set rotation is the #4064 remainder);
+  SET_APPEARANCE records
   the appearance and carries it in the legacy scan response.
   SET_BREDR toggles the
   BR/EDR bit with the Linux couplings (unpowered disable also
