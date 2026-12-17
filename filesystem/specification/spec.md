@@ -748,6 +748,7 @@ impl Dentry {
     pub fn name(&self) -> Option<String>; // sequence-validated d_name
     pub fn parent(&self) -> Option<Option<Arc<Dentry>>>; // outer None = moved/unhashed
     pub fn d_path(from: &Dentry, root: &Dentry) -> Option<String>; // Linux d_path
+    pub fn d_mountpoint(&self) -> bool; // Linux d_mountpoint / DCACHE_MOUNTED
 }
 
 pub fn begin_path_rename(
@@ -2053,6 +2054,15 @@ the name is absent again rather than a fake empty directory.
 `mount_at_dentry` matches by pointer identity on the mountpoint dentry
 and the topmost attachment wins when several mounts stack at one
 mountpoint.
+
+A mount holds its mountpoint through a counted reference
+(`pathwalk::MountpointRef`, Linux's `struct mountpoint` `m_count`):
+attaching, a namespace or pivot copy, and a move onto a new mountpoint
+count an attachment on the dentry; an unmount (lazy or not), a move off
+it and dropping a namespace uncount it. `Dentry::d_mountpoint()` is the
+count's nonzero test (`DCACHE_MOUNTED`), over every namespace;
+`mount_at_dentry` answers `None` without taking the table lock when it
+is clear.
 
 The pinned walk (`resolve_pinned_async`, Refs #3177) is the dentry
 resolver userspace's `resolve_from_pin` drives: it walks components

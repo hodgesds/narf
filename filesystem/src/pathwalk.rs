@@ -22,7 +22,7 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::bitmap::Bitmap;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -83,6 +83,14 @@ pub struct Dentry {
     /// root -- is never unhashed, so `hashed == false` does not mean it
     /// was dropped: it stays live for as long as it is referenced.
     in_dcache: bool,
+    /// How many mounts are attached at this dentry, in any namespace:
+    /// Linux's `struct mountpoint::m_count`, whose nonzero state is
+    /// `DCACHE_MOUNTED` ([`Self::d_mountpoint`]). Only [`MountpointRef`]
+    /// changes it, and every `Mount` holds one on its mountpoint, so a
+    /// namespace copy, a pivot copy, a move, an unmount and the last drop
+    /// of a lazily detached mount each adjust it with the attachment they
+    /// create or retire.
+    mounted: AtomicU32,
 }
 
 impl core::fmt::Debug for Dentry {
@@ -121,6 +129,7 @@ impl Dentry {
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(hashed),
             in_dcache: hashed,
+            mounted: AtomicU32::new(0),
         })
     }
 
@@ -150,6 +159,15 @@ impl Dentry {
     /// never make this dangle or tear.
     fn name_under<'g>(&self, guard: &'g ReadGuard<'static>) -> Option<&'g str> {
         self.name.load(guard).as_ref().map(String::as_str)
+    }
+
+    /// Whether any mount, in any namespace, is attached at this dentry —
+    /// Linux `d_mountpoint()` (`DCACHE_MOUNTED`). A walk tests this
+    /// before it asks a mount table for the mount keyed on
+    /// `(covering mount, dentry)` (`__lookup_mnt`), so a component
+    /// nothing is mounted on costs one load.
+    pub fn d_mountpoint(&self) -> bool {
+        self.mounted.load(Ordering::Acquire) != 0
     }
 
     /// Swap this dentry's name in place (Linux `d_move`'s name half).
@@ -304,6 +322,53 @@ impl Dentry {
             }
             // A sequence moved between sampling and validation; re-sample.
         }
+    }
+}
+
+/// A mount's hold on the dentry it is attached at: Linux's
+/// `struct mountpoint` reference (`get_mountpoint` / `put_mountpoint`),
+/// which keeps `DCACHE_MOUNTED` set while any mount, in any namespace, is
+/// attached there.
+///
+/// Creating one counts an attachment on the dentry, cloning one counts
+/// another (a namespace or pivot copy is a new attachment at the same
+/// dentry), and dropping one uncounts it (an unmount, a move to another
+/// mountpoint, the end of a lazily detached mount). The count is only a
+/// gate: a walk that sees it nonzero still asks its own mount table which
+/// attachment, if any, is keyed on the dentry.
+pub(crate) struct MountpointRef {
+    dentry: Arc<Dentry>,
+}
+
+impl MountpointRef {
+    /// Count a new attachment at `dentry`.
+    pub(crate) fn new(dentry: Arc<Dentry>) -> Self {
+        dentry.mounted.fetch_add(1, Ordering::AcqRel);
+        Self { dentry }
+    }
+
+    /// The mountpoint dentry (`mnt_mountpoint`).
+    pub(crate) fn dentry(&self) -> &Arc<Dentry> {
+        &self.dentry
+    }
+}
+
+impl Clone for MountpointRef {
+    fn clone(&self) -> Self {
+        Self::new(self.dentry.clone())
+    }
+}
+
+impl Drop for MountpointRef {
+    fn drop(&mut self) {
+        let previous = self.dentry.mounted.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous != 0, "dentry mount count underflow");
+    }
+}
+
+impl core::fmt::Debug for MountpointRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("MountpointRef").field(&self.dentry).finish()
     }
 }
 
@@ -1037,6 +1102,7 @@ fn cache_with_token(
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(true),
             in_dcache: true,
+            mounted: AtomicU32::new(0),
         });
 
         let evicting = existing.is_none() && entries.len() == DENTRY_BUCKET_WAYS;
@@ -1246,6 +1312,7 @@ pub(crate) fn reference_directory(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
@@ -1329,6 +1396,7 @@ pub(crate) fn reference_mountpoint_placeholder(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
@@ -1352,6 +1420,7 @@ pub(crate) fn reference_file(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 
@@ -1377,6 +1446,7 @@ pub(crate) fn reference_mountpoint_file(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        mounted: AtomicU32::new(0),
     })
 }
 

@@ -6528,8 +6528,10 @@ pub struct Mount {
     /// trusting the placeholder. A mountpoint the dcache does not hold
     /// (or later evicts) is likewise matched by path
     /// ([`VfsRegistry::mount_at_child`]). Recorded by
-    /// [`VfsRegistry::mountpoint_for_attach`].
-    mountpoint: Option<Arc<Dentry>>,
+    /// [`VfsRegistry::mountpoint_for_attach`]. Held through a
+    /// [`pathwalk::MountpointRef`], which counts this attachment on the
+    /// dentry (`DCACHE_MOUNTED`) for as long as the mount exists.
+    mountpoint: Option<pathwalk::MountpointRef>,
     /// The covering mount's id at attach time — Linux's
     /// `mnt_parent->mnt_id`. `None` for the initial/root mount and
     /// for an attachment made before its covering mount existed.
@@ -6867,7 +6869,7 @@ impl Mount {
     /// whose mountpoint did not resolve at attach time. A fresh
     /// mountpoint's dentry is a marked placeholder.
     pub fn mountpoint(&self) -> Option<Arc<Dentry>> {
-        self.mountpoint.clone()
+        self.mountpoint.as_ref().map(|mp| mp.dentry().clone())
     }
 
     /// The covering mount's id at attach time (`mnt_parent->mnt_id`), or
@@ -6945,7 +6947,7 @@ impl MountLink {
         Self {
             id: mount.id,
             root: mount.root.clone(),
-            mountpoint: mount.mountpoint.clone(),
+            mountpoint: mount.mountpoint.as_ref().map(|mp| mp.dentry().clone()),
             parent: mount.parent,
             active: Arc::clone(&mount.active),
             path: mount.path.clone(),
@@ -8413,7 +8415,7 @@ impl MountNamespace {
                 // absent from the covering filesystem again. Other
                 // namespaces sharing the placeholder cross by their
                 // own table consult.
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint.dentry());
             }
         }
         // Linux removes the attachment under namespace_lock, then releases
@@ -9252,7 +9254,7 @@ impl VfsRegistry {
                 path: alloc::string::String::from(path),
                 fs: arc,
                 root,
-                mountpoint,
+                mountpoint: mountpoint.map(pathwalk::MountpointRef::new),
                 parent,
                 handle,
                 id: alloc_mount_id(),
@@ -9370,7 +9372,7 @@ impl VfsRegistry {
                 path: alloc::string::String::from(path),
                 fs,
                 root,
-                mountpoint,
+                mountpoint: mountpoint.map(pathwalk::MountpointRef::new),
                 parent,
                 handle,
                 id: alloc_mount_id(),
@@ -9750,7 +9752,7 @@ impl VfsRegistry {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
                 fs,
-                mountpoint: put_old_mountpoint,
+                mountpoint: put_old_mountpoint.clone().map(pathwalk::MountpointRef::new),
                 parent: put_old_parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
@@ -9779,7 +9781,8 @@ impl VfsRegistry {
                 // fresh name). Override whenever the graft point's
                 // covering mount resolved.
                 if put_old_parent.is_some() {
-                    root_copy.mountpoint = put_old_mountpoint.clone();
+                    root_copy.mountpoint =
+                        put_old_mountpoint.clone().map(pathwalk::MountpointRef::new);
                     root_copy.parent = put_old_parent;
                 }
                 root_copy
@@ -9926,13 +9929,17 @@ impl VfsRegistry {
     /// no mount in this table recorded `dentry` as its mountpoint —
     /// including mounts whose mountpoint did not resolve at attach time.
     fn mount_link_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        // `d_mountpoint`: no mount anywhere is attached at this dentry.
+        if !dentry.d_mountpoint() {
+            return None;
+        }
         let q = self.inner.lock();
         q.iter()
             .rev()
             .find(|m| {
                 m.mountpoint
                     .as_ref()
-                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp.dentry()), dentry))
             })
             .map(MountLink::from_mount)
     }
@@ -9972,7 +9979,7 @@ impl VfsRegistry {
         let at_dentry = |m: &Mount| {
             m.mountpoint
                 .as_ref()
-                .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+                .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp.dentry()), dentry))
         };
         // A pivot copy shares dentries with its original tree. Linux's
         // __lookup_mnt keys the direct hit on both the mount and the dentry.
@@ -9985,7 +9992,11 @@ impl VfsRegistry {
         };
         let path_candidate = |m: &Mount| {
             m.id != covering.id
-                && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
+                && (at_dentry(m)
+                    || !m
+                        .mountpoint
+                        .as_ref()
+                        .is_some_and(|mp| mp.dentry().is_cached()))
         };
         {
             let q = self.inner.lock();
@@ -10085,6 +10096,7 @@ impl VfsRegistry {
             if let Some(m) = q.iter().rev().find(|m| {
                 m.parent == Some(covering.id)
                     && m.mountpoint.as_ref().is_some_and(|mp| {
+                        let mp = mp.dentry();
                         mp.parent().is_some_and(|mp_parent| {
                             mp_parent.is_some_and(|mp_parent| {
                                 core::ptr::eq(Arc::as_ptr(&mp_parent), parent)
@@ -10107,6 +10119,7 @@ impl VfsRegistry {
         }
         if let Some(m) = candidates().find(|m| {
             m.mountpoint.as_ref().is_some_and(|mp| {
+                let mp = mp.dentry();
                 mp.parent().is_some_and(|mp_parent| {
                     mp_parent
                         .is_some_and(|mp_parent| core::ptr::eq(Arc::as_ptr(&mp_parent), parent))
@@ -10217,7 +10230,7 @@ impl VfsRegistry {
         drop(q);
         if last_at_path {
             if let Some(mountpoint) = &m.mountpoint {
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint.dentry());
             }
         }
         // Linux removes the attachment under namespace_lock, then releases
@@ -10261,12 +10274,12 @@ impl VfsRegistry {
             .iter()
             .rev()
             .find(|m| m.path == source)
-            .and_then(|m| m.mountpoint.clone());
+            .and_then(|m| m.mountpoint.as_ref().map(|mp| mp.dentry().clone()));
         // Overmount is allowed: moving onto an occupied path stacks (see `mount`).
         move_mount_tree(&mut q, source, target)?;
         if target_parent.is_some() {
             if let Some(moved) = q.iter_mut().rev().find(|m| m.path == target) {
-                moved.mountpoint = target_mountpoint;
+                moved.mountpoint = target_mountpoint.map(pathwalk::MountpointRef::new);
                 moved.parent = target_parent;
             }
         }
