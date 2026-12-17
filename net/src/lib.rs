@@ -167,6 +167,7 @@ mod scale_bench;
 pub mod sntp;
 pub mod stack;
 pub mod stun;
+pub mod tbf;
 pub mod tcp;
 pub mod tcp_stack;
 pub mod tls;
