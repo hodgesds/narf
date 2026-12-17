@@ -1392,7 +1392,9 @@ pub fn encode_opal_discovery(revision: u32, features: &[(u16, &[u8])]) -> Vec<u8
     buf
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+// Ungated like the apst/tests_* smokes: `imp` only builds under the
+// `builtin` feature, which always deps narf-kernel-test, and this crate
+// declares no `kernel-test` feature for a cfg gate to name.
 mod sanitize_plan_tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
