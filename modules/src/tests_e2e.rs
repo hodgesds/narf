@@ -4134,8 +4134,10 @@ fn load_led_fixture_seeded(
             "LED trigger module has no ABI placeholder",
         ));
     };
-    sys_init_module_with_params(&image, "")
-        .map_err(|_| TestResult::Fail("LED trigger module failed to load or run init"))
+    sys_init_module_with_params(&image, "").map_err(|e| {
+        narf_console::klog!("  {stem}: load failed: {e:?}");
+        TestResult::Fail("LED trigger module failed to load or run init")
+    })
 }
 
 /// Register a 0..=255 test LED and install trigger `trigger` on it.
@@ -4529,3 +4531,154 @@ fn e2e_leds_pwm_module() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/leds", e2e_leds_pwm_module);
+/// `ledtrig-activity.ko`: the `activity` trigger registers with its
+/// `invert` attribute, drives the LED from CPU load, and leaves on
+/// unload.
+fn e2e_ledtrig_activity_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_activity") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::activity", "activity") else {
+        let _ = unload_ledtrig(module, "ledtrig-activity", &[], &[]);
+        return TestResult::Fail("activity trigger did not register");
+    };
+    let defaults = trigger_param("e2e::activity", "invert").as_deref() == Some("0");
+    let stored = set_trigger_param("e2e::activity", "invert", "1").is_ok();
+    let refused = set_trigger_param("e2e::activity", "invert", "yes") == Err(-22);
+    // The first tick after a store is the first phase: at any load
+    // below one CPU's worth that is the flash, which `invert` darkens,
+    // and at a higher load the level is the inverted duty cycle. The
+    // CPUs idle in a kernel test, so expect the dark flash, and accept
+    // any level when the machine happens to be busy.
+    tick();
+    let level = led.brightness();
+    if let Some(why) = unload_ledtrig(module, "ledtrig-activity", &[&led], &["activity"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults || !stored || !refused {
+        return TestResult::Fail("activity trigger invert attribute is wrong");
+    }
+    if level > 255 {
+        return TestResult::Fail("activity trigger drove the LED past max_brightness");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_activity_module);
+
+/// `ledtrig-cpu.ko`: `cpu` and one `cpuN` per CPU register from one
+/// module, an offline or idle CPU's LED stays dark, and unload removes
+/// them all.
+fn e2e_ledtrig_cpu_module() -> TestResult {
+    use narf_drivers_leds::triggers::{tick, trigger_from_name};
+    let module = match load_ledtrig_fixture("ledtrig_cpu") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let cpus = narf_lib::smp::cpu_count().clamp(1, 64);
+    let names: Vec<String> = core::iter::once(String::from("cpu"))
+        .chain((0..cpus).map(|i| format!("cpu{i}")))
+        .collect();
+    let registered = names.iter().all(|n| trigger_from_name(n).is_some())
+        && trigger_from_name(&format!("cpu{cpus}")).is_none();
+    let all = ledtrig_test_led("e2e::cpu-all", "cpu");
+    let cpu0 = ledtrig_test_led("e2e::cpu0", "cpu0");
+    let (Some(all), Some(cpu0)) = (all, cpu0) else {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let _ = unload_ledtrig(module, "ledtrig-cpu", &[], &refs);
+        return TestResult::Fail("cpu triggers did not register");
+    };
+    // Whether CPU 0 is busy depends on what else the test machine is
+    // doing (this smoke runs on it), so check only that the levels are
+    // the trigger's: on/off for `cpu0`, a share of max for `cpu`.
+    tick();
+    let levels_ok = matches!(cpu0.brightness(), 0 | 255) && all.brightness() <= 255;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Some(why) = unload_ledtrig(module, "ledtrig-cpu", &[&all, &cpu0], &refs) {
+        return TestResult::Fail(why);
+    }
+    if !registered {
+        return TestResult::Fail("cpu module did not register cpu and exactly one cpuN per CPU");
+    }
+    if !levels_ok {
+        return TestResult::Fail("cpu triggers drove a LED outside on/off or the busy share");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_cpu_module);
+
+/// `ledtrig-input-events.ko`: dark until input arrives, lit after it,
+/// dark again once `led_off_delay_ms` has passed.
+fn e2e_ledtrig_input_events_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_input_events") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::input-events", "input-events") else {
+        let _ = unload_ledtrig(module, "ledtrig-input-events", &[], &[]);
+        return TestResult::Fail("input-events trigger did not register");
+    };
+    let defaults =
+        trigger_param("e2e::input-events", "led_off_delay_ms").as_deref() == Some("5000");
+    let refused = set_trigger_param("e2e::input-events", "led_off_delay_ms", "soon") == Err(-22);
+    tick();
+    let quiet_dark = led.brightness() == 0;
+    // A pointer report moves the input counter. Re-publish the cursor
+    // where it already is (or unset), so no input state changes.
+    let (x, y) = narf_input::cursor_abs_px().unwrap_or((u32::MAX, u32::MAX));
+    narf_input::set_cursor_abs_px(x, y);
+    tick();
+    let lit = led.brightness() == 255;
+    // A zero delay turns it off at once.
+    let stored = set_trigger_param("e2e::input-events", "led_off_delay_ms", "0").is_ok();
+    tick();
+    let off_again = led.brightness() == 0;
+    if let Some(why) = unload_ledtrig(module, "ledtrig-input-events", &[&led], &["input-events"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults || !refused || !stored {
+        return TestResult::Fail("input-events led_off_delay_ms attribute is wrong");
+    }
+    if !quiet_dark || !lit || !off_again {
+        return TestResult::Fail("input-events did not light on input and go dark after the delay");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_input_events_module);
+
+/// `ledtrig-backlight.ko`: the LED follows the panel (on with no
+/// panel, as Linux before a blank event), and `inverted` flips it.
+fn e2e_ledtrig_backlight_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_backlight") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::backlight", "backlight") else {
+        let _ = unload_ledtrig(module, "ledtrig-backlight", &[], &[]);
+        return TestResult::Fail("backlight trigger did not register");
+    };
+    let panel_lit =
+        crate::kabi_platform::led_activity(crate::kabi_platform::led_activity_source::BACKLIGHT, 0)
+            != 0;
+    let defaults = trigger_param("e2e::backlight", "inverted").as_deref() == Some("0");
+    tick();
+    let follows = (led.brightness() == 255) == panel_lit;
+    let stored = set_trigger_param("e2e::backlight", "inverted", "1").is_ok();
+    let refused = set_trigger_param("e2e::backlight", "inverted", "-1") == Err(-22);
+    tick();
+    let inverted = (led.brightness() == 255) != panel_lit;
+    if let Some(why) = unload_ledtrig(module, "ledtrig-backlight", &[&led], &["backlight"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults || !stored || !refused {
+        return TestResult::Fail("backlight inverted attribute is wrong");
+    }
+    if !follows || !inverted {
+        return TestResult::Fail("backlight trigger did not follow the panel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_backlight_module);

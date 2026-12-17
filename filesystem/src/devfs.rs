@@ -1060,6 +1060,53 @@ pub fn __nvme_passthrough_allowed_for_test(instance: u32, cmd: u32) -> Option<bo
     Some(nvme_passthrough_allowed(&node, cmd))
 }
 
+// ── NVMe namespace ioctl handlers (block fd) ─────────────────────────
+
+/// Per-namespace ioctl handler keyed by block name (`nvme<C>n<N>`):
+/// Linux routes `NVME_IOCTL_ID` / IO_CMD / IO64 / SUBMIT_IO on the
+/// namespace block fd to `nvme_ns_ioctl`. The block node itself
+/// stays the block registry's; `devfs_block` delegates 'N'-magic
+/// ioctls here. Same writable gate as the controller node, scoped
+/// to this one namespace; `NVME_IOCTL_ID` is always allowed.
+static NVME_NS_NODES: IrqSafeSpinLock<
+    alloc::collections::BTreeMap<&'static str, Arc<dyn FileOps>>,
+> = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Register the namespace ioctl handler for block name `name`.
+pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
+    NVME_NS_NODES.lock().insert(name, node);
+}
+
+/// Withdraw every namespace handler of controller `instance`.
+pub fn unregister_nvme_namespaces(instance: u32) {
+    let prefix = alloc::format!("nvme{instance}n");
+    NVME_NS_NODES
+        .lock()
+        .retain(|name, _| !name.starts_with(&prefix));
+}
+
+/// Route an 'N'-magic ioctl on namespace block fd `name`; `None`
+/// when no handler is registered (not an NVMe namespace).
+pub fn nvme_ns_ioctl<'a>(
+    name: &str,
+    cmd: u32,
+    arg: u64,
+    context: &'a dyn crate::IoctlContext,
+) -> Option<FsFuture<'a, u64>> {
+    let node = NVME_NS_NODES.lock().get(name).cloned()?;
+    const NVME_IOCTL_ID: u32 = 0x4E40;
+    let writable = match narf_block::disk_policy::policy() {
+        narf_block::disk_policy::DiskPolicy::All => true,
+        _ => narf_block::disk_policy::write_allowed(name),
+    };
+    if cmd != NVME_IOCTL_ID && !writable {
+        return Some(Box::pin(async { Err(FsError::ReadOnly) }));
+    }
+    Some(Box::pin(
+        async move { node.ioctl_user(cmd, arg, context).await },
+    ))
+}
+
 // ── /dev/tpm0 + /dev/tpmrm0 ──────────────────────────────────────────
 
 /// Optional `FileOps` delegate for `/dev/tpm0`.  Installed by the TPM

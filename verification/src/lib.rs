@@ -111,8 +111,13 @@ static __FORCE_LINK_BPF_IDLE: fn() = narf_bpf_idle::register_initcalls;
 static __FORCE_LINK_BPF_LEDS: fn() = narf_bpf_leds::register_initcalls;
 
 // The LED trigger modules (`ledtrig-pattern`, `ledtrig-transient`,
-// `ledtrig-narf`) register nothing when built in; anchor them so their
-// pattern-maths smokes survive the link.
+// `ledtrig-narf`, `ledtrig-activity`, `ledtrig-cpu`,
+// `ledtrig-input-events`, `ledtrig-backlight`) register nothing when
+// built in; anchor them so their maths smokes survive the link.
+extern crate narf_drivers_leds_activity;
+extern crate narf_drivers_leds_backlight;
+extern crate narf_drivers_leds_cpu;
+extern crate narf_drivers_leds_input_events;
 extern crate narf_drivers_leds_narf_patterns;
 extern crate narf_drivers_leds_pattern;
 extern crate narf_drivers_leds_transient;
@@ -122,6 +127,15 @@ static __FORCE_LINK_LEDTRIG_PATTERN: fn() -> usize = narf_drivers_leds_pattern::
 static __FORCE_LINK_LEDTRIG_TRANSIENT: fn() -> usize = narf_drivers_leds_transient::smoke_anchor;
 #[used]
 static __FORCE_LINK_LEDTRIG_NARF: fn() -> usize = narf_drivers_leds_narf_patterns::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_ACTIVITY: fn() -> usize = narf_drivers_leds_activity::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_CPU: fn() -> usize = narf_drivers_leds_cpu::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_INPUT_EVENTS: fn() -> usize =
+    narf_drivers_leds_input_events::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_BACKLIGHT: fn() -> usize = narf_drivers_leds_backlight::smoke_anchor;
 
 // The loadable LED drivers (`leds-gpio`, `leds-pwm`) register nothing
 // when built in either; anchor their descriptor and maths smokes.

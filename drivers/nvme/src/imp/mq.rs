@@ -126,6 +126,8 @@ pub struct CmdResources {
     pub hold: Option<Arc<DmaBuffer>>,
     /// The caller's page list (scatter-gather), pinned likewise.
     pub pages: Option<Arc<narf_io::sg::PageList>>,
+    /// Extra payload pages (I/O passthrough staging), pinned likewise.
+    pub holds: alloc::vec::Vec<Arc<DmaBuffer>>,
 }
 
 impl core::fmt::Debug for CmdResources {
@@ -134,6 +136,7 @@ impl core::fmt::Debug for CmdResources {
             .field("prp_list", &self.prp_list.is_some())
             .field("hold", &self.hold.is_some())
             .field("pages", &self.pages.is_some())
+            .field("holds", &self.holds.len())
             .finish()
     }
 }
@@ -1048,6 +1051,7 @@ impl IoQueue {
             }
             drop(res.hold);
             drop(res.pages);
+            drop(res.holds);
         }
     }
 

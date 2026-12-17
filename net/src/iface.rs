@@ -2008,6 +2008,27 @@ pub fn note_rx_errors(name: &str, n: u64) {
     });
 }
 
+/// `DEV_STATS_ADD(dev, tx_carrier_errors, n)`.
+pub fn note_tx_carrier_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_carrier = stats.tx_carrier.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, collisions, n)`.
+pub fn note_collisions(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_colls = stats.tx_colls.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, tx_aborted_errors, n)`.
+pub fn note_tx_aborted_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_aborted_errors = stats.tx_aborted_errors.saturating_add(n);
+    });
+}
+
 fn record_tx_result(name: &str, bytes: usize, success: bool) {
     with_core_stats_mut(name, |stats| apply_tx_result(stats, bytes, success));
 }

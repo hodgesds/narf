@@ -21,8 +21,26 @@
 //! whose type has the "may change" bit (`zero_out_mutable_opts`). The AH
 //! header is padded to 4 bytes on IPv4 and 8 on IPv6; with ESN the high
 //! sequence half is appended to the authenticated data (§3.3.3.2.1).
-//! IPv6 routing headers are not rearranged: AH over a packet that has one
-//! is refused.
+//!
+//! IPv6 extension headers in front of AH are covered as they will look at
+//! the final destination (RFC 4302 §3.3.3.1.2, Linux
+//! `ipv6_clear_mutable_options`): a routing header whose Segments Left is
+//! not zero has its addresses rotated the way RFC 2460 type 0 processing
+//! leaves them (`ipv6_rearrange_rthdr`, RFC 2402 Appendix A2) — the final
+//! address becomes the destination, the destination joins the list and
+//! Segments Left becomes 0 — on output and on input alike; on output a
+//! destination options header's Home Address option (RFC 6275 §6.3)
+//! trades places with the source address (`ipv6_rearrange_destopt`).
+//! Linux applies the type 0 rotation to every routing type: it is exact
+//! for type 0 (deprecated by RFC 5095, so only raw packets carry one) and
+//! type 2 (RFC 6275 §6.4, one address). RFC 8754 §7.5 leaves AH over a
+//! segment routing header (type 4) undefined; NARF computes what Linux
+//! computes, so the two agree with each other: an SRH whose Segments
+//! Left is 0 is covered as it is, one sent with Segments Left above 0 is
+//! covered in the rotated order Linux uses (which an RFC 8754 endpoint's
+//! view does not reproduce). NARF does no Mobile IPv6 receive processing:
+//! a packet whose Home Address option the IPv6 layer would have swapped
+//! is verified as received.
 
 use alloc::vec::Vec;
 
@@ -124,6 +142,100 @@ fn zero_mutable_opts6(opt: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
+/// `IPV6_TLV_HAO`: the Mobile IPv6 Home Address destination option.
+const IPV6_TLV_HAO: u8 = 0xc9;
+
+/// `ipv6_rearrange_destopt` for the destination options header at
+/// `v[off..off + len]`: a Home Address option swaps its address with the
+/// IPv6 source address. A malformed option stops the walk, as in Linux;
+/// `zero_mutable_opts6` then refuses the header.
+fn rearrange_destopt6(v: &mut [u8], off: usize, len: usize) {
+    let end = off + len;
+    let mut i = off + 2;
+    while i < end {
+        if v[i] == 0 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= end {
+            return;
+        }
+        let l = usize::from(v[i + 1]) + 2;
+        if i + l > end {
+            return;
+        }
+        if v[i] == IPV6_TLV_HAO {
+            if v[i + 1] != 16 {
+                return;
+            }
+            for k in 0..16 {
+                v.swap(i + 2 + k, 8 + k);
+            }
+        }
+        i += l;
+    }
+}
+
+/// `ipv6_rearrange_rthdr` for the routing header at `v[off..]`: the
+/// addresses as the final destination sees them (type 0 processing,
+/// RFC 2402 Appendix A2), whatever the routing type, as Linux does.
+/// Segments Left above the address count is refused.
+fn rearrange_rthdr6(v: &mut [u8], off: usize) -> Result<(), ()> {
+    let left = usize::from(v[off + 3]);
+    if left == 0 {
+        return Ok(());
+    }
+    let segments = usize::from(v[off + 1]) >> 1;
+    if left > segments {
+        return Err(());
+    }
+    v[off + 3] = 0;
+    // The addresses follow the 8-byte header (`struct rt0_hdr`); the
+    // header's length covers `segments` of them.
+    let addr = |i: usize| off + 8 + 16 * i;
+    let mut last = [0u8; 16];
+    last.copy_from_slice(&v[addr(segments - 1)..addr(segments)]);
+    let first = segments - left;
+    v.copy_within(addr(first)..addr(segments - 1), addr(first + 1));
+    v.copy_within(24..40, addr(first));
+    v[24..40].copy_from_slice(&last);
+    Ok(())
+}
+
+/// `ipv6_clear_mutable_options` over the extension headers in front of
+/// AH (`v[40..ah_off]`): hop-by-hop and destination options lose their
+/// mutable option data, routing headers are rearranged, and on output a
+/// Home Address option is moved into place. Any other header ends the
+/// walk. A header that overruns AH is refused.
+fn clear_mutable6(v: &mut [u8], ah_off: usize, output: bool) -> Result<(), ()> {
+    let mut nh = v[6];
+    let mut off = 40;
+    while off < ah_off {
+        if !matches!(nh, IPPROTO_HOPOPTS | IPPROTO_DSTOPTS | IPPROTO_ROUTING) {
+            return Ok(());
+        }
+        if off + 8 > ah_off {
+            return Err(());
+        }
+        let l = (usize::from(v[off + 1]) + 1) * 8;
+        if off + l > ah_off {
+            return Err(());
+        }
+        match nh {
+            IPPROTO_ROUTING => rearrange_rthdr6(v, off)?,
+            _ => {
+                if nh == IPPROTO_DSTOPTS && output {
+                    rearrange_destopt6(v, off, l);
+                }
+                zero_mutable_opts6(&mut v[off..off + l])?;
+            }
+        }
+        nh = v[off];
+        off += l;
+    }
+    Ok(())
+}
+
 /// The packet `pkt` (IP header first, AH at `ah_off`, its ICV zeroed)
 /// with the mutable fields cleared for the ICV computation.
 fn icv_input(pkt: &[u8], ah_off: usize, family: u16, output: bool) -> Result<Vec<u8>, ()> {
@@ -132,27 +244,15 @@ fn icv_input(pkt: &[u8], ah_off: usize, family: u16, output: bool) -> Result<Vec
         let ihl = usize::from(v[0] & 0x0f) * 4;
         zero_mutable4(&mut v[..ihl], output)?;
     } else {
+        if ah_off < 40 || ah_off > v.len() {
+            return Err(());
+        }
         v[0] &= 0xf0;
         v[1] = 0;
         v[2] = 0;
         v[3] = 0;
         v[7] = 0;
-        let mut nh = v[6];
-        let mut off = 40;
-        while off < ah_off {
-            match nh {
-                0 | 60 => {
-                    let l = (usize::from(*v.get(off + 1).ok_or(())?) + 1) * 8;
-                    if off + l > ah_off {
-                        return Err(());
-                    }
-                    zero_mutable_opts6(&mut v[off..off + l])?;
-                    nh = v[off];
-                    off += l;
-                }
-                _ => return Err(()),
-            }
-        }
+        clear_mutable6(&mut v, ah_off, output)?;
     }
     Ok(v)
 }
@@ -287,5 +387,47 @@ mod tests {
         o[6] = 1;
         zero_mutable_opts6(&mut o).unwrap();
         assert_eq!(&o[4..6], &[0, 0]);
+    }
+
+    #[test]
+    fn routing_header_final_order() {
+        // IPv6 header to address 1, routing header listing 2, 3 with
+        // Segments Left 2: the final destination sees 3, with 1, 2 listed.
+        let mut v = alloc::vec![0u8; 40 + 8 + 32];
+        v[6] = IPPROTO_ROUTING;
+        v[39] = 1;
+        v[41] = 4;
+        v[43] = 2;
+        v[63] = 2;
+        v[79] = 3;
+        rearrange_rthdr6(&mut v, 40).unwrap();
+        assert_eq!((v[39], v[43], v[63], v[79]), (3, 0, 1, 2));
+        // Segments Left 1 rotates only the last address.
+        v[43] = 1;
+        rearrange_rthdr6(&mut v, 40).unwrap();
+        assert_eq!((v[39], v[43], v[63], v[79]), (2, 0, 1, 3));
+        // More segments left than addresses.
+        v[43] = 3;
+        assert!(rearrange_rthdr6(&mut v, 40).is_err());
+    }
+
+    #[test]
+    fn home_address_swaps_on_output_only() {
+        let mut v = alloc::vec![0u8; 40 + 24 + 12];
+        v[6] = IPPROTO_DSTOPTS;
+        v[23] = 7; // source
+        v[40] = IPPROTO_AH;
+        v[41] = 2;
+        v[42..46].copy_from_slice(&[1, 2, 0, 0]);
+        v[46] = IPV6_TLV_HAO;
+        v[47] = 16;
+        v[63] = 9; // home address
+        let out = icv_input(&v, 64, AF_INET6, true).unwrap();
+        assert_eq!((out[23], out[63]), (9, 7));
+        let inp = icv_input(&v, 64, AF_INET6, false).unwrap();
+        assert_eq!((inp[23], inp[63]), (7, 9));
+        // A header running past AH is refused.
+        v[41] = 3;
+        assert!(icv_input(&v, 64, AF_INET6, false).is_err());
     }
 }

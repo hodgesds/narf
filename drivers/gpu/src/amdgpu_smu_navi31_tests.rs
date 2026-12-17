@@ -347,7 +347,7 @@ fn engine(variant: Variant) -> Engine<Pmfw> {
         pg_flags: variant.soc21_pg_flags(),
         dpm: Vec::new(),
         protection: 0,
-        gfx_level: GfxLevel::Auto,
+        level: ForcedLevel::Auto,
         metrics: None,
     }
 }
@@ -709,22 +709,166 @@ async fn navi31_smu_dpm_levels_and_soft_range_async() -> TestResult {
     );
     check!(e.io.commands.is_empty(), "no message for invalid range");
     check!(e.state == State::PowerReady, "still ready");
-    // Performance levels: low pins boot min, high boot max, auto
-    // restores the Linux-AUTO range.
+    TestResult::Pass
+}
+
+/// `(SoftMax, SoftMin)` for one PPCLK domain, as the fake records them.
+fn soft(clock: u32, max: u32, min: u32) -> [(u32, u32); 2] {
+    [(0x1a, clock << 16 | max), (0x19, clock << 16 | min)]
+}
+/// `smu_v13_0_set_performance_level`: after one running-mask read, every
+/// clock whose DPM runs moves, in Linux's order GFXCLK, UCLK, SOCCLK,
+/// (VCLK, DCLK under MM_DPM), FCLK, SoftMax (+1) then SoftMin, from the
+/// boot-built tables: `low` the first level, `high` the top one, `auto`
+/// PMFW's automatic bounds. The fixture withholds MM_DPM, so no media
+/// clock moves.
+fn navi31_smu_levels_move_every_running_clock() -> TestResult {
+    run(navi31_smu_levels_move_every_running_clock_async())
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-smu",
+    navi31_smu_levels_move_every_running_clock
+);
+async fn navi31_smu_levels_move_every_running_clock_async() -> TestResult {
+    let mut e = engine(Variant::Navi31);
+    check!(boot(&mut e).await.is_ok(), "boot");
+    let running = [(0x0c, 0), (0x0d, 0)];
+    let expect = |pairs: [[(u32, u32); 2]; 4]| {
+        let mut all = running.to_vec();
+        all.extend(pairs.iter().flatten());
+        all
+    };
     e.io.commands.clear();
-    check!(e.set_gfx_level(GfxLevel::Low).await.is_ok(), "low");
-    check!(e.io.commands == [(0x1a, 501), (0x19, 500)], "low commands");
-    e.io.commands.clear();
-    check!(e.set_gfx_level(GfxLevel::High).await.is_ok(), "high");
     check!(
-        e.io.commands == [(0x1a, 2501), (0x19, 2500)],
-        "high commands"
+        e.set_performance_level(ForcedLevel::Low).await.is_ok(),
+        "low"
     );
-    e.io.commands.clear();
-    check!(e.set_gfx_level(GfxLevel::Auto).await.is_ok(), "auto");
     check!(
-        e.io.commands == [(0x1a, 0xffff), (0x19, 0)],
-        "auto commands"
+        e.io.commands
+            == expect([
+                soft(0, 501, 500),
+                soft(2, 1001, 1000),
+                soft(1, 601, 600),
+                soft(3, 1801, 1800),
+            ]),
+        "low pins every running clock at its first level"
+    );
+    check!(e.level == ForcedLevel::Low, "low recorded");
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high"
+    );
+    check!(
+        e.io.commands
+            == expect([
+                soft(0, 2501, 2500),
+                soft(2, 1251, 1250),
+                soft(1, 1301, 1300),
+                soft(3, 2401, 2400),
+            ]),
+        "high pins every running clock at its top level"
+    );
+    // An unchanged level sends nothing (amdgpu_dpm_force_performance_level).
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high again"
+    );
+    check!(e.io.commands.is_empty(), "unchanged level is a no-op");
+    check!(
+        e.set_performance_level(ForcedLevel::Auto).await.is_ok(),
+        "auto"
+    );
+    check!(
+        e.io.commands
+            == expect([
+                soft(0, 0xffff, 0),
+                soft(2, 0xffff, 0),
+                soft(1, 0xffff, 0),
+                soft(3, 0xffff, 0),
+            ]),
+        "auto restores every running clock's whole range"
+    );
+    // A profiling level is not implemented here: refused, nothing sent.
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::ProfilePeak).await == Err(Error::Unsupported),
+        "profile level refused"
+    );
+    check!(e.io.commands.is_empty(), "no message for a refused level");
+    TestResult::Pass
+}
+
+/// A clock whose DPM does not run is skipped (`smu_cmn_clk_dpm_is_enabled`
+/// in `smu_v13_0_set_soft_freq_limited_range`); MM_DPM running puts VCLK
+/// and DCLK back under `auto` even without a boot table; a rejected
+/// message stops the walk with the level unchanged and the owner reusable.
+fn navi31_smu_levels_skip_stopped_clocks() -> TestResult {
+    run(navi31_smu_levels_skip_stopped_clocks_async())
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-smu",
+    navi31_smu_levels_skip_stopped_clocks
+);
+async fn navi31_smu_levels_skip_stopped_clocks_async() -> TestResult {
+    let mut e = engine(Variant::Navi31);
+    check!(boot(&mut e).await.is_ok(), "boot");
+    let booted = e.io.running();
+    // UCLK and FCLK DPM stopped: only GFXCLK and SOCCLK move.
+    e.io.enabled_override = Some(booted & !((1 << 3) | (1 << 4)));
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high"
+    );
+    let mut want = alloc::vec![(0x0c, 0), (0x0d, 0)];
+    want.extend(soft(0, 2501, 2500));
+    want.extend(soft(1, 1301, 1300));
+    check!(e.io.commands == want, "stopped clocks skipped");
+    // MM_DPM running: `auto` gives VCLK and DCLK their automatic range
+    // too, after SOCCLK and before FCLK.
+    e.io.enabled_override = Some(booted | (1 << 21));
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::Auto).await.is_ok(),
+        "auto"
+    );
+    let mut want = alloc::vec![(0x0c, 0), (0x0d, 0)];
+    for clock in [0, 2, 1, 5, 4, 3] {
+        want.extend(soft(clock, 0xffff, 0));
+    }
+    check!(
+        e.io.commands == want,
+        "auto covers media clocks under MM_DPM"
+    );
+    // Under `low` they have no boot table (MM_DPM was withheld at boot),
+    // so they keep their automatic range.
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::Low).await.is_ok(),
+        "low"
+    );
+    check!(
+        !e.io
+            .commands
+            .iter()
+            .any(|&(_, arg)| matches!(arg >> 16, 4 | 5)),
+        "no media pin without a table"
+    );
+    // A rejection mid-walk: the level stays, the owner stays usable.
+    e.io.enabled_override = None;
+    e.io.reject_arg = Some((0x1a, 2 << 16 | 1251));
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::High).await == Err(Error::Rejected(0xff)),
+        "rejected"
+    );
+    check!(e.level == ForcedLevel::Low, "level unchanged");
+    check!(e.state == State::PowerReady, "reusable");
+    check!(
+        e.io.commands.last() == Some(&(0x1a, 2 << 16 | 1251)),
+        "walk stopped at the refusal"
     );
     TestResult::Pass
 }
@@ -748,6 +892,54 @@ async fn navi31_smu_workload_mask_async() -> TestResult {
         "rejected workload"
     );
     check!(e.state == State::PowerReady, "reusable");
+    TestResult::Pass
+}
+
+/// `manual` (`smu_v13_0_set_performance_level` returns at once for it)
+/// sends nothing and keeps every clock's bounds; under it the GFX workload
+/// hint is ignored (`smu_switch_power_profile` skips MANUAL); leaving it
+/// moves every running clock again and the hint flows again.
+fn navi31_smu_manual_sends_nothing_and_freezes_workload() -> TestResult {
+    run(navi31_smu_manual_sends_nothing_and_freezes_workload_async())
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-smu",
+    navi31_smu_manual_sends_nothing_and_freezes_workload
+);
+async fn navi31_smu_manual_sends_nothing_and_freezes_workload_async() -> TestResult {
+    let mut e = engine(Variant::Navi31);
+    check!(boot(&mut e).await.is_ok(), "boot");
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high"
+    );
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::Manual).await.is_ok(),
+        "manual"
+    );
+    check!(e.io.commands.is_empty(), "manual sends nothing");
+    check!(
+        e.level == ForcedLevel::Manual && e.state == State::PowerReady,
+        "manual recorded"
+    );
+    check!(e.set_workload_mask(0x3).await.is_ok(), "frozen hint");
+    check!(e.io.commands.is_empty(), "hint ignored under manual");
+    // A pin under manual is one soft range; the level is untouched.
+    check!(e.set_soft_range(2, 1000, 1000).await.is_ok(), "pin");
+    check!(e.level == ForcedLevel::Manual, "pin is not a level");
+    e.io.commands.clear();
+    check!(
+        e.set_performance_level(ForcedLevel::Auto).await.is_ok(),
+        "auto"
+    );
+    check!(
+        e.io.commands.len() == 2 + 2 * 4,
+        "leaving manual moves every running clock"
+    );
+    e.io.commands.clear();
+    check!(e.set_workload_mask(0x3).await.is_ok(), "hint");
+    check!(e.io.commands == [(0x24, 0x3)], "hint flows outside manual");
     TestResult::Pass
 }
 

@@ -443,6 +443,10 @@ impl XfrmState {
     pub fn if_id(&self) -> u32 {
         self.if_id.load(Ordering::Relaxed)
     }
+    /// `x->km.state = orig->km.state` for a migrated copy.
+    pub(crate) fn set_km_state(&self, km: u8) {
+        self.km.store(km, Ordering::Release);
+    }
     /// `x->km.state = XFRM_STATE_DEAD`.
     pub fn kill(&self) {
         self.km.store(KM_DEAD, Ordering::Release);
@@ -846,6 +850,15 @@ impl NetXfrm {
         }
         arm_tick();
         Ok(x1)
+    }
+
+    /// `xfrm_state_insert`: add `x` with no duplicate check, ahead of
+    /// an SA with the same triple (a migrated SA, whose original the
+    /// caller deletes next).
+    pub(crate) fn state_insert(&self, x: &Arc<XfrmState>) {
+        self.sad.lock().states.insert(0, x.clone());
+        super::active_add(1);
+        arm_tick();
     }
 
     /// `__xfrm_state_delete`: unlink and mark dead. `false` when it was

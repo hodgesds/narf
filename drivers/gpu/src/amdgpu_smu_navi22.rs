@@ -42,8 +42,6 @@ const RUNNING_LOW: u32 = 0xc; // linux: PPSMC_MSG_GetRunningSmuFeaturesLow
 const RUNNING_HIGH: u32 = 0xd; // linux: PPSMC_MSG_GetRunningSmuFeaturesHigh
 use crate::amdgpu_dpm_level::{ForcedLevel, Umd};
 use crate::amdgpu_navi22_power_profile::{ActivityMonitor, ACTIVITY_MONITOR_BYTES};
-/// GFXCLK performance levels, shared with the Navi48 owner.
-pub use crate::amdgpu_smu_navi48::GfxLevel;
 use crate::amdgpu_workload_profile::{PowerProfile, SIENNA_CICHLID_WORKLOAD_MAP};
 const SET_SOFT_MIN_BY_FREQ: u32 = 0x19; // linux: PPSMC_MSG_SetSoftMinByFreq
 const SET_WORKLOAD_MASK: u32 = 0x22; // linux: PPSMC_MSG_SetWorkloadMask
@@ -1680,15 +1678,17 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
-    /// `smu_v11_0_set_performance_level` for sienna_cichlid, through
-    /// `smu_v11_0_set_soft_freq_limited_range` (SoftMax then SoftMin, only
-    /// for a clock whose DPM runs, 0xffff/0 as PMFW's automatic bounds).
-    /// GFXCLK, UCLK and SOCCLK take the level's bounds: the table minimum
-    /// or maximum (`GetMinDpmFreq`/`GetMaxDpmFreq`), the UMD profiling
-    /// clocks, or automatic. NARF divergence (`amdgpu_dpm_level`): `low` and
-    /// `high` pin GFXCLK only and leave UCLK/SOCCLK automatic, so the
-    /// display's DAL hard minimums stay the only memory/SoC floor. `manual`
-    /// sends nothing; `perf_determinism` is refused.
+    /// `smu_v11_0_set_performance_level` for sienna_cichlid
+    /// (drivers/gpu/drm/amd/pm/swsmu/smu11/smu_v11_0.c:1781), through
+    /// `smu_v11_0_set_soft_freq_limited_range` (smu_v11_0.c:1698: SoftMax
+    /// then SoftMin, only for a clock whose DPM runs, 0xffff/0 as PMFW's
+    /// automatic bounds). GFXCLK, UCLK and SOCCLK, in that order, take the
+    /// level's bounds: `high` pins all three at the table maximum and `low`
+    /// at the table minimum (`SMU_DPM_TABLE_MAX`/`MIN`, read with
+    /// `GetMaxDpmFreq`/`GetMinDpmFreq`), the profiling levels pin the UMD
+    /// clocks, and `auto` restores PMFW's full range. A soft range never
+    /// lowers the display's DAL hard minimums, which PMFW enforces over any
+    /// soft maximum. `manual` sends nothing; `perf_determinism` is refused.
     async fn set_level_clocks(
         &mut self,
         level: ForcedLevel,
@@ -1705,8 +1705,8 @@ impl<I: Io> Engine<I> {
         use Bound::*;
         let bounds = match level {
             ForcedLevel::Auto => [Some(Auto); 3],
-            ForcedLevel::Low => [Some(Min), Some(Auto), Some(Auto)],
-            ForcedLevel::High => [Some(Max), Some(Auto), Some(Auto)],
+            ForcedLevel::Low => [Some(Min); 3],
+            ForcedLevel::High => [Some(Max); 3],
             ForcedLevel::ProfileStandard => standard.map(|mhz| Some(Fixed(mhz))),
             ForcedLevel::ProfileMinSclk => [Some(Min), None, None],
             ForcedLevel::ProfileMinMclk => [None, Some(Min), None],

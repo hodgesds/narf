@@ -244,12 +244,17 @@ pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
 
-/// Features this host actually implements at the model layer:
-/// kvmclock (both MSR generations) and steal-time production.
-/// PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH need the execution backend
-/// and an in-kernel LAPIC story, so they are masked out of any
-/// guest CPUID a VMM tries to install — advertising them would
-/// make a Linux guest take paths that fault.
+/// Features a guest may be told about (#4155): kvmclock
+/// both generations and steal time. Both vendor dispatches
+/// accept and validate the PV MSR registrations, and the
+/// backends produce the pvclock/wall-clock/steal pages
+/// into the registered guest pages on entry (steal
+/// preempted on exit), so a Linux guest taking these paths
+/// finds them honoured. Everything else
+/// (PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH/POLL_CONTROL) stays
+/// masked out of any guest CPUID a VMM tries to install —
+/// no dispatch honours it. This mask is the single place
+/// that decides; the arch CPUID filters mirror it.
 pub const KVM_FEATURES_IMPLEMENTED: u32 =
     KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME;
 
@@ -598,8 +603,12 @@ mod tests {
             | KVM_FEATURE_PV_SEND_IPI
             | KVM_FEATURE_POLL_CONTROL;
         assert_eq!(KVM_FEATURES_IMPLEMENTED & !named, 0);
-        // The execution-backend features must stay masked out.
-        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_SEND_IPI, 0);
-        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_TLB_FLUSH, 0);
+        // Exactly the guest-honoured set (#4155): kvmclock
+        // both generations + steal time. The rest need
+        // dispatch/LAPIC stories that do not exist yet.
+        assert_eq!(
+            KVM_FEATURES_IMPLEMENTED,
+            KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME
+        );
     }
 }

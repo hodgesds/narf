@@ -5914,6 +5914,22 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ),
     ("narf-drivers-leds-gpio", "leds_gpio", "leds-gpio"),
     ("narf-drivers-leds-pwm", "leds_pwm", "leds-pwm"),
+    (
+        "narf-drivers-leds-activity",
+        "ledtrig_activity",
+        "ledtrig-activity",
+    ),
+    ("narf-drivers-leds-cpu", "ledtrig_cpu", "ledtrig-cpu"),
+    (
+        "narf-drivers-leds-input-events",
+        "ledtrig_input_events",
+        "ledtrig-input-events",
+    ),
+    (
+        "narf-drivers-leds-backlight",
+        "ledtrig_backlight",
+        "ledtrig-backlight",
+    ),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5967,6 +5983,10 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-leds-narf-patterns", &["modules/e2e/leds"]),
     ("narf-drivers-leds-gpio", &["modules/e2e/leds"]),
     ("narf-drivers-leds-pwm", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-activity", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-cpu", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-input-events", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-backlight", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -6716,15 +6736,15 @@ mod narf_versions_tests {
         // (incl. the LED trigger-attribute, uvcvideo, fs/input/
         // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
         // fixed-event, fs-geometry, LED multicolor and DT/clock/
-        // PWM/serial leaf-framework exports and the narf_led_fw_*
-        // firmware-LED exports) plus the kabi_crypto exports
-        // (narf_crypto_register_alg and friends). The hash folds the
-        // whole `kernel_abi!` table, so any export add/remove/
-        // signature change moves it — update this in the same PR as
-        // the KABI change.
+        // PWM/serial leaf-framework exports, the narf_led_fw_*
+        // firmware-LED exports and the kabi_crypto exports
+        // (narf_crypto_register_alg and friends)) plus this PR's
+        // narf_led_activity. The hash folds the whole `kernel_abi!`
+        // table, so any export add/remove/signature change moves it —
+        // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x6d0b_c5b8
+            0xaf47_fa06
         );
     }
 
@@ -7111,7 +7131,10 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+        ("platform", "acpi_input") => "drivers/platform/acpi_input/Cargo.toml".to_string(),
+        ("platform", "samsung_hotkey") => "drivers/platform/samsung_hotkey/Cargo.toml".to_string(),
         ("platform", "system76_kbd") => "drivers/platform/system76_kbd/Cargo.toml".to_string(),
+        ("platform", "thinkpad_hkey") => "drivers/platform/thinkpad_hkey/Cargo.toml".to_string(),
         ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led/Cargo.toml".to_string(),
         ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
         ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
@@ -7298,8 +7321,15 @@ mod config_module_tests {
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
                 ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+                ("platform", "acpi_input") => "drivers/platform/acpi_input/Cargo.toml".to_string(),
+                ("platform", "samsung_hotkey") => {
+                    "drivers/platform/samsung_hotkey/Cargo.toml".to_string()
+                }
                 ("platform", "system76_kbd") => {
                     "drivers/platform/system76_kbd/Cargo.toml".to_string()
+                }
+                ("platform", "thinkpad_hkey") => {
+                    "drivers/platform/thinkpad_hkey/Cargo.toml".to_string()
                 }
                 ("platform", "thinkpad_led") => {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()

@@ -418,6 +418,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_led_fw_claim` | `(u32, u32) -> i32` | claim a firmware LED for this module; `-EBUSY` held elsewhere, `-EPROBE_DEFER` controller not registered yet; requires `PlatformDriver` |
 | `narf_led_fw_release` | `(u32, u32) -> i32` | release a claim this module holds (unload releases them all); requires `PlatformDriver` |
 | `narf_led_fw_drive` | `(u32, u32, u64) -> i32` | drive a claimed firmware LED: raw GPIO level, or PWM duty in ns; `-EPERM` when not claimed; requires `PlatformDriver` |
+| `narf_led_activity` | `(u32, u32) -> u64` | one system activity counter for a trigger: `0` possible CPUs, `1` CPU online, `2` CPU idle ns, `3` monotonic ns, `4` input-event counter, `5` backlight (`0` off, `1` lit, `2` no panel); unknown source reads `u64::MAX`; requires `PlatformDriver:Read` |
 
 The `more` TX metadata bit is an optional batching hint. PCI and USB
 plain-frame callbacks may enqueue or ring each frame immediately; a burst
@@ -507,6 +508,11 @@ it with `narf_led_fw_claim`, registers the LED with `narf_led_register`
 and drives the line or channel it claimed with `narf_led_fw_drive`. A
 module never gets a controller handle and can drive only what it
 claimed.
+Triggers that follow system state rather than a pattern (Linux's
+`activity`, `cpu`, `input-events` and `backlight`) sample it with
+`narf_led_activity` from `compute` and keep their own last sample in
+module statics; `drivers/leds/cpu` is the example, registering `cpu`
+and one `cpuN` trigger per CPU from one module with the CPU as cookie.
 `drivers/platform/system76_kbd` is the module-only ACPI LED example: it
 publishes `system76_acpi::kbd_backlight` and handles the firmware's
 keyboard hotkeys through the notify export, with no built-in LED.

@@ -22,7 +22,7 @@
 // Related Linux source (v7.3-rc4): crypto/crypto_user.c,
 // include/uapi/linux/cryptouser.h, include/linux/crypto.h,
 // net/netlink/af_netlink.c (netlink_rcv_skb, netlink_ack), lib/nlattr.c.
-// Modified for NARF. Attribution updated 2026-12-15.
+// Modified for NARF. Attribution updated 2026-12-16.
 // Linux kernel credits: see LICENSES.md.
 
 //! `NETLINK_CRYPTO` (`crypto_user`): the crypto API registry over netlink.
@@ -72,12 +72,14 @@ pub const CRYPTOCFGA_REPORT_HASH: u16 = 3;
 pub const CRYPTOCFGA_REPORT_BLKCIPHER: u16 = 4;
 pub const CRYPTOCFGA_REPORT_AEAD: u16 = 5;
 pub const CRYPTOCFGA_REPORT_RNG: u16 = 7;
+pub const CRYPTOCFGA_REPORT_CIPHER: u16 = 8;
 pub const CRYPTOCFGA_REPORT_AKCIPHER: u16 = 9;
 pub const CRYPTOCFGA_REPORT_KPP: u16 = 10;
 pub const CRYPTOCFGA_REPORT_SIG: u16 = 22;
 
 /// `include/linux/crypto.h` flag bits reported in `cru_flags`.
 pub const CRYPTO_ALG_TYPE_MASK: u32 = 0x0000_000f;
+pub const CRYPTO_ALG_TYPE_CIPHER: u32 = 0x1;
 pub const CRYPTO_ALG_TYPE_AEAD: u32 = 0x3;
 pub const CRYPTO_ALG_TYPE_SKCIPHER: u32 = 0x5;
 pub const CRYPTO_ALG_TYPE_AKCIPHER: u32 = 0x6;
@@ -199,6 +201,7 @@ pub fn type_bits(kind: Kind) -> u32 {
         Kind::Kpp => CRYPTO_ALG_TYPE_KPP,
         Kind::Akcipher => CRYPTO_ALG_TYPE_AKCIPHER,
         Kind::Rng => CRYPTO_ALG_TYPE_RNG,
+        Kind::Cipher => CRYPTO_ALG_TYPE_CIPHER,
         Kind::Kem => 0,
     }
 }
@@ -278,6 +281,13 @@ fn report_payload(rec: &UserAlgRecord, refcnt: u32) -> Vec<u8> {
         Kind::Sig => {
             put_name(&mut report, "sig");
             Some(CRYPTOCFGA_REPORT_SIG)
+        }
+        Kind::Cipher => {
+            put_name(&mut report, "cipher");
+            put_u32(&mut report, info.block_size);
+            put_u32(&mut report, min_key);
+            put_u32(&mut report, max_key);
+            Some(CRYPTOCFGA_REPORT_CIPHER)
         }
         Kind::Kem => None,
     };
@@ -389,6 +399,7 @@ fn kinds_for(cru_type: u32, cru_mask: u32) -> impl Iterator<Item = Kind> {
         Kind::Akcipher,
         Kind::Rng,
         Kind::Kem,
+        Kind::Cipher,
     ]
     .into_iter()
     .filter(move |k| (type_bits(*k) ^ cru_type) & cru_mask & CRYPTO_ALG_TYPE_MASK == 0)

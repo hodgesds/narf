@@ -87,7 +87,7 @@ fn metrics(hotspot_c: i32, throttlers: u32) -> Metrics {
 fn seed(limits: Option<Limits>, ppt_limit_w: Option<u32>) -> Seed {
     Seed {
         limits,
-        gfx_level: smu::GfxLevel::Auto,
+        level: ForcedLevel::Auto,
         profile: smu::PowerProfile::BootupDefault,
         coefficients: None,
         ppt_limit_w,
@@ -451,10 +451,10 @@ kernel_test_in!(
 
 fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     for (text, wanted) in [
-        ("auto\n", Ok(smu::GfxLevel::Auto)),
-        (" low ", Ok(smu::GfxLevel::Low)),
-        ("high", Ok(smu::GfxLevel::High)),
-        ("manual", Err(FsError::Unsupported)),
+        ("auto\n", Ok(ForcedLevel::Auto)),
+        (" low ", Ok(ForcedLevel::Low)),
+        ("high", Ok(ForcedLevel::High)),
+        ("manual\n", Ok(ForcedLevel::Manual)),
         ("profile_standard", Err(FsError::Unsupported)),
         ("profile_min_sclk", Err(FsError::Unsupported)),
         ("profile_min_mclk", Err(FsError::Unsupported)),
@@ -470,11 +470,12 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     let mut applied = state(Some(limits(true)), Some(304));
     assert_eq!(level_name(None), "auto");
     for (level, name) in [
-        (smu::GfxLevel::Auto, "auto"),
-        (smu::GfxLevel::Low, "low"),
-        (smu::GfxLevel::High, "high"),
+        (ForcedLevel::Auto, "auto"),
+        (ForcedLevel::Low, "low"),
+        (ForcedLevel::Manual, "manual"),
+        (ForcedLevel::High, "high"),
     ] {
-        applied.gfx_level = level;
+        applied.level = level;
         assert_eq!(level_name(Some(applied)), name);
     }
     assert!(controls_live(Some(applied)));
@@ -504,7 +505,7 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
             Err(FsError::InvalidData)
         );
         assert_eq!(
-            card.set_performance_level("manual"),
+            card.set_performance_level("profile_peak"),
             Err(FsError::Unsupported)
         );
     }
@@ -528,62 +529,49 @@ kernel_test_in!(
     navi48_performance_controls_parse_and_read_native_levels
 );
 
-fn navi48_performance_pending_writes_coalesce_and_cancel_without_applying() -> TestResult {
-    use core::{
-        cell::Cell,
-        future::{pending, Future},
-        task::{Context, Waker},
+/// A `pp_dpm_*` store needs `manual` (Linux `smu_force_smuclk_levels`):
+/// the level the queued level writes leave counts, so `manual` then a pin
+/// is accepted before the `manual` task ran; once every level write has
+/// finished, the applied level answers again.
+fn navi48_pp_dpm_pin_needs_the_level_queued_writes_leave() -> TestResult {
+    static QUEUE: crate::amdgpu_dpm_level::PendingLevel =
+        crate::amdgpu_dpm_level::PendingLevel::new();
+    assert_eq!(QUEUE.level(ForcedLevel::High), ForcedLevel::High);
+    let Ok(manual) = QUEUE.push(ForcedLevel::High, ForcedLevel::Manual) else {
+        return TestResult::Fail("manual refused");
     };
-    let serial = Mutex::new(());
-    let latest = AtomicU64::new(2);
-    let applied = Cell::new(smu::GfxLevel::Auto);
-    let mut cx = Context::from_waker(Waker::noop());
-    let held = serial.try_lock().unwrap();
-    let mut old = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 1, async {
-        applied.set(smu::GfxLevel::Low);
-        Ok::<(), smu::Error>(())
-    }));
-    let mut new = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 2, async {
-        applied.set(smu::GfxLevel::High);
-        Ok::<(), smu::Error>(())
-    }));
-    assert!(old.as_mut().poll(&mut cx).is_pending());
-    assert!(new.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(applied.get(), smu::GfxLevel::Auto);
-    drop(held);
-    assert_eq!(old.as_mut().poll(&mut cx), core::task::Poll::Ready(None));
-    assert_eq!(
-        new.as_mut().poll(&mut cx),
-        core::task::Poll::Ready(Some(Ok(())))
-    );
-    assert_eq!(applied.get(), smu::GfxLevel::High);
-    // A rejected request never reaches the publication path.
-    latest.store(3, Ordering::Release);
-    let mut rejected = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 3, async {
-        Err::<(), _>(smu::Error::Rejected(0xfc))?;
-        applied.set(smu::GfxLevel::Low);
-        Ok(())
-    }));
-    assert_eq!(
-        rejected.as_mut().poll(&mut cx),
-        core::task::Poll::Ready(Some(Err(smu::Error::Rejected(0xfc))))
-    );
-    assert_eq!(applied.get(), smu::GfxLevel::High);
-    latest.store(4, Ordering::Release);
-    let mut cancelled = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 4, async {
-        pending::<()>().await;
-        applied.set(smu::GfxLevel::Low);
-        Ok::<(), smu::Error>(())
-    }));
-    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
-    drop(cancelled);
-    assert!(serial.try_lock().is_some());
-    assert_eq!(applied.get(), smu::GfxLevel::High);
+    assert_eq!(QUEUE.level(ForcedLevel::High), ForcedLevel::Manual);
+    let Ok(auto) = QUEUE.push(ForcedLevel::High, ForcedLevel::Auto) else {
+        return TestResult::Fail("auto refused");
+    };
+    // The older write finishing does not end the newer one.
+    drop(manual);
+    assert_eq!(QUEUE.level(ForcedLevel::Manual), ForcedLevel::Auto);
+    drop(auto);
+    assert_eq!(QUEUE.level(ForcedLevel::Auto), ForcedLevel::Auto);
+    // Without a published owner a pin is ENODEV before the level check,
+    // and malformed text is EINVAL before either.
+    with_published(|| {
+        assert_eq!(
+            request_dpm_level("pp_dpm_sclk", "x"),
+            Err(FsError::InvalidData)
+        );
+        assert_eq!(
+            request_dpm_level("pp_dpm_sclk", "1"),
+            Err(FsError::NoDevice)
+        );
+        // A live owner at `auto` refuses the pin with EINVAL.
+        *SNAPSHOT.lock() = Some(state(Some(limits(true)), Some(304)));
+        assert_eq!(
+            request_dpm_level("pp_dpm_sclk", "1"),
+            Err(FsError::InvalidData)
+        );
+    });
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi48-power",
-    navi48_performance_pending_writes_coalesce_and_cancel_without_applying
+    navi48_pp_dpm_pin_needs_the_level_queued_writes_leave
 );
 
 /// What the IH drain does with a high-threshold thermal event: the

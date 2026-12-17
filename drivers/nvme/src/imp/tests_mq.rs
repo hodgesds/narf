@@ -97,6 +97,7 @@ fn smoke_nvme_mq_dropped_future_releases_only_on_completion() -> TestResult {
         prp_list: Some(prp),
         hold: Some(Arc::clone(&payload)),
         pages: None,
+        holds: alloc::vec::Vec::new(),
     };
     let Ok(id) = q.post(tag, read_sqe(payload.dma_addr().raw()), res) else {
         return TestResult::Fail("post failed");
@@ -155,6 +156,7 @@ fn smoke_nvme_mq_teardown_resets_inflight_and_refuses_posts() -> TestResult {
             prp_list: None,
             hold: hold.then(|| Arc::clone(&payload)),
             pages: None,
+            holds: alloc::vec::Vec::new(),
         };
         let id = q.post(tag, read_sqe(payload.dma_addr().raw()), res).ok()?;
         Some(Cmd::new(Arc::clone(&q), id))

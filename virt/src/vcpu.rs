@@ -23,11 +23,12 @@ use alloc::vec::Vec;
 
 use crate::abi::{
     get_u32, get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmMsrEntry, KvmResult,
-    KVM_CPUID_FEATURES, KVM_CPUID_SIGNATURE, KVM_FEATURES_IMPLEMENTED, KVM_MAX_XCRS,
-    KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL, MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME,
-    MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
+    KVM_CPUID_FEATURES, KVM_CPUID_FLAG_SIGNIFICANT_INDEX, KVM_CPUID_SIGNATURE,
+    KVM_FEATURES_IMPLEMENTED, KVM_MAX_XCRS, KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL,
+    MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
+    MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
-use crate::clock::{StealTime, TscState};
+use crate::clock::{StealTime, TscState, VmClock};
 use crate::irq::PendingIrq;
 use crate::memslot::MemslotRegistry;
 
@@ -768,15 +769,176 @@ impl MsrState {
 /// Maximum CPUID entries a VMM may install (NARF limit).
 pub const MAX_CPUID_ENTRIES: usize = 80;
 
+/// Guest CPUID feature whitelists, shared by the
+/// `KVM_GET_SUPPORTED_CPUID` template ([`supported_cpuid_entries`])
+/// and mirrored by the SVM dispatch fallback
+/// (`narf_arch::x86_64::svm::filter_cpuid`). Whitelist, never
+/// blacklist: topology, nested-virt and host-identifying bits
+/// stay clear. Widening a mask is a deliberate policy change,
+/// reviewed like the MSR allowlist — a bit may only be set
+/// when the backend can actually run a guest that uses it.
+pub mod cpuid_mask {
+    /// Leaf 1 ECX: SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B,
+    /// SSE4.1, SSE4.2, MOVBE, POPCNT, AES, XSAVE, OSXSAVE,
+    /// AVX, F16C, RDRAND. VMX/SMX and topology bits clear;
+    /// the hypervisor-present bit (31) is forced on top.
+    pub const LEAF1_ECX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 9)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 19)
+        | (1 << 20)
+        | (1 << 22)
+        | (1 << 23)
+        | (1 << 25)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 29)
+        | (1 << 30);
+    /// Leaf 1 EDX: FPU, VME, DE, PSE, TSC, MSR, PAE, MCE,
+    /// CX8, APIC, SEP, MTRR, PGE, MCA, CMOV, PAT, PSE-36,
+    /// CLFSH, MMX, FXSR, SSE, SSE2. HTT and thermal/topology
+    /// bits clear.
+    pub const LEAF1_EDX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 2)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | (1 << 9)
+        | (1 << 11)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 14)
+        | (1 << 15)
+        | (1 << 16)
+        | (1 << 17)
+        | (1 << 19)
+        | (1 << 23)
+        | (1 << 24)
+        | (1 << 25)
+        | (1 << 26);
+    /// Leaf 7 subleaf 0 EBX: FSGSBASE, BMI1, AVX2, BMI2,
+    /// RDSEED, ADX, SHA. SMAP/SMEP/UMIP and the rest stay
+    /// clear until the guest state model covers them.
+    pub const LEAF7_EBX: u32 =
+        (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 18) | (1 << 19) | (1 << 29);
+    /// Leaf 0x80000001 ECX: LAHF/SAHF, LZCNT, PREFETCHW.
+    /// SVM (bit 2) and topology extensions clear.
+    pub const EXT1_ECX: u32 = (1 << 0) | (1 << 5) | (1 << 8);
+    /// Leaf 0x80000001 EDX: SYSCALL, NX, MMXEXT, FFXSR,
+    /// RDTSCP, LM.
+    pub const EXT1_EDX: u32 = (1 << 11) | (1 << 20) | (1 << 22) | (1 << 25) | (1 << 27) | (1 << 29);
+}
+
+/// The `KVM_GET_SUPPORTED_CPUID` template: exactly the leaves
+/// guest dispatch answers, with feature bits masked from the
+/// host result by [`cpuid_mask`] — a VMM that installs this
+/// table verbatim with `KVM_SET_CPUID2` gets a guest whose
+/// CPUID matches what dispatch would have answered anyway.
+/// `host` reads a raw host leaf/subleaf; it is injected so
+/// the template is fixture-testable and this crate stays
+/// arch-independent (the host layer passes the real CPUID
+/// instruction on x86_64). Leaves outside this set read as
+/// absent in dispatch, so they are not claimed here; the
+/// hypervisor leaves are forced by [`filter_cpuid`] like any
+/// installed table.
+pub fn supported_cpuid_entries(
+    host: &dyn Fn(u32, u32) -> (u32, u32, u32, u32),
+) -> Vec<KvmCpuidEntry2> {
+    let entry = |function: u32, index: u32, flags: u32, r: (u32, u32, u32, u32)| KvmCpuidEntry2 {
+        function,
+        index,
+        flags,
+        eax: r.0,
+        ebx: r.1,
+        ecx: r.2,
+        edx: r.3,
+        padding: [0; 3],
+    };
+    let leaf0 = host(0, 0);
+    let leaf1 = host(1, 0);
+    let leaf7 = host(7, 0);
+    let ext0 = host(0x8000_0000, 0);
+    let ext1 = host(0x8000_0001, 0);
+    let ext8 = host(0x8000_0008, 0);
+    let mut entries = alloc::vec![
+        // Max basic leaf 7: leaf 7 is the highest answered.
+        entry(0, 0, 0, (7, leaf0.1, leaf0.2, leaf0.3)),
+        entry(
+            1,
+            0,
+            0,
+            (
+                leaf1.0, // family/model/stepping
+                0,       // brand/CLFLUSH/APIC-ID: single vCPU 0
+                (leaf1.2 & cpuid_mask::LEAF1_ECX) | (1 << 31),
+                leaf1.3 & cpuid_mask::LEAF1_EDX,
+            ),
+        ),
+        entry(
+            7,
+            0,
+            KVM_CPUID_FLAG_SIGNIFICANT_INDEX,
+            (0, leaf7.1 & cpuid_mask::LEAF7_EBX, 0, 0),
+        ),
+        entry(0x8000_0000, 0, 0, (0x8000_0008, ext0.1, ext0.2, ext0.3)),
+        entry(
+            0x8000_0001,
+            0,
+            0,
+            (
+                0,
+                0,
+                ext1.2 & cpuid_mask::EXT1_ECX,
+                ext1.3 & cpuid_mask::EXT1_EDX,
+            ),
+        ),
+        // Physical/virtual address sizes only; core count
+        // reads as one vCPU, feature EBX zeroed.
+        entry(0x8000_0008, 0, 0, (ext8.0 & 0xFFFF, 0, 0, 0)),
+    ];
+    filter_cpuid(&mut entries);
+    entries
+}
+
+/// Look a leaf/subleaf up in an installed CPUID table, with
+/// Linux `kvm_find_cpuid_entry_index` semantics: an entry
+/// matches when its function equals the leaf and either it
+/// has no significant index or its index equals the subleaf.
+/// `None` means the table has no answer — dispatch falls
+/// back to its own policy filter rather than inventing one.
+pub fn lookup_cpuid(
+    entries: &[KvmCpuidEntry2],
+    leaf: u32,
+    subleaf: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    entries
+        .iter()
+        .find(|e| {
+            e.function == leaf
+                && (e.flags & KVM_CPUID_FLAG_SIGNIFICANT_INDEX == 0 || e.index == subleaf)
+        })
+        .map(|e| (e.eax, e.ebx, e.ecx, e.edx))
+}
+
 /// Filter a VMM-supplied CPUID table before the guest sees it:
 /// - nested virtualization off: VMX (leaf 1 ECX.5) and SVM
 ///   (0x80000001 ECX.2) stripped, SVM leaf 0x8000000A dropped;
 /// - hypervisor leaves forced to the KVM signature and the
 ///   implemented-feature mask, whatever the VMM asked for —
 ///   a guest must never be told about PV features the backend
-///   cannot honour.
+///   cannot honour. Other leaves in the hypervisor range
+///   (0x40000002..0x40010000, e.g. a Hyper-V signature a VMM
+///   tries to install) are dropped for the same reason.
 pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
-    entries.retain(|e| e.function != 0x8000_000a);
+    entries
+        .retain(|e| e.function != 0x8000_000a && !(0x4000_0002..0x4001_0000).contains(&e.function));
     for e in entries.iter_mut() {
         match e.function {
             0x0000_0001 => {
@@ -838,6 +1000,15 @@ pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
 /// vCPU.
 pub trait VcpuBackend {
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit>;
+
+    /// Hand the backend the VM clock snapshot for the next
+    /// `KVM_RUN` (#4155): pvclock/wall-clock production on
+    /// entry is anchored on it. `now_ns` is the host
+    /// monotonic instant of dispatch (0 = unsupplied),
+    /// `host_tsc_khz` the platform TSC frequency (0 =
+    /// unknown; the backend falls back to its calibrated
+    /// frequency). Default: ignore (no PV production).
+    fn set_run_clock(&mut self, _clock: VmClock, _now_ns: u64, _host_tsc_khz: u32) {}
 }
 
 /// No backend installed: entry fails honestly.
@@ -1318,6 +1489,82 @@ mod tests {
             .find(|e| e.function == KVM_CPUID_SIGNATURE)
             .unwrap();
         assert_eq!(sig.ebx, u32::from_le_bytes(*b"KVMK"));
+        // A foreign hypervisor signature a VMM tries to
+        // install is dropped, not passed to the guest.
+        let mut entries = vec![KvmCpuidEntry2 {
+            function: 0x4000_0002,
+            eax: u32::MAX,
+            ..Default::default()
+        }];
+        filter_cpuid(&mut entries);
+        assert!(!entries.iter().any(|e| e.function == 0x4000_0002));
+    }
+
+    #[test]
+    fn supported_cpuid_template_is_the_dispatch_policy() {
+        // Host with every feature bit set: the template must
+        // still claim only whitelisted bits.
+        let host = |_leaf: u32, _subleaf: u32| (u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+        let entries = supported_cpuid_entries(&host);
+        let functions: Vec<u32> = entries.iter().map(|e| e.function).collect();
+        assert_eq!(
+            functions,
+            vec![
+                0,
+                1,
+                7,
+                0x8000_0000,
+                0x8000_0001,
+                0x8000_0008,
+                KVM_CPUID_SIGNATURE,
+                KVM_CPUID_FEATURES,
+            ]
+        );
+        let leaf1 = lookup_cpuid(&entries, 1, 0).unwrap();
+        assert_eq!(leaf1.2 & (1 << 5), 0, "VMX hidden");
+        assert_ne!(leaf1.2 & (1 << 31), 0, "hypervisor bit set");
+        assert_eq!(leaf1.3 & (1 << 28), 0, "HTT hidden");
+        let ext1 = lookup_cpuid(&entries, 0x8000_0001, 0).unwrap();
+        assert_eq!(ext1.2 & (1 << 2), 0, "SVM hidden");
+        assert_ne!(ext1.3 & (1 << 29), 0, "LM kept");
+        // Exactly the guest-honoured PV set (#4155).
+        let feat = lookup_cpuid(&entries, KVM_CPUID_FEATURES, 0).unwrap();
+        assert_eq!(feat.0, KVM_FEATURES_IMPLEMENTED);
+        assert_eq!(feat.0, 0x29);
+        // Leaves dispatch does not answer are not claimed.
+        assert_eq!(lookup_cpuid(&entries, 0x8000_000a, 0), None);
+        assert_eq!(lookup_cpuid(&entries, 2, 0), None);
+    }
+
+    #[test]
+    fn cpuid_lookup_honours_significant_index() {
+        let entries = vec![
+            KvmCpuidEntry2 {
+                function: 7,
+                index: 0,
+                flags: KVM_CPUID_FLAG_SIGNIFICANT_INDEX,
+                eax: 1,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 7,
+                index: 1,
+                flags: KVM_CPUID_FLAG_SIGNIFICANT_INDEX,
+                eax: 2,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 1,
+                ecx: 0x55,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(lookup_cpuid(&entries, 7, 0).unwrap().0, 1);
+        assert_eq!(lookup_cpuid(&entries, 7, 1).unwrap().0, 2);
+        assert_eq!(lookup_cpuid(&entries, 7, 2), None);
+        // No significant-index flag: any subleaf matches.
+        assert_eq!(lookup_cpuid(&entries, 1, 9).unwrap().2, 0x55);
+        assert_eq!(lookup_cpuid(&entries, 0x4000_0000, 0), None);
     }
 
     #[test]

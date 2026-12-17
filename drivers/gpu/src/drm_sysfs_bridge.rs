@@ -1302,10 +1302,8 @@ pub mod tests {
             if crate::amdgpu_pp_dpm::Clock::parse(name).is_none() {
                 return Err(narf_filesystem::FsError::InvalidData);
             }
-            match text.trim() {
-                "0" | "1" => Ok(()),
-                _ => Err(narf_filesystem::FsError::InvalidData),
-            }
+            let mask = crate::amdgpu_pp_dpm::parse_mask(text.as_bytes())?;
+            crate::amdgpu_pp_dpm::resolve_mask(&[500, 1000], mask, false).map(|_| ())
         }
     }
 
@@ -1358,7 +1356,10 @@ pub mod tests {
         if dev.attr_show("pp_dpm_sclk") != Some(String::from("0: 500Mhz \n1: 1000Mhz *\n"))
             || !dev.attr_is_writable("pp_dpm_sclk")
             || dev.attr_store("pp_dpm_sclk", b"1\n") != Some(Ok(()))
+            || dev.attr_store("pp_dpm_sclk", b"0 1\n") != Some(Ok(()))
             || dev.attr_store("pp_dpm_sclk", b"9\n")
+                != Some(Err(narf_filesystem::FsError::InvalidData))
+            || dev.attr_store("pp_dpm_sclk", b"x\n")
                 != Some(Err(narf_filesystem::FsError::InvalidData))
         {
             return TestResult::Fail("pp_dpm_sclk missing, read-only or unvalidated");

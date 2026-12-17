@@ -2689,6 +2689,14 @@ impl<I: Io> Engine<I> {
             return Ok(false);
         }
         jpeg.memory.publish();
+        // gfx_v10_0_gpu_early_init's GB_ADDR_CONFIG sample, at boot with GC
+        // powered, when no VCN start took it (`start_inner`).
+        if !self.runtime.gb_addr_config_cached() {
+            let gb = self
+                .hw
+                .access(|io, l| checked(io.read(l.gc + u64::from(GB_ADDR_CONFIG) * 4)))?;
+            self.runtime.cache_gb_addr_config(gb);
+        }
         // The ring test's begin_use: jpeg_v3_0_start (the SMU stage already
         // sent PowerUpJpeg).
         self.jpeg_start_hw().await?;
@@ -2720,9 +2728,13 @@ impl<I: Io> Engine<I> {
     /// `AMD_PG_SUPPORT_JPEG`, anti-hang off, static PG mode),
     /// `jpeg_v3_0_disable_clock_gating`, the tiling, JMI and interrupt
     /// enables and the ring registers. The ring restarts at zero; its fence
-    /// sequence and memory are kept.
+    /// sequence and memory are kept. The tiling is the boot sample of
+    /// GB_ADDR_CONFIG (`adev->gfx.config.gb_addr_config`): a runtime
+    /// `begin_use` runs while GFX may be in GFXOFF, where GC registers are
+    /// not readable and must not be touched.
     pub(crate) async fn jpeg_start_hw(&mut self) -> Result<(), Error> {
         let (power_on, mgcg) = (self.pg.jpeg_on, self.cg.jpeg);
+        let gb = self.runtime.gb_addr_config()?;
         let r = |l: Layout, reg: Reg| l.reg(0, reg);
         if power_on {
             self.hw.access(|io, l| {
@@ -2755,7 +2767,6 @@ impl<I: Io> Engine<I> {
             io.write(r(l, JPEG_CGC_CTRL), ctrl | set);
             update(io, r(l, JPEG_CGC_GATE), JPEG_CGC_GATE_ALL, 0)?;
             update(io, r(l, JPEG_CGC_CTRL), JPEG_CGC_CTRL_MODES, 0)?;
-            let gb = checked(io.read(l.gc + u64::from(GB_ADDR_CONFIG) * 4))?;
             io.write(r(l, JPEG_DEC_GFX10_ADDR_CONFIG), gb);
             io.write(r(l, JPEG_ENC_GFX10_ADDR_CONFIG), gb);
             update(io, r(l, JMI_CNTL), JMI_SOFT_RESET, 0)?;
