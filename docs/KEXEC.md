@@ -5,8 +5,11 @@ no firmware reboot, disk untouched, and a reboot returns to Linux.
 This is the demo/installer path from issue #4008. Status: the
 `boot_params` parser and 64-bit entry shim (slices 1+2) and bzImage
 image emission (slice 1b) are in tree; the end-to-end guest-kexec
-validation (slice 6) has **not** run yet, so treat the first boot on
-any machine as a bring-up experiment, not a supported install path.
+validation (slice 6) has run in CI but has not passed yet: the first
+guest-kexec runs died before kexec was even issued (guest busybox
+init faulted on AVX under TCG `-cpu qemu64`; harness now uses
+`-cpu max`, #4158), so treat the first boot on any machine as a
+bring-up experiment, not a supported install path.
 
 ## Build the image
 

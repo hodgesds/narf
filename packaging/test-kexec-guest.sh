@@ -97,7 +97,8 @@ die_usage() {
 
 # classify_log LOG EXPECT_REGEX
 # Prints one verdict line; returns 0 pass, 10 no guest, 11 load fail,
-# 12 exec fail, 13 exec happened but no expected banner after it.
+# 12 exec fail, 13 exec happened but no expected banner after it,
+# 14 guest kernel panicked before reaching /init.
 classify_log() {
     local log=$1 expect=$2
     local ready load_ok load_fail exec_line exec_fail banner
@@ -109,6 +110,16 @@ classify_log() {
     load_ok=$(grep -n -F "$MARKER_LOAD_OK" "$log" | head -1 | cut -d: -f1 || true)
 
     if [[ -z $ready ]]; then
+        # A panic before /init is its own verdict: the guest
+        # userspace never ran, so nothing about kexec was tested.
+        # (First CI runs: busybox init died on an AVX instruction
+        # under TCG -cpu qemu64 and panicked here.)
+        local panic_line
+        panic_line=$(grep -n -F 'Kernel panic - not syncing' "$log" | head -1 | cut -d: -f1 || true)
+        if [[ -n $panic_line ]]; then
+            echo "FAIL guest-panic: Linux guest panicked at line $panic_line before $MARKER_READY (guest /init never ran; kexec untested)"
+            return 14
+        fi
         echo "FAIL no-guest: $MARKER_READY never appeared (Linux guest did not reach /init)"
         return 10
     fi
@@ -277,6 +288,9 @@ self_test() {
     printf 'linux boot only\n' >"$tmp/noguest.log"
     expect_classify no-guest 10 "$tmp/noguest.log"
 
+    printf 'linux boot\ntraps: init[1] trap invalid opcode\nKernel panic - not syncing: Attempted to kill init!\n' >"$tmp/panic.log"
+    expect_classify guest-panic-before-init 14 "$tmp/panic.log"
+
     printf '%s\nkexec: error\n%s\n' "$MARKER_READY" "$MARKER_LOAD_FAIL" >"$tmp/loadfail.log"
     expect_classify load-fail 11 "$tmp/loadfail.log"
 
@@ -430,7 +444,13 @@ main() {
     build_guest_initramfs "$workdir/guest.cpio.gz" "$busybox" "$kexec_bin" \
         "$bzimage" "$narf_initrd" "$append" "$workdir/stage" "$guest_libs"
 
-    local accel_args=(-cpu qemu64)
+    # TCG fallback must be -cpu max, never qemu64: distro guest
+    # userspace (busybox/kexec from the runner) is built for a
+    # modern baseline and dies on AVX under qemu64 before /init
+    # prints anything (first kexec-guest CI runs, #4158), and
+    # NARF itself expects RDTSCP/RDSEED-class features. -cpu max
+    # is the repo-wide QEMU convention for the same reason.
+    local accel_args=(-cpu max)
     if [[ -w /dev/kvm ]]; then
         accel_args=(-enable-kvm -cpu host)
     else
@@ -457,7 +477,8 @@ main() {
     local verdict_rc='' waited=0
     while kill -0 "$qemu_pid" 2>/dev/null; do
         if grep -q -F "$MARKER_LOAD_FAIL" "$log" ||
-            grep -q -F "$MARKER_EXEC_FAIL" "$log"; then
+            grep -q -F "$MARKER_EXEC_FAIL" "$log" ||
+            grep -q -F 'Kernel panic - not syncing' "$log"; then
             break
         fi
         if grep -q -E "${MARKER_EXEC}[[:space:]]*$" "$log" &&
@@ -465,6 +486,13 @@ main() {
             break
         fi
         if [[ $waited -ge $timeout_s ]]; then
+            break
+        fi
+        # QEMU exited on its own (guest poweroff, panic reboot
+        # under -no-reboot, triple fault): no more serial output
+        # is coming, so classify what exists instead of burning
+        # the whole timeout waiting for markers that cannot come.
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then
             break
         fi
         sleep 1
