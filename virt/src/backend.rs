@@ -1572,8 +1572,16 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
             // holds this CPU; the INTR intercept bounds that
             // to the next host interrupt.
             unsafe { guest.run_once() };
-            let dispatch =
-                svm::dispatch_exit_with(vmcb, guest, &|gpa| memslots.lookup_gpa(gpa).is_some());
+            // CPUID exits consult the VMM's installed
+            // SET_CPUID2 table first (filtered at install),
+            // falling back to the arch policy filter for
+            // leaves the table does not carry.
+            let dispatch = svm::dispatch_exit_with_cpuid(
+                vmcb,
+                guest,
+                &|gpa| memslots.lookup_gpa(gpa).is_some(),
+                &|leaf, subleaf| crate::vcpu::lookup_cpuid(&vcpu.cpuid, leaf, subleaf),
+            );
             let exit = match dispatch {
                 Dispatch::Reenter => continue,
                 Dispatch::Exit(exit) => exit,

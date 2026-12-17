@@ -166,10 +166,23 @@ fn navi22_board_limits_follow_sienna_thermal_range() -> TestResult {
         ppt_max_w: 203,
         gfx_fine_grained: true,
         uclk_fine_grained: false,
+        socclk_fine_grained: true,
+        fclk_fine_grained: true,
         thermal_controller: 0x13,
         dc_by_gpio: true,
     }) {
         return TestResult::Fail("board limits");
+    }
+    // A `pp_dpm_*` write clamps a fine-grained domain to two levels
+    // (`sienna_cichlid_is_support_fine_grained_dpm`): GFXCLK, SOCCLK and
+    // FCLK snap nowhere here, UCLK is discrete, DCEFCLK takes no write.
+    if !l.fine_grained(0)
+        || !l.fine_grained(1)
+        || l.fine_grained(2)
+        || !l.fine_grained(3)
+        || l.fine_grained(8)
+    {
+        return TestResult::Fail("per-clock fine-grained DPM");
     }
     if l.alert_window() != (0, 118) {
         return TestResult::Fail("THM alert window");

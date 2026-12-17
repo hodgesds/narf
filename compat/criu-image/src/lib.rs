@@ -32,6 +32,8 @@
 
 extern crate alloc;
 
+pub mod restore;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;

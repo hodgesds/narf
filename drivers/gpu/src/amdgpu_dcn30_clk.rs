@@ -594,6 +594,24 @@ impl<I: Io> Engine<I> {
         };
         result
     }
+    /// `dc_commit_state_no_check` for a context with no stream (a CRTC
+    /// turned off, `amdgpu_dm_commit_zero_streams` before a reset):
+    /// `prepare_bandwidth` then `optimize_bandwidth`, each a
+    /// `dcn3_update_clocks` with `display_count` 0. The zero-stream context
+    /// is a copy of the old one and DML computes nothing for it, so its
+    /// clocks are the running context's; the only message is the
+    /// `safe_to_lower` pass's NumOfDisplays(0) ("pplib is notified if
+    /// disp_num changed"). Nothing runs before the first modeset.
+    async fn display_off(&mut self) -> Result<(), Error> {
+        match self.state {
+            State::Dormant | State::Ready => return Ok(()),
+            State::Configured => {}
+            State::InFlight | State::Failed => return Err(Error::Busy),
+        }
+        let (clocks, _) = self.requested.ok_or(Error::Invalid)?;
+        self.update_clocks(clocks, 0, false).await?;
+        self.update_clocks(clocks, 0, true).await
+    }
     /// Grant or withdraw memory DPM, then re-apply the running context's
     /// clocks: granting releases UCLK to its `dramclk` the way an update
     /// gaining p-state support does after it latched (`safe_to_lower`; the
@@ -785,6 +803,12 @@ impl ClockManager {
         self.engine
             .update_clocks(clocks, displays, safe_to_lower)
             .await
+    }
+    /// `dcn3_update_clocks` for the zero-stream context a full teardown
+    /// leaves (see `Engine::display_off`): PMFW learns that no display is
+    /// active. A no-op before the first modeset.
+    pub(crate) async fn display_off(&mut self) -> Result<(), Error> {
+        self.engine.display_off().await
     }
     /// `clk_mgr_base->clks`: what the owner last sent.
     pub fn dc_clocks(&self) -> DcClocks {

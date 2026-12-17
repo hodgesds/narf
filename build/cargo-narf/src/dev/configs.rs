@@ -1022,12 +1022,14 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 5] = [
+        let groups: [(&str, &[&str]); 7] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
             ("platform", PLATFORM_KEYS),
+            ("serial", SERIAL_KEYS),
             ("wireless", WIRELESS_KEYS),
+            ("bluetooth", BLUETOOTH_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1043,8 +1045,9 @@ mod tests {
                 expressed += 1;
             }
         }
-        // 18 net + 8 storage + 1 accel + 2 platform + 8 wireless.
-        assert_eq!(expressed, 37);
+        // 18 net + 8 storage + 1 accel + 5 platform + 1 serial +
+        // 8 wireless + 2 bluetooth.
+        assert_eq!(expressed, 43);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }

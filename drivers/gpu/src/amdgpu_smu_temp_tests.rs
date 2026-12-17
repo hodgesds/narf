@@ -57,7 +57,7 @@ fn snapshot48(reading: Option<(i32, i32)>) -> Snapshot48 {
         }),
         limits: None,
         ppt_limit_w: None,
-        gfx_level: crate::amdgpu_smu_navi48::GfxLevel::Auto,
+        level: crate::amdgpu_dpm_level::ForcedLevel::Auto,
         profile: crate::amdgpu_smu_navi48::PowerProfile::BootupDefault,
         coefficients: None,
         error: None,

@@ -2017,7 +2017,20 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
                 (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 18) | (1 << 19) | (1 << 29);
             (0, host.1 & ebx_mask, 0, 0)
         }
-        (0x4000_0000, _) => (0x4000_0000, 0x6672_614E, 0x004D_564B, 0),
+        // KVM hypervisor signature, matching the table the
+        // virt layer forces into SET_CPUID2: max leaf
+        // 0x40000001, "KVMKVMKVM\0\0\0" in EBX/ECX/EDX. The
+        // features leaf answers zero — no PV feature
+        // (kvmclock, steal time, …) is guest-honoured yet,
+        // and claiming one would send a Linux guest down a
+        // path that faults on the PV MSR write.
+        (0x4000_0000, _) => (
+            0x4000_0001,
+            u32::from_le_bytes(*b"KVMK"),
+            u32::from_le_bytes(*b"VMKV"),
+            u32::from_le_bytes(*b"M\0\0\0"),
+        ),
+        (0x4000_0001, _) => (0, 0, 0, 0),
         (0x8000_0000, _) => (0x8000_0008, AMD_EBX, AMD_ECX, AMD_EDX),
         (0x8000_0001, _) => {
             // ECX whitelist: LAHF/SAHF, LZCNT, PREFETCHW.
@@ -2391,10 +2404,34 @@ pub fn dispatch_exit(vmcb: &mut Vmcb, vcpu: &mut Vcpu, memslot: &Memslot) -> Dis
 /// (`virt/src/backend.rs`) passes its registry lookup so an
 /// NPF in a hole between two slots is MMIO, never
 /// misclassified as an in-RAM fault by a bounding range.
+/// CPUID exits answer from the [`filter_cpuid`] policy only;
+/// a caller with a VMM-installed table wants
+/// [`dispatch_exit_with_cpuid`].
 pub fn dispatch_exit_with(
     vmcb: &mut Vmcb,
     vcpu: &mut Vcpu,
     in_memslot: &dyn Fn(u64) -> bool,
+) -> Dispatch {
+    dispatch_exit_with_cpuid(vmcb, vcpu, in_memslot, &|_, _| None)
+}
+
+/// [`dispatch_exit_with`] plus the VMM's installed CPUID
+/// table (`KVM_SET_CPUID2`, already filtered by the virt
+/// layer): `cpuid_table` answers a leaf/subleaf the table
+/// carries, and CPUID exits consult it first, falling back
+/// to the [`filter_cpuid`] policy for leaves the table does
+/// not carry — so a VMM that installs the
+/// `KVM_GET_SUPPORTED_CPUID` template, a subset of it, or
+/// nothing at all gets one coherent guest CPUID. Either
+/// way leaf 1 OSXSAVE (ECX.27) is patched at answer time to
+/// follow guest CR4.OSXSAVE, as Linux
+/// `kvm_update_cpuid_runtime` does: the bit means "the OS
+/// has enabled XSAVE", not a static feature.
+pub fn dispatch_exit_with_cpuid(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    in_memslot: &dyn Fn(u64) -> bool,
+    cpuid_table: &dyn Fn(u32, u32) -> Option<(u32, u32, u32, u32)>,
 ) -> Dispatch {
     // Dispatch mutates VMCB state the guest resumes with
     // (WRMSR EFER/PAT and other save fields, event
@@ -2474,10 +2511,25 @@ pub fn dispatch_exit_with(
         ExitReason::Cpuid => {
             let leaf = vmcb.save.rax as u32;
             let subleaf = vcpu.regs.rcx as u32;
-            // SAFETY: CPUID is unprivileged and defined for
-            // every leaf (unknown leaves return zeros/max).
-            let host = unsafe { cpuid(leaf, subleaf) };
-            let (eax, ebx, ecx, edx) = filter_cpuid(leaf, subleaf, host);
+            let (eax, ebx, mut ecx, edx) = match cpuid_table(leaf, subleaf) {
+                Some(answer) => answer,
+                None => {
+                    // SAFETY: CPUID is unprivileged and
+                    // defined for every leaf (unknown leaves
+                    // return zeros/max).
+                    let host = unsafe { cpuid(leaf, subleaf) };
+                    filter_cpuid(leaf, subleaf, host)
+                }
+            };
+            if leaf == 1 {
+                // OSXSAVE follows guest CR4.OSXSAVE (bit 18)
+                // and requires XSAVE (ECX.26) to be claimed.
+                if ecx & (1 << 26) != 0 && vmcb.save.cr4 & (1 << 18) != 0 {
+                    ecx |= 1 << 27;
+                } else {
+                    ecx &= !(1 << 27);
+                }
+            }
             vmcb.save.rax = u64::from(eax);
             vcpu.regs.rbx = u64::from(ebx);
             vcpu.regs.rcx = u64::from(ecx);
@@ -3064,6 +3116,14 @@ pub mod tests {
         let (eax, _, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
         assert_eq!(eax, 0x0F12);
         assert_eq!(ecx, 0, "one vCPU");
+        // Hypervisor leaves: KVM signature with the features
+        // leaf in range, but no PV feature claimed yet.
+        let (eax, ebx, ecx, edx) = filter_cpuid(0x4000_0000, 0, host);
+        assert_eq!(eax, 0x4000_0001);
+        assert_eq!(ebx, u32::from_le_bytes(*b"KVMK"));
+        assert_eq!(ecx, u32::from_le_bytes(*b"VMKV"));
+        assert_eq!(edx, u32::from_le_bytes(*b"M\0\0\0"));
+        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0, 0, 0, 0));
         assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
         TestResult::Pass
     }
@@ -3116,6 +3176,39 @@ pub mod tests {
         let rip = vmcb.save.rip;
         assert_eq!(rax, 0);
         assert_eq!(rip, 0x5002);
+
+        // CPUID with an installed table: the table answer
+        // wins over the policy filter, and leaf 1 OSXSAVE
+        // follows guest CR4.OSXSAVE either way.
+        let table = |leaf: u32, _subleaf: u32| match leaf {
+            1 => Some((0x1234, 0, (1 << 26) | (1 << 27), 0)),
+            _ => None,
+        };
+        vmcb.control.exit_code = 0x072;
+        vmcb.save.rip = 0x6000;
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = 0;
+        vmcb.save.cr4 &= !(1 << 18);
+        assert_eq!(
+            dispatch_exit_with_cpuid(&mut vmcb, &mut vcpu, &|gpa| slot.contains(gpa), &table),
+            Dispatch::Reenter
+        );
+        let rax = vmcb.save.rax;
+        assert_eq!(rax, 0x1234, "table answer, not host filter");
+        assert_eq!(
+            vcpu.regs.rcx & (1 << 27),
+            0,
+            "OSXSAVE clear: CR4.OSXSAVE off"
+        );
+        vmcb.save.rip = 0x6000;
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = 0;
+        vmcb.save.cr4 |= 1 << 18;
+        assert_eq!(
+            dispatch_exit_with_cpuid(&mut vmcb, &mut vcpu, &|gpa| slot.contains(gpa), &table),
+            Dispatch::Reenter
+        );
+        assert_ne!(vcpu.regs.rcx & (1 << 27), 0, "OSXSAVE set: CR4.OSXSAVE on");
 
         // MSR allowlist: read EFER; denied MSR injects #GP.
         vmcb.control.exit_code = 0x07C;

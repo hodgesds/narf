@@ -2666,7 +2666,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
     fn set_dpm_state(&self, state: &str) -> Result<(), FsError> {
         crate::amdgpu_pp_dpm::set_dpm_state(state)
     }
-    // Each native family reports its own last applied GFXCLK level.
+    // Each native family reports its own last applied performance level.
     fn performance_level(&self) -> &'static str {
         if self.rdna4() {
             crate::amdgpu_navi48_power::level()

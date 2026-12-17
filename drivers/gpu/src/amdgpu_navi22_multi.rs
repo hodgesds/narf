@@ -1788,6 +1788,12 @@ impl Group {
         }
         self.at(Phase::Stopping);
         let result = self.tear_down(tables, aux).await;
+        if result.is_ok() {
+            // The context's one DAL clock owner is back with the lead.
+            if let Some(lead) = self.members.first_mut() {
+                zero_streams(&mut lead.clocks).await;
+            }
+        }
         self.state = match result {
             Ok(()) => GroupState::At(Phase::Stopped),
             Err(error) => GroupState::Failed {

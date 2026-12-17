@@ -39,7 +39,11 @@ pub(crate) struct Runtime {
     pub phase: Phase,
     last_use: Option<u64>,
     images: [Option<u64>; 2],
-    gb: u32,
+    /// `adev->gfx.config.gb_addr_config`: GB_ADDR_CONFIG as sampled at
+    /// boot, before GFXOFF can be allowed. Every runtime start
+    /// (`vcn_v3_0_start`, `jpeg_v3_0_start`) programs this copy; GC
+    /// registers are not read while GFX may be off.
+    gb: Option<u32>,
     gated: bool,
     pub jpeg: JpegRuntime,
 }
@@ -52,7 +56,7 @@ impl Runtime {
             phase: Phase::Awake,
             last_use: None,
             images: [None; 2],
-            gb: 0,
+            gb: None,
             gated: false,
             jpeg: JpegRuntime {
                 phase: Phase::Awake,
@@ -62,7 +66,19 @@ impl Runtime {
     }
     pub(super) fn initialized(&mut self, images: [Option<u64>; 2], gb: u32) {
         self.images = images;
-        self.gb = gb;
+        self.gb = Some(gb);
+    }
+    /// Cache the boot sample of GB_ADDR_CONFIG for a JPEG started without
+    /// a VCN start (every VCN instance harvested or refused).
+    pub(super) fn cache_gb_addr_config(&mut self, gb: u32) {
+        self.gb = Some(gb);
+    }
+    /// The cached GB_ADDR_CONFIG; `Invalid` before any boot sample.
+    pub(super) fn gb_addr_config(&self) -> Result<u32, Error> {
+        self.gb.ok_or(Error::Invalid)
+    }
+    pub(super) fn gb_addr_config_cached(&self) -> bool {
+        self.gb.is_some()
     }
 }
 pub(crate) trait Control: SramLoader {
@@ -351,10 +367,11 @@ impl<I: Io> Engine<I> {
                 if self.vcn[i].is_none() {
                     continue;
                 }
+                let gb = self.runtime.gb_addr_config()?;
                 match self.mode {
-                    StartMode::Dpg => self.start_instance_dpg(i, self.runtime.gb, pm).await?,
+                    StartMode::Dpg => self.start_instance_dpg(i, gb, pm).await?,
                     StartMode::Static => {
-                        self.start_instance(i, image.ok_or(Error::Invalid)?, self.runtime.gb)
+                        self.start_instance(i, image.ok_or(Error::Invalid)?, gb)
                             .await?
                     }
                 }
@@ -444,7 +461,7 @@ impl<I: Io> Engine<I> {
         // vcn_v3_0_start: amdgpu_dpm_enable_vcn(true) (PowerUpVcn), then
         // the DPG or static start with the cached images and tiling.
         pm.power(only, true).await?;
-        let gb = self.runtime.gb;
+        let gb = self.runtime.gb_addr_config()?;
         match self.mode {
             StartMode::Dpg => self.start_instance_dpg(i, gb, pm).await?,
             StartMode::Static => {

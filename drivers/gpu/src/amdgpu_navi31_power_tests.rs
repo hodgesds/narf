@@ -55,7 +55,7 @@ fn navi31_power_hwmon_reads_limits_and_samples() -> TestResult {
         metrics: None,
         limits: Some(limits()),
         ppt_limit_w: Some(300),
-        gfx_level: crate::amdgpu_smu_navi31::GfxLevel::Auto,
+        level: crate::amdgpu_dpm_level::ForcedLevel::Auto,
         error: None,
     };
     let m = Some(metrics(51_000, 63_000));
@@ -166,10 +166,11 @@ kernel_test_in!(
     navi31_pp_features_format_and_validate
 );
 
-/// `smu_v13_0_0_force_clk_levels`: a discrete table pins the level asked
-/// for and refuses one past its count; a fine-grained table clamps any
-/// index past 0 to level 1, the (GameClockAc-capped) top of a two-level
-/// GFXCLK table.
+/// `smu_v13_0_0_force_clk_levels`: a discrete table's range runs from the
+/// mask's lowest level to its highest and refuses a level past its count;
+/// a fine-grained table clamps any level past 0 to level 1, the
+/// (GameClockAc-capped) top of a two-level GFXCLK table; the empty mask
+/// pins level 0.
 fn navi31_pp_dpm_pin_follows_force_clk_levels() -> TestResult {
     let discrete = smu::DpmTable {
         levels: alloc::vec![500, 1500, 2400],
@@ -179,19 +180,61 @@ fn navi31_pp_dpm_pin_follows_force_clk_levels() -> TestResult {
         levels: alloc::vec![500, 2400],
         fine_grained: true,
     };
-    let mhz = |table: &smu::DpmTable, index| pin_level(table, index).map(|pin| pin.mhz);
-    if mhz(&discrete, 1) != Ok(1500)
-        || mhz(&discrete, 2) != Ok(2400)
-        || mhz(&discrete, 3).is_ok()
-        || mhz(&fine, 0) != Ok(500)
-        || mhz(&fine, 1) != Ok(2400)
-        || mhz(&fine, 7) != Ok(2400)
+    let mhz = |table: &smu::DpmTable, mask| {
+        mask_range(table, mask).map(|range| (range.min_mhz, range.max_mhz))
+    };
+    if mhz(&discrete, 1 << 1) != Ok((1500, 1500))
+        || mhz(&discrete, 1 << 2) != Ok((2400, 2400))
+        || mhz(&discrete, (1 << 0) | (1 << 2)) != Ok((500, 2400))
+        || mhz(&discrete, 0) != Ok((500, 500))
+        || mhz(&discrete, 1 << 3).is_ok()
+        || mhz(&discrete, (1 << 1) | (1 << 3)).is_ok()
+        || mhz(&fine, 1 << 0) != Ok((500, 500))
+        || mhz(&fine, 1 << 1) != Ok((2400, 2400))
+        || mhz(&fine, 1 << 7) != Ok((2400, 2400))
+        || mhz(&fine, (1 << 0) | (1 << 9)) != Ok((500, 2400))
     {
-        return TestResult::Fail("pp_dpm pin differs from smu_v13_0_0_force_clk_levels");
+        return TestResult::Fail("pp_dpm range differs from smu_v13_0_0_force_clk_levels");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi31-power",
     navi31_pp_dpm_pin_follows_force_clk_levels
+);
+
+/// `manual` is one of this owner's levels, as `smu_v13_0_set_performance_level`
+/// takes it; the profiling levels and `perf_determinism` are `EOPNOTSUPP`,
+/// malformed text `EINVAL`. A pin without a live owner is `ENODEV`, after
+/// malformed text.
+fn navi31_performance_levels_include_manual() -> TestResult {
+    for (text, want) in [
+        ("auto", Ok(ForcedLevel::Auto)),
+        ("low\n", Ok(ForcedLevel::Low)),
+        ("high", Ok(ForcedLevel::High)),
+        (" manual ", Ok(ForcedLevel::Manual)),
+        ("profile_peak", Err(FsError::Unsupported)),
+        ("profile_exit", Err(FsError::Unsupported)),
+        ("perf_determinism", Err(FsError::Unsupported)),
+        ("turbo", Err(FsError::InvalidData)),
+    ] {
+        if parse_level(text) != want {
+            return TestResult::Fail("navi31 level spellings");
+        }
+    }
+    if request_dpm_level("pp_dpm_sclk", "x") != Err(FsError::InvalidData)
+        || request_dpm_level("pp_dpm_sclk", "1 32") != Err(FsError::InvalidData)
+        || request_dpm_level("pp_dpm_bogus", "1") != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("malformed pin accepted");
+    }
+    let live = controls_live(snapshot());
+    if !live && request_dpm_level("pp_dpm_sclk", "1") != Err(FsError::NoDevice) {
+        return TestResult::Fail("pin without an owner");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-power",
+    navi31_performance_levels_include_manual
 );

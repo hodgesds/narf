@@ -1371,6 +1371,61 @@ kernel_test_in!(
     navi22_modeset_underflow_turns_black_and_quarantines
 );
 
+/// Turning the display off commits a zero-stream context
+/// (`dc_commit_state_no_check`): after the OTG stopped,
+/// `optimize_bandwidth`'s `dcn3_update_clocks` tells PMFW that no display
+/// is active (DALSMC NumOfDisplays 0). Until then PMFW still counted the
+/// lit stream with every OTG off.
+fn navi22_modeset_disable_reports_no_display_to_pmfw() -> TestResult {
+    let bench = Bench::new();
+    bench.set(m::MP1 + 0x274, 1);
+    let vram = Vram::new(VRAM_BYTES);
+    let image = m::vbios(6);
+    let tables = Tables::new(&image).unwrap();
+    let connector = m::connector(Signal::Hdmi, 3, 3);
+    let r = Resources::new().acquire(&connector).unwrap();
+    let mut p = pipeline(&bench, connector, r);
+    let sink = m::sink(Signal::Hdmi, None);
+    if run(enable_with(&mut p, &vram, &tables, &sink, &mut NoAux)).is_err() {
+        return TestResult::Fail("enable");
+    }
+    let displays = |b: &Bench| {
+        b.model
+            .0
+            .lock()
+            .dal
+            .iter()
+            .filter(|&&(message, _)| message == 0xe)
+            .map(|&(_, count)| count)
+            .collect::<Vec<_>>()
+    };
+    if displays(&bench).last() != Some(&1) || displays(&bench).contains(&0) {
+        return TestResult::Fail("lit stream not reported to PMFW");
+    }
+    let from = bench.writes();
+    if run(p.disable(&tables, &mut NoAux)).is_err() || p.state() != State::At(Step::Stopped) {
+        return TestResult::Fail("disable");
+    }
+    if displays(&bench).last() != Some(&0) {
+        return TestResult::Fail("PMFW still counts the stopped stream");
+    }
+    let log = bench.log();
+    let otg = d2(0x1b41 + u32::from(r.pipe) * 0x80);
+    let otg_off = log[from..]
+        .iter()
+        .rposition(|w| w.dword == otg && w.value & 1 == 0);
+    let zero = log[from..].iter().rposition(dal(0xe));
+    match (otg_off, zero) {
+        (Some(off), Some(zero)) if off < zero => {}
+        _ => return TestResult::Fail("NumOfDisplays(0) before the OTG stopped"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22-modeset",
+    navi22_modeset_disable_reports_no_display_to_pmfw
+);
+
 fn navi22_modeset_retires_the_live_gop_stream_like_dcn30_init_hw() -> TestResult {
     let bench = Bench::new();
     bench.set(m::MP1 + 0x274, 1);

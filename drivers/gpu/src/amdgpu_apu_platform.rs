@@ -435,10 +435,13 @@ fn names_for_mp1(mp1: Option<(u8, u8, u8)>) -> &'static [&'static str] {
 }
 
 /// The boot option's level when it is not Linux's `auto`; considered once.
+/// The `amdgpu.pp_dpm_*=` boot knobs are reported here, once, and ignored:
+/// this perf-level owner takes no `pp_dpm_*` writes.
 fn boot_level() -> Option<ForcedLevel> {
     if BOOT_LEVEL.swap(true, Ordering::AcqRel) {
         return None;
     }
+    crate::amdgpu_dpm_level::warn_unsupported_knobs("APU");
     let level = crate::amdgpu_dpm_level::boot_level_from_args(GpuClass::Apu, "APU");
     (level != ForcedLevel::Auto).then_some(level)
 }
