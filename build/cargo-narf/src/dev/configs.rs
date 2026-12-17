@@ -268,6 +268,17 @@ pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
 /// in for the `.ko` controllers to publish into.
 pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 
+/// Per-driver keys of `[drivers.thunderbolt]`: the standalone
+/// dual-build USB4 NHI crate (`drivers/thunderbolt`, #4080
+/// remainder item 5). Frame links it unconditionally; its
+/// `module-only` feature suppresses the built-in NHI/CM
+/// initcalls, so `"n"`/`"m"` translate to the frame
+/// `thunderbolt-nhi-no-builtin` forwarding feature (the
+/// bluetooth shape). The `.ko` datapath is ring-0 control
+/// channel only — topology/tunnel programming stays built-in
+/// only, disclosed in that crate.
+pub const THUNDERBOLT_KEYS: &[&str] = &["nhi"];
+
 /// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
 /// crates under `drivers/usb/` (#4080 remainder item 1). Every
 /// leaf's `.ko` is real and CI build-module covers all eleven;
@@ -309,8 +320,9 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (50 of 57: 15 net + 4 storage + `intel_npu`
-/// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb):
+/// Valid `"m"` keys (51 of 58: 15 net + 4 storage + `intel_npu`
+/// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
+/// + 1 thunderbolt):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -397,6 +409,9 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   tty, or block publish) and allocates only when probed, and
 ///   the facade suppression feature leaves its ids unclaimed
 ///   built in under `"m"`/`"n"` (#4080).
+/// * thunderbolt `nhi` — USB4 NHI ring-0 control channel over
+///   the PCI/DMA KABI (native CM stand-down rules intact,
+///   polled); topology/tunnels remain built-in only (#4080).
 ///
 /// NOT valid `"m"` (7 keys): every other net key (`bnxt`, `cxgb4`,
 /// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
@@ -506,6 +521,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("usb", "r8152", "narf-drivers-usb-r8152"),
     ("usb", "rndis", "narf-drivers-usb-rndis"),
     ("usb", "storage", "narf-drivers-usb-storage"),
+    ("thunderbolt", "nhi", "narf-drivers-thunderbolt"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -586,6 +602,9 @@ pub struct DriverConfig {
     pub bluetooth: BTreeMap<&'static str, Selection>,
     /// `[drivers.usb]`, one entry per key in [`USB_KEYS`].
     pub usb: BTreeMap<&'static str, Selection>,
+    /// `[drivers.thunderbolt]`, one entry per key in
+    /// [`THUNDERBOLT_KEYS`].
+    pub thunderbolt: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -605,6 +624,10 @@ impl DriverConfig {
                 .map(|k| (*k, Selection::Yes))
                 .collect(),
             usb: USB_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            thunderbolt: THUNDERBOLT_KEYS
+                .iter()
+                .map(|k| (*k, Selection::Yes))
+                .collect(),
         }
     }
 }
@@ -705,6 +728,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "wireless" => (WIRELESS_KEYS, &mut config.wireless),
                 "bluetooth" => (BLUETOOTH_KEYS, &mut config.bluetooth),
                 "usb" => (USB_KEYS, &mut config.usb),
+                "thunderbolt" => (THUNDERBOLT_KEYS, &mut config.thunderbolt),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -844,6 +868,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("wireless", &config.wireless),
         ("bluetooth", &config.bluetooth),
         ("usb", &config.usb),
+        ("thunderbolt", &config.thunderbolt),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -965,6 +990,12 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
                 usb_module_only_feature(key).expect("every USB_KEYS key has a module-only feature");
             features.push(format!("narf-drivers-usb/{feature}"));
         }
+    }
+    // Thunderbolt NHI: linked unconditionally (bluetooth shape);
+    // "n"/"m" suppress the built-in initcalls, "m" also stages
+    // the .ko via the module set above.
+    if config.thunderbolt["nhi"] != Selection::Yes {
+        features.push("thunderbolt-nhi-no-builtin".to_string());
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1131,7 +1162,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 8] = [
+        let groups: [(&str, &[&str]); 9] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1140,6 +1171,7 @@ mod tests {
             ("wireless", WIRELESS_KEYS),
             ("bluetooth", BLUETOOTH_KEYS),
             ("usb", USB_KEYS),
+            ("thunderbolt", THUNDERBOLT_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1156,8 +1188,8 @@ mod tests {
             }
         }
         // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
-        // 8 wireless + 2 bluetooth + 11 usb.
-        assert_eq!(expressed, 57);
+        // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt.
+        assert_eq!(expressed, 58);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1215,6 +1247,7 @@ mod tests {
                 usb_module_only_feature(key).expect("usb key feature")
             )
         }));
+        expected.push("thunderbolt-nhi-no-builtin".to_string());
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -1358,6 +1391,11 @@ mod tests {
             let usb_keys: std::collections::BTreeSet<_> = config.usb.keys().copied().collect();
             let expected_usb: std::collections::BTreeSet<_> = USB_KEYS.iter().copied().collect();
             assert_eq!(usb_keys, expected_usb, "preset {name} is missing usb keys");
+            assert_eq!(
+                config.thunderbolt.keys().copied().collect::<Vec<_>>(),
+                THUNDERBOLT_KEYS,
+                "preset {name} is missing thunderbolt keys"
+            );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
         assert!(available_presets(&root).contains(&"minimal".to_string()));
@@ -1454,13 +1492,14 @@ mod tests {
                 ("accel", "intel_npu") => "intel-npu-no-builtin".to_string(),
                 ("bluetooth", "btintel_pcie") => "btintel-pcie-no-builtin".to_string(),
                 ("bluetooth", "btusb") => "btusb-no-builtin".to_string(),
+                ("thunderbolt", "nhi") => "thunderbolt-nhi-no-builtin".to_string(),
                 _ => format!("narf-drivers-{group}/{key}"),
             };
-            // Accel/bluetooth "m" keys DO emit their no-builtin
+            // Accel/bluetooth/thunderbolt "m" keys DO emit their no-builtin
             // suppression feature (that is what keeps the linked
             // built-in from binding); every other "m" key must
             // emit no built-in feature at all.
-            if matches!(group, "accel" | "bluetooth") {
+            if matches!(group, "accel" | "bluetooth" | "thunderbolt") {
                 assert!(
                     resolved.features.contains(&builtin),
                     "valid \"m\" key {key:?} must emit suppression feature {builtin:?}"
@@ -1968,6 +2007,7 @@ mod tests {
             ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm".to_string(),
             ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm".to_string(),
             ("usb", key) => format!("drivers/usb/{key}"),
+            ("thunderbolt", "nhi") => "drivers/thunderbolt".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
