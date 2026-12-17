@@ -562,6 +562,27 @@ SIMD guard (`crypto::simd::section`) is needed and any kernel context
 may call it. This is the tree's one CRC32C; btrfs, ext4 metadata
 checksums and SCTP delegate to it.
 
+CRC-T10DIF (`crc_t10dif`) and CRC64 (`crc64`) follow Linux `lib/crc`:
+
+```rust
+pub fn crc_t10dif_update(crc: u16, data: &[u8]) -> u16;  // 0x8BB7, MSB first, raw
+pub fn crc_t10dif(data: &[u8]) -> u16;                    // crc_t10dif_update(0, data)
+pub fn crc_t10dif_portable(crc: u16, data: &[u8]) -> u16;
+pub fn crc64_be(crc: u64, data: &[u8]) -> u64;            // ECMA-182 0x42F0E1EBA9EA3693, MSB first, raw
+pub fn crc64_be_portable(crc: u64, data: &[u8]) -> u64;
+pub fn crc64_nvme(crc: u64, data: &[u8]) -> u64;          // !raw(!crc), reflected 0x9A6C9329AC4BC9B5
+pub fn crc64_nvme_portable(crc: u64, data: &[u8]) -> u64;
+```
+
+Check values for `"123456789"`: `crc_t10dif` 0xD0DB (CRC-16/T10-DIF),
+`crc64_be(0, ..)` 0x6C40DF5F0B497347 (CRC-64/ECMA-182),
+`crc64_nvme(0, ..)` 0xAE8B14860A799888 (CRC-64/NVME). On aarch64 they
+fold with carry-less multiplies: `crc_t10dif` from 16 bytes on FEAT_PMULL,
+or past 16 bytes on the base NEON 8-bit `PMULL` without it; both CRC64s
+from 128 bytes on FEAT_PMULL. Elsewhere one table step per byte. The x86
+PCLMULQDQ / VPCLMULQDQ folds need a SIMD section and live in
+`narf_crypto::crc`, which has the same functions.
+
 ### 3.15 CPU masks and CPU ids
 
 Linux `NR_CPUS` / `struct cpumask` / `nr_cpu_ids` (include/linux/cpumask.h).

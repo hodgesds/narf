@@ -296,9 +296,28 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 | SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
 | SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
 | ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
-| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
-| CRC32C / CRC32 / CRC-T10DIF | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ folding | CRC32 instructions; PMULL folding           |
+| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512 (ChaCha20); radix-2^64 scalar, AVX / AVX2 / AVX-512F radix-2^26 (Poly1305, runs of 288 bytes and more) | NEON                                          |
+| CRC32C / CRC32 / CRC-T10DIF / CRC64 | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ (`ymm`, `zmm`) folding | CRC32 instructions; PMULL folding (PMULL-8 for CRC-T10DIF without PMULL-64) |
 | RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
+
+The CRC-T10DIF and CRC64 library functions (Linux `crc_t10dif_update`,
+`crc64_be`, `crc64_nvme`; Linux v7.3 has no crypto-API names for them)
+fold on PCLMULQDQ / VPCLMULQDQ on x86 and fall back to `narf_lib`, whose
+own versions carry the portable tables and the arm64 PMULL folds:
+
+```rust
+// narf_crypto::crc (feature "kernel")
+pub fn crc_t10dif_update(crc: u16, data: &[u8]) -> u16; // poly 0x8BB7, MSB-first, raw
+pub fn crc_t10dif(data: &[u8]) -> u16;                  // crc_t10dif_update(0, data)
+pub fn crc64_be(crc: u64, data: &[u8]) -> u64;          // ECMA-182, MSB-first, raw
+pub fn crc64_nvme(crc: u64, data: &[u8]) -> u64;        // reflected, inverted in and out
+```
+
+The x86 CRC drivers are `crc32-pclmul`, `crc32-vpclmul`,
+`crc32-vpclmul-avx512`, `crc32c-intel`, `crc32c-pclmul`,
+`crc32c-vpclmul` and `crc32c-vpclmul-avx512` (`zmm` folds from 512
+bytes, SSE4.2 below, ranked under the `ymm` driver on CPUs Linux marks
+`X86_FEATURE_PREFER_YMM`).
 
 HW accel is capability-gated via `Cap<HwCrypto, Use>`. Absence of a
 given accelerator never silently changes the algorithm exposed — only

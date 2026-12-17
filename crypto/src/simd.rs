@@ -94,6 +94,15 @@ pub(crate) struct Caps {
     /// AVX (CPUID.01H:ECX bit 28) with YMM state enabled: the VEX
     /// 128-bit encodings without AVX2 (Sandy Bridge, Bulldozer).
     pub avx: bool,
+    /// An Intel core on which Linux prefers `ymm` to `zmm` code
+    /// (`X86_FEATURE_PREFER_YMM`, set from `zmm_exclusion_list` in
+    /// `arch/x86/kernel/cpu/intel.c`: Skylake-X, Ice Lake, Tiger Lake),
+    /// where 512-bit code costs more in clock speed than it gains.
+    /// A tuning hint, not a capability: `zmm` code still runs.
+    pub prefer_ymm: bool,
+    /// Intel Skylake-X (family 6, model 0x55): Linux keeps Poly1305 off
+    /// its AVX-512 path there (`lib/crypto/x86/poly1305.h`).
+    pub skylake_x: bool,
 }
 
 /// Bit layout of [`CAPS`]: bit `i` is the `i`-th field of [`Caps`]
@@ -155,6 +164,8 @@ pub(crate) fn caps() -> Caps {
             avx512: b(12),
             sha512: b(13),
             avx: b(14),
+            prefer_ymm: b(15),
+            skylake_x: b(16),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -188,9 +199,13 @@ fn probe() -> u32 {
     // SAFETY: CPUID leaves 0, 1 and 7 exist on every x86_64 CPU (leaf 7 is
     // checked against the maximum leaf first). `__cpuid_count` saves and
     // restores rbx around the instruction.
-    let (ecx1, ebx7, ecx7, eax7_1) = unsafe {
-        let max = core::arch::x86_64::__cpuid_count(0, 0).eax;
-        let ecx = core::arch::x86_64::__cpuid_count(1, 0).ecx;
+    let (ecx1, ebx7, ecx7, eax7_1, intel, sig) = unsafe {
+        let l0 = core::arch::x86_64::__cpuid_count(0, 0);
+        let max = l0.eax;
+        // "GenuineIntel" in EBX, EDX, ECX.
+        let intel = (l0.ebx, l0.edx, l0.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+        let l1 = core::arch::x86_64::__cpuid_count(1, 0);
+        let ecx = l1.ecx;
         let (ebx7, ecx7, sub_max) = if max >= 7 {
             let l = core::arch::x86_64::__cpuid_count(7, 0);
             (l.ebx, l.ecx, l.eax)
@@ -202,7 +217,7 @@ fn probe() -> u32 {
         } else {
             0
         };
-        (ecx, ebx7, ecx7, eax7_1)
+        (ecx, ebx7, ecx7, eax7_1, intel, l1.eax)
     };
     let xcr0 = xcr0(ecx1);
     // XCR0: SSE (1), AVX (2); AVX-512 opmask (5), ZMM_Hi256 (6),
@@ -225,9 +240,18 @@ fn probe() -> u32 {
     let gfni = bit(ecx7, 8);
     let avx512 = avx2 && os_avx512 && bit(ebx7, 16) && bit(ebx7, 31) && bit(ebx7, 30);
     let sha512 = avx2 && bit(eax7_1, 0);
+    // Family 6 display model: extended model (bits 19:16) above model
+    // (bits 7:4).
+    let family = (sig >> 8) & 0xf;
+    let model = ((sig >> 4) & 0xf) | ((sig >> 12) & 0xf0);
+    let intel6 = |models: &[u32]| intel && family == 6 && models.contains(&model);
+    // Linux `zmm_exclusion_list`: Skylake-X, Ice Lake X / D / client /
+    // L / NNPI, Tiger Lake L / client (intel-family.h).
+    let prefer_ymm = intel6(&[0x55, 0x6a, 0x6c, 0x7d, 0x7e, 0x9d, 0x8c, 0x8d]);
+    let skylake_x = intel6(&[0x55]);
     [
         aes, sha, pclmul, ssse3, sse41, sse42, avx2, bmi2, adx, vaes, vpclmulqdq, gfni, avx512,
-        sha512, avx,
+        sha512, avx, prefer_ymm, skylake_x,
     ]
     .iter()
     .enumerate()
