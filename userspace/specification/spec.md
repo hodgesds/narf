@@ -4308,9 +4308,11 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
   `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
   no-pad, max payload) for TLS sockets.
-- Sockmap seam: `ktls_psock_attached()` (always `false` until sockmap
-  exists) makes `TLS_TX` / `TLS_RX` `EINVAL` like Linux's psock check; the
-  `tls_sw` psock hooks belong next to `ktls_push_open` / `ktls_recv`.
+- Sockmap seam: TLS and sockmap are mutually exclusive (Linux v7.3).
+  `ktls_psock_attached()` (always `false` until sockmap exists) makes
+  `TLS_TX` / `TLS_RX` and TLS `recvmsg` `EINVAL` like Linux's psock checks
+  in `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; sockmap's
+  `sk_psock_init` must refuse a socket whose TLS ULP is set.
 
 ## 4. Invariants & safety properties
 

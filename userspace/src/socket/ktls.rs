@@ -523,13 +523,13 @@ impl SocketFile {
         }
     }
 
-    /// Sockmap seam: whether a BPF psock is attached to this socket.
-    /// `do_tls_setsockopt_conf` refuses such a socket with `EINVAL`
-    /// (sockmap refuses TLS sockets in turn, `sk_psock_init`). NARF has no
-    /// sockmap yet; the sockmap work answers this, and hooks `tls_sw`'s
-    /// psock paths (`bpf_exec_tx_verdict` on send, the psock ingress queue
-    /// in `tls_sw_recvmsg`, `tls_sw_sock_is_readable`) where
-    /// [`Self::ktls_push_open`] and [`Self::ktls_recv`] run.
+    /// Sockmap seam: whether a BPF psock is attached to this socket. In
+    /// Linux v7.3 TLS and sockmap are mutually exclusive:
+    /// `do_tls_setsockopt_conf` and `tls_sw_recvmsg` refuse a socket with
+    /// a psock with `EINVAL`, and `sk_psock_init` refuses a socket with a
+    /// ULP (here `self.ktls.on`, set by `TCP_ULP "tls"`). NARF has no
+    /// sockmap yet; the sockmap work answers this and adds the
+    /// `sk_psock_init` check on its side.
     fn ktls_psock_attached(&self) -> bool {
         false
     }
@@ -1162,6 +1162,10 @@ impl SocketFile {
         let task = crate::handlers::current_task_id();
         let room = ctx.recv_room.lock().remove(&task);
         ctx.recv_meta.lock().remove(&task);
+        // `tls_sw_recvmsg`: no TLS reads through a psock.
+        if self.ktls_psock_attached() {
+            return Err(SockError::InvalidArg);
+        }
         let peek = flags & MSG_PEEK != 0;
         let nonblock = flags & MSG_DONTWAIT_ != 0 || self.is_nonblock();
         let len = buf.len();
