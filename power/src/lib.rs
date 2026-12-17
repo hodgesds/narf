@@ -77,6 +77,7 @@ pub mod suspend;
 pub mod suspend_service;
 pub mod suspend_stats;
 pub mod syscall;
+pub mod syscore;
 pub mod sysfs_bridge;
 pub mod sysfs_power;
 pub mod system;
@@ -290,6 +291,12 @@ pub fn register_initcalls() {
     // first and every registration fails NotInitialised (the registry
     // was previously created only from tests, so the whole
     // sense→decide→actuate loop could never run in production).
+    // Syscore ops (#4086): the phase both suspend cores run
+    // after platform prepare. Registration only.
+    narf_init::register(Stage::PostCore, "syscore-ops", || {
+        syscore::register_builtin_ops();
+        InitResult::Ok
+    });
     narf_init::register(Stage::PostCore, "thermal-registry", || {
         thermal::init();
         let _ = writeln!(

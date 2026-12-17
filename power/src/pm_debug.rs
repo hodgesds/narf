@@ -17,12 +17,13 @@
 //! ACPI transition begun, framebuffer blanked — before the
 //! platform-off step), in both the S3 and s2idle cores.
 //!
-//! LINUX-GAP: `processors` / `core` are not offered. Linux tests
-//! them after `disable_nonboot_cpus()` and `syscore_suspend()`;
-//! NARF's suspend core has neither phase (no nonboot-CPU disable,
-//! no syscore device class), so accepting the labels would promise
-//! a test point that never fires. They join the list when those
-//! phases exist. The synchronous `suspend()` / `suspend_to_idle()`
+//! `core` is offered: both suspend cores run the syscore phase
+//! ([`crate::syscore`]) and test after it, as Linux does.
+//! LINUX-GAP: `processors` is not offered. Linux tests it after
+//! `disable_nonboot_cpus()`; NARF's suspend core has no
+//! nonboot-CPU disable phase, so accepting the label would
+//! promise a test point that never fires. It joins the list
+//! when that phase exists (#4086). The synchronous `suspend()` / `suspend_to_idle()`
 //! entries do not freeze, so `freezer` fires only on the async
 //! entries, as in Linux where the freeze is `enter_state`'s.
 //!
@@ -41,15 +42,19 @@ pub enum PmTestLevel {
     Freezer = 1,
     Devices = 2,
     Platform = 3,
+    // Linux `TEST_CORE` = 5; 4 is `processors`, not offered
+    // (no nonboot-CPU disable phase yet, #4086).
+    Core = 5,
 }
 
 impl PmTestLevel {
     /// Offered levels in `pm_test_show` order.
-    pub const ALL: [PmTestLevel; 4] = [
+    pub const ALL: [PmTestLevel; 5] = [
         PmTestLevel::None,
         PmTestLevel::Freezer,
         PmTestLevel::Devices,
         PmTestLevel::Platform,
+        PmTestLevel::Core,
     ];
 
     pub fn label(self) -> &'static str {
@@ -58,6 +63,7 @@ impl PmTestLevel {
             PmTestLevel::Freezer => "freezer",
             PmTestLevel::Devices => "devices",
             PmTestLevel::Platform => "platform",
+            PmTestLevel::Core => "core",
         }
     }
 
@@ -81,6 +87,7 @@ pub fn test_level() -> PmTestLevel {
         1 => PmTestLevel::Freezer,
         2 => PmTestLevel::Devices,
         3 => PmTestLevel::Platform,
+        5 => PmTestLevel::Core,
         _ => PmTestLevel::None,
     }
 }

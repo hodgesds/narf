@@ -533,22 +533,23 @@ kernel_test_in!("power/sysfs_power", smoke_sysfs_power_suspend_stats_formats);
 
 /// `pm_test` / `pm_print_times` / `pm_debug_messages`
 /// (`kernel/power/main.c`, `CONFIG_PM_DEBUG`): bracketed levels,
-/// EINVAL for unoffered labels (incl. Linux's `processors`/`core`,
-/// which NARF has no phase for), 0/1 switches.
+/// EINVAL for unoffered labels (incl. Linux's `processors`,
+/// which NARF has no phase for yet), 0/1 switches.
 fn smoke_sysfs_power_pm_debug_knobs() -> TestResult {
     crate::pm_debug::__reset_for_test();
     let power = fresh_power();
     let r = (|| {
-        if power.attr_show("pm_test").as_deref() != Some("[none] freezer devices platform\n") {
+        if power.attr_show("pm_test").as_deref() != Some("[none] freezer devices platform core\n") {
             return Err("pm_test must list offered levels with [none] current");
         }
         if power.attr_store("pm_test", b"devices\n") != Some(Ok(()))
-            || power.attr_show("pm_test").as_deref() != Some("none freezer [devices] platform\n")
+            || power.attr_show("pm_test").as_deref()
+                != Some("none freezer [devices] platform core\n")
             || crate::pm_debug::test_level() != crate::pm_debug::PmTestLevel::Devices
         {
             return Err("pm_test=devices must select the devices level");
         }
-        for bad in [&b"processors"[..], b"core", b"bogus", b"devices ", b""] {
+        for bad in [&b"processors"[..], b"bogus", b"devices ", b""] {
             if power.attr_store("pm_test", bad) != Some(Err(FsError::InvalidData)) {
                 return Err("an unoffered pm_test level must be EINVAL");
             }
