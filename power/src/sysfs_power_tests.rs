@@ -638,3 +638,42 @@ kernel_test_in!(
     "power/sysfs_power",
     smoke_pm_test_devices_and_platform_abort
 );
+
+fn smoke_autosleep_wakelock_registry() -> TestResult {
+    use crate::autosleep::{self, Autosleep};
+    // Pure decision: state + no locks + settled wakeup count.
+    if autosleep::should_suspend(Autosleep::Off, 0, true)
+        || autosleep::should_suspend(Autosleep::Mem, 1, true)
+        || autosleep::should_suspend(Autosleep::Mem, 0, false)
+        || !autosleep::should_suspend(Autosleep::Mem, 0, true)
+        || Autosleep::parse("standby").is_some()
+    {
+        return TestResult::Fail("autosleep decision");
+    }
+    // Registry: acquire/list/refresh/unlock, unknown unlock and
+    // bad names refused. Unique name: the registry is global.
+    let name = "smoke-autosleep-lock";
+    let _ = autosleep::wake_unlock(name);
+    if autosleep::wake_lock(name, None).is_err()
+        || !autosleep::active_locks().iter().any(|n| n == name)
+        || autosleep::wake_lock(name, Some(60_000)).is_err()
+        || autosleep::active_locks()
+            .iter()
+            .filter(|n| *n == name)
+            .count()
+            != 1
+        || autosleep::wake_lock("bad name", None).is_ok()
+        || autosleep::wake_unlock("smoke-no-such-lock").is_ok()
+        || autosleep::wake_unlock(name).is_err()
+        || autosleep::active_locks().iter().any(|n| n == name)
+    {
+        return TestResult::Fail("wake lock registry");
+    }
+    // Default state is off and setting off is always accepted
+    // (never set a real state here: it would attempt a suspend).
+    if autosleep::set_state(Autosleep::Off).is_err() || autosleep::state() != Autosleep::Off {
+        return TestResult::Fail("autosleep default off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/sysfs_power", smoke_autosleep_wakelock_registry);
