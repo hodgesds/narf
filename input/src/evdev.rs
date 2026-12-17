@@ -1552,6 +1552,23 @@ pub fn dispatch_rel_to_node(node: &DeviceNode, dx: i32, dy: i32) {
     node.dispatch(EvdevEvent::syn_report(now));
 }
 
+/// Dispatch one `EV_REL` axis delta (`REL_WHEEL`, `REL_HWHEEL`, …)
+/// plus its `SYN_REPORT` frame end to `node`; a zero delta is
+/// skipped entirely, frame included.
+pub fn dispatch_rel_axis_to_node(node: &DeviceNode, code: u16, value: i32) {
+    if value == 0 {
+        return;
+    }
+    let now = narf_time::monotonic_ns();
+    node.dispatch(EvdevEvent {
+        time: now,
+        type_: EventType::Rel,
+        code,
+        value,
+    });
+    node.dispatch(EvdevEvent::syn_report(now));
+}
+
 /// Dispatch a full pointer frame — relative motion **plus** button
 /// transitions — to `node` as a single evdev frame (one `SYN_REPORT`),
 /// matching how a real mouse packet is reported. `btn_changes` carries
