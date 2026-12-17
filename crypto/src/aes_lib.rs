@@ -77,7 +77,7 @@ enum Imp {
         Box<crate::arch::x86_64::aesni::AesKey>,
     ),
     #[cfg(target_arch = "aarch64")]
-    Arm(crate::arch::aarch64::Engine),
+    Arm(Box<crate::arch::aarch64::Engine>),
     Soft(Soft),
 }
 
@@ -86,11 +86,11 @@ pub(crate) struct Aes(Imp);
 
 impl core::fmt::Debug for Aes {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let engine = match self.0 {
+        let engine = match &self.0 {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             Imp::Ni(..) => "aes-ni",
             #[cfg(target_arch = "aarch64")]
-            Imp::Arm(crate::arch::aarch64::Engine::Ce(_)) => "aes-ce",
+            Imp::Arm(e) if matches!(**e, crate::arch::aarch64::Engine::Ce(_)) => "aes-ce",
             #[cfg(target_arch = "aarch64")]
             Imp::Arm(_) => "aes-neon",
             Imp::Soft(_) => "aes-generic",
@@ -149,7 +149,7 @@ impl Aes {
                 Engine::serial(key)
             };
             if let Some(e) = e {
-                return Some(Aes(Imp::Arm(e)));
+                return Some(Aes(Imp::Arm(Box::new(e))));
             }
         }
         Self::portable(key)
@@ -168,7 +168,9 @@ impl Aes {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             Imp::Ni(isa, k) => crate::arch::x86_64::modes::enc1(*isa, k, b),
             #[cfg(target_arch = "aarch64")]
-            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::encrypt_blocks(e, &mut b[..]),
+            Imp::Arm(e) => {
+                crate::arch::aarch64::modes::BlockCipher::encrypt_blocks(&**e, &mut b[..])
+            }
             Imp::Soft(s) => s.encrypt(b),
         }
     }
@@ -180,7 +182,9 @@ impl Aes {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             Imp::Ni(isa, k) => crate::arch::x86_64::modes::dec1(*isa, k, b),
             #[cfg(target_arch = "aarch64")]
-            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::decrypt_blocks(e, &mut b[..]),
+            Imp::Arm(e) => {
+                crate::arch::aarch64::modes::BlockCipher::decrypt_blocks(&**e, &mut b[..])
+            }
             Imp::Soft(s) => s.decrypt(b),
         }
     }
@@ -195,7 +199,7 @@ impl Aes {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             Imp::Ni(isa, k) => crate::arch::x86_64::modes::ecb(*isa, k, data, true),
             #[cfg(target_arch = "aarch64")]
-            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::encrypt_blocks(e, data),
+            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::encrypt_blocks(&**e, data),
             Imp::Soft(s) => {
                 for c in data.chunks_exact_mut(16) {
                     let mut b = [0u8; 16];
@@ -223,7 +227,9 @@ impl Aes {
                 *state = *m.x;
             }
             #[cfg(target_arch = "aarch64")]
-            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::cbcmac_blocks(e, state, data),
+            Imp::Arm(e) => {
+                crate::arch::aarch64::modes::BlockCipher::cbcmac_blocks(&**e, state, data)
+            }
             Imp::Soft(s) => {
                 for c in data.chunks_exact(16) {
                     for (x, d) in state.iter_mut().zip(c) {
@@ -244,7 +250,7 @@ impl Aes {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             Imp::Ni(isa, k) => crate::arch::x86_64::modes::ctr_be(*isa, k, ctr, data),
             #[cfg(target_arch = "aarch64")]
-            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::ctr128(e, ctr, data),
+            Imp::Arm(e) => crate::arch::aarch64::modes::BlockCipher::ctr128(&**e, ctr, data),
             Imp::Soft(s) => {
                 let mut ks = [0u8; 16];
                 for chunk in data.chunks_mut(16) {
