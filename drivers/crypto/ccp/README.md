@@ -65,9 +65,39 @@ every engine above, the TRNG and the interrupt line) that the
 The crate was split out of `drivers/crypto`, which depends on it and
 re-exports it, so the kernel's built-in binding is unchanged.
 
-The crate is `no_std` with `alloc` and is built into the kernel; there
-is no loadable-module build of it yet (`crypto/research/
-linux-hw-crypto-gaps.tsv` row A20 says what is missing). Modules that
-provide crypto algorithms or entropy sources register through the
-`narf_crypto_*` and `narf_hwrng_*` kernel ABI exports
-(`modules/src/kabi_crypto.rs`).
+## Built in or as a module
+
+The crate builds two ways, selected by cargo feature (the
+`drivers/net/e1000` shape):
+
+- `builtin` (default): the async driver above, linked into the kernel
+  through `narf-drivers-crypto`.
+- `module`: a loadable `ccp.ko`
+  (`cargo narf build build-module -p narf-drivers-crypto-ccp
+  --no-default-features --features module`, target domain `crypto`,
+  capabilities `BusDevice`, `DmaBuffer` and `HwCrypto` with Write). It
+  links no kernel crate and no allocator: `module_probe.rs` binds the
+  same PCI ids through the PCI / BAR / DMA KSYMTAB exports and drives
+  `engine.rs`, a synchronous port of the same bring-up and command
+  flows with fixed-size per-queue state (five queue slots, four
+  devices). It registers the same algorithms at the same driver names
+  and priority through the module crypto ABI (`kabi_crypto`, version
+  2: `rsa` as akcipher, `ecdh-nist-p256` as kpp, `xts(aes)` with
+  `FLAG_NEED_FALLBACK` so the kernel runs the cases the engine lacks
+  on its best CPU `xts(aes)`), the TRNG as `ccp-<n>-rng` through
+  `narf_hwrng_register`, and the passthrough engine as a one-channel
+  memcpy device through `narf_dmaengine_register_memcpy`. Requests run
+  to completion inside the kernel's call, polling the queue status
+  (no completion vector: the ABI calls are synchronous). Removal,
+  shutdown and module exit withdraw the registrations, drain running
+  requests, halt the queues and only then free the DMA buffers; a
+  device whose queues do not stop keeps them retained past teardown.
+  Linux's `ccp` module parameters (`aes_disable`, …) have no
+  counterpart.
+
+`algs.rs` is the module's algorithm table and request handling; it and
+the engine are compiled in every configuration, so the `drivers/crypto`
+kernel tests run them against `ccp_model.rs`, the built-in driver's
+flows and the generic implementations, and register them through the
+module ABI's kernel side, where the self-tests and the differential
+fuzz run through the same callbacks `ccp.ko` registers.

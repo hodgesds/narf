@@ -1407,11 +1407,13 @@ dependencies = [
  "narf-capabilities",
  "narf-console",
  "narf-crypto",
+ "narf-driver-macros",
  "narf-drivers-dma",
  "narf-interrupts",
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-modules",
  "sha2",
  "zeroize",
 ]

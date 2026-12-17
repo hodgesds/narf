@@ -45,12 +45,12 @@ use crate::ccp_model::{CcpModel, ModelHandle};
 /// Queues 1 and 2 exposed; LSB region 1 open to queue 2 only and
 /// region 3 open to queue 1, so bring-up must give queue 1 LSB 3 and
 /// queue 2 LSB 1.
-const Q_MASK: u32 = 0b00110;
-const LSB_MASK: u64 = (1 << 2) | (1 << (2 * 5 + 1));
+pub(crate) const Q_MASK: u32 = 0b00110;
+pub(crate) const LSB_MASK: u64 = (1 << 2) | (1 << (2 * 5 + 1));
 
 /// The model reaches memory through the direct map, which needs bus
 /// addresses to be physical addresses.
-fn identity_dma() -> bool {
+pub(crate) fn identity_dma() -> bool {
     match narf_io::alloc_coherent(64, narf_lib::id::DomainId::DRIVER_0) {
         Ok(b) => {
             let same = b.dma_addr().raw() == b.phys_addr().raw();
@@ -61,7 +61,7 @@ fn identity_dma() -> bool {
     }
 }
 
-const REMAPPED: TestResult =
+pub(crate) const REMAPPED: TestResult =
     TestResult::Skip("DMA addresses are remapped; the CCP model needs bus == phys");
 
 fn model_dev(q_mask: u32, lsb: u64, variant: Variant) -> Option<(Arc<CcpDevice>, ModelHandle)> {
@@ -71,13 +71,13 @@ fn model_dev(q_mask: u32, lsb: u64, variant: Variant) -> Option<(Arc<CcpDevice>,
 }
 
 /// Deterministic test bytes.
-fn bytes(n: usize, seed: u8) -> Vec<u8> {
+pub(crate) fn bytes(n: usize, seed: u8) -> Vec<u8> {
     (0..n)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ ((i >> 8) as u8))
         .collect()
 }
 
-fn unhex(s: &str) -> Vec<u8> {
+pub(crate) fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(0))
@@ -877,7 +877,8 @@ kernel_test_in!("drivers/crypto", smoke_ccp_gcm_tags_and_auth);
 // DER`), an arbitrary 41-byte message left-padded with zeros to 64 bytes,
 // and its raw encryption (`openssl pkeyutl -encrypt -pkeyopt
 // rsa_padding_mode:none`), re-checked with OpenSSL 3.5.10.
-const RSA_PRIV: &str = "3082013a0201000241009d253811a1cedfcb54804f785b431d586d2e200fab129800\
+pub(crate) const RSA_PRIV: &str =
+    "3082013a0201000241009d253811a1cedfcb54804f785b431d586d2e200fab129800\
 d3aa70adb66fb23ff1345ed84f00d5ecb515286ef453b7f30cdb03b6a501791aab8b8e9d7bc69955020301000102\
 40231a9d5bd2f993a4a84bc174f16e1cb01433a995d67160e34e6554a6798a9a16b4f416a7ae701745fda23f6da3\
 ff54f62c1416bdbf0a3831f01e3ac609ecd841022100cec6862238dc9b300907f5014848966ab123d6fa3d9004c9\
@@ -885,11 +886,13 @@ ba74232edef2508f022100c28e19228d78e7417b815c8ee7f83a9de21c68047c913911d877c0f876
 888899c53b1a9ff625e0752cf597c88a86910dc08aa9f01f6bd887eac917e38d02202881c76fef3ea5ff774476cd\
 f63433981db4c65f70c417bac474228458bd10930220340b9890a0bb526fd60a490e8bd7a512f46fd0e68f5e66ac\
 1e6135eee43d60e4";
-const RSA_PUB: &str = "30480241009d253811a1cedfcb54804f785b431d586d2e200fab129800d3aa70adb66f\
+pub(crate) const RSA_PUB: &str =
+    "30480241009d253811a1cedfcb54804f785b431d586d2e200fab129800d3aa70adb66f\
 b23ff1345ed84f00d5ecb515286ef453b7f30cdb03b6a501791aab8b8e9d7bc699550203010001";
-const RSA_M: &str =
+pub(crate) const RSA_M: &str =
     "5a0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489ae";
-const RSA_C: &str = "86a79fe4a0ba3a1068e8200cd364992f18aab9e031afdf0f529487963e7f9fbbb30406c6795e\
+pub(crate) const RSA_C: &str =
+    "86a79fe4a0ba3a1068e8200cd364992f18aab9e031afdf0f529487963e7f9fbbb30406c6795e\
 1e51e15b6e548d48eefc80ff92a5a5e23dd23b508cac0ef86d7a";
 
 fn smoke_ccp_rsa_matches_openssl() -> TestResult {

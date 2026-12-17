@@ -504,7 +504,12 @@ handles supply fresh kernel entropy for ordinary callers.
   X25519 result, as the generic implementations do. A module akcipher
   declares its largest output (at most 1024 bytes); the API sees its
   output size as key-dependent. The self-test of a module algorithm
-  runs from a kernel task after the module is Live.
+  runs from a kernel task after the module is Live. The record layouts
+  live in `modules/src/kabi_crypto_abi.rs`, which module source
+  compiles too. The AMD CCP builds as such a module (`ccp.ko`,
+  `drivers/crypto/ccp`, feature `module`): the built-in driver's
+  algorithms at the same names and priority, its TRNG and its memcpy
+  channel, over a no-alloc synchronous engine.
 - A lookup by name resolves in this order: a registered algorithm or
   driver name; an `hmac(...)` instance; a generic implementation
   registered on demand (`generic::on_demand`, the analogue of Linux's
