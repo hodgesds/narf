@@ -2256,7 +2256,8 @@ fn smoke_abi_fsnotify_filter_follows_watch_lifetime() -> TestResult {
         "inofast",
         &[("a", b"...."), ("b", b"....")],
         || {
-            use crate::mqueue::__test_event_maybe_watched as watched;
+            use crate::mqueue::__test_event_maybe_watched;
+            let watched = |path: &str| __test_event_maybe_watched(path, IN_MODIFY as u32);
             if watched("/inofast/a") || watched("/inofast/b") {
                 return Err("unwatched files passed the watched-path filter");
             }

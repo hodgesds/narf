@@ -468,8 +468,9 @@ fn fsnotify_write_bench() {
 /// A file write while its parent directory is watched for other events and
 /// 16 more instances hold 1,024 watches between them: the shape of a desktop
 /// where udev and the session watch `/dev` and `/etc` for creates and
-/// deletes. The parent watch passes the watched-path filter, so this times
-/// the dispatch behind it, which delivers nothing.
+/// deletes. The parent watch does not ask for `IN_MODIFY`, so the mark
+/// filter's mask test turns the write away before any lock; a filter on
+/// watched paths alone let it through to a dispatch that delivered nothing.
 fn fsnotify_parent_watched_bench() {
     const O_RDWR: u64 = 2;
     // IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE: no IN_MODIFY.
