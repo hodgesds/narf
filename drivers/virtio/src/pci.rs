@@ -132,6 +132,8 @@ pub enum VirtioPciError {
     NoCommonCfg,
     NoNotifyCfg,
     DeviceRejectedFeatures,
+    /// Reset never completed: `device_status` did not read back 0.
+    ResetTimeout,
     /// A virtio-gpu control command completed but returned an unexpected
     /// protocol response type.  Keeping the raw code makes boot-time
     /// scanout failures actionable without a separate tracing service.
@@ -490,6 +492,165 @@ pub use narf_drivers_virtio_blk::defs::{
     CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_MSIX_VECTOR, CC_QUEUE_NOTIFY_OFF,
     CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
+
+// ── Shared transport bring-up (VirtIO 1.2 §3.1.1) ──────────────────
+
+/// `VIRTIO_RING_F_EVENT_IDX` (bit 29, transport): fine-grained
+/// notification suppression; a queue whose device negotiated it must
+/// be told via `Virtqueue::set_event_idx`.
+pub const VIRTIO_RING_F_EVENT_IDX: u64 = 29;
+
+/// The want-mask [`bring_up`] negotiates from: the class's own `want`
+/// plus the transport features every class takes when offered —
+/// VERSION_1 (mandatory), ACCESS_PLATFORM (descriptor addresses are
+/// platform/bus addresses, so a device requiring it must be told), and
+/// EVENT_IDX (notification suppression). Pure, for fixture tests.
+pub fn bring_up_want(want: u64) -> u64 {
+    want | (1u64 << crate::VIRTIO_F_VERSION_1)
+        | (1u64 << crate::VIRTIO_F_ACCESS_PLATFORM)
+        | (1u64 << VIRTIO_RING_F_EVENT_IDX)
+}
+
+/// Reset the device, acknowledge it, and negotiate features: the
+/// §3.1.1 sequence every virtio-PCI class used to hand-roll (most
+/// without the reset wait, ACCESS_PLATFORM, or FAILED on rejection).
+/// Returns the negotiated feature bitmap; the caller sets up queues
+/// ([`setup_queue`], `set_event_idx` when EVENT_IDX negotiated) and
+/// finishes with [`driver_ok`]. On rejection the device is left with
+/// FAILED set, as Linux `virtio_dev_probe` leaves it.
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn bring_up(common: &VirtioRegion, want: u64) -> Result<u64, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        common.write8(CC_DEVICE_STATUS, 0);
+    }
+    // §3.1.1 step 1: wait for the reset to complete before touching
+    // the device again.
+    let reset_done = narf_scheduler::responsive_spin_until(
+        // SAFETY: same region.
+        || unsafe { common.read8(CC_DEVICE_STATUS) } == 0,
+        narf_time::Deadline::after_ms(1_000),
+    );
+    if !reset_done {
+        return Err(VirtioPciError::ResetTimeout);
+    }
+    // SAFETY: same region.
+    let offered = unsafe {
+        common.write8(CC_DEVICE_STATUS, crate::VIRTIO_STATUS_ACKNOWLEDGE as u8);
+        common.write8(
+            CC_DEVICE_STATUS,
+            (crate::VIRTIO_STATUS_ACKNOWLEDGE | crate::VIRTIO_STATUS_DRIVER) as u8,
+        );
+        common.write32(CC_DEVICE_FEATURE_SELECT, 0);
+        let lo = common.read32(CC_DEVICE_FEATURE) as u64;
+        common.write32(CC_DEVICE_FEATURE_SELECT, 1);
+        let hi = common.read32(CC_DEVICE_FEATURE) as u64;
+        lo | (hi << 32)
+    };
+    let Some(negotiated) = crate::negotiate_features(offered, bring_up_want(want)) else {
+        // SAFETY: same region.
+        unsafe { fail(common) };
+        return Err(VirtioPciError::DeviceRejectedFeatures);
+    };
+    // SAFETY: same region.
+    let post = unsafe {
+        common.write32(CC_DRIVER_FEATURE_SELECT, 0);
+        common.write32(CC_DRIVER_FEATURE, negotiated as u32);
+        common.write32(CC_DRIVER_FEATURE_SELECT, 1);
+        common.write32(CC_DRIVER_FEATURE, (negotiated >> 32) as u32);
+        common.write8(
+            CC_DEVICE_STATUS,
+            (crate::VIRTIO_STATUS_ACKNOWLEDGE
+                | crate::VIRTIO_STATUS_DRIVER
+                | crate::VIRTIO_STATUS_FEATURES_OK) as u8,
+        );
+        common.read8(CC_DEVICE_STATUS)
+    };
+    if post & crate::VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
+        // SAFETY: same region.
+        unsafe { fail(common) };
+        return Err(VirtioPciError::DeviceRejectedFeatures);
+    }
+    Ok(negotiated)
+}
+
+/// Set FAILED on a device whose bring-up is being abandoned.
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn fail(common: &VirtioRegion) {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        let status = common.read8(CC_DEVICE_STATUS);
+        common.write8(CC_DEVICE_STATUS, status | crate::VIRTIO_STATUS_FAILED as u8);
+    }
+}
+
+/// Finish bring-up: DRIVER_OK once queues are set up (§3.1.1 step 8).
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively, and
+/// [`bring_up`] succeeded on it.
+pub unsafe fn driver_ok(common: &VirtioRegion) {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        common.write8(
+            CC_DEVICE_STATUS,
+            (crate::VIRTIO_STATUS_ACKNOWLEDGE
+                | crate::VIRTIO_STATUS_DRIVER
+                | crate::VIRTIO_STATUS_FEATURES_OK
+                | crate::VIRTIO_STATUS_DRIVER_OK) as u8,
+        );
+    }
+}
+
+/// The device's maximum size for queue `q_idx` (`queue_size` after
+/// `queue_select`), 0 when the queue does not exist.
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn queue_max(common: &VirtioRegion, q_idx: u16) -> u16 {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        common.write16(CC_QUEUE_SELECT, q_idx);
+        common.read16(CC_QUEUE_SIZE)
+    }
+}
+
+/// Program queue `q_idx` from `layout` and enable it, binding
+/// `msix_vector` (`0xFFFF` = VIRTIO_MSI_NO_VECTOR, polled/legacy
+/// completion). Returns `queue_notify_off`. The layout capacity must
+/// not exceed [`queue_max`].
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively; the layout
+/// addresses are device-visible DMA.
+pub unsafe fn setup_queue(
+    common: &VirtioRegion,
+    q_idx: u16,
+    layout: &crate::queue::VirtqueueLayout,
+    msix_vector: u16,
+) -> Result<u16, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
+    let qmax = unsafe { queue_max(common, q_idx) };
+    if qmax == 0 || layout.capacity > qmax {
+        return Err(VirtioPciError::QueueTooSmall);
+    }
+    // SAFETY: same region; queue still selected from queue_max.
+    let notify_off = unsafe {
+        common.write16(CC_QUEUE_SIZE, layout.capacity);
+        common.write64_split(CC_QUEUE_DESC, layout.desc_table);
+        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
+        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+        common.write16(CC_QUEUE_MSIX_VECTOR, msix_vector);
+        let notify_off = common.read16(CC_QUEUE_NOTIFY_OFF);
+        common.write16(CC_QUEUE_ENABLE, 1);
+        notify_off
+    };
+    Ok(notify_off)
+}
 
 // ── MSI-X enablement (shared across virtio-PCI drivers) ────────────
 

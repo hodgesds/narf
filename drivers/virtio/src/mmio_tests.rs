@@ -60,3 +60,25 @@ kernel_test_in!(
     "drivers/virtio/mmio",
     smoke_negotiate_features_intersects_want
 );
+
+/// #4102: the shared PCI bring-up want-mask always carries VERSION_1,
+/// ACCESS_PLATFORM and EVENT_IDX alongside the class bits, and
+/// negotiation still intersects with what the device offered.
+fn smoke_pci_bring_up_want_carries_transport_features() -> TestResult {
+    let event_idx = 1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX;
+    let want = crate::pci::bring_up_want(BLK_F_RO);
+    if want != BLK_F_RO | VERSION_1 | ACCESS_PLATFORM | event_idx {
+        return TestResult::Fail("bring_up_want dropped a transport feature");
+    }
+    if negotiate_features(VERSION_1 | event_idx, want) != Some(VERSION_1 | event_idx) {
+        return TestResult::Fail("bring-up negotiation claimed unoffered features");
+    }
+    if negotiate_features(event_idx, want).is_some() {
+        return TestResult::Fail("bring-up accepted a device without VERSION_1");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/mmio",
+    smoke_pci_bring_up_want_carries_transport_features
+);
