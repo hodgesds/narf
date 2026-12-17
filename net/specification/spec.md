@@ -3976,7 +3976,15 @@ multicast layers a kernel network stack also needs.
   client masking unwound on decode, opcode + close-status
   constants, builders (`text_frame` / `binary_frame` /
   `close_frame` / `ping_frame` / `pong_frame`), control-frame size
-  enforcement.
+  enforcement. Validation (issue #4123): decode rejects fragmented
+  control frames (§5.5), reserved opcodes and RSV bits with no
+  extension negotiated (§5.2), non-minimal length encodings (§5.2),
+  1-byte Close payloads (§5.5.1), and reserved/local-use-only Close
+  status codes 1004/1005/1006/1015 on the wire (§7.4.1); encode
+  refuses the same. The codec is role-agnostic by design: §5.1
+  masking-direction enforcement and any maximum frame/message size
+  cap stay with the caller, which knows its role and buffering
+  policy (documented in `net/src/ws.rs`).
 
 ### DHCPv6 (`pkt_dhcpv6`)
 - **RFC 8415** — DHCPv6 (T. Mrugalski et al, Nov 2018). §8 Message

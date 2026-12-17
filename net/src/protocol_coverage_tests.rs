@@ -2775,6 +2775,104 @@ fn smoke_cov_ws_rejects_truncated_lengths() -> TestResult {
 }
 kernel_test_in!("net/coverage/ws", smoke_cov_ws_rejects_truncated_lengths);
 
+fn smoke_cov_ws_rejects_rfc6455_validation_violations() -> TestResult {
+    use crate::ws::{close_frame, Frame, WsError, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT};
+    // §5.5: fragmented control frames (FIN = 0 on Close/Ping/Pong).
+    for opcode in [OP_CLOSE, OP_PING, OP_PONG] {
+        if Frame::decode(&[opcode, 0]) != Err(WsError::FragmentedControlFrame) {
+            return TestResult::Fail("fragmented WebSocket control frame accepted");
+        }
+    }
+    // §5.2: reserved opcodes, both ranges.
+    for opcode in [0x3u8, 0x7, 0xB, 0xF] {
+        if Frame::decode(&[0x80 | opcode, 0]) != Err(WsError::ReservedOpcode) {
+            return TestResult::Fail("reserved WebSocket opcode accepted");
+        }
+    }
+    // §5.2: RSV1/RSV2/RSV3 with no extension negotiated.
+    for rsv in [0x40u8, 0x20, 0x10] {
+        if Frame::decode(&[0x80 | rsv | OP_TEXT, 0]) != Err(WsError::ReservedBits) {
+            return TestResult::Fail("WebSocket RSV bit accepted");
+        }
+    }
+    // §5.2: non-minimal lengths — 5 in the 16-bit and 64-bit forms.
+    if Frame::decode(&[0x81, 126, 0, 5, b'h', b'e', b'l', b'l', b'o'])
+        != Err(WsError::NonMinimalLength)
+    {
+        return TestResult::Fail("WebSocket 16-bit non-minimal length accepted");
+    }
+    if Frame::decode(&[
+        0x81, 127, 0, 0, 0, 0, 0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o',
+    ]) != Err(WsError::NonMinimalLength)
+    {
+        return TestResult::Fail("WebSocket 64-bit non-minimal length accepted");
+    }
+    // §5.5.1: Close payload of exactly 1 byte.
+    if Frame::decode(&[0x88, 1, 0x03]) != Err(WsError::InvalidClosePayload) {
+        return TestResult::Fail("1-byte WebSocket Close payload accepted");
+    }
+    // §7.4.1: reserved / local-use-only status codes on the wire.
+    for status in [1004u16, 1005, 1006, 1015] {
+        let b = status.to_be_bytes();
+        if Frame::decode(&[0x88, 2, b[0], b[1]]) != Err(WsError::ReservedStatusCode) {
+            return TestResult::Fail("reserved WebSocket Close status accepted");
+        }
+    }
+    // Valid Close frames still decode: empty body and status 1000.
+    if Frame::decode(&[0x88, 0]).is_err() {
+        return TestResult::Fail("empty WebSocket Close rejected");
+    }
+    if Frame::decode(&[0x88, 2, 0x03, 0xE8]).is_err() {
+        return TestResult::Fail("WebSocket Close status 1000 rejected");
+    }
+    // Encode refuses the same violations from a hand-built Frame.
+    let base = Frame {
+        fin: true,
+        rsv1: false,
+        rsv2: false,
+        rsv3: false,
+        opcode: OP_PING,
+        mask: None,
+        payload: Vec::new(),
+    };
+    let mut fragmented = base.clone();
+    fragmented.fin = false;
+    if fragmented.encode() != Err(WsError::FragmentedControlFrame) {
+        return TestResult::Fail("encode emitted fragmented control frame");
+    }
+    for opcode in [0x3u8, 0xB, 0x10] {
+        let mut reserved = base.clone();
+        reserved.opcode = opcode;
+        if reserved.encode() != Err(WsError::ReservedOpcode) {
+            return TestResult::Fail("encode emitted reserved opcode");
+        }
+    }
+    let mut rsv = base.clone();
+    rsv.opcode = OP_TEXT;
+    rsv.rsv1 = true;
+    if rsv.encode() != Err(WsError::ReservedBits) {
+        return TestResult::Fail("encode emitted RSV bit");
+    }
+    let mut oversized = base;
+    oversized.payload = alloc::vec![0u8; 126];
+    if oversized.encode() != Err(WsError::ControlFrameTooLong) {
+        return TestResult::Fail("encode emitted oversized control frame");
+    }
+    let mut one_byte_close = close_frame(1000, "");
+    one_byte_close.payload.truncate(1);
+    if one_byte_close.encode() != Err(WsError::InvalidClosePayload) {
+        return TestResult::Fail("encode emitted 1-byte Close payload");
+    }
+    if close_frame(1005, "").encode() != Err(WsError::ReservedStatusCode) {
+        return TestResult::Fail("encode emitted reserved Close status");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/ws",
+    smoke_cov_ws_rejects_rfc6455_validation_violations
+);
+
 fn smoke_cov_tls_rejects_truncated() -> TestResult {
     use crate::tls::{Alert, HandshakeMessage, Record, TlsError};
     if Record::decode(&[22, 3, 3, 0]).is_ok() {
