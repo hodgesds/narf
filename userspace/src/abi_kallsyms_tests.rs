@@ -21,6 +21,7 @@ use crate::abi_test_support::*;
 
 const KALLSYMS: &[u8] = b"/proc/kallsyms\0";
 const KPTR_RESTRICT: &[u8] = b"/proc/sys/kernel/kptr_restrict\0";
+const PERF_EVENT_PARANOID: &[u8] = b"/proc/sys/kernel/perf_event_paranoid\0";
 
 const CAP_SYS_ADMIN: u64 = 1 << 21;
 const CAP_SYSLOG: u64 = 1 << 34;
@@ -75,9 +76,9 @@ fn addresses(body: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// `write(2)` `value` into `kernel.kptr_restrict`; the raw return.
-fn write_kptr_restrict(value: &[u8]) -> Result<i64, &'static str> {
-    let fd = open(KPTR_RESTRICT, O_WRONLY)?;
+/// `write(2)` `value` into a sysctl file; the raw return.
+fn write_sysctl(path: &[u8], value: &[u8]) -> Result<i64, &'static str> {
+    let fd = open(path, O_WRONLY)?;
     let r = call(
         Syscall::Write.raw(),
         a2(fd as u64, value.as_ptr() as u64, value.len() as u64),
@@ -87,12 +88,18 @@ fn write_kptr_restrict(value: &[u8]) -> Result<i64, &'static str> {
     r
 }
 
-/// Puts the boot policy back even when a case fails part-way.
+fn write_kptr_restrict(value: &[u8]) -> Result<i64, &'static str> {
+    write_sysctl(KPTR_RESTRICT, value)
+}
+
+/// Puts the boot policy back even when a case fails part-way:
+/// `kptr_restrict=0` with `perf_event_paranoid=1`.
 struct RestorePolicy;
 impl Drop for RestorePolicy {
     fn drop(&mut self) {
         set_caps(ALL_CAPS);
-        let _ = write_kptr_restrict(b"1\n");
+        let _ = write_kptr_restrict(b"0\n");
+        let _ = write_sysctl(PERF_EVENT_PARANOID, b"1\n");
     }
 }
 
@@ -137,28 +144,52 @@ kernel_test_in!(
     smoke_abi_kallsyms_show_value_follows_the_opener
 );
 
-/// The boot default (1, the Linux distribution value) shows addresses to
-/// a CAP_SYSLOG opener — root, so `perf record -a` can record the kernel
-/// reference relocation symbol — and zeros to everyone else; 2 hides
+/// The boot defaults (`kptr_restrict=0`, `perf_event_paranoid=1` — the
+/// pair Linux's `kallsyms_show_value` trusts) show addresses to an
+/// opener without CAP_SYSLOG, so an unprivileged `perf record -p PID`
+/// records its kernel reference relocation symbol instead of warning
+/// that the maps are restricted. The distribution posture is still
+/// available: 1 shows addresses only to a CAP_SYSLOG opener, 2 hides
 /// them from everyone, and only CAP_SYS_ADMIN can change the policy.
-fn smoke_abi_kallsyms_default_hides_and_sysctl_is_sysadmin() -> TestResult {
+fn smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin() -> TestResult {
     with_setup(|| {
         let _restore = RestorePolicy;
-        // Default (1): real addresses for a fully privileged opener...
+        // Boot defaults, set explicitly so a prior case cannot pollute
+        // them (the constants themselves are pinned in sys_kernel).
+        if write_kptr_restrict(b"0\n")? != 2 {
+            return Err("CAP_SYS_ADMIN write of kptr_restrict=0 failed");
+        }
+        if write_sysctl(PERF_EVENT_PARANOID, b"1\n")? != 2 {
+            return Err("write of perf_event_paranoid=1 failed");
+        }
+        // Real addresses for a fully privileged opener...
         let fd = open(KALLSYMS, O_RDONLY)?;
         let v = addresses(&read_head(fd)?);
         close(fd);
         if v.is_empty() || v.contains(&0) {
             return Err("boot kptr_restrict hid addresses from a CAP_SYSLOG reader");
         }
-        // ...and zeros for an opener without CAP_SYSLOG.
+        // ...and for an opener without CAP_SYSLOG: this is perf's
+        // reference relocation symbol read.
+        set_caps(ALL_CAPS & !CAP_SYSLOG);
+        let fd = open(KALLSYMS, O_RDONLY)?;
+        let v = addresses(&read_head(fd)?);
+        close(fd);
+        set_caps(ALL_CAPS);
+        if v.is_empty() || v.contains(&0) {
+            return Err("boot defaults hid addresses from an unprivileged reader");
+        }
+        // Explicit 1 (the distribution value): zeros without CAP_SYSLOG.
+        if write_kptr_restrict(b"1\n")? != 2 {
+            return Err("CAP_SYS_ADMIN write of kptr_restrict=1 failed");
+        }
         set_caps(ALL_CAPS & !CAP_SYSLOG);
         let fd = open(KALLSYMS, O_RDONLY)?;
         let v = addresses(&read_head(fd)?);
         close(fd);
         set_caps(ALL_CAPS);
         if v.is_empty() || v.iter().any(|&a| a != 0) {
-            return Err("boot kptr_restrict showed an address without CAP_SYSLOG");
+            return Err("kptr_restrict=1 showed an address without CAP_SYSLOG");
         }
         // Explicit 2: zeros even for a fully privileged opener.
         if write_kptr_restrict(b"2\n")? != 2 {
@@ -192,5 +223,5 @@ fn smoke_abi_kallsyms_default_hides_and_sysctl_is_sysadmin() -> TestResult {
 }
 kernel_test_in!(
     "syscall_abi/kallsyms",
-    smoke_abi_kallsyms_default_hides_and_sysctl_is_sysadmin
+    smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin
 );
