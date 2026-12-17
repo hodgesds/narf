@@ -409,7 +409,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
   with a fresh non-resolvable random address when connectable
-  is off) and is re-applied on power-on; SET_BREDR toggles the
+  is off) and is re-applied on power-on. READ_ADV_FEATURES /
+  GET_ADV_SIZE_INFO report the legacy advertising caps honestly
+  (31-byte payloads, the managed-record flags the render supports,
+  zero instances — ADD/REMOVE_ADVERTISING do not exist yet) with
+  the kernel's `tlv_data_max_len` size math; SET_APPEARANCE records
+  the appearance and carries it in the legacy scan response.
+  SET_BREDR toggles the
   BR/EDR bit with the Linux couplings (unpowered disable also
   clears discoverable/SSP/link-security/fast-connectable,
   powered disable is REJECTED, powered re-enable is REJECTED
