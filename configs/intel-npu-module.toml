@@ -6,3 +6,16 @@ intel_npu = "m"
 [drivers.bluetooth]
 btintel_pcie = "y"
 btusb = "y"
+
+[drivers.usb]
+ax88179 = "y"
+cdc_acm = "y"
+cdc_ecm = "y"
+cdc_ncm = "y"
+ch341 = "y"
+cp210x = "y"
+ftdi = "y"
+pl2303 = "y"
+r8152 = "y"
+rndis = "y"
+storage = "y"
