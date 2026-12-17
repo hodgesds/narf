@@ -689,6 +689,17 @@ pub fn resolve_async_dentry(
 // Symlink expansion is bounded to one page and returns
 // FsError::OutOfMemory when that scratch page cannot be reserved.
 
+pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+
+pub fn resolve_async_dentry_parent(
+    root: Arc<Dentry>,
+    path: &str,
+) -> FsFuture<'_, OpenTarget>;
+// resolve_async_dentry plus the directory the walk found the file in
+// (Linux dget_parent of the opened dentry: through a symlink, the
+// directory its target names; for a hard link, the one opened through).
+pub fn resolve_async_parent(root: Arc<dyn DirOps>, path: &str) -> FsFuture<'_, OpenTarget>;
+
 pub fn resolve_directory_dentry_async(
     root: Arc<Dentry>,
     path: &str,
@@ -732,6 +743,13 @@ pub trait DirOps {
     fn lookup_dir_async(&self, name: &str) -> FsFuture<'_, Arc<dyn DirOps>>;  // default: try_lookup_dir
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;                 // infallible convenience
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>>;              // infallible convenience
+
+    // Linux `fscrypt_file_open`: the check opening `child`, a file the walk
+    // found here, makes against this directory. The open path (openat
+    // without O_PATH, exec, an ELF interpreter) runs it for an existing
+    // file before O_TRUNC truncates; an error fails the open. None
+    // (default, and any unencrypted directory) = no check.
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>>;
 }
 
 impl FsError {
@@ -4384,13 +4402,18 @@ blk-crypto request), and the password salt at superblock offset
 0x258. Without the key a directory lists and resolves no-key names, removal by
 no-key name works, and create / link / rename / open of a regular file are
 `ENOKEY`; linking or renaming an inode into a directory of another policy is
-`EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
-encrypted inodes. UBIFS (read-only) serves encrypted images the same way
-for reading: contents per data node through
+`EXDEV`. An encrypted directory may hold only inodes of its own policy
+(`fscrypt_has_permitted_context`, comparing the two contexts, so no key is
+needed): looking up a directory or symlink that is not is `EPERM`
+(`ext4_lookup`), and so is opening such a regular file through it
+(`DirOps::check_open_child`, `fscrypt_file_open`; the file's own missing key
+is `ENOKEY` first). LINUX-GAP: no casefolded encrypted directories, no
+inline-data encrypted inodes. UBIFS (read-only) serves encrypted images the
+same way for reading: contents per data node through
 `InodeKey::crypt_data_unit_sync`, ciphertext-hashed names with long no-key
 names resolved by hash and cookie, encrypted symlinks, the hidden `c`
-context attribute, and the fscrypt ioctls (`SET_ENCRYPTION_POLICY` is
-`EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
+context attribute, the same lookup and open checks, and the fscrypt ioctls
+(`SET_ENCRYPTION_POLICY` is `EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
 
 ## 4. Invariants & safety properties
 

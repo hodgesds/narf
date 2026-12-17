@@ -38,7 +38,9 @@
 //! long ones only the name hash and cookie (`ubifs_tnc_lookup_dh`). A
 //! locked regular file cannot be opened (`ENOKEY`); an encrypted
 //! symlink reads as its no-key name. Directories and symlinks under an
-//! encrypted directory must share its policy (`EPERM`). The fscrypt
+//! encrypted directory must share its policy (`EPERM` to look up), and so
+//! must a regular file opened through one (`EPERM` to open,
+//! [`DirOps::check_open_child`]). The fscrypt
 //! ioctls work as on a read-only Linux mount: setting a policy is
 //! `EROFS`, `FS_IOC_GET_ENCRYPTION_PWSALT` is `ENOTTY`.
 
@@ -229,10 +231,18 @@ impl UbifsNode {
         }
     }
 
-    /// `fscrypt_has_permitted_context(self, child)` for a directory or
-    /// symlink under this encrypted directory: the child is encrypted
-    /// under the same policy (or both policies are unrecognized).
+    /// `fscrypt_has_permitted_context(self, child)`: under an encrypted
+    /// directory, a regular file, directory or symlink must be encrypted
+    /// with the directory's policy. The policies come from the two
+    /// contexts, so neither key is needed; two contexts fscrypt does not
+    /// recognize are allowed, any other failure to read one is not.
     fn permits(&self, child: &Self) -> bool {
+        if !matches!(child.inode.mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
+            return true;
+        }
+        if !self.is_encrypted() {
+            return true;
+        }
         if !child.is_encrypted() {
             return false;
         }
@@ -298,14 +308,29 @@ impl UbifsNode {
         let (inum, _) = self.find(name.as_bytes())?;
         let inode = self.fs().iget(inum)?;
         let child = Self::new(self.vol.clone(), inode);
-        if self.is_encrypted()
-            && matches!(child.inode.mode & S_IFMT, S_IFDIR | S_IFLNK)
-            && !self.permits(&child)
-        {
-            // "Inconsistent encryption contexts".
-            return Err(FsError::PermissionDenied);
+        if matches!(child.inode.mode & S_IFMT, S_IFDIR | S_IFLNK) && !self.permits(&child) {
+            // "Inconsistent encryption contexts". A regular file is
+            // checked when it is opened (`check_open_child`).
+            return Err(FsError::OperationNotPermitted);
         }
         Ok(child)
+    }
+
+    /// `fscrypt_file_open` for `child` opened through this directory: a
+    /// regular file's own key first (`fscrypt_require_key`, `ENOKEY`),
+    /// then the permitted-context check (`EPERM`).
+    fn file_open_check(&self, child: &Self) -> Result<(), FsError> {
+        if child.inode.mode & S_IFMT != S_IFREG {
+            return Ok(());
+        }
+        if let Crypt::Locked = child.crypt_state()? {
+            return Err(FsError::NoKey);
+        }
+        if self.permits(child) {
+            Ok(())
+        } else {
+            Err(FsError::OperationNotPermitted)
+        }
     }
 
     fn child_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
@@ -436,6 +461,11 @@ impl FileOps for UbifsNode {
         self.fscrypt_ioctl(cmd, arg, context)
     }
 
+    /// For a directory's [`DirOps::check_open_child`] to find its own node.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::ReadOnly) })
     }
@@ -476,6 +506,20 @@ impl FileOps for UbifsNode {
 impl DirOps for UbifsNode {
     fn ino(&self) -> u64 {
         u64::from(self.inode.inum)
+    }
+
+    /// `fscrypt_file_open` against this directory (`ubifs_file_operations`
+    /// `.open`): only an encrypted directory checks, and only a file of
+    /// this volume.
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>> {
+        if !self.is_encrypted() {
+            return None;
+        }
+        let child = child.as_any()?.downcast_ref::<UbifsNode>()?;
+        if !Arc::ptr_eq(&child.vol, &self.vol) {
+            return None;
+        }
+        Some(Box::pin(async move { self.file_open_check(child) }))
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {

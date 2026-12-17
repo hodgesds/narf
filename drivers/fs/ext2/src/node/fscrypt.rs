@@ -23,7 +23,8 @@
 // (`fscrypt_has_permitted_context`), the policy a new inode inherits
 // (`fscrypt_prepare_new_inode`) and the lookup / listing name translation
 // (`fscrypt_setup_filename`, `fscrypt_fname_disk_to_usr`) follow those
-// files.
+// files. The open-time parent check and `ext4_lookup`'s context check
+// added 2026-12-17.
 // Linux kernel credits: see LICENSES.md.
 
 //! fscrypt on an ext4 inode: unlocking it, the names of an encrypted
@@ -47,7 +48,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::ioctl::{self as fsioctl, FscryptInode};
 use narf_filesystem::fscrypt::{
-    fname, Context, FsParams, InodeKey, InodeKind, Keyring, MasterKey, Setup,
+    fname, Context, FsParams, InodeKey, InodeKind, Keyring, MasterKey, Policy, Setup,
 };
 use narf_filesystem::{FsError, FsFuture, IoctlContext, PAGE_SIZE};
 
@@ -307,22 +308,90 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
     }
 
-    /// `fscrypt_has_permitted_context(self, child)`: a child of an
-    /// encrypted directory must be encrypted under the same policy, unless
-    /// fscrypt never encrypts its type.
+    /// [`Self::has_permitted_context`] for inode `child_ino` as it is on
+    /// disk (link and rename targets).
     async fn permits_child(&self, child_ino: u32) -> Result<bool, FsError> {
-        let Crypt::Unlocked(key) = self.crypt_state().await? else {
-            return Ok(true);
-        };
         let child = self.volume.authoritative_inode(child_ino).await?;
-        if !encryptable(&child) {
+        self.has_permitted_context(child_ino, &child).await
+    }
+
+    /// The policy in inode `ino`'s context (`fscrypt_get_policy`): `NoData`
+    /// without one, `InvalidData` for one fscrypt does not recognize.
+    async fn policy_of(&self, ino: u32) -> Result<Policy, FsError> {
+        let raw = self.volume.crypt_context(ino).await?;
+        Ok(Context::parse(&raw)?.policy)
+    }
+
+    /// `fscrypt_has_permitted_context(self, child)` for inode `child_ino`
+    /// (`child`): under an encrypted directory, a regular file, directory
+    /// or symlink must be encrypted with the directory's policy. The
+    /// policies are compared from the two contexts, so neither key is
+    /// needed (the policy a key was set up with is its context's); two
+    /// contexts fscrypt does not recognize are allowed, any other failure
+    /// to read one is not.
+    pub(crate) async fn has_permitted_context(
+        &self,
+        child_ino: u32,
+        child: &Inode,
+    ) -> Result<bool, FsError> {
+        if !encryptable(child) {
+            return Ok(true);
+        }
+        if self.load_inode().await?.flags & EXT4_ENCRYPT_FL == 0 {
             return Ok(true);
         }
         if child.flags & EXT4_ENCRYPT_FL == 0 {
             return Ok(false);
         }
-        let raw = self.volume.crypt_context(child_ino).await?;
-        Ok(Context::parse(&raw).is_ok_and(|c| c.policy == key.policy))
+        let parent = self.policy_of(self.inode_no).await;
+        let child = self.policy_of(child_ino).await;
+        Ok(match (parent, child) {
+            (Err(FsError::InvalidData), Err(FsError::InvalidData)) => true,
+            (Ok(parent), Ok(child)) => parent == child,
+            _ => false,
+        })
+    }
+
+    /// `ext4_lookup`'s "Inconsistent encryption contexts" refusal: a
+    /// directory or symlink found in an encrypted directory must carry its
+    /// policy (`EPERM`). A regular file is checked when it is opened
+    /// ([`Self::file_open_check`]).
+    pub(crate) async fn check_lookup_child(&self, child: &Ext2Node<B>) -> Result<(), FsError> {
+        let inode = child.load_inode().await?;
+        if !(inode.is_dir() || inode.is_symlink()) {
+            return Ok(());
+        }
+        if self.has_permitted_context(child.inode_no, &inode).await? {
+            Ok(())
+        } else {
+            Err(FsError::OperationNotPermitted)
+        }
+    }
+
+    /// `fscrypt_file_open` for `child` opened through this directory:
+    /// a regular file's own key first (`fscrypt_require_key`, `ENOKEY`),
+    /// then the permitted-context check (`EPERM`).
+    pub(crate) async fn file_open_check(&self, child: &Ext2Node<B>) -> Result<(), FsError> {
+        let inode = child.load_inode().await?;
+        if !inode.is_regular() {
+            return Ok(());
+        }
+        child.contents_key().await?;
+        if self.has_permitted_context(child.inode_no, &inode).await? {
+            Ok(())
+        } else {
+            Err(FsError::OperationNotPermitted)
+        }
+    }
+
+    /// Whether this directory's cached inode shows it unencrypted, the
+    /// cheap test that lets an open skip [`Self::file_open_check`] (Linux
+    /// tests the parent's `IS_ENCRYPTED` under RCU first).
+    pub(crate) fn known_unencrypted(&self) -> bool {
+        self.state
+            .lock()
+            .inode
+            .is_some_and(|i| i.flags & EXT4_ENCRYPT_FL == 0)
     }
 
     /// `fscrypt_prepare_link`: the on-disk name for linking inode `target`

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): include/uapi/linux/fscrypt.h,
-// fs/ext4/crypto.c, Documentation/filesystems/fscrypt.rst.
+// fs/ext4/crypto.c, fs/ext4/namei.c, fs/crypto/hooks.c, fs/crypto/policy.c,
+// Documentation/filesystems/fscrypt.rst.
 // Linux kernel credits: see LICENSES.md.
 
 //! fscrypt on an ext4 volume (subsystem `filesystem/fscrypt`).
@@ -25,7 +26,7 @@ use narf_block::blk_crypto::model::{ModelCaps, ModelInlineDevice};
 use narf_block::ram::RamBlockDevice;
 use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::fname::sha256;
-use narf_filesystem::{DirOps, FsError, FsInstance, IoctlContext};
+use narf_filesystem::{DirOps, FileOps, FsError, FsInstance, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -848,3 +849,156 @@ fn smoke_ext4_fscrypt_hw_wrapped_key() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/fscrypt", smoke_ext4_fscrypt_hw_wrapped_key);
+
+/// Run `dir`'s open-time check of `file` as the VFS open does: `None` when
+/// the directory has none.
+fn open_check(dir: &dyn DirOps, file: &dyn FileOps) -> Option<Result<(), FsError>> {
+    let check = dir.check_open_child(file)?;
+    Some(poll_once(check).unwrap_or(Err(FsError::Io(narf_block::BlockError::IOError))))
+}
+
+/// `fscrypt_file_open` and `ext4_lookup`'s context check (fscrypt.rst
+/// "Access semantics"): an encrypted directory may hold only files of its
+/// own policy. Two regular files are made not to (one given another
+/// policy, one made unencrypted) and a subdirectory given another policy,
+/// as an offline edit could. Looking the subdirectory up is EPERM. The
+/// files look up, but opening them through the directory is EPERM; the
+/// open walk hands the check the directory it found the file in. Without
+/// the key the parent's policy is still compared (from the contexts), so
+/// the unencrypted file is EPERM, while an encrypted file is ENOKEY first,
+/// its own key being checked before the policy.
+fn smoke_ext4_fscrypt_open_checks_parent_policy() -> TestResult {
+    let device = RamBlockDevice::from_image(512, image());
+    let cx = Cx::new();
+    let (enc_ino, hello_ino, other_ino, unenc_ino) = {
+        let volume = match mount(device.clone()) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let enc_ino = match populate(&volume, &cx) {
+            Ok(ino) => ino,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let root = volume.root();
+        let Some(enc) = dir(&volume, &root, "enc") else {
+            return TestResult::Fail("lookup /enc failed");
+        };
+        let ino = |name: &str| -> Option<u32> {
+            let f = poll_once(enc.lookup_async(name))?.ok()?;
+            u32::try_from(f.ino()).ok()
+        };
+        let made = poll_once(enc.create("other.txt"))
+            .and_then(Result::ok)
+            .is_some()
+            && poll_once(enc.create("unenc.txt"))
+                .and_then(Result::ok)
+                .is_some()
+            && poll_once(enc.mkdir("d")).and_then(Result::ok).is_some();
+        if !made {
+            return TestResult::Fail("creating the files under /enc failed");
+        }
+        let (Some(hello), Some(other), Some(unenc)) =
+            (ino("hello.txt"), ino("other.txt"), ino("unenc.txt"))
+        else {
+            return TestResult::Fail("lookup of a new file failed");
+        };
+        let Some(d) = dir(&volume, &enc, "d").and_then(|d| u32::try_from(d.ino()).ok()) else {
+            return TestResult::Fail("lookup of /enc/d failed");
+        };
+        // Another policy (PAD_32) for other.txt and d.
+        if !set_context(&volume, other, &context_with(&KEY_IDENTIFIER, 0x01, 0x90))
+            || !set_context(&volume, d, &context_with(&KEY_IDENTIFIER, 0x01, 0xc0))
+        {
+            return TestResult::Fail("storing another policy failed");
+        }
+        // No policy at all for unenc.txt.
+        let cleared = poll_once(async {
+            let _update = volume.lock_inode_updates().await?;
+            let mut inode = volume.authoritative_inode(unenc).await?;
+            inode.flags &= !crate::volume::fscrypt::EXT4_ENCRYPT_FL;
+            volume.write_inode(unenc, &inode).await
+        });
+        if !matches!(cleared, Some(Ok(()))) {
+            return TestResult::Fail("clearing unenc.txt's encryption flag failed");
+        }
+        (enc_ino, hello, other, unenc)
+    };
+
+    // A fresh mount, without the key.
+    let volume = match mount(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let root = volume.root();
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after the remount failed");
+    };
+    let mut files = Vec::new();
+    let mut refused = 0;
+    for name in names(&enc) {
+        if name == "." || name == ".." {
+            continue;
+        }
+        match poll_once(enc.lookup_async(&name)) {
+            Some(Ok(f)) => files.push(f),
+            Some(Err(FsError::OperationNotPermitted)) => refused += 1,
+            _ => return TestResult::Fail("a locked lookup failed"),
+        }
+    }
+    if refused != 1 || files.len() != 3 {
+        return TestResult::Fail("the locked lookup of the other-policy directory was not EPERM");
+    }
+    for f in &files {
+        let ino = u32::try_from(f.ino()).unwrap_or(0);
+        let want = if ino == unenc_ino {
+            Err(FsError::OperationNotPermitted)
+        } else if ino == other_ino || ino == hello_ino {
+            Err(FsError::NoKey)
+        } else {
+            return TestResult::Fail("an unexpected file under /enc");
+        };
+        if open_check(&*enc, &**f) != Some(want) {
+            return TestResult::Fail("a locked open through /enc was not checked as Linux does");
+        }
+    }
+    // An unencrypted directory asks nothing.
+    let Some(Ok(p)) = dir(&volume, &root, "plain").and_then(|d| poll_once(d.lookup_async("p")))
+    else {
+        return TestResult::Fail("lookup of /plain/p failed");
+    };
+    if !matches!(open_check(&*root, &*p), None | Some(Ok(()))) {
+        return TestResult::Fail("an unencrypted directory refused an open");
+    }
+
+    if add_key(&*root, &cx).is_err() {
+        return TestResult::Fail("ADD_ENCRYPTION_KEY failed");
+    }
+    if !matches!(
+        poll_once(enc.lookup_dir_async("d")),
+        Some(Err(FsError::OperationNotPermitted))
+    ) {
+        return TestResult::Fail("looking up the other-policy directory was not EPERM");
+    }
+    for (path, want) in [
+        ("enc/hello.txt", Ok(())),
+        ("enc/other.txt", Err(FsError::OperationNotPermitted)),
+        ("enc/unenc.txt", Err(FsError::OperationNotPermitted)),
+    ] {
+        let Some(Ok((file, Some(parent)))) =
+            poll_once(narf_filesystem::resolve_async_parent(root.clone(), path))
+        else {
+            return TestResult::Fail("the open walk gave no parent directory");
+        };
+        if parent.ino() != u64::from(enc_ino) {
+            return TestResult::Fail("the open walk gave the wrong parent directory");
+        }
+        if open_check(&*parent, &*file) != Some(want) {
+            return TestResult::Fail("an open through /enc was not checked as Linux does");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_open_checks_parent_policy
+);

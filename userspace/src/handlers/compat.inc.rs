@@ -1499,6 +1499,9 @@ fn resolve_vfs_symlink_path_fast(
 enum FastCreateResolution {
     Existing {
         node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        /// The directory `node` was found in, for the open's
+        /// `DirOps::check_open_child`.
+        parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
         mount_id: u64,
     },
     Missing {
@@ -1558,7 +1561,11 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
             if node.stat().mode.file_type == narf_filesystem::FileType::Symlink {
                 return None;
             }
-            return Some(FastCreateResolution::Existing { node, mount_id });
+            return Some(FastCreateResolution::Existing {
+                node,
+                parent,
+                mount_id,
+            });
         }
         Some(Err(narf_filesystem::FsError::NotFound)) => {}
         _ => return None,
@@ -1580,6 +1587,16 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
     })
 }
 
+/// What [`resolve_exec_fast`] finds: the expanded path, the file, the
+/// directory it was found in (for `DirOps::check_open_child`) and the
+/// mount id.
+type ExecFastHit = (
+    alloc::string::String,
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    u64,
+);
+
 /// Resolve an exec image in one forward VFS walk and retain the leaf.
 ///
 /// `read_exec` used to pay for two walks of the same path: the scoped
@@ -1599,13 +1616,7 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
 /// (`RESOLVE_BENEATH` / `RESOLVE_IN_ROOT` / `RESOLVE_NO_XDEV`), whose
 /// enforcement lives in the scoped resolver. `None` takes the existing
 /// two-walk path with all of its semantics, including its errnos.
-fn resolve_exec_fast(
-    path: &str,
-) -> Option<(
-    alloc::string::String,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-    u64,
-)> {
+fn resolve_exec_fast(path: &str) -> Option<ExecFastHit> {
     // A scoped resolution may forbid symlinks, magic links, or leaving
     // the starting mount; the fast walk enforces none of that, so any
     // scope at all defers to the scoped resolver.
@@ -1650,7 +1661,7 @@ fn resolve_exec_fast(
             return None;
         }
         if is_final {
-            return Some((expanded, node, mount_id));
+            return Some((expanded, node, current_dir, mount_id));
         }
         // Intermediate component: it must be a real directory to keep
         // walking; anything else is the slow walk's error to report.
@@ -3851,11 +3862,11 @@ fn do_execve_resolved(
         // Linux keeps file::f_path from do_open_execat through
         // set_mm_exe_file; capture the selected mount with the inode before
         // any image I/O, rather than resampling a possibly overmounted path.
-        let (ep, ops, mount) = match resolve_exec_fast(&chrooted) {
-            Some((ep, ops, mount_id)) => {
+        let (ep, ops, parent, mount) = match resolve_exec_fast(&chrooted) {
+            Some((ep, ops, parent, mount_id)) => {
                 check_noexec(&ep)?;
                 // The fast path rejects mount roots (empty relative path).
-                (ep, ops, (mount_id, false))
+                (ep, ops, Some(parent), (mount_id, false))
             }
             None => {
                 let ep = resolve_vfs_symlink_path_scoped(&chrooted, true)?;
@@ -3881,18 +3892,24 @@ fn do_execve_resolved(
                 // still DMA'ing into a scratch buffer Drop just returned to the pool
                 // — the exact hazard poll_io_to_completion exists for, and which the
                 // PT_INTERP read (read_path_from_vfs) already avoids the same way.
-                let (ops, mount) = match current_resolve_absolute_with_root_identity(
+                let (ops, parent, mount) = match current_resolve_absolute_with_root_identity(
                     &ep,
                     |fs, root, rel, mount| {
                         let result = if rel.is_empty() {
-                            Some(fs.root_file().ok_or(narf_filesystem::FsError::InvalidPath))
+                            Some(
+                                fs.root_file()
+                                    .map(|file| (file, None))
+                                    .ok_or(narf_filesystem::FsError::InvalidPath),
+                            )
                         } else {
-                            poll_io_to_completion(narf_filesystem::resolve_async_dentry(root, rel))
+                            poll_io_to_completion(narf_filesystem::resolve_async_dentry_parent(
+                                root, rel,
+                            ))
                         };
                         (result, mount)
                     },
                 ) {
-                    Some((Some(Ok(o)), mount)) => (o, mount),
+                    Some((Some(Ok((o, parent))), mount)) => (o, parent, mount),
                     None => return Err(-ENOENT),
                     Some((
                         Some(Err(
@@ -3933,12 +3950,26 @@ fn do_execve_resolved(
                         return Err(-errno);
                     }
                 };
-                (ep, ops, mount)
+                (ep, ops, parent, mount)
             }
         };
         let stat = ops.stat();
         if stat.mode.file_type != narf_filesystem::FileType::File {
             return Err(-EACCES);
+        }
+        // `do_open_execat` opens the image through `->open`, so the
+        // directory it was found in checks it as an open would
+        // (`fscrypt_file_open`: EPERM for a file not of an encrypted
+        // directory's policy, ENOKEY for a locked one).
+        if let Some(check) = parent
+            .as_ref()
+            .and_then(|parent| parent.check_open_child(ops.as_ref()))
+        {
+            match poll_io_to_completion(check) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(-copy_fs_errno(e)),
+                None => return Err(-EIO),
+            }
         }
         let file_size = stat.size as usize;
         if file_size == 0 {

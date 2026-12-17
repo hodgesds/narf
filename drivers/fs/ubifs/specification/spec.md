@@ -95,7 +95,10 @@ Nothing is written to the volume.
   double hash). A locked regular file cannot be opened or read
   (`ENOKEY`); an encrypted symlink reads as its target or no-key name,
   and `stat` reports that length. A directory or symlink under an
-  encrypted directory with another policy is `EPERM`. The fscrypt ioctls
+  encrypted directory with another policy is `EPERM` to look up, and a
+  regular file that is not of the directory's policy is `EPERM` to open
+  through it (`DirOps::check_open_child`, `fscrypt_file_open`; `ENOKEY`
+  first when the file's own key is absent). The fscrypt ioctls
   are served on files and directories: `FS_IOC_SET_ENCRYPTION_POLICY` is
   `EROFS` (first, on a filesystem without the encryption flag, as
   `ubifs_enable_encryption`), `FS_IOC_GET_ENCRYPTION_PWSALT` is `ENOTTY`,
@@ -114,7 +117,5 @@ Nothing is written to the volume.
 - The index is loaded whole at mount instead of being paged in.
 - Authentication (`auth.c`), bulk read, and ACL or security-label
   handlers for extended attributes. fscrypt writes (new encrypted inodes,
-  setting a policy) go with the rest of writing; an open regular file is
-  not checked against its parent directory's policy (`fscrypt_file_open`;
-  NARF nodes do not know their parent). Data CRCs are always
+  setting a policy) go with the rest of writing. Data CRCs are always
   checked, whatever `chk_data_crc` says.

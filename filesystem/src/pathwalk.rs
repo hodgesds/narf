@@ -1105,6 +1105,16 @@ pub(crate) enum FastDirectory {
 
 /// Try a complete file lookup using only RCU dentry operations.
 pub(crate) fn resolve_file(root: Arc<Dentry>, path: &str) -> FastFile {
+    resolve_file_in(root, path, None)
+}
+
+/// [`resolve_file`]; on a hit, `parent` (when given) receives the directory
+/// the file was found in, Linux `dget_parent` of the final dentry.
+pub(crate) fn resolve_file_in(
+    root: Arc<Dentry>,
+    path: &str,
+    parent: Option<&mut Option<Arc<dyn DirOps>>>,
+) -> FastFile {
     if path.is_empty() || path.starts_with('/') {
         return FastFile::Retry;
     }
@@ -1152,7 +1162,13 @@ pub(crate) fn resolve_file(root: Arc<Dentry>, path: &str) -> FastFile {
             if child.is_negative() {
                 return FastFile::Negative;
             }
-            return child.file().map_or(FastFile::Retry, FastFile::Hit);
+            let Some(file) = child.file() else {
+                return FastFile::Retry;
+            };
+            if let Some(parent) = parent {
+                *parent = current.directory();
+            }
+            return FastFile::Hit(file);
         }
         if child.file_type() == Some(FileType::Symlink) || child.directory().is_none() {
             return FastFile::Retry;
