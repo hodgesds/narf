@@ -423,6 +423,8 @@ pub fn keyboard_evdev_caps() -> DeviceCaps {
     ] {
         caps.add_key(c);
     }
+    // Autorepeat (EV_REP): boot-protocol keyboard.
+    caps.add_rep();
     caps
 }
 

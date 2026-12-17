@@ -243,6 +243,8 @@ pub fn build_keyboard_caps() -> narf_input::evdev::DeviceCaps {
     caps.add_led(narf_input::evdev::led::LED_NUML);
     caps.add_led(narf_input::evdev::led::LED_CAPSL);
     caps.add_led(narf_input::evdev::led::LED_SCROLLL);
+    // Autorepeat (EV_REP): true keyboard collection.
+    caps.add_rep();
     caps
 }
 

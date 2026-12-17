@@ -59,6 +59,8 @@ pub enum EventType {
     Led = 0x11,
     /// Sound state change (`EV_SND = 0x12`).
     Snd = 0x12,
+    /// Autorepeat settings (`EV_REP = 0x14`).
+    Rep = 0x14,
     /// Force feedback upload (`EV_FF = 0x15`).
     Ff = 0x15,
 }
@@ -76,6 +78,7 @@ impl EventType {
             0x05 => EventType::Sw,
             0x11 => EventType::Led,
             0x12 => EventType::Snd,
+            0x14 => EventType::Rep,
             0x15 => EventType::Ff,
             _ => return None,
         })
@@ -100,6 +103,18 @@ pub mod led {
     pub const LED_CHARGING: u16 = 0x0a;
     /// Highest valid `EV_LED` code (`LED_MAX`).
     pub const LED_MAX: u16 = 0x0f;
+}
+
+/// `EV_REP` codes (Linux `REP_*`): autorepeat delay/period in ms.
+/// Ref: `include/uapi/linux/input-event-codes.h`.
+pub mod rep {
+    pub const REP_DELAY: u16 = 0x00;
+    pub const REP_PERIOD: u16 = 0x01;
+    pub const REP_MAX: u16 = 0x01;
+    /// Linux input-core defaults (`input_allocate_device`):
+    /// 250 ms before the first repeat, then every 33 ms.
+    pub const REP_DEFAULT_DELAY_MS: u32 = 250;
+    pub const REP_DEFAULT_PERIOD_MS: u32 = 33;
 }
 
 /// `EV_SYN` sub-codes.
@@ -498,6 +513,9 @@ pub struct DeviceCaps {
     pub swbit: CapBitmap,
     /// Supported `EV_SND` codes (`sndbit` in Linux `struct input_dev`).
     pub sndbit: CapBitmap,
+    /// Supported `EV_REP` codes (`repbit`); keyboards set both
+    /// `REP_DELAY` and `REP_PERIOD` via [`DeviceCaps::add_rep`].
+    pub repbit: CapBitmap,
     /// Per-axis absolute-range info (`min`/`max`/…), keyed by ABS code.
     /// Reported to userspace via `EVIOCGABS` — libinput needs a non-zero
     /// range to map an absolute pointer's position onto the output.
@@ -523,6 +541,7 @@ impl Default for DeviceCaps {
             ledbit: CapBitmap::new(),
             swbit: CapBitmap::new(),
             sndbit: CapBitmap::new(),
+            repbit: CapBitmap::new(),
             abs_info: Vec::new(),
             evbit: 0,
         }
@@ -582,6 +601,18 @@ impl DeviceCaps {
         self.evbit |= 1 << (EventType::Syn as u16);
     }
 
+    /// Declare autorepeat support (`EV_REP`): both `REP_DELAY` and
+    /// `REP_PERIOD`, as Linux keyboards do (`input_set_capability`
+    /// via `EV_REP` in hid/i8042). Only call for devices whose keys
+    /// actually repeat; `EVIOCGREP`/`EVIOCSREP` answer `-ENOSYS`
+    /// without it, matching `evdev_do_ioctl`.
+    pub fn add_rep(&mut self) {
+        self.repbit.set(rep::REP_DELAY);
+        self.repbit.set(rep::REP_PERIOD);
+        self.evbit |= 1 << (EventType::Rep as u16);
+        self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
     /// Declare an `EV_ABS` axis `c` together with its range `info`. The range
     /// is what makes an absolute pointer usable: libinput maps the reported
     /// position onto the output using `min`/`max` from `EVIOCGABS`, and drops
@@ -609,6 +640,7 @@ impl DeviceCaps {
             EventType::Led => self.ledbit.get(code),
             EventType::Sw => self.swbit.get(code),
             EventType::Snd => self.sndbit.get(code),
+            EventType::Rep => self.repbit.get(code),
             EventType::Syn => true, // every device supports EV_SYN
             _ => false,
         }
@@ -686,6 +718,10 @@ pub struct DeviceState {
     pub mt: [[i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]; MT_STATE_SLOTS],
     /// Slot selected by the latest `ABS_MT_SLOT` event.
     pub current_slot: usize,
+    /// Autorepeat `[delay_ms, period_ms]` (Linux `dev->rep[]`),
+    /// read by `EVIOCGREP`, written by `EVIOCSREP` (which Linux
+    /// injects as `EV_REP` events; `note` folds those here).
+    pub rep: [u32; 2],
 }
 
 impl Default for DeviceState {
@@ -702,6 +738,7 @@ impl Default for DeviceState {
             abs: [0; 0x40],
             mt,
             current_slot: 0,
+            rep: [rep::REP_DEFAULT_DELAY_MS, rep::REP_DEFAULT_PERIOD_MS],
         }
     }
 }
@@ -746,6 +783,11 @@ impl DeviceState {
                 } else if (ABS_MT_FIRST..=ABS_MT_LAST).contains(&ev.code) {
                     let idx = (ev.code - ABS_MT_FIRST) as usize;
                     self.mt[self.current_slot][idx] = ev.value;
+                }
+            }
+            EventType::Rep => {
+                if (ev.code as usize) < self.rep.len() && ev.value >= 0 {
+                    self.rep[ev.code as usize] = ev.value as u32;
                 }
             }
             _ => {}
@@ -985,6 +1027,15 @@ impl DeviceNode {
     /// `EVIOCGMTSLOTS`).
     pub fn device_state(&self) -> DeviceState {
         self.inner.lock().state.clone()
+    }
+
+    /// Set autorepeat `[delay_ms, period_ms]` (`EVIOCSREP`): Linux
+    /// injects `EV_REP` events through the input core, so route
+    /// through `dispatch`/`note` rather than poking state directly.
+    pub fn set_rep(&self, delay_ms: u32, period_ms: u32) {
+        // Not via `dispatch`: Linux injects EV_REP into the device
+        // handler, not back out to evdev readers' rings.
+        self.inner.lock().state.rep = [delay_ms, period_ms];
     }
 
     /// Register the producer's LED output hook. Called with the new
@@ -1427,6 +1478,25 @@ impl Router {
             .iter()
             .find(|n| n.id == id && n.is_alive())
             .map(|n| n.device_state())
+    }
+
+    /// `EVIOCSREP` sink: set a device's autorepeat delay/period.
+    /// `false` when the id is unknown or already removed.
+    pub fn set_rep(&self, id: DeviceId, delay_ms: u32, period_ms: u32) -> bool {
+        let node = self
+            .inner
+            .lock()
+            .devices
+            .iter()
+            .find(|n| n.id == id && n.is_alive())
+            .cloned();
+        match node {
+            Some(n) => {
+                n.set_rep(delay_ms, period_ms);
+                true
+            }
+            None => false,
+        }
     }
 }
 
