@@ -1881,7 +1881,7 @@ pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
             continue;
         }
         let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
-        view.run_delayed_iputs().await;
+        view.run_delayed_iputs_waiting().await;
     }
 }
 
@@ -1924,6 +1924,14 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
                 let mut delay = interval;
                 // Remounted read-only: nothing may commit.
                 if !core.is_core_read_only() {
+                    // `transaction_kthread` wakes the cleaner every time
+                    // round, so the delayed iputs run at least once an
+                    // interval: an orphan whose eviction was given up on, or
+                    // whose last reference went while a pass was past it,
+                    // is not left until something else wakes the reaper.
+                    if core.orphan_count() != 0 {
+                        core.wake_reaper();
+                    }
                     let open = core
                         .fs_batch()
                         .lock()

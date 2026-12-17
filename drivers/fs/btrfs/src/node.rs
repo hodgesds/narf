@@ -206,6 +206,13 @@ macro_rules! admin_op {
 /// [`crate::txn_gate`]); a data operation takes only its own inode's.
 macro_rules! namespace_locks {
     ($vol:expr, dirs: [$($dir:expr),*], children: [$($child:expr),*]) => {
+        let mut __found: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        namespace_locks!($vol, dirs: [$($dir),*], children: [$($child),*] => __found);
+    };
+    // The same, adding the inode numbers of the children found to `$found`
+    // (a `Vec<u64>` of the caller's): the inodes an unlink, an rmdir or a
+    // rename may leave without links.
+    ($vol:expr, dirs: [$($dir:expr),*], children: [$($child:expr),*] => $found:ident) => {
         let __dirs = crate::node::sorted_anchors(alloc::vec![$(alloc::sync::Arc::clone(&$dir.anchor)),*]);
         let mut __dir_guards = alloc::vec::Vec::with_capacity(__dirs.len());
         for anchor in &__dirs {
@@ -225,6 +232,7 @@ macro_rules! namespace_locks {
         for anchor in &__children {
             __child_guards.push(crate::volume::killable(anchor.content_lock.lock()).await?);
         }
+        $found.extend(__children.iter().map(|anchor| anchor.ino()));
     };
 }
 
@@ -1784,8 +1792,9 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.volume()?;
+            let mut victims = Vec::new();
             let result = async {
-                namespace_locks!(vol, dirs: [self], children: [(self, name)]);
+                namespace_locks!(vol, dirs: [self], children: [(self, name)] => victims);
                 autogrow!(
                     namespace,
                     vol,
@@ -1794,7 +1803,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             .await;
             // The last link gone and no handle held: this is the final iput.
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -1826,8 +1835,9 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.volume()?;
+            let mut victims = Vec::new();
             let result = async {
-                namespace_locks!(vol, dirs: [self], children: [(self, name)]);
+                namespace_locks!(vol, dirs: [self], children: [(self, name)] => victims);
                 autogrow!(
                     namespace,
                     vol,
@@ -1835,7 +1845,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 )
             }
             .await;
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -1847,8 +1857,13 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
             let vol = self.volume()?;
+            let mut victims = Vec::new();
             let result = async {
-                namespace_locks!(vol, dirs: [self], children: [(self, old_name), (self, new_name)]);
+                namespace_locks!(
+                    vol,
+                    dirs: [self],
+                    children: [(self, old_name), (self, new_name)] => victims
+                );
                 autogrow!(
                     namespace,
                     vol,
@@ -1857,7 +1872,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             .await;
             // A replaced target's last link.
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -1901,11 +1916,12 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             } else {
                 Some(crate::volume::killable(vol.rename_lock().lock()).await?)
             };
+            let mut victims = Vec::new();
             let result = async {
                 namespace_locks!(
                     vol,
                     dirs: [self, dest],
-                    children: [(self, old_name), (dest, new_name)]
+                    children: [(self, old_name), (dest, new_name)] => victims
                 );
                 if dest.ino == self.ino {
                     autogrow!(
@@ -1926,7 +1942,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             .await;
             drop(_rename);
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
