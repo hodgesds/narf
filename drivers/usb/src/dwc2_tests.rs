@@ -305,7 +305,7 @@ fn smoke_dwc2_host_init_and_channels() -> TestResult {
     }
     // Allocator: first-fit, exhaustion, double-free.
     let mut pool = ChannelPool::new(2);
-    if pool.alloc() != Some(0) || pool.alloc() != Some(1) || pool.alloc() != None {
+    if pool.alloc() != Some(0) || pool.alloc() != Some(1) || pool.alloc().is_some() {
         return TestResult::Fail("pool alloc/exhaust");
     }
     if !pool.free(0) || pool.free(0) || pool.free(2) || pool.alloc() != Some(0) {
