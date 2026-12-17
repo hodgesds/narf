@@ -118,9 +118,21 @@ finds (`pci::park_inherited_mastering`, first bus init only):
 exactly as handed off, and each driver re-enables mastering
 only after it owns its DMA rings. Parking stops new DMA
 initiation; draining a transfer already in flight at handoff
-remains the probe-time device reset, and functions discovered
-after enumeration (VMD children, hotplug, SR-IOV VFs) still rely
-on that probe path alone (#4158).
+remains the probe-time device reset. Functions discovered
+after enumeration (hotplug rescan, VMD children, SR-IOV VFs,
+brcmstb) are parked the same way on registration, fresh
+functions only, so a live driver's mastering is never cut
+(#4243). What remains in the audit is per-driver reset-first
+behaviour and the IOMMU translation state Linux leaves
+behind (#4158).
+
+Before a load attempt on real hardware,
+`packaging/kexec-preflight.sh --init-size <bytes>` reports
+read-only whether `[pref_address, pref_address+init_size)`
+fits one System RAM range of `/sys/firmware/memmap` (the
+range source `locate_hole` reads), the Secure Boot state,
+kexec-tools presence, and the IOMMU group count. It loads
+and executes nothing; a READY verdict is not a boot claim.
 
 
 ## Installer script (slices 5+7 prep)
