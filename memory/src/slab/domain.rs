@@ -31,9 +31,15 @@
 //!     frame memory (no canary read, no link write), and the block is
 //!     pushed onto A's central list when the ring drains on A's next
 //!     allocation or reclaim. That is the shape slice 4 page keying
-//!     needs; the one remaining direct-write path is ring overflow,
-//!     counted in `deferred_overflow`, which must become leak/refuse
-//!     before pages are keyed.
+//!     needs; ring overflow leaks the block (counted in
+//!     `deferred_overflow` / `deferred_leaked_bytes`) rather than
+//!     direct-writing it from foreign scope, so no cross-domain free
+//!     path touches the owner page — the prerequisite slice 4 page
+//!     keying required. A leaked block is never reused and its page
+//!     can never become fully empty, so overflow pins footprint
+//!     (still bounded by the domain limit and the global budget)
+//!     until reboot; that is the deliberate price of never writing
+//!     through a foreign domain's key.
 //!   * Large allocations (> largest class) in a domain get domain-owned
 //!     contiguous buddy pages recorded in a fixed registry — no vmalloc
 //!     scatter and no silent shared-heap fallback. If the registry is full
@@ -295,6 +301,7 @@ struct DomainState {
     deferred_queued: AtomicU64,
     deferred_drained: AtomicU64,
     deferred_overflow: AtomicU64,
+    deferred_leaked_bytes: AtomicU64,
     quota_rejects: AtomicU64,
     reclaim_pages: AtomicU64,
     wants_reclaim: AtomicBool,
@@ -369,6 +376,7 @@ impl DomainState {
             deferred_queued: AtomicU64::new(0),
             deferred_drained: AtomicU64::new(0),
             deferred_overflow: AtomicU64::new(0),
+            deferred_leaked_bytes: AtomicU64::new(0),
             quota_rejects: AtomicU64::new(0),
             reclaim_pages: AtomicU64::new(0),
             wants_reclaim: AtomicBool::new(false),
@@ -662,14 +670,29 @@ pub unsafe fn dealloc_in_domain(ptr: NonNull<u8>, domain: DomainId, c: usize) {
                 );
             }
             Err(DeferredPush::Full) => {
-                // Ring full: direct push writes into the owner
-                // page from foreign scope. Sound only while
-                // pages are unkeyed; counted so the overflow
-                // rate is visible, and this fallback must
-                // become leak/refuse before slice 4 keys pages.
-                state(domain)
-                    .deferred_overflow
-                    .fetch_add(1, Ordering::Relaxed);
+                // Ring full: leak the block. The old fallback
+                // direct-pushed it, writing the free-list link
+                // into the owner page from foreign scope — sound
+                // only while pages are unkeyed, and exactly the
+                // write slice 4 page keying forbids. Leaking
+                // settles accounting exactly like the queued path
+                // (the object is dead) but never touches the
+                // block; it is never reused and its page can
+                // never become fully empty, pinning footprint
+                // under the domain limit until reboot.
+                let st = state(domain);
+                st.live_objects.fetch_sub(1, Ordering::Relaxed);
+                st.frees.fetch_add(1, Ordering::Relaxed);
+                st.cross_domain_frees.fetch_add(1, Ordering::Relaxed);
+                st.deferred_overflow.fetch_add(1, Ordering::Relaxed);
+                st.deferred_leaked_bytes
+                    .fetch_add(class_size(c) as u64, Ordering::Relaxed);
+                uncharge_usage(domain, class_size(c));
+                let wm = st.watermark_bytes.load(Ordering::Relaxed);
+                if wm != 0 && st.footprint() > wm {
+                    st.wants_reclaim.store(true, Ordering::Relaxed);
+                }
+                return;
             }
         }
     }
@@ -1045,9 +1068,11 @@ pub struct DomainSlabStats {
     /// Cross-domain frees queued in the frame-owned ring.
     pub deferred_queued: u64,
     pub deferred_drained: u64,
-    /// Ring-full direct-write fallbacks (must reach zero /
-    /// become refuse before page keying).
+    /// Ring-full cross-domain frees leaked rather than
+    /// direct-written into the owner page (slice 4 prerequisite).
     pub deferred_overflow: u64,
+    /// Class bytes leaked by ring overflow; footprint stays pinned.
+    pub deferred_leaked_bytes: u64,
     pub deferred_pending: usize,
     pub quota_rejects: u64,
     pub reclaim_pages: u64,
@@ -1082,6 +1107,7 @@ pub fn stats(domain: DomainId) -> DomainSlabStats {
         deferred_queued: st.deferred_queued.load(Ordering::Relaxed),
         deferred_drained: st.deferred_drained.load(Ordering::Relaxed),
         deferred_overflow: st.deferred_overflow.load(Ordering::Relaxed),
+        deferred_leaked_bytes: st.deferred_leaked_bytes.load(Ordering::Relaxed),
         deferred_pending: deferred_pending(domain),
         quota_rejects: st.quota_rejects.load(Ordering::Relaxed),
         reclaim_pages: st.reclaim_pages.load(Ordering::Relaxed),
@@ -1289,9 +1315,63 @@ fn smoke_domain_slab_parallel_reclaim_claims() -> TestResult {
     }
 }
 
+/// Ring overflow leaks, never direct-writes: fill the deferred ring
+/// with cross-domain frees, free one more, and verify the overflow
+/// is counted as leaked bytes with accounting settled — the shape
+/// slice 4 page keying requires (no foreign write to the owner page).
+fn smoke_domain_slab_deferred_overflow_leaks() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::DRIVER_4;
+    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let _ = reclaim_domain(domain, usize::MAX);
+    let before = stats(domain);
+    if before.deferred_pending != 0 {
+        return TestResult::Fail("deferred ring not empty at smoke start");
+    }
+    // One more live block than the ring holds.
+    let mut ptrs = [None; DEFERRED_CAP + 1];
+    for slot in ptrs.iter_mut() {
+        match alloc_in_domain(layout, domain) {
+            Ok(p) => *slot = Some(p),
+            Err(_) => return TestResult::Fail("overflow-smoke alloc failed"),
+        }
+    }
+    // Free all from frame context: DEFERRED_CAP queue, the last leaks.
+    for slot in ptrs.iter_mut() {
+        if let Some(p) = slot.take() {
+            // SAFETY: matching layout; each freed exactly once.
+            unsafe { super::dealloc(p, layout) };
+        }
+    }
+    let after = stats(domain);
+    if after.deferred_overflow != before.deferred_overflow + 1
+        || after.deferred_leaked_bytes != before.deferred_leaked_bytes + 64
+        || after.deferred_pending != DEFERRED_CAP
+    {
+        return TestResult::Fail("ring overflow was not leaked and counted");
+    }
+    if after.usage_bytes != before.usage_bytes
+        || after.live_objects != before.live_objects
+        || after.cross_domain_frees != before.cross_domain_frees + (DEFERRED_CAP as u64) + 1
+    {
+        return TestResult::Fail("overflow leak did not settle accounting");
+    }
+    // Reclaim drains the queued frees; the leaked block's page stays
+    // pinned, so footprint need not return to the baseline.
+    let _ = reclaim_domain(domain, usize::MAX);
+    if stats(domain).deferred_pending != 0 {
+        return TestResult::Fail("reclaim did not drain the filled ring");
+    }
+    TestResult::Pass
+}
+
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_segregation_and_cross_free
+);
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_deferred_overflow_leaks
 );
 kernel_test_in!("memory/slab/domain", smoke_domain_slab_quota_and_watermark);
 kernel_test_in!("memory/slab/domain", smoke_domain_slab_large);
