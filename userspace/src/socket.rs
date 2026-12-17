@@ -44,6 +44,8 @@ mod inet_port;
 mod inet_raw;
 mod ktls;
 mod sockmap;
+#[cfg(feature = "kernel-test")]
+mod sockmap_tests;
 pub(crate) use ktls::render_tls_stat;
 pub(crate) mod packet;
 pub(crate) mod pfkey;

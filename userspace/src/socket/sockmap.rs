@@ -258,6 +258,19 @@ impl SocketFile {
         Ok(psock)
     }
 
+    /// Test hook: give this socket a psock no map holds, without
+    /// [`Self::psock_for_map`]'s checks, to reach the paths Linux guards
+    /// against a psock appearing under an upper-layer protocol.
+    #[cfg(feature = "kernel-test")]
+    pub(super) fn psock_attach_for_test(self: &Arc<Self>) -> Arc<Psock> {
+        let me: Weak<SocketFile> = Arc::downgrade(self);
+        let me: Weak<dyn PsockSocket> = me;
+        let p = Psock::new(me, self.sock_cookie(), false);
+        *self.psock.psock.lock() = Some(Arc::clone(&p));
+        self.psock.on.store(true, Ordering::Release);
+        p
+    }
+
     /// `dispatch_op` hook: a send on a socket whose psock has an SK_MSG
     /// verdict goes through it. Hands back every other op.
     pub(super) fn sockmap_dispatch<'a>(
