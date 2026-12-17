@@ -72,20 +72,22 @@ stricter whole-encryption-sector rule before calling these primitives.
 | XOF       | SHAKE-128, SHAKE-256; four streams in lock step (`sha3x4`) |
 | Stream    | ChaCha20 (via AEAD, not standalone exposed) |
 | Disk      | AES-256-XTS, 512-byte data units, `plain64` little-endian sector tweak |
-| Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data) |
+| Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data; on the library AES: AES-NI / Crypto Extensions where present) |
 
 `gcm::{seal, open, gmac, gmac_verify}` supplies AES-GCM and GMAC (NIST SP
 800-38D) with a 12-byte nonce and a 16-byte tag, for 802.11 GCMP-128/256 and
 BIP-GMAC-128/256. The key length (16 or 32 bytes) selects the variant; any
 other length is `Error::Key`. `open` checks the tag over the ciphertext
 before decrypting and leaves `body` unchanged on every error; `gmac_verify`
-compares with `subtle`. The backends are constant-time: `aes` is the
-fixsliced software implementation (no lookup tables), and `polyval` is
-BearSSL's `ghash_ctmul64`. x86_64 pins both with `aes_force_soft` /
-`polyval_force_soft`; aarch64 uses them by default (no `aes_armv8` /
-`polyval_armv8`). Tests (`crypto/gcm`): SP 800-38D Test Cases 2-4 and 14-16,
-802.11 GCMP-128 and GCMP-256 MPDUs, and the BIP-GMAC-128/256 Deauthentication
-vectors.
+compares with `subtle`. Where the CPU has them, `seal` / `open` / `gmac`
+run on the library GCM of `arch::x86_64` (VAES or AES-NI with PCLMULQDQ) or
+`arch::aarch64` (the Crypto Extensions with PMULL). The portable backends are
+constant-time: `aes` is the fixsliced software implementation (no lookup
+tables), and `polyval` is BearSSL's `ghash_ctmul64`. x86_64 pins both with
+`aes_force_soft` / `polyval_force_soft`; aarch64 uses them by default (no
+`aes_armv8` / `polyval_armv8`). Tests (`crypto/gcm`): SP 800-38D Test Cases
+2-4 and 14-16, 802.11 GCMP-128 and GCMP-256 MPDUs, and the BIP-GMAC-128/256
+Deauthentication vectors.
 
 `aes_ccm::{seal, open}` supplies the AES-128-CCM profile used by 802.11
 CCMP: 13-byte nonce, detached eight-byte MIC and a two-byte message-length
@@ -102,8 +104,8 @@ BIP/key-wrap helpers; they do not create or change capability grants.
 surface. It accepts an explicit CMAC-128, CMAC-256, GMAC-128, or GMAC-256
 suite and validates its 16/32-byte IGTK, 48-bit replay IPN, and trailing
 18/26-byte MMIE. CMAC authenticates `BIP AAD || body`; GMAC derives the
-96-bit A2/IPN nonce and authenticates the same bytes with AES-GCM's GMAC
-construction. Every variant masks a beacon timestamp and refuses to wrap the
+96-bit A2/IPN nonce and authenticates the same bytes with `gcm::gmac`, so
+BIP-GMAC takes GCM's CPU paths (as mac80211 takes the kernel's `gcm(aes)`). Every variant masks a beacon timestamp and refuses to wrap the
 48-bit transmit IPN. The helpers do not update a caller's replay window: the
 MAC owner commits an IPN only after successful verification.
 
