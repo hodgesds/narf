@@ -570,8 +570,23 @@ fn mark_buckets_active(buckets: &Bitmap<DENTRY_BUCKET_COUNT>) {
 /// namespace can change. An empty name list invalidates every child of the
 /// directory. Unrelated hash chains remain available to RCU readers.
 pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationGuard {
-    let parent_key = directory_key(parent);
-    let fold_case = parent.dcache_case_insensitive();
+    begin_path_mutation_of(
+        directory_key(parent),
+        parent.dcache_case_insensitive(),
+        names,
+    )
+}
+
+/// [`begin_path_mutation`] for the directory whose
+/// [`DirOps::dcache_identity`] is `parent_key` and whose names fold case
+/// when `fold_case`. For a filesystem whose namespace changes from outside
+/// the VFS, with no `DirOps` in hand at the change: sysfs, where a driver
+/// adds an attribute to a kobject (`kernfs_add_one` / `kernfs_remove`).
+pub(crate) fn begin_path_mutation_of(
+    parent_key: (usize, u64, u64),
+    fold_case: bool,
+    names: &[&str],
+) -> PathMutationGuard {
     let mut buckets = if names.is_empty() {
         Bitmap::new_full()
     } else {
@@ -586,11 +601,12 @@ pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationG
     mark_buckets_active(&buckets);
     if names.is_empty() {
         for bucket in buckets.iter_set() {
-            invalidate_bucket(parent, None, bucket, false);
+            invalidate_bucket(parent_key, fold_case, None, bucket, false);
         }
     } else {
         for name in names {
-            invalidate_bucket(parent, Some(name), hash(parent_key, name, fold_case), false);
+            let bucket = hash(parent_key, name, fold_case);
+            invalidate_bucket(parent_key, fold_case, Some(name), bucket, false);
         }
     }
     PathMutationGuard { buckets }
@@ -612,7 +628,7 @@ pub fn begin_mountpoint_attach(parent: &dyn DirOps, name: &str) -> PathMutationG
     let mut buckets = Bitmap::new();
     buckets.set(bucket);
     mark_buckets_active(&buckets);
-    invalidate_bucket(parent, Some(name), bucket, true);
+    invalidate_bucket(parent_key, fold_case, Some(name), bucket, true);
     PathMutationGuard { buckets }
 }
 
@@ -634,7 +650,8 @@ pub fn begin_path_rename(parent: &dyn DirOps, old_name: &str, new_name: &str) ->
     buckets.set(hash(parent_key, new_name, fold_case));
     mark_buckets_active(&buckets);
     invalidate_bucket(
-        parent,
+        parent_key,
+        fold_case,
         Some(new_name),
         hash(parent_key, new_name, fold_case),
         false,
@@ -841,22 +858,34 @@ fn token_valid(parent: &Dentry, token: LookupToken) -> bool {
 }
 
 fn dentry_parent_directory_is(dentry: &Dentry, directory: &dyn DirOps) -> bool {
+    dentry_parent_key_is(dentry, directory_key(directory))
+}
+
+fn dentry_parent_key_is(dentry: &Dentry, key: (usize, u64, u64)) -> bool {
     let Some(parent) = dentry.parent.as_ref() else {
         return false;
     };
     let Some(parent_directory) = parent.directory_ref() else {
         return false;
     };
-    directory_key(parent_directory) == directory_key(directory)
+    directory_key(parent_directory) == key
 }
 
 fn invalidate_bucket(
-    parent: &dyn DirOps,
+    parent_key: (usize, u64, u64),
+    fold_case: bool,
     name: Option<&str>,
     bucket_index: usize,
     only_negative: bool,
 ) {
-    let fold_case = parent.dcache_case_insensitive();
+    let matches = |guard: &ReadGuard<'static>, dentry: &Dentry| {
+        name.is_none_or(|name| {
+            dentry
+                .name_under(guard)
+                .is_some_and(|cached| names_equal(fold_case, cached, name))
+        }) && dentry_parent_key_is(dentry, parent_key)
+            && (!only_negative || dentry.is_negative())
+    };
     loop {
         // Build the replacement snapshot before taking the IRQ-safe writer
         // lock. Linux likewise allocates dentries outside d_lock and keeps the
@@ -868,25 +897,18 @@ fn invalidate_bucket(
         };
         let generation = bucket.generation;
         let replace = bucket.replace;
-        let mut changed = false;
-        let mut next = Vec::with_capacity(bucket.entries.len());
-        for dentry in &bucket.entries {
-            let matches = name.is_none_or(|name| {
-                dentry
-                    .name_under(&guard)
-                    .is_some_and(|cached| names_equal(fold_case, cached, name))
-            }) && dentry_parent_directory_is(dentry, parent)
-                && (!only_negative || dentry.is_negative());
-            if matches {
-                changed = true;
-            } else {
-                next.push(dentry.clone());
-            }
-        }
-        drop(guard);
-        if !changed {
+        // Most mutations name an entry nobody looked up; find that out
+        // before allocating the replacement.
+        if !bucket.entries.iter().any(|dentry| matches(&guard, dentry)) {
             return;
         }
+        let next: Vec<Arc<Dentry>> = bucket
+            .entries
+            .iter()
+            .filter(|dentry| !matches(&guard, dentry))
+            .cloned()
+            .collect();
+        drop(guard);
         let next = RcuOwned::new(DentryBucket {
             entries: next,
             replace,
@@ -903,13 +925,7 @@ fn invalidate_bucket(
             continue;
         }
         for dentry in &bucket.entries {
-            let matches = name.is_none_or(|name| {
-                dentry
-                    .name_under(&guard)
-                    .is_some_and(|cached| names_equal(fold_case, cached, name))
-            }) && dentry_parent_directory_is(dentry, parent)
-                && (!only_negative || dentry.is_negative());
-            if matches {
+            if matches(&guard, dentry) {
                 dentry.unhash();
             }
         }
