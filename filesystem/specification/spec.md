@@ -4397,13 +4397,18 @@ blk-crypto request), and the password salt at superblock offset
 0x258. Without the key a directory lists and resolves no-key names, removal by
 no-key name works, and create / link / rename / open of a regular file are
 `ENOKEY`; linking or renaming an inode into a directory of another policy is
-`EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
-encrypted inodes. UBIFS (read-only) serves encrypted images the same way
-for reading: contents per data node through
+`EXDEV`. An encrypted directory may hold only inodes of its own policy
+(`fscrypt_has_permitted_context`, comparing the two contexts, so no key is
+needed): looking up a directory or symlink that is not is `EPERM`
+(`ext4_lookup`), and so is opening such a regular file through it
+(`DirOps::check_open_child`, `fscrypt_file_open`; the file's own missing key
+is `ENOKEY` first). LINUX-GAP: no casefolded encrypted directories, no
+inline-data encrypted inodes. UBIFS (read-only) serves encrypted images the
+same way for reading: contents per data node through
 `InodeKey::crypt_data_unit_sync`, ciphertext-hashed names with long no-key
 names resolved by hash and cookie, encrypted symlinks, the hidden `c`
-context attribute, and the fscrypt ioctls (`SET_ENCRYPTION_POLICY` is
-`EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
+context attribute, the same lookup and open checks, and the fscrypt ioctls
+(`SET_ENCRYPTION_POLICY` is `EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
 
 ## 4. Invariants & safety properties
 

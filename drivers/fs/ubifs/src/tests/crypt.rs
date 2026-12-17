@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): fs/ubifs/crypto.c, fs/ubifs/dir.c,
-// fs/ubifs/ioctl.c, include/uapi/linux/fscrypt.h,
-// Documentation/filesystems/fscrypt.rst.
+// fs/ubifs/ioctl.c, fs/crypto/hooks.c, fs/crypto/policy.c,
+// include/uapi/linux/fscrypt.h, Documentation/filesystems/fscrypt.rst.
 // Linux kernel credits: see LICENSES.md.
 
 //! fscrypt on UBIFS (subsystem `filesystem/fscrypt`).
@@ -58,6 +58,8 @@ VyFdu9jPfj7f3iymt6gTNJwdhpI2UmKHcdn5y2fjbTBgITjMz8KkonIYRZbqkoGgSxzgZrCb7DDGOVta
 IPdRc4grNKFIhqQ1aE3lhQ2Bud3f90pkT-hu5hyW48hbDmMAgxubD2fvJqkn5es4imghL2sUtCiEzQfac2rL2kYjWauf";
 const NOKEY_SUB: &str = "T5VKDFVVVVWdSEPfYAzuFfhQbzzDLPbj";
 const NOKEY_BAD: &str = "sQXrFmZmZmaPB6zFotUx7OhsgMKcsd_t";
+const NOKEY_UNENC: &str = "NKh5Bnd3d3dwmQahHdlYP5YRrJag75IJ";
+const NOKEY_OTHER: &str = "nCf-FIiIiIh7FU-ZiUm6ZjqOlNG5wBrb";
 /// The symlink's target as a no-key name (no hash, no cookie).
 const NOKEY_TARGET: &str = "AAAAAAAAAAB3Vk7ouWYu_1wX8OoEd57k";
 
@@ -245,6 +247,8 @@ fn smoke_ubifs_fscrypt_locked_names() -> TestResult {
         NOKEY_LONG,
         NOKEY_SUB,
         NOKEY_BAD,
+        NOKEY_UNENC,
+        NOKEY_OTHER,
     ];
     kt_assert_eq!(listing(&*enc), Ok(sorted(&all)));
     let mut by_pos: Vec<String> = match ready(enc.readdir_async(0, 64)) {
@@ -309,7 +313,7 @@ fn smoke_ubifs_fscrypt_locked_names() -> TestResult {
     kt_assert!(enc.try_lookup_dir(NOKEY_SUB).is_ok());
     kt_assert_eq!(
         enc.try_lookup_dir(NOKEY_BAD).err(),
-        Some(FsError::PermissionDenied)
+        Some(FsError::OperationNotPermitted)
     );
     let Ok(plain) = root.try_lookup("plain.txt") else {
         return TestResult::Fail("lookup of /plain.txt failed");
@@ -343,7 +347,9 @@ fn smoke_ubifs_fscrypt_unlocked_reads() -> TestResult {
             "link",
             &long,
             "sub",
-            "bad"
+            "bad",
+            "unencrypted.txt",
+            "other.txt",
         ]))
     );
 
@@ -373,7 +379,7 @@ fn smoke_ubifs_fscrypt_unlocked_reads() -> TestResult {
     kt_assert!(enc.try_lookup_dir("sub").is_ok());
     kt_assert_eq!(
         enc.try_lookup_dir("bad").err(),
-        Some(FsError::PermissionDenied)
+        Some(FsError::OperationNotPermitted)
     );
     // No-key names do not resolve once the key is there.
     kt_assert_eq!(enc.try_lookup(NOKEY_HELLO).err(), Some(FsError::NotFound));
@@ -515,3 +521,79 @@ fn smoke_ubifs_fscrypt_bad_images() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/fscrypt", smoke_ubifs_fscrypt_bad_images);
+
+/// Run `dir`'s open-time check of `file` as the VFS open does: `None` when
+/// the directory has none.
+fn open_check(dir: &dyn DirOps, file: &dyn FileOps) -> Option<Result<(), FsError>> {
+    let check = dir.check_open_child(file)?;
+    Some(ready(check).unwrap_or_else(|| Err(waited())))
+}
+
+/// `fscrypt_file_open`: a regular file opened through an encrypted
+/// directory must carry its policy. `/enc` holds two that do not, as an
+/// offline edit could leave them: `unencrypted.txt` and `other.txt` (another
+/// policy). Both look up (Linux checks regular files at open, not lookup),
+/// but opening either through `/enc` is EPERM. Without the key the
+/// policies are still compared, from the contexts: the unencrypted file is
+/// EPERM, while an encrypted file is ENOKEY first, its own key being
+/// checked before the policy. The open walk hands the check the directory
+/// it found the file in, for a file reached through a symlink the one its
+/// target names.
+fn smoke_ubifs_fscrypt_open_checks_parent_policy() -> TestResult {
+    let (_u, v) = match mounted(&crypt_lebs()) {
+        Ok(m) => m,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let cx = Cx::new();
+    let root = v.root();
+    let Ok(enc) = root.try_lookup_dir("enc") else {
+        return TestResult::Fail("lookup of /enc failed");
+    };
+    for (name, want) in [
+        (NOKEY_UNENC, Err(FsError::OperationNotPermitted)),
+        (NOKEY_OTHER, Err(FsError::NoKey)),
+        (NOKEY_HELLO, Err(FsError::NoKey)),
+    ] {
+        let Ok(file) = enc.try_lookup(name) else {
+            return TestResult::Fail("a locked lookup under /enc failed");
+        };
+        kt_assert_eq!(open_check(&*enc, &*file), Some(want));
+    }
+    // An unencrypted directory asks nothing.
+    let Ok(plain) = root.try_lookup("plain.txt") else {
+        return TestResult::Fail("lookup of /plain.txt failed");
+    };
+    kt_assert!(open_check(&*root, &*plain).is_none());
+
+    kt_assert_eq!(add_key(&*root, &cx), Ok(KEY_IDENTIFIER.to_vec()));
+    for (path, want) in [
+        ("enc/hello.txt", Ok(())),
+        ("enc/link", Ok(())),
+        ("enc/unencrypted.txt", Err(FsError::OperationNotPermitted)),
+        ("enc/other.txt", Err(FsError::OperationNotPermitted)),
+    ] {
+        let Some(Ok((file, Some(parent)))) =
+            ready(narf_filesystem::resolve_async_parent(root.clone(), path))
+        else {
+            return TestResult::Fail("the open walk gave no parent directory");
+        };
+        kt_assert_eq!(parent.ino(), 64);
+        kt_assert_eq!(open_check(&*parent, &*file), Some(want));
+    }
+    // The files themselves are intact: only the open through /enc is
+    // refused.
+    let Ok(other) = enc.try_lookup("other.txt") else {
+        return TestResult::Fail("lookup of other.txt failed");
+    };
+    kt_assert_eq!(other.open_instance_checked(false).err(), None);
+    kt_assert_eq!(read_all(&*other), Ok(b"other policy\n".to_vec()));
+    let Ok(unenc) = enc.try_lookup("unencrypted.txt") else {
+        return TestResult::Fail("lookup of unencrypted.txt failed");
+    };
+    kt_assert_eq!(read_all(&*unenc), Ok(b"not encrypted\n".to_vec()));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ubifs_fscrypt_open_checks_parent_policy
+);

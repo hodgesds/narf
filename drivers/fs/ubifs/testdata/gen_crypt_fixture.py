@@ -44,8 +44,16 @@ PAD_16, master key 00 01 .. 3f:
   /enc/sub [69]              encrypted directory, same policy
   /enc/bad [72]              encrypted directory under another policy
                              (PAD_32): looking it up is EPERM
+  /enc/unencrypted.txt [88]  "not encrypted\\n", no CRYPT_FL or context:
+                             opening it is EPERM
+  /enc/other.txt [89]        "other policy\\n" under PAD_32, nonce 90..9f:
+                             opening it is EPERM (ENOKEY without the key)
 
-Context xattr inodes: 80..86.
+The last two break fscrypt's rule that an encrypted directory holds only
+files of its own policy, as an offline edit could; Linux finds them
+(`fscrypt_has_permitted_context`) and refuses to open them.
+
+Context xattr inodes: 80..86 and 90.
 """
 
 import os
@@ -161,6 +169,8 @@ def build():
         (LONG_NAME, 68, g.IT_REG, 0x44444444),
         (b"sub", 69, g.IT_DIR, 0x55555555),
         (b"bad", 72, g.IT_DIR, 0x66666666),
+        (b"unencrypted.txt", 88, g.IT_REG, 0x77777777),
+        (b"other.txt", 89, g.IT_REG, 0x88888888),
     ]
     encrypted(64, dnonce, 80, g.S_IFDIR | 0o755, size=64 * len(entries),
               nlink=4)
@@ -198,8 +208,17 @@ def build():
     encrypted(69, nonce(0x70), 85, g.S_IFDIR | 0o755, nlink=2)
     encrypted(72, nonce(0x80), 86, g.S_IFDIR | 0o755, nlink=2,
               policy_flags=0x03)
+
+    unenc = b"not encrypted\n"
+    put_ino(88, reg, len(unenc))
+    put(g.key(88, g.KEY_DATA, 0), g.data_node(88, 0, unenc, g.COMPR_NONE))
+    onnonce = nonce(0x90)
+    other = b"other policy\n"
+    encrypted(89, onnonce, 90, reg, len(other), policy_flags=0x03)
+    put(g.key(89, g.KEY_DATA, 0),
+        enc_data_node(89, 0, other, g.COMPR_NONE, onnonce))
     used_leaf = main.end()
-    highest_inum = 87
+    highest_inum = 90
 
     # The index, bottom up, as gen_fixture.py builds it.
     cmt_no = 1
