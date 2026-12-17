@@ -12,8 +12,11 @@
 // Modified for NARF. Attribution updated 2026-12-14.
 
 //! DesignWare DWC2 USB2 OTG core (`brcm,bcm2835-usb`, Pi 4,
-//! tracker #3565) — first slice: DT claim, core identification,
-//! and the FIFO sizing plan.
+//! tracker #3565) — DT claim, core identification, the FIFO
+//! sizing plan, and the host-channel slice: force host mode,
+//! program the FIFO partition, halt/mask every channel, and
+//! the channel allocator + `HCCHAR`/`HCTSIZ` programming
+//! codec a transfer slice drives.
 //!
 //! The Pi 4's DWC2 is the USB-C OTG port (`usb@7e980000`); the
 //! four USB-A ports sit behind the VL805 xHCI on PCIe and are
@@ -37,19 +40,27 @@
 //! identified core is recorded for the host-channel slice.
 //!
 //! What this slice does not do, by design:
-//! - No host enumeration, channel programming, or transfers,
-//!   and no peripheral/gadget mode: a `dr_mode = "peripheral"`
-//!   node is declined rather than claimed and left dark, and
-//!   `otg` is recorded but only its host side will be served.
-//! - The interrupt is recorded from the tree, not bound: with
-//!   global interrupts masked there is nothing to service yet.
-//!   On the Pi the line is the ARMCTRL cascade (`<2 9>`), which
-//!   the channel slice binds through `bcm2835_intc`.
-//! - No core soft reset or PHY/clock programming: the firmware
-//!   leaves the core clocked on the native-Image route, as it
-//!   does for the PL011 and EMMC2, and resetting a core whose
-//!   mode we have not yet taken over would be the first
-//!   observable act of the host slice, not of identification.
+//! - No host enumeration or transfers yet, and no
+//!   peripheral/gadget mode: a `dr_mode = "peripheral"` node
+//!   is declined rather than claimed and left dark, and
+//!   `otg` is forced to its host side. Channels can be
+//!   allocated and programmed ([`program_channel`]) but no
+//!   root-port power/reset sequencing, device enumeration,
+//!   or FIFO data movement exists — that is the transfer
+//!   slice, and claiming a working host before it would be
+//!   fabrication.
+//! - The interrupt is recorded from the tree, not bound:
+//!   global, host-channel (`HAINTMSK`), and per-channel
+//!   interrupts stay masked, so transfers will poll
+//!   `HCINT` until the ARMCTRL cascade (`<2 9>` on the Pi)
+//!   is bound through `bcm2835_intc`.
+//! - No core soft reset or PHY/clock programming (`HCFG`
+//!   clock select included): the firmware leaves the core
+//!   clocked on the native-Image route, as it does for the
+//!   PL011 and EMMC2, and no clock rate is invented here.
+//!   Host init is therefore force-mode + FIFO partition +
+//!   channel halt/mask only, and only when the tree stated
+//!   a FIFO partition to program.
 //! - Hardware validation. No Pi is attached to this lane;
 //!   validation is fixture-only (register model + Pi-shaped
 //!   DT), and the first hardware run should confirm the logged
@@ -99,6 +110,12 @@ pub mod regs {
     pub const HPTXFSIZ: usize = 0x100;
     /// `HCFG`.
     pub const HCFG: usize = 0x400;
+    /// `HFNUM` (frame number/status).
+    pub const HFNUM: usize = 0x408;
+    /// `HAINT` (host all-channels interrupt).
+    pub const HAINT: usize = 0x414;
+    /// `HAINTMSK`.
+    pub const HAINTMSK: usize = 0x418;
     /// `HPRT` (the single root port).
     pub const HPRT: usize = 0x440;
     /// First host channel register block (`HCCHAR0`); channels
@@ -106,6 +123,25 @@ pub mod regs {
     pub const HC_BASE: usize = 0x500;
     /// Host channel register stride.
     pub const HC_STRIDE: usize = 0x20;
+    /// Channel-relative offsets (Linux `hw.h` `HCCHAR`…).
+    pub const HCCHAR: usize = 0x00;
+    /// `HCSPLT`.
+    pub const HCSPLT: usize = 0x04;
+    /// `HCINT` (write-1-to-clear).
+    pub const HCINT: usize = 0x08;
+    /// `HCINTMSK`.
+    pub const HCINTMSK: usize = 0x0c;
+    /// `HCTSIZ`.
+    pub const HCTSIZ: usize = 0x10;
+    /// `HCDMA` (internal-DMA mode only; untouched by the
+    /// polled/PIO programming here).
+    pub const HCDMA: usize = 0x14;
+
+    /// Absolute offset of channel `ch`'s register at
+    /// channel-relative `off`.
+    pub const fn hc(ch: u8, off: usize) -> usize {
+        HC_BASE + ch as usize * HC_STRIDE + off
+    }
 }
 
 /// `GAHBCFG_GLBL_INTR_EN` (Linux `hw.h`).
@@ -212,6 +248,15 @@ pub enum Dwc2Error {
     FifoOverflow,
     /// `dr_mode = "peripheral"`: no gadget driver yet.
     PeripheralOnly,
+    /// Silicon operating mode cannot host (see
+    /// [`CoreInfo::host_capable`]).
+    NotHostCapable,
+    /// Host init needs the tree's FIFO partition; none was
+    /// stated, and none is invented.
+    NoFifoPlan,
+    /// A channel/transfer parameter is outside what the
+    /// register fields (or USB) can encode.
+    BadChannel,
 }
 
 /// A DWC2 core as `GSNPSID` + `GHWCFG2` + `GHWCFG3` describe
@@ -277,6 +322,10 @@ pub struct FifoPlan {
     pub grxfsiz: u32,
     /// `GNPTXFSIZ` value.
     pub gnptxfsiz: u32,
+    /// `HPTXFSIZ` value: the first stated TX FIFO becomes
+    /// the host periodic-TX FIFO (depth | start << 16).
+    /// `None` when the tree stated no TX FIFO.
+    pub hptxfsiz: Option<u32>,
     /// Cumulative start word of each stated TX FIFO.
     pub tx_start_words: [u32; 15],
     /// Total words claimed, checked against the DFIFO depth.
@@ -314,6 +363,7 @@ pub fn fifo_plan(node: &DtUsb, core: &CoreInfo) -> Result<Option<FifoPlan>, Dwc2
     Ok(Some(FifoPlan {
         grxfsiz: rx,
         gnptxfsiz: np_tx | (rx << 16),
+        hptxfsiz: tx.first().map(|&depth| depth | (tx_start_words[0] << 16)),
         tx_start_words,
         total_words: total,
     }))
@@ -344,6 +394,285 @@ pub fn identify<T: Dwc2Io>(io: &T) -> Result<CoreInfo, Dwc2Error> {
     let gahbcfg = io.read32(regs::GAHBCFG);
     io.write32(regs::GAHBCFG, gahbcfg & !GAHBCFG_GLBL_INTR_EN);
     Ok(core)
+}
+
+/// `HCCHAR` bits (Linux `hw.h`): MPS 0:10, EPNUM 11:14,
+/// EPDIR 15, LSPDDEV 17, EPTYPE 18:19, MC 20:21,
+/// DEVADDR 22:28, ODDFRM 29, CHDIS 30, CHENA 31.
+pub mod hcchar {
+    /// Endpoint direction: IN.
+    pub const EPDIR_IN: u32 = 1 << 15;
+    /// Low-speed device.
+    pub const LSPDDEV: u32 = 1 << 17;
+    /// Odd frame (periodic transfers).
+    pub const ODDFRM: u32 = 1 << 29;
+    /// Channel disable (halt request).
+    pub const CHDIS: u32 = 1 << 30;
+    /// Channel enable.
+    pub const CHENA: u32 = 1 << 31;
+}
+
+/// `HCINT` bits (Linux `hw.h`), write-1-to-clear.
+pub mod hcint {
+    /// Transfer complete.
+    pub const XFERCOMPL: u32 = 1 << 0;
+    /// Channel halted.
+    pub const CHHLTD: u32 = 1 << 1;
+    /// AHB error.
+    pub const AHBERR: u32 = 1 << 2;
+    /// STALL received.
+    pub const STALL: u32 = 1 << 3;
+    /// NAK received.
+    pub const NAK: u32 = 1 << 4;
+    /// ACK received.
+    pub const ACK: u32 = 1 << 5;
+    /// NYET received.
+    pub const NYET: u32 = 1 << 6;
+    /// Transaction error.
+    pub const XACTERR: u32 = 1 << 7;
+    /// Babble error.
+    pub const BBLERR: u32 = 1 << 8;
+    /// Frame overrun.
+    pub const FRMOVRUN: u32 = 1 << 9;
+    /// Data toggle error.
+    pub const DATATGLERR: u32 = 1 << 10;
+    /// Every defined bit (the clear-all write).
+    pub const ALL: u32 = 0x7ff;
+}
+
+/// Endpoint type (`HCCHAR.EPTYPE`, Linux `USB_ENDPOINT_XFER_*`
+/// order, which the field mirrors).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EpType {
+    /// Control.
+    Control = 0,
+    /// Isochronous.
+    Isochronous = 1,
+    /// Bulk.
+    Bulk = 2,
+    /// Interrupt.
+    Interrupt = 3,
+}
+
+/// One host channel's endpoint binding, as `HCCHAR` encodes
+/// it. Split transactions (`HCSPLT`) are not modelled: a
+/// full/low-speed device behind a high-speed hub needs
+/// them, and that arrives with enumeration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChannelConfig {
+    /// Device address (0..=127; 0 is the enumeration
+    /// default address).
+    pub dev_addr: u8,
+    /// Endpoint number (0..=15).
+    pub ep_num: u8,
+    /// IN endpoint.
+    pub ep_in: bool,
+    /// Endpoint type.
+    pub ep_type: EpType,
+    /// Max packet size (1..=1024).
+    pub max_packet: u16,
+    /// Transactions per microframe (1..=3, periodic).
+    pub multi_count: u8,
+    /// Low-speed device.
+    pub low_speed: bool,
+    /// Odd-frame scheduling (periodic).
+    pub odd_frame: bool,
+}
+
+impl ChannelConfig {
+    /// The `HCCHAR` value for this binding, without
+    /// `CHENA`: enabling is [`program_channel`]'s last
+    /// write, after `HCTSIZ` is in place.
+    pub fn hcchar(&self) -> Result<u32, Dwc2Error> {
+        if self.dev_addr > 127
+            || self.ep_num > 15
+            || self.max_packet == 0
+            || self.max_packet > 1024
+            || !(1..=3).contains(&self.multi_count)
+        {
+            return Err(Dwc2Error::BadChannel);
+        }
+        let mut v = u32::from(self.max_packet)
+            | (u32::from(self.ep_num) << 11)
+            | ((self.ep_type as u32) << 18)
+            | (u32::from(self.multi_count) << 20)
+            | (u32::from(self.dev_addr) << 22);
+        if self.ep_in {
+            v |= hcchar::EPDIR_IN;
+        }
+        if self.low_speed {
+            v |= hcchar::LSPDDEV;
+        }
+        if self.odd_frame {
+            v |= hcchar::ODDFRM;
+        }
+        Ok(v)
+    }
+}
+
+/// Data PID (`HCTSIZ.PID`, Linux `DWUSB_HC_PID_*`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Pid {
+    /// DATA0.
+    Data0 = 0,
+    /// DATA2.
+    Data2 = 1,
+    /// DATA1.
+    Data1 = 2,
+    /// SETUP (control) / MDATA (isochronous).
+    Setup = 3,
+}
+
+/// One transfer's `HCTSIZ` image: XFERSIZE 0:18,
+/// PKTCNT 19:28, PID 29:30. `DOPING` (31) is never set:
+/// NYET ping is a transfer-slice decision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TransferSize {
+    /// Bytes to move (0..=0x7_ffff).
+    pub size: u32,
+    /// Packets (1..=0x3ff).
+    pub packets: u16,
+    /// Starting data PID.
+    pub pid: Pid,
+}
+
+impl TransferSize {
+    /// The `HCTSIZ` value, or refusal for a size/packet
+    /// count the fields cannot encode (a zero packet
+    /// count would never complete).
+    pub fn hctsiz(&self) -> Result<u32, Dwc2Error> {
+        if self.size > 0x7_ffff || self.packets == 0 || self.packets > 0x3ff {
+            return Err(Dwc2Error::BadChannel);
+        }
+        Ok(self.size | (u32::from(self.packets) << 19) | ((self.pid as u32) << 29))
+    }
+}
+
+/// Host-channel allocator: at most the silicon's channel
+/// count (architecturally 16), first-fit, no double-free.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChannelPool {
+    count: u8,
+    used: u16,
+}
+
+impl ChannelPool {
+    /// A pool of `count` channels, clamped to the
+    /// architectural 16 the register blocks cover.
+    pub fn new(count: u8) -> Self {
+        Self {
+            count: count.min(16),
+            used: 0,
+        }
+    }
+
+    /// Allocate the lowest free channel.
+    pub fn alloc(&mut self) -> Option<u8> {
+        (0..self.count)
+            .find(|&ch| self.used & (1 << ch) == 0)
+            .inspect(|&ch| {
+                self.used |= 1 << ch;
+            })
+    }
+
+    /// Release a channel; `false` for a channel outside
+    /// the pool or not allocated (double-free).
+    pub fn free(&mut self, ch: u8) -> bool {
+        if ch >= self.count || self.used & (1 << ch) == 0 {
+            return false;
+        }
+        self.used &= !(1 << ch);
+        true
+    }
+
+    /// Channels currently allocated.
+    pub fn in_use(&self) -> u32 {
+        self.used.count_ones()
+    }
+}
+
+/// A host-initialised core: its channel pool, ready for
+/// the enumeration/transfer slice. Interrupts remain
+/// masked at every level (see module docs).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HostState {
+    /// Channel allocator sized from `GHWCFG2`.
+    pub channels: ChannelPool,
+}
+
+/// Take the core over as a host: force host mode (clearing
+/// force-device), program the FIFO partition the tree
+/// stated, mask global/host/per-channel interrupts, and
+/// request a halt on every channel (Linux `dwc2_hc_halt`:
+/// `CHDIS|CHENA`). Refuses a core that cannot host and a
+/// tree with no FIFO plan, before any write. No root-port
+/// power, reset, or enumeration: that sequencing belongs
+/// to the transfer slice and needs hardware validation.
+pub fn host_init<T: Dwc2Io>(
+    io: &T,
+    node: &DtUsb,
+    core: &CoreInfo,
+    fifo: Option<&FifoPlan>,
+) -> Result<HostState, Dwc2Error> {
+    if !core.host_capable() {
+        return Err(Dwc2Error::NotHostCapable);
+    }
+    let force = force_mode_bits(node.dr_mode)?;
+    let fifo = fifo.ok_or(Dwc2Error::NoFifoPlan)?;
+    let gusbcfg = io.read32(regs::GUSBCFG);
+    io.write32(regs::GUSBCFG, (gusbcfg & !GUSBCFG_FORCEDEVMODE) | force);
+    io.write32(regs::GRXFSIZ, fifo.grxfsiz);
+    io.write32(regs::GNPTXFSIZ, fifo.gnptxfsiz);
+    if let Some(hptxfsiz) = fifo.hptxfsiz {
+        io.write32(regs::HPTXFSIZ, hptxfsiz);
+    }
+    // Masked at every level until the cascade is bound:
+    // global, all-channels, then per-channel in the halt
+    // loop below.
+    let gahbcfg = io.read32(regs::GAHBCFG);
+    io.write32(regs::GAHBCFG, gahbcfg & !GAHBCFG_GLBL_INTR_EN);
+    io.write32(regs::GINTMSK, 0);
+    io.write32(regs::HAINTMSK, 0);
+    let channels = ChannelPool::new(core.host_channels);
+    for ch in 0..channels.count {
+        halt_channel(io, ch);
+    }
+    Ok(HostState { channels })
+}
+
+/// Request a halt on one channel and mask its interrupts:
+/// `HCINTMSK = 0`, pending `HCINT` cleared (W1C), then
+/// `HCCHAR = CHDIS|CHENA` (Linux `dwc2_hc_halt`). No poll
+/// for `CHHLTD`: at init no transfer is active, and the
+/// transfer slice owns completion waiting.
+pub fn halt_channel<T: Dwc2Io>(io: &T, ch: u8) {
+    io.write32(regs::hc(ch, regs::HCINTMSK), 0);
+    io.write32(regs::hc(ch, regs::HCINT), hcint::ALL);
+    io.write32(regs::hc(ch, regs::HCCHAR), hcchar::CHDIS | hcchar::CHENA);
+}
+
+/// Program one channel for a transfer and enable it:
+/// clear pending `HCINT`, mask channel interrupts
+/// (polled completion), write `HCTSIZ`, then `HCCHAR`
+/// with `CHENA` last so the channel never runs with a
+/// stale size. `HCDMA` is untouched — slave/PIO mode;
+/// FIFO data movement is the transfer slice's half.
+pub fn program_channel<T: Dwc2Io>(
+    io: &T,
+    ch: u8,
+    cfg: &ChannelConfig,
+    xfer: &TransferSize,
+) -> Result<(), Dwc2Error> {
+    if ch >= 16 {
+        return Err(Dwc2Error::BadChannel);
+    }
+    let hcchar = cfg.hcchar()?;
+    let hctsiz = xfer.hctsiz()?;
+    io.write32(regs::hc(ch, regs::HCINT), hcint::ALL);
+    io.write32(regs::hc(ch, regs::HCINTMSK), 0);
+    io.write32(regs::hc(ch, regs::HCTSIZ), hctsiz);
+    io.write32(regs::hc(ch, regs::HCCHAR), hcchar | hcchar::CHENA);
+    Ok(())
 }
 
 fn first_cell(value: &[u8]) -> Option<u32> {
@@ -462,6 +791,10 @@ pub struct Bound {
     pub core: CoreInfo,
     /// The FIFO partition, when the tree stated all sizes.
     pub fifo: Option<FifoPlan>,
+    /// Host state once [`host_init`] took the core over;
+    /// `None` when the silicon cannot host or the tree
+    /// stated no FIFO partition to program.
+    pub host: Option<HostState>,
 }
 
 static BOUND: IrqSafeSpinLock<Option<Bound>> = IrqSafeSpinLock::new(None);
@@ -515,11 +848,16 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     };
     let core = identify(&io).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let fifo = fifo_plan(&node, &core).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    // Host takeover is best-effort at probe: a core that
+    // cannot host, or a tree with no FIFO partition, stays
+    // bound-and-identified with `host: None` rather than
+    // failing the claim outright.
+    let host = host_init(&io, &node, &core, fifo.as_ref()).ok();
     let _ = writeln!(
         narf_console::Writer,
         "  dwc2 {}: bound at {:#x}, core {:#010x}, {} host channels, \
-         dfifo {} words, mode {:?}, host-capable {}, fifo {:?} \
-         (global irq masked; host slice pending)",
+         dfifo {} words, mode {:?}, host-capable {}, fifo {:?}, \
+         host-init {} (irqs masked; enumeration pending)",
         node.path,
         node.reg,
         core.snpsid,
@@ -528,8 +866,14 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         node.dr_mode,
         core.host_capable(),
         fifo.map(|f| f.total_words),
+        host.is_some(),
     );
-    *BOUND.lock() = Some(Bound { node, core, fifo });
+    *BOUND.lock() = Some(Bound {
+        node,
+        core,
+        fifo,
+        host,
+    });
     Ok(())
 }
 

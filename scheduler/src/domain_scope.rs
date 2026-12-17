@@ -29,6 +29,7 @@
 //! Async work therefore enters per poll (see `workqueue::Tracked`),
 //! never across an await.
 
+use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate};
 use narf_lib::id::DomainId;
 
 /// An open built-in domain scope. Restores the previous logical
@@ -101,6 +102,78 @@ impl BuiltinDomainScope {
             tco,
             _preempt: preempt,
             _not_send: core::marker::PhantomData,
+        }
+    }
+    /// Enter `domain` under the FRAME-close gate (#4165 slice 4).
+    ///
+    /// `Disabled`/`Refused` enter the ordinary FRAME+domain scope
+    /// and return the decision so the caller logs it — refusal is
+    /// the expected verdict today (no prerequisite is met for
+    /// built-in drivers; see `docs/BOUNDARY_DISCIPLINE.md`).
+    /// `Close` attempts `enter_domain_only`; a backend that cannot
+    /// express closure downgrades to the ordinary scope with
+    /// [`FrameCloseDecision::BackendCannotClose`], never a silent
+    /// FRAME-open scope claiming closure.
+    ///
+    /// # Safety
+    /// When the gate returns `Close`, the caller asserts the
+    /// prerequisite record is verified truth for this domain —
+    /// in particular that code inside the scope does not touch
+    /// FRAME-keyed memory (stack, globals, shared heap) except
+    /// through enumerated crossings. A false record faults inside
+    /// the scope; that is the enforcement working, and without
+    /// built-in fault containment it panics. Do not construct a
+    /// `Close` gate from a flag alone.
+    pub unsafe fn enter_gated(
+        domain: DomainId,
+        gate: FrameCloseGate,
+    ) -> (Self, FrameCloseDecision) {
+        use narf_arch::DomainPrimitive;
+        let decision = gate.decide(domain);
+        if decision != FrameCloseDecision::Close {
+            return (Self::enter(domain), decision);
+        }
+        // Close: same pinning/logical-scope dance as `enter`, but
+        // hardware rights allow only `domain`.
+        let preempt = crate::preempt_disable();
+        if narf_arch::current_domain_byte() == domain.raw() {
+            // Already inside this domain: its rights were set by
+            // the outer scope; do not narrow further here.
+            return (
+                Self {
+                    previous: None,
+                    saved: None,
+                    #[cfg(target_arch = "aarch64")]
+                    tco: None,
+                    _preempt: preempt,
+                    _not_send: core::marker::PhantomData,
+                },
+                FrameCloseDecision::BackendCannotClose,
+            );
+        }
+        let previous = crate::enter_domain_scope(domain.raw());
+        #[cfg(target_arch = "aarch64")]
+        let tco = None;
+        // SAFETY: caller asserted the gate record (see above);
+        // preemption pinned until Drop restores rights.
+        let saved = unsafe { narf_arch::Domain::enter_domain_only(domain.raw()) };
+        match saved {
+            Some(saved) => (
+                Self {
+                    previous: Some(previous),
+                    saved: Some(saved),
+                    #[cfg(target_arch = "aarch64")]
+                    tco,
+                    _preempt: preempt,
+                    _not_send: core::marker::PhantomData,
+                },
+                FrameCloseDecision::Close,
+            ),
+            None => {
+                crate::exit_domain_scope(previous);
+                drop(preempt);
+                (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
+            }
         }
     }
 }

@@ -527,7 +527,14 @@ pub fn register_initcalls() {
         // the docs/FRAME_CONFINEMENT.md perf gate passes on PKS
         // hardware. Set before any module can resolve a domain.
         domain::set_frame_confinement(narf_boot::args().has_flag("frame_confinement"));
+        // #4165 slice 2: per-domain slab backing behind `domain_slab`.
+        // Off by default until footprint/throughput are measured; sysfs
+        // (/sys/kernel/mm/domain_slab/enabled) can toggle it at runtime.
+        narf_memory::slab::domain::set_enabled(narf_boot::args().has_flag("domain_slab"));
         domain::install_standard_domains();
+        // Domains exist now: open the domain-slab ready phase (before any
+        // driver probe). Before this point domain allocation fails closed.
+        narf_memory::slab::domain::mark_domains_ready();
         install_bus_call_gate();
         install_module_mount_pin_hooks();
         kabi::register_all();

@@ -1029,11 +1029,14 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
         evdev_node,
     };
 
-    // Boot report: LEFT button pressed (bit 0), dx=+5, dy=-3.
+    // Boot report: LEFT button pressed (bit 0), dx=+5, dy=-3,
+    // wheel=-1, hwheel=+2 (the trailing bytes boot mice send).
     let report = MouseReport {
         buttons: 0x01,
         dx: 5,
         dy: -3,
+        wheel: -1,
+        hwheel: 2,
     };
     let n = m.translate_report(report);
     if n == 0 {
@@ -1045,6 +1048,8 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
     let mut saw_rel_x = false;
     let mut saw_rel_y = false;
     let mut saw_btn_left = false;
+    let mut saw_wheel = false;
+    let mut saw_hwheel = false;
     let mut saw_syn = false;
 
     for _ in 0..16 {
@@ -1054,6 +1059,16 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
             }
             Some(ev) if ev.type_ == EventType::Rel && ev.code == rel::REL_Y && ev.value == -3 => {
                 saw_rel_y = true;
+            }
+            Some(ev)
+                if ev.type_ == EventType::Rel && ev.code == rel::REL_WHEEL && ev.value == -1 =>
+            {
+                saw_wheel = true;
+            }
+            Some(ev)
+                if ev.type_ == EventType::Rel && ev.code == rel::REL_HWHEEL && ev.value == 2 =>
+            {
+                saw_hwheel = true;
             }
             Some(ev) if ev.type_ == EventType::Key && ev.code == key::BTN_LEFT && ev.value == 1 => {
                 saw_btn_left = true;
@@ -1076,6 +1091,12 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
     }
     if !saw_btn_left {
         return TestResult::Fail("BTN_LEFT press not seen in ROUTER");
+    }
+    if !saw_wheel {
+        return TestResult::Fail("REL_WHEEL(-1) not seen in ROUTER");
+    }
+    if !saw_hwheel {
+        return TestResult::Fail("REL_HWHEEL(+2) not seen in ROUTER");
     }
     if !saw_syn {
         return TestResult::Fail("SYN_REPORT not seen after mouse report");

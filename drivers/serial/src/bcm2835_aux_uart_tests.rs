@@ -259,3 +259,49 @@ fn smoke_bcm_aux_uart_configure_and_io() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-serial", smoke_bcm_aux_uart_configure_and_io);
+
+fn smoke_bcm_aux_uart_irq_rx_ring() -> TestResult {
+    let model = Arc::new(Model::default());
+    let uart = MiniUart::new(model.clone(), 250_000_000, None);
+    if uart.configure(115_200).is_err() || model.reg(REG_IER) != 0 {
+        return TestResult::Fail("configure left IER armed");
+    }
+    // Arm receive only (IER bit 0); transmit stays
+    // masked (polled TX).
+    uart.enable_rx_irq();
+    if model.reg(REG_IER) != IER_RX {
+        return TestResult::Fail("IER receive arm mismatch");
+    }
+    // Handler drain moves the FIFO into the ring;
+    // read_byte pops the ring in order.
+    model.inner.lock().rx = alloc::vec![b'i', b'r', b'q'];
+    if uart.irq_rx_drain() != 3 || uart.irq_rx_drain() != 0 {
+        return TestResult::Fail("irq drain count mismatch");
+    }
+    if uart.read_byte() != Some(b'i')
+        || uart.read_byte() != Some(b'r')
+        || uart.read_byte() != Some(b'q')
+        || uart.read_byte().is_some()
+    {
+        return TestResult::Fail("ring readback mismatch");
+    }
+    // Overflow drops newest and counts: capacity-1
+    // usable slots, drain bound respected per call.
+    model.inner.lock().rx = alloc::vec![b'x'; RX_RING_CAPACITY + 8];
+    let mut moved = 0;
+    while uart.irq_rx_drain() > 0 {
+        moved += 1;
+        if moved > 16 {
+            return TestResult::Fail("irq drain did not terminate");
+        }
+    }
+    if uart.rx_dropped() != 9 {
+        return TestResult::Fail("ring overflow drop count mismatch");
+    }
+    uart.disable_irqs();
+    if model.reg(REG_IER) != 0 {
+        return TestResult::Fail("IER mask mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-serial", smoke_bcm_aux_uart_irq_rx_ring);

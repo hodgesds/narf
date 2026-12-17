@@ -3100,6 +3100,21 @@ bond down with no slaves (-EBUSY otherwise).
   `/proc/net/bonding/<dev>`, ARP monitoring, `fail_over_mac`, peer
   notifiers, 802.3ad/tlb/alb (remainder of #4060).
 
+### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
+
+`ip link add <name> type dummy` creates an interface through the `dummy`
+link kind (`dummy::DUMMY_LINK_OPS`, default name `dummy%d`, driver info
+"dummy", carrier on from creation, a random locally administered address
+— `NET_ADDR_RANDOM` — unless `IFLA_ADDRESS` sets one, `NET_ADDR_SET`; a
+multicast/zero address is -EADDRNOTAVAIL, `eth_validate_addr`). There is
+no `IFLA_INFO_DATA` and no `changelink`. Transmit discards the frame and
+reports success, counted in the device statistics (`dummy_xmit`);
+nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
+`IFF_NOARP` / clearing `IFF_MULTICAST` (no per-device flags word in the
+registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
+the `numdummies` module parameter (remainder of #4078, with the
+veth/bridge/macvlan/vxlan kinds).
+
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
 
 `net::wireguard` is the WireGuard device and its generic-netlink family.

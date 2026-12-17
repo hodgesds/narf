@@ -3695,3 +3695,43 @@ fn smoke_battery_technology_canonical_names() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("acpi/battery", smoke_battery_technology_canonical_names);
+
+/// Kexec AP logical-id remap (#4158 slice 1): the running boot CPU
+/// is logical 0 wherever it sits in the MADT, MADT entry 0 still
+/// gets a dense logical id as an AP, duplicates collapse, and an
+/// unlisted boot CPU leaves the ascending firmware order alone.
+fn smoke_logical_apic_order_kexec_remap() -> TestResult {
+    // Firmware boot: boot CPU is the lowest APIC ID, identity map.
+    let mut ids = [0, 2, 4, 1, 3];
+    if crate::logical_apic_order(&mut ids, Some(0)) != 5 || ids != [0, 1, 2, 3, 4] {
+        return TestResult::Fail("firmware-boot order is not ascending identity");
+    }
+    // Kexec: purgatory ran on APIC 4. It becomes logical 0 and
+    // MADT entry 0 (APIC 0) joins as logical 1, not left offline.
+    let mut ids = [0, 2, 4, 1, 3];
+    if crate::logical_apic_order(&mut ids, Some(4)) != 5 || ids != [4, 0, 1, 2, 3] {
+        return TestResult::Fail("kexec boot CPU not remapped to logical 0");
+    }
+    // APIC-ID holes stay dense.
+    let mut ids = [0, 1, 2, 4, 5, 6];
+    if crate::logical_apic_order(&mut ids, Some(6)) != 6 || ids != [6, 0, 1, 2, 4, 5] {
+        return TestResult::Fail("holed topology not dense after remap");
+    }
+    // Duplicates and the empty marker collapse to one logical CPU.
+    let mut ids = [2, 2, u32::MAX, 0, 2];
+    if crate::logical_apic_order(&mut ids, Some(2)) != 2 || ids[..2] != [2, 0] {
+        return TestResult::Fail("duplicate APIC IDs not collapsed");
+    }
+    // Boot CPU absent from the MADT: ascending order, no invention.
+    let mut ids = [4, 0, 2];
+    if crate::logical_apic_order(&mut ids, Some(9)) != 3 || ids != [0, 2, 4] {
+        return TestResult::Fail("unlisted boot CPU disturbed the order");
+    }
+    // No boot CPU known (aarch64 path): ascending order.
+    let mut ids = [4, 0, 2];
+    if crate::logical_apic_order(&mut ids, None) != 3 || ids != [0, 2, 4] {
+        return TestResult::Fail("unknown boot CPU disturbed the order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/madt", smoke_logical_apic_order_kexec_remap);

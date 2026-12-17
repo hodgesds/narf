@@ -28,6 +28,19 @@
 .code64
 
 /* Generate a no-error-code stub: push 0, push vec, jmp common. */
+/* NMI entry: NMI_GS_UNSAVED (0x8000000000000000) marks the error-code
+ * slot of an NMI whose GS base was not saved (see .Lnmi_gs_enter). It is
+ * non-canonical, so never a real GS base: bit 63 set with bit 62 clear. */
+
+/* Jump to `skip` when `reg` holds NMI_GS_UNSAVED. */
+.macro NMI_GS_IS_UNSAVED reg, skip
+    bt \reg, 63
+    jnc 8f
+    bt \reg, 62
+    jnc \skip
+8:
+.endm
+
 .macro TRAP_STUB_NOERR, vec
     .global int_\vec
     .type   int_\vec, @function
@@ -124,19 +137,24 @@ TRAP_STUB_NOERR 255
 .global common_trap
 .type   common_trap, @function
 common_trap:
-    /* At entry: RSP points at [error_code, vector] followed upward by
-     * [rip, cs, rflags, rsp, ss] that the CPU pushed.
+    /* At entry: [rsp] is the vector and [rsp + 8] the error code (the
+     * stub pushes the error code, or 0, first and the vector last),
+     * followed upward by [rip, cs, rflags, rsp, ss] that the CPU pushed.
      *
      * If the trap came from user mode (CS.RPL != 0) we need to
      * swapgs into the kernel's per-CPU area so any kernel code
      * that reads `gs:offset` finds kernel data, not user-controlled
      * state. The CPU-pushed CS is at rsp + 24 (after error + vec +
      * rip). RPL lives in the low 2 bits of the selector.
+     *
+     * An NMI does not use that rule: see .Lnmi_gs_enter.
      */
+    cmp qword ptr [rsp], 2             /* vector (the stub pushed it last) */
+    je .Lnmi_gs_enter
     test qword ptr [rsp + 24], 0x3
-    jz 1f
+    jz .Lgs_entry_done
     swapgs
-1:
+.Lgs_entry_done:
     /* Interrupt/trap entry preserves the live DF bit. Userspace may be
      * interrupted between STD and CLD, but Rust and the SysV kernel ABI
      * require forward string operations. The user's original RFLAGS is
@@ -281,6 +299,19 @@ common_trap:
 .Ldomain_exit_done:
     add rsp, 16
 
+    /* NMI: put back the GS base .Lnmi_gs_enter saved in the error-code
+     * slot (rsp + 128; the vector is at rsp + 120), while RAX/RCX/RDX are
+     * still free to clobber. */
+    cmp qword ptr [rsp + 120], 2
+    jne .Lnmi_gs_restore_done
+    mov rax, qword ptr [rsp + 128]
+    NMI_GS_IS_UNSAVED rax, .Lnmi_gs_restore_done
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xC0000101                /* IA32_GS_BASE */
+    wrmsr
+.Lnmi_gs_restore_done:
+
     /* Restore general-purpose registers in reverse push order. */
     pop r15
     pop r14
@@ -298,6 +329,17 @@ common_trap:
     pop rbx
     pop rax
 
+    /* An NMI whose entry saved the GS base has already restored it
+     * above and must not swapgs: it never swapped. No register is free
+     * here, so test the error-code slot in place (non-canonical marker:
+     * bit 63 set, bit 62 clear). */
+    cmp qword ptr [rsp], 2             /* vector */
+    jne .Lgs_exit_by_cs
+    bt qword ptr [rsp + 8], 63         /* error-code slot */
+    jnc .Lgs_exit_nmi
+    bt qword ptr [rsp + 8], 62
+    jc .Lgs_exit_nmi
+.Lgs_exit_by_cs:
     /* Discard the vector + error_code we pushed. */
     add rsp, 16
 
@@ -318,6 +360,66 @@ common_trap:
      * Rust handler.
      */
     iretq
+
+.Lgs_exit_nmi:
+    add rsp, 16
+    iretq
+
+/* NMI entry GS (Linux `paranoid_entry` with FSGSBASE). An NMI can land at
+ * CPL0 while the user's GS base is live: on the first instruction of
+ * syscall_entry_x86_64, and between the exit swapgs and sysretq / iretq.
+ * The CS rule would then run the handler on a GS base the user chose.
+ * Instead: read this CPU's id from IA32_TSC_AUX (RDTSCP; the kernel alone
+ * writes it), save IA32_GS_BASE in the error-code slot (an NMI pushes none;
+ * the stub's 0 is unused), and load the kernel base for that id from
+ * NARF_X86_NMI_KERNEL_GS. IA32_KERNEL_GS_BASE is left as it was. The exit
+ * writes the saved base back and skips swapgs.
+ *
+ * Until RDTSCP is known to exist, or while this CPU's table entry is not
+ * yet published (early AP bring-up), the slot gets the non-canonical
+ * NMI_GS_UNSAVED marker and the CS rule applies, on entry and on exit.
+ *
+ * At entry: [rsp] vector, [rsp + 8] error-code slot, [rsp + 24] CS (the
+ * stub pushes the error code, or 0, first and the vector last). */
+.Lnmi_gs_enter:
+    push rax
+    push rcx
+    push rdx
+    /* The vector and error-code slots are now at rsp + 24 / rsp + 32. */
+    cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0
+    je .Lnmi_gs_fallback
+    rdtscp                             /* ecx = TSC_AUX; zero-extends */
+    cmp rcx, qword ptr [rip + NARF_X86_NMI_KERNEL_GS_LEN]
+    jae .Lnmi_gs_fallback
+    lea rax, [rip + NARF_X86_NMI_KERNEL_GS]
+    mov rax, qword ptr [rax + rcx * 8]
+    test rax, rax
+    jz .Lnmi_gs_fallback
+    push rax                           /* kernel GS base */
+    mov ecx, 0xC0000101                /* IA32_GS_BASE */
+    rdmsr                              /* interrupted base, edx:eax */
+    shl rdx, 32
+    or rax, rdx
+    mov qword ptr [rsp + 40], rax      /* error-code slot */
+    pop rax
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr                              /* ecx is still IA32_GS_BASE */
+    pop rdx
+    pop rcx
+    pop rax
+    jmp .Lgs_entry_done
+
+.Lnmi_gs_fallback:
+    movabs rax, 0x8000000000000000     /* NMI_GS_UNSAVED */
+    mov qword ptr [rsp + 32], rax      /* error-code slot */
+    pop rdx
+    pop rcx
+    pop rax
+    test qword ptr [rsp + 24], 0x3     /* CS, as on the ordinary path */
+    jz .Lgs_entry_done
+    swapgs
+    jmp .Lgs_entry_done
 .size common_trap, . - common_trap
 
 /*

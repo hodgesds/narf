@@ -3505,6 +3505,28 @@ fn smoke_smp_aps_from_madt() -> TestResult {
 kernel_test_in!("arch/smp", smoke_smp_aps_from_madt);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_smp_current_apic_id_selection() -> TestResult {
+    use crate::x86_64::smp;
+    // Leaf 0xB present: full x2APIC id from EDX wins over leaf 1.
+    if smp::apic_id_from_cpuid(0xB, 0x0700_0000, 0x123) != 0x123 {
+        return TestResult::Fail("leaf 0xB APIC id not selected");
+    }
+    // No leaf 0xB: initial APIC id is leaf 1 EBX[31:24].
+    if smp::apic_id_from_cpuid(0xA, 0x0700_0000, 0x123) != 7 {
+        return TestResult::Fail("leaf 1 initial APIC id not selected");
+    }
+    // The running CPU's id is readable and is not the broadcast marker
+    // AP bringup uses for "no CPU" (#4008 slice 3: after kexec this
+    // need not be MADT CPU 0, and it must be excluded from INIT-SIPI).
+    if smp::current_apic_id() == u32::MAX {
+        return TestResult::Fail("current APIC id is the broadcast marker");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/smp", smoke_smp_current_apic_id_selection);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_hfi_caps() -> TestResult {
     use crate::x86_64::hfi;
     let c = hfi::caps();

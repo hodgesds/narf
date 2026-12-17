@@ -509,8 +509,12 @@ fn smoke_probe_catches_page_fault() -> TestResult {
     }
 
     let caught = probe::disarm();
+    // A supervisor write to a not-present page raises error code 2 (W, not
+    // P): the one value that also equals the NMI vector, so it checks that
+    // the trap entry tells the vector and error-code slots apart.
     match caught.vector {
-        Some(14) => TestResult::Pass,
+        Some(14) if caught.error_code & 0x7 == 0x2 => TestResult::Pass,
+        Some(14) => TestResult::Fail("#PF caught with the wrong error code (expected W, not P)"),
         Some(_) => TestResult::Fail("wrong vector caught (not #PF)"),
         None => TestResult::Fail("probe didn't catch the expected #PF"),
     }

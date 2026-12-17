@@ -63,6 +63,32 @@ fn valid_node(frame: usize, node: NonNull<FreeBlock>, class: usize) -> bool {
         && ((address - frame) & (class_size(class) - 1)) == 0
 }
 
+/// Decode the `(domain, class)` owner of the slab frame containing `ptr`,
+/// or `None` when the frame is untracked / not a slab frame. The encoded
+/// field is immutable while any object in the frame is live (a frame is
+/// only detached and re-registered once every object is central-free), so a
+/// volatile read is sound for routing a live object's free without taking
+/// the owning class lock first. Callers must still validate the class
+/// against the free's layout before trusting it.
+pub(super) fn frame_owner(ptr: usize) -> Option<(usize, usize)> {
+    let frame = ptr & !(PAGE_SIZE_USIZE - 1);
+    let record = state(frame)?;
+    // SAFETY: `record` is the permanent PFN descriptor cell for this frame;
+    // the encoded owner word is read volatilely per the note above.
+    let encoded = unsafe { core::ptr::addr_of!((*record).class).read_volatile() };
+    if encoded == 0 {
+        return None;
+    }
+    let v = encoded - 1;
+    Some((v / 16, v % 16))
+}
+
+/// Whether `frame` has a permanent PFN record a domain slab page can be
+/// registered in. See `register_domain`.
+pub(super) fn frame_tracked(frame: usize) -> bool {
+    state(frame).is_some()
+}
+
 #[derive(Debug)]
 struct FrameList {
     head: usize,
@@ -175,15 +201,34 @@ impl FrameLists {
     /// # Safety
     /// Fresh buddy frame, before publishing any objects, under the class lock.
     pub unsafe fn register(&mut self, frame: usize, class: usize) {
-        let Some(record) = state(frame) else { return };
+        // SAFETY: forwarded caller contract; domain 0 is the shared slab.
+        unsafe { self.register_domain(frame, 0, class) };
+    }
+
+    /// Register a fresh frame as belonging to `domain`'s slab (slice 2 of
+    /// #4165). The record's `class` field stores `domain * 16 + class + 1`
+    /// (the `+1` keeps zero meaning "untracked"), so the shared slab's
+    /// domain-0 encoding is byte-identical to the pre-domain format and no
+    /// `FrameState` layout change is needed. Returns false when the frame
+    /// has no permanent PFN record: a domain frame MUST be tracked, because
+    /// cross-domain free routing recovers the owner from this record.
+    ///
+    /// # Safety
+    /// Fresh buddy frame, before publishing any objects, under the owning
+    /// (domain, class) lock. `domain < 16`, `class < 16`.
+    pub unsafe fn register_domain(&mut self, frame: usize, domain: usize, class: usize) -> bool {
+        let Some(record) = state(frame) else {
+            return false;
+        };
         // SAFETY: the allocator exclusively owns this newly allocated frame.
         unsafe {
             assert_eq!((*record).class, 0, "buddy returned a tracked slab frame");
             *record = FrameState {
-                class: class + 1,
+                class: domain * 16 + class + 1,
                 ..FrameState::empty()
             };
         }
+        true
     }
 
     /// # Safety
@@ -214,7 +259,7 @@ impl FrameLists {
             if (*record).class == 0 {
                 return false;
             }
-            let class = (*record).class - 1;
+            let class = ((*record).class - 1) % 16;
             assert!(valid_node(frame, node, class), "invalid slab object offset");
             let count = (*record).count;
             let capacity = PAGE_SIZE_USIZE / class_size(class);
@@ -249,7 +294,7 @@ impl FrameLists {
         // SAFETY: this class exclusively owns the record, chain and lists.
         unsafe {
             let mut node = (*record).head.expect("nonempty frame has head");
-            let class = (*record).class - 1;
+            let class = ((*record).class - 1) % 16;
             assert!(valid_node(frame, node, class), "invalid central slab link");
             canary_check_free(node, class);
             let was_empty = (*record).list == EMPTY;
@@ -281,7 +326,7 @@ impl FrameLists {
             if (*record).class == 0 {
                 return false;
             }
-            let class = (*record).class - 1;
+            let class = ((*record).class - 1) % 16;
             let mut current = (*record).head;
             for _ in 0..(*record).count {
                 let Some(candidate) = current else { break };
@@ -305,6 +350,7 @@ impl FrameLists {
     /// after unlocking. `class` is the owning size class.
     pub unsafe fn detach(
         &mut self,
+        domain: usize,
         class: usize,
         frames: &mut [usize],
         node_budget: usize,
@@ -318,7 +364,7 @@ impl FrameLists {
             let record = required_state(frame);
             // SAFETY: this complete frame and all its nodes belong to the class.
             unsafe {
-                assert_eq!((*record).class, class + 1);
+                assert_eq!((*record).class, domain * 16 + class + 1);
                 assert_eq!((*record).count, capacity);
                 let mut seen = [0u64; 4];
                 let mut current = (*record).head;
@@ -495,14 +541,14 @@ mod tests {
             for slot in 0..capacity - 1 {
                 lists.push(fresh_node(pages.base(0), slot, class));
             }
-            if lists.detach(class, &mut output, 2048) != (0, 0) {
+            if lists.detach(0, class, &mut output, 2048) != (0, 0) {
                 return TestResult::Fail("reclaimed a frame with a cached/live object");
             }
             lists.push(fresh_node(pages.base(0), capacity - 1, class));
-            if lists.detach(class, &mut output, capacity - 1) != (0, 0) {
+            if lists.detach(0, class, &mut output, capacity - 1) != (0, 0) {
                 return TestResult::Fail("frame validation exceeded node budget");
             }
-            if lists.detach(class, &mut output, capacity) != (1, capacity) {
+            if lists.detach(0, class, &mut output, capacity) != (1, capacity) {
                 return TestResult::Fail("complete frame did not consume exact bounded work");
             }
         }
@@ -538,7 +584,7 @@ mod tests {
                 return TestResult::Fail("returned object is absent");
             }
             let mut output = [0usize; 1];
-            if lists.detach(class, &mut output, 2048).0 != 1 || output[0] != pages.base(1) {
+            if lists.detach(0, class, &mut output, 2048).0 != 1 || output[0] != pages.base(1) {
                 return TestResult::Fail("partial allocations destroyed empty-frame eligibility");
             }
         }
@@ -566,7 +612,7 @@ mod tests {
                     lists.push(fresh_node(pages.base(0), slot, class));
                 }
                 let mut output = [0usize; 1];
-                if lists.detach(class, &mut output, 2048).0 != 1 {
+                if lists.detach(0, class, &mut output, 2048).0 != 1 {
                     return TestResult::Fail("class reuse did not detach the complete page");
                 }
                 if (*required_state(pages.base(0))).class != 0 {

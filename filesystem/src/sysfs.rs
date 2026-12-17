@@ -70,6 +70,7 @@ pub mod class_glue;
 mod clocksource;
 #[cfg(target_arch = "aarch64")]
 mod cpu_arm64;
+mod domain_slab;
 mod edac;
 mod firmware;
 pub mod firmware_acpi;
@@ -3446,6 +3447,10 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
 ///
 /// Entries:
 /// - `uevent_seqnum`              — current netlink uevent sequence number.
+/// - `sections/{.text,.data,.bss}` — kernel image section starts at
+///   0400 (Linux `kernel/ksysfs.c` `__ATTR_RO_MODE(..., 0400)`): the
+///   addresses defeat KASLR, so only root may open them, unlike the
+///   0444 default every other attr here gets.
 /// - `mm/transparent_hugepage/enabled` — THP policy string; NARF has no THP,
 ///   so the active value is always `[never]`. redis probes this at startup to
 ///   issue its THP warning; jemalloc reads it to tune huge-page hinting.
@@ -3458,6 +3463,10 @@ pub fn populate_kernel_dir() {
     let root = get_root();
     let kernel = get_or_create_child(&root, "kernel");
     kobject_add_attr(&kernel, "uevent_seqnum", crate::uevent::gen_uevent_seqnum);
+    let sections = get_or_create_child(&kernel, "sections");
+    for (name, addr) in narf_observability::kallsyms::section_addresses() {
+        kobject_add_attr_mode(&sections, name, 0o400, move || format!("0x{:016x}\n", addr));
+    }
     kobject_add_bin_attr(&kernel, "notes", Arc::new(kernel_notes_read));
     ksysfs::populate(&kernel);
 
@@ -3465,6 +3474,7 @@ pub fn populate_kernel_dir() {
     populate_thp_dir(&mm);
     hugetlb::populate(&mm);
     ksm::populate(&mm);
+    domain_slab::populate(&mm);
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -6672,6 +6682,30 @@ kernel_test_in!(
     "filesystem/sysfs",
     smoke_sysfs_kernel_notes_has_gnu_build_id
 );
+
+/// #4162: `/sys/kernel/sections/{.text,.data,.bss}` exist, render the
+/// linker section starts, and are 0400 — not the 0444 default, since
+/// the addresses defeat KASLR (Linux `kernel/ksysfs.c`).
+fn smoke_sysfs_kernel_sections_root_only() -> TestResult {
+    populate_kernel_dir();
+    let Some(sections) = get_root()
+        .get_child("kernel")
+        .and_then(|k| k.get_child("sections"))
+    else {
+        return TestResult::Fail("/sys/kernel/sections missing");
+    };
+    for (name, addr) in narf_observability::kallsyms::section_addresses() {
+        if sections.attr_mode(name) != Some(0o400) {
+            return TestResult::Fail("kernel section attr is not 0400");
+        }
+        let want = format!("0x{:016x}\n", addr);
+        if sections.attr_show(name).as_deref() != Some(want.as_str()) {
+            return TestResult::Fail("kernel section attr renders the wrong address");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_kernel_sections_root_only);
 
 // ── Reset helper for tests ────────────────────────────────────────────
 

@@ -9,19 +9,20 @@ it.
 
 ## Status (honest)
 
-- The harness takes the bzImage as an input file, so it does not
-  depend on slice 1b image emission (#4056, `cargo narf build
-  bzimage`) landing first — but producing a real NARF bzImage to feed
-  it does. Until #4056 merges there is nothing real to point it at.
-- The harness has **not yet been executed** against a real Linux
-  guest + NARF bzImage. No boot claim. What has run is
-  `--self-test`: marker classification (pass, banner-before-exec
-  rejection, no-guest, load-fail, exec-fail, exec-no-banner),
-  bzImage header acceptance/rejection (an ELF is refused up front),
-  and guest-initramfs staging, all on synthetic inputs.
-- CI wiring is deferred until #4056 merges and a Linux guest kernel
-  artifact is pinned; the script is already non-interactive with
-  distinct exit codes for that wiring.
+- Slice 1b image emission (#4056, `cargo narf build bzimage`) and
+  the kexec-demo static preset (#4145) are merged, so a real NARF
+  bzImage exists to feed the harness.
+- Execution route is CI: `.github/workflows/kexec-guest.yml`
+  (path-scoped PRs, manual dispatch, weekly) builds the kexec-demo
+  bzImage, boots the runner distro's Linux kernel as guest, and runs
+  this harness at `--cpus 4`, uploading the serial log. Local QEMU
+  remains on HOLD (Daniel, 2026-11-08), so no local guest run is
+  claimed. Until a workflow run completes, there is **no boot
+  claim**; `--self-test` (marker classification, header check,
+  initramfs staging incl. `--guest-libs`) is synthetic-input only.
+- Distro kexec-tools ships no static binary: `--guest-libs DIR`
+  mirrors a dynamic kexec's loader+shared libs at absolute paths
+  into the guest initramfs so its PT_INTERP resolves there.
 
 ## Prerequisites
 
@@ -109,10 +110,19 @@ the serial log rather than assuming:
 
 ## Remainder after this harness
 
-1. Execute it once #4056 lands (or against any real NARF bzImage)
-   and record the verdict on #4008; fix what it finds in the shim /
-   parser / AP / device paths, in their own slices.
-2. Pin a Linux guest kernel + static busybox/kexec artifacts and
-   wire a CI job (nightly/manual first; it is a full guest boot).
-3. Real-hardware kexec (P14s) stays the slice 6 second half, after
+1. Record the first CI workflow verdict on #4008; fix what it finds
+   in the shim / parser / AP / device paths, in their own slices.
+2. AP slice 3 audit finding (fixed with the CI wiring): AP bringup
+   excluded MADT CPU 0 as "the BSP", but after kexec purgatory's CPU
+   need not be MADT-first — `start_aps` now excludes the running
+   CPU's actual APIC id (`current_apic_id`) from INIT-SIPI. The
+   skipped MADT CPU 0 stays offline that boot; logical-id remapping
+   so it can join as an AP is the remainder.
+3. Device slice 4 audit so far: NVMe probe is reset-first
+   (CC.EN clear + CSTS.RDY poll), so a Linux-quiesced controller is
+   a state it already handles. IOMMU translation is opt-in
+   (`iommu.passthrough=0`), so Linux leaving translation on is not
+   assumed away — per-device DMA quiesce for GPU/wifi and the
+   translated-by-default call (#1286) remain open.
+4. Real-hardware kexec (P14s) stays the slice 6 second half, after
    QEMU passes. The curl installer (slice 7) waits on both.

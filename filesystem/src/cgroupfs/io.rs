@@ -40,8 +40,11 @@
 //!
 //! I/O with no owning task (writeback) is neither charged nor held
 //! back; Linux charges writeback to the cgroup that dirtied the page,
-//! which NARF does not track. A row for a device that does not exist is
-//! kept but never applies (Linux refuses it with `ENODEV`).
+//! which NARF does not track. A write naming a `MAJ:MIN` with no
+//! registered block device behind it is refused with `ENODEV`, as
+//! Linux's blkcg device lookup does (`blkcg_policy_register` /
+//! `blkcg_lookup_css` path in `block/blk-cgroup.c`): the row is not
+//! kept, so a typo'd device cannot silently pace nothing.
 //!
 //! `io.weight` and `io.latency` are stored and reported; nothing acts
 //! on them yet.
@@ -280,6 +283,9 @@ impl ControllerState for IoState {
             }
             "io.max" => {
                 let (dev, update) = parse_max_line(text)?;
+                if !dev_exists(dev) {
+                    return Err(FsError::NoDevice);
+                }
                 let mut map = self.limits.lock();
                 // Merge: a write updates only the fields it names,
                 // leaving unmentioned ones intact (v2 semantics). A
@@ -318,6 +324,9 @@ impl ControllerState for IoState {
                     return Err(FsError::InvalidData);
                 }
                 let target: u64 = val.parse().map_err(|_| FsError::InvalidData)?;
+                if !dev_exists(dev) {
+                    return Err(FsError::NoDevice);
+                }
                 let mut map = self.latency.lock();
                 if target == 0 {
                     map.remove(&dev);
@@ -479,6 +488,17 @@ pub(crate) fn unit_dev(unit: &str) -> Option<u64> {
     ));
     let (major, minor) = (u64::from(major), u64::from(minor));
     (major <= 0xfff && minor <= 0xf_ffff).then_some((major << 20) | minor)
+}
+
+/// Whether some registered block device carries packed `dev` as its
+/// `/dev` `MAJ:MIN` (the same identity [`unit_dev`] charges traffic
+/// under, device-mapper numbers included). This is the blkcg lookup
+/// an `io.max`/`io.latency` write resolves before touching a row:
+/// no such device is `ENODEV`, never a stored-but-inert row.
+fn dev_exists(dev: u64) -> bool {
+    narf_block::registry::block_devices()
+        .iter()
+        .any(|entry| unit_dev(entry.name) == Some(dev))
 }
 
 /// Where the hook takes the process to charge from: `0` for the

@@ -2282,10 +2282,15 @@ fn smoke_hid_boot_mouse_parse() -> TestResult {
     {
         return TestResult::Fail("HID mouse endpoint mis-decoded");
     }
-    // Decode a 3-byte report: left button + (-2, +5).
+    // Decode a 3-byte report: left button + (-2, +5), no wheel bytes.
     let r = mouse::MouseReport::from_bytes(&[mouse::btn::LEFT, (-2i8) as u8, 5]);
-    if r.buttons != mouse::btn::LEFT || r.dx != -2 || r.dy != 5 {
+    if r.buttons != mouse::btn::LEFT || r.dx != -2 || r.dy != 5 || r.wheel != 0 || r.hwheel != 0 {
         return TestResult::Fail("MouseReport::from_bytes mis-decoded");
+    }
+    // The 5-byte form many boot mice send: wheel + hwheel trailing.
+    let r = mouse::MouseReport::from_bytes(&[0, 0, 0, (-1i8) as u8, 2]);
+    if r.wheel != -1 || r.hwheel != 2 {
+        return TestResult::Fail("MouseReport wheel bytes mis-decoded");
     }
     TestResult::Pass
 }
@@ -2321,6 +2326,7 @@ fn smoke_hid_boot_mouse_translate_diff() -> TestResult {
         buttons: 0,
         dx: 7,
         dy: -3,
+        ..MouseReport::default()
     });
     if n != 1 {
         return TestResult::Fail("movement should emit one event");
@@ -2337,8 +2343,7 @@ fn smoke_hid_boot_mouse_translate_diff() -> TestResult {
     // Button press only → one event, buttons=LEFT.
     let n = m.translate_report(MouseReport {
         buttons: mouse::btn::LEFT,
-        dx: 0,
-        dy: 0,
+        ..MouseReport::default()
     });
     if n != 1 {
         return TestResult::Fail("button press should emit");
@@ -2355,8 +2360,7 @@ fn smoke_hid_boot_mouse_translate_diff() -> TestResult {
     // Same buttons + zero delta → no event (held).
     if m.translate_report(MouseReport {
         buttons: mouse::btn::LEFT,
-        dx: 0,
-        dy: 0,
+        ..MouseReport::default()
     }) != 0
     {
         return TestResult::Fail("held button + no delta must be silent");

@@ -498,6 +498,24 @@ pub unsafe fn start_aps() -> u32 {
     // started APIC 6. Without an MADT (count from SRAT/CPUID) the ids are
     // assumed to be the identity, as before.
     let limit = total.min(narf_lib::percpu::MAX_CPUS as u32);
+    // The running CPU is not necessarily MADT CPU 0: firmware boot
+    // makes it so, kexec does not — purgatory enters the new kernel
+    // on whichever CPU Linux shut down last (#4008 slice 3). Exclude
+    // the *actual* BSP APIC id from INIT-SIPI in addition to MADT
+    // CPU 0's; sending INIT to ourselves resets the boot. The CPU
+    // skipped this way stays offline this boot (logical-id remapping
+    // so it can join as an AP is the named remainder), which is
+    // degraded but bootable, unlike a self-INIT.
+    let running_apic = narf_arch::x86_64::smp::current_apic_id();
+    if narf_acpi::apic_id_of_cpu(0) != Some(running_apic) {
+        let _ = writeln!(
+            Writer,
+            "  smp(x86): boot CPU APIC {} is not MADT CPU 0 ({:?}); \
+             kexec-style handoff, excluding it from AP bringup",
+            running_apic,
+            narf_acpi::apic_id_of_cpu(0)
+        );
+    }
     let mut viable_len: usize = 0;
     for logical in 1..limit {
         let apic = narf_acpi::apic_id_of_cpu(logical as usize).unwrap_or(logical);
@@ -506,6 +524,7 @@ pub unsafe fn start_aps() -> u32 {
         // `u32::MAX` is the broadcast ID and the table's empty marker.
         let boot_apic = narf_acpi::apic_id_of_cpu(0);
         if apic == u32::MAX
+            || apic == running_apic
             || Some(apic) == boot_apic
             || viable_aps(logical).any(|(_, a)| a == apic)
         {

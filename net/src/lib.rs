@@ -91,6 +91,9 @@ pub mod bypass;
 pub mod cbpf;
 pub mod dhcp;
 pub mod dns;
+pub mod dummy;
+#[cfg(any(test, feature = "kernel-test"))]
+mod dummy_tests;
 pub mod ethtool;
 pub mod fq;
 pub mod fq_codel;
