@@ -1480,7 +1480,7 @@ pub(super) fn global_regdom() -> Result<crate::RegDomainInfo, i32> {
                 max_bw_khz: r.max_bandwidth_mhz * 1000,
                 max_antenna_gain_mbi: 0,
                 max_eirp_mbm: (r.max_power_dbm.max(0) as u32) * 100,
-                dfs_cac_ms: 0,
+                dfs_cac_ms: r.dfs_cac_ms,
             })
             .collect(),
     })

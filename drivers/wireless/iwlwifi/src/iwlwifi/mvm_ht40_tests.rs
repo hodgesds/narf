@@ -30,6 +30,7 @@ fn wide_domain(bandwidth: u32) -> RegulatoryDomain {
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

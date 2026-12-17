@@ -16,6 +16,7 @@ pub(super) fn domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 80,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -232,6 +233,7 @@ fn geometry() -> Result<(), &'static str> {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 12,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             });
             if TxPermission::from_domain80(&db, primary, center).is_none_or(|p| p.power_dbm != 12)
                 || p.current(&db)

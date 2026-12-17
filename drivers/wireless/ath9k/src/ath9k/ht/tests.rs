@@ -39,6 +39,7 @@ pub(in crate::ath9k) fn domain() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

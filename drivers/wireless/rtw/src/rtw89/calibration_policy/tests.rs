@@ -43,6 +43,7 @@ fn domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -107,6 +108,7 @@ fn smoke_rtw89_b_calibration_peak_obeys_every_current_channel_rule() -> TestResu
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 10,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }),
         }
         if cal.check(&d) != Err(Error::Policy) {

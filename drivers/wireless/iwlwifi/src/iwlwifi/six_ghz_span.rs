@@ -127,6 +127,7 @@ impl Span {
             max_bandwidth_mhz: self.mhz(),
             max_power_dbm: i8::MAX,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         };
         let mut covered = false;
         for rule in domain

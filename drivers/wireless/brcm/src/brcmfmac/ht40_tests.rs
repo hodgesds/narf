@@ -32,6 +32,7 @@ fn domain() -> RegulatoryDomain {
             max_bandwidth_mhz: 40,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         });
     }
     policy
@@ -50,6 +51,7 @@ fn restricted(kind: u8) -> RegulatoryDomain {
             3 => RegFlags::from_bits_retain(16),
             _ => RegFlags::empty(),
         },
+        dfs_cac_ms: 0,
     });
     policy
 }

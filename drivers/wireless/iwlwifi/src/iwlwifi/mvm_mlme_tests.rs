@@ -39,6 +39,7 @@ fn policy() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

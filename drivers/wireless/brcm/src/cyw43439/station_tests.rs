@@ -684,6 +684,7 @@ pub(in crate::cyw43439) fn domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -1070,6 +1071,7 @@ fn smoke_cyw_single_band_profile_rejects_firmware_five_ghz_aliases() -> TestResu
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     let Some(Ok(mut station)) = ready(Station::initialize(
         alloc::boxed::Box::new(Runtime::new(bus)),
@@ -1126,6 +1128,7 @@ fn smoke_fullmac_transmit_policy_intersects_partial_restrictions() -> TestResult
         max_bandwidth_mhz: 20,
         max_power_dbm: 4,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     if channel_power(&policy, 1) != Some(4) {
         return TestResult::Fail("partial overlapping power ceiling was ignored");

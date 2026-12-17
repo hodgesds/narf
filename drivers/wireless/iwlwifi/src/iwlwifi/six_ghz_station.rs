@@ -140,6 +140,7 @@ pub(super) fn rule(
         max_bandwidth_mhz: 20,
         max_power_dbm: i8::MAX,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     let mut covered = false;
     for rule in domain

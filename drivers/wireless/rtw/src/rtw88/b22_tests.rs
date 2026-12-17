@@ -450,6 +450,7 @@ fn smoke_rtw8822be_n2bq_envelope_binds_board_and_refuses_unprovisioned() -> Test
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let mut other = us.clone();
@@ -635,6 +636,7 @@ fn smoke_rtw8822be_n2bp_n2bs_records_bind_board_and_factory_limits() -> TestResu
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     if envelope.invoke(&|| Ok(us.clone()), || Ok(())).is_err()
@@ -836,6 +838,7 @@ fn b22_station_fixture_for(features: super::super::hardware::Features) -> Option
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     Some((factory, phy, grant, us))
@@ -985,6 +988,7 @@ fn smoke_rtw8822be_n2bo_channel_record_binds_base_and_retunes() -> TestResult {
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     let result = (|| {

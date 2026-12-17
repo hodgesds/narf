@@ -73,6 +73,7 @@ fn tightening() -> Result<(), &'static str> {
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: RegFlags::NO_IR,
+                            dfs_cac_ms: 0,
             }),
             2 => domain.rules.clear(),
             3 => domain.country_code = *b"CA",

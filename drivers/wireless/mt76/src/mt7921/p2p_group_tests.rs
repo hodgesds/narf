@@ -964,6 +964,7 @@ fn go_beside_station() -> Result<(), &'static str> {
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         });
     session.backend.tx_policy = Some(policy);

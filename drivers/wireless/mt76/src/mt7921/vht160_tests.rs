@@ -276,6 +276,7 @@ fn occupied_policy() -> Result<(), &'static str> {
                 max_bandwidth_mhz: 160,
                 max_power_dbm: 12,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             });
             if grant.current(&policy)
                 || TxPermission::from_domain160(&policy, primary, center)

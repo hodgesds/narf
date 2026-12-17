@@ -785,7 +785,7 @@ pub mod firmware {
 /// The regulatory domain the module's station checks against: the kernel's
 /// installed domain (`narf_wireless::reg::db`, the one the built-in driver
 /// reads, with its user and Country-IE changes), copied through
-/// `narf_wireless_regdomain` as an NRGD v1 record on every read, as built
+/// `narf_wireless_regdomain` as an NRGD record on every read, as built
 /// in each check reads the live database. An unchanged record keeps the
 /// previous snapshot's `Arc`, so snapshot identity still tracks a change of
 /// the installed domain.

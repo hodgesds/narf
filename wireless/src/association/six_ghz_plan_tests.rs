@@ -124,6 +124,7 @@ fn rule(flags: RegFlags) -> RegRule {
         max_bandwidth_mhz: 320,
         max_power_dbm: 24,
         flags,
+        dfs_cac_ms: 0,
     }
 }
 fn local_he(phy0: u8, w160: bool) -> LocalHe {

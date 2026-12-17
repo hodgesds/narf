@@ -25,6 +25,7 @@ fn smoke_iwl_six_ghz_periodic_psc_passive_typed_results_and_retirement() -> Test
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             });
             guard.policy_db.install(domain);
             let mut request = configured(true);

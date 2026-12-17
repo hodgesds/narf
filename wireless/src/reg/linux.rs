@@ -103,9 +103,13 @@ pub(crate) fn country(
         if flags & !0x1f != 0 {
             return Err("unknown regulatory rule flags");
         }
-        if len >= 18 && be16(raw, 16)? != 0 {
-            return Err("unsupported regulatory CAC timeout");
-        }
+        // `fwdb_rule.cac_timeout` is in seconds; cfg80211 carries
+        // milliseconds (`rrule->dfs_cac_ms = 1000 * cac_timeout`).
+        let dfs_cac_ms = if len >= 18 {
+            u32::from(be16(raw, 16)?) * 1000
+        } else {
+            0
+        };
         let mut mapped = RegFlags::empty();
         if flags & 2 != 0 {
             mapped |= RegFlags::INDOOR_ONLY;
@@ -148,6 +152,7 @@ pub(crate) fn country(
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: power,
             flags: mapped,
+            dfs_cac_ms,
         });
     }
     if rules.is_empty() {

@@ -106,6 +106,7 @@ fn policy() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 10,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -402,6 +403,7 @@ fn smoke_iwl_mvm_scan_policy_and_profile_reject_before_preparation() -> TestResu
                 max_bandwidth_mhz: 4,
                 max_power_dbm: 0,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }),
             10 => domain.country_code = *b"us",
             _ => (),

@@ -37,6 +37,7 @@ fn policy() -> ht::tests::Policy {
             max_bandwidth_mhz: 40,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     saved

@@ -197,6 +197,7 @@ fn test_permission_for(channel: u8) -> crate::mt7921::association::TxPermission 
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         },
         channel,
@@ -3838,6 +3839,7 @@ fn mt76_tx_policy_requires_full_channel_and_keeps_open_tx_unprotected() -> TestR
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     let mut domain = narf_wireless::reg::RegulatoryDomain {
         country_code: *b"US",
@@ -3895,6 +3897,7 @@ fn mt76_world_country_keeps_regulatory_channel_bounds() -> TestResult {
             max_bandwidth_mhz: 40,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     if TxPermission::from_domain(&domain, 6).is_none_or(|p| p.country != *b"00")
@@ -4743,6 +4746,7 @@ fn mt76_dual_band_scan_encodes_extension_and_rejects_6ghz_aliases() -> TestResul
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::DFS,
+            dfs_cac_ms: 0,
         }],
     };
     if crate::mt7921::association::TxPermission::from_domain(&dfs, 52).is_some() {

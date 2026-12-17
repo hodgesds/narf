@@ -94,6 +94,7 @@ fn setup_features(features: u8) -> Result<(NativeSession, Concrete), &'static st
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::NO_IR,
+            dfs_cac_ms: 0,
         }],
     });
     let mut backend = Model::new();

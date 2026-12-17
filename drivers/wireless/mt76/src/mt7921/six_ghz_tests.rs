@@ -37,6 +37,7 @@ pub(super) fn domain(flags: RegFlags, power: i8) -> RegulatoryDomain {
             max_bandwidth_mhz: 160,
             max_power_dbm: power,
             flags,
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -267,6 +268,7 @@ fn unit() -> Result<(), &'static str> {
         max_bandwidth_mhz: 320,
         max_power_dbm: power,
         flags,
+        dfs_cac_ms: 0,
     };
     let kr_flags = RegFlags::INDOOR_ONLY | RegFlags::AUTO_BW;
     let kr = RegulatoryDomain {

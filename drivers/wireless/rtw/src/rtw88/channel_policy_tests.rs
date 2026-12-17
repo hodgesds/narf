@@ -38,6 +38,7 @@ fn domain(start: u32, end: u32, dbm: i8, flags: RegFlags) -> RegulatoryDomain {
             max_bandwidth_mhz: 40,
             max_power_dbm: dbm,
             flags,
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -560,6 +561,7 @@ fn smoke_rtw88_plain_rule_auto_bw_and_no_160mhz() -> TestResult {
         max_bandwidth_mhz: 10,
         max_power_dbm: 30,
         flags: RegFlags::AUTO_BW | RegFlags::NO_160MHZ,
+        dfs_cac_ms: 0,
     });
     if !channel_policy::plain_rule(&split, 1, 40) || channel_policy::policy(&r22, &split) != Ok(76)
     {
