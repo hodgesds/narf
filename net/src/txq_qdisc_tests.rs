@@ -1058,6 +1058,79 @@ fn tc_class_pfifo_replace_and_delete() -> TestResult {
 }
 kernel_test_in!("net/txq/tc", tc_class_pfifo_replace_and_delete);
 
+/// `tc qdisc replace dev X parent :1 pfifo_head_drop limit 2`
+/// (`sch_fifo.c`): at a full queue the arriving frame queues and the
+/// head is dropped (`NET_XMIT_CN`, counted in `qstats.drops`), so the
+/// wake posts the second and third frames, never the first. Then
+/// `bfifo limit 60` changed to 120 (`fifo_init` as `change`): the byte
+/// backlog admits two 60-byte frames and drops the third.
+fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, name, ifindex) = mq_device();
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        1,
+        "pfifo_head_drop",
+        Some(&2u32.to_ne_bytes()),
+    );
+    let q0 = nic.queues[0].clone();
+    let (kind, limit) = (q0.qdisc_kind(), q0.qdisc_limit());
+    let tree = qdiscs(ifindex);
+    q0.stop();
+    let dev = iface::lookup(&name).expect("registered");
+    let sent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
+    let stats = q0.qdisc_stats();
+    let _ = q0.wake();
+    let posted = nic.posted.lock().clone();
+    // `bfifo` on the same class, then a `change` of its byte limit.
+    let rb = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        1,
+        "bfifo",
+        Some(&60u32.to_ne_bytes()),
+    );
+    let change = tc(
+        RTM_NEWQDISC,
+        0,
+        ifindex,
+        0,
+        1,
+        "bfifo",
+        Some(&120u32.to_ne_bytes()),
+    );
+    let (bkind, blimit) = (q0.qdisc_kind(), q0.qdisc_limit());
+    q0.stop();
+    let bsent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
+    let bstats = q0.qdisc_stats();
+    let _ = q0.wake();
+    iface::unregister(&name);
+    kt_assert_eq!(r, 0);
+    kt_assert!(kind == QdiscKind::PfifoHeadDrop && limit == 2);
+    kt_assert!(tree
+        .iter()
+        .any(|(k, _, parent, _)| k == "pfifo_head_drop" && *parent == 1));
+    kt_assert_eq!(
+        sent,
+        [Ok(()), Ok(()), Ok(())],
+        "head_drop never drops the sender"
+    );
+    kt_assert!(stats.qlen == 2 && stats.drops == 1 && stats.backlog == 120);
+    kt_assert_eq!(posted, alloc::vec![(0, 8), (0, 12)], "the head frame left");
+    kt_assert_eq!(rb, 0);
+    kt_assert_eq!(change, 0, "fifo_init change refused");
+    kt_assert!(bkind == QdiscKind::Bfifo && blimit == 120);
+    kt_assert_eq!(bsent, [Ok(()), Ok(()), Err(())]);
+    kt_assert!(bstats.qlen == 2 && bstats.drops == 1 && bstats.backlog == 120);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_class_pfifo_head_drop_and_bfifo);
+
 /// `tc qdisc replace dev X parent :1 fq_codel flows 16 quantum 1514`:
 /// grafted on queue 0 with Linux defaults elsewhere, dumped with nested
 /// `TCA_FQ_CODEL_*` options and `TCA_XSTATS`; frames queue while the

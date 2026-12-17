@@ -137,6 +137,15 @@ static __FORCE_LINK_LEDTRIG_INPUT_EVENTS: fn() -> usize =
 #[used]
 static __FORCE_LINK_LEDTRIG_BACKLIGHT: fn() -> usize = narf_drivers_leds_backlight::smoke_anchor;
 
+// The loadable LED drivers (`leds-gpio`, `leds-pwm`) register nothing
+// when built in either; anchor their descriptor and maths smokes.
+extern crate narf_drivers_leds_gpio;
+extern crate narf_drivers_leds_pwm;
+#[used]
+static __FORCE_LINK_LEDS_GPIO: fn() -> usize = narf_drivers_leds_gpio::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDS_PWM: fn() -> usize = narf_drivers_leds_pwm::smoke_anchor;
+
 use core::fmt::Write;
 
 use narf_console::Writer;

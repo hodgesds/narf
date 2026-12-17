@@ -137,6 +137,8 @@ pub mod mei_hdcp;
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub mod mei_model;
+/// PCC channels and the PCC OpRegion handler.
+pub mod pcc;
 /// Power-service composition: wires lid/button events, snapshot
 /// providers, and the action executor into `narf_power::service`.
 #[cfg(target_arch = "x86_64")]
@@ -365,6 +367,7 @@ pub fn register_initcalls() {
     // node sits ahead of its consumers (mini-UART,
     // SPI1/SPI2) in the tree, so their clock resolutions
     // find the provider registered.
+    #[cfg(not(feature = "bcm2835-aux-clk-module-only"))]
     bcm2835_aux_clk::register_dt_driver();
     // bcm2835-dma: claim the DMA engine node on DT boards
     // (Pi 4); binds nothing where absent. Consumers claim
@@ -374,7 +377,9 @@ pub fn register_initcalls() {
     // nodes on DT boards (Pi 4); bind nothing where absent
     // or disabled. Their clocks resolve through the CPRMAN
     // provider registered above.
+    #[cfg(not(feature = "bcm2835-i2s-module-only"))]
     bcm2835_i2s::register_dt_driver();
+    #[cfg(not(feature = "bcm2835-pwm-module-only"))]
     bcm2835_pwm::register_dt_driver();
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
@@ -492,6 +497,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "amd-asf", || {
         amd_asf::init();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "acpi-pcc", || {
+        pcc::init();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "ipmi", || {

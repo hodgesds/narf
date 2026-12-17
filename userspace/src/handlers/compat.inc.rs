@@ -175,6 +175,18 @@ pub(crate) fn mount_active_at(
     .map(|(_, _, active)| active)
 }
 
+/// Whether the host-absolute `path` is itself a mountpoint in `task`'s
+/// mount namespace — Linux `path_mounted()`: the covering mount is
+/// grafted exactly there, not at an ancestor. `pivot_root`'s
+/// `path_pivot_root` refuses a new root that is not one (`-EINVAL`).
+pub(crate) fn path_is_mountpoint(task: u64, path: &str) -> bool {
+    match mount_namespace_of(task) {
+        Some(ns) => ns.mount_reference_at(path),
+        None => narf_filesystem::registry().mount_reference_at(path),
+    }
+    .is_some_and(|(_, exact, _)| exact)
+}
+
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
 ///

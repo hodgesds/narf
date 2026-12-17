@@ -26,7 +26,9 @@ fn finish_registered(
     for tick in now..now + 200 {
         assert_eq!(gt.poll(tick), Poll::Ready(Ok(GtState::SchedulingReady)));
         service_contexts(w, registered, true);
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; deregistration, the retire
+        // invalidation, state capture and the context's busy gate follow.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -217,8 +219,9 @@ fn smoke_gen12_persistent_state_repatches_owned_restore_ring_on_every_submit() -
             }
             image.borrow_mut()[0x1800 / 4] = 0x7a12cafe;
             execute_user(&w, base);
-            // The GPU store alone is not terminal ownership. Saved head,
-            // disable/deregister and final TLB ACK remain necessary.
+            // No poll has observed the breadcrumb yet. The fence signals
+            // once one does (Linux xe_hw_fence_signaled); the saved head,
+            // disable/deregister and final TLB ACK still precede retirement.
             assert!(fence.result().is_none());
             finish_registered(&mut gt, &w, &fence, start + 30, &mut registered);
             assert_eq!(result.verify(), Ok(()));

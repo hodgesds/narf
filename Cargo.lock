@@ -1291,6 +1291,7 @@ dependencies = [
 name = "narf-drivers-audio-hda"
 version = "7.0.0"
 dependencies = [
+ "narf-acpi",
  "narf-aml",
  "narf-bus",
  "narf-capabilities",
@@ -1798,8 +1799,10 @@ name = "narf-drivers-leds"
 version = "7.0.0"
 dependencies = [
  "async-trait",
+ "narf-bus",
  "narf-drivers-gpio",
  "narf-filesystem",
+ "narf-firmware-fdt",
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
@@ -1841,6 +1844,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-leds-gpio"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
 name = "narf-drivers-leds-input-events"
 version = "7.0.0"
 dependencies = [
@@ -1858,6 +1869,14 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-leds-pattern"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-pwm"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
@@ -2130,6 +2149,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-module-rt",
  "narf-net",
  "narf-scheduler",
  "narf-time",
@@ -2495,6 +2515,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-platform-bcm2835-aux-clk"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
+]
+
+[[package]]
+name = "narf-drivers-platform-bcm2835-i2s"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
+]
+
+[[package]]
+name = "narf-drivers-platform-bcm2835-pwm"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
+]
+
+[[package]]
 name = "narf-drivers-platform-samsung-hotkey"
 version = "7.0.0"
 dependencies = [
@@ -2611,6 +2658,15 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+]
+
+[[package]]
+name = "narf-drivers-serial-bcm2835-aux-uart"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
 ]
 
 [[package]]
@@ -3094,11 +3150,13 @@ dependencies = [
 name = "narf-drivers-virtio"
 version = "7.0.0"
 dependencies = [
+ "async-trait",
  "narf-arch",
  "narf-block",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers",
+ "narf-drivers-i2c",
  "narf-drivers-leds",
  "narf-drivers-net-core",
  "narf-drivers-sound",
@@ -4042,11 +4100,13 @@ dependencies = [
  "narf-boot",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-drivers-backlight",
  "narf-drivers-hwmon",
  "narf-drivers-leds",
+ "narf-drivers-serial",
  "narf-drivers-sound",
  "narf-drivers-usb",
  "narf-efi",
@@ -4065,6 +4125,7 @@ dependencies = [
  "narf-memory",
  "narf-net",
  "narf-power",
+ "narf-pwm",
  "narf-scheduler",
  "narf-time",
  "narf-wireless",
@@ -4390,9 +4451,11 @@ dependencies = [
  "narf-drivers-leds-activity",
  "narf-drivers-leds-backlight",
  "narf-drivers-leds-cpu",
+ "narf-drivers-leds-gpio",
  "narf-drivers-leds-input-events",
  "narf-drivers-leds-narf-patterns",
  "narf-drivers-leds-pattern",
+ "narf-drivers-leds-pwm",
  "narf-drivers-leds-transient",
  "narf-drivers-net",
  "narf-drivers-nvme",

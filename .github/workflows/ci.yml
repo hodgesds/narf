@@ -309,23 +309,26 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the forty-six dual-build crates outside wifi
+  # The same applies to the fifty-one dual-build crates outside wifi
   # (aqc1xx, atheros, e1000, forcedeth, i40e, igb, igc, ixgbe, mlx4,
-  # mlx5, realtek, rtl8139, tg3, vmxnet3, ax88179, CDC-ACM, CDC-ECM,
-  # r8152, CP210x, FTDI, CH341, PL2303, USB mass storage, HDA, ACP,
+  # mlx5, realtek, rtl8139, tg3, vmxnet3, genet, ax88179, CDC-ACM,
+  # CDC-ECM, CDC-NCM, RNDIS, r8152, CP210x, FTDI, CH341, PL2303,
+  # USB mass storage, HDA, ACP,
   # CDC-MBIM, Thunderbolt, UVC webcams, NVMe, AHCI, RTSX, SDHCI,
   # virtio-blk, VMD, btintel-pcie, btusb, System76 keyboard
   # backlight, ThinkPad LEDs, ACPI input, Samsung hotkey, ThinkPad
-  # hotkey, ext4, minix, plus the three refusal-only net crates bnxt,
+  # hotkey, bcm2835 aux-clk/PWM/I2S, bcm2835 mini-UART, ext4, minix,
+  # plus the three refusal-only net crates bnxt,
   # cxgb4 and enic built as an E0433 guard), built by the
-  # net/usb/audio/wwan/video/storage/bluetooth/platform/fs step below
-  # (issue #2860; #3944), plus the four GPU/display crates, the eight
-  # LED trigger modules, the three sound crates, and the x86_64-only
-  # Intel NPU module (`narf-accel`) in their own steps below.
+  # net/usb/audio/wwan/video/storage/bluetooth/platform/serial/fs
+  # step below (issue #2860; #3944), plus the four GPU/display crates, the eight
+  # LED trigger modules and two LED drivers, the three sound crates, and
+  # the x86_64-only Intel NPU module (`narf-accel`) in their own steps
+  # below.
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): seventy `.ko` builds on x86_64
-  # (sixty-nine on aarch64) is the most expensive unconditional work in
+  # docs-only diff (`docs_only`): seventy-seven `.ko` builds on x86_64
+  # (seventy-six on aarch64) is the most expensive unconditional work in
   # the workflow, and a documentation change cannot break it. The job
   # builds `.ko` outputs only; it uploads no artifacts.
   build-module:
@@ -392,18 +395,20 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The forty-six dual-build crates outside wifi (issue #2860;
+      # The fifty-one dual-build crates outside wifi (issue #2860;
       # #3944 lanes 1, 2 and 7): aqc1xx + atheros + e1000 + forcedeth +
       # i40e + igb + igc + ixgbe + mlx4 + mlx5 + realtek + rtl8139 + tg3 +
-      # vmxnet3 (net), ax88179 + CDC-ACM + CDC-ECM + r8152 + CP210x +
-      # FTDI + CH341 + PL2303 + USB mass storage (usb), HDA + ACP
+      # vmxnet3 + genet (net), ax88179 + CDC-ACM + CDC-ECM + CDC-NCM +
+      # RNDIS + r8152 + CP210x + FTDI + CH341 + PL2303 + USB mass
+      # storage (usb), HDA + ACP
       # (audio; registration-only `.ko`s, probe `-ENOSYS` until the
       # PCM+mixer KABI, #3962 — the same E0433 guard as the GPU/display
       # step above, #3758), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC
       # webcams (video), NVMe + AHCI + RTSX + SDHCI + virtio-blk + VMD
       # child-bus (storage), btintel-pcie + btusb (bluetooth), System76
       # keyboard backlight + ThinkPad LEDs + ACPI input + Samsung
-      # hotkey + ThinkPad hotkey (platform), ext4 + minix (fs). Plus
+      # hotkey + ThinkPad hotkey + bcm2835 aux-clk/PWM/I2S (platform),
+      # bcm2835 mini-UART (serial), ext4 + minix (fs). Plus
       # three refusal-only net crates (bnxt + cxgb4 + enic): probe still
       # declines in both builds (datapath programmes #3948/#3949/#3950,
       # slice-1 wire formats landed, transport not yet wired), built
@@ -413,7 +418,7 @@ jobs:
       # `nm -u` KSYMTAB gate inside `build-module` is crate-agnostic
       # (it reads the allowed set from `modules/src/kabi.rs` at build
       # time), so no xtask change is needed to cover them.
-      - name: Build net/usb/audio/wwan/video/storage/bluetooth/platform/fs crates as .ko
+      - name: Build net/usb/audio/wwan/video/storage/bluetooth/platform/serial/fs crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -434,6 +439,11 @@ jobs:
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
+            narf-drivers-net-genet \
+            narf-drivers-platform-bcm2835-aux-clk \
+            narf-drivers-platform-bcm2835-pwm \
+            narf-drivers-platform-bcm2835-i2s \
+            narf-drivers-serial-bcm2835-aux-uart \
             narf-drivers-usb-ax88179 \
             narf-drivers-usb-cdc-acm \
             narf-drivers-usb-cdc-ecm \
@@ -473,7 +483,8 @@ jobs:
       # LED trigger modules (loadable only): audio-micmute, the Linux
       # `pattern`, `transient`, `activity`, `cpu`, `input-events` and
       # `backlight` triggers, and NARF's own `ledtrig-narf` (breathe,
-      # candle, morse, pomodoro, lighthouse).
+      # candle, morse, pomodoro, lighthouse); and the loadable
+      # `leds-gpio` and `leds-pwm` drivers.
       - name: Build LED trigger crates as .ko
         run: |
           set -euo pipefail
@@ -485,7 +496,9 @@ jobs:
             narf-drivers-leds-activity \
             narf-drivers-leds-cpu \
             narf-drivers-leds-input-events \
-            narf-drivers-leds-backlight; do
+            narf-drivers-leds-backlight \
+            narf-drivers-leds-gpio \
+            narf-drivers-leds-pwm; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module

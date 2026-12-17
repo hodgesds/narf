@@ -45,7 +45,19 @@ fn emit(s: &mut Vec<u8>, strings: &mut Vec<u8>, node: &Node<'_>) {
 
 fn blob(children: &[Node<'_>]) -> Vec<u8> {
     let (mut s, mut strings) = (Vec::new(), Vec::new());
-    emit(&mut s, &mut strings, &Node("", &[], children));
+    // Root cells so `reg` translates (1 address cell, 1 size cell).
+    emit(
+        &mut s,
+        &mut strings,
+        &Node(
+            "",
+            &[
+                ("#address-cells", &1u32.to_be_bytes()),
+                ("#size-cells", &1u32.to_be_bytes()),
+            ],
+            children,
+        ),
+    );
     s.extend_from_slice(&9u32.to_be_bytes());
     let off_struct = 56u32;
     let off_strings = off_struct + s.len() as u32;
@@ -72,6 +84,7 @@ fn blob(children: &[Node<'_>]) -> Vec<u8> {
 
 // ── Call-gate + probe spy ───────────────────────────────────────────────
 static PROBE_HITS: AtomicU64 = AtomicU64::new(0);
+static PROBE_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 /// A direct-call probe gate (the module subsystem's real gate pins the module
 /// Live and enters its domain; here the call is immediate).
@@ -79,8 +92,15 @@ fn direct_gate(_owner: u64, probe: ModuleProbeFn, dev: u64, reserved: u64) -> i3
     probe(dev, reserved)
 }
 
-extern "C" fn probe_bind(_dev_token: u64, _reserved: u64) -> i32 {
+extern "C" fn probe_bind(dev_token: u64, _reserved: u64) -> i32 {
     PROBE_HITS.fetch_add(1, Ordering::Relaxed);
+    PROBE_TOKEN.store(dev_token, Ordering::Relaxed);
+    // The token must carry a real datapath context: the node's
+    // properties resolve through it.
+    let info = crate::driver_match::module_dt_info(7, dev_token);
+    if info.is_none() {
+        return -5;
+    }
     0 // bind the node
 }
 
@@ -104,10 +124,23 @@ fn smoke_module_dt_registers_matches_and_binds_a_node() -> TestResult {
         return TestResult::Fail("a foreign owner must not steal the compatible");
     }
 
-    // A tree with one matching node and one unrelated node.
+    // A tree with an unrelated node, a matching node with no
+    // `reg` (declined before the module is called — no
+    // registration-only token), and a matching node with a
+    // translatable `reg` window.
+    let reg: [u8; 8] = [0xfe, 0x21, 0x50, 0x00, 0x00, 0x00, 0x10, 0x00];
     let dt = blob(&[
         Node("other@0", &[("compatible", b"vendor,unrelated\0")], &[]),
-        Node("wifi@1", &[("compatible", b"narf,module-dt-test\0")], &[]),
+        Node("noreg@0", &[("compatible", b"narf,module-dt-test\0")], &[]),
+        Node(
+            "wifi@fe215000",
+            &[
+                ("compatible", b"narf,module-dt-test\0"),
+                ("reg", &reg),
+                ("phandle", &0x42u32.to_be_bytes()),
+            ],
+            &[],
+        ),
     ]);
     // SAFETY: the test owns this blob for the duration of the walk; leaking it
     // gives the `'static` lifetime `probe_blob` requires.
@@ -120,10 +153,21 @@ fn smoke_module_dt_registers_matches_and_binds_a_node() -> TestResult {
     if PROBE_HITS.load(Ordering::Relaxed) != 1 {
         return TestResult::Fail("the module probe was not dispatched through the gate");
     }
+    if PROBE_TOKEN.load(Ordering::Relaxed) != 0xfe21_5000 {
+        return TestResult::Fail("the DT token is not the translated reg base");
+    }
+    // The bound context persists and answers property reads.
+    let token = PROBE_TOKEN.load(Ordering::Relaxed);
+    if crate::driver_match::module_dt_property(7, token, "compatible").is_none() {
+        return TestResult::Fail("bound DT context does not answer property reads");
+    }
 
     // Unregister drops the match; a fresh walk binds nothing (and the already
     // bound node is not re-probed).
     unregister_module_dt_drivers(7);
+    if crate::driver_match::module_dt_info(7, token).is_some() {
+        return TestResult::Fail("unregister left the DT datapath context behind");
+    }
     PROBE_HITS.store(0, Ordering::Relaxed);
     let dt2 = blob(&[Node(
         "wifi@2",

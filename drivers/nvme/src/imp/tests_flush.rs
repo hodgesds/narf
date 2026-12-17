@@ -676,6 +676,52 @@ fn smoke_nvme_io_passthrough_refused() -> TestResult {
 }
 kernel_test_in!("drivers/nvme/flush", smoke_nvme_io_passthrough_refused);
 
+/// `NVME_IOCTL_RESET` / `NVME_IOCTL_RESCAN` (#3752) are routed to
+/// the reset/rescan paths — on a nonexistent instance they fail
+/// with an I/O error, not EOPNOTSUPP — while
+/// `NVME_IOCTL_SUBSYS_RESET` stays refused (PCIe has no fabrics
+/// subsystem). Numbers pinned to `uapi/linux/nvme_ioctl.h`.
+fn smoke_nvme_reset_rescan_ioctls() -> TestResult {
+    use narf_filesystem::{FileOps, FsError, IoctlContext};
+    struct NullCtx;
+    impl IoctlContext for NullCtx {
+        fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            destination.fill(0);
+            Ok(())
+        }
+        fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            Ok(())
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+    }
+    if super::chardev::NVME_IOCTL_RESET != 0x0000_4E44
+        || super::chardev::NVME_IOCTL_SUBSYS_RESET != 0x0000_4E45
+        || super::chardev::NVME_IOCTL_RESCAN != 0x0000_4E46
+    {
+        return TestResult::Fail("reset/rescan ioctl numbers differ from nvme_ioctl.h");
+    }
+    // Instance 250 is never installed in the harness, so the
+    // routed paths fail without touching real hardware.
+    let dev = super::chardev::NvmeCharDev::new(250);
+    for cmd in [
+        super::chardev::NVME_IOCTL_RESET,
+        super::chardev::NVME_IOCTL_RESCAN,
+    ] {
+        let mut fut = dev.ioctl_user(cmd, 0, &NullCtx);
+        if !matches!(poll_ready(fut.as_mut()), Some(Err(FsError::Io(_)))) {
+            return TestResult::Fail("RESET/RESCAN must route, not refuse as unsupported");
+        }
+    }
+    let mut fut = dev.ioctl_user(super::chardev::NVME_IOCTL_SUBSYS_RESET, 0, &NullCtx);
+    if !matches!(poll_ready(fut.as_mut()), Some(Err(FsError::Unsupported))) {
+        return TestResult::Fail("SUBSYS_RESET must stay refused on PCIe");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/flush", smoke_nvme_reset_rescan_ioctls);
+
 fn poll_ready<F: core::future::Future + ?Sized>(
     mut fut: core::pin::Pin<&mut F>,
 ) -> Option<F::Output> {

@@ -105,6 +105,12 @@ macro_rules! register_kernel_abi_export {
 /// Not a real CRC despite the field name it feeds; the property that matters
 /// is that any change to the signature changes the value, and FNV-1a gives
 /// that in a `const fn` with no table.
+/// CRCs for the stack-protector runtime pair modules reference.
+/// Registered by the frame (which owns the symbols) into KSYMTAB;
+/// cargo-narf's symvers table carries the same values.
+pub const STACK_CHK_GUARD_CRC: u32 = crc_for_signature("__stack_chk_guard");
+pub const STACK_CHK_FAIL_CRC: u32 = crc_for_signature("__stack_chk_fail()");
+
 pub const fn crc_for_signature(sig: &str) -> u32 {
     let b = sig.as_bytes();
     let mut h: u32 = 0x811C_9DC5;
@@ -560,10 +566,14 @@ kernel_abi! {
     /// name the driver; `compatible`/`compatible_len` are the single
     /// `of_device_id.compatible` string it claims. `probe` is a `ModuleProbeFn`
     /// called through the module call gate, in task context, for a DT node no
-    /// built-in driver claimed; its `dev_token` is an opaque DT token (no DT
-    /// datapath export accepts it yet) and a 0 return binds the node. Returns
-    /// 0, `-EINVAL` for a bad/non-UTF-8 name or compatible or a null probe,
-    /// `-EBUSY` when another module already claims the compatible.
+    /// built-in driver claimed; its `dev_token` is a real datapath token —
+    /// the node's first `reg` window is BAR handle 1 for the `narf_mmio_*`
+    /// exports, and DMA/netif/poller exports accept the token exactly as a
+    /// PCI token — and a 0 return binds the node. Registration also walks
+    /// the boot tree for this compatible, so a late-loaded module binds.
+    /// Returns 0, `-EINVAL` for a bad/non-UTF-8 name or compatible or a
+    /// null probe, `-EBUSY` when another module already claims the
+    /// compatible.
     ///
     /// # Safety
     /// `name`/`compatible` must name their readable byte lengths for the call.
@@ -600,6 +610,377 @@ kernel_abi! {
         // SAFETY: `probe` is non-null (checked); the unload path removes the
         // match before the owner's text is unmapped.
         unsafe { narf_bus::module_dt::register_module_dt_driver(owner, name, compatible, probe) }
+    }
+
+
+    /// Copy property `name` of the module's DT node into `out`
+    /// (Linux `of_get_property`): raw bytes, `out_len` always set to
+    /// the property length. Returns 0, `-ENODEV` for a foreign/non-DT
+    /// token, `-ENOENT` when the node has no such property,
+    /// `-ENOSPC` when `cap` is too small (nothing copied), `-EINVAL`
+    /// for a bad name or null output.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes; `out`/`out_len`
+    /// must name writable storage of `cap` bytes / one `usize`.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_dt_property(
+        dev: u64,
+        name: *const u8,
+        name_len: usize,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || name_len > 64 || out.is_null() || out_len.is_null() {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len` readable bytes.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        if narf_bus::driver_match::module_dt_info(owner, dev).is_none() {
+            return -19;
+        }
+        let Some(value) = narf_bus::driver_match::module_dt_property(owner, dev, name) else {
+            // SAFETY: non-null checked; writable per contract.
+            unsafe { out_len.write(0) };
+            return -2;
+        };
+        // SAFETY: as above.
+        unsafe { out_len.write(value.len()) };
+        if value.len() > cap {
+            return -28;
+        }
+        // SAFETY: `out` names `cap` writable bytes and the value fits.
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len()) };
+        0
+    }
+
+    /// Copy property `name` of the node this module's node references
+    /// through its `handle_name` property's first cell (a phandle):
+    /// `phy-handle` → the PHY node's `reg`, `clocks` → the provider's
+    /// `#clock-cells`. Only nodes the module's own node references
+    /// are reachable. Errors as `narf_dt_property`.
+    ///
+    /// # Safety
+    /// Both names must name their readable byte lengths; `out` and
+    /// `out_len` as `narf_dt_property`.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_dt_phandle_property(
+        dev: u64,
+        handle_name: *const u8,
+        handle_name_len: usize,
+        name: *const u8,
+        name_len: usize,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if handle_name.is_null()
+            || handle_name_len == 0
+            || handle_name_len > 64
+            || name.is_null()
+            || name_len == 0
+            || name_len > 64
+            || out.is_null()
+            || out_len.is_null()
+        {
+            return -22;
+        }
+        // SAFETY: the module promises both names name readable bytes.
+        let handle_bytes = unsafe { core::slice::from_raw_parts(handle_name, handle_name_len) };
+        let Ok(handle_name) = core::str::from_utf8(handle_bytes) else {
+            return -22;
+        };
+        // SAFETY: as above.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        if narf_bus::driver_match::module_dt_info(owner, dev).is_none() {
+            return -19;
+        }
+        let Some(value) =
+            narf_bus::driver_match::module_dt_phandle_property(owner, dev, handle_name, name)
+        else {
+            // SAFETY: non-null checked; writable per contract.
+            unsafe { out_len.write(0) };
+            return -2;
+        };
+        // SAFETY: as above.
+        unsafe { out_len.write(value.len()) };
+        if value.len() > cap {
+            return -28;
+        }
+        // SAFETY: `out` names `cap` writable bytes and the value fits.
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len()) };
+        0
+    }
+
+    /// The phandle of the module's DT node (0 when the node carries
+    /// none), through `out`. Provider registration derives identity
+    /// from this same value kernel-side; this export is for logging
+    /// and consumer matching.
+    ///
+    /// # Safety
+    /// `out` must name writable `u32` storage.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_dt_phandle(dev: u64, out: *mut u32) -> i32 {
+        if out.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let Some(info) = narf_bus::driver_match::module_dt_info(owner, dev) else {
+            return -19;
+        };
+        // SAFETY: non-null checked; writable per contract.
+        unsafe { out.write(info.phandle) };
+        0
+    }
+
+    /// Register this module as the clock provider for its DT node
+    /// (Linux `of_clk_add_provider`): the phandle is the node's own,
+    /// never module-supplied. `callback` is
+    /// `extern "C" fn(cookie, op, spec, spec_len, value) -> i32`
+    /// with ops 0 rate / 1 set_rate / 2 round_rate (value in/out,
+    /// Hz) / 3 prepare / 4 unprepare / 5 enable / 6 disable;
+    /// `spec` is the consumer's specifier cells. Returns 0,
+    /// `-ENODEV` for a foreign/non-DT token, `-EINVAL` for a null
+    /// callback or a node without a phandle, `-EBUSY` when another
+    /// module already provides this node.
+    ///
+    /// # Safety
+    /// `callback` must stay mapped while registered; unload
+    /// unregisters it before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_register_provider(dev: u64, callback: usize, cookie: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::register_clk_provider(owner, dev, callback, cookie)
+    }
+
+    /// Withdraw this module's clock provider for `dev`.
+    ///
+    /// # Safety
+    /// `dev` must be the caller's DT token.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_unregister_provider(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::unregister_clk_provider(owner, dev)
+    }
+
+    /// Prepare+enable the clock `spec` names at provider `phandle`
+    /// (Linux `clk_prepare_enable`), ledgered to this module so its
+    /// matching disable can never drop another consumer's gate.
+    /// `-EPROBE_DEFER` (-517) when no provider has registered yet.
+    ///
+    /// # Safety
+    /// `spec` must name `spec_len` readable cells.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_prepare_enable(phandle: u32, spec: *const u32, spec_len: usize) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the module promises `spec` names `spec_len` cells.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::clk_prepare_enable(owner, phandle, spec)
+    }
+
+    /// Drop one prepare+enable reference this module holds on the
+    /// clock (Linux `clk_disable_unprepare`). `-EINVAL` when this
+    /// module holds none — the shared framework count is untouched.
+    ///
+    /// # Safety
+    /// As `narf_clk_prepare_enable`.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_disable_unprepare(phandle: u32, spec: *const u32, spec_len: usize) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::clk_disable_unprepare(owner, phandle, spec)
+    }
+
+    /// Current rate in Hz of the clock through `out_hz`
+    /// (Linux `clk_get_rate`). `-ENODATA` when the provider states
+    /// no rate — never a guessed one.
+    ///
+    /// # Safety
+    /// `spec` names `spec_len` cells; `out_hz` writable `u64`.
+    requires (narf_capabilities::CapKind::Clock, CAP_READ);
+    fn narf_clk_get_rate(
+        phandle: u32,
+        spec: *const u32,
+        spec_len: usize,
+        out_hz: *mut u64,
+    ) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        match crate::kabi_dt::clk_rate(phandle, spec) {
+            Ok(hz) => {
+                // SAFETY: non-null checked; writable per contract.
+                unsafe { out_hz.write(hz) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Set the clock's rate; the achieved rate through `out_hz`
+    /// (Linux `clk_set_rate`).
+    ///
+    /// # Safety
+    /// As `narf_clk_get_rate`.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_set_rate(
+        phandle: u32,
+        spec: *const u32,
+        spec_len: usize,
+        rate_hz: u64,
+        out_hz: *mut u64,
+    ) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        match crate::kabi_dt::clk_set_rate(phandle, spec, rate_hz) {
+            Ok(hz) => {
+                // SAFETY: non-null checked; writable per contract.
+                unsafe { out_hz.write(hz) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Closest achievable rate to `rate_hz` through `out_hz`
+    /// (Linux `clk_round_rate`).
+    ///
+    /// # Safety
+    /// As `narf_clk_get_rate`.
+    requires (narf_capabilities::CapKind::Clock, CAP_READ);
+    fn narf_clk_round_rate(
+        phandle: u32,
+        spec: *const u32,
+        spec_len: usize,
+        rate_hz: u64,
+        out_hz: *mut u64,
+    ) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        match crate::kabi_dt::clk_round_rate(phandle, spec, rate_hz) {
+            Ok(hz) => {
+                // SAFETY: non-null checked; writable per contract.
+                unsafe { out_hz.write(hz) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Register this module as the PWM controller for its DT node
+    /// (Linux `pwmchip_add`): phandle from the node, `channels` the
+    /// channel count. `callback` is
+    /// `extern "C" fn(cookie, op, channel, frequency_hz, duty_ns,
+    /// polarity) -> i32`, ops 0 set_config / 1 enable / 2 disable,
+    /// polarity 0 normal / 1 inversed.
+    ///
+    /// # Safety
+    /// `callback` must stay mapped while registered.
+    requires (narf_capabilities::CapKind::Pwm, CAP_WRITE);
+    fn narf_pwm_register_controller(
+        dev: u64,
+        channels: u32,
+        callback: usize,
+        cookie: u64,
+    ) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::register_pwm_controller(owner, dev, channels, callback, cookie)
+    }
+
+    /// Withdraw this module's PWM controller for `dev`.
+    ///
+    /// # Safety
+    /// `dev` must be the caller's DT token.
+    requires (narf_capabilities::CapKind::Pwm, CAP_WRITE);
+    fn narf_pwm_unregister_controller(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::unregister_pwm_controller(owner, dev)
+    }
+
+    /// Publish this module's DT node in the serial registry.
+    /// `family`: 0 = 8250, 1 = PL011, 2 = BCM2835 mini-UART. The
+    /// entry's base and kernel VA come from the node's `reg`
+    /// context; `clock_hz`/`baud` are what the probe programmed.
+    /// `-EBUSY` when the base is already published.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_serial_register_dt(
+        dev: u64,
+        family: u32,
+        reg_shift: u32,
+        clock_hz: u32,
+        baud: u32,
+        name: *const u8,
+        name_len: usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || name_len > 32 {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len` bytes.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::register_serial_port(owner, dev, family, reg_shift, clock_hz, baud, name)
+    }
+
+    /// Withdraw this module's serial entry for `dev`.
+    ///
+    /// # Safety
+    /// `dev` must be the caller's DT token.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_serial_unregister_dt(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::unregister_serial_port(owner, dev)
     }
 
     // ── Device datapath: PCI/MMIO (Stage 1) + coherent DMA (Stage 2) ───────
@@ -4347,6 +4728,92 @@ kernel_abi! {
     requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
     fn narf_led_activity(source: u32, index: u32) -> u64 {
         crate::kabi_platform::led_activity(source, index)
+    }
+
+    // ── Firmware LEDs (leds-gpio / leds-pwm) ─────────────────────────
+    //
+    // The kernel decodes `gpio-leds` / `pwm-leds` Devicetree nodes into
+    // a table (`narf_drivers_leds::fw_leds`); a loadable leds-gpio /
+    // leds-pwm lists it, claims an entry, registers the LED through
+    // `narf_led_register`, and drives only the line or channel it
+    // claimed. `kind` is `0` for a GPIO LED, `1` for a PWM LED.
+
+    /// Number of firmware LEDs of `kind`, or `-EINVAL` for an unknown
+    /// kind.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_fw_count(kind: u32) -> i32 {
+        crate::kabi_platform::fw_led_count(kind)
+    }
+
+    /// Copy firmware LED `index` of `kind` as `key=value` lines
+    /// (`name`, `default-state`, optional `trigger`, `active-low`,
+    /// `max-brightness`, and `period-ns` for a PWM LED) into `out`, its
+    /// length into `out_len`. Returns `0`, `-EINVAL` for an unknown kind
+    /// or null `out_len`, `-ENOENT` for no such entry, `-ENOBUFS`
+    /// (length still written) when `cap` is too small.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable bytes; `out_len` a writable `usize`.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_fw_describe(kind: u32, index: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+        if out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        let text = match crate::kabi_platform::fw_led_describe(kind, index) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        // SAFETY: non-null (checked); the module promises it is writable.
+        unsafe { out_len.write(text.len()) };
+        if text.len() > cap {
+            return -105;
+        }
+        // SAFETY: `out` names `cap >= text.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+        0
+    }
+
+    /// Claim firmware LED `index` of `kind` for the calling module.
+    /// Returns `0` (also when the caller already holds it), `-EINVAL`
+    /// for an unknown kind or a line/channel its controller lacks,
+    /// `-ENOENT` for no such entry, `-EBUSY` when another module holds
+    /// it, `-EPROBE_DEFER` when its controller is not registered yet.
+    /// Module unload releases every claim.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_claim(kind: u32, index: u32) -> i32 {
+        crate::kabi_platform::fw_led_claim(kind, index)
+    }
+
+    /// Release a claim the calling module holds. Returns `0` or
+    /// `-ENOENT` when it holds no such claim.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_release(kind: u32, index: u32) -> i32 {
+        crate::kabi_platform::fw_led_release(kind, index)
+    }
+
+    /// Drive a firmware LED the calling module holds: for a GPIO LED
+    /// `value != 0` raises the line and `0` lowers it (the raw level);
+    /// for a PWM LED `value` is the duty cycle in ns, capped at the
+    /// described period, with the channel left enabled. Returns `0`,
+    /// `-EINVAL` for an unknown kind, `-ENOENT` for no such entry,
+    /// `-EPERM` when the caller does not hold it, `-EIO` when the
+    /// controller refused or went away.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_drive(kind: u32, index: u32, value: u64) -> i32 {
+        crate::kabi_platform::fw_led_drive(kind, index, value)
     }
 
     /// Subscribe to the fixed-hardware power/sleep button events

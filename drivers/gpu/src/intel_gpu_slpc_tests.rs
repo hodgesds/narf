@@ -165,14 +165,14 @@ fn smoke_slpc_fused_bounds_and_acknowledged_controls() -> TestResult {
             }
         );
         assert_eq!(status.profile, PowerProfile::Base);
+        // Only a bound outside the fused limits is refused. A max below the
+        // min is Linux xe's fixed-frequency request (pc_set_min_freq and
+        // pc_set_max_freq check each bound alone), accepted since 7ba0e8f17
+        // and covered in intel_gpu_power_controls_tests.
         for range in [
             FrequencyRange {
                 min_mhz: 0,
                 max_mhz: 2000,
-            },
-            FrequencyRange {
-                min_mhz: 1800,
-                max_mhz: 1700,
             },
             FrequencyRange {
                 min_mhz: 1200,

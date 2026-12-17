@@ -46,6 +46,14 @@ pub const NVME_IOCTL_IO_CMD: u32 = 0xC048_4E43;
 pub const NVME_IOCTL_ADMIN64_CMD: u32 = 0xC050_4E47;
 /// `_IOWR('N', 0x48, struct nvme_passthru_cmd64)` — 64-bit I/O passthrough.
 pub const NVME_IOCTL_IO64_CMD: u32 = 0xC050_4E48;
+/// `_IO('N', 0x44)` — reset the controller (Linux `nvme_reset_ctrl`).
+pub const NVME_IOCTL_RESET: u32 = 0x0000_4E44;
+/// `_IO('N', 0x45)` — subsystem reset. Fabrics only in Linux
+/// (`nvme_subsys_reset` needs a subsystem with a reset path); a
+/// PCIe controller has none, so this stays refused.
+pub const NVME_IOCTL_SUBSYS_RESET: u32 = 0x0000_4E45;
+/// `_IO('N', 0x46)` — rescan namespaces (Linux `nvme_rescan_ctrl`).
+pub const NVME_IOCTL_RESCAN: u32 = 0x0000_4E46;
 
 /// `sizeof(struct nvme_passthru_cmd)`.
 const PASSTHRU_CMD_LEN: usize = 72;
@@ -290,6 +298,20 @@ impl FileOps for NvmeCharDev {
                     RESULT_OFF_64,
                     true,
                 ),
+                // Reset / rescan (Linux `nvme_dev_ioctl`): run
+                // synchronously through the identity-gated reset
+                // and namespace-rescan paths. The devfs writable
+                // gate on this node is the same one admin
+                // passthrough already requires.
+                NVME_IOCTL_RESET => super::reset_controller_at(self.instance)
+                    .map(|()| 0)
+                    .map_err(|_| FsError::Io(narf_block::BlockError::IOError)),
+                NVME_IOCTL_RESCAN => super::rescan_controller_at(self.instance)
+                    .map(|()| 0)
+                    .map_err(|_| FsError::Io(narf_block::BlockError::IOError)),
+                // SUBSYS_RESET: no fabrics subsystem to reset on
+                // PCIe — refused, not silently aliased to RESET.
+                NVME_IOCTL_SUBSYS_RESET => Err(FsError::Unsupported),
                 // The controller handle has no single namespace id; Linux
                 // answers NVME_IOCTL_ID with -ENOTTY here (it is a
                 // per-namespace query). Fall through to the generic

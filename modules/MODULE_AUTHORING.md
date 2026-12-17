@@ -386,6 +386,11 @@ So the surface is small and grows deliberately. Today:
 | `narf_led_register_trigger_attrs` | `(*const u8, usize, *const u8, usize, usize, usize, u64) -> i32` | publish a trigger with per-LED sysfs attributes (NUL/newline-separated names): `compute(cookie, led, max, elapsed_ms) -> level`, optional `validate(cookie, attr, attr_len, value, value_len) -> errno`; requires `PlatformDriver` |
 | `narf_led_trigger_param` | `(u64, *const u8, usize, *mut u8, usize, *mut usize) -> i32` | copy a LED's value of one of the trigger's attributes (from inside `compute`); `-ENOENT` unset, `-105` with the needed length; no cap |
 | `narf_led_audio_mic_muted` | `() -> u8` | current audio mic-mute state (0/1) from the LED core; no cap |
+| `narf_led_fw_count` | `(u32) -> i32` | number of firmware LEDs of a kind (`0` GPIO, `1` PWM) in the kernel's table; requires `PlatformDriver:Read` |
+| `narf_led_fw_describe` | `(u32, u32, *mut u8, usize, *mut usize) -> i32` | copy one firmware LED's `key=value` descriptor; `-ENOENT` no entry, `-105` with the needed length; requires `PlatformDriver:Read` |
+| `narf_led_fw_claim` | `(u32, u32) -> i32` | claim a firmware LED for this module; `-EBUSY` held elsewhere, `-EPROBE_DEFER` controller not registered yet; requires `PlatformDriver` |
+| `narf_led_fw_release` | `(u32, u32) -> i32` | release a claim this module holds (unload releases them all); requires `PlatformDriver` |
+| `narf_led_fw_drive` | `(u32, u32, u64) -> i32` | drive a claimed firmware LED: raw GPIO level, or PWM duty in ns; `-EPERM` when not claimed; requires `PlatformDriver` |
 | `narf_led_activity` | `(u32, u32) -> u64` | one system activity counter for a trigger: `0` possible CPUs, `1` CPU online, `2` CPU idle ns, `3` monotonic ns, `4` input-event counter, `5` backlight (`0` off, `1` lit, `2` no panel); unknown source reads `u64::MAX`; requires `PlatformDriver:Read` |
 
 The `more` TX metadata bit is an optional batching hint. PCI and USB
@@ -466,6 +471,16 @@ and the trigger. The module gets one `set_channels` call with every
 channel's level already scaled (`brightness * intensity /
 max_brightness`), so a trigger blinks the LED in the color userspace
 chose. `narf_led_unregister` removes it like any module LED.
+GPIO and PWM LEDs that the firmware describes (`gpio-leds` and
+`pwm-leds` Devicetree nodes) are driven by the module-only
+`drivers/leds/gpio_leds` (`leds-gpio`) and `drivers/leds/pwm_leds`
+(`leds-pwm`). The kernel decodes the nodes into a table; the module
+reads each entry's descriptor with `narf_led_fw_describe` (name,
+default state and trigger, `active-low`, scale and PWM period), claims
+it with `narf_led_fw_claim`, registers the LED with `narf_led_register`
+and drives the line or channel it claimed with `narf_led_fw_drive`. A
+module never gets a controller handle and can drive only what it
+claimed.
 Triggers that follow system state rather than a pattern (Linux's
 `activity`, `cpu`, `input-events` and `backlight`) sample it with
 `narf_led_activity` from `compute` and keep their own last sample in

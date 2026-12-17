@@ -345,17 +345,20 @@ map is still unproven on hardware. SDW1 binding and per-stream IRQ
 wiring (`ACP_EXTERNAL_INTR_CNTL` bits) are separate follow-ups.
 
 Intel SoundWire links are not bound here: in the tree's platform model
-they are owned by the audio DSP (SOF), and there is no SOF surface
-in-tree at all — no firmware load, topology, IPC or link enumeration
-(the old register-level stub was excised in #783). A DSP-configured
-Intel function (PCI class 040380) still binds as legacy HDA for its
-analog/HDMI codec; its DSP-owned DMIC/SoundWire links do not work.
-A DSP-only function (PCI class 040100, Linux
-`snd_intel_dsp_driver_probe`'s DSP-present presentation) has no
-legacy HDA link to bind and is refused, with a console note naming
-the unsupported DSP links rather than a silent non-match.
-Binding them is #869, not a gap in the bus layer, which is
-controller-agnostic.
+they are owned by the audio DSP (SOF). Slice 1 of the SOF programme
+(#869) is selection only: `drivers/audio/hda/src/sof.rs` reproduces
+Linux `snd_intel_dsp_driver_probe` (class triple, config-table
+policy, NHLT DMIC/SSP summary, `dsp_driver` override) and the
+per-generation platform table (SKL..PTL: IPC3/IPC4, firmware and
+topology paths), the NHLT is parsed at boot, and probe logs the
+decision. There is still no firmware load, topology, IPC or link
+enumeration. A DSP-configured Intel function (PCI class 040380)
+still binds as legacy HDA for its analog/HDMI codec; its DSP-owned
+DMIC/SoundWire/SSP links do not work. A DSP-only function (PCI
+class 040100) has no legacy HDA link to bind and is refused, with a
+console note naming the platform, the Linux selection and the
+firmware path a DSP body would load. Binding the links is #869,
+not a gap in the bus layer, which is controller-agnostic.
 
 ### 3.3 Registration and service
 
@@ -547,9 +550,12 @@ jack behavior and whether speaker amplifiers need a model-specific quirk.
 HDMI/DP audio and system/runtime power transitions are implemented
 (§3.2/§3.3); their remaining work is silicon validation and the DP MST
 dynamic-PCM programme (#3517). SoundWire follow-ups to #780 remain:
-Intel DSP/SOF-owned SoundWire links (#869) — SOF firmware/topology/IPC
-do not exist in-tree, and no DSP generation has been chosen as the
-first target. The vendor codec profiles (jack/amp
+Intel DSP/SOF-owned SoundWire links (#869) — selection/platform
+table landed (slice 1); SOF firmware load, topology and IPC do not
+exist in-tree yet. First DSP-body target is the ADL/TGL cAVS
+generation (IPC3, `sof-adl.ri`/`sof-tgl.ri`) unless Daniel picks
+otherwise; firmware binaries are build-time imports, never
+committed. The vendor codec profiles (jack/amp
 sequences) beyond the generic conversation landed in #1514 (RT711
 jack, RT1316 smart-amp); their remainders — RT711 DC-offset
 calibration, headset buttons, clock-config wiring, RT1316 BQ params,

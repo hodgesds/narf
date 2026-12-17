@@ -124,6 +124,10 @@ qemu-static-ipv4 = []
 enic = ["dep:narf-drivers-net-enic"]
 forcedeth = ["dep:narf-drivers-net-forcedeth"]
 genet = ["dep:narf-drivers-net-genet"]
+# Keep the genet implementation linked but leave its DT node
+# unclaimed so an early-loaded genet.ko can be sole owner
+# (tracker #3944, Lane 8; the e1000-module-only pattern).
+genet-module-only = ["genet"]
 i40e = ["dep:narf-drivers-net-i40e"]
 igb = ["dep:narf-drivers-net-igb"]
 igc = ["dep:narf-drivers-net-igc"]

@@ -20,7 +20,7 @@ use narf_wireless::rsn::{RsnIe, AKM_FT_PSK, AKM_FT_SAE, AKM_PSK, AKM_SAE};
 pub const WPA2_AUTH_PSK: u32 = 0x0080;
 pub const WPA2_AUTH_FT: u32 = 0x4000;
 /// Mobility Domain element.
-pub const MDE: u8 = 54;
+pub const MDE: u8 = narf_wireless::roam::EID_MOBILITY_DOMAIN;
 
 pub fn is_ft(akm: u8) -> bool {
     matches!(akm, AKM_FT_PSK | AKM_FT_SAE)
@@ -68,17 +68,9 @@ pub fn select(base: u8, request_ies: &[u8]) -> Result<u8, Error> {
     Ok(base)
 }
 
-/// The BSS advertises a well-formed Mobility Domain element.
-pub fn has_mobility_domain(mut ies: &[u8]) -> bool {
-    while ies.len() >= 2 {
-        let end = 2 + usize::from(ies[1]);
-        if end > ies.len() {
-            return false;
-        }
-        if ies[0] == MDE {
-            return ies[1] == 3;
-        }
-        ies = &ies[end..];
-    }
-    false
+/// The BSS advertises a well-formed Mobility Domain element. The
+/// shared core codec (`narf_wireless::roam`, 802.11r) owns the
+/// element rules for every family; this is the FullMAC gate on it.
+pub fn has_mobility_domain(ies: &[u8]) -> bool {
+    narf_wireless::roam::ft_admitted(ies, None)
 }

@@ -2646,23 +2646,80 @@ pub(super) const fn is_dsp_only_class(class: u32) -> bool {
     class == 0x040100
 }
 
+/// The Intel DSP selection for this function (Linux
+/// `snd_intel_dsp_driver_probe`, [`crate::sof::decide`]) over the
+/// NHLT endpoints parsed at boot. The SoundWire ACPI scan does
+/// not exist yet, so `sdw_link_mask` is 0 — Linux's answer with
+/// SoundWire support compiled out. No `dsp_driver` parameter
+/// plumbing yet either: auto.
+fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
+    let mut eps = [narf_acpi::NhltEndpoint::default(); narf_acpi::MAX_NHLT_ENDPOINTS];
+    let n = narf_acpi::copy_nhlt_endpoints(&mut eps);
+    let mut reduced = [crate::sof::NhltEndpoint::default(); narf_acpi::MAX_NHLT_ENDPOINTS];
+    for (dst, src) in reduced.iter_mut().zip(&eps[..n]) {
+        *dst = crate::sof::NhltEndpoint {
+            link_type: src.link_type,
+            device_type: src.device_type,
+            direction: src.direction,
+            virtual_bus_id: src.virtual_bus_id,
+        };
+    }
+    let links = if narf_acpi::is_nhlt_known() {
+        crate::sof::LinkSummary::from_endpoints(&reduced[..n])
+    } else {
+        crate::sof::LinkSummary::default()
+    };
+    crate::sof::decide(
+        device.id.vendor,
+        device.id.device,
+        device.id.class,
+        None,
+        links,
+    )
+}
+
+/// Log the DSP decision for a DSP-class function. The DSP body
+/// (firmware load, topology, IPC, DMIC/SSP/SoundWire links, #869)
+/// does not exist yet, so where Linux would hand the function to
+/// SOF/SST, NARF binds the legacy HDA link when there is one and
+/// says exactly what is missing; a DSP-only function is refused
+/// with the same explanation instead of silently leaving no card.
+fn log_dsp_decision(device: &BusDevice, legacy_binds: bool) {
+    let decision = dsp_decision(device);
+    let platform = decision
+        .platform
+        .map(|p| alloc::format!("{} ({})", p.name, p.ipc.label()))
+        .unwrap_or_else(|| alloc::string::String::from("unknown platform"));
+    let fw = decision
+        .platform
+        .and_then(|p| p.default_fw())
+        .unwrap_or("no verified firmware path");
+    narf_console::write_str(&alloc::format!(
+        "hda: {:04x}:{:04x} audio DSP {} class {:06x}; Linux selects {} ({}), firmware {}; {}; DSP links (DMIC/SoundWire/SSP) unsupported (#869)\n",
+        device.id.vendor,
+        device.id.device,
+        platform,
+        device.id.class,
+        decision.driver.label(),
+        decision.reason.label(),
+        fw,
+        if legacy_binds {
+            "binding legacy HDA"
+        } else {
+            "no legacy HDA link, not binding"
+        },
+    ));
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     let Some(dsp_present) = hda_class_dsp(device.id.class) else {
         if is_dsp_only_class(device.id.class) {
-            narf_console::write_str(&alloc::format!(
-                "hda: {:04x}:{:04x} audio DSP only (class 040100); no legacy HDA link, DSP links (DMIC/SoundWire) unsupported\n",
-                device.id.vendor,
-                device.id.device,
-            ));
+            log_dsp_decision(&device, false);
         }
         return Err(narf_bus::ProbeError::NotForThisDriver);
     };
     if dsp_present {
-        narf_console::write_str(&alloc::format!(
-            "hda: {:04x}:{:04x} audio DSP present (class 040380); binding legacy HDA, DSP links (DMIC/SoundWire) unsupported\n",
-            device.id.vendor,
-            device.id.device,
-        ));
+        log_dsp_decision(&device, true);
     }
     if CONTROLLERS
         .lock()

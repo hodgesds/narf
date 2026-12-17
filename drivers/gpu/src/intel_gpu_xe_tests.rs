@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 // Native Xe ioctl -> actual GuC/CT/private PPGTT conversations. No fence is
-// completed by the fixture: device stores and retirement/reset establish it.
+// completed by the fixture: the device's breadcrumb store or a reset
+// establishes it, and retirement follows the breadcrumb.
 use super::*;
 use crate::{drm::syncobj as so, intel_gpu_xe_uapi as xe};
 use narf_filesystem::{IoctlContext, MmapBacking};
@@ -546,6 +547,27 @@ fn finish_policy<M: MmioWindow, A: BootAllocator>(
     start: u64,
     priority: u32,
 ) {
+    finish_policy_until(gt, w, fence, registered, start, priority, |gt| {
+        gt.contexts_retired()
+    });
+}
+
+/// Run `fence`'s job until it has retired, as `retired` observes it. The
+/// fence signals at the GPU breadcrumb (Linux xe_hw_fence_signaled,
+/// xe_hw_fence.c:145), while disable, deregistration and the retire
+/// invalidation are still owed; callers then check reclaimed backing, an
+/// idle user context or a fresh `registered` map, so they wait for both.
+/// `finish_policy` waits for every context; a caller that keeps another
+/// job in flight passes that job's own retirement instead.
+fn finish_policy_until<M: MmioWindow, A: BootAllocator>(
+    gt: &mut GuCGt<M, A>,
+    w: &Window,
+    fence: &CompletionFence,
+    registered: &mut BTreeMap<u32, u32>,
+    start: u64,
+    priority: u32,
+    retired: impl Fn(&GuCGt<M, A>) -> bool,
+) {
     for now in start..start + 60 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         // Native queues retain their selected high1/normal2/low3 policy;
@@ -565,7 +587,7 @@ fn finish_policy<M: MmioWindow, A: BootAllocator>(
             }
         }
         service_contexts(w, registered, true);
-        if fence.result().is_some() {
+        if fence.result().is_some() && retired(&*gt) {
             break;
         }
     }
@@ -2695,8 +2717,10 @@ fn smoke_xe_mtl_media_gt1_published_queries_queues_and_exec() -> TestResult {
         call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Some(Ok(0)))
     );
+    // The fence signals at the breadcrumb (xe_hw_fence_signaled,
+    // xe_hw_fence.c:145); the queue is destroyed below once it retired.
     let (now, _) = media_until(&mut guc, &mw, &mut hw, now + 1, |_| {
-        fence.result().is_some()
+        fence.result().is_some() && !pending.context.busy()
     });
     assert_eq!(fence.result(), Some(Ok(())));
     assert!(hw_ran_on(&hw, 0x1d0000));

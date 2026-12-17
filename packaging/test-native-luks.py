@@ -33,6 +33,25 @@ def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
+def log_super(image):
+    """The primary superblock's generation and tree-log fields, as Linux's
+    own `btrfs inspect-internal dump-super` prints them (the same reading
+    verification/btrfs-host's log-oracle scenario judges a log by)."""
+    dump = subprocess.check_output(
+        ["btrfs", "inspect-internal", "dump-super", str(image)], text=True)
+    fields = {}
+    for line in dump.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        # `log_root_transid (deprecated)` carries its value last.
+        if words[0] in ("generation", "log_root", "log_root_transid"):
+            fields[words[0]] = int(words[-1])
+    if len(fields) != 3:
+        raise RuntimeError(f"dump-super of {image} lacks a log field: {fields}")
+    return fields
+
+
 def extract_archive(source, directory):
     data = source.read_bytes()
     offset = 0
@@ -235,11 +254,47 @@ def main():
                         decryptor = Cipher(algorithms.AES(disks[version]["key"]), modes.XTS(sector.to_bytes(16, "little"))).decryptor()
                         output.write(decryptor.update(block) + decryptor.finalize())
                 run("btrfs", "check", "--readonly", decrypted)
+                # The guest's fsync makes the proof durable the way Linux
+                # btrfs does: a tree-log named by the committed
+                # superblock's log_root, replayed at the next mount — not
+                # a transaction commit. `btrfs restore` extracts the
+                # committed tree only and never replays the log (replay
+                # writes), so restoring straight after the kill measures
+                # the last commit, not fsync durability, and the proof
+                # file is absent however correct the fsync was. Judge the
+                # log as Linux would instead, mirroring the log-oracle
+                # scenario in verification/btrfs-host: the log must name
+                # the committed generation + 1, and a writable
+                # `btrfs check` — Linux opening the image writable —
+                # must replay it, clear it, and advance the generation.
+                # Only then does restore see the fsynced file. A log_root
+                # of zero means a commit already covered the fsync (the
+                # commit timer, or a log fallback); restore must then
+                # hold the proof with no replay. Either way, an fsync
+                # that left neither a log nor a commit fails here.
+                before = log_super(decrypted)
+                if before["log_root"]:
+                    if before["log_root_transid"] != before["generation"] + 1:
+                        raise RuntimeError(
+                            f"fsync log names transid {before['log_root_transid']}, "
+                            f"want committed generation {before['generation']} + 1")
+                    run("btrfs", "check", decrypted)
+                    after = log_super(decrypted)
+                    if after["log_root"] or after["log_root_transid"]:
+                        raise RuntimeError(f"Linux log replay left the log set: {after}")
+                    if after["generation"] != before["generation"] + 1:
+                        raise RuntimeError(
+                            f"Linux log replay advanced the generation to "
+                            f"{after['generation']}, want {before['generation'] + 1}")
+                    run("btrfs", "check", "--readonly", decrypted)
                 restored = work / "restored"
                 restored.mkdir()
                 run("btrfs", "restore", decrypted, restored)
-                if (restored / "luks-rw-proof").read_bytes() != b"NARF-LUKS-PERSISTED\n":
-                    raise RuntimeError("fsynced encrypted-root data did not survive host decryption/remount")
+                proof = restored / "luks-rw-proof"
+                if not proof.is_file() or proof.read_bytes() != b"NARF-LUKS-PERSISTED\n":
+                    raise RuntimeError(
+                        "fsynced encrypted-root data did not survive host "
+                        f"decryption and log replay (superblock before replay: {before})")
             case["passed"] = True
             (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
             print(f"native LUKS {name}: passed", flush=True)

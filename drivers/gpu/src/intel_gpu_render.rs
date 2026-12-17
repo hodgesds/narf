@@ -3100,7 +3100,10 @@ pub(crate) mod tests {
             if u32_at(&user.load(64, 16), 8) != 0x4000_0000 {
                 return Err("failed copy consumed a GEM handle");
             }
-            for size in [0, u64::MAX, 256 * 1024 * 1024 + 1] {
+            // i915_gem_setup: a size that rounds to zero (zero, or one whose
+            // page round-up overflows) is EINVAL. There is no per-open byte
+            // limit; any other size fails only on allocation (ENOMEM).
+            for size in [0, u64::MAX] {
                 put64(&mut request, 0, size);
                 user.store(64, &request);
                 if invoke(&file, &user, abi::GEM_CREATE) != Err(FsError::InvalidData) {

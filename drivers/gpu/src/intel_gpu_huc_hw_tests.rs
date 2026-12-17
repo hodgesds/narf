@@ -900,7 +900,10 @@ fn smoke_tgl_huc_ct_reply_dispatch_busy_retry_and_loss() -> TestResult {
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
             actions.extend(service_contexts(&w, &mut contexts, true));
             assert!(gt.huc_version(gt.user_epoch().unwrap(), || true).is_none());
+            // The probe's fence signals at its breadcrumb; deregistration
+            // (0x4503) and the retire invalidation (0x7000) follow.
             if probe.completion.result().is_some()
+                && gt.contexts_retired()
                 && gt.slpc() == crate::intel_gpu_guc_sched::SlpcState::Running
             {
                 completed_at = Some(now);

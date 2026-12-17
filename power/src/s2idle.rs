@@ -525,7 +525,22 @@ fn s2idle_after_claim(
         suspend::set_phase(SuspendPhase::Idle);
         return (Err(SuspendError::Aborted), ParkExit::NotParked);
     }
+    // pm_test, as in the S3 core: devices suspended (or the platform
+    // prepare done), wait, resume, report success without parking.
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
     suspend::invoke_fb_suspend();
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Platform) {
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
     suspend::set_phase(SuspendPhase::SyncingCache);
     suspend::set_phase(SuspendPhase::SavingCpuState);
     suspend::set_phase(SuspendPhase::PlatformOff);

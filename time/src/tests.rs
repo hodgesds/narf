@@ -500,6 +500,138 @@ fn smoke_rtc_pmic_decodes_4_byte_rdata_snapshot() -> TestResult {
 
 kernel_test_in!("time/rtc", smoke_rtc_pmic_decodes_4_byte_rdata_snapshot);
 
+fn smoke_rtc_ds1307_decode_encode_round_trip() -> TestResult {
+    use crate::rtc::ds1307::{decode, encode, Chip};
+    use crate::rtc::RtcDateTime;
+
+    // 2026-12-16 13:25:51, Wednesday (dow 4), 24-hour BCD.
+    let regs = [0x51, 0x25, 0x13, 0x04, 0x16, 0x12, 0x26];
+    let Some(d) = decode(Chip::Ds1307, regs) else {
+        return TestResult::Fail("valid ds1307 block must decode");
+    };
+    if d.halted
+        || d.datetime
+            != (RtcDateTime {
+                year: 2026,
+                month: 12,
+                day: 16,
+                hour: 13,
+                minute: 25,
+                second: 51,
+            })
+    {
+        return TestResult::Fail("ds1307 decode wrong");
+    }
+    // Encode round-trips (dow is written as 1, see encode docs).
+    let Some(enc) = encode(Chip::Ds1307, d.datetime) else {
+        return TestResult::Fail("encode must accept 2026");
+    };
+    if enc != [0x51, 0x25, 0x13, 0x01, 0x16, 0x12, 0x26] {
+        return TestResult::Fail("ds1307 encode wrong");
+    }
+    // CH bit: halted, same reading.
+    let mut halted = regs;
+    halted[0] |= 0x80;
+    match decode(Chip::Ds1307, halted) {
+        Some(d) if d.halted && d.datetime.second == 51 => {}
+        _ => return TestResult::Fail("CH bit must report halted"),
+    }
+    // 12-hour mode: 1 PM = 13.
+    let mut pm = regs;
+    pm[2] = 0x40 | 0x20 | 0x01;
+    match decode(Chip::Ds3231, pm) {
+        Some(d) if d.datetime.hour == 13 => {}
+        _ => return TestResult::Fail("12h PM decode wrong"),
+    }
+    // DS3231 century bit: 2126.
+    let mut cent = regs;
+    cent[5] |= 0x80;
+    match decode(Chip::Ds3231, cent) {
+        Some(d) if d.datetime.year == 2126 => {}
+        _ => return TestResult::Fail("ds3231 century decode wrong"),
+    }
+    // The same bit on DS1307 is not a century (month mask drops it).
+    match decode(Chip::Ds1307, cent) {
+        Some(d) if d.datetime.year == 2026 => {}
+        _ => return TestResult::Fail("ds1307 must ignore century bit"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/rtc", smoke_rtc_ds1307_decode_encode_round_trip);
+
+fn smoke_rtc_ds1307_rejects_garbage_and_unrepresentable() -> TestResult {
+    use crate::rtc::ds1307::{decode, encode, Chip};
+    use crate::rtc::RtcDateTime;
+
+    // Floating bus / invalid BCD / out-of-range fields.
+    for regs in [
+        [0xff; 7],
+        [0x5a, 0x25, 0x13, 0x04, 0x16, 0x12, 0x26], // seconds BCD invalid
+        [0x51, 0x60, 0x13, 0x04, 0x16, 0x12, 0x26], // minute 60
+        [0x51, 0x25, 0x24, 0x04, 0x16, 0x12, 0x26], // hour 24
+        [0x51, 0x25, 0x13, 0x04, 0x00, 0x12, 0x26], // day 0
+        [0x51, 0x25, 0x13, 0x04, 0x16, 0x13, 0x26], // month 13
+    ] {
+        if decode(Chip::Ds3231, regs).is_some() {
+            return TestResult::Fail("garbage register block must not decode");
+        }
+    }
+    let base = RtcDateTime {
+        year: 2026,
+        month: 12,
+        day: 16,
+        hour: 13,
+        minute: 25,
+        second: 51,
+    };
+    if encode(Chip::Ds1307, RtcDateTime { year: 1999, ..base }).is_some()
+        || encode(Chip::Ds1307, RtcDateTime { year: 2100, ..base }).is_some()
+        || encode(Chip::Ds3231, RtcDateTime { year: 2200, ..base }).is_some()
+        || encode(Chip::Ds3231, RtcDateTime { year: 2100, ..base })
+            != Some([0x51, 0x25, 0x13, 0x01, 0x16, 0x92, 0x00])
+    {
+        return TestResult::Fail("encode year range/century wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "time/rtc",
+    smoke_rtc_ds1307_rejects_garbage_and_unrepresentable
+);
+
+fn smoke_rtc_ds3231_temp_alarm_status() -> TestResult {
+    use crate::rtc::ds1307::{
+        decode_alarm1, oscillator_stopped, temp_mc, Alarm, STATUS_A1F, STATUS_OSF,
+    };
+
+    // 25.25 °C and -10.5 °C (0.25 °C LSB, top two fraction bits).
+    if temp_mc([25, 0x40]) != 25_250 || temp_mc([0xf5, 0x80]) != -10_500 {
+        return TestResult::Fail("ds3231 temp decode wrong");
+    }
+    if !oscillator_stopped(STATUS_OSF | STATUS_A1F) || oscillator_stopped(STATUS_A1F) {
+        return TestResult::Fail("OSF decode wrong");
+    }
+    // Alarm 1: every day at 07:30:00 (day field masked out).
+    let alarm = decode_alarm1([0x00, 0x30, 0x07, 0x80 | 0x01]);
+    if alarm
+        != Some(Alarm {
+            second: Some(0),
+            minute: Some(30),
+            hour: Some(7),
+            day: None,
+            day_is_weekday: false,
+        })
+    {
+        return TestResult::Fail("alarm1 decode wrong");
+    }
+    // Invalid BCD in an unmasked field refuses.
+    if decode_alarm1([0x5a, 0x30, 0x07, 0x01]).is_some() {
+        return TestResult::Fail("alarm1 garbage must not decode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/rtc", smoke_rtc_ds3231_temp_alarm_status);
+
 fn smoke_rtc_datetime_unix_seconds_known_vectors() -> TestResult {
     use crate::rtc::RtcDateTime;
 
