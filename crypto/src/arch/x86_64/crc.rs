@@ -473,6 +473,32 @@ pub(crate) fn verified() -> bool {
     ok
 }
 
+/// `narf_lib::crc32::crc32_le` on this CPU (Linux `crc32_le_arch`,
+/// `lib/crc/x86/crc32.h`): VPCLMULQDQ for buffers that reach its
+/// 256-byte step, else PCLMULQDQ; the table code when neither is usable
+/// (a forced-portable test, or a CPU the probe now reports without them).
+#[cfg(feature = "kernel")]
+fn lib_crc32_le(crc: u32, data: &[u8]) -> u32 {
+    let isa = if data.len() >= CrcIsa::Vpclmul.min_len() && supported(CrcIsa::Vpclmul) {
+        CrcIsa::Vpclmul
+    } else {
+        CrcIsa::Pclmul
+    };
+    crc_update(CrcPoly::Ieee, isa, crc, data).unwrap_or_else(|| crc_table(CrcPoly::Ieee, crc, data))
+}
+
+/// Install the fold behind `narf_lib::crc32::crc32_le`, which cannot
+/// enter a SIMD section itself, once [`verified`] has matched every fold
+/// path with the table code. Returns whether it is installed.
+#[cfg(feature = "kernel")]
+pub(crate) fn install_lib() -> bool {
+    if !supported(CrcIsa::Pclmul) || !verified() {
+        return false;
+    }
+    narf_lib::crc32::install_crc32_le_fold(lib_crc32_le);
+    true
+}
+
 /// The crypto API side: `crc32-{pclmul,vpclmul}`,
 /// `crc32c-{pclmul,vpclmul}` and `crc32c-intel` (SSE4.2 `crc32`, the
 /// three-way `narf_lib::crc32c`), with Linux's shash semantics: an
@@ -600,6 +626,28 @@ mod tests {
             !crc_table(CrcPoly::Castagnoli, !0, b"123456789"),
             0xE306_9283
         );
+    }
+
+    /// The fold installed behind `narf_lib::crc32::crc32_le` equals the
+    /// table code (the host process owns its SIMD registers).
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn lib_crc32_le_fold_matches_table() {
+        if !install_lib() {
+            std::eprintln!("no PCLMULQDQ on this CPU; skipped");
+            return;
+        }
+        assert!(narf_lib::crc32::crc32_le_accelerated());
+        let m: Vec<u8> = (0..5000u32).map(|i| (i * 131 + 7) as u8).collect();
+        for n in [0usize, 15, 63, 64, 65, 255, 256, 257, 1000, 4096, 4999] {
+            for seed in [0u32, !0, 0xdead_beef] {
+                assert_eq!(
+                    narf_lib::crc32::crc32_le(seed, &m[1..=n]),
+                    narf_lib::crc32::crc32_le_portable(seed, &m[1..=n]),
+                    "len {n}"
+                );
+            }
+        }
     }
 
     #[test]

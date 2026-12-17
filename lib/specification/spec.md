@@ -544,6 +544,28 @@ Polynomial 0x04C11DB7, MSB first, no reflection and no final inversion;
 the caller seeds it (`!0` for CRC-32/MPEG-2). Table driven (one 1 KiB
 `const` table).
 
+The little-endian CRC-32 (IEEE 802.3, reflected 0xEDB88320) is in the
+same module:
+
+```rust
+pub fn crc32_le(crc: u32, data: &[u8]) -> u32;          // lib/crc32.c crc32_le
+pub fn crc32_le_portable(crc: u32, data: &[u8]) -> u32; // table fallback
+pub fn install_crc32_le_fold(fold: fn(u32, &[u8]) -> u32);
+pub fn crc32_le_accelerated() -> bool;
+```
+
+Raw running update (zlib's CRC-32 is `!crc32_le(!0, data)`, check value
+0xCBF4_3926). aarch64 with FEAT_CRC32 runs the `crc32x` instructions
+(with a PMULL three-stream merge). x86_64 has no instruction for this
+polynomial; like Linux's `crc32_le_arch` (`lib/crc/x86/crc32.h`) it folds
+with PCLMULQDQ / VPCLMULQDQ, which needs `crypto::simd::section`, so
+`narf_crypto` installs that fold through `install_crc32_le_fold` at its
+CPU registration, after checking it against the table code; buffers
+under 64 bytes, and everything before the install, take the table. The
+installed fold must equal `crc32_le_portable` for every input and be
+callable wherever `crc32_le` is; other architectures ignore it.
+`crc32_le_accelerated` reports whether a CPU path is in use.
+
 CRC-32C (Castagnoli, polynomial 0x1EDC6F41 reflected 0x82F63B78) lives
 alongside it in `crc32c`:
 

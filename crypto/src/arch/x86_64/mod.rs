@@ -93,6 +93,8 @@ fn register_hashes(failed: &mut Vec<String>) {
     hashes::register_hashes(failed);
     chapoly::register(failed);
     crc::api::register(failed);
+    // Not a crypto-API algorithm: `narf_lib::crc32::crc32_le`'s fold.
+    crc::install_lib();
     nh::api::register(failed);
     curve25519::api::register(failed);
 }
