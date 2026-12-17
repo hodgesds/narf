@@ -669,6 +669,51 @@ pub trait SmuMmio {
 /// 5 ms response window.
 pub const SMU_POLL_BUDGET: u32 = 1_000_000;
 
+// ── Async mailbox wait (discrete SMU11 / SMU14 owners) ────────────
+
+// linux: n/a (NARF async step for udelay(1) in smu_cmn.c:__smu_msg_v1_poll_stat)
+pub(crate) const MAILBOX_POLL_MIN_US: u64 = 10;
+// linux: n/a (NARF cap on the async mailbox poll step)
+pub(crate) const MAILBOX_POLL_MAX_US: u64 = 1000;
+
+/// The sleeps between response reads of one async SMU mailbox wait
+/// (`amdgpu_smu_navi22`, `amdgpu_smu_navi48` `command`).
+///
+/// Linux re-reads the response register every microsecond
+/// (`__smu_msg_v1_poll_stat`: `udelay(1)` up to `usec_timeout * 20`),
+/// so a message holds `smu->message_lock` for about as long as PMFW
+/// takes to answer. These waits sleep between reads instead of
+/// spinning, under the platform owner that command submission and
+/// presentation also take, so the sleep starts at
+/// [`MAILBOX_POLL_MIN_US`] and doubles up to [`MAILBOX_POLL_MAX_US`]:
+/// a prompt answer is seen within about one step of it, and a long
+/// command (or a hung PMFW, until the caller's deadline) costs at most
+/// one wakeup per millisecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MailboxPoll {
+    step_us: u64,
+}
+impl MailboxPoll {
+    pub(crate) const fn new() -> Self {
+        Self {
+            step_us: MAILBOX_POLL_MIN_US,
+        }
+    }
+    /// The next sleep in microseconds; the one after it is twice as long,
+    /// up to [`MAILBOX_POLL_MAX_US`].
+    pub(crate) fn next_us(&mut self) -> u64 {
+        let step = self.step_us;
+        self.step_us = step.saturating_mul(2).min(MAILBOX_POLL_MAX_US);
+        step
+    }
+    /// Sleep for the next step: Linux `fsleep`, an hrtimer with 25 % slack
+    /// at these lengths.
+    #[track_caller]
+    pub(crate) fn sleep(&mut self) -> narf_time::SleepUntil {
+        narf_time::fsleep(self.next_us())
+    }
+}
+
 /// Send a one-shot message to the SMU, return the response code
 /// (`SMU_RESP_OK = 1` on success) and the read-back argument
 /// register value. For messages that take no argument, `arg = 0`.
