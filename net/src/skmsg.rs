@@ -1,0 +1,1214 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2017 - 2018 Covalent IO, Inc. http://covalent.io
+// Linux sources for portions of this file:
+// - net/core/skmsg.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/core/skmsg.c
+//   Original authors: Covalent IO, Inc.
+//   sk_psock_map_verd, sk_psock_msg_verdict, sk_psock_verdict_apply,
+//   sk_psock_skb_redirect and the strparser/verdict receive split.
+// - net/ipv4/tcp_bpf.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/tcp_bpf.c
+//   Original authors: Covalent IO, Inc.
+//   tcp_bpf_sendmsg and tcp_bpf_send_verdict: apply-bytes and cork-bytes
+//   accounting, the pass / redirect / drop arms and their `copied`
+//   adjustments, bpf_tcp_ingress.
+// - net/core/sock_map.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/core/sock_map.c
+//   Original authors: Covalent IO, Inc.
+//   sock_map_link's -EBUSY program-conflict rule, sock_map_del_link,
+//   sock_map_remove_links.
+// Related Linux source (v7.3-rc4): include/linux/skmsg.h,
+// Documentation/bpf/map_sockmap.rst.
+// Modified for NARF (Rust rewrite). Attribution updated 2026-12-16.
+// Linux kernel credits: see LICENSES.md.
+
+//! `sk_psock`: the per-socket state behind sockmap and sockhash.
+//!
+//! A TCP socket put into a `BPF_MAP_TYPE_SOCKMAP` / `SOCKHASH` gets a
+//! [`Psock`]. The map's programs are copied into it when the socket is added
+//! (programs attached to a map later apply to sockets added after them, as in
+//! Linux), and the psock runs them on the socket's data:
+//!
+//! * **Send** — [`sendmsg`] runs the `BPF_SK_MSG_VERDICT` program over each
+//!   message the application writes, with `tcp_bpf_send_verdict`'s
+//!   apply-bytes / cork-bytes accounting, and passes the bytes to TCP,
+//!   redirects them to another socket's ingress or egress, or drops them
+//!   (`-EACCES` for the dropped part).
+//! * **Receive** — [`rx_input`] takes the stream bytes arriving for the
+//!   socket. With a `BPF_SK_SKB_STREAM_PARSER` and a `STREAM_VERDICT` the
+//!   parser cuts the stream into messages ([`crate::strparser`]) and the
+//!   verdict judges each; with only a `STREAM_VERDICT` or a
+//!   `BPF_SK_SKB_VERDICT`, each received chunk is judged as it arrives. A
+//!   pass queues the bytes for the socket's own reader (Linux's
+//!   `ingress_msg`), a redirect hands them to another psock's backlog for its
+//!   ingress or egress, a drop discards them.
+//!
+//! The socket and the programs are reached through two traits, so this module
+//! knows neither NARF's socket layer ([`PsockSocket`]) nor its BPF runtime
+//! ([`PsockProg`]); the maps holding a psock are reached through
+//! [`PsockMap`], so closing a socket removes it from every map
+//! (`sock_map_remove_links`).
+//!
+//! ## Queues and bounds
+//!
+//! Each psock has one backlog (Linux's `ingress_skb` plus the work item that
+//! drains it): stream bytes still to be judged, and judged bytes still to be
+//! delivered to this socket's reader or sent out of it. It is bounded by
+//! [`PSOCK_BACKLOG_MAX`] bytes. A redirect into a full backlog drops the
+//! bytes and counts them ([`PsockStats::drops`]); stream input into a full
+//! backlog is refused, which the sender sees as a full socket.
+//!
+//! The backlog is drained synchronously, by whoever puts work in it or reads
+//! the socket ([`pump`]), one drainer at a time per psock. Redirect chains
+//! recurse at most [`MAX_REDIRECT_DEPTH`] psocks deep; past that the work
+//! waits in the target's backlog for its next drain.
+//!
+//! // LINUX-GAP: Linux drains `ingress_skb` from a workqueue
+//! (`sk_psock_backlog`) and retries a full destination later on its own.
+//! NARF drains when the psock is next touched: a send or receive on the
+//! socket, new input, or a read of the ring this socket writes. Work parked
+//! behind a full destination waits for one of those.
+
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::strparser::{StrParser, StrpCallbacks};
+
+/// `enum sk_action`: `SK_DROP`.
+pub const SK_DROP: u32 = 0;
+/// `enum sk_action`: `SK_PASS`.
+pub const SK_PASS: u32 = 1;
+/// `BPF_F_INGRESS`: a redirect delivers to the target's receive side.
+pub const BPF_F_INGRESS: u64 = 1;
+
+/// Largest message one SK_MSG verdict judges: `MAX_MSG_FRAGS` (17) elements,
+/// rounded to sixteen 4 KiB pages. A larger write is judged in pieces of at
+/// most this, as Linux's `sk_msg_alloc` returns `-ENOSPC` and the loop in
+/// `tcp_bpf_sendmsg` takes the next piece.
+pub const SK_MSG_MAX: usize = 16 * 4096;
+/// Room past a message for `bpf_msg_push_data`. Linux allocates a page per
+/// push; NARF reserves this much behind each message when it is built, so a
+/// push never allocates on the program's run path and a push past it is
+/// `-ENOMEM`.
+pub const SK_MSG_PUSH_ROOM: usize = 4096;
+/// Largest message the stream parser assembles (Linux: the socket's receive
+/// buffer). A longer length is `-EMSGSIZE`.
+pub const STRP_MAX_MSG: usize = 128 * 1024;
+/// Bytes one psock's backlog may hold.
+pub const PSOCK_BACKLOG_MAX: usize = 256 * 1024;
+/// How many psocks deep one redirect chain is drained in the same call.
+pub const MAX_REDIRECT_DEPTH: u32 = 8;
+/// Backlog items one drain handles before it leaves the rest for the next.
+const MAX_DRAIN_ROUNDS: usize = 256;
+
+/// `-EAGAIN`.
+const EAGAIN: i32 = 11;
+/// `-EACCES`.
+const EACCES: i32 = 13;
+/// `-ENOMEM`.
+const ENOMEM: i32 = 12;
+/// `-EPIPE`.
+const EPIPE: i32 = 32;
+/// `-EBUSY`.
+const EBUSY: i32 = 16;
+
+/// The socket fields `struct sk_msg_md` and `struct __sk_buff` expose, in
+/// the byte order a BPF load of those fields sees.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkMeta {
+    /// `AF_INET` or `AF_INET6`.
+    pub family: u32,
+    /// `skc_daddr`: the peer's IPv4 address in network byte order, as a
+    /// native load of the `__be32` reads it.
+    pub remote_ip4: u32,
+    /// `skc_rcv_saddr`, likewise.
+    pub local_ip4: u32,
+    /// `skc_v6_daddr`, four network-order words.
+    pub remote_ip6: [u32; 4],
+    /// `skc_v6_rcv_saddr`, likewise.
+    pub local_ip6: [u32; 4],
+    /// `skc_dport`: the `__be16` peer port in the upper 16 bits on a
+    /// little-endian machine, which is what Linux's context rewrite produces.
+    pub remote_port: u32,
+    /// `skc_num`: the local port in host byte order.
+    pub local_port: u32,
+}
+
+impl SkMeta {
+    /// The `remote_port` word for peer port `port` (host order).
+    #[must_use]
+    pub const fn remote_port_word(port: u16) -> u32 {
+        (u16::from_ne_bytes(port.to_be_bytes()) as u32) << 16
+    }
+
+    /// A network-order address, as a native `__be32` load reads it.
+    #[must_use]
+    pub const fn ip4_word(addr: [u8; 4]) -> u32 {
+        u32::from_ne_bytes(addr)
+    }
+
+    /// A network-order IPv6 address as four native `__be32` loads read it.
+    #[must_use]
+    pub const fn ip6_words(addr: [u8; 16]) -> [u32; 4] {
+        [
+            u32::from_ne_bytes([addr[0], addr[1], addr[2], addr[3]]),
+            u32::from_ne_bytes([addr[4], addr[5], addr[6], addr[7]]),
+            u32::from_ne_bytes([addr[8], addr[9], addr[10], addr[11]]),
+            u32::from_ne_bytes([addr[12], addr[13], addr[14], addr[15]]),
+        ]
+    }
+}
+
+/// Where a redirect sends its bytes: the target psock, and whether to its
+/// receive side (`BPF_F_INGRESS`) or out of it.
+#[derive(Clone, Debug)]
+pub struct Redirect {
+    /// The socket a map held when the helper ran.
+    pub target: Arc<Psock>,
+    /// `BPF_F_INGRESS`.
+    pub ingress: bool,
+}
+
+/// One message on its way through an SK_MSG verdict (`struct sk_msg`).
+///
+/// The bytes are contiguous. `buf` is zero-filled past `size` up to its
+/// length, which is the room `bpf_msg_push_data` may grow into; the program
+/// sees `[data, data_end)` and the helpers move that window.
+#[derive(Debug)]
+pub struct SkMsg {
+    /// Backing store; `buf.len()` is the capacity.
+    pub buf: Vec<u8>,
+    /// Message length (`sg.size`).
+    pub size: usize,
+    /// The window's start (`data`), an offset into `buf`.
+    pub data: usize,
+    /// The window's end (`data_end`).
+    pub data_end: usize,
+    /// `bpf_msg_apply_bytes`.
+    pub apply_bytes: u32,
+    /// `bpf_msg_cork_bytes`.
+    pub cork_bytes: u32,
+    /// `bpf_msg_redirect_map` / `_hash`, set by the program's run.
+    pub redir: Option<Redirect>,
+}
+
+impl SkMsg {
+    /// An empty message (`sk_msg_init`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            size: 0,
+            data: 0,
+            data_end: 0,
+            apply_bytes: 0,
+            cork_bytes: 0,
+            redir: None,
+        }
+    }
+
+    /// The message's bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.size]
+    }
+
+    /// Append `more`, keeping [`SK_MSG_PUSH_ROOM`] spare behind the end.
+    ///
+    /// # Errors
+    ///
+    /// `ENOMEM` if the larger buffer cannot be allocated.
+    pub fn append(&mut self, more: &[u8]) -> Result<(), i32> {
+        let need = self.size + more.len() + SK_MSG_PUSH_ROOM;
+        if self.buf.len() < need {
+            self.buf
+                .try_reserve(need - self.buf.len())
+                .map_err(|_| ENOMEM)?;
+            self.buf.resize(need, 0);
+        }
+        self.buf[self.size..self.size + more.len()].copy_from_slice(more);
+        self.size += more.len();
+        self.reset_window();
+        Ok(())
+    }
+
+    /// Drop the first `n` bytes (sent), keeping the rest.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.size);
+        self.buf.copy_within(n..self.size, 0);
+        let end = self.size;
+        self.size -= n;
+        self.buf[self.size..end].fill(0);
+        self.reset_window();
+    }
+
+    /// Free every byte (`sk_msg_free`), returning how many there were.
+    pub fn free(&mut self) -> usize {
+        let n = self.size;
+        self.buf.fill(0);
+        self.size = 0;
+        self.reset_window();
+        n
+    }
+
+    /// `sk_msg_compute_data_pointers`: the window covers the whole message.
+    pub fn reset_window(&mut self) {
+        self.data = 0;
+        self.data_end = self.size;
+    }
+}
+
+impl Default for SkMsg {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One received message on its way through an SK_SKB verdict.
+#[derive(Debug)]
+pub struct SkSkb {
+    /// The message bytes (`skb->data`, linear).
+    pub data: Vec<u8>,
+    /// `bpf_sk_redirect_map` / `_hash`, set by the program's run.
+    pub redir: Option<Redirect>,
+}
+
+/// A program a psock runs. NARF's BPF runtime implements it for its loaded
+/// programs; the psock never sees anything but this.
+pub trait PsockProg: Send + Sync + core::fmt::Debug {
+    /// The program's id, for `BPF_PROG_QUERY` and diagnostics.
+    fn prog_id(&self) -> u32;
+    /// Run a `BPF_PROG_TYPE_SK_MSG` program over `msg`, returning its 32-bit
+    /// result. The program's helpers update `msg` (window, size, apply and
+    /// cork bytes, redirect). A program that cannot run answers [`SK_DROP`].
+    fn run_msg(&self, msg: &mut SkMsg, meta: &SkMeta) -> u32;
+    /// Run a `BPF_PROG_TYPE_SK_SKB` verdict over `skb`, returning its result.
+    fn run_skb_verdict(&self, skb: &mut SkSkb, meta: &SkMeta) -> u32;
+    /// Run a `BPF_PROG_TYPE_SK_SKB` stream parser over the head of the
+    /// message in progress, returning its length, `0` or a negative errno.
+    fn run_skb_parser(&self, head: &[u8], meta: &SkMeta) -> i64;
+}
+
+/// The socket a psock belongs to.
+pub trait PsockSocket: Send + Sync {
+    /// Queue `data` for this socket's own reader, past every program
+    /// (`sk_psock_queue_msg` onto `ingress_msg`). Returns the bytes taken;
+    /// fewer than offered when the receive side is full. `None` when the
+    /// socket has no receive queue a psock can feed: the bytes are dropped.
+    fn psock_ingress(&self, data: &[u8]) -> Option<usize>;
+    /// Send `data` out of this socket past its SK_MSG program
+    /// (`tcp_bpf_push` / `skb_send_sock`). `depth` is the redirect depth the
+    /// send happens at, for the receiving psock's bound. Returns the bytes
+    /// TCP took; fewer than offered when it is full.
+    ///
+    /// # Errors
+    ///
+    /// A positive errno when nothing can be sent (`EPIPE`, …).
+    fn psock_egress(&self, data: &[u8], depth: u32) -> Result<usize, i32>;
+    /// The fields the program contexts expose.
+    fn psock_meta(&self) -> SkMeta;
+    /// Start (`Some`) or stop (`None`) delivering this socket's received
+    /// stream to [`rx_input`]. Returns whether the socket can: a socket whose
+    /// receive path has no hook runs no receive programs.
+    fn psock_set_rx(&self, psock: Option<&Arc<Psock>>) -> bool;
+    /// `psock` was released: forget it, so that adding the socket to a map
+    /// again makes a fresh one.
+    fn psock_detach(&self, psock: &Psock);
+}
+
+/// A map that holds psocks, reached back from a psock on removal.
+pub trait PsockMap: Send + Sync {
+    /// Remove the entry at `key` if it still holds `psock`
+    /// (`sock_map_delete_from_link` / `sock_hash_delete_from_link`).
+    fn unlink(&self, key: &[u8], psock: &Psock);
+}
+
+/// The programs one psock runs (`struct sk_psock_progs`).
+#[derive(Clone, Default)]
+pub struct PsockProgs {
+    /// `BPF_SK_MSG_VERDICT` (Linux's `msg_parser`).
+    pub msg_verdict: Option<Arc<dyn PsockProg>>,
+    /// `BPF_SK_SKB_STREAM_PARSER`.
+    pub stream_parser: Option<Arc<dyn PsockProg>>,
+    /// `BPF_SK_SKB_STREAM_VERDICT`.
+    pub stream_verdict: Option<Arc<dyn PsockProg>>,
+    /// `BPF_SK_SKB_VERDICT`.
+    pub skb_verdict: Option<Arc<dyn PsockProg>>,
+}
+
+impl core::fmt::Debug for PsockProgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let id = |p: &Option<Arc<dyn PsockProg>>| p.as_ref().map(|p| p.prog_id());
+        f.debug_struct("PsockProgs")
+            .field("msg_verdict", &id(&self.msg_verdict))
+            .field("stream_parser", &id(&self.stream_parser))
+            .field("stream_verdict", &id(&self.stream_verdict))
+            .field("skb_verdict", &id(&self.skb_verdict))
+            .finish()
+    }
+}
+
+impl PsockProgs {
+    /// Whether any receive-side program is set.
+    #[must_use]
+    pub fn has_rx(&self) -> bool {
+        self.stream_verdict.is_some() || self.skb_verdict.is_some()
+    }
+}
+
+/// One map entry holding a psock (`struct sk_psock_link`).
+struct PsockLink {
+    map: Weak<dyn PsockMap>,
+    key: Vec<u8>,
+    /// The map had a receive verdict when the socket was added, so removing
+    /// this link stops the psock's receive side (`sock_map_del_link`).
+    rx: bool,
+}
+
+impl core::fmt::Debug for PsockLink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PsockLink")
+            .field("key", &self.key)
+            .field("rx", &self.rx)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The verdict state of the send side (`psock->eval` and friends).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+enum Eval {
+    /// `__SK_NONE`: the next message runs the program.
+    #[default]
+    None,
+    /// `__SK_PASS`.
+    Pass,
+    /// `__SK_REDIRECT`.
+    Redirect,
+    /// `__SK_DROP`.
+    Drop,
+}
+
+#[derive(Debug, Default)]
+struct TxState {
+    eval: Eval,
+    apply_bytes: u32,
+    cork_bytes: u32,
+    cork: Option<SkMsg>,
+    redir: Option<Redirect>,
+}
+
+/// One unit of backlog work.
+#[derive(Debug)]
+enum Backlog {
+    /// Received stream bytes not yet judged.
+    Raw(Vec<u8>),
+    /// Judged bytes for this socket's reader.
+    Ingress(Vec<u8>),
+    /// Judged bytes to send out of this socket.
+    Egress(Vec<u8>),
+}
+
+impl Backlog {
+    fn len(&self) -> usize {
+        match self {
+            Backlog::Raw(d) | Backlog::Ingress(d) | Backlog::Egress(d) => d.len(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PsockInner {
+    progs: PsockProgs,
+    links: Vec<PsockLink>,
+    /// The receive side runs (`saved_data_ready` set).
+    rx_on: bool,
+    /// The stream parser, while a parser and a stream verdict are set.
+    strp: Option<StrParser>,
+    backlog: VecDeque<Backlog>,
+    backlog_bytes: usize,
+}
+
+/// Counters for one psock.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PsockStats {
+    /// Bytes a full backlog refused or a dead target lost.
+    pub drops: u64,
+    /// Messages the stream parser delivered to the verdict.
+    pub strp_msgs: u64,
+    /// The errno that stopped the stream parser, or `0`.
+    pub strp_err: i32,
+}
+
+/// Psock ids, `1..`. 0 is never handed out.
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+/// The per-socket sockmap state (`struct sk_psock`).
+pub struct Psock {
+    id: u32,
+    cookie: u64,
+    listener: bool,
+    sock: Weak<dyn PsockSocket>,
+    inner: IrqSafeSpinLock<PsockInner>,
+    tx: IrqSafeSpinLock<TxState>,
+    /// One sender at a time runs the send verdict (`lock_sock`).
+    tx_busy: AtomicBool,
+    /// One drainer at a time works the backlog.
+    rx_busy: AtomicBool,
+    /// Released: the socket closed or left every map.
+    dead: AtomicBool,
+    drops: AtomicU64,
+    strp_msgs: AtomicU64,
+    strp_err: AtomicU32,
+}
+
+impl core::fmt::Debug for Psock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Psock")
+            .field("id", &self.id)
+            .field("cookie", &self.cookie)
+            .field("listener", &self.listener)
+            .field("dead", &self.dead.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Psock {
+    /// A psock for `sock` (`sk_psock_init`). `cookie` is the socket's
+    /// `SO_COOKIE`, which a syscall lookup returns; `listener` marks a TCP
+    /// listener, which a redirect may not target.
+    #[must_use]
+    pub fn new(sock: Weak<dyn PsockSocket>, cookie: u64, listener: bool) -> Arc<Self> {
+        let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        Arc::new(Self {
+            id,
+            cookie,
+            listener,
+            sock,
+            inner: IrqSafeSpinLock::new(PsockInner::default()),
+            tx: IrqSafeSpinLock::new(TxState::default()),
+            tx_busy: AtomicBool::new(false),
+            rx_busy: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            drops: AtomicU64::new(0),
+            strp_msgs: AtomicU64::new(0),
+            strp_err: AtomicU32::new(0),
+        })
+    }
+
+    /// This psock's id.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The socket's cookie.
+    #[must_use]
+    pub const fn cookie(&self) -> u64 {
+        self.cookie
+    }
+
+    /// Whether the socket is a TCP listener.
+    #[must_use]
+    pub const fn is_listener(&self) -> bool {
+        self.listener
+    }
+
+    /// Whether the psock still belongs to a live socket in some map.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        !self.dead.load(Ordering::Acquire)
+    }
+
+    /// `sock_map_redirect_allowed`: a live socket that is not a listener.
+    #[must_use]
+    pub fn redirect_allowed(&self) -> bool {
+        self.is_live() && !self.listener
+    }
+
+    /// The socket, while it is open.
+    #[must_use]
+    pub fn socket(&self) -> Option<Arc<dyn PsockSocket>> {
+        self.sock.upgrade()
+    }
+
+    /// The counters.
+    #[must_use]
+    pub fn stats(&self) -> PsockStats {
+        PsockStats {
+            drops: self.drops.load(Ordering::Relaxed),
+            strp_msgs: self.strp_msgs.load(Ordering::Relaxed),
+            strp_err: self.strp_err.load(Ordering::Relaxed) as i32,
+        }
+    }
+
+    /// The SK_MSG verdict program, if one runs on this socket's sends.
+    #[must_use]
+    pub fn msg_prog(&self) -> Option<Arc<dyn PsockProg>> {
+        if !self.is_live() {
+            return None;
+        }
+        self.inner.lock().progs.msg_verdict.clone()
+    }
+
+    /// Whether the receive side runs programs.
+    #[must_use]
+    pub fn rx_on(&self) -> bool {
+        self.is_live() && self.inner.lock().rx_on
+    }
+
+    /// A snapshot of the programs.
+    #[must_use]
+    pub fn progs(&self) -> PsockProgs {
+        self.inner.lock().progs.clone()
+    }
+
+    /// Number of map entries holding this psock.
+    #[must_use]
+    pub fn link_count(&self) -> usize {
+        self.inner.lock().links.len()
+    }
+
+    /// `sock_map_link` and `sock_map_add_link`: take `progs` (a map's
+    /// programs) for this socket and record that the map holds it at `key`.
+    ///
+    /// # Errors
+    ///
+    /// `EBUSY` if this psock already runs a program of a kind `progs` sets,
+    /// including the stream and skb verdicts, which exclude each other — the
+    /// psock is left as it was.
+    pub fn link(
+        self: &Arc<Self>,
+        map: Weak<dyn PsockMap>,
+        key: Vec<u8>,
+        progs: &PsockProgs,
+    ) -> Result<(), i32> {
+        if !self.is_live() {
+            return Err(EPIPE);
+        }
+        let start_rx = {
+            let mut g = self.inner.lock();
+            let have = &g.progs;
+            let conflict = (progs.msg_verdict.is_some() && have.msg_verdict.is_some())
+                || (progs.stream_parser.is_some() && have.stream_parser.is_some())
+                || (progs.skb_verdict.is_some() && have.stream_verdict.is_some())
+                || (progs.skb_verdict.is_some() && have.skb_verdict.is_some())
+                || (progs.stream_verdict.is_some() && have.skb_verdict.is_some())
+                || (progs.stream_verdict.is_some() && have.stream_verdict.is_some());
+            if conflict {
+                return Err(EBUSY);
+            }
+            let p = &mut g.progs;
+            if progs.msg_verdict.is_some() {
+                p.msg_verdict.clone_from(&progs.msg_verdict);
+            }
+            if progs.stream_parser.is_some() {
+                p.stream_parser.clone_from(&progs.stream_parser);
+            }
+            if progs.stream_verdict.is_some() {
+                p.stream_verdict.clone_from(&progs.stream_verdict);
+            }
+            if progs.skb_verdict.is_some() {
+                p.skb_verdict.clone_from(&progs.skb_verdict);
+            }
+            g.links.push(PsockLink {
+                map,
+                key,
+                rx: progs.has_rx(),
+            });
+            // sk_psock_start_strp / sk_psock_start_verdict, once.
+            let start = !g.rx_on && g.progs.has_rx();
+            if start {
+                g.rx_on = true;
+                g.strp = (g.progs.stream_parser.is_some() && g.progs.stream_verdict.is_some())
+                    .then(|| StrParser::new(STRP_MAX_MSG));
+            }
+            start
+        };
+        if start_rx {
+            if let Some(sock) = self.socket() {
+                if !sock.psock_set_rx(Some(self)) {
+                    // No receive hook on this socket: its programs never run,
+                    // which is what `rx_on` must say.
+                    self.inner.lock().rx_on = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `sock_map_del_link`: the map entry at `key` of `map` no longer holds
+    /// this psock. Stops the receive side if that map brought a receive
+    /// verdict. Returns whether the psock has no links left — the caller then
+    /// releases it from its socket.
+    pub fn unlink_from(&self, map: *const (), key: &[u8]) -> bool {
+        let (stop_rx, empty) = {
+            let mut g = self.inner.lock();
+            let mut stop_rx = false;
+            if let Some(i) = g
+                .links
+                .iter()
+                .position(|l| l.map.as_ptr() as *const () == map && l.key == key)
+            {
+                let link = g.links.remove(i);
+                if link.rx && g.rx_on {
+                    g.rx_on = false;
+                    if let Some(mut s) = g.strp.take() {
+                        s.stop();
+                    }
+                    stop_rx = true;
+                }
+            }
+            (stop_rx, g.links.is_empty())
+        };
+        if stop_rx {
+            if let Some(sock) = self.socket() {
+                let _ = sock.psock_set_rx(None);
+            }
+        }
+        empty
+    }
+
+    /// Put work on this psock's backlog. Fails when the backlog has no room.
+    fn enqueue(&self, item: Backlog) -> Result<(), Backlog> {
+        let mut g = self.inner.lock();
+        if g.backlog_bytes + item.len() > PSOCK_BACKLOG_MAX {
+            return Err(item);
+        }
+        g.backlog_bytes += item.len();
+        g.backlog.push_back(item);
+        Ok(())
+    }
+
+    fn requeue_front(&self, item: Backlog) {
+        let mut g = self.inner.lock();
+        g.backlog_bytes += item.len();
+        g.backlog.push_front(item);
+    }
+
+    fn dequeue(&self) -> Option<Backlog> {
+        let mut g = self.inner.lock();
+        let item = g.backlog.pop_front()?;
+        g.backlog_bytes -= item.len();
+        Some(item)
+    }
+
+    fn backlog_empty(&self) -> bool {
+        self.inner.lock().backlog.is_empty()
+    }
+
+    /// Bytes waiting in the backlog.
+    #[must_use]
+    pub fn backlog_bytes(&self) -> usize {
+        self.inner.lock().backlog_bytes
+    }
+
+    fn drop_bytes(&self, n: usize) {
+        self.drops.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// Release `psock` from its socket: the socket closed (`sock_map_close`,
+/// `sock_map_unhash`) or the last map entry holding it went away. Removes it
+/// from every map still holding it, stops its receive side and drops its
+/// backlog and cork.
+pub fn release(psock: &Arc<Psock>) {
+    if psock.dead.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let links = {
+        let mut g = psock.inner.lock();
+        g.rx_on = false;
+        if let Some(mut s) = g.strp.take() {
+            s.stop();
+        }
+        g.backlog.clear();
+        g.backlog_bytes = 0;
+        g.progs = PsockProgs::default();
+        core::mem::take(&mut g.links)
+    };
+    {
+        let mut tx = psock.tx.lock();
+        tx.cork = None;
+        tx.redir = None;
+        tx.eval = Eval::None;
+    }
+    // sock_map_remove_links, with no psock lock held: a map takes its own
+    // lock to remove the entry.
+    for link in links {
+        if let Some(map) = link.map.upgrade() {
+            map.unlink(&link.key, psock);
+        }
+    }
+    if let Some(sock) = psock.socket() {
+        let _ = sock.psock_set_rx(None);
+        sock.psock_detach(psock);
+    }
+}
+
+/// `sk_psock_map_verd`: a pass with a redirect is a redirect.
+fn map_verdict(ret: u32, redirected: bool) -> Eval {
+    match ret {
+        SK_PASS if redirected => Eval::Redirect,
+        SK_PASS => Eval::Pass,
+        _ => Eval::Drop,
+    }
+}
+
+// ── Send ───────────────────────────────────────────────────────────
+
+/// `tcp_bpf_sendmsg`: send `buf` from the socket `psock` belongs to through
+/// its SK_MSG verdict. Returns the bytes the application may count as sent.
+///
+/// # Errors
+///
+/// `EACCES` when a verdict dropped everything, `EAGAIN` when TCP took
+/// nothing or another sender is in the verdict, or the error a destination
+/// reported.
+pub fn sendmsg(psock: &Arc<Psock>, buf: &[u8], depth: u32) -> Result<usize, i32> {
+    let Some(sock) = psock.socket() else {
+        return Err(EPIPE);
+    };
+    let Some(prog) = psock.msg_prog() else {
+        return sock.psock_egress(buf, depth);
+    };
+    // lock_sock: one sender in the verdict. A second concurrent sender sees
+    // a busy socket rather than spinning on the first.
+    if psock.tx_busy.swap(true, Ordering::AcqRel) {
+        return Err(EAGAIN);
+    }
+    let meta = sock.psock_meta();
+    let mut st = core::mem::take(&mut *psock.tx.lock());
+    let size = buf.len();
+    let mut copied: i64 = 0;
+    let mut err = 0;
+    let mut off = 0;
+    while off < size {
+        let from_cork = st.cork.is_some();
+        let mut msg = st.cork.take().unwrap_or_default();
+        let room = SK_MSG_MAX.saturating_sub(msg.size);
+        let left = size - off;
+        let copy = left.min(room);
+        // sk_msg_alloc's -ENOSPC: the message cannot take all of the rest.
+        let enospc = copy < left;
+        if let Err(e) = msg.append(&buf[off..off + copy]) {
+            st.cork = (msg.size > 0).then_some(msg);
+            err = e;
+            break;
+        }
+        off += copy;
+        copied += copy as i64;
+        if st.cork_bytes != 0 {
+            if size > st.cork_bytes as usize {
+                st.cork_bytes = 0;
+            } else {
+                st.cork_bytes -= size as u32;
+            }
+            if st.cork_bytes != 0 && !enospc {
+                // Still corked: hold the bytes, report them sent.
+                st.cork = Some(msg);
+                break;
+            }
+            // Every cork byte is here: rerun the program on the whole
+            // message.
+            st.eval = Eval::None;
+            st.cork_bytes = 0;
+        }
+        if let Err(e) = send_verdict(
+            sock.as_ref(),
+            prog.as_ref(),
+            &meta,
+            &mut st,
+            msg,
+            &mut copied,
+            enospc,
+            from_cork,
+            depth,
+        ) {
+            err = e;
+            break;
+        }
+    }
+    *psock.tx.lock() = st;
+    psock.tx_busy.store(false, Ordering::Release);
+    if copied > 0 {
+        Ok(copied as usize)
+    } else if err != 0 {
+        Err(err)
+    } else {
+        Ok(0)
+    }
+}
+
+/// `sk_msg_apply_bytes`.
+fn apply_bytes(st: &mut TxState, bytes: usize) {
+    if st.apply_bytes != 0 {
+        st.apply_bytes = st.apply_bytes.saturating_sub(bytes as u32);
+    }
+}
+
+/// `tcp_bpf_push`: all of `data` to TCP, or the bytes it took and why it
+/// stopped.
+fn push(sock: &dyn PsockSocket, data: &[u8], depth: u32) -> Result<(), (usize, i32)> {
+    let mut sent = 0;
+    while sent < data.len() {
+        match sock.psock_egress(&data[sent..], depth) {
+            Ok(0) => return Err((sent, EAGAIN)),
+            Ok(n) => sent += n,
+            Err(e) => return Err((sent, e)),
+        }
+    }
+    Ok(())
+}
+
+/// `tcp_bpf_sendmsg_redir`: hand `data` to `r.target`'s ingress
+/// (`bpf_tcp_ingress`) or egress (`tcp_bpf_push_locked`). Returns the bytes
+/// it took and the error, if any, that stopped it.
+fn redirect_send(r: &Redirect, data: &[u8], depth: u32) -> (usize, Option<i32>) {
+    let Some(target) = r.target.socket().filter(|_| r.target.is_live()) else {
+        return (0, Some(EPIPE));
+    };
+    if r.ingress {
+        match r.target.enqueue(Backlog::Ingress(data.to_vec())) {
+            Ok(()) => {
+                drain(&r.target, depth + 1);
+                (data.len(), None)
+            }
+            Err(_) => (0, Some(ENOMEM)),
+        }
+    } else {
+        match push(target.as_ref(), data, depth + 1) {
+            Ok(()) => (data.len(), None),
+            Err((sent, e)) => (sent, Some(e)),
+        }
+    }
+}
+
+/// `tcp_bpf_send_verdict`.
+#[allow(clippy::too_many_arguments)]
+fn send_verdict(
+    sock: &dyn PsockSocket,
+    prog: &dyn PsockProg,
+    meta: &SkMeta,
+    st: &mut TxState,
+    mut msg: SkMsg,
+    copied: &mut i64,
+    enospc: bool,
+    from_cork: bool,
+    depth: u32,
+) -> Result<(), i32> {
+    loop {
+        let mut delta: i64 = 0;
+        if st.eval == Eval::None {
+            // Track the program's change to the size, so a drop does not
+            // leave the application with a positive count for bytes it
+            // pushed or a negative one for bytes it popped.
+            delta = msg.size as i64;
+            msg.reset_window();
+            msg.redir = None;
+            let ret = prog.run_msg(&mut msg, meta);
+            st.eval = map_verdict(ret, msg.redir.is_some());
+            st.apply_bytes = msg.apply_bytes;
+            st.redir = if st.eval == Eval::Redirect {
+                msg.redir.take()
+            } else {
+                None
+            };
+            delta -= msg.size as i64;
+        }
+        if msg.cork_bytes != 0 && msg.cork_bytes as usize > msg.size && !enospc {
+            st.cork_bytes = msg.cork_bytes - msg.size as u32;
+            st.cork = Some(msg);
+            return Ok(());
+        }
+        let mut tosend = msg.size;
+        if st.apply_bytes != 0 && (st.apply_bytes as usize) < tosend {
+            tosend = st.apply_bytes as usize;
+        }
+        let mut ret: Result<(), i32> = Ok(());
+        match st.eval {
+            Eval::Pass => match push(sock, &msg.bytes()[..tosend], depth) {
+                Ok(()) => {
+                    apply_bytes(st, tosend);
+                    msg.consume(tosend);
+                }
+                Err((sent, e)) => {
+                    msg.consume(sent);
+                    *copied -= msg.free() as i64;
+                    ret = Err(e);
+                }
+            },
+            Eval::Redirect => {
+                let Some(r) = st.redir.clone() else {
+                    // Unreachable: a redirect verdict always carries its
+                    // target. Fail as a drop.
+                    msg.free();
+                    *copied -= tosend as i64 + delta;
+                    return Err(EACCES);
+                };
+                apply_bytes(st, tosend);
+                if st.apply_bytes == 0 {
+                    st.eval = Eval::None;
+                    st.redir = None;
+                }
+                // A message that was corked is consumed whole by its
+                // redirect, as Linux frees `psock->cork` after it.
+                let cork = from_cork;
+                let (sent, e) = redirect_send(&r, &msg.bytes()[..tosend], depth);
+                msg.consume(sent);
+                if let Some(e) = e {
+                    let free = msg.free();
+                    if !cork {
+                        *copied -= free as i64;
+                    }
+                    ret = Err(e);
+                }
+                if cork {
+                    msg.free();
+                    ret = Ok(());
+                }
+            }
+            Eval::Drop | Eval::None => {
+                msg.free();
+                apply_bytes(st, tosend);
+                *copied -= tosend as i64 + delta;
+                return Err(EACCES);
+            }
+        }
+        if ret.is_ok() {
+            if st.apply_bytes == 0 {
+                st.eval = Eval::None;
+                st.redir = None;
+            }
+            if msg.size > 0 {
+                continue;
+            }
+        }
+        return ret;
+    }
+}
+
+// ── Receive ────────────────────────────────────────────────────────
+
+/// `sk_data_ready` for a socket with a receive verdict: take `data`, the next
+/// bytes of its received stream, judge them and deliver the result. Returns
+/// how many bytes were taken, which is fewer than offered (possibly none)
+/// only when the backlog is full; `None` when the psock runs no receive
+/// programs and the caller should deliver the bytes as usual.
+pub fn rx_input(psock: &Arc<Psock>, data: &[u8], depth: u32) -> Option<usize> {
+    if !psock.rx_on() {
+        return None;
+    }
+    let room = {
+        let g = psock.inner.lock();
+        PSOCK_BACKLOG_MAX.saturating_sub(g.backlog_bytes)
+    };
+    let n = data.len().min(room);
+    if n > 0 && psock.enqueue(Backlog::Raw(data[..n].to_vec())).is_err() {
+        return Some(0);
+    }
+    drain(psock, depth);
+    Some(n)
+}
+
+/// Drain `psock`'s backlog now: called when its socket is read or written,
+/// and when the ring its socket sends into is read, so work parked behind a
+/// full destination moves on.
+pub fn pump(psock: &Arc<Psock>) {
+    if !psock.backlog_empty() {
+        drain(psock, 0);
+    }
+}
+
+/// The receive-side outputs of one judged chunk, in order.
+struct RxOut {
+    own: Vec<Backlog>,
+    redirects: Vec<(Redirect, Vec<u8>)>,
+}
+
+/// The strparser upcalls for a psock: the stream parser program measures,
+/// the stream verdict judges.
+struct StrpCb<'a> {
+    parser: &'a dyn PsockProg,
+    verdict: &'a dyn PsockProg,
+    meta: &'a SkMeta,
+    out: &'a mut RxOut,
+    msgs: u64,
+}
+
+impl StrpCallbacks for StrpCb<'_> {
+    fn parse_msg(&mut self, head: &[u8]) -> i64 {
+        self.parser.run_skb_parser(head, self.meta)
+    }
+
+    fn rcv_msg(&mut self, msg: Vec<u8>) {
+        self.msgs += 1;
+        judge_skb(self.verdict, self.meta, msg, self.out);
+    }
+}
+
+/// `sk_psock_verdict_apply`, collecting rather than delivering.
+fn judge_skb(verdict: &dyn PsockProg, meta: &SkMeta, data: Vec<u8>, out: &mut RxOut) {
+    let mut skb = SkSkb { data, redir: None };
+    let ret = verdict.run_skb_verdict(&mut skb, meta);
+    match map_verdict(ret, skb.redir.is_some()) {
+        Eval::Pass => out.own.push(Backlog::Ingress(skb.data)),
+        Eval::Redirect => {
+            if let Some(r) = skb.redir.take() {
+                out.redirects.push((r, skb.data));
+            }
+        }
+        Eval::Drop | Eval::None => {}
+    }
+}
+
+/// Judge one chunk of received stream bytes.
+fn judge_raw(psock: &Psock, sock: &dyn PsockSocket, data: &[u8]) -> RxOut {
+    let mut out = RxOut {
+        own: Vec::new(),
+        redirects: Vec::new(),
+    };
+    let (progs, strp) = {
+        let mut g = psock.inner.lock();
+        if !g.rx_on {
+            // The receive side stopped since the bytes were queued: they are
+            // ordinary received data now.
+            out.own.push(Backlog::Ingress(data.to_vec()));
+            return out;
+        }
+        (g.progs.clone(), g.strp.take())
+    };
+    let meta = sock.psock_meta();
+    let verdict = progs.stream_verdict.as_ref().or(progs.skb_verdict.as_ref());
+    match (strp, progs.stream_parser.as_ref(), verdict) {
+        (Some(mut strp), Some(parser), Some(verdict)) => {
+            let mut cb = StrpCb {
+                parser: parser.as_ref(),
+                verdict: verdict.as_ref(),
+                meta: &meta,
+                out: &mut out,
+                msgs: 0,
+            };
+            let _ = strp.process(data, &mut cb);
+            let msgs = cb.msgs;
+            psock.strp_msgs.fetch_add(msgs, Ordering::Relaxed);
+            if strp.stopped() {
+                // strp_abort_strp: the stream is unusable from here on; the
+                // bytes that follow are dropped rather than misframed.
+                psock.strp_err.store(strp.error() as u32, Ordering::Relaxed);
+            }
+            let mut g = psock.inner.lock();
+            if g.rx_on && g.strp.is_none() {
+                g.strp = Some(strp);
+            }
+        }
+        (_, _, Some(verdict)) => judge_skb(verdict.as_ref(), &meta, data.to_vec(), &mut out),
+        _ => out.own.push(Backlog::Ingress(data.to_vec())),
+    }
+    out
+}
+
+/// Work `psock`'s backlog until it is empty, a destination is full, or the
+/// round budget is spent. One drainer at a time; a caller that finds the
+/// psock busy leaves its work for the drainer, which looks again after it
+/// lets go.
+fn drain(psock: &Arc<Psock>, depth: u32) {
+    if depth > MAX_REDIRECT_DEPTH {
+        return;
+    }
+    loop {
+        if psock.rx_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(sock) = psock.socket().filter(|_| psock.is_live()) else {
+            let mut g = psock.inner.lock();
+            g.backlog.clear();
+            g.backlog_bytes = 0;
+            drop(g);
+            psock.rx_busy.store(false, Ordering::Release);
+            return;
+        };
+        let mut stalled = false;
+        let mut rounds = 0;
+        while let Some(item) = psock.dequeue() {
+            rounds += 1;
+            if rounds > MAX_DRAIN_ROUNDS {
+                psock.requeue_front(item);
+                stalled = true;
+                break;
+            }
+            match item {
+                Backlog::Raw(data) => {
+                    let out = judge_raw(psock, sock.as_ref(), &data);
+                    // This socket's own deliveries go first, in order.
+                    for own in out.own.into_iter().rev() {
+                        psock.requeue_front(own);
+                    }
+                    for (r, bytes) in out.redirects {
+                        deliver_redirect(psock, &r, bytes, depth);
+                    }
+                }
+                Backlog::Ingress(data) => match sock.psock_ingress(&data) {
+                    Some(n) if n < data.len() => {
+                        psock.requeue_front(Backlog::Ingress(data[n..].to_vec()));
+                        stalled = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => psock.drop_bytes(data.len()),
+                },
+                Backlog::Egress(data) => match sock.psock_egress(&data, depth + 1) {
+                    Ok(n) if n == data.len() => {}
+                    Ok(n) => {
+                        psock.requeue_front(Backlog::Egress(data[n..].to_vec()));
+                        stalled = true;
+                        break;
+                    }
+                    Err(_) => {
+                        // skb_send_sock failed for good (the socket is
+                        // gone or shut down): sk_psock_backlog drops it.
+                        psock.drop_bytes(data.len());
+                    }
+                },
+            }
+        }
+        psock.rx_busy.store(false, Ordering::Release);
+        if stalled || psock.backlog_empty() {
+            return;
+        }
+    }
+}
+
+/// `sk_psock_skb_redirect`: queue judged bytes on the target psock.
+fn deliver_redirect(from: &Arc<Psock>, r: &Redirect, data: Vec<u8>, depth: u32) {
+    let n = data.len();
+    // The target must still be in a map and open (`SK_PSOCK_TX_ENABLED`).
+    if !r.target.is_live() || r.target.socket().is_none() {
+        from.drop_bytes(n);
+        return;
+    }
+    let item = if r.ingress {
+        Backlog::Ingress(data)
+    } else {
+        Backlog::Egress(data)
+    };
+    if Arc::ptr_eq(from, &r.target) {
+        // To itself: the bytes stay in this drain, behind what is queued.
+        if from.enqueue(item).is_err() {
+            from.drop_bytes(n);
+        }
+        return;
+    }
+    if r.target.enqueue(item).is_err() {
+        r.target.drop_bytes(n);
+        return;
+    }
+    drain(&r.target, depth + 1);
+}

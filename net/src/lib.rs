@@ -162,8 +162,10 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod skmsg;
 pub mod sntp;
 pub mod stack;
+pub mod strparser;
 pub mod stun;
 pub mod tcp;
 pub mod tcp_stack;
