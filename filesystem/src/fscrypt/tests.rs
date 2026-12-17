@@ -1470,6 +1470,275 @@ mod host {
     );
 }
 
+// ── inline encryption and hardware-wrapped keys ────────────────────────
+
+/// A `-o inlinecrypt` state on the blk-crypto model engine
+/// (`narf_block::blk_crypto::model`, default capabilities: AES-256-XTS and
+/// AES-128-CBC-ESSIV, 8-byte DUNs, raw and wrapped keys).
+fn model_inline() -> Option<keyring::InlineCryptDev> {
+    use narf_block::blk_crypto::model::{ModelCaps, ModelEngine};
+    let caps = ModelCaps::default();
+    let engine = ModelEngine::new(caps.num_slots).ok()?;
+    Some(keyring::InlineCryptDev {
+        profile: Some(narf_block::blk_crypto::CryptoProfile::new(
+            engine,
+            caps.num_slots,
+            caps.caps,
+        )),
+    })
+}
+
+/// An ephemerally-wrapped key for `raw` on `dev`
+/// (`BLKCRYPTOIMPORTKEY` then `BLKCRYPTOPREPAREKEY`).
+fn eph_wrapped(dev: &keyring::InlineCryptDev, raw: &[u8]) -> Option<Vec<u8>> {
+    let profile = dev.profile.as_ref()?;
+    let mut lt = [0u8; narf_block::blk_crypto::MAX_HW_WRAPPED_KEY_SIZE];
+    let lt_len = profile.import_key(raw, &mut lt).ok()?;
+    let mut eph = [0u8; narf_block::blk_crypto::MAX_HW_WRAPPED_KEY_SIZE];
+    let eph_len = profile.prepare_key(&lt[..lt_len], &mut eph).ok()?;
+    Some(eph[..eph_len].to_vec())
+}
+
+/// `-o inlinecrypt` (fs/crypto/block.c): a regular file's contents key is
+/// a blk-crypto key with `fscrypt_get_dun_bytes` and the DUN of
+/// `fscrypt_generate_dun`; names keep the crypto API.
+pub(super) fn check_inline_crypt_keys() -> Verdict {
+    use narf_block::blk_crypto::{CryptoMode, KeyType};
+    let Some((kr, id)) = test_keyring() else {
+        return Verdict::Fail("keyring");
+    };
+    let Some(dev) = model_inline() else {
+        return Verdict::Fail("model engine");
+    };
+    kr.set_inline_crypt(Some(dev));
+    let lblk64 = v2_policy(
+        mode::AES_256_XTS,
+        mode::AES_256_CTS,
+        flags::IV_INO_LBLK_64,
+        0,
+        id,
+    );
+    let key = match unlock(&kr, lblk64, InodeKind::Regular) {
+        Ok(k) => k,
+        Err(v) => return v,
+    };
+    ensure!(
+        key.is_inline(),
+        "a regular file on inlinecrypt uses blk-crypto"
+    );
+    let Some(ctx) = key.inline_crypt(LBLK) else {
+        return Verdict::Fail("no crypt context");
+    };
+    let cfg = *ctx.key.config();
+    ensure!(
+        cfg.mode == CryptoMode::Aes256Xts
+            && cfg.key_type == KeyType::Raw
+            && cfg.dun_bytes == 8
+            && cfg.data_unit_size == 4096,
+        "IV_INO_LBLK_64 blk-crypto configuration"
+    );
+    ensure!(
+        ctx.dun == [LBLK | (INO << 32), 0, 0, 0],
+        "IV_INO_LBLK_64 DUN is lblk | ino << 32"
+    );
+    ensure!(
+        spin(key.crypt_block(true, LBLK, plaintext())) == Some(Err(FsError::OperationNotSupported)),
+        "an inline key has no crypto API transform"
+    );
+    // The per-mode key is shared by every file of the policy.
+    let Ok(again) = unlock(&kr, lblk64, InodeKind::Regular) else {
+        return Verdict::Fail("second unlock");
+    };
+    ensure!(
+        again
+            .inline_crypt(0)
+            .is_some_and(|c| alloc::sync::Arc::ptr_eq(&c.key, &ctx.key)),
+        "IV_INO_LBLK_64 shares one blk-crypto key"
+    );
+    // Per-file keys: the DUN is the block number, in fls64(s_maxbytes - 1)
+    // - 12 = 32 bits.
+    let per_file = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    let Ok(pf) = unlock(&kr, per_file, InodeKind::Regular) else {
+        return Verdict::Fail("per-file unlock");
+    };
+    let Some(pctx) = pf.inline_crypt(LBLK) else {
+        return Verdict::Fail("per-file context");
+    };
+    ensure!(
+        pctx.key.config().dun_bytes == 4 && pctx.dun == [LBLK, 0, 0, 0],
+        "per-file DUN"
+    );
+    // Directories and symlinks encrypt names with the crypto API.
+    let Ok(dir) = unlock(&kr, lblk64, InodeKind::Directory) else {
+        return Verdict::Fail("directory unlock");
+    };
+    ensure!(
+        !dir.is_inline() && dir.encrypt_name(b"file", 16).is_ok(),
+        "names stay on the crypto API"
+    );
+    // Without inlinecrypt the same file is software-encrypted.
+    kr.set_inline_crypt(None);
+    let Ok(sw) = unlock(&kr, lblk64, InodeKind::Regular) else {
+        return Verdict::Fail("software unlock");
+    };
+    ensure!(
+        !sw.is_inline() && sw.inline_crypt(LBLK).is_none(),
+        "software key"
+    );
+    Verdict::Pass
+}
+
+/// `FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` (keyring.c, keysetup.c, block.c):
+/// the KDF is keyed with the device-derived software secret, the
+/// identifier comes from HKDF context 8, only IV_INO_LBLK policies unlock
+/// (`EINVAL`), regular files use the wrapped key itself inline, names the
+/// software secret's keys, and without `-o inlinecrypt` or device support
+/// the key cannot be added (`EOPNOTSUPP`).
+pub(super) fn check_hw_wrapped_keys() -> Verdict {
+    use narf_block::blk_crypto::KeyType;
+    let Some(dev) = model_inline() else {
+        return Verdict::Fail("model engine");
+    };
+    let Some(eph) = eph_wrapped(&dev, &mk_v2()[..32]) else {
+        return Verdict::Fail("import + prepare on the model");
+    };
+    let kr = Keyring::new();
+    ensure!(
+        kr.add_hw_wrapped(&eph, 0) == Err(FsError::OperationNotSupported),
+        "a wrapped key needs -o inlinecrypt"
+    );
+    kr.set_inline_crypt(Some(keyring::InlineCryptDev { profile: None }));
+    ensure!(
+        kr.add_hw_wrapped(&eph, 0) == Err(FsError::OperationNotSupported),
+        "a wrapped key needs a device that takes them"
+    );
+    kr.set_inline_crypt(Some(dev.clone()));
+    let Ok(KeySpec::Identifier(id)) = kr.add_hw_wrapped(&eph, 0) else {
+        return Verdict::Fail("add the wrapped key");
+    };
+    // The identifier is HKDF context 8 over the software secret.
+    let mut sw = [0u8; narf_block::blk_crypto::SW_SECRET_SIZE];
+    let Some(profile) = dev.profile.as_ref() else {
+        return Verdict::Fail("profile");
+    };
+    ensure!(profile.derive_sw_secret(&eph, &mut sw).is_ok(), "sw secret");
+    let Ok(hkdf) = Hkdf::new(&sw) else {
+        return Verdict::Fail("HKDF");
+    };
+    ensure!(
+        kdf::key_identifier_for_hw_wrapped(&hkdf).ok() == Some(id)
+            && kdf::key_identifier(&hkdf).ok() != Some(id),
+        "wrapped-key identifier context"
+    );
+    // A tampered blob is refused by the hardware.
+    let mut bad = eph.clone();
+    bad[20] ^= 1;
+    ensure!(kr.add_hw_wrapped(&bad, 0).is_err(), "tampered wrapped key");
+    let per_file = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    let ctx = per_file.context(NONCE);
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &kr,
+                &ctx,
+                INO,
+                InodeKind::Regular,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Err(FsError::InvalidData)
+        ),
+        "a wrapped key unlocks only IV_INO_LBLK policies"
+    );
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &kr,
+                &ctx,
+                INO,
+                InodeKind::Directory,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Err(FsError::InvalidData)
+        ),
+        "the IV_INO_LBLK rule covers directories too"
+    );
+    for f in [flags::IV_INO_LBLK_64, flags::IV_INO_LBLK_32] {
+        let policy = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, f, 0, id);
+        let key = match unlock(&kr, policy, InodeKind::Regular) {
+            Ok(k) => k,
+            Err(v) => return v,
+        };
+        let Some(c) = key.inline_crypt(LBLK) else {
+            return Verdict::Fail("wrapped file has no inline context");
+        };
+        ensure!(
+            c.key.config().key_type == KeyType::HwWrapped && c.key.bytes() == &eph[..],
+            "a regular file's inline key is the wrapped key"
+        );
+        let Ok(dir) = unlock(&kr, policy, InodeKind::Directory) else {
+            return Verdict::Fail("wrapped directory");
+        };
+        let Ok(ct) = dir.encrypt_name(b"wrapped", 16) else {
+            return Verdict::Fail("name with the sw-secret key");
+        };
+        ensure!(
+            dir.decrypt_name(&ct).ok().as_deref() == Some(&b"wrapped"[..]),
+            "name round trip"
+        );
+    }
+    // Remounting without inlinecrypt: a wrapped key cannot be prepared for
+    // a regular file (`EINVAL`).
+    kr.set_inline_crypt(None);
+    let policy = v2_policy(
+        mode::AES_256_XTS,
+        mode::AES_256_CTS,
+        flags::IV_INO_LBLK_64,
+        0,
+        id,
+    );
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &kr,
+                &policy.context(NONCE),
+                INO + 1,
+                InodeKind::Regular,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Err(FsError::InvalidData)
+        ),
+        "wrapped keys need inlinecrypt"
+    );
+    // Through the ioctl, with the uapi size limit of 128 bytes.
+    let file = MockInode::new(true, true);
+    file.keyring().set_inline_crypt(Some(dev));
+    let user = MockCx::new(1000, &[]);
+    add_arg(&user, KeySpec::Identifier([0; 16]), &eph);
+    user.put(48, &ioctl::ADD_KEY_FLAG_HW_WRAPPED.to_ne_bytes());
+    ensure!(
+        call(&file, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0) && user.get(8, 16) == id,
+        "FS_IOC_ADD_ENCRYPTION_KEY with HW_WRAPPED"
+    );
+    add_arg(&user, KeySpec::Identifier([0; 16]), &[7u8; 129]);
+    user.put(48, &ioctl::ADD_KEY_FLAG_HW_WRAPPED.to_ne_bytes());
+    ensure!(
+        call(&file, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Err(FsError::InvalidData),
+        "a wrapped key over 128 bytes"
+    );
+    add_arg(&user, KeySpec::Identifier([0; 16]), &[7u8; 65]);
+    ensure!(
+        call(&file, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Err(FsError::InvalidData),
+        "a raw key over 64 bytes"
+    );
+    Verdict::Pass
+}
+
 #[cfg(feature = "kernel-test")]
 mod kernel {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1519,5 +1788,7 @@ mod kernel {
         smoke_fscrypt_ioctl_remove_key_files_busy => check_ioctl_files_busy,
         smoke_fscrypt_ioctl_policies => check_ioctl_policies,
         smoke_fscrypt_dummy_policy => check_dummy_policy,
+        smoke_fscrypt_inline_crypt_keys => check_inline_crypt_keys,
+        smoke_fscrypt_hw_wrapped_keys => check_hw_wrapped_keys,
     );
 }

@@ -4311,13 +4311,18 @@ pub mod policy;  // Policy::{V1, V2}, Context (28 / 40 bytes on disk), FsParams,
                  // Policy::supported(&FsParams) (fscrypt_supported_policy)
 pub mod kdf;     // Hkdf (HKDF-SHA512 over the crypto API's hmac(sha512)),
                  // v1_derive (AES-128-ECB KDF), siphash24
-pub mod keyring; // Keyring (per superblock): add / begin_remove / finish_remove(mk)
-                 // / status / verify_added / clear; v2 user claims by fsuid;
-                 // MasterKey::active_inodes() (mk_active_refs less presence)
+pub mod keyring; // Keyring (per superblock): add / add_hw_wrapped / begin_remove /
+                 // finish_remove(mk) / status / verify_added / clear; v2 user
+                 // claims by fsuid; MasterKey::active_inodes() (mk_active_refs
+                 // less presence); set_inline_crypt(Option<InlineCryptDev>) /
+                 // inline_crypt() (SB_INLINECRYPT + the device's CryptoProfile);
+                 // PreparedKey::{Tfm, Inline(InlineKey)} (blk-crypto key,
+                 // evicted from the device on drop)
 pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
                  //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
                  // crypt_block (async, per data unit), encrypt_name /
-                 // decrypt_name, iv(index)
+                 // decrypt_name, iv(index); is_inline(), inline_crypt(lblk)
+                 //   -> Option<BioCryptContext> (key + fscrypt_generate_dun)
 pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of
                  // {le32 hash[2]; bytes[149]; sha256[32]}), symlink_disk
 // DirOps::ioctl_user(cmd, arg, ctx) -> FsFuture<u64>: guarded user access for
@@ -4343,14 +4348,33 @@ one nothing else uses (its key and plaintext page cache go). Inodes still in
 use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,
 the key stays `INCOMPLETELY_REMOVED` (no new inode unlocks with it, any user
 may retry, a re-add makes it present again) and leaves the keyring when the
-last such `InodeKey` drops. LINUX-GAP: no hardware-wrapped keys, no `key_id`
-from process keyrings, no legacy `fscrypt:` session-keyring keys.
+last such `InodeKey` drops.
+
+On a filesystem mounted `-o inlinecrypt` (`Keyring::set_inline_crypt`) a
+regular file's contents key is a blk-crypto key (block §3.9) with
+`fscrypt_get_dun_bytes`' DUN size and the inode's data unit size; the
+filesystem submits each block with `inline_crypt(lblk)` and the device's
+inline engine or the blk-crypto fallback en/decrypts it, writing the same
+ciphertext as the software path. Per-mode keys are cached per implementation.
+`FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` (identifier key specs only, 16..=128 bytes)
+asks the device to derive the 32-byte software secret
+(`blk_crypto::derive_sw_secret`; `EOPNOTSUPP` without `-o inlinecrypt` or
+wrapped-key support); HKDF is keyed with it and the identifier taken with
+context 8. A wrapped key unlocks only IV_INO_LBLK_64 / _32 policies (`EINVAL`):
+regular files use the wrapped key itself as their `HwWrapped` blk-crypto key
+(`EINVAL` without `-o inlinecrypt`, `EOPNOTSUPP` without device support), and
+names keys derived from the software secret. Without `-o inlinecrypt` contents
+are encrypted through the crypto API, where Linux 7.3 uses
+blk-crypto-fallback; the bytes are the same. LINUX-GAP: no `key_id` from
+process keyrings, no legacy `fscrypt:` session-keyring keys.
 
 ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
 with their context in xattr index 9 name `c`, per-block contents encryption
 in the page cache's read and write paths, ciphertext directory entries
 (linear and htree, hashed over the ciphertext), encrypted symlinks,
-`test_dummy_encryption[=v1|v2]`, and the password salt at superblock offset
+`test_dummy_encryption[=v1|v2]`, `inlinecrypt` (contents through
+`Ext2Volume::read_crypt_block` / `write_crypt_block`, one block per
+blk-crypto request), and the password salt at superblock offset
 0x258. Without the key a directory lists and resolves no-key names, removal by
 no-key name works, and create / link / rename / open of a regular file are
 `ENOKEY`; linking or renaming an inode into a directory of another policy is

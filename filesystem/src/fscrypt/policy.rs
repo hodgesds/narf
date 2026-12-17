@@ -204,7 +204,7 @@ pub struct FsParams {
 }
 
 /// `fls64(x)`: one plus the index of the highest set bit, 0 for 0.
-fn fls64(x: u64) -> u32 {
+pub(crate) fn fls64(x: u64) -> u32 {
     64 - x.leading_zeros()
 }
 

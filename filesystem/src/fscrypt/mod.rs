@@ -39,11 +39,19 @@
 //! them; a mode whose algorithm is not registered cannot be unlocked
 //! (`EOPNOTSUPP`), as on a Linux kernel built without it.
 //!
-//! LINUX-GAP: no hardware-wrapped keys (`FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED`
-//! is `EOPNOTSUPP`), no `key_id` from the process keyrings (`ENOKEY`), no
+//! A filesystem mounted `-o inlinecrypt` ([`Keyring::set_inline_crypt`])
+//! has regular files' contents en/decrypted by the block layer
+//! (`narf_block::blk_crypto`): the device's inline engine, or the
+//! blk-crypto fallback. Hardware-wrapped master keys
+//! (`FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED`) need that and a device whose
+//! profile takes wrapped keys; see [`inode`] for how they are used.
+//!
+//! LINUX-GAP: no `key_id` from the process keyrings (`ENOKEY`), no
 //! legacy per-session `"fscrypt:<descriptor>"` keyring keys for v1
 //! policies: v1 keys are added with `FS_IOC_ADD_ENCRYPTION_KEY`, as
-//! fscrypt.rst recommends.
+//! fscrypt.rst recommends. Without `-o inlinecrypt` a block filesystem's
+//! contents are encrypted through the crypto API here, where Linux 7.3
+//! uses blk-crypto-fallback; the ciphertext is the same.
 
 pub mod fname;
 pub mod inode;
@@ -56,7 +64,7 @@ pub mod policy;
 mod tests;
 
 pub use inode::{InodeKey, InodeKind, Setup};
-pub use keyring::{KeySpec, Keyring, MasterKey};
+pub use keyring::{InlineCryptDev, KeySpec, Keyring, MasterKey};
 pub use policy::{Context, FsParams, Policy};
 
 /// `FS_ENCRYPT_FL` / `EXT4_ENCRYPT_FL` in `FS_IOC_GETFLAGS` / `statx`.

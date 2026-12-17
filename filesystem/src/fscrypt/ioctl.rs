@@ -279,12 +279,11 @@ fn add_key(inode: &dyn FscryptInode, arg: u64, cx: &dyn IoctlContext) -> Result<
     if matches!(spec, KeySpec::Descriptor(_)) && !cx.capable(CAP_SYS_ADMIN) {
         return Err(FsError::PermissionDenied);
     }
-    if flags != 0 {
-        if flags & !ADD_KEY_FLAG_HW_WRAPPED != 0 || matches!(spec, KeySpec::Descriptor(_)) {
-            return Err(FsError::InvalidData);
-        }
-        // Hardware-wrapped keys need inline encryption hardware.
-        return Err(FsError::OperationNotSupported);
+    let hw_wrapped = flags != 0;
+    if hw_wrapped
+        && (flags & !ADD_KEY_FLAG_HW_WRAPPED != 0 || matches!(spec, KeySpec::Descriptor(_)))
+    {
+        return Err(FsError::InvalidData);
     }
     if key_id != 0 {
         if raw_size != 0 {
@@ -294,13 +293,26 @@ fn add_key(inode: &dyn FscryptInode, arg: u64, cx: &dyn IoctlContext) -> Result<
         // keyrings; a key named by ID is never found.
         return Err(FsError::NoKey);
     }
-    if !(keyring::MIN_KEY_SIZE..=keyring::MAX_KEY_SIZE).contains(&raw_size) {
+    // `fscrypt_valid_key_size`.
+    let max = if hw_wrapped {
+        keyring::MAX_HW_WRAPPED_KEY_SIZE
+    } else {
+        keyring::MAX_KEY_SIZE
+    };
+    if !(keyring::MIN_KEY_SIZE..=max).contains(&raw_size) {
         return Err(FsError::InvalidData);
     }
     let mut raw = zeroize::Zeroizing::new(alloc::vec![0u8; raw_size]);
     cx.read(arg + ADD_KEY_ARG_SIZE as u64, &mut raw)?;
     let uid = cx.fsuid().unwrap_or(u32::MAX);
-    let spec = inode.keyring().add(spec, &raw, uid)?;
+    let spec = if hw_wrapped {
+        // The inline encryption hardware derives the KDF key
+        // (`EOPNOTSUPP` unless mounted `-o inlinecrypt` on a device that
+        // takes wrapped keys).
+        inode.keyring().add_hw_wrapped(&raw, uid)?
+    } else {
+        inode.keyring().add(spec, &raw, uid)?
+    };
     if let KeySpec::Identifier(id) = spec {
         cx.write(arg + 8, &id)?;
     }
