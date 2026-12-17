@@ -55,6 +55,8 @@ mod swap_vm;
 mod vma_flags;
 #[path = "vma_flags_tests.rs"]
 mod vma_flags_tests;
+#[path = "vma_merge_tests.rs"]
+mod vma_merge_tests;
 use crate::region_backing::{PageMarks, RegionBacking};
 pub use device_revoke::{
     install_refault_wait, is_revoked as is_device_frame_revoked, revoke_device_frames,
@@ -2474,151 +2476,163 @@ impl RegionTable {
             .retain(|&vaddr, _| vaddr < base || vaddr >= end);
     }
 
+    /// Whether two VMAs, `left` ending where `right` starts, may become one
+    /// as far as their flags go (`is_mergeable_vma`). Both have to be
+    /// ordinary private anonymous memory (`ANON_MERGEABLE`, none of the
+    /// `VM_SPECIAL`-like kinds), and their flags equal but for the sticky
+    /// ones Linux ignores (`VMA_STICKY_FLAGS`): `COW`, and `SOFT_CLEAN`, the
+    /// inverse of `VM_SOFTDIRTY`. Protection, lock state, pkey, memory type
+    /// and every madvise flag are compared. A file mapping never merges here,
+    /// so there is no file or offset to compare; NARF has no `anon_vma`,
+    /// userfaultfd context or anonymous VMA name, and the range policy is the
+    /// caller's to compare (`mergeable`, [`install_vma_merge_hook`]).
     #[inline]
-    fn anonymous_merge_compatible(first: RegionPerms, second: RegionPerms) -> bool {
+    fn merge_compatible(left: RegionPerms, right: RegionPerms) -> bool {
         let special = RegionPerms::SHARED.0
             | RegionPerms::FILE_DEMAND.0
             | RegionPerms::BRK_HEAP.0
             | RegionPerms::LOCK_EXEMPT.0
             | RegionPerms::STACK_GUARD.0
-            | RegionPerms::STACK_SEGMENT.0;
-        // Linux VM_IGNORE_MERGE has VM_SOFTDIRTY too.
-        let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
-        first.contains(RegionPerms::ANON_MERGEABLE)
-            && second.contains(RegionPerms::ANON_MERGEABLE)
-            && first.0 & special == 0
-            && second.0 & special == 0
-            && first.0 & !ignored == second.0 & !ignored
+            | RegionPerms::STACK_SEGMENT.0
+            | RegionPerms::SYSV_SHM.0
+            | RegionPerms::SHMEM.0
+            | RegionPerms::EXTERNAL_REFS.0
+            | RegionPerms::PFN_MKWRITE.0;
+        let sticky = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
+        left.contains(RegionPerms::ANON_MERGEABLE)
+            && (left.0 | right.0) & special == 0
+            && (left.0 ^ right.0) & !sticky == 0
     }
 
-    /// Best-effort metadata coalescing around a freshly inserted private
-    /// anonymous VMA. No mapping fails merely because growing the destination
-    /// backing vector cannot reserve memory; in that case the adjacent VMAs
-    /// remain separate and semantically equivalent.
-    /// `mergeable(boundary)` may refuse a merge at either boundary for what the
-    /// layers above keep ([`install_vma_merge_hook`]).
-    fn coalesce_anonymous_around(&mut self, base: u64, mergeable: &dyn Fn(u64) -> bool) {
-        let Some(current) = self.get(base) else {
-            return;
-        };
-        let current_end = current.base.as_u64().saturating_add(current.len);
-        let current_perms = current.perms;
-        if !current_perms.contains(RegionPerms::ANON_MERGEABLE) {
-            return;
-        }
-
-        let predecessor_base = self
+    /// `vma_merge_existing_range` at `boundary`: the VMA starting there joins
+    /// the one ending there, if [`Self::merge_compatible`] and
+    /// `mergeable(boundary)` allow it. The left VMA keeps its base, so its
+    /// pages keep their offsets; the right one's backing, reserved slots and
+    /// per-page marks move to the offsets after them. The merged VMA has the
+    /// sticky flags of both (`COW` if either has it, `SOFT_CLEAN` only if
+    /// both have it, as `VM_SOFTDIRTY` is OR-ed), and claims in flight on
+    /// either retry ([`Self::invalidate_mapping`]). `false`, with nothing
+    /// changed, when they may not merge or the backing cannot grow. Costs
+    /// the right VMA's allocated backing slots.
+    fn try_merge_at(&mut self, boundary: u64, mergeable: &dyn Fn(u64) -> bool) -> bool {
+        let Some((left_base, left_pages, left_perms)) = self
             .by_base
-            .predecessor(base)
-            .filter(|(_, entry)| {
-                entry.region.base.as_u64().saturating_add(entry.region.len) == base
-                    && Self::anonymous_merge_compatible(entry.region.perms, current_perms)
-                    && mergeable(base)
+            .predecessor(boundary)
+            .and_then(|(base, entry)| {
+                let left = &entry.region;
+                (base.saturating_add(left.len) == boundary).then_some((
+                    base,
+                    (left.len >> 12) as usize,
+                    left.perms,
+                ))
             })
-            .map(|(predecessor_base, _)| predecessor_base);
-        let successor_base = self.get(current_end).and_then(|successor| {
-            (Self::anonymous_merge_compatible(current_perms, successor.perms)
-                && mergeable(current_end))
-            .then_some(current_end)
-        });
-        if predecessor_base.is_none() && successor_base.is_none() {
-            return;
-        }
-
-        // Preserve the existing merge policy: only neighbours whose logical
-        // prefixes cover the full VMA are eligible. This does not imply every
-        // page is resident; zero-filled logical prefixes remain mergeable.
-        // Backing allocation and copying below depend only on stored blocks.
-        let sparse = |region: &Region| region.phys.len() != (region.len >> 12) as usize;
-        if sparse(current)
-            || predecessor_base
-                .and_then(|predecessor_base| self.get(predecessor_base))
-                .is_some_and(sparse)
-            || successor_base
-                .and_then(|successor_base| self.get(successor_base))
-                .is_some_and(sparse)
-        {
-            return;
-        }
-
-        // Appended blocks may straddle a destination block boundary. Reserve
-        // twice the sources' allocated slots before removing either VMA; gaps
-        // and fully lazy prefixes consume no metadata capacity.
-        let page_count = |len: u64| (len >> 12) as usize;
-        let destination_base = predecessor_base.unwrap_or(base);
-        let current_slots = if predecessor_base.is_some() {
-            current.phys.allocated_slots()
-        } else {
-            0
+        else {
+            return false;
         };
-        let successor_slots = successor_base
-            .and_then(|key| self.get(key))
-            .map_or(0, |r| r.phys.allocated_slots());
-        let Some(additional_entries) = current_slots
-            .checked_add(successor_slots)
-            .and_then(|slots| slots.checked_mul(2))
+        if !self
+            .get(boundary)
+            .is_some_and(|right| Self::merge_compatible(left_perms, right.perms))
+            || !mergeable(boundary)
+        {
+            return false;
+        }
+        // Grow the left backing before the table changes, so that a failed
+        // allocation leaves both VMAs as they were.
+        let right_phys = core::mem::take(
+            &mut self
+                .by_base
+                .get_mut(boundary)
+                .expect("merge source disappeared")
+                .region
+                .phys,
+        );
+        let grown = self
+            .by_base
+            .get_mut(left_base)
+            .expect("merge destination disappeared")
+            .region
+            .phys
+            .try_append_at(left_pages, &right_phys);
+        if grown.is_err() {
+            self.by_base
+                .get_mut(boundary)
+                .expect("merge source disappeared")
+                .region
+                .phys = right_phys;
+            return false;
+        }
+        // Nothing a counter sees changes: the right VMA's length and resident
+        // pages are the left one's now, under flags that count the same.
+        // Its claims in flight are cancelled with the left one's below.
+        self.invalidate_region_caches();
+        let right = self
+            .by_base
+            .remove(boundary)
+            .expect("merge source disappeared")
+            .region;
+        let left = self
+            .get_mut(left_base)
+            .expect("merge destination disappeared");
+        left.len = left.len.saturating_add(right.len);
+        left.perms.0 |= right.perms.0 & RegionPerms::COW.0;
+        left.perms.0 &= right.perms.0 | !RegionPerms::SOFT_CLEAN.0;
+        self.invalidate_mapping(left_base);
+        true
+    }
+
+    /// [`Self::try_merge_at`] at every VMA boundary in `[lo, hi]`, both ends
+    /// included: after a change of flags over `[lo, hi)`, the VMAs there merge
+    /// with each other and with their outer neighbours wherever they may, as
+    /// `vma_modify` merges each VMA it changes with `prev` and `next`. A VMA
+    /// whose flags did not change has equal ones to the VMAs Linux would have
+    /// merged it with, so merging at its boundaries too only finds what Linux
+    /// keeps merged already.
+    fn merge_range(&mut self, lo: u64, hi: u64, mergeable: &dyn Fn(u64) -> bool) {
+        let mut at = lo;
+        while let Some((base, end)) = self
+            .by_base
+            .successor_or_equal(at)
+            .map(|(base, entry)| (base, base.saturating_add(entry.region.len)))
+        {
+            if base > hi || end <= base {
+                break;
+            }
+            // Merged or not, the next boundary is where this VMA ends.
+            self.try_merge_at(base, mergeable);
+            at = end;
+        }
+    }
+
+    /// Coalesce a freshly inserted private anonymous VMA with its neighbours
+    /// (`vma_merge_new_range`). No mapping fails because the merge cannot
+    /// allocate; the VMAs then stay apart, with the same meaning.
+    /// `mergeable(boundary)` may refuse a merge at either boundary for what
+    /// the layers above keep ([`install_vma_merge_hook`]).
+    ///
+    /// LINUX-GAP: at `mmap` only VMAs whose backing covers every page merge.
+    /// Splitting a VMA copies its allocated backing slots (Linux splits in
+    /// O(log n)), so merging sparse neighbours here would make every partial
+    /// `munmap` of a run of adjacent lazy mappings cost the whole run's
+    /// resident pages (971a908f1). Flag changes merge sparse VMAs
+    /// ([`Self::merge_range`]).
+    fn coalesce_anonymous_around(&mut self, base: u64, mergeable: &dyn Fn(u64) -> bool) {
+        let dense = |region: &Region| region.phys.len() == (region.len >> 12) as usize;
+        let Some(end) = self
+            .get(base)
+            .filter(|&current| dense(current))
+            .map(|current| base.saturating_add(current.len))
         else {
             return;
         };
         if self
-            .get_mut(destination_base)
-            .expect("anonymous merge destination disappeared")
-            .phys
-            .try_reserve(additional_entries)
-            .is_err()
+            .predecessor(base)
+            .is_some_and(|left| left.base.as_u64().saturating_add(left.len) == base && dense(left))
         {
-            return;
+            self.try_merge_at(base, mergeable);
         }
-
-        let mut current = predecessor_base.map(|_| {
-            self.remove(base)
-                .expect("fresh anonymous merge source disappeared")
-        });
-        let mut successor = successor_base.map(|successor_base| {
-            self.remove(successor_base)
-                .expect("anonymous merge successor disappeared")
-        });
-        // The sources' contributions were subtracted when `remove` detached
-        // them; absorbing transfers their length and backing into the
-        // (in-table) destination, so re-add them here. The merge-compatibility
-        // gate guarantees identical accountable perms (COW aside, which does
-        // not affect any counter).
-        if let Some(source) = current.as_ref() {
-            self.acct.add_region(source);
+        if self.get(end).is_some_and(dense) {
+            self.try_merge_at(end, mergeable);
         }
-        if let Some(source) = successor.as_ref() {
-            self.acct.add_region(source);
-        }
-        let destination = self
-            .get_mut(destination_base)
-            .expect("anonymous merge destination disappeared after source removal");
-        let absorb = |destination: &mut Region, source: &mut Region| {
-            debug_assert_eq!(
-                destination.base.as_u64().saturating_add(destination.len),
-                source.base.as_u64()
-            );
-            if !source.phys.is_empty() {
-                // Zero-pad a short destination prefix to its page count so
-                // the appended source entries keep their virtual offsets.
-                // The reservation above covers this growth, so neither the
-                // resize nor the append can allocate here.
-                let destination_pages = page_count(destination.len);
-                if destination.phys.len() < destination_pages {
-                    destination.phys.resize(destination_pages, PhysAddr::new(0));
-                }
-                destination.phys.append(&mut source.phys);
-            }
-            destination.len = destination.len.saturating_add(source.len);
-            destination.perms.0 |= source.perms.0 & RegionPerms::COW.0;
-            destination.perms.0 &= source.perms.0 | !RegionPerms::SOFT_CLEAN.0;
-        };
-        if let Some(source) = current.as_mut() {
-            absorb(destination, source);
-        }
-        if let Some(source) = successor.as_mut() {
-            absorb(destination, source);
-        }
-        self.invalidate_mapping(destination_base);
     }
 
     /// Every mapping there is now counts as unwritten.
@@ -13509,13 +13523,17 @@ impl AddressSpace {
     /// Split every base-page region intersecting `[lo, hi)` and set or clear
     /// `flag` on only the middle fragments.  Physical backing is moved into
     /// the new vectors rather than cloned, so ownership/refcounts are
-    /// unchanged even for SHARED and COW mappings.
+    /// unchanged even for SHARED and COW mappings. Then the VMAs of the range
+    /// merge with each other and their neighbours where `mergeable` lets
+    /// them ([`RegionTable::merge_range`]), as `vma_modify_flags` does for
+    /// `mlock_fixup` and `madvise_update_vma`.
     fn set_region_flag_range(
         regions: &mut RegionTable,
         lo: u64,
         hi: u64,
         flag: RegionPerms,
         set: bool,
+        mergeable: &dyn Fn(u64) -> bool,
     ) -> Result<(), AddressSpaceError> {
         // Only a VMA crossing `lo` or `hi` needs new backing metadata; every
         // fully-covered VMA can change this internal bit in place. Prepare the
@@ -13616,6 +13634,7 @@ impl AddressSpace {
             .locked_bytes
             .saturating_add(locked_add)
             .saturating_sub(locked_sub);
+        regions.merge_range(lo, hi, mergeable);
         Ok(())
     }
 
@@ -13727,6 +13746,11 @@ impl AddressSpace {
                     .locked_bytes
                     .saturating_add(locked_add)
                     .saturating_sub(locked_sub);
+                // `apply_mlockall_flags` runs `mlock_fixup` on every VMA, which
+                // merges the ones it leaves equal.
+                regions.merge_range(0, u64::MAX, &|boundary| {
+                    vma_merge_allowed(self.identity(), boundary)
+                });
             }
             drop(regions);
             drop(huge);
@@ -13752,6 +13776,11 @@ impl AddressSpace {
         // Every LOCKED bit is now clear, so locked_vm is exactly zero
         // (guard/exempt regions never carry accountable lock bytes).
         regions.acct.locked_bytes = 0;
+        // `munlockall` is `apply_mlockall_flags(0)`: the VMAs it unlocks
+        // merge where they now may.
+        regions.merge_range(0, u64::MAX, &|boundary| {
+            vma_merge_allowed(self.identity(), boundary)
+        });
         Ok(())
     }
 
@@ -13896,8 +13925,22 @@ impl AddressSpace {
             // not roll it back when population later fails. Publishing the
             // flag in this coverage-validation transaction also avoids a
             // reclaim window between validation and the first allocation.
-            Self::set_region_flag_range(&mut g, lo, covered_hi, RegionPerms::LOCKED, true)?;
-            Self::set_region_flag_range(&mut g, lo, covered_hi, RegionPerms::LOCK_ONFAULT, false)?;
+            Self::set_region_flag_range(
+                &mut g,
+                lo,
+                covered_hi,
+                RegionPerms::LOCKED,
+                true,
+                &|boundary| vma_merge_allowed(self.identity(), boundary),
+            )?;
+            Self::set_region_flag_range(
+                &mut g,
+                lo,
+                covered_hi,
+                RegionPerms::LOCK_ONFAULT,
+                false,
+                &|boundary| vma_merge_allowed(self.identity(), boundary),
+            )?;
             if covered_hi < hi {
                 return Err(AddressSpaceError::Unmapped);
             }
@@ -14020,13 +14063,21 @@ impl AddressSpace {
             }
         }
         let covered_hi = Self::mappings_covered_prefix_end(&huge, &regions, lo, hi);
-        Self::set_region_flag_range(&mut regions, lo, covered_hi, RegionPerms::LOCKED, true)?;
+        Self::set_region_flag_range(
+            &mut regions,
+            lo,
+            covered_hi,
+            RegionPerms::LOCKED,
+            true,
+            &|boundary| vma_merge_allowed(self.identity(), boundary),
+        )?;
         Self::set_region_flag_range(
             &mut regions,
             lo,
             covered_hi,
             RegionPerms::LOCK_ONFAULT,
             true,
+            &|boundary| vma_merge_allowed(self.identity(), boundary),
         )?;
         if covered_hi < hi {
             return Err(AddressSpaceError::Unmapped);
@@ -14046,8 +14097,22 @@ impl AddressSpace {
         let huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
         let covered_hi = Self::mappings_covered_prefix_end(&huge, &g, lo, hi);
-        Self::set_region_flag_range(&mut g, lo, covered_hi, RegionPerms::LOCK_ONFAULT, false)?;
-        Self::set_region_flag_range(&mut g, lo, covered_hi, RegionPerms::LOCKED, false)?;
+        Self::set_region_flag_range(
+            &mut g,
+            lo,
+            covered_hi,
+            RegionPerms::LOCK_ONFAULT,
+            false,
+            &|boundary| vma_merge_allowed(self.identity(), boundary),
+        )?;
+        Self::set_region_flag_range(
+            &mut g,
+            lo,
+            covered_hi,
+            RegionPerms::LOCKED,
+            false,
+            &|boundary| vma_merge_allowed(self.identity(), boundary),
+        )?;
         if covered_hi < hi {
             return Err(AddressSpaceError::Unmapped);
         }
@@ -14269,6 +14334,7 @@ impl AddressSpace {
         len: u64,
         new_perms: crate::pkeys::Protection,
     ) -> Result<(), AddressSpaceError> {
+        let id = self.identity();
         let _vma_guard = self.vma_transaction.lock();
         let prot = new_perms.prot();
         // Linux requires `addr` to be page-aligned and rounds length upward.
@@ -14300,6 +14366,9 @@ impl AddressSpace {
         if Self::mappings_covered_prefix_end(&huge, &g, lo, hi) < hi {
             return Err(AddressSpaceError::Unmapped);
         }
+        // `mprotect_fixup` leaves a VMA whose flags do not change alone: no
+        // split, no leaf rewrite, no new publication generation.
+        let unchanged = |region: &Region| new_perms.of(region.perms) == region.perms;
         let mut split_count = 0usize;
         let mut additional_nodes = 0usize;
         g.for_each_overlapping(lo, hi, |region| {
@@ -14307,7 +14376,7 @@ impl AddressSpace {
             let re = rb.saturating_add(region.len);
             let split_lo = lo.max(rb);
             let split_hi = hi.min(re);
-            if rb < split_lo || split_hi < re {
+            if !unchanged(region) && (rb < split_lo || split_hi < re) {
                 split_count = split_count.saturating_add(1);
                 additional_nodes = additional_nodes
                     .saturating_add(usize::from(rb < split_lo) + usize::from(split_hi < re));
@@ -14322,7 +14391,7 @@ impl AddressSpace {
             let re = rb.saturating_add(region.len);
             let split_lo = lo.max(rb);
             let split_hi = hi.min(re);
-            if rb == split_lo && split_hi == re {
+            if unchanged(region) || (rb == split_lo && split_hi == re) {
                 continue;
             }
             prepared.push(prepare_region_split(
@@ -14451,6 +14520,8 @@ impl AddressSpace {
         // range boundary. Refresh the mapping generation and cancel deferred
         // page claims exactly as the old drain/reinsert transaction did.
         let ordinary_touched = g.overlapping(lo, hi).next().is_some();
+        // Every VMA changed below gets a publication generation from here on.
+        let first_changed_id = g.next_mapping_id;
         let mut acct_add = RegionAcct::default();
         let mut acct_sub = RegionAcct::default();
         let mut cursor = lo;
@@ -14467,6 +14538,10 @@ impl AddressSpace {
             let Some((region_base, region_end)) = next else {
                 break;
             };
+            cursor = region_end.max(cursor.saturating_add(4096));
+            if g.get(region_base).is_some_and(unchanged) {
+                continue;
+            }
             {
                 let region = g
                     .get_mut(region_base)
@@ -14476,7 +14551,6 @@ impl AddressSpace {
                 acct_add.add_flat(region.perms, region.len);
             }
             g.invalidate_mapping(region_base);
-            cursor = region_end.max(cursor.saturating_add(4096));
         }
         g.acct.exchange(&acct_add, &acct_sub);
 
@@ -14489,15 +14563,29 @@ impl AddressSpace {
             // stable while the iterator rewrites leaves in place, so no
             // proportional cloned snapshot (and no post-publication metadata
             // allocation) is needed.
+            let changed = |region: &&Region| {
+                g.mapping_id(region.base.as_u64())
+                    .is_some_and(|id| id >= first_changed_id)
+            };
             let total_pages = g
                 .overlapping(lo, hi)
+                .filter(changed)
                 .map(|region| (region.len + 0xFFF) >> 12)
                 .sum();
             // SAFETY: the regions lock pins every iterated backing slot, and
             // `self.root` is the live root accepted by this mprotect path.
             unsafe {
-                self.rewrite_perms_pages(g.overlapping(lo, hi), total_pages, &g.guard_pages, false)
+                self.rewrite_perms_pages(
+                    g.overlapping(lo, hi).filter(changed),
+                    total_pages,
+                    &g.guard_pages,
+                    false,
+                )
             };
+            // `vma_modify_flags`: the VMAs the change left merge with their
+            // neighbours, after their leaves are rewritten so that a merged
+            // neighbour's are not rewritten too.
+            g.merge_range(lo, hi, &|boundary| vma_merge_allowed(id, boundary));
         }
         drop(g);
         drop(huge);

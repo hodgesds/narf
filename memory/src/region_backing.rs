@@ -285,6 +285,12 @@ impl RegionBacking {
         })
     }
 
+    /// Make the next slot reservation fail, as an allocation failure would.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn fail_next_reserve_for_test(&mut self) {
+        self.fail_next_reserve = true;
+    }
+
     /// Logical prefix length. This is NOT the number of allocated slots.
     pub fn len(&self) -> usize {
         self.len

@@ -14,7 +14,9 @@
 
 use alloc::vec::Vec;
 
-use super::{vma_is_special, AddressSpace, AddressSpaceError, HugeRegion, RegionPerms};
+use super::{
+    vma_is_special, vma_merge_allowed, AddressSpace, AddressSpaceError, HugeRegion, RegionPerms,
+};
 use crate::VirtAddr;
 
 /// A `madvise` advice that sets or clears a flag of every VMA in its range.
@@ -171,7 +173,9 @@ impl AddressSpace {
                 return Err(AddressSpaceError::OutOfRange);
             }
             if !hugetlb {
-                Self::set_region_flag_range(&mut regions, start, end, flag, set)?;
+                Self::set_region_flag_range(&mut regions, start, end, flag, set, &|boundary| {
+                    vma_merge_allowed(self.identity(), boundary)
+                })?;
                 continue;
             }
             split_huge_region_at(&mut huge, start)?;

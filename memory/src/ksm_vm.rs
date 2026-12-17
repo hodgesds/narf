@@ -16,7 +16,10 @@
 
 use alloc::vec::Vec;
 
-use super::{user_leaf_flags, AddressSpace, AddressSpaceError, PageAccess, PageMarks, RegionPerms};
+use super::{
+    user_leaf_flags, vma_merge_allowed, AddressSpace, AddressSpaceError, PageAccess, PageMarks,
+    RegionPerms,
+};
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
 
@@ -83,7 +86,9 @@ impl AddressSpace {
             spans.push((rb.max(lo), rb.saturating_add(r.len).min(hi)));
         });
         for (b, e) in spans {
-            Self::set_region_flag_range(&mut g, b, e, RegionPerms::MERGEABLE, set)?;
+            Self::set_region_flag_range(&mut g, b, e, RegionPerms::MERGEABLE, set, &|boundary| {
+                vma_merge_allowed(self.identity(), boundary)
+            })?;
         }
         Ok(any)
     }

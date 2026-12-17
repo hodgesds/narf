@@ -914,7 +914,7 @@ impl RegionPerms {
     /// Provenance for growable user-stack fragments.
     pub const STACK_SEGMENT: RegionPerms;
     /// Provenance for ordinary private anonymous mappings eligible for
-    /// exact-adjacent metadata coalescing.
+    /// exact-adjacent VMA merging (see the merge rules in §4).
     pub const ANON_MERGEABLE: RegionPerms;
     /// Provenance for System V shared-memory VMAs whose teardown requires
     /// external attachment/nattch close accounting.
@@ -2636,15 +2636,25 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   retires the ticket and leaves frame ownership with the fault path. Logical
   prefix length is separate from storage: a distant offset cannot force dense
   metadata allocation. Ownership, split, fork, and relocation walks visit
-  allocated blocks with explicit page offsets. Exact-adjacent compatible VMAs
-  with complete logical prefixes may coalesce; shorter-prefix VMAs remain
-  separate. Merge preparation reserves by source block counts, and preserves
-  every frame's page offset without allocating the gap. Reserve failure leaves
-  the VMAs separate.
+  allocated blocks with explicit page offsets. Two exact-adjacent ordinary
+  anonymous VMAs merge when their flags are equal but for the sticky ones
+  (`is_mergeable_vma`, `VMA_STICKY_FLAGS`): COW is ORed, SOFT_CLEAN kept only
+  if both have it, and protection, lock state, pkey, memory type and every
+  madvise flag must match; the range policy is compared through the merge
+  hook. The left VMA absorbs the right one: its backing, reserved zero slots
+  and per-page marks move to their offsets after the left one's pages, at the
+  cost of the right one's allocated slots; an allocation failure leaves both
+  VMAs as they were. mprotect (which leaves a VMA whose flags do not change
+  unsplit and its leaves untouched), mlock, mlock2, munlock, mlockall,
+  munlockall, madvise flag changes, KSM's MADV_(UN)MERGEABLE, mbind and
+  set_mempolicy_home_node merge at every boundary of their range, sparse VMAs
+  included. At mmap only VMAs whose logical prefix covers every page coalesce
+  (LINUX-GAP: a split copies the allocated slots of its pieces, so merging
+  runs of lazy mappings would make each partial munmap cost the run).
   File, shared, heap, stack, guard, and special mappings never carry ordinary
-  anonymous provenance. A region-wide COW marker is ignored only for
-  compatibility and ORed into a complete-logical-prefix merge; virtual addresses, PTEs,
-  backing order, per-page COW refcounts, and lock accounting are unchanged.
+  anonymous provenance and never merge. Virtual addresses, PTEs, backing
+  order, per-page COW refcounts, and lock accounting are unchanged by a
+  merge.
   Fixed replacement completes external-owner retirement in the same
   transaction and exposes no receipt invalidated by coalescing. If merge
   metadata cannot be reserved, publication remains successful as a separate
