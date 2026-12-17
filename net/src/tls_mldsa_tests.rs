@@ -317,7 +317,7 @@ fn tls_mldsa_generated_certs() -> TestResult {
         );
         kt_assert!(verify_cert_signature(&cert, &cert));
         kt_assert_eq!(
-            pinned(der).verify_chain(&[cert.clone()], Some(HOST), NOW),
+            pinned(der).verify_chain(core::slice::from_ref(&cert), Some(HOST), NOW),
             Ok(())
         );
         // Not pinned: no trust anchor.
