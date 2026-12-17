@@ -1449,6 +1449,25 @@ impl BlockDeviceSync for PolicyGuard {
     /// a trim deallocates media contents, so a read-only guard must
     /// not offer it — the queued path already refuses `BlockOp::Trim`
     /// via `op_writes`, and the sync path must match.
+    fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
+        self.inner.crypto_profile()
+    }
+    /// An inline-encrypted write is refused like any write when the
+    /// policy denies writes; reads pass.
+    fn inline_crypt_io(
+        &self,
+        write: bool,
+        lba: u64,
+        n_blocks: u16,
+        data: &mut [u8],
+        crypt: &crate::blk_crypto::InlineCrypt,
+    ) -> Result<(), BlockIoError> {
+        if write && !self.permits_write() {
+            return self.refuse(lba, n_blocks);
+        }
+        self.inner
+            .inline_crypt_io(write, lba, n_blocks, data, crypt)
+    }
     fn supports_trim(&self) -> bool {
         self.inner.supports_trim() && self.permits_write()
     }

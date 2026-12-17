@@ -9,13 +9,18 @@
 // - include/uapi/linux/fscrypt.h (GPL-2.0 WITH Linux-syscall-note)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/uapi/linux/fscrypt.h
 //   Original authors: the Linux fscrypt developers (the header names none)
+// - fs/crypto/block.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/fs/crypto/block.c
+//   Original authors: Google LLC
 // - fs/crypto/fscrypt_private.h (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/fs/crypto/fscrypt_private.h
 //   Original authors: Michael Halcrow, Ildar Muslukhov, Uday Savagaonkar; Google, Inc.
 // Related Linux source (v7.3-rc4): Documentation/filesystems/fscrypt.rst.
 // Modified for NARF, 2026-12-15. The key specifier layout, the per-user claims, the two-step
 // removal and the key status values follow those files; the keyring is
-// a per-superblock table here, not a Linux keyring.
+// a per-superblock table here, not a Linux keyring. Hardware-wrapped keys
+// (software-secret KDF, separate identifier context) and the inline-crypt
+// prepared keys follow keyring.c and block.c. Attribution updated 2026-12-16.
 // Linux kernel credits: see LICENSES.md.
 
 //! The per-superblock master-key keyring (fscrypt.rst "Adding keys",
@@ -29,15 +34,28 @@
 //!
 //! Removing the key wipes the secret and every key derived from it held
 //! here, then asks the filesystem to lock the inodes that were unlocked
-//! with it. Inodes the filesystem reports as still in use keep the key
-//! object in the keyring, secret-less, as "incompletely removed" until a
-//! later removal locks them too.
+//! with it. Every unlocked inode holds an *active reference* on its master
+//! key (Linux `mk_active_refs`, one per `fscrypt_inode_info`); while one
+//! is left after the filesystem evicted what it could, the key object
+//! stays in the keyring, secret-less, as "incompletely removed"
+//! (`FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`). The busy inodes keep
+//! their keys and work on; a later removal retries locking them, and the
+//! key leaves the keyring by itself once the last of them goes
+//! (`fscrypt_put_master_key_activeref`).
+//!
+//! A hardware-wrapped master key (`FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED`) is
+//! kept as the wrapped blob; its HKDF state comes from the software secret
+//! the inline encryption hardware derives from it
+//! (`blk_crypto_derive_sw_secret`), which needs a `-o inlinecrypt` mount
+//! ([`Keyring::set_inline_crypt`]) on a device whose profile supports
+//! wrapped keys.
 //!
 //! All secrets are `Zeroizing`: dropping the last reference wipes them.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_block::blk_crypto::{self, BlkCryptoError, CryptoProfile, SW_SECRET_SIZE};
 use narf_crypto::api::SkcipherTfm;
 use narf_lib::sync::IrqSafeSpinLock;
 use zeroize::Zeroizing;
@@ -56,6 +74,8 @@ pub const KEY_SPEC_SIZE: usize = 40;
 pub const MIN_KEY_SIZE: usize = 16;
 /// `FSCRYPT_MAX_RAW_KEY_SIZE`.
 pub const MAX_KEY_SIZE: usize = 64;
+/// `FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE`.
+pub const MAX_HW_WRAPPED_KEY_SIZE: usize = blk_crypto::MAX_HW_WRAPPED_KEY_SIZE;
 
 /// `FSCRYPT_KEY_STATUS_*`.
 pub mod status {
@@ -116,8 +136,111 @@ impl KeySpec {
 
 /// A present master key's secret, with its HKDF state for v2 keys.
 pub struct Secret {
+    /// The key, or for a hardware-wrapped key the ephemerally-wrapped blob.
     pub raw: Zeroizing<Vec<u8>>,
+    /// The KDF: from `raw`, or from the hardware-derived software secret.
     pub hkdf: Option<Hkdf>,
+    /// `is_hw_wrapped`.
+    pub hw_wrapped: bool,
+}
+
+/// A blk-crypto failure as the fscrypt caller sees it.
+pub(crate) fn blk_err(e: BlkCryptoError) -> FsError {
+    match e {
+        BlkCryptoError::InvalidArgument => FsError::InvalidData,
+        BlkCryptoError::NotSupported | BlkCryptoError::NoPackage => FsError::OperationNotSupported,
+        BlkCryptoError::Busy => FsError::Busy,
+        BlkCryptoError::Overflow => FsError::Overflow,
+        BlkCryptoError::Fault => FsError::BadAddress,
+        BlkCryptoError::BadMessage => FsError::BadChecksum,
+        BlkCryptoError::Io => FsError::Io(narf_block::BlockError::IOError),
+    }
+}
+
+/// A key prepared for one encryption implementation
+/// (`struct fscrypt_prepared_key`): a crypto-API transform, or a
+/// blk-crypto key for inline encryption.
+#[derive(Clone)]
+pub enum PreparedKey {
+    Tfm(Arc<SkcipherTfm>),
+    Inline(Arc<InlineKey>),
+}
+
+impl core::fmt::Debug for PreparedKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Tfm(_) => f.write_str("PreparedKey::Tfm"),
+            Self::Inline(k) => f.debug_tuple("PreparedKey::Inline").field(k).finish(),
+        }
+    }
+}
+
+impl PreparedKey {
+    fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline(_))
+    }
+}
+
+/// A blk-crypto key in use on the filesystem's device
+/// (`fscrypt_prepare_inline_crypt_key`), evicted from it when the last
+/// user drops it (`fscrypt_destroy_inline_crypt_key`).
+pub struct InlineKey {
+    pub key: Arc<blk_crypto::BlkCryptoKey>,
+    profile: Option<Arc<CryptoProfile>>,
+}
+
+impl core::fmt::Debug for InlineKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InlineKey")
+            .field("key", &self.key)
+            .field("native", &self.profile.is_some())
+            .finish()
+    }
+}
+
+impl InlineKey {
+    /// `blk_crypto_init_key` + `blk_crypto_start_using_key` on the device.
+    pub(crate) fn new(
+        bytes: &[u8],
+        key_type: blk_crypto::KeyType,
+        mode: blk_crypto::CryptoMode,
+        dun_bytes: u32,
+        data_unit_size: u32,
+        dev: &InlineCryptDev,
+    ) -> Result<Self, FsError> {
+        let key = blk_crypto::BlkCryptoKey::new(
+            bytes,
+            key_type,
+            mode,
+            dun_bytes,
+            data_unit_size,
+            blk_crypto::CFG_ALLOW_HW,
+        )
+        .map_err(blk_err)?;
+        blk_crypto::start_using_key(dev.profile.as_deref(), &key).map_err(blk_err)?;
+        Ok(Self {
+            key: Arc::new(key),
+            profile: dev.profile.clone(),
+        })
+    }
+}
+
+impl Drop for InlineKey {
+    fn drop(&mut self) {
+        // A key still in a keyslot is unlinked even when busy; nothing
+        // more can be done for it here.
+        let _ = blk_crypto::evict_key(self.profile.as_deref(), &self.key);
+    }
+}
+
+/// `SB_INLINECRYPT` (`-o inlinecrypt`): the filesystem's file contents go
+/// through blk-crypto on its block device, natively when the device's
+/// inline encryption profile supports the configuration, else through
+/// the blk-crypto fallback.
+#[derive(Clone, Debug, Default)]
+pub struct InlineCryptDev {
+    /// The device's profile; `None` when it has no inline encryption.
+    pub profile: Option<Arc<CryptoProfile>>,
 }
 
 impl core::fmt::Debug for Secret {
@@ -130,12 +253,22 @@ impl core::fmt::Debug for Secret {
 
 /// A key derived from a master key and shared by every inode of a policy
 /// that has no per-file keys (DIRECT_KEY, IV_INO_LBLK_*): cached by
-/// `(HKDF context, mode, data-unit bits)` (`struct fscrypt_mode_key`).
+/// `(HKDF context, mode, data-unit bits, inline)` (`struct
+/// fscrypt_mode_key`).
 struct ModeKey {
     context: u8,
     mode: u8,
     du_bits: u8,
-    tfm: Arc<SkcipherTfm>,
+    key: PreparedKey,
+}
+
+impl ModeKey {
+    fn is(&self, context: u8, mode: u8, du_bits: u8, inline: bool) -> bool {
+        self.context == context
+            && self.mode == mode
+            && self.du_bits == du_bits
+            && self.key.is_inline() == inline
+    }
 }
 
 #[derive(Default)]
@@ -146,6 +279,17 @@ struct MkState {
     users: Vec<u32>,
     mode_keys: Vec<ModeKey>,
     ino_hash_key: Option<SipKey>,
+    /// Unlocked inodes using this key (`mk_active_refs` less the one the
+    /// key's presence holds): one per live [`super::InodeKey`].
+    active: usize,
+}
+
+impl MkState {
+    /// Still in the keyring: present, or removed with inodes left
+    /// (`mk_active_refs > 0`).
+    fn live(&self) -> bool {
+        self.secret.is_some() || self.active > 0
+    }
 }
 
 /// One master key (`struct fscrypt_master_key`).
@@ -173,30 +317,63 @@ impl MasterKey {
         self.state.lock().secret.is_some()
     }
 
-    /// The cached per-mode key for `(context, mode, du_bits)`, deriving it
-    /// with `make` (outside the lock) on a miss.
+    /// Unlocked inodes still using this key.
+    pub fn active_inodes(&self) -> usize {
+        self.state.lock().active
+    }
+
+    /// Take an active reference for a newly unlocked inode; `false` once
+    /// removal has started (the inode then stays locked). Pairs with
+    /// [`Self::release_active`].
+    pub(crate) fn acquire_active(&self) -> bool {
+        let mut st = self.state.lock();
+        if st.secret.is_none() {
+            return false;
+        }
+        st.active += 1;
+        true
+    }
+
+    /// Drop an inode's active reference (`fscrypt_put_master_key_activeref`).
+    /// The last one of a removed key drops what was derived from it; the
+    /// keyring forgets the key at its next lookup.
+    pub(crate) fn release_active(&self) {
+        let mut st = self.state.lock();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 && st.secret.is_none() {
+            st.mode_keys.clear();
+            if let Some(mut k) = st.ino_hash_key.take() {
+                zeroize::Zeroize::zeroize(&mut k);
+            }
+        }
+    }
+
+    /// The cached per-mode key for `(context, mode, du_bits, inline)`,
+    /// prepared with `make` (outside the lock) on a miss; `make` must
+    /// return an inline key exactly when `inline` is set.
     pub(crate) fn mode_key(
         &self,
         context: u8,
         mode: u8,
         du_bits: u8,
-        make: impl FnOnce(&Secret) -> Result<SkcipherTfm, FsError>,
-    ) -> Result<Option<Arc<SkcipherTfm>>, FsError> {
+        inline: bool,
+        make: impl FnOnce(&Secret) -> Result<PreparedKey, FsError>,
+    ) -> Result<Option<PreparedKey>, FsError> {
         let secret = {
             let st = self.state.lock();
             if let Some(k) = st
                 .mode_keys
                 .iter()
-                .find(|k| k.context == context && k.mode == mode && k.du_bits == du_bits)
+                .find(|k| k.is(context, mode, du_bits, inline))
             {
-                return Ok(Some(k.tfm.clone()));
+                return Ok(Some(k.key.clone()));
             }
             match &st.secret {
                 Some(s) => s.clone(),
                 None => return Ok(None),
             }
         };
-        let tfm = Arc::new(make(&secret)?);
+        let key = make(&secret)?;
         let mut st = self.state.lock();
         if st.secret.is_none() {
             return Ok(None);
@@ -204,17 +381,17 @@ impl MasterKey {
         if let Some(k) = st
             .mode_keys
             .iter()
-            .find(|k| k.context == context && k.mode == mode && k.du_bits == du_bits)
+            .find(|k| k.is(context, mode, du_bits, inline))
         {
-            return Ok(Some(k.tfm.clone()));
+            return Ok(Some(k.key.clone()));
         }
         st.mode_keys.push(ModeKey {
             context,
             mode,
             du_bits,
-            tfm: tfm.clone(),
+            key: key.clone(),
         });
-        Ok(Some(tfm))
+        Ok(Some(key))
     }
 
     /// The IV_INO_LBLK_32 inode-number hash key, derived on first use.
@@ -257,9 +434,11 @@ pub struct KeyStatus {
     pub user_count: u32,
 }
 
-/// A superblock's keyring (`sb->s_master_keys`).
+/// A superblock's keyring (`sb->s_master_keys`), with the superblock's
+/// `SB_INLINECRYPT` state.
 pub struct Keyring {
     keys: IrqSafeSpinLock<Vec<Arc<MasterKey>>>,
+    inline: IrqSafeSpinLock<Option<InlineCryptDev>>,
 }
 
 impl core::fmt::Debug for Keyring {
@@ -280,12 +459,34 @@ impl Keyring {
     pub const fn new() -> Self {
         Self {
             keys: IrqSafeSpinLock::new(Vec::new()),
+            inline: IrqSafeSpinLock::new(None),
         }
     }
 
-    /// `fscrypt_find_master_key`.
+    /// Forget every removed key whose last inode went
+    /// (`fscrypt_put_master_key_activeref` unlinking it).
+    fn purge(keys: &mut Vec<Arc<MasterKey>>) {
+        keys.retain(|k| k.state.lock().live());
+    }
+
+    /// `fscrypt_find_master_key`: a present key, or one incompletely
+    /// removed.
     pub fn find(&self, spec: &KeySpec) -> Option<Arc<MasterKey>> {
-        self.keys.lock().iter().find(|k| k.spec == *spec).cloned()
+        let mut keys = self.keys.lock();
+        Self::purge(&mut keys);
+        keys.iter().find(|k| k.spec == *spec).cloned()
+    }
+
+    /// Mount with (`Some`) or without `-o inlinecrypt`. Keys prepared
+    /// afterwards follow the new state; inodes already unlocked keep theirs.
+    pub fn set_inline_crypt(&self, dev: Option<InlineCryptDev>) {
+        *self.inline.lock() = dev;
+    }
+
+    /// The superblock's `SB_INLINECRYPT` state: `Some` with the device's
+    /// profile when mounted `-o inlinecrypt`.
+    pub fn inline_crypt(&self) -> Option<InlineCryptDev> {
+        self.inline.lock().clone()
     }
 
     /// `add_master_key`: install `raw` (16..=64 bytes, checked by the
@@ -304,9 +505,39 @@ impl Keyring {
         let secret = Arc::new(Secret {
             raw: Zeroizing::new(raw.to_vec()),
             hkdf,
+            hw_wrapped: false,
         });
+        self.insert(spec, secret, uid)
+    }
+
+    /// `add_master_key` for a hardware-wrapped v2 key (16..=128 bytes,
+    /// checked by the caller): the device derives the software secret the
+    /// KDF is keyed with (`fscrypt_derive_sw_secret`, `EOPNOTSUPP` without
+    /// `-o inlinecrypt` or wrapped-key support), and the identifier comes
+    /// from its own HKDF context so it never equals a raw key's.
+    pub fn add_hw_wrapped(&self, wrapped: &[u8], uid: u32) -> Result<KeySpec, FsError> {
+        let dev = self.inline_crypt().ok_or(FsError::OperationNotSupported)?;
+        let mut sw_secret = Zeroizing::new([0u8; SW_SECRET_SIZE]);
+        blk_crypto::derive_sw_secret(dev.profile.as_deref(), wrapped, &mut sw_secret)
+            .map_err(blk_err)?;
+        let hkdf = Hkdf::new(&sw_secret[..])?;
+        let id = kdf::key_identifier_for_hw_wrapped(&hkdf)?;
+        let secret = Arc::new(Secret {
+            raw: Zeroizing::new(wrapped.to_vec()),
+            hkdf: Some(hkdf),
+            hw_wrapped: true,
+        });
+        self.insert(KeySpec::Identifier(id), secret, uid)
+    }
+
+    /// `do_add_master_key`.
+    fn insert(&self, spec: KeySpec, secret: Arc<Secret>, uid: u32) -> Result<KeySpec, FsError> {
         let mut keys = self.keys.lock();
+        Self::purge(&mut keys);
         if let Some(mk) = keys.iter().find(|k| k.spec == spec) {
+            // `add_existing_master_key`: a new claim, and an incompletely
+            // removed key becomes present again; its busy inodes keep
+            // their keys.
             let mut st = mk.state.lock();
             if matches!(spec, KeySpec::Identifier(_)) && !st.users.contains(&uid) {
                 st.users.push(uid);
@@ -344,8 +575,9 @@ impl Keyring {
     /// `all_users`, every claim) and, once no claim is left, wipe the
     /// secret and every key derived from it here. `NoKey` when the key is
     /// not in the keyring, or (not `all_users`) when `uid` has no claim on
-    /// a key others hold. The caller then locks the inodes unlocked with
-    /// the key and reports to [`Self::finish_remove`].
+    /// a key others hold. An incompletely removed key has no claims left:
+    /// any caller may retry its removal. The caller then locks the inodes
+    /// unlocked with the key and reports to [`Self::finish_remove`].
     pub fn begin_remove(
         &self,
         spec: &KeySpec,
@@ -367,29 +599,35 @@ impl Keyring {
                 return Ok(RemoveStep::OtherUsers);
             }
         }
-        // `fscrypt_initiate_key_removal`: the secret and everything derived
-        // from it go now; inodes keep only what they already hold.
+        // `fscrypt_initiate_key_removal`: the secret goes now. Inodes keep
+        // only what they already hold; the shared per-mode keys go with the
+        // last of them (`release_active`), and new inodes find no secret.
         st.secret = None;
-        st.mode_keys.clear();
-        if let Some(mut k) = st.ino_hash_key.take() {
-            zeroize::Zeroize::zeroize(&mut k);
+        if st.active == 0 {
+            st.mode_keys.clear();
+            if let Some(mut k) = st.ino_hash_key.take() {
+                zeroize::Zeroize::zeroize(&mut k);
+            }
         }
         drop(st);
         Ok(RemoveStep::Lock(mk))
     }
 
-    /// The second half: `busy` says whether some inode unlocked with `mk`
-    /// is still in use. If none is, the key leaves the keyring; otherwise
-    /// it stays as "incompletely removed". Returns `removal_status_flags`.
-    pub fn finish_remove(&self, mk: &Arc<MasterKey>, busy: bool) -> u32 {
-        if busy {
+    /// The second half, after the filesystem locked what it could of the
+    /// inodes unlocked with `mk` (`check_for_busy_inodes`): with none left
+    /// the key leaves the keyring; otherwise it stays "incompletely
+    /// removed" and `FILES_BUSY` is returned. Returns
+    /// `removal_status_flags`.
+    pub fn finish_remove(&self, mk: &Arc<MasterKey>) -> u32 {
+        let mut keys = self.keys.lock();
+        let st = mk.state.lock();
+        if st.active > 0 && st.secret.is_none() {
             return removal::FILES_BUSY;
         }
-        let mut keys = self.keys.lock();
-        // A re-add between the halves made it present again: keep it.
-        if !mk.present() {
-            keys.retain(|k| !Arc::ptr_eq(k, mk));
-        }
+        drop(st);
+        // Gone, or a re-add between the halves made it present again (it
+        // then stays).
+        Self::purge(&mut keys);
         0
     }
 
@@ -404,8 +642,14 @@ impl Keyring {
         };
         let st = mk.state.lock();
         if st.secret.is_none() {
+            // Raced with the last inode going: absent.
+            let status = if st.active > 0 {
+                status::INCOMPLETELY_REMOVED
+            } else {
+                status::ABSENT
+            };
             return KeyStatus {
-                status: status::INCOMPLETELY_REMOVED,
+                status,
                 status_flags: 0,
                 user_count: 0,
             };
@@ -434,7 +678,9 @@ impl Keyring {
 
     /// Number of keys present or incompletely removed.
     pub fn len(&self) -> usize {
-        self.keys.lock().len()
+        let mut keys = self.keys.lock();
+        Self::purge(&mut keys);
+        keys.len()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -125,10 +125,16 @@ pub trait FscryptInode: Sync {
     fn pwsalt(&self) -> FsFuture<'_, [u8; 16]> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
-    /// Lock every inode unlocked with `mk` (`try_to_lock_encrypted_files`):
-    /// drop its key and the plaintext it cached. `true` if some inode is
-    /// still in use and kept its key.
-    fn lock_files<'a>(&'a self, mk: &'a Arc<MasterKey>) -> FsFuture<'a, bool>;
+    /// `try_to_lock_encrypted_files`: lock what can be locked of the inodes
+    /// unlocked with `mk` — write the filesystem back, drop the cached
+    /// dentries pinning those inodes ([`crate::evict_inode_dentries`]) and
+    /// evict every one nothing else holds, which drops its key (and its
+    /// [`super::InodeKey`]'s active reference on `mk`) with the plaintext
+    /// it cached. An inode still in use (open, a working directory,
+    /// mapped) keeps its key and works on; the caller counts those through
+    /// `mk`'s active references (`FILES_BUSY`). An error is a writeback
+    /// failure, reported after evicting what could be.
+    fn lock_files<'a>(&'a self, mk: &'a Arc<MasterKey>) -> FsFuture<'a, ()>;
 }
 
 /// `fscrypt_get_policy`: the policy of an encrypted inode.
@@ -273,12 +279,11 @@ fn add_key(inode: &dyn FscryptInode, arg: u64, cx: &dyn IoctlContext) -> Result<
     if matches!(spec, KeySpec::Descriptor(_)) && !cx.capable(CAP_SYS_ADMIN) {
         return Err(FsError::PermissionDenied);
     }
-    if flags != 0 {
-        if flags & !ADD_KEY_FLAG_HW_WRAPPED != 0 || matches!(spec, KeySpec::Descriptor(_)) {
-            return Err(FsError::InvalidData);
-        }
-        // Hardware-wrapped keys need inline encryption hardware.
-        return Err(FsError::OperationNotSupported);
+    let hw_wrapped = flags != 0;
+    if hw_wrapped
+        && (flags & !ADD_KEY_FLAG_HW_WRAPPED != 0 || matches!(spec, KeySpec::Descriptor(_)))
+    {
+        return Err(FsError::InvalidData);
     }
     if key_id != 0 {
         if raw_size != 0 {
@@ -288,13 +293,26 @@ fn add_key(inode: &dyn FscryptInode, arg: u64, cx: &dyn IoctlContext) -> Result<
         // keyrings; a key named by ID is never found.
         return Err(FsError::NoKey);
     }
-    if !(keyring::MIN_KEY_SIZE..=keyring::MAX_KEY_SIZE).contains(&raw_size) {
+    // `fscrypt_valid_key_size`.
+    let max = if hw_wrapped {
+        keyring::MAX_HW_WRAPPED_KEY_SIZE
+    } else {
+        keyring::MAX_KEY_SIZE
+    };
+    if !(keyring::MIN_KEY_SIZE..=max).contains(&raw_size) {
         return Err(FsError::InvalidData);
     }
     let mut raw = zeroize::Zeroizing::new(alloc::vec![0u8; raw_size]);
     cx.read(arg + ADD_KEY_ARG_SIZE as u64, &mut raw)?;
     let uid = cx.fsuid().unwrap_or(u32::MAX);
-    let spec = inode.keyring().add(spec, &raw, uid)?;
+    let spec = if hw_wrapped {
+        // The inline encryption hardware derives the KDF key
+        // (`EOPNOTSUPP` unless mounted `-o inlinecrypt` on a device that
+        // takes wrapped keys).
+        inode.keyring().add_hw_wrapped(&raw, uid)?
+    } else {
+        inode.keyring().add(spec, &raw, uid)?
+    };
     if let KeySpec::Identifier(id) = spec {
         cx.write(arg + 8, &id)?;
     }
@@ -318,15 +336,19 @@ async fn remove_key(
     }
     let flags = match inode.keyring().begin_remove(&spec, cx.fsuid(), all_users)? {
         RemoveStep::OtherUsers => keyring::removal::OTHER_USERS,
-        RemoveStep::Lock(mk) => match inode.lock_files(&mk).await {
-            Ok(busy) => inode.keyring().finish_remove(&mk, busy),
-            Err(e) => {
-                // Writeback failed: the key stays, incompletely removed,
-                // for a retry to finish.
-                inode.keyring().finish_remove(&mk, true);
-                return Err(e);
-            }
-        },
+        RemoveStep::Lock(mk) => {
+            // `inodes_remain`: try to lock them; a writeback error is
+            // returned after the key's state is settled, the key staying
+            // incompletely removed while some inode still uses it.
+            let locked = if mk.active_inodes() > 0 {
+                inode.lock_files(&mk).await
+            } else {
+                Ok(())
+            };
+            let flags = inode.keyring().finish_remove(&mk);
+            locked?;
+            flags
+        }
     };
     cx.write(arg + 40, &flags.to_ne_bytes())?;
     Ok(0)

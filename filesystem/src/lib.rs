@@ -188,8 +188,8 @@ pub use page_cache::{
     PageKey, WritebackFolio, WritebackIter, PAGE_SIZE,
 };
 pub use pathwalk::{
-    begin_mountpoint_attach, begin_path_mutation, begin_path_rename, rename_dentry_same_dir,
-    Dentry, PathMutationGuard,
+    begin_mountpoint_attach, begin_path_mutation, begin_path_rename, evict_inode_dentries,
+    rename_dentry_same_dir, Dentry, PathMutationGuard,
 };
 pub use posix_acl::{
     posix_acl_create, posix_acl_permission, posix_acl_update_mode, AclCreate, AclDecision,

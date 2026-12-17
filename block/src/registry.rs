@@ -186,6 +186,29 @@ pub trait BlockDeviceSync: Send + Sync {
     fn topology(&self) -> crate::topology::BlockTopology {
         crate::topology::BlockTopology::default()
     }
+    /// The device's inline encryption profile (Linux `q->crypto_profile`),
+    /// shown in `queue/crypto/` and used by the `BLKCRYPTO*` ioctls and
+    /// [`SyncBlock`]'s inline submissions. The default is none. Wrappers
+    /// must forward it with [`Self::inline_crypt_io`].
+    fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
+        None
+    }
+    /// Read (`write == false`) or write `n_blocks` blocks at `lba`, the
+    /// device en/decrypting them inline under `crypt` (a keyslot of
+    /// [`Self::crypto_profile`]); `data` is plaintext either way. Only
+    /// called for a configuration the profile supports natively. The
+    /// default refuses.
+    fn inline_crypt_io(
+        &self,
+        write: bool,
+        lba: u64,
+        n_blocks: u16,
+        data: &mut [u8],
+        crypt: &crate::blk_crypto::InlineCrypt,
+    ) -> Result<(), BlockIoError> {
+        let _ = (write, lba, n_blocks, data, crypt);
+        Err(BlockIoError::DriverError)
+    }
 }
 
 /// Optional per-partition metadata attached to a registered block
@@ -892,6 +915,43 @@ impl BlockDevice for SyncBlock {
             Some(q) => q.cancel(t).await,
             None => CancelResult::NotFound,
         }
+    }
+    fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
+        self.0.crypto_profile()
+    }
+    /// Performed synchronously through
+    /// [`BlockDeviceSync::inline_crypt_io`].
+    fn submit_inline(
+        &self,
+        req: BlockRequest,
+        crypt: crate::blk_crypto::InlineCrypt,
+    ) -> impl Future<Output = BlockCompletion> + Send {
+        let result = (|| {
+            let buffer = narf_io::resolve_cap(&req.buffer).ok_or(BlockError::PermissionDenied)?;
+            let blocks = u16::try_from(req.blocks).map_err(|_| BlockError::InvalidRange)?;
+            let total = (blocks as usize)
+                .checked_mul(self.0.lba_size() as usize)
+                .ok_or(BlockError::InvalidRange)?;
+            if buffer.len() < total {
+                return Err(BlockError::InvalidRange);
+            }
+            let write = match req.op {
+                BlockOp::Read => false,
+                BlockOp::Write { .. } => true,
+                _ => return Err(BlockError::IOError),
+            };
+            // SAFETY: identity-mapped DMA bytes, exclusive to this
+            // synchronous request (as in `do_io`).
+            let slice = unsafe { core::slice::from_raw_parts_mut(buffer.as_mut_ptr(), total) };
+            self.0
+                .inline_crypt_io(write, req.lba, blocks, slice, &crypt)
+                .map_err(map_io_err)
+        })();
+        core::future::ready(BlockCompletion {
+            tag: 0,
+            user_tag: req.user_tag,
+            result,
+        })
     }
     /// Through the queue's scatter-gather path (split to its limits) when
     /// the device has one; else iterated page by page through the sync

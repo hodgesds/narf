@@ -271,6 +271,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Some(abort) = policy.data_err_abort {
             self.data_err_abort.store(abort, Ordering::Release);
         }
+        if policy.inlinecrypt {
+            self.enable_inlinecrypt();
+        }
     }
 
     /// Why the write gate refused a read-write mount, if it did.
