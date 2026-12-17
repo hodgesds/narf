@@ -4416,6 +4416,47 @@ const fn cpl_zero(cs: u64) -> bool {
     (cs & 3) == 0
 }
 
+/// The scheduler tick interrupted user mode: this CPU is in a quiescent
+/// state. Linux `update_process_times(user_tick)` → `rcu_sched_clock_irq(user)`
+/// → `rcu_flavor_sched_clock_irq(user)` → `rcu_qs()` (`kernel/time/timer.c`,
+/// `kernel/rcu/tree.c`, `kernel/rcu/tree_plugin.h`).
+///
+/// Without it a CPU-bound thread alone on its CPU passes no quiescent point
+/// until it blocks: nothing preempts it, so its executor never reaches a poll
+/// boundary, and every grace period and deferred drop waits on that CPU.
+///
+/// The CPU holds here what it holds at an executor poll boundary, where the
+/// executor reports anyway:
+/// - the interrupted context is user code, which holds no kernel reference;
+/// - user mode is entered only from the top of the task's own kernel stack
+///   (or, in the legacy model, from a frame that is abandoned), so the trap
+///   frame and this trap path are all that task's kernel stack holds. The
+///   tick's handlers and its `IrqEntry` section have returned before the
+///   trap path calls this;
+/// - below it are the executor's frame, inside a poll, and after a direct
+///   handoff a root parked at a voluntary switch, for which the executor
+///   reports when that root's poll returns.
+///
+/// A nested executor round is the exception: the frame driving it is
+/// mid-execution and may hold raw RCU pointers (rcu/ §3.7), so the round's
+/// poll boundaries report nothing, and neither does this. No user code runs
+/// inside a nested round today (`poll_one_round` skips user tasks, and a
+/// direct handoff never passes from a kernel task to a user task); the gate
+/// keeps the tick in step with the round's boundaries if that changes. The
+/// depth is per CPU and stays raised while a driving frame is switched out;
+/// the tick is then silent, as the executor's boundaries are.
+///
+/// `narf_rcu` refuses the report while a read guard is live on this CPU and
+/// leaves an idle CPU idle. It records the state only: reclamation waits for
+/// the executor.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn report_user_tick_quiescent() {
+    if !crate::in_nested_round(this_cpu()) {
+        narf_rcu::report_quiescent_from_tick();
+    }
+}
+
 /// Decide whether a timer tick that cannot preempt a user task's kernel-mode
 /// continuation should leave a sticky reschedule request for syscall exit.
 /// `tick_required` carries the core slice/budget decision; `fair_sibling`
@@ -4609,7 +4650,10 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     crate::kick_idle_balance_from_tick();
     crate::cputime::load_tick();
     if !cpl_zero(frame.cs) {
-        return false; // trapped from user mode; not our path
+        // A tick from user mode is a quiescent state. Preempting the user
+        // context is `try_preempt_user`'s job, later in the same trap.
+        report_user_tick_quiescent();
+        return false;
     }
     if !preempt_enabled() {
         return false;
@@ -4844,11 +4888,16 @@ pub unsafe fn try_preempt_aarch64(frame: &Aarch64TrapFrame) -> bool {
 /// Same live-frame and completed-EOI requirements as `try_preempt_aarch64`.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> bool {
+    let from_user = (frame.spsr & 0xF) == 0;
     if tick {
         // See `try_preempt`: the tick-side idle-balance kick is independent
         // of whether this CPU can be preempted right now.
         crate::kick_idle_balance_from_tick();
         crate::cputime::load_tick();
+        // A tick from EL0 is a quiescent state.
+        if from_user {
+            report_user_tick_quiescent();
+        }
     }
     if !preempt_enabled() {
         return false;
@@ -4860,7 +4909,6 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     }
     // SAFETY: CURRENT names the task whose in-flight poll keeps its Box live.
     let task = unsafe { &*task_ptr };
-    let from_user = (frame.spsr & 0xF) == 0;
     let user_preempt = task.user_preempt.load(Ordering::Acquire);
     let no_preempt = task.no_preempt.load(Ordering::Acquire);
     if !aarch64_preempt_mode_allowed(
@@ -7027,6 +7075,299 @@ pub mod tests {
         }
         TestResult::Pass
     }
+
+    // ── QSBR quiescent states at the scheduler tick ──────────────────
+    //
+    // Linux reports a quiescent state from the tick when it interrupted user
+    // mode (`rcu_sched_clock_irq(user)` → `rcu_qs()`). A tick that interrupted
+    // kernel code reports nothing here: NARF kernel code may hold raw RCU
+    // references outside any read guard. These smokes drive the tick hooks
+    // the trap path calls, with synthetic frames.
+
+    /// Deliver a synthetic scheduler tick to this CPU's tick hooks, in the
+    /// order the trap path calls them after EOI, with interrupts masked.
+    /// `user` selects the interrupted mode. Returns whether a hook switched
+    /// the current task out; it has been resumed by the time this returns.
+    ///
+    /// # Safety
+    /// When this CPU has a current stackful task the tick may preempt it, so
+    /// the call must then run inside that task's poll, on its own stack.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    unsafe fn synthetic_tick(user: bool) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut frame = zero_trap_frame();
+            frame.vector = current_preempt_vector();
+            frame.cs = if user { 0x1b } else { 0x08 };
+            narf_lib::sync::without_interrupts(|| {
+                // SAFETY: caller contract; `frame` lives on the caller's stack.
+                let from_kernel = unsafe { try_preempt(&mut frame) };
+                // `dispatch_trap` offers a user-mode tick to `try_preempt_user`
+                // after `try_preempt`; it gates itself on the own-stack model.
+                // SAFETY: as above.
+                let from_user = user && unsafe { try_preempt_user(&mut frame) };
+                from_kernel || from_user
+            })
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: every field is an integer or a byte array, for which
+            // all-zero bits are a valid value.
+            let mut frame: Aarch64TrapFrame = unsafe { core::mem::zeroed() };
+            // SPSR.M: EL0t for user mode, EL1h for the kernel.
+            frame.spsr = if user { 0 } else { 0x5 };
+            narf_lib::sync::without_interrupts(|| {
+                // SAFETY: caller contract; `frame` lives on the caller's stack.
+                unsafe { try_preempt_aarch64_irq(&frame, true) }
+            })
+        }
+    }
+
+    /// Report a quiescent state on this CPU, then retire an object so the
+    /// next grace period opens without it: the CPU now lags the global epoch.
+    /// Returns the epoch it reported.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn rcu_fall_behind(cpu: usize) -> u64 {
+        narf_rcu::report_quiescent();
+        let reported = narf_rcu::__test_last_quiescent(cpu);
+        {
+            let guard = narf_rcu::pin();
+            narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+        }
+        narf_rcu::advance_epoch_if_pending();
+        reported
+    }
+
+    /// A scheduler tick that interrupted user mode is a quiescent state, and
+    /// only records it: nothing is reclaimed in interrupt context. Without it
+    /// a CPU-bound thread alone on its CPU held every grace period open until
+    /// it blocked; the stall watchdog reported an RCU quiescent-state timeout
+    /// during a parallel build with every CPU at CPL3 and every ready queue
+    /// empty.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_user_tick_reports_quiescent() -> TestResult {
+        let cpu = this_cpu();
+        // No current task: the tick has nothing to preempt.
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let reported = rcu_fall_behind(cpu);
+        let waiting = narf_rcu::qsbr::deferred_len_this_cpu();
+        // SAFETY: no stackful task is current on this CPU, so no hook switches.
+        let switched = unsafe { synthetic_tick(true) };
+        let after = narf_rcu::__test_last_quiescent(cpu);
+        let left = narf_rcu::qsbr::deferred_len_this_cpu();
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if switched {
+            return TestResult::Fail("a tick with no current task switched");
+        }
+        if after == u64::MAX || after <= reported {
+            return TestResult::Fail("a tick from user mode reported no quiescent state");
+        }
+        if left < waiting {
+            return TestResult::Fail("a tick from user mode reclaimed in interrupt context");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!("scheduler/rcu_qs", smoke_rcu_user_tick_reports_quiescent);
+
+    /// A tick that interrupted kernel code is not a quiescent state: the
+    /// interrupted code may hold raw RCU references outside any read guard,
+    /// so Linux's `preempt_count() == HARDIRQ_OFFSET` case has no equivalent.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_kernel_tick_is_not_quiescent() -> TestResult {
+        let cpu = this_cpu();
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let reported = rcu_fall_behind(cpu);
+        // SAFETY: no stackful task is current on this CPU, so no hook switches.
+        let switched = unsafe { synthetic_tick(false) };
+        let after = narf_rcu::__test_last_quiescent(cpu);
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if switched {
+            return TestResult::Fail("a tick with no current task switched");
+        }
+        if after != reported {
+            return TestResult::Fail("a tick from kernel mode reported a quiescent state");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!("scheduler/rcu_qs", smoke_rcu_kernel_tick_is_not_quiescent);
+
+    /// A tick from user mode keeps the gates of every other report: an idle
+    /// CPU stays in its extended quiescent state, a live read guard on this
+    /// CPU refuses the report, and so does a nested executor round running
+    /// beneath the interrupted context, whose driving frame may hold raw RCU
+    /// pointers (rcu/ §3.7).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_user_tick_respects_quiescent_gates() -> TestResult {
+        static TICKED: AtomicBool = AtomicBool::new(false);
+        let cpu = this_cpu();
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+
+        let idle_left = narf_lib::sync::without_interrupts(|| {
+            narf_rcu::report_idle();
+            // SAFETY: no stackful task is current on this CPU, so no hook
+            // switches.
+            let _ = unsafe { synthetic_tick(true) };
+            let left = narf_rcu::__test_last_quiescent(cpu) != u64::MAX;
+            let _ = narf_rcu::exit_idle();
+            left
+        });
+
+        let reported = rcu_fall_behind(cpu);
+        {
+            let _guard = narf_rcu::pin();
+            // SAFETY: no stackful task is current on this CPU, so no hook
+            // switches.
+            let _ = unsafe { synthetic_tick(true) };
+        }
+        let reader_reported = narf_rcu::__test_last_quiescent(cpu) != reported;
+
+        let reported = rcu_fall_behind(cpu);
+        crate::__reset_queues_for_test();
+        TICKED.store(false, Ordering::Release);
+        crate::spawn(async {
+            // SAFETY: an async task makes no stackful task current, so no
+            // hook switches.
+            let _ = unsafe { synthetic_tick(true) };
+            TICKED.store(true, Ordering::Release);
+        });
+        let _ = crate::poll_one_round_nested();
+        let nested_reported = narf_rcu::__test_last_quiescent(cpu) != reported;
+        let ticked = TICKED.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if idle_left {
+            return TestResult::Fail("a tick from user mode pulled an idle CPU into the census");
+        }
+        if reader_reported {
+            return TestResult::Fail("a tick from user mode reported past a live read guard");
+        }
+        if !ticked {
+            return TestResult::Fail("the nested round did not poll the ticking task");
+        }
+        if nested_reported {
+            return TestResult::Fail("a tick from user mode reported inside a nested round");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/rcu_qs",
+        smoke_rcu_user_tick_respects_quiescent_gates
+    );
+
+    /// A CPU that stays in user mode passes no poll boundary: its ticks are
+    /// what let a grace period complete. A task on another CPU retires an
+    /// object and waits for a grace period. This CPU stands in for one running
+    /// user code: it reaches no executor boundary for the whole test. The
+    /// grace period stays open while this CPU takes no tick, and ends, with
+    /// the object destroyed, once it takes ticks from user mode at the tick
+    /// rate.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_rcu_user_ticks_complete_a_grace_period() -> TestResult {
+        use crate::affinity::{Affinity, CpuId};
+        // 0 while the wait runs, 1 when the grace period elapsed, 2 when the
+        // wait gave up.
+        static OUTCOME: AtomicU32 = AtomicU32::new(0);
+        static RETIRED: AtomicBool = AtomicBool::new(false);
+        static DESTROYED: AtomicBool = AtomicBool::new(false);
+        struct Witness;
+        impl Drop for Witness {
+            fn drop(&mut self) {
+                DESTROYED.store(true, Ordering::Release);
+            }
+        }
+        const WAIT_NS: u64 = 2_000_000_000;
+        const HELD_NS: u64 = 20_000_000;
+        fn spin_ns(ns: u64) {
+            let end = narf_time::monotonic_ns().saturating_add(ns);
+            while narf_time::monotonic_ns() < end {
+                core::hint::spin_loop();
+            }
+        }
+
+        let cpu = this_cpu();
+        let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
+        let Some(waiter_cpu) = live.without(cpu).iter().next() else {
+            return TestResult::Skip("needs a second online CPU to wait for the grace period");
+        };
+        OUTCOME.store(0, Ordering::Release);
+        RETIRED.store(false, Ordering::Release);
+        DESTROYED.store(false, Ordering::Release);
+        // No current task: the ticks below have nothing to preempt.
+        let current =
+            CURRENT_STACKFUL_TASK.inner[cpu].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // In the census and caught up. From here on only ticks report for
+        // this CPU.
+        narf_rcu::report_quiescent();
+        let epoch = narf_rcu::qsbr::global_epoch();
+        crate::spawn_with_spec(
+            async {
+                {
+                    let guard = narf_rcu::pin();
+                    narf_rcu::defer_drop(narf_rcu::Owned::new(Witness), &guard);
+                }
+                RETIRED.store(true, Ordering::Release);
+                let deadline = narf_time::monotonic_ns().saturating_add(WAIT_NS);
+                let elapsed = narf_rcu::sync_until(deadline);
+                OUTCOME.store(if elapsed { 1 } else { 2 }, Ordering::Release);
+            },
+            crate::TaskSpec {
+                affinity: Affinity::pinned(CpuId(waiter_cpu as u32)),
+                ..crate::TaskSpec::kernel_any()
+            },
+        );
+        // The waiter retires its object and opens a grace period. With no
+        // tick from user mode here, the grace period must stay open.
+        let opened_by = narf_time::monotonic_ns().saturating_add(WAIT_NS);
+        while !(RETIRED.load(Ordering::Acquire) && narf_rcu::qsbr::global_epoch() > epoch)
+            && narf_time::monotonic_ns() < opened_by
+        {
+            core::hint::spin_loop();
+        }
+        spin_ns(HELD_NS);
+        let held = OUTCOME.load(Ordering::Acquire) == 0
+            && narf_rcu::__test_last_quiescent(cpu) < narf_rcu::qsbr::global_epoch();
+        // Ticks from user mode, at the tick rate, until the wait ends.
+        let ticks_until = narf_time::monotonic_ns().saturating_add(WAIT_NS);
+        while OUTCOME.load(Ordering::Acquire) == 0 && narf_time::monotonic_ns() < ticks_until {
+            // SAFETY: no stackful task is current on this CPU, so no hook
+            // switches.
+            let _ = unsafe { synthetic_tick(true) };
+            spin_ns(narf_time::TICK_NSEC);
+        }
+        let outcome = OUTCOME.load(Ordering::Acquire);
+        CURRENT_STACKFUL_TASK.inner[cpu].store(current, Ordering::Release);
+        narf_rcu::report_quiescent();
+        if !RETIRED.load(Ordering::Acquire) {
+            return TestResult::Fail("the waiting task never ran on its CPU");
+        }
+        if !held {
+            return TestResult::Fail(
+                "the grace period ended before this CPU took a tick from user mode",
+            );
+        }
+        if outcome != 1 {
+            return TestResult::Fail("ticks from user mode did not end the grace period");
+        }
+        if !DESTROYED.load(Ordering::Acquire) {
+            return TestResult::Fail("the grace period ended without destroying the retired object");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/rcu_qs",
+        smoke_rcu_user_ticks_complete_a_grace_period
+    );
 
     /// A wake that a preemption absorbs must still re-poll the task.
     ///

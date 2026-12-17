@@ -2194,6 +2194,15 @@ contract.
     reader nesting is non-zero (it is already refused while preemption is
     disabled). The request stays pending and the next tick acts on it, as
     with Linux's non-preemptible `rcu_read_lock()`.
+- **The tick reports a QSBR quiescent state only for user mode** (Linux
+  `rcu_sched_clock_irq(user)` → `rcu_qs()`). A tick that interrupted user
+  mode (x86 CPL3, aarch64 EL0) calls `rcu::report_quiescent_from_tick()`
+  (`rcu/` §3.7) from the tick hook (`try_preempt`,
+  `try_preempt_aarch64_irq`), after the interrupt section has ended, unless
+  a nested executor round is running on the CPU. The check is one mode test
+  on the trap frame. Without it a CPU-bound thread alone on its CPU, which
+  nothing preempts, held every grace period open until it blocked. A tick
+  that interrupted kernel code reports nothing.
 
 ## 5. Architecture notes
 
