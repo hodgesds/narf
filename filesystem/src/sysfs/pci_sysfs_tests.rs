@@ -801,12 +801,12 @@ fn smoke_sysfs_pci_sriov_caps_walk() -> TestResult {
     put(&mut config, 0x140, 0x0010);
     put(&mut config, 0x140 + 0x0c, 8 << 16); // InitialVFs 0, TotalVFs 8
     put(&mut config, 0x140 + 0x10, 2); // NumVFs 2
-    let read = |offset: usize| {
+    fn read(config: &[u8], offset: usize) -> Option<u32> {
         config
             .get(offset..offset + 4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let Some(caps) = sriov_caps_with(read) else {
+    }
+    let Some(caps) = sriov_caps_with(|offset| read(&config, offset)) else {
         return TestResult::Fail("SR-IOV capability not found in fixture");
     };
     if caps.total_vfs != 8 || caps.num_vfs != 2 || caps.pos != 0x140 {
@@ -814,12 +814,12 @@ fn smoke_sysfs_pci_sriov_caps_walk() -> TestResult {
     }
     // No SR-IOV cap: chain ends after AER.
     put(&mut config, 0x100, 0x0001);
-    if sriov_caps_with(read).is_some() {
+    if sriov_caps_with(|offset| read(&config, offset)).is_some() {
         return TestResult::Fail("SR-IOV capability invented");
     }
     // A self-chaining header terminates (bounded walk).
     put(&mut config, 0x100, 0x0001 | (0x100 << 20));
-    if sriov_caps_with(read).is_some() {
+    if sriov_caps_with(|offset| read(&config, offset)).is_some() {
         return TestResult::Fail("cyclic ext-cap chain not bounded");
     }
     if sriov_errno(22) != FsError::InvalidData
