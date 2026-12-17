@@ -29,8 +29,9 @@
 // License texts are in the repository LICENSES directory.
 
 //! IPsec receive: ESP, AH, IPComp (RFC 3173) and its IPIP / IPv6 tunnel
-//! SAs, and ESP-in-UDP (RFC 3948) for IPv4 and IPv6, and the inbound
-//! policy check every locally delivered packet passes.
+//! SAs, ESP-in-UDP (RFC 3948) and ESP-in-TCP (RFC 8229) for IPv4 and
+//! IPv6, and the inbound policy check every locally delivered packet
+//! passes.
 //!
 //! A decapsulated packet re-enters the IP receive path, as Linux's
 //! `xfrm_input` hands it back (`xfrm4_transport_finish`, `netif_rx`), so
@@ -237,6 +238,27 @@ fn udp_encap_rcv(
     None
 }
 
+/// `xfrm4_rcv_encap` / `xfrm6_rcv_encap` with `TCP_ENCAP_ESPINTCP` for
+/// an ESP message from an ESP-in-TCP connection ([`super::espintcp`]):
+/// `pkt` is an IP header from the peer to the local address with the ESP
+/// packet at `off`; `sport` is the peer's TCP port.
+pub(crate) fn tcp_encap_rcv(
+    n: &NetXfrm,
+    iface: &str,
+    pkt: &[u8],
+    family: u16,
+    off: usize,
+    peer: XAddr,
+    sport: u16,
+) {
+    let encap = Encap {
+        ty: TCP_ENCAP_ESPINTCP,
+        peer,
+        sport,
+    };
+    rcv(n, iface, None, pkt, family, off, IPPROTO_ESP, Some(encap));
+}
+
 fn src_addr(pkt: &[u8], family: u16) -> XAddr {
     let mut a = [0u8; 16];
     if family == AF_INET {
@@ -311,7 +333,10 @@ fn rcv(
         if x.check_expire().is_err() {
             return Err(Mib::InStateExpired);
         }
-        decap_one(&x, pkt, family, off, proto, encap.is_some())
+        // Only ESP-in-UDP has a header between IP and ESP.
+        let udp = encap.is_some_and(|e| e.ty != TCP_ENCAP_ESPINTCP);
+        let tcp = encap.is_some() && !udp && x.mode == XFRM_MODE_TRANSPORT;
+        decap_one(&x, pkt, family, off, proto, udp).map(|(p, c)| (p, c || tcp))
     })();
     let (inner, csum_unnecessary) = match checked {
         Ok(r) => r,

@@ -2721,6 +2721,17 @@ pub struct PollState {
 /// retry reports EOF/EPIPE), hung up, and RDHUP, with the tombstone's
 /// error if one is still pending.
 pub fn poll_state(id: u32) -> PollState {
+    let mut p = poll_state_tcp(id);
+    // An ESP-in-TCP stream polls its IKE queue (`espintcp_poll`).
+    if let Some((readable, writable, err)) = crate::xfrm::espintcp::poll(id) {
+        p.readable = readable;
+        p.writable &= writable;
+        p.err |= err;
+    }
+    p
+}
+
+fn poll_state_tcp(id: u32) -> PollState {
     match lookup_tcb(id) {
         Some(arc) => {
             let t = arc.lock();
@@ -2927,6 +2938,9 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
 /// reported readable so a poller proceeds to a read that returns EOF
 /// instead of hanging.
 pub fn readable(id: u32) -> bool {
+    if let Some((readable, _, _)) = crate::xfrm::espintcp::poll(id) {
+        return readable;
+    }
     match lookup_tcb(id) {
         Some(arc) => arc.lock().user_can_read(),
         None => true,
@@ -5480,6 +5494,11 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
         process_in_state(&arc, src, dst, &hdr, segment);
+        // An ESP-in-TCP stream (`TCP_ULP` "espintcp") parses what came in.
+        if crate::xfrm::espintcp::any() {
+            let id = arc.lock().id;
+            crate::xfrm::espintcp::after_segment(id, dif);
+        }
         return;
     }
     // LISTEN bucket: any listener on (dst | 0.0.0.0, dst_port) drives the
@@ -5517,6 +5536,10 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
         process_in_state(&arc, [0; 4], [0; 4], &hdr, segment);
+        if crate::xfrm::espintcp::any() {
+            let id = arc.lock().id;
+            crate::xfrm::espintcp::after_segment(id, 0);
+        }
         return;
     }
     if let Some(listener) = listen_index6_group(net_ns_id, dst, hdr.dst_port)

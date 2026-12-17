@@ -30,6 +30,7 @@
 //! - [`input`] / [`output`]: the receive and transmit hooks the IPv4 and
 //!   IPv6 paths call, UDP encapsulation (RFC 3948) and the inbound
 //!   policy check.
+//! - [`espintcp`]: ESP and IKE over TCP (RFC 8229, `TCP_ULP` `espintcp`).
 //! - [`sock`]: `IP_XFRM_POLICY` / `IPV6_XFRM_POLICY` / `IP_IPSEC_POLICY`
 //!   socket policies and `UDP_ENCAP` sockets.
 //! - [`dev`]: xfrm interfaces (`IFLA_INFO_KIND` `"xfrm"`, `if_id`).
@@ -42,6 +43,7 @@ pub mod ah;
 pub mod algo;
 pub mod dev;
 pub mod esp;
+pub mod espintcp;
 pub mod input;
 pub mod ipcomp;
 pub mod migrate;
@@ -58,6 +60,8 @@ pub mod uapi;
 mod ah6_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod dev_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod espintcp_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipcomp_tests;
 #[cfg(any(test, feature = "kernel-test"))]

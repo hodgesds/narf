@@ -7,6 +7,12 @@
 // - include/net/xfrm.h (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
+// - net/ipv4/esp4.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4.c
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/esp4.c
+// - net/ipv4/ah4.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/ah4.c
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/ah4.c
 // Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
@@ -228,6 +234,12 @@ impl XfrmState {
         let (mut aalgo, mut ealgo, mut calgo) = (0u8, 0u8, 0u8);
         match p.id.proto {
             IPPROTO_ESP => {
+                // `esp_init_state`: ESP-in-UDP or ESP-in-TCP only.
+                if cfg.encap.is_some_and(|e| {
+                    !matches!(e.encap_type, UDP_ENCAP_ESPINUDP | TCP_ENCAP_ESPINTCP)
+                }) {
+                    return Err(EINVAL);
+                }
                 if let Some(a) = &cfg.aead {
                     esp = Some(EspCrypto::new_aead(a).map_err(alg_errno)?);
                     ealgo =
@@ -255,6 +267,10 @@ impl XfrmState {
             }
             IPPROTO_AH => {
                 let a = cfg.auth.as_ref().ok_or(EINVAL)?;
+                // `ah_init_state`: "AH is not compatible with encapsulation".
+                if cfg.encap.is_some() {
+                    return Err(EINVAL);
+                }
                 ah = Some(AhCrypto::new(a).map_err(alg_errno)?);
                 aalgo = super::algo::by_name(super::algo::AlgKind::Auth, &a.name, None)
                     .map_or(0, |d| d.sadb_id);

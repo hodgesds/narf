@@ -354,6 +354,8 @@ fn send_through(
     let inner = if local { None } else { Some(pkt.clone()) };
     for x in xs {
         match output_one(x, pkt) {
+            // Gone to an ESP-in-TCP connection.
+            Ok(p) if p.is_empty() => return true,
             Ok(p) => pkt = p,
             Err(m) => {
                 n.inc(m);
@@ -475,7 +477,8 @@ fn tunnel_header(x: &XfrmState, inner: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `xfrm_output_one` for one SA.
+/// `xfrm_output_one` for one SA. An empty packet: an ESP-in-TCP SA sent
+/// it over its connection.
 pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
     if !x.is_valid() {
         return Err(Mib::OutStateInvalid);
@@ -516,16 +519,35 @@ pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
     let mut out;
     match x.proto {
         IPPROTO_ESP => {
+            let tcp = encap.filter(|e| e.encap_type == TCP_ENCAP_ESPINTCP);
+            // `esp_output_tcp_encap`: no attached connection, no packet.
+            if tcp.is_some_and(|e| !super::espintcp::has_sock(x, &e)) {
+                return Err(Mib::OutStateProtoError);
+            }
             let tfclen = if x.tfcpad != 0 && x.mode == XFRM_MODE_TUNNEL {
                 let mtu = route_mtu(x.net_ns_id, &x.daddr, x.family).unwrap_or(1500) as usize;
+                let encap_len = match encap {
+                    Some(e) if e.encap_type == TCP_ENCAP_ESPINTCP => 2,
+                    Some(_) => 8,
+                    None => 0,
+                };
                 let room = mtu
                     .saturating_sub(hdr.len() + super::esp::overhead(x, payload.len()))
-                    .saturating_sub(if encap.is_some() { 8 } else { 0 });
+                    .saturating_sub(encap_len);
                 room.saturating_sub(payload.len()).min(x.tfcpad as usize)
             } else {
                 0
             };
             let body = super::esp::output(x, nexthdr, payload, tfclen)?;
+            if let Some(e) = tcp {
+                // `esp_output_tail_tcp`: the length field and the ESP
+                // packet go to the connection, which consumes it; only a
+                // packet too long for the length field is an error.
+                return match super::espintcp::output(x, &e, &body) {
+                    Err(super::state::EMSGSIZE) => Err(Mib::OutStateProtoError),
+                    _ => Ok(Vec::new()),
+                };
+            }
             out = Vec::with_capacity(hdr.len() + 8 + body.len());
             out.extend_from_slice(&hdr);
             let hl = hdr.len();
