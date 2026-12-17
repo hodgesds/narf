@@ -18,7 +18,7 @@ use narf_memory::module_text::{self, ModuleTextError, Prot};
 
 use crate::domain;
 use crate::elf::{
-    enumerate_sections, parse_header, parse_section, sections::SECT_MODINFO,
+    enumerate_sections, parse_header, parse_section, section_name, sections::SECT_MODINFO,
     sections::SECT_NARF_KPARAMS, Elf64Header, HeaderError, SymbolTable, EM_AARCH64, EM_X86_64,
     SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS, SHT_RELA, SHT_STRTAB,
     SHT_SYMTAB,
@@ -651,6 +651,7 @@ fn build_image(
         }
         placements.push(SectionPlacement {
             section_idx: idx,
+            name: alloc::string::String::from(section_name(bytes, hdr, &shdr)),
             target_addr: va,
             size,
         });

@@ -132,6 +132,11 @@ pub enum RelocatorError {
 #[derive(Debug)]
 pub struct SectionPlacement {
     pub section_idx: usize,
+    /// The ELF section name (`.text`, `.rodata`, ...), retained so
+    /// `/sys/module/<name>/sections/` publishes Linux's real names
+    /// instead of synthetic `.sec<N>` ones (#4162). Empty when the
+    /// image has no usable `.shstrtab`.
+    pub name: alloc::string::String,
     pub target_addr: u64,
     /// Section size in bytes.
     pub size: usize,
