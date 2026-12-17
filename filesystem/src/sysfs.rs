@@ -624,7 +624,20 @@ impl Kobject {
     /// keeps sysfs dentries cacheable: Linux revalidates kernfs dentries
     /// against the directory's revision (`kernfs_dop_revalidate`,
     /// `kernfs_dir_changed`); NARF's dentry cache invalidates eagerly.
+    ///
+    /// Process context only, as Linux's `kernfs_rwsem` makes it: never
+    /// from an interrupt handler, which debug builds check with
+    /// [`narf_memory::context::is_sleepable`], NARF's `might_sleep`.
+    /// Interrupt sources that change sysfs queue the change instead (the
+    /// PCIe hot-plug slot walk, `pci_bus`'s driver links). Masked
+    /// interrupts alone are allowed: boot and callers holding an
+    /// `IrqSafeSpinLock` run masked, and every lock this takes is a leaf
+    /// that masks them too.
     fn change_nodes<R>(&self, name: &str, change: impl FnOnce(&mut KobjNodes) -> R) -> R {
+        debug_assert!(
+            narf_memory::context::is_sleepable(),
+            "sysfs node change from an interrupt handler"
+        );
         let _mutation = crate::pathwalk::begin_path_mutation_of(self.dcache_key(), false, &[name]);
         let guard = narf_rcu::pin();
         let mut nodes = self.nodes.lock();

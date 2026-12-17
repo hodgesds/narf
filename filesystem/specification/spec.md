@@ -455,7 +455,22 @@ other root, since every root is inode 1), so the `SysKobjDir` wrappers
 directory known by its identity rather than a `DirOps`): it unhashes the
 name's dentries and voids any racing lookup's right to cache. That is
 NARF's form of `kernfs_dop_revalidate` checking `kernfs_dir_changed`, done
-eagerly at the change instead of at the next walk.
+eagerly at the change instead of at the next walk. The lock order is the
+dentry bucket writer lock, then nothing sysfs owns: the guard's counters
+never wait, a bucket's writer lock (an `IrqSafeSpinLock`) is taken only to
+unhash and publish, and the kobject's node lock is taken after the guard
+is in place. When no dentry of the name is cached the guard costs a hash
+and a few atomics, with no lock or allocation, so the boot registration
+burst stays cheap.
+
+Changes of names are process context, as Linux's `kernfs_rwsem` makes
+`kernfs_add_one` / `kernfs_remove`: never from an interrupt handler (a
+debug-build assertion of `narf_memory::context::is_sleepable`, NARF's
+`might_sleep`). An interrupt source that changes sysfs queues the change on
+a workqueue (the PCIe hot-plug slot walk, `pci_bus`'s driver links).
+Masked interrupts alone are allowed: boot and callers under an
+`IrqSafeSpinLock` run with them masked, and every lock a change takes is
+a leaf that masks them too.
 
 `sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
 attribute whose callback returns `Result<String, FsError>`. A nonempty file
