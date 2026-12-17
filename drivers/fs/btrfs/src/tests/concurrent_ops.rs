@@ -1156,3 +1156,158 @@ kernel_test_in!(
     "drivers/fs/btrfs/race",
     smoke_btrfs_anonymous_commit_waits_for_a_task_close
 );
+
+/// In-batch reuse waits for joined write operations (#3941): while another
+/// operation is joined — as a rename walking the root it sampled is — the
+/// staging side must not see readers as quiet and hand the blocks that root
+/// names back to the allocator. The staging operation's own join does not
+/// count against it, or a lone operation could never drain the release.
+fn batch_reuse_waits_for_joined() -> Result<(), &'static str> {
+    use core::sync::atomic::AtomicBool;
+    let (_dev, vol) = fresh()?;
+    if !vol.readers_quiet() {
+        return Err("readers not quiet with nothing running");
+    }
+    let joined = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let holder: Job = {
+        let (vol, joined, release) = (vol.clone(), joined.clone(), release.clone());
+        Box::pin(async move {
+            let _joined = vol.join_txn().await;
+            joined.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                narf_time::sleep_ms(1).await;
+            }
+            Ok(())
+        })
+    };
+    let stager: Job = {
+        let (vol, joined, release) = (vol.clone(), joined.clone(), release.clone());
+        Box::pin(async move {
+            while !joined.load(Ordering::Acquire) {
+                narf_time::sleep_ms(1).await;
+            }
+            if vol.readers_quiet() {
+                return Err("reuse allowed while another operation is joined".into());
+            }
+            // Joined itself, as the staging operation is: still not quiet
+            // while the other operation holds its join...
+            let _joined = vol.join_txn().await;
+            if vol.readers_quiet() {
+                return Err("reuse allowed beside another joined operation".into());
+            }
+            release.store(true, Ordering::Release);
+            // ...and quiet once it leaves, the stager's own join notwithstanding.
+            let mut spins = 0u64;
+            while !vol.readers_quiet() && spins < 10_000 {
+                narf_time::sleep_ms(1).await;
+                spins += 1;
+            }
+            if !vol.readers_quiet() {
+                return Err("reuse still withheld with only the stager joined".into());
+            }
+            Ok(())
+        })
+    };
+    run_parallel(alloc::vec![(1, holder), (2, stager)])
+}
+
+fn smoke_btrfs_batch_reuse_waits_for_joined_operations() -> TestResult {
+    result(batch_reuse_waits_for_joined())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/race",
+    smoke_btrfs_batch_reuse_waits_for_joined_operations
+);
+
+/// A rename ping-ponging one name beside overwrites of other files in the
+/// same transaction (#3941): the rename samples the fs root and walks it
+/// with no reader epoch, while each overwrite stages a COW of that tree and
+/// drops the extent and sealed blocks the sampled root still names. Those
+/// ranges must not return to the allocator until the rename has left the
+/// transaction, or the rename walks a reused block and fails `InvalidData`.
+fn rename_beside_overwrites() -> Result<(), &'static str> {
+    const ROUNDS: u32 = 120;
+    let (dev, vol) = fresh()?;
+    let root = vol.root();
+    let payload = |tag: u8| alloc::vec![tag; 8192];
+    for name in ["mover", "victim-a", "victim-b"] {
+        let file = poll_once(root.create(name))
+            .and_then(|r| r.ok())
+            .ok_or("create failed")?;
+        if !matches!(poll_once(file.write(0, &payload(b's'))), Some(Ok(8192))) {
+            return Err("seed write failed");
+        }
+    }
+    // Enough names that the fs tree is more than its root leaf, so a rename
+    // walk crosses blocks an overwrite's COW recycles.
+    for i in 0..64u32 {
+        let name = format!("filler{i:02}");
+        let file = poll_once(root.create(&name))
+            .and_then(|r| r.ok())
+            .ok_or("filler create failed")?;
+        if !matches!(poll_once(file.write(0, &body(&name, 0))), Some(Ok(_))) {
+            return Err("filler write failed");
+        }
+    }
+    let renamer: Job = {
+        let root = root.clone();
+        Box::pin(async move {
+            for _ in 0..ROUNDS {
+                root.rename_to("mover", &*root, "moved", 0)
+                    .await
+                    .map_err(err("rename"))?;
+                root.rename_to("moved", &*root, "mover", 0)
+                    .await
+                    .map_err(err("rename back"))?;
+            }
+            Ok(())
+        })
+    };
+    let overwriter = |name: &'static str, tag: u8| -> Job {
+        let root = root.clone();
+        Box::pin(async move {
+            let file = root.lookup_async(name).await.map_err(err("lookup"))?;
+            for round in 0..ROUNDS * 2 {
+                let byte = tag.wrapping_add((round % 26) as u8);
+                file.write(0, &alloc::vec![byte; 8192])
+                    .await
+                    .map_err(err("overwrite"))?;
+            }
+            Ok(())
+        })
+    };
+    run_parallel(alloc::vec![
+        (1, renamer),
+        (2, overwriter("victim-a", b'a')),
+        (3, overwriter("victim-b", b'A')),
+    ])?;
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return Err("sync failed");
+    }
+    let check = |vol: &Vol| -> Result<(), &'static str> {
+        let root = vol.root();
+        let mover = poll_once(root.lookup_async("mover"))
+            .and_then(|r| r.ok())
+            .ok_or("the renamed file is missing")?;
+        if read_all(&mover, 8192) != Some(payload(b's')) {
+            return Err("the renamed file's contents are wrong");
+        }
+        if poll_once(root.lookup_async("moved")).is_some_and(|r| r.is_ok()) {
+            return Err("the rename left both names behind");
+        }
+        Ok(())
+    };
+    check(&vol)?;
+    check(&mount_writable(dev).map_err(|_| "remount failed")?)
+}
+
+fn smoke_btrfs_rename_beside_overwrites() -> TestResult {
+    result(rename_beside_overwrites())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/race",
+    smoke_btrfs_rename_beside_overwrites
+);

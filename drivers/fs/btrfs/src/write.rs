@@ -1248,9 +1248,7 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
         Ok(())
     }
     .await;
-    if let Some(upgrade) = stepped_out {
-        upgrade.step_in().await;
-    }
+    stepped_out.step_in().await;
     // A failure gives every extent carved so far back (`holds` drops): the
     // batch that carved it frees it at its commit, which records none of it.
     tiled?;

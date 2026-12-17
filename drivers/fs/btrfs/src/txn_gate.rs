@@ -215,6 +215,23 @@ impl TxnGate {
         state.owners.iter().any(|(t, _)| *t == me)
     }
 
+    /// Whether an operation other than the caller's own is joined. A joined
+    /// operation may be walking a root it sampled before the caller's
+    /// staging replaced it, so staging must not return the blocks that root
+    /// named to the allocator while this holds (#3941). The caller's own
+    /// joins — however many its nested steps took — do not count: it is not
+    /// walking the root its own staging is about to replace.
+    pub(crate) fn others_joined(&self) -> bool {
+        let state = self.state.lock();
+        let me = task();
+        let own = state
+            .owners
+            .iter()
+            .find(|(t, _)| *t == me)
+            .map_or(0, |&(_, n)| n);
+        state.joined > own
+    }
+
     fn wake_all(&self) {
         let wakers = self.state.lock().take_wakers();
         for (_, waker) in wakers {
