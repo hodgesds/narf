@@ -20,31 +20,31 @@
 //! from PMFW's `GetDpmFreqByIndex` walk, read on demand like the hwmon
 //! attributes; the `*` marker comes from the same read's metrics-table
 //! current clock, so a level list never names a frequency PMFW does not
-//! offer. A write is a decimal level index, as Linux's
-//! `amdgpu_set_pp_dpm_*` parses it, and pins that domain's soft
-//! min/max to the level's frequency (Linux `smu_force_clk_levels`).
+//! offer. A write is Linux's level list (`amdgpu_read_mask`, see
+//! [`parse_mask`]): `echo "1 3" > pp_dpm_sclk` sets that domain's soft
+//! minimum to level 1's frequency and its soft maximum to level 3's, one
+//! index pins both, as `*_force_clk_levels` does ([`resolve_mask`]).
 //!
-//! On Navi22 a pin needs `power_dpm_force_performance_level` `manual`
-//! first, as in Linux (`smu_force_smuclk_levels`); a later force-level
-//! write restores that level's bounds, dropping the pin. Deliberate
-//! divergence from Linux on Navi31 and Navi48, whose force-level controls
-//! do not implement `manual`: a pin applies directly, and a later
-//! force-level write restores the AUTO bounds (0 / 0xffff) for GFXCLK,
-//! dropping any sclk pin. The pin is per-domain and last-writer-wins
-//! against the force-level bounds.
+//! A pin needs `power_dpm_force_performance_level` `manual` first on every
+//! generation, as in Linux (`smu_force_smuclk_levels`,
+//! drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608): otherwise the write is
+//! `EINVAL`. `manual` itself keeps the bounds the previous level left, and
+//! the next level write replaces every bound it moves, dropping the pin.
 //! A pin below a display-admitted floor is the writer's responsibility,
 //! as on Linux; nothing here re-runs display admission.
 //!
 //! ASIC coverage: Navi22 (SMU11), Navi31 (SMU13, installed by its
 //! ColdBoot SMU stage) and Navi48 (SMU14) have a live SMU owner to
-//! walk. `pp_dpm_vclk`/`pp_dpm_dclk` publish only on Navi31/Navi48:
+//! walk. `pp_dpm_vclk`/`pp_dpm_dclk` publish on Navi31/Navi48 (and the
+//! APUs after Renoir):
 //! Linux `smu13_driver_if.h` (dcn32) and `dcn401_smu14_driver_if.h`
 //! both number `PPCLK_DCLK_0 = 4`, `PPCLK_VCLK_0 = 5`, while the
 //! SMU11 indices are unverified in tree, so Navi22 neither publishes
 //! nor pins them rather than send a guessed PPCLK to PMFW.
 //! Navi32/33 publish the files but answer -EBUSY until their
-//! boot path installs an owner, and the APU has no DPM-table source
-//! wired, so it publishes no `pp_dpm_*` files — no fabricated levels.
+//! boot path installs an owner. The APUs read their files through the
+//! APU perf-level owner (`amdgpu_dpm_level::apu`), whose files take no
+//! writes yet (`EOPNOTSUPP`).
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use narf_filesystem::FsError;
@@ -145,32 +145,113 @@ pub fn format_levels(levels: &[u32], current_mhz: Option<u32>) -> String {
     out
 }
 
-/// Parse a `pp_dpm_*` store: a decimal level index, as Linux's
-/// `amdgpu_set_pp_dpm_*` (`kstrtoul`) reads it. The index is checked
-/// against the level list by the caller, which owns the live table.
-pub fn parse_level(bytes: &[u8]) -> Result<u32, FsError> {
-    let text = core::str::from_utf8(bytes).map_err(|_| FsError::InvalidData)?;
-    let text = text.trim();
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+/// Linux `AMDGPU_MASK_BUF_MAX` (amdgpu_pm.c): the worst case of 32 levels,
+/// each in octal at 12 characters plus a separator. A longer store is
+/// read up to here.
+const MASK_BUF_MAX: usize = 32 * 13; // linux: AMDGPU_MASK_BUF_MAX
+
+/// Parse a `pp_dpm_*` store into a level mask as Linux's `amdgpu_read_mask`
+/// (drivers/gpu/drm/amd/pm/amdgpu_pm.c:1018) does: the first
+/// [`MASK_BUF_MAX`] bytes, up to a NUL, split on spaces and newlines; each
+/// token is one level index in `kstrtoul` base 0 (decimal, `0x` hex or
+/// leading-`0` octal, an optional `+`) and sets that bit; the first empty
+/// token ends the list, so `"1 2\n"` is levels 1 and 2 and a store that
+/// starts with a separator (`"\n"`, `" 3"`) is the empty mask. A level past
+/// 31 or a malformed token is `EINVAL`, as `amdgpu_set_pp_dpm_clock`
+/// returns.
+pub fn parse_mask(bytes: &[u8]) -> Result<u32, FsError> {
+    let bytes = &bytes[..bytes.len().min(MASK_BUF_MAX)];
+    let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    let mut mask = 0u32;
+    for token in bytes.split(|&b| b == b' ' || b == b'\n') {
+        if token.is_empty() {
+            break;
+        }
+        let level = kstrtoul(token)
+            .filter(|&level| level <= 31)
+            .ok_or(FsError::InvalidData)?;
+        mask |= 1 << level;
+    }
+    Ok(mask)
+}
+
+/// Linux `kstrtoul(s, 0, &v)` (lib/kstrtox.c `kstrtoull`, `_kstrtoull`,
+/// `_parse_integer_fixup_radix`) on one token, which holds no newline:
+/// an optional `+`, then `0x`/`0X` and a hex digit selects base 16, a
+/// leading `0` base 8, anything else base 10; every remaining byte must be
+/// a digit of that base, and the value must fit 64 bits.
+fn kstrtoul(token: &[u8]) -> Option<u64> {
+    let token = token.strip_prefix(b"+").unwrap_or(token);
+    let (base, digits) = match token {
+        [b'0', x, hex, ..] if x.eq_ignore_ascii_case(&b'x') && hex.is_ascii_hexdigit() => {
+            (16, &token[2..])
+        }
+        [b'0', ..] => (8, token),
+        _ => (10, token),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |value, &byte| {
+        let digit = char::from(byte).to_digit(16).filter(|&d| d < base)?;
+        value
+            .checked_mul(u64::from(base))?
+            .checked_add(u64::from(digit))
+    })
+}
+
+/// `*_force_clk_levels`' levels for a mask: the soft minimum at its lowest
+/// set bit (`ffs(mask) - 1`) and the soft maximum at its highest
+/// (`fls(mask) - 1`), both level 0 for the empty mask.
+pub fn mask_levels(mask: u32) -> (u32, u32) {
+    if mask == 0 {
+        (0, 0)
+    } else {
+        (mask.trailing_zeros(), 31 - mask.leading_zeros())
+    }
+}
+
+/// One `pp_dpm_*` write resolved against the live level list: the soft
+/// range from the lowest selected level's frequency to the highest's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftRange {
+    pub min_level: u32,
+    pub max_level: u32,
+    pub min_mhz: u32,
+    pub max_mhz: u32,
+}
+
+/// The levels `*_force_clk_levels` selects for `mask` on a table of `count`
+/// levels: [`mask_levels`], then on a fine-grained clock, whose table has
+/// "only 2 levels", each clamped to level 1. A level past the table is
+/// `EINVAL`, as SMU13/14 refuse it.
+pub fn resolve_levels(count: usize, mask: u32, fine_grained: bool) -> Result<(u32, u32), FsError> {
+    let (mut min_level, mut max_level) = mask_levels(mask);
+    if fine_grained {
+        min_level = min_level.min(1);
+        max_level = max_level.min(1);
+    }
+    if max_level as usize >= count {
         return Err(FsError::InvalidData);
     }
-    text.parse().map_err(|_| FsError::InvalidData)
+    Ok((min_level, max_level))
 }
 
-/// A validated pin: the level index and its frequency in MHz.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pin {
-    pub index: u32,
-    pub mhz: u32,
-}
-
-/// Resolve a store's index against the live level list.
-pub fn resolve_pin(levels: &[u32], index: u32) -> Result<Pin, FsError> {
-    let mhz = levels
-        .get(index as usize)
-        .copied()
-        .ok_or(FsError::InvalidData)?;
-    Ok(Pin { index, mhz })
+/// Resolve a mask as `smu_v13_0_0_force_clk_levels`
+/// (drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0_0_ppt.c:1941),
+/// `smu_v14_0_2_force_clk_levels` (smu14/smu_v14_0_2_ppt.c:1305) and
+/// `sienna_cichlid_force_clk_levels` (smu11/sienna_cichlid_ppt.c:1402) do:
+/// [`resolve_levels`], and the range is those levels' frequencies.
+/// sienna_cichlid sends a level past the table to PMFW unchecked, which
+/// NARF does not (no frequency PMFW never listed is sent).
+pub fn resolve_mask(levels: &[u32], mask: u32, fine_grained: bool) -> Result<SoftRange, FsError> {
+    let (min_level, max_level) = resolve_levels(levels.len(), mask, fine_grained)?;
+    Ok(SoftRange {
+        min_level,
+        max_level,
+        min_mhz: levels[min_level as usize],
+        max_mhz: levels[max_level as usize],
+    })
 }
 
 /// The level list of one clock domain, as a `GetDpmFreqByIndex` walk

@@ -4192,7 +4192,7 @@ pub async fn set_soft_range(clock: u32, min_mhz: u32, max_mhz: u32) -> Result<()
 }
 
 /// hwmon `power1_cap`: the PPT0 limit in watts, through PMFW. Unlike
-/// Navi48 there is no runtime-PM access here, as with `set_gfx_level`:
+/// Navi48 there is no runtime-PM access here, as with `force_performance_level`:
 /// the platform owner serializes the exchange, and `power1_cap` reads
 /// PMFW every time, so no accepted value needs recording.
 pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {

@@ -1514,6 +1514,8 @@ fn powered_engine(firmware: u32) -> (Engine<Fake>, crate::amdgpu_vram::Pool) {
         ppt_max_w: 203,
         gfx_fine_grained: true,
         uclk_fine_grained: false,
+        socclk_fine_grained: false,
+        fclk_fine_grained: false,
         thermal_controller: 0x13,
         dc_by_gpio: false,
     });
@@ -2321,8 +2323,8 @@ kernel_test_in!(
 /// `smu_v11_0_set_soft_freq_limited_range`: SoftMax before SoftMin, PPCLK
 /// index in the upper half, 0xffff/0 automatic bounds, only clocks whose
 /// DPM runs. `auto` restores GFXCLK, UCLK and SOCCLK; `high`/`low` pin
-/// GFXCLK and leave the others automatic (NARF); the profiling levels
-/// enter the UMD stable pstate (DisallowGpo, ULV and DS off) and
+/// all three at their table maximum/minimum, in that order; the profiling
+/// levels enter the UMD stable pstate (DisallowGpo, ULV and DS off) and
 /// `profile_exit` restores the saved level. Rejection keeps the owner
 /// usable; nothing is sent before power setup completed.
 fn smu_navi22_force_level_follows_smu_v11_set_performance_level() -> TestResult {
@@ -2357,20 +2359,22 @@ fn smu_navi22_force_level_follows_smu_v11_set_performance_level() -> TestResult 
             && e.state == State::PowerReady
             && e.dpm_level == want
     };
-    let mut high = vec![running, running_high];
-    high.extend(range(0));
-    high.extend(pin(0, 2600));
-    high.extend(auto(2));
-    high.extend(auto(1));
+    // smu_v11_0_set_performance_level: GFXCLK, UCLK, SOCCLK, each read
+    // with GetMin/MaxDpmFreq and pinned at the level's end of its table.
+    let pins = |clocks: [(u32, u32); 3]| {
+        let mut sent = vec![running, running_high];
+        for (clk, mhz) in clocks {
+            sent.extend(range(clk));
+            sent.extend(pin(clk, mhz));
+        }
+        sent
+    };
+    let high = pins([(0, 2600), (2, 1000), (1, 1200)]);
     let mut auto_all = vec![running, running_high];
     auto_all.extend(auto(0));
     auto_all.extend(auto(2));
     auto_all.extend(auto(1));
-    let mut low = vec![running, running_high];
-    low.extend(range(0));
-    low.extend(pin(0, 500));
-    low.extend(auto(2));
-    low.extend(auto(1));
+    let low = pins([(0, 500), (2, 96), (1, 300)]);
     // UMD entry: DisallowGpo(1), then ULV, then DS_GFXCLK off.
     let mut standard = vec![running, running_high, (DISALLOW_GPO, 1)];
     standard.extend([(DISABLE_FEATURES_LOW, 1 << 18), (DISABLE_FEATURES_HIGH, 0)]);
@@ -2390,10 +2394,7 @@ fn smu_navi22_force_level_follows_smu_v11_set_performance_level() -> TestResult 
     exit.extend([(ENABLE_FEATURES_LOW, 1 << 12), (ENABLE_FEATURES_HIGH, 0)]);
     exit.extend([(ENABLE_FEATURES_LOW, 1 << 18), (ENABLE_FEATURES_HIGH, 0)]);
     exit.push((DISALLOW_GPO, 0));
-    exit.extend(range(0));
-    exit.extend(pin(0, 500));
-    exit.extend(auto(2));
-    exit.extend(auto(1));
+    exit.extend(pins([(0, 500), (2, 96), (1, 300)]).into_iter().skip(2));
     if !expect(ForcedLevel::High, high.clone(), ForcedLevel::High)
         || !expect(ForcedLevel::High, vec![], ForcedLevel::High)
         || !expect(ForcedLevel::Auto, auto_all.clone(), ForcedLevel::Auto)
@@ -2477,6 +2478,18 @@ fn smu_navi22_boot_level_applies_after_complete_init() -> TestResult {
         || !sent.contains(&(SET_SOFT_MIN_BY_FREQ, 2600))
     {
         return TestResult::Fail("boot sequence");
+    }
+    // `high` pins memory and SoC at their maxima too, whenever their DPM
+    // runs (smu_v11_0_set_performance_level).
+    {
+        use crate::amdgpu_navi22_power_policy::{SMU_DPM_SOCCLK, SMU_DPM_UCLK};
+        for (feature, clk, max) in [(SMU_DPM_UCLK, 2u32, 1000u32), (SMU_DPM_SOCCLK, 1, 1200)] {
+            if (e.io.running & feature != 0)
+                != sent.contains(&(SET_SOFT_MIN_BY_FREQ, clk << 16 | max))
+            {
+                return TestResult::Fail("high left memory or SoC automatic");
+            }
+        }
     }
     e.io.writes.clear();
     if run(e.switch_power_profile(PowerProfile::Fullscreen3d, true)).is_err()

@@ -2511,15 +2511,17 @@ pub(crate) async fn read_metrics_with<T>(
     };
     publish(metrics)
 }
-/// The `pp_dpm_*` level list for one `PPCLK_e` domain, serialized by the
-/// SMU lock alone: never the platform owner, as [`read_metrics_with`].
-/// `DeviceGone` when no SMU is installed.
+/// The `pp_dpm_*` level list for one `PPCLK_e` domain and whether the
+/// clock is fine-grained (`SMU_DPM_TABLE_FINE_GRAINED`, which a mask write
+/// clamps to two levels), serialized by the SMU lock alone: never the
+/// platform owner, as [`read_metrics_with`]. `DeviceGone` when no SMU is
+/// installed.
 pub(crate) async fn dpm_levels(
     clock: u32,
-) -> Result<alloc::vec::Vec<u32>, crate::amdgpu_smu_navi48::Error> {
+) -> Result<(alloc::vec::Vec<u32>, bool), crate::amdgpu_smu_navi48::Error> {
     let mut slot = crate::amdgpu_smu_navi48::lock().await;
     match slot.as_mut() {
-        Some(smu) => smu.dpm_levels(clock).await.map(|(levels, _)| levels),
+        Some(smu) => smu.dpm_levels(clock).await,
         None => Err(crate::amdgpu_smu_navi48::Error::DeviceGone),
     }
 }
@@ -2576,20 +2578,23 @@ pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {
     crate::amdgpu_navi48_power::applied_power_cap(watts);
     Ok(())
 }
-/// Linux `power_dpm_force_performance_level` restricted to GFXCLK soft
-/// limits. Display, memory and fabric clocks stay pinned by their owner.
-pub async fn set_gfx_level(level: crate::amdgpu_smu_navi48::GfxLevel) -> Result<(), boot::Error> {
-    apply_gfx_level(level, None).await
+/// Linux `power_dpm_force_performance_level`
+/// (`smu_v14_0_set_performance_level`): soft limits on every clock whose
+/// DPM runs. The display owner's hard minimums stay in force.
+pub async fn set_performance_level(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
+) -> Result<(), boot::Error> {
+    apply_performance_level(level, None).await
 }
 /// A queued sysfs write belongs to exactly the owner that admitted it.
-pub(crate) async fn set_gfx_level_current(
-    level: crate::amdgpu_smu_navi48::GfxLevel,
+pub(crate) async fn set_performance_level_current(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
     generation: u64,
 ) -> Result<(), boot::Error> {
-    apply_gfx_level(level, Some(generation)).await
+    apply_performance_level(level, Some(generation)).await
 }
-async fn apply_gfx_level(
-    level: crate::amdgpu_smu_navi48::GfxLevel,
+async fn apply_performance_level(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
     generation: Option<u64>,
 ) -> Result<(), boot::Error> {
     let _rpm = crate::amdgpu_navi48_runtime_pm::access().await?;
@@ -2600,15 +2605,15 @@ async fn apply_gfx_level(
     owner
         .as_mut()
         .ok_or(boot::Error::Invalid)?
-        .set_gfx_level(level)
+        .set_performance_level(level)
         .await?;
-    crate::amdgpu_navi48_power::applied_level(level);
+    crate::amdgpu_navi48_power::publish_level(level);
     Ok(())
 }
 
 /// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store asks.
-/// Bounds are MHz. The recorded GFXCLK level is untouched: a pin is
-/// per-domain, not a level change.
+/// Bounds are MHz. The recorded level is untouched: a pin is per-domain,
+/// not a level change.
 pub async fn set_soft_range(clock: u32, min_mhz: u32, max_mhz: u32) -> Result<(), boot::Error> {
     apply_soft_range(clock, min_mhz, max_mhz, None).await
 }
