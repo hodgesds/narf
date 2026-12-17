@@ -229,6 +229,12 @@ pub struct VmClock {
     /// minus `clock_ns`; without it the wall page is zero
     /// (epoch at VM-clock zero, ticking but unset).
     pub realtime_ns_at_set: Option<u64>,
+    /// Whether `host_tsc_at_set` came from a SET carrying
+    /// `KVM_CLOCK_HOST_TSC`. A bare zero anchor is ambiguous
+    /// (never supplied vs. supplied as 0), and
+    /// `KVM_GET_CLOCK` must only claim the host-TSC field
+    /// when the VMM actually anchored it.
+    pub host_tsc_valid: bool,
     pub version: u32,
     pub tsc_stable: bool,
 }
@@ -249,6 +255,11 @@ impl VmClock {
         // from the previous one; the caller re-supplies it
         // via `set_realtime` when the SET carried one.
         self.realtime_ns_at_set = None;
+        // Likewise the host-TSC anchor: a SET without
+        // KVM_CLOCK_HOST_TSC passes 0 here and must not leave
+        // a stale claim behind; the caller re-marks validity
+        // when the flag was present.
+        self.host_tsc_valid = false;
         // Bump by 2: version stays even in the stored image;
         // the odd intermediate is produced during page writes.
         self.version = self.version.wrapping_add(2);
@@ -281,6 +292,42 @@ impl VmClock {
             Some(anchor) => self.clock_ns.wrapping_add(now_ns.saturating_sub(anchor)),
             None => self.clock_ns,
         }
+    }
+
+    /// Realtime (ns since epoch) at host monotonic
+    /// `now_ns`, for `KVM_GET_CLOCK`'s realtime field:
+    /// the SET anchor advanced by the same elapsed time
+    /// the guest clock advanced. `None` when the VMM
+    /// never supplied `KVM_CLOCK_REALTIME` — the field
+    /// and its flag then stay clear rather than reporting
+    /// a fabricated epoch. `now_ns` 0 (no time supplied,
+    /// fixtures) reads back the anchor itself.
+    pub fn realtime_at_ns(&self, now_ns: u64) -> Option<u64> {
+        let anchor_realtime = self.realtime_ns_at_set?;
+        let elapsed = match (self.host_ns_at_set, now_ns) {
+            (Some(anchor), now) if now != 0 => now.saturating_sub(anchor),
+            _ => 0,
+        };
+        Some(anchor_realtime.wrapping_add(elapsed))
+    }
+
+    /// Host TSC at host monotonic `now_ns`, for
+    /// `KVM_GET_CLOCK`'s host_tsc field: the SET anchor
+    /// advanced at the platform TSC frequency. `None`
+    /// unless the VMM anchored the TSC
+    /// (`KVM_CLOCK_HOST_TSC`) *and* the platform supplied
+    /// a frequency — without either, any value would be
+    /// invented. `now_ns` 0 reads back the anchor itself.
+    pub fn host_tsc_at_ns(&self, now_ns: u64, host_tsc_khz: u32) -> Option<u64> {
+        if !self.host_tsc_valid || host_tsc_khz == 0 {
+            return None;
+        }
+        let elapsed_ns = match (self.host_ns_at_set, now_ns) {
+            (Some(anchor), now) if now != 0 => now.saturating_sub(anchor),
+            _ => 0,
+        };
+        let elapsed_ticks = (u128::from(elapsed_ns) * u128::from(host_tsc_khz) / 1_000_000) as u64;
+        Some(self.host_tsc_at_set.wrapping_add(elapsed_ticks))
     }
 
     pub fn clock_at(&self, host_tsc: u64, scaling: TscScaling) -> u64 {
@@ -502,6 +549,41 @@ mod tests {
         clock.bump_version();
         assert_eq!(clock.version, v.wrapping_add(2));
         assert_eq!(clock.version & 1, 0);
+    }
+
+    #[test]
+    fn get_clock_realtime_and_host_tsc_need_anchors() {
+        let mut clock = VmClock::default();
+        // Nothing supplied: neither field is claimable.
+        assert_eq!(clock.realtime_at_ns(10_000_000), None);
+        assert_eq!(clock.host_tsc_at_ns(10_000_000, 3_000_000), None);
+        // SET at t=10ms with both anchors: guest 2.5s,
+        // realtime epoch+2.5s, host TSC 9e9 at 3 GHz.
+        clock.set_clock_at(2_500_000_000, 9_000_000_000, Some(10_000_000));
+        clock.set_realtime(1_700_000_002_500_000_000);
+        // Anchor alone is not validity: the flag must have
+        // been present (host.rs marks it).
+        assert_eq!(clock.host_tsc_at_ns(12_500_000, 3_000_000), None);
+        clock.host_tsc_valid = true;
+        // 2.5ms later both fields advance by 2.5ms
+        // (7.5M ticks at 3 GHz); no-time reads the anchors.
+        assert_eq!(
+            clock.realtime_at_ns(12_500_000),
+            Some(1_700_000_002_502_500_000)
+        );
+        assert_eq!(
+            clock.host_tsc_at_ns(12_500_000, 3_000_000),
+            Some(9_007_500_000)
+        );
+        assert_eq!(clock.realtime_at_ns(0), Some(1_700_000_002_500_000_000));
+        assert_eq!(clock.host_tsc_at_ns(0, 3_000_000), Some(9_000_000_000));
+        // Unknown platform frequency: host_tsc unclaimable
+        // even with a valid anchor.
+        assert_eq!(clock.host_tsc_at_ns(12_500_000, 0), None);
+        // A fresh SET without the flags clears both claims.
+        clock.set_clock_at(0, 0, Some(20_000_000));
+        assert_eq!(clock.realtime_at_ns(21_000_000), None);
+        assert_eq!(clock.host_tsc_at_ns(21_000_000, 3_000_000), None);
     }
 
     #[test]

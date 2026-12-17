@@ -141,6 +141,16 @@ impl Vm {
         self.vcpus.iter_mut().find(|v| v.id == id)
     }
 
+    /// Supply the platform TSC frequency (kHz; 0 =
+    /// unknown). This is what lets pvclock production and
+    /// `KVM_GET_CLOCK`'s host_tsc field run off the
+    /// platform value instead of the backend's calibrated
+    /// fallback; the bridge sets it at VM creation from
+    /// the arch TSC calibration when one exists.
+    pub fn set_host_tsc_khz(&mut self, khz: u32) {
+        self.host_tsc_khz = khz;
+    }
+
     /// Copy a vCPU's `kvm_run` area out to `dst` (truncated to
     /// the shorter length). The chardev bridge uses this to
     /// seed and refresh the frame-backed shared page a VMM
@@ -386,6 +396,7 @@ impl Vm {
                 };
                 self.clock
                     .set_clock_at(clock, host_tsc, (now_ns != 0).then_some(now_ns));
+                self.clock.host_tsc_valid = flags & KVM_CLOCK_HOST_TSC != 0;
                 self.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
                 // realtime (offset 16) anchors the pvclock
                 // wall-clock page when the VMM supplies it.
@@ -406,17 +417,31 @@ impl Vm {
                 // nobody anchored (fixture-created, no time
                 // supplied at creation) anchors at its first
                 // timed observation, so later reads still
-                // advance. realtime/host_tsc stay zero and
-                // their flags clear: KVM_CAP_CLOCKSOURCE2 is
-                // not advertised, so claiming them would be
-                // fabrication.
+                // advance. realtime/host_tsc are reported
+                // only when the VMM anchored them at SET
+                // (KVM_CLOCK_REALTIME / KVM_CLOCK_HOST_TSC)
+                // — and host_tsc only when the platform
+                // supplied a TSC frequency to advance the
+                // anchor with; otherwise the fields stay
+                // zero with their flags clear, never a
+                // fabricated epoch or tick count.
                 if now_ns != 0 {
                     self.clock.anchor(now_ns);
                 }
                 put_u64(buf, 0, self.clock.clock_at_ns(now_ns));
+                let mut flags = 0;
                 if self.clock.tsc_stable {
-                    put_u32(buf, 8, KVM_CLOCK_TSC_STABLE);
+                    flags |= KVM_CLOCK_TSC_STABLE;
                 }
+                if let Some(realtime) = self.clock.realtime_at_ns(now_ns) {
+                    put_u64(buf, 16, realtime);
+                    flags |= KVM_CLOCK_REALTIME;
+                }
+                if let Some(host_tsc) = self.clock.host_tsc_at_ns(now_ns, self.host_tsc_khz) {
+                    put_u64(buf, 24, host_tsc);
+                    flags |= KVM_CLOCK_HOST_TSC;
+                }
+                put_u32(buf, 8, flags);
                 Ok(0)
             }
             KVM_SET_TSC_KHZ | KVM_GET_TSC_KHZ => {
@@ -691,11 +716,25 @@ impl Vm {
 pub struct KvmHost {
     vms: Vec<Vm>,
     next_vm_id: u32,
+    /// Platform TSC frequency (kHz; 0 = unknown) handed to
+    /// every VM at creation; see [`Vm::set_host_tsc_khz`].
+    host_tsc_khz: u32,
 }
 
 impl KvmHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Supply the platform TSC frequency: existing VMs
+    /// adopt it and VMs created later inherit it, so the
+    /// value does not depend on whether calibration
+    /// finished before the first `KVM_CREATE_VM`.
+    pub fn set_host_tsc_khz(&mut self, khz: u32) {
+        self.host_tsc_khz = khz;
+        for vm in self.vms.iter_mut() {
+            vm.set_host_tsc_khz(khz);
+        }
     }
 
     pub fn vm_mut(&mut self, id: u32) -> Option<&mut Vm> {
@@ -815,7 +854,9 @@ impl KvmHost {
     fn create_vm(&mut self) -> u32 {
         let id = self.next_vm_id;
         self.next_vm_id += 1;
-        self.vms.push(Vm::new(id));
+        let mut vm = Vm::new(id);
+        vm.set_host_tsc_khz(self.host_tsc_khz);
+        self.vms.push(vm);
         id
     }
 
@@ -1790,7 +1831,79 @@ mod tests {
             )
             .unwrap();
         assert_eq!(get_u64(&out, 0), 9_500_000);
+        // host_tsc was anchored but the platform frequency
+        // is unknown, so the field stays unclaimed.
         assert_eq!(get_u32(&out, 8), 0);
+        assert_eq!(get_u64(&out, 24), 0);
+        // With a platform frequency and a realtime anchor,
+        // GET_CLOCK reports both fields advanced by the
+        // elapsed 2.5ms (7.5M ticks at 3 GHz).
+        host.set_host_tsc_khz(3_000_000);
+        let mut full = [0u8; 48];
+        put_u64(&mut full, 0, 7_000_000);
+        put_u32(
+            &mut full,
+            8,
+            KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC,
+        );
+        put_u64(&mut full, 16, 1_700_000_000_007_000_000);
+        put_u64(&mut full, 24, 9_000_000_000);
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_SET_CLOCK,
+                0,
+                Some(&mut full),
+                &NoPinValidator,
+                10_000_000,
+            )
+            .unwrap();
+        let mut out = [0u8; 48];
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_GET_CLOCK,
+                0,
+                Some(&mut out),
+                &NoPinValidator,
+                12_500_000,
+            )
+            .unwrap();
+        assert_eq!(get_u64(&out, 0), 9_500_000);
+        assert_eq!(
+            get_u32(&out, 8),
+            KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC
+        );
+        assert_eq!(get_u64(&out, 16), 1_700_000_000_009_500_000);
+        assert_eq!(get_u64(&out, 24), 9_007_500_000);
+        // A later SET without the anchor flags clears both
+        // claims again — no stale realtime/host_tsc.
+        let mut bare = [0u8; 48];
+        put_u64(&mut bare, 0, 0);
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_SET_CLOCK,
+                0,
+                Some(&mut bare),
+                &NoPinValidator,
+                20_000_000,
+            )
+            .unwrap();
+        let mut out = [0u8; 48];
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_GET_CLOCK,
+                0,
+                Some(&mut out),
+                &NoPinValidator,
+                21_000_000,
+            )
+            .unwrap();
+        assert_eq!(get_u32(&out, 8), 0);
+        assert_eq!(get_u64(&out, 16), 0);
+        assert_eq!(get_u64(&out, 24), 0);
         let fd = Fd::Vcpu { vm, vcpu };
         let mut mp = [0u8; 4];
         put_u32(&mut mp, 0, KVM_MP_STATE_HALTED);
