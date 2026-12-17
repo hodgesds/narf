@@ -921,7 +921,7 @@ impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> SfhHub<B, W, P> {
                 slot.profile = Some(profile);
                 // Publish the collection through the shared surface
                 // (idempotent across rediscovery).
-                crate::hid_sensor_pub::register_sensor(
+                crate::hid_sensor_pub::register_sensor_interval_capable(
                     crate::hid_sensor_pub::SensorSource::AmdSfh,
                     sid as u32,
                     kind,
@@ -1196,6 +1196,22 @@ impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> SfhHub<B, W, P> {
     /// path (`hid_sensor_pub` — sysfs/IIO surface + legacy sensor
     /// ring). Returns how many events reached the ring.
     pub fn poll_all(&mut self, timestamp_ns: u64) -> usize {
+        // Drain pending `sampling_frequency` requests (IIO surface)
+        // into the mailbox period before polling, so a rate change
+        // takes effect on this pass.
+        for i in 0..self.slot_count {
+            let (sid, kind) = match self.slots[i].profile.as_ref() {
+                Some(p) => (self.slots[i].sensor_id, p.kind),
+                None => continue,
+            };
+            if let Some(ms) = crate::hid_sensor_pub::take_pending_interval(
+                crate::hid_sensor_pub::SensorSource::AmdSfh,
+                sid as u32,
+                kind,
+            ) {
+                let _ = self.set_period(sid, ms.min(u16::MAX as u32) as u16);
+            }
+        }
         let mut pushed = 0;
         for i in 0..self.slot_count {
             if !self.slots[i].enabled || self.slots[i].suspended {

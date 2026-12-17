@@ -35,8 +35,10 @@
 //! per-channel `<channel>_raw` / `<channel>_scale` attributes, where
 //! `SI value = raw × scale`. NARF's sysfs exposes classes under
 //! `/sys/class/<class>/` (see the hwmon and backlight bridges), so the
-//! devices live at `/sys/class/iio/iio:device<N>/` rather than Linux's
-//! `/sys/bus/iio/devices/`; the device names, attribute names, and
+//! devices live at `/sys/class/iio/iio:device<N>/`, with a symlink at
+//! Linux's `/sys/bus/iio/devices/iio:device<N>` so iio-sensor-proxy
+//! style consumers find them at the ABI path; the device names,
+//! attribute names, and
 //! scale semantics are the IIO ABI's
 //! (`Documentation/ABI/testing/sysfs-bus-iio`). The class directory is
 //! created lazily at the first registration: a machine with no sensor
@@ -64,9 +66,15 @@
 //! IIO), while its `*_raw` attributes read as the empty string until
 //! the first reading lands — there is no fabricated zero sample.
 //!
-//! Deliberately not exposed: `sampling_frequency` (the report
-//! interval stays on the transports' existing feature-report path in
-//! `hid_sensor`), IIO buffered capture / triggers (no consumer yet),
+//! `sampling_frequency` (Hz) is writable on transports that can
+//! programme the report interval (SFH, ISH): the store queues a
+//! pending interval the producer pump drains into its existing
+//! feature-report path (`take_pending_interval`); stores on other
+//! transports refuse rather than claim an unprogrammed rate, and
+//! the show side is empty until userspace sets a rate.
+//!
+//! Deliberately not exposed: IIO buffered capture / triggers (no
+//! consumer yet; the generic IIO core is issue #4114's remainder),
 //! and the proximity `present` flag (IIO proximity channels carry
 //! distance only).
 //!
@@ -100,7 +108,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_filesystem::sysfs::{
+    class_device_register, class_register, get_or_create_child, get_root, kobject_add_attr,
+    kobject_add_writable_attr,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid_sensor::{self, HidSensorKind, SensorEvent};
@@ -159,6 +172,19 @@ pub struct PublishedSensor {
     device_key: u32,
     kind: HidSensorKind,
     latest: IrqSafeSpinLock<Option<SensorEvent>>,
+    /// Whether the producing transport can programme the report
+    /// interval (SFH `set_period`, ISH `set_report_interval`).
+    /// Set at registration; a lazy `publish` registration starts
+    /// incapable and a later capable registration upgrades it.
+    /// `sampling_frequency` stores refuse while this is false, so a
+    /// write never claims a rate the hardware was not told about.
+    interval_capable: AtomicBool,
+    /// Last interval (ms) userspace requested via
+    /// `sampling_frequency`, once any. `None` shows empty: the
+    /// transport default is not fabricated here.
+    interval_ms: IrqSafeSpinLock<Option<u32>>,
+    /// Requested interval not yet drained by the producer pump.
+    pending_interval_ms: IrqSafeSpinLock<Option<u32>>,
 }
 
 impl fmt::Debug for PublishedSensor {
@@ -191,6 +217,78 @@ impl PublishedSensor {
     fn store(&self, ev: SensorEvent) {
         *self.latest.lock() = Some(ev);
     }
+
+    /// Last requested report interval in ms, if userspace set one.
+    pub fn interval_ms(&self) -> Option<u32> {
+        *self.interval_ms.lock()
+    }
+
+    fn request_interval(&self, interval_ms: u32) -> Result<(), narf_filesystem::FsError> {
+        if !self.interval_capable.load(Ordering::Acquire) {
+            return Err(narf_filesystem::FsError::OperationNotSupported);
+        }
+        *self.interval_ms.lock() = Some(interval_ms);
+        *self.pending_interval_ms.lock() = Some(interval_ms);
+        Ok(())
+    }
+
+    fn take_pending_interval(&self) -> Option<u32> {
+        self.pending_interval_ms.lock().take()
+    }
+}
+
+/// Parse an IIO `sampling_frequency` store: decimal Hz (`"10"`,
+/// `"10.5"`, optional trailing newline) to a report interval in
+/// ms, rounded to nearest. Rejects zero, non-numeric input, and
+/// rates whose interval falls outside 1 ms..=60 s.
+pub fn parse_sampling_frequency_hz(data: &[u8]) -> Option<u32> {
+    let text = core::str::from_utf8(data).ok()?.trim();
+    let (int_part, frac_part) = match text.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (text, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.len() > 6
+    {
+        return None;
+    }
+    let int_hz: u64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    let mut frac_micro: u64 = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().ok()?
+    };
+    for _ in frac_part.len()..6 {
+        frac_micro *= 10;
+    }
+    // Micro-Hz; interval_ms = 1e9 / micro_hz, rounded.
+    let micro_hz = int_hz.checked_mul(1_000_000)?.checked_add(frac_micro)?;
+    if micro_hz == 0 {
+        return None;
+    }
+    let interval_ms = (1_000_000_000u64 + micro_hz / 2) / micro_hz;
+    if !(1..=60_000).contains(&interval_ms) {
+        return None;
+    }
+    Some(interval_ms as u32)
+}
+
+/// Format a report interval as IIO `sampling_frequency` Hz with
+/// six fractional digits (`80 ms` → `"12.500000"`).
+pub fn format_sampling_frequency_hz(interval_ms: u32) -> String {
+    if interval_ms == 0 {
+        return String::new();
+    }
+    let micro_hz = 1_000_000_000u64 / interval_ms as u64;
+    format!("{}.{:06}\n", micro_hz / 1_000_000, micro_hz % 1_000_000)
 }
 
 /// All published sensors, in registration order.
@@ -338,6 +436,37 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
             None => String::new(),
         });
     }
+
+    // `sampling_frequency` (IIO ABI, Hz): show the last requested
+    // rate (empty until userspace sets one — no fabricated
+    // default), store parses Hz to a report interval and queues it
+    // for the producer pump to programme through its existing
+    // feature-report path. Stores refuse on transports that cannot
+    // programme the interval.
+    let show_sensor = sensor.clone();
+    let store_sensor = sensor.clone();
+    kobject_add_writable_attr(
+        &kobj,
+        "sampling_frequency",
+        move || match show_sensor.interval_ms() {
+            Some(ms) => format_sampling_frequency_hz(ms),
+            None => String::new(),
+        },
+        move |data| {
+            let interval_ms =
+                parse_sampling_frequency_hz(data).ok_or(narf_filesystem::FsError::InvalidData)?;
+            store_sensor.request_interval(interval_ms)
+        },
+    );
+
+    // Linux path: /sys/bus/iio/devices/iio:device<N> is where
+    // iio-sensor-proxy-style consumers look. The device itself
+    // lives under /sys/class/iio (NARF class layout); publish the
+    // bus symlink Linux's bus_add_device would create.
+    let root = get_root();
+    let bus_iio = get_or_create_child(&get_or_create_child(&root, "bus"), "iio");
+    let devices = get_or_create_child(&bus_iio, "devices");
+    devices.add_symlink(node_name.clone(), format!("../../../class/iio/{node_name}"));
 }
 
 /// Find a registered sensor by identity, if any.
@@ -359,8 +488,12 @@ fn lookup_or_register(
     source: SensorSource,
     device_key: u32,
     kind: HidSensorKind,
+    interval_capable: bool,
 ) -> Arc<PublishedSensor> {
     if let Some(existing) = lookup(source, device_key, kind) {
+        if interval_capable {
+            existing.interval_capable.store(true, Ordering::Release);
+        }
         return existing;
     }
     let mut reg = REGISTRY.lock();
@@ -370,6 +503,9 @@ fn lookup_or_register(
         .iter()
         .find(|s| s.source == source && s.device_key == device_key && s.kind == kind)
     {
+        if interval_capable {
+            existing.interval_capable.store(true, Ordering::Release);
+        }
         return existing.clone();
     }
     let sensor = Arc::new(PublishedSensor {
@@ -378,6 +514,9 @@ fn lookup_or_register(
         device_key,
         kind,
         latest: IrqSafeSpinLock::new(None),
+        interval_capable: AtomicBool::new(interval_capable),
+        interval_ms: IrqSafeSpinLock::new(None),
+        pending_interval_ms: IrqSafeSpinLock::new(None),
     });
     populate_sysfs(&sensor);
     reg.push(sensor.clone());
@@ -390,7 +529,31 @@ fn lookup_or_register(
 /// transport (hub session rebuild, rediscovery) returns the existing
 /// id and keeps the existing sysfs device and latest reading.
 pub fn register_sensor(source: SensorSource, device_key: u32, kind: HidSensorKind) -> SensorId {
-    lookup_or_register(source, device_key, kind).id
+    lookup_or_register(source, device_key, kind, false).id
+}
+
+/// [`register_sensor`] for a transport that can programme the
+/// report interval and drains [`take_pending_interval`] from its
+/// pump (SFH `set_period`, ISH `set_report_interval`): enables
+/// `sampling_frequency` stores for this sensor.
+pub fn register_sensor_interval_capable(
+    source: SensorSource,
+    device_key: u32,
+    kind: HidSensorKind,
+) -> SensorId {
+    lookup_or_register(source, device_key, kind, true).id
+}
+
+/// Drain a pending `sampling_frequency` request for one sensor:
+/// the producer pump calls this each iteration and programmes the
+/// returned interval (ms) through its feature-report path. `None`
+/// when userspace has not written since the last drain.
+pub fn take_pending_interval(
+    source: SensorSource,
+    device_key: u32,
+    kind: HidSensorKind,
+) -> Option<u32> {
+    lookup(source, device_key, kind).and_then(|s| s.take_pending_interval())
 }
 
 /// Publish one decoded, unit-rescaled reading.
@@ -412,7 +575,7 @@ pub fn publish(
     kind: HidSensorKind,
     ev: SensorEvent,
 ) -> bool {
-    let sensor = lookup_or_register(source, device_key, kind);
+    let sensor = lookup_or_register(source, device_key, kind, false);
     if kind_of(&ev) == Some(kind) {
         sensor.store(ev);
     }
@@ -745,4 +908,78 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input", smoke_sensor_pub_absence_cases);
+
+    fn smoke_sensor_pub_sampling_frequency() -> TestResult {
+        reset_all();
+        // Pure parse/format round-trips and refusals.
+        if parse_sampling_frequency_hz(b"10\n") != Some(100)
+            || parse_sampling_frequency_hz(b"12.5") != Some(80)
+            || parse_sampling_frequency_hz(b"0") != None
+            || parse_sampling_frequency_hz(b"abc") != None
+            || parse_sampling_frequency_hz(b"10000") != None
+            || parse_sampling_frequency_hz(b"") != None
+        {
+            return TestResult::Fail("sampling_frequency parse wrong");
+        }
+        if format_sampling_frequency_hz(80) != "12.500000\n"
+            || format_sampling_frequency_hz(100) != "10.000000\n"
+        {
+            return TestResult::Fail("sampling_frequency format wrong");
+        }
+        // Capable sensor: store queues a pending interval the pump
+        // drains exactly once; show reports the requested rate.
+        let id = register_sensor_interval_capable(
+            SensorSource::AmdSfh,
+            3,
+            HidSensorKind::Accelerometer3D,
+        );
+        if show(id, "sampling_frequency").as_deref() != Some("") {
+            return TestResult::Fail("sampling_frequency fabricated a default");
+        }
+        let kobj = match device_kobj(id) {
+            Some(k) => k,
+            None => return TestResult::Fail("sensor sysfs device missing"),
+        };
+        match kobj.attr_store("sampling_frequency", b"12.5\n") {
+            Some(Ok(())) => {}
+            _ => return TestResult::Fail("capable sampling_frequency store refused"),
+        }
+        if show(id, "sampling_frequency").as_deref() != Some("12.500000\n") {
+            return TestResult::Fail("sampling_frequency show wrong after store");
+        }
+        if take_pending_interval(SensorSource::AmdSfh, 3, HidSensorKind::Accelerometer3D)
+            != Some(80)
+            || take_pending_interval(SensorSource::AmdSfh, 3, HidSensorKind::Accelerometer3D)
+                .is_some()
+        {
+            return TestResult::Fail("pending interval drain wrong");
+        }
+        // Bus path symlink points at the class device.
+        let root = get_root();
+        let link = get_or_create_child(&get_or_create_child(&root, "bus"), "iio");
+        let devices = get_or_create_child(&link, "devices");
+        let want = alloc::format!("../../../class/iio/iio:device{}", id.0);
+        if devices
+            .get_symlink(&alloc::format!("iio:device{}", id.0))
+            .as_deref()
+            != Some(want.as_str())
+        {
+            return TestResult::Fail("/sys/bus/iio/devices symlink wrong");
+        }
+        // Incapable transport: store refuses, nothing is queued.
+        let id2 = register_sensor(SensorSource::I2cHid, 4, HidSensorKind::AmbientLight);
+        let kobj2 = match device_kobj(id2) {
+            Some(k) => k,
+            None => return TestResult::Fail("incapable sensor sysfs device missing"),
+        };
+        match kobj2.attr_store("sampling_frequency", b"10\n") {
+            Some(Err(_)) => {}
+            _ => return TestResult::Fail("incapable sampling_frequency store accepted"),
+        }
+        if take_pending_interval(SensorSource::I2cHid, 4, HidSensorKind::AmbientLight).is_some() {
+            return TestResult::Fail("incapable store queued an interval");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_sensor_pub_sampling_frequency);
 }
