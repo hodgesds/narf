@@ -91,7 +91,13 @@ Deauthentication vectors.
 
 `aes_ccm::{seal, open}` supplies the AES-128-CCM profile used by 802.11
 CCMP: 13-byte nonce, detached eight-byte MIC and a two-byte message-length
-field. Messages longer than 65535 bytes fail before mutation. Associated data
+field. `aes_ccm::{seal_256, open_256}` is the CCMP-256 profile (IEEE
+802.11-2020 §12.5.3, selector 00-0F-AC:10): a 32-byte temporal key and a
+16-byte MIC (`TAG_LEN_256`), otherwise the same contract. Both run on
+AES-NI or the Crypto Extensions where present, else the portable library
+AES. Tests (`crypto/aes_ccm`) add the 802.11 J.6.4 CCMP MPDU, CCMP-256
+over it and boundary vectors (from OpenSSL's AES-CCM), and the CPU paths
+against the portable cipher. Messages longer than 65535 bytes fail before mutation. Associated data
 uses RFC 3610's two/six/ten-byte length encodings. `open` commits plaintext
 only after Subtle MIC verification and leaves caller ciphertext unchanged on
 all errors; temporary plaintext, CBC/CTR state and the AES key schedule are

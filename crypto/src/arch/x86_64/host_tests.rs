@@ -342,7 +342,9 @@ fn library_paths_match_reference() {
         // CCMP against the generic `ccm(aes)`.
         let nonce13: [u8; 13] = bytes(31, 13).try_into().unwrap();
         let mut body = data.clone();
-        let tag = super::ccmp_seal(&k, &nonce13, &aad, &mut body).unwrap();
+        let tag: [u8; 8] = super::ccmp_seal(&k, &nonce13, &aad, &mut body, 8).unwrap()[..8]
+            .try_into()
+            .unwrap();
         let generic = crate::api::generic::algorithms();
         let (_, crate::api::Imp::Aead(ccm)) =
             generic.iter().find(|(i, _)| i.name == "ccm(aes)").unwrap()

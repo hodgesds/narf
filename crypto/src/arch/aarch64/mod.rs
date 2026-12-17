@@ -311,29 +311,30 @@ fn ccm13_iv(nonce: &[u8; 13]) -> [u8; 16] {
     iv
 }
 
-/// AES-CCM with a 13-byte nonce and an 8-byte tag (`crate::aes_ccm`):
-/// seal in place, return the tag.
+/// AES-CCM with a 13-byte nonce (`crate::aes_ccm`: CCMP-128's 8-byte or
+/// CCMP-256's 16-byte tag): seal in place, return the tag in the first
+/// `tag_len` bytes.
 pub(crate) fn aes_ccm13_seal(
     key: &[u8],
     nonce: &[u8; 13],
     aad: &[u8],
     body: &mut [u8],
-) -> Option<[u8; 8]> {
+    tag_len: usize,
+) -> Option<[u8; 16]> {
     let e = Engine::serial(key)?;
-    let t = modes::ccm_seal(&e, &ccm13_iv(nonce), aad, body, 8).ok()?;
-    let mut tag = [0u8; 8];
-    tag.copy_from_slice(&t[..8]);
-    Some(tag)
+    let mut t = modes::ccm_seal(&e, &ccm13_iv(nonce), aad, body, tag_len).ok()?;
+    t[tag_len..].fill(0);
+    Some(t)
 }
 
-/// AES-CCM open, 13-byte nonce, 8-byte tag: `Some(true)` when it
-/// verified (and `body` now holds the plaintext).
+/// AES-CCM open, 13-byte nonce, `tag.len()`-byte tag: `Some(true)` when
+/// it verified (and `body` now holds the plaintext).
 pub(crate) fn aes_ccm13_open(
     key: &[u8],
     nonce: &[u8; 13],
     aad: &[u8],
     body: &mut [u8],
-    tag: &[u8; 8],
+    tag: &[u8],
 ) -> Option<bool> {
     let e = Engine::serial(key)?;
     modes::ccm_open(&e, &ccm13_iv(nonce), aad, body, tag).ok()
