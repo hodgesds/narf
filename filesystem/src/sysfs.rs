@@ -465,6 +465,10 @@ pub struct Kobject {
     name: String,
     /// The directory's kernfs node id, which is its `st_ino`.
     ino: u64,
+    /// Names this directory in the dentry cache: unique for the life of the
+    /// system, which `ino` is not for roots (every root is inode 1). A
+    /// child's is its `ino`; a root takes a fresh kernfs id.
+    id: u64,
     /// Kernfs ids of this directory's attribute and symlink nodes, keyed
     /// by entry name. Each is assigned from the same id space on first
     /// lookup and kept for the life of the kobject.
@@ -511,6 +515,7 @@ impl Kobject {
             // `kernfs_create_root`: the root is the first node of its
             // hierarchy, id 1.
             ino: SYSFS_ROOT_INO,
+            id: kernfs_next_ino(),
             node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             parent: None,
             nodes: IrqSafeSpinLock::new(KobjNodes::default()),
@@ -525,9 +530,11 @@ impl Kobject {
     /// Create a child kobject attached to `parent`.
     /// Linux ref: `kobject_add_internal` (lib/kobject.c:193).
     pub fn new_child(parent: Arc<Kobject>, name: impl Into<String>) -> Arc<Self> {
+        let ino = kernfs_next_ino();
         let child = Arc::new(Self {
             name: name.into(),
-            ino: kernfs_next_ino(),
+            ino,
+            id: ino,
             node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             parent: Some(parent.clone()),
             nodes: IrqSafeSpinLock::new(KobjNodes::default()),
@@ -537,7 +544,7 @@ impl Kobject {
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
         });
-        parent.change_nodes(|nodes| nodes.add_child(child.clone()));
+        parent.change_nodes(child.name(), |nodes| nodes.add_child(child.clone()));
         child
     }
 
@@ -594,9 +601,23 @@ impl Kobject {
         path
     }
 
-    /// Change this directory's entries, then retire the published index:
-    /// `kernfs_add_one` / `kernfs_remove` under `kernfs_rwsem`.
-    fn change_nodes<R>(&self, change: impl FnOnce(&mut KobjNodes) -> R) -> R {
+    /// This directory's [`DirOps::dcache_identity`]: the dentry cache keys
+    /// its children's dentries by it.
+    fn dcache_key(&self) -> (usize, u64, u64) {
+        sysfs_dcache_key(self.id)
+    }
+
+    /// Change this directory's entry `name`, then retire the published
+    /// index: `kernfs_add_one` / `kernfs_remove` under `kernfs_rwsem`.
+    ///
+    /// The change runs under a [`crate::pathwalk::PathMutationGuard`] for
+    /// `name`, which unhashes every cached dentry of it and refuses any
+    /// lookup that raced the change the right to cache what it saw. That
+    /// keeps sysfs dentries cacheable: Linux revalidates kernfs dentries
+    /// against the directory's revision (`kernfs_dop_revalidate`,
+    /// `kernfs_dir_changed`); NARF's dentry cache invalidates eagerly.
+    fn change_nodes<R>(&self, name: &str, change: impl FnOnce(&mut KobjNodes) -> R) -> R {
+        let _mutation = crate::pathwalk::begin_path_mutation_of(self.dcache_key(), false, &[name]);
         let guard = narf_rcu::pin();
         let mut nodes = self.nodes.lock();
         let changed = change(&mut nodes);
@@ -680,7 +701,7 @@ impl Kobject {
     /// when their backing object is finally reclaimed.
     pub fn remove_child(&self, name: &str) -> bool {
         // The removed child drops here, after the lock is released.
-        self.change_nodes(|nodes| nodes.remove_child(name)).is_some()
+        self.change_nodes(name, |nodes| nodes.remove_child(name)).is_some()
     }
 
     /// Add (or replace) a symlink child `name` pointing at `target`.
@@ -691,17 +712,19 @@ impl Kobject {
             name: name.into(),
             target: target.into(),
         });
-        self.change_nodes(|nodes| nodes.symlinks.insert(link.name.clone(), link));
+        self.change_nodes(&link.name, |nodes| {
+            nodes.symlinks.insert(link.name.clone(), link.clone())
+        });
     }
 
     /// Remove a discovery link when its backing device is unregistered.
     pub fn remove_symlink(&self, name: &str) -> bool {
-        self.change_nodes(|nodes| nodes.symlinks.remove(name)).is_some()
+        self.change_nodes(name, |nodes| nodes.symlinks.remove(name)).is_some()
     }
 
     /// Install (or replace) the show callback of text attribute `name`.
     fn set_attr_show(&self, name: &'static str, show: FallibleAttrShow) {
-        self.change_nodes(|nodes| nodes.attrs.insert(name, show));
+        self.change_nodes(name, |nodes| nodes.attrs.insert(name, show));
     }
 
     /// Symlink target for `name`, if any.
@@ -848,7 +871,19 @@ fn ensure_root() -> Arc<Kobject> {
     // `/sys/devices/...`.
     let root = Kobject::new_root("");
     *g = Some(root.clone());
+    SYSFS_ROOT_ID.store(root.id, Ordering::Release);
     root
+}
+
+/// The root kobject's `id`, for the `/sys` directory's dcache identity,
+/// which must be read without a lock; 0 until the root exists.
+static SYSFS_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The dcache identity of the kobject directory with `id`. The first
+/// field, the address of the sysfs id counter, keeps sysfs keys apart from
+/// every other filesystem's.
+fn sysfs_dcache_key(id: u64) -> (usize, u64, u64) {
+    (core::ptr::addr_of!(KERNFS_NEXT_ID) as usize, 0, id)
 }
 
 /// Return the sysfs root kobject, creating it lazily on first call.
@@ -961,7 +996,7 @@ pub fn kobject_notify(kobj: &Kobject, name: &str) {
 /// Remove a text attribute (and its store, mode and notification state).
 /// Linux ref: `sysfs_remove_file` / `sysfs_unmerge_group`.
 pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
-    kobj.change_nodes(|nodes| nodes.attrs.remove(name));
+    kobj.change_nodes(name, |nodes| nodes.attrs.remove(name));
     kobj.store_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
     kobj.attr_events.lock().remove(name);
@@ -970,7 +1005,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
 /// Add a binary attribute to a kobject.
 /// Linux ref: `sysfs_create_bin_file` (fs/sysfs/bin.c:209).
 pub fn kobject_add_bin_attr(kobj: &Kobject, name: &'static str, read: BinAttrRead) {
-    kobj.change_nodes(|nodes| nodes.bin_attrs.insert(name, read));
+    kobj.change_nodes(name, |nodes| nodes.bin_attrs.insert(name, read));
 }
 
 /// [`kobject_add_attr`] for an attribute declared with `mode` rather than
@@ -6063,6 +6098,17 @@ impl DirOps for SysRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    /// The root kobject's identity, read without the root lock once the
+    /// root exists.
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        match SYSFS_ROOT_ID.load(Ordering::Acquire) {
+            0 => get_root().dcache_key(),
+            id => sysfs_dcache_key(id),
+        }
+    }
+    fn rcu_walkable(&self) -> bool {
+        true
+    }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         Self::dir().lookup(name)
     }
@@ -6136,6 +6182,18 @@ impl DirOps for SysKobjDir {
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
+    }
+    /// The kobject's, not this wrapper's: lookup_dir makes a new
+    /// `SysKobjDir` each time, and every one of them is the same directory.
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        self.kobj.dcache_key()
+    }
+    /// Every change to a kobject directory's names goes through
+    /// `Kobject::change_nodes`, under a path-mutation guard, so its
+    /// dentries may be cached and walked under RCU (Linux keeps kernfs
+    /// dentries in the dcache).
+    fn rcu_walkable(&self) -> bool {
+        true
     }
     /// `kernfs_iop_lookup`: one search of the name index finds whichever
     /// node the name denotes. Binary attributes are found here too: when
@@ -6752,6 +6810,13 @@ kernel_test_in!(
 pub fn __reset_for_test() {
     BLOCK_ADDS_EMITTED.store(false, core::sync::atomic::Ordering::Release);
     BLOCK_PUBLICATION.lock().clear();
+    // A mounted `/sys` follows the root it finds; unhash every dentry the
+    // old root's directory cached first, while the mount root still has
+    // the old root's identity.
+    let old_root = SYSFS_ROOT_ID.load(Ordering::Acquire);
+    let _mutation = (old_root != 0)
+        .then(|| crate::pathwalk::begin_path_mutation_of(sysfs_dcache_key(old_root), false, &[]));
     *SYSFS_ROOT.lock() = None;
+    SYSFS_ROOT_ID.store(0, Ordering::Release);
     *PROVIDERS.lock() = None;
 }

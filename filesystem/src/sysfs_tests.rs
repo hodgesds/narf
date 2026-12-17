@@ -3846,3 +3846,88 @@ kernel_test_in!(
     "filesystem/sysfs/index",
     smoke_sysfs_index_readdir_in_hash_order
 );
+
+/// sysfs dentries are cached: a walk publishes them and the next RCU walk
+/// answers from the dentry cache without asking sysfs. Every change to a
+/// kobject directory's names unhashes the dentries it affects, the way
+/// `kernfs_dop_revalidate` drops them in Linux: a negative dentry goes when
+/// the attribute appears, a removed directory stops resolving, and a
+/// replaced link reads its new target.
+fn smoke_sysfs_dcache_caches_and_changes_invalidate() -> TestResult {
+    use crate::pathwalk::{resolve_file, Dentry, FastFile};
+    use crate::DirOps;
+    let top = Kobject::new_root("dcache-walk");
+    let dev = Kobject::new_child(top.clone(), "dev");
+    kobject_add_attr(&dev, "value", || "1\n".into());
+    top.add_symlink("link", "first");
+    let wrappers = (
+        crate::sysfs::SysKobjDir { kobj: top.clone() },
+        crate::sysfs::SysKobjDir { kobj: top.clone() },
+        crate::sysfs::SysKobjDir { kobj: dev.clone() },
+    );
+    if wrappers.0.dcache_identity() != wrappers.1.dcache_identity()
+        || wrappers.0.dcache_identity() == wrappers.2.dcache_identity()
+        || !wrappers.0.rcu_walkable()
+    {
+        return TestResult::Fail("a kobject directory's dcache identity must be the kobject's");
+    }
+    let root = Dentry::root(Arc::new(wrappers.0));
+    let walk = |path: &str| crate::resolve_dentry(root.clone(), path);
+    let cached = |path: &str| resolve_file(root.clone(), path);
+    let r = (|| {
+        if !matches!(cached("dev/value"), FastFile::Retry) {
+            return Err("a cold path must miss the dentry cache");
+        }
+        let value = walk("dev/value").map_err(|_| "walk to dev/value")?;
+        if read_text(&value).as_deref() != Some("1\n") {
+            return Err("dev/value reads wrong");
+        }
+        match cached("dev/value") {
+            FastFile::Hit(file) if read_text(&file).as_deref() == Some("1\n") => {}
+            _ => return Err("a walked sysfs path must be answered from the dentry cache"),
+        }
+        if walk("dev/late").is_ok() || !matches!(cached("dev/late"), FastFile::Negative) {
+            return Err("a missing sysfs name must leave a negative dentry");
+        }
+        kobject_add_attr(&dev, "late", || "late\n".into());
+        if matches!(cached("dev/late"), FastFile::Negative) {
+            return Err("adding an attribute must unhash its negative dentry");
+        }
+        let late = walk("dev/late").map_err(|_| "attribute added after a negative lookup")?;
+        if read_text(&late).as_deref() != Some("late\n") {
+            return Err("dev/late reads wrong");
+        }
+        crate::sysfs::kobject_remove_attr(&dev, "late");
+        if matches!(cached("dev/late"), FastFile::Hit(_)) || walk("dev/late").is_ok() {
+            return Err("a removed attribute must stop resolving");
+        }
+        let link = walk("link").map_err(|_| "walk to link")?;
+        if read_text(&link).as_deref() != Some("first") {
+            return Err("link reads wrong");
+        }
+        top.add_symlink("link", "second");
+        let link = walk("link").map_err(|_| "walk to the replaced link")?;
+        if read_text(&link).as_deref() != Some("second") {
+            return Err("a replaced link must not read its cached old target");
+        }
+        if !top.remove_child("dev") {
+            return Err("remove_child(dev) found nothing");
+        }
+        if matches!(cached("dev/value"), FastFile::Hit(_)) || walk("dev/value").is_ok() {
+            return Err("a removed directory must stop resolving");
+        }
+        let _again = Kobject::new_child(top.clone(), "dev");
+        if walk("dev").is_err() || walk("dev/value").is_ok() {
+            return Err("a directory re-added under the old name must be the new one");
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/sysfs/dcache",
+    smoke_sysfs_dcache_caches_and_changes_invalidate
+);

@@ -426,6 +426,35 @@ adapter or BAT0. Driver-owned supplies, their live attributes and writable
 uevents survive provider refresh. The power bridge owns hardware enumeration,
 units, cached firmware snapshots and unavailable-value errors.
 
+A kobject keeps its children, text attributes, binary attributes and links
+under one lock and publishes them as a name index sorted by
+(`kernfs_name_hash`, name, kind), as a kernfs directory's rbtree holds them.
+`SysKobjDir::lookup` (`kernfs_iop_lookup` / `kernfs_find_ns`), attribute
+reads and readdir read the published index under RCU, with one O(log n)
+search and no lock; readdir positions come straight from its order. A
+change retires the index and the next VFS access rebuilds it (copied under
+the lock, sorted outside it, published only if no change landed meanwhile).
+`Kobject::get_child`, `find_attr_key`, `find_bin_attr_key`, `get_symlink`
+and `has_attr` read the published index, or the maps under the lock while
+it is retired, so kernel code registering entries one by one never
+rebuilds it. A name a child shares with an attribute resolves to the
+attribute in `lookup` and to the child in `lookup_dir`; a duplicate child
+name resolves to the first registered until it is removed.
+
+sysfs directories are RCU-walkable and their dentries stay in the dentry
+cache. A kobject directory's `dcache_identity` is its kobject's, built from
+an id unique for the life of the system (a child's kernfs id; a fresh one
+for a root, since every root is inode 1), so the `SysKobjDir` wrappers
+`lookup_dir` makes are one directory. Every change of a name
+(`Kobject::new_child`, `remove_child`, `add_symlink`, `remove_symlink`,
+`kobject_add_*attr*`, `kobject_remove_attr`) runs under a
+`PathMutationGuard` for that name, taken with
+`pathwalk::begin_path_mutation_of(key, fold_case, names)` (the guard for a
+directory known by its identity rather than a `DirOps`): it unhashes the
+name's dentries and voids any racing lookup's right to cache. That is
+NARF's form of `kernfs_dop_revalidate` checking `kernfs_dir_changed`, done
+eagerly at the change instead of at the next walk.
+
 `sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
 attribute whose callback returns `Result<String, FsError>`. A nonempty file
 read propagates the callback error to the caller. Kernel callers can use
@@ -743,6 +772,11 @@ pub fn begin_path_mutation(
     parent: &dyn DirOps,
     names: &[&str],
 ) -> PathMutationGuard; // empty names invalidates every child
+pub(crate) fn begin_path_mutation_of(
+    parent_key: (usize, u64, u64), // the directory's DirOps::dcache_identity
+    fold_case: bool,               // its DirOps::dcache_case_insensitive
+    names: &[&str],
+) -> PathMutationGuard; // same guard, for a namespace changed outside the VFS (sysfs)
 
 impl Dentry {
     pub fn name(&self) -> Option<String>; // sequence-validated d_name
