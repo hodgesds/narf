@@ -37,6 +37,10 @@ const PHY6_PPE_PRESENT: u8 = 0x80;
 const MAC0_HTC_HE: u8 = 0x01;
 const MAC0_TWT_REQ: u8 = 0x02;
 const MAC0_TWT_RES: u8 = 0x04;
+/// HE MAC Capabilities octet 2 broadcast TWT support
+/// (`IEEE80211_HE_MAC_CAP2_BCAST_TWT`, include/linux/ieee80211-he.h;
+/// IEEE802.11ax-2021 Table 9-322a bit 20).
+const MAC2_BCAST_TWT: u8 = 0x10;
 /// Extended Capabilities element ID (IEEE802.11-2020 Table 9-92) and its
 /// octet-10 TWT Responder Support bit (`WLAN_EXT_CAPA10_TWT_RESPONDER_SUPPORT`,
 /// include/linux/ieee80211.h): mac80211 `ieee80211_twt_req_supported`
@@ -380,6 +384,7 @@ const FLAG_SU_BFER: u8 = 8;
 const FLAG_MU_BFEE: u8 = 16;
 const FLAG_HTC: u8 = 32;
 const FLAG_TWT: u8 = 64;
+const FLAG_BCAST_TWT: u8 = 128;
 
 /// Directional HE facts for the selected HE operating width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,6 +485,21 @@ impl HeNegotiation {
             && self.peer.mac[0] & MAC0_TWT_RES != 0
             && self.peer_ext_twt_responder
     }
+    /// Broadcast TWT, mac80211 `ieee80211_twt_bcast_support`: HE is
+    /// negotiated (this value exists) and both the local station
+    /// profile and the AP set `IEEE80211_HE_MAC_CAP2_BCAST_TWT` in
+    /// HE MAC Capabilities octet 2. Unlike individual TWT there is
+    /// no Extended Capabilities condition. No driver profile in
+    /// tree sets the bit today (iwlwifi/mt76/rtw89 station caps
+    /// clear it, as upstream), so this stays false there; it is the
+    /// fact a future agreement engine (#4066 step 2) gates on, and
+    /// no family may advertise the bit before that engine exists
+    /// for it.
+    pub fn twt_broadcast(&self) -> bool {
+        self.allowed & FLAG_BCAST_TWT != 0
+            && self.local.0.mac[2] & MAC2_BCAST_TWT != 0
+            && self.peer.mac[2] & MAC2_BCAST_TWT != 0
+    }
     fn flags(&self) -> u8 {
         [
             (self.tx_ldpc(), FLAG_LDPC),
@@ -489,6 +509,7 @@ impl HeNegotiation {
             (self.mu_beamformee(), FLAG_MU_BFEE),
             (self.htc_he(), FLAG_HTC),
             (self.twt_requester(), FLAG_TWT),
+            (self.twt_broadcast(), FLAG_BCAST_TWT),
         ]
         .iter()
         .filter(|(on, _)| *on)
