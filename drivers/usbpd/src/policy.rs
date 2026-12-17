@@ -34,6 +34,7 @@ use narf_usbpd::message::{
     AvsRdo, EprEnterFailedReason, EprModeAction, EprModeDataObject, FixedRdo, ProgrammableRdo,
     SourcePdo,
 };
+use narf_usbpd::tcpc::CurrentLimit;
 
 /// What a Sink Policy hands back from `evaluate_caps`. The Policy
 /// Engine maps this to the actual outgoing Request RDO.
@@ -487,6 +488,27 @@ impl SourcePolicy {
             accept_vconn_swap: false,
             epr_capable: false,
             epr_pdos: Vec::new(),
+        }
+    }
+
+    /// The Rp current this source presents on CC before (and
+    /// without) a PD contract, derived from PDO #1 — the vSafe5V
+    /// Fixed PDO a non-PD sink draws against (Linux tcpm sets
+    /// `tcpc_ops.set_current_limit` from the port's
+    /// `pwr_opmode`/Rp advertisement at SRC_STARTUP; the typec
+    /// `power_operation_mode` then reports the same value).
+    /// A PDO #1 below 1.5 A presents USB default current; no
+    /// PDOs at all likewise (never advertise current the policy
+    /// does not offer).
+    pub fn rp_current_limit(&self) -> CurrentLimit {
+        match self.pdos.first() {
+            Some(SourcePdo::Fixed { max_current_ma, .. }) if *max_current_ma >= 3000 => {
+                CurrentLimit::A3_0
+            }
+            Some(SourcePdo::Fixed { max_current_ma, .. }) if *max_current_ma >= 1500 => {
+                CurrentLimit::A1_5
+            }
+            _ => CurrentLimit::Default,
         }
     }
 

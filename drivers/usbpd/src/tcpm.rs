@@ -58,7 +58,7 @@ use narf_usbpd::message::{
     EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo,
     RevisionDataObject, SourcePdo, SpecRev,
 };
-use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError, VconnPin};
+use narf_usbpd::tcpc::{CcState, CcStatus, CurrentLimit, PortRole, Tcpc, TcpcError, VconnPin};
 use narf_usbpd::tcpm::{Contract, SinkPort, SinkState, StepOutcome};
 use narf_usbpd::UsbPd;
 
@@ -258,6 +258,14 @@ impl SourcePort {
         *self.contract.lock()
     }
 
+    /// The Rp current presented on CC (see
+    /// [`SourcePolicy::rp_current_limit`]): what a non-PD sink
+    /// may draw, and what the typec class reports as the power
+    /// operation mode before a contract.
+    pub fn rp_current_limit(&self) -> CurrentLimit {
+        self.policy.lock().rp_current_limit()
+    }
+
     /// The negotiated specification revision with the current
     /// partner (R3_0 before its Request arrives).
     pub fn negotiated_rev(&self) -> SpecRev {
@@ -430,6 +438,12 @@ impl SourcePort {
         match self.state() {
             SourceState::Startup => {
                 self.tcpc.set_role(PortRole::Source)?;
+                // Present the Rp the policy offers (PDO #1) before
+                // discovery: a non-PD sink draws against it, and
+                // until now the chip's power-on default decided
+                // instead. Firmware-mediated TCPCs that cannot set
+                // it report Unsupported; their Rp is theirs.
+                let _ = self.tcpc.set_current_limit(self.rp_current_limit());
                 self.next_msg_id.store(0, Ordering::Release);
                 *self.pending_request.lock() = None;
                 *self.pending_pps_request.lock() = None;
