@@ -140,12 +140,22 @@ pub const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 
 // ── SignatureScheme (RFC 8446 §4.2.3) ───────────────────────────────
 //
-// The schemes the client verifies (`tls_crypto::TLS_SCHEMES`).
+// The schemes the client verifies (`tls_crypto::TLS_SCHEMES`). The
+// ML-DSA code points are draft-ietf-tls-mldsa's (IANA TLS
+// SignatureScheme registry).
 pub const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
+pub const SIG_RSA_PKCS1_SHA384: u16 = 0x0501;
+pub const SIG_RSA_PKCS1_SHA512: u16 = 0x0601;
 pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+pub const SIG_ECDSA_SECP521R1_SHA512: u16 = 0x0603;
 pub const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+pub const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
 pub const SIG_ED25519: u16 = 0x0807;
+pub const SIG_MLDSA44: u16 = 0x0904;
+pub const SIG_MLDSA65: u16 = 0x0905;
+pub const SIG_MLDSA87: u16 = 0x0906;
 
 // ── NamedGroup (RFC 8446 §4.2.7) ─────────────────────────────────────
 //

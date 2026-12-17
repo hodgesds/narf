@@ -222,7 +222,11 @@ mod tls_client_suite_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tls_mldsa_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tls_pq_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_sig_api_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]
