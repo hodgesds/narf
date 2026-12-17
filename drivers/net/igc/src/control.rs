@@ -188,6 +188,22 @@ impl NicControl for Igc {
     fn set_settings(&self, s: Settings) -> Result<(), i32> {
         self.change_settings(s)
     }
+    /// Linux `igc_get_pauseparam`: autoneg is the configured flow
+    /// control policy, rx/tx are the *negotiated* result (the
+    /// trait default reported the configured advertisement).
+    /// `set_pauseparam` keeps the trait default — `Settings::pause`
+    /// through `change_settings`, which reprograms the PHY
+    /// advertisement and MAC flow control on the reset path.
+    fn pause_status(&self) -> Result<narf_net::nic::Pause, i32> {
+        let configured = self.settings.lock().pause;
+        let _control = self.control().map_err(|_| 16)?;
+        let (rx, tx) = hardware::negotiated_pause(&self.hw, configured).map_err(|_| 5)?;
+        Ok(narf_net::nic::Pause {
+            autoneg: configured.autoneg,
+            rx,
+            tx,
+        })
+    }
     fn eee_status(&self) -> Result<narf_net::nic::EeeStatus, i32> {
         let _control = self.control().map_err(|_| 16)?;
         let _op = self.clock_operation()?;

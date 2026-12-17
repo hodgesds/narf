@@ -861,7 +861,7 @@ pub const fn wus_clear_word() -> u32 {
 // the RX drain and the TX completion paths below bump them, so the
 // snapshot reports observed traffic, not constants. Set-side ops
 // (set_wol, set_rxfh, set_coalesce, set_ringparam) are deliberately
-// absent: changing rings or the RETA table on a live device needs
+// absent (pause is wired through NicControl, #4075): changing rings or the RETA table on a live device needs
 // the stop/reconfigure sequence the PM commit adds, and advertising
 // setters before it would be a lie. EEE set is the exception (see
 // `Igb::set_eee`): it programs PHY advertisement + MAC LPI live
@@ -899,8 +899,9 @@ pub struct EthtoolCoalesce {
     pub tx_usecs: u32,
 }
 
-/// Pause parameters in Linux `igb_get_pauseparam` shape. NARF's igb
-/// programs no flow-control registers, so all three report off.
+/// Pause parameters in Linux `igb_get_pauseparam` shape: the
+/// configured policy (default all off — bring-up programs no
+/// flow control until userspace asks).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct EthtoolPause {
     pub autoneg: bool,
@@ -1820,6 +1821,10 @@ pub struct Igb {
     stats: IgbStats,
     /// WoL filters the suspend sequence will arm (default: none).
     wol_filters: IrqSafeSpinLock<WolFilters>,
+    /// Configured pause policy (`igb_get/set_pauseparam`),
+    /// programmed into CTRL.RFCE/TFCE, FCRTL/FCRTH and the PHY
+    /// advertisement by [`Igb::set_pause`].
+    pause: IrqSafeSpinLock<EthtoolPause>,
     /// Datapath gates (see [`datapath_allowed`]).
     suspended: AtomicBool,
     detached: AtomicBool,
@@ -2158,6 +2163,7 @@ impl Igb {
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
@@ -2225,6 +2231,74 @@ impl Igb {
         );
     }
 
+    /// Read a 16-bit internal-PHY register via MDIC; `None` on
+    /// timeout or the MDIC error bit.
+    ///
+    /// # Safety
+    /// Caller owns BAR0; `mmio` is mapped.
+    unsafe fn phy_read(mmio: &MmioRegion, reg: u32) -> Option<u16> {
+        let cmd = ((reg & 0x1F) << 16) | MDIC_PHY_ADDR | MDIC_OP_READ;
+        // SAFETY: caller-asserted mapped MMIO.
+        unsafe {
+            mmio.write32(REG_MDIC, cmd);
+        }
+        narf_scheduler::responsive_spin_until(
+            // SAFETY: mapped MMIO.
+            || unsafe { mmio.read32(REG_MDIC) } & MDIC_READY != 0,
+            narf_time::Deadline::after_ms(10),
+        );
+        // SAFETY: mapped MMIO.
+        let value = unsafe { mmio.read32(REG_MDIC) };
+        (value & MDIC_READY != 0 && value & MDIC_ERROR == 0).then_some(value as u16)
+    }
+
+    /// `igb_set_pauseparam`: store the policy, program the MAC
+    /// flow-control enables (CTRL.RFCE/TFCE) and the RX FIFO
+    /// thresholds (FCRTL/FCRTH, igc's watermark math over the PBA
+    /// packet buffer), and rewrite the PHY pause advertisement
+    /// (MII_ADVERTISE Annex 28B bits) when autoneg is on. The
+    /// forced-link bring-up means the advertisement takes effect
+    /// on the next autoneg the PHY runs; the MAC enables are live
+    /// immediately, which is what forced rx/tx pause needs.
+    pub fn set_pause(&self, pause: EthtoolPause) {
+        *self.pause.lock() = pause;
+        // SAFETY: this controller owns BAR0.
+        unsafe {
+            let ctrl = self.mmio.read32(REG_CTRL);
+            let ctrl = (ctrl & !0x1800_0000)
+                | if pause.rx_pause { 0x0800_0000 } else { 0 }
+                | if pause.tx_pause { 0x1000_0000 } else { 0 };
+            self.mmio.write32(REG_CTRL, ctrl);
+            if pause.tx_pause {
+                let high = ((self.mmio.read32(0x2404) & 63) * 1024)
+                    .saturating_sub(*self.mtu.lock() + 22 + 9728)
+                    & !15;
+                self.mmio
+                    .write32(0x2160, high.saturating_sub(16) | 0x8000_0000);
+                self.mmio.write32(0x2168, high | 0x8000_0000);
+            } else {
+                self.mmio.write32(0x2160, 0);
+                self.mmio.write32(0x2168, 0);
+            }
+            if pause.autoneg {
+                if let Some(adv) = Self::phy_read(&self.mmio, 4) {
+                    let bits = match (pause.rx_pause, pause.tx_pause) {
+                        (true, true) => 0x0400,
+                        (true, false) => 0x0c00,
+                        (false, true) => 0x0800,
+                        (false, false) => 0,
+                    };
+                    Self::phy_write(&self.mmio, 4, (adv & !0x0c00) | bits);
+                }
+            }
+        }
+    }
+
+    /// The configured pause policy (`igb_get_pauseparam`).
+    pub fn pause(&self) -> EthtoolPause {
+        *self.pause.lock()
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
@@ -2254,7 +2328,7 @@ impl Igb {
                 rx_usecs: eitr_to_usecs(EITR_START | EITR_CNT_IGNR),
                 tx_usecs: eitr_to_usecs(EITR_START | EITR_CNT_IGNR),
             },
-            pause: EthtoolPause::default(),
+            pause: *self.pause.lock(),
             wol_supported: None,
             wol: *self.wol_filters.lock(),
             rss_indir_size: RETA_SIZE,
@@ -4204,6 +4278,26 @@ impl narf_net::iface::DeviceControl for IgbMtuControl {
 }
 
 impl narf_net::nic::NicControl for IgbMtuControl {
+    /// Linux `igb_get_pauseparam`: the configured policy.
+    fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
+        let p = self.controller.pause();
+        Ok(narf_net::nic::Pause {
+            autoneg: p.autoneg,
+            rx: p.rx_pause,
+            tx: p.tx_pause,
+        })
+    }
+
+    /// Linux `igb_set_pauseparam`.
+    fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> narf_net::nic::Result<()> {
+        self.controller.set_pause(EthtoolPause {
+            autoneg: pause.autoneg,
+            rx_pause: pause.rx,
+            tx_pause: pause.tx,
+        });
+        Ok(())
+    }
+
     /// Linux `sriov_numvfs` read: VFs enabled through the admin path.
     fn sriov_num_vfs(&self) -> narf_net::nic::Result<u16> {
         Ok(self.controller.sriov_num_vfs())
@@ -5170,6 +5264,7 @@ mod tests {
             sriov_auth: IrqSafeSpinLock::new(None),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
@@ -6813,6 +6908,7 @@ mod tests {
                 sriov_auth: IrqSafeSpinLock::new(None),
                 stats: IgbStats::default(),
                 wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+                pause: IrqSafeSpinLock::new(EthtoolPause::default()),
                 suspended: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),

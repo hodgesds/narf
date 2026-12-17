@@ -3208,12 +3208,17 @@ pub mod gphy {
 
     /// The advertisement phylib programs for this PHY: what BMSR /
     /// ESTATUS report supported (`genphy_read_abilities`), plus
-    /// Pause | Asym_Pause (`phy_support_asym_pause`, r8169_main.c:5473)
-    /// while `pause`: the driver drops pause once the MTU goes jumbo
+    /// the configured pause (`phy_support_asym_pause`,
+    /// r8169_main.c:5473, by default): the driver drops pause once
+    /// the MTU goes jumbo
     /// ("Chip doesn't support pause in jumbo mode", `rtl_jumbo_config`,
     /// :2652) and, like Linux, never re-adds it. Returns `(ADVERTISE,
     /// CTRL1000)` field values.
-    pub const fn advertisement(bmsr: u16, estatus: u16, pause: bool) -> (u16, Option<u16>) {
+    pub const fn advertisement(
+        bmsr: u16,
+        estatus: u16,
+        pause: narf_net::nic::Pause,
+    ) -> (u16, Option<u16>) {
         let mut adv = 0u16;
         if bmsr & 0x0800 != 0 {
             adv |= 0x0020; // 10baseT half
@@ -3227,8 +3232,16 @@ pub mod gphy {
         if bmsr & 0x4000 != 0 {
             adv |= 0x0100; // 100baseTX full
         }
-        if pause {
-            adv |= 0x0400 | 0x0800; // ADVERTISE_PAUSE_CAP | _ASYM
+        // r8169's mapping (phy_set_asym_pause): rx is PAUSE_CAP,
+        // tx is ASYM — the default both-on advertisement is
+        // Pause | Asym_Pause, as before this slice.
+        if pause.autoneg {
+            if pause.rx {
+                adv |= 0x0400; // ADVERTISE_PAUSE_CAP
+            }
+            if pause.tx {
+                adv |= 0x0800; // ADVERTISE_PAUSE_ASYM
+            }
         }
         let gbit = if bmsr & BMSR_ESTATEN != 0 {
             let mut g = 0u16;
@@ -3266,7 +3279,7 @@ pub mod gphy {
     pub unsafe fn config_aneg<R: RegFile>(
         regs: &mut R,
         eee: bool,
-        pause: bool,
+        pause: narf_net::nic::Pause,
     ) -> Result<bool, PhyError> {
         let mut changed = false;
         // SAFETY: forwarded contract (every access below).
@@ -4451,7 +4464,16 @@ mod mac_tests {
             {
                 return TestResult::Fail("PHY soft reset is not BMCR |= RESET | ANRESTART");
             }
-            if gphy::config_aneg(&mut f, true, true) != Ok(true) {
+            if gphy::config_aneg(
+                &mut f,
+                true,
+                narf_net::nic::Pause {
+                    autoneg: true,
+                    rx: true,
+                    tx: true,
+                },
+            ) != Ok(true)
+            {
                 return TestResult::Fail("config_aneg did not restart autoneg after changes");
             }
         }
@@ -4464,20 +4486,51 @@ mod mac_tests {
         // Nothing changed on a second pass with autoneg on: no restart.
         f.set_phy_ocp(0xa400, 0x1000);
         // SAFETY: as above.
-        if unsafe { gphy::config_aneg(&mut f, true, true) } != Ok(false) {
+        if unsafe {
+            gphy::config_aneg(
+                &mut f,
+                true,
+                narf_net::nic::Pause {
+                    autoneg: true,
+                    rx: true,
+                    tx: true,
+                },
+            )
+        } != Ok(false)
+        {
             return TestResult::Fail("config_aneg restarted autoneg with nothing changed");
         }
         // Jumbo (pause withdrawn, rtl_jumbo_config): pause bits cleared,
         // restart.
         // SAFETY: as above.
-        if unsafe { gphy::config_aneg(&mut f, true, false) } != Ok(true)
+        if unsafe {
+            gphy::config_aneg(
+                &mut f,
+                true,
+                narf_net::nic::Pause {
+                    autoneg: true,
+                    rx: false,
+                    tx: false,
+                },
+            )
+        } != Ok(true)
             || f.phy_ocp(0xa408) != 0x01e0
         {
             return TestResult::Fail("jumbo advertisement did not drop pause");
         }
         // No EEE support: EEE ADV cleared to 0.
         // SAFETY: as above.
-        let _ = unsafe { gphy::config_aneg(&mut f, false, false) };
+        let _ = unsafe {
+            gphy::config_aneg(
+                &mut f,
+                false,
+                narf_net::nic::Pause {
+                    autoneg: true,
+                    rx: false,
+                    tx: false,
+                },
+            )
+        };
         if f.phy_ocp(0xa5d0) != 0 {
             return TestResult::Fail("EEE advertisement not cleared without EEE");
         }
