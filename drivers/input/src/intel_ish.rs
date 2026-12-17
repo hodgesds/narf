@@ -1593,7 +1593,7 @@ impl<B: IshBus> IshHub<B> {
             for (pi, slot) in dev.profiles.iter().enumerate() {
                 if let Some(ms) = crate::hid_sensor_pub::take_pending_interval(
                     crate::hid_sensor_pub::SensorSource::IntelIsh,
-                    dev.info.dev_id as u32,
+                    dev.info.dev_id,
                     slot.profile.kind,
                 ) {
                     pending.push((di, pi, ms));

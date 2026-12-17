@@ -914,10 +914,10 @@ pub mod tests {
         // Pure parse/format round-trips and refusals.
         if parse_sampling_frequency_hz(b"10\n") != Some(100)
             || parse_sampling_frequency_hz(b"12.5") != Some(80)
-            || parse_sampling_frequency_hz(b"0") != None
-            || parse_sampling_frequency_hz(b"abc") != None
-            || parse_sampling_frequency_hz(b"10000") != None
-            || parse_sampling_frequency_hz(b"") != None
+            || parse_sampling_frequency_hz(b"0").is_some()
+            || parse_sampling_frequency_hz(b"abc").is_some()
+            || parse_sampling_frequency_hz(b"10000").is_some()
+            || parse_sampling_frequency_hz(b"").is_some()
         {
             return TestResult::Fail("sampling_frequency parse wrong");
         }
