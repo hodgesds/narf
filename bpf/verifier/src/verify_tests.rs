@@ -1217,6 +1217,38 @@ fn a_packed_context_still_rejects_misaligned_and_out_of_range_loads() {
     }
 }
 
+/// `struct sk_msg_md`-shaped words: `__u32` fields that admit only a whole
+/// 4-byte load (`sk_msg_is_valid_access`).
+static PACKED_WORD_ONLY: &[ArgDesc] = &[ArgDesc {
+    kind: TypeKind::Scalar {
+        bits: 32,
+        signed: false,
+    },
+    domain: ValidityDomain::Static,
+    flags: ArgFlags::PACKED_CTX,
+}];
+
+#[test]
+fn a_word_only_packed_context_admits_just_aligned_word_loads() {
+    for off in [0, 4] {
+        check_ctx(&[ldx(Size::W, 0, 1, off), EXIT], PACKED_WORD_ONLY)
+            .unwrap_or_else(|e| panic!("W at {off}: {e:?}"));
+    }
+    for (size, off) in [
+        (Size::B, 0),
+        (Size::H, 2),
+        (Size::Dw, 0),
+        (Size::W, 2),
+        (Size::W, 8),
+    ] {
+        assert_eq!(
+            check_ctx(&[ldx(size, 0, 1, off), EXIT], PACKED_WORD_ONLY).unwrap_err(),
+            VerifyError::OutOfBounds { at: 0 },
+            "{size:?} at {off}"
+        );
+    }
+}
+
 #[test]
 fn the_packed_flag_does_not_admit_narrow_loads_of_a_pointer_word() {
     static CTX: &[ArgDesc] = &[ArgDesc {
