@@ -186,11 +186,19 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
 echo $MARKER_READY
+# Load-failure evidence: kexec-tools' locate_hole reads
+# /proc/iomem, so dump it (and meminfo) before loading; a
+# "Could not find a free area" failure is undiagnosable
+# without the guest's reserved-memory map.
+echo '--- /proc/iomem ---'
+cat /proc/iomem
+echo '--- /proc/meminfo (head) ---'
+head -5 /proc/meminfo
 append=\$(cat /append.txt)
 if [ -f /narf-initrd ]; then
-    /bin/kexec -l /narf-bzimage --initrd=/narf-initrd --append="\$append"
+    /bin/kexec -d -l /narf-bzimage --initrd=/narf-initrd --append="\$append"
 else
-    /bin/kexec -l /narf-bzimage --append="\$append"
+    /bin/kexec -d -l /narf-bzimage --append="\$append"
 fi
 if [ \$? -ne 0 ]; then
     echo $MARKER_LOAD_FAIL
@@ -350,7 +358,7 @@ self_test() {
             fi
         done
         if grep -q "$MARKER_EXEC" "$tmp/stage/init" &&
-            grep -q 'kexec -l /narf-bzimage' "$tmp/stage/init"; then
+            grep -q 'kexec -d -l /narf-bzimage' "$tmp/stage/init"; then
             echo "self-test ok: guest /init carries load+exec markers"
         else
             echo "self-test FAIL: guest /init missing markers" >&2
@@ -434,7 +442,11 @@ main() {
     local workdir
     workdir=$(mktemp -d "${TMPDIR:-/tmp}/narf-kexec-guest.XXXXXX")
     if [[ $keep_workdir -eq 0 ]]; then
-        trap 'rm -rf "$workdir"' EXIT
+        # Expand $workdir NOW: it is a main() local, out of scope
+        # when the EXIT trap fires, and set -u turns the deferred
+        # reference into "workdir: unbound variable" (seen in CI).
+        # mktemp's template charset makes single-quoting safe.
+        trap "rm -rf -- '$workdir'" EXIT
     else
         echo "test-kexec-guest: workdir kept at $workdir" >&2
     fi
