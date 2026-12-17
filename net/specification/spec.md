@@ -471,7 +471,8 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   Option<u16> /* skb_get_rx_queue */) -> RxHandlerResult`,
   `RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
   `iface::set_sw_netstats` + `dev_sw_netstats_rx_add` / `_tx_add`,
-  `iface::note_tx_dropped` / `note_rx_errors`, and
+  `iface::note_tx_dropped` / `note_rx_errors` / `note_tx_carrier_errors` /
+  `note_collisions` / `note_tx_aborted_errors`, and
   `netlink_route::link_ops` (`RtnlLinkOps`, `rtnl_link_register`,
   `rtnl_link_ops_get`; `RTM_NEWLINK` create / changelink by
   `IFLA_LINKINFO`, `RTM_DELLINK` → the kind's `dellink`, -EOPNOTSUPP for a
@@ -1361,7 +1362,7 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `EADDRNOTAVAIL`.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
-built in: `macsec`, `vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
+built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
 `IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
@@ -2274,6 +2275,45 @@ encapsulations).
   re-enter IPv4/IPv6 receive with a per-CPU security path, which the
   inbound policy check reads. A forwarded IPv4 tunnel packet with DF
   that no longer fits gets ICMP fragmentation-needed.
+- **xfrm interfaces** (`dev.rs`, `xfrm_interface_core.c`). rtnetlink
+  link kind `xfrm` (`dev::XFRMI_LINK_OPS`): `IFLA_XFRM_LINK` (u32),
+  `IFLA_XFRM_IF_ID` (u32), `IFLA_XFRM_COLLECT_METADATA` (flag); a short
+  u32 or a flag with a payload is `-ERANGE`. Create needs a nonzero
+  `if_id` unique in the namespace (`-EINVAL` / `-EEXIST`); a
+  collect-metadata interface needs `link` and `if_id` zero and is one per
+  namespace. Change sets a new `if_id` (`link` must be the same,
+  collect-metadata cannot change). MTU 1500 by default, 68..65535; dumps
+  carry `IFLA_LINK` = `link` and the three attributes. The SAs and
+  policies are those of the creating namespace (`xi->net`), also after
+  the interface moves to another one; either namespace going away
+  deletes it. Transmit: `output::bundle` with the interface's `if_id`
+  (`link` is the flow's output interface and binds the outer IPv4
+  route); no bundle, or one whose first SA has another `if_id`, counts
+  `tx_carrier_errors` and answers "host unreachable" / ICMPv6 "address
+  unreachable"; an outer route back into the interface counts
+  `collisions`; a packet over the bundle's MTU (`dev::state_mtu`, Linux
+  `xfrm_state_mtu` per SA, capped by the interface MTU) answers
+  fragmentation-needed (IPv4 with DF) or packet-too-big (IPv6 over
+  1280); every refusal counts `tx_errors` + `tx_dropped`, a send the
+  outer path drops `tx_errors` + `tx_aborted_errors`. Receive: after an
+  SA decapsulates, the interface that is up with the SA's `if_id`, else
+  the collect-metadata one, gets the packet, and the inbound policy
+  check of a packet with a security path received on an interface uses
+  its `if_id` (`input::policy_check_pkt` takes the receiving device); an
+  SA failure after the lookup counts `rx_errors` + `rx_dropped`. An
+  interface in another namespace than its SAs has the inbound check
+  done in theirs, and the packet crosses without its security path.
+  RX/TX packets and bytes are the interface's own
+  (`iface::set_sw_netstats`). Neighbours resolve to the interface itself
+  (`noarp_ha`). Deviations: the device is Ethernet-framed and reported
+  as `ARPHRD_ETHER` without `IFF_NOARP`, as a `wireguard` device is; no
+  metadata dsts, so a collect-metadata interface receives but cannot
+  transmit (Linux refuses a packet without `xfrm_md_info` the same way);
+  no `IFLA_LINK_NETNSID`; no BPF kfuncs (`xfrm_interface_bpf.c`, needs
+  SCHED_CLS programs); no IPIP tunnel handlers for IPComp's uncompressed
+  packets; no ICMP errors about outer packets (`xfrmi4_err`); `link`
+  does not bind an IPv6 outer route; ICMPv6 errors reach only a local
+  sender through `lo`.
 - **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
   `userspace/src/socket/xfrm.rs`. `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY`
   set per-socket policies (`sock::user_policy`); `IP_IPSEC_POLICY`/
@@ -2281,14 +2321,12 @@ encapsulations).
   `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
   `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
   `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
-- **Not yet:** PF_KEY v2 (`AF_KEY`), xfrm interfaces (`IFLA_INFO_KIND`
-  "xfrm"; `if_id` matching itself works), IPComp (SAs are accepted, no
+- **Not yet:** PF_KEY v2 (`AF_KEY`), IPComp (SAs are accepted, no
   compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
   TCP MSS reduction for transforms, and the `replay_maxage` timer event
   (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent).
   MIGRATE cannot move an SA onto packet offload (`XFRMA_OFFLOAD_DEV`
-  with `XFRM_OFFLOAD_PACKET` fails the copy). xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
-  which the interface layer does not have yet. NARF has no IPv6
+  with `XFRM_OFFLOAD_PACKET` fails the copy). NARF has no IPv6
   forwarding path, so there is no IPv6 FWD policy check.
 
 Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`).

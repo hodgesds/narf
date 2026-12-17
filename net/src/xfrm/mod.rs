@@ -38,6 +38,7 @@
 
 pub mod ah;
 pub mod algo;
+pub mod dev;
 pub mod esp;
 pub mod input;
 pub mod migrate;
@@ -52,6 +53,8 @@ pub mod uapi;
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod ah6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod dev_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod migrate_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -140,6 +143,7 @@ pub(crate) fn all_nets() -> Vec<Arc<NetXfrm>> {
 /// `xfrm_net_exit`: drop the namespace's SAs (keys wiped as the last
 /// reference goes), policies and sockets.
 pub fn remove_namespace(net_ns_id: u64) {
+    dev::netns_exit(net_ns_id);
     let Some(n) = NETS.lock().remove(&net_ns_id) else {
         return;
     };
