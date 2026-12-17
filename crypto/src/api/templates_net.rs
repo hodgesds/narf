@@ -194,7 +194,7 @@ impl Tmpl {
 }
 
 /// Split `outer(a,b,…)` into `outer` and its top-level arguments.
-fn split_template(name: &str) -> Option<(&str, Vec<&str>)> {
+pub(super) fn split_template(name: &str) -> Option<(&str, Vec<&str>)> {
     let open = name.find('(')?;
     let inner = name[open + 1..].strip_suffix(')')?;
     let mut args = Vec::new();
@@ -290,7 +290,7 @@ pub(super) fn instantiate(name: &str, kind: Kind) -> Option<Result<(), CryptoErr
         return Some(Err(CryptoError::NotFound));
     }
     Some(
-        build(name, t, &args).and_then(|(info, imp)| match super::register(info, imp) {
+        build(name, t, &args).and_then(|(info, imp)| match super::register_spawned(info, imp) {
             Ok(()) | Err(CryptoError::Duplicate) => Ok(()),
             Err(e) => Err(e),
         }),

@@ -24,9 +24,14 @@
 //! +0x0C  input_mb_l    u32  low 32 bits (low 9 bits reserved → 512-B align)
 //! +0x10  command_input_inline   16 B
 //!        +0x10  opcode               u16
-//!        +0x12  op_mod_high          u16  (reserved)
-//!        +0x14  input_modifier       u32
+//!        +0x12  uid                  u16  (0: the kernel's own objects)
+//!        +0x14  input_modifier       u32  bits 31:16 reserved,
+//!                                         bits 15:0 = op_mod (+0x16)
 //!        +0x18  inline input data    8 B
+//!
+//! Every command input starts `opcode | uid | reserved | op_mod`
+//! (`mlx5_ifc` `*_in_bits`): op_mod is the 16-bit field at +0x16, the
+//! low half of the `input_modifier` dword, not the word at +0x12.
 //! +0x20  command_output_inline  16 B
 //!        +0x20  status               u8   (0 = OK)
 //!        +0x21  syndrome             u24
@@ -56,7 +61,12 @@ pub const CQE_OFF_INPUT_LEN: usize = 0x04;
 pub const CQE_OFF_INPUT_MB_H: usize = 0x08;
 pub const CQE_OFF_INPUT_MB_L: usize = 0x0C;
 pub const CQE_OFF_OPCODE: usize = 0x10;
-pub const CQE_OFF_OP_MOD_HIGH: usize = 0x12;
+/// `uid` of the command input header.
+pub const CQE_OFF_UID: usize = 0x12;
+/// `op_mod` of the command input header: the low 16 bits of the
+/// `input_modifier` dword that `build_cqe_inline` writes at
+/// [`CQE_OFF_INPUT_MOD`].
+pub const CQE_OFF_OP_MOD: usize = 0x16;
 pub const CQE_OFF_INPUT_MOD: usize = 0x14;
 pub const CQE_OFF_INPUT_INLINE: usize = 0x18;
 pub const CQE_OFF_STATUS: usize = 0x20;
@@ -122,7 +132,8 @@ pub enum CmdOp {
     /// MTU, mtu_cap). Opcode `0x754`.
     QueryNicVportContext = 0x754,
     /// `MODIFY_NIC_VPORT_CONTEXT` — write per-vport NIC state.
-    /// Opcode `0x755`. Field-mask in `op_mod_high`.
+    /// Opcode `0x755`. `op_mod` rides in the low half of
+    /// `input_modifier`.
     ModifyNicVportContext = 0x755,
     /// `CREATE_MKEY` — register a memory region. Opcode `0x200`.
     /// Returns mkey_index in low 24 bits of output_modifier;

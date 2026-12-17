@@ -254,6 +254,19 @@ pub(crate) fn nh(isa: NhIsa, key: &[u32; NH_KEY_WORDS], msg: &[u8]) -> Option<[u
     }
 }
 
+/// Library dispatch for NH (`crate::adiantum`, Linux
+/// `lib/crypto/x86/nh.h` `nh_arch`): from 64 bytes, AVX2 where the CPU
+/// has it and the wide section is granted, else SSE2. `None` for a
+/// shorter message, a key that is not [`NH_KEY_WORDS`] words, or a CPU
+/// where no section can be entered: the portable code runs.
+pub(crate) fn lib_nh(key: &[u32], msg: &[u8]) -> Option<[u64; 4]> {
+    if msg.len() < 64 || msg.len() > NH_MESSAGE_BYTES || msg.len() % NH_UNIT != 0 {
+        return None;
+    }
+    let key: &[u32; NH_KEY_WORDS] = key.try_into().ok()?;
+    nh(NhIsa::Avx2, key, msg).or_else(|| nh(NhIsa::Sse2, key, msg))
+}
+
 /// `nhpoly1305` (Linux `crypto/nhpoly1305.c` up to v6.17): Poly1305
 /// (key `r` only, no `s`) over the 32-byte NH hash of each 1024-byte
 /// segment of the zero-padded message. Key: 16 bytes of `r`, then the

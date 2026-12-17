@@ -2604,6 +2604,19 @@ header bounds, key role/ID, native station addresses, nonce uniqueness and
 PN exhaustion, and retain independent replay trackers per key/TID (including
 a separate non-QoS tracker). These helpers do not grant controlled-port access.
 
+CCMP-256 (selector 00-0F-AC:10) uses the same header, nonce and AAD with a
+32-octet TK and a 16-octet MIC (`CCMP_256_MIC_LEN`). `ccmp::Suite::{Ccmp128,
+Ccmp256}` maps a cfg80211 selector (`from_cipher_suite`) or RSN suite type
+(`from_rsn_type`) to its key and MIC lengths, and `ccmp::Tk` borrows a key of
+either suite (`Tk::new(suite, key)` checks the length).
+`protect_tk` / `unprotect_tk` and their `_spp_amsdu` forms keep the
+`protect` / `unprotect` contracts for a `Tk`, sealing with
+`narf_crypto::aes_ccm::{seal, open}` or `{seal_256, open_256}` directly (no
+`AesCcm` backend); `unprotect_tk` reads the suite's MIC length and refuses a
+frame shorter than header plus MIC as `TooShort`. The `AesCcm` entry points
+stay CCMP-128. `packet_key::Key` and the station, AP and driver owners that
+build on it hold CCMP-128 temporal keys only.
+
 ### 3.4.2 Retained native station security
 
 `packet_key::{Key, Role}` owns a software CCMP key's immutable peer/KeyID

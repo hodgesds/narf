@@ -50,6 +50,11 @@ pub trait BlockDevice: Send + Sync {
     /// to no in-flight op — already completed and drained, or never
     /// submitted). Required by `abi/` §3.1 cancellation protocol.
     fn cancel(&self, tag: u64) -> impl Future<Output = CancelResult>;
+
+    /// Inline encryption (§3.9); defaults: no profile, submit_inline refuses.
+    fn crypto_profile(&self) -> Option<Arc<blk_crypto::CryptoProfile>>;
+    fn submit_inline(&self, req: BlockRequest, crypt: blk_crypto::InlineCrypt)
+        -> impl Future<Output = BlockCompletion>;
 }
 
 pub enum CancelResult { Cancelled, Completed, NotFound }
@@ -667,6 +672,64 @@ that task on (`dispatch::completion_cpu`, after `blk_mq_complete_need_ipi`):
 2 the submitting CPU while it is online, 0 the CPU the completion fired on,
 both through `narf_scheduler::wake_on`; 1 (the default) is the executor's
 ordinary wake placement. The I/O scheduler stays `none`.
+
+### 3.9 Inline encryption (`block/src/blk_crypto/`)
+
+Linux blk-crypto (`Documentation/block/inline-encryption.rst`), used by
+fscrypt's `inlinecrypt` mount option (filesystem §3.18).
+
+```rust
+pub enum CryptoMode { Aes256Xts = 1, Aes128CbcEssiv = 2, Adiantum = 3, Sm4Xts = 4 }
+pub enum KeyType { Raw = 1, HwWrapped = 2 }      // also key_types_supported bits
+pub const CFG_ALLOW_HW: u32;                     // BLK_CRYPTO_CFG_ALLOW_HW
+pub struct CryptoConfig { mode, data_unit_size, dun_bytes, key_type, flags }
+pub struct BlkCryptoKey;                         // zeroized; identity = id()
+impl BlkCryptoKey {
+    pub fn new(bytes, key_type, mode, dun_bytes, data_unit_size, flags)
+        -> Result<Self, BlkCryptoError>;         // blk_crypto_init_key rules
+}
+pub struct BioCryptContext { pub key: Arc<BlkCryptoKey>, pub dun: [u64; 4] }
+pub struct InlineCrypt { pub slot: Option<u32>, pub key, pub dun }
+pub enum BlkCryptoError { InvalidArgument, NotSupported, NoPackage, Busy,
+                          Overflow, Fault, BadMessage, Io } // errno()
+pub fn config_supported_natively(Option<&CryptoProfile>, &CryptoConfig) -> bool;
+pub fn config_supported(Option<&CryptoProfile>, &CryptoConfig) -> bool;
+pub fn start_using_key(Option<&CryptoProfile>, &BlkCryptoKey) -> Result<(), _>;
+pub fn evict_key(Option<&CryptoProfile>, &BlkCryptoKey) -> Result<(), _>;
+pub fn derive_sw_secret(Option<&CryptoProfile>, eph, &mut [u8; 32]) -> Result<(), _>;
+pub async fn submit<D: BlockDevice>(&D, BlockRequest, Option<&BioCryptContext>)
+    -> BlockCompletion;                          // native with a keyslot, else fallback
+pub fn dun_increment / dun_is_contiguous / dun_to_iv;
+
+pub mod profile {
+    pub trait CryptoLlOps { keyslot_program, keyslot_evict, derive_sw_secret,
+                            import_key, generate_key, prepare_key }
+    pub struct CryptoCaps { max_dun_bytes_supported, key_types_supported,
+                            modes_supported: [u32; 5] }
+    pub struct CryptoProfile;                    // new(ops, num_slots, caps)
+    // get_keyslot(&key).await -> Keyslot (shared / LRU / waits for idle),
+    // evict_key, reprogram_all_keys, import/generate/prepare_key,
+    // sysfs_attrs() / sysfs_modes() for queue/crypto/
+}
+pub mod ioctl {  // BLKCRYPTOIMPORTKEY 0xc0401289, GENERATEKEY 0xc030128a,
+                 // PREPAREKEY 0xc040128b over trait UserMemory
+    pub fn ioctl(Option<&CryptoProfile>, cmd, arg, &dyn UserMemory)
+        -> Option<Result<(), BlkCryptoError>>;
+}
+pub mod model;   // ModelEngine / ModelInlineDevice: a register-level model
+                 // engine for tests (no inline-encryption hardware driver yet)
+```
+
+`BlockDeviceSync` carries `crypto_profile()` and `inline_crypt_io(write,
+lba, n, data, &InlineCrypt)` (defaults: none / refuse); `SyncBlock` and
+`PartitionBlockDevice` forward both (a partition shares its disk's profile).
+The fallback en/decrypts each data unit with the mode's crypto API algorithm
+under the IV of its DUN (little-endian words), into a bounce buffer for a
+write and in place for a read; it takes raw keys only, so a hardware-wrapped
+key needs a profile supporting it (`EOPNOTSUPP` from `start_using_key`).
+LINUX-GAP: no request merging by DUN contiguity, no capability intersection
+for stacked devices other than partitions, the fallback keys one transform
+per key instead of keeping keyslots.
 
 ## 4. Invariants & safety properties
 

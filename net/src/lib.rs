@@ -111,6 +111,7 @@ pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_stack;
+pub mod key;
 pub mod ktls;
 pub mod macsec;
 pub mod mqtt;
@@ -164,8 +165,10 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod skmsg;
 pub mod sntp;
 pub mod stack;
+pub mod strparser;
 pub mod stun;
 pub mod tcp;
 pub mod tcp_stack;
@@ -213,6 +216,8 @@ mod rps_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rx_meta_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod sockmap_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tcp_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_robust_tests;
@@ -225,7 +230,11 @@ mod tls_client_suite_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tls_mldsa_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tls_pq_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_sig_api_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -1292,6 +1301,13 @@ pub struct TxMeta {
     /// but must force one before their ring becomes full. `false` is a flush
     /// boundary and preserves the ordinary single-frame latency path.
     pub more: bool,
+    /// IPsec offload (`xfrm_offload`): the frame is an ESP packet whose
+    /// payload is still in the clear, for the device bound to the SA to
+    /// encrypt, or a packet for a packet-offload SA. Only the interface
+    /// that [`crate::xfrm::device::XfrmTxOffload::ifindex`] names gets it
+    /// as is; any other encrypts in software or drops it (see
+    /// [`crate::xfrm::device`]).
+    pub xfrm: Option<crate::xfrm::device::XfrmTxOffload>,
 }
 
 impl TxMeta {
@@ -1302,6 +1318,7 @@ impl TxMeta {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 
@@ -1312,6 +1329,7 @@ impl TxMeta {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 
@@ -1322,6 +1340,7 @@ impl TxMeta {
             tso_mss: Some(mss),
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 

@@ -51,6 +51,7 @@ pub use crate::tcp::core::{
     TCP_USER_TIMEOUT,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
+pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};
 pub use crate::tcp::state_machine::{DropCause, Shutdown, TcpState};
 
 /// Send an ARP request for `target_ip` via the iface that owns the

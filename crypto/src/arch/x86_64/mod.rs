@@ -93,6 +93,8 @@ fn register_hashes(failed: &mut Vec<String>) {
     hashes::register_hashes(failed);
     chapoly::register(failed);
     crc::api::register(failed);
+    // Not a crypto-API algorithm: `narf_lib::crc32::crc32_le`'s fold.
+    crc::install_lib();
     nh::api::register(failed);
     curve25519::api::register(failed);
 }
@@ -247,53 +249,63 @@ fn ccmp_ctr0(nonce: &[u8; 13]) -> [u8; 16] {
     a
 }
 
-/// `crate::aes_ccm` sealing on this CPU (AES-128, 13-byte nonce, 8-byte
-/// tag); the caller has checked the length.
+/// `crate::aes_ccm` sealing on this CPU (CCMP-128 or CCMP-256: AES-128 or
+/// AES-256, 13-byte nonce, `tag_len`-byte tag in the first bytes of the
+/// result); the caller has checked the length.
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) fn ccmp_seal(
-    key: &[u8; 16],
+    key: &[u8],
     nonce: &[u8; 13],
     aad: &[u8],
     body: &mut [u8],
-) -> Option<[u8; 8]> {
+    tag_len: usize,
+) -> Option<[u8; 16]> {
+    if !matches!(tag_len, 4 | 6 | 8 | 10 | 12 | 14 | 16) {
+        return None;
+    }
     let isa = lib_isa()?;
     let k = modes::new_key(isa, key)?;
     let a0 = ccmp_ctr0(nonce);
-    let t = zeroize::Zeroizing::new(modes::ccm_mac(isa, &k, &a0, 2, aad, body, 8));
+    let t = zeroize::Zeroizing::new(modes::ccm_mac(isa, &k, &a0, 2, aad, body, tag_len));
     let mut s0 = zeroize::Zeroizing::new(a0);
     modes::enc1(isa, &k, &mut s0);
     modes::ccm_ctr(isa, &k, &a0, body);
-    let mut tag = [0u8; 8];
-    for i in 0..8 {
+    let mut tag = [0u8; 16];
+    for i in 0..tag_len {
         tag[i] = t[i] ^ s0[i];
     }
     Some(tag)
 }
 
-/// `crate::aes_ccm` opening on this CPU: decrypt into scratch, verify,
-/// and only then write `body`. `Some(false)` leaves `body` untouched.
+/// `crate::aes_ccm` opening on this CPU: decrypt into scratch, verify
+/// the `tag.len()`-byte tag, and only then write `body`. `Some(false)`
+/// leaves `body` untouched.
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) fn ccmp_open(
-    key: &[u8; 16],
+    key: &[u8],
     nonce: &[u8; 13],
     aad: &[u8],
     body: &mut [u8],
-    tag: &[u8; 8],
+    tag: &[u8],
 ) -> Option<bool> {
     use subtle::ConstantTimeEq;
+    let n = tag.len();
+    if !matches!(n, 4 | 6 | 8 | 10 | 12 | 14 | 16) {
+        return None;
+    }
     let isa = lib_isa()?;
     let k = modes::new_key(isa, key)?;
     let a0 = ccmp_ctr0(nonce);
     let mut plain = modes::scratch(body);
     modes::ccm_ctr(isa, &k, &a0, &mut plain);
-    let t = zeroize::Zeroizing::new(modes::ccm_mac(isa, &k, &a0, 2, aad, &plain, 8));
+    let t = zeroize::Zeroizing::new(modes::ccm_mac(isa, &k, &a0, 2, aad, &plain, n));
     let mut s0 = zeroize::Zeroizing::new(a0);
     modes::enc1(isa, &k, &mut s0);
-    let mut want = zeroize::Zeroizing::new([0u8; 8]);
-    for i in 0..8 {
+    let mut want = zeroize::Zeroizing::new([0u8; 16]);
+    for i in 0..n {
         want[i] = t[i] ^ s0[i];
     }
-    if !bool::from(want.ct_eq(tag)) {
+    if !bool::from(want[..n].ct_eq(tag)) {
         return Some(false);
     }
     body.copy_from_slice(&plain);

@@ -11,11 +11,18 @@
 //! - [`aes_ce`]: AES rounds on `AESE`/`AESD`, whole-block ECB, CBC, CTR,
 //!   XCTR, XTS and CBC-MAC loops.
 //! - [`ghash_ce`]: GHASH and POLYVAL on `PMULL`.
+//! - [`ghash_neon`]: the GF(2¹²⁸) multiply on the 8-bit `PMULL` of
+//!   baseline AdvSIMD, for GHASH and POLYVAL on cores without FEAT_PMULL.
 //! - [`neonbs`]: bit-sliced AES on plain NEON (Käsper–Schwabe) for
 //!   cores without FEAT_AES (Cortex-A72 in the Raspberry Pi 4).
+//! - [`aes_neon`]: AES on plain NEON with the S-box in vector registers
+//!   (`TBL`/`TBX`), the serial modes and single blocks on those cores.
 //! - [`modes`]: CTS, XTS stealing, ESSIV, CMAC, XCBC, CBC-MAC, GCM, CCM
 //!   and HCTR2 over either cipher.
 //! - [`sha_ce`]: SHA-1, SHA-256, SHA-512 and Keccak-f\[1600\].
+//! - [`sha2_arm64`]: SHA-256 with a NEON message schedule, and SHA-256
+//!   and SHA-512 on the integer unit, for cores without the SHA-2
+//!   extensions.
 //! - [`chacha_neon`], [`poly1305_neon`]: ChaCha20/12 and Poly1305 on
 //!   NEON.
 //! - [`nh_neon`]: Adiantum's NH hash on NEON.
@@ -61,12 +68,15 @@ macro_rules! neon_asm {
 }
 
 pub(crate) mod aes_ce;
+pub(crate) mod aes_neon;
 pub(crate) mod chacha_neon;
 pub(crate) mod ghash_ce;
+pub(crate) mod ghash_neon;
 pub(crate) mod modes;
 pub(crate) mod neonbs;
 pub(crate) mod nh_neon;
 pub(crate) mod poly1305_neon;
+pub(crate) mod sha2_arm64;
 pub(crate) mod sha_ce;
 
 #[cfg(feature = "kernel")]
@@ -167,14 +177,17 @@ pub(crate) fn register_all() -> Vec<String> {
 // falls through to its portable code.
 
 /// The AES engine of the library paths: the Crypto Extensions, else the
-/// bit-sliced NEON cipher.
+/// bit-sliced NEON cipher (parallel modes) or the register-lookup NEON
+/// cipher (serial modes).
 ///
-/// The Crypto Extensions schedule stays inline so the common path
-/// allocates nothing; only the much larger bit-sliced schedule is boxed.
+/// The Crypto Extensions and register-lookup schedules stay inline so
+/// those paths allocate nothing; only the much larger bit-sliced
+/// schedule is boxed.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Engine {
     Ce(aes_ce::AesCe),
     Bs(alloc::boxed::Box<neonbs::Bs>),
+    Neon(aes_neon::AesNeon),
 }
 
 impl Engine {
@@ -203,12 +216,33 @@ impl Engine {
         neonbs::Bs::new(key).map(|b| Engine::Bs(alloc::boxed::Box::new(b)))
     }
 
+    /// The register-lookup NEON engine (drivers).
+    #[cfg(feature = "kernel")]
+    pub(crate) fn neon(key: &[u8]) -> Option<Self> {
+        aes_neon::AesNeon::new(key).map(Engine::Neon)
+    }
+
     /// Expand `key` for the serial modes (CBC-MAC, CMAC, CCM): the Crypto
-    /// Extensions only, since the eight-wide bit-sliced cipher would run
-    /// one block per pass there and lose to the portable code.
+    /// Extensions, else the register-lookup NEON cipher (one block at a
+    /// time, where the eight-wide bit-sliced one would waste a pass).
     pub(crate) fn serial(key: &[u8]) -> Option<Self> {
         if cpu::lib_has(cpu::AES) {
             aes_ce::AesCe::new(key, false).map(Engine::Ce)
+        } else if cpu::lib_has(cpu::NEON) {
+            aes_neon::AesNeon::new(key).map(Engine::Neon)
+        } else {
+            None
+        }
+    }
+
+    /// [`Engine::serial`] that can also decrypt (`crate::aes_lib`, for
+    /// RFC 3394 key unwrap and Adiantum's block). Without FEAT_AES the
+    /// NEON-table AES serves, which decrypts from its encryption schedule.
+    pub(crate) fn serial_decrypt(key: &[u8]) -> Option<Self> {
+        if cpu::lib_has(cpu::AES) {
+            aes_ce::AesCe::new(key, true).map(Engine::Ce)
+        } else if cpu::lib_has(cpu::NEON) {
+            aes_neon::AesNeon::new(key).map(Engine::Neon)
         } else {
             None
         }
@@ -223,6 +257,7 @@ macro_rules! engine_dispatch {
                 let $c: &neonbs::Bs = b;
                 $e
             }
+            Engine::Neon($c) => $e,
         }
     };
 }
@@ -301,51 +336,63 @@ fn ccm13_iv(nonce: &[u8; 13]) -> [u8; 16] {
     iv
 }
 
-/// AES-CCM with a 13-byte nonce and an 8-byte tag (`crate::aes_ccm`):
-/// seal in place, return the tag.
+/// AES-CCM with a 13-byte nonce (`crate::aes_ccm`: CCMP-128's 8-byte or
+/// CCMP-256's 16-byte tag): seal in place, return the tag in the first
+/// `tag_len` bytes.
 pub(crate) fn aes_ccm13_seal(
     key: &[u8],
     nonce: &[u8; 13],
     aad: &[u8],
     body: &mut [u8],
-) -> Option<[u8; 8]> {
+    tag_len: usize,
+) -> Option<[u8; 16]> {
     let e = Engine::serial(key)?;
-    let t = modes::ccm_seal(&e, &ccm13_iv(nonce), aad, body, 8).ok()?;
-    let mut tag = [0u8; 8];
-    tag.copy_from_slice(&t[..8]);
-    Some(tag)
+    let mut t = modes::ccm_seal(&e, &ccm13_iv(nonce), aad, body, tag_len).ok()?;
+    t[tag_len..].fill(0);
+    Some(t)
 }
 
-/// AES-CCM open, 13-byte nonce, 8-byte tag: `Some(true)` when it
-/// verified (and `body` now holds the plaintext).
+/// AES-CCM open, 13-byte nonce, `tag.len()`-byte tag: `Some(true)` when
+/// it verified (and `body` now holds the plaintext).
 pub(crate) fn aes_ccm13_open(
     key: &[u8],
     nonce: &[u8; 13],
     aad: &[u8],
     body: &mut [u8],
-    tag: &[u8; 8],
+    tag: &[u8],
 ) -> Option<bool> {
     let e = Engine::serial(key)?;
     modes::ccm_open(&e, &ccm13_iv(nonce), aad, body, tag).ok()
 }
 
-/// An AES-GCM key for `crate::gcm`: the Crypto Extensions with `PMULL`.
-pub(crate) struct GcmCe(modes::Gcm<aes_ce::AesCe>);
+/// An AES-GCM key for `crate::gcm`: AES on the Crypto Extensions, else
+/// bit-sliced NEON ([`Engine::new`]); GHASH on `PMULL`, else on the
+/// 8-bit multiplier ([`ghash_ce::Gf::lib`]). Linux 7.3 on a core without
+/// the extensions likewise runs `gcm_base(ctr-aes-neonbs,ghash-lib)`
+/// with the library GHASH on `pmull_ghash_update_p8`.
+pub(crate) struct GcmKey(modes::Gcm<Engine>);
 
-impl core::fmt::Debug for GcmCe {
+impl core::fmt::Debug for GcmKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("GcmCe").finish_non_exhaustive()
+        f.debug_struct("GcmKey").finish_non_exhaustive()
     }
 }
 
-impl GcmCe {
-    /// `None` without FEAT_AES + FEAT_PMULL or for a key `crate::gcm`
-    /// does not take.
+impl GcmKey {
+    /// `None` with the NEON paths hidden (`simd::force_portable`) or for
+    /// a key `crate::gcm` does not take.
     pub(crate) fn new(key: &[u8]) -> Option<Self> {
-        if !cpu::lib_has(cpu::AES | cpu::PMULL) || !matches!(key.len(), 16 | 32) {
+        if !matches!(key.len(), 16 | 32) {
             return None;
         }
-        Some(Self(modes::Gcm::new(aes_ce::AesCe::new(key, false)?)))
+        let gf = ghash_ce::Gf::lib()?;
+        Some(Self(modes::Gcm::with_gf(Engine::new(key, false)?, gf)))
+    }
+
+    /// The multiplier GHASH runs on (tests).
+    #[cfg(feature = "kernel")]
+    pub(crate) fn gf(&self) -> ghash_ce::Gf {
+        self.0.gf()
     }
 
     /// SP 800-38D length bounds, as `crate::gcm` applies them.
@@ -386,22 +433,32 @@ impl GcmCe {
     }
 }
 
-/// SHA-256 compression of whole 64-byte blocks on FEAT_SHA256; `false`
-/// without it.
+/// SHA-256 compression of whole 64-byte blocks on FEAT_SHA256, else
+/// with the message schedule on NEON (Linux `sha256_blocks`: CE, else
+/// `sha256_block_neon`); `false` with the NEON paths hidden.
 pub(crate) fn sha256_blocks(state: &mut [u32; 8], blocks: &[u8]) -> bool {
-    if !cpu::lib_has(cpu::SHA256) {
+    if cpu::lib_has(cpu::SHA256) {
+        sha_ce::sha256_blocks(state, blocks);
+    } else if cpu::lib_has(cpu::NEON) {
+        sha2_arm64::sha256_blocks_neon(state, blocks);
+    } else {
         return false;
     }
-    sha_ce::sha256_blocks(state, blocks);
     true
 }
 
-/// SHA-512 compression of whole 128-byte blocks on FEAT_SHA512.
+/// SHA-512 compression of whole 128-byte blocks on FEAT_SHA512, else on
+/// the integer unit (Linux `sha512_block_data_order`). That code needs
+/// no NEON, but follows the NEON bit so the test mask and
+/// `simd::force_portable` reach the portable code.
 pub(crate) fn sha512_blocks(state: &mut [u64; 8], blocks: &[u8]) -> bool {
-    if !cpu::lib_has(cpu::SHA512) {
+    if cpu::lib_has(cpu::SHA512) {
+        sha_ce::sha512_blocks(state, blocks);
+    } else if cpu::lib_has(cpu::NEON) {
+        sha2_arm64::sha512_blocks_scalar(state, blocks);
+    } else {
         return false;
     }
-    sha_ce::sha512_blocks(state, blocks);
     true
 }
 
@@ -484,18 +541,30 @@ pub(crate) fn nh(key: &[u32], msg: &[u8]) -> Option<[u64; 4]> {
     nh_neon::nh(key, msg)
 }
 
-/// One AES-256 block on the Crypto Extensions (`crate::adiantum`).
+/// One AES-256 block on the Crypto Extensions, else on the
+/// register-lookup NEON cipher (`crate::adiantum`).
 pub(crate) fn aes256_block(key: &[u8; 32], b: &mut [u8; 16], encrypt: bool) -> bool {
-    if !cpu::lib_has(cpu::AES) {
+    if cpu::lib_has(cpu::AES) {
+        let Some(c) = aes_ce::AesCe::new(key, !encrypt) else {
+            return false;
+        };
+        if encrypt {
+            c.encrypt_block(b);
+        } else {
+            modes::BlockCipher::decrypt_blocks(&c, &mut b[..]);
+        }
+        return true;
+    }
+    if !cpu::lib_has(cpu::NEON) {
         return false;
     }
-    let Some(c) = aes_ce::AesCe::new(key, !encrypt) else {
+    let Some(c) = aes_neon::AesNeon::new(key) else {
         return false;
     };
     if encrypt {
         c.encrypt_block(b);
     } else {
-        modes::BlockCipher::decrypt_blocks(&c, &mut b[..]);
+        c.decrypt_blocks(&mut b[..]);
     }
     true
 }

@@ -21,9 +21,10 @@
 //!
 //! The block function is `crate::chacha20`'s and HChaCha is
 //! `crate::aead::hchacha20`'s, both with a round count here.
-//! [`chacha_xor`] and [`xchacha_xor`] run on the NEON code on aarch64;
-//! the `_portable` stream is the reference the API's generic drivers
-//! use.
+//! [`chacha_xor`] and [`xchacha_xor`] run on the NEON code on aarch64
+//! and on SSSE3 / AVX2 / AVX-512VL on x86_64 (Linux
+//! `lib/crypto/{arm64,x86}/chacha.h`); the `_portable` stream is the
+//! reference the API's generic drivers use.
 
 use zeroize::Zeroize;
 
@@ -62,10 +63,16 @@ pub fn stream_xor_portable(st: &mut [u32; 16], rounds: u32, data: &mut [u8]) {
     ks.zeroize();
 }
 
-/// [`stream_xor_portable`], on NEON where the CPU has it.
+/// [`stream_xor_portable`], on NEON (aarch64) or SSSE3 / AVX2 /
+/// AVX-512VL (x86_64) where the CPU has them.
 pub fn stream_xor(st: &mut [u32; 16], rounds: u32, data: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if crate::arch::aarch64::chacha_stream(st, rounds, data) {
+        return;
+    }
+    // Past one block (Linux `chacha_crypt_arch`), `arch::x86_64::chacha`.
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if crate::arch::x86_64::chacha::lib_xor(st, data, rounds) {
         return;
     }
     stream_xor_portable(st, rounds, data);
@@ -113,10 +120,64 @@ pub fn xchacha_xor(key: &[u8; KEY_LEN], iv: &[u8; XIV_LEN], rounds: u32, data: &
     xchacha_with(key, iv, rounds, data, stream_xor);
 }
 
+/// Kernel tests: the dispatching stream (NEON, SSSE3 / AVX2 / AVX-512VL)
+/// against the portable one.
+pub mod kernel_tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// `chacha_xor` / `xchacha_xor` equal the portable stream for 12 and
+    /// 20 rounds, lengths around one block and the 2/4/8-block SIMD
+    /// groups, and a block counter about to wrap (it does not carry).
+    pub(crate) fn dispatch_matches_portable() -> Result<(), &'static str> {
+        let key: [u8; KEY_LEN] = core::array::from_fn(|i| (i * 7 + 1) as u8);
+        let mut xiv: [u8; XIV_LEN] = core::array::from_fn(|i| (i * 13 + 2) as u8);
+        let data: Vec<u8> = (0..4500u32).map(|i| (i * 37 + 11) as u8).collect();
+        for rounds in [12u32, 20] {
+            for counter in [0u32, u32::MAX - 2] {
+                let mut iv: [u8; IV_LEN] = core::array::from_fn(|i| (i * 5 + 9) as u8);
+                iv[..4].copy_from_slice(&counter.to_le_bytes());
+                xiv[24..28].copy_from_slice(&counter.to_le_bytes());
+                for len in [
+                    0usize, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 4500,
+                ] {
+                    let mut a = data[..len].to_vec();
+                    let mut b = a.clone();
+                    chacha_xor(&key, &iv, rounds, &mut a);
+                    chacha_with(&key, &iv, rounds, &mut b, stream_xor_portable);
+                    if a != b {
+                        return Err("chacha: dispatch differs from portable");
+                    }
+                    xchacha_xor(&key, &xiv, rounds, &mut a);
+                    xchacha_with(&key, &xiv, rounds, &mut b, stream_xor_portable);
+                    if a != b {
+                        return Err("xchacha: dispatch differs from portable");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn smoke_xchacha_dispatch_matches_portable() -> TestResult {
+        match dispatch_matches_portable() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("crypto/xchacha", smoke_xchacha_dispatch_matches_portable);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn dispatch_matches_portable() {
+        assert_eq!(super::kernel_tests::dispatch_matches_portable(), Ok(()));
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())

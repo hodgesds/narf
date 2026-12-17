@@ -114,6 +114,13 @@ pub enum MapKind {
     /// each 4-byte value is a socket's map id (`narf_net::bypass::xsk`, 0:
     /// empty), written by `BPF_MAP_UPDATE_ELEM` from a socket fd.
     XskMap = 17,
+    /// Dense `u32`-keyed array of TCP sockets (`BPF_MAP_TYPE_SOCKMAP`), each
+    /// written by `BPF_MAP_UPDATE_ELEM` from a socket fd and read back as the
+    /// socket's cookie. Backed by [`crate::sockmap::SockMap`].
+    SockMap = 15,
+    /// Hash of TCP sockets (`BPF_MAP_TYPE_SOCKHASH`), as
+    /// [`MapKind::SockMap`] with an arbitrary key.
+    SockHash = 18,
 }
 
 impl MapKind {
@@ -128,6 +135,8 @@ impl MapKind {
             14 => Some(MapKind::DevMap),
             16 => Some(MapKind::CpuMap),
             17 => Some(MapKind::XskMap),
+            15 => Some(MapKind::SockMap),
+            18 => Some(MapKind::SockHash),
             27 => Some(MapKind::RingBuf),
             _ => None,
         }
@@ -186,6 +195,13 @@ impl MapKind {
     #[must_use]
     pub const fn is_xskmap(self) -> bool {
         matches!(self, MapKind::XskMap)
+    }
+
+    /// Whether this is a sockmap or sockhash, whose values are TCP sockets.
+    #[inline]
+    #[must_use]
+    pub const fn is_sockmap(self) -> bool {
+        matches!(self, MapKind::SockMap | MapKind::SockHash)
     }
 }
 
@@ -490,6 +506,9 @@ fn check_ringbuf_attr(attr: MapAttr) -> Result<(), MapError> {
 fn check_attr(attr: MapAttr) -> Result<(), MapError> {
     if attr.kind == MapKind::RingBuf {
         return check_ringbuf_attr(attr);
+    }
+    if attr.kind.is_sockmap() {
+        return crate::sockmap::SockMap::check_attr(attr);
     }
     if attr.max_entries == 0 || attr.value_size == 0 || attr.key_size == 0 {
         return Err(MapError::Invalid);
@@ -1129,6 +1148,8 @@ pub struct BpfMap {
     /// References currently held by running BPF programs — see
     /// [`MAX_BPF_PINS`] and [`narf_map_acquire`].
     bpf_pins: AtomicU32,
+    /// User references: [`BpfMap::uref_get`].
+    urefs: AtomicU32,
     /// Serialises the userspace-write side of `BPF_MAP_FREEZE`.
     ///
     /// Program writes do not enter this state: Linux's freeze contract blocks
@@ -1214,6 +1235,9 @@ enum MapImpl {
     Array(ArrayMap),
     Hash(HashMap),
     RingBuf(crate::ringbuf::RingBuf),
+    /// An `Arc` so each socket's psock can reach back to the map that holds
+    /// it (`narf_net::skmsg::PsockMap`) through a `Weak`.
+    Sock(Arc<crate::sockmap::SockMap>),
 }
 
 impl BpfMap {
@@ -1262,6 +1286,9 @@ impl BpfMap {
             // Frame-backed, and its own cgroup accountant (see
             // `footprint_bytes`): fallible if the frames cannot be allocated.
             MapKind::RingBuf => crate::ringbuf::RingBuf::new(attr).map(MapImpl::RingBuf),
+            MapKind::SockMap | MapKind::SockHash => {
+                crate::sockmap::SockMap::new(attr).map(MapImpl::Sock)
+            }
         };
         let ops = match built {
             Ok(o) => o,
@@ -1276,6 +1303,7 @@ impl BpfMap {
             ops,
             charged,
             bpf_pins: AtomicU32::new(0),
+            urefs: AtomicU32::new(0),
             freeze: IrqSafeSpinLock::new(FreezeState::default()),
         });
         // Publish the id → map direction for `BPF_MAP_GET_FD_BY_ID`. Same
@@ -1300,7 +1328,42 @@ impl BpfMap {
             MapImpl::Array(a) => a,
             MapImpl::Hash(h) => h,
             MapImpl::RingBuf(r) => r,
+            MapImpl::Sock(s) => &**s,
         }
+    }
+
+    /// The sockmap or sockhash behind this map, or `None` for another kind.
+    #[must_use]
+    pub fn sockmap(&self) -> Option<&Arc<crate::sockmap::SockMap>> {
+        match &self.ops {
+            MapImpl::Sock(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Take one user reference (Linux's `bpf_map_inc_with_uref`): a file
+    /// description for the map ([`MapFile`], which a bpffs pin shares) or a
+    /// link attached to it.
+    pub fn uref_get(&self) {
+        self.urefs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drop one user reference. The last one gone, the map lets go of what
+    /// only user space could still use (`map_release_uref`): a sockmap drops
+    /// the programs attached to it, which is what breaks the cycle of a
+    /// redirect program that refers to the very map it is attached to.
+    pub fn uref_put(&self) {
+        if self.urefs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let MapImpl::Sock(s) = &self.ops {
+                s.release_progs();
+            }
+        }
+    }
+
+    /// User references held now.
+    #[must_use]
+    pub fn urefs(&self) -> u32 {
+        self.urefs.load(Ordering::Acquire)
     }
 
     /// The ring buffer behind this map, or `None` if it is a keyed kind.
@@ -1568,6 +1631,9 @@ fn uncharge(bytes: u64) {
 /// allocator adds on top is not counted, which is the one respect in which this
 /// under-reports.
 fn footprint_bytes(attr: MapAttr) -> u64 {
+    if attr.kind.is_sockmap() {
+        return crate::sockmap::SockMap::footprint(attr);
+    }
     if attr.kind == MapKind::RingBuf {
         // A ring buffer's storage is frame-backed (`RingBuf::new` calls
         // `alloc_pages_on`), and the buddy allocator charges those frames to
@@ -1644,6 +1710,7 @@ impl MapFile {
     /// Wrap a map with descriptor-local syscall access.
     #[must_use]
     pub fn with_access(map: Arc<BpfMap>, access: MapAccess) -> Self {
+        map.uref_get();
         Self { map, access }
     }
 
@@ -1657,6 +1724,14 @@ impl MapFile {
     #[must_use]
     pub const fn access(&self) -> MapAccess {
         self.access
+    }
+}
+
+impl Drop for MapFile {
+    /// One file description fewer: a user reference gone
+    /// ([`BpfMap::uref_put`]).
+    fn drop(&mut self) {
+        self.map.uref_put();
     }
 }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): include/uapi/linux/fscrypt.h,
-// fs/ext4/crypto.c, Documentation/filesystems/fscrypt.rst.
+// fs/ext4/crypto.c, fs/ext4/namei.c, fs/crypto/hooks.c, fs/crypto/policy.c,
+// Documentation/filesystems/fscrypt.rst.
 // Linux kernel credits: see LICENSES.md.
 
 //! fscrypt on an ext4 volume (subsystem `filesystem/fscrypt`).
@@ -21,9 +22,11 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use narf_block::blk_crypto::model::{ModelCaps, ModelInlineDevice};
 use narf_block::ram::RamBlockDevice;
+use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::fname::sha256;
-use narf_filesystem::{DirOps, FsError, FsInstance, IoctlContext};
+use narf_filesystem::{DirOps, FileOps, FsError, FsInstance, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -196,18 +199,30 @@ fn mount(device: Arc<RamBlockDevice>) -> Result<Volume, &'static str> {
     }
 }
 
-fn dir(volume: &Volume, parent: &Arc<dyn DirOps>, name: &str) -> Option<Arc<dyn DirOps>> {
+fn dir<B: BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    parent: &Arc<dyn DirOps>,
+    name: &str,
+) -> Option<Arc<dyn DirOps>> {
     let _ = volume;
     poll_once(parent.lookup_dir_async(name))?.ok()
 }
 
-fn ino_of(volume: &Volume, dir_ino: u32, disk_name: &[u8]) -> Option<u32> {
+fn ino_of<B: BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    dir_ino: u32,
+    disk_name: &[u8],
+) -> Option<u32> {
     let inode = poll_once(volume.read_inode(dir_ino))?.ok()?;
     let (ino, _) = poll_once(volume.dir_lookup(dir_ino, &inode, disk_name))?.ok()?;
     (ino != 0).then_some(ino)
 }
 
-fn set_context(volume: &Volume, ino: u32, ctx: &[u8]) -> bool {
+fn set_context<B: BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    ino: u32,
+    ctx: &[u8],
+) -> bool {
     matches!(
         poll_once(async {
             let _update = volume.lock_inode_updates().await?;
@@ -231,7 +246,10 @@ fn names(dir: &Arc<dyn DirOps>) -> Vec<alloc::string::String> {
 /// Write the encrypted tree: `/enc` (directory nonce fixed) holding
 /// `hello.txt` (file nonce fixed, one block of the plaintext), and
 /// `/plain/p` unencrypted. Returns `/enc`'s inode number.
-fn populate(volume: &Volume, cx: &Cx) -> Result<u32, &'static str> {
+fn populate<B: BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    cx: &Cx,
+) -> Result<u32, &'static str> {
     let root = volume.root();
     match add_key(&*root, cx) {
         Ok(id) if id == KEY_IDENTIFIER => {}
@@ -368,13 +386,15 @@ fn smoke_ext4_fscrypt_disk_format_and_remount() -> TestResult {
         return TestResult::Fail("hello.txt did not decrypt to the plaintext");
     }
     drop(file);
+    drop(enc);
 
-    // Removing the key locks the files it unlocked.
-    let mut arg = key_spec();
-    arg.resize(64, 0);
-    if ioctl(&*root, &cx, REMOVE_KEY, &arg).is_err() || key_status(&*root, &cx) != Some(1) {
+    // Removing the key locks the files it unlocked: none is in use.
+    if remove_key(&*root, &cx) != Ok(0) || key_status(&*root, &cx) != Some(1) {
         return TestResult::Fail("REMOVE_ENCRYPTION_KEY did not make the key ABSENT");
     }
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after the removal failed");
+    };
     if !matches!(
         poll_once(enc.lookup_async("hello.txt")),
         Some(Err(FsError::NotFound))
@@ -383,6 +403,95 @@ fn smoke_ext4_fscrypt_disk_format_and_remount() -> TestResult {
     }
     TestResult::Pass
 }
+
+/// `FS_IOC_REMOVE_ENCRYPTION_KEY`; the removal status flags.
+fn remove_key(dir: &dyn DirOps, cx: &Cx) -> Result<u32, FsError> {
+    let mut arg = key_spec();
+    arg.resize(64, 0);
+    ioctl(dir, cx, REMOVE_KEY, &arg)?;
+    Ok(u32::from_le_bytes(
+        cx.get(40, 4).try_into().unwrap_or([0xff; 4]),
+    ))
+}
+
+/// `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY` on ext4 (fscrypt.rst
+/// "Removing keys"): an open file and a held directory keep the key
+/// "incompletely removed" and keep working, a new file cannot be created,
+/// and the removal finishes by itself when the last of them is dropped;
+/// a fresh lookup then finds the tree locked.
+fn smoke_ext4_fscrypt_remove_key_files_busy() -> TestResult {
+    const FILES_BUSY: u32 = 1;
+    let device = RamBlockDevice::from_image(512, image());
+    let volume = match mount(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let cx = Cx::new();
+    if let Err(e) = populate(&volume, &cx) {
+        return TestResult::Fail(e);
+    }
+    let root = volume.root();
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc failed");
+    };
+    let Some(Ok(file)) = poll_once(enc.lookup_async("hello.txt")) else {
+        return TestResult::Fail("lookup of hello.txt failed");
+    };
+    // Dirty it, so locking has writeback to do first.
+    if poll_once(file.write(0, b"busy")).and_then(Result::ok) != Some(4) {
+        return TestResult::Fail("writing hello.txt failed");
+    }
+    if remove_key(&*root, &cx) != Ok(FILES_BUSY) {
+        return TestResult::Fail("removing a key in use did not report FILES_BUSY");
+    }
+    if key_status(&*root, &cx) != Some(3) {
+        return TestResult::Fail("a busy key's status is not INCOMPLETELY_REMOVED");
+    }
+    let mut buf = vec![0u8; 1024];
+    let mut expect = plaintext();
+    expect[..4].copy_from_slice(b"busy");
+    if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(1024) || buf != expect {
+        return TestResult::Fail("the open file lost its key");
+    }
+    if !matches!(poll_once(enc.create("new")), Some(Err(FsError::NoKey))) {
+        return TestResult::Fail("creating under an incompletely removed key was not ENOKEY");
+    }
+    // A retry is still busy.
+    if remove_key(&*root, &cx) != Ok(FILES_BUSY) {
+        return TestResult::Fail("a retry with the files open was not FILES_BUSY");
+    }
+    // The last user going finishes the removal.
+    drop(file);
+    drop(enc);
+    if key_status(&*root, &cx) != Some(1) {
+        return TestResult::Fail("the key was not removed when its last file went");
+    }
+    if remove_key(&*root, &cx) != Err(FsError::NoKey) {
+        return TestResult::Fail("removing the removed key was not ENOKEY");
+    }
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after the removal failed");
+    };
+    if !names(&enc).iter().any(|n| n == NOKEY_NAME) {
+        return TestResult::Fail("the directory is not locked after the removal");
+    }
+    // The written data reached the disk under the key: unlocked again it
+    // reads back.
+    if add_key(&*root, &cx).is_err() {
+        return TestResult::Fail("re-adding the key failed");
+    }
+    let Some(Ok(file)) = poll_once(enc.lookup_async("hello.txt")) else {
+        return TestResult::Fail("lookup of hello.txt with the key failed");
+    };
+    if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(1024) || buf != expect {
+        return TestResult::Fail("the busy file's write was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_remove_key_files_busy
+);
 kernel_test_in!(
     "filesystem/fscrypt",
     smoke_ext4_fscrypt_disk_format_and_remount
@@ -506,4 +615,390 @@ fn smoke_ext4_fscrypt_test_dummy_encryption() -> TestResult {
 kernel_test_in!(
     "filesystem/fscrypt",
     smoke_ext4_fscrypt_test_dummy_encryption
+);
+
+// ── inline encryption ──────────────────────────────────────────────────
+
+/// Mount read-write, with `-o inlinecrypt` when asked.
+fn mount_inline<B: BlockDevice + 'static>(
+    device: Arc<B>,
+    inlinecrypt: bool,
+) -> Result<Arc<Ext2Volume<B>>, &'static str> {
+    let policy = crate::mount_opts::PolicyOptions {
+        inlinecrypt,
+        ..Default::default()
+    };
+    match poll_once(Ext2Volume::mount_with_options(
+        device,
+        DomainId::DRIVER_0,
+        false,
+        false,
+        policy,
+    )) {
+        Some(Ok(v)) => Ok(v),
+        _ => Err("the encrypt-feature image did not mount"),
+    }
+}
+
+/// `hello.txt`'s block on `disk` is the reference model's ciphertext, and
+/// no plaintext reached the disk.
+fn reference_block(disk: &[u8]) -> Result<(), &'static str> {
+    let at =
+        find(disk, &DATA_CT_HEAD).ok_or("hello.txt's block is not the reference ciphertext")?;
+    if disk.len() < at + 1024 || sha256(&disk[at..at + 1024]) != DATA_CT_SHA256 {
+        return Err("hello.txt's block differs from the reference ciphertext");
+    }
+    if find(disk, &plaintext()[..64]).is_some() {
+        return Err("plaintext reached the disk");
+    }
+    Ok(())
+}
+
+/// Unlock a fresh mount and read `hello.txt` back.
+fn read_back<B: BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    cx: &Cx,
+) -> Result<(), &'static str> {
+    let root = volume.root();
+    if add_key(&*root, cx).ok().as_deref() != Some(&KEY_IDENTIFIER[..]) {
+        return Err("adding the key on a fresh mount failed");
+    }
+    let enc = dir(volume, &root, "enc").ok_or("lookup /enc failed")?;
+    let file = poll_once(enc.lookup_async("hello.txt"))
+        .and_then(Result::ok)
+        .ok_or("lookup of hello.txt failed")?;
+    let mut buf = vec![0u8; 1024];
+    if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(1024) || buf != plaintext() {
+        return Err("hello.txt did not decrypt to the plaintext");
+    }
+    Ok(())
+}
+
+/// `-o inlinecrypt` (fscrypt.rst "Inline encryption support"): the block
+/// layer encrypts file contents, natively on a device whose inline
+/// encryption profile supports the configuration (here the blk-crypto
+/// model engine) and through the blk-crypto fallback otherwise, and either
+/// way the disk holds exactly the ciphertext the software path writes: the
+/// reference model's block, readable by a mount without the option.
+fn smoke_ext4_fscrypt_inlinecrypt_matches_software() -> TestResult {
+    let cx = Cx::new();
+    let result = (|| -> Result<(), &'static str> {
+        let model = ModelInlineDevice::new(512, image(), ModelCaps::default())
+            .map_err(|_| "model inline device")?;
+        let volume = mount_inline(model.clone(), true)?;
+        if !volume.show_options().contains(",inlinecrypt") {
+            return Err("the mount options do not show inlinecrypt");
+        }
+        populate(&volume, &cx)?;
+        drop(volume);
+        if model.inline_requests() == 0 {
+            return Err("no request went to the inline engine");
+        }
+        reference_block(&model.snapshot())?;
+        read_back(&mount_inline(model.clone(), true)?, &cx)?;
+        read_back(
+            &mount_inline(RamBlockDevice::from_image(512, model.snapshot()), false)?,
+            &cx,
+        )?;
+
+        // No inline encryption on the device: the fallback.
+        let ram = RamBlockDevice::from_image(512, image());
+        let volume = mount_inline(ram.clone(), true)?;
+        populate(&volume, &cx)?;
+        drop(volume);
+        reference_block(&ram.snapshot())?;
+
+        // An engine without the mode: the fallback too.
+        let mut caps = ModelCaps::default();
+        caps.caps.modes_supported = [0; narf_block::blk_crypto::ENCRYPTION_MODE_MAX];
+        let limited =
+            ModelInlineDevice::new(512, image(), caps).map_err(|_| "model inline device")?;
+        let volume = mount_inline(limited.clone(), true)?;
+        populate(&volume, &cx)?;
+        drop(volume);
+        if limited.inline_requests() != 0 {
+            return Err("an unsupported configuration reached the inline engine");
+        }
+        reference_block(&limited.snapshot())
+    })();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_inlinecrypt_matches_software
+);
+
+/// `FS_IOC_ADD_ENCRYPTION_KEY` of a hardware-wrapped key.
+fn add_wrapped_key(dir: &dyn DirOps, cx: &Cx, wrapped: &[u8]) -> Result<Vec<u8>, FsError> {
+    let mut arg = vec![0u8; 80];
+    arg[0] = 2; // FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER
+    arg[40..44].copy_from_slice(&(wrapped.len() as u32).to_le_bytes());
+    arg[48..52].copy_from_slice(&1u32.to_le_bytes()); // FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED
+    arg.extend_from_slice(wrapped);
+    ioctl(dir, cx, ADD_KEY, &arg)?;
+    Ok(cx.get(8, 16))
+}
+
+/// A v2 context under key `id`: AES-256-XTS / AES-256-CTS, `PAD_16`
+/// plus `flags`.
+fn context_with(id: &[u8], flags: u8, nonce_base: u8) -> Vec<u8> {
+    let mut ctx = vec![2, 1, 4, 0x02 | flags, 0, 0, 0, 0];
+    ctx.extend_from_slice(id);
+    ctx.extend((0..16).map(|i| nonce_base + i));
+    ctx
+}
+
+/// A hardware-wrapped key on ext4 (fscrypt.rst "Hardware-wrapped keys"):
+/// imported and prepared with `BLKCRYPTOIMPORTKEY` / `PREPAREKEY` on the
+/// model engine, it can be added only on an `-o inlinecrypt` mount, unlocks
+/// an IV_INO_LBLK_64 directory whose files the engine en/decrypts with the
+/// wrapped key, survives a remount, and refuses a per-file-key policy
+/// (`EINVAL`).
+fn smoke_ext4_fscrypt_hw_wrapped_key() -> TestResult {
+    const IV_INO_LBLK_64: u8 = 0x08;
+    let cx = Cx::new();
+    let result = (|| -> Result<(), &'static str> {
+        // IV_INO_LBLK policies need stable inode numbers.
+        let mut img = image();
+        let compat = u32::from_le_bytes(img[1024 + 92..1024 + 96].try_into().unwrap_or([0; 4]));
+        put_u32(&mut img, 1024 + 92, compat | 0x800);
+        let model = ModelInlineDevice::new(512, img, ModelCaps::default())
+            .map_err(|_| "model inline device")?;
+        let profile = model.profile().clone();
+        let mut lt = [0u8; narf_block::blk_crypto::MAX_HW_WRAPPED_KEY_SIZE];
+        let lt_len = profile
+            .import_key(&master_key()[..32], &mut lt)
+            .map_err(|_| "BLKCRYPTOIMPORTKEY on the model")?;
+        let mut eph = [0u8; narf_block::blk_crypto::MAX_HW_WRAPPED_KEY_SIZE];
+        let eph_len = profile
+            .prepare_key(&lt[..lt_len], &mut eph)
+            .map_err(|_| "BLKCRYPTOPREPAREKEY on the model")?;
+        let eph = &eph[..eph_len];
+
+        let volume = mount_inline(model.clone(), false)?;
+        if add_wrapped_key(&*volume.root(), &cx, eph) != Err(FsError::OperationNotSupported) {
+            return Err("a wrapped key was accepted without -o inlinecrypt");
+        }
+        drop(volume);
+
+        let volume = mount_inline(model.clone(), true)?;
+        let root = volume.root();
+        let id = add_wrapped_key(&*root, &cx, eph).map_err(|_| "adding the wrapped key failed")?;
+        if id == KEY_IDENTIFIER {
+            return Err("the wrapped key's identifier is the raw key's");
+        }
+        let mkdir = |name: &str, ctx: &[u8]| -> Result<Arc<dyn DirOps>, &'static str> {
+            poll_once(root.mkdir(name))
+                .and_then(Result::ok)
+                .ok_or("mkdir failed")?;
+            let ino = ino_of(&volume, crate::EXT2_ROOT_INO, name.as_bytes()).ok_or("no inode")?;
+            if !set_context(&volume, ino, ctx) {
+                return Err("storing a context failed");
+            }
+            dir(&volume, &root, name).ok_or("lookup failed")
+        };
+        let w = mkdir("w", &context_with(&id, IV_INO_LBLK_64, 0xc0))?;
+        let file = poll_once(w.create("secret"))
+            .and_then(Result::ok)
+            .ok_or("create under the wrapped-key directory failed")?;
+        let pt = plaintext();
+        let before = model.inline_requests();
+        if poll_once(file.write(0, &pt)).and_then(Result::ok) != Some(pt.len())
+            || poll_once(file.fsync(false)).and_then(Result::ok).is_none()
+        {
+            return Err("writing under the wrapped key failed");
+        }
+        if model.inline_requests() == before {
+            return Err("the wrapped-key file was not written by the inline engine");
+        }
+        let per_file = mkdir("p", &context_with(&id, 0, 0xd0))?;
+        if !matches!(
+            poll_once(per_file.create("x")),
+            Some(Err(FsError::InvalidData))
+        ) {
+            return Err("a per-file-key policy under a wrapped key was not EINVAL");
+        }
+        drop((file, w, per_file, root));
+        drop(volume);
+        if find(&model.snapshot(), &pt[..64]).is_some() {
+            return Err("plaintext reached the disk");
+        }
+
+        // A fresh mount: the same ephemerally-wrapped key unlocks it.
+        let volume = mount_inline(model.clone(), true)?;
+        let root = volume.root();
+        if add_wrapped_key(&*root, &cx, eph).ok() != Some(id) {
+            return Err("re-adding the wrapped key failed");
+        }
+        let w = dir(&volume, &root, "w").ok_or("lookup /w failed")?;
+        let file = poll_once(w.lookup_async("secret"))
+            .and_then(Result::ok)
+            .ok_or("lookup of the wrapped-key file failed")?;
+        let mut buf = vec![0u8; pt.len()];
+        if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(pt.len()) || buf != pt {
+            return Err("the wrapped-key file did not decrypt");
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/fscrypt", smoke_ext4_fscrypt_hw_wrapped_key);
+
+/// Run `dir`'s open-time check of `file` as the VFS open does: `None` when
+/// the directory has none.
+fn open_check(dir: &dyn DirOps, file: &dyn FileOps) -> Option<Result<(), FsError>> {
+    let check = dir.check_open_child(file)?;
+    Some(poll_once(check).unwrap_or(Err(FsError::Io(narf_block::BlockError::IOError))))
+}
+
+/// `fscrypt_file_open` and `ext4_lookup`'s context check (fscrypt.rst
+/// "Access semantics"): an encrypted directory may hold only files of its
+/// own policy. Two regular files are made not to (one given another
+/// policy, one made unencrypted) and a subdirectory given another policy,
+/// as an offline edit could. Looking the subdirectory up is EPERM. The
+/// files look up, but opening them through the directory is EPERM; the
+/// open walk hands the check the directory it found the file in. Without
+/// the key the parent's policy is still compared (from the contexts), so
+/// the unencrypted file is EPERM, while an encrypted file is ENOKEY first,
+/// its own key being checked before the policy.
+fn smoke_ext4_fscrypt_open_checks_parent_policy() -> TestResult {
+    let device = RamBlockDevice::from_image(512, image());
+    let cx = Cx::new();
+    let (enc_ino, hello_ino, other_ino, unenc_ino) = {
+        let volume = match mount(device.clone()) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let enc_ino = match populate(&volume, &cx) {
+            Ok(ino) => ino,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let root = volume.root();
+        let Some(enc) = dir(&volume, &root, "enc") else {
+            return TestResult::Fail("lookup /enc failed");
+        };
+        let ino = |name: &str| -> Option<u32> {
+            let f = poll_once(enc.lookup_async(name))?.ok()?;
+            u32::try_from(f.ino()).ok()
+        };
+        let made = poll_once(enc.create("other.txt"))
+            .and_then(Result::ok)
+            .is_some()
+            && poll_once(enc.create("unenc.txt"))
+                .and_then(Result::ok)
+                .is_some()
+            && poll_once(enc.mkdir("d")).and_then(Result::ok).is_some();
+        if !made {
+            return TestResult::Fail("creating the files under /enc failed");
+        }
+        let (Some(hello), Some(other), Some(unenc)) =
+            (ino("hello.txt"), ino("other.txt"), ino("unenc.txt"))
+        else {
+            return TestResult::Fail("lookup of a new file failed");
+        };
+        let Some(d) = dir(&volume, &enc, "d").and_then(|d| u32::try_from(d.ino()).ok()) else {
+            return TestResult::Fail("lookup of /enc/d failed");
+        };
+        // Another policy (PAD_32) for other.txt and d.
+        if !set_context(&volume, other, &context_with(&KEY_IDENTIFIER, 0x01, 0x90))
+            || !set_context(&volume, d, &context_with(&KEY_IDENTIFIER, 0x01, 0xc0))
+        {
+            return TestResult::Fail("storing another policy failed");
+        }
+        // No policy at all for unenc.txt.
+        let cleared = poll_once(async {
+            let _update = volume.lock_inode_updates().await?;
+            let mut inode = volume.authoritative_inode(unenc).await?;
+            inode.flags &= !crate::volume::fscrypt::EXT4_ENCRYPT_FL;
+            volume.write_inode(unenc, &inode).await
+        });
+        if !matches!(cleared, Some(Ok(()))) {
+            return TestResult::Fail("clearing unenc.txt's encryption flag failed");
+        }
+        (enc_ino, hello, other, unenc)
+    };
+
+    // A fresh mount, without the key.
+    let volume = match mount(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let root = volume.root();
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after the remount failed");
+    };
+    let mut files = Vec::new();
+    let mut refused = 0;
+    for name in names(&enc) {
+        if name == "." || name == ".." {
+            continue;
+        }
+        match poll_once(enc.lookup_async(&name)) {
+            Some(Ok(f)) => files.push(f),
+            Some(Err(FsError::OperationNotPermitted)) => refused += 1,
+            _ => return TestResult::Fail("a locked lookup failed"),
+        }
+    }
+    if refused != 1 || files.len() != 3 {
+        return TestResult::Fail("the locked lookup of the other-policy directory was not EPERM");
+    }
+    for f in &files {
+        let ino = u32::try_from(f.ino()).unwrap_or(0);
+        let want = if ino == unenc_ino {
+            Err(FsError::OperationNotPermitted)
+        } else if ino == other_ino || ino == hello_ino {
+            Err(FsError::NoKey)
+        } else {
+            return TestResult::Fail("an unexpected file under /enc");
+        };
+        if open_check(&*enc, &**f) != Some(want) {
+            return TestResult::Fail("a locked open through /enc was not checked as Linux does");
+        }
+    }
+    // An unencrypted directory asks nothing.
+    let Some(Ok(p)) = dir(&volume, &root, "plain").and_then(|d| poll_once(d.lookup_async("p")))
+    else {
+        return TestResult::Fail("lookup of /plain/p failed");
+    };
+    if !matches!(open_check(&*root, &*p), None | Some(Ok(()))) {
+        return TestResult::Fail("an unencrypted directory refused an open");
+    }
+
+    if add_key(&*root, &cx).is_err() {
+        return TestResult::Fail("ADD_ENCRYPTION_KEY failed");
+    }
+    if !matches!(
+        poll_once(enc.lookup_dir_async("d")),
+        Some(Err(FsError::OperationNotPermitted))
+    ) {
+        return TestResult::Fail("looking up the other-policy directory was not EPERM");
+    }
+    for (path, want) in [
+        ("enc/hello.txt", Ok(())),
+        ("enc/other.txt", Err(FsError::OperationNotPermitted)),
+        ("enc/unenc.txt", Err(FsError::OperationNotPermitted)),
+    ] {
+        let Some(Ok((file, Some(parent)))) =
+            poll_once(narf_filesystem::resolve_async_parent(root.clone(), path))
+        else {
+            return TestResult::Fail("the open walk gave no parent directory");
+        };
+        if parent.ino() != u64::from(enc_ino) {
+            return TestResult::Fail("the open walk gave the wrong parent directory");
+        }
+        if open_check(&*parent, &*file) != Some(want) {
+            return TestResult::Fail("an open through /enc was not checked as Linux does");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_open_checks_parent_policy
 );

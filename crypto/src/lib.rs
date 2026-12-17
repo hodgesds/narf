@@ -48,6 +48,7 @@ pub mod aead;
 pub mod aes_ccm;
 pub mod aes_ctr;
 pub mod aes_kw;
+pub(crate) mod aes_lib;
 pub mod aes_siv;
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 mod aes_xts_ni;
@@ -58,6 +59,10 @@ pub mod blake2;
 pub mod chacha20;
 pub mod cmac_aes128;
 pub mod cmac_aes256;
+// CRC-T10DIF / CRC64 on the CPU's carry-less multiply over `narf_lib`'s
+// table and PMULL code.
+#[cfg(feature = "kernel")]
+pub mod crc;
 pub mod curve25519;
 pub mod des;
 pub mod drbg;

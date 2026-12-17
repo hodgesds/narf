@@ -34,9 +34,14 @@
 //!   Design of Rijndael", §4.1.3).
 //!
 //! The round keys are bit-sliced once at key setup: plane `j`, byte `i`
-//! is `0xff` when bit `j` of round-key byte `i` is set. Key expansion
-//! computes SubWord by inversion in GF(2⁸) (`x²⁵⁴`) with masked
-//! arithmetic: no table, no secret-dependent branch.
+//! is `0xff` when bit `j` of round-key byte `i` is set. Key expansion is
+//! [`super::aes_neon::expand_key`] (SubWord through the S-box held in
+//! vector registers: no secret-indexed memory, no secret branch).
+//!
+//! As Linux's `aes-neonbs-glue.c` hands CBC encryption to
+//! `neon_aes_cbc_encrypt`, the serial work (CBC encryption, CBC-MAC) and
+//! runs of fewer than [`SHORT`] blocks go to the same key on the
+//! register-lookup cipher ([`AesNeon`]) instead of an eight-block pass.
 //!
 //! The round code was generated, register-allocated and checked against
 //! a byte-level AES with an interpreter of the emitted instructions; the
@@ -44,7 +49,12 @@
 
 use zeroize::Zeroize;
 
+use super::aes_neon::{self, AesNeon};
 use super::modes::BlockCipher;
+
+/// ECB runs shorter than this many blocks take the register-lookup
+/// cipher.
+const SHORT: usize = 4;
 
 /// Shuffle indices: ShiftRows, the one-byte column rotation, and
 /// InvShiftRows (loaded into `v29`–`v31`).
@@ -57,40 +67,14 @@ static IDX: Idx = Idx([
     0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3, // InvShiftRows
 ]);
 
-/// `a·b` in GF(2⁸) modulo `x⁸ + x⁴ + x³ + x + 1`, without branches.
-fn gmul(mut a: u8, mut b: u8) -> u8 {
-    let mut r = 0u8;
-    for _ in 0..8 {
-        r ^= a & 0u8.wrapping_sub(b & 1);
-        a = (a << 1) ^ (0x1b & 0u8.wrapping_sub(a >> 7));
-        b >>= 1;
-    }
-    r
-}
-
-/// The AES S-box (FIPS 197 §5.1.1) computed, not looked up: `x²⁵⁴`
-/// (the inverse, 0 for 0) then the affine map.
-fn sbox(x: u8) -> u8 {
-    let x2 = gmul(x, x);
-    let x3 = gmul(x2, x);
-    let x6 = gmul(x3, x3);
-    let x7 = gmul(x6, x);
-    let x14 = gmul(x7, x7);
-    let x15 = gmul(x14, x);
-    let x30 = gmul(x15, x15);
-    let x60 = gmul(x30, x30);
-    let x120 = gmul(x60, x60);
-    let x240 = gmul(x120, x120);
-    let i = gmul(x240, x14);
-    i ^ i.rotate_left(1) ^ i.rotate_left(2) ^ i.rotate_left(3) ^ i.rotate_left(4) ^ 0x63
-}
-
 /// An expanded, bit-sliced AES key.
 pub(crate) struct Bs {
     /// `Nr + 1` round keys of eight 16-byte planes (plane `j` at offset
     /// `16 j`), keys `1..=Nr` XORed with `0x63`.
     rk: [u8; 15 * 128],
     nr: u32,
+    /// The same key for the register-lookup cipher.
+    plain: AesNeon,
 }
 
 impl Drop for Bs {
@@ -110,44 +94,22 @@ impl core::fmt::Debug for Bs {
 impl Bs {
     /// Expand a 16-, 24- or 32-byte key.
     pub(crate) fn new(key: &[u8]) -> Option<Self> {
-        let (nk, nr) = match key.len() {
-            16 => (4usize, 10usize),
-            24 => (6, 12),
-            32 => (8, 14),
-            _ => return None,
-        };
-        let total = 4 * (nr + 1);
-        let mut w = [[0u8; 4]; 60];
-        for (i, c) in key.chunks_exact(4).enumerate() {
-            w[i].copy_from_slice(c);
-        }
-        let mut rcon = 1u8;
-        for i in nk..total {
-            let mut t = w[i - 1];
-            if i % nk == 0 {
-                t = [sbox(t[1]) ^ rcon, sbox(t[2]), sbox(t[3]), sbox(t[0])];
-                rcon = gmul(rcon, 2);
-            } else if nk > 6 && i % nk == 4 {
-                t = [sbox(t[0]), sbox(t[1]), sbox(t[2]), sbox(t[3])];
-            }
-            for b in 0..4 {
-                w[i][b] = w[i - nk][b] ^ t[b];
-            }
-        }
+        let (mut words, nr) = aes_neon::expand_key(key)?;
         let mut bs = Self {
             rk: [0; 15 * 128],
             nr: nr as u32,
+            plain: AesNeon::from_words(&words, nr),
         };
         for r in 0..=nr {
             let fold = if r == 0 { 0 } else { 0x63 };
             for i in 0..16 {
-                let k = w[4 * r + i / 4][i % 4] ^ fold;
+                let k = words[4 * r + i / 4].to_le_bytes()[i % 4] ^ fold;
                 for j in 0..8 {
                     bs.rk[128 * r + 16 * j + i] = 0u8.wrapping_sub((k >> j) & 1);
                 }
             }
         }
-        w.zeroize();
+        words.zeroize();
         Some(bs)
     }
 
@@ -1322,27 +1284,25 @@ fn xor16(a: &mut [u8], b: &[u8]) {
 impl BlockCipher for Bs {
     fn encrypt_blocks(&self, data: &mut [u8]) {
         let whole = data.len() & !15;
+        if whole < 16 * SHORT {
+            self.plain.encrypt_blocks(&mut data[..whole]);
+            return;
+        }
         self.groups(&mut data[..whole], |s, b, _| s.encrypt8(b));
     }
 
     fn decrypt_blocks(&self, data: &mut [u8]) {
         let whole = data.len() & !15;
+        if whole < 16 * SHORT {
+            self.plain.decrypt_blocks(&mut data[..whole]);
+            return;
+        }
         self.groups(&mut data[..whole], |s, b, _| s.decrypt8(b));
     }
 
-    /// Serial: one block per eight-wide pass. Only for completeness (the
-    /// drivers on this cipher are ECB, CBC decryption, CTR and XTS, as
-    /// Linux's `*-aes-neonbs`).
+    /// Serial: on the register-lookup cipher.
     fn cbc_encrypt(&self, iv: &mut [u8; 16], data: &mut [u8]) {
-        let mut buf = [0u8; 128];
-        for blk in data.chunks_exact_mut(16) {
-            xor16(blk, &iv[..]);
-            buf[..16].copy_from_slice(blk);
-            self.encrypt8(&mut buf);
-            blk.copy_from_slice(&buf[..16]);
-            iv.copy_from_slice(blk);
-        }
-        buf.zeroize();
+        self.plain.cbc_encrypt(iv, data);
     }
 
     fn cbc_decrypt(&self, iv: &mut [u8; 16], data: &mut [u8]) {
@@ -1426,14 +1386,8 @@ impl BlockCipher for Bs {
         cur.zeroize();
     }
 
+    /// Serial: on the register-lookup cipher.
     fn cbcmac_blocks(&self, state: &mut [u8; 16], data: &[u8]) {
-        let mut buf = [0u8; 128];
-        for blk in data.chunks_exact(16) {
-            xor16(&mut state[..], blk);
-            buf[..16].copy_from_slice(&state[..]);
-            self.encrypt8(&mut buf);
-            state.copy_from_slice(&buf[..16]);
-        }
-        buf.zeroize();
+        self.plain.cbcmac_blocks(state, data);
     }
 }

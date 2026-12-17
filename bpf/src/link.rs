@@ -163,6 +163,13 @@ enum Owner {
 /// "no link" everywhere in the `bpf(2)` ABI. `u32` because that is the width
 /// `bpf_attr.link_id` and `bpf_link_info.id` have.
 static NEXT_LINK_ID: AtomicU32 = AtomicU32::new(1);
+
+/// A fresh link id from the one kernel-wide sequence, for a link kind that
+/// lives outside [`BpfLink`] (`crate::sockmap::SockmapLink`), so no two links
+/// of any kind share an id.
+pub(crate) fn next_link_id() -> u32 {
+    NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed)
+}
 /// The claim table. The `bool` is "a detach is in flight for this entry".
 ///
 /// A detach cannot be a single `retain`, because the claim is the *only*

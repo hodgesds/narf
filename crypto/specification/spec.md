@@ -72,24 +72,32 @@ stricter whole-encryption-sector rule before calling these primitives.
 | XOF       | SHAKE-128, SHAKE-256; four streams in lock step (`sha3x4`) |
 | Stream    | ChaCha20 (via AEAD, not standalone exposed) |
 | Disk      | AES-256-XTS, 512-byte data units, `plain64` little-endian sector tweak |
-| Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data) |
+| Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data; on the library AES: AES-NI / Crypto Extensions where present) |
 
 `gcm::{seal, open, gmac, gmac_verify}` supplies AES-GCM and GMAC (NIST SP
 800-38D) with a 12-byte nonce and a 16-byte tag, for 802.11 GCMP-128/256 and
 BIP-GMAC-128/256. The key length (16 or 32 bytes) selects the variant; any
 other length is `Error::Key`. `open` checks the tag over the ciphertext
 before decrypting and leaves `body` unchanged on every error; `gmac_verify`
-compares with `subtle`. The backends are constant-time: `aes` is the
-fixsliced software implementation (no lookup tables), and `polyval` is
-BearSSL's `ghash_ctmul64`. x86_64 pins both with `aes_force_soft` /
-`polyval_force_soft`; aarch64 uses them by default (no `aes_armv8` /
-`polyval_armv8`). Tests (`crypto/gcm`): SP 800-38D Test Cases 2-4 and 14-16,
-802.11 GCMP-128 and GCMP-256 MPDUs, and the BIP-GMAC-128/256 Deauthentication
-vectors.
+compares with `subtle`. Where the CPU has them, `seal` / `open` / `gmac`
+run on the library GCM of `arch::x86_64` (VAES or AES-NI with PCLMULQDQ) or
+`arch::aarch64` (the Crypto Extensions with PMULL). The portable backends are
+constant-time: `aes` is the fixsliced software implementation (no lookup
+tables), and `polyval` is BearSSL's `ghash_ctmul64`. x86_64 pins both with
+`aes_force_soft` / `polyval_force_soft`; aarch64 uses them by default (no
+`aes_armv8` / `polyval_armv8`). Tests (`crypto/gcm`): SP 800-38D Test Cases
+2-4 and 14-16, 802.11 GCMP-128 and GCMP-256 MPDUs, and the BIP-GMAC-128/256
+Deauthentication vectors.
 
 `aes_ccm::{seal, open}` supplies the AES-128-CCM profile used by 802.11
 CCMP: 13-byte nonce, detached eight-byte MIC and a two-byte message-length
-field. Messages longer than 65535 bytes fail before mutation. Associated data
+field. `aes_ccm::{seal_256, open_256}` is the CCMP-256 profile (IEEE
+802.11-2020 §12.5.3, selector 00-0F-AC:10): a 32-byte temporal key and a
+16-byte MIC (`TAG_LEN_256`), otherwise the same contract. Both run on
+AES-NI or the Crypto Extensions where present, else the portable library
+AES. Tests (`crypto/aes_ccm`) add the 802.11 J.6.4 CCMP MPDU, CCMP-256
+over it and boundary vectors (from OpenSSL's AES-CCM), and the CPU paths
+against the portable cipher. Messages longer than 65535 bytes fail before mutation. Associated data
 uses RFC 3610's two/six/ten-byte length encodings. `open` commits plaintext
 only after Subtle MIC verification and leaves caller ciphertext unchanged on
 all errors; temporary plaintext, CBC/CTR state and the AES key schedule are
@@ -102,8 +110,8 @@ BIP/key-wrap helpers; they do not create or change capability grants.
 surface. It accepts an explicit CMAC-128, CMAC-256, GMAC-128, or GMAC-256
 suite and validates its 16/32-byte IGTK, 48-bit replay IPN, and trailing
 18/26-byte MMIE. CMAC authenticates `BIP AAD || body`; GMAC derives the
-96-bit A2/IPN nonce and authenticates the same bytes with AES-GCM's GMAC
-construction. Every variant masks a beacon timestamp and refuses to wrap the
+96-bit A2/IPN nonce and authenticates the same bytes with `gcm::gmac`, so
+BIP-GMAC takes GCM's CPU paths (as mac80211 takes the kernel's `gcm(aes)`). Every variant masks a beacon timestamp and refuses to wrap the
 48-bit transmit IPN. The helpers do not update a caller's replay window: the
 MAC owner commits an IPN only after successful verification.
 
@@ -292,13 +300,32 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 
 | Feature                    | x86_64 path                                  | aarch64 path                                   |
 | -------------------------- | -------------------------------------------- | ---------------------------------------------- |
-| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; bit-sliced NEON without CE |
-| SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
+| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; without CE, bit-sliced NEON (parallel modes) and `TBL` S-box NEON (serial modes, MACs, single blocks), GHASH on the 8-bit `PMULL` |
+| SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions; without them, SHA-256 with a NEON schedule and scalar SHA-256 / SHA-512 |
 | SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
 | ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
-| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
-| CRC32C / CRC32 / CRC-T10DIF | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ folding | CRC32 instructions; PMULL folding           |
+| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512 (ChaCha20); radix-2^64 scalar, AVX / AVX2 / AVX-512F radix-2^26 (Poly1305, runs of 288 bytes and more) | NEON                                          |
+| CRC32C / CRC32 / CRC-T10DIF / CRC64 | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ (`ymm`, `zmm`) folding | CRC32 instructions; PMULL folding (PMULL-8 for CRC-T10DIF without PMULL-64) |
 | RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
+
+The CRC-T10DIF and CRC64 library functions (Linux `crc_t10dif_update`,
+`crc64_be`, `crc64_nvme`; Linux v7.3 has no crypto-API names for them)
+fold on PCLMULQDQ / VPCLMULQDQ on x86 and fall back to `narf_lib`, whose
+own versions carry the portable tables and the arm64 PMULL folds:
+
+```rust
+// narf_crypto::crc (feature "kernel")
+pub fn crc_t10dif_update(crc: u16, data: &[u8]) -> u16; // poly 0x8BB7, MSB-first, raw
+pub fn crc_t10dif(data: &[u8]) -> u16;                  // crc_t10dif_update(0, data)
+pub fn crc64_be(crc: u64, data: &[u8]) -> u64;          // ECMA-182, MSB-first, raw
+pub fn crc64_nvme(crc: u64, data: &[u8]) -> u64;        // reflected, inverted in and out
+```
+
+The x86 CRC drivers are `crc32-pclmul`, `crc32-vpclmul`,
+`crc32-vpclmul-avx512`, `crc32c-intel`, `crc32c-pclmul`,
+`crc32c-vpclmul` and `crc32c-vpclmul-avx512` (`zmm` folds from 512
+bytes, SSE4.2 below, ranked under the `ymm` driver on CPUs Linux marks
+`X86_FEATURE_PREFER_YMM`).
 
 HW accel is capability-gated via `Cap<HwCrypto, Use>`. Absence of a
 given accelerator never silently changes the algorithm exposed — only
@@ -319,14 +346,39 @@ pub fn alloc_kpp(name: &str) -> Result<KppTfm, CryptoError>;        // "ecdh-nis
 pub fn alloc_akcipher(name: &str) -> Result<AkcipherTfm, CryptoError>; // "rsa"
 pub fn alloc_rng(name: &str) -> Result<RngTfm, CryptoError>;        // "stdrng" (SP 800-90A DRBG)
 pub fn alloc_kem(name: &str) -> Result<KemTfm, CryptoError>;        // ML-KEM and hybrids (NARF type)
+pub fn alloc_cipher(name: &str) -> Result<CipherTfm, CryptoError>;  // "aes", "des", "des3_ede", "cipher_null"
 pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError>;
 pub fn list() -> Vec<AlgRecord>;                                    // /proc/crypto
 ```
 
 Each `alloc_*` has an `alloc_*_driver(driver)` twin that names one
 implementation. The kinds follow Linux's types (`ahash`, `skcipher`,
-`aead`, `sig`, `kpp`, `akcipher`, `rng`); `kem` is NARF's own, since
-Linux has no key-encapsulation type. Signature requests carry a context
+`aead`, `sig`, `kpp`, `akcipher`, `rng`, `cipher`); `kem` is NARF's own,
+since Linux has no key-encapsulation type. `Kind::Cipher` is the
+single-block cipher (Linux `crypto_cipher`), synchronous, that the mode
+templates build on:
+
+```rust
+pub trait CipherImpl: Send + Sync {
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError>;
+}
+pub trait CipherKey: Send + Sync {             // the schedule, zeroed on drop
+    fn encrypt(&self, blocks: &mut [u8]);      // each whole block, in place
+    fn decrypt(&self, blocks: &mut [u8]);
+}
+impl CipherTfm {
+    pub fn setkey(&mut self, key: &[u8]) -> Result<(), CryptoError>;
+    pub fn block_size(&self) -> usize;
+    pub fn encrypt_blocks(&self, blocks: &mut [u8]) -> Result<(), CryptoError>;
+    pub fn decrypt_blocks(&self, blocks: &mut [u8]) -> Result<(), CryptoError>;
+}
+```
+
+The ciphers are `aes` (`aes-generic`, `aes-aesni`, `aes-ce`), `des`,
+`des3_ede` and `cipher_null` (identity, 1-byte blocks, key length 0);
+the null hash `digest_null` (empty digest, any key; Linux
+`crypto/crypto_null.c`) is registered beside them. A cipher or
+skcipher whose only key length is 0 needs no `setkey`. Signature requests carry a context
 string and explicit randomness (FIPS 204 / 205), KEM requests their
 seed and encapsulation randomness, so self-tests can pin outputs; the
 handles supply fresh kernel entropy for ordinary callers.
@@ -342,6 +394,34 @@ handles supply fresh kernel entropy for ordinary callers.
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- The block-cipher mode templates (`api::templates_sym`) are
+  instantiated the same way, composed as Linux 7.3 composes them:
+  `ecb`, `cbc`, `ctr`, `xctr`, `cmac`, `xcbc` and `cbcmac` over a cipher;
+  `cts(<cbc skcipher>)`; `xts(...)` and `lrw(...)` over an `ecb(...)`
+  skcipher (an argument that is not one is retried as `ecb(<arg>)`;
+  XTS takes its tweak cipher by the cipher's name);
+  `essiv(<skcipher>,<unkeyed hash>)`; `gcm(X)` = `gcm_base(ctr(X),ghash)`
+  and `ccm(X)` = `ccm_base(ctr(X),cbcmac(X))`; `rfc4106` / `rfc4543`
+  over a 12-byte-IV AEAD and `rfc4309` over a 16-byte-IV one. An
+  instance is named `tmpl(<inner names>)`, has the driver name
+  `tmpl(<inner drivers>)` (`gcm_base(...)` / `ccm_base(...)` for GCM and
+  CCM) and its inner's priority (the mean of the two for `gcm_base` /
+  `ccm_base`); a lookup by name or by driver name is satisfied only by
+  an instance carrying that name, as Linux's larval is. A name a driver
+  implements resolves to that driver, since templates are consulted only
+  on a miss. An instance whose name has no known-answer vectors is not
+  registered (the self-test gate applies to instances too), so the
+  vector set lists the names served only by templates (`cbc(des)`,
+  `ctr(des3_ede)`, `lrw(aes)`, `cmac(des3_ede)`, `ecb(cipher_null)`, …).
+- Template instances record the entries they were built on (Linux's
+  spawns). A registration that passes retires the instances built on
+  any other implementation of its name and kind whose priority is not
+  above its own (`crypto_alg_finish_registration`); `unregister`
+  removes the instances built on the driver, and those built on them
+  (`crypto_remove_spawns`); `user::set_priority` does the same for the
+  entry it replaces. Handles already allocated keep working; the next
+  lookup builds over the current best. A driver's own registration
+  whose driver name looks like an instance is never removed this way.
 - The network templates (`api::templates_net`) are instantiated the
   same way: `authenc(<hmac>,<skcipher>)` and `authencesn(...)` (keyed
   with the `crypto_authenc_extractkeys` blob, `authenc_key_blob` /
@@ -365,7 +445,9 @@ handles supply fresh kernel entropy for ordinary callers.
   `CONFIG_CRYPTO_SELFTESTS_FULL` comparison). Lengths are drawn to land
   on the block strides the SIMD loops branch on. For `hmac(<hash>)`,
   which the generic set does not register, the reference is the
-  template over the generic `<hash>` (Linux's `hmac-<hash>-lib`).
+  template over the generic `<hash>` (Linux's `hmac-<hash>-lib`); for a
+  mode template name no generic driver implements (`lrw(aes)`), the
+  template over the generic set.
 - CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
   registered after the generic set, under Linux's driver names
   (`gcm-aes-aesni`, `sha256-ce`, …). Where Linux v7.3 dispatches inside
@@ -374,7 +456,9 @@ handles supply fresh kernel entropy for ordinary callers.
   (`sha256-ni`, `sha512-avx2`, `blake2s-256-ssse3`, `chacha20-avx2`,
   `crc32c-intel`, `crc32-pclmul`, `nhpoly1305-avx2`, `curve25519-x86`),
   ranked within the CPU band, so each is tested and reachable by driver
-  name. The `*-generic` drivers call only portable code (never a
+  name. aarch64 does the same for its NEON fallbacks (`ghash-neon`,
+  `*-aes-neon`, `sha256-arm64-neon`, `sha256-arm64`, `sha512-arm64`), and names GCM without FEAT_PMULL as Linux v7.3's
+  template instance (`gcm_base(ctr-aes-neonbs,ghash-lib)`). The `*-generic` drivers call only portable code (never a
   library function with a CPU fast path), so the fuzz compares two
   independent implementations. The plain library functions
   (`gcm`, `aes_ctr`, `sha256`, …) dispatch to the same code, as Linux's
@@ -405,17 +489,36 @@ handles supply fresh kernel entropy for ordinary callers.
   wait for one, then requests that may backlog are accepted with
   `-EBUSY` and the rest refused with `-ENOSPC`.
 - Loadable modules provide algorithms and hwrng sources through the
-  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`,
-  ABI version 1: hash, skcipher and AEAD kinds; synchronous callback).
-  The self-test of a module algorithm runs from a kernel task after
-  the module is Live.
+  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`;
+  synchronous callback). ABI version 1 (`AlgDesc`) covers hash,
+  skcipher and AEAD kinds. Version 2 (`AlgDescV2`, the same fields plus
+  `flags`) adds kpp (`OP_PUBLIC_KEY`, `OP_SHARED_SECRET`) and akcipher
+  (`OP_ENCRYPT` under the DER public key, `OP_DECRYPT` under the
+  private key) and `FLAG_NEED_FALLBACK`: a callback answering
+  `ENOTSUPP` (-524) has that request run on the best self-tested CPU
+  implementation of the same name (Linux `CRYPTO_ALG_NEED_FALLBACK`).
+  Version-1 modules keep working unchanged. A module kpp is accepted
+  only for `ecdh-nist-p256`, `ecdh-nist-p384` and `curve25519`; the
+  kernel checks the secret (`1 <= d < n`, non-zero) and the peer value
+  (on the curve) before the module sees them, and refuses an all-zero
+  X25519 result, as the generic implementations do. A module akcipher
+  declares its largest output (at most 1024 bytes); the API sees its
+  output size as key-dependent. The self-test of a module algorithm
+  runs from a kernel task after the module is Live. The record layouts
+  live in `modules/src/kabi_crypto_abi.rs`, which module source
+  compiles too. The AMD CCP builds as such a module (`ccp.ko`,
+  `drivers/crypto/ccp`, feature `module`): the built-in driver's
+  algorithms at the same names and priority, its TRNG and its memcpy
+  channel, over a no-alloc synchronous engine.
 - A lookup by name resolves in this order: a registered algorithm or
   driver name; an `hmac(...)` instance; a generic implementation
   registered on demand (`generic::on_demand`, the analogue of Linux's
   `crypto_larval_lookup` module load: SLH-DSA, whose self-tests are
   slow, registers on the first lookup of its name rather than at
-  boot); a template instance (`templates_net`, the asymmetric
-  templates below). Otherwise `NotFound`.
+  boot); a template instance (`templates_net`, the block-cipher mode
+  templates, the asymmetric templates below). `alloc_*_driver` with a
+  template driver name (`cbc(des-generic)`) instantiates it too.
+  Otherwise `NotFound`.
 - Asymmetric algorithms follow Linux 7.3's names and encodings
   (`api::asym`): `rsa` (DER `RSAPublicKey` / `RSAPrivateKey`, 512 to
   4096-bit moduli, CRT with a fault check, constant-time Montgomery
@@ -440,7 +543,8 @@ handles supply fresh kernel entropy for ordinary callers.
   Unit `i` is `data[i * unit..]` under the IV at `ivs[i * iv_size..]`.
   Implementations with a multi-unit path (`SkcipherImpl::crypt_units`:
   the generic modes and XTS, the AES-NI / VAES ECB, CBC and XTS
-  drivers) process the run in one call; others get one request per
+  drivers, the `ecb` / `cbc` / `ctr` / `xctr` template instances)
+  process the run in one call; others get one request per
   unit. Registration checks that the multi-unit path matches single
   requests.
 - The user-space interfaces (`AF_ALG`, `NETLINK_CRYPTO`; `userspace/`
@@ -645,9 +749,12 @@ pub fn quote(nonce: &[u8], cap: &Cap<Tpm, Quote>) -> AttestationQuote;
 
 ### aarch64
 - Entropy: `RNDR` / `RNDRRS` (ARMv8.5+); jitter DRBG fallback.
-- AES: ARMv8 AES (`AESE`, `AESD`, `AESMC`, `AESIMC`).
-- SHA: ARMv8 SHA-2 extension.
-- GHASH: `PMULL`.
+- AES: ARMv8 AES (`AESE`, `AESD`, `AESMC`, `AESIMC`); without it,
+  bit-sliced NEON and `TBL`/`TBX` S-box NEON.
+- SHA: ARMv8 SHA-2 extension; without it, SHA-256 with the message
+  schedule on NEON, and SHA-256 / SHA-512 on the integer unit.
+- GHASH: `PMULL`; without FEAT_PMULL, the 8-bit `PMULL` of baseline
+  AdvSIMD.
 
 All HW-accel paths are probed at init via `arch/` feature-detect.
 

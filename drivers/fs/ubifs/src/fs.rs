@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2006-2008 Nokia Corporation.
 // Linux sources for portions of this file:
@@ -13,17 +13,34 @@
 // - fs/ubifs/budget.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/fs/ubifs/budget.c
 //   Original authors: Artem Bityutskiy, Adrian Hunter
-// Modified for NARF (Rust rewrite). 2026-12-15.
+// - fs/ubifs/tnc.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/fs/ubifs/tnc.c
+//   Original authors: Adrian Hunter, Artem Bityutskiy
+// - fs/ubifs/crypto.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/fs/ubifs/crypto.c
+//   Original authors: not named in the file (no copyright or author notice)
+// Modified for NARF (Rust rewrite). 2026-12-15. Encrypted data nodes
+// (`ubifs_decrypt`), lookup by hash and cookie (`ubifs_tnc_lookup_dh`) and
+// the hidden context attribute added; attribution updated 2026-12-16. The
+// licence is GPL-2.0-only, as the Linux files it derives from are.
 // Linux kernel credits: see LICENSES.md.
 
 //! A mounted UBIFS filesystem and the reads the VFS makes of it:
 //! inodes (`ubifs_iget`), names (`ubifs_lookup`, `ubifs_readdir`), file
 //! data (`do_readpage`), symlinks, extended attributes and `statfs`.
+//!
+//! An encrypted file's data nodes hold the compressed block zero-padded
+//! to 16 bytes and encrypted as data unit `block` (`ubifs_decrypt`), with
+//! `compr_size` the compressed length; [`Ubifs::read_with_key`] decrypts
+//! them before decompressing. Encrypted names are stored and hashed as
+//! ciphertext; [`Ubifs::lookup_dh`] finds an entry by its hash and cookie,
+//! for a no-key name too long to carry the ciphertext.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use narf_filesystem::fscrypt::InodeKey;
 use narf_filesystem::FsError;
 
 use crate::format::*;
@@ -57,6 +74,8 @@ pub struct Ubifs {
     pub time_gran: u32,
     pub default_compr: u16,
     pub double_hash: bool,
+    /// `UBIFS_FLG_ENCRYPTION`: the filesystem may hold encrypted inodes.
+    pub encrypted: bool,
     pub big_lpt: bool,
     pub space_fixup: bool,
     pub max_leb_cnt: u32,
@@ -154,6 +173,10 @@ pub struct Dirent {
     /// The entry's place in the listing: its name hash, with the
     /// entry's rank among names of the same hash below it.
     pub pos: u64,
+    /// The name hash in the entry's key (`key_hash_flash`).
+    pub hash: u32,
+    /// The entry's cookie, its second hash (`dent->cookie`).
+    pub cookie: u32,
 }
 
 /// What `statfs` reports, in bytes and 4 KiB blocks.
@@ -269,6 +292,28 @@ impl Ubifs {
         Err(FsError::NotFound)
     }
 
+    /// `ubifs_tnc_lookup_dh`: the entry under `dir` with name hash `hash`
+    /// and cookie `cookie`, for a no-key name that carries only those.
+    /// Only a double-hash filesystem records cookies (`EOPNOTSUPP`).
+    pub fn lookup_dh(&self, dir: u32, hash: u32, cookie: u32) -> Result<(u32, u8), FsError> {
+        if !self.double_hash {
+            return Err(FsError::OperationNotSupported);
+        }
+        let key = Key::dent(dir, hash);
+        for &leaf in self.tnc.leaves(&key) {
+            let node = self.read_leaf(&key, leaf)?;
+            Self::entry_name(&node)?;
+            if le32(&node, dent::COOKIE) == cookie {
+                let inum = le64(&node, dent::INUM);
+                if inum > u64::from(u32::MAX) {
+                    return Err(FsError::InvalidData);
+                }
+                return Ok((inum as u32, node[dent::TYPE]));
+            }
+        }
+        Err(FsError::NotFound)
+    }
+
     /// Every entry of `kind` (directory or extended-attribute) under
     /// `inum`, in key order (`ubifs_tnc_next_ent` from the lowest key).
     pub fn entries(&self, inum: u32, xattrs: bool) -> Result<Vec<Dirent>, FsError> {
@@ -287,14 +332,28 @@ impl Ubifs {
                     inum: le64(&node, dent::INUM),
                     itype: node[dent::TYPE],
                     pos: (u64::from(key.low()) << 8) | rank.min(255) as u64,
+                    hash: key.low(),
+                    cookie: le32(&node, dent::COOKIE),
                 });
             }
         }
         Ok(out)
     }
 
-    /// `do_readpage` / `read_block`: file data at `offset`.
+    /// `do_readpage` / `read_block`: file data at `offset`. An encrypted
+    /// file needs its key ([`Self::read_with_key`]; `ENOKEY` here).
     pub fn read(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.read_with_key(inode, offset, buf, None)
+    }
+
+    /// [`Self::read`], decrypting an encrypted file's data with `key`.
+    pub fn read_with_key(
+        &self,
+        inode: &Inode,
+        offset: u64,
+        buf: &mut [u8],
+        key: Option<&InodeKey>,
+    ) -> Result<usize, FsError> {
         match inode.mode & S_IFMT {
             S_IFDIR => return Err(FsError::IsADirectory),
             S_IFLNK => {
@@ -309,6 +368,11 @@ impl Ubifs {
             S_IFREG => {}
             _ => return Err(FsError::InvalidPath),
         }
+        let key = if inode.flags & UBIFS_CRYPT_FL != 0 {
+            Some(key.ok_or(FsError::NoKey)?)
+        } else {
+            None
+        };
         if offset >= inode.size {
             return Ok(0);
         }
@@ -323,7 +387,7 @@ impl Ubifs {
             if blk > u64::from(UBIFS_S_KEY_BLOCK_MASK) {
                 return Err(FsError::InvalidData);
             }
-            self.read_block(inode.inum, blk as u32, &mut block)?;
+            self.read_block_with_key(inode.inum, blk as u32, &mut block, key)?;
             let n = (len - done).min(UBIFS_BLOCK_SIZE as usize - within);
             buf[done..done + n].copy_from_slice(&block[within..within + n]);
             done += n;
@@ -334,6 +398,19 @@ impl Ubifs {
     /// `read_block`: one 4 KiB block, zero where there is no data node
     /// (a hole) and past the data the node holds.
     pub fn read_block(&self, inum: u32, block: u32, out: &mut [u8]) -> Result<(), FsError> {
+        self.read_block_with_key(inum, block, out, None)
+    }
+
+    /// [`Self::read_block`] of an encrypted file (`key` given): the node's
+    /// data is decrypted (`ubifs_decrypt`) and cut to `compr_size` before
+    /// it is decompressed.
+    pub fn read_block_with_key(
+        &self,
+        inum: u32,
+        block: u32,
+        out: &mut [u8],
+        crypt: Option<&InodeKey>,
+    ) -> Result<(), FsError> {
         out.fill(0);
         let key = Key::data(inum, block);
         let Some(leaf) = self.tnc.lookup(&key) else {
@@ -345,11 +422,20 @@ impl Ubifs {
             return Err(FsError::InvalidData);
         }
         let compr = le16(&node, data::COMPR_TYPE);
-        let plain = crate::compr::decompress(
-            compr,
-            &node[UBIFS_DATA_NODE_SZ..],
-            UBIFS_BLOCK_SIZE as usize,
-        )?;
+        let stored = &node[UBIFS_DATA_NODE_SZ..];
+        let decrypted;
+        let stored = match crypt {
+            None => stored,
+            Some(crypt) => {
+                let clen = usize::from(le16(&node, data::COMPR_SIZE));
+                if clen == 0 || clen > UBIFS_BLOCK_SIZE as usize || clen > stored.len() {
+                    return Err(FsError::InvalidData);
+                }
+                decrypted = crypt.crypt_data_unit_sync(false, u64::from(block), stored)?;
+                &decrypted[..clen]
+            }
+        };
+        let plain = crate::compr::decompress(compr, stored, UBIFS_BLOCK_SIZE as usize)?;
         if plain.len() != len as usize {
             return Err(FsError::InvalidData);
         }
@@ -381,14 +467,24 @@ impl Ubifs {
         Err(FsError::NoData)
     }
 
-    /// `ubifs_listxattr`: every name, each ending in a NUL.
+    /// `ubifs_listxattr`: every name, each ending in a NUL, but the
+    /// fscrypt context (`xattr_visible`).
     pub fn xattr_list(&self, inum: u32) -> Result<Vec<u8>, FsError> {
         let mut out = Vec::new();
         for e in self.entries(inum, true)? {
+            if e.name == UBIFS_XATTR_NAME_ENCRYPTION_CONTEXT {
+                continue;
+            }
             out.extend_from_slice(&e.name);
             out.push(0);
         }
         Ok(out)
+    }
+
+    /// `ubifs_crypt_get_context`: an inode's fscrypt context (`NoData`
+    /// when it has none).
+    pub fn crypt_context(&self, inum: u32) -> Result<Vec<u8>, FsError> {
+        self.xattr_get(inum, UBIFS_XATTR_NAME_ENCRYPTION_CONTEXT)
     }
 
     /// `ubifs_tnc_remove_ino`: an inode and everything under it,

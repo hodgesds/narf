@@ -89,7 +89,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     // translating it through FileOps. A blocking vector shares the scalar
     // TCP send loop, including progress across waits and SO_SNDTIMEO.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-        if let Some(tcb) = sock.kernel_tcb_stream_id() {
+        if let Some(tcb) = sock.tcp_fast_path_id() {
             use handler_sys_socket_recv::SendAll;
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
             let nonblock = endpoint.nonblocking() || sock.is_nonblock();

@@ -27,8 +27,8 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    by_driver, ensure_generic, generic, hash_keyed, register, AeadTfm, AlgInfo, CryptoError, Entry,
-    HashTfm, Imp, Kind, RngTfm, SkcipherTfm, TestState, ALGS,
+    by_driver, ensure_generic, generic, hash_keyed, AeadTfm, AlgInfo, CryptoError, Entry, HashTfm,
+    Imp, Kind, RngTfm, SkcipherTfm, TestState, ALGS, SPAWNS,
 };
 
 /// Entries a priority change replaced while handles still held them,
@@ -36,7 +36,7 @@ use super::{
 static RETIRED: IrqSafeSpinLock<Vec<(String, Weak<Entry>)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Every kind, in the order a kind-less lookup tries them.
-const KINDS: [Kind; 8] = [
+const KINDS: [Kind; 9] = [
     Kind::Hash,
     Kind::Skcipher,
     Kind::Aead,
@@ -45,6 +45,7 @@ const KINDS: [Kind; 8] = [
     Kind::Akcipher,
     Kind::Rng,
     Kind::Kem,
+    Kind::Cipher,
 ];
 
 /// Whether the driver name `instance` names `driver` as a template
@@ -84,9 +85,16 @@ fn users_locked(algs: &[Arc<Entry>], retired: &[(String, Weak<Entry>)], e: &Arc<
         .filter(|(d, _)| *d == e.info.driver)
         .map(|(_, w)| w.strong_count())
         .sum::<usize>();
+    let tracked = SPAWNS.lock();
     let spawns = algs
         .iter()
-        .filter(|o| spawned_on(&o.info.driver, &e.info.driver))
+        .filter(|o| {
+            o.instance
+                && (spawned_on(&o.info.driver, &e.info.driver)
+                    || tracked.iter().any(|(d, inners)| {
+                        *d == o.info.driver && inners.iter().any(|i| Arc::ptr_eq(i, e))
+                    }))
+        })
         .count();
     (held + old + spawns).min(u32::MAX as usize) as u32
 }
@@ -132,7 +140,9 @@ pub fn users(driver: &str) -> Option<u32> {
 /// (`CRYPTO_MSG_UPDATEALG`). Template instances built on it are removed
 /// first, as `crypto_remove_spawns` does, so the next lookup of such a
 /// template instantiates it over whatever is best under the new
-/// priorities. Handles already allocated keep working.
+/// priorities. A driver's own registration whose name merely looks like
+/// an instance (`adiantum(xchacha12-generic,aes-generic)`) stays.
+/// Handles already allocated keep working.
 pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
     ensure_generic();
     let mut algs = ALGS.lock();
@@ -141,7 +151,7 @@ pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
     }
     let mut removed = Vec::new();
     algs.retain(|e| {
-        let spawn = spawned_on(&e.info.driver, driver);
+        let spawn = e.instance && spawned_on(&e.info.driver, driver);
         if spawn {
             removed.push(e.clone());
         }
@@ -157,6 +167,7 @@ pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
         info,
         imp: old.imp.clone(),
         state: old.state,
+        instance: old.instance,
     });
     {
         let mut retired = RETIRED.lock();
@@ -167,6 +178,10 @@ pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
         }
     }
     drop(algs);
+    // The instances the registry tracked as built on the old entry, and
+    // those built on them.
+    super::remove_spawns(alloc::vec![old.clone()]);
+    super::remove_spawns(removed.clone());
     drop(old);
     drop(removed);
     Ok(())
@@ -186,6 +201,7 @@ pub fn unregister_unused(driver: &str) -> Option<bool> {
     drop(retired);
     let entry = algs.remove(pos);
     drop(algs);
+    SPAWNS.lock().retain(|(d, _)| d != driver);
     drop(entry);
     Some(true)
 }
@@ -223,7 +239,7 @@ fn hmac_over_driver(name: &str) {
     }));
     // A racing instantiation may have registered it first; the caller's
     // driver lookup finds whichever won.
-    let _ = register(info, imp);
+    let _ = super::register_instance(info, imp, alloc::vec![base.clone()]);
 }
 
 /// Resolve `name` the way `crypto_alg_mod_lookup` does for a user
@@ -266,6 +282,9 @@ fn resolve_info(name: &str, kind: Kind) -> Result<AlgInfo, CryptoError> {
         }
         Kind::Rng => resolve(name, kind, alloc_rng_driver, alloc_rng).map(|t| t.info().clone()),
         Kind::Kem => resolve(name, kind, alloc_kem_driver, alloc_kem).map(|t| t.info().clone()),
+        Kind::Cipher => {
+            resolve(name, kind, alloc_cipher_driver, alloc_cipher).map(|t| t.info().clone())
+        }
     }
 }
 
@@ -367,11 +386,11 @@ impl UserTfm for HashTfm {
 
 impl UserTfm for SkcipherTfm {
     fn takes_key(&self) -> bool {
-        true
+        !super::keyless(&self.entry.info)
     }
 
     fn needs_key(&self) -> bool {
-        self.key.is_none()
+        self.takes_key() && self.key.is_none()
     }
 
     fn duplicate(&self) -> Self {

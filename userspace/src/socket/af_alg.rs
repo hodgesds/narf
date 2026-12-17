@@ -593,10 +593,13 @@ fn parse_control(control: &[u8]) -> Result<Control, i32> {
 
 /// The skcipher's `chunksize`: the unit a request may be split at while
 /// more input follows. Counter and stream modes are byte-granular but
-/// advance their keystream in whole blocks.
+/// advance their keystream in whole blocks (`ctr(...)`'s counter block is
+/// its cipher's block: 16 bytes for AES, 8 for `ctr(des3_ede)`).
 fn chunk_size(info: &capi::AlgInfo) -> usize {
     let name = info.name.as_str();
-    if name.starts_with("ctr(") || name.starts_with("rfc3686(") {
+    if name.starts_with("ctr(") {
+        info.iv_size.max(1)
+    } else if name.starts_with("rfc3686(") {
         16
     } else if name.starts_with("chacha") || name.starts_with("xchacha") {
         64
@@ -606,10 +609,11 @@ fn chunk_size(info: &capi::AlgInfo) -> usize {
 }
 
 /// The IV the next piece of a split request continues from: CBC chains
-/// through the last ciphertext block, CTR through the counter advanced
-/// by every block consumed (a final partial block included). Other modes
-/// restart from the same IV, as their Linux implementations leave
-/// `req->iv` untouched.
+/// through the last ciphertext block, CTR through the counter (the whole
+/// IV, big-endian) advanced by every block consumed (a final partial
+/// block included), LRW through the block index advanced by the blocks
+/// consumed. Other modes restart from the same IV, as their Linux
+/// implementations leave `req->iv` untouched.
 fn next_iv(info: &capi::AlgInfo, iv: &[u8], last_ct: &[u8], len: usize) -> Option<Vec<u8>> {
     let name = info.name.as_str();
     if name.starts_with("cbc(") {
@@ -618,12 +622,30 @@ fn next_iv(info: &capi::AlgInfo, iv: &[u8], last_ct: &[u8], len: usize) -> Optio
         }
         return None;
     }
-    if name.starts_with("ctr(") && iv.len() == 16 {
-        let blocks = len.div_ceil(16) as u128;
-        let ctr = u128::from_be_bytes(iv.try_into().ok()?).wrapping_add(blocks);
-        return Some(ctr.to_be_bytes().to_vec());
+    if name.starts_with("ctr(") && !iv.is_empty() {
+        return Some(be_add(iv, len.div_ceil(iv.len()) as u128));
+    }
+    if name.starts_with("lrw(") && iv.len() == 16 {
+        return Some(be_add(iv, (len / 16) as u128));
     }
     None
+}
+
+/// `iv + n`, the IV read as a big-endian integer of its own width,
+/// wrapping (`crypto_inc` applied `n` times).
+fn be_add(iv: &[u8], mut n: u128) -> Vec<u8> {
+    let mut out = iv.to_vec();
+    let mut carry = 0u16;
+    for b in out.iter_mut().rev() {
+        if n == 0 && carry == 0 {
+            break;
+        }
+        let sum = u16::from(*b) + (n & 0xff) as u16 + carry;
+        *b = sum as u8;
+        carry = sum >> 8;
+        n >>= 8;
+    }
+    out
 }
 
 impl SocketFile {

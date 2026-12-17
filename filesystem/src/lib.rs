@@ -188,8 +188,8 @@ pub use page_cache::{
     PageKey, WritebackFolio, WritebackIter, PAGE_SIZE,
 };
 pub use pathwalk::{
-    begin_mountpoint_attach, begin_path_mutation, begin_path_rename, rename_dentry_same_dir,
-    Dentry, PathMutationGuard,
+    begin_mountpoint_attach, begin_path_mutation, begin_path_rename, evict_inode_dentries,
+    rename_dentry_same_dir, Dentry, PathMutationGuard,
 };
 pub use posix_acl::{
     posix_acl_create, posix_acl_permission, posix_acl_update_mode, AclCreate, AclDecision,
@@ -3553,6 +3553,20 @@ pub trait DirOps: Send + Sync {
         None
     }
 
+    /// The check an open of `child`, a file the path walk found in this
+    /// directory, makes against the directory (Linux `fscrypt_file_open`,
+    /// which takes `dget_parent` of the opened dentry). The VFS asks for it
+    /// on every open of an existing file except `O_PATH`, and on exec,
+    /// before `O_TRUNC` truncates; a failure fails the open. `None` — the
+    /// default, and the answer for any directory that is not encrypted —
+    /// is no check. An encrypted directory refuses a regular file that does
+    /// not carry its policy (`fscrypt_has_permitted_context`, `EPERM`),
+    /// after first refusing a file whose own key is absent (`ENOKEY`), the
+    /// order Linux checks them in.
+    fn check_open_child<'a>(&'a self, _child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
     /// Link an already-existing file node into this directory under
     /// `name`, aliasing the passed `Arc` (the inode gains a name; the
     /// caller's fd keeps its own reference to the same node). This is the
@@ -4337,6 +4351,44 @@ pub fn resolve_async_dentry_ext<'a>(
     follow_final: bool,
 ) -> FsFuture<'a, Arc<dyn FileOps>> {
     Box::pin(async move {
+        walk_file(root, path, follow_final, false)
+            .await
+            .map(|(file, _)| file)
+    })
+}
+
+/// The file an open resolves to and the directory the walk found it in.
+pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+
+/// [`resolve_async_dentry`] for an open: the file (a final symlink
+/// followed) and the directory the walk found it in, Linux's `dget_parent`
+/// of the opened dentry, which the open checks the file against
+/// ([`DirOps::check_open_child`], `fscrypt_file_open`). The directory is
+/// that of the last name the walk resolved, so a file reached through a
+/// symlink is checked against the directory its target names, and a
+/// hard-linked file against the directory it was opened through.
+pub fn resolve_async_dentry_parent<'a>(
+    root: Arc<Dentry>,
+    path: &'a str,
+) -> FsFuture<'a, OpenTarget> {
+    Box::pin(walk_file(root, path, true, true))
+}
+
+/// [`resolve_async_dentry_parent`] from a directory.
+pub fn resolve_async_parent<'a>(root: Arc<dyn DirOps>, path: &'a str) -> FsFuture<'a, OpenTarget> {
+    resolve_async_dentry_parent(pathwalk::Dentry::detached_root(root), path)
+}
+
+/// Shared walk of [`resolve_async_dentry_ext`] and
+/// [`resolve_async_dentry_parent`]: the final file, and with
+/// `want_parent` the directory it was found in.
+async fn walk_file<'a>(
+    root: Arc<Dentry>,
+    path: &'a str,
+    follow_final: bool,
+    want_parent: bool,
+) -> Result<OpenTarget, FsError> {
+    {
         if path.is_empty() {
             return Err(FsError::InvalidPath);
         }
@@ -4344,8 +4396,11 @@ pub fn resolve_async_dentry_ext<'a>(
             return Err(FsError::InvalidPath);
         }
 
-        if let Some(result) = resolve_cached_dentry(root.clone(), path) {
-            return result;
+        let mut parent = None;
+        let found =
+            pathwalk::resolve_file_in(root.clone(), path, want_parent.then_some(&mut parent));
+        if let Some(result) = pathwalk::map_fast_file(found) {
+            return result.map(|file| (file, parent));
         }
 
         // Components left to consume, head-first so symlink targets can
@@ -4420,7 +4475,14 @@ pub fn resolve_async_dentry_ext<'a>(
             // walk: the fast path returns Retry for them.
             if is_final {
                 match pathwalk::resolve_file(current.clone(), &seg) {
-                    pathwalk::FastFile::Hit(f) => return Ok(f),
+                    pathwalk::FastFile::Hit(f) => {
+                        let parent = if want_parent {
+                            current.directory()
+                        } else {
+                            None
+                        };
+                        return Ok((f, parent));
+                    }
                     pathwalk::FastFile::Negative => return Err(FsError::NotFound),
                     pathwalk::FastFile::Retry => {}
                 }
@@ -4526,7 +4588,7 @@ pub fn resolve_async_dentry_ext<'a>(
             // symlinks are always followed (the branch below), so a
             // symlink-to-directory mid-path still resolves normally.
             if kind == FileType::Symlink && is_final && !follow_final {
-                return Ok(f);
+                return Ok((f, want_parent.then_some(current_dir)));
             }
 
             if kind == FileType::Symlink {
@@ -4578,7 +4640,7 @@ pub fn resolve_async_dentry_ext<'a>(
                 // FileOps; the caller decides what to do with a Dir
                 // (most likely an open-on-directory which different
                 // syscalls treat differently).
-                return Ok(f);
+                return Ok((f, want_parent.then_some(current_dir)));
             }
 
             // Intermediate: must be a directory we can descend into.
@@ -4608,7 +4670,7 @@ pub fn resolve_async_dentry_ext<'a>(
         // InvalidPath; callers wanting "open the directory" route
         // through dirfd APIs instead.
         Err(FsError::InvalidPath)
-    })
+    }
 }
 
 // ── Pinned walk (Refs #3177, L3) ─────────────────────────────────────

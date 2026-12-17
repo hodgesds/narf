@@ -362,6 +362,9 @@ pub(crate) fn bpf_obj_get_info_by_fd(attr_uptr: u64, size: usize) -> i64 {
     if let Some(f) = any.downcast_ref::<LinkFile>() {
         return link_info(attr_uptr, uinfo, user_len, &f.link());
     }
+    if let Some(f) = any.downcast_ref::<narf_bpf::sockmap::SockmapLinkFile>() {
+        return sockmap_link_info(attr_uptr, uinfo, user_len, &f.link());
+    }
     if let Some(f) = any.downcast_ref::<super::BtfFile>() {
         return btf_info(attr_uptr, uinfo, user_len, f);
     }
@@ -534,6 +537,27 @@ fn map_info(
     // LINUX-GAP: `map_extra` — only meaningful for map types NARF does not have
     // (bloom filter hash count, ringbuf flags).
     write_info(attr_uptr, uinfo, user_len, &out, MAP_INFO_LEN)
+}
+
+/// `sock_map_link_fill_info`: `sockmap.map_id` (0 once detached) and
+/// `sockmap.attach_type`.
+fn sockmap_link_info(
+    attr_uptr: u64,
+    uinfo: u64,
+    user_len: usize,
+    link: &narf_bpf::sockmap::SockmapLink,
+) -> i64 {
+    let mut uin = [0u8; RAW_LINK_INFO_LEN];
+    if let Err(e) = read_user_info(uinfo, user_len, &mut uin) {
+        return e;
+    }
+    let mut out = [0u8; RAW_LINK_INFO_LEN];
+    put_u32(&mut out, LI_TYPE, narf_bpf::sockmap::BPF_LINK_TYPE_SOCKMAP);
+    put_u32(&mut out, LI_ID, link.id());
+    put_u32(&mut out, LI_PROG_ID, link.prog().id);
+    put_u32(&mut out, LI_UNION, link.map_id());
+    put_u32(&mut out, LI_UNION + 4, link.attach_type());
+    write_info(attr_uptr, uinfo, user_len, &out, LINK_INFO_LEN)
 }
 
 fn link_info(

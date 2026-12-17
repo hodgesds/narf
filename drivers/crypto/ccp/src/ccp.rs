@@ -102,132 +102,23 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::amd_ccp::{
     passthru_function, queue_reg, CcpError, CcpMmio, Desc, COMMANDS_PER_QUEUE, DESC_SIZE_BYTES,
-    ENGINE_PASSTHRU, INT_COMPLETION, INT_ERROR, LSB_ITEMS_PER_BANK, LSB_ITEM_BYTES, MEMTYPE_SB,
-    MEMTYPE_SYSTEM, POLL_BUDGET, QUEUE_SIZE_VAL, Q_CONTROL, Q_HEAD_LO, Q_INT_ENABLE, Q_INT_STATUS,
-    Q_INT_STATUS2, Q_RING_BYTES, Q_RUN, Q_SIZE_SHIFT, Q_STATUS, Q_TAIL_LO, SUPPORTED_INTERRUPTS,
+    ENGINE_PASSTHRU, INT_COMPLETION, INT_ERROR, LSB_ITEMS_PER_BANK, LSB_ITEM_BYTES, POLL_BUDGET,
+    QUEUE_SIZE_VAL, Q_CONTROL, Q_HEAD_LO, Q_INT_ENABLE, Q_INT_STATUS, Q_INT_STATUS2, Q_RING_BYTES,
+    Q_RUN, Q_SIZE_SHIFT, Q_STATUS, Q_TAIL_LO, SUPPORTED_INTERRUPTS,
 };
 
+pub use crate::amd_ccp::{
+    lsb_regions_for, variant_for, Loc, Variant, BOUNCE_BYTES, BYTESWAP_256BIT, BYTESWAP_NOOP,
+    CCP_BAR, CCP_REG_SPAN, CMD5_AES_MASK, CMD5_CLK_GATE_CTL, CMD5_CMD_TIMEOUT, CMD5_CONFIG_0,
+    CMD5_QUEUE_MASK, CMD5_QUEUE_PRIO, CMD5_REQID_CONFIG, CMD5_TRNG_CTL, DMA_MASK,
+    LSB_PRIVATE_MASK_HI, LSB_PRIVATE_MASK_LO, LSB_PUBLIC_MASK_HI, LSB_PUBLIC_MASK_LO,
+    LSB_REGION_WIDTH, MAX_CMD_QLEN, MAX_HW_QUEUES, MAX_LSB_CNT, Q_MASK_REG, Q_STATUS_ERROR_MASK,
+    TRNG_OUT_REG,
+};
+pub(crate) use crate::amd_ccp::{
+    SCRUB_SLOTS, STAGE_BYTES, ST_CTX, ST_KEY, ST_MISC, ST_OUT, ST_ZERO,
+};
 pub use crate::ccp_crypto::{algorithms, register_algs, unregister_algs};
-
-// ── Global (non-queue) registers, Linux ccp-dev.h ───────────────────
-
-/// Available-queue bitmap (`Q_MASK_REG`).
-pub const Q_MASK_REG: u32 = 0x000;
-/// v5b queue mask (`CMD5_QUEUE_MASK_OFFSET`).
-pub const CMD5_QUEUE_MASK: u32 = 0x00;
-/// `CMD5_QUEUE_PRIO_OFFSET`.
-pub const CMD5_QUEUE_PRIO: u32 = 0x04;
-/// `CMD5_REQID_CONFIG_OFFSET`.
-pub const CMD5_REQID_CONFIG: u32 = 0x08;
-/// `TRNG_OUT_REG`.
-pub const TRNG_OUT_REG: u32 = 0x0c;
-/// `CMD5_CMD_TIMEOUT_OFFSET`.
-pub const CMD5_CMD_TIMEOUT: u32 = 0x10;
-/// `LSB_PUBLIC_MASK_LO_OFFSET`.
-pub const LSB_PUBLIC_MASK_LO: u32 = 0x18;
-/// `LSB_PUBLIC_MASK_HI_OFFSET`.
-pub const LSB_PUBLIC_MASK_HI: u32 = 0x1c;
-/// `LSB_PRIVATE_MASK_LO_OFFSET`.
-pub const LSB_PRIVATE_MASK_LO: u32 = 0x20;
-/// `LSB_PRIVATE_MASK_HI_OFFSET`.
-pub const LSB_PRIVATE_MASK_HI: u32 = 0x24;
-/// `CMD5_CONFIG_0_OFFSET`.
-pub const CMD5_CONFIG_0: u32 = 0x6000;
-/// `CMD5_TRNG_CTL_OFFSET`.
-pub const CMD5_TRNG_CTL: u32 = 0x6008;
-/// `CMD5_AES_MASK_OFFSET`.
-pub const CMD5_AES_MASK: u32 = 0x6010;
-/// `CMD5_CLK_GATE_CTL_OFFSET`.
-pub const CMD5_CLK_GATE_CTL: u32 = 0x603c;
-
-/// Hardware queues a v5 CCP can expose (`MAX_HW_QUEUES`).
-pub const MAX_HW_QUEUES: u32 = 5;
-/// LSB regions (`MAX_LSB_CNT`).
-pub const MAX_LSB_CNT: u32 = 8;
-/// Bits per LSB region in the access masks (`LSB_REGION_WIDTH`).
-pub const LSB_REGION_WIDTH: u32 = 5;
-/// Error code field of `Q_STATUS` (`CMD_Q_ERROR`).
-pub const Q_STATUS_ERROR_MASK: u32 = 0x3f;
-/// Requests that may wait for a command queue before further ones
-/// go to the backlog (`MAX_CMD_QLEN`).
-pub const MAX_CMD_QLEN: usize = 100;
-
-/// Passthrough byte swap: none (`CCP_PASSTHRU_BYTESWAP_NOOP`).
-pub const BYTESWAP_NOOP: u8 = 0;
-/// Passthrough byte swap within each 32-byte unit
-/// (`CCP_PASSTHRU_BYTESWAP_256BIT`).
-pub const BYTESWAP_256BIT: u8 = 2;
-
-/// Address bits the descriptors carry (32 low + 16 high); Linux
-/// sets a 48-bit DMA mask in `sp_pci_probe`.
-pub const DMA_MASK: u64 = (1u64 << 48) - 1;
-/// Bounce buffer for request data, one per command queue.
-pub const BOUNCE_BYTES: usize = 64 * 1024;
-
-/// Staging buffer layout (bytes): keys, context loads, context
-/// read-back, a zero area the scrub copies from, and room for small
-/// operands (GCM's length block, CMAC's subkey context).
-pub(crate) const ST_KEY: usize = 0;
-pub(crate) const ST_CTX: usize = 64;
-pub(crate) const ST_OUT: usize = 128;
-pub(crate) const ST_ZERO: usize = 256;
-pub(crate) const ST_MISC: usize = 512;
-const STAGE_BYTES: usize = 1024;
-/// LSB slots a flow may leave key material in: the key pair and the
-/// context pair at the start of the queue's region.
-const SCRUB_SLOTS: u32 = 4;
-
-/// The BAR holding the CCP and PSP registers (`dev_vdata[].bar`).
-pub const CCP_BAR: u8 = 2;
-/// Bytes of BAR2 this driver touches (queue blocks up to queue 4 and
-/// the 0x6000 configuration block).
-pub const CCP_REG_SPAN: u64 = 0x7000;
-
-// ── Device identity ─────────────────────────────────────────────────
-
-/// Which v5 programming model a part needs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Variant {
-    /// `ccpv5a`: shares the function with the PSP; firmware has
-    /// configured the queues and LSB masks.
-    V5a,
-    /// `ccpv5b`: the second CCP on Zen 1 server parts, which the host
-    /// configures itself (`ccp5other_config`).
-    V5b,
-}
-
-/// The v5 variant behind an AMD device ID, per `sp_pci_table`.
-pub fn variant_for(device_id: u16) -> Option<Variant> {
-    match device_id {
-        0x1456 | 0x1486 | 0x15DF => Some(Variant::V5a),
-        0x1468 => Some(Variant::V5b),
-        _ => None,
-    }
-}
-
-/// Where a passthrough operand lives.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Loc {
-    /// System memory at a bus address.
-    Sys(u64),
-    /// LSB slot index (byte address `slot * 32`).
-    Sb(u32),
-}
-
-impl Loc {
-    fn set_src(self, d: &mut Desc) {
-        match self {
-            Loc::Sys(a) => d.set_src(a, MEMTYPE_SYSTEM),
-            Loc::Sb(s) => d.set_src(u64::from(s * LSB_ITEM_BYTES), MEMTYPE_SB),
-        }
-    }
-    fn set_dst(self, d: &mut Desc) {
-        match self {
-            Loc::Sys(a) => d.set_dst(a, MEMTYPE_SYSTEM),
-            Loc::Sb(s) => d.set_dst(u64::from(s * LSB_ITEM_BYTES), MEMTYPE_SB),
-        }
-    }
-}
 
 // ── The device ──────────────────────────────────────────────────────
 
@@ -350,21 +241,6 @@ pub enum InitError {
 pub(crate) fn alloc_dma(len: usize) -> Result<DmaBuffer, InitError> {
     narf_io::alloc_coherent_masked(len, DomainId::DRIVER_0, DMA_MASK)
         .map_err(|_| InitError::NoMemory)
-}
-
-/// LSB regions queue `q` may use, as a bitmask over regions
-/// (`ccp_find_lsb_regions`: region 0 is never handed out).
-pub fn lsb_regions_for(queue: u32, status: u64) -> u32 {
-    let q_mask = 1u64 << queue;
-    let mut status = status;
-    let mut out = 0u32;
-    for j in 1..MAX_LSB_CNT {
-        if status & q_mask != 0 {
-            out |= 1 << j;
-        }
-        status >>= LSB_REGION_WIDTH;
-    }
-    out
 }
 
 impl Hw {

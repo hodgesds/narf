@@ -57,6 +57,7 @@ pub mod kabi_ctl;
 pub mod kabi_data;
 pub mod kabi_data_rx;
 pub mod kabi_data_xdp;
+pub mod kabi_dmaengine;
 pub mod kabi_dt;
 pub mod kabi_gpu;
 pub mod kabi_gpu_abi;
@@ -405,6 +406,7 @@ fn module_context_retired(owner: u64, token: u64) {
     module_block::retire_token(owner, token);
     kabi_hci::retire_token(owner, token);
     kabi_accel::retire_token(owner, token);
+    kabi_dmaengine::retire_token(owner, token);
     kabi_gpu::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);

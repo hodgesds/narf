@@ -156,6 +156,46 @@ impl core::fmt::Debug for BlockFile {
     }
 }
 
+/// The ioctl caller's memory, for the blk-crypto ioctls.
+struct CryptoUser<'a>(&'a dyn IoctlContext);
+
+impl narf_block::blk_crypto::ioctl::UserMemory for CryptoUser<'_> {
+    fn read(
+        &self,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<(), narf_block::blk_crypto::BlkCryptoError> {
+        self.0
+            .read(address, destination)
+            .map_err(|_| narf_block::blk_crypto::BlkCryptoError::Fault)
+    }
+    fn write(
+        &self,
+        address: u64,
+        source: &[u8],
+    ) -> Result<(), narf_block::blk_crypto::BlkCryptoError> {
+        self.0
+            .write(address, source)
+            .map_err(|_| narf_block::blk_crypto::BlkCryptoError::Fault)
+    }
+}
+
+/// A blk-crypto error as the ioctl returns it: an [`FsError`] where one
+/// maps to the errno, else the raw negative errno in the `Ok` value.
+fn blk_crypto_errno(error: narf_block::blk_crypto::BlkCryptoError) -> Result<u64, FsError> {
+    use narf_block::blk_crypto::BlkCryptoError as E;
+    Err(match error {
+        E::InvalidArgument => FsError::InvalidData,
+        E::NotSupported => FsError::OperationNotSupported,
+        E::Busy => FsError::Busy,
+        E::Overflow => FsError::Overflow,
+        E::Fault => FsError::BadAddress,
+        E::BadMessage => FsError::BadChecksum,
+        E::Io => FsError::Io(BlockError::IOError),
+        E::NoPackage => return Ok((-i64::from(error.errno())) as u64),
+    })
+}
+
 impl BlockFile {
     /// Construct from a registered block device.
     pub fn from_dev(dev: Arc<dyn BlockDeviceSync>) -> Self {
@@ -236,7 +276,16 @@ impl BlockFile {
                 // synchronous straight to the driver. Succeed as a no-op.
                 Ok(0)
             }
-            _ => Err(FsError::Unsupported),
+            _ => {
+                // `BLKCRYPTO{IMPORT,GENERATE,PREPARE}KEY` (blk_crypto_ioctl);
+                // a partition reaches its disk's profile.
+                let profile = self.dev.crypto_profile();
+                let user = CryptoUser(ctx);
+                match narf_block::blk_crypto::ioctl::ioctl(profile.as_deref(), cmd, arg, &user) {
+                    Some(result) => result.map(|()| 0).or_else(blk_crypto_errno),
+                    None => Err(FsError::Unsupported),
+                }
+            }
         }
     }
 
@@ -1180,3 +1229,117 @@ fn smoke_block_ioctl_sizes() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/devfs", smoke_block_ioctl_sizes);
+
+/// A disk in front of the blk-crypto model engine (block/src/blk_crypto/model.rs).
+#[derive(Debug)]
+struct WrappedKeyBlk(Arc<narf_block::blk_crypto::CryptoProfile>);
+
+impl BlockDeviceSync for WrappedKeyBlk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        64
+    }
+    fn read(
+        &self,
+        _lba: u64,
+        _n: u16,
+        _out: &mut [u8],
+    ) -> Result<(), narf_block::registry::BlockIoError> {
+        Ok(())
+    }
+    fn write(
+        &self,
+        _lba: u64,
+        _n: u16,
+        _data: &[u8],
+    ) -> Result<(), narf_block::registry::BlockIoError> {
+        Ok(())
+    }
+    fn crypto_profile(&self) -> Option<Arc<narf_block::blk_crypto::CryptoProfile>> {
+        Some(self.0.clone())
+    }
+}
+
+/// "User" memory: a byte window at [`USER_BASE`].
+struct UserMem(IrqSafeSpinLock<Vec<u8>>);
+const USER_BASE: u64 = 0x4000;
+
+impl IoctlContext for UserMem {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
+        let m = self.0.lock();
+        let src = m
+            .get(off..off + destination.len())
+            .ok_or(FsError::BadAddress)?;
+        destination.copy_from_slice(src);
+        Ok(())
+    }
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
+        let mut m = self.0.lock();
+        let dst = m
+            .get_mut(off..off + source.len())
+            .ok_or(FsError::BadAddress)?;
+        dst.copy_from_slice(source);
+        Ok(())
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+}
+
+/// `BLKCRYPTOIMPORTKEY` / `BLKCRYPTOPREPAREKEY` on a block device file
+/// (block/ioctl.c → blk_crypto_ioctl): a disk with a wrapped-key profile
+/// wraps and prepares keys, a disk without one is `EOPNOTSUPP`, and a bad
+/// user pointer is `EFAULT`.
+fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
+    use narf_block::blk_crypto::ioctl::{BLKCRYPTOIMPORTKEY, BLKCRYPTOPREPAREKEY};
+    use narf_block::blk_crypto::model::{ModelCaps, ModelEngine};
+    let caps = ModelCaps::default();
+    let Ok(engine) = ModelEngine::new(caps.num_slots) else {
+        return TestResult::Fail("model engine");
+    };
+    let profile = narf_block::blk_crypto::CryptoProfile::new(engine, caps.num_slots, caps.caps);
+    let file = BlockFile::from_dev(Arc::new(WrappedKeyBlk(profile)));
+    let mem = UserMem(IrqSafeSpinLock::new(alloc::vec![0; 1024]));
+    let set = |words: &[u64]| {
+        let mut m = mem.0.lock();
+        m[..64].fill(0);
+        for (i, w) in words.iter().enumerate() {
+            m[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
+        }
+    };
+    let word = |i: usize| {
+        let m = mem.0.lock();
+        u64::from_ne_bytes(m[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+    };
+    mem.0.lock()[256..288].copy_from_slice(&[0x42; 32]);
+    set(&[USER_BASE + 256, 32, USER_BASE + 512, 128]);
+    if poll_ready(file.ioctl_user(BLKCRYPTOIMPORTKEY, USER_BASE, &mem)) != Some(Ok(0)) {
+        return TestResult::Fail("BLKCRYPTOIMPORTKEY failed");
+    }
+    let lt_len = word(3);
+    set(&[USER_BASE + 512, lt_len, USER_BASE + 768, 128]);
+    if poll_ready(file.ioctl_user(BLKCRYPTOPREPAREKEY, USER_BASE, &mem)) != Some(Ok(0))
+        || word(3) == 0
+    {
+        return TestResult::Fail("BLKCRYPTOPREPAREKEY failed");
+    }
+    set(&[USER_BASE + 512, lt_len, 0x10, 128]);
+    if poll_ready(file.ioctl_user(BLKCRYPTOPREPAREKEY, USER_BASE, &mem))
+        != Some(Err(FsError::BadAddress))
+    {
+        return TestResult::Fail("a bad output pointer was not EFAULT");
+    }
+    let plain = BlockFile::from_dev(Arc::new(MockBlk));
+    set(&[USER_BASE + 256, 32, USER_BASE + 512, 128]);
+    if poll_ready(plain.ioctl_user(BLKCRYPTOIMPORTKEY, USER_BASE, &mem))
+        != Some(Err(FsError::OperationNotSupported))
+    {
+        return TestResult::Fail("a disk without a profile was not EOPNOTSUPP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/devfs", smoke_block_ioctl_blk_crypto_keys);

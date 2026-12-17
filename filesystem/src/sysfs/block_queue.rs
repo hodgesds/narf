@@ -301,6 +301,26 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
             Err(FsError::InvalidData)
         },
     );
+
+    add_crypto_attrs(queue, &*entry.dev);
+}
+
+/// `queue/crypto/` (`blk_crypto_sysfs_register`): present only for a disk
+/// with an inline encryption profile, its attributes and `modes/` files
+/// as visible for the profile's capabilities, which are fixed for the
+/// disk's lifetime.
+fn add_crypto_attrs(queue: &Arc<Kobject>, dev: &dyn BlockDeviceSync) {
+    let Some(profile) = dev.crypto_profile() else {
+        return;
+    };
+    let crypto = get_or_create_child(queue, "crypto");
+    for (name, value) in profile.sysfs_attrs() {
+        kobject_add_attr(&crypto, name, move || value.clone());
+    }
+    let modes = get_or_create_child(&crypto, "modes");
+    for (name, value) in profile.sysfs_modes() {
+        kobject_add_attr(&modes, name, move || value.clone());
+    }
 }
 
 /// `sscanf(buf, "%ld", ..)` as `disk_events_poll_msecs_store` parses it:
@@ -581,4 +601,91 @@ fn smoke_sysfs_block_queue_limits_and_knobs() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!(
     "filesystem/sysfs/block-queue",
     smoke_sysfs_block_queue_limits_and_knobs
+);
+
+/// A disk with an inline encryption profile (the model engine's).
+#[derive(Debug)]
+struct CryptoDisk(Arc<narf_block::blk_crypto::CryptoProfile>);
+
+impl BlockDeviceSync for CryptoDisk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        64
+    }
+    fn read(&self, _: u64, _: u16, _: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+        Ok(())
+    }
+    fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), narf_block::BlockIoError> {
+        Ok(())
+    }
+    fn crypto_profile(&self) -> Option<Arc<narf_block::blk_crypto::CryptoProfile>> {
+        Some(self.0.clone())
+    }
+}
+
+/// `queue/crypto/` (block/blk-crypto-sysfs.c): present for a disk with an
+/// inline encryption profile, absent otherwise.
+fn smoke_sysfs_block_queue_crypto() -> narf_kernel_test::TestResult {
+    use narf_block::blk_crypto::model::{ModelCaps, ModelEngine};
+    use narf_block::blk_crypto::CryptoProfile;
+    use narf_kernel_test::TestResult;
+    let caps = ModelCaps::default();
+    let Ok(engine) = ModelEngine::new(caps.num_slots) else {
+        return TestResult::Fail("model engine");
+    };
+    super::__reset_for_test();
+    let snap = narf_block::registry::__snapshot_for_test();
+    narf_block::registry::__reset_for_test();
+    let profile = CryptoProfile::new(engine, caps.num_slots, caps.caps);
+    narf_block::registry::register_block_device("smoke-ice0", Arc::new(CryptoDisk(profile)));
+    narf_block::registry::register_block_device("smoke-plain0", Arc::new(TopoDisk));
+    super::refresh_block_devices();
+    let result = (|| -> Result<(), &'static str> {
+        let virt = super::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|d| d.get_child("block"))
+            .ok_or("no virtual block dir")?;
+        let queue = |disk: &str| {
+            virt.get_child(disk)
+                .and_then(|d| d.get_child("queue"))
+                .ok_or("queue dir")
+        };
+        if queue("smoke-plain0")?.get_child("crypto").is_some() {
+            return Err("queue/crypto exists for a disk without a profile");
+        }
+        let crypto = queue("smoke-ice0")?
+            .get_child("crypto")
+            .ok_or("no queue/crypto")?;
+        let modes = crypto.get_child("modes").ok_or("no queue/crypto/modes")?;
+        let read = |k: &Kobject, a: &str| k.attr_show(a).unwrap_or_default();
+        for (kobj, attr, want) in [
+            (&crypto, "hw_wrapped_keys", "supported\n"),
+            (&crypto, "max_dun_bits", "64\n"),
+            (&crypto, "num_keyslots", "2\n"),
+            (&crypto, "raw_keys", "supported\n"),
+            (&modes, "AES-256-XTS", "0x1e00\n"),
+            (&modes, "AES-128-CBC-ESSIV", "0x1e00\n"),
+        ] {
+            if read(kobj, attr) != want {
+                return Err("a queue/crypto attribute differs from blk-crypto-sysfs");
+            }
+        }
+        if modes.has_attr("Adiantum") || modes.has_attr("SM4-XTS") {
+            return Err("an unsupported mode has a file");
+        }
+        Ok(())
+    })();
+    narf_block::registry::__restore_for_test(snap);
+    super::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/sysfs/block-queue",
+    smoke_sysfs_block_queue_crypto
 );

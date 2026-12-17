@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (c) 2007 Herbert Xu <herbert@gondor.apana.org.au>
+// Copyright (c) 2003 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2003-2025 Herbert Xu <herbert@gondor.apana.org.au>
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_output.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_output.c
@@ -11,7 +14,13 @@
 // - net/ipv4/esp4.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4.c
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/esp4.c
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/xfrm/xfrm_ipcomp.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_ipcomp.c
+//   Original authors: James Morris, Herbert Xu
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! IPsec transmit: the outbound policy lookup (`xfrm_lookup`), template
@@ -32,10 +41,12 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 
+use super::device::{DevOffload, XfrmTxOffload, XFRM_DEV_OFFLOAD_OUT, XFRM_DEV_OFFLOAD_PACKET};
 use super::input::{fix_v4, fix_v6};
 use super::policy::XfrmPolicy;
 use super::selector::{addr_any, flow_of, Flow};
@@ -96,7 +107,7 @@ pub(crate) fn local_out(net_ns_id: u64, pkt: &[u8], mtu: u32) -> Out {
         Resolved::Drop => Out::Consumed,
         Resolved::States(xs) => {
             for seg in segments(pkt, mtu) {
-                send_through(&n, &xs, seg, true);
+                send_through(&n, &xs, seg, true, 0);
             }
             Out::Consumed
         }
@@ -120,7 +131,7 @@ pub(crate) fn forward(net_ns_id: u64, pkt: &[u8]) -> Out {
         Resolved::Pass => Out::Pass,
         Resolved::Drop => Out::Consumed,
         Resolved::States(xs) => {
-            send_through(&n, &xs, pkt.to_vec(), false);
+            send_through(&n, &xs, pkt.to_vec(), false, 0);
             Out::Consumed
         }
     }
@@ -132,7 +143,9 @@ enum Resolved {
     States(Vec<Arc<XfrmState>>),
 }
 
-/// `xfrm_lookup` + `xfrm_tmpl_resolve`.
+/// `xfrm_lookup` + `xfrm_expand_policies` + `xfrm_tmpl_resolve`: with a
+/// sub policy, the main policy for the flow is applied as well and the
+/// SAs of both are put in processing order.
 fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Resolved {
     let Some(pol) = pol else {
         if n.spd.lock().default_for(dir) == XFRM_USERPOLICY_BLOCK {
@@ -141,15 +154,76 @@ fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Res
         }
         return Resolved::Pass;
     };
-    pol.touch();
-    if pol.action != XFRM_POLICY_ALLOW {
+    let mut pols = alloc::vec![pol];
+    if pols[0].action == XFRM_POLICY_ALLOW && pols[0].ptype != XFRM_POLICY_TYPE_MAIN {
+        let main = n.policy_lookup_bytype(
+            XFRM_POLICY_TYPE_MAIN,
+            XFRM_POLICY_OUT,
+            fl,
+            fl.family,
+            pols[0].if_id,
+        );
+        pols.extend(main);
+    }
+    for p in &pols {
+        p.touch();
+    }
+    if pols.iter().any(|p| p.action != XFRM_POLICY_ALLOW) {
         n.inc(Mib::OutPolBlock);
         return Resolved::Drop;
     }
-    if pol.tmpls.is_empty() {
+    if pols.iter().all(|p| p.tmpls.is_empty()) {
         return Resolved::Pass;
     }
-    let mut xs = Vec::with_capacity(pol.tmpls.len());
+    let mut xs = Vec::with_capacity(XFRM_MAX_DEPTH);
+    for p in &pols {
+        if xs.len() + p.tmpls.len() >= XFRM_MAX_DEPTH {
+            n.inc(Mib::OutPolError);
+            return Resolved::Drop;
+        }
+        if resolve_one(n, p, fl, &mut xs).is_err() {
+            n.inc(Mib::OutNoStates);
+            return Resolved::Drop;
+        }
+    }
+    if xs.is_empty() {
+        return Resolved::Pass;
+    }
+    if pols.len() > 1 {
+        xs = super::policy::sort6(xs, fl.family, |x| {
+            super::policy::state_class6(x.mode, x.proto)
+        });
+    }
+    Resolved::States(xs)
+}
+
+/// `xfrm_lookup_with_ifid` for the flow `fl` and interface ID `if_id`:
+/// the SAs to apply in order (empty when the flow passes in the clear),
+/// `Err` when it is dropped (blocked, or SAs missing).
+pub(crate) fn bundle(n: &NetXfrm, fl: &Flow, if_id: u32) -> Result<Vec<Arc<XfrmState>>, ()> {
+    let pol = n.policy_lookup(XFRM_POLICY_OUT, fl, fl.family, if_id);
+    match resolve(n, pol, fl, XFRM_POLICY_OUT) {
+        Resolved::Pass => Ok(Vec::new()),
+        Resolved::Drop => Err(()),
+        Resolved::States(xs) => Ok(xs),
+    }
+}
+
+/// Kernel tests: the SAs `local_out` would apply to `fl` (in order;
+/// empty when the packet passes in the clear), `Err` when it is dropped.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn resolve_for_test(n: &NetXfrm, fl: &Flow) -> Result<Vec<Arc<XfrmState>>, ()> {
+    bundle(n, fl, 0)
+}
+
+/// `xfrm_tmpl_resolve_one`: the SAs for `pol`'s templates, appended to
+/// `xs`; `Err` when a required one is missing (an ACQUIRE went out).
+fn resolve_one(
+    n: &NetXfrm,
+    pol: &Arc<XfrmPolicy>,
+    fl: &Flow,
+    xs: &mut Vec<Arc<XfrmState>>,
+) -> Result<(), ()> {
     let (mut daddr, mut saddr) = (fl.daddr, fl.saddr);
     for t in &pol.tmpls {
         let (mut remote, mut local) = (daddr, saddr);
@@ -157,7 +231,7 @@ fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Res
             remote = t.id.daddr;
             local = t.saddr;
         }
-        match n.state_find(&remote, &local, fl, t, &pol, fl.family, pol.if_id) {
+        match n.state_find(&remote, &local, fl, t, pol, fl.family, pol.if_id) {
             Found::Valid(x) => {
                 if matches!(t.mode, XFRM_MODE_TUNNEL | XFRM_MODE_BEET) {
                     daddr = x.daddr;
@@ -170,16 +244,10 @@ fn resolve(n: &NetXfrm, pol: Option<Arc<XfrmPolicy>>, fl: &Flow, dir: u8) -> Res
                 xs.push(x);
             }
             Found::Pending | Found::None(_) if t.optional != 0 => {}
-            Found::Pending | Found::None(_) => {
-                n.inc(Mib::OutNoStates);
-                return Resolved::Drop;
-            }
+            Found::Pending | Found::None(_) => return Err(()),
         }
     }
-    if xs.is_empty() {
-        return Resolved::Pass;
-    }
-    Resolved::States(xs)
+    Ok(())
 }
 
 /// Split a TCP super-frame longer than `mtu` into segments
@@ -270,22 +338,145 @@ fn fix_l4_csum(pkt: &mut [u8]) {
     pkt[off + at..off + at + 2].copy_from_slice(&c.to_be_bytes());
 }
 
-/// Apply `xs` in order to `pkt` and transmit the result.
-fn send_through(n: &NetXfrm, xs: &[Arc<XfrmState>], mut pkt: Vec<u8>, local: bool) {
+/// Transmit the packet `pkt` an xfrm interface routed (`dst_output` of
+/// [`bundle`]'s result, the outer IPv4 route bound to `oif` when it is
+/// nonzero): `false` when it was not sent.
+pub(crate) fn send_bundle(n: &NetXfrm, xs: &[Arc<XfrmState>], pkt: Vec<u8>, oif: u32) -> bool {
+    send_through(n, xs, pkt, false, oif)
+}
+
+/// Apply `xs` in order to `pkt` and transmit the result: `false` when it
+/// was dropped.
+fn send_through(
+    n: &NetXfrm,
+    xs: &[Arc<XfrmState>],
+    mut pkt: Vec<u8>,
+    local: bool,
+    oif: u32,
+) -> bool {
     fix_l4_csum(&mut pkt);
     let inner_df = pkt[0] >> 4 == 4 && pkt[6] & 0x40 != 0;
     let inner_len = pkt.len();
     let inner = if local { None } else { Some(pkt.clone()) };
-    for x in xs {
-        match output_one(x, pkt) {
-            Ok(p) => pkt = p,
-            Err(m) => {
-                n.inc(m);
-                return;
+    // IPsec device offload: an SA alone in its bundle, bound to the
+    // device the packet leaves through (`xfrm_dev_offload_ok`).
+    if let [x] = xs {
+        if let Some(xso) = x.offload().filter(|o| o.dir == XFRM_DEV_OFFLOAD_OUT) {
+            let ok = egress_dev(n.net_ns_id, x, oif)
+                .is_some_and(|d| super::device::offload_ok(x, &xso, &pkt, &d, d.mtu));
+            if xso.is_packet() {
+                // LINUX-GAP: the clear packet is routed in its own family,
+                // so a tunnel to a peer of the other family is refused.
+                let same_family = (pkt[0] >> 4 == 4) == (x.family == AF_INET);
+                if !ok || !same_family {
+                    n.inc(Mib::OutError);
+                    return false;
+                }
+                // The device does the whole transform: the packet goes to
+                // it as it is, toward the SA's peer.
+                let hw = HwTx {
+                    meta: tx_offload(&xso, None),
+                    peer: x.daddr,
+                };
+                return xmit(
+                    n,
+                    pkt,
+                    local,
+                    inner_df,
+                    inner_len,
+                    inner.as_deref(),
+                    oif,
+                    Some(&hw),
+                );
+            }
+            if ok {
+                let (out, esp) = match output_x(x, pkt.clone(), true) {
+                    Ok(r) => r,
+                    Err(m) => {
+                        n.inc(m);
+                        return false;
+                    }
+                };
+                if let Some(esp) = esp {
+                    let hw = HwTx {
+                        meta: tx_offload(&xso, Some(&esp)),
+                        peer: x.daddr,
+                    };
+                    return xmit(
+                        n,
+                        out,
+                        local,
+                        inner_df,
+                        inner_len,
+                        inner.as_deref(),
+                        oif,
+                        Some(&hw),
+                    );
+                }
             }
         }
     }
-    xmit(n, pkt, local, inner_df, inner_len, inner.as_deref());
+    // A packet-offload SA cannot be applied in software.
+    if xs.iter().any(|x| x.packet_offload()) {
+        n.inc(Mib::OutError);
+        return false;
+    }
+    for x in xs {
+        match output_one(x, pkt) {
+            // Gone to an ESP-in-TCP connection.
+            Ok(p) if p.is_empty() => return true,
+            Ok(p) => pkt = p,
+            Err(m) => {
+                n.inc(m);
+                return false;
+            }
+        }
+    }
+    xmit(
+        n,
+        pkt,
+        local,
+        inner_df,
+        inner_len,
+        inner.as_deref(),
+        oif,
+        None,
+    )
+}
+
+/// An offloaded packet's transmit parameters.
+struct HwTx {
+    /// For [`crate::TxMeta::xfrm`].
+    meta: XfrmTxOffload,
+    /// The SA's peer: a packet-offload packet is routed toward it, not
+    /// to its own (inner) destination.
+    peer: XAddr,
+}
+
+/// The `xfrm_offload` of a packet for the SA bound as `xso`.
+fn tx_offload(xso: &DevOffload, esp: Option<&HwEsp>) -> XfrmTxOffload {
+    XfrmTxOffload {
+        // A bound device's ifindex is never 0; `MAX` would name no device
+        // (the packet is then encrypted in software or dropped).
+        ifindex: NonZeroU32::new(xso.ifindex).unwrap_or(NonZeroU32::MAX),
+        handle: xso.handle,
+        esp_offset: esp.map_or(0, |e| e.esp_offset as u16),
+        proto: esp.map_or(0, |e| e.proto),
+        ty: xso.ty,
+    }
+}
+
+/// The device the outer packet of SA `x` leaves through (`xfrm_dst_path(dst)->dev`),
+/// as [`xmit`] routes it.
+fn egress_dev(ns: u64, x: &XfrmState, oif: u32) -> Option<crate::iface::NetIfaceSnapshot> {
+    if x.family != AF_INET {
+        return super::device::route_dev(ns, x.family, &x.daddr);
+    }
+    let d = [x.daddr[0], x.daddr[1], x.daddr[2], x.daddr[3]];
+    if crate::iface::is_local_addr_in(ns, d) {
+        return crate::iface::lookup_in(ns, "lo");
+    }
+    crate::iface::ethernet_route_in(ns, d, oif).map(|r| r.dev)
 }
 
 /// The transport-mode split of `pkt`: the IP headers that stay in front
@@ -294,16 +485,53 @@ fn transport_split(pkt: &[u8]) -> Option<(usize, u8)> {
     if pkt[0] >> 4 == 4 {
         return Some((usize::from(pkt[0] & 0x0f) * 4, pkt[9]));
     }
-    // ESP and AH follow hop-by-hop and routing headers
-    // (`ip6_find_1stfragopt`); destination options go inside.
+    // `ip6_find_1stfragopt`: ESP and AH follow hop-by-hop and routing
+    // headers and the destination options in front of a routing header;
+    // destination options after one go inside, unless they carry a Home
+    // Address option.
     let mut nh = pkt[6];
     let mut off = 40;
-    while matches!(nh, IPPROTO_HOPOPTS | IPPROTO_ROUTING) {
+    let mut found_rhdr = false;
+    loop {
+        match nh {
+            IPPROTO_HOPOPTS => {}
+            IPPROTO_ROUTING => found_rhdr = true,
+            IPPROTO_DSTOPTS if has_hao(pkt, off) => {}
+            IPPROTO_DSTOPTS if found_rhdr => break,
+            IPPROTO_DSTOPTS => {}
+            _ => break,
+        }
         let l = (usize::from(*pkt.get(off + 1)?) + 1) * 8;
         nh = pkt[off];
         off += l;
     }
     (off <= pkt.len()).then_some((off, nh))
+}
+
+/// `ipv6_find_tlv(skb, off, IPV6_TLV_HAO) >= 0` for the options header at
+/// `off` (a malformed header has none).
+fn has_hao(pkt: &[u8], off: usize) -> bool {
+    let Some(&hl) = pkt.get(off + 1) else {
+        return false;
+    };
+    let Some(opts) = pkt.get(off..off + (usize::from(hl) + 1) * 8) else {
+        return false;
+    };
+    let mut i = 2;
+    while i < opts.len() {
+        if opts[i] == 0xc9 {
+            return true;
+        }
+        let l = match opts[i] {
+            0 => 1,
+            _ => match opts.get(i + 1) {
+                Some(&l) => usize::from(l) + 2,
+                None => return false,
+            },
+        };
+        i += l;
+    }
+    false
 }
 
 /// `INET_ECN_encapsulate`.
@@ -362,8 +590,22 @@ fn tunnel_header(x: &XfrmState, inner: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `xfrm_output_one` for one SA.
+/// `xfrm_output_one` for one SA. An empty packet: an ESP-in-TCP SA sent
+/// it over its connection.
 pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
+    output_x(x, pkt, false).map(|(p, _)| p)
+}
+
+/// Where a crypto-offload packet's ESP header is and the protocol its
+/// trailer names (`xo->proto`).
+struct HwEsp {
+    esp_offset: usize,
+    proto: u8,
+}
+
+/// [`output_one`]; `hw`: build the packet for the SA's device to encrypt
+/// ([`super::esp::output_hw`]) instead of encrypting it.
+fn output_x(x: &XfrmState, pkt: Vec<u8>, hw: bool) -> Result<(Vec<u8>, Option<HwEsp>), Mib> {
     if !x.is_valid() {
         return Err(Mib::OutStateInvalid);
     }
@@ -401,18 +643,42 @@ pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
     };
     let encap = x.dynm.lock().encap;
     let mut out;
+    let mut hw_esp = None;
     match x.proto {
         IPPROTO_ESP => {
+            let tcp = encap.filter(|e| e.encap_type == TCP_ENCAP_ESPINTCP);
+            // `esp_output_tcp_encap`: no attached connection, no packet.
+            if tcp.is_some_and(|e| !super::espintcp::has_sock(x, &e)) {
+                return Err(Mib::OutStateProtoError);
+            }
             let tfclen = if x.tfcpad != 0 && x.mode == XFRM_MODE_TUNNEL {
                 let mtu = route_mtu(x.net_ns_id, &x.daddr, x.family).unwrap_or(1500) as usize;
+                let encap_len = match encap {
+                    Some(e) if e.encap_type == TCP_ENCAP_ESPINTCP => 2,
+                    Some(_) => 8,
+                    None => 0,
+                };
                 let room = mtu
                     .saturating_sub(hdr.len() + super::esp::overhead(x, payload.len()))
-                    .saturating_sub(if encap.is_some() { 8 } else { 0 });
+                    .saturating_sub(encap_len);
                 room.saturating_sub(payload.len()).min(x.tfcpad as usize)
             } else {
                 0
             };
-            let body = super::esp::output(x, nexthdr, payload, tfclen)?;
+            let body = if hw {
+                super::esp::output_hw(x, nexthdr, payload)?
+            } else {
+                super::esp::output(x, nexthdr, payload, tfclen)?
+            };
+            if let Some(e) = tcp {
+                // `esp_output_tail_tcp`: the length field and the ESP
+                // packet go to the connection, which consumes it; only a
+                // packet too long for the length field is an error.
+                return match super::espintcp::output(x, &e, &body) {
+                    Err(super::state::EMSGSIZE) => Err(Mib::OutStateProtoError),
+                    _ => Ok((Vec::new(), None)),
+                };
+            }
             out = Vec::with_capacity(hdr.len() + 8 + body.len());
             out.extend_from_slice(&hdr);
             let hl = hdr.len();
@@ -428,6 +694,12 @@ pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
                 Some(_) => return Err(Mib::OutStateProtoError),
                 None => IPPROTO_ESP,
             };
+            if hw {
+                hw_esp = Some(HwEsp {
+                    esp_offset: out.len(),
+                    proto: nexthdr,
+                });
+            }
             out.extend_from_slice(&body);
             if outer_v6 {
                 let plen = out.len() - hl;
@@ -457,9 +729,31 @@ pub fn output_one(x: &XfrmState, pkt: Vec<u8>) -> Result<Vec<u8>, Mib> {
             }
             super::ah::output(x, &mut out, hl, nexthdr, x.family)?;
         }
+        IPPROTO_COMP => {
+            // `ipcomp_output`: compressed behind an IPComp header, or the
+            // payload unchanged (a tunnel-mode packet then goes out as
+            // IPIP / IPv6-in-IPv6, which the peer's tunnel SA takes).
+            x.account(payload.len());
+            let comp = super::ipcomp::output(x, nexthdr, payload);
+            let (proto, body) = match &comp {
+                Some(c) => (IPPROTO_COMP, &c[..]),
+                None => (nexthdr, payload),
+            };
+            out = Vec::with_capacity(hdr.len() + body.len());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(body);
+            let hl = hdr.len();
+            if outer_v6 {
+                let plen = out.len() - hl;
+                fix_v6(&mut out[..hl], plen, proto).ok_or(Mib::OutStateModeError)?;
+            } else {
+                let total = out.len();
+                fix_v4(&mut out[..hl], total, proto);
+            }
+        }
         _ => return Err(Mib::OutStateProtoError),
     }
-    Ok(out)
+    Ok((out, hw_esp))
 }
 
 fn route_mtu(net_ns_id: u64, dst: &XAddr, family: u16) -> Option<u32> {
@@ -478,7 +772,12 @@ fn route_mtu(net_ns_id: u64, dst: &XAddr, family: u16) -> Option<u32> {
 /// Transmit a transformed packet (`xfrm_output_resume` → `dst_output`).
 /// `local`: generated here, so an IPv4 packet over the MTU is fragmented
 /// even with DF set; a forwarded tunnel-mode packet with DF answers with
-/// "fragmentation needed" (`xfrm4_tunnel_check_size`).
+/// "fragmentation needed" (`xfrm4_tunnel_check_size`). `oif` binds the
+/// outer IPv4 route to a device (an xfrm interface's `link`; 0: any).
+/// Returns `false` when the packet was dropped.
+/// `hw`: the packet is for the device of an offloaded SA (it carries
+/// [`crate::TxMeta::xfrm`]; a fragment of it is never sent).
+#[allow(clippy::too_many_arguments)]
 fn xmit(
     n: &NetXfrm,
     mut pkt: Vec<u8>,
@@ -486,10 +785,20 @@ fn xmit(
     inner_df: bool,
     inner_len: usize,
     inner: Option<&[u8]>,
-) {
+    oif: u32,
+    hw: Option<&HwTx>,
+) -> bool {
     let ns = n.net_ns_id;
+    let meta = crate::TxMeta {
+        xfrm: hw.map(|h| h.meta),
+        ..crate::TxMeta::plain()
+    };
+    let packet = hw.is_some_and(|h| h.meta.ty == XFRM_DEV_OFFLOAD_PACKET);
     if pkt[0] >> 4 == 4 {
-        let dst = [pkt[16], pkt[17], pkt[18], pkt[19]];
+        let dst = match hw {
+            Some(h) if packet => [h.peer[0], h.peer[1], h.peer[2], h.peer[3]],
+            _ => [pkt[16], pkt[17], pkt[18], pkt[19]],
+        };
         let route = if crate::iface::is_local_addr_in(ns, dst) {
             crate::iface::lookup_in(ns, "lo").map(|dev| crate::iface::Ipv4Egress {
                 dev,
@@ -497,11 +806,11 @@ fn xmit(
                 src: dst,
             })
         } else {
-            crate::iface::ethernet_route_in(ns, dst, 0)
+            crate::iface::ethernet_route_in(ns, dst, oif)
         };
         let Some(route) = route else {
             n.inc(Mib::OutError);
-            return;
+            return false;
         };
         let mtu = route.dev.mtu;
         if !local && inner_df && pkt.len() > mtu as usize {
@@ -515,7 +824,7 @@ fn xmit(
                 crate::ip_forward::send_icmp_error_nonblocking(ns, src, None, body);
             }
             n.inc(Mib::OutError);
-            return;
+            return false;
         }
         // The transformed packet's own LOCAL_OUT / POST_ROUTING pass,
         // which must not be transformed again.
@@ -524,7 +833,7 @@ fn xmit(
             crate::tcp_stack::nf_tx_filter_in(ns, &route.dev.name, &mut pkt)
         };
         if verdict != crate::netfilter::Verdict::Accept {
-            return;
+            return false;
         }
         let mut frame = alloc::vec![0u8; 14];
         frame[6..12].copy_from_slice(&route.dev.mac);
@@ -532,7 +841,7 @@ fn xmit(
         frame.extend_from_slice(&pkt);
         if route.dev.name == "lo" {
             crate::tcp_stack::rx_handler_native_resolved(&route.dev, &mut frame, None);
-            return;
+            return true;
         }
         let dev = route.dev;
         let name = dev.name.clone();
@@ -548,7 +857,11 @@ fn xmit(
                 edt_ns: 0,
             };
             let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
-                dev.xmit_meta_info(f, crate::TxMeta::plain(), info)
+                if meta.xfrm.is_some() && f.len() != frame.len() {
+                    // A fragment of a packet the device was to transform.
+                    return Err(());
+                }
+                dev.xmit_meta_info(f, meta, info)
             });
         };
         crate::tcp_stack::neigh_output_on(
@@ -558,31 +871,34 @@ fn xmit(
             len,
             alloc::boxed::Box::new(send),
         );
-        return;
+        return true;
     }
     let mut dst = [0u8; 16];
-    dst.copy_from_slice(&pkt[24..40]);
+    match hw {
+        Some(h) if packet => dst = h.peer,
+        _ => dst.copy_from_slice(&pkt[24..40]),
+    }
     if crate::ipv6::addrs::is_local_in(ns, &dst) {
         if let Some(lo) = crate::iface::lookup_in(ns, "lo") {
             crate::ipv6_stack::rx_frame_csum(&lo.name, &pkt, false);
         }
-        return;
+        return true;
     }
     let (name, nexthop) = match crate::ipv6::route::lookup_in(ns, &dst, None) {
         crate::ipv6::route::NextHop::Direct(i) => (i, dst),
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
         crate::ipv6::route::NextHop::Unreachable => {
             n.inc(Mib::OutError);
-            return;
+            return false;
         }
     };
     let Some(dev) = crate::iface::lookup_in(ns, &name) else {
         n.inc(Mib::OutError);
-        return;
+        return false;
     };
     if pkt.len() > dev.mtu as usize {
         n.inc(Mib::OutError);
-        return;
+        return false;
     }
     let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &nexthop) else {
         // Resolve for the next packet; this one is lost, as with an
@@ -591,7 +907,7 @@ fn xmit(
         src.copy_from_slice(&pkt[8..24]);
         let _ = crate::ipv6_stack::send_ns_in(ns, &name, src, nexthop);
         n.inc(Mib::OutError);
-        return;
+        return false;
     };
     let mut frame = Vec::with_capacity(14 + pkt.len());
     frame.extend_from_slice(&mac);
@@ -603,12 +919,11 @@ fn xmit(
         rx_queue: None,
         edt_ns: 0,
     };
-    if dev
-        .xmit_meta_info(&frame, crate::TxMeta::plain(), info)
-        .is_err()
-    {
+    if dev.xmit_meta_info(&frame, meta, info).is_err() {
         n.inc(Mib::OutError);
+        return false;
     }
+    true
 }
 
 /// NAT keepalives (RFC 3948 §2.3, `XFRMA_NAT_KEEPALIVE_INTERVAL`): one
@@ -657,7 +972,7 @@ pub(crate) fn nat_keepalive(n: &NetXfrm, x: &XfrmState, now: u64) {
         let c = l4_csum(&pkt, IPPROTO_UDP, &pkt[hl..]);
         pkt[hl + 6..hl + 8].copy_from_slice(&c.to_be_bytes());
     }
-    xmit(n, pkt, true, false, 0, None);
+    xmit(n, pkt, true, false, 0, None, 0, None);
 }
 
 /// [`local_out`] for an IPv6 packet the transmit path holds as parts

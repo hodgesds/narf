@@ -471,7 +471,8 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   Option<u16> /* skb_get_rx_queue */) -> RxHandlerResult`,
   `RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
   `iface::set_sw_netstats` + `dev_sw_netstats_rx_add` / `_tx_add`,
-  `iface::note_tx_dropped` / `note_rx_errors`, and
+  `iface::note_tx_dropped` / `note_rx_errors` / `note_tx_carrier_errors` /
+  `note_collisions` / `note_tx_aborted_errors`, and
   `netlink_route::link_ops` (`RtnlLinkOps`, `rtnl_link_register`,
   `rtnl_link_ops_get`; `RTM_NEWLINK` create / changelink by
   `IFLA_LINKINFO`, `RTM_DELLINK` → the kind's `dellink`, -EOPNOTSUPP for a
@@ -862,6 +863,10 @@ RX checksum results; decomposition into DMA parts discards metadata.
 `Interface::offloads() -> OffloadCapabilities` reports the implemented frame-ring
 profile: TCP/UDP TX checksum, RX checksum reporting, maximum TSO frame bytes
 (zero means unsupported), and VLAN insertion. The default advertises none.
+`TxMeta::xfrm` (`Option<xfrm::device::XfrmTxOffload>`, Linux `xfrm_offload`)
+is an IPsec offload request; the stack sets it only towards a device with
+`XfrmDevOps` and checks it on transmit (§3.6c), and the copy-mode transmit
+paths refuse a frame that carries one.
 Producers must negotiate before setting `TxMeta`. Packets contain ordinary wire
 headers; drivers prepare hardware checksum seeds, validate lengths and reject
 unsupported requests rather than transmit partially checksummed packets.
@@ -1361,7 +1366,7 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `EADDRNOTAVAIL`.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
-built in: `macsec`, `vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
+built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
 `IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
@@ -2199,7 +2204,7 @@ encapsulations).
 
 `net/src/xfrm/` is the IPsec layer that strongSwan, libreswan and
 `ip xfrm` drive over `NETLINK_XFRM`, following RFC 4301/4302/4303/4106/
-4309/4543/7634/3948 and the `xfrm.h` uapi:
+4309/4543/7634/3948/8229/3173 and the `xfrm.h` uapi:
 
 - **State.** `xfrm::net(ns)` is a namespace's `NetXfrm`: the SAD
   (`state.rs`: lookup by SPI/proto/daddr/family and mark, larval SAs,
@@ -2217,23 +2222,61 @@ encapsulations).
   `XFRMA_PROTO`/`XFRMA_ADDRESS_FILTER`), ALLOCSPI, FLUSHSA,
   NEWPOLICY/UPDPOLICY/DELPOLICY/GETPOLICY (+dump), FLUSHPOLICY,
   POLEXPIRE, EXPIRE (user), NEWAE/GETAE, GETSADINFO, GETSPDINFO/
-  NEWSPDINFO, SETDEFAULT/GETDEFAULT, with Linux's minimum sizes,
-  attribute policy and acks. Every message needs `CAP_NET_ADMIN`
-  (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE, NEWSA/DELSA,
-  policy changes, NEWAE, MAPPING) go through the sink set by
-  `install_event_sink`. As on a kernel without `CONFIG_XFRM_SUB_POLICY`
-  and `CONFIG_XFRM_MIGRATE`, sub policies are `-EINVAL` and MIGRATE is
-  `-ENOPROTOOPT`.
+  NEWSPDINFO, SETDEFAULT/GETDEFAULT, MIGRATE, MIGRATE_STATE, with
+  Linux's minimum sizes, attribute policy and acks. Every message needs
+  `CAP_NET_ADMIN` (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE,
+  NEWSA/DELSA, policy changes, NEWAE, MAPPING, MIGRATE, MIGRATE_STATE)
+  go through the sink set by `install_event_sink`.
+- **Sub policies** (`CONFIG_XFRM_SUB_POLICY`). `XFRMA_POLICY_TYPE`
+  (`struct xfrm_userpolicy_type`) takes `XFRM_POLICY_TYPE_MAIN` and
+  `_SUB` (others `-EINVAL`) on NEWPOLICY/UPDPOLICY, GETPOLICY/DELPOLICY,
+  POLEXPIRE, FLUSHPOLICY, ACQUIRE and MIGRATE, and every policy message
+  and the FLUSHPOLICY event carry it (after the templates).
+  `policy_lookup` tries sub policies first (`policy_lookup_bytype` takes
+  one type). Output with a sub policy adds the main OUT policy for the
+  flow; inbound checks add the main IN policy (in the IN direction for
+  a FWD check too, as Linux does); a non-ALLOW one of them blocks, more
+  than `XFRM_MAX_DEPTH - 1` templates together drop (`XfrmInBufferError`
+  / `XfrmOutPolError`, as for a single policy), and for IPv6 the SAs /
+  templates are sorted into Linux's processing order
+  (`__xfrm6_state_sort_cmp` / `__xfrm6_tmpl_sort_cmp`).
+- **Migration** (`migrate.rs`, `CONFIG_XFRM_MIGRATE`). MIGRATE
+  (`struct xfrm_userpolicy_id` + one to six `XFRMA_MIGRATE`
+  `struct xfrm_user_migrate`, optional `XFRMA_KMADDRESS`,
+  `XFRMA_POLICY_TYPE`, `XFRMA_ENCAP`, `XFRMA_IF_ID`) finds the policy
+  (`-ENOENT`), copies each named SA onto its new addresses with keys,
+  replay state and lifetimes, rewrites the matching tunnel/BEET
+  templates (none matched: `-ENODATA`, nothing changed), deletes the old
+  SAs and multicasts XFRM_MSG_MIGRATE (selector, direction,
+  KMADDRESS, ENCAP, POLICY_TYPE, the entries) to `XFRMNLGRP_MIGRATE`.
+  MIGRATE_STATE (`struct xfrm_user_migrate_state`) moves one SA by its
+  triple with a new reqid, selector (or the `UPDATE_H2H_SEL` host
+  selector), mark, output mark and encapsulation, and reports it the
+  same way. The updated policy is a copy that keeps its index,
+  position and lifetimes.
 - **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
-  in transport, tunnel and BEET modes for IPv4 and IPv6. ESP runs on
+  in transport, tunnel and BEET modes for IPv4 and IPv6. AH over IPv6
+  covers the extension headers in front of it as Linux `ah6.c` does:
+  hop-by-hop and destination options with mutable data zeroed, routing
+  headers (types 0, 2 and 4 alike) rotated to the final destination's
+  order when Segments Left is not zero (`-EINVAL` past the address
+  count), and on output a Home Address option swapped with the source.
+  Transport-mode ESP/AH go after hop-by-hop, routing and leading
+  destination options headers (`ip6_find_1stfragopt`). ESP runs on
   the crypto API names Linux builds: `seqiv(<aead>)` for
   `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, and
   `echainiv|seqiv(authenc[esn](<auth>,<enc>))` for cipher + MAC pairs,
   allocated with `alloc_aead_sync` (no offload engine: the packet path
-  cannot park a request); only `ecb(cipher_null)` and `digest_null`,
-  which the API does not register, are composed in `algo.rs`. ICV
+  cannot park a request). A suite with a null half (`ecb(cipher_null)`
+  encryption, `digest_null` or no authentication) is put together in
+  `algo.rs` from the API's `ecb(cipher_null)` skcipher (the `ecb`
+  template over the `cipher_null` cipher) or another skcipher and the
+  `digest_null` hash, since `authenc(digest_null,...)` has no
+  known-answer vectors. ICV
   truncation, ESN, TFC padding (tunnel), ESP-in-UDP
-  (RFC 3948) with keepalives and `XFRM_MSG_MAPPING`. Hooks: IPv4 local
+  (RFC 3948) with keepalives and `XFRM_MSG_MAPPING`. An ESP SA's
+  `XFRMA_ENCAP` is `UDP_ENCAP_ESPINUDP` or `TCP_ENCAP_ESPINTCP`, an AH
+  SA has none (`-EINVAL`, `esp_init_state` / `ah_init_state`). Hooks: IPv4 local
   delivery (`input::local_deliver4`, after raw sockets), IPv4 forwarding
   (FWD check and `output::forward`), `nf_tx_filter_in` after
   POST_ROUTING (`output::local_out`, verdict `Stolen` when taken), IPv6
@@ -2242,23 +2285,215 @@ encapsulations).
   re-enter IPv4/IPv6 receive with a per-CPU security path, which the
   inbound policy check reads. A forwarded IPv4 tunnel packet with DF
   that no longer fits gets ICMP fragmentation-needed.
+- **ESP-in-TCP** (`espintcp.rs`, `espintcp.c`, RFC 8229). A kernel-TCP
+  connection becomes a stream of 2-byte-length-prefixed messages with
+  `espintcp::attach` (`TCP_ULP` `"espintcp"`); `detach` on close. The
+  TCP receive path calls `espintcp::after_segment`, which drains the
+  connection: IKE messages (zero non-ESP marker) queue for `recv` (one
+  per call, marker included, `MSG_PEEK`, the full length for
+  `MSG_TRUNC`, 0 after the peer's FIN; bounded by 128 KiB, beyond it
+  `XfrmInError`), ESP messages enter xfrm input as from the peer with
+  `TCP_ENCAP_ESPINTCP` and the peer's port as source port (NAT mapping
+  events as for UDP; transport mode skips the inner checksum), a
+  1-byte `0xff` keepalive is dropped, other messages of four bytes or
+  less count `XfrmInHdrError`, and a length under 2 stops the parser
+  with `EINVAL` reported once by `recv`. `send` frames one IKE message
+  (`MSG_DONTWAIT` only, else `-EOPNOTSUPP`; over 65533 bytes
+  `-EMSGSIZE`; a message TCP has not fully taken is kept and sent
+  first, a new one meanwhile `-EAGAIN` / `-ENOBUFS`). Output of an SA
+  with `TCP_ENCAP_ESPINTCP` goes over the attached connection from its
+  source address and encapsulation source port to its destination and
+  destination port (none: `XfrmOutStateProtoError`), the outer IP header
+  not sent; it is dropped when the connection is not established or a
+  message is pending (`-ECONNRESET` / `-ENOBUFS`), queued (up to 1000)
+  while another sender holds the connection. `tcp::core::poll_state`
+  and `readable` report an attached connection readable for its IKE
+  queue, an error or end of stream, writable only with nothing pending.
+  The `IKETCP` prefix is the key manager's, as in Linux.
+- **IPComp** (`ipcomp.rs`, `xfrm_ipcomp.c`, `ipcomp.c`/`ipcomp6.c`,
+  RFC 3173). `XFRMA_ALG_COMP` `deflate` (RFC 2394; threshold 90 bytes);
+  `lzs` and `lzjh` are in the table without a compressor, as in Linux
+  7.3, and NEWSA with them is `-ENOSYS`. A COMP SA is transport or
+  tunnel mode (`-EINVAL` otherwise) without `XFRMA_ENCAP` (`-EINVAL`);
+  ALLOCSPI hands it a CPI below 0x10000. Output compresses the payload
+  (tunnel mode: the inner packet) behind a 4-byte header (next header,
+  flags 0, CPI) when it is at least the threshold and shrinks by more
+  than the header, and sends it unchanged otherwise (no IPComp header).
+  Input decompresses into at most `IPCOMP_SCRATCH_SIZE` (65400) bytes;
+  bad data, a stream past that bound or one that does not grow by the
+  header is `XfrmInStateProtoError`, a header under 4 bytes
+  `XfrmInHdrError`. A tunnel-mode COMP SA attaches the kernel's tunnel
+  SA for its peer (`ipcomp_tunnel_attach`): `IPPROTO_IPIP` with the
+  peer's IPv4 address as SPI, or `IPPROTO_IPV6` with an SPI from the
+  per-address table (`xfrm6_tunnel_alloc_spi`), shared through
+  `tunnel_users` and deleted with the last COMP SA using it. While a
+  namespace has one, IPv4 and IPv6 packets over IPv4 (over IPv6) go to
+  it (`xfrm_tunnel_rcv` / `xfrm6_tunnel_rcv`; none for the peer:
+  `XfrmInNoStates`). Such a state is the kernel's (`xfrm_state_kern`):
+  DELSA `-EPERM`, FLUSHSA skips it, UPDSA onto it `-EEXIST`, and the
+  inbound check takes it for an optional template with a matching
+  source address only. The compressor is `ipcomp::Compressor` (raw
+  deflate from `miniz_oxide`, level 6, the dictionary flushed every
+  2 KiB of input so a `windowBits` -11 inflater reads it) until an
+  asynchronous compression API replaces it. No ICMP errors about COMP
+  packets (`ipcomp4_err`: NARF has no `esp4_err` either).
+- **xfrm interfaces** (`dev.rs`, `xfrm_interface_core.c`). rtnetlink
+  link kind `xfrm` (`dev::XFRMI_LINK_OPS`): `IFLA_XFRM_LINK` (u32),
+  `IFLA_XFRM_IF_ID` (u32), `IFLA_XFRM_COLLECT_METADATA` (flag); a short
+  u32 or a flag with a payload is `-ERANGE`. Create needs a nonzero
+  `if_id` unique in the namespace (`-EINVAL` / `-EEXIST`); a
+  collect-metadata interface needs `link` and `if_id` zero and is one per
+  namespace. Change sets a new `if_id` (`link` must be the same,
+  collect-metadata cannot change). MTU 1500 by default, 68..65535; dumps
+  carry `IFLA_LINK` = `link` and the three attributes. The SAs and
+  policies are those of the creating namespace (`xi->net`), also after
+  the interface moves to another one; either namespace going away
+  deletes it. Transmit: `output::bundle` with the interface's `if_id`
+  (`link` is the flow's output interface and binds the outer IPv4
+  route); no bundle, or one whose first SA has another `if_id`, counts
+  `tx_carrier_errors` and answers "host unreachable" / ICMPv6 "address
+  unreachable"; an outer route back into the interface counts
+  `collisions`; a packet over the bundle's MTU (`dev::state_mtu`, Linux
+  `xfrm_state_mtu` per SA, capped by the interface MTU) answers
+  fragmentation-needed (IPv4 with DF) or packet-too-big (IPv6 over
+  1280); every refusal counts `tx_errors` + `tx_dropped`, a send the
+  outer path drops `tx_errors` + `tx_aborted_errors`. Receive: after an
+  SA decapsulates, the interface that is up with the SA's `if_id`, else
+  the collect-metadata one, gets the packet, and the inbound policy
+  check of a packet with a security path received on an interface uses
+  its `if_id` (`input::policy_check_pkt` takes the receiving device); an
+  SA failure after the lookup counts `rx_errors` + `rx_dropped`. An
+  interface in another namespace than its SAs has the inbound check
+  done in theirs, and the packet crosses without its security path.
+  RX/TX packets and bytes are the interface's own
+  (`iface::set_sw_netstats`). Neighbours resolve to the interface itself
+  (`noarp_ha`). Deviations: the device is Ethernet-framed and reported
+  as `ARPHRD_ETHER` without `IFF_NOARP`, as a `wireguard` device is; no
+  metadata dsts, so a collect-metadata interface receives but cannot
+  transmit (Linux refuses a packet without `xfrm_md_info` the same way);
+  no `IFLA_LINK_NETNSID`; no BPF kfuncs (`xfrm_interface_bpf.c`, needs
+  SCHED_CLS programs); no ICMP errors about outer packets (`xfrmi4_err`); `link`
+  does not bind an IPv6 outer route; ICMPv6 errors reach only a local
+  sender through `lo`.
 - **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
-  `userspace/src/socket/xfrm.rs`. `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY`
-  set per-socket policies (`sock::user_policy`); `IP_IPSEC_POLICY`/
-  `IPV6_IPSEC_POLICY` answer `-EOPNOTSUPP` as Linux does without
-  `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
-  `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
-  `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
-- **Not yet:** PF_KEY v2 (`AF_KEY`), xfrm interfaces (`IFLA_INFO_KIND`
-  "xfrm"; `if_id` matching itself works), IPComp (SAs are accepted, no
-  compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
-  TCP MSS reduction for transforms, the `replay_maxage` timer event
-  (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent), and
-  MIGRATE. xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
-  which the interface layer does not have yet. NARF has no IPv6
-  forwarding path, so there is no IPv6 FWD policy check.
+  `userspace/src/socket/xfrm.rs`. `sock::user_policy` is
+  `xfrm_user_policy`: the netlink key manager compiles
+  `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY` (an `xfrm_userpolicy_info` and
+  templates), then PF_KEY's `key::compile_policy` compiles
+  `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
+  `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
+  else the last error stands (so a malformed `IP_XFRM_POLICY` is
+  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
+  reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
+  counters (Linux 7.3's 32, through `XfrmInIptfsError` and
+  `XfrmOutNoQueueSpace`).
+- **PF_KEY v2.** `net/src/key/` is `net/key/af_key.c` (RFC 2367 with
+  the KAME `SADB_X_*` extensions) over the same SAD and SPD.
+  `key::PfkeySock::create(ns, rcvbuf, sndbuf)` is a socket past
+  `pfkey_create`'s checks (the socket layer enforces `CAP_NET_ADMIN`,
+  `SOCK_RAW` and `PF_KEY_V2`); `sendmsg(data, flags)` takes one
+  message: a bad base header fails the call (`-EINVAL` / `-EMSGSIZE`),
+  any later error is returned as a header-only reply with
+  `sadb_msg_errno`, and the call succeeds. `recv(buf, flags)` returns
+  (copied, length) or `-EAGAIN`; `readiness()` / `poll_mask()` / `inq()`
+  serve poll, `set_bufs` follows `SO_RCVBUF`/`SO_SNDBUF`, `release()`
+  leaves the table and zeroes what was queued. Every `SADB_*` and
+  `SADB_X_*` type is handled with Linux's extension checks and errnos
+  (GETSPI, UPDATE, ADD, DELETE, GET, ACQUIRE, REGISTER, EXPIRE, FLUSH,
+  DUMP, X_PROMISC, X_SPDADD/UPDATE/SETIDX/DELETE/GET/DELETE2/DUMP/FLUSH,
+  X_MIGRATE as with `CONFIG_NET_KEY_MIGRATE`), with the `pfkey_broadcast`
+  delivery modes, `ENOBUFS` at the receive buffer and dumps that pause
+  at two thirds of it. PF_KEY sees main-type policies only: its SPD
+  messages act on `XFRM_POLICY_TYPE_MAIN`, and sub-policy changes and
+  flushes are not reported to it. PF_KEY is the second key manager:
+  every SA and policy change, flush, expire, ACQUIRE (`km_query`,
+  success if either delivers), NAT-T mapping change (`km_new_mapping`,
+  only if netlink delivered none) and MIGRATE (`km_migrate`) made
+  through either interface reaches both. Algorithms are the
+  `aalg_list`/`ealg_list`/`calg_list` PF_KEY ids (`key::algs`), probed
+  against `narf_crypto::api` at `SADB_REGISTER`; AEADs are not
+  nameable, as on Linux.
+- **Device offload** (`device.rs`, `xfrm_device.c`, `esp4_offload.c`).
+  `NETIF_F_HW_ESP{,_BIT}` (50), `NETIF_F_HW_ESP_TX_CSUM{,_BIT}` (51) and
+  `NETIF_F_GSO_ESP{,_BIT}` (31) are driver feature bits
+  (`iface::set_hw_features`; ethtool's `esp-hw-offload` names them). A
+  driver implements `XfrmDevOps` (`state_add(x, xso) -> Result<handle,
+  errno>`, `state_delete`, `state_free`, `offload_ok`, `has_advance_esn` /
+  `state_advance_esn`, `state_update_stats`, `has_policy_ops` /
+  `policy_add` / `policy_delete` / `policy_free`) and installs it with
+  `set_xfrmdev_ops(name, ops)` before it advertises `NETIF_F_HW_ESP`
+  (`clear_xfrmdev_ops` first deletes what is bound; `xfrmdev_ops(ifindex)`).
+  `XFRMA_OFFLOAD_DEV` (`UserOffload`, `struct xfrm_user_offload`) on
+  NEWSA/UPDSA calls `state_add` after Linux's checks and errnos (unknown
+  flags, `XFRM_OFFLOAD_INBOUND` against `XFRMA_SA_DIR`, inbound with an
+  `if_id`, TFC padding: `-EINVAL`; an unknown ifindex: the route to the
+  peer picks the device; no route or no ops: crypto offload stays in
+  software, packet offload is `-EINVAL`; ESN without `advance_esn` or a
+  protocol other than ESP: `-EINVAL`; the driver's `-EOPNOTSUPP` leaves
+  crypto offload in software, any other errno fails). The binding
+  (`DevOffload`, `XfrmState::offload()`) is echoed in GETSA, dumps and
+  notifications. NEWPOLICY takes `XFRM_OFFLOAD_PACKET` only
+  (`policy_add`; `-EINVAL` otherwise, for an unknown ifindex or without
+  policy ops); packet-offload policies are looked up first and select
+  only packet-offload SAs on their device. A refused, replaced, deleted
+  or flushed SA or policy leaves the device (`state_delete` then
+  `state_free`). Transmit: an SA whose route leaves through its device
+  (`offload_ok`: one SA in the bundle, ESP, not ESP-in-TCP nor IPv6
+  ESP-in-UDP, within `xfrm_state_mtu`, IPv4 without options or IPv6
+  without extension headers, the driver's `offload_ok`) hands the driver
+  the ESP packet with its payload in the clear, the IV set to the 64-bit
+  sequence number and an empty ICV, and `TxMeta::xfrm` (`XfrmTxOffload`,
+  12 bytes: the bound ifindex, the driver's `u32` handle, the ESP offset
+  from the network header, next header and offload type; `seq(frame)`
+  reads `xo->seq` back from the IV). Otherwise the stack encrypts.
+  `validate_xmit(dev, frame, xo)` (`validate_xmit_xfrm`) encrypts a
+  crypto-offload frame in software when it reaches another device or one
+  with `esp-hw-offload` off, and drops a packet-offload frame on another
+  device. Packet offload: the stack routes the clear packet through the
+  SA's device towards its peer; with no way through the device it is
+  `XfrmOutError`. Receive: the driver delivers a frame it processed
+  inside `netif_receive_xfrm(XfrmRxOffload { state, status }, deliver)`
+  (`CRYPTO_DONE` with `CRYPTO_SUCCESS` or the `CRYPTO_*_AUTH_FAILED` /
+  `CRYPTO_INVALID_*` bits). xfrm input checks the SA (dead:
+  `XfrmInStateInvalid`), the status (an authentication failure counts
+  `integrity_failed` and `XfrmInStateProtoError`; an invalid protocol
+  `XfrmInStateProtoError`; anything else `XfrmInBufferError`), the replay
+  window and lifetimes, and strips the ESP framing without the AEAD. A
+  verdict naming an SA of another SPI, address, namespace or receiving
+  device is discarded (the packet is then treated as ciphertext). A
+  packet-offload verdict passes the inbound policy check
+  (`__xfrm_policy_check2`). `NETDEV_DOWN` of a device with
+  `NETIF_F_HW_ESP` and `NETDEV_UNREGISTER` delete its SAs and policies
+  (`xfrm_dev_state_flush` / `xfrm_dev_policy_flush`); `NETDEV_REGISTER` /
+  `NETDEV_FEAT_CHANGE` refuse `NETIF_F_HW_ESP` without ops and
+  `NETIF_F_HW_ESP_TX_CSUM` without `NETIF_F_HW_ESP`. Packet-offload SAs
+  take their lifetime counters from `state_update_stats` (GETSA, dumps,
+  the timer, `/proc/net/xfrm_stat`). An ACQUIRE through a packet-offload
+  policy gives the device the larval state (`XFRM_DEV_OFFLOAD_FLAG_ACQ`)
+  and names the device. MIGRATE and MIGRATE_STATE take
+  `XFRMA_OFFLOAD_DEV` for the new SAs; MIGRATE_STATE otherwise inherits
+  the old SA's binding unless `XFRM_MIGRATE_STATE_CLEAR_OFFLOAD`, and its
+  notification reports the request. Loadable modules cannot install
+  `XfrmDevOps`, so their frames take the software path. LINUX-GAP: the
+  receive verdict travels per CPU around the synchronous delivery, not in
+  the skb, so RPS steering to another CPU loses it (the packet then fails
+  its ICV check); no `NETIF_F_GSO_ESP` segmentation (an offload frame is
+  never segmented or fragmented); packet offload of a tunnel whose outer
+  family differs from the packet's is `XfrmOutError`.
+- **Not yet:** bundle caching,
+  TCP MSS reduction for transforms, and the `replay_maxage` timer event
+  (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent).
+  NARF has no IPv6
+  forwarding path, so there is no IPv6 FWD policy check. PF_KEY has no
+  `/proc/net/pfkey`, ignores `SADB_X_EXT_SEC_CTX` past its length
+  check (no LSM), and its ACQUIRE carries the xfrm state's sequence
+  number rather than a separate PF_KEY counter.
 
-Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`).
+Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`, `net/src/key/tests.rs`),
+`net/ipsec/ipcomp` (`net/src/xfrm/ipcomp_tests.rs`, vector from
+`vectors_ipcomp.py`), `net/ipsec/espintcp` (`net/src/xfrm/espintcp_tests.rs`),
+`net/ipsec/offload` (`net/src/xfrm/offload_tests.rs`, a model AES-GCM NIC).
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
@@ -2991,19 +3226,27 @@ rec_seq sizes, crypto-info length, crypto API name).
   equal the cipher's struct). `ConfError::rekey` marks the
   `Tls{Tx,Rx}RekeyError` cases.
 - `RecordCipher::new(desc, optval)` allocates and keys the AEAD with
-  `narf_crypto::api::alloc_aead_sync(desc.alg)` (`gcm(aes)`, `ccm(aes)`
+  `narf_crypto::api::alloc_aead(desc.alg)` (`gcm(aes)`, `ccm(aes)`
   with Linux's 16-byte IV, `rfc7539(chacha20,poly1305)`; SM4 / ARIA
-  resolve only if registered, else `ENOENT`). Records are sealed and
-  opened in place under the socket's TLS lock, so offload engines are
-  excluded (Linux's software path also accepts async ones). `seal(type, data) -> Sealed { wire,
+  resolve only if registered, else `ENOENT`) — like Linux's
+  `crypto_alloc_aead(name, 0, 0)` the best implementation, which may be an
+  offload engine (`async_capable()`); `new_with_driver` picks one by
+  driver name. `seal(type, data) -> Sealed { wire,
   seq_wrapped }` frames one record (TLS 1.2 AES: nonce = salt + the 8-byte
   crypto_info IV, sent as the explicit nonce and incremented per record,
   13-byte AAD; TLS 1.3 and ChaCha20: nonce = IV XOR sequence;
   TLS 1.3: outer type 23, inner type byte, 5-byte AAD). `open(record) ->
   Opened { content_type, data, padded }` reverses it (`EBADMSG` on
-  authentication failure or an all-zero TLS 1.3 plaintext).
+  authentication failure or an all-zero TLS 1.3 plaintext); both poll an
+  asynchronous engine to completion. `seal_async` / `open_async` submit
+  without waiting (`PendingSeal` / `PendingOpen`, the sequence advances at
+  submission). `frame_plain(type, data)` frames a record for a NIC
+  (header, explicit nonce, plaintext, zero tag; TLS 1.2), `open_decrypted`
+  accounts for a record the NIC decrypted, `keystream(record)` is the GCM
+  keystream `tls_device_reencrypt` needs.
   `crypto_info()` is the `getsockopt` read-back with the live IV and
   sequence. Keys, IVs and plaintext are `Zeroizing`.
+  `CipherDesc::offloadable()` is Linux's flag (AES-GCM-128/256).
 - `parse_header(prot, buf) -> Result<Option<len>, errno>` is
   `tls_rx_msg_size`: waits for `prepend_size` bytes; `EMSGSIZE` past
   2^14 + overhead, `EBADMSG` below tag (+ explicit nonce), `EINVAL` for a
@@ -3011,9 +3254,107 @@ rec_seq sizes, crypto-info length, crypto API name).
 - `stats`: the per-namespace `LINUX_MIB_TLS*` counters and
   `render(ns)` for `/proc/net/tls_stat` (`%-32s\t%lu` in `tls_mib_list`
   order).
+- `async_crypto` (`tls_sw`'s asynchronous path): `TxQueue::new(waker)`,
+  `submit(cipher, type, data)`, `ready()` (completed records at the head,
+  in submission order; the first failed completion latches its errno and
+  empties the queue), `pending()` (`encrypt_pending`), `wait()`
+  (`tls_encrypt_async_wait`). `RxBatch::new(waker)`, `submit(cipher,
+  record)`, `pending()` (`decrypt_pending`), `wait(ns)` (results in record
+  order; `EBADMSG` counts `TlsDecryptError`). `rx_async_capable(cipher)`:
+  asynchronous AEAD and not TLS 1.3. The waker is the completion callback.
+- `device` (`tls_device.c`, `tls_device_fallback.c`):
+  `NETIF_F_HW_TLS_{TX,RX}{,_BIT}` (53/54), `OffloadDir`, `SyncType`
+  (`TLS_OFFLOAD_SYNC_TYPE_*`), `RESYNC_REQ*`, the resync intervals. A
+  driver implements `TlsDevOps` (`tls_dev_add(netdev, ctx, dir,
+  crypto_info, start_tcp_sn)`, `tls_dev_del`, `tls_dev_resync(netdev, ctx,
+  seq, rcd_sn, dir)`, and `tls_dev_xmit(netdev, ctx, seq, payload)` — the
+  TLS step of its `ndo_start_xmit`, since NARF's transmit hook carries no
+  socket) and installs it with `set_tlsdev_ops(name, ops)`
+  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier refuses
+  TLS features without ops (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs
+  `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
+  (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
+  on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
+  `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
+  copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
+  `EOPNOTSUPP` without the feature bit / ops or not TLS 1.2, `EINVAL`
+  non-GCM TX or device down, the driver's errno) and count
+  `Tls{Tx,Rx}Device` / `TlsCurr{Tx,Rx}Device`; `cleanup_tx` / `cleanup_rx`
+  release them. TX: `tx_push(ctx, cipher, type, data)` (plaintext record
+  onto the record list), `push_record`, `clean_acked(seq)`,
+  `tx_sync_info(seq)` (record and its bytes before a retransmitted
+  segment, for driver resync dumps), `tx_resync_request` /
+  `tx_resync_pending`, `sw_fallback(seq, payload)`, and
+  `validate_xmit(dev, seq, payload)` (device step on the bound device,
+  else fallback; `Ok(None)` pass, `Err` drop). RX: `mark_decrypted(seq,
+  len)` (the driver's `skb->decrypted`), `rx_resync_request(seq)`,
+  `rx_resync_async_{start,end,cancel}`, `set_resync_type`,
+  `rx_resync_new_rec(len, seq, rcd_sn, inq)`, `rx_decrypted(seq, len,
+  rcd_sn, inq) -> RxVerdict { Decrypted, Encrypted, Mixed }`, and
+  `rx_record(ctx, cipher, seq, record, inq)` (open without the AEAD,
+  re-encrypt a mixed record then decrypt, or decrypt).
+  `device_model` (kernel-test builds) is a software kTLS NIC for tests.
+- `info` (`tls_get_info`): `TLS_INFO_*`, `TLS_CONF_{BASE,SW,HW,HW_RECORD}`,
+  `TlsInfo`, `tls_get_info(&TlsInfo)` (the `INET_ULP_INFO_TLS` nest) and
+  `ulp_info_attr` (the whole `INET_DIAG_ULP_INFO` attribute).
+  `netlink_diag::UserSockets::tcp_ulp_info` supplies it per TCP record
+  when the request asks for `INET_DIAG_INFO` (Linux reports it to
+  `CAP_NET_ADMIN` requesters only; the caller picks the function).
+
+TCP (`tcp_stack`): `Tcb::tls_tx` holds the TX offload context; every
+data segment's payload goes through `validate_xmit` in `build_tcb_frame`
+before checksumming and ACKs call `clean_acked`. `set_tls_tx(id, ctx)`
+installs it, `tls_sock_info(id) -> TlsSockInfo { net_ns_id, write_seq,
+copied_seq, inq, egress, flow }` is what offload setup reads.
+`ethtool` features: bit 56 has no name (Linux retired
+`NETIF_F_HW_TLS_RECORD`); `netdev_fix_features` drops TLS TX without IP or
+HW checksum offload and TLS RX without RX checksum offload.
 
 The socket glue (TCP_ULP, `SOL_TLS`, send/receive/poll/splice) is the
 userspace crate's (`userspace/specification/spec.md` §3.8).
+
+### 3.9 Stream parser and sockmap psocks (`strparser`, `skmsg`)
+
+`narf_net::strparser::StrParser` is Linux's `net/strparser` without the
+socket: `process(data, &mut dyn StrpCallbacks) -> usize` appends stream
+bytes and cuts them into messages, asking `parse_msg(head)` for the length
+of the one in progress (positive: its length, 0: more bytes needed,
+negative: an errno that aborts the parser) and handing each whole message
+to `rcv_msg`. A length past `max_msg_size`, or one not longer than the
+bytes already parsed (`EPROTO`), aborts it; `stopped()` / `error()` report
+that. `pause` / `unpause` / `stop` as Linux's. LINUX-GAP: no receive
+timeout (`sk_rcvtimeo` → `ETIMEDOUT`).
+
+`narf_net::skmsg` is `sk_psock`: the state of one TCP socket held by
+sockmaps (bpf §3.21), reached by the socket through `PsockSocket` and
+running programs through `PsockProg`, both traits so the module knows
+neither the socket layer nor the BPF runtime. `Psock::new(sock, cookie,
+listener)`; `Psock::link(map, key, progs)` takes a map's programs
+(`EBUSY` when the socket already runs a program of a kind they set,
+`sock_map_link`) and starts the receive side once a receive verdict is set
+(a stream parser with a stream verdict runs through the stream parser, a
+verdict alone judges each received chunk); `unlink_from` reverses one
+link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
+
+- `sendmsg(psock, buf, depth)` is `tcp_bpf_sendmsg` /
+  `tcp_bpf_send_verdict`: messages of at most `SK_MSG_MAX` bytes, the
+  verdict mapped by `sk_psock_map_verd`, `apply_bytes` and `cork_bytes`
+  accounting, pass to the socket's own egress, redirect to another
+  psock's ingress (`BPF_F_INGRESS`) or egress, drop as `EACCES` with the
+  application's count reduced by the dropped bytes and the program's size
+  change. One sender at a time runs the verdict; a concurrent one sees
+  `EAGAIN`.
+- `rx_input(psock, data, depth) -> Option<usize>` takes received stream
+  bytes while the receive side runs (`None` otherwise). Pass queues them
+  for the socket's own reader (`PsockSocket::psock_ingress`), redirect to
+  the target psock's backlog, drop discards. `pump(psock)` drains a
+  backlog stalled behind a full destination.
+- Bounds: one backlog per psock of at most `PSOCK_BACKLOG_MAX` bytes
+  (input past it is refused, a redirect into a full one is dropped and
+  counted in `PsockStats::drops`), redirect chains drained at most
+  `MAX_REDIRECT_DEPTH` psocks deep in one call, stream messages at most
+  `STRP_MAX_MSG` bytes. LINUX-GAP: no backlog work item; a backlog drains
+  when its psock is next touched.
 
 ## 4. Invariants & safety properties
 
@@ -3496,39 +3837,61 @@ its Ethernet driver brings up a link. References (public-only):
   **RFC 7748** — §5.2 X25519 (Montgomery ladder, all-zero shared
   secret rejected). **draft-ietf-tls-ecdhe-mlkem-05** — §4
   X25519MLKEM768 (group 0x11ec): shares and shared secret ML-KEM-768
-  part first.
+  part first. **draft-ietf-tls-mldsa** — SignatureSchemes mldsa44 /
+  mldsa65 / mldsa87 (0x0904–0x0906): pure ML-DSA, empty context, key
+  of the scheme's parameter set. **RFC 9881** — ML-DSA in X.509
+  (`id-ml-dsa-44/65/87` = 2.16.840.1.101.3.4.3.17/18/19, parameters
+  absent, raw key / signature in the BIT STRINGs).
 - Surfaced: `TlsClient::connect` / `send_app_data` /
   `recv_app_data` / `close` / `negotiated_cipher` over a
   `Transport` trait (`SliceTransport` for fixtures, `TcpTransport`
   over `tcp::core`); `ClientConfig` (server_name, roots, offered
-  suites/groups/sig-algs, `key_share_groups`, hostname-check flag); `RootStore`
+  suites/groups/sig-algs — default sig-algs `tls_client::DEFAULT_SIG_ALGS`
+  —, `key_share_groups`, hostname-check flag); `RootStore`
   (empty by default, `add_root_der` provisioning; a pinned
   non-CA cert authenticates only itself as a leaf, never as an
   issuer). Production ciphersuites (`Cipher`): TLS_AES_128_GCM_SHA256
   (0x1301), TLS_AES_256_GCM_SHA384 (0x1302) and
   TLS_CHACHA20_POLY1305_SHA256 (0x1303); a ServerHello selecting a
   suite not offered is refused. Record protection, the key schedule
-  and the Ed25519 / ECDSA checks run on the kernel crypto API (the
+  and every signature check run on the kernel crypto API (the
   plain X25519 key share does not): per direction and key change one
   `alloc_aead` transform
   (`gcm(aes)` / `rfc7539(chacha20,poly1305)`, any implementation, as
   Linux's software TLS path takes); HKDF and the transcript hash over
   `hmac(sha256|sha384)` / `sha256|sha384` (`tls_crypto::SuiteHash`);
-  signatures through `tls_crypto::verify` (`alloc_sig`: `ed25519`,
-  `ecdsa-nist-p256`, `ecdsa-nist-p384`; RSA PKCS#1 v1.5 / PSS on the
-  `tls_x509` verifier until the API registers RSA signature names).
+  signatures through `tls_crypto::verify` (`SigAlgorithm` over
+  `SigHash` SHA-256/384/512; `PubKey::Rsa` is a DER `RSAPublicKey`):
+  `alloc_sig` `ed25519`, `ecdsa-nist-p256|p384|p521`,
+  `pkcs1(rsa,sha256|sha384|sha512)`, `mldsa44|mldsa65|mldsa87`
+  (`SigAlgorithm::MlDsa(ParamSet)` / `PubKey::MlDsa { set, key }`, the
+  scheme's set must be the key's); RSASSA-PSS (no Linux algorithm)
+  is RSAVP1 on `alloc_akcipher("rsa")` with EMSA-PSS-VERIFY and MGF1
+  in `tls_crypto` over the API's hashes. RSA moduli are the sizes the
+  API's `rsa` takes (Linux `rsa_check_key_length`: 512–4096 bits);
+  others fail as unsupported. A signature that is not `k` octets is
+  invalid (RFC 8017 §8.1.2/§8.2.2 step 1).
   `tls_crypto::TLS_SCHEMES` is the SignatureScheme table. Groups:
   X25519MLKEM768 (preferred; the crypto API's `x25519-mlkem768` KEM,
   left out when that is not registered) and X25519. The default
   ClientHello carries a share for both, so a server without the hybrid
   completes in one round trip; a HelloRetryRequest may select either
   offered group that has no share yet, and the ServerHello must then
-  answer that group. Signature schemes offered: rsa_pkcs1_sha256,
-  ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 (only when an
-  `ecdsa-nist-p384` implementation is registered), rsa_pss_rsae_sha256,
-  ed25519. X.509: `Spki::EcP384` keys (secp384r1) and
-  `SigAlg::EcdsaSha384` (ecdsa-with-SHA384) parse; a P-384 check fails
-  closed without an `ecdsa-nist-p384` implementation. Cert validity uses
+  answer that group. Signature schemes offered: mldsa44, mldsa65,
+  mldsa87, rsa_pkcs1_sha256, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+  ecdsa_secp521r1_sha512, rsa_pss_rsae_sha256/384/512, ed25519,
+  rsa_pkcs1_sha384/512. A CertificateVerify under a scheme not in
+  `offered_sig_algs`, or under rsa_pkcs1_* (RFC 8446 §4.4.3: RSA
+  CertificateVerify is PSS only), is `TlsError::DecodeError`. X.509 (`tls_x509`): `Spki::Rsa { n, e, der }`,
+  `EcP256` / `EcP384` / `EcP521`, `Ed25519`; `SigAlg::RsaPkcs1(hash)`
+  (sha256/384/512WithRSAEncryption), `SigAlg::RsaPss { hash, salt_len
+  }` (RFC 4055 parameters read: SHA-256/384/512 with MGF1 over the same
+  hash, trailer 1; absent / SHA-1 defaults unsupported),
+  `SigAlg::Ecdsa(hash)` (ecdsa-with-SHA256/384/512), `SigAlg::Ed25519`,
+  `SigAlg::MlDsa(ParamSet)` and `Spki::MlDsa { set, key }` (RFC 9881;
+  parameters present — even NULL — in the key or either signature
+  algorithm, or a key of the wrong length, are malformed); an
+  AlgorithmIdentifier with trailing elements is malformed. Cert validity uses
   an injected `now_unix`; the caller owns clock accuracy (no SNTP/NTP
   client in tree).
 

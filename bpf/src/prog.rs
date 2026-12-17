@@ -17,7 +17,7 @@ use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_crypto::sha256::Sha256;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::interp::{Outcome, Vm, MAX_CTX_WORDS};
+use crate::interp::{Outcome, Vm, MAX_CTX_WORDS, MAX_HOOK_CTX_WORDS};
 use crate::mem::{
     BpfStack, HeapStack, PerCpuRegion, PerCpuStackStub, StackFrame, VmStack, STUB_STACK_BYTES,
 };
@@ -214,6 +214,16 @@ pub enum LoadError {
     /// A cgroup device program runs atomically on a read-only context and
     /// may not call the XDP packet intrinsics.
     CgroupDeviceContext,
+    /// An SK_MSG or SK_SKB program runs atomically over its socket's data and
+    /// may not call the XDP packet or metadata intrinsics
+    /// (`sk_msg_func_proto` / `sk_skb_func_proto` offer none of them), and
+    /// must be fully verified.
+    SockmapContext,
+    /// A program called an SK_MSG helper without being `BPF_PROG_TYPE_SK_MSG`,
+    /// or an SK_SKB helper without being `BPF_PROG_TYPE_SK_SKB` — the
+    /// verifier's "unknown func" for a helper the program type's
+    /// `func_proto` does not offer.
+    SockmapHelper,
     /// The load request and struct-ops method declare different contexts.
     StructOpsContextMismatch,
     /// A struct-ops contract was malformed or exposed a non-scalar context.
@@ -300,6 +310,10 @@ pub struct BpfProg {
     /// Exact struct-ops method contract used at verification, if this is a
     /// struct-ops program. Generic, tracing, and XDP loads leave this absent.
     struct_ops: Option<StructOpsContract>,
+    /// Whether the program calls a helper that changes an SK_SKB / SK_MSG
+    /// packet (`bpf_helper_changes_pkt_data`), which a sockmap stream
+    /// parser may not (`sock_map_prog_attach_check`).
+    sk_changes_pkt_data: bool,
     /// Whether the program calls `bpf_xdp_adjust_head`/`_tail`.
     ///
     /// Set at load from the verifier's resolved kfunc-call sites. When true the
@@ -709,6 +723,11 @@ impl BpfProg {
         if cgroup_dev && req.context != Context::Atomic {
             return Err(LoadError::CgroupDeviceContext);
         }
+        let sk_msg = metadata.linux_prog_type == Some(crate::sockmap::BPF_PROG_TYPE_SK_MSG);
+        let sk_skb = metadata.linux_prog_type == Some(crate::sockmap::BPF_PROG_TYPE_SK_SKB);
+        if (sk_msg || sk_skb) && (req.context != Context::Atomic || struct_ops.is_some()) {
+            return Err(LoadError::SockmapContext);
+        }
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
@@ -798,6 +817,10 @@ impl BpfProg {
                 &SOCKET_FILTER_CTX
             } else if cgroup_dev {
                 &CGROUP_DEVICE_CTX
+            } else if sk_msg {
+                &crate::sockmap::SK_MSG_CTX
+            } else if sk_skb {
+                &crate::sockmap::SK_SKB_CTX
             } else {
                 &CTX_SCALARS
             },
@@ -823,6 +846,7 @@ impl BpfProg {
         // correct — that path accepts only non-`Value` `LD_IMM64` forms, none of
         // which is a kfunc call.
         let mut uses_xdp_adjust = false;
+        let mut sk_changes_pkt_data = false;
         let stack_bytes = match narf_bpf_verifier::verify(&prog) {
             Ok(v) => {
                 if v.max_stack_bytes > MAX_STACK_BYTES {
@@ -868,6 +892,24 @@ impl BpfProg {
                 {
                     return Err(LoadError::CgroupDeviceContext);
                 }
+                // sk_msg_func_proto / sk_skb_func_proto: each program type
+                // gets its own helpers and no other type gets them. The
+                // message helpers edit the interpreter's packet region and
+                // the redirect helpers record into the sockmap run slot,
+                // neither of which means anything to another program type.
+                let calls = |f: fn(i32) -> bool| v.kfunc_calls.iter().any(|c| f(c.id));
+                if (!sk_msg && calls(crate::sockmap::is_sk_msg_kfunc))
+                    || (!sk_skb && calls(crate::sockmap::is_sk_skb_kfunc))
+                {
+                    return Err(LoadError::SockmapHelper);
+                }
+                if (sk_msg || sk_skb)
+                    && (calls(crate::kfuncs::is_xdp_intrinsic)
+                        || calls(crate::kfuncs::is_xdp_metadata))
+                {
+                    return Err(LoadError::SockmapContext);
+                }
+                sk_changes_pkt_data = calls(crate::sockmap::changes_pkt_data);
                 subprogs = v.subprogs;
                 typed_load_sites = v.typed_load_sites;
                 v.max_stack_bytes.max(1)
@@ -887,6 +929,11 @@ impl BpfProg {
             // admitted by it, and the difference is the whole of why this is
             // not fail-open.
             Err(VerifyError::NotImplemented(_)) => {
+                // A sockmap program's helper restrictions are read from the
+                // verifier's resolved call sites, which this path has none of.
+                if sk_msg || sk_skb {
+                    return Err(LoadError::SockmapContext);
+                }
                 if struct_ops.is_some() {
                     return Err(LoadError::Rejected(VerifyError::NotImplemented(
                         "struct_ops programs require complete verification",
@@ -912,6 +959,7 @@ impl BpfProg {
             insns: req.insns,
             context: req.context,
             struct_ops,
+            sk_changes_pkt_data,
             uses_xdp_adjust,
             typed_probe,
             typed_load_sites,
@@ -1047,6 +1095,14 @@ impl BpfProg {
     #[must_use]
     pub const fn linux_prog_type(&self) -> Option<u32> {
         self.linux_prog_type
+    }
+
+    /// Whether the program calls a helper that changes its packet
+    /// (`prog->aux->changes_pkt_data` for the sockmap helpers).
+    #[inline]
+    #[must_use]
+    pub const fn sk_changes_pkt_data(&self) -> bool {
+        self.sk_changes_pkt_data
     }
 
     /// `prog->aux->xdp_has_frags`: the loader set `BPF_F_XDP_HAS_FRAGS`.
@@ -1278,11 +1334,86 @@ impl BpfProg {
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_CGROUP_DEVICE)
+            || self.is_sockmap_prog()
             || self.struct_ops.is_some()
         {
             return None;
         }
         self.run_atomic_inner(ctx, ctx_len)
+    }
+
+    /// An SK_MSG or SK_SKB program, which only `crate::sockmap` runs.
+    fn is_sockmap_prog(&self) -> bool {
+        matches!(
+            self.linux_prog_type,
+            Some(crate::sockmap::BPF_PROG_TYPE_SK_MSG | crate::sockmap::BPF_PROG_TYPE_SK_SKB)
+        )
+    }
+
+    /// Run an SK_MSG or SK_SKB program over a context `crate::sockmap` built:
+    /// `ctx_len` words of `ctx`, whose `data` / `data_end` pair names
+    /// `region`. Natively when the JIT admitted the program, interpreted
+    /// otherwise. Returns the outcome and the context words as the program
+    /// left them — the SK_MSG message intrinsics move `data`, `data_end` and
+    /// `size` there, and edit `region` in place. `None` for a program of
+    /// another type or when the per-CPU stack declined.
+    pub(crate) fn run_hook(
+        &self,
+        ctx: [u64; MAX_HOOK_CTX_WORDS],
+        ctx_len: usize,
+        region: &mut [u8],
+    ) -> Option<(Outcome, [u64; MAX_HOOK_CTX_WORDS])> {
+        if !self.is_sockmap_prog() || self.context != Context::Atomic {
+            return None;
+        }
+        let ctx_len = ctx_len.min(MAX_HOOK_CTX_WORDS);
+        let mut ctx = ctx;
+        for w in ctx.iter_mut().skip(ctx_len) {
+            *w = 0;
+        }
+        let _confined = crate::domain::enter();
+        if let Some(image) = self.jit.as_ref() {
+            let slot_base = self.arenas.as_ref().map_or(0, |g| g.slot_base());
+            if self.native_path_admits(image, slot_base) {
+                let entry_base = self.arenas.as_ref().map_or(0, |g| g.slot_base_tagged());
+                let mut frame = self.acquire_atomic_frame()?;
+                let stats_start = crate::stats::run_start();
+                let mut continuation = narf_bpf_jit::NativeContinuation::default();
+                let (value, status) =
+                    self.invoke_native_on_stack(&ctx, entry_base, &mut frame, &mut continuation)?;
+                let outcome = Self::native_terminal_outcome(value, status);
+                self.record(outcome, stats_start);
+                // The JIT refuses the intrinsics that rewrite the context, so
+                // native code leaves it as it was.
+                return Some((outcome, ctx));
+            }
+        }
+        let frame = self.acquire_atomic_frame()?;
+        let registry = crate::kfunc::registry()?;
+        let mut vm = Vm::new(
+            crate::interp::VmProgram {
+                insns: &self.insns,
+                subprogs: &self.subprogs,
+                context: self.context,
+                fuel: self.initial_fuel,
+                maps: &self.maps,
+            },
+            [0; MAX_CTX_WORDS],
+            0,
+            frame,
+            registry,
+        )
+        .with_hook_ctx(ctx, ctx_len)
+        .with_arenas(self.arenas())
+        .with_map_indices(&self.map_indices)
+        .with_packet_region(region);
+        if self.linux_prog_type == Some(crate::sockmap::BPF_PROG_TYPE_SK_MSG) {
+            vm = vm.with_sk_msg();
+        }
+        let stats_start = crate::stats::run_start();
+        let outcome = crate::interp::drive(vm.run());
+        self.record(outcome, stats_start);
+        Some((outcome, vm.hook_context_words()))
     }
 
     /// Run through the exact struct-ops method this program was verified for.
@@ -1688,6 +1819,7 @@ impl BpfProg {
         if self.typed_probe.is_some()
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
+            || self.is_sockmap_prog()
             || self.struct_ops.is_some()
         {
             return None;
@@ -1821,7 +1953,7 @@ impl BpfProg {
     /// poll before re-entering this same compiler-emitted entry dispatcher.
     fn invoke_native_on_stack<S: VmStack>(
         &self,
-        ctx: &[u64; MAX_CTX_WORDS],
+        ctx: &[u64],
         slot_base: u64,
         stack: &mut S,
         continuation: &mut narf_bpf_jit::NativeContinuation,
@@ -1851,7 +1983,9 @@ impl BpfProg {
         let entry = image.entry();
         // SAFETY: `entry` points at sealed, executable text emitted for this
         // program, entered with the ABI its prologue expects — `top` is the
-        // frame's highest address (R10), `ctx.as_ptr()` a live `[u64; 4]` (R1),
+        // frame's highest address (R10), `ctx.as_ptr()` a live array of the
+        // context words the verifier proved the program reads (R1): four, or
+        // a sockmap hook's wider context (`run_hook`),
         // and `slot_base` this program's own arena slot, which the caller has
         // established is non-zero whenever the image dereferences it. `ctx`
         // outlives the call; `stack` is held across it so the memory R10

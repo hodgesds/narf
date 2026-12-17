@@ -5,7 +5,7 @@
 // - net/xfrm/xfrm_algo.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_algo.c
 //   Original authors: James Morris
-// Modified for NARF. Attribution updated 2026-12-15.
+// Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
 //! The xfrm algorithm tables (`xfrm_algo.c`: names, compat aliases,
@@ -20,9 +20,15 @@
 //! packet path cannot park a request. The NARF request's associated data
 //! is the ESP header alone (with the high sequence half under ESN; RFC
 //! 4106 §5, RFC 4309 §5, RFC 4543 §3, RFC 7634 §2.1); the IV generators
-//! put the IV where each mode authenticates it. Only `ecb(cipher_null)`
-//! and `digest_null`, which the crypto API does not register, are
-//! composed here.
+//! put the IV where each mode authenticates it.
+//!
+//! A suite with a null half (`ecb(cipher_null)` encryption or
+//! `digest_null` authentication, RFC 2410 / RFC 4303 §3.2) is composed
+//! here as `authenc` would compose it, from the crypto API's
+//! `ecb(cipher_null)` (the `ecb` template over the `cipher_null` cipher)
+//! and `digest_null` (Linux `crypto/crypto_null.c`): Linux names such a
+//! suite `authenc(digest_null,cbc(aes))` and the like, which have no
+//! known-answer vectors, so the API's self-test gate would refuse them.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -167,15 +173,6 @@ fn hash_tfm(name: &str, key: &[u8]) -> Result<HashTfm, AlgError> {
     Ok(tfm)
 }
 
-/// The encryption half of a suite the crypto API has no name for.
-enum NullCipher {
-    /// `ecb(cipher_null)`.
-    Null,
-    /// A crypto-API skcipher with `digest_null`: `cbc(...)` (random IV)
-    /// or `rfc3686(ctr(aes))` (IV = sequence number XOR salt, as `seqiv`).
-    Skcipher(SkcipherTfm, usize),
-}
-
 enum EspKind {
     /// The crypto API's transform under its IV generator, named as
     /// `esp_init_aead` / `esp_init_authenc` name it: `seqiv(<aead>)`,
@@ -184,12 +181,17 @@ enum EspKind {
     /// the 64-bit sequence number as the request IV and returns
     /// `IV ‖ ciphertext ‖ ICV`.
     Geniv(AeadTfm),
-    /// `ecb(cipher_null)` or `digest_null`, which the crypto API does not
-    /// register (Linux `crypto/crypto_null.c`): composed here, the ICV
-    /// over `SPI ‖ seq ‖ IV ‖ ciphertext [‖ seq_hi]` as `authenc` /
-    /// `authencesn` place it (RFC 4303 §2.8, §3.3.2.1).
+    /// A suite with `ecb(cipher_null)` or `digest_null`, or with no
+    /// authentication at all: the crypto API's skcipher (`ecb(cipher_null)`;
+    /// `cbc(...)` with a random IV; `rfc3686(ctr(aes))` with the IV
+    /// sequence number XOR salt, as `seqiv` makes it) and keyed hash
+    /// (`digest_null`'s ICV is empty), the ICV over `SPI ‖ seq ‖ IV ‖
+    /// ciphertext [‖ seq_hi]` as `authenc` / `authencesn` place it (RFC
+    /// 4303 §2.8, §3.3.2.1).
     Null {
-        cipher: NullCipher,
+        cipher: SkcipherTfm,
+        /// The cipher's block size.
+        bs: usize,
         auth: Option<(HashTfm, usize)>,
     },
 }
@@ -242,7 +244,7 @@ fn esp_block(block_size: usize) -> usize {
 
 /// The IV generator Linux's `ealg_list` / `aead_list` give an
 /// algorithm (`geniv`): `echainiv` for CBC, `seqiv` for counter modes
-/// and AEADs, none for `ecb(cipher_null)`.
+/// and AEADs, none for `ecb(cipher_null)` (its IV is empty).
 fn geniv_of(enc: &str) -> Option<&'static str> {
     if enc.starts_with("cbc(") {
         Some("echainiv")
@@ -283,12 +285,12 @@ impl EspCrypto {
     /// key blob.
     pub fn new_split(crypt: &AlgSpec, auth: Option<&AlgSpec>, esn: bool) -> Result<Self, AlgError> {
         let desc = by_name(AlgKind::Crypt, &crypt.name, None).ok_or(AlgError::Unknown)?;
-        let auth = auth.filter(|a| a.name != "digest_null");
         let auth_desc = auth
             .map(|a| by_name(AlgKind::Auth, &a.name, None).ok_or(AlgError::Unknown))
             .transpose()?;
         let geniv = geniv_of(desc.name);
-        if let (Some(a), Some(ad), Some(geniv)) = (auth, auth_desc, geniv) {
+        let null_auth = auth_desc.is_some_and(|ad| ad.name == "digest_null");
+        if let (Some(a), Some(ad), Some(geniv), false) = (auth, auth_desc, geniv, null_auth) {
             let outer = if esn { "authencesn" } else { "authenc" };
             let name = alloc::format!("{geniv}({outer}({},{}))", ad.name, desc.name);
             let icv = (a.icv_bits / 8) as usize;
@@ -297,17 +299,11 @@ impl EspCrypto {
             tfm.set_tag_len(icv).map_err(|_| AlgError::Invalid)?;
             return Ok(Self::geniv(tfm, icv));
         }
-        // `digest_null` or `ecb(cipher_null)`.
-        let (cipher, iv_len, blk) = match geniv {
-            None => (NullCipher::Null, 0, 1),
-            Some(_) => {
-                let mut t = api::alloc_skcipher(desc.name)?;
-                t.setkey(&crypt.key)?;
-                let iv = t.info().iv_size;
-                let bs = t.info().block_size.max(1);
-                (NullCipher::Skcipher(t, bs), iv, bs)
-            }
-        };
+        // `digest_null`, `ecb(cipher_null)` or no authentication.
+        let mut cipher = api::alloc_skcipher(desc.name)?;
+        cipher.setkey(&crypt.key)?;
+        let iv_len = cipher.info().iv_size;
+        let bs = cipher.info().block_size.max(1);
         let auth = match (auth, auth_desc) {
             (Some(a), Some(ad)) => {
                 let tfm = hash_tfm(ad.name, &a.key)?;
@@ -321,9 +317,9 @@ impl EspCrypto {
         };
         let icv_len = auth.as_ref().map_or(0, |(_, n)| *n);
         Ok(Self {
-            kind: EspKind::Null { cipher, auth },
+            kind: EspKind::Null { cipher, bs, auth },
             iv_len,
-            block: esp_block(blk),
+            block: esp_block(bs),
             icv_len,
             iv_salt: random_u64(),
         })
@@ -385,24 +381,19 @@ impl EspCrypto {
                 iv[self.iv_len - n..].copy_from_slice(&seq64.to_be_bytes()[8 - n..]);
                 tfm.seal_sync(&iv, &Self::aad(spi, seq_lo, seq_hi), plain)
             }
-            EspKind::Null { cipher, auth } => {
+            EspKind::Null { cipher, bs, auth } => {
                 let mut out = Vec::with_capacity(self.iv_len + plain.len() + self.icv_len);
-                match cipher {
-                    NullCipher::Null => out.extend_from_slice(plain),
-                    NullCipher::Skcipher(tfm, bs) => {
-                        let mut iv = alloc::vec![0u8; self.iv_len];
-                        if *bs > 1 {
-                            crate::ip_output::get_random_bytes(&mut iv);
-                        } else {
-                            let v = (seq64 ^ self.iv_salt).to_be_bytes();
-                            let n = self.iv_len.min(8);
-                            iv[self.iv_len - n..].copy_from_slice(&v[8 - n..]);
-                        }
-                        let ct = tfm.encrypt_sync(&iv, plain)?;
-                        out.extend_from_slice(&iv);
-                        out.extend_from_slice(&ct);
-                    }
+                let mut iv = alloc::vec![0u8; self.iv_len];
+                if *bs > 1 {
+                    crate::ip_output::get_random_bytes(&mut iv);
+                } else {
+                    let v = (seq64 ^ self.iv_salt).to_be_bytes();
+                    let n = self.iv_len.min(8);
+                    iv[self.iv_len - n..].copy_from_slice(&v[8 - n..]);
                 }
+                let ct = cipher.encrypt_sync(&iv, plain)?;
+                out.extend_from_slice(&iv);
+                out.extend_from_slice(&ct);
                 if let Some((tfm, n)) = auth {
                     let icv = Self::mac(tfm, *n, spi, seq_lo, seq_hi, &out)?;
                     out.extend_from_slice(&icv);
@@ -429,7 +420,7 @@ impl EspCrypto {
             // The generator reads the IV from the packet; the request IV
             // only has to be the right size.
             EspKind::Geniv(tfm) => tfm.open_sync(iv, &Self::aad(spi, seq_lo, seq_hi), body),
-            EspKind::Null { cipher, auth } => {
+            EspKind::Null { cipher, bs, auth } => {
                 let (iv_ct, icv) = body.split_at(body.len() - self.icv_len);
                 if let Some((tfm, n)) = auth {
                     let want = Self::mac(tfm, *n, spi, seq_lo, seq_hi, iv_ct)?;
@@ -438,15 +429,10 @@ impl EspCrypto {
                     }
                 }
                 let ct = &iv_ct[self.iv_len..];
-                match cipher {
-                    NullCipher::Null => Ok(ct.to_vec()),
-                    NullCipher::Skcipher(tfm, bs) => {
-                        if ct.len() % bs != 0 {
-                            return Err(CryptoError::BadLength);
-                        }
-                        tfm.decrypt_sync(iv, ct)
-                    }
+                if ct.len() % bs != 0 {
+                    return Err(CryptoError::BadLength);
                 }
+                cipher.decrypt_sync(iv, ct)
             }
         }
     }
@@ -562,5 +548,16 @@ mod tests {
         let p = alloc::vec![0x11u8; 13];
         let c = ctr.seal(1, 1, None, &p).unwrap();
         assert_eq!(ctr.open(1, 1, None, &c).unwrap(), p);
+
+        let null = EspCrypto::new_split(
+            &spec("ecb(cipher_null)", &[], 0),
+            Some(&spec("digest_null", &[], 0)),
+            false,
+        )
+        .unwrap();
+        assert_eq!((null.iv_len, null.icv_len), (0, 0));
+        let c = null.seal(2, 1, None, &p).unwrap();
+        assert_eq!(c, p);
+        assert_eq!(null.open(2, 1, None, &c).unwrap(), p);
     }
 }

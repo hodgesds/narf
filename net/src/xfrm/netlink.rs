@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2002 David S. Miller (davem@redhat.com)
+// Copyright (c) 2002 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_user.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
 //   Original authors: David S. Miller; changes by Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/xfrm/xfrm_algo.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_algo.c
+//   Original authors: James Morris
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! `NETLINK_XFRM` (protocol 6): the key-manager interface `ip xfrm`,
@@ -15,10 +23,11 @@
 //! to queue on it (replies, dump parts, `NLMSG_DONE`, errors and acks in
 //! `netlink_ack`'s shape). Kernel events go out through
 //! [`super::multicast`] to the `XFRMNLGRP_*` groups. Every request needs
-//! `CAP_NET_ADMIN` (`-EPERM` otherwise), `GET`s included. Built without
-//! `CONFIG_XFRM_SUB_POLICY` and `CONFIG_XFRM_MIGRATE`, as most
-//! distribution kernels are: `XFRM_POLICY_TYPE_SUB` is `-EINVAL` and
-//! `XFRM_MSG_MIGRATE` `-ENOPROTOOPT`.
+//! `CAP_NET_ADMIN` (`-EPERM` otherwise), `GET`s included. Built as with
+//! `CONFIG_XFRM_SUB_POLICY` (`XFRMA_POLICY_TYPE` takes main and sub
+//! policies and is reported on every policy message) and
+//! `CONFIG_XFRM_MIGRATE` (`XFRM_MSG_MIGRATE`, `XFRM_MSG_MIGRATE_STATE`;
+//! see [`super::migrate`]).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -27,6 +36,7 @@ use alloc::vec::Vec;
 use zeroize::Zeroizing;
 
 use super::algo::{by_name, AlgKind, AlgSpec};
+use super::device::UserOffload;
 use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy, XfrmTmpl};
 use super::state::*;
 use super::uapi::*;
@@ -131,8 +141,8 @@ fn attr_min(ty: u16) -> usize {
         XFRMA_REPLAY_VAL => REPLAY_STATE_LEN,
         XFRMA_SRCADDR | XFRMA_COADDR => 16,
         XFRMA_POLICY_TYPE => USERPOLICY_TYPE_LEN,
-        XFRMA_MIGRATE => 76,
-        XFRMA_KMADDRESS => 36,
+        XFRMA_MIGRATE => USER_MIGRATE_LEN,
+        XFRMA_KMADDRESS => USER_KMADDRESS_LEN,
         XFRMA_MARK => MARK_LEN,
         XFRMA_REPLAY_ESN_VAL => REPLAY_STATE_ESN_LEN,
         XFRMA_PROTO => 1,
@@ -222,7 +232,7 @@ fn msg_min(ty: u16) -> Option<usize> {
         XFRM_MSG_MAPPING => USER_MAPPING_LEN,
         XFRM_MSG_SETDEFAULT | XFRM_MSG_GETDEFAULT => USERPOLICY_DEFAULT_LEN,
         XFRM_MSG_NEWSADINFO => 0,
-        XFRM_MSG_MIGRATE_STATE => 0,
+        XFRM_MSG_MIGRATE_STATE => USER_MIGRATE_STATE_LEN,
         _ => return None,
     })
 }
@@ -320,6 +330,23 @@ fn rcv_msg(
     {
         return Err(EINVAL);
     }
+    if ty == XFRM_MSG_MIGRATE_STATE
+        && (1..=XFRMA_MAX).any(|t| {
+            attrs.has(t)
+                && !matches!(
+                    t,
+                    XFRMA_MARK
+                        | XFRMA_ENCAP
+                        | XFRMA_OFFLOAD_DEV
+                        | XFRMA_SET_MARK
+                        | XFRMA_SET_MARK_MASK
+                        | XFRMA_MTIMER_THRESH
+                        | XFRMA_NAT_KEEPALIVE_INTERVAL
+                )
+        })
+    {
+        return Err(EINVAL);
+    }
     let r = Req {
         n,
         ty,
@@ -361,7 +388,8 @@ fn rcv_msg(
             out.push(Msg::new(XFRM_MSG_GETDEFAULT, 0, r.seq, r.portid, &p).finish());
             Ok(())
         }
-        XFRM_MSG_MIGRATE | XFRM_MSG_MIGRATE_STATE => Err(ENOPROTOOPT),
+        XFRM_MSG_MIGRATE => do_migrate(&r),
+        XFRM_MSG_MIGRATE_STATE => do_migrate_state(&r),
         _ => Err(EINVAL),
     };
     res.map(|()| true)
@@ -549,6 +577,14 @@ fn attach(kind: AlgKind, d: &[u8], hdr: usize) -> Result<AlgSpec, i32> {
             let desc = by_name(kind, &name, None).ok_or(ENOSYS)?;
             (desc, desc.icv_trunc)
         }
+        // `xfrm_calg_get_byname(name, 1)`: a compression algorithm
+        // needs a compressor (`crypto_has_acomp`).
+        AlgKind::Comp => (
+            by_name(kind, &name, None)
+                .filter(|d| super::ipcomp::available(d.name))
+                .ok_or(ENOSYS)?,
+            0,
+        ),
         _ => (by_name(kind, &name, None).ok_or(ENOSYS)?, 0),
     };
     Ok(AlgSpec {
@@ -561,13 +597,6 @@ fn attach(kind: AlgKind, d: &[u8], hdr: usize) -> Result<AlgSpec, i32> {
 
 /// `xfrm_state_construct`.
 fn construct(n: &NetXfrm, p: &UsersaInfo, a: &Attrs) -> Result<Arc<XfrmState>, i32> {
-    if a.get(XFRMA_OFFLOAD_DEV)
-        .is_some_and(|o| o[4] & XFRM_OFFLOAD_PACKET != 0)
-    {
-        // Packet offload needs a NIC that does IPsec; crypto offload
-        // falls back to software, as Linux does without driver support.
-        return Err(EINVAL);
-    }
     let aead = a
         .get(XFRMA_ALG_AEAD)
         .map(|d| attach(AlgKind::Aead, d, ALGO_AEAD_LEN))
@@ -621,8 +650,17 @@ fn construct(n: &NetXfrm, p: &UsersaInfo, a: &Attrs) -> Result<Arc<XfrmState>, i
         nat_keepalive_interval: a.u32(XFRMA_NAT_KEEPALIVE_INTERVAL).unwrap_or(0),
         mapping_maxage: a.u32(XFRMA_MTIMER_THRESH).unwrap_or(0),
         pcpu_num,
+        x6spi: None,
     };
-    XfrmState::build(n.net_ns_id, cfg)
+    let x = XfrmState::build(n.net_ns_id, cfg)?;
+    // "configure the hardware if offload is requested".
+    if let Some(o) = a.get(XFRMA_OFFLOAD_DEV) {
+        if let Err(e) = super::device::state_add(n, &x, &UserOffload::parse(o)) {
+            x.kill();
+            return Err(e);
+        }
+    }
+    Ok(x)
 }
 
 /// `xfrm_add_sa` (NEWSA / UPDSA).
@@ -630,13 +668,16 @@ fn add_sa(r: &Req) -> Result<(), i32> {
     let p = UsersaInfo::parse(r.body);
     verify_newsa(&p, &r.attrs)?;
     let x = construct(&r.n, &p, &r.attrs)?;
-    let x = if r.ty == XFRM_MSG_NEWSA {
-        r.n.state_add(&x)?;
-        x
+    let added = if r.ty == XFRM_MSG_NEWSA {
+        r.n.state_add(&x)
     } else {
-        r.n.state_update(&x)?;
-        x
+        r.n.state_update(&x).map(|_| ())
     };
+    if let Err(e) = added {
+        x.kill();
+        super::device::state_release(&x);
+        return Err(e);
+    }
     notify_sa(r.n.net_ns_id, &x, r.ty, r.req_pid, r.seq);
     Ok(())
 }
@@ -665,6 +706,10 @@ fn user_state_lookup(n: &NetXfrm, id: &UsersaId, a: &Attrs) -> Result<Arc<XfrmSt
 fn del_sa(r: &Req) -> Result<(), i32> {
     let id = UsersaId::parse(r.body);
     let x = user_state_lookup(&r.n, &id, &r.attrs)?;
+    // A tunnel SA IPComp SAs use goes with the last of them.
+    if x.kern() {
+        return Err(EPERM);
+    }
     if !r.n.state_delete(&x) {
         return Err(ESRCH);
     }
@@ -738,6 +783,10 @@ fn put_state_extra(m: &mut Msg, x: &XfrmState) {
         Some(e) => m.attr(XFRMA_REPLAY_ESN_VAL, &e.to_vec()),
         None => m.attr(XFRMA_REPLAY_VAL, &d.replay.legacy_state().to_vec()),
     };
+    drop(d);
+    if let Some(o) = x.offload() {
+        m.attr(XFRMA_OFFLOAD_DEV, &o.to_user().to_bytes());
+    }
     if x.if_id() != 0 {
         m.u32(XFRMA_IF_ID, x.if_id());
     }
@@ -766,6 +815,8 @@ fn put_mark(m: &mut Msg, mark: &Mark) {
 
 /// `dump_one_state` / `xfrm_state_netlink`.
 fn state_msg(x: &XfrmState, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    // `copy_to_user_state`: an offloaded SA's counters from its device.
+    super::device::state_update_stats(x);
     let mut m = Msg::new(ty, flags, seq, pid, &x.usersa_info().to_vec());
     put_state_extra(&mut m, x);
     m.finish()
@@ -878,9 +929,16 @@ fn flush_sa(r: &Req) -> Result<(), i32> {
     if r.n.state_flush(proto) == 0 {
         return Ok(());
     }
-    let m = Msg::new(XFRM_MSG_FLUSHSA, 0, r.seq, r.req_pid, &[proto, 0, 0, 0]).finish();
-    super::multicast(r.n.net_ns_id, XFRMNLGRP_SA, &m);
+    notify_flush_sa(r.n.net_ns_id, proto, r.seq, r.req_pid);
     Ok(())
+}
+
+/// `km_state_notify(NULL, FLUSHSA)`: netlink listeners, then PF_KEY
+/// sockets.
+pub(crate) fn notify_flush_sa(net_ns_id: u64, proto: u8, seq: u32, pid: u32) {
+    let m = Msg::new(XFRM_MSG_FLUSHSA, 0, seq, pid, &[proto, 0, 0, 0]).finish();
+    super::multicast(net_ns_id, XFRMNLGRP_SA, &m);
+    crate::key::km_flush_sa(net_ns_id, proto, seq, pid);
 }
 
 /// The `xfrm_aevent_id` + attributes (`build_aevent`).
@@ -1103,13 +1161,24 @@ fn set_default(r: &Req) -> Result<(), i32> {
 
 // ── policies ───────────────────────────────────────────────────────────
 
-/// `copy_from_user_policy_type`.
+/// `copy_from_user_policy_type` + `verify_policy_type`
+/// (`CONFIG_XFRM_SUB_POLICY`: main and sub).
 fn policy_type(a: &Attrs) -> Result<u8, i32> {
-    match a.get(XFRMA_POLICY_TYPE) {
-        None => Ok(XFRM_POLICY_TYPE_MAIN),
-        Some(d) if d[0] == XFRM_POLICY_TYPE_MAIN => Ok(XFRM_POLICY_TYPE_MAIN),
-        Some(_) => Err(EINVAL),
+    match a
+        .get(XFRMA_POLICY_TYPE)
+        .map_or(XFRM_POLICY_TYPE_MAIN, |d| d[0])
+    {
+        t @ (XFRM_POLICY_TYPE_MAIN | XFRM_POLICY_TYPE_SUB) => Ok(t),
+        _ => Err(EINVAL),
     }
+}
+
+/// `copy_to_user_policy_type`: `struct xfrm_userpolicy_type`, its two
+/// holes zeroed.
+fn put_policy_type(m: &mut Msg, ptype: u8) {
+    let mut b = [0u8; USERPOLICY_TYPE_LEN];
+    b[0] = ptype;
+    m.attr(XFRMA_POLICY_TYPE, &b);
 }
 
 /// The templates of `XFRMA_TMPL`.
@@ -1133,7 +1202,13 @@ fn add_policy(r: &Req) -> Result<(), i32> {
         r.attrs.mark(),
         r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
     );
-    r.n.policy_insert(p.dir, &pol, r.ty == XFRM_MSG_NEWPOLICY)?;
+    if let Some(o) = r.attrs.get(XFRMA_OFFLOAD_DEV) {
+        super::device::policy_add(&r.n, &pol, &UserOffload::parse(o), p.dir)?;
+    }
+    if let Err(e) = r.n.policy_insert(p.dir, &pol, r.ty == XFRM_MSG_NEWPOLICY) {
+        super::device::policy_release(&pol);
+        return Err(e);
+    }
     notify_policy(r.n.net_ns_id, &pol, p.dir, r.ty, false, r.req_pid, r.seq);
     Ok(())
 }
@@ -1207,13 +1282,21 @@ fn flush_policy(r: &Req) -> Result<(), i32> {
     if r.n.policy_flush(ptype) == 0 {
         return Ok(());
     }
-    let m = Msg::new(XFRM_MSG_FLUSHPOLICY, 0, r.seq, r.req_pid, &[]).finish();
-    super::multicast(r.n.net_ns_id, XFRMNLGRP_POLICY, &m);
+    notify_flush_policy(r.n.net_ns_id, ptype, r.seq, r.req_pid);
     Ok(())
 }
 
-/// A policy's attributes after its header (`copy_to_user_tmpl`, mark,
-/// `if_id`).
+/// `km_policy_notify(NULL, FLUSHPOLICY)`: netlink listeners, then PF_KEY
+/// sockets.
+pub(crate) fn notify_flush_policy(net_ns_id: u64, ptype: u8, seq: u32, pid: u32) {
+    let mut m = Msg::new(XFRM_MSG_FLUSHPOLICY, 0, seq, pid, &[]);
+    put_policy_type(&mut m, ptype);
+    super::multicast(net_ns_id, XFRMNLGRP_POLICY, &m.finish());
+    crate::key::km_flush_policy(net_ns_id, ptype, seq, pid);
+}
+
+/// A policy's attributes after its header (`copy_to_user_tmpl`, policy
+/// type, mark, `if_id`).
 fn put_policy_extra(m: &mut Msg, pol: &XfrmPolicy) {
     if !pol.tmpls.is_empty() {
         let mut b = alloc::vec![0u8; USER_TMPL_LEN * pol.tmpls.len()];
@@ -1222,9 +1305,13 @@ fn put_policy_extra(m: &mut Msg, pol: &XfrmPolicy) {
         }
         m.attr(XFRMA_TMPL, &b);
     }
+    put_policy_type(m, pol.ptype);
     put_mark(m, &pol.mark);
     if pol.if_id != 0 {
         m.u32(XFRMA_IF_ID, pol.if_id);
+    }
+    if let Some(o) = pol.offload() {
+        m.attr(XFRMA_OFFLOAD_DEV, &o.to_user().to_bytes());
     }
 }
 
@@ -1277,8 +1364,9 @@ fn dump_policy(n: &NetXfrm, seq: u32, portid: u32, out: &mut Vec<Vec<u8>>) {
 
 // ── kernel events ──────────────────────────────────────────────────────
 
-/// `xfrm_notify_sa`: NEWSA / UPDSA / DELSA to `XFRMNLGRP_SA`.
-fn notify_sa(net_ns_id: u64, x: &XfrmState, event: u16, pid: u32, seq: u32) {
+/// `km_state_notify`: NEWSA / UPDSA / DELSA to `XFRMNLGRP_SA`
+/// (`xfrm_notify_sa`), then to PF_KEY sockets.
+pub(crate) fn notify_sa(net_ns_id: u64, x: &XfrmState, event: u16, pid: u32, seq: u32) {
     let m = if event == XFRM_MSG_DELSA {
         let mut id = [0u8; USERSA_ID_LEN];
         UsersaId {
@@ -1296,10 +1384,11 @@ fn notify_sa(net_ns_id: u64, x: &XfrmState, event: u16, pid: u32, seq: u32) {
         state_msg(x, event, 0, seq, pid)
     };
     super::multicast(net_ns_id, XFRMNLGRP_SA, &m);
+    crate::key::km_notify_sa(net_ns_id, x, event, seq, pid);
 }
 
-/// `xfrm_notify_policy`.
-fn notify_policy(
+/// `km_policy_notify`: `xfrm_notify_policy`, then PF_KEY sockets.
+pub(crate) fn notify_policy(
     net_ns_id: u64,
     pol: &XfrmPolicy,
     dir: u8,
@@ -1324,6 +1413,7 @@ fn notify_policy(
         policy_msg(pol, dir, event, 0, seq, pid)
     };
     super::multicast(net_ns_id, XFRMNLGRP_POLICY, &m);
+    crate::key::km_notify_policy(net_ns_id, pol, dir, event, byid, seq, pid);
 }
 
 /// `xfrm_exp_state_notify` (`build_expire`) to `XFRMNLGRP_EXPIRE`.
@@ -1340,6 +1430,7 @@ fn send_expire(net_ns_id: u64, x: &XfrmState, hard: bool, pid: u32) {
         m.attr(XFRMA_SA_DIR, &[x.dir()]);
     }
     super::multicast(net_ns_id, XFRMNLGRP_EXPIRE, &m.finish());
+    crate::key::km_expire(net_ns_id, x, hard);
 }
 
 /// `km_state_expired` from the lifetime checks.
@@ -1362,8 +1453,9 @@ pub(crate) fn notify_polexpire(net_ns_id: u64, pol: &XfrmPolicy, dir: u8, hard: 
     send_polexpire(net_ns_id, pol, dir, hard, 0);
 }
 
-/// `xfrm_send_acquire` (`build_acquire`) to `XFRMNLGRP_ACQUIRE`:
-/// whether a listener got it.
+/// `km_query`: `xfrm_send_acquire` (`build_acquire`) to
+/// `XFRMNLGRP_ACQUIRE`, then `SADB_ACQUIRE` to registered PF_KEY sockets:
+/// whether a listener of either got it.
 pub(crate) fn send_acquire(net_ns_id: u64, x: &XfrmState, t: &XfrmTmpl, pol: &XfrmPolicy) -> bool {
     let mut b = alloc::vec![0u8; USER_ACQUIRE_LEN];
     XfrmId {
@@ -1384,7 +1476,9 @@ pub(crate) fn send_acquire(net_ns_id: u64, x: &XfrmState, t: &XfrmTmpl, pol: &Xf
     if x.pcpu_num != u32::MAX {
         m.u32(XFRMA_SA_PCPU, x.pcpu_num);
     }
-    super::multicast(net_ns_id, XFRMNLGRP_ACQUIRE, &m.finish())
+    let nl = super::multicast(net_ns_id, XFRMNLGRP_ACQUIRE, &m.finish());
+    let pf = crate::key::km_acquire(net_ns_id, x, t, pol);
+    nl || pf
 }
 
 /// `xfrm_add_acquire`: a key manager injects an ACQUIRE for each of the
@@ -1398,10 +1492,11 @@ fn add_acquire(r: &Req) -> Result<(), i32> {
     let mut tmpls = parse_tmpls(r.attrs.get(XFRMA_TMPL));
     validate_tmpls(&mut tmpls, up.sel.family, up.dir)?;
     let mark = r.attrs.mark();
+    let ptype = policy_type(&r.attrs)?;
     let pol = XfrmPolicy::new(
         &up,
         &tmpls,
-        XFRM_POLICY_TYPE_MAIN,
+        ptype,
         mark,
         r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
     );
@@ -1429,7 +1524,161 @@ fn add_acquire(r: &Req) -> Result<(), i32> {
     Ok(())
 }
 
-/// `xfrm_send_mapping`: a NAT-T peer's address or port changed.
+// ── migration ──────────────────────────────────────────────────────────
+
+/// `XFRMA_OFFLOAD_DEV`.
+fn user_offload(a: &Attrs) -> Option<UserOffload> {
+    a.get(XFRMA_OFFLOAD_DEV).map(UserOffload::parse)
+}
+
+/// `xfrm_do_migrate` + `copy_from_user_migrate`.
+fn do_migrate(r: &Req) -> Result<(), i32> {
+    let pi = UserpolicyId::parse(r.body);
+    let rt = r.attrs.get(XFRMA_MIGRATE).ok_or(EINVAL)?;
+    let k = r.attrs.get(XFRMA_KMADDRESS).map(UserKmaddress::parse);
+    let ptype = policy_type(&r.attrs)?;
+    let num = rt.len() / USER_MIGRATE_LEN;
+    if num == 0 || num > XFRM_MAX_DEPTH {
+        return Err(EINVAL);
+    }
+    let m: Vec<UserMigrate> = rt
+        .chunks_exact(USER_MIGRATE_LEN)
+        .map(UserMigrate::parse)
+        .collect();
+    super::migrate::migrate(
+        &r.n,
+        &pi.sel,
+        pi.dir,
+        ptype,
+        &m,
+        k.as_ref(),
+        r.attrs.get(XFRMA_ENCAP).map(EncapTmpl::parse),
+        r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
+        user_offload(&r.attrs),
+    )
+}
+
+/// `km_migrate`: `xfrm_send_migrate` (`build_migrate`) to
+/// `XFRMNLGRP_MIGRATE` (the request's selector and direction, the key
+/// managers' addresses, the encapsulation, the policy type and one
+/// `XFRMA_MIGRATE` per entry), then `SADB_X_MIGRATE` to PF_KEY sockets.
+pub(crate) fn send_migrate(
+    net_ns_id: u64,
+    sel: &Selector,
+    dir: u8,
+    ptype: u8,
+    m: &[UserMigrate],
+    k: Option<&UserKmaddress>,
+    encap: Option<&EncapTmpl>,
+) {
+    let mut b = alloc::vec![0u8; USERPOLICY_ID_LEN];
+    UserpolicyId {
+        sel: *sel,
+        index: 0,
+        dir,
+    }
+    .write(&mut b);
+    let mut msg = Msg::new(XFRM_MSG_MIGRATE, 0, 0, 0, &b);
+    if let Some(k) = k {
+        let mut b = [0u8; USER_KMADDRESS_LEN];
+        k.write(&mut b);
+        msg.attr(XFRMA_KMADDRESS, &b);
+    }
+    if let Some(e) = encap {
+        let mut b = [0u8; ENCAP_TMPL_LEN];
+        e.write(&mut b);
+        msg.attr(XFRMA_ENCAP, &b);
+    }
+    put_policy_type(&mut msg, ptype);
+    for mp in m {
+        let mut b = [0u8; USER_MIGRATE_LEN];
+        mp.write(&mut b);
+        msg.attr(XFRMA_MIGRATE, &b);
+    }
+    super::multicast(net_ns_id, XFRMNLGRP_MIGRATE, &msg.finish());
+    crate::key::km_migrate(net_ns_id, sel, dir, ptype, m, k);
+}
+
+/// `xfrm_do_migrate_state`.
+fn do_migrate_state(r: &Req) -> Result<(), i32> {
+    let um = UserMigrateState::parse(r.body);
+    if um.id.spi == 0
+        || um.reserved != 0
+        || um.flags & !XFRM_MIGRATE_STATE_KNOWN_FLAGS != 0
+        || !matches!(um.new_family, AF_INET | AF_INET6)
+    {
+        return Err(EINVAL);
+    }
+    if um.flags & XFRM_MIGRATE_STATE_UPDATE_H2H_SEL == 0 {
+        // `verify_selector_prefixlen`.
+        let s = &um.new_sel;
+        match s.family {
+            0 => {}
+            AF_INET if s.prefixlen_d <= 32 && s.prefixlen_s <= 32 => {}
+            AF_INET6 if s.prefixlen_d <= 128 && s.prefixlen_s <= 128 => {}
+            _ => return Err(EINVAL),
+        }
+    }
+    let raw_mark = |d: &[u8]| Mark {
+        v: rd_u32(d, 0),
+        m: rd_u32(d, 4),
+    };
+    let req = super::migrate::StateMove {
+        um,
+        encap: r.attrs.get(XFRMA_ENCAP).map(EncapTmpl::parse),
+        mtimer_thresh: r.attrs.u32(XFRMA_MTIMER_THRESH),
+        nat_keepalive_interval: r.attrs.u32(XFRMA_NAT_KEEPALIVE_INTERVAL),
+        new_mark: r.attrs.get(XFRMA_MARK).map(raw_mark),
+        smark: r.attrs.u32(XFRMA_SET_MARK).map(|v| Mark {
+            v,
+            m: r.attrs.u32(XFRMA_SET_MARK_MASK).unwrap_or(u32::MAX),
+        }),
+        xuo: user_offload(&r.attrs),
+    };
+    let moved = super::migrate::migrate_state(&r.n, &req)?;
+    // `xfrm_send_migrate_state` (`build_migrate_state`).
+    let xc = &moved.xc;
+    let mut hdr = um;
+    let (sel, smark) = {
+        let d = xc.dynm.lock();
+        (d.sel, d.smark)
+    };
+    hdr.new_sel = sel;
+    let mut b = [0u8; USER_MIGRATE_STATE_LEN];
+    hdr.write(&mut b);
+    let mut m = Msg::new(XFRM_MSG_MIGRATE_STATE, 0, r.seq, r.req_pid, &b);
+    if let Some(e) = moved.encap {
+        let mut b = [0u8; ENCAP_TMPL_LEN];
+        e.write(&mut b);
+        m.attr(XFRMA_ENCAP, &b);
+    }
+    if let Some(o) = moved.xuo {
+        m.attr(XFRMA_OFFLOAD_DEV, &o.to_bytes());
+    }
+    if let Some(d) = r.attrs.get(XFRMA_MARK) {
+        m.attr(XFRMA_MARK, &d[..MARK_LEN]);
+    }
+    if smark.v | smark.m != 0 {
+        m.u32(XFRMA_SET_MARK, smark.v);
+        m.u32(XFRMA_SET_MARK_MASK, smark.m);
+    }
+    if xc.mapping_maxage != 0 {
+        m.u32(XFRMA_MTIMER_THRESH, xc.mapping_maxage);
+    }
+    if xc.nat_keepalive_interval != 0 {
+        m.u32(XFRMA_NAT_KEEPALIVE_INTERVAL, xc.nat_keepalive_interval);
+    }
+    if xc.dir() != 0 {
+        m.attr(XFRMA_SA_DIR, &[xc.dir()]);
+    }
+    super::multicast(r.n.net_ns_id, XFRMNLGRP_MIGRATE, &m.finish());
+    Ok(())
+}
+
+/// `km_new_mapping`: a NAT-T peer's address or port changed
+/// (`xfrm_send_mapping`; PF_KEY's `SADB_X_NAT_T_NEW_MAPPING` only when no
+/// netlink listener took it, as the first key manager to succeed ends
+/// the walk).
 pub(crate) fn notify_mapping(net_ns_id: u64, x: &XfrmState, new_addr: &XAddr, new_sport: u16) {
     let mut b = [0u8; USER_MAPPING_LEN];
     UsersaId {
@@ -1446,7 +1695,9 @@ pub(crate) fn notify_mapping(net_ns_id: u64, x: &XfrmState, new_addr: &XAddr, ne
     wr_be16(&mut b, 60, encap.sport);
     wr_be16(&mut b, 62, new_sport);
     let m = Msg::new(XFRM_MSG_MAPPING, 0, 0, 0, &b).finish();
-    super::multicast(net_ns_id, XFRMNLGRP_MAPPING, &m);
+    if !super::multicast(net_ns_id, XFRMNLGRP_MAPPING, &m) {
+        crate::key::km_new_mapping(net_ns_id, x, new_addr, new_sport);
+    }
 }
 
 #[cfg(test)]

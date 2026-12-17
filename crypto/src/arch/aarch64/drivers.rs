@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): arch/arm64/crypto/aes-glue.c,
+// arch/arm64/crypto/aes-glue-neon.c,
 // arch/arm64/crypto/aes-neonbs-glue.c, arch/arm64/crypto/ghash-ce-glue.c,
 // arch/arm64/crypto/aes-ce-ccm-glue.c, crypto/chacha.c, crypto/adiantum.c,
 // crypto/rfc4106 (crypto/gcm.c), crypto/ccm.c, crypto/crc32c.c,
-// crypto/crc32.c (driver names, priorities, key and IV layouts).
+// crypto/crc32.c, lib/crypto/arm64/gf128hash.h,
+// lib/crypto/arm64/sha256.h, lib/crypto/arm64/sha512.h (driver names,
+// priorities, key and IV layouts).
 // Linux kernel credits: see LICENSES.md.
 
 //! The aarch64 crypto-API drivers.
 //!
 //! Names follow Linux's arm64 glue: `*-aes-ce` (Crypto Extensions),
-//! `*-aes-neonbs` (bit-sliced NEON, for cores without them),
-//! `gcm-aes-ce`, `ccm-aes-ce`, `sha*-ce`, `*chacha*-neon`. Algorithms
+//! `*-aes-neonbs` (bit-sliced NEON, for cores without them), `*-aes-neon`
+//! (the register-lookup NEON cipher: the modes and MACs `aes-glue.c`
+//! builds as `aes-neon-blk` beside the bit-sliced set),
+//! `gcm-aes-ce`, `ccm-aes-ce`, `sha*-ce`, `*chacha*-neon`, and the SHA-2
+//! code for cores without the extensions under the names Linux gave it
+//! before that code moved into `lib/crypto` (`sha256-arm64-neon`,
+//! `sha256-arm64`, `sha512-arm64` and their truncated twins). Algorithms
 //! Linux 7.3 builds as templates over these (`rfc4543`, `rfc4309`,
 //! `hctr2`, `adiantum`) carry the template's driver name over ours.
+//! Without FEAT_PMULL that includes GCM: `gcm_base(ctr-aes-neonbs,
+//! ghash-lib)` and its `rfc4106` / `rfc4543` wrappers, with GHASH on
+//! the 8-bit multiplier, which is also the `ghash-neon` hash (the name
+//! earlier Linux gave it, beside `ghash-ce`).
 //!
 //! Every driver runs its engine directly (not through the library
 //! dispatch), so the fuzz against the generic set compares this code
@@ -21,7 +33,12 @@
 //!
 //! Priorities: Crypto Extensions and NEON-only algorithms at
 //! [`PRIORITY_CPU`] (ESSIV one above, as Linux), the bit-sliced AES
-//! modes 50 below so the Crypto Extensions win where both exist.
+//! modes 50 below and the `*-aes-neon` ones 100 below (Linux: 300, 250,
+//! 200), so the Crypto Extensions win where both exist. Like Linux's
+//! `module_init` for those modules, the NEON AES drivers register on
+//! every core. The SHA-2 fallbacks follow the same mapping (Linux 150
+//! and 125 under the extensions' 200: 50 and 75 below) and also
+//! register on every core.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -30,16 +47,20 @@ use alloc::vec::Vec;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{
-    ready, AeadImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp, Kind, SkcipherImpl,
-    PRIORITY_CPU,
+    ready, AeadImpl, AlgInfo, CipherImpl, CipherKey, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
+    Kind, SkcipherImpl, PRIORITY_CPU,
 };
 use crate::arch::register_cpu;
 
+use super::ghash_ce::Gf;
 use super::modes::{self, BlockCipher, ModeError};
-use super::{chacha_neon, cpu, ghash_ce, nh_neon, sha_ce, Engine};
+use super::{chacha_neon, cpu, ghash_ce, nh_neon, sha2_arm64, sha_ce, Engine};
 
 /// The bit-sliced drivers' priority.
 pub(crate) const PRIORITY_NEONBS: u32 = PRIORITY_CPU - 50;
+/// The `*-aes-neon` drivers' priority (Linux `aes-glue.c`: 200 against
+/// the Crypto Extensions' 300).
+pub(crate) const PRIORITY_NEON: u32 = PRIORITY_CPU - 100;
 
 #[allow(clippy::too_many_arguments)]
 fn info(
@@ -86,6 +107,7 @@ const AES_KEYS: &[usize] = &[16, 24, 32];
 enum Eng {
     Ce,
     Bs,
+    Neon,
 }
 
 impl Eng {
@@ -93,6 +115,7 @@ impl Eng {
         match self {
             Eng::Ce => Engine::ce(key, decrypt),
             Eng::Bs => Engine::bs(key),
+            Eng::Neon => Engine::neon(key),
         }
         .ok_or(CryptoError::BadKey)
     }
@@ -113,6 +136,29 @@ enum SkMode {
 struct AesSk {
     mode: SkMode,
     eng: Eng,
+}
+
+/// `aes-ce`: the Crypto Extensions block function as a single-block
+/// cipher, what the mode templates build on.
+struct CeCipher;
+
+struct CeCipherKey(Engine);
+
+impl CipherImpl for CeCipher {
+    fn expand(&self, key: &[u8]) -> Result<alloc::boxed::Box<dyn CipherKey>, CryptoError> {
+        let e = Engine::ce(key, true).ok_or(CryptoError::BadKey)?;
+        Ok(alloc::boxed::Box::new(CeCipherKey(e)))
+    }
+}
+
+impl CipherKey for CeCipherKey {
+    fn encrypt(&self, blocks: &mut [u8]) {
+        self.0.encrypt_blocks(blocks);
+    }
+
+    fn decrypt(&self, blocks: &mut [u8]) {
+        self.0.decrypt_blocks(blocks);
+    }
 }
 
 impl SkcipherImpl for AesSk {
@@ -190,7 +236,8 @@ fn sk_crypt(
         SkMode::Essiv => {
             whole_blocks(data)?;
             let v = iv16(iv)?;
-            let mut v2 = modes::essiv_iv(key, &v).ok_or(CryptoError::BadKey)?;
+            let mut v2 =
+                modes::essiv_iv(key, &v, |k| eng.make(k, false).ok()).ok_or(CryptoError::BadKey)?;
             let c = eng.make(key, dec)?;
             if dec {
                 c.cbc_decrypt(&mut v2, data);
@@ -216,18 +263,20 @@ enum MacMode {
     Cbcmac,
 }
 
-struct AesMac(MacMode);
+struct AesMac {
+    mode: MacMode,
+    eng: Eng,
+}
 
 impl HashImpl for AesMac {
     fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
         let r = (|| {
-            let c = Eng::Ce.make(key, false)?;
-            let t = match self.0 {
+            let c = self.eng.make(key, false)?;
+            let t = match self.mode {
                 MacMode::Cmac => modes::cmac(&c, &data),
                 MacMode::Cbcmac => modes::cbcmac(&c, &data),
-                MacMode::Xcbc => {
-                    modes::xcbc(&c, |k| Engine::ce(k, false), &data).ok_or(CryptoError::BadKey)?
-                }
+                MacMode::Xcbc => modes::xcbc(&c, |k| self.eng.make(k, false).ok(), &data)
+                    .ok_or(CryptoError::BadKey)?,
             };
             Ok(t.to_vec())
         })();
@@ -235,10 +284,11 @@ impl HashImpl for AesMac {
     }
 }
 
-/// `ghash` / `polyval` (Linux `ghash-ce`, `polyval-ce`): the key is `H`,
-/// a partial last block is zero-padded, no length block.
+/// `ghash` / `polyval` (Linux `ghash-ce`, `polyval-ce`, `ghash-neon`):
+/// the key is `H`, a partial last block is zero-padded, no length block.
 struct Universal {
     polyval: bool,
+    gf: Gf,
 }
 
 impl HashImpl for Universal {
@@ -246,11 +296,10 @@ impl HashImpl for Universal {
         let r = (|| {
             let h = iv16(key).map_err(|_| CryptoError::BadKey)?;
             let k = if self.polyval {
-                ghash_ce::Key::polyval(&h)
+                ghash_ce::Key::polyval_on(&h, self.gf)
             } else {
-                ghash_ce::Key::ghash(&h)
-            }
-            .ok_or(CryptoError::BadKey)?;
+                ghash_ce::Key::ghash_on(&h, self.gf)
+            };
             let mut g = ghash_ce::Hasher::new(&k);
             g.update(&data);
             Ok(g.finish().to_vec())
@@ -270,7 +319,38 @@ enum ShaAlg {
     Sha512,
 }
 
-struct ShaCe(ShaAlg);
+/// Which SHA code a driver runs.
+#[derive(Clone, Copy)]
+enum ShaEng {
+    /// The SHA-1 / SHA-2 / SHA-512 extensions.
+    Ce,
+    /// SHA-256 with the message schedule on NEON.
+    Neon,
+    /// The integer unit alone.
+    Scalar,
+}
+
+impl ShaEng {
+    fn sha256(self, s: &mut [u32; 8], b: &[u8]) {
+        match self {
+            ShaEng::Ce => sha_ce::sha256_blocks(s, b),
+            ShaEng::Neon => sha2_arm64::sha256_blocks_neon(s, b),
+            ShaEng::Scalar => sha2_arm64::sha256_blocks_scalar(s, b),
+        }
+    }
+
+    fn sha512(self, s: &mut [u64; 8], b: &[u8]) {
+        match self {
+            ShaEng::Ce => sha_ce::sha512_blocks(s, b),
+            ShaEng::Neon | ShaEng::Scalar => sha2_arm64::sha512_blocks_scalar(s, b),
+        }
+    }
+}
+
+struct Sha {
+    alg: ShaAlg,
+    eng: ShaEng,
+}
 
 /// Merkle–Damgård finish: whole blocks from `data` go to `blocks`, the
 /// tail with `0x80`, zeros and the bit length (`len_bytes` wide,
@@ -294,9 +374,9 @@ fn md_pad(data: &[u8], block: usize, len_bytes: usize, mut blocks: impl FnMut(&[
     tail.zeroize();
 }
 
-impl HashImpl for ShaCe {
+impl HashImpl for Sha {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
-        let out = match self.0 {
+        let out = match self.alg {
             ShaAlg::Sha1 => {
                 let mut s = [
                     0x6745_2301,
@@ -309,7 +389,7 @@ impl HashImpl for ShaCe {
                 s.iter().flat_map(|w| w.to_be_bytes()).collect()
             }
             ShaAlg::Sha224 | ShaAlg::Sha256 => {
-                let (mut s, n) = if matches!(self.0, ShaAlg::Sha224) {
+                let (mut s, n) = if matches!(self.alg, ShaAlg::Sha224) {
                     (
                         [
                             0xc105_9ed8,
@@ -338,13 +418,13 @@ impl HashImpl for ShaCe {
                         32,
                     )
                 };
-                md_pad(&data, 64, 8, |b| sha_ce::sha256_blocks(&mut s, b));
+                md_pad(&data, 64, 8, |b| self.eng.sha256(&mut s, b));
                 let mut v: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
                 v.truncate(n);
                 v
             }
             ShaAlg::Sha384 | ShaAlg::Sha512 => {
-                let (mut s, n) = if matches!(self.0, ShaAlg::Sha384) {
+                let (mut s, n) = if matches!(self.alg, ShaAlg::Sha384) {
                     (
                         [
                             0xcbbb_9d5d_c105_9ed8,
@@ -373,7 +453,7 @@ impl HashImpl for ShaCe {
                         64,
                     )
                 };
-                md_pad(&data, 128, 16, |b| sha_ce::sha512_blocks(&mut s, b));
+                md_pad(&data, 128, 16, |b| self.eng.sha512(&mut s, b));
                 let mut v: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
                 v.truncate(n);
                 v
@@ -428,11 +508,16 @@ enum AeadMode {
     Rfc4309,
 }
 
-struct AesAead(AeadMode);
+struct AesAead {
+    mode: AeadMode,
+    eng: Eng,
+    /// GHASH's multiplier (the GCM modes).
+    gf: Gf,
+}
 
 impl AeadImpl for AesAead {
     fn tag_ok(&self, t: usize) -> bool {
-        match self.0 {
+        match self.mode {
             AeadMode::Gcm => matches!(t, 4 | 8 | 12..=16),
             AeadMode::Rfc4106 | AeadMode::Rfc4309 => matches!(t, 8 | 12 | 16),
             AeadMode::Rfc4543 => t == 16,
@@ -449,7 +534,7 @@ impl AeadImpl for AesAead {
         tag_len: usize,
         dir: Dir,
     ) -> CryptoFuture {
-        ready(aead_crypt(self.0, key, nonce, &aad, data, tag_len, dir))
+        ready(aead_crypt(self, key, nonce, &aad, data, tag_len, dir))
     }
 }
 
@@ -464,6 +549,7 @@ fn split_tag(mut data: Vec<u8>, tag_len: usize) -> Result<(Vec<u8>, Vec<u8>), Cr
 }
 
 fn gcm_crypt(
+    a: &AesAead,
     key: &[u8],
     n: &[u8; 12],
     aad: &[u8],
@@ -471,7 +557,7 @@ fn gcm_crypt(
     tag_len: usize,
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
-    let g = modes::Gcm::new(Eng::Ce.make(key, false)?);
+    let g = modes::Gcm::with_gf(a.eng.make(key, false)?, a.gf);
     match dir {
         Dir::Encrypt => {
             let t = g.seal(n, aad, &mut data);
@@ -490,6 +576,7 @@ fn gcm_crypt(
 }
 
 fn ccm_crypt(
+    a: &AesAead,
     key: &[u8],
     iv: &[u8; 16],
     aad: &[u8],
@@ -497,7 +584,7 @@ fn ccm_crypt(
     tag_len: usize,
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
-    let c = Eng::Ce.make(key, false)?;
+    let c = a.eng.make(key, false)?;
     match dir {
         Dir::Encrypt => {
             let t = modes::ccm_seal(&c, iv, aad, &mut data, tag_len).map_err(mode_err)?;
@@ -516,7 +603,7 @@ fn ccm_crypt(
 }
 
 fn aead_crypt(
-    mode: AeadMode,
+    a: &AesAead,
     key: &[u8],
     nonce: &[u8],
     aad: &[u8],
@@ -524,10 +611,10 @@ fn aead_crypt(
     tag_len: usize,
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
-    match mode {
+    match a.mode {
         AeadMode::Gcm => {
             let n: &[u8; 12] = nonce.try_into().map_err(|_| CryptoError::BadIv)?;
-            gcm_crypt(key, n, aad, data, tag_len, dir)
+            gcm_crypt(a, key, n, aad, data, tag_len, dir)
         }
         AeadMode::Rfc4106 | AeadMode::Rfc4543 => {
             let (k, salt) = key.split_at(key.len().checked_sub(4).ok_or(CryptoError::BadKey)?);
@@ -537,13 +624,13 @@ fn aead_crypt(
             let mut n = Zeroizing::new([0u8; 12]);
             n[..4].copy_from_slice(salt);
             n[4..].copy_from_slice(nonce);
-            if let AeadMode::Rfc4106 = mode {
-                return gcm_crypt(k, &n, aad, data, tag_len, dir);
+            if let AeadMode::Rfc4106 = a.mode {
+                return gcm_crypt(a, k, &n, aad, data, tag_len, dir);
             }
             // RFC 4543: AAD ‖ IV ‖ data is authenticated (the IV as
             // Linux's ESP layout places it) and the data passes through
             // unencrypted.
-            let g = modes::Gcm::new(Eng::Ce.make(k, false)?);
+            let g = modes::Gcm::with_gf(a.eng.make(k, false)?, a.gf);
             match dir {
                 Dir::Encrypt => {
                     let mut a = Zeroizing::new(Vec::with_capacity(aad.len() + 8 + data.len()));
@@ -571,7 +658,7 @@ fn aead_crypt(
         }
         AeadMode::Ccm => {
             let iv = iv16(nonce)?;
-            ccm_crypt(key, &iv, aad, data, tag_len, dir)
+            ccm_crypt(a, key, &iv, aad, data, tag_len, dir)
         }
         AeadMode::Rfc4309 => {
             let (k, salt) = key.split_at(key.len().checked_sub(3).ok_or(CryptoError::BadKey)?);
@@ -583,7 +670,7 @@ fn aead_crypt(
             iv[0] = 3;
             iv[1..4].copy_from_slice(salt);
             iv[4..12].copy_from_slice(nonce);
-            ccm_crypt(k, &iv, aad, data, tag_len, dir)
+            ccm_crypt(a, k, &iv, aad, data, tag_len, dir)
         }
     }
 }
@@ -673,6 +760,14 @@ impl SkcipherImpl for ChachaNeon {
 
 /// Every aarch64 driver this CPU can run, as `(info, implementation)`.
 pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
+    algorithms_for(cpu::all())
+}
+
+/// The drivers a CPU with the [`cpu`] feature bits `caps` registers. The
+/// tests pass a subset of this CPU's bits to see the set a core without
+/// some extensions (a Cortex-A72: [`cpu::NEON`] alone) gets, and run it.
+pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
+    let has = |bits: u32| caps & bits == bits;
     let mut v: Vec<(AlgInfo, Imp)> = Vec::new();
     let sk = |name: &str, driver: &str, prio, block, iv, keys: &[usize], mode, eng| {
         (
@@ -680,10 +775,14 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
             Imp::Skcipher(Arc::new(AesSk { mode, eng })),
         )
     };
-    let aes = cpu::has(cpu::AES);
-    let pmull = cpu::has(cpu::AES | cpu::PMULL);
+    let aes = has(cpu::AES);
+    let pmull = has(cpu::AES | cpu::PMULL);
     if aes {
         let p = PRIORITY_CPU;
+        v.push((
+            info("aes", "aes-ce", p, Kind::Cipher, 16, 0, 0, AES_KEYS),
+            Imp::Cipher(Arc::new(CeCipher)),
+        ));
         v.push(sk(
             "ecb(aes)",
             "ecb-aes-ce",
@@ -761,7 +860,7 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         ] {
             v.push((
                 info(name, driver, p, Kind::Hash, 16, 16, 0, keys),
-                Imp::Hash(Arc::new(AesMac(mode))),
+                Imp::Hash(Arc::new(AesMac { mode, eng: Eng::Ce })),
             ));
         }
         for (name, driver, mode, iv, keys) in [
@@ -776,7 +875,11 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         ] {
             v.push((
                 info(name, driver, p, Kind::Aead, 1, 16, iv, keys),
-                Imp::Aead(Arc::new(AesAead(mode))),
+                Imp::Aead(Arc::new(AesAead {
+                    mode,
+                    eng: Eng::Ce,
+                    gf: Gf::Pmull,
+                })),
             ));
         }
     }
@@ -811,18 +914,80 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         ] {
             v.push((
                 info(name, driver, p, Kind::Aead, 1, 16, iv, keys),
-                Imp::Aead(Arc::new(AesAead(mode))),
+                Imp::Aead(Arc::new(AesAead {
+                    mode,
+                    eng: Eng::Ce,
+                    gf: Gf::Pmull,
+                })),
             ));
         }
     }
-    if cpu::has(cpu::PMULL) {
+    if has(cpu::PMULL) {
         for (name, driver, polyval) in [
             ("ghash", "ghash-ce", false),
             ("polyval", "polyval-ce", true),
         ] {
             v.push((
                 info(name, driver, PRIORITY_CPU, Kind::Hash, 16, 16, 0, &[16]),
-                Imp::Hash(Arc::new(Universal { polyval })),
+                Imp::Hash(Arc::new(Universal {
+                    polyval,
+                    gf: Gf::Pmull,
+                })),
+            ));
+        }
+    } else {
+        // GHASH on the 8-bit multiplier: earlier Linux's `ghash-neon`
+        // shash (150 against the Crypto Extensions' 200), registered
+        // only without PMULL.
+        v.push((
+            info(
+                "ghash",
+                "ghash-neon",
+                PRIORITY_NEONBS,
+                Kind::Hash,
+                16,
+                16,
+                0,
+                &[16],
+            ),
+            Imp::Hash(Arc::new(Universal {
+                polyval: false,
+                gf: Gf::P8,
+            })),
+        ));
+    }
+    if !pmull {
+        // No `gcm-aes-ce`: Linux 7.3 instantiates the `gcm` template over
+        // the best `ctr(aes)` and the library GHASH (`ghash-lib`, the
+        // 8-bit multiplier on arm64), named after and as high as the CTR
+        // driver; `rfc4106` and `rfc4543` wrap it the same way.
+        let (ctr, eng, p) = if aes {
+            ("ctr-aes-ce", Eng::Ce, PRIORITY_CPU)
+        } else {
+            ("ctr-aes-neonbs", Eng::Bs, PRIORITY_NEONBS)
+        };
+        let gf = if has(cpu::PMULL) { Gf::Pmull } else { Gf::P8 };
+        let base = alloc::format!("gcm_base({ctr},ghash-lib)");
+        for (name, driver, mode, iv, keys) in [
+            ("gcm(aes)", base.clone(), AeadMode::Gcm, 12, AES_KEYS),
+            (
+                "rfc4106(gcm(aes))",
+                alloc::format!("rfc4106({base})"),
+                AeadMode::Rfc4106,
+                8,
+                &[20usize, 28, 36][..],
+            ),
+            (
+                "rfc4543(gcm(aes))",
+                alloc::format!("rfc4543({base})"),
+                AeadMode::Rfc4543,
+                8,
+                &[20usize, 28, 36][..],
+            ),
+        ] {
+            v.push((
+                info(name, &driver, p, Kind::Aead, 1, 16, iv, keys),
+                Imp::Aead(Arc::new(AesAead { mode, eng, gf })),
             ));
         }
     }
@@ -869,6 +1034,53 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         SkMode::Xts,
         Eng::Bs,
     ));
+    // Linux's `aes-neon-blk` beside the bit-sliced set: CTS, ESSIV and
+    // the MACs (and XCTR, which the bit-sliced glue does not take), on
+    // every core like the bit-sliced modes.
+    let p = PRIORITY_NEON;
+    v.push(sk(
+        "cts(cbc(aes))",
+        "cts-cbc-aes-neon",
+        p,
+        16,
+        16,
+        AES_KEYS,
+        SkMode::Cts,
+        Eng::Neon,
+    ));
+    v.push(sk(
+        "essiv(cbc(aes),sha256)",
+        "essiv-cbc-aes-sha256-neon",
+        p + 1,
+        16,
+        16,
+        AES_KEYS,
+        SkMode::Essiv,
+        Eng::Neon,
+    ));
+    v.push(sk(
+        "xctr(aes)",
+        "xctr-aes-neon",
+        p,
+        1,
+        16,
+        AES_KEYS,
+        SkMode::Xctr,
+        Eng::Neon,
+    ));
+    for (name, driver, mode, keys) in [
+        ("cmac(aes)", "cmac-aes-neon", MacMode::Cmac, AES_KEYS),
+        ("xcbc(aes)", "xcbc-aes-neon", MacMode::Xcbc, &[16usize][..]),
+        ("cbcmac(aes)", "cbcmac-aes-neon", MacMode::Cbcmac, AES_KEYS),
+    ] {
+        v.push((
+            info(name, driver, p, Kind::Hash, 16, 16, 0, keys),
+            Imp::Hash(Arc::new(AesMac {
+                mode,
+                eng: Eng::Neon,
+            })),
+        ));
+    }
 
     for (bit, alg, name, driver, block, out) in [
         (cpu::SHA1, ShaAlg::Sha1, "sha1", "sha1-ce", 64, 20),
@@ -877,14 +1089,82 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         (cpu::SHA512, ShaAlg::Sha384, "sha384", "sha384-ce", 128, 48),
         (cpu::SHA512, ShaAlg::Sha512, "sha512", "sha512-ce", 128, 64),
     ] {
-        if cpu::has(bit) {
+        if has(bit) {
             v.push((
                 info(name, driver, PRIORITY_CPU, Kind::Hash, block, out, 0, &[]),
-                Imp::Hash(Arc::new(ShaCe(alg))),
+                Imp::Hash(Arc::new(Sha {
+                    alg,
+                    eng: ShaEng::Ce,
+                })),
             ));
         }
     }
-    if cpu::has(cpu::SHA3) {
+    // The SHA-2 code for cores without the extensions, on every core as
+    // Linux registered it before the code moved into `lib/crypto`
+    // (`sha256-glue.c`, `sha512-glue.c`): 125 and 150 against the
+    // extensions' 200.
+    for (alg, name, driver, prio, eng, block, out) in [
+        (
+            ShaAlg::Sha224,
+            "sha224",
+            "sha224-arm64",
+            PRIORITY_CPU - 75,
+            ShaEng::Scalar,
+            64,
+            28,
+        ),
+        (
+            ShaAlg::Sha256,
+            "sha256",
+            "sha256-arm64",
+            PRIORITY_CPU - 75,
+            ShaEng::Scalar,
+            64,
+            32,
+        ),
+        (
+            ShaAlg::Sha224,
+            "sha224",
+            "sha224-arm64-neon",
+            PRIORITY_NEONBS,
+            ShaEng::Neon,
+            64,
+            28,
+        ),
+        (
+            ShaAlg::Sha256,
+            "sha256",
+            "sha256-arm64-neon",
+            PRIORITY_NEONBS,
+            ShaEng::Neon,
+            64,
+            32,
+        ),
+        (
+            ShaAlg::Sha384,
+            "sha384",
+            "sha384-arm64",
+            PRIORITY_NEONBS,
+            ShaEng::Scalar,
+            128,
+            48,
+        ),
+        (
+            ShaAlg::Sha512,
+            "sha512",
+            "sha512-arm64",
+            PRIORITY_NEONBS,
+            ShaEng::Scalar,
+            128,
+            64,
+        ),
+    ] {
+        v.push((
+            info(name, driver, prio, Kind::Hash, block, out, 0, &[]),
+            Imp::Hash(Arc::new(Sha { alg, eng })),
+        ));
+    }
+    if has(cpu::SHA3) {
         let h = |name: &str, driver: &str, n: usize, imp: Arc<dyn HashImpl>| {
             (
                 info(
@@ -983,7 +1263,7 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         })),
     ));
 
-    if cpu::has(cpu::CRC32) {
+    if has(cpu::CRC32) {
         for (name, driver, castagnoli, update) in [
             (
                 "crc32c",

@@ -54,8 +54,15 @@ pub mod caps;
 pub mod cmd;
 pub mod cq;
 pub mod cqe;
+pub mod dek;
 pub mod eq;
 pub mod eqe;
+pub mod ipsec;
+mod ipsec_model;
+mod ipsec_tests;
+pub mod ktls;
+mod ktls_model;
+mod ktls_tests;
 pub mod mailbox;
 pub mod mkey;
 pub mod qp;
@@ -1664,7 +1671,7 @@ impl Mlx5Hca {
     /// Stage 12: write the vport's MTU.
     pub fn set_mtu(&self, mtu: u32) -> Result<(), Mlx5Error> {
         let payload = vport::build_set_mtu_payload(mtu);
-        // op_mod_high bit 0 = "modify MTU"; rides as input_modifier.
+        // op_mod 1 rides in the low half of input_modifier.
         let _resp = self.issue_command_with_input_mailbox(
             CmdOp::ModifyNicVportContext,
             /* op_mod */ 1,
@@ -1710,13 +1717,11 @@ impl Mlx5Hca {
     pub fn query_hca_cap(&self, group: HcaCapGroup, current: bool) -> Result<Vec<u8>, Mlx5Error> {
         // Op modifier per PRM §15.2.1: bits [15:1] = cap group, bit
         // [0] = 0 (max) / 1 (current).
-        let op_mod_high = (group as u16) << 1 | if current { 1 } else { 0 };
-        // The op_mod field rides in the upper 16 bits of the
-        // input_modifier slot for QUERY_HCA_CAP — different
-        // commands position op_mod differently, but for QUERY_HCA_CAP
-        // the entire 32-bit input_modifier carries the op_mod_high
-        // value (other bits reserved, zero).
-        let input_modifier = op_mod_high as u32;
+        let op_mod = (group as u16) << 1 | if current { 1 } else { 0 };
+        // op_mod is the low 16 bits of the input_modifier dword (CQE
+        // +0x16, `query_hca_cap_in.op_mod`); the high 16 bits are
+        // reserved and stay zero.
+        let input_modifier = op_mod as u32;
         // QUERY_HCA_CAP general-cap output is documented at 0x1000
         // bytes (4 KiB → 9 mailbox blocks). Reserve that and let
         // Stage-5 trim to what's actually meaningful.

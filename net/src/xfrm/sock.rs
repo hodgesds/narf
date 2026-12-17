@@ -18,7 +18,8 @@
 // License texts are in the repository LICENSES directory.
 
 //! Per-socket IPsec state: socket policies (`IP_XFRM_POLICY` /
-//! `IPV6_XFRM_POLICY`) and UDP encapsulation sockets (`UDP_ENCAP`).
+//! `IPV6_XFRM_POLICY`, and the PF_KEY form `IP_IPSEC_POLICY` /
+//! `IPV6_IPSEC_POLICY`) and UDP encapsulation sockets (`UDP_ENCAP`).
 //!
 //! Sockets live in the socket layer, which registers them here through
 //! [`XfrmSock`]: the packet hooks find a socket by what it is bound to
@@ -133,12 +134,13 @@ fn insert(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, dir: u8, pol: Option<Arc<Xf
 }
 
 /// `setsockopt(IP_XFRM_POLICY / IPV6_XFRM_POLICY / IP_IPSEC_POLICY /
-/// IPV6_IPSEC_POLICY)` (`xfrm_user_policy` with the netlink key manager's
-/// `xfrm_compile_policy`). `data` is `None` for a null `optval` with a
-/// zero length, which clears both directions. `sk_family` is the
-/// socket's family. The PF_KEY form (`*_IPSEC_POLICY`) needs a PF_KEY
-/// key manager, which NARF lacks: `-EOPNOTSUPP`, as on a Linux built
-/// without `CONFIG_NET_KEY`.
+/// IPV6_IPSEC_POLICY)` (`xfrm_user_policy`). `data` is `None` for a null
+/// `optval` with a zero length, which clears both directions. `sk_family`
+/// is the socket's family. Each key manager's `compile_policy` is tried
+/// in registration order, netlink's (`*_XFRM_POLICY`) then PF_KEY's
+/// (`*_IPSEC_POLICY`, [`crate::key::compile_policy`]): the first to
+/// compile the value wins, else the last one's error stands, as on a
+/// Linux with both built in.
 pub fn user_policy(
     sock: &Weak<dyn XfrmSock>,
     net_ns_id: u64,
@@ -154,6 +156,16 @@ pub fn user_policy(
     if data.is_empty() || data.len() > 4096 {
         return Err(EMSGSIZE);
     }
+    let (dir, pol) = match compile_policy(sk_family, optname, data) {
+        Ok(v) => v,
+        Err(_) => crate::key::compile_policy(net_ns_id, sk_family, optname, data)?,
+    };
+    insert(sock, net_ns_id, dir, Some(pol));
+    Ok(())
+}
+
+/// `xfrm_compile_policy`: an `xfrm_userpolicy_info` and its templates.
+fn compile_policy(sk_family: u16, optname: i32, data: &[u8]) -> Result<(u8, Arc<XfrmPolicy>), i32> {
     match (sk_family, optname) {
         (AF_INET, IP_XFRM_POLICY) | (AF_INET6, IPV6_XFRM_POLICY) => {}
         (AF_INET | AF_INET6, _) => return Err(EOPNOTSUPP),
@@ -173,8 +185,7 @@ pub fn user_policy(
         return Err(EINVAL);
     }
     let pol = XfrmPolicy::new(&p, &tmpls, XFRM_POLICY_TYPE_MAIN, Mark::default(), 0);
-    insert(sock, net_ns_id, p.dir, Some(pol));
-    Ok(())
+    Ok((p.dir, pol))
 }
 
 /// `setsockopt(UDP_ENCAP)`: 0 and `UDP_ENCAP_ESPINUDP` install the ESP

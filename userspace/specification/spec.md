@@ -170,7 +170,10 @@ short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
-`MSG_MORE` keeps a request open, and carry the IV forward (CBC, CTR). AEAD
+`MSG_MORE` keeps a request open (a `ctr(...)` chunk is its counter block:
+8 bytes for `ctr(des3_ede)`), and carry the IV forward (CBC, CTR, LRW).
+Template names (`cbc(des3_ede)`, `xts(aes)`, `cbc(aes-generic)`) are
+instantiated on `bind` as on any crypto API lookup. AEAD
 input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
 sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
 `af_alg_poll` for cipher sockets and reports nothing for hash and rng
@@ -178,6 +181,22 @@ sockets. Two concurrent requests on one operation socket: the second is
 `EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+
+`AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
+(`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:
+`CAP_NET_ADMIN` over the creator's network namespace (`EPERM`), then the
+type (`ESOCKTNOSUPPORT`), then the protocol (`EPROTONOSUPPORT`).
+`sendmsg` takes one PF_KEY message and ignores any address; a malformed
+base header fails the call (`EINVAL`, `EMSGSIZE`; `MSG_OOB` is
+`EOPNOTSUPP`), every later error comes back as a header-only message with
+`sadb_msg_errno` and the call returns the length. `recvmsg` returns one
+message (no address; `MSG_TRUNC` as for datagrams; `MSG_PEEK`), blocks or
+is `EAGAIN` when none is queued, and polls `POLLIN` while one is. Only
+`SOL_SOCKET` options exist (`SO_RCVBUF` / `SO_SNDBUF` bound the queue and
+the message size); other levels, `bind`, `connect`, `listen`, `accept`,
+`shutdown`, `getsockname`, `getpeername` and `socketpair` are
+`EOPNOTSUPP`. Close leaves the namespace's PF_KEY table and wipes the
+queue. Kernel tests: `userspace/af_key`.
 
 The file-backed ELF loader returns `LoadedElf` (address space, entry, load
 bias, parsed image). `load_elf_into_at_file` returns the entry; the
@@ -4244,7 +4263,8 @@ setresgid (164/170), setfsuid / setfsgid (138/139), getresuid / getresgid
 AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
 
 - `setsockopt(IPPROTO_TCP, TCP_ULP, name)`: `optlen < 1` → `EINVAL`; any
-  name but `tls` → `ENOENT`; an attached ULP → `EEXIST`; a socket that is
+  name but `tls` (or `espintcp`, §3.9) → `ENOENT`; an attached ULP →
+  `EEXIST`; a socket that is
   not ESTABLISHED (fresh, listening, closing) → `ENOTCONN`.
   `getsockopt(TCP_ULP)` returns `min(len, 16)` bytes of the NUL-padded
   name, or length 0 with no ULP. A ULP cannot be detached;
@@ -4255,8 +4275,8 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   TLS 1.2 and 1.3, with `narf_net::ktls::validate_conf`'s errnos; a TLS 1.3
   direction may be set again (rekey, same cipher). `getsockopt` returns the
   4-byte header or the whole struct with the live IV / sequence (`EBUSY`
-  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored, no device
-  offload), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
+  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored; reported
+  in `TLS_INFO` for an offloaded TX), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
   `TLS_TX_MAX_PAYLOAD_LEN` (64, or 63 on TLS 1.3, up to 16384; `EBUSY`
   with an open record) follow `tls_main.c`.
 - Transmit (`send`, `sendmsg`, `write`, `writev`, `sendfile`, `splice`
@@ -4282,6 +4302,97 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
+- Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the
+  first `TLS_TX` / `TLS_RX` tries `narf_net::ktls::device` on the
+  connection's egress device (`tls_sock_info`) before software; TLS 1.2
+  AES-GCM on a device with `tls-hw-{tx,rx}-offload` and `TlsDevOps`
+  offloads (`TLS_CONF_HW`, `TlsTxDevice` / `TlsRxDevice` counted), anything
+  else falls back silently (`TLS_CONF_SW`). Offloaded TX sends plaintext
+  records through the record list (`tx_push`); TCP's transmit hook
+  (`set_tls_tx`) hands them to the device or the software fallback.
+  Offloaded RX tracks the TCP sequence of each record and decrypts through
+  `rx_record` (device-decrypted, mixed or encrypted). Close releases both
+  device contexts after the last flush.
+- Asynchronous AEAD (`async_capable`): TX records go through
+  `async_crypto::TxQueue` and leave in order as completions arrive; the
+  completion waker notifies the socket's readiness key and the next socket
+  operation or poll transmits them (Linux's `tx_work`); close waits for
+  them. TLS 1.2 RX submits the data records at hand as one
+  `async_crypto::RxBatch` and waits for all of them; a failed completion
+  stops the stream with `EBADMSG` (counted once). A failed asynchronous
+  encryption latches its errno on the socket.
+- `sock_diag`: a TCP dump asking for `INET_DIAG_INFO` from a socket opened
+  with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
+  `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
+  no-pad, max payload) for TLS sockets.
+- TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
+  sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
+  TLS `recvmsg` are `EINVAL`, like Linux's psock checks in
+  `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; `TCP_ULP "tls"` itself
+  still attaches. A socket with the TLS ULP cannot join a sockmap
+  (`EINVAL`, `sk_psock_init`).
+
+### 3.9 ESP-in-TCP (`TCP_ULP "espintcp"`)
+
+`socket/ulp.rs` keeps a small registry of upper-layer protocols
+(`tcp_ulp_ops`: name, attached, init, dispatch, release) consulted before
+the kTLS hooks; `"espintcp"` is its one entry and `"tls"` can join it.
+
+- `setsockopt(IPPROTO_TCP, TCP_ULP, "espintcp")` on a kernel-TCP
+  connection attaches `narf_net::xfrm::espintcp` (RFC 8229, net spec
+  §3.6c). Any attached ULP, kTLS included, → `EEXIST` (and `"tls"` on an
+  ESP-in-TCP socket → `EEXIST`); a socket in a sockmap → `EBUSY`
+  (`espintcp_init_sk`); not connected or listening →
+  `ENOTCONN` (Linux attaches before `connect` too); an in-process
+  loopback connection → `EOPNOTSUPP`. `getsockopt(TCP_ULP)` reads back
+  `espintcp`. Close detaches.
+- `recv` / `recvmsg` / `read`: one IKE message per call with its
+  non-ESP marker, `MSG_PEEK`, `MSG_TRUNC` (full length), the parser's
+  `EINVAL` once, 0 after the peer's FIN; blocking readers park until a
+  message arrives. `send` / `sendmsg` / `write`: one message per call;
+  flags other than `MSG_DONTWAIT` and any control message →
+  `EOPNOTSUPP`; over 65533 bytes `EMSGSIZE`; while an earlier message is
+  still going out a blocking sender waits, a non-blocking one gets
+  `EAGAIN`. The syscall fast paths that read and write the TCB directly
+  stand aside (`kernel_tcb_stream_id` is `None`).
+
+### 3.10 Sockmap and sockhash (`BPF_MAP_TYPE_SOCKMAP` / `SOCKHASH`)
+
+`bpf(2)` (`handlers/sys_bpf.rs`, `handlers/sys_bpf_sockmap.rs`) takes
+`BPF_PROG_TYPE_SK_SKB` (14) and `BPF_PROG_TYPE_SK_MSG` (16) at load,
+creates sockmaps and sockhashes (only `BPF_F_RDONLY` / `BPF_F_WRONLY`
+map flags), and serves their elements with `sock_map_*`'s errnos:
+`BPF_MAP_UPDATE_ELEM` reads a 4- or 8-byte socket fd (`EINVAL` past
+`S32_MAX`, `EBADF`, `ENOTSOCK`, `EOPNOTSUPP` for a socket that is not an
+ESTABLISHED or LISTENing AF_INET / AF_INET6 TCP socket, `EINVAL` past
+`BPF_EXIST`, `E2BIG` past a sockmap's `max_entries` or a full sockhash,
+`EINVAL` for a socket with an upper-layer protocol — `"tls"` or
+`"espintcp"` — unless a map already holds it (`sk_psock_init`), `EBUSY` for a program
+conflict, `EEXIST` / `ENOENT` for the flags); lookup returns the 8-byte
+socket cookie (`ENOSPC` for a 4-byte value). `BPF_PROG_ATTACH`,
+`BPF_PROG_DETACH`, `BPF_PROG_QUERY` and `BPF_LINK_CREATE` with the
+attach types 4, 5, 7 and 38 take the map fd as target; `BPF_LINK_UPDATE`,
+`BPF_LINK_DETACH` and `BPF_OBJ_GET_INFO_BY_FD` (`BPF_LINK_TYPE_SOCKMAP`,
+`sockmap.map_id`, `sockmap.attach_type`) take a sockmap link fd.
+LINUX-GAP: a sockmap link is not in the link id table and cannot be
+pinned; `BPF_PROG_TEST_RUN` refuses both program types.
+
+`socket/sockmap.rs` is a socket's side (`narf_net::skmsg`, net §3.9):
+`SocketFile::psock_for_map` gives a socket one psock however many maps
+hold it, and `SocketFile` implements `PsockSocket`. A send on a socket
+whose psock has an SK_MSG verdict goes through `skmsg::sendmsg` from
+`dispatch_op`, and the syscall fast paths that write kernel TCP directly
+are closed to it (`SocketFile::tcp_fast_path_id`). On a loopback TCP
+connection, the bytes a peer writes for a socket whose psock runs a
+receive verdict go to that psock instead of its ring, and what the
+verdict passes is written into the ring, so `recv`, `poll` and splice see
+it as received data; a receive drains the socket's own backlog and the
+backlog of the socket writing its ring. Closing a socket takes it out of
+every map. LINUX-GAP: receive programs run only on loopback connections
+(a kernel-TCP connection has no data-ready hook), a redirect to a
+kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
+sockets cannot be added, and a socket leaves its maps on close rather
+than when its connection ends.
 
 ## 4. Invariants & safety properties
 

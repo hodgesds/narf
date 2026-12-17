@@ -761,20 +761,8 @@ pub(super) fn check_keyring_claims() -> Verdict {
         return Verdict::Fail("last claim removes the key");
     };
     ensure!(!mk.present(), "secret wiped");
-    // Inodes still in use: incompletely removed.
-    ensure!(
-        kr.finish_remove(&mk, true) == keyring::removal::FILES_BUSY,
-        "busy"
-    );
-    ensure!(
-        kr.status(&spec, None).status == keyring::status::INCOMPLETELY_REMOVED,
-        "incompletely removed"
-    );
-    // A retry that locks everything finishes the removal.
-    let Ok(RemoveStep::Lock(mk)) = kr.begin_remove(&spec, None, true) else {
-        return Verdict::Fail("retry");
-    };
-    ensure!(kr.finish_remove(&mk, false) == 0, "retry status");
+    // No inode was unlocked with it: the removal completes at once.
+    ensure!(kr.finish_remove(&mk) == 0, "not busy");
     ensure!(
         kr.status(&spec, None).status == keyring::status::ABSENT,
         "absent"
@@ -819,7 +807,10 @@ pub(super) fn check_locked_after_removal() -> Verdict {
         Arc::ptr_eq(&mk, &key.master),
         "inode key names its master key"
     );
-    kr.finish_remove(&mk, false);
+    ensure!(
+        kr.finish_remove(&mk) == keyring::removal::FILES_BUSY,
+        "the unlocked inode keeps the key busy"
+    );
     let ctx = policy.context(NONCE);
     ensure!(
         matches!(
@@ -982,6 +973,9 @@ struct MockInode {
     empty: bool,
     context: IrqSafeSpinLock<Option<Vec<u8>>>,
     locked: IrqSafeSpinLock<u32>,
+    /// Inodes of this filesystem unlocked with some key, and whether each
+    /// is in use (open) or only cached.
+    files: IrqSafeSpinLock<Vec<(Arc<InodeKey>, bool)>>,
 }
 
 impl core::fmt::Debug for MockInode {
@@ -999,6 +993,7 @@ impl MockInode {
             empty,
             context: IrqSafeSpinLock::new(None),
             locked: IrqSafeSpinLock::new(0),
+            files: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 }
@@ -1037,9 +1032,11 @@ impl FscryptInode for MockInode {
         *self.context.lock() = Some(ctx);
         alloc::boxed::Box::pin(async { Ok(()) })
     }
-    fn lock_files<'a>(&'a self, _mk: &'a Arc<MasterKey>) -> FsFuture<'a, bool> {
+    fn lock_files<'a>(&'a self, _mk: &'a Arc<MasterKey>) -> FsFuture<'a, ()> {
         *self.locked.lock() += 1;
-        alloc::boxed::Box::pin(async { Ok(false) })
+        // Evict the inodes nothing holds; the ones in use keep their keys.
+        self.files.lock().retain(|(_, in_use)| *in_use);
+        alloc::boxed::Box::pin(async { Ok(()) })
     }
 }
 
@@ -1143,7 +1140,7 @@ pub(super) fn check_ioctl_keys() -> Verdict {
     user.put(40, &[0xff; 4]);
     ensure!(call(&dir, remove, &user) == Ok(0), "remove");
     ensure!(user.get(40, 4) == [0; 4], "removal_status_flags");
-    ensure!(*dir.locked.lock() == 1, "files locked");
+    ensure!(*dir.locked.lock() == 0, "no inode used the key");
     user.clear();
     user.put(0, &KeySpec::Identifier(id).to_uapi());
     ensure!(
@@ -1165,6 +1162,135 @@ pub(super) fn check_ioctl_keys() -> Verdict {
         spin(ioctl::ioctl(&dir, 0x8008_6601, BASE, &user)) == Some(None),
         "not ours"
     );
+    Verdict::Pass
+}
+
+/// Unlock inode [`INO`] of `dir`'s filesystem with the v2 key `id`.
+fn unlock_file(dir: &MockInode, id: [u8; 16], in_use: bool) -> Result<(), Verdict> {
+    let policy = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    let key = unlock(&dir.keyring, policy, InodeKind::Regular)?;
+    dir.files.lock().push((key, in_use));
+    Ok(())
+}
+
+/// `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY` (fscrypt.rst "Removing
+/// keys"): removal with an inode still in use leaves the key incompletely
+/// removed, the busy inode keeps working, new inodes stay locked, any user
+/// may retry, a re-add makes the key present again, and the removal
+/// finishes on a retry or by itself when the last busy inode goes.
+pub(super) fn check_ioctl_files_busy() -> Verdict {
+    let dir = MockInode::new(true, true);
+    let user = MockCx::new(1000, &[]);
+    let other = MockCx::new(2000, &[]);
+    add_arg(&user, KeySpec::Identifier([0; 16]), &mk_v2());
+    ensure!(
+        call(&dir, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0),
+        "add"
+    );
+    let id: [u8; 16] = user.get(8, 16)[..].try_into().unwrap_or([0; 16]);
+    let spec = KeySpec::Identifier(id).to_uapi();
+    if let Err(v) = unlock_file(&dir, id, true).and_then(|()| unlock_file(&dir, id, false)) {
+        return v;
+    }
+    let remove = |cx: &MockCx| {
+        cx.clear();
+        cx.put(0, &spec);
+        let r = call(&dir, ioctl::FS_IOC_REMOVE_ENCRYPTION_KEY, cx);
+        (r, cx.get(40, 4))
+    };
+    let status = |cx: &MockCx| {
+        cx.clear();
+        cx.put(0, &spec);
+        let r = call(&dir, ioctl::FS_IOC_GET_ENCRYPTION_KEY_STATUS, cx);
+        (r, cx.get(64, 12))
+    };
+    let st = |s: u32, f: u32, n: u32| {
+        let mut v = s.to_ne_bytes().to_vec();
+        v.extend_from_slice(&f.to_ne_bytes());
+        v.extend_from_slice(&n.to_ne_bytes());
+        v
+    };
+    let busy = keyring::removal::FILES_BUSY.to_ne_bytes().to_vec();
+    // The claim goes, the cached inode is evicted, the open one stays.
+    ensure!(remove(&user) == (Ok(0), busy.clone()), "FILES_BUSY");
+    ensure!(*dir.locked.lock() == 1, "tried to lock the files");
+    ensure!(dir.files.lock().len() == 1, "the cached inode was evicted");
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::INCOMPLETELY_REMOVED, 0, 0)),
+        "INCOMPLETELY_REMOVED"
+    );
+    // The busy inode still encrypts; a new one cannot unlock.
+    let held = dir.files.lock()[0].0.clone();
+    ensure!(
+        spin(held.crypt_block(true, 0, plaintext())).is_some_and(|r| r.is_ok()),
+        "the busy inode lost its key"
+    );
+    let policy = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &dir.keyring,
+                &policy.context(NONCE),
+                INO + 1,
+                InodeKind::Regular,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Ok(Setup::Locked)
+        ),
+        "a new inode unlocked after removal"
+    );
+    // No claims are left: anyone may retry, and it is still busy.
+    ensure!(
+        remove(&other) == (Ok(0), busy.clone()),
+        "retry by another user"
+    );
+    // Re-adding makes it present again; the busy inode keeps its key.
+    add_arg(&user, KeySpec::Identifier([0; 16]), &mk_v2());
+    ensure!(
+        call(&dir, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0),
+        "re-add"
+    );
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::PRESENT, 1, 1)),
+        "PRESENT again"
+    );
+    ensure!(
+        dir.keyring
+            .find(&KeySpec::Identifier(id))
+            .is_some_and(|mk| Arc::ptr_eq(&mk, &held.master) && mk.present()),
+        "the busy inode's key object came back"
+    );
+    ensure!(remove(&user) == (Ok(0), busy.clone()), "busy again");
+    drop(held);
+    // Closing the file: a retry finishes the removal.
+    dir.files.lock()[0].1 = false;
+    ensure!(remove(&user) == (Ok(0), vec![0; 4]), "retry finishes");
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::ABSENT, 0, 0)),
+        "ABSENT"
+    );
+    ensure!(
+        remove(&user).0 == Err(FsError::NoKey),
+        "removing a removed key"
+    );
+    // Or the last busy inode going finishes it without a retry.
+    add_arg(&user, KeySpec::Identifier([0; 16]), &mk_v2());
+    ensure!(
+        call(&dir, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0),
+        "add again"
+    );
+    if let Err(v) = unlock_file(&dir, id, true) {
+        return v;
+    }
+    ensure!(remove(&user) == (Ok(0), busy), "busy once more");
+    dir.files.lock().clear();
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::ABSENT, 0, 0)),
+        "the last inode going removed the key"
+    );
+    ensure!(dir.keyring.is_empty(), "the keyring forgot it");
     Verdict::Pass
 }
 
@@ -1344,6 +1470,275 @@ mod host {
     );
 }
 
+// ── inline encryption and hardware-wrapped keys ────────────────────────
+
+/// A `-o inlinecrypt` state on the blk-crypto model engine
+/// (`narf_block::blk_crypto::model`, default capabilities: AES-256-XTS and
+/// AES-128-CBC-ESSIV, 8-byte DUNs, raw and wrapped keys).
+fn model_inline() -> Option<keyring::InlineCryptDev> {
+    use narf_block::blk_crypto::model::{ModelCaps, ModelEngine};
+    let caps = ModelCaps::default();
+    let engine = ModelEngine::new(caps.num_slots).ok()?;
+    Some(keyring::InlineCryptDev {
+        profile: Some(narf_block::blk_crypto::CryptoProfile::new(
+            engine,
+            caps.num_slots,
+            caps.caps,
+        )),
+    })
+}
+
+/// An ephemerally-wrapped key for `raw` on `dev`
+/// (`BLKCRYPTOIMPORTKEY` then `BLKCRYPTOPREPAREKEY`).
+fn eph_wrapped(dev: &keyring::InlineCryptDev, raw: &[u8]) -> Option<Vec<u8>> {
+    let profile = dev.profile.as_ref()?;
+    let mut lt = [0u8; narf_block::blk_crypto::MAX_HW_WRAPPED_KEY_SIZE];
+    let lt_len = profile.import_key(raw, &mut lt).ok()?;
+    let mut eph = [0u8; narf_block::blk_crypto::MAX_HW_WRAPPED_KEY_SIZE];
+    let eph_len = profile.prepare_key(&lt[..lt_len], &mut eph).ok()?;
+    Some(eph[..eph_len].to_vec())
+}
+
+/// `-o inlinecrypt` (fs/crypto/block.c): a regular file's contents key is
+/// a blk-crypto key with `fscrypt_get_dun_bytes` and the DUN of
+/// `fscrypt_generate_dun`; names keep the crypto API.
+pub(super) fn check_inline_crypt_keys() -> Verdict {
+    use narf_block::blk_crypto::{CryptoMode, KeyType};
+    let Some((kr, id)) = test_keyring() else {
+        return Verdict::Fail("keyring");
+    };
+    let Some(dev) = model_inline() else {
+        return Verdict::Fail("model engine");
+    };
+    kr.set_inline_crypt(Some(dev));
+    let lblk64 = v2_policy(
+        mode::AES_256_XTS,
+        mode::AES_256_CTS,
+        flags::IV_INO_LBLK_64,
+        0,
+        id,
+    );
+    let key = match unlock(&kr, lblk64, InodeKind::Regular) {
+        Ok(k) => k,
+        Err(v) => return v,
+    };
+    ensure!(
+        key.is_inline(),
+        "a regular file on inlinecrypt uses blk-crypto"
+    );
+    let Some(ctx) = key.inline_crypt(LBLK) else {
+        return Verdict::Fail("no crypt context");
+    };
+    let cfg = *ctx.key.config();
+    ensure!(
+        cfg.mode == CryptoMode::Aes256Xts
+            && cfg.key_type == KeyType::Raw
+            && cfg.dun_bytes == 8
+            && cfg.data_unit_size == 4096,
+        "IV_INO_LBLK_64 blk-crypto configuration"
+    );
+    ensure!(
+        ctx.dun == [LBLK | (INO << 32), 0, 0, 0],
+        "IV_INO_LBLK_64 DUN is lblk | ino << 32"
+    );
+    ensure!(
+        spin(key.crypt_block(true, LBLK, plaintext())) == Some(Err(FsError::OperationNotSupported)),
+        "an inline key has no crypto API transform"
+    );
+    // The per-mode key is shared by every file of the policy.
+    let Ok(again) = unlock(&kr, lblk64, InodeKind::Regular) else {
+        return Verdict::Fail("second unlock");
+    };
+    ensure!(
+        again
+            .inline_crypt(0)
+            .is_some_and(|c| alloc::sync::Arc::ptr_eq(&c.key, &ctx.key)),
+        "IV_INO_LBLK_64 shares one blk-crypto key"
+    );
+    // Per-file keys: the DUN is the block number, in fls64(s_maxbytes - 1)
+    // - 12 = 32 bits.
+    let per_file = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    let Ok(pf) = unlock(&kr, per_file, InodeKind::Regular) else {
+        return Verdict::Fail("per-file unlock");
+    };
+    let Some(pctx) = pf.inline_crypt(LBLK) else {
+        return Verdict::Fail("per-file context");
+    };
+    ensure!(
+        pctx.key.config().dun_bytes == 4 && pctx.dun == [LBLK, 0, 0, 0],
+        "per-file DUN"
+    );
+    // Directories and symlinks encrypt names with the crypto API.
+    let Ok(dir) = unlock(&kr, lblk64, InodeKind::Directory) else {
+        return Verdict::Fail("directory unlock");
+    };
+    ensure!(
+        !dir.is_inline() && dir.encrypt_name(b"file", 16).is_ok(),
+        "names stay on the crypto API"
+    );
+    // Without inlinecrypt the same file is software-encrypted.
+    kr.set_inline_crypt(None);
+    let Ok(sw) = unlock(&kr, lblk64, InodeKind::Regular) else {
+        return Verdict::Fail("software unlock");
+    };
+    ensure!(
+        !sw.is_inline() && sw.inline_crypt(LBLK).is_none(),
+        "software key"
+    );
+    Verdict::Pass
+}
+
+/// `FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` (keyring.c, keysetup.c, block.c):
+/// the KDF is keyed with the device-derived software secret, the
+/// identifier comes from HKDF context 8, only IV_INO_LBLK policies unlock
+/// (`EINVAL`), regular files use the wrapped key itself inline, names the
+/// software secret's keys, and without `-o inlinecrypt` or device support
+/// the key cannot be added (`EOPNOTSUPP`).
+pub(super) fn check_hw_wrapped_keys() -> Verdict {
+    use narf_block::blk_crypto::KeyType;
+    let Some(dev) = model_inline() else {
+        return Verdict::Fail("model engine");
+    };
+    let Some(eph) = eph_wrapped(&dev, &mk_v2()[..32]) else {
+        return Verdict::Fail("import + prepare on the model");
+    };
+    let kr = Keyring::new();
+    ensure!(
+        kr.add_hw_wrapped(&eph, 0) == Err(FsError::OperationNotSupported),
+        "a wrapped key needs -o inlinecrypt"
+    );
+    kr.set_inline_crypt(Some(keyring::InlineCryptDev { profile: None }));
+    ensure!(
+        kr.add_hw_wrapped(&eph, 0) == Err(FsError::OperationNotSupported),
+        "a wrapped key needs a device that takes them"
+    );
+    kr.set_inline_crypt(Some(dev.clone()));
+    let Ok(KeySpec::Identifier(id)) = kr.add_hw_wrapped(&eph, 0) else {
+        return Verdict::Fail("add the wrapped key");
+    };
+    // The identifier is HKDF context 8 over the software secret.
+    let mut sw = [0u8; narf_block::blk_crypto::SW_SECRET_SIZE];
+    let Some(profile) = dev.profile.as_ref() else {
+        return Verdict::Fail("profile");
+    };
+    ensure!(profile.derive_sw_secret(&eph, &mut sw).is_ok(), "sw secret");
+    let Ok(hkdf) = Hkdf::new(&sw) else {
+        return Verdict::Fail("HKDF");
+    };
+    ensure!(
+        kdf::key_identifier_for_hw_wrapped(&hkdf).ok() == Some(id)
+            && kdf::key_identifier(&hkdf).ok() != Some(id),
+        "wrapped-key identifier context"
+    );
+    // A tampered blob is refused by the hardware.
+    let mut bad = eph.clone();
+    bad[20] ^= 1;
+    ensure!(kr.add_hw_wrapped(&bad, 0).is_err(), "tampered wrapped key");
+    let per_file = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    let ctx = per_file.context(NONCE);
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &kr,
+                &ctx,
+                INO,
+                InodeKind::Regular,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Err(FsError::InvalidData)
+        ),
+        "a wrapped key unlocks only IV_INO_LBLK policies"
+    );
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &kr,
+                &ctx,
+                INO,
+                InodeKind::Directory,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Err(FsError::InvalidData)
+        ),
+        "the IV_INO_LBLK rule covers directories too"
+    );
+    for f in [flags::IV_INO_LBLK_64, flags::IV_INO_LBLK_32] {
+        let policy = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, f, 0, id);
+        let key = match unlock(&kr, policy, InodeKind::Regular) {
+            Ok(k) => k,
+            Err(v) => return v,
+        };
+        let Some(c) = key.inline_crypt(LBLK) else {
+            return Verdict::Fail("wrapped file has no inline context");
+        };
+        ensure!(
+            c.key.config().key_type == KeyType::HwWrapped && c.key.bytes() == &eph[..],
+            "a regular file's inline key is the wrapped key"
+        );
+        let Ok(dir) = unlock(&kr, policy, InodeKind::Directory) else {
+            return Verdict::Fail("wrapped directory");
+        };
+        let Ok(ct) = dir.encrypt_name(b"wrapped", 16) else {
+            return Verdict::Fail("name with the sw-secret key");
+        };
+        ensure!(
+            dir.decrypt_name(&ct).ok().as_deref() == Some(&b"wrapped"[..]),
+            "name round trip"
+        );
+    }
+    // Remounting without inlinecrypt: a wrapped key cannot be prepared for
+    // a regular file (`EINVAL`).
+    kr.set_inline_crypt(None);
+    let policy = v2_policy(
+        mode::AES_256_XTS,
+        mode::AES_256_CTS,
+        flags::IV_INO_LBLK_64,
+        0,
+        id,
+    );
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &kr,
+                &policy.context(NONCE),
+                INO + 1,
+                InodeKind::Regular,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Err(FsError::InvalidData)
+        ),
+        "wrapped keys need inlinecrypt"
+    );
+    // Through the ioctl, with the uapi size limit of 128 bytes.
+    let file = MockInode::new(true, true);
+    file.keyring().set_inline_crypt(Some(dev));
+    let user = MockCx::new(1000, &[]);
+    add_arg(&user, KeySpec::Identifier([0; 16]), &eph);
+    user.put(48, &ioctl::ADD_KEY_FLAG_HW_WRAPPED.to_ne_bytes());
+    ensure!(
+        call(&file, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0) && user.get(8, 16) == id,
+        "FS_IOC_ADD_ENCRYPTION_KEY with HW_WRAPPED"
+    );
+    add_arg(&user, KeySpec::Identifier([0; 16]), &[7u8; 129]);
+    user.put(48, &ioctl::ADD_KEY_FLAG_HW_WRAPPED.to_ne_bytes());
+    ensure!(
+        call(&file, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Err(FsError::InvalidData),
+        "a wrapped key over 128 bytes"
+    );
+    add_arg(&user, KeySpec::Identifier([0; 16]), &[7u8; 65]);
+    ensure!(
+        call(&file, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Err(FsError::InvalidData),
+        "a raw key over 64 bytes"
+    );
+    Verdict::Pass
+}
+
 #[cfg(feature = "kernel-test")]
 mod kernel {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1390,7 +1785,10 @@ mod kernel {
         smoke_fscrypt_locked_after_removal => check_locked_after_removal,
         smoke_fscrypt_ioctl_numbers => check_ioctl_numbers,
         smoke_fscrypt_ioctl_keys => check_ioctl_keys,
+        smoke_fscrypt_ioctl_remove_key_files_busy => check_ioctl_files_busy,
         smoke_fscrypt_ioctl_policies => check_ioctl_policies,
         smoke_fscrypt_dummy_policy => check_dummy_policy,
+        smoke_fscrypt_inline_crypt_keys => check_inline_crypt_keys,
+        smoke_fscrypt_hw_wrapped_keys => check_hw_wrapped_keys,
     );
 }

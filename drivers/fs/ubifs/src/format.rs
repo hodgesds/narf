@@ -135,6 +135,13 @@ pub const UBIFS_DIRSYNC_FL: u32 = 0x10;
 pub const UBIFS_XATTR_FL: u32 = 0x20;
 pub const UBIFS_CRYPT_FL: u32 = 0x40;
 
+/// `UBIFS_XATTR_NAME_ENCRYPTION_CONTEXT`: the extended attribute an
+/// encrypted inode keeps its fscrypt context in.
+pub const UBIFS_XATTR_NAME_ENCRYPTION_CONTEXT: &[u8] = b"c";
+/// `UBIFS_CIPHER_BLOCK_SIZE`: an encrypted data node's data is padded to
+/// a multiple of this (`FSCRYPT_CONTENTS_ALIGNMENT`).
+pub const UBIFS_CIPHER_BLOCK_SIZE: usize = 16;
+
 /// Inode types in directory entries (`UBIFS_ITYPE_*`).
 pub const UBIFS_ITYPE_REG: u8 = 0;
 pub const UBIFS_ITYPE_DIR: u8 = 1;
@@ -236,6 +243,8 @@ pub mod data {
     pub const KEY: usize = 24;
     pub const SIZE: usize = 40;
     pub const COMPR_TYPE: usize = 44;
+    /// The compressed length of an encrypted node's data, before padding.
+    pub const COMPR_SIZE: usize = 46;
     pub const DATA: usize = 48;
 }
 

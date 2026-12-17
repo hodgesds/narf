@@ -179,6 +179,10 @@ pub(super) fn sendmsg_on_socket(
         Ok(ancillary) => ancillary,
         Err(errno) => return SendMsgResult::Error(errno),
     };
+    // `espintcp_sendmsg`: an ESP-in-TCP socket takes no control messages.
+    if ctrl_len_u64 != 0 && sock.ulp_owns_stream() {
+        return SendMsgResult::Error(95); // EOPNOTSUPP
+    }
     // An IP_PKTINFO/IPV6_PKTINFO source override applies to the AF_INET/INET6
     // datagram send that follows; stash it for the send path to consume.
     if let Some(pi) = ancillary.src_override {

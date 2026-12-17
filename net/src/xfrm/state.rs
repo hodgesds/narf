@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_state.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_state.c
@@ -7,7 +8,16 @@
 // - include/net/xfrm.h (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/ipv4/esp4.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4.c
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/esp4.c
+// - net/ipv4/ah4.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/ah4.c
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/ah4.c
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! The Security Association Database (RFC 4301 §4.4.2, Linux
@@ -162,10 +172,21 @@ pub struct XfrmState {
     pub calgo: u8,
     pub esp: Option<EspCrypto>,
     pub ah: Option<AhCrypto>,
+    /// IPComp: the compressor and the tunnel SA (`x->data`, `x->tunnel`).
+    pub ipcomp: Option<super::ipcomp::IpcompData>,
+    /// `tunnel_users`: nonzero for a tunnel SA the kernel made for IPComp
+    /// (`xfrm_state_kern`).
+    pub(crate) tunnel_users: AtomicU32,
+    /// An IPv6 tunnel SA's hold on its peer's SPI.
+    _x6spi: Option<super::ipcomp::Spi6Ref>,
     km: AtomicU8,
     dying: AtomicBool,
     pub if_id: AtomicU32,
     pub dynm: IrqSafeSpinLock<StateDyn>,
+    /// `x->xso`: the device the SA is offloaded to (`XFRMA_OFFLOAD_DEV`),
+    /// `None` in software. Set before the SA is published; cleared by
+    /// [`super::device::state_release`].
+    pub xso: IrqSafeSpinLock<Option<super::device::DevOffload>>,
 }
 
 impl core::fmt::Debug for XfrmState {
@@ -204,6 +225,8 @@ pub struct StateConfig {
     pub nat_keepalive_interval: u32,
     pub mapping_maxage: u32,
     pub pcpu_num: Option<u32>,
+    /// The SPI reference of an IPv6 tunnel SA (`xfrm6_tunnel_alloc_spi`).
+    pub x6spi: Option<super::ipcomp::Spi6Ref>,
 }
 
 impl XfrmState {
@@ -215,10 +238,16 @@ impl XfrmState {
         if sel.family == 0 && p.flags & XFRM_STATE_AF_UNSPEC == 0 {
             sel.family = p.family;
         }
-        let (mut esp, mut ah) = (None, None);
+        let (mut esp, mut ah, mut ipcomp) = (None, None, None);
         let (mut aalgo, mut ealgo, mut calgo) = (0u8, 0u8, 0u8);
         match p.id.proto {
             IPPROTO_ESP => {
+                // `esp_init_state`: ESP-in-UDP or ESP-in-TCP only.
+                if cfg.encap.is_some_and(|e| {
+                    !matches!(e.encap_type, UDP_ENCAP_ESPINUDP | TCP_ENCAP_ESPINTCP)
+                }) {
+                    return Err(EINVAL);
+                }
                 if let Some(a) = &cfg.aead {
                     esp = Some(EspCrypto::new_aead(a).map_err(alg_errno)?);
                     ealgo =
@@ -246,20 +275,24 @@ impl XfrmState {
             }
             IPPROTO_AH => {
                 let a = cfg.auth.as_ref().ok_or(EINVAL)?;
+                // `ah_init_state`: "AH is not compatible with encapsulation".
+                if cfg.encap.is_some() {
+                    return Err(EINVAL);
+                }
                 ah = Some(AhCrypto::new(a).map_err(alg_errno)?);
                 aalgo = super::algo::by_name(super::algo::AlgKind::Auth, &a.name, None)
                     .map_or(0, |d| d.sadb_id);
             }
             IPPROTO_COMP => {
-                // IPComp: the SA is kept (key managers pair it with ESP),
-                // but NARF has no compressor; `xfrm_input` drops its
-                // packets and output never selects it (see the ledger).
+                ipcomp = Some(super::ipcomp::init_state(net_ns_id, &cfg, &sel)?);
                 if let Some(c) = &cfg.comp {
                     calgo = super::algo::by_name(super::algo::AlgKind::Comp, &c.name, None)
                         .ok_or(ENOSYS)?
                         .sadb_id;
                 }
             }
+            // The tunnel SAs IPComp makes (`ipcomp_tunnel_create`).
+            IPPROTO_IPIP | IPPROTO_IPV6 => super::ipcomp::tunnel_init_state(&cfg)?,
             _ => return Err(EPROTONOSUPPORT),
         }
         // `xfrm_init_replay`.
@@ -320,6 +353,9 @@ impl XfrmState {
             calgo,
             esp,
             ah,
+            ipcomp,
+            tunnel_users: AtomicU32::new(0),
+            _x6spi: cfg.x6spi,
             km: AtomicU8::new(KM_VALID),
             dying: AtomicBool::new(false),
             if_id: AtomicU32::new(cfg.if_id),
@@ -341,6 +377,7 @@ impl XfrmState {
                 next_keepalive: now + u64::from(cfg.nat_keepalive_interval),
                 new_mapping: 0,
             }),
+            xso: IrqSafeSpinLock::new(None),
         });
         Ok(x)
     }
@@ -392,6 +429,9 @@ impl XfrmState {
             calgo: 0,
             esp: None,
             ah: None,
+            ipcomp: None,
+            tunnel_users: AtomicU32::new(0),
+            _x6spi: None,
             km: AtomicU8::new(KM_ACQ),
             dying: AtomicBool::new(false),
             if_id: AtomicU32::new(if_id),
@@ -419,7 +459,18 @@ impl XfrmState {
                 next_keepalive: 0,
                 new_mapping: 0,
             }),
+            xso: IrqSafeSpinLock::new(None),
         })
+    }
+
+    /// The SA's device binding (`x->xso`), if offloaded.
+    pub fn offload(&self) -> Option<super::device::DevOffload> {
+        *self.xso.lock()
+    }
+
+    /// `x->xso.type == XFRM_DEV_OFFLOAD_PACKET`.
+    pub fn packet_offload(&self) -> bool {
+        self.offload().is_some_and(|o| o.is_packet())
     }
 
     pub fn dir(&self) -> u8 {
@@ -443,12 +494,36 @@ impl XfrmState {
     pub fn if_id(&self) -> u32 {
         self.if_id.load(Ordering::Relaxed)
     }
+    /// `x->km.state = orig->km.state` for a migrated copy.
+    pub(crate) fn set_km_state(&self, km: u8) {
+        self.km.store(km, Ordering::Release);
+    }
     /// `x->km.state = XFRM_STATE_DEAD`.
     pub fn kill(&self) {
         self.km.store(KM_DEAD, Ordering::Release);
     }
+    /// A key manager could not negotiate the SA this larval state stands
+    /// for (`SADB_ACQUIRE` with an errno): `XFRM_STATE_ACQ` becomes
+    /// `XFRM_STATE_ERROR` until the state times out.
+    pub(crate) fn acquire_failed(&self) {
+        let _ = self
+            .km
+            .compare_exchange(KM_ACQ, KM_ERROR, Ordering::AcqRel, Ordering::Acquire);
+    }
     pub fn esn(&self) -> bool {
         self.flags & XFRM_STATE_ESN != 0
+    }
+    /// `xfrm_state_kern`: a tunnel SA in use by IPComp SAs, which the
+    /// user cannot delete, flush or update.
+    pub fn kern(&self) -> bool {
+        self.tunnel_users.load(Ordering::Acquire) > 0
+    }
+    /// The SA left the SAD: drop its tunnel SA reference
+    /// (`xfrm_state_delete_tunnel`). Never under the SAD lock.
+    fn delete_tunnel(&self) {
+        if let Some(d) = &self.ipcomp {
+            d.delete_tunnel();
+        }
     }
     /// The inner (selector) family; the outer one when `AF_UNSPEC`.
     pub fn inner_family(&self) -> u16 {
@@ -485,6 +560,10 @@ impl XfrmState {
     /// a state past a hard byte / packet limit (it expires on the next
     /// tick), warn once past a soft one.
     pub fn check_expire(&self) -> Result<(), ()> {
+        // A packet-offload SA's counters are the device's.
+        if self.packet_offload() {
+            super::device::state_update_stats(self);
+        }
         let soft = {
             let mut d = self.dynm.lock();
             if d.curlft.use_time == 0 {
@@ -605,6 +684,12 @@ impl NetXfrm {
     }
 
     /// The SA with `serial`, if still in the SAD.
+    /// The first SA for which `f` holds (the IPsec offload fallback finds
+    /// an SA by its device binding).
+    pub(crate) fn state_find_by(&self, f: impl Fn(&XfrmState) -> bool) -> Option<Arc<XfrmState>> {
+        self.sad.lock().states.iter().find(|x| f(x)).cloned()
+    }
+
     pub fn state_by_serial(&self, serial: u64) -> Option<Arc<XfrmState>> {
         self.sad
             .lock()
@@ -774,11 +859,12 @@ impl NetXfrm {
             );
         }
         sad.states.push(x.clone());
-        let removed = acq.is_some_and(|a| Self::remove_locked(&mut sad, &a));
+        let removed = acq.filter(|a| Self::remove_locked(&mut sad, a));
         drop(sad);
         super::active_add(1);
-        if removed {
+        if let Some(a) = removed {
             super::active_sub(1);
+            super::device::state_release(&a);
         }
         arm_tick();
         Ok(())
@@ -792,6 +878,9 @@ impl NetXfrm {
         let Some(x1) = Self::locate_locked(&sad, x) else {
             return Err(ESRCH);
         };
+        if x1.kern() {
+            return Err(EEXIST);
+        }
         if x1.km_state() == KM_ACQ {
             if x.dir() != 0 && x1.dir() != x.dir() {
                 return Err(ESRCH);
@@ -799,6 +888,7 @@ impl NetXfrm {
             sad.states.push(x.clone());
             Self::remove_locked(&mut sad, &x1);
             drop(sad);
+            super::device::state_release(&x1);
             arm_tick();
             return Ok(x.clone());
         }
@@ -836,8 +926,20 @@ impl NetXfrm {
         if x1.dynm.lock().curlft.use_time != 0 {
             let _ = x1.check_expire();
         }
+        // The update's SA is dropped: it leaves its device.
+        x.kill();
+        super::device::state_release(x);
         arm_tick();
         Ok(x1)
+    }
+
+    /// `xfrm_state_insert`: add `x` with no duplicate check, ahead of
+    /// an SA with the same triple (a migrated SA, whose original the
+    /// caller deletes next).
+    pub(crate) fn state_insert(&self, x: &Arc<XfrmState>) {
+        self.sad.lock().states.insert(0, x.clone());
+        super::active_add(1);
+        arm_tick();
     }
 
     /// `__xfrm_state_delete`: unlink and mark dead. `false` when it was
@@ -846,17 +948,20 @@ impl NetXfrm {
         let removed = Self::remove_locked(&mut self.sad.lock(), x);
         if removed {
             super::active_sub(1);
+            super::device::state_release(x);
+            x.delete_tunnel();
         }
         removed
     }
 
-    /// `xfrm_state_flush`: every SA whose protocol matches `proto`.
+    /// `xfrm_state_flush`: every SA whose protocol matches `proto`, but
+    /// not the tunnel SAs IPComp SAs use (they go with the last of those).
     pub fn state_flush(&self, proto: u8) -> usize {
         let gone: Vec<Arc<XfrmState>> = {
             let mut sad = self.sad.lock();
             let (gone, keep): (Vec<_>, Vec<_>) = core::mem::take(&mut sad.states)
                 .into_iter()
-                .partition(|x| proto_match(x.proto, proto));
+                .partition(|x| !x.kern() && proto_match(x.proto, proto));
             sad.states = keep;
             gone
         };
@@ -864,7 +969,19 @@ impl NetXfrm {
             x.kill();
         }
         super::active_sub(gone.len());
+        for x in &gone {
+            super::device::state_release(x);
+            x.delete_tunnel();
+        }
         gone.len()
+    }
+
+    /// Whether the namespace has a tunnel SA of protocol `proto`
+    /// (`IPPROTO_IPIP` / `IPPROTO_IPV6`), so that its tunnel packets go
+    /// to the xfrm input path (the `xfrm4_tunnel` / `xfrm6_tunnel`
+    /// handlers Linux registers with the first such SA).
+    pub fn has_tunnel(&self, proto: u8) -> bool {
+        self.sad.lock().states.iter().any(|x| x.proto == proto)
     }
 
     /// A snapshot of the SAD (dumps, the tick).
@@ -940,10 +1057,21 @@ impl NetXfrm {
         let mut best: Option<Arc<XfrmState>> = None;
         let mut acquire_in_progress = false;
         let mut error = 0;
+        // A packet-offload policy takes only packet-offload SAs on its
+        // device; a software one never takes those.
+        let pol_xdo = pol.offload().filter(|o| o.is_packet());
+        let offload_ok = |x: &XfrmState| match (&pol_xdo, x.offload()) {
+            (Some(p), Some(o)) => o.is_packet() && o.ifindex == p.ifindex,
+            (Some(_), None) => false,
+            (None, o) => !o.is_some_and(|o| o.is_packet()),
+        };
         {
             let sad = self.sad.lock();
             for wildcard in [false, true] {
                 for x in &sad.states {
+                    if !offload_ok(x) {
+                        continue;
+                    }
                     let addr_ok = if wildcard {
                         addr_equal(&x.daddr, daddr, encap_family)
                     } else {
@@ -1043,9 +1171,17 @@ impl NetXfrm {
             XFRM_SA_DIR_OUT,
             acq_expires,
         );
+        if let Some(xdo) = &pol_xdo {
+            if let Err(e) = super::device::state_add_acquire(&x, xdo) {
+                x.kill();
+                return Found::None(e);
+            }
+        }
         let delivered = super::netlink::send_acquire(self.net_ns_id, &x, tmpl, pol);
         if !super::km_delivered(delivered) {
             self.inc(super::Mib::AcquireError);
+            super::device::state_release(&x);
+            x.kill();
             return Found::None(ESRCH);
         }
         self.sad.lock().states.push(x);
@@ -1168,6 +1304,7 @@ pub fn tick() {
 pub fn tick_at(now: u64) {
     for n in super::all_nets() {
         for x in n.states() {
+            super::device::state_update_stats(&x);
             match state_timer(&x, now) {
                 Verdict::Keep => {}
                 Verdict::Soft => {

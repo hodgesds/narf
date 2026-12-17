@@ -208,7 +208,10 @@ fn xfrm_result(r: Result<(), u32>) -> SocketOpResult {
         Err(EOPNOTSUPP) => SocketOpResult::Err(SockError::NotSupported),
         Err(ENOPROTOOPT) => SocketOpResult::Err(SockError::NoProtoOpt),
         Err(EPERM) => SocketOpResult::Err(SockError::PermDenied),
-        Err(EINVAL) | Err(_) => SocketOpResult::Err(SockError::InvalidArg),
+        Err(EINVAL) => SocketOpResult::Err(SockError::InvalidArg),
+        // PF_KEY's compile_policy: -ELOOP past six templates, -ENOBUFS
+        // when no reqid is left.
+        Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
     }
 }
 

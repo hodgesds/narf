@@ -15,6 +15,11 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/tls/tls_sw.c
 //   Original authors: Mellanox Technologies, Dave Watson, Lance Chao, Fridolin Pokorny, Nikos Mavrogiannopoulos, Covalent IO
 //   tls_sw_sendmsg / tls_sw_recvmsg / tls_sw_splice_read / tls_sk_poll semantics, tls_process_cmsg, tls_rx_rec_wait, tls_check_pending_rekey.
+// - net/tls/tls_device.c (GPL-2.0 OR Linux-OpenIB)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/tls/tls_device.c
+//   Original authors: Mellanox Technologies
+//   Which sockets try device offload first (do_tls_setsockopt_conf),
+//   tls_device_sendmsg / tls_decrypt_device placement, cleanup at close.
 // - net/ipv4/tcp_ulp.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/tcp_ulp.c
 //   Original authors: Mellanox Technologies, Dave Watson
@@ -22,7 +27,8 @@
 // The net/tls files above are dual-licensed; this file takes their GPL-2.0
 // option. Related Linux source (v7.3-rc4): net/ipv4/tcp.c (TCP_ULP
 // getsockopt), Documentation/networking/tls.rst.
-// Modified for NARF (Rust rewrite). 2026-12-15.
+// Modified for NARF (Rust rewrite). 2026-12-15; device offload, async
+// crypto and TLS_INFO 2026-12-16.
 // Linux kernel credits: see LICENSES.md.
 
 //! Kernel TLS on a TCP socket: the `tls` upper-layer protocol.
@@ -71,9 +77,41 @@ use narf_lib::errno;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::ktls::{
     self as k,
+    async_crypto::{self, RxBatch, TxQueue},
+    device::{self as kdev, TlsDevCtx},
+    info::{TlsInfo, TLS_CONF_BASE, TLS_CONF_HW, TLS_CONF_SW},
     stats::{self, Stat},
     RecordCipher, Zeroizing,
 };
+
+/// TLS contexts of kernel-TCP sockets by connection, for `sock_diag`.
+static BY_TCB: IrqSafeSpinLock<BTreeMap<u32, alloc::sync::Weak<Ktls>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// `tcp_diag_put_ulp` for connection `tcb`: the `INET_DIAG_ULP_INFO`
+/// attribute (`"tls"` + `tls_get_info`) when it runs the TLS ULP.
+pub(crate) fn diag_ulp_info(tcb: u32) -> Option<Vec<u8>> {
+    let ctx = BY_TCB
+        .lock()
+        .get(&tcb)
+        .and_then(alloc::sync::Weak::upgrade)?;
+    Some(narf_net::ktls::info::ulp_info_attr(&ctx.info()))
+}
+
+/// The completion callback of an asynchronous AEAD request
+/// (`tls_encrypt_done` / `tls_decrypt_done`): wake the socket's pollers,
+/// whose next poll or socket call transmits the records that became ready
+/// (NARF's stand-in for `tx_work`).
+struct NotifyWake(u64);
+
+impl alloc::task::Wake for NotifyWake {
+    fn wake(self: Arc<Self>) {
+        narf_net::readiness::notify(self.0);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        narf_net::readiness::notify(self.0);
+    }
+}
 
 /// The control messages (`(level, type, data)`) and `msg_flags` bits a
 /// TLS `recvmsg` adds.
@@ -162,6 +200,8 @@ enum RxStop {
 
 struct TxState {
     cipher: Option<RecordCipher>,
+    /// Records an asynchronous AEAD is encrypting (`tx_list`).
+    queue: Option<TxQueue>,
     /// Plaintext of the open (`MSG_MORE`) record.
     open: Zeroizing<Vec<u8>>,
     /// Sealed bytes TCP has not taken.
@@ -173,6 +213,11 @@ struct TxState {
 struct RxState {
     cipher: Option<RecordCipher>,
     raw: Vec<u8>,
+    /// With device RX offload: the TCP sequence number of `raw[0]`.
+    dev_seq: u32,
+    /// The `RxStop::Decrypt` failure was counted when its asynchronous
+    /// request completed (`tls_decrypt_done`).
+    decrypt_counted: bool,
     list: VecDeque<RxRec>,
     stop: RxStop,
     eof: bool,
@@ -199,6 +244,13 @@ pub(crate) struct Ktls {
     zc_ro: AtomicBool,
     /// `sk->sk_err` as TLS latches it.
     sk_err: AtomicI32,
+    /// `tx_conf` / `rx_conf` (`TLS_CONF_*`).
+    tx_conf: AtomicU16,
+    rx_conf: AtomicU16,
+    /// The device offload context, once a direction is offloaded.
+    dev: IrqSafeSpinLock<Option<Arc<TlsDevCtx>>>,
+    /// Readiness key for asynchronous completions (the TCP connection).
+    wake_key: u64,
     tx: IrqSafeSpinLock<TxState>,
     rx: IrqSafeSpinLock<RxState>,
     /// `recvmsg` control-buffer room, per task, for the call in flight.
@@ -209,7 +261,7 @@ pub(crate) struct Ktls {
 }
 
 impl Ktls {
-    fn new(ns: u64) -> Self {
+    fn new(ns: u64, wake_key: u64) -> Self {
         Self {
             ns,
             version: AtomicU16::new(0),
@@ -217,8 +269,13 @@ impl Ktls {
             rx_on: AtomicBool::new(false),
             zc_ro: AtomicBool::new(false),
             sk_err: AtomicI32::new(0),
+            tx_conf: AtomicU16::new(TLS_CONF_BASE),
+            rx_conf: AtomicU16::new(TLS_CONF_BASE),
+            dev: IrqSafeSpinLock::new(None),
+            wake_key,
             tx: IrqSafeSpinLock::new(TxState {
                 cipher: None,
+                queue: None,
                 open: Zeroizing::new(Vec::new()),
                 pending: VecDeque::new(),
                 max_payload: k::TLS_MAX_PAYLOAD_SIZE,
@@ -226,6 +283,8 @@ impl Ktls {
             rx: IrqSafeSpinLock::new(RxState {
                 cipher: None,
                 raw: Vec::new(),
+                dev_seq: 0,
+                decrypt_counted: false,
                 list: VecDeque::new(),
                 stop: RxStop::More,
                 eof: false,
@@ -245,17 +304,56 @@ impl Ktls {
     fn tls13(&self) -> bool {
         self.version.load(Ordering::Acquire) == k::TLS_1_3_VERSION
     }
+
+    fn tx_hw(&self) -> bool {
+        self.tx_conf.load(Ordering::Acquire) == TLS_CONF_HW
+    }
+
+    fn rx_hw(&self) -> bool {
+        self.rx_conf.load(Ordering::Acquire) == TLS_CONF_HW
+    }
+
+    fn waker(&self) -> core::task::Waker {
+        core::task::Waker::from(Arc::new(NotifyWake(self.wake_key)))
+    }
+
+    /// `tls_get_info`'s view of this context.
+    fn info(&self) -> TlsInfo {
+        let (version, cipher) = {
+            let tx = self.tx.lock();
+            let rx = self.rx.lock();
+            tx.cipher
+                .as_ref()
+                .or(rx.cipher.as_ref())
+                .map_or((0, 0), |c| c.id())
+        };
+        TlsInfo {
+            version,
+            cipher,
+            tx_conf: self.tx_conf.load(Ordering::Acquire),
+            rx_conf: self.rx_conf.load(Ordering::Acquire),
+            zerocopy_sendfile: self.zc_ro.load(Ordering::Acquire),
+            rx_no_pad: self.rx.lock().no_pad,
+            tx_max_payload_len: self.tx.lock().max_payload as u16,
+        }
+    }
 }
 
 impl Drop for Ktls {
     fn drop(&mut self) {
         // `tls_sk_proto_close` → `tls_sk_proto_cleanup`: the gauges drop
-        // and the keys are scrubbed (Zeroizing / RecordCipher drop).
-        if self.tx_on.load(Ordering::Acquire) {
+        // and the keys are scrubbed (Zeroizing / RecordCipher drop). A
+        // device-offloaded direction's gauge drops with its driver
+        // context (`TlsDevCtx::cleanup_*`, run at release).
+        if self.tx_conf.load(Ordering::Acquire) == TLS_CONF_SW {
             stats::dec(self.ns, Stat::CurrTxSw);
         }
-        if self.rx_on.load(Ordering::Acquire) {
+        if self.rx_conf.load(Ordering::Acquire) == TLS_CONF_SW {
             stats::dec(self.ns, Stat::CurrRxSw);
+        }
+        if let Some(dev) = self.dev.lock().take() {
+            dev.cleanup_tx();
+            dev.cleanup_rx();
         }
     }
 }
@@ -285,9 +383,10 @@ impl SocketFile {
     }
 
     /// The kernel-TCP connection id for the syscall fast paths that read and
-    /// write TCP directly, `None` once the TLS ULP owns the data path.
+    /// write TCP directly, `None` once a ULP (TLS, `socket/ulp.rs`) owns the
+    /// data path.
     pub(crate) fn kernel_tcb_stream_id(&self) -> Option<u32> {
-        if self.ktls.on.load(Ordering::Acquire) {
+        if self.ktls.on.load(Ordering::Acquire) || self.ulp_owns_stream() {
             None
         } else {
             self.kernel_tcb_id()
@@ -365,7 +464,12 @@ impl SocketFile {
         if slot.is_some() {
             return Err(err(errno::EEXIST));
         }
-        *slot = Some(Arc::new(Ktls::new(self.net_ns_id())));
+        let tcb = self.kernel_tcb_id();
+        let ctx = Arc::new(Ktls::new(self.net_ns_id(), tcb.map_or(0, u64::from)));
+        if let Some(id) = tcb {
+            BY_TCB.lock().insert(id, Arc::downgrade(&ctx));
+        }
+        *slot = Some(ctx);
         self.ktls.on.store(true, Ordering::Release);
         Ok(())
     }
@@ -420,8 +524,49 @@ impl SocketFile {
         }
     }
 
-    /// `do_tls_setsockopt_conf` with `tls_set_sw_offload`.
+    /// Whether a BPF psock is attached to this socket (`sk_psock(sk)`): some
+    /// sockmap or sockhash holds it (`socket/sockmap.rs`). In Linux v7.3 TLS
+    /// and sockmap are mutually exclusive: `do_tls_setsockopt_conf` and
+    /// `tls_sw_recvmsg` refuse a socket with a psock with `EINVAL`, and
+    /// `sk_psock_init` refuses a socket with a ULP
+    /// (`SocketFile::psock_for_map`).
+    fn ktls_psock_attached(&self) -> bool {
+        self.psock().is_some()
+    }
+
+    /// `tls_set_device_offload` / `tls_set_device_offload_rx` for a
+    /// kernel-TCP socket. `Err` when the direction stays in software.
+    fn ktls_try_device(
+        &self,
+        ctx: &Ktls,
+        value: &[u8],
+        tx_dir: bool,
+    ) -> Result<Arc<TlsDevCtx>, i32> {
+        let tcb = self.kernel_tcb_id().ok_or(errno::EOPNOTSUPP as i32)?;
+        let info = narf_net::tcp_stack::tls_sock_info(tcb).ok_or(errno::EINVAL as i32)?;
+        // `get_netdev_for_sock`: no route, no device.
+        let netdev = info.egress.as_ref().ok_or(errno::EINVAL as i32)?;
+        let dev = ctx
+            .dev
+            .lock()
+            .get_or_insert_with(|| TlsDevCtx::new(ctx.ns, info.flow))
+            .clone();
+        if tx_dir {
+            dev.set_tx_offload(netdev, value, info.write_seq)?;
+            // `sk_validate_xmit_skb` + `icsk_clean_acked`.
+            narf_net::tcp_stack::set_tls_tx(tcb, Some(dev.clone()));
+        } else {
+            dev.set_rx_offload(netdev, value, info.copied_seq)?;
+        }
+        Ok(dev)
+    }
+
+    /// `do_tls_setsockopt_conf`: device offload first (TLS 1.2 AES-GCM on a
+    /// device with `tls-hw-{tx,rx}-offload`), else `tls_set_sw_offload`.
     fn ktls_set_conf(&self, ctx: &Ktls, value: &[u8], tx_dir: bool) -> Result<(), SockError> {
+        if self.ktls_psock_attached() {
+            return Err(SockError::InvalidArg);
+        }
         let (rekey_ok, rekey_err) = if tx_dir {
             (Stat::TxRekeyOk, Stat::TxRekeyError)
         } else {
@@ -460,7 +605,18 @@ impl SocketFile {
             }
         };
         let version = cipher.prot().version;
+        // A rekey (TLS 1.3 only) never reaches a device.
+        let hw = !update && self.ktls_try_device(ctx, value, tx_dir).is_ok();
         if tx_dir {
+            // A rekeyed asynchronous direction finishes the old key's
+            // records first (`tls_sw_release_resources_tx` of the old one).
+            if let Some(mut q) = tx.queue.take() {
+                if let Ok(recs) = q.wait() {
+                    for r in recs {
+                        tx.pending.extend(r);
+                    }
+                }
+            }
             tx.cipher = Some(cipher);
         } else {
             rx.cipher = Some(cipher);
@@ -469,16 +625,32 @@ impl SocketFile {
             rx.ku_blocked = false;
         }
         ctx.version.store(version, Ordering::Release);
+        if !tx_dir && hw {
+            // `copied_seq` when the device took over: `raw` is empty, no
+            // TLS receive has run yet.
+            rx.dev_seq = self
+                .kernel_tcb_id()
+                .and_then(narf_net::tcp_stack::tls_sock_info)
+                .map_or(0, |i| i.copied_seq.wrapping_sub(rx.raw.len() as u32));
+        }
+        let conf = if hw { TLS_CONF_HW } else { TLS_CONF_SW };
         if update {
             stats::inc(ctx.ns, rekey_ok);
         } else if tx_dir {
+            // `TlsTxDevice` / `TlsCurrTxDevice` counted by the offload.
+            ctx.tx_conf.store(conf, Ordering::Release);
             ctx.tx_on.store(true, Ordering::Release);
-            stats::inc(ctx.ns, Stat::TxSw);
-            stats::inc(ctx.ns, Stat::CurrTxSw);
+            if !hw {
+                stats::inc(ctx.ns, Stat::TxSw);
+                stats::inc(ctx.ns, Stat::CurrTxSw);
+            }
         } else {
+            ctx.rx_conf.store(conf, Ordering::Release);
             ctx.rx_on.store(true, Ordering::Release);
-            stats::inc(ctx.ns, Stat::RxSw);
-            stats::inc(ctx.ns, Stat::CurrRxSw);
+            if !hw {
+                stats::inc(ctx.ns, Stat::RxSw);
+                stats::inc(ctx.ns, Stat::CurrRxSw);
+            }
         }
         Ok(())
     }
@@ -612,10 +784,28 @@ impl SocketFile {
     /// Push sealed bytes TCP has not taken. `Ok(true)` when none remain.
     fn ktls_flush(&self, ctx: &Ktls) -> Result<bool, SockError> {
         let mut tx = ctx.tx.lock();
-        self.ktls_flush_locked(&mut tx)
+        let r = self.ktls_flush_locked(&mut tx);
+        // A failed asynchronous encryption (`tls_err_abort`).
+        if let Some(e) = tx.queue.as_ref().map(|q| q.error()).filter(|&e| e != 0) {
+            ctx.sk_err.store(e, Ordering::Release);
+        }
+        r
     }
 
     fn ktls_flush_locked(&self, tx: &mut TxState) -> Result<bool, SockError> {
+        // `tls_tx_records`: asynchronously encrypted records whose turn
+        // came. A failed completion was latched on the socket by
+        // `ktls_push_open`'s caller path (`tls_err_abort`).
+        if let Some(q) = tx.queue.as_mut() {
+            match q.ready() {
+                Ok(recs) => {
+                    for r in recs {
+                        tx.pending.extend(r);
+                    }
+                }
+                Err(e) => return Err(err(e.into())),
+            }
+        }
         while !tx.pending.is_empty() {
             let (head, _) = tx.pending.as_slices();
             match self.do_send(head, MSG_NOSIGNAL, None) {
@@ -637,14 +827,43 @@ impl SocketFile {
             return Ok(());
         };
         let lost = tx.open.len();
-        let sealed = cipher.seal(content_type, &tx.open);
+        let dev = if ctx.tx_hw() {
+            ctx.dev.lock().clone()
+        } else {
+            None
+        };
+        let sealed = if let Some(dev) = dev {
+            // `tls_device_sendmsg`: a plaintext record on the offload list;
+            // the device (or the fallback) encrypts it on its way out.
+            kdev::tx_push(&dev, cipher, content_type, &tx.open)
+                .map(|(rec, wrapped)| (rec.to_vec(), wrapped))
+        } else if cipher.async_capable() {
+            // `tls_do_encryption` on an asynchronous AEAD: queued in order,
+            // sent as completions arrive (`tls_encrypt_done`).
+            let waker = ctx.waker();
+            let q = tx.queue.get_or_insert_with(|| TxQueue::new(waker));
+            q.submit(cipher, content_type, &tx.open)
+                .map(|wrapped| (Vec::new(), wrapped))
+        } else {
+            cipher
+                .seal(content_type, &tx.open)
+                .map(|s| (s.wire, s.seq_wrapped))
+        };
         tx.open.fill(0);
         tx.open.clear();
         match sealed {
-            Ok(s) if !s.seq_wrapped => {
-                tx.pending.extend(s.wire);
+            Ok((wire, false)) => {
+                tx.pending.extend(wire);
                 let _ = self.ktls_flush_locked(tx);
+                // `tls_encrypt_done` → `tls_err_abort`.
+                if let Some(e) = tx.queue.as_ref().map(|q| q.error()).filter(|&e| e != 0) {
+                    ctx.sk_err.store(e, Ordering::Release);
+                }
                 Ok(())
+            }
+            Err(e) if tx.queue.as_ref().is_some_and(|q| q.error() == e) => {
+                ctx.sk_err.store(e, Ordering::Release);
+                Err(lost)
             }
             _ => {
                 ctx.sk_err.store(errno::EBADMSG as i32, Ordering::Release);
@@ -757,10 +976,24 @@ impl SocketFile {
     /// Cut and decrypt every whole record in `raw` into `list`, stopping at
     /// a parser or decrypt failure or after a KeyUpdate.
     fn ktls_prefetch(ctx: &Ktls, rx: &mut RxState) {
+        let dev = if ctx.rx_hw() {
+            ctx.dev.lock().clone()
+        } else {
+            None
+        };
         while rx.stop == RxStop::More && !rx.ku_blocked {
             let Some(cipher) = rx.cipher.as_mut() else {
                 return;
             };
+            if dev.is_none() && async_crypto::rx_async_capable(cipher) {
+                // `tls_sw_recvmsg` with `async_capable`: submit the data
+                // records at hand together, then wait for all of them
+                // (`tls_decrypt_async_wait`).
+                if !Self::ktls_prefetch_async(ctx, rx) {
+                    return;
+                }
+                continue;
+            }
             let prot = cipher.prot();
             let n = match k::parse_header(&prot, &rx.raw) {
                 Ok(Some(n)) if rx.raw.len() >= n => n,
@@ -775,7 +1008,20 @@ impl SocketFile {
                     return;
                 }
             };
-            let opened = match cipher.open(&rx.raw[..n]) {
+            let opened = match &dev {
+                // `tls_rx_one_record` → `tls_decrypt_device`: the device
+                // may have decrypted the record (or part of it). `raw` is
+                // all the socket holds: TCP was read dry into it.
+                Some(dev) => {
+                    let seq = rx.dev_seq;
+                    let inq = rx.raw.len() as u32;
+                    dev.rx_resync_new_rec(n as u32, seq, cipher.rec_seq(), inq);
+                    let mut rec = Zeroizing::new(rx.raw[..n].to_vec());
+                    kdev::rx_record(dev, cipher, seq, &mut rec, inq).map(|(o, _)| o)
+                }
+                None => cipher.open(&rx.raw[..n]),
+            };
+            let opened = match opened {
                 Ok(o) => o,
                 Err(_) => {
                     rx.stop = RxStop::Decrypt;
@@ -784,30 +1030,100 @@ impl SocketFile {
             };
             rx.raw[..n].fill(0);
             rx.raw.drain(..n);
-            if prot.tls13() && rx.no_pad {
-                // The optimistic no-padding decrypt had to be redone.
-                if opened.content_type != k::TLS_RECORD_TYPE_DATA || opened.padded {
-                    if opened.padded {
-                        stats::inc(ctx.ns, Stat::RxNoPadViolation);
-                    }
-                    stats::inc(ctx.ns, Stat::DecryptRetry);
+            rx.dev_seq = rx.dev_seq.wrapping_add(n as u32);
+            Self::ktls_list_record(ctx, rx, prot, opened);
+        }
+    }
+
+    /// Queue one decrypted record for readers.
+    fn ktls_list_record(ctx: &Ktls, rx: &mut RxState, prot: k::Prot, opened: k::Opened) {
+        if prot.tls13() && rx.no_pad {
+            // The optimistic no-padding decrypt had to be redone.
+            if opened.content_type != k::TLS_RECORD_TYPE_DATA || opened.padded {
+                if opened.padded {
+                    stats::inc(ctx.ns, Stat::RxNoPadViolation);
                 }
-            }
-            let key_update = opened.content_type == k::TLS_RECORD_TYPE_HANDSHAKE
-                && opened.data.first() == Some(&k::TLS_HANDSHAKE_KEYUPDATE);
-            rx.list.push_back(RxRec {
-                content_type: opened.content_type,
-                data: Zeroizing::new(opened.data),
-                off: 0,
-                listed: false,
-                key_update,
-                seen: false,
-            });
-            rx.records += 1;
-            if key_update {
-                rx.ku_blocked = true;
+                stats::inc(ctx.ns, Stat::DecryptRetry);
             }
         }
+        let key_update = opened.content_type == k::TLS_RECORD_TYPE_HANDSHAKE
+            && opened.data.first() == Some(&k::TLS_HANDSHAKE_KEYUPDATE);
+        rx.list.push_back(RxRec {
+            content_type: opened.content_type,
+            data: Zeroizing::new(opened.data),
+            off: 0,
+            listed: false,
+            key_update,
+            seen: false,
+        });
+        rx.records += 1;
+        if key_update {
+            rx.ku_blocked = true;
+        }
+    }
+
+    /// The asynchronous batch of [`Self::ktls_prefetch`] (TLS 1.2 only):
+    /// every whole data record at the head of `raw` goes to the engine; a
+    /// control record decrypts alone. Returns whether records were taken.
+    fn ktls_prefetch_async(ctx: &Ktls, rx: &mut RxState) -> bool {
+        const BATCH: usize = 16;
+        let Some(cipher) = rx.cipher.as_mut() else {
+            return false;
+        };
+        let prot = cipher.prot();
+        let mut lens = Vec::new();
+        let mut at = 0;
+        let mut batch = RxBatch::new(ctx.waker());
+        while lens.len() < BATCH {
+            let n = match k::parse_header(&prot, &rx.raw[at..]) {
+                Ok(Some(n)) if rx.raw.len() - at >= n => n,
+                Ok(_) => break,
+                Err(e) => {
+                    if lens.is_empty() {
+                        ctx.sk_err.store(e, Ordering::Release);
+                        rx.stop = RxStop::Strp {
+                            errno: e,
+                            reported: false,
+                        };
+                    }
+                    break;
+                }
+            };
+            // `darg.async` only for data records; anything else waits
+            // for its predecessors and goes alone.
+            if rx.raw[at] != k::TLS_RECORD_TYPE_DATA && !lens.is_empty() {
+                break;
+            }
+            if batch.submit(cipher, &rx.raw[at..at + n]).is_err() {
+                break;
+            }
+            lens.push(n);
+            at += n;
+            if rx.raw[at - n] != k::TLS_RECORD_TYPE_DATA {
+                break;
+            }
+        }
+        if lens.is_empty() {
+            return false;
+        }
+        let results = batch.wait(ctx.ns);
+        for (n, r) in lens.into_iter().zip(results) {
+            match r {
+                Ok(opened) => {
+                    rx.raw[..n].fill(0);
+                    rx.raw.drain(..n);
+                    Self::ktls_list_record(ctx, rx, prot, opened);
+                }
+                Err(e) => {
+                    // Counted by the completion; the socket is dead
+                    // (`tls_err_abort`), later records stay unread.
+                    rx.decrypt_counted = e == errno::EBADMSG as i32;
+                    rx.stop = RxStop::Decrypt;
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// `sock_rcvlowat`.
@@ -846,6 +1162,10 @@ impl SocketFile {
         let task = crate::handlers::current_task_id();
         let room = ctx.recv_room.lock().remove(&task);
         ctx.recv_meta.lock().remove(&task);
+        // `tls_sw_recvmsg`: no TLS reads through a psock.
+        if self.ktls_psock_attached() {
+            return Err(SockError::InvalidArg);
+        }
         let peek = flags & MSG_PEEK != 0;
         let nonblock = flags & MSG_DONTWAIT_ != 0 || self.is_nonblock();
         let len = buf.len();
@@ -938,7 +1258,9 @@ impl SocketFile {
                 }
                 match rx.stop {
                     RxStop::Decrypt => {
-                        stats::inc(ctx.ns, Stat::DecryptError);
+                        if !core::mem::take(&mut rx.decrypt_counted) {
+                            stats::inc(ctx.ns, Stat::DecryptError);
+                        }
                         ctx.sk_err.store(errno::EBADMSG as i32, Ordering::Release);
                         failure = Some(err(errno::EBADMSG));
                         break;
@@ -1123,7 +1445,9 @@ impl SocketFile {
             }
             match rx.stop {
                 RxStop::Decrypt => {
-                    stats::inc(ctx.ns, Stat::DecryptError);
+                    if !core::mem::take(&mut rx.decrypt_counted) {
+                        stats::inc(ctx.ns, Stat::DecryptError);
+                    }
                     ctx.sk_err.store(errno::EBADMSG as i32, Ordering::Release);
                     return Err(err(errno::EBADMSG));
                 }
@@ -1224,7 +1548,10 @@ impl SocketFile {
     ) -> Option<u32> {
         use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
         let ctx = self.ktls()?;
-        if !ctx.rx_on.load(Ordering::Acquire) && ctx.tx.lock().pending.is_empty() {
+        if !ctx.rx_on.load(Ordering::Acquire) && {
+            let tx = ctx.tx.lock();
+            tx.pending.is_empty() && tx.queue.as_ref().is_none_or(|q| q.is_empty())
+        } {
             return None;
         }
         enum Cells {
@@ -1275,8 +1602,35 @@ impl SocketFile {
             return;
         }
         let ctx = self.ktls.ctx.lock().take();
+        if let Some(id) = self.kernel_tcb_id() {
+            BY_TCB.lock().remove(&id);
+        }
         if let Some(ctx) = ctx {
+            {
+                // `tls_sw_release_resources_tx`: wait for the encryptions
+                // in flight (`tls_encrypt_async_wait`) and send them.
+                let mut tx = ctx.tx.lock();
+                if let Some(q) = tx.queue.as_mut() {
+                    if let Ok(recs) = q.wait() {
+                        for r in recs {
+                            tx.pending.extend(r);
+                        }
+                    }
+                }
+            }
             let _ = self.ktls_flush(&ctx);
+            // `tls_device_sk_destruct` / `tls_device_offload_cleanup_rx`:
+            // the device contexts go with the socket. The TCP hook stays
+            // until then: a retransmission of an offloaded record still
+            // needs the record list, so it is removed only once the
+            // records are no longer reachable from the socket.
+            if let Some(dev) = ctx.dev.lock().take() {
+                if let Some(tcb) = self.kernel_tcb_id() {
+                    narf_net::tcp_stack::set_tls_tx(tcb, None);
+                }
+                dev.cleanup_tx();
+                dev.cleanup_rx();
+            }
         }
     }
 }

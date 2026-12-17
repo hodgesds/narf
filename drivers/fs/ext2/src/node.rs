@@ -767,12 +767,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // (`__ext4_block_zero_page_range` decrypts the folio first).
         if let Some(key) = self.contents_key().await? {
             let logical = from / bs;
-            let mut ct = alloc::vec![0u8; bs as usize];
-            self.volume.read_byte_range(phys * bs, &mut ct).await?;
-            let mut pt = key.crypt_block(false, logical, ct).await?;
+            let mut pt = self.volume.read_crypt_block(&key, logical, phys).await?;
             pt[(from % bs) as usize..(from % bs + (to - from)) as usize].fill(0);
-            let ct = key.crypt_block(true, logical, pt).await?;
-            return self.volume.write_data_range(phys * bs, &ct).await;
+            return self.volume.write_crypt_block(&key, logical, phys, pt).await;
         }
         let zeros = alloc::vec![0u8; (to - from) as usize];
         self.volume
@@ -1029,7 +1026,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 // a page), encrypted under its logical number.
                 let logical =
                     ((folio.page() + index as u64) * PAGE_SIZE as u64 + in_page as u64) / bs;
-                bytes = key.crypt_block(true, logical, bytes).await?;
+                self.volume
+                    .write_crypt_block(key, logical, byte_off / bs, bytes)
+                    .await?;
+                continue;
             }
             self.volume.write_data_range(byte_off, &bytes).await?;
         }
@@ -1815,6 +1815,11 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         Ok(None)
     }
 
+    /// For a directory's [`DirOps::check_open_child`] to find its own node.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
         if self.state.lock().stat.mode.file_type != FileType::Dir {
             return None;
@@ -1826,6 +1831,19 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
 impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     fn ino(&self) -> u64 {
         self.state.lock().inode_no as u64
+    }
+
+    /// `fscrypt_file_open` against this directory (`ext4_file_open`): only
+    /// an encrypted directory checks, and only a file of this volume.
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>> {
+        if self.known_unencrypted() {
+            return None;
+        }
+        let child = child.as_any()?.downcast_ref::<Ext2Node<B>>()?;
+        if !Arc::ptr_eq(&child.volume, &self.volume) {
+            return None;
+        }
+        Some(Box::pin(self.file_open_check(child)))
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
@@ -1935,7 +1953,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let (_, found_ino, _) = self.find_entry(name).await?;
-            Ok(self.volume.iget(found_ino).await? as Arc<dyn FileOps>)
+            let node = self.volume.iget(found_ino).await?;
+            self.check_lookup_child(&node).await?;
+            Ok(node as Arc<dyn FileOps>)
         })
     }
 
@@ -1955,6 +1975,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             if !node.load_inode().await?.is_dir() && found_type != ftype::DIR {
                 return Err(FsError::NotFound);
             }
+            self.check_lookup_child(&node).await?;
             Ok(node as Arc<dyn DirOps>)
         })
     }

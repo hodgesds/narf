@@ -60,6 +60,9 @@ pub mod ctx {
     pub const IV_INO_LBLK_32_KEY: u8 = 6;
     /// IV_INO_LBLK_32 inode-number hash key; info empty.
     pub const INODE_HASH_KEY: u8 = 7;
+    /// Key identifier of a hardware-wrapped master key, from its software
+    /// secret; info empty.
+    pub const KEY_IDENTIFIER_FOR_HW_WRAPPED_KEY: u8 = 8;
 }
 
 /// Map a crypto-API failure to the errno a filesystem caller sees.
@@ -131,6 +134,14 @@ impl Hkdf {
 pub fn key_identifier(hkdf: &Hkdf) -> Result<[u8; 16], FsError> {
     let mut id = [0u8; 16];
     hkdf.expand(ctx::KEY_IDENTIFIER, &[], &mut id)?;
+    Ok(id)
+}
+
+/// The key identifier of a hardware-wrapped key, from the HKDF its
+/// software secret keys.
+pub fn key_identifier_for_hw_wrapped(hkdf: &Hkdf) -> Result<[u8; 16], FsError> {
+    let mut id = [0u8; 16];
+    hkdf.expand(ctx::KEY_IDENTIFIER_FOR_HW_WRAPPED_KEY, &[], &mut id)?;
     Ok(id)
 }
 

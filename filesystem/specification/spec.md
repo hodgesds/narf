@@ -245,7 +245,10 @@ Block nodes implement `BLKROGET` using their effective read-only state, in
 addition to the existing size and sector-geometry queries used by cryptsetup.
 `BLKBSZGET` writes a four-byte C `int`, matching Linux's historical payload
 ABI even though its command number encodes an eight-byte `size_t`; bytes
-after that result remain untouched.
+after that result remain untouched. `BLKCRYPTOIMPORTKEY`,
+`BLKCRYPTOGENERATEKEY` and `BLKCRYPTOPREPAREKEY` go to
+`narf_block::blk_crypto::ioctl` with the device's crypto profile (a
+partition's is its disk's; `EOPNOTSUPP` without one).
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
@@ -686,6 +689,17 @@ pub fn resolve_async_dentry(
 // Symlink expansion is bounded to one page and returns
 // FsError::OutOfMemory when that scratch page cannot be reserved.
 
+pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+
+pub fn resolve_async_dentry_parent(
+    root: Arc<Dentry>,
+    path: &str,
+) -> FsFuture<'_, OpenTarget>;
+// resolve_async_dentry plus the directory the walk found the file in
+// (Linux dget_parent of the opened dentry: through a symlink, the
+// directory its target names; for a hard link, the one opened through).
+pub fn resolve_async_parent(root: Arc<dyn DirOps>, path: &str) -> FsFuture<'_, OpenTarget>;
+
 pub fn resolve_directory_dentry_async(
     root: Arc<Dentry>,
     path: &str,
@@ -729,6 +743,13 @@ pub trait DirOps {
     fn lookup_dir_async(&self, name: &str) -> FsFuture<'_, Arc<dyn DirOps>>;  // default: try_lookup_dir
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;                 // infallible convenience
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>>;              // infallible convenience
+
+    // Linux `fscrypt_file_open`: the check opening `child`, a file the walk
+    // found here, makes against this directory. The open path (openat
+    // without O_PATH, exec, an ELF interpreter) runs it for an existing
+    // file before O_TRUNC truncates; an error fails the open. None
+    // (default, and any unencrypted directory) = no check.
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>>;
 }
 
 impl FsError {
@@ -761,6 +782,13 @@ pub fn rename_dentry_same_dir(
     old_name: &str,
     new_name: &str,
 ) -> Option<Arc<Dentry>>; // in-place d_move; None when nothing was cached
+
+pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
+// d_prune_aliases + shrink_dcache_parent for the inodes whose FileOps/DirOps
+// data addresses are `targets`: unhashes every cached dentry naming one and
+// every cached child of one, then awaits one RCU grace period (only when any
+// went) so retired bucket snapshots drop their references. fscrypt key
+// removal (`FscryptInode::lock_files`) uses it.
 ```
 
 - Resolution is **always scoped to `root`**. There is no path escape.
@@ -3545,7 +3573,11 @@ sizes the on-demand read-ahead of files on the disk: a description's
 `posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
 act on that state as `generic_fadvise` does. `rq_affinity` picks the
 completion CPU (`block/` §3). `stable_writes` and `io_poll` are reported
-only. Disks also expose `inflight`, `alignment_offset`,
+only. A disk whose device has an inline encryption profile (block §3.9) also
+gets `queue/crypto/` (`blk-crypto-sysfs.c`): `max_dun_bits`, `num_keyslots`,
+`raw_keys` / `hw_wrapped_keys` for the supported key types, and
+`modes/<mode name>` with the data unit size bitmask of each supported mode.
+Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
@@ -4302,19 +4334,29 @@ pub mod policy;  // Policy::{V1, V2}, Context (28 / 40 bytes on disk), FsParams,
                  // Policy::supported(&FsParams) (fscrypt_supported_policy)
 pub mod kdf;     // Hkdf (HKDF-SHA512 over the crypto API's hmac(sha512)),
                  // v1_derive (AES-128-ECB KDF), siphash24
-pub mod keyring; // Keyring (per superblock): add / begin_remove / finish_remove /
-                 // status / verify_added / clear; v2 user claims by fsuid
+pub mod keyring; // Keyring (per superblock): add / add_hw_wrapped / begin_remove /
+                 // finish_remove(mk) / status / verify_added / clear; v2 user
+                 // claims by fsuid; MasterKey::active_inodes() (mk_active_refs
+                 // less presence); set_inline_crypt(Option<InlineCryptDev>) /
+                 // inline_crypt() (SB_INLINECRYPT + the device's CryptoProfile);
+                 // PreparedKey::{Tfm, Inline(InlineKey)} (blk-crypto key,
+                 // evicted from the device on drop)
 pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
                  //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
-                 // crypt_block (async, per data unit), encrypt_name /
-                 // decrypt_name, iv(index)
+                 // crypt_block (async, per data unit), crypt_data_unit_sync
+                 // (one short unit: UBIFS data nodes), encrypt_name /
+                 // decrypt_name, iv(index); is_inline(), inline_crypt(lblk)
+                 //   -> Option<BioCryptContext> (key + fscrypt_generate_dun)
 pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of
                  // {le32 hash[2]; bytes[149]; sha256[32]}), symlink_disk
 // DirOps::ioctl_user(cmd, arg, ctx) -> FsFuture<u64>: guarded user access for
 // directory fds (default Unsupported, which falls back to ioctl_async).
 pub mod ioctl;   // FS_IOC_{SET,GET}_ENCRYPTION_POLICY(_EX), _PWSALT, _NONCE,
                  // {ADD,REMOVE}_ENCRYPTION_KEY(_ALL_USERS), _KEY_STATUS over
-                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>
+                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>;
+                 // FscryptInode::lock_files(&mk) -> FsFuture<()>
+                 // (try_to_lock_encrypted_files: sync, evict dentries, evict
+                 // unused inodes; busy ones are counted by mk's active refs)
 pub enum DummyPolicy { V1, V2 } // test_dummy_encryption
 ```
 
@@ -4323,22 +4365,55 @@ Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
 `adiantum(xchacha12,aes)`); a mode whose algorithm is not registered cannot be
 unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
 `ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
-ioctl's `Ok` value. Key removal wipes the secret and every key derived from it
-held by the keyring; the filesystem's `lock_files` drops inode keys and their
-plaintext page cache. LINUX-GAP: no hardware-wrapped keys, no `key_id` from
+ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
+on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+then writes back, drops the dentries pinning the key's inodes and evicts every
+one nothing else uses (its key and plaintext page cache go). Inodes still in
+use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,
+the key stays `INCOMPLETELY_REMOVED` (no new inode unlocks with it, any user
+may retry, a re-add makes it present again) and leaves the keyring when the
+last such `InodeKey` drops.
+
+On a filesystem mounted `-o inlinecrypt` (`Keyring::set_inline_crypt`) a
+regular file's contents key is a blk-crypto key (block §3.9) with
+`fscrypt_get_dun_bytes`' DUN size and the inode's data unit size; the
+filesystem submits each block with `inline_crypt(lblk)` and the device's
+inline engine or the blk-crypto fallback en/decrypts it, writing the same
+ciphertext as the software path. Per-mode keys are cached per implementation.
+`FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` (identifier key specs only, 16..=128 bytes)
+asks the device to derive the 32-byte software secret
+(`blk_crypto::derive_sw_secret`; `EOPNOTSUPP` without `-o inlinecrypt` or
+wrapped-key support); HKDF is keyed with it and the identifier taken with
+context 8. A wrapped key unlocks only IV_INO_LBLK_64 / _32 policies (`EINVAL`):
+regular files use the wrapped key itself as their `HwWrapped` blk-crypto key
+(`EINVAL` without `-o inlinecrypt`, `EOPNOTSUPP` without device support), and
+names keys derived from the software secret. Without `-o inlinecrypt` contents
+are encrypted through the crypto API, where Linux 7.3 uses
+blk-crypto-fallback; the bytes are the same. LINUX-GAP: no `key_id` from
 process keyrings, no legacy `fscrypt:` session-keyring keys.
 
 ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
 with their context in xattr index 9 name `c`, per-block contents encryption
 in the page cache's read and write paths, ciphertext directory entries
 (linear and htree, hashed over the ciphertext), encrypted symlinks,
-`test_dummy_encryption[=v1|v2]`, and the password salt at superblock offset
+`test_dummy_encryption[=v1|v2]`, `inlinecrypt` (contents through
+`Ext2Volume::read_crypt_block` / `write_crypt_block`, one block per
+blk-crypto request), and the password salt at superblock offset
 0x258. Without the key a directory lists and resolves no-key names, removal by
 no-key name works, and create / link / rename / open of a regular file are
 `ENOKEY`; linking or renaming an inode into a directory of another policy is
-`EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
-encrypted inodes, no `FILES_BUSY` reporting after key removal. UBIFS
-encryption is pending.
+`EXDEV`. An encrypted directory may hold only inodes of its own policy
+(`fscrypt_has_permitted_context`, comparing the two contexts, so no key is
+needed): looking up a directory or symlink that is not is `EPERM`
+(`ext4_lookup`), and so is opening such a regular file through it
+(`DirOps::check_open_child`, `fscrypt_file_open`; the file's own missing key
+is `ENOKEY` first). LINUX-GAP: no casefolded encrypted directories, no
+inline-data encrypted inodes. UBIFS (read-only) serves encrypted images the
+same way for reading: contents per data node through
+`InodeKey::crypt_data_unit_sync`, ciphertext-hashed names with long no-key
+names resolved by hash and cookie, encrypted symlinks, the hidden `c`
+context attribute, the same lookup and open checks, and the fscrypt ioctls
+(`SET_ENCRYPTION_POLICY` is `EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
 
 ## 4. Invariants & safety properties
 

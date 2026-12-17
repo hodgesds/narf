@@ -43,15 +43,21 @@ mod inet_dgram;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+mod sockmap;
+#[cfg(feature = "kernel-test")]
+mod sockmap_tests;
 pub(crate) use ktls::render_tls_stat;
 pub(crate) mod packet;
+pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
+mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
+pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
@@ -1330,6 +1336,9 @@ pub struct SocketFile {
     uevent_readiness: Arc<narf_lib::readiness::Readiness>,
     /// The `tls` upper-layer protocol (`TCP_ULP`), see `socket/ktls.rs`.
     ktls: ktls::KtlsSlot,
+    /// The psock of a socket some sockmap or sockhash holds, see
+    /// `socket/sockmap.rs`.
+    psock: sockmap::PsockSlot,
 }
 
 /// Per-open ICMP echo compatibility state. The net socket is allocated on
@@ -1652,6 +1661,8 @@ enum SocketState {
     Packet {
         sock: Arc<narf_net::raw_sock::PacketSock>,
     },
+    /// `AF_KEY` (PF_KEY v2) socket in its network namespace's table.
+    Key { sock: Arc<narf_net::key::PfkeySock> },
     /// AF_BYPASS / AF_XDP-equivalent socket. Carries an Arc to a
     /// kernel-bypass state struct so `dispatch_op` can route into
     /// `crate::xdp_socket` for the four-ring setup, bind, and
@@ -2342,6 +2353,7 @@ impl SocketFile {
             netlink_uevent_subscribed: AtomicBool::new(false),
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
             ktls: ktls::KtlsSlot::new(),
+            psock: sockmap::PsockSlot::new(),
         });
         if proc_sockets::tracked(domain, kind) && !pending_accept {
             proc_sockets::track(&socket);
@@ -4894,6 +4906,7 @@ impl FileOps for SocketFile {
             Uevent,
             Netlink,
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Key(Arc<narf_net::key::PfkeySock>),
             Legacy,
         }
         let d = match &*self.state.lock() {
@@ -4920,6 +4933,7 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkCrypto { .. }
             | SocketState::NetlinkXfrm { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
+            SocketState::Key { sock } => D::Key(sock.clone()),
             _ => D::Legacy,
         };
         match d {
@@ -4950,6 +4964,10 @@ impl FileOps for SocketFile {
                 true
             }
             D::Packet(sock) => {
+                sock.readiness().disarm(task_id);
+                true
+            }
+            D::Key(sock) => {
                 sock.readiness().disarm(task_id);
                 true
             }
@@ -5047,6 +5065,7 @@ impl SocketFile {
             // reply queued OR a userspace unicast/broadcast in the inbox).
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Key(Arc<narf_net::key::PfkeySock>),
             // AF_ALG: the datagram cell, reconciled to what a parked send or
             // receive can make progress on (`AlgState::wake_mask`).
             Alg(u32),
@@ -5090,6 +5109,7 @@ impl SocketFile {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
+            SocketState::Key { sock } => Arm::Key(sock.clone()),
             SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
             _ => Arm::Legacy,
         };
@@ -5294,6 +5314,20 @@ impl SocketFile {
                         & (narf_filesystem::POLL_IN
                             | narf_filesystem::POLL_OUT
                             | narf_filesystem::POLL_ERR),
+                );
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        sock.readiness().disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // `datagram_poll` on a PF_KEY socket: the cell holds POLL_IN
+            // while a message is queued and POLL_OUT always.
+            Arm::Key(sock) => {
+                let ready = arm_one(
+                    sock.readiness(),
+                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
                 );
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
@@ -5527,6 +5561,7 @@ impl SocketFile {
                 bits
             }
             SocketState::Packet { sock } => sock.poll_mask(),
+            SocketState::Key { sock } => sock.poll_mask(),
             SocketState::Bypass { state } => {
                 // Kernel-bypass path: readiness is managed by the XDP
                 // layer directly; drive any queued TX descriptors and report
@@ -5812,6 +5847,10 @@ impl SocketFile {
         if self.domain == AF_PACKET {
             return self.dispatch_packet(op);
         }
+        // AF_KEY: `pfkey_ops`, mostly `sock_no_*`.
+        if self.domain == AF_KEY {
+            return self.dispatch_pfkey(op);
+        }
         // AF_BLUETOOTH owns getsockname/bind/options for its sockaddr_hci, so
         // route it before the cross-family defaults (like AF_PACKET).
         if self.domain == AF_BLUETOOTH {
@@ -5831,8 +5870,18 @@ impl SocketFile {
             }
             other => other,
         };
+        // An ESP-in-TCP socket's data path (`socket/ulp.rs`).
+        let op = match self.ulp_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
+        };
         // A kernel-TLS socket's data path (`socket/ktls.rs`).
         let op = match self.ktls_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
+        };
+        // A socket in a sockmap: its SK_MSG verdict (`socket/sockmap.rs`).
+        let op = match self.sockmap_dispatch(op) {
             Ok(r) => return r,
             Err(op) => op,
         };
@@ -7947,10 +7996,17 @@ impl SocketFile {
                         inode: socket.inode,
                     })
                     .collect();
+                // `tcp_diag_get_aux` reports ULP info to `net_admin` only.
+                let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
                     udp4: &udp4,
                     udp6: &udp6,
                     tcp_identity: crate::handlers::tcb_socket,
+                    tcp_ulp_info: if net_admin {
+                        ktls::diag_ulp_info
+                    } else {
+                        |_| None
+                    },
                 };
                 let mut replies = match narf_net::netlink_diag::build_replies_in_with(
                     self.net_ns_id(),
@@ -8489,6 +8545,10 @@ impl SocketFile {
         // default is ENOPROTOOPT.
         if level == IPPROTO_TCP && self.kind != SOCK_STREAM {
             return SocketOpResult::Err(SockError::NoProtoOpt);
+        }
+        // `TCP_ULP "espintcp"` (`socket/ulp.rs`).
+        if let Some(r) = self.ulp_setsockopt(level, name, value) {
+            return r;
         }
         // `TCP_ULP "tls"` and the `SOL_TLS` options (kernel TLS).
         if let Some(r) = self.ktls_setsockopt(level, name, value) {
@@ -9117,6 +9177,9 @@ impl SocketFile {
     /// returns the byte count via `OptValue`. Integers are
     /// native-endian 4 bytes per Linux ABI.
     fn handle_getsockopt(&self, level: u32, name: u32, buf: &mut [u8]) -> SocketOpResult {
+        if let Some(r) = self.ulp_getsockopt(level, name, buf) {
+            return r;
+        }
         if let Some(r) = self.ktls_getsockopt(level, name, buf) {
             return r;
         }
@@ -12624,7 +12687,20 @@ impl SocketFile {
         }
     }
 
-    fn do_send(&self, buf: &[u8], flags: u32, _addr: Option<SockAddr>) -> Result<usize, SockError> {
+    fn do_send(&self, buf: &[u8], flags: u32, addr: Option<SockAddr>) -> Result<usize, SockError> {
+        self.do_send_at(buf, flags, addr, 0)
+    }
+
+    /// [`Self::do_send`] at sockmap redirect depth `depth`: a psock sending
+    /// out of this socket (`socket/sockmap.rs`) passes how many redirects
+    /// deep it is, which bounds the receiving psock's work.
+    fn do_send_at(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        _addr: Option<SockAddr>,
+        depth: u32,
+    ) -> Result<usize, SockError> {
         // Linux `unix_stream_sendmsg`: without CONFIG_AF_UNIX_OOB (NARF's case) a
         // send with MSG_OOB is -EOPNOTSUPP. Scoped to AF_UNIX — INET keeps TCP
         // urgent-data support.
@@ -12705,6 +12781,9 @@ impl SocketFile {
         } else if self.domain == AF_UNIX {
             tx.set_sndbuf(sndbuf);
             tx.write_stream(buf, automatic_cred)
+        } else if let Some(r) = self.psock_peer_rx(&tx, buf, depth) {
+            // The reading end runs a sockmap receive verdict.
+            r
         } else {
             tx.write(buf)
         }?;
@@ -12806,11 +12885,20 @@ impl SocketFile {
         // peer's next send targets ONLY this task instead of waking the herd.
         rx.set_owner(crate::handlers::current_task_id());
         let preserve_cred_boundary = self.domain == AF_UNIX && self.passcred();
+        let inet = self.domain != AF_UNIX;
+        if inet {
+            // Sockmap: judged bytes waiting for room in this ring first.
+            self.psock_pump_rx(&rx);
+        }
         let n = if flags & MSG_PEEK != 0 {
             rx.peek(buf, preserve_cred_boundary)
         } else {
             rx.read(buf, preserve_cred_boundary)
         };
+        if inet && n > 0 {
+            // The read made room: let what waits for it move.
+            self.psock_pump_rx(&rx);
+        }
         // `unix_stream_read_generic`: with the queue empty, a pending
         // `sk_err` (peer closed with our data unread) is reported by
         // `sock_error` — ECONNRESET once — instead of EOF/EAGAIN.
@@ -13100,6 +13188,10 @@ impl Drop for SocketFile {
     fn drop(&mut self) {
         // Push sealed TLS records TCP will still take, scrub the keys.
         self.ktls_release();
+        // `espintcp_close`.
+        self.ulp_release();
+        // sock_map_close: leave every sockmap and sockhash.
+        self.psock_release();
         // Reports for frames still in flight would reach a socket nobody
         // reads.
         narf_net::sock_tstamp::forget_socket(&self.tstamp);
@@ -13123,6 +13215,7 @@ impl Drop for SocketFile {
         if let SocketState::Packet { sock } = &*self.state.lock() {
             sock.release();
         }
+        self.release_pfkey();
         if let SocketState::Inet6Raw {
             icmp6_sock_id: Some(id),
             ..
@@ -13246,6 +13339,8 @@ pub struct RingBuf {
     /// fall back to wake-all. Best-effort like TCP's TCB owner; the readiness
     /// generation guard covers a stale/absent owner so it can never strand.
     owner_task: AtomicU64,
+    /// The sockmap psocks this ring feeds (`socket/sockmap.rs`).
+    psock: sockmap::RingPsock,
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
@@ -13412,6 +13507,7 @@ impl RingBuf {
             reset: AtomicBool::new(false),
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
+            psock: sockmap::RingPsock::new(),
             // A fresh ring is empty: writable (has space), not readable, not
             // closed.
             readiness: narf_lib::readiness::Readiness::new(

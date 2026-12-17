@@ -1497,6 +1497,7 @@ pub mod tests {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         };
         if !ax_tx_meta_accepted(plain) {
             return TestResult::Fail("plain TX rejected");

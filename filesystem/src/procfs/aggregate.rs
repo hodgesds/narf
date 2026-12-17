@@ -1490,6 +1490,11 @@ fn gen_crypto() -> Vec<u8> {
             Kind::Rng => {
                 let _ = writeln!(s, "seedsize     : {}", i.out_size);
             }
+            Kind::Cipher => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "min keysize  : {}", min_key);
+                let _ = writeln!(s, "max keysize  : {}", max_key);
+            }
             Kind::Sig | Kind::Kpp | Kind::Akcipher | Kind::Kem => {}
         }
         let _ = writeln!(s);

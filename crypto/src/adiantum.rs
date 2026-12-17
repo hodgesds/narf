@@ -8,7 +8,8 @@
 // Copyright (c) 2019 Google LLC
 // Copyright (c) 2018 Google LLC (Adiantum test vectors)
 // Related Linux source (v7.3-rc4): crypto/adiantum.c, lib/crypto/nh.c,
-// include/crypto/nh.h; (v6.17): crypto/nhpoly1305.c.
+// include/crypto/nh.h, lib/crypto/x86/nh.h, lib/crypto/arm64/nh.h;
+// (v6.17): crypto/nhpoly1305.c.
 // Linux sources for portions of this file:
 // - crypto/testmgr.h (GPL-2.0-or-later): the Adiantum test
 //   vectors in `tests` (adiantum_xchacha{12,20}_aes_tv_template)
@@ -110,10 +111,15 @@ pub fn nh_portable(key: &[u32], msg: &[u8]) -> [u64; 4] {
     s
 }
 
-/// [`nh_portable`], on NEON where the CPU has it.
+/// [`nh_portable`], on NEON (aarch64) or SSE2 / AVX2 (x86_64) where
+/// the CPU has them.
 fn nh_dispatch(key: &[u32], msg: &[u8]) -> [u64; 4] {
     #[cfg(target_arch = "aarch64")]
     if let Some(h) = crate::arch::aarch64::nh(key, msg) {
+        return h;
+    }
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if let Some(h) = crate::arch::x86_64::nh::lib_nh(key, msg) {
         return h;
     }
     nh_portable(key, msg)
@@ -132,13 +138,19 @@ pub(crate) fn block_portable(key: &[u8; 32], b: &mut [u8; 16], encrypt: bool) {
     }
 }
 
-/// The library's primitives: NEON / Crypto Extensions on aarch64.
+/// AES-256 of one block on the library AES (`crate::aes_lib`: AES-NI,
+/// the ARMv8 Crypto Extensions, else the portable cipher).
 fn block_dispatch(key: &[u8; 32], b: &mut [u8; 16], encrypt: bool) {
-    #[cfg(target_arch = "aarch64")]
-    if crate::arch::aarch64::aes256_block(key, b, encrypt) {
-        return;
+    let c = if encrypt {
+        crate::aes_lib::Aes::new(key)
+    } else {
+        crate::aes_lib::Aes::new_decrypt(key)
+    };
+    match c {
+        Some(c) if encrypt => c.encrypt_block(b),
+        Some(c) => c.decrypt_block(b),
+        None => block_portable(key, b, encrypt),
     }
-    block_portable(key, b, encrypt);
 }
 
 /// The portable primitives (the API's generic drivers).
@@ -316,15 +328,18 @@ pub fn decrypt(
     crypt_with(key, tweak, data, rounds, false, &DISPATCH)
 }
 
-#[cfg(test)]
-mod tests {
+/// Kernel tests: the Linux vectors on the dispatching path (NEON / CE
+/// on aarch64, SSE2 / AVX2 NH, SIMD ChaCha and AES-NI on x86_64), and
+/// that path against the portable primitives.
+pub mod kernel_tests {
     use super::*;
     use alloc::vec::Vec;
+    use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn unhex(s: &str) -> Vec<u8> {
+    pub(crate) fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(0))
             .collect()
     }
 
@@ -338,7 +353,7 @@ mod tests {
     const K1: &str = "362b5797f85dcd995f1a5a441d920f27cc16d72b856399d3ba96a1dbd26068da";
     const T1: &str = "ef5869b12c5e9a4724c1b169e112938f433d6d00db5ed8d9129afed9ff2daac4";
     const P1: &str = "5ea8681985981223260accdb0a04b9df4db3487bb0e3c819435a4606942df2";
-    const VECTORS: &[(u32, &str, &str, &str, &str)] = &[
+    pub(crate) const VECTORS: &[(u32, &str, &str, &str, &str)] = &[
         (12, K0, T0, P0, "6d32861867860f3f967c9d280d53ec9f"),
         (
             12,
@@ -357,9 +372,93 @@ mod tests {
         ),
     ];
 
+    /// The Linux vectors through [`encrypt`] / [`decrypt`].
+    pub(crate) fn linux_vectors_dispatch() -> Result<(), &'static str> {
+        for &(rounds, k, t, p, c) in VECTORS {
+            let key: [u8; 32] = unhex(k).try_into().map_err(|_| "key")?;
+            let tweak: [u8; 32] = unhex(t).try_into().map_err(|_| "tweak")?;
+            let pt = unhex(p);
+            let mut d = pt.clone();
+            encrypt(&key, &tweak, rounds, &mut d).map_err(|_| "length")?;
+            if d != unhex(c) {
+                return Err("Adiantum: Linux vector ciphertext differs");
+            }
+            decrypt(&key, &tweak, rounds, &mut d).map_err(|_| "length")?;
+            if d != pt {
+                return Err("Adiantum: Linux vector did not decrypt");
+            }
+        }
+        Ok(())
+    }
+
+    /// [`encrypt`] (the dispatching primitives) equals the portable
+    /// primitives over lengths around the NH chunk and the SIMD widths,
+    /// and [`nhpoly1305`] likewise.
+    pub(crate) fn dispatch_matches_portable() -> Result<(), &'static str> {
+        let key: [u8; 32] = core::array::from_fn(|i| (i * 29 + 3) as u8);
+        let tweak: [u8; 32] = core::array::from_fn(|i| (i * 11 + 5) as u8);
+        for rounds in [12u32, 20] {
+            for len in [
+                16usize, 17, 63, 64, 65, 80, 200, 1040, 1041, 2064, 4096, 4111,
+            ] {
+                let pt: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+                let mut a = pt.clone();
+                let mut b = pt.clone();
+                encrypt(&key, &tweak, rounds, &mut a).map_err(|_| "length")?;
+                crypt_with(&key, &tweak, &mut b, rounds, true, &PORTABLE).map_err(|_| "length")?;
+                if a != b {
+                    return Err("Adiantum: dispatch differs from portable");
+                }
+                decrypt(&key, &tweak, rounds, &mut a).map_err(|_| "length")?;
+                if a != pt {
+                    return Err("Adiantum: dispatch round trip failed");
+                }
+            }
+        }
+        let nk: Vec<u8> = (0..NHPOLY1305_KEY_LEN)
+            .map(|i| (i * 13 + 7) as u8)
+            .collect();
+        for len in [0usize, 15, 64, 65, 1024, 1040, 3001] {
+            let m: Vec<u8> = (0..len).map(|i| (i * 5 + 3) as u8).collect();
+            if nhpoly1305(&nk, &m) != nhpoly1305_with(&nk, &m, &PORTABLE) {
+                return Err("NHPoly1305: dispatch differs from portable");
+            }
+        }
+        Ok(())
+    }
+
+    fn smoke_adiantum_linux_vectors_dispatch() -> TestResult {
+        match linux_vectors_dispatch() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("crypto/adiantum", smoke_adiantum_linux_vectors_dispatch);
+
+    fn smoke_adiantum_dispatch_matches_portable() -> TestResult {
+        match dispatch_matches_portable() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("crypto/adiantum", smoke_adiantum_dispatch_matches_portable);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kernel_tests::unhex;
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn dispatch_vectors_and_portable_agree() {
+        assert_eq!(super::kernel_tests::linux_vectors_dispatch(), Ok(()));
+        assert_eq!(super::kernel_tests::dispatch_matches_portable(), Ok(()));
+    }
+
     #[test]
     fn linux_vectors() {
-        for &(rounds, k, t, p, c) in VECTORS {
+        for &(rounds, k, t, p, c) in super::kernel_tests::VECTORS {
             let key: [u8; 32] = unhex(k).try_into().unwrap();
             let tweak: [u8; 32] = unhex(t).try_into().unwrap();
             let pt = unhex(p);

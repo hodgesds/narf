@@ -514,6 +514,25 @@ impl BlockDeviceSync for PartitionBlockDevice {
     fn is_read_only(&self) -> bool {
         self.parent.is_read_only()
     }
+    /// The disk's: a partition shares its disk's queue (Linux).
+    fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
+        self.parent.crypto_profile()
+    }
+    fn inline_crypt_io(
+        &self,
+        write: bool,
+        lba: u64,
+        n_blocks: u16,
+        data: &mut [u8],
+        crypt: &crate::blk_crypto::InlineCrypt,
+    ) -> Result<(), BlockIoError> {
+        let n = n_blocks as u64;
+        if lba.checked_add(n).is_none_or(|end| end > self.sector_count) {
+            return Err(BlockIoError::OutOfRange);
+        }
+        self.parent
+            .inline_crypt_io(write, self.start_lba + lba, n_blocks, data, crypt)
+    }
     /// The parent's queue, windowed to this partition.
     fn queue(&self) -> Option<Arc<dyn crate::BlockQueue>> {
         let inner = self.parent.queue()?;

@@ -330,7 +330,7 @@ fn spawn(
     };
     // `Duplicate`: a racing lookup registered it first. A failed
     // self-test still leaves a (never selected) entry to retire later.
-    if super::register(info, imp) != Err(CryptoError::Duplicate) {
+    if super::register_spawned(info, imp) != Err(CryptoError::Duplicate) {
         INSTANCES.lock().push((driver, base));
     }
 }

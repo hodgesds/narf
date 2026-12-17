@@ -1,22 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0-or-later AND (GPL-2.0-or-later WITH Linux-syscall-note)
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (c) 2010 Herbert Xu <herbert@gondor.apana.org.au>
+// Copyright (c) 2002 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2002 Jean-Francois Dive <jef@linuxbe.org>
+// Copyright (c) 2007 Nokia Siemens Networks
+// Copyright (c) 2008 Herbert Xu <herbert@gondor.apana.org.au>
 // Linux sources for portions of this file:
 // - include/uapi/linux/if_alg.h (GPL-2.0+ WITH Linux-syscall-note)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/uapi/linux/if_alg.h
 //   Original authors: Herbert Xu
 //   (the struct sockaddr_alg / struct af_alg_iv layouts and the ALG_SET_* /
 //   ALG_OP_* values)
+// - crypto/testmgr.h (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/crypto/testmgr.h
+//   Original authors: James Morris, Jean-Francois Dive, Nokia Siemens
+//   Networks, Herbert Xu
+//   (one aes_lrw_tv_template vector, the IEEE P1619 LRW-32-AES wrap case)
 // Interface constants also from include/linux/socket.h (AF_ALG, SOL_ALG,
 // MSG_MORE; GPL-2.0) and include/uapi/linux/netlink.h (NETLINK_CRYPTO,
 // NLMSG_ERROR, NLMSG_DONE; GPL-2.0 WITH Linux-syscall-note).
 // Test vectors are cited next to their data (FIPS 180-2, NIST CAVP,
-// RFC 4231, NIST SP 800-38A, the GCM specification, RFC 8439).
+// RFC 4231, NIST SP 800-38A, the GCM specification, RFC 8439, FIPS 81,
+// NIST SP 800-38B; the IEEE P1619 LRW-AES vector as Linux
+// crypto/testmgr.h carries it).
 // Related Linux source (v7.3-rc4): crypto/af_alg.c, crypto/algif_hash.c,
 // crypto/algif_skcipher.c, crypto/algif_aead.c, crypto/algif_rng.c,
 // crypto/crypto_user.c, include/uapi/linux/if_alg.h,
 // include/uapi/linux/cryptouser.h, Documentation/crypto/userspace-if.rst.
-// Modified for NARF. Attribution updated 2026-12-15.
+// Modified for NARF. Attribution updated 2026-12-16.
 // Linux kernel credits: see LICENSES.md.
 
 //! `AF_ALG` and `NETLINK_CRYPTO` through the syscall surface: socket,
@@ -969,6 +980,148 @@ fn smoke_af_alg_skcipher_xts() -> TestResult {
     })
 }
 kernel_test_in!("userspace/af_alg", smoke_af_alg_skcipher_xts);
+
+/// Template names through `AF_ALG` (A18): modes no driver implements
+/// (`cbc(des)`, `ctr(des3_ede)`, `lrw(aes)`, `cmac(des3_ede)`,
+/// `ecb(cipher_null)`) are instantiated on `bind`, a driver name too
+/// (`cbc(aes-generic)`), and a split request continues the 8-byte CTR
+/// counter and the LRW block index. Vectors: FIPS 81 (DES-CBC), NARF's
+/// TDEA-CTR vector of the crypto self-tests, IEEE P1619 LRW-32-AES 1 as
+/// Linux `testmgr.h` carries it, SP 800-38B D.4 (TDEA CMAC), SP 800-38A
+/// F.2.1 (AES-CBC).
+fn smoke_af_alg_skcipher_templates() -> TestResult {
+    with_setup(|| {
+        let _unrestricted = Unrestricted::new();
+        let enc_with = |iv: &[u8]| {
+            Cmsg {
+                op: Some(ALG_OP_ENCRYPT),
+                iv: Some(iv),
+                assoclen: None,
+            }
+            .encode()
+        };
+
+        // cbc(des), FIPS 81 Appendix C.
+        let msg = hex("4e6f77206973207468652074696d6520666f7220616c6c20");
+        let (fd, op) = skcipher_op("cbc(des)", &hex("0123456789abcdef"))?;
+        let enc = enc_with(&hex("1234567890abcdef"));
+        if sendmsg(op, &msg, &enc, 0) != 24
+            || recv_vec(op, 64).as_deref()
+                != Ok(&hex("e5c7cdde872bf27c43e934008c389c0f683788499a7c05f6")[..])
+        {
+            return Err("cbc(des) (FIPS 81) mismatch");
+        }
+        close(op);
+        close(fd);
+
+        // ctr(des3_ede): 8-byte counter blocks, carried past 64 bits.
+        let pt = hex("4e6f77206973207468652074696d6520666f7220616c6c202121");
+        let ct = hex("5f29d4dd7c6acecc95c0c1df4949d70928d501bcf8e7a7407f9f");
+        let (fd, op) = skcipher_op(
+            "ctr(des3_ede)",
+            &hex("0123456789abcdef23456789abcdef01456789abcdef0123"),
+        )?;
+        let enc = enc_with(&hex("fffffffffffffffe"));
+        if sendmsg(op, &pt, &enc, 0) != 26 || recv_vec(op, 64).as_deref() != Ok(&ct[..]) {
+            return Err("ctr(des3_ede) mismatch");
+        }
+        // 12 bytes with more to come: one 8-byte chunk now, the tail at
+        // the end; the next request continues from block 2.
+        if sendmsg(op, &pt[..12], &enc, MSG_MORE) != 12
+            || recv_vec(op, 64).as_deref() != Ok(&ct[..8])
+        {
+            return Err("an open ctr(des3_ede) request did not process one 8-byte chunk");
+        }
+        if sendmsg(op, &[], &[], 0) != 0 || recv_vec(op, 64).as_deref() != Ok(&ct[8..12]) {
+            return Err("the ctr(des3_ede) tail did not continue the counter");
+        }
+        if send(op, &pt[16..], 0) != 10 || recv_vec(op, 64).as_deref() != Ok(&ct[16..]) {
+            return Err("a ctr(des3_ede) request without an IV did not continue the counter");
+        }
+        close(op);
+        close(fd);
+
+        // lrw(aes): the three-block vector whose index wraps; a second
+        // request without an IV continues from the next block index.
+        let pt = hex(
+            "303132333435363738394142434445463031323334353637383941424344454630313233343536373839414243444546",
+        );
+        let ct = hex(
+            "479050f6f48d5c7f84c783952da202c0da7fa3c0882a0a50fbc1780339fe1de5f1b273cd65a3df5fe95d489254634eb8",
+        );
+        let (fd, op) = skcipher_op(
+            "lrw(aes)",
+            &hex("4562ac25f828176d4c268414b5680185258e2a05e73e9d03ee5a830ccc094c87"),
+        )?;
+        let enc = enc_with(&hex("ffffffffffffffffffffffffffffffff"));
+        if sendmsg(op, &pt, &enc, 0) != 48 || recv_vec(op, 64).as_deref() != Ok(&ct[..]) {
+            return Err("lrw(aes) (IEEE P1619) mismatch");
+        }
+        if sendmsg(op, &pt[..16], &enc, 0) != 16 || recv_vec(op, 64).as_deref() != Ok(&ct[..16]) {
+            return Err("lrw(aes) first request mismatch");
+        }
+        if send(op, &pt[16..], 0) != 32 || recv_vec(op, 64).as_deref() != Ok(&ct[16..]) {
+            return Err("lrw(aes) did not continue the block index");
+        }
+        close(op);
+        close(fd);
+
+        // ecb(cipher_null): no key needed (Linux sets NEED_KEY only for a
+        // nonzero maximum key size).
+        let fd = bound("skcipher", "ecb(cipher_null)")?;
+        let op = accept(fd)?;
+        let enc = Cmsg {
+            op: Some(ALG_OP_ENCRYPT),
+            iv: None,
+            assoclen: None,
+        }
+        .encode();
+        if sendmsg(op, b"null", &enc, 0) != 4 || recv_vec(op, 64).as_deref() != Ok(&b"null"[..]) {
+            return Err("ecb(cipher_null) is not the identity");
+        }
+        close(op);
+        close(fd);
+
+        // A driver name instantiates over that driver.
+        let (fd, op) = skcipher_op("cbc(aes-generic)", &hex(AES_KEY))?;
+        let enc = enc_with(&hex(CBC_IV));
+        let ok = sendmsg(op, &hex(SP800_PT), &enc, 0) == 64
+            && recv_vec(op, 64).as_deref() == Ok(&hex(CBC_CT)[..]);
+        close(op);
+        close(fd);
+        capi::unregister("cbc(aes-generic)");
+        if !ok {
+            return Err("cbc(aes-generic) mismatch");
+        }
+
+        // cmac(des3_ede), SP 800-38B D.4.
+        let fd = bound("hash", "cmac(des3_ede)")?;
+        if setopt(
+            fd,
+            ALG_SET_KEY,
+            &hex("8aa83bf8cbda10620bc1bf19fbb6cd58bc313d4a371ca8b5"),
+        ) != 0
+        {
+            return Err("cmac(des3_ede) ALG_SET_KEY failed");
+        }
+        let op = accept(fd)?;
+        if digest_once(op, &hex("6bc1bee22e409f96"))? != hex("8e8f293136283797") {
+            return Err("cmac(des3_ede) (SP 800-38B D.4) mismatch");
+        }
+        close(op);
+        close(fd);
+
+        // Templates whose inner does not fit are not found.
+        let fd = alg_socket()?;
+        let e = bind_raw(fd, &sockaddr_alg("skcipher", "xts(des)"));
+        close(fd);
+        if e != ENOENT {
+            return Err("xts(des) did not fail with ENOENT");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/af_alg", smoke_af_alg_skcipher_templates);
 
 /// The queue budget (`max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)`) and poll.
 fn smoke_af_alg_skcipher_poll_and_memory_limit() -> TestResult {

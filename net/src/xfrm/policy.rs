@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2002 David S. Miller (davem@redhat.com)
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_policy.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_policy.c
@@ -8,7 +9,13 @@
 // - net/xfrm/xfrm_user.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
 //   Original authors: David S. Miller; changes by Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro
-// Modified for NARF. Attribution updated 2026-12-15.
+// - include/net/xfrm.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! The Security Policy Database (RFC 4301 §4.4.1, Linux
@@ -176,6 +183,10 @@ pub struct XfrmPolicy {
     pos: AtomicU64,
     dead: AtomicBool,
     pub dynm: IrqSafeSpinLock<PolDyn>,
+    /// `xp->xdo`: packet offload to a device (`XFRMA_OFFLOAD_DEV`), set
+    /// before the policy is inserted; cleared by
+    /// [`super::device::policy_release`].
+    pub xdo: IrqSafeSpinLock<Option<super::device::DevOffload>>,
 }
 
 impl XfrmPolicy {
@@ -211,6 +222,7 @@ impl XfrmPolicy {
                 },
                 soft_warned: 0,
             }),
+            xdo: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -256,6 +268,47 @@ impl XfrmPolicy {
             && self.mark.matches(fl.mark)
             && self.ptype == ptype
             && selector_match(&self.sel, fl, family)
+    }
+
+    /// This policy with `tmpls` in place of its templates, keeping its
+    /// index, position and lifetimes: `xfrm_policy_migrate` rewrites the
+    /// templates in place, NARF swaps in this copy (see
+    /// [`NetXfrm::policy_replace`]).
+    pub(crate) fn with_tmpls(&self, tmpls: Vec<XfrmTmpl>) -> Arc<Self> {
+        let d = self.dynm.lock();
+        Arc::new(Self {
+            index: AtomicU32::new(self.index()),
+            dir: self.dir,
+            sel: self.sel,
+            family: self.family,
+            priority: self.priority,
+            action: self.action,
+            flags: self.flags,
+            share: self.share,
+            ptype: self.ptype,
+            mark: self.mark,
+            if_id: self.if_id,
+            lft: self.lft,
+            tmpls,
+            pos: AtomicU64::new(self.pos()),
+            dead: AtomicBool::new(false),
+            dynm: IrqSafeSpinLock::new(PolDyn {
+                curlft: d.curlft,
+                soft_warned: d.soft_warned,
+            }),
+            // Moved over by `policy_replace`.
+            xdo: IrqSafeSpinLock::new(None),
+        })
+    }
+
+    /// The policy's device binding (`xp->xdo`), if offloaded.
+    pub fn offload(&self) -> Option<super::device::DevOffload> {
+        *self.xdo.lock()
+    }
+
+    /// `xp->xdo.type == XFRM_DEV_OFFLOAD_PACKET`.
+    pub fn packet_offload(&self) -> bool {
+        self.offload().is_some_and(|o| o.is_packet())
     }
 
     /// Record a use (`curlft.use_time`).
@@ -368,15 +421,21 @@ impl NetXfrm {
             spd.pols[d].retain(|p| !Arc::ptr_eq(p, o));
             o.kill();
         }
-        // After every policy of a priority not above this one.
-        let at = spd.pols[d]
-            .iter()
-            .position(|p| p.priority > pol.priority)
-            .unwrap_or(spd.pols[d].len());
+        // After every policy of a priority not above this one; a
+        // packet-offload policy at the head ("to speed-up lookups").
+        let at = if pol.packet_offload() {
+            0
+        } else {
+            spd.pols[d]
+                .iter()
+                .position(|p| p.priority > pol.priority)
+                .unwrap_or(spd.pols[d].len())
+        };
         spd.pols[d].insert(at, pol.clone());
         drop(spd);
-        if old.is_none() {
-            super::active_add(1);
+        match &old {
+            Some(o) => super::device::policy_release(o),
+            None => super::active_add(1),
         }
         if pol.lft.has_time() {
             super::state::arm_tick();
@@ -384,8 +443,32 @@ impl NetXfrm {
         Ok(old)
     }
 
-    /// `xfrm_policy_lookup_bytype` (main type): the first matching,
-    /// live policy of `dir` in priority order.
+    /// `xfrm_policy_lookup_bytype`: the first matching, live policy of
+    /// `ptype` and `dir` in priority order.
+    pub fn policy_lookup_bytype(
+        &self,
+        ptype: u8,
+        dir: u8,
+        fl: &Flow,
+        family: u16,
+        if_id: u32,
+    ) -> Option<Arc<XfrmPolicy>> {
+        let spd = self.spd.lock();
+        let live = || {
+            spd.pols[usize::from(dir)]
+                .iter()
+                .filter(|p| !p.is_dead() && p.matches(fl, family, ptype, if_id))
+        };
+        // Packet-offload policies sit at the head of their chain, newest
+        // first, and a match among them ends the lookup.
+        if let Some(p) = live().find(|p| p.packet_offload()) {
+            return Some(p.clone());
+        }
+        live().min_by_key(|p| (p.priority, p.pos())).cloned()
+    }
+
+    /// `xfrm_policy_lookup` (`CONFIG_XFRM_SUB_POLICY`): a sub policy
+    /// first, then a main one.
     pub fn policy_lookup(
         &self,
         dir: u8,
@@ -393,12 +476,8 @@ impl NetXfrm {
         family: u16,
         if_id: u32,
     ) -> Option<Arc<XfrmPolicy>> {
-        let spd = self.spd.lock();
-        spd.pols[usize::from(dir)]
-            .iter()
-            .filter(|p| !p.is_dead() && p.matches(fl, family, XFRM_POLICY_TYPE_MAIN, if_id))
-            .min_by_key(|p| (p.priority, p.pos()))
-            .cloned()
+        self.policy_lookup_bytype(XFRM_POLICY_TYPE_SUB, dir, fl, family, if_id)
+            .or_else(|| self.policy_lookup_bytype(XFRM_POLICY_TYPE_MAIN, dir, fl, family, if_id))
     }
 
     fn policy_unlink(&self, dir: u8, pol: &Arc<XfrmPolicy>) -> bool {
@@ -410,6 +489,7 @@ impl NetXfrm {
         drop(spd);
         if removed {
             pol.kill();
+            super::device::policy_release(pol);
             super::active_sub(1);
         }
         removed
@@ -448,6 +528,28 @@ impl NetXfrm {
             self.policy_unlink(dir, &found);
         }
         Ok(found)
+    }
+
+    /// Put `new` where `old` is in the SPD and retire `old`; `-ENOENT`
+    /// when `old` is no longer there.
+    pub(crate) fn policy_replace(
+        &self,
+        dir: u8,
+        old: &Arc<XfrmPolicy>,
+        new: &Arc<XfrmPolicy>,
+    ) -> Result<(), i32> {
+        let mut spd = self.spd.lock();
+        let slot = spd.pols[usize::from(dir)]
+            .iter_mut()
+            .find(|p| Arc::ptr_eq(p, old))
+            .ok_or(ENOENT)?;
+        *slot = new.clone();
+        // The device keeps the policy: `xfrm_policy_migrate` rewrites the
+        // templates in place.
+        *new.xdo.lock() = old.xdo.lock().take();
+        drop(spd);
+        old.kill();
+        Ok(())
     }
 
     /// `xfrm_policy_bysel_ctx`.
@@ -492,6 +594,7 @@ impl NetXfrm {
         }
         for p in &gone {
             p.kill();
+            super::device::policy_release(p);
         }
         super::active_sub(gone.len());
         gone.len()
@@ -570,6 +673,8 @@ pub struct SpEntry {
     pub if_id: u32,
     pub sel: Selector,
     pub flags: u8,
+    /// `xfrm_state_kern`: an IPComp tunnel SA.
+    pub kern: bool,
 }
 
 impl SpEntry {
@@ -587,12 +692,19 @@ impl SpEntry {
             if_id: x.if_id(),
             sel: x.dynm.lock().sel,
             flags: x.flags,
+            kern: x.kern(),
         }
     }
 }
 
 /// `xfrm_state_ok`.
 fn state_ok(t: &XfrmTmpl, x: &SpEntry, if_id: u32) -> bool {
+    if x.kern {
+        // The tunnel SA of an IPComp packet sent uncompressed stands in
+        // for an optional template.
+        let f = t.encap_family;
+        return t.optional != 0 && (addr_any(&t.saddr, f) || addr_equal(&t.saddr, &x.saddr, f));
+    }
     let algs_ok = t.allalgs
         || t.aalgos & 1u32.checked_shl(u32::from(x.aalgo)).unwrap_or(0) != 0
         || !proto_match(t.id.proto, IPSEC_PROTO_ANY);
@@ -680,12 +792,36 @@ pub fn policy_check(
         return Some(verified);
     };
     pol.touch();
+    // `CONFIG_XFRM_SUB_POLICY`: a sub policy is checked together with the
+    // main policy for the flow. Linux looks the main one up in the IN
+    // direction whatever `dir` is (a FWD check included).
+    let main = (pol.ptype != XFRM_POLICY_TYPE_MAIN)
+        .then(|| n.policy_lookup_bytype(XFRM_POLICY_TYPE_MAIN, XFRM_POLICY_IN, fl, family, if_id))
+        .flatten();
+    if let Some(m) = &main {
+        m.touch();
+    }
     if pol.action != XFRM_POLICY_ALLOW {
         n.inc(Mib::InPolBlock);
         return None;
     }
+    let mut tmpls: Vec<&XfrmTmpl> = Vec::with_capacity(XFRM_MAX_DEPTH);
+    for p in core::iter::once(&pol).chain(main.as_ref()) {
+        if !Arc::ptr_eq(p, &pol) && p.action != XFRM_POLICY_ALLOW {
+            n.inc(Mib::InPolBlock);
+            return None;
+        }
+        if tmpls.len() + p.tmpls.len() >= XFRM_MAX_DEPTH {
+            n.inc(Mib::InBufferError);
+            return None;
+        }
+        tmpls.extend(p.tmpls.iter());
+    }
+    if main.is_some() {
+        tmpls = sort6(tmpls, family, |t| tmpl_class6(t.mode));
+    }
     let mut k = 0i32;
-    for t in pol.tmpls.iter().rev() {
+    for t in tmpls.iter().rev() {
         k = policy_ok(t, sp, k, verified, if_id);
         if k < 0 {
             n.inc(Mib::InTmplMismatch);
@@ -697,6 +833,37 @@ pub fn policy_check(
         return None;
     }
     Some(k as usize)
+}
+
+/// `__xfrm6_tmpl_sort_cmp`: the processing class of an inbound template.
+fn tmpl_class6(mode: u8) -> u8 {
+    match mode {
+        XFRM_MODE_TRANSPORT => 1,
+        XFRM_MODE_ROUTEOPTIMIZATION | XFRM_MODE_IN_TRIGGER => 2,
+        XFRM_MODE_TUNNEL | XFRM_MODE_BEET | XFRM_MODE_IPTFS => 3,
+        _ => 4,
+    }
+}
+
+/// `__xfrm6_state_sort_cmp`: the processing class of an outbound SA.
+pub(crate) fn state_class6(mode: u8, proto: u8) -> u8 {
+    match mode {
+        XFRM_MODE_TRANSPORT if proto != IPPROTO_AH => 1,
+        XFRM_MODE_TRANSPORT => 3,
+        XFRM_MODE_ROUTEOPTIMIZATION | XFRM_MODE_IN_TRIGGER => 2,
+        XFRM_MODE_TUNNEL | XFRM_MODE_BEET | XFRM_MODE_IPTFS => 4,
+        _ => 5,
+    }
+}
+
+/// `xfrm_tmpl_sort` / `xfrm_state_sort` over the templates or SAs of a
+/// sub policy and its main policy: for IPv6, a stable sort by `class`
+/// (`__xfrm6_sort`); other families keep their order.
+pub(crate) fn sort6<T>(mut v: Vec<T>, family: u16, class: impl Fn(&T) -> u8) -> Vec<T> {
+    if family == AF_INET6 {
+        v.sort_by_key(|t| class(t));
+    }
+    v
 }
 
 #[cfg(test)]

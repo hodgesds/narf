@@ -35,7 +35,7 @@ use crate::tls_client::{
     derive_secret, hkdf_expand_label, traffic_keys, Cipher, ClientConfig, SliceTransport,
     TlsClient, TlsError,
 };
-use crate::tls_crypto::{self, Curve, PubKey, SigAlgorithm, SigError, SuiteHash};
+use crate::tls_crypto::{self, Curve, PubKey, SigAlgorithm, SigError, SigHash, SuiteHash};
 use crate::tls_x509::{parse_certificate, RootStore, Spki};
 
 fn hex(s: &str) -> Vec<u8> {
@@ -418,8 +418,8 @@ kernel_test_in!("net/tls", suite_key_schedule_on_api);
 
 /// The signature dispatch: the fixture certificate's self-signature
 /// (ECDSA P-256 / SHA-256) through the API, DER/P1363 conversion,
-/// scheme/key matching, and P-384 failing closed when no
-/// `ecdsa-nist-p384` implementation is registered.
+/// scheme/key matching, and the P-384 / P-521 curves registered and
+/// refusing a signature that is not theirs.
 fn signature_dispatch_on_api() -> TestResult {
     let der = hex(SUITE_CERT_DER);
     let Ok(cert) = parse_certificate(&der) else {
@@ -432,7 +432,7 @@ fn signature_dispatch_on_api() -> TestResult {
         curve: Curve::P256,
         point,
     };
-    let alg = SigAlgorithm::Ecdsa(SuiteHash::Sha256);
+    let alg = SigAlgorithm::Ecdsa(SigHash::Sha256);
     if tls_crypto::verify(alg, &key, cert.tbs, cert.signature).is_err() {
         return TestResult::Fail("self-signature through ecdsa-nist-p256");
     }
@@ -458,24 +458,26 @@ fn signature_dispatch_on_api() -> TestResult {
     {
         return TestResult::Fail("scheme/key matching");
     }
-    // A P-384 key: verified by the API's ecdsa-nist-p384 when one is
-    // registered, refused as unsupported otherwise.
-    let p384 = PubKey::Ec {
-        curve: Curve::P384,
-        point: &[4u8; 97],
-    };
-    let r = tls_crypto::verify(
-        SigAlgorithm::Ecdsa(SuiteHash::Sha384),
-        &p384,
-        b"m",
-        cert.signature,
-    );
-    if tls_crypto::curve_available(Curve::P384) {
-        if r.is_ok() {
-            return TestResult::Fail("P-384 accepted a P-256 signature");
+    // P-384 and P-521 are the API's generic `ecdsa-nist-p384` /
+    // `-p521`, and refuse the P-256 signature under a bogus key.
+    for (curve, len, hash) in [
+        (Curve::P384, 97, SigHash::Sha384),
+        (Curve::P521, 133, SigHash::Sha512),
+    ] {
+        if !tls_crypto::curve_available(curve) {
+            return TestResult::Fail("ecdsa-nist-p384 / -p521 not registered");
         }
-    } else if r != Err(SigError::Unsupported) {
-        return TestResult::Fail("P-384 without an implementation did not fail closed");
+        let point = alloc::vec![4u8; len];
+        let key = PubKey::Ec {
+            curve,
+            point: &point,
+        };
+        if tls_crypto::verify(SigAlgorithm::Ecdsa(hash), &key, b"m", cert.signature).is_ok() {
+            return TestResult::Fail("a P-256 signature verified on another curve");
+        }
+    }
+    if tls_crypto::tls_scheme(0x0603, &key).is_some() {
+        return TestResult::Fail("ecdsa_secp521r1_sha512 matched a P-256 key");
     }
     TestResult::Pass
 }
