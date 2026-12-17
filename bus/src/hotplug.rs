@@ -14,8 +14,11 @@
 //!
 //! Cap-gating: `register_listener` requires a live
 //! `Cap<BusRegistryCap, Grant>`. Dispatch is not cap-gated — the
-//! intent is that only the bus driver (TCB) calls it, and Stage-4's
-//! PCIe-bridge IRQ handler will be the sole caller on real hardware.
+//! intent is that only the bus driver (TCB) calls it. On real hardware
+//! the caller is the slot walk the PCIe-port interrupt queues
+//! ([`hotplug_isr`]), in process context: an attach probes drivers and
+//! a detach removes them, which Linux runs in `pciehp_ist`, the
+//! interrupt's thread, never in the hard-IRQ handler.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,6 +27,7 @@ use narf_memory::PhysAddr;
 
 use narf_capabilities::{Cap, CapError, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::addr::BusAddr;
 use crate::device::DeviceId;
@@ -480,10 +484,34 @@ pub unsafe fn enable_slot_irqs(cfg_phys: u64, pcie_off: u8, bits: u16) {
     }
 }
 
-/// Hot-plug ISR — runs in IRQ context. Walks every PCIe
-/// device, reads SlotStatus on every hot-plug-capable bridge,
-/// dispatches the corresponding `HotplugEvent` via the
-/// existing dispatcher.
+/// The slot walk [`hotplug_isr`] queues: `pciehp_ist`, the interrupt's
+/// thread, as a work on `system_wq`.
+pub(crate) static HOTPLUG_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(hotplug_work));
+
+/// Hot-plug interrupt, the hard-IRQ half (`pciehp_isr` returning
+/// `IRQ_WAKE_THREAD`): queue the slot walk and return. The walk
+/// dispatches the events, and an attach runs every driver's probe and a
+/// detach a driver's remove, adding and removing their sysfs nodes:
+/// work for process context, as Linux's `request_threaded_irq` split
+/// gives `pciehp_ist`. Neither allocates nor blocks.
+///
+/// The ports signal by MSI only (`pcie_port` declines INTx), so leaving
+/// Slot Status set until the walk loses nothing: while an event bit is
+/// set the port sends no new message (PCIe r6.0 §6.7.3.4), the walk
+/// reads every bit set by then and clears them, and an event after that
+/// clear sends a new message, which queues the walk again.
+pub fn hotplug_isr() {
+    // SAFETY: a static work is never moved or freed.
+    let _ = unsafe { workqueue::queue_work(workqueue::system_wq(), &HOTPLUG_WORK) };
+}
+
+fn hotplug_work(_: WorkRef) {
+    service_slots();
+}
+
+/// The slot walk, in process context. Walks every PCIe device, reads
+/// SlotStatus on every hot-plug-capable bridge, dispatches the
+/// corresponding `HotplugEvent` via the existing dispatcher.
 ///
 /// Detach vs attach: PRESENCE_DETECT_CHANGED indicates a state
 /// transition; SlotStatus.PresenceDetectState (bit 6) tells us
@@ -492,9 +520,8 @@ pub unsafe fn enable_slot_irqs(cfg_phys: u64, pcie_off: u8, bits: u16) {
 /// path) re-probe to learn the new device's actual function.
 ///
 /// Stateless re-walk on every fire — acceptable because hot-
-/// plug is rare. Caller wires this into a vector when MSI for
-/// the bridge is set up.
-pub fn hotplug_isr() {
+/// plug is rare.
+fn service_slots() {
     use core::sync::atomic::Ordering;
     for d in crate::devices().iter() {
         let cfg_phys = match d.kind {
@@ -532,7 +559,7 @@ pub fn hotplug_isr() {
     }
 }
 
-/// Hot-plug event count — bumped by `hotplug_isr` each time
+/// Hot-plug event count — bumped by the slot walk each time
 /// it observes a presence-detect change. Diagnostic.
 pub static HOTPLUG_EVENT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);

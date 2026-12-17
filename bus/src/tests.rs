@@ -2264,6 +2264,39 @@ kernel_test_in!("bus/pci", smoke_pci_read_command_revoked_cap_rejected);
 
 // ── bus/hotplug ───────────────────────────────────────────────────
 
+/// The PCIe-port hot-plug interrupt only queues the slot walk
+/// (`pciehp_isr` returning `IRQ_WAKE_THREAD`): event dispatch, with the
+/// driver probes and removes and their sysfs changes, runs as work in
+/// process context. The walk is queued on this CPU's pool, whose pinned
+/// workers cannot run until the flush drives them.
+fn smoke_hotplug_isr_defers_slot_walk_to_work() -> TestResult {
+    use crate::hotplug::{hotplug_isr, HOTPLUG_WORK};
+    use narf_scheduler::workqueue::{flush_work_blocking, system_wq, workqueue_prepare_cpu};
+    // The interrupt may not allocate: create this CPU's pool and the
+    // system workqueue here, as boot has, so the walk lands on the pool
+    // the flush below drives (a test may have reset them).
+    workqueue_prepare_cpu(narf_lib::percpu::current_cpu());
+    let _ = system_wq();
+    // A walk an interrupt queued before the test runs first.
+    flush_work_blocking(&HOTPLUG_WORK);
+    if HOTPLUG_WORK.is_pending() {
+        return TestResult::Fail("the slot walk stayed pending through a flush");
+    }
+    narf_lib::context::enter_irq();
+    hotplug_isr();
+    let queued = HOTPLUG_WORK.is_pending();
+    narf_lib::context::exit_irq();
+    flush_work_blocking(&HOTPLUG_WORK);
+    if !queued {
+        return TestResult::Fail("the hot-plug interrupt did not queue the slot walk");
+    }
+    if HOTPLUG_WORK.is_pending() {
+        return TestResult::Fail("the queued slot walk did not run");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/hotplug", smoke_hotplug_isr_defers_slot_walk_to_work);
+
 fn smoke_hotplug_error_variants_distinct() -> TestResult {
     use crate::hotplug::HotplugError;
     // Only one variant today; verify its shape compiles + Eq works

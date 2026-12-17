@@ -32,11 +32,14 @@
 //!   handling for them — enabling a source the ISR only clears
 //!   would silently eat the event).
 //!
+//! The hot-plug half is split as Linux's `request_threaded_irq` splits
+//! `pciehp`: [`crate::hotplug::hotplug_isr`] only queues the slot walk,
+//! which dispatches the events (driver probe on attach, remove on
+//! detach) from a workqueue, in process context.
+//!
 //! Not wired, deliberately: PME and DPC port services (no ISR /
-//! recovery owner yet), INTx fallback for ports without MSI
-//! (declined, stays unbound as before), and threaded deferral of
-//! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
-//! its existing contract specifies; Linux `pciehp` threads it.
+//! recovery owner yet) and INTx fallback for ports without MSI
+//! (declined, stays unbound as before).
 
 extern crate alloc;
 
