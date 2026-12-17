@@ -179,6 +179,22 @@ sockets. Two concurrent requests on one operation socket: the second is
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
 
+`AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
+(`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:
+`CAP_NET_ADMIN` over the creator's network namespace (`EPERM`), then the
+type (`ESOCKTNOSUPPORT`), then the protocol (`EPROTONOSUPPORT`).
+`sendmsg` takes one PF_KEY message and ignores any address; a malformed
+base header fails the call (`EINVAL`, `EMSGSIZE`; `MSG_OOB` is
+`EOPNOTSUPP`), every later error comes back as a header-only message with
+`sadb_msg_errno` and the call returns the length. `recvmsg` returns one
+message (no address; `MSG_TRUNC` as for datagrams; `MSG_PEEK`), blocks or
+is `EAGAIN` when none is queued, and polls `POLLIN` while one is. Only
+`SOL_SOCKET` options exist (`SO_RCVBUF` / `SO_SNDBUF` bound the queue and
+the message size); other levels, `bind`, `connect`, `listen`, `accept`,
+`shutdown`, `getsockname`, `getpeername` and `socketpair` are
+`EOPNOTSUPP`. Close leaves the namespace's PF_KEY table and wipes the
+queue. Kernel tests: `userspace/af_key`.
+
 The file-backed ELF loader returns `LoadedElf` (address space, entry, load
 bias, parsed image). `load_elf_into_at_file` returns the entry; the
 byte-only wrappers retain their existing return types. Demand-paged PT_LOAD

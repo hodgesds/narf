@@ -45,6 +45,7 @@ mod inet_raw;
 mod ktls;
 pub(crate) use ktls::render_tls_stat;
 pub(crate) mod packet;
+pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
@@ -52,6 +53,7 @@ pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
+pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
@@ -1652,6 +1654,8 @@ enum SocketState {
     Packet {
         sock: Arc<narf_net::raw_sock::PacketSock>,
     },
+    /// `AF_KEY` (PF_KEY v2) socket in its network namespace's table.
+    Key { sock: Arc<narf_net::key::PfkeySock> },
     /// AF_BYPASS / AF_XDP-equivalent socket. Carries an Arc to a
     /// kernel-bypass state struct so `dispatch_op` can route into
     /// `crate::xdp_socket` for the four-ring setup, bind, and
@@ -4894,6 +4898,7 @@ impl FileOps for SocketFile {
             Uevent,
             Netlink,
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Key(Arc<narf_net::key::PfkeySock>),
             Legacy,
         }
         let d = match &*self.state.lock() {
@@ -4920,6 +4925,7 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkCrypto { .. }
             | SocketState::NetlinkXfrm { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
+            SocketState::Key { sock } => D::Key(sock.clone()),
             _ => D::Legacy,
         };
         match d {
@@ -4950,6 +4956,10 @@ impl FileOps for SocketFile {
                 true
             }
             D::Packet(sock) => {
+                sock.readiness().disarm(task_id);
+                true
+            }
+            D::Key(sock) => {
                 sock.readiness().disarm(task_id);
                 true
             }
@@ -5044,6 +5054,7 @@ impl SocketFile {
             // reply queued OR a userspace unicast/broadcast in the inbox).
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Key(Arc<narf_net::key::PfkeySock>),
             // AF_ALG: the datagram cell, reconciled to what a parked send or
             // receive can make progress on (`AlgState::wake_mask`).
             Alg(u32),
@@ -5087,6 +5098,7 @@ impl SocketFile {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
+            SocketState::Key { sock } => Arm::Key(sock.clone()),
             SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
             _ => Arm::Legacy,
         };
@@ -5286,6 +5298,20 @@ impl SocketFile {
                         & (narf_filesystem::POLL_IN
                             | narf_filesystem::POLL_OUT
                             | narf_filesystem::POLL_ERR),
+                );
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        sock.readiness().disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // `datagram_poll` on a PF_KEY socket: the cell holds POLL_IN
+            // while a message is queued and POLL_OUT always.
+            Arm::Key(sock) => {
+                let ready = arm_one(
+                    sock.readiness(),
+                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
                 );
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
@@ -5516,6 +5542,7 @@ impl SocketFile {
                 bits
             }
             SocketState::Packet { sock } => sock.poll_mask(),
+            SocketState::Key { sock } => sock.poll_mask(),
             SocketState::Bypass { state } => {
                 // Kernel-bypass path: readiness is managed by the XDP
                 // layer directly; drive any queued TX descriptors and report
@@ -5800,6 +5827,10 @@ impl SocketFile {
         // route it before the cross-family defaults consume those ops.
         if self.domain == AF_PACKET {
             return self.dispatch_packet(op);
+        }
+        // AF_KEY: `pfkey_ops`, mostly `sock_no_*`.
+        if self.domain == AF_KEY {
+            return self.dispatch_pfkey(op);
         }
         // AF_BLUETOOTH owns getsockname/bind/options for its sockaddr_hci, so
         // route it before the cross-family defaults (like AF_PACKET).
@@ -13112,6 +13143,7 @@ impl Drop for SocketFile {
         if let SocketState::Packet { sock } = &*self.state.lock() {
             sock.release();
         }
+        self.release_pfkey();
         if let SocketState::Inet6Raw {
             icmp6_sock_id: Some(id),
             ..
