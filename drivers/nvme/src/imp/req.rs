@@ -755,7 +755,7 @@ impl NvmeRequest {
         // Taking the gate waits for whoever is rebuilding the queues.
         let guard = super::acquire(slot).map_err(super::map_nvme_err)?;
         if guard.is_dead() {
-            match super::recover_held(slot, guard) {
+            match super::recover_held(slot, guard, false) {
                 Ok(Some(g)) => drop(g),
                 Ok(None) => {}
                 Err(e) => return Err(super::map_nvme_err(e)),
@@ -793,7 +793,7 @@ impl NvmeRequest {
             "nvme: {name}: {what} timed out ({streak} consecutive command timeout(s)); \
              resetting the controller"
         );
-        match super::recover_held(slot, guard) {
+        match super::recover_held(slot, guard, false) {
             Ok(Some(g)) => {
                 super::mark_gate_progress(slot);
                 drop(g);
