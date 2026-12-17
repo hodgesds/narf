@@ -347,3 +347,82 @@ pub(crate) fn ktls_stat_file_shape() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ktls", ktls_stat_file_shape);
+
+/// `tls_get_info` / `tcp_diag_put_ulp` attributes: version and cipher
+/// only once keys are set, the zero-copy flag only for device TX, u16
+/// payloads padded to four bytes, `"tls\0"` as the ULP name.
+pub(crate) fn ktls_info_attributes() -> TestResult {
+    use super::info::*;
+    let u16a = |kind: u16, v: u16| -> Vec<u8> {
+        let mut a = Vec::new();
+        a.extend_from_slice(&6u16.to_ne_bytes());
+        a.extend_from_slice(&kind.to_ne_bytes());
+        a.extend_from_slice(&v.to_ne_bytes());
+        a.extend_from_slice(&[0, 0]);
+        a
+    };
+    let flag = |kind: u16| -> Vec<u8> {
+        let mut a = Vec::new();
+        a.extend_from_slice(&4u16.to_ne_bytes());
+        a.extend_from_slice(&kind.to_ne_bytes());
+        a
+    };
+    let hdr = |len: usize, kind: u16| -> Vec<u8> {
+        let mut a = Vec::new();
+        a.extend_from_slice(&(len as u16).to_ne_bytes());
+        a.extend_from_slice(&kind.to_ne_bytes());
+        a
+    };
+    // Before keys: TXCONF / RXCONF BASE and the payload limit only.
+    let fresh = TlsInfo {
+        tx_conf: TLS_CONF_BASE,
+        rx_conf: TLS_CONF_BASE,
+        tx_max_payload_len: 16384,
+        zerocopy_sendfile: true,
+        ..Default::default()
+    };
+    let mut want = hdr(4 + 24, INET_ULP_INFO_TLS);
+    want.extend(u16a(TLS_INFO_TXCONF, TLS_CONF_BASE));
+    want.extend(u16a(TLS_INFO_RXCONF, TLS_CONF_BASE));
+    want.extend(u16a(TLS_INFO_TX_MAX_PAYLOAD_LEN, 16384));
+    kt_assert_eq!(tls_get_info(&fresh), want);
+    // Device TX with zero-copy sendfile, software RX without padding.
+    let hw = TlsInfo {
+        version: 0x0303,
+        cipher: TLS_CIPHER_AES_GCM_256,
+        tx_conf: TLS_CONF_HW,
+        rx_conf: TLS_CONF_SW,
+        zerocopy_sendfile: true,
+        rx_no_pad: true,
+        tx_max_payload_len: 1000,
+    };
+    let mut body = Vec::new();
+    body.extend(u16a(TLS_INFO_VERSION, 0x0303));
+    body.extend(u16a(TLS_INFO_CIPHER, TLS_CIPHER_AES_GCM_256));
+    body.extend(u16a(TLS_INFO_TXCONF, TLS_CONF_HW));
+    body.extend(u16a(TLS_INFO_RXCONF, TLS_CONF_SW));
+    body.extend(flag(TLS_INFO_ZC_RO_TX));
+    body.extend(flag(TLS_INFO_RX_NO_PAD));
+    body.extend(u16a(TLS_INFO_TX_MAX_PAYLOAD_LEN, 1000));
+    let mut want = hdr(4 + body.len(), INET_ULP_INFO_TLS);
+    want.extend_from_slice(&body);
+    kt_assert_eq!(tls_get_info(&hw), want.clone());
+    // The zero-copy flag needs device TX.
+    let sw = TlsInfo {
+        tx_conf: TLS_CONF_SW,
+        ..hw
+    };
+    kt_assert!(!tls_get_info(&sw)
+        .chunks(4)
+        .any(|c| c == flag(TLS_INFO_ZC_RO_TX).as_slice()));
+    // INET_DIAG_ULP_INFO { NAME "tls\0", TLS { ... } }.
+    let mut name = hdr(8, INET_ULP_INFO_NAME);
+    name.extend_from_slice(b"tls\0");
+    let mut attr = hdr(4 + name.len() + want.len(), INET_DIAG_ULP_INFO);
+    attr.extend(name);
+    attr.extend(want);
+    kt_assert_eq!(ulp_info_attr(&hw), attr);
+    kt_assert_eq!(INET_DIAG_ULP_INFO, 19);
+    TestResult::Pass
+}
+kernel_test_in!("net/ktls", ktls_info_attributes);
