@@ -466,8 +466,9 @@ burst stays cheap.
 Changes of names are process context, as Linux's `kernfs_rwsem` makes
 `kernfs_add_one` / `kernfs_remove`: never from an interrupt handler (a
 debug-build assertion of `narf_memory::context::is_sleepable`, NARF's
-`might_sleep`). An interrupt source that changes sysfs queues the change on
-a workqueue (the PCIe hot-plug slot walk, `pci_bus`'s driver links).
+`might_sleep`). An interrupt source that changes sysfs hands the change to a
+thread (a PCIe hot-plug slot's thread, the workqueue for `pci_bus`'s
+driver links).
 Masked interrupts alone are allowed: boot and callers under an
 `IrqSafeSpinLock` run with them masked, and every lock a change takes is
 a leaf that masks them too.

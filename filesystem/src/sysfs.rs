@@ -628,8 +628,9 @@ impl Kobject {
     /// Process context only, as Linux's `kernfs_rwsem` makes it: never
     /// from an interrupt handler, which debug builds check with
     /// [`narf_memory::context::is_sleepable`], NARF's `might_sleep`.
-    /// Interrupt sources that change sysfs queue the change instead (the
-    /// PCIe hot-plug slot walk, `pci_bus`'s driver links). Masked
+    /// Interrupt sources that change sysfs hand the change to a thread
+    /// instead (a PCIe hot-plug slot's thread, the workqueue for
+    /// `pci_bus`'s driver links). Masked
     /// interrupts alone are allowed: boot and callers holding an
     /// `IrqSafeSpinLock` run masked, and every lock this takes is a leaf
     /// that masks them too.

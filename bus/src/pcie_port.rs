@@ -9,7 +9,7 @@
 //! MSI vector(s) and registers the AER (`drivers/pci/pcie/aer.c`)
 //! and native hot-plug (`drivers/pci/hotplug/pciehp_core.c`)
 //! services on them. NARF had both ISRs — [`crate::pcie_aer::aer_isr`]
-//! and [`crate::hotplug::hotplug_isr`] — but nothing ever wired a
+//! and the hot-plug one, now [`crate::hotplug::slot_isr`] — but nothing ever wired a
 //! vector to them, enabled root-error reporting, or set the Slot
 //! Control interrupt enables, so on the Alder Lake census machine
 //! (root ports `8086:464d`/`51b0`/`51b1`, TB4 root ports
@@ -28,14 +28,16 @@
 //! - hot-plug: ports whose Slot Capabilities report
 //!   Hot-Plug Capable, Slot Control `HPIE | PDC` (Linux
 //!   `pciehp` enables presence-detect; attention-button / MRL /
-//!   power-fault enables stay off until `hotplug_isr` grows
+//!   power-fault enables stay off until `slot_isr` grows
 //!   handling for them — enabling a source the ISR only clears
 //!   would silently eat the event).
 //!
 //! The hot-plug half is split as Linux's `request_threaded_irq` splits
-//! `pciehp`: [`crate::hotplug::hotplug_isr`] only queues the slot walk,
-//! which dispatches the events (driver probe on attach, remove on
-//! detach) from a workqueue, in process context.
+//! `pciehp`: [`crate::hotplug::slot_isr`] reads and clears the port's
+//! Slot Status, latches the events and wakes the slot's own thread
+//! ([`crate::hotplug::start_slot`], `pciehp_ist`'s IRQ thread), which
+//! dispatches them (driver probe on attach, remove on detach) and may
+//! sleep doing so.
 //!
 //! Not wired, deliberately: PME and DPC port services (no ISR /
 //! recovery owner yet) and INTx fallback for ports without MSI
@@ -43,6 +45,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -114,9 +117,18 @@ pub fn wired_ports() -> Vec<WiredPort> {
     WIRED.lock().clone()
 }
 
-fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+/// The port interrupt. `cookie` is the port's hot-plug slot, or 0 for a
+/// port without one.
+fn port_isr(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     crate::pcie_aer::aer_isr();
-    crate::hotplug::hotplug_isr();
+    if cookie != 0 {
+        // SAFETY: a nonzero cookie is the slot `probe` allocated for this
+        // handler. It is freed only on a failed probe, after the handler
+        // is removed and before MSI delivery was enabled; a wired port's
+        // slot is never freed.
+        let slot = unsafe { &*(cookie as *const crate::hotplug::HotplugSlot) };
+        crate::hotplug::slot_isr(slot);
+    }
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
@@ -153,15 +165,34 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     let mut msi =
         crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
     let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-    narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+    // The hot-plug slot the interrupt hands its events to, as its cookie
+    // (`request_threaded_irq(..., ctrl)`).
+    let slot = if let (true, Some(off)) = (services.hotplug, pcie_off) {
+        Box::into_raw(Box::new(crate::hotplug::HotplugSlot::new(device, cfg_phys, off)))
+    } else {
+        core::ptr::null_mut()
+    };
+    let cookie = slot as u64;
+    // Undo a failed probe: the handler goes, and with it the only user of
+    // the slot.
+    let unwind = |vector: u8| {
+        let _ = narf_interrupts::remove_handler(vector, "pcieport", cookie);
+        let _ = narf_interrupts::vector::free(vector);
+        if !slot.is_null() {
+            // SAFETY: `slot` came from `Box::into_raw` above and was never
+            // started. MSI delivery is not enabled on this path and the
+            // handler is removed, so nothing else refers to it.
+            drop(unsafe { Box::from_raw(slot) });
+        }
+    };
+    narf_interrupts::dispatch::install_handler_named(vector, "pcieport", cookie, port_isr);
     // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
     // affinity, so the interrupt core places the vector.
     // SAFETY: probe owns this function's config space; handler is
     // installed before delivery is enabled below.
     let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
     if programmed.is_err() {
-        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-        let _ = narf_interrupts::vector::free(vector);
+        unwind(vector);
         return Err(ProbeError::BadDevice);
     }
 
@@ -188,9 +219,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     }
     // SAFETY: sources enabled, handler installed, message programmed.
     if unsafe { crate::msi::enable(&msi) }.is_err() {
-        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-        let _ = narf_interrupts::vector::free(vector);
+        unwind(vector);
         return Err(ProbeError::BadDevice);
+    }
+    if !slot.is_null() {
+        // The slot's thread. Events the interrupt latched since delivery
+        // was enabled are handled when it first runs.
+        // SAFETY: `slot` came from `Box::into_raw` above; a wired port is
+        // never removed, so the slot lives as long as its handler.
+        crate::hotplug::start_slot(unsafe { &*slot });
     }
 
     WIRED.lock().push(WiredPort {
