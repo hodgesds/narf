@@ -652,6 +652,14 @@ impl KvmRegistry {
         // Anchor the kvmclock at creation so KVM_GET_CLOCK
         // before any SET ticks from here, as in Linux.
         vm.clock.anchor(narf_time::monotonic_ns());
+        // Hand the VM the platform TSC frequency when
+        // calibration has produced one, so pvclock
+        // production and GET_CLOCK's host_tsc field use
+        // the platform value instead of the backend's
+        // calibrated fallback (#4171). 0 = uncalibrated:
+        // both stay honestly unclaimed/fallback.
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        vm.set_host_tsc_khz((narf_arch::x86_64::tsc::frequency_hz() / 1000) as u32);
         let handle: VmHandle = Arc::new(SpinLock::new(vm));
         self.vms.push((id, Arc::clone(&handle)));
         (id, handle)
