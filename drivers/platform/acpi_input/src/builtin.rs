@@ -29,7 +29,6 @@ use narf_aml::sync::register_notify_handler;
 use narf_input::evdev::{self, DeviceCaps, DeviceNode};
 use narf_input::{push_global, push_key, InputEvent, KeyCode, SwitchEvent};
 
-extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
