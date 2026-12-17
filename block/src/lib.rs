@@ -31,6 +31,7 @@
 
 extern crate alloc;
 
+pub mod blk_crypto;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
 pub mod deadline;
@@ -139,6 +140,32 @@ pub trait BlockDevice: Send + Sync {
             tag: 0,
             user_tag,
             result: Err(BlockError::InvalidRange),
+        })
+    }
+
+    /// The device's inline encryption capabilities and keyslots (Linux
+    /// `q->crypto_profile`); `None` (the default) for a device without
+    /// inline encryption, whose encrypted I/O [`blk_crypto::submit`] runs
+    /// through the software fallback.
+    fn crypto_profile(&self) -> Option<alloc::sync::Arc<blk_crypto::CryptoProfile>> {
+        None
+    }
+
+    /// Submit `req` for the device to en/decrypt inline: a write's payload
+    /// is plaintext the device encrypts on its way to the medium, a read's
+    /// is filled with plaintext. [`blk_crypto::submit`] calls it only for
+    /// a key configuration [`Self::crypto_profile`] supports natively,
+    /// with the keyslot it programmed. The default refuses.
+    fn submit_inline(
+        &self,
+        req: BlockRequest,
+        crypt: blk_crypto::InlineCrypt,
+    ) -> impl Future<Output = BlockCompletion> + Send {
+        let _ = crypt;
+        core::future::ready(BlockCompletion {
+            tag: 0,
+            user_tag: req.user_tag,
+            result: Err(BlockError::IOError),
         })
     }
 }
