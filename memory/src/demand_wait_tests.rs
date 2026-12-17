@@ -40,7 +40,10 @@ fn region() -> Region {
 }
 
 fn claim(space: &AddressSpace, page: u64) -> u64 {
-    match space.claim_demand_page(page, |_, _| Ok(())).unwrap() {
+    match space
+        .claim_demand_page(page, |_, _, marks| Ok(marks))
+        .unwrap()
+    {
         DemandPageClaim::Owner { ticket, .. } => ticket,
         _ => panic!("test page already claimed"),
     }
@@ -159,11 +162,11 @@ fn smoke_demand_wait_publish_and_install_failure_wake() -> TestResult {
         // Synthetic backing: removed before AS destruction, never freed.
         let phys = PhysAddr::new(0x34_000);
         crate::rmap::try_prepare_owner_slots(phys, 1).unwrap();
-        let result = space.finish_demand_page(BASE, ticket, phys, |_, _| {
+        let result = space.finish_demand_page(BASE, ticket, phys, |_, _, marks| {
             if fail {
                 Err(AddressSpaceError::NotImplemented)
             } else {
-                Ok(())
+                Ok(marks)
             }
         });
         if fail {
@@ -187,17 +190,20 @@ kernel_test_in!(
 fn smoke_demand_wait_real_fault_enters_unlocked_wait() -> TestResult {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     fn complete_owner(wait: DemandPageWait<'_>) -> Result<(), AddressSpaceError> {
+        let WaitSource::Claim(space) = wait.source else {
+            panic!("a demand fault waited for a swap read");
+        };
         let mut wait = core::pin::pin!(wait);
         CALLS.fetch_add(1, Ordering::Relaxed);
         assert!(
-            wait.space.regions.try_lock().is_some(),
+            space.regions.try_lock().is_some(),
             "fault held region lock across wait"
         );
         let count = Arc::new(Count::default());
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(wait.as_mut().poll(&mut cx).is_pending());
-        wait.space.cancel_demand_page(wait.page, wait.ticket);
+        space.cancel_demand_page(wait.page, wait.ticket);
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
         assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
         Ok(())
@@ -372,7 +378,13 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
         const FAULT_TASK: u64 = 0x5EED_F001;
         // SAFETY: live fresh user root (built above); this unpublished mm
         // has no running user, like a stopped tracee's remote-page fault.
-        let filled = unsafe { space.demand_alloc_page_for_fault(VirtAddr::new(BASE), FAULT_TASK) };
+        let filled = unsafe {
+            space.demand_alloc_page_for_fault(
+                VirtAddr::new(BASE),
+                crate::PageAccess::Read,
+                FAULT_TASK,
+            )
+        };
         if filled.is_err() {
             return Err("fault-served anonymous demand fill failed");
         }

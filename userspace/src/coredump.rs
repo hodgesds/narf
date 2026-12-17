@@ -898,7 +898,7 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
         return r
             .phys
             .indexed()
-            .rfind(|(_, phys)| phys.raw() != 0)
+            .rfind(|(_, phys)| phys.raw() != 0 && !narf_memory::frame::is_zero_page(**phys))
             .map_or(0, |(idx, _)| {
                 ((idx as u64) + 1).saturating_mul(4096).min(r.len)
             });
@@ -920,10 +920,12 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
 }
 
 /// [`dump_len`] after `vma_dump_size`'s `if (vma->vm_flags & VM_DONTDUMP)
-/// return 0;`, which no `coredump_filter` bit overrides: `dont_dump` are the
-/// address space's `VM_DONTDUMP` mappings (`mapped_file::dont_dump_ranges`;
-/// perf rings, private PFN mappings), in address order. Such a mapping is
-/// one region (splits refused or not merged), so overlap is enough.
+/// return 0;`, which no `coredump_filter` bit overrides. The flag is the
+/// region's (`madvise(MADV_DONTDUMP)`, a driver's `mmap`); `dont_dump` are
+/// the address space's driver mappings that are `VM_DONTDUMP` or `VM_IO`
+/// (`mapped_file::dont_dump_ranges`; perf rings, private PFN mappings), in
+/// address order. Such a mapping is one region (splits refused or not
+/// merged), so overlap is enough.
 fn vma_dump_size(
     r: &narf_memory::address_space::Region,
     filters: u32,
@@ -931,9 +933,11 @@ fn vma_dump_size(
 ) -> u64 {
     let base = r.base.as_u64();
     let end = base.saturating_add(r.len);
-    if dont_dump
-        .iter()
-        .any(|&(start, len)| start < end && base < start.saturating_add(len))
+    if r.perms
+        .contains(narf_memory::address_space::RegionPerms::DONTDUMP)
+        || dont_dump
+            .iter()
+            .any(|&(start, len)| start < end && base < start.saturating_add(len))
     {
         return 0;
     }
@@ -1655,8 +1659,12 @@ fn emit_dump(
 
             // Only System RAM is covered by the kernel direct map; any other
             // frame (device memory that slipped past `dump_len`) is written
-            // as zeros instead of dereferenced.
-            if phys != PhysAddr::new(0) && narf_memory::frame::is_system_ram(phys) {
+            // as zeros instead of dereferenced. The zero page is a hole, as
+            // `FOLL_DUMP` makes it one (`get_dump_page`).
+            if phys != PhysAddr::new(0)
+                && !narf_memory::frame::is_zero_page(phys)
+                && narf_memory::frame::is_system_ram(phys)
+            {
                 // SAFETY: phys is a System RAM frame, covered by the direct map.
                 let ptr = phys.kernel_ptr::<u8>();
                 // SAFETY: reading chunk_len <= 4096 from page is safe.

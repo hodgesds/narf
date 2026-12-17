@@ -424,9 +424,7 @@ the mmap owner table. They skip argv, file descriptor and credential snapshots.
 `mmap(2)` of a file records the same identity on the mapping's file-owner row
 (`mapped_file::MappingProvenance`: `st_dev`, `st_ino`, and the fd's recorded
 open path), so it follows munmap/MAP_FIXED splits, mremap and fork exactly as
-the owner does; procfs consults owner rows before the exec image table. The
-eager private-file copy (`MAP_POPULATE`/`MAP_LOCKED` without `MAP_NONBLOCK`)
-registers no owner and still renders as unknown backing (`LINUX-GAP`).
+the owner does; procfs consults owner rows before the exec image table.
 
 Procfs identity is retained by each refcounted task. Fork and clone inherit
 immutable argv, environment, auxiliary-vector, executable-path and loader-map
@@ -502,8 +500,7 @@ through it (`file->f_path.mnt`), a task's root or cwd on it (`fs->root`,
 `fs->pwd`: taken by `chroot`, `pivot_root`, `chdir`, `fchdir` — from the
 descriptor's own reference — copied by a fork without `CLONE_FS`, dropped
 when the fs_struct's last user exits), a file mapping (`vma->vm_file`: one
-made by `mmap(2)`, from the mapped descriptor's reference, an eagerly read
-`MAP_POPULATE`/`MAP_LOCKED` private copy included, or a segment of the ELF
+made by `mmap(2)`, from the mapped descriptor's reference, or a segment of the ELF
 interpreter `execve` maps) or the executable of a running program
 (`mm->exe_file`, held until it exits or execs). `mount(MS_REMOUNT)` and
 `fsconfig(FSCONFIG_CMD_RECONFIGURE)` sync the filesystem before
@@ -613,14 +610,19 @@ last owner drop reclaims all resident pages. Blocking `MAP_POPULATE` and
 `MAP_LOCKED` prefault this sparse object, while `MAP_NONBLOCK` suppresses that
 work.
 Named and System V shared-memory objects retain the public-handle registry.
-Ordinary unlocked file-backed `MAP_PRIVATE` mappings likewise publish only
-VMA and file-owner metadata. First access reads exactly the faulting page into
-a newly allocated address-space-owned frame; a page wholly beyond EOF takes
+File-backed `MAP_PRIVATE` mappings likewise publish only VMA and file-owner
+metadata (`MappingOwner::private`), locked or populated or not. A load maps
+the file's own page from its cache, read-only (`do_read_fault`): a file with
+a direct RAM-backed fault provider and no cache generation hands its page
+over, any other file goes through the generic shared file cache, the page
+`MAP_SHARED` mappings of it map. A store copies it (`do_cow_fault`); the
+file's page and the file stay as they were. A page wholly beyond EOF takes
 the Linux `SIGBUS` fault path, while a final partial page remains zero-filled
-past EOF. Resident pages follow the ordinary private COW rules across fork,
-and untouched pages remain absent in both parent and child. Explicit
-`MAP_LOCKED` or blocking `MAP_POPULATE` retains eager best-effort population;
-`MAP_NONBLOCK` suppresses prefaulting.
+past EOF. fork shares the file's pages and the copies by the ordinary private
+COW rules, and untouched pages remain absent in both parent and child.
+`MAP_LOCKED` or blocking `MAP_POPULATE` populates the published VMA,
+best-effort, as Linux populates any VMA: a writable mapping gets copies, a
+read-only one the file's pages. `MAP_NONBLOCK` suppresses it.
 Generic file-owner publication installs the same truncate-revocation hook as
 direct file mappings, independently of any earlier mappings. A filesystem
 shrink can therefore revoke tracked pages wholly past EOF before retiring
@@ -696,11 +698,33 @@ DONTUNMAP, plus the historical `old_len == 0` duplication form. Ordinary
 relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
-keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+keep the backing owned by both VMAs; resident leaves move for DONTUNMAP, and a
+duplicate gets no leaf at all, so its faults map the shared backing (Linux
+`copy_vma` with nothing for `move_page_tables` to move; a `VM_LOCKED` source
+has the duplicate populated afterwards). As in `check_prep_vma`, a duplicate
+of a sealed VMA is EPERM, of a private one EINVAL, of a `VM_PFNMAP` one
+(`SHARED | LOCK_EXEMPT`, not file-demand) EFAULT, and RLIMIT_MEMLOCK
+(`EAGAIN`) is checked before a missing `MREMAP_MAYMOVE` (`ENOMEM`). A
+duplicate maps the object of the VMA at `old_addr` from there for the new
+length, past the end of that VMA if it asks (`copy_vma`): the further pages
+start lazy, its owner row reads them from the same file, and a fault past
+the object's end is SIGBUS. A fixed duplicate overlaps only a target that
+starts below `old_addr` and reaches it (`vrm_overlaps` with an old length of
+0, EINVAL); otherwise its target is unmapped first and the VMA at `old_addr`
+looked up again (`mremap_to`): a target that took it fails with EFAULT, the
+target unmapped; one that took the rest of it duplicates what is left.
+`LINUX-GAP`: a SysV segment's duplicate does not reach past its VMA (EFAULT),
+since its attachment maps the segment eagerly rather than by faults.
+File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
-Huge, swapped, and cross-Region shared moves still fail explicitly.
+A hugetlb VMA follows `align_hugetlb`: both lengths round up to its page
+size, both addresses must be aligned to it, and it is never grown or
+duplicated (EINVAL), nor kept with `MREMAP_DONTUNMAP` (`VM_DONTEXPAND`,
+EINVAL). A shorter new length unmaps the tail; `MREMAP_FIXED` unmaps the
+target first and then moves the rest, pages, leaves and the reservation they
+still owe, to it (`move_hugetlb_page_tables`). Swapped and cross-Region
+shared moves still fail explicitly.
 Parameter checks precede VMA lookup as on Linux. Every accepted lookup,
 resource-limit decision, resize, and move shares one address-space transaction,
 so a CLONE_VM peer cannot replace the source between validation and mutation.
@@ -717,7 +741,10 @@ Linux-compatible `brk(2)` likewise changes only the address-space break and
 its single anonymous heap VMA. Growth appends lazy zero-backed page slots and
 does not allocate, zero, or materialize resident frames in syscall context;
 first touch uses the ordinary user-reserve-aware demand-fault path. Shrink
-retires only the rounded tail. Validation, `RLIMIT_DATA`/`RLIMIT_AS` and
+unmaps only the rounded tail, as `munmap` does (`do_vmi_align_munmap`): a
+mapping placed there with `MAP_FIXED` goes, or is cut, with its owner row and
+range policy, and a sealed mapping there, or an unsplittable one the tail
+cuts, fails the shrink. Validation, `RLIMIT_DATA`/`RLIMIT_AS` and
 inherited-memory-lock admission, VMA mutation, and break publication share one
 address-space transaction, so CLONE_VM peers cannot publish a stale break.
 Requests below the arena base, a metadata-allocation or overlap failure, and a
@@ -822,7 +849,9 @@ with `EPERM`; emulated capset masks and uid zero never authorize them.
 upward, and validates complete coverage across base and hardware-huge VMAs
 before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
+discarding resident private backing (`MADV_FREE` before it gives the pages up to
+reclaim; it ends with `EINVAL` at the first locked or not anonymous mapping,
+after it did the ones before). Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
 fragment unchanged. `mincore(2)` samples the complete range under one coherent
 address-space metadata snapshot, reports lazy pages as nonresident and
@@ -835,8 +864,12 @@ executed has a key of its own, to which the thread that makes it has no access,
 so it cannot be read. `pkey_mprotect` takes the arguments of `mprotect`, checks
 them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
 or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
-`si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
-mapping that nothing can access.
+`si_pkey`, and `EFAULT` where a system call does it. Where the kernel populates a
+mapping, no fault asks for the key, so the call does (`PageAccess::permitted`):
+`madvise(MADV_POPULATE_*)` fails with `EINVAL` at the first mapping that the
+thread may not access, and `mlock` with `ENOMEM`, also if its pages are there.
+`mmap` and `mlockall` pass over such a mapping. `mmap(PROT_NONE)` makes a mapping
+that nothing can access, and counts as one of these.
 
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the
@@ -853,9 +886,22 @@ unpopulatable page, or a range extending past a file's EOF fails with
 `ENOMEM` — `madvise` never raises the `SIGBUS` a touch past EOF would.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
+`madvise(MADV_DONTFORK|DOFORK|WIPEONFORK|KEEPONFORK|DONTDUMP|DODUMP)` sets or
+clears the region's `DONTCOPY`, `WIPEONFORK` or `DONTDUMP` as
+`madvise_vma_behavior` does (memory's `madvise_vma_flags`): VMAs split where
+the flag changes, `EINVAL` at the first VMA that refuses (`DOFORK` and `DODUMP`
+on `VM_SPECIAL`, `DOFORK` on hugetlb, `WIPEONFORK` on a file's or a shared
+mapping) or whose split its driver or a huge page boundary refuses, `ENOMEM`
+for a hole once the rest is done, `EAGAIN` for a split without memory, and
+`EPERM` at a sealed read-only anonymous mapping for `DONTFORK` and
+`WIPEONFORK`, which are discards to `can_madvise_modify`. Fork leaves a
+`DONTCOPY` VMA out of the child with its owner row, its range policy and its
+part of a SysV attachment (`shm_open` runs for the VMAs the child got), and
+gives a `WIPEONFORK` one to the child without pages; a core dump writes no
+bytes of a `DONTDUMP` one; smaps prints `dc`, `wf` and `dd`.
 `madvise(2)` accepts unimplemented performance-only hints
-as no-ops, but unknown advice and semantic state controls such as DONTFORK or
-WIPEONFORK fail with `EINVAL` until their observable behavior exists.
+as no-ops, but unknown advice and semantic state controls such as REMOVE or
+COLLAPSE fail with `EINVAL` until their observable behavior exists.
 
 The Linux-compatibility syscall surface includes stored `prctl(2)` process
 state required by service managers and brokers. Capability-shaped controls
@@ -2407,10 +2453,19 @@ single-node stub: `getcpu(2)` returns the current logical CPU and its
 SRAT proximity node. The x86_64 vDSO CPU-only fast path reads the logical CPU
 cookie from `IA32_TSC_AUX`, while node queries and aarch64 use the syscall until
 their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
-the syscall after migration. `move_pages(2)` walks the caller's page tables,
-reports physical placement, and can replace resident private backing on
-another node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
+the syscall after migration. `move_pages(2)` and `migrate_pages(2)` act on
+the mm of the task `pid` names (`find_mm_struct`, `kernel_migrate_pages`): the
+caller's for 0 or a thread of its own process, another process's when
+`ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` allows it, `EINVAL` for a task
+without one. `move_pages(2)` reports the node of each page (`-EFAULT` where no
+mapping is or the zero page is mapped, `-ENOENT` where no page is) and can
+move resident private pages (not the zero page: `-EFAULT`) to
+another node; a node that is no node ends the call with `ENODEV` and one the
+target's cpuset does not allow with `EACCES`, after the pages before it, and
+the statuses after it are left as they were. Only pages that were found and
+could not be moved count in its result. `migrate_pages(2)` moves the target's
+resident private pages between node masks; new nodes outside the target's
+cpuset need `CAP_SYS_NICE`, and only those in the caller's cpuset are used. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask;
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
 Until either a task policy/range binding or restrictive cpuset mask has ever
@@ -2453,17 +2508,22 @@ replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
 the grown part of a VMA the policy of its old end (`vma_expand`); a fork
-child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+child gets no policy of a `VM_DONTCOPY` mapping, the others' from memory's fork
+hook under the parent's VMA transaction. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
-outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
-the new one unchanged, which matters for a mapping that refuses splits:
+outside it. `mbind` of a range with a hole is `EFAULT` before anything is
+bound (`queue_pages_range`). It splits the VMAs at the range's ends where the
+policy changes (`vma_modify_policy` → `split_vma`, memory's
+`split_vma_locked`; a hugetlb VMA refuses off its huge page boundary,
+`EINVAL`, the VMAs before it bound), so each policy is a VMA's: `mremap` of a
+range across a policy boundary is `EFAULT`, and memory's VMA merge hook keeps
+VMAs whose policies differ apart (`is_mergeable_vma`). `mbind` leaves a range
+whose policy `mpol_equal` finds equal to the new one unchanged, which matters for a mapping that refuses splits:
 `__mpol_equal` compares the mode, the mode flags, the home node, the user's
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`.
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at
@@ -2471,6 +2531,8 @@ the first range with another policy, and with `EINVAL` at a mapping that
 refuses splits (a perf ring) that the range cuts and whose home node would
 change (`mbind_range`; see "Unsplittable mappings" in §3.2), the ranges
 before it changed; the check and the change run under the VMA transaction.
+It splits the VMAs at the range's ends whose home node it changes, as
+`mbind` does.
 `move_pages(2)` migrates registry-owned shared-memory base pages by replacing
 every live address-space alias under one rollback-capable transaction and
 committing the shared-object backing last. Device/DMA shared mappings remain
@@ -2480,20 +2542,31 @@ each already-mapped backing page registered and movable until its final
 address-space alias is unmapped. Alias release occurs only after leaf teardown
 and cross-CPU TLB invalidation; the final release returns the frame to the
 allocator.
-Anonymous private `mmap(MAP_HUGETLB)` supports Linux's default/explicit
+Anonymous `mmap(MAP_HUGETLB)` supports Linux's default/explicit
 2 MiB and explicit 1 GiB encodings when boot-reserved backing is available.
 Mappings use hardware PD/PDPT leaves on x86_64 and L2/L1 block descriptors
 on aarch64; allocation honors the effective task/range mempolicy and
-`cpuset.mems`. A multi-leaf mapping precomputes the per-leaf policy sequence
-and acquires the huge pool once; exhaustion rolls back the complete vector
+`cpuset.mems`. `mmap` reserves every page of the mapping
+(`hugetlb_reserve_pages`, `ENOMEM` if the pool cannot), unless a private
+mapping passes `MAP_NORESERVE`. A private mapping's pages come at its faults
+(`hugetlb_no_page`): out of the reservation while it owes the page, else
+from the free pool, charged to the faulting task's hugetlb cgroup, zeroed,
+and SIGBUS when the pool is empty or the charge is refused; unmapping
+gives back the reservation still owed (`hugetlb_vm_op_close`).
+`MAP_POPULATE` and a locked `mmap` (`MAP_LOCKED`, `mlockall(MCL_FUTURE)`)
+fault the pages in at once, as `mlock` does, though a hugetlb VMA never
+stays locked. A shared anonymous mapping takes all its pages at `mmap`, as
+one object that fork aliases; exhaustion rolls back the complete vector
 before `mmap` returns `ENOMEM`. `move_pages`, `migrate_pages`, and
 `mbind(MPOL_MF_MOVE)`
 migrate complete hardware leaves between per-node pools while preserving
 contents; `mprotect` operates at the selected hugepage granularity, `munmap`
-returns backing to its per-node pool, and `fork` eagerly copies private huge
-mappings on their original nodes. File-backed hugetlbfs and shared huge
-mappings fail explicitly because NARF has no hugetlbfs or shared-huge refcount
-contract.
+returns backing to its per-node pool and cuts a hugetlb VMA on a huge page
+boundary only (EINVAL elsewhere), `MADV_DONTNEED` drops a private mapping's
+huge pages (its start on a huge page boundary, its end rounded down to one),
+and `fork` eagerly copies the pages a private huge mapping has on their
+original nodes; the child owns no reservation. File-backed hugetlbfs
+mappings fail explicitly because NARF has no hugetlbfs.
 Userspace resolves procfs network table opens to the calling thread or named
 outer PID/TID and retains its network namespace for the open file. A named
 task that has exited cannot supply a new table view. The raw socket providers
@@ -2828,7 +2901,12 @@ dies with it; a core dump leaves its contents out whatever `coredump_filter`
 says; `mremap` growth is `EFAULT` and `MREMAP_DONTUNMAP` `EINVAL`; and any
 `munmap`, `mprotect`, `mremap`, `madvise`, `mbind`, `mseal`,
 `shmat(SHM_REMAP)` or `MAP_FIXED` `mmap` that would cut it in two is `EINVAL`
-and leaves it whole (see "Unsplittable mappings" in §3.2).
+and leaves it whole (see "Unsplittable mappings" in §3.2). Its pages are
+mapped read-only (`map_range`) and the first store to each is put to the
+event (`MmapVmFlags::pfn_mkwrite`, `FileOps::mmap_pfn_mkwrite`): the first
+page, the user page, becomes writable, and a store to any other page of a
+writable ring or of its AUX area is SIGBUS/BUS_ADRERR, `EFAULT` when the
+kernel stores there for a syscall (`perf_mmap_pfn_mkwrite`).
 
 The ring's first page is Linux's `struct perf_event_mmap_page`. A new ring
 gets `cap_bit0_is_deprecated` and `size` = 96 (`perf_event_init_userpage`);
@@ -3246,10 +3324,14 @@ rings set them all, as Linux `perf_mmap` and its `remap_pfn_range` do), and
 every other mapping leaves them clear. `VM_DONTEXPAND` and `VM_PFNMAP` give a
 shared mapping the same `mremap` refusals as a private PFN one. `VM_DONTDUMP`
 and `VM_IO` make the core dump's PT_LOAD for the mapping carry no bytes,
-whatever `coredump_filter` says (`vma_dump_size`). `/proc/<pid>/smaps` prints
+whatever `coredump_filter` says (`vma_dump_size`). `VM_DONTCOPY` and
+`VM_DONTDUMP` are also the region's own `DONTCOPY` and `DONTDUMP` from the
+`mmap` on, which fork, core dumps and smaps read. `/proc/<pid>/smaps` prints
 the flags (`pf io dc de dd`, and `sr rr hg nh` from the `madvise` bits an
-unsplittable row keeps), and keeps `sd` on a `VM_PFNMAP` mapping that
-`clear_refs` skipped.
+unsplittable row keeps). `clear_refs` leaves the pages of a `VM_PFNMAP`
+mapping alone, neither aging them nor write-protecting them
+(`clear_refs_test_walk`), and "4" clears its `sd` as every VMA's
+(`clear_refs_write`).
 
 `VM_IO | VM_PFNMAP` rows refuse `get_user_pages`, as `check_vma_flags` does.
 Remote access stops at their first page: ptrace's PEEK/POKE and
@@ -3299,13 +3381,11 @@ publication and the SysV attachment punch it commits, never while its backing
 is prepared (`mmap_shared_backing` may sleep: perf's takes the event's
 `mmap_mutex`; a huge backing is allocated and zeroed).
 
-Memory's fork hook withholds a `dont_copy` owner row, and with it the
-mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child
-(`sys_fork`, non-`CLONE_VM` clone) calls
-`mapped_file::finish_fork_address_space` before the child can run. It punches
-those ranges from the child's region copy, as `dup_mmap` clears the VMA; the
-punch frees no borrowed frame. A failure refuses the fork with ENOMEM, and a
-child dropped first discards its record.
+`clone_for_fork` leaves every `DONTCOPY` region out of the child, as
+`dup_mmap` clears the VMA, and tells memory's fork hook their ranges: the hook
+withholds the owner rows they cover, and with them the mappings' lifetime
+owners, from the child (a row partly covered keeps the rest), and the range
+policies there.
 
 Generic filesystem mappings that cannot expose page-cache frames retain one
 canonical fallback page per filesystem device, anchored file identity and offset, plus an
@@ -3450,7 +3530,7 @@ whoever's job that is.
   reference is parked and dropped at the next point that holds no lock
   (`munmap`, teardown, the flusher, every sync).
 - *Coherence.* `read`/`pread64`/`readv`/`preadv*`, the AIO PREAD helper, a
-  private file fault, an eager private mapping and the `execve` image reads
+  private file fault and the `execve` image reads
   take, for every cached page in range, the bytes that differ from its
   snapshot, so they see a `MAP_SHARED` store that has not been written back.
   Each samples a writeback epoch before its filesystem read; a page a batch
@@ -3830,7 +3910,9 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 `VM_IO`/`VM_PFNMAP`, write no bytes for device mappings (regions carrying a
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. A page whose frame is not System RAM is
-written as zeros, never read through the direct map. Core dumps emit ELF64
+written as zeros, never read through the direct map, and the zero page is a
+hole (`get_dump_page` with `FOLL_DUMP`), also when trimming a dump to its
+last backed page. Core dumps emit ELF64
 metadata with
 `PT_NOTE` data immediately after the ELF header, before the VMA program-header
 table. Metadata is prepared as one sequential buffer and emitted in at most 64-KiB
@@ -4377,6 +4459,14 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   The kernel-side shadow lives in `DomainId::USERSPACE_K` regardless
   of which user PKU key the user side uses.
 - relibc never performs a syscall the kernel hasn't explicitly wired up.
+- The kernel writes user memory only through the user's page tables (the
+  uaccess copies) or through `AddressSpace::with_user_page_for_write` /
+  `write_user_bytes` (`get_user_pages` with `FOLL_WRITE`): exec's startup
+  stack and AT_RANDOM block, TLS staging, the loader's relocations
+  (`FOLL_FORCE`), and `mm_release`'s `clear_child_tid` store, which holds its
+  address space by a weak reference and writes only while it lives. None of
+  them translates an address and writes the frame it finds, which could be
+  the zero page or a frame a fork sibling still maps.
 - Synchronous syscall bridges poll async filesystem operations with the current
   stackful task's executor waker. `Pending` closes kernel-time accounting,
   sleeps the task, and resumes only after filesystem/I/O completion wakes it;

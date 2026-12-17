@@ -269,11 +269,11 @@ pub unsafe fn load_elf_into_at(
 /// the exec with `RelocTargetUnmapped`.
 ///
 /// The BSS suffix deliberately stays OUTSIDE the `FILE_DEMAND` region:
-/// `load_file_demand_page` reports no page past EOF, so a BSS page routed to
-/// the file hook would fault fatally instead of reading as zero. The page the
-/// BSS *shares* with the file image does stay in the region, with a
-/// `zero_from` window on the owner so the fault clears its tail — the same
-/// bytes `binfmt_elf` produces by calling `padzero()` after `elf_map`.
+/// the file hook reports no page past EOF, so a BSS page routed to it would
+/// fault fatally instead of reading as zero. The page the BSS *shares* with
+/// the file image does stay in the region, and its tail is cleared by a
+/// store into the mapping, `binfmt_elf`'s `padzero()` after `elf_map`: the
+/// store gives the mapping its own copy of the file's page.
 ///
 /// One behaviour genuinely changes, and it changes TOWARDS Linux: a read error
 /// or a truncation discovered after the load no longer fails the `execve` with
@@ -426,6 +426,9 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         // the hook is only meaningful once a FILE_DEMAND region exists.
         narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
         narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+        // The file's pages a segment maps answer for their dirty state from
+        // the cache (`smaps`).
+        crate::mapped_file::track_shared_writes();
         // Truncate hook: paired with the fault hooks (see `sys_mmap`'s
         // deferred-shared branch for why).
         narf_filesystem::install_mmap_truncate_hook(crate::mapped_file::truncate_file_mappings);
@@ -527,27 +530,8 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 lifetime: None,
                                 writeback_phys: None,
                                 futex_identity: None,
-                                private_copy: true,
+                                private: true,
                                 replace: false,
-                                // `binfmt_elf`'s `padzero()`. When `p_memsz`
-                                // exceeds `p_filesz` the file image ends
-                                // mid-page and the rest of that page is `.bss`,
-                                // which must read as zero — while the file
-                                // almost always continues there with the next
-                                // segment or the section headers. Linux clears
-                                // it with `clear_user` straight after
-                                // `elf_map`, faulting the page in to do so;
-                                // handing the window to the fault instead keeps
-                                // the page lazy and lands the same bytes.
-                                //
-                                // Linux also gives up on this zeroing when the
-                                // segment is not writable (`clear_user` fails
-                                // and the error is ignored unless PROT_WRITE),
-                                // leaving file bytes in a read-only segment's
-                                // `.bss` head. Nothing needs that bug
-                                // reproduced.
-                                zero_from: (seg.mem_size > seg.file_size)
-                                    .then(|| seg.file_off.wrapping_add(seg.file_size)),
                                 // The program's identity lives in the exec
                                 // image table (`/proc/<pid>/maps` consults it
                                 // after owners); an interpreter's segments
@@ -575,6 +559,28 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                     })
                     .map(|_| ())
                     .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
+                // `padzero()`: when `p_memsz` exceeds `p_filesz` the file
+                // image ends mid-page, and the rest of that page is `.bss`,
+                // which must read as zero while the file goes on there. Linux
+                // clears it with `clear_user` right after `elf_map`, a store
+                // that copies the file's page into the mapping; so does this.
+                // A segment that cannot be written keeps the file's bytes
+                // there, the error ignored, as `elf_load` ignores it unless
+                // the segment is writable.
+                let zero_start = vaddr.wrapping_add(seg.file_size);
+                if seg.mem_size > seg.file_size && zero_start & 0xFFF != 0 {
+                    // SAFETY: `addr_space` is the live user address space
+                    // being loaded (this function's contract); the store
+                    // faults the page in through the ordinary paths.
+                    let cleared = unsafe {
+                        addr_space.with_user_page_for_write(zero_start, false, |tail| tail.fill(0))
+                    };
+                    if cleared.is_none() && seg.flags.contains(crate::SegmentFlags::WRITE) {
+                        return Err(LoadBytesError::Load(LoadError::AddressSpace(
+                            AddressSpaceError::Unmapped,
+                        )));
+                    }
+                }
             } else {
                 addr_space
                     .map_region(Region {
@@ -615,10 +621,10 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         image.segments.iter().zip(page_counts.iter()).enumerate()
     {
         if demand[index] {
-            // Nothing to copy and nothing reserved: `demand_frame` reads this
-            // segment's pages on first touch, zero-filling any tail past
-            // `p_filesz` exactly as the eager path does below. The cursor must
-            // NOT advance — no frames were allocated for this segment.
+            // Nothing to copy and nothing reserved: the segment maps the
+            // file's pages on first touch, and its `.bss` head was cleared
+            // above. The cursor must NOT advance — no frames were allocated
+            // for this segment.
             continue;
         }
         let frames = &allocated[cursor..cursor + file_pages];
@@ -1274,54 +1280,6 @@ fn read_u64_le(bytes: &[u8]) -> u64 {
     ])
 }
 
-/// Resolve a user vaddr (after `vaddr_bias`) to a kernel-writable
-/// pointer through the active address space. Mirrors
-/// `process::resolve_user_phys_byte` so the relocation processor
-/// can reach freshly-materialised pages without depending on the
-/// stack-init code path.
-#[cfg(target_arch = "x86_64")]
-fn user_vaddr_to_kernel_ptr(addr_space: &AddressSpace, vaddr: u64) -> Option<*mut u8> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    let p =
-        // SAFETY: `addr_space.root` is the live PML4 physical frame of the
-        // address space being loaded into; `translate` only reads page-table
-        // memory reachable from that root and `page` is a page-aligned virtual
-        // address, so the walk stays within valid table entries.
-        // SAFETY: Valid memory or trusted environment
-        unsafe { narf_memory::x86_64::paging::translate(addr_space.root, VirtAddr::new(page)) }?;
-    Some(narf_memory::PhysAddr::new(p.as_u64() + off).kernel_mut_ptr::<u8>())
-}
-
-/// aarch64 form of the above. `narf_memory::aarch64::paging::translate`
-/// has the same signature and return convention as the x86_64 one
-/// (blocks fold in the in-block offset, a 4 KiB page returns the frame
-/// base), so this is the same three lines against a different module.
-///
-/// This used to be a `None` stub whose comment said aarch64
-/// `paging::translate` "isn't wired in narf-memory yet". It has been
-/// there for a while — the stub simply outlived it, which made every
-/// ET_DYN needing relocation fail on aarch64 with
-/// `RelocTargetUnmapped`.
-#[cfg(target_arch = "aarch64")]
-fn user_vaddr_to_kernel_ptr(addr_space: &AddressSpace, vaddr: u64) -> Option<*mut u8> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    let p =
-        // SAFETY: `addr_space.root` is the live top-level (L0/TTBR0) table
-        // of the address space being loaded into; `translate` only reads
-        // descriptors reachable from it and `page` is page-aligned.
-        unsafe { narf_memory::aarch64::paging::translate(addr_space.root, VirtAddr::new(page)) }?;
-    Some(narf_memory::PhysAddr::new(p.as_u64() + off).kernel_mut_ptr::<u8>())
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn user_vaddr_to_kernel_ptr(_addr_space: &AddressSpace, _vaddr: u64) -> Option<*mut u8> {
-    // No page-table walker for this arch: callers surface the miss as
-    // `RelocTargetUnmapped`.
-    None
-}
-
 /// Resolve an `Elf64_Sym` index against `DT_SYMTAB` to a runtime
 /// (biased) virtual address.
 ///
@@ -1606,21 +1564,24 @@ pub unsafe fn apply_relocations<S: crate::elf::ExecBytes + ?Sized>(
                         return;
                     }
                     let target_va = slot_va.wrapping_add(vaddr_bias);
-                    match user_vaddr_to_kernel_ptr(addr_space, target_va) {
-                        // SAFETY: `dst` points into an identity-mapped phys
-                        // frame backing the user's mapped page; the slot is
-                        // 8 bytes wide and RELR r_offsets are 8-aligned by
-                        // construction. Read the link-time value, add the
-                        // load bias, write it back.
-                        // SAFETY: Valid memory or trusted environment
-                        Some(dst) => unsafe {
-                            let cur = core::ptr::read_unaligned(dst as *const u64);
-                            core::ptr::write_unaligned(
-                                dst as *mut u64,
-                                cur.wrapping_add(vaddr_bias),
-                            );
-                        },
-                        None => err = Err(LoadBytesError::RelocTargetUnmapped),
+                    // Read the link-time value, add the load bias, write it
+                    // back, in a page resolved for the store. RELR r_offsets
+                    // are 8-aligned, so the slot is in one page.
+                    // SAFETY: the caller's live address space being loaded.
+                    let patched = unsafe {
+                        addr_space.with_user_page_for_write(target_va, true, |page| {
+                            let Some(slot) = page.get_mut(..8) else {
+                                return false;
+                            };
+                            let mut cur = [0u8; 8];
+                            cur.copy_from_slice(slot);
+                            let value = u64::from_le_bytes(cur).wrapping_add(vaddr_bias);
+                            slot.copy_from_slice(&value.to_le_bytes());
+                            true
+                        })
+                    };
+                    if patched != Some(true) {
+                        err = Err(LoadBytesError::RelocTargetUnmapped);
                     }
                 });
                 if err.is_err() {
@@ -1799,15 +1760,12 @@ unsafe fn process_rela_array<S: crate::elf::ExecBytes + ?Sized>(
         // Patch site. r_offset is the link-time vaddr of the slot;
         // for a PIE we add `vaddr_bias` to land in the runtime image.
         let target_va = r_offset.wrapping_add(vaddr_bias);
-        let dst = user_vaddr_to_kernel_ptr(addr_space, target_va)
-            .ok_or(LoadBytesError::RelocTargetUnmapped)?;
-        // SAFETY: dst points into an identity-mapped phys frame
-        // backing the user's mapped page; the slot is 8 bytes wide
-        // and aligned by construction (linker emits 8-aligned r_offsets
-        // for R_X86_64_64-class relocations).
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            core::ptr::write_unaligned(dst as *mut u64, value);
+        // The store resolves its page as a forced write would
+        // (`get_user_pages` with `FOLL_WRITE | FOLL_FORCE`): a relocation
+        // patches a private copy, never the file's page or the zero page.
+        // SAFETY: the caller's live address space being loaded.
+        if !unsafe { addr_space.write_user_bytes(target_va, &value.to_le_bytes(), true) } {
+            return Err(LoadBytesError::RelocTargetUnmapped);
         }
     }
 

@@ -364,6 +364,13 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   COW are attempted by the synchronous fault handler, while an invalid or
   concurrently unmapped target reaches the probe fixup and terminates only the
   receiving task.
+- A store that a present leaf refused goes to memory's `write_fault` from both
+  trap handlers, for a user store and for guarded uaccess. `Retry` resumes the
+  access; `Bus` (the driver of a `PFN_MKWRITE` mapping refused the first store
+  to the page, Linux `wp_pfn_shared` returning `VM_FAULT_SIGBUS`) is
+  SIGBUS/BUS_ADRERR for a user store, like a file page the file refused, and
+  the probe fixup's `EFAULT` for uaccess; `Refused` keeps the SIGSEGV/`EFAULT`
+  surface. The driver is asked with no address-space lock held.
 - **x86_64 IA-32 segments (§3.1).** Every CPU's `IA32_CSTAR` names the
   -ENOSYS `sysretl` stub before user code can run there, so a compat-mode
   `syscall` never jumps to an unprogrammed CSTAR at CPL 0. The kernel loads

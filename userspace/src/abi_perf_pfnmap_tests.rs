@@ -9,7 +9,9 @@
 //   `can_madv_lru_vma`, `madvise_walk_vmas`), mm/mlock.c (`mlock_fixup`),
 //   mm/migrate.c (`add_folio_for_migration`, `do_pages_stat_array`),
 //   mm/mempolicy.c (`vma_migratable`), kernel/futex/core.c
-//   (`get_futex_key`), fs/proc/task_mmu.c (`show_smap_vma_flags`)
+//   (`get_futex_key`), fs/proc/task_mmu.c (`show_smap_vma_flags`),
+//   mm/memory.c (`wp_pfn_shared`), kernel/events/core.c
+//   (`perf_mmap_pfn_mkwrite`)
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/mm/gup.c
 // Linux kernel credits: see LICENSES.md.
 
@@ -19,8 +21,9 @@
 //! `/proc/<pid>/mem`, ptrace's PEEK/POKE, a shared futex and
 //! `MADV_POPULATE_*` fail on it; `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
 //! and `MADV_PAGEOUT` are `EINVAL`; `mlock` leaves it unlocked;
-//! `move_pages` neither moves it nor finds a page in it; and smaps shows the
-//! flags.
+//! `move_pages` neither moves it nor finds a page in it; smaps shows the
+//! flags; and a store to any page but the first is `VM_FAULT_SIGBUS`
+//! (`perf_mmap_pfn_mkwrite`).
 
 use super::*;
 use narf_linux_perf_uapi::{PerfEventAttr, PERF_COUNT_SW_DUMMY, PERF_TYPE_SOFTWARE};
@@ -280,3 +283,35 @@ fn smoke_abi_perf_pfnmap_smaps_flags() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_perf_pfnmap_smaps_flags);
+
+/// `map_range` maps the ring read-only, and `perf_mmap_pfn_mkwrite` answers
+/// the first store to each page as the fault paths put it: the user page
+/// (offset 0) becomes writable, and a data page is `VM_FAULT_SIGBUS` for a
+/// store of the user and refused for the kernel's own (`EFAULT`), the second
+/// time too.
+fn smoke_abi_perf_pfnmap_mkwrite() -> TestResult {
+    use narf_memory::WriteFault;
+    with_ring(|_, ring| {
+        let space = crate::handlers::current_address_space().ok_or("no test address space")?;
+        let data = VirtAddr::new(ring + PAGE);
+        let user = VirtAddr::new(ring);
+        // SAFETY: the harness's own address space, which nobody runs in.
+        if unsafe { space.write_fault(data) } != WriteFault::Bus {
+            return Err("a store to a data page of the ring was not SIGBUS");
+        }
+        // SAFETY: as above.
+        if unsafe { space.user_page_writable_or_resolve(data) } {
+            return Err("a kernel store to a data page of the ring was let through");
+        }
+        // SAFETY: as above.
+        if unsafe { space.write_fault(user) } != WriteFault::Retry {
+            return Err("a store to the ring's user page was refused");
+        }
+        // SAFETY: as above.
+        if !unsafe { space.user_page_writable_or_resolve(user) } {
+            return Err("the ring's user page did not stay writable");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_perf_pfnmap_mkwrite);

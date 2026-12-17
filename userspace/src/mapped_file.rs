@@ -148,6 +148,13 @@ impl FileOps for AnonymousSharedFile {
         true
     }
 
+    /// Shared anonymous memory is shmem (`shmem_zero_setup`): its mappings
+    /// are `vma_is_shmem`, its pages `MM_SHMEMPAGES`, and a page written
+    /// through one of them stays dirty when that mapping goes.
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         true
     }
@@ -421,9 +428,10 @@ fn page_mappings(anchor: usize, pages: &[(u64, PhysAddr)]) -> Vec<SpaceMappings>
         let mut hits = Vec::new();
         {
             let owners = bucket.lock();
-            for row in owners.iter().filter(|row| {
-                row.mapper.identity == anchor && !row.private_copy && row.pfn.is_none()
-            }) {
+            for row in owners
+                .iter()
+                .filter(|row| row.mapper.identity == anchor && !row.private && row.pfn.is_none())
+            {
                 for (offset, phys) in pages {
                     if *offset >= row.file_offset && *offset - row.file_offset < row.len {
                         hits.push((row.base + (*offset - row.file_offset), *phys));
@@ -539,30 +547,17 @@ struct MappingOwner {
     /// for multiplexed devices such as DRM, where GEM_CLOSE removes one buffer
     /// while the fd and other resources remain live.
     lifetime: Option<Arc<dyn MmapLifetime>>,
-    /// Generic `MAP_PRIVATE` file mapping. Its demand hook returns a freshly
-    /// allocated frame owned by the VMA instead of a page-cache/device frame
-    /// carrying an external mapping hold.
-    private_copy: bool,
+    /// A `MAP_PRIVATE` mapping of the file. Its demand hook returns the
+    /// file's page with the mapping's hold, as for a shared mapping; memory
+    /// maps it read-only and gives the mapping a copy of its own on the first
+    /// store (`do_read_fault` / `do_cow_fault`). Nothing it maps is written
+    /// back, and its copies are no business of this table's.
+    private: bool,
     /// Ordinary file MAP_SHARED mappings use private physical frames as a
     /// fallback when the filesystem cannot expose cache pages directly. Keep
     /// their frame list so fsync/msync can copy dirty bytes back to FileOps.
     /// Device mappings leave this `None`: they already alias device memory.
     writeback: Option<FileWriteback>,
-    /// File offset at and beyond which this mapping must read as zero, even
-    /// though the file has bytes there — `binfmt_elf`'s `padzero()` window.
-    ///
-    /// An ELF segment whose `p_memsz` exceeds its `p_filesz` ends its file
-    /// image mid-page, and the rest of that page is `.bss`: it must read as
-    /// zero, while the file almost always continues with the next segment or
-    /// the section headers. Linux zeroes it with `clear_user` right after
-    /// `elf_map`, which faults the page in and clears the tail of the private
-    /// copy; doing it here instead keeps the page lazy and reaches the same
-    /// bytes. Honoured only for `private_copy` mappings — zeroing a shared
-    /// page-cache page would corrupt the file for everyone.
-    ///
-    /// Absolute in the FILE, not relative to `base`, so `punch` moving `base`
-    /// and `file_offset` cannot invalidate it.
-    zero_from: Option<u64>,
     /// `/proc/<pid>/maps` identity of the mapped file, captured at `mmap`.
     /// `None` when the creator recorded none (the exec loader's segments,
     /// whose identity lives in the exec image table). Shared by `Arc` so
@@ -573,13 +568,15 @@ struct MappingOwner {
     /// moves keep it.
     pfn: Option<narf_filesystem::PrivatePfnMap>,
     /// The driver's `vm_flags` and `may_split` refusal
-    /// (`FileOps::mmap_vm_flags`, perf rings): `VM_DONTCOPY` leaves the
-    /// mapping out of a fork child ([`fork_address_space`]), `VM_DONTDUMP`
-    /// out of a core dump ([`dont_dump_ranges`]), `VM_DONTEXPAND` refuses
+    /// (`FileOps::mmap_vm_flags`, perf rings): `VM_DONTCOPY` and
+    /// `VM_DONTDUMP` are the region's flags from the mmap on
+    /// (`RegionPerms::DONTCOPY`, `RegionPerms::DONTDUMP`, which fork, core
+    /// dumps and smaps read; [`fork_address_space`], [`dont_dump_ranges`]),
+    /// `VM_DONTEXPAND` refuses
     /// `mremap` growth and `MREMAP_DONTUNMAP` ([`dont_expand_at`]), and
     /// `no_split` refuses every operation that would cut the row
     /// ([`split_refused`]). `VM_IO | VM_PFNMAP` refuse `get_user_pages`
-    /// ([`gup_refused_at`], [`first_pfn_map`]). A private PFN mapping is
+    /// ([`gup_refused_at`]). A private PFN mapping is
     /// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, with its own
     /// `dont_copy`. Splits and moves keep them; `/proc/<pid>/smaps` shows
     /// them ([`proc_mappings_snapshot`]).
@@ -698,28 +695,27 @@ pub(crate) fn vm_flags_at(address_space_id: u64, va: u64) -> narf_filesystem::Mm
         .unwrap_or_default()
 }
 
+/// memory's `pfn_mkwrite` hook (Linux `wp_pfn_shared`): the first store to
+/// page `va` of a mapping whose driver has `vm_ops->pfn_mkwrite` is put to the
+/// driver with the page's file offset. `false` is `VM_FAULT_SIGBUS`. A page no
+/// owner row covers is let through: an unmap raced the fault, and memory finds
+/// the page gone when it maps it.
+pub(crate) fn pfn_mkwrite(address_space_id: u64, va: u64) -> bool {
+    let asked = existing_mapping_owners(address_space_id).and_then(|bucket| {
+        find_owner(&bucket.lock(), va).map(|mapping| {
+            (
+                Arc::clone(&mapping.ops),
+                mapping.file_offset + (va - mapping.base),
+            )
+        })
+    });
+    asked.is_none_or(|(ops, offset)| ops.mmap_pfn_mkwrite(offset).is_ok())
+}
+
 /// Whether `get_user_pages` refuses the page at `va`: an owner row with
 /// `VM_IO | VM_PFNMAP` (`mm/gup.c::check_vma_flags`, `-EFAULT`).
 pub(crate) fn gup_refused_at(address_space_id: u64, va: u64) -> bool {
     vm_flags_at(address_space_id, va).refuses_gup()
-}
-
-/// The first address of `[start, end)` an owner row covers whose VMA
-/// `select` picks by its `vm_flags`: where a VMA walk (`madvise_walk_vmas`,
-/// `__get_user_pages`) meets the first VMA that refuses it.
-pub(crate) fn first_pfn_map(
-    address_space_id: u64,
-    start: u64,
-    end: u64,
-    select: impl Fn(&narf_filesystem::MmapVmFlags) -> bool,
-) -> Option<u64> {
-    let bucket = existing_mapping_owners(address_space_id)?;
-    let owners = bucket.lock();
-    owners
-        .iter()
-        .filter(|mapping| mapping.base < end && start < mapping.base.saturating_add(mapping.len))
-        .find(|mapping| select(&mapping.vm_flags))
-        .map(|mapping| mapping.base.max(start))
 }
 
 type MappingOwners = Arc<MappingOwnerTable>;
@@ -897,7 +893,7 @@ pub(crate) fn shared_futex_key_at(address_space_id: u64, va: u64) -> Option<Shar
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
-    let mapping = find_owner(&owners, va).filter(|m| !m.private_copy && m.pfn.is_none())?;
+    let mapping = find_owner(&owners, va).filter(|m| !m.private && m.pfn.is_none())?;
     Some((
         Arc::clone(&mapping.ops),
         mapping.file_offset.checked_add(va - mapping.base)?,
@@ -933,8 +929,6 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
     drop(retired);
     // The space's recorded batches die with it (#737 step 2).
     drop_advice_records(address_space_id);
-    // A fork child dropped before `finish_fork_address_space` ran.
-    let _ = FORK_DONT_COPY.lock().remove(&address_space_id);
 }
 
 /// Device page restrictions survive fd close and VMA splitting. Resolve the
@@ -954,7 +948,7 @@ pub(crate) fn protection_allowed(address_space_id: u64, base: u64, len: u64, pro
             // open for writing, and `mprotect_fixup` refuses PROT_WRITE on
             // it with EACCES. Allowing it here would let stores land in
             // pages nothing will ever write back.
-            let shared = !m.private_copy && m.pfn.is_none();
+            let shared = !m.private && m.pfn.is_none();
             if shared && prot & 2 != 0 && m.provenance.as_ref().is_some_and(|p| !p.writable) {
                 denied = true;
             }
@@ -990,10 +984,8 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) futex_identity: Option<SharedFutexIdentity>,
     pub(crate) lifetime: Option<Arc<dyn MmapLifetime>>,
     pub(crate) writeback_phys: Option<Vec<PhysAddr>>,
-    pub(crate) private_copy: bool,
+    pub(crate) private: bool,
     pub(crate) replace: bool,
-    /// See [`MappingOwner::zero_from`]. Only the ELF loader sets it.
-    pub(crate) zero_from: Option<u64>,
     /// See [`MappingOwner::provenance`]. Set by `mmap(2)`.
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
     /// See [`MappingOwner::vm_flags`]. A private PFN mapping's are set from
@@ -1039,9 +1031,8 @@ fn publish_mapping_owner(
         futex_identity,
         lifetime,
         writeback_phys,
-        private_copy,
+        private,
         replace,
-        zero_from,
         provenance,
         mut vm_flags,
     } = registration;
@@ -1057,8 +1048,8 @@ fn publish_mapping_owner(
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
     // publication fails.
-    debug_assert!(private_copy || pfn.is_some() || futex_identity.is_some());
-    let futex_identity = futex_identity.filter(|_| !private_copy && pfn.is_none());
+    debug_assert!(private || pfn.is_some() || futex_identity.is_some());
+    let futex_identity = futex_identity.filter(|_| !private && pfn.is_none());
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
     let mut owners = owner_bucket.lock_mut();
@@ -1076,12 +1067,11 @@ fn publish_mapping_owner(
             ops,
             futex_identity,
             lifetime,
-            private_copy,
+            private,
             writeback: writeback_phys.map(|phys| FileWriteback {
                 offset: file_offset,
                 phys,
             }),
-            zero_from,
             provenance,
             pfn,
             vm_flags,
@@ -1226,8 +1216,10 @@ fn publish_fixed_remap<T>(
 
 /// Publish a shared/file-backed mremap alias while keeping file-demand faults
 /// serialized with destination-owner registration. `old_addr` names the first
-/// byte of backing to clone; this works for both equal-length DONTUNMAP and the
-/// legacy zero-old-length shared duplication (whose alias length is `len`).
+/// byte of backing to clone. An equal-length DONTUNMAP alias clones the rows
+/// of `[old_addr, old_addr + len)`; a `duplicate` (the legacy zero-old-length
+/// shared duplication) maps the object of the row at `old_addr` from there for
+/// `len` bytes, past the end of that row if it asks (`copy_vma`).
 ///
 /// A fixed operation prepares its target-owner punch in the same transaction.
 /// Memory's typed outcome decides the commit: success publishes the alias and
@@ -1240,6 +1232,7 @@ pub(crate) fn publish_current_owner_alias<T>(
     new_addr: u64,
     len: u64,
     fixed: bool,
+    duplicate: bool,
     publish: impl FnOnce() -> Result<T, narf_memory::FixedRelocationError>,
 ) -> Result<T, narf_memory::FixedRelocationError> {
     let Some(address_space_id) = current_address_space_id() else {
@@ -1247,7 +1240,15 @@ pub(crate) fn publish_current_owner_alias<T>(
         // no file-owner rows. Keep that path identical to anonymous aliases.
         return publish();
     };
-    publish_owner_alias(address_space_id, old_addr, new_addr, len, fixed, publish)
+    publish_owner_alias(
+        address_space_id,
+        old_addr,
+        new_addr,
+        len,
+        fixed,
+        duplicate,
+        publish,
+    )
 }
 
 /// Publish an ordinary shared/file-backed mremap move. Unlike alias
@@ -1439,6 +1440,7 @@ fn publish_owner_alias<T>(
     new_addr: u64,
     len: u64,
     fixed: bool,
+    duplicate: bool,
     publish: impl FnOnce() -> Result<T, narf_memory::FixedRelocationError>,
 ) -> Result<T, narf_memory::FixedRelocationError> {
     // An address space without file owners needs neither a new global bucket
@@ -1458,11 +1460,17 @@ fn publish_owner_alias<T>(
     let new_end = new_addr
         .checked_add(len)
         .ok_or_else(|| fail(AddressSpaceError::OutOfRange))?;
+    // A duplicate's source is the VMA at `old_addr`, however far it reads.
+    let source_end = if duplicate {
+        old_addr.saturating_add(1)
+    } else {
+        old_end
+    };
     let source_owned = owners.iter().any(|mapping| {
         mapping
             .base
             .checked_add(mapping.len)
-            .is_some_and(|end| mapping.base < old_end && old_addr < end)
+            .is_some_and(|end| mapping.base < source_end && old_addr < end)
     });
     let target_owned = fixed
         && owners.iter().any(|mapping| {
@@ -1478,7 +1486,12 @@ fn publish_owner_alias<T>(
         return publish();
     }
 
-    let aliases = prepare_aliases_locked(&owners, old_addr, new_addr, len).map_err(fail)?;
+    let aliases = if duplicate {
+        prepare_duplicate_locked(&owners, old_addr, new_addr, len)
+    } else {
+        prepare_aliases_locked(&owners, old_addr, new_addr, len)
+    }
+    .map_err(fail)?;
     let suffixes = if fixed {
         Some(prepare_punch_locked(&mut owners, new_addr, len, aliases.len()).map_err(fail)?)
     } else {
@@ -1582,7 +1595,7 @@ fn zap_owner_rows_locked(owners: &mut [MappingOwner], base: u64, len: u64) {
 /// The memory zap reports which of its two shapes ran, because the owner
 /// mirror differs: [`ZapOutcome::Retained`] keeps every row and drops only
 /// the window's writeback entries ([`zap_owner_rows_locked`]);
-/// [`ZapOutcome::RangeRemoved`] (the swap/huge fallback to the full punch)
+/// [`ZapOutcome::RangeRemoved`] (the huge-leaf fallback to the full punch)
 /// retires rows exactly like [`publish_current_punch`]. The removal shape
 /// needs its split suffixes prepared before memory becomes destructive —
 /// the retention shape needs no allocation at all — so, like the punch,
@@ -2337,7 +2350,7 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
     // One cached run at a time: a run that is fully cached fills in one
     // owner resolution, one cache reservation, and one owner-bucket lock
     // hold for the writeback registrations. Anything a run cannot serve
-    // — an uncached page, a row change, a private-copy or provider row —
+    // — an uncached page, a row change, a private or provider row —
     // falls back to one page through `demand_frame_inner`, which is the
     // same fill the batch used to run for every page, and the run is
     // retried from the next page (its row may differ).
@@ -2362,7 +2375,7 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
 /// hold (#745). Returns the number of pages consumed — always the whole
 /// run: a page whose retain or writeback registration fails keeps its
 /// zero slot, exactly as the per-page fill leaves it — or `None` when
-/// the run cannot be served this way (no covering row, a private-copy
+/// the run cannot be served this way (no covering row, a private
 /// or direct-provider row, a page at or past EOF, or any page of the
 /// run missing from the cache), in which case the caller fills one page
 /// through [`demand_frame_inner`] and retries from the next page.
@@ -2383,7 +2396,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
     let (offset, ops, owner_base, owner_len, writable) = {
         let owners = owner_bucket.lock();
         let owner = find_owner(&owners, first_page)?;
-        if owner.private_copy || owner.writeback.is_none() {
+        if owner.private || owner.writeback.is_none() {
             return None;
         }
         (
@@ -2621,7 +2634,7 @@ fn demand_frame_inner(
 ) -> Result<(u64, Option<FaultExpansion>), FileFaultError> {
     let page = vaddr & !0xFFFu64;
     let owner_bucket = existing_mapping_owners(address_space_id).ok_or(FileFaultError::NoOwner)?;
-    let (offset, ops, generic_fallback, private_copy, zero_from, owner_base, owner_len, writable) = {
+    let (offset, ops, generic_fallback, private, owner_base, owner_len, writable) = {
         let owners = owner_bucket.lock();
         let owner = find_owner(&owners, page).ok_or(FileFaultError::NoOwner)?;
         (
@@ -2631,8 +2644,7 @@ fn demand_frame_inner(
                 .ok_or(FileFaultError::Bus)?,
             Arc::clone(&owner.ops),
             owner.writeback.is_some(),
-            owner.private_copy,
-            owner.zero_from,
+            owner.private,
             owner.base,
             owner.len,
             // A row that does not say is taken to be writable.
@@ -2642,33 +2654,16 @@ fn demand_frame_inner(
                 .is_none_or(|provenance| provenance.writable),
         )
     };
-    if private_copy {
-        let watch = FillWatch::start();
-        let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
-        note_file_fault(fault_task, watch.was_read());
-        // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
-        // that page are `.bss` and must read as zero, not as whatever the file
-        // holds there. Only this private copy is touched.
-        if let Some(zero_from) = zero_from {
-            // `saturating_sub`, not `checked_sub`: a page that begins at or
-            // after the zero point is zero in its entirety, not left alone.
-            let in_page = zero_from.saturating_sub(offset);
-            if in_page < 4096 {
-                // SAFETY: `phys` is the frame just allocated for this mapping
-                // and is reachable through the kernel direct map; nothing else
-                // can observe it until this returns.
-                unsafe {
-                    core::ptr::write_bytes(
-                        phys.kernel_mut_ptr::<u8>().add(in_page as usize),
-                        0,
-                        4096 - in_page as usize,
-                    );
-                }
-            }
-        }
-        return Ok((phys.raw(), None));
-    }
-    if !generic_fallback {
+    // A private mapping maps the page a shared mapping of the file would:
+    // its provider's where the file serves faults itself, the cache's
+    // otherwise. Memory maps it read-only and copies it on the first store
+    // (`do_read_fault` / `do_cow_fault`), so this mapping never dirties it.
+    let direct = if private {
+        ops.mmap_cache_generation().is_none() && ops.supports_mmap_fault() && ops.mmap_is_ram()
+    } else {
+        !generic_fallback
+    };
+    if direct {
         // `filemap_fault`: an I/O-backed direct provider returns Pending with
         // this task's executor waker registered on its cache fill. The common
         // synchronous bridge parks the faulting own-stack task until that
@@ -2740,7 +2735,7 @@ fn demand_frame_inner(
         }
     };
     let major = watch.was_read();
-    let retained = if writable {
+    let retained = if writable && !private {
         retain_shared_file_page_writable(phys.raw())
     } else {
         retain_shared_file_page(phys.raw())
@@ -2750,6 +2745,11 @@ fn demand_frame_inner(
         return Err(FileFaultError::NoOwner);
     }
     publication.commit();
+    if private {
+        // Nothing to write back: the page goes to memory with its hold.
+        note_file_fault(fault_task, major);
+        return Ok((phys.raw(), None));
+    }
     if writable {
         // This mapping can dirty the page it just took: its open is the one
         // to write the file back through.
@@ -2897,7 +2897,13 @@ fn fault_around(
     // same one the trap path's `demand_page` call on this fault
     // satisfies. The result is advisory and discarded by design (see
     // above).
-    let _ = unsafe { aspace.demand_alloc_range(narf_memory::VirtAddr::new(first_va), pages) };
+    let _ = unsafe {
+        aspace.demand_alloc_range(
+            narf_memory::VirtAddr::new(first_va),
+            pages,
+            narf_memory::PageAccess::Around,
+        )
+    };
 }
 
 /// `vmf_error`: `-ENOMEM` waits for reclaim and retries (`VM_FAULT_OOM`);
@@ -3020,7 +3026,7 @@ pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) 
         let owners = bucket.lock();
         owners
             .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
+            .filter(|mapping| mapping.writeback.is_some() && !mapping.private)
             .map(|mapping| {
                 (
                     mapping.base,
@@ -3183,7 +3189,7 @@ pub(crate) fn record_advice_range(address_space_id: u64, base: u64, len: u64) {
         let owners = bucket.lock();
         owners
             .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
+            .filter(|mapping| mapping.writeback.is_some() && !mapping.private)
             .filter_map(|mapping| {
                 let start = base.max(mapping.base);
                 let stop = end.min(mapping.base.saturating_add(mapping.len));
@@ -3333,7 +3339,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
         let owners = bucket.lock();
         let Some(owner) = find_owner(&owners, fault_page).filter(|mapping| {
             mapping.writeback.is_some()
-                && !mapping.private_copy
+                && !mapping.private
                 && Arc::ptr_eq(&mapping.ops, &record.ops)
         }) else {
             return false;
@@ -3369,7 +3375,13 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
     // checked above) inside its own page fault, so its root is the
     // live one and paging is enabled — the batch's contract, as in
     // `fault_around`. The result is advisory and discarded by design.
-    let _ = unsafe { aspace.demand_alloc_range(narf_memory::VirtAddr::new(first_va), pages) };
+    let _ = unsafe {
+        aspace.demand_alloc_range(
+            narf_memory::VirtAddr::new(first_va),
+            pages,
+            narf_memory::PageAccess::Around,
+        )
+    };
     true
 }
 
@@ -3383,15 +3395,9 @@ pub(crate) enum PopulateError {
     NoMemory,
 }
 
-fn note_populate_error(slot: &mut Option<PopulateError>, error: PopulateError) {
-    if slot.is_none() {
-        *slot = Some(error);
-    }
-}
-
 /// The owner-table class of one page, for the strict populate walk.
 /// Only three shapes can appear behind a `FILE_DEMAND` region: a
-/// generic-fallback or private-copy file (a fault fills it from the
+/// generic-fallback or private file (a fault fills it from the
 /// file), a direct provider whose backing is RAM (a fault fills it
 /// through the provider), and a direct provider aliasing device
 /// memory — the `VM_IO` / `VM_PFNMAP` analogue, which Linux refuses
@@ -3416,16 +3422,16 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
         let owners = bucket.lock();
         find_owner(&owners, page).map(|owner| {
             (
-                owner.private_copy,
+                owner.private,
                 owner.writeback.is_some(),
                 Arc::clone(&owner.ops),
             )
         })
     };
-    let Some((private_copy, has_writeback, ops)) = snapshot else {
+    let Some((private, has_writeback, ops)) = snapshot else {
         return OwnerClass::None;
     };
-    if private_copy || has_writeback {
+    if private || has_writeback {
         return OwnerClass::File;
     }
     // A direct provider: its fault path serves pages itself. RAM
@@ -3441,9 +3447,10 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
 /// The man page's permission rule for one segment: `POPULATE_READ`
 /// cannot be applied to a mapping without read permission,
 /// `POPULATE_WRITE` not to one without write permission, and a
-/// `PROT_NONE` segment has neither.
+/// `PROT_NONE` segment has neither. A protection key that the caller has closed
+/// counts as missing permission.
 fn populate_perm_error(perms: RegionPerms, write: bool) -> Option<PopulateError> {
-    if perms.prot_only().0 == 0 {
+    if !narf_memory::PageAccess::from_write(write).permitted(perms) {
         return Some(PopulateError::Invalid);
     }
     if write {
@@ -3456,27 +3463,25 @@ fn populate_perm_error(perms: RegionPerms, write: bool) -> Option<PopulateError>
     None
 }
 
-/// Resolve one backed COW page to its private writable copy — the
-/// populate-write half of the COW contract. The batch claim skips
-/// backed pages by design (a peer's leaf is that peer fault's
-/// business), so a page left COW-shared by fork is *present* after
-/// the batch yet not *writable*, and Linux's guarantee for
-/// `MADV_POPULATE_WRITE` — if it succeeds, the pages were populated
-/// writable once — is only met once the split has happened. This is
-/// the same resolve the supervisor-write path uses
-/// (`AddressSpace::user_page_writable_or_resolve`): split in place,
-/// rewrite the leaf, report `false` only for a genuinely read-only
+/// Make one backed page written: the populate-write half for what was
+/// there before. The batch claim skips backed pages by design (a peer's
+/// leaf is that peer fault's business), so a page left COW-shared by fork
+/// is *present* after the batch yet not *writable*, and one that was only
+/// read is clean. `MADV_POPULATE_WRITE` means "manually triggering a write
+/// fault" for each page, and this is the resolve the supervisor-write path
+/// uses for one (`AddressSpace::user_page_writable_or_resolve`): split in
+/// place, rewrite the leaf, report `false` only for a genuinely read-only
 /// mapping, which a `WRITE` region never is.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn resolve_cow_page(aspace: &AddressSpace, va: u64) -> bool {
+fn make_page_written(aspace: &AddressSpace, va: u64) -> bool {
     // SAFETY: `aspace` is the caller's own space, live on this CPU in
     // syscall context (the `populate_range` contract); `va` is a
-    // backed page of a COW region in it.
+    // backed page of a writable region in it.
     unsafe { aspace.user_page_writable_or_resolve(VirtAddr::new(va)) }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
+fn make_page_written(_aspace: &AddressSpace, _va: u64) -> bool {
     // No kernel target outside x86_64/aarch64 exists today; report
     // the page unresolved (the caller fails the range with ENOMEM)
     // rather than claim a writability this build cannot establish.
@@ -3491,10 +3496,8 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
 /// must leave the pages *installed*: the successful return is the
 /// caller's guarantee that the whole range can be touched without a
 /// major fault. The walk is Linux-shaped (`mm/madvise.c::
-/// madvise_populate` over `madvise_walk_vmas`): segments are
-/// processed per VMA in address order, the first error in that order
-/// is the one returned, and processing continues past a failed
-/// segment — pages populated before (or after) a failure stay
+/// madvise_populate`): segments are processed per VMA in address
+/// order, and the first error ends it — pages populated before stay
 /// populated, which the man page states outright ("if population
 /// fails, some page tables might have been populated").
 ///
@@ -3508,10 +3511,10 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
 ///    reports a count, never an error, and skips backed / in-flight /
 ///    guarded / swap-owned pages), so its count is *not* the
 ///    success criterion — step 4 is.
-/// 3. **Resolve** (`write` only) — every backed page of a `COW`
-///    segment is split to its private writable copy
-///    ([`resolve_cow_page`]); `POPULATE_READ` deliberately leaves
-///    COW sharing intact, as a read fault would.
+/// 3. **Resolve** (`write` only) — every backed page is written as a
+///    write fault would have it, a COW-shared one split to its private
+///    copy first ([`make_page_written`]); `POPULATE_READ` deliberately
+///    leaves COW sharing intact, as a read fault would.
 /// 4. **Verify** — every page of the segment must report resident
 ///    backing through `AddressSpace::page_backing`. This single
 ///    check is what turns the advisory batch into the all-or-nothing
@@ -3549,7 +3552,6 @@ pub(crate) fn populate_range(
     // not the cache, is this walk's guarantee.
     populate_mapped_range(address_space_id, base, len);
     let end = base.saturating_add(len);
-    let mut first_error: Option<PopulateError> = None;
     let mut cur = base;
     while cur < end {
         let Some(region) = aspace.lookup(VirtAddr::new(cur)) else {
@@ -3560,10 +3562,10 @@ pub(crate) fn populate_range(
             match aspace.page_backing(VirtAddr::new(cur)) {
                 Some((perms, phys)) if phys.raw() != 0 => {
                     if let Some(error) = populate_perm_error(perms, write) {
-                        note_populate_error(&mut first_error, error);
+                        return Err(error);
                     }
                 }
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
+                _ => return Err(PopulateError::NoMemory),
             }
             cur = cur.saturating_add(4096);
             continue;
@@ -3574,21 +3576,15 @@ pub(crate) fn populate_range(
         // `check_vma_flags` refuses, `VM_IO | VM_PFNMAP` (a perf ring)
         // among them, is `EINVAL`.
         if gup_refused_at(address_space_id, cur) {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+            return Err(PopulateError::Invalid);
         }
         if let Some(error) = populate_perm_error(perms, write) {
-            note_populate_error(&mut first_error, error);
-            cur = seg_end;
-            continue;
+            return Err(error);
         }
         if perms.contains(RegionPerms::FILE_DEMAND)
             && matches!(classify_owner(address_space_id, cur), OwnerClass::Device)
         {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+            return Err(PopulateError::Invalid);
         }
         // Install the segment's missing pages as one batch (#737):
         // claim set taken atomically, fills outside the lock, each
@@ -3600,18 +3596,24 @@ pub(crate) fn populate_range(
             // SAFETY: the caller's own space, live on this CPU in
             // syscall context (see the contract above); the batch never
             // serves a faulting page and cannot fail the caller.
-            unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) }
+            unsafe {
+                aspace.demand_alloc_range(
+                    VirtAddr::new(cur),
+                    (seg_end - cur) / 4096,
+                    narf_memory::PageAccess::from_write(write),
+                )
+            }
         });
-        if write && perms.contains(RegionPerms::COW) {
+        if write {
             let mut va = cur;
             while va < seg_end {
                 if !aspace.is_guard_page(VirtAddr::new(va))
                     && aspace
                         .page_backing(VirtAddr::new(va))
                         .is_some_and(|(_, phys)| phys.raw() != 0)
-                    && !resolve_cow_page(aspace, va)
+                    && !make_page_written(aspace, va)
                 {
-                    note_populate_error(&mut first_error, PopulateError::NoMemory);
+                    return Err(PopulateError::NoMemory);
                 }
                 va = va.saturating_add(4096);
             }
@@ -3619,22 +3621,17 @@ pub(crate) fn populate_range(
         let mut va = cur;
         while va < seg_end {
             if aspace.is_guard_page(VirtAddr::new(va)) {
-                note_populate_error(&mut first_error, PopulateError::NoMemory);
-                va = va.saturating_add(4096);
-                continue;
+                return Err(PopulateError::NoMemory);
             }
             match aspace.page_backing(VirtAddr::new(va)) {
                 Some((_, phys)) if phys.raw() != 0 => {}
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
+                _ => return Err(PopulateError::NoMemory),
             }
             va = va.saturating_add(4096);
         }
         cur = seg_end;
     }
-    match first_error {
-        None => Ok(()),
-        Some(error) => Err(error),
-    }
+    Ok(())
 }
 
 /// Idle pages a fault replaced with a fresh read that differed from them
@@ -4076,6 +4073,16 @@ pub(crate) fn shared_page_write_enabled(phys: u64) -> bool {
     GHOSTS.lock().get(&phys).is_none_or(|ghost| ghost.notified)
 }
 
+/// memory's `dirty` hook, for `smaps`: has the cache recorded `phys` as
+/// written since it last went to its file (Linux `folio_test_dirty`)?
+pub(crate) fn shared_page_dirty(phys: u64) -> bool {
+    if let Some(dirty) = narf_filesystem::page_cache::mapped_folio_write_enabled(phys) {
+        return dirty;
+    }
+    let pages = SHARED_FILE_PAGES.lock();
+    pages.by_phys.get(&phys).is_some_and(|page| page.dirty)
+}
+
 /// memory's `write_notify` hook: a store hit the read-only PTE of cache
 /// page `phys` in a writable shared mapping (Linux `page_mkwrite` →
 /// `folio_mark_dirty`). Record it; the fault path then makes the PTE
@@ -4205,10 +4212,8 @@ fn register(
             ops,
             futex_identity,
             lifetime,
-            private_copy: false,
+            private: false,
             writeback,
-            // Not an ELF segment: no `padzero` window.
-            zero_from: None,
             provenance: None,
             pfn: None,
             vm_flags: narf_filesystem::MmapVmFlags::default(),
@@ -4247,6 +4252,69 @@ fn punch(address_space_id: u64, base: u64, len: u64) {
     };
     let mut owners = owner_bucket.lock_mut();
     punch_locked(&mut owners, base, len);
+}
+
+/// The row of a shared duplicate (mremap with an old length of 0): the object
+/// of the row at `old_addr`, from that offset, for `len` bytes at `new_addr`
+/// (`copy_vma` of the new length). Past the row's end the new mapping reads
+/// further into the same object, and a fault past the object is SIGBUS. No
+/// row at `old_addr` (anonymous shared memory) gives none.
+fn prepare_duplicate_locked(
+    owners: &[MappingOwner],
+    old_addr: u64,
+    new_addr: u64,
+    len: u64,
+) -> Result<Vec<MappingOwner>, AddressSpaceError> {
+    let mut aliases = Vec::new();
+    let Some(mapping) = find_owner(owners, old_addr) else {
+        return Ok(aliases);
+    };
+    new_addr
+        .checked_add(len)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    let source_offset = old_addr - mapping.base;
+    let file_offset = mapping
+        .file_offset
+        .checked_add(source_offset)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    file_offset
+        .checked_add(len)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    let writeback = match mapping.writeback.as_ref() {
+        Some(original) => {
+            let first = usize::try_from(source_offset >> 12)
+                .map_err(|_| AddressSpaceError::AllocationFailed)?;
+            let pages =
+                usize::try_from(len >> 12).map_err(|_| AddressSpaceError::AllocationFailed)?;
+            Some(FileWriteback {
+                offset: original
+                    .offset
+                    .checked_add(source_offset)
+                    .ok_or(AddressSpaceError::OutOfRange)?,
+                phys: clone_writeback_window(&original.phys, first, pages)?,
+            })
+        }
+        None => None,
+    };
+    aliases
+        .try_reserve_exact(1)
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+    aliases.push(MappingOwner {
+        base: new_addr,
+        len,
+        file_offset,
+        mapper: mapping.mapper.clone(),
+        ops: Arc::clone(&mapping.ops),
+        futex_identity: mapping.futex_identity,
+        lifetime: mapping.lifetime.clone(),
+        private: mapping.private,
+        provenance: mapping.provenance.clone(),
+        pfn: mapping.pfn,
+        writeback,
+        vm_flags: mapping.vm_flags,
+        madvise: mapping.madvise,
+    });
+    Ok(aliases)
 }
 
 /// Fallibly clone every file-owner slice intersecting the remap source. The
@@ -4324,8 +4392,7 @@ fn prepare_aliases_locked(
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4462,8 +4529,7 @@ fn prepare_relocated_owners_locked(
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4562,8 +4628,7 @@ fn prepare_punch_suffixes_locked(
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4689,8 +4754,7 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     ops: Arc::clone(&mapping.ops),
                     futex_identity: mapping.futex_identity,
                     lifetime: mapping.lifetime.clone(),
-                    private_copy: mapping.private_copy,
-                    zero_from: mapping.zero_from,
+                    private: mapping.private,
                     provenance: mapping.provenance.clone(),
                     pfn: mapping.pfn,
                     vm_flags: mapping.vm_flags,
@@ -4729,27 +4793,35 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
     }
 }
 
-pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
+/// Give a fork child the owner rows of the VMAs it got: every row of the
+/// parent's but those of `dont_copy`, the `[base, end)` of the `VM_DONTCOPY`
+/// VMAs, in address order, which memory left out of the child (`dup_mmap`
+/// clears them from the child's tree and opens none of them). A row only
+/// partly in one keeps the rest.
+pub(crate) fn fork_address_space(parent_id: u64, child_id: u64, dont_copy: &[(u64, u64)]) {
     if parent_id == child_id {
         return;
     }
     let Some(parent_bucket) = existing_mapping_owners(parent_id) else {
         return;
     };
-    let mut skipped = Vec::new();
-    let inherited: Vec<_> = parent_bucket
+    // `dont_copy` is sorted and its spans do not overlap; adjacent ones are
+    // one run here, so that a row over two of them is seen to be covered.
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &(start, end) in dont_copy {
+        match runs.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    let covered = |base: u64, len: u64| {
+        runs.iter()
+            .any(|&(start, end)| start <= base && base.saturating_add(len) <= end)
+    };
+    let mut inherited: Vec<_> = parent_bucket
         .lock()
         .iter()
-        .filter(|mapping| {
-            // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
-            // child's tree and never duplicated. Its range is removed from
-            // the child's region copy by `finish_fork_address_space`.
-            let dont_copy = mapping.vm_flags.dont_copy;
-            if dont_copy {
-                skipped.push((mapping.base, mapping.len));
-            }
-            !dont_copy
-        })
+        .filter(|mapping| !covered(mapping.base, mapping.len))
         .map(|mapping| MappingOwner {
             mapper: mapping.mapper.for_space(child_id),
             base: mapping.base,
@@ -4758,8 +4830,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4767,53 +4838,16 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             writeback: mapping.writeback.clone(),
         })
         .collect();
+    // A row that a `VM_DONTCOPY` VMA covers part of: the child's has the
+    // rest.
+    for &(start, end) in &runs {
+        punch_locked(&mut inherited, start, end - start);
+    }
     mapping_owners(child_id).lock().extend(inherited);
     // Recorded batches are NOT inherited (#737 step 2): clear any the
     // child somehow already holds, so a parent's advise can never
     // install pages in the child's space.
     drop_advice_records(child_id);
-    if !skipped.is_empty() {
-        FORK_DONT_COPY.lock().insert(child_id, skipped);
-    }
-}
-
-/// The `VM_DONTCOPY` mappings of an address space, which a fork child does
-/// not get, nor their VMA policies (`dup_mmap` skips the VMA before
-/// `vma_dup_policy`).
-pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
-    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
-        bucket
-            .lock()
-            .iter()
-            .filter(|mapping| mapping.vm_flags.dont_copy)
-            .map(|mapping| (mapping.base, mapping.len))
-            .collect()
-    })
-}
-
-/// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
-/// child's address-space identity. Memory's fork snapshot copies every
-/// region; [`fork_address_space`] (run from its fork hook while the child is
-/// unpublished) withholds their owners and records the ranges here.
-static FORK_DONT_COPY: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-
-/// Complete a fork's address-space copy before the child can run: remove
-/// every `VM_DONTCOPY` region its owner row was withheld for, as
-/// `dup_mmap`'s `vma_iter_clear_gfp` does. The regions are borrowed device
-/// frames (`RegionPerms::SHARED`), so the punch frees nothing and the child,
-/// never scheduled yet, has no leaf to invalidate. Every `clone_for_fork`
-/// caller that publishes a child must call this; failure refuses the fork.
-pub(crate) fn finish_fork_address_space(
-    child: &narf_memory::AddressSpace,
-) -> Result<(), AddressSpaceError> {
-    let Some(ranges) = FORK_DONT_COPY.lock().remove(&child.identity()) else {
-        return Ok(());
-    };
-    for (base, len) in ranges {
-        child.punch_fixed(narf_memory::VirtAddr::new(base), len)?;
-    }
-    Ok(())
 }
 
 /// Whether the owner row covering `va` is a private PFN mapping. `mremap`
@@ -4905,33 +4939,6 @@ pub(crate) fn with_unsplittable_lock<R>(address_space_id: u64, body: impl FnOnce
     let owners = mapping_owners(address_space_id);
     let _held = owners.unsplittable.lock();
     body()
-}
-
-/// Retire the `no_split` rows wholly inside `[start, end)`, which a `brk`
-/// shrink just unmapped (`do_vmi_align_munmap` closes their VMAs: the last
-/// unmap of a perf ring is `perf_mmap_close`). The caller holds
-/// [`with_unsplittable_lock`] from before that unmap, so every such row in
-/// the range is one the unmap removed: none can be published or moved there
-/// meanwhile.
-pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end: u64) {
-    let Some(bucket) = existing_mapping_owners(address_space_id) else {
-        return;
-    };
-    let inside = |m: &MappingOwner| {
-        m.vm_flags.no_split && start <= m.base && m.base.saturating_add(m.len) <= end
-    };
-    let retired: Vec<MappingOwner> = {
-        let mut owners = bucket.lock_mut();
-        if !owners.iter().any(inside) {
-            return;
-        }
-        let (retired, kept) = core::mem::take(&mut *owners).into_iter().partition(inside);
-        *owners = kept;
-        retired
-    };
-    // Lifetimes (`perf_mmap_close`) drop outside the owner lock.
-    drop(retired);
-    scrub_advice_range(address_space_id, start, end - start);
 }
 
 /// Whether another holds the address space's [`with_unsplittable_lock`].
@@ -5031,7 +5038,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                     mapping.file_offset.saturating_add(high - mapping.base),
                 ));
             }
-            if !mapping.private_copy && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
+            if !mapping.private && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
                 files.push(Arc::clone(&mapping.ops));
             }
         }
@@ -5062,7 +5069,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
 /// page-aligned suffix of every VMA whose file offsets are wholly beyond
 /// the new EOF — frames retired, VMAs kept, so a later grow lets the same
 /// mapping fault the range back in (#691). Windows the memory zap cannot
-/// retain (swap-backed, huge) fall back to full removal inside the zap
+/// retain (a huge leaf) fall back to full removal inside the zap
 /// itself and are mirrored as punches in the owner rows. This runs before
 /// the filesystem removes cache folios, balancing their external mapping
 /// holds while the frames are still owned.
@@ -5467,12 +5474,12 @@ mod tests {
         // CLONE_VM creates another process identity but not another mm/VMA.
         // Treating that as fork used to duplicate PID-keyed rows and let one
         // sibling's MAP_FIXED/unmap leave the other's stale row behind.
-        fork_address_space(PARENT, PARENT);
+        fork_address_space(PARENT, PARENT, &[]);
         if owner_count(PARENT) != 1 {
             return TestResult::Fail("CLONE_VM duplicated an address-space owner");
         }
 
-        fork_address_space(PARENT, CHILD);
+        fork_address_space(PARENT, CHILD, &[]);
         if owner_count(CHILD) != 1 {
             return TestResult::Fail("fork did not inherit the mapping owner");
         }
@@ -6091,10 +6098,15 @@ mod tests {
         // This is the owner operation needed by legacy old_len==0 shared
         // duplication: `len` is the new alias length and old_addr may start
         // inside the source VMA.
-        let alias =
-            publish_owner_alias(ADDRESS_SPACE, SOURCE + 0x1000, ALIAS, 0x2000, false, || {
-                Ok(7u64)
-            });
+        let alias = publish_owner_alias(
+            ADDRESS_SPACE,
+            SOURCE + 0x1000,
+            ALIAS,
+            0x2000,
+            false,
+            false,
+            || Ok(7u64),
+        );
         let alias_ok = existing_mapping_owners(ADDRESS_SPACE).is_some_and(|bucket| {
             let owners = bucket.lock();
             owners.iter().any(|mapping| {
@@ -6124,7 +6136,8 @@ mod tests {
             None,
             None,
         );
-        let fixed = publish_owner_alias(ADDRESS_SPACE, SOURCE, FIXED, 0x1000, true, || Ok(()));
+        let fixed =
+            publish_owner_alias(ADDRESS_SPACE, SOURCE, FIXED, 0x1000, true, false, || Ok(()));
 
         register(
             ADDRESS_SPACE,
@@ -6135,13 +6148,21 @@ mod tests {
             None,
             None,
         );
-        let early = publish_owner_alias(ADDRESS_SPACE, SOURCE, EARLY_TARGET, 0x1000, true, || {
-            Err::<(), _>(narf_memory::FixedRelocationError {
-                error: AddressSpaceError::LockLimit,
-                target_punched: false,
-                source_shrunk: false,
-            })
-        });
+        let early = publish_owner_alias(
+            ADDRESS_SPACE,
+            SOURCE,
+            EARLY_TARGET,
+            0x1000,
+            true,
+            false,
+            || {
+                Err::<(), _>(narf_memory::FixedRelocationError {
+                    error: AddressSpaceError::LockLimit,
+                    target_punched: false,
+                    source_shrunk: false,
+                })
+            },
+        );
 
         register(
             ADDRESS_SPACE,
@@ -6152,13 +6173,21 @@ mod tests {
             None,
             None,
         );
-        let post = publish_owner_alias(ADDRESS_SPACE, SOURCE, POST_TARGET, 0x1000, true, || {
-            Err::<(), _>(narf_memory::FixedRelocationError {
-                error: AddressSpaceError::AllocationFailed,
-                target_punched: true,
-                source_shrunk: false,
-            })
-        });
+        let post = publish_owner_alias(
+            ADDRESS_SPACE,
+            SOURCE,
+            POST_TARGET,
+            0x1000,
+            true,
+            false,
+            || {
+                Err::<(), _>(narf_memory::FixedRelocationError {
+                    error: AddressSpaceError::AllocationFailed,
+                    target_punched: true,
+                    source_shrunk: false,
+                })
+            },
+        );
         let (fixed_prefix, fixed_alias, fixed_suffix, early_preserved, post_removed) =
             existing_mapping_owners(ADDRESS_SPACE)
                 .map(|bucket| {
@@ -6222,7 +6251,7 @@ mod tests {
             None,
         );
         let gap_publish_calls = AtomicUsize::new(0);
-        let gap = publish_owner_alias(GAP_AS, SOURCE, DESTINATION, 0x3000, false, || {
+        let gap = publish_owner_alias(GAP_AS, SOURCE, DESTINATION, 0x3000, false, false, || {
             gap_publish_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
@@ -6246,10 +6275,18 @@ mod tests {
             None,
         );
         let overlap_publish_calls = AtomicUsize::new(0);
-        let overlap = publish_owner_alias(OVERLAP_AS, SOURCE, DESTINATION, 0x2000, false, || {
-            overlap_publish_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        });
+        let overlap = publish_owner_alias(
+            OVERLAP_AS,
+            SOURCE,
+            DESTINATION,
+            0x2000,
+            false,
+            false,
+            || {
+                overlap_publish_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
         let owners_preserved = owner_count(GAP_AS) == 2 && owner_count(OVERLAP_AS) == 2;
         drop_address_space(GAP_AS);
         drop_address_space(OVERLAP_AS);

@@ -956,8 +956,11 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn mmap_pfn_mkwrite(&self, offset: u64) -> Result<(), FsError>; // default Ok
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
+    fn is_shmem(&self) -> bool;                       // default false
+    fn page_dirty(&self, offset: u64) -> Option<bool>; // default None
     fn supports_mmap_fault(&self) -> bool;
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
@@ -1028,6 +1031,10 @@ fn install_sync_file(
 fn restart_after(&self, repoll_ns: u64) -> bool; // default false
 fn pin_user_pages(&self, address: u64, pages: u64, writable: bool)
     -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError>; // default Unsupported
+/// pin_user_pages for a device that mirrors the process (hmm_range_fault): the
+/// calling thread's protection keys do not apply. Default: pin_user_pages.
+fn mirror_user_pages(&self, address: u64, pages: u64, writable: bool)
+    -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError>;
 fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>>; // default None (Linux mmgrab)
 
 /// A driver's hold on the caller's address space, usable from any context
@@ -1350,7 +1357,7 @@ exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
 `mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
 `MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
-dont_dump, dont_expand, no_split, io, pfn_map }`: `VM_DONTCOPY` (a fork child
+dont_dump, dont_expand, no_split, io, pfn_map, pfn_mkwrite }`: `VM_DONTCOPY` (a fork child
 inherits neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core
 dump leaves its contents out whatever `coredump_filter` says),
 `VM_DONTEXPAND` (`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`), a
@@ -1363,9 +1370,19 @@ stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
 `EINVAL`; `VM_PFNMAP` also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
 and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
 `VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
-`perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
-mapping keeps the answer across moves; `/proc/<pid>/smaps` shows them
-(`dc de dd pf io`). The default sets nothing. Overlay forwards it. A private
+`perf_mmap` sets all six. `pfn_mkwrite` says the driver has a
+`vm_ops->pfn_mkwrite`: the mapping's pages are read-only until a store faults
+on each, which `mmap_pfn_mkwrite(offset)` is asked about first, with no
+address-space lock held; an error is `VM_FAULT_SIGBUS` (SIGBUS for the user,
+`EFAULT` for a kernel copy), and an answered page stays writable
+(`wp_pfn_shared`). Perf rings set it and let only offset 0, the user page, be
+written (`perf_mmap_pfn_mkwrite`); the default `mmap_pfn_mkwrite` allows every
+store. The syscall layer asks once, at `mmap`, and the
+mapping keeps the answer across moves; `VM_DONTCOPY` and `VM_DONTDUMP` become
+the region's own flags (`memory/` `RegionPerms::DONTCOPY`, `DONTDUMP`), which
+fork and core dumps read and `madvise` changes later, as it does
+`VM_WIPEONFORK`. `/proc/<pid>/smaps` shows them (`dc de wf dd pf io`, `dc`,
+`wf` and `dd` from the region). The default sets nothing. Overlay forwards it. A private
 PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
 takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
 carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
@@ -3099,11 +3116,12 @@ anchor)`, `anchor` = `FileOps::mmap_backing_identity()`) is installed
 writable only while it is dirty. The layer that owns user page tables
 routes `narf_memory`'s shared-page write hooks to
 `mapped_folio_write_enabled(phys)` (`Some(dirty)` for a tracked frame) and
-`mapped_folio_write_fault(phys)` (the first store: dirties the folio and the
-inode, then the PTE becomes writable), and installs
+`mapped_folio_write_fault(phys)` (the first store, also one that has to map the
+page first: dirties the folio and the inode, then the PTE becomes writable),
+answers `smaps` and `pagemap` whether the folio is dirty, and installs
 `install_mkclean_hook`, which `WritebackIter::next` calls after clearing a
 mapped folio's dirty flag and before the filesystem reads its bytes: the
-hook re-installs the page's PTEs read-only in every address space mapping
+hook makes the page's PTEs read-only and clean in every address space mapping
 `(anchor, offset)`. A store after that faults and dirties the folio again,
 so no store is lost and a page written once is written back once.
 
@@ -3354,9 +3372,12 @@ guarded qword primitive while the caller's address space is active.
 caller's resident pages without exposing its address space. The syscall
 boundary checks each page's range and region permissions (unreadable or
 unmapped `BadAddress`, a write pin of a read-only mapping
-`OperationNotPermitted`). It faults lazy pages through a guarded read, resolves
-private COW copies for write pins and pins through `AddressSpace::pin_user_page`,
-which refuses device/PFN mappings. Failure releases every pin. Pins never move
+`OperationNotPermitted`) and pins through `AddressSpace::pin_user_page`, which
+faults pages in, resolves private COW copies for write pins and refuses
+device/PFN mappings and pages that the calling thread's protection keys close to
+it. `mirror_user_pages` is the same for drivers that Linux has use
+`hmm_range_fault`: the accesses are the device's, so no protection keys apply
+(`pin_user_page_remote`). Failure releases every pin. Pins never move
 on a later remap or COW split.
 
 `dma_buf` is the generic dma-buf core, mirroring Linux `drivers/dma-buf/`.
@@ -4285,10 +4306,21 @@ anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).
 
 `pagemap`, `clear_refs` and `smaps` are `memory/`'s `page_views`, `clear_refs` and
-`mem_size_stats` (`procfs::task_mmu`). `smaps` has a `ProtectionKey:` line where the
-CPU has protection keys. `sched` has the load averages of the scheduler's `pelt` and what
+`mem_size_stats` (`procfs::task_mmu`); `memory/` §4 says what keeps a page
+accessed, dirty and soft-dirty. Soft-dirty exists on x86_64 only, as on Linux: on
+aarch64 writing 4 to `clear_refs` does nothing and `pagemap` bit 55 is 0. `smaps` has
+a `ProtectionKey:` line where the CPU has protection keys. `sched` has the load
+averages of the scheduler's `pelt` and what
 NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
-pages are shared memory, for `RssShmem`.
+pages are shared memory, for `RssShmem`; tmpfs, a memfd, SysV shared memory and
+shared anonymous memory say so. `FileOps::page_dirty(offset)` is
+`folio_test_dirty` of the file's own cached page there, `None` where it keeps
+none: the ext2 page cache answers from its folio, tmpfs from the page's frame
+(`narf_memory::frame::frame_dirty`). A tmpfs page is dirty once `write(2)`,
+`fallocate` or a partial truncate put data in it, or a store through a mapping
+did; one a fault made for a load is clean. `smaps` asks it for a page that a
+private mapping of the file has not written, which on Linux is the file's own
+page.
 
 ### 3.18 fscrypt (`filesystem/src/fscrypt/`)
 

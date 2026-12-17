@@ -259,7 +259,7 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("io", vm_flags.io),
         ("sr", advised(0)),
         ("rr", advised(1)),
-        ("dc", vm_flags.dont_copy),
+        ("dc", perms.contains(RegionPerms::DONTCOPY)),
         ("de", vm_flags.dont_expand),
         ("lf", perms.contains(RegionPerms::LOCK_ONFAULT)),
         (
@@ -271,13 +271,14 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
             "bt",
             cfg!(target_arch = "aarch64") && perms.contains(RegionPerms::GUARDED),
         ),
-        ("dd", vm_flags.dont_dump),
-        // `clear_refs_test_walk` skips a `VM_PFNMAP` VMA, which so keeps the
-        // `VM_SOFTDIRTY` every new VMA gets.
+        ("wf", perms.contains(RegionPerms::WIPEONFORK)),
+        ("dd", perms.contains(RegionPerms::DONTDUMP)),
+        // `VM_SOFTDIRTY`, which every new VMA gets and "4" to `clear_refs`
+        // clears from all, a `VM_PFNMAP` one too (`clear_refs_write`), though
+        // `clear_refs_test_walk` leaves the latter's pages alone.
         (
             "sd",
-            cfg!(target_arch = "x86_64")
-                && (!perms.contains(RegionPerms::SOFT_CLEAN) || vm_flags.pfn_map),
+            cfg!(target_arch = "x86_64") && !perms.contains(RegionPerms::SOFT_CLEAN),
         ),
         ("hg", advised(2)),
         ("nh", advised(3)),

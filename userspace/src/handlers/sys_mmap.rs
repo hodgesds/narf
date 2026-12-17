@@ -7,6 +7,16 @@ use super::*;
 
 /// Build sparse VMA backing without routing allocation failure through
 /// `FromIterator`'s infallible `RegionBacking::push` path.
+/// The VMA flags among the `vm_flags` a driver's `mmap` sets: `VM_DONTCOPY`
+/// and `VM_DONTDUMP` are the VMA's own from here on, which splits keep and
+/// `madvise` may change.
+fn vm_flag_perms(vm_flags: narf_filesystem::MmapVmFlags) -> RegionPerms {
+    let flag = |set: bool, flag: RegionPerms| if set { flag } else { RegionPerms(0) };
+    flag(vm_flags.dont_copy, RegionPerms::DONTCOPY)
+        | flag(vm_flags.dont_dump, RegionPerms::DONTDUMP)
+        | flag(vm_flags.pfn_mkwrite, RegionPerms::PFN_MKWRITE)
+}
+
 /// `vma_is_shmem` of a shared mapping of `ops`.
 fn shmem_flag(ops: &dyn narf_filesystem::FileOps) -> RegionPerms {
     if ops.is_shmem() {
@@ -866,88 +876,98 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         } else {
             perms
         };
-        let task = current_task_id();
-        let stored = resolve_policy(task, base);
-        let allowed = narf_scheduler::task_mems_allowed(task);
-        let mut policy = narf_memory::Mempolicy {
-            mode: stored.mode & !MPOL_MODE_FLAGS,
-            nodemask: mpol_effective_nodemask(stored, allowed),
-            allowed,
-            home_node: stored.home_node,
-            interleave_index: 0,
-        };
+        const MAP_NORESERVE: u32 = 0x4000;
         let count = (len / page_size) as usize;
-        let mut policies = alloc::vec::Vec::with_capacity(count);
-        for _ in 0..(len / page_size) {
-            if matches!(
-                policy.mode,
-                narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-            ) {
-                policy.interleave_index = task_interleave_index(task, true);
-            }
-            policies.push(policy);
-        }
         // `hugetlb_reserve_pages`: reserve the whole mapping up front, which
-        // may gather surplus pages under nr_overcommit_hugepages, then take
-        // the pages against that reservation.
-        if narf_memory::hugetlb::reserve_pages(size, count).is_err() {
+        // may gather surplus pages under nr_overcommit_hugepages, unless a
+        // private mapping asks for no reservation (`VM_NORESERVE`), whose
+        // faults then take what the pool has free.
+        let shared = perms.contains(narf_memory::RegionPerms::SHARED);
+        let reserve = shared || flags & MAP_NORESERVE == 0;
+        if reserve && narf_memory::hugetlb::reserve_pages(size, count).is_err() {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
-        let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
-            size,
-            &policies,
-            narf_memory::frame::local_node(),
-        ) {
-            Ok(frames) => frames,
-            Err(_) => {
-                narf_memory::hugetlb::unreserve_pages(size, count);
+        let region = if shared {
+            // One object that fork aliases: its pages are all taken against
+            // the reservation now, so that every mapping of it sees the same
+            // ones.
+            let task = current_task_id();
+            let stored = resolve_policy(task, base);
+            let allowed = narf_scheduler::task_mems_allowed(task);
+            let mut policy = narf_memory::Mempolicy {
+                mode: stored.mode & !MPOL_MODE_FLAGS,
+                nodemask: mpol_effective_nodemask(stored, allowed),
+                allowed,
+                home_node: stored.home_node,
+                interleave_index: 0,
+            };
+            let mut policies = alloc::vec::Vec::with_capacity(count);
+            for _ in 0..count {
+                if matches!(
+                    policy.mode,
+                    narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
+                ) {
+                    policy.interleave_index = task_interleave_index(task, true);
+                }
+                policies.push(policy);
+            }
+            let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
+                size,
+                &policies,
+                narf_memory::frame::local_node(),
+            ) {
+                Ok(frames) => frames,
+                Err(_) => {
+                    narf_memory::hugetlb::unreserve_pages(size, count);
+                    ctx.set_return(errno_ret(ENOMEM));
+                    return;
+                }
+            };
+            // `hugetlb_reserve_pages` charges the reservation and the fault
+            // charges the page (`hugetlb_cgroup_charge_cgroup{,_rsvd}`); a
+            // `hugetlb.<size>.max` or `.rsvd.max` refusal fails the mapping,
+            // and the pages it consumed go back to the pool unreserved.
+            if !narf_memory::hugepage::charge_hugetlb_cgroup(&frames) {
+                for frame in frames {
+                    narf_memory::hugepage::free_hugepage(frame);
+                }
                 ctx.set_return(errno_ret(ENOMEM));
                 return;
             }
+            for frame in &frames {
+                // SAFETY: a newly allocated huge frame is exclusively owned and
+                // reached through the kernel's direct mapping.
+                unsafe {
+                    core::ptr::write_bytes(
+                        narf_memory::PhysAddr::new(frame.phys()).kernel_mut_ptr::<u8>(),
+                        0,
+                        frame.size_bytes() as usize,
+                    );
+                }
+            }
+            HugeRegion::resident(VirtAddr::new(base), perms, size, frames)
+        } else {
+            // A private mapping's pages come at its faults
+            // (`hugetlb_no_page`), each out of the reservation it holds.
+            HugeRegion::unpopulated(VirtAddr::new(base), len, perms, size, reserve)
         };
-        // `hugetlb_reserve_pages` charges the reservation and the fault
-        // charges the page (`hugetlb_cgroup_charge_cgroup{,_rsvd}`); a
-        // `hugetlb.<size>.max` or `.rsvd.max` refusal fails the mapping, and
-        // the pages it consumed go back to the pool unreserved.
-        if !narf_memory::hugepage::charge_hugetlb_cgroup(&frames) {
-            for frame in frames {
-                narf_memory::hugepage::free_hugepage(frame);
-            }
-            ctx.set_return(errno_ret(ENOMEM));
-            return;
-        }
-        for frame in &frames {
-            // SAFETY: a newly allocated huge frame is exclusively owned and
-            // reached through the kernel's direct mapping.
-            unsafe {
-                core::ptr::write_bytes(
-                    narf_memory::PhysAddr::new(frame.phys()).kernel_mut_ptr::<u8>(),
-                    0,
-                    frame.size_bytes() as usize,
-                );
-            }
-        }
-        let mut unpublished = Some(frames);
+        let mut unpublished = Some(region);
         let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
-            let frames = unpublished.take().unwrap_or_default();
+            let Some(region) = unpublished.take() else {
+                return Err(narf_memory::AddressSpaceError::Overlap);
+            };
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
                 len,
                 destructive_fixed,
                 || {
-                    // SAFETY: the VMA transaction is held and the freshly
-                    // allocated aligned huge frames remain owned by this call.
+                    // SAFETY: the VMA transaction is held and the region's
+                    // pages and reservation are this call's.
                     unsafe {
                         as_ref.map_huge_region_locked_limited(
-                            HugeRegion {
-                                base: VirtAddr::new(base),
-                                len,
-                                perms,
-                                size,
-                                frames,
-                            },
+                            region,
                             destructive_fixed,
                             explicit_lock,
                             mlock_authority.limit_bytes,
@@ -958,13 +978,30 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 |()| Ok(()),
             )
         });
-        // Frames a refused split kept from publication go back to the pool,
-        // as a failed publication's do.
-        for frame in unpublished.into_iter().flatten() {
-            narf_memory::hugepage::free_hugepage(frame);
+        // What a refused split kept from publication goes back, as a failed
+        // publication's does.
+        if let Some(region) = unpublished {
+            region.release();
         }
         match mapped {
-            Ok(()) => ctx.set_return(SyscallReturn::ok(base)),
+            Ok(()) => {
+                // `do_mmap`'s populate: `MAP_POPULATE`, or a locked mapping
+                // (`MAP_LOCKED`, `mlockall(MCL_FUTURE)`), though a hugetlb
+                // VMA does not stay locked.
+                if flags & MAP_LOCKED != 0
+                    || as_ref.future_lock_policy() != narf_memory::FutureLockPolicy::None
+                    || (flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0)
+                {
+                    // Each page under the policy at its address, as a fault
+                    // there would have it (`huge_node`).
+                    for va in (base..base + len).step_by(page_size as usize) {
+                        publish_mempolicy_for_fault(va);
+                        as_ref.populate_hugetlb_range(va, va + page_size);
+                        clear_mempolicy_for_fault();
+                    }
+                }
+                ctx.set_return(SyscallReturn::ok(base));
+            }
             Err(error) => ctx.set_return(errno_ret(publication_errno(error))),
         }
         return;
@@ -1014,10 +1051,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 };
                 // LOCK_EXEMPT is VM_SPECIAL: no mlock population, and a
                 // SHARED non-FILE_DEMAND VMA cannot grow by mremap (EFAULT).
+                // `VM_DONTDUMP`, and the provider's `VM_DONTCOPY`.
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
-                    perms: (perms | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT)
+                    perms: (perms
+                        | RegionPerms::SHARED
+                        | RegionPerms::LOCK_EXEMPT
+                        | vm_flag_perms(narf_filesystem::MmapVmFlags {
+                            dont_copy: pfn.dont_copy,
+                            dont_dump: true,
+                            ..narf_filesystem::MmapVmFlags::default()
+                        }))
                         .with_memory_type(memory_type),
                     phys,
                 };
@@ -1035,9 +1080,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     lifetime: mmap_lifetime.clone(),
                                     writeback_phys: None,
                                     futex_identity,
-                                    private_copy: false,
+                                    private: false,
                                     replace: destructive_fixed,
-                                    zero_from: None,
                                     provenance: provenance.clone(),
                                     // remap_pfn_range's flags, and the PFN
                                     // provider's `VM_DONTCOPY` (from `pfn`).
@@ -1125,6 +1169,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 crate::mapped_file::revoke_device_frames,
             );
             crate::mapped_file::install_device_refault_wait();
+            narf_memory::install_pfn_mkwrite_hook(crate::mapped_file::pfn_mkwrite);
             let backing = match ops.mmap_shared_backing(offset, len as usize, prot) {
                 Ok(backing) => Some(backing),
                 Err(narf_filesystem::FsError::Unsupported) => None,
@@ -1166,7 +1211,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         | RegionPerms::EXTERNAL_REFS
                         | RegionPerms::LOCK_EXEMPT
                         | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) }
-                        | shmem_flag(&**ops))
+                        | shmem_flag(&**ops)
+                        | vm_flag_perms(vm_flags))
                         .with_memory_type(memory_type),
                     phys,
                 };
@@ -1186,9 +1232,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     lifetime: mmap_lifetime.clone(),
                                     writeback_phys: None,
                                     futex_identity,
-                                    private_copy: false,
+                                    private: false,
                                     replace: destructive_fixed,
-                                    zero_from: None,
                                     provenance: provenance.clone(),
                                     vm_flags,
                                 },
@@ -1305,9 +1350,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     lifetime: None,
                                     writeback_phys: None,
                                     futex_identity,
-                                    private_copy: false,
+                                    private: false,
                                     replace: destructive_fixed,
-                                    zero_from: None,
                                     provenance: provenance.clone(),
                                     vm_flags: narf_filesystem::MmapVmFlags::default(),
                                 },
@@ -1388,7 +1432,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     };
 
     let shared_file_fallback = !anonymous && flags & MAP_SHARED != 0;
-    let private_file_fallback = !anonymous && map_type == MAP_PRIVATE;
     // Linux generic_file_mmap installs fault operations and obtains a
     // page-cache folio only on first access. NARF likewise leaves a cache
     // miss absent, but may install an already-resident canonical page here:
@@ -1398,12 +1441,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let may_defer_shared_file = shared_file_fallback
         && !explicit_lock
         && (flags & MAP_POPULATE == 0 || flags & MAP_NONBLOCK != 0);
-    let may_defer_private_file = private_file_fallback
-        && !explicit_lock
-        && (flags & MAP_POPULATE == 0 || flags & MAP_NONBLOCK != 0);
+    // `MAP_POPULATE` of a file: `populate_vma_page_range` after the VMA is
+    // published, through the same faults a touch would take.
+    let populate_file = !anonymous && flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0;
     let direct_shared_file = anonymous_shared_ops.is_some();
     let mut lazy_shared_file = direct_shared_file;
-    let mut lazy_private_file = false;
     let mut shared_file_ops = anonymous_shared_ops;
     let mut private_file_ops = None;
     let mut shared_publication = None;
@@ -1411,9 +1453,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let populate_anonymous = anonymous
         && flags & MAP_POPULATE != 0
         && flags & MAP_NONBLOCK == 0
-        && (perms.contains(RegionPerms::READ)
-            || perms.contains(RegionPerms::WRITE)
-            || perms.contains(RegionPerms::EXEC));
+        && narf_memory::PageAccess::Populate.permitted(perms);
     let mut population_frames = alloc::vec::Vec::new();
     let mut phys_list: alloc::vec::Vec<narf_memory::PhysAddr> = if anonymous {
         if direct_shared_file || map_type == MAP_PRIVATE && !populate_anonymous {
@@ -1510,35 +1550,25 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     }
                 }
             }
-        } else if may_defer_private_file {
-            lazy_private_file = true;
+        } else {
+            // A private mapping of a file is published without pages,
+            // however it was asked for: each first touch maps the file's own
+            // page, read-only, and the first store copies it
+            // (`do_read_fault` / `do_cow_fault`). `MAP_POPULATE` and
+            // `MAP_LOCKED` fault the pages in once the VMA is published, as
+            // Linux populates any VMA.
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+            // The file's pages it maps answer for their dirty state from the
+            // cache (`smaps`).
+            crate::mapped_file::track_shared_writes();
             // Truncate hook: paired with the fault hooks (see the
             // deferred-shared branch for why).
             narf_filesystem::install_mmap_truncate_hook(
                 crate::mapped_file::truncate_file_mappings,
             );
-            // As with Linux's file-backed VMA, mmap publishes no resident pages.
-            // Each first touch reads exactly that file page into a private frame.
             alloc::vec::Vec::new()
-        } else {
-            // `MAP_POPULATE` / `MAP_LOCKED`: the private copies are read now,
-            // but the VMA is still the file's (`vm_file`). It gets the owner
-            // row a lazy private mapping gets — provenance, mount reference,
-            // truncate revocation — over frames already resident, the state
-            // a lazy one reaches once every page has been touched.
-            private_file_ops = Some(Arc::clone(&ops));
-            narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
-            narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-            match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
-                Ok(frames) => frames,
-                Err(()) => {
-                    ctx.set_return(errno_ret(ENOMEM));
-                    return;
-                }
-            }
         }
     };
     if populate_anonymous {
@@ -1629,9 +1659,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         lifetime: None,
                         writeback_phys,
                         futex_identity,
-                        private_copy: false,
+                        private: false,
                         replace: destructive_fixed,
-                        zero_from: None,
                         provenance: provenance.clone(),
                         vm_flags: narf_filesystem::MmapVmFlags::default(),
                     },
@@ -1664,7 +1693,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                 .is_some_and(|perms| {
                                     perms.contains(RegionPerms::LOCKED)
                                         && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                        && perms.prot_only().0 != 0
+                                        && narf_memory::PageAccess::Populate.permitted(perms)
                                 });
                             // The complete sparse tail is intentionally absent.
                             // First access publishes a cache-owned page through
@@ -1698,9 +1727,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         lifetime: None,
                         writeback_phys: None,
                         futex_identity: None,
-                        private_copy: true,
+                        private: true,
                         replace: destructive_fixed,
-                        zero_from: None,
                         provenance: provenance.clone(),
                         vm_flags: narf_filesystem::MmapVmFlags::default(),
                     },
@@ -1726,27 +1754,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         }
                     },
                     |receipt| {
-                        if !lazy_private_file {
-                            // The eagerly read copies are the region's
-                            // frames: map them now, as an unowned
-                            // mapping would.
-                            // SAFETY: the root and VMA transaction remain live.
-                            return match unsafe { as_ref.materialize_mapping_locked(receipt) } {
-                                Ok(()) => Ok(()),
-                                Err(error) => {
-                                    // SAFETY: the VMA transaction remains held
-                                    // and the receipt names a private mapping.
-                                    let _ = unsafe { as_ref.rollback_mapping_locked(receipt) };
-                                    Err(error)
-                                }
-                            };
-                        }
                         eager_file_population = as_ref
                             .perms_covering(receipt.base(), receipt.len())
                             .is_some_and(|perms| {
-                                perms.contains(RegionPerms::LOCKED)
-                                    && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                    && perms.prot_only().0 != 0
+                                narf_memory::PageAccess::Populate.permitted(perms)
+                                    && (populate_file
+                                        || perms.contains(RegionPerms::LOCKED)
+                                            && !perms.contains(RegionPerms::LOCK_ONFAULT))
                             });
                         Ok(())
                     },
@@ -1881,7 +1895,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             // SAFETY: the successful mapping owns a live user root. Population
             // is best-effort, as Linux specifies for MAP_LOCKED/MCL_FUTURE;
             // a racing unmap or file fault refusal simply leaves the page lazy.
-            unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) }
+            unsafe {
+                as_ref.demand_alloc_range(
+                    VirtAddr::new(base),
+                    len >> 12,
+                    narf_memory::PageAccess::Populate,
+                )
+            }
         });
     }
     if let Some(publication) = shared_publication.take() {
@@ -3124,7 +3144,11 @@ mod tests {
         smoke_mmap_shared_anon_faults_sparse_shmem_lazily
     );
 
-    fn smoke_mmap_private_file_faults_owned_pages_lazily() -> TestResult {
+    /// A private mapping of a file maps the file's page on the first load
+    /// (`do_read_fault`), the same page another private mapping of it maps,
+    /// and gets a copy of its own on the first store (`do_cow_fault`), which
+    /// leaves the file's page and the file as they were.
+    fn smoke_mmap_private_file_maps_the_file_page_lazily() -> TestResult {
         // SAFETY: kernel tests run after paging/frame initialization and this
         // root remains owned by the test until both VMAs are removed.
         let aspace = match unsafe { AddressSpace::new_for_user() } {
@@ -3193,13 +3217,24 @@ mod tests {
             }
             _ => return TestResult::Fail("private file fault did not publish backing"),
         };
-        // SAFETY: `first` is the mapping's live, kernel-direct-mapped frame.
+        // SAFETY: `first` is the file's page the mapping maps, held by it.
         if unsafe { core::slice::from_raw_parts(first.kernel_ptr::<u8>(), 8) } != b"PRIVATE!" {
             return TestResult::Fail("private file fault loaded incorrect bytes");
         }
-        // SAFETY: this mapping owns the private writable frame.
-        unsafe { first.kernel_mut_ptr::<u8>().write_volatile(b'X') };
-        if file.bytes.lock()[0] != b'P' {
+        // SAFETY: `base` is this test's mapping in a live user address space.
+        if !unsafe { aspace.write_user_bytes(base, b"X", false) } {
+            return TestResult::Fail("a store into the MAP_PRIVATE mapping failed");
+        }
+        let copy = aspace
+            .lookup(VirtAddr::new(base))
+            .and_then(|region| region.phys.first().copied());
+        if copy.is_none_or(|copy| copy == first) {
+            return TestResult::Fail("a MAP_PRIVATE store did not copy the file's page");
+        }
+        // SAFETY: as above; the file's page stays alive with its cache.
+        if unsafe { core::slice::from_raw_parts(first.kernel_ptr::<u8>(), 8) } != b"PRIVATE!"
+            || file.bytes.lock()[0] != b'P'
+        {
             return TestResult::Fail("MAP_PRIVATE write modified the backing file");
         }
 
@@ -3216,13 +3251,11 @@ mod tests {
             }
             _ => return TestResult::Fail("second private file fault has no backing"),
         };
-        // Separate MAP_PRIVATE mappings must neither alias writes nor source
-        // their initial bytes from another mapping's already-modified frame.
-        // SAFETY: `second` is the second mapping's live, kernel-direct-mapped
-        // frame and remains owned by `aspace` for this comparison.
+        // The second mapping maps the file's page, not the first one's copy.
+        // SAFETY: `second` is the file's page, held by the second mapping.
         let second_bytes = unsafe { core::slice::from_raw_parts(second.kernel_ptr::<u8>(), 8) };
-        if second == first || second_bytes != b"PRIVATE!" {
-            return TestResult::Fail("MAP_PRIVATE mappings did not remain isolated");
+        if second != first || second_bytes != b"PRIVATE!" {
+            return TestResult::Fail("MAP_PRIVATE mappings did not share the file's page");
         }
         // A page wholly beyond EOF follows Linux's SIGBUS path, represented by
         // the memory layer's typed fault refusal.
@@ -3241,7 +3274,7 @@ mod tests {
     }
     kernel_test_in!(
         "userspace",
-        smoke_mmap_private_file_faults_owned_pages_lazily
+        smoke_mmap_private_file_maps_the_file_page_lazily
     );
 
     // `MAP_SHARED` promises that modifications become file data once the

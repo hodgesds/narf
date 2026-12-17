@@ -90,6 +90,75 @@ fn smoke_abi_mem_brk_shrink_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem_brk_shrink_neg);
 
+/// A `brk` shrink unmaps `[PAGE_ALIGN(brk), PAGE_ALIGN(mm->brk))` as `munmap`
+/// does (`do_vmi_align_munmap`): a file mapping placed in the heap with
+/// `MAP_FIXED` loses the part the shrink covers, and its owner row with it,
+/// while a sealed mapping there fails the shrink (`vms_gather_munmap_vmas`)
+/// and the break stays where it was.
+fn smoke_abi_mem_brk_shrink_unmaps_file_mappings() -> TestResult {
+    const PAGE: u64 = 4096;
+    const MAP_SHARED_FIXED: u64 = 0x01 | 0x10;
+    with_setup(|| {
+        with_mem_test_as(|as_ref| {
+            let brk = |to: u64| call(Syscall::Brk.raw(), a0(to)).map(|value| value as u64);
+            let base = brk(0).ok_or("brk(0) failed")?;
+            let top = base + 8 * PAGE;
+            if brk(top) != Some(top) {
+                return Err("brk growth failed");
+            }
+            let fd = match call(
+                Syscall::MemfdCreate.raw(),
+                a1(c"abi-brk".as_ptr() as u64, 0),
+            ) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("memfd_create failed"),
+            };
+            let result = (|| {
+                if call(Syscall::Ftruncate.raw(), a1(fd, 3 * PAGE)) != Some(0) {
+                    return Err("ftruncate of the memfd failed");
+                }
+                let at = base + 5 * PAGE;
+                let args = SyscallArgs {
+                    arg0: at,
+                    arg1: 3 * PAGE,
+                    arg2: 3,
+                    arg3: MAP_SHARED_FIXED,
+                    arg4: fd,
+                    arg5: 0,
+                };
+                if call(Syscall::Mmap.raw(), args) != Some(at as i64) {
+                    return Err("MAP_FIXED of the memfd in the heap failed");
+                }
+                let id = as_ref.identity();
+                if brk(base + 6 * PAGE) != Some(base + 6 * PAGE) {
+                    return Err("a brk shrink over a file mapping failed");
+                }
+                if crate::mapped_file::shared_file_at(id, at).is_none() {
+                    return Err("the part of the file mapping below the break went");
+                }
+                if crate::mapped_file::shared_file_at(id, at + PAGE).is_some()
+                    || crate::mapped_file::shared_file_at(id, at + 2 * PAGE).is_some()
+                {
+                    return Err("the brk shrink left the file mapping's owner row behind");
+                }
+                if call(Syscall::Mseal.raw(), a2(at, PAGE, 0)) != Some(0) {
+                    return Err("mseal of the file mapping failed");
+                }
+                if brk(base + 4 * PAGE) != Some(base + 6 * PAGE) {
+                    return Err("a brk shrink over a sealed mapping moved the break");
+                }
+                if crate::mapped_file::shared_file_at(id, at).is_none() {
+                    return Err("a refused brk shrink unmapped a sealed mapping");
+                }
+                Ok(())
+            })();
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            result
+        })
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mem_brk_shrink_unmaps_file_mappings);
+
 // ── MemfdCreate (319) ────────────────────────────────────────────────
 // NARF shape: (name_ptr, name_len, flags). Returns a fresh fd (>=0) on
 // success, ok(-1) sentinel only if the fd table is exhausted.
@@ -546,6 +615,32 @@ fn smoke_abi_mem_move_pages_zero_count_pos() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem_move_pages_zero_count_pos);
+
+/// `MPOL_MF_MOVE_ALL` is for `CAP_SYS_NICE` (`kernel_move_pages`), and that is
+/// looked at before the arguments.
+fn smoke_abi_mem_move_pages_move_all_needs_cap_sys_nice() -> TestResult {
+    const CAP_SYS_NICE: u64 = 1 << 23;
+    with_setup(|| {
+        let args = SyscallArgs {
+            arg5: 1 << 2,
+            ..Default::default()
+        };
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_caps(task, !CAP_SYS_NICE, !CAP_SYS_NICE);
+        if call(Syscall::MovePages.raw(), args) != Some(EPERM) {
+            return Err("move_pages(MPOL_MF_MOVE_ALL) without CAP_SYS_NICE should be -EPERM");
+        }
+        crate::handlers::__test_set_caps(task, CAP_SYS_NICE, CAP_SYS_NICE);
+        if call(Syscall::MovePages.raw(), args) != Some(0) {
+            return Err("move_pages(MPOL_MF_MOVE_ALL) with CAP_SYS_NICE was refused");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem_move_pages_move_all_needs_cap_sys_nice
+);
 
 fn smoke_abi_mem_move_pages_bad_count_neg() -> TestResult {
     with_setup(|| {
@@ -1006,7 +1101,8 @@ fn smoke_abi_mem_mbind_ranges_inherited_by_forked_child() -> TestResult {
         }
 
         crate::handlers::drop_address_space_mbind_ranges(CHILD_SCOPE);
-        crate::handlers::fork_address_space_mbind_ranges(parent_scope, CHILD_SCOPE);
+        // The child got every VMA: no range stays behind.
+        crate::handlers::fork_address_space_mbind_ranges(parent_scope, CHILD_SCOPE, &[]);
         let child_ranges = crate::handlers::__test_mbind_range_count(CHILD_SCOPE);
         crate::handlers::drop_address_space_mbind_ranges(CHILD_SCOPE);
         if child_ranges != parent_ranges {
@@ -1071,6 +1167,7 @@ fn smoke_abi_mem_mbind_move_all_requires_privilege_neg() -> TestResult {
             arg5: 1 << 2,
             ..Default::default()
         };
+        crate::handlers::__test_set_caps(crate::handlers::current_task_id(), 0, 0);
         match call(Syscall::Mbind.raw(), args) {
             Some(v) if v == EPERM => Ok(()),
             Some(_) => Err("mbind(MPOL_MF_MOVE_ALL) should require privilege"),

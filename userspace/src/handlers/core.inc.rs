@@ -9866,21 +9866,28 @@ pub(crate) fn shares_mm(a: u64, b: u64) -> bool {
 
 /// The `pid` → mm step of migrate_pages(2) / move_pages(2): `pid ?
 /// find_task_by_vpid(pid) : current` (-ESRCH), then
-/// `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` (-EPERM). A thread of the
-/// caller's own process (a non-leader's tid included) names the caller's mm.
-///
-/// LINUX-GAP: NARF cannot operate on a foreign mm here, so any task whose mm
-/// the caller does not share is refused with -EPERM even when Linux's
-/// credential check would let a privileged caller through.
-pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(), i64> {
+/// `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` (-EPERM), then
+/// `get_task_mm` (-EINVAL for a task without one). A thread of the caller's
+/// own process (a non-leader's tid included) names the caller's mm. Returns
+/// the task, whose cpuset the nodes are checked against, and its mm.
+pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(u64, Arc<AddressSpace>), i64> {
     if pid == 0 {
-        return Ok(());
+        return current_address_space()
+            .map(|mm| (caller, mm))
+            .ok_or(EINVAL);
     }
     let target = find_task_by_vpid(caller, pid).ok_or(ESRCH)?;
-    if !ptrace_may_access(caller, target) || !shares_mm(caller, target) {
+    if !ptrace_may_access(caller, target) {
         return Err(EPERM);
     }
-    Ok(())
+    if shares_mm(caller, target) {
+        if let Some(mm) = current_address_space() {
+            return Ok((target, mm));
+        }
+    }
+    address_space_of_task(target)
+        .map(|mm| (target, mm))
+        .ok_or(EINVAL)
 }
 
 // ── NUMA memory policy: set_mempolicy / get_mempolicy / mbind ─────────
@@ -9926,6 +9933,58 @@ pub(crate) fn numa_node_for_cpu(cpu: u32) -> u32 {
 fn numa_node_for_phys(phys: u64) -> u32 {
     // SAFETY: narf-frame provides the `#[no_mangle]` definition.
     unsafe { narf_phys_to_node(phys) }
+}
+
+/// Move the page of shared memory at `va` to node `target`, for every mapping of
+/// it. One that others map as well needs `move_all`. move_pages(2) and
+/// mbind(MPOL_MF_MOVE) use it.
+pub(crate) fn migrate_registry_shared_page(
+    current: &Arc<AddressSpace>,
+    va: u64,
+    target: usize,
+    move_all: bool,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    use narf_memory::AddressSpaceError;
+    fn aliases(phys: u64) -> usize {
+        shmem_vtable().map_or(0, |vtable| (vtable.frame_refs)(phys))
+    }
+
+    let vtable = shmem_vtable().ok_or(AddressSpaceError::SharedMapping)?;
+    let old = mapped_phys(current, va).ok_or(AddressSpaceError::Unmapped)?;
+    if !(vtable.owns_frame)(old) {
+        // Device/DMA frames require their owner's quiesce/remap protocol.
+        return Err(AddressSpaceError::SharedMapping);
+    }
+    if numa_node_for_phys(old) as usize == target {
+        return Ok(());
+    }
+    if !move_all && aliases(old) > 1 {
+        return Err(AddressSpaceError::CowShared);
+    }
+    let frame = narf_memory::alloc_frame_on_strict(target)
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+    let mut spaces = all_address_spaces();
+    if !spaces.iter().any(|space| Arc::ptr_eq(space, current)) {
+        spaces.push(current.clone());
+    }
+    let old = narf_memory::PhysAddr::new(old);
+    // SAFETY: `frame` is new, the `Arc`s hold live roots, and the registry's
+    // functions take its own locks only. It counts a mapping until that is
+    // gone from its region table.
+    let moved = unsafe {
+        narf_memory::address_space::migrate_shared_frame(
+            &spaces,
+            old,
+            frame.start_address(),
+            aliases,
+            vtable.replace_frame,
+        )
+    };
+    narf_memory::free_frame(match moved {
+        Ok(()) => narf_memory::PhysFrame::new(old),
+        Err(_) => frame,
+    });
+    moved
 }
 
 fn mapped_phys(as_ref: &AddressSpace, va: u64) -> Option<u64> {
@@ -10147,7 +10206,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     if misplaced {
         // SAFETY: the sampled page belongs to the active address space and
         // remains resident/owned while its leaf is temporarily absent.
-        let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        let _ = unsafe { as_ref.migrate_page_to_node(page, local, true) };
     }
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let scope = as_ref.identity();
@@ -10185,7 +10244,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     // migrate_page_to_node's already-local fast path intentionally does not
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
-    unsafe { as_ref.remap_page(page) }.is_ok()
+    unsafe { as_ref.remap_page(page, narf_memory::PageAccess::Read) }.is_ok()
 }
 
 /// `mm->numa_scan_seq`.
@@ -10401,12 +10460,19 @@ fn mbind_scope() -> u64 {
 /// `CLONE_VM` does not come through here: it shares the parent's address
 /// space outright (`kernel/fork.c:1579`), so it shares the ranges already,
 /// which is exactly why they are keyed by address space rather than task.
-pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
+///
+/// Memory's fork hook calls this while the parent's VMA transaction, which
+/// `mbind` changes the ranges under, is held. `dont_copy` are the
+/// `[base, end)` of the VMAs the child did not get (`VM_DONTCOPY`): `dup_mmap`
+/// skips them before `vma_dup_policy`, so their policies stay behind.
+pub(crate) fn fork_address_space_mbind_ranges(
+    parent_id: u64,
+    child_id: u64,
+    dont_copy: &[(u64, u64)],
+) {
     if parent_id == child_id || !custom_mempolicy_possible() {
         return;
     }
-    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
-    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
     let mut table = MBIND_TABLE.lock();
     let Some(map) = table.as_mut() else {
         return;
@@ -10414,8 +10480,8 @@ pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
     let Some(mut inherited) = map.get(&parent_id).cloned() else {
         return;
     };
-    for (base, len) in dont_copy {
-        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
+    for &(start, end) in dont_copy {
+        mbind_remove_range(&mut inherited, start, end);
     }
     map.insert(child_id, inherited);
 }
@@ -10802,6 +10868,26 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
         }
     };
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
+}
+
+/// memory's VMA merge hook: two VMAs merge only if `mpol_equal` finds their
+/// range policies equal (`is_mergeable_vma`), so a new mapping next to a
+/// bound VMA stays a VMA of its own. Takes only `MBIND_TABLE`, a leaf. Two
+/// policies are compared over every node, not the caller's cpuset, which a
+/// region lock holder cannot ask for.
+fn mbind_vma_mergeable(address_space_id: u64, boundary: u64) -> bool {
+    if !custom_mempolicy_possible() {
+        return true;
+    }
+    let table = MBIND_TABLE.lock();
+    let Some(ranges) = table.as_ref().and_then(|m| m.get(&address_space_id)) else {
+        return true;
+    };
+    mpol_equal(
+        mbind_policy_at(ranges, boundary.saturating_sub(1)),
+        mbind_policy_at(ranges, boundary),
+        u64::MAX,
+    )
 }
 
 /// The range policy at `at` in `ranges`.
@@ -11814,7 +11900,11 @@ pub struct ShmemSyscallVtable {
         fn(handle: u64, user_ns: u64, uid: u32, limit: u64, bypass: bool) -> Result<(), ShmemLockError>,
     /// Unlock a whole handle and release its stored user charge.
     pub unlock: fn(handle: u64) -> bool,
-    /// Atomically replace one registry backing entry after all aliases moved.
+    /// Mapping references of this registry's frame, a creator's included; 0 for
+    /// a frame that it does not own.
+    pub frame_refs: fn(phys: u64) -> usize,
+    /// Put `new_phys` in the place of `old_phys`, references included. False if
+    /// this registry does not own `old_phys`.
     pub replace_frame: fn(old_phys: u64, new_phys: u64) -> bool,
     /// Retain one mapping reference, returning false when this registry does
     /// not own the frame.
@@ -12643,11 +12733,12 @@ const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 /// private-futex namespace. Stashing both address-space identities at
 /// registration time lets the exit observer write the word and wake the exact
 /// `FUTEX_PRIVATE` queue after the scheduler has reaped the task's slot.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct ClearChildTidEntry {
     uaddr: u64,
-    #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-    as_root: narf_memory::PhysAddr,
+    /// The address space the task registered the word in. Weak: the word is
+    /// written only while the memory still exists.
+    space: alloc::sync::Weak<AddressSpace>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     futex_namespace: u64,
     /// The key `mm_release`'s `do_futex(tidptr, FUTEX_WAKE, 1, ...)` — a
@@ -12684,22 +12775,22 @@ pub fn clear_child_tid_init() {
 }
 
 fn set_clear_child_tid(task_id_raw: u64, uaddr: u64) {
-    let (as_root, futex_namespace, shared_key) = current_address_space()
+    let (space, futex_namespace, shared_key) = current_address_space()
         .map(|space| {
             (
-                space.root,
+                Arc::downgrade(&space),
                 futex_namespace_for_address_space(&space),
                 clear_child_tid_shared_key(&space, uaddr),
             )
         })
-        .unwrap_or((narf_memory::PhysAddr::new(0), 0, futex_key(0, uaddr)));
-    set_clear_child_tid_with_as(task_id_raw, uaddr, as_root, futex_namespace, shared_key);
+        .unwrap_or((alloc::sync::Weak::new(), 0, futex_key(0, uaddr)));
+    set_clear_child_tid_with_as(task_id_raw, uaddr, space, futex_namespace, shared_key);
 }
 
 fn set_clear_child_tid_with_as(
     task_id_raw: u64,
     uaddr: u64,
-    as_root: narf_memory::PhysAddr,
+    space: alloc::sync::Weak<AddressSpace>,
     futex_namespace: u64,
     shared_key: FutexKey,
 ) {
@@ -12715,7 +12806,7 @@ fn set_clear_child_tid_with_as(
                 task_id_raw,
                 ClearChildTidEntry {
                     uaddr,
-                    as_root,
+                    space,
                     futex_namespace,
                     shared_key,
                 },
@@ -12752,10 +12843,26 @@ pub fn __test_set_clear_child_tid_scoped(task_id_raw: u64, uaddr: u64, futex_nam
     set_clear_child_tid_with_as(
         task_id_raw,
         uaddr,
-        narf_memory::PhysAddr::new(0),
+        alloc::sync::Weak::new(),
         futex_namespace,
         futex_key(futex_namespace | FUTEX_NS_MMSHARED, uaddr),
     );
+}
+
+/// Test-only: register `uaddr` as `task_id_raw`'s clear_child_tid word in
+/// `space`, as `set_tid_address` would, then run its exit: the word is
+/// cleared and its waiters woken.
+#[doc(hidden)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn __test_clear_child_tid_in(task_id_raw: u64, uaddr: u64, space: &Arc<AddressSpace>) {
+    set_clear_child_tid_with_as(
+        task_id_raw,
+        uaddr,
+        Arc::downgrade(space),
+        futex_namespace_for_address_space(space),
+        clear_child_tid_shared_key(space, uaddr),
+    );
+    fire_clear_child_tid_on_exit(task_id_raw, task_id_raw);
 }
 
 /// Test-only: the namespace a SHARED futex op on a PRIVATE mapping of the mm
@@ -12790,12 +12897,11 @@ pub fn __test_reset_clear_child_tid() {
 /// Called inside the polling future's exit fan-out, AFTER the user
 /// state's longjmp has popped us back to kernel context but BEFORE
 /// the AS Arc is dropped — for CLONE_THREAD children, the AS Arc is
-/// shared with the parent so it stays mapped. The writes use the
-/// kernel-side identity map via `paging::translate` to avoid
-/// requiring an `activate()` (the user task's AS was active at longjmp and the
-/// trap-exit path restored the kernel address-space context before reaching us;
-/// we don't want to switch user roots again
-/// just for one qword write).
+/// shared with the parent so it stays mapped. The write goes through
+/// `AddressSpace::with_user_page_for_write` to avoid requiring an
+/// `activate()` (the user task's AS was active at longjmp and the trap-exit
+/// path restored the kernel address-space context before reaching us; we
+/// don't want to switch user roots again just for one word write).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     // The clear_child_tid table is keyed by TaskId (= tid_raw),
@@ -12815,41 +12921,26 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     // it (a lost-wake-shaped join stall). This mirrors a mutex unlock (write
     // the word, THEN wake) — the reverse of the previous order here.
     //
-    // Write zero into *uaddr via the page tables of the AS the task ran in
-    // (its PML4 phys was stashed at clone time, so this works even after the
-    // scheduler reaps the slot). Best-effort: if the AS was already torn down
-    // (or the word crosses a page / doesn't resolve), skip the write but still
-    // fire the wake below — the counter bump covers any waiter on this uaddr.
-    let root = entry.as_root;
-    if root.as_u64() != 0 {
-        let page = uaddr & !0xFFFu64;
-        let off = uaddr & 0xFFFu64;
-        // A 4-byte futex word crossing a page boundary is structurally invalid
-        // (futex words must be naturally aligned) — skip the write only.
-        if off + 4 <= 4096 {
-            // SAFETY: `root` is the exited task's recorded page-table root
-            // (non-zero, checked above); `translate` walks it read-only to
-            // resolve the page-aligned user `page` to its current phys frame.
-            // SAFETY: Valid memory or trusted environment
-            #[cfg(target_arch = "x86_64")]
-            let translated = unsafe {
-                narf_memory::x86_64::paging::translate(root, narf_memory::VirtAddr::new(page))
+    // `put_user(0, tidptr)` into the address space the task registered the
+    // word in, if it still exists. The
+    // store goes through `with_user_page_for_write` (`get_user_pages` with
+    // `FOLL_WRITE`): a page that was only read maps the zero page, and one
+    // shared since fork maps a frame the other process sees, and neither may
+    // take the store. Best-effort: if the AS was already torn down, the word
+    // crosses a page or the page cannot be written (`-EFAULT`, which
+    // `mm_release` ignores), skip the write but still fire the wake below —
+    // the counter bump covers any waiter on this uaddr.
+    // A 4-byte futex word crossing a page boundary is structurally invalid
+    // (futex words must be naturally aligned) — skip the write only.
+    if (uaddr & 0xFFF) + 4 <= 4096 {
+        if let Some(space) = entry.space.upgrade() {
+            // SAFETY: `space` is the live address space the task ran in, held
+            // by its Arc; the store resolves its page as a write fault would.
+            let _ = unsafe {
+                space.with_user_page_for_write(uaddr, false, |word| {
+                    word[..4].copy_from_slice(&0u32.to_ne_bytes());
+                })
             };
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: same live recorded root and read-only translation walk as
-            // the x86_64 branch above.
-            let translated = unsafe {
-                narf_memory::aarch64::paging::translate(root, narf_memory::VirtAddr::new(page))
-            };
-            if let Some(phys) = translated {
-                // SAFETY: the AS Arc keeps the backing frame alive. Use the
-                // kernel direct-map accessor so this remains valid through
-                // TTBR0 changes on aarch64 and for high RAM on x86_64.
-                // SAFETY: Valid memory or trusted environment
-                unsafe {
-                    *narf_memory::PhysAddr::new(phys.as_u64() + off).kernel_mut_ptr::<u32>() = 0;
-                }
-            }
         }
     }
 
@@ -13424,11 +13515,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
         };
-        // dup_mmap leaves VM_DONTCOPY VMAs out of the child.
-        if crate::mapped_file::finish_fork_address_space(&dup).is_err() {
-            ctx.set_return(errno_ret(ENOMEM));
-            return;
-        }
+        // dup_mmap leaves VM_DONTCOPY VMAs out of the child: `clone_for_fork`
+        // did not copy them.
         // Leave ordinary child leaves uninstalled, matching `sys_fork`'s lazy
         // COW path. The first child access demand-faults the already-retained
         // `Region::phys` frame as read-only and a later write splits it. This is
@@ -13769,15 +13857,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_VFORK != 0 {
         vfork_wait_register(child_visible_pid, parent_pid);
     }
-    // Publish the remaining per-mm compatibility state before the child
-    // becomes runnable. File/device VMA owners were already cloned atomically
-    // by memory's fork hook while the parent VMA transaction was held.
-    if !share_vm {
-        // A child with its OWN mm carries copies of the parent's mbind range
-        // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
-        // the address space, and therefore the ranges, already.
-        fork_address_space_mbind_ranges(parent_as.identity(), child_as.identity());
-    }
+    // File/device VMA owners, and the mbind range policies of a child with
+    // its OWN mm (`dup_mmap` -> `vma_dup_policy`), were already cloned
+    // atomically by memory's fork hook while the parent VMA transaction was
+    // held. A CLONE_VM child shares the address space, and so the ranges.
 
     // CLONE_PIDFD: mint the shared exit-state BEFORE the child is spawned.
     // `pidfd::notify_exit` only flips entries that already exist in the
@@ -13835,7 +13918,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // Snapshot the AS root phys before the Arc is moved into the
     // scheduler — needed by the exit-observer to write the
     // clear_child_tid futex word after the slot is reaped.
-    let child_as_root = child_as.root;
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
     let child_ctid_shared_key = clear_child_tid_shared_key(&child_as, ca.child_tid);
     // A new thread joins the group — bump `signal->live` BEFORE the
@@ -14147,15 +14229,14 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
 
 
     // CLONE_CHILD_CLEARTID: stash for the exit-observer to consume.
-    // Pass the child's AS root phys so the observer can write the
+    // Pass the child's AS by a weak reference so the observer can write the
     // futex word even after the scheduler reaps the slot — by then
-    // `address_space_of` returns None, but the Arc we hold in
-    // `child_as` keeps the page tables alive.
+    // `address_space_of` returns None — as long as the memory lives.
     if (flags & CLONE_CHILD_CLEARTID) != 0 && ca.child_tid != 0 {
         set_clear_child_tid_with_as(
             child_tid.raw(),
             ca.child_tid,
-            child_as_root,
+            Arc::downgrade(&child_as),
             child_futex_namespace,
             child_ctid_shared_key,
         );
@@ -21566,11 +21647,10 @@ fn shm_fork_process(
         return;
     }
 
-    let inherited = {
+    let parent_attachments: alloc::vec::Vec<_> = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let inherited: alloc::vec::Vec<_> = map
-            .as_slice(parent_key)
+        map.as_slice(parent_key)
             .iter()
             .flat_map(|((_, base), entries)| {
                 entries
@@ -21579,7 +21659,22 @@ fn shm_fork_process(
                     .map(|entry| (*base, entry))
                     .collect::<alloc::vec::Vec<_>>()
             })
-            .collect();
+            .collect()
+    };
+    // `dup_mmap` opens (`shm_open`) only the VMAs the child got, so none that
+    // `VM_DONTCOPY` kept out: the child's attachment is the part of the
+    // parent's it maps, and one it maps nothing of is no attachment. The
+    // mapping transaction held above keeps the parent's attachments as read.
+    let inherited: alloc::vec::Vec<_> = parent_attachments
+        .into_iter()
+        .filter_map(|(base, mut entry)| {
+            entry.fragments = shm_fragments_mapped(child_as, &entry.fragments);
+            (!entry.fragments.is_empty()).then_some((base, entry))
+        })
+        .collect();
+    {
+        let mut attachments = SHM_ATTACHMENTS.lock();
+        let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
         for (base, entry) in &inherited {
             if map
                 .try_push((child_key, *base), entry.clone())
@@ -21588,8 +21683,7 @@ fn shm_fork_process(
                 panic!("could not reserve inherited SysV attachment registry entry");
             }
         }
-        inherited
-    };
+    }
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
     for (_, attachment) in inherited {
@@ -21597,6 +21691,21 @@ fn shm_fork_process(
             seg.nattch = seg.nattch.saturating_add(1);
         }
     }
+}
+
+/// The parts of `fragments`, `(base, len)` in address order, that `space`
+/// maps.
+fn shm_fragments_mapped(space: &AddressSpace, fragments: &[(u64, u64)]) -> alloc::vec::Vec<(u64, u64)> {
+    let mut mapped = alloc::vec::Vec::new();
+    for &(base, len) in fragments {
+        let end = base.saturating_add(len);
+        let mut cursor = base;
+        while let Some((start, stop)) = space.next_mapped_span(cursor, end) {
+            mapped.push((start, stop - start));
+            cursor = stop;
+        }
+    }
+    mapped
 }
 
 /// Process-exit half of Linux `exit_shm`: only the final process sharing an

@@ -5,73 +5,21 @@
 #[allow(unused_imports)]
 use super::*;
 
-fn migrate_registry_shared_page(
-    current: &Arc<AddressSpace>,
-    va: u64,
-    target: usize,
-) -> Result<(), narf_memory::AddressSpaceError> {
-    let vtable = shmem_vtable().ok_or(narf_memory::AddressSpaceError::SharedMapping)?;
-
-    narf_memory::with_shared_mapping_transaction(|| {
-        let old_phys = mapped_phys(current, va).ok_or(narf_memory::AddressSpaceError::Unmapped)?;
-        if !(vtable.owns_frame)(old_phys) {
-            // Device/DMA frames require their owner's quiesce/remap protocol.
-            return Err(narf_memory::AddressSpaceError::SharedMapping);
-        }
-        if (vtable.frame_locked)(old_phys) {
-            return Err(narf_memory::AddressSpaceError::LockFailed);
-        }
-        let old = narf_memory::PhysAddr::new(old_phys);
-        if numa_node_for_phys(old_phys) as usize == target {
-            return Ok(());
-        }
-        let new_frame = narf_memory::alloc_frame_on_strict(target)
-            .map_err(|_| narf_memory::AddressSpaceError::OutOfRange)?;
-        let new = new_frame.start_address();
-        // SAFETY: owner validation and copy are serialized with replacement;
-        // new is a distinct owned frame.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                old.kernel_ptr::<u8>(),
-                new.kernel_mut_ptr::<u8>(),
-                narf_memory::PAGE_SIZE as usize,
-            );
-        }
-        let mut spaces = all_address_spaces();
-        if !spaces
-            .iter()
-            .any(|candidate| Arc::ptr_eq(candidate, current))
-        {
-            spaces.push(current.clone());
-        }
-        let mut changed: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
-        for address_space in spaces {
-            // SAFETY: the transaction lock excludes new shared aliases and
-            // both frames remain live until owner commit.
-            match unsafe { address_space.replace_shared_frame(old, new) } {
-                Ok(0) => {}
-                Ok(_) => changed.push(address_space),
-                Err(error) => {
-                    for prior in changed.iter().rev() {
-                        // SAFETY: exact inverse while both frames remain live.
-                        let _ = unsafe { prior.replace_shared_frame(new, old) };
-                    }
-                    narf_memory::free_frame(new_frame);
-                    return Err(error);
-                }
-            }
-        }
-        if !(vtable.replace_frame)(old_phys, new.raw()) {
-            for prior in changed.iter().rev() {
-                // SAFETY: registry rejected commit; restore every alias.
-                let _ = unsafe { prior.replace_shared_frame(new, old) };
-            }
-            narf_memory::free_frame(new_frame);
-            return Err(narf_memory::AddressSpaceError::SharedMapping);
-        }
-        narf_memory::free_frame(narf_memory::PhysFrame::new(old));
-        Ok(())
-    })
+/// What `move_pages` reports for a page that `error` kept from moving.
+fn move_status(error: narf_memory::AddressSpaceError) -> i32 {
+    use narf_memory::AddressSpaceError;
+    let errno = match error {
+        AddressSpaceError::Unmapped => ENOENT,
+        // `folio_maybe_mapped_shared` without `MPOL_MF_MOVE_ALL`, and backing
+        // that only its owner can move.
+        AddressSpaceError::CowShared | AddressSpaceError::SharedMapping => EACCES,
+        AddressSpaceError::InvalidNode => EINVAL,
+        AddressSpaceError::Pinned => EBUSY,
+        // `__add_folio_for_migration`: `is_zero_folio` is -EFAULT.
+        AddressSpaceError::ZeroPage => EFAULT,
+        _ => ENOMEM,
+    };
+    -errno as i32
 }
 
 /// `move_pages(pid, count, pages, nodes, status, flags)` — query or move
@@ -102,6 +50,10 @@ fn migrate_registry_shared_page(
 /// so a stale pid beats a null `pages` pointer. Checking the pointers first
 /// answered EFAULT for a request Linux answers ESRCH.
 ///
+/// The pages are the target's: another process's address space when `pid`
+/// names one the caller may ptrace, and the target nodes have to be in that
+/// task's cpuset.
+///
 /// `flags` is an `int`: only the low 32 bits are the caller's request, so a
 /// caller whose libc wrapper leaves junk in the high half of `r9` must not be
 /// told its flags are invalid.
@@ -120,18 +72,24 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if flags & MPOL_MF_MOVE_ALL != 0 {
+    let move_all = flags & MPOL_MF_MOVE_ALL != 0;
+    if move_all && !capable(CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
     // `find_mm_struct` (mm/migrate.c:2534-2552): pid 0 is current->mm;
     // otherwise `find_get_task_by_vpid(pid)` in the CALLER's pid namespace —
     // any thread, a non-leader's tid included — else -ESRCH; then
-    // ptrace_may_access, else -EPERM.
-    if let Err(errno) = resolve_mm_target(current_task_id(), a.arg0 as i32) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
+    // ptrace_may_access, else -EPERM; then that task's mm, and the nodes its
+    // cpuset allows.
+    let (target_task, as_ref) = match resolve_mm_target(current_task_id(), a.arg0 as i32) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    let task_nodes = narf_scheduler::task_mems_allowed(target_task);
     if count == 0 {
         ctx.set_return(SyscallReturn::ok(0));
         return;
@@ -140,10 +98,6 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    let Some(as_ref) = current_address_space() else {
-        ctx.set_return(no_address_space());
-        return;
-    };
 
     let mut page_bytes = alloc::vec![0u8; count * 8];
     // SAFETY: copy_from_user range-validates the pointer array.
@@ -151,7 +105,7 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    let mut node_bytes = if nodes_ptr != 0 {
+    let node_bytes = if nodes_ptr != 0 {
         let mut bytes = alloc::vec![0u8; count * 4];
         // SAFETY: copy_from_user range-validates the target-node array.
         if unsafe { copy_from_user(&mut bytes, nodes_ptr) }.is_err() {
@@ -163,7 +117,10 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         None
     };
     let mut statuses = alloc::vec![0u8; count * 4];
-    let mut not_moved = 0u64;
+    // How many entries have a status; `do_pages_move` stops at a bad node and
+    // leaves the rest of the array as it was.
+    let mut done = count;
+    let mut result = Ok(0u64);
     for i in 0..count {
         let off = i * 8;
         let va = u64::from_ne_bytes(page_bytes[off..off + 8].try_into().unwrap());
@@ -172,62 +129,81 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         // failed), and `do_pages_stat_array`'s `folio_walk_start` finds no
         // normal folio in it (`-ENOENT`).
         let vm_flags = crate::mapped_file::vm_flags_at(as_ref.identity(), va);
-        let status: i32 = if let Some(nodes) = node_bytes.as_mut() {
+        let status: i32 = if let Some(nodes) = node_bytes.as_ref() {
             let noff = i * 4;
             let target = i32::from_ne_bytes(nodes[noff..noff + 4].try_into().unwrap());
+            // `do_pages_move`: a node that is no node with memory ends the
+            // call with -ENODEV, one that the task's cpuset does not allow
+            // with -EACCES, after the pages before it.
             if target < 0 || target as u32 >= numa_node_count() {
-                not_moved += 1;
-                -EINVAL as i32
-            } else if vm_flags.refuses_gup() {
+                done = i;
+                result = Err(ENODEV);
+                break;
+            }
+            if target >= 64 || task_nodes & (1u64 << target) == 0 {
+                done = i;
+                result = Err(EACCES);
+                break;
+            }
+            let target = target as usize;
+            if !as_ref.contains_address(VirtAddr::new(va)) || vm_flags.refuses_gup() {
+                // `add_folio_for_migration`: no VMA, or one `vma_migratable`
+                // refuses.
                 -EFAULT as i32
             } else {
-                // SAFETY: the live current AS owns its root and backing list.
-                match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {
-                    Ok(_) => target,
-                    Err(narf_memory::AddressSpaceError::Unmapped) => {
-                        not_moved += 1;
-                        -ENOENT as i32
-                    }
+                // SAFETY: the target's address space is alive while the `Arc`
+                // lives, and migration takes its region lock and flushes its
+                // translations on every CPU itself.
+                let moved = match unsafe {
+                    as_ref.migrate_page_to_node(VirtAddr::new(va), target, move_all)
+                } {
                     Err(narf_memory::AddressSpaceError::SharedMapping) => {
-                        match migrate_registry_shared_page(&as_ref, va, target as usize) {
-                            Ok(()) => target,
-                            Err(narf_memory::AddressSpaceError::Pinned) => {
-                                not_moved += 1;
-                                -EBUSY as i32
-                            }
-                            Err(_) => {
-                                not_moved += 1;
-                                -EACCES as i32
+                        migrate_registry_shared_page(&as_ref, va, target, move_all)
+                    }
+                    moved => moved.map(|_| ()),
+                };
+                match moved {
+                    Ok(()) => target as i32,
+                    Err(error) => {
+                        let status = move_status(error);
+                        // A page that could be found but not moved counts in
+                        // the result (`migrate_pages`' nr_failed); one that
+                        // was not found only has its status.
+                        if status == -ENOMEM as i32 {
+                            if let Ok(not_moved) = result.as_mut() {
+                                *not_moved += 1;
                             }
                         }
-                    }
-                    Err(narf_memory::AddressSpaceError::InvalidNode) => {
-                        not_moved += 1;
-                        -EINVAL as i32
-                    }
-                    Err(narf_memory::AddressSpaceError::Pinned) => {
-                        not_moved += 1;
-                        -EBUSY as i32
-                    }
-                    Err(_) => {
-                        not_moved += 1;
-                        -ENOMEM as i32
+                        status
                     }
                 }
             }
         } else if vm_flags.pfn_map {
             -ENOENT as i32
         } else {
-            mapped_phys(&as_ref, va)
-                .map(|phys| numa_node_for_phys(phys) as i32)
-                .unwrap_or(-ENOENT as i32)
+            page_status(&as_ref, va)
         };
         statuses[i * 4..i * 4 + 4].copy_from_slice(&status.to_ne_bytes());
     }
     // SAFETY: copy_to_user range-validates the status array.
-    if unsafe { copy_to_user(status_ptr, &statuses) }.is_err() {
+    if unsafe { copy_to_user(status_ptr, &statuses[..done * 4]) }.is_err() {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    ctx.set_return(SyscallReturn::ok(not_moved));
+    match result {
+        Ok(not_moved) => ctx.set_return(SyscallReturn::ok(not_moved)),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
+}
+
+/// `do_pages_stat_array` for one page: the node of the page there, -ENOENT if
+/// there is none, -EFAULT if no mapping is there.
+fn page_status(as_ref: &AddressSpace, va: u64) -> i32 {
+    match as_ref.page_backing(VirtAddr::new(va & !0xFFF)) {
+        None => -EFAULT as i32,
+        Some((_, phys)) if phys.raw() == 0 => -ENOENT as i32,
+        // `do_pages_stat_array`: the zero page is no page of the mapping's.
+        Some((_, phys)) if narf_memory::frame::is_zero_page(phys) => -EFAULT as i32,
+        Some((_, phys)) => numa_node_for_phys(phys.raw()) as i32,
+    }
 }

@@ -62,7 +62,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if a.arg5 & MPOL_MF_MOVE_ALL != 0 {
+    if a.arg5 & MPOL_MF_MOVE_ALL != 0 && !capable(CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -122,7 +122,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         flags &= !MPOL_MF_STRICT;
     }
     let mut strict_failed = false;
-    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE) != 0 {
+    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 {
         let policy_nodes = if nodemask == 0 {
             allowed
         } else {
@@ -143,13 +143,21 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             ctx.set_return(no_address_space());
             return;
         };
+        let move_all = flags & MPOL_MF_MOVE_ALL != 0;
+        // A page of shared memory moves for every mapping of it, as
+        // move_pages(2) moves one.
+        let mut move_shared = |va: VirtAddr, node: usize| {
+            migrate_registry_shared_page(&as_ref, va.as_u64(), node, move_all)
+        };
         // SAFETY: the current task owns/uses this live address space.
         match unsafe {
             as_ref.conform_range_to_nodes(
                 VirtAddr::new(addr),
                 len,
                 policy_nodes,
-                flags & MPOL_MF_MOVE != 0,
+                flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0,
+                move_all,
+                &mut move_shared,
             )
         } {
             Ok(failed) => strict_failed = failed != 0 && flags & MPOL_MF_STRICT != 0,
@@ -171,27 +179,59 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         nodemask,
         home_node: u32::MAX,
     });
+    let space = current_address_space();
+    // memory asks this before it merges two VMAs (`is_mergeable_vma`).
+    narf_memory::install_vma_merge_hook(mbind_vma_mergeable);
     // Asked and bound under the VMA transaction, as Linux's `do_mbind` does
     // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into
-    // the range's ends in between.
-    let bind = || {
+    // the range's ends in between. `Ok(true)`: a split was refused.
+    let bind = || -> Result<bool, i64> {
+        // `queue_pages_range`: a hole anywhere in the range is EFAULT before
+        // any VMA is bound, whatever the flags.
+        if let Some(space) = space.as_ref() {
+            if space.next_mapped_span(addr, end) != Some((addr, end)) {
+                return Err(EFAULT);
+            }
+        }
+        let differs = |at: u64| {
+            let current = MBIND_TABLE
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&scope))
+                .and_then(|ranges| mbind_policy_at(ranges, at));
+            !mpol_equal(current, new_policy, allowed)
+        };
         // `mbind_range`, VMA by VMA in address order: one whose policy differs
         // (`mpol_equal`) takes the new one, split at the range's ends. A driver's
         // `vm_ops->may_split` can refuse (`perf_mmap_may_split` always does):
         // `do_mbind` stops there with EINVAL, the VMAs before it bound.
-        let refused = crate::mapped_file::unsplittable_cuts(scope, addr, end)
+        let unsplittable = crate::mapped_file::unsplittable_cuts(scope, addr, end)
             .into_iter()
             .flatten()
-            .find(|cut| {
-                let at = cut.base.max(addr);
-                let current = MBIND_TABLE
-                    .lock()
-                    .as_ref()
-                    .and_then(|m| m.get(&scope))
-                    .and_then(|ranges| mbind_policy_at(ranges, at));
-                !mpol_equal(current, new_policy, allowed)
-            });
-        let end = refused.map_or(end, |cut| cut.base.max(addr));
+            .find(|cut| differs(cut.base.max(addr)));
+        let mut end = unsplittable.map_or(end, |cut| cut.base.max(addr));
+        let mut refused = unsplittable.is_some();
+        // `vma_modify_policy` splits the VMAs at the range's ends, so that
+        // the policy is the VMA's (`split_vma`); a hugetlb VMA refuses a split
+        // off its huge page boundary (`hugetlb_vm_op_split`), EINVAL.
+        if let Some(space) = space.as_ref() {
+            for at in [addr, end] {
+                let inside = if at == addr { addr } else { at - 1 };
+                if addr >= end || !differs(inside) {
+                    continue;
+                }
+                // SAFETY: the VMA transaction is held (`bind` runs under it).
+                match unsafe { space.split_vma_locked(at) } {
+                    Ok(()) => {}
+                    Err(narf_memory::AddressSpaceError::OutOfRange) => {
+                        end = space.vma_start(inside).unwrap_or(addr).max(addr);
+                        refused = true;
+                        break;
+                    }
+                    Err(_) => return Err(ENOMEM),
+                }
+            }
+        }
         if addr < end {
             // Publish possibility before the table mutation. Readers may take the
             // slow path before this binding is visible, but cannot skip it after
@@ -207,15 +247,30 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             }
             ranges.sort_by_key(|&(start, _, _)| start);
         }
-        refused
+        // `vma_modify_policy` merges the VMAs the range leaves with their
+        // neighbours where the policies are now equal (`mpol_equal` in
+        // `is_mergeable_vma`, asked through the merge hook).
+        if let Some(space) = space.as_ref().filter(|_| addr < end) {
+            // SAFETY: the VMA transaction is held (`bind` runs under it), and
+            // MBIND_TABLE, which the hook takes, is not.
+            unsafe { space.merge_vmas_locked(addr, end) };
+        }
+        Ok(refused)
     };
-    let refused = match current_address_space() {
+    let refused = match space.as_ref() {
         Some(space) => space.with_vma_transaction(bind),
         None => bind(),
     };
+    let refused = match refused {
+        Ok(refused) => refused,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     // `if (nr_failed && (flags & MPOL_MF_STRICT)) err = -EIO;` comes last
     // and wins over the split's EINVAL.
-    if refused.is_some() && !strict_failed {
+    if refused && !strict_failed {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }

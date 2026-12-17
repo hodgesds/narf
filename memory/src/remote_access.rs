@@ -22,8 +22,10 @@
 //! space (a fork sibling, the vDSO master) still maps.
 
 use super::{
-    lock_address_space_shared_mapping_transaction, AddressSpace, RegionPerms, StackGrowthLimits,
+    lock_address_space_shared_mapping_transaction, shared_page_prepare_write, AddressSpace,
+    PageAccess, RegionPerms, StackGrowthLimits,
 };
+use crate::region_backing::PageMarks;
 use crate::{PhysAddr, VirtAddr};
 
 /// How a remote access is admitted — the `gup_flags` that matter here.
@@ -101,10 +103,28 @@ fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
     if perms.contains(RegionPerms::SHARED) {
         return false;
     }
+    // The zero page and a file's page are never written through a private
+    // mapping: the store copies them (`wp_page_copy`).
+    if super::copied_on_store(perms, phys) {
+        return true;
+    }
     if perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::COW) {
         return false;
     }
     crate::frame::cow::count(phys) > 1
+}
+
+/// The direct-map address of `phys`: one to store through only for a write,
+/// so that reading a page no store may reach (the zero page) asks for no
+/// writable alias of it.
+#[inline]
+fn direct_map_ptr(phys: u64, write: bool) -> *mut u8 {
+    let phys = PhysAddr::new(phys);
+    if write {
+        phys.kernel_mut_ptr::<u8>()
+    } else {
+        phys.kernel_ptr::<u8>().cast_mut()
+    }
 }
 
 /// Instruction-cache maintenance after a write into a page that may hold
@@ -180,6 +200,67 @@ impl AddressSpace {
         done
     }
 
+    /// `get_user_pages(FOLL_WRITE)`, with `FOLL_FORCE` when `force`, and a
+    /// kernel store into the page holding `addr`: what every kernel writer
+    /// that does not store through this address space's own page tables
+    /// (exec's stack and TLS staging, the loader's relocations, an exiting
+    /// task's `clear_child_tid`) takes instead of translating the address and
+    /// writing the frame it finds. The page is resolved as a write fault
+    /// would have it: faulted in, a page shared since fork or the zero page
+    /// copied, the owner of a clean shared file page told of the store, and
+    /// the page recorded written. So the store never reaches the zero page or
+    /// a frame another mapping still sees. `store` gets the bytes from `addr`
+    /// to the end of its page; it runs under the region lock and must be
+    /// short and take no lock. `None` when the page cannot be written
+    /// (`check_vma_flags`, a guard marker, no memory).
+    ///
+    /// # Safety
+    /// As [`Self::access_remote`].
+    pub unsafe fn with_user_page_for_write<R>(
+        &self,
+        addr: u64,
+        force: bool,
+        store: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        let access = RemoteAccess {
+            write: true,
+            force,
+            expand_stack: None,
+        };
+        let len = 4096 - (addr & 0xFFF) as usize;
+        let mut store = Some(store);
+        let mut result = None;
+        let op = |perms: RegionPerms, ptr: *mut u8| {
+            if let Some(store) = store.take() {
+                // SAFETY: `ptr` addresses the rest of a page that the region
+                // lock held around this call retains, resolved for a store.
+                result = Some(store(unsafe { core::slice::from_raw_parts_mut(ptr, len) }));
+                sync_icache_after_write(perms, ptr, len);
+            }
+        };
+        // SAFETY: forwarded caller contract.
+        if unsafe { self.remote_page(addr, access, op) } {
+            result
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::with_user_page_for_write`] for `bytes` at `addr`, across
+    /// pages: whether all of them were stored.
+    ///
+    /// # Safety
+    /// As [`Self::access_remote`].
+    pub unsafe fn write_user_bytes(&self, addr: u64, bytes: &[u8], force: bool) -> bool {
+        let access = RemoteAccess {
+            write: true,
+            force,
+            expand_stack: None,
+        };
+        // SAFETY: forwarded caller contract.
+        unsafe { self.access_remote(addr, RemoteBuf::Write(bytes), access) == bytes.len() }
+    }
+
     /// Resolve the page holding `addr` for `access` and run `op` on a
     /// direct-map pointer to that byte while the region lock retains the
     /// frame. `op` may touch bytes up to the end of the page. Returns `false`
@@ -200,7 +281,7 @@ impl AddressSpace {
                 // Same exclusion `pin_user_page` takes: a cross-address-space
                 // shared-page migration must not swap the frame under us.
                 let _shared = lock_address_space_shared_mapping_transaction(self.identity());
-                let mut regions = self.regions.lock();
+                let regions = self.regions.lock();
                 if let Some(region) = regions.containing(page) {
                     let perms = region.perms;
                     if perms.contains(RegionPerms::STACK_GUARD) {
@@ -224,30 +305,19 @@ impl AddressSpace {
                                 prot_none: perms.prot_only().0 == 0,
                             }
                         } else {
-                            // This store bypasses the owner's leaf. A swap-out
-                            // batch holding the page may already have taken
-                            // its backend snapshot, so make it keep the page
-                            // (Linux: GUP refaults the swap-cache folio and
-                            // reclaim keeps it). A read leaves it alone: the
+                            // This access bypasses the owner's leaf; the
                             // frame stays allocated while this lock is held.
                             if access.write {
-                                regions.refuse_swap_out(page);
-                                #[cfg(target_arch = "x86_64")]
-                                if self.tracks_soft_dirty() {
-                                    // SAFETY: the region lock keeps this live
-                                    // root's leaf tables in place.
-                                    unsafe {
-                                        crate::x86_64::paging::lazyfree_cancel_4kb(
-                                            self.root,
-                                            VirtAddr::new(page),
-                                        )
-                                    };
+                                // `do_shared_fault`: the owner of a clean
+                                // shared file page hears of the store first.
+                                if !shared_page_prepare_write(perms, phys) {
+                                    return false;
                                 }
+                                // The hardware cannot record this store
+                                // (`follow_page_pte`, `folio_mark_dirty_lock`).
+                                region.phys.add_marks(index, PageMarks::WRITTEN);
                             }
-                            op(
-                                perms,
-                                PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
-                            );
+                            op(perms, direct_map_ptr(phys.raw() + in_page, access.write));
                             PageStep::Done
                         }
                     }
@@ -266,17 +336,18 @@ impl AddressSpace {
                             // shared with another address space; a shared
                             // one is written only when VM_WRITE (above).
                             let offset = addr - region.base.as_u64();
-                            let Some(size) = region.frames.first().map(|f| f.size_bytes()) else {
-                                return false;
-                            };
-                            let Some(frame) = region.frames.get((offset / size) as usize) else {
-                                return false;
-                            };
-                            op(
-                                region.perms,
-                                PhysAddr::new(frame.phys() + offset % size).kernel_mut_ptr::<u8>(),
-                            );
-                            PageStep::Done
+                            let size = region.page_size();
+                            match region.frame_at(addr) {
+                                Some(frame) => {
+                                    op(
+                                        region.perms,
+                                        direct_map_ptr(frame.phys() + offset % size, access.write),
+                                    );
+                                    PageStep::Done
+                                }
+                                // Not faulted in yet (`hugetlb_no_page`).
+                                None => PageStep::FaultIn,
+                            }
                         }
                         None => PageStep::ExpandStack,
                     }
@@ -285,13 +356,22 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
-                    // SAFETY: forwarded caller contract; the demand path is
-                    // the one a hardware fault on this page would take.
+                    let wanted = PageAccess::from_write(access.write);
                     // A remote access is not a fault: fault_task 0, so the
                     // fill counts nothing.
-                    match unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) } {
-                        Ok(()) => {}
-                        Err(_) => return false,
+                    // SAFETY: forwarded caller contract; the demand path is
+                    // the one a hardware fault on this page would take.
+                    let filled = unsafe {
+                        self.demand_page_in(
+                            VirtAddr::new(page),
+                            wanted,
+                            access.force,
+                            0,
+                            super::ZeroPage::ForLoads,
+                        )
+                    };
+                    if filled.is_err() {
+                        return false;
                     }
                 }
                 PageStep::BreakCow { prot_none } => {
@@ -302,9 +382,13 @@ impl AddressSpace {
                     // Point the owner's leaf at its new private copy (and
                     // retire every CPU's cached translation of the old one).
                     // A PROT_NONE page has no leaf to repoint.
-                    // SAFETY: forwarded caller contract.
-                    if !prot_none && unsafe { self.remap_page(VirtAddr::new(page)) }.is_err() {
-                        return false;
+                    if !prot_none {
+                        // SAFETY: forwarded caller contract.
+                        let mapped =
+                            unsafe { self.remap_page(VirtAddr::new(page), PageAccess::Write) };
+                        if mapped.is_err() {
+                            return false;
+                        }
                     }
                 }
                 PageStep::ExpandStack => {

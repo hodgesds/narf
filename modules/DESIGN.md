@@ -281,9 +281,10 @@ Physical provenance is irrelevant — `module_text::alloc` takes ordinary
 buddy frames, no contiguity, no zone. Everything load-bearing is about
 the virtual address and the permissions, which is also how Linux does
 it (`execmem_alloc_rw` hands back vmalloc'd, scattered frames). Neither
-the heap nor the module window is swappable: NARF's `SwapVictim` is
-keyed on a user `pml4_phys` plus VA, and nothing enumerates kernel
-frames as candidates.
+the heap nor the module window is swappable: swap-out takes pages of
+user address spaces (`AddressSpace::swap_out_private_batch`, private
+anonymous regions only), and nothing enumerates kernel frames as
+candidates.
 
 The window placement is the load-bearing choice, and it is forced by
 relocation range:

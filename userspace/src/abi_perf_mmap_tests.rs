@@ -290,8 +290,6 @@ fn smoke_abi_perf_mmap_dontcopy_fork() -> TestResult {
         let space = crate::handlers::current_address_space().ok_or("no test address space")?;
         // SAFETY: paging is live; the child is an inactive copy, never run.
         let child = unsafe { space.clone_for_fork() }.map_err(|_| "clone_for_fork failed")?;
-        crate::mapped_file::finish_fork_address_space(&child)
-            .map_err(|_| "fork completion failed")?;
         let va = narf_memory::VirtAddr::new(base as u64);
         if child.lookup(va).is_some() || space.lookup(va).is_none() {
             return Err("fork copied the perf ring mapping");

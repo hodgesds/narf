@@ -98,10 +98,10 @@ fn smoke_memory_page_walks_pass_over_empty_ranges() -> TestResult {
 kernel_test_in!("memory", smoke_memory_page_walks_pass_over_empty_ranges);
 
 /// The trap path's answer to a store to a present page that is not writable.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn store_fault(space: &AddressSpace, at: VirtAddr) -> bool {
     // SAFETY: a live user root with the frame tables up; nobody runs in it.
-    unsafe { space.cow_split_on_write(at).is_ok() && space.remap_page(at).is_ok() }
+    unsafe { space.resolve_write_fault(at) }
 }
 
 /// Linux Documentation/admin-guide/mm/soft-dirty.rst: after "4" was written to
@@ -179,7 +179,6 @@ kernel_test_in!("memory", smoke_memory_soft_dirty_finds_the_written_page);
 
 /// clear_refs 1 to 3 clear the accessed bits of all, the anonymous or the
 /// file pages (`clear_refs_test_walk`).
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_clear_refs_by_kind() -> TestResult {
     const BASE: u64 = 0x0000_0080_0140_0000;
     with_space(|space| {
@@ -193,9 +192,11 @@ fn smoke_memory_clear_refs_by_kind() -> TestResult {
         };
         space.map_region(lazy(BASE, 2, RW)).map_err(|_| "map")?;
         fault_in(space, BASE, 2)?;
-        let before = referenced()?;
+        if referenced()? != 2 * PAGE {
+            return Err("a page is referenced from its fault on");
+        }
         space.clear_refs(ClearRefs::Mapped);
-        if referenced()? != before {
+        if referenced()? != 2 * PAGE {
             return Err("clearing file pages touched anonymous ones");
         }
         space.clear_refs(ClearRefs::Anonymous);
@@ -205,12 +206,70 @@ fn smoke_memory_clear_refs_by_kind() -> TestResult {
         Ok(())
     })
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_clear_refs_by_kind);
+
+/// `clear_refs_test_walk` skips a `VM_PFNMAP` VMA: no `clear_refs` ages its
+/// pages or write-protects them for soft-dirty tracking, though "4" clears its
+/// `VM_SOFTDIRTY` as every VMA's (`clear_refs_write`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_clear_refs_skips_pfn_mappings() -> TestResult {
+    use crate::paging::leaf_flags_at;
+    const BASE: u64 = 0x0000_0080_0150_0000;
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let frame = frame.start_address();
+    let result = with_space(|space| {
+        // A driver's pages: `SHARED | LOCK_EXEMPT` without `PINNABLE_RAM`.
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: PAGE,
+                perms: RW | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![frame].into(),
+            })
+            .map_err(|_| "map")?;
+        // SAFETY: the test owns the root, and the frame outlives the space.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        if !store_fault(space, VirtAddr::new(BASE)) {
+            return Err("a store to the driver's page was refused");
+        }
+        // SAFETY: `space` keeps its root alive.
+        let leaf =
+            || unsafe { leaf_flags_at(space.root, VirtAddr::new(BASE)) }.map(|(flags, _)| flags);
+        if !leaf().is_some_and(|flags| flags.young() && flags.writable()) {
+            return Err("the stored-to page is not young and writable");
+        }
+        space.clear_refs(ClearRefs::All);
+        if !leaf().is_some_and(|flags| flags.young()) {
+            return Err("clear_refs aged a page of a VM_PFNMAP mapping");
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            space.clear_refs(ClearRefs::SoftDirty);
+            if !leaf().is_some_and(|flags| flags.writable()) {
+                return Err("clear_refs write-protected a page of a VM_PFNMAP mapping");
+            }
+            let soft_clean = space.regions_metadata_snapshot().iter().any(|region| {
+                region.base.as_u64() == BASE && region.perms.contains(RegionPerms::SOFT_CLEAN)
+            });
+            if !soft_clean {
+                return Err("clear_refs 4 left a VM_PFNMAP mapping's VM_SOFTDIRTY");
+            }
+        }
+        Ok(())
+    });
+    // SHARED regions borrow their frames; the test owns this one.
+    crate::free_frame(crate::PhysFrame::new(frame));
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_clear_refs_skips_pfn_mappings);
 
 /// `smaps_page_accumulate`: a page that two processes map counts half for each,
 /// and is shared until one of them writes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
     use crate::MemSizeStats;
     const BASE: u64 = 0x0000_0080_0180_0000;
@@ -268,7 +327,7 @@ fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
         result
     })
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_size_stats_split_shared_pages);
 
 /// `pte_to_pagemap_entry`: an empty page is 0, and the frame's number is for
@@ -365,3 +424,373 @@ fn smoke_memory_status_counters_follow_the_mappings() -> TestResult {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_status_counters_follow_the_mappings);
+
+/// A shmem page is dirty as a page and not only in a leaf (`PG_dirty`): a store
+/// fault marks it (`fault_dirty_shared_page`), a written leaf that goes marks it
+/// (`zap_present_folio_ptes`, at munmap and at exit), smaps counts a page that
+/// is dirty although this mapping's leaf is clean (`smaps_account`), and the
+/// mark goes with the frame when it is freed.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_shmem_pages_are_dirty_as_pages() -> TestResult {
+    use crate::page_flags::is_dirty;
+    use crate::paging::{update_4kb_range_existing, LeafUpdate, PtFlags};
+    const BASE: u64 = 0x0000_0080_0280_0000;
+    const SHMEM: RegionPerms = RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::SHMEM.0);
+    let mut frames = [PhysAddr::new(0); 4];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    let result = with_space(|space| {
+        space
+            .with_vma_transaction(|| {
+                crate::with_shared_mapping_transaction(|| {
+                    // SAFETY: both transactions are held; the root and the
+                    // frames stay live for the mapping.
+                    unsafe {
+                        space.map_shared_region_locked(Region {
+                            base: VirtAddr::new(BASE),
+                            len: 4 * PAGE,
+                            perms: SHMEM,
+                            phys: frames.to_vec().into(),
+                        })
+                    }
+                })
+            })
+            .map_err(|_| "map")?;
+        if !store_fault(space, va(BASE, 0)) {
+            return Err("the store fault failed");
+        }
+        if !is_dirty(frames[0]) {
+            return Err("a store fault left its shmem page clean");
+        }
+        for page in 1..4 {
+            // SAFETY: the page lies in a region of a live user root.
+            unsafe { space.demand_alloc_page(va(BASE, page)) }.map_err(|_| "load fault")?;
+        }
+        if frames[1..].iter().any(|frame| is_dirty(*frame)) {
+            return Err("a load fault dirtied a shmem page");
+        }
+        // As another mapping's written leaf would leave it when it went.
+        crate::page_flags::mark_dirty(frames[1]);
+        let region = space
+            .regions_metadata_snapshot()
+            .into_iter()
+            .find(|region| region.base.as_u64() == BASE)
+            .ok_or("no region")?;
+        let stats = space.mem_size_stats(&region);
+        if stats.shared_dirty + stats.private_dirty != 2 * PAGE {
+            return Err("smaps did not count the page dirty that is");
+        }
+        // The leaves of pages 2 and 3 as a store through them leaves them.
+        let write = |page| {
+            // SAFETY: the live root; the dirty bit gives no right.
+            let changed = unsafe {
+                update_4kb_range_existing(
+                    space.root,
+                    va(BASE, page),
+                    1,
+                    true,
+                    |_, _, old| LeafUpdate::Flags(old | PtFlags::DIRTY),
+                    |_, _, _| {},
+                )
+            };
+            changed == Ok(1)
+        };
+        if !write(2) || !write(3) {
+            return Err("could not write the leaves");
+        }
+        space.punch_fixed(va(BASE, 2), PAGE).map_err(|_| "unmap")?;
+        if !is_dirty(frames[2]) {
+            return Err("munmap lost what a written leaf said of its page");
+        }
+        if is_dirty(frames[3]) {
+            return Err("a page went dirty while its written leaf stays");
+        }
+        Ok(())
+    });
+    // The space is gone, and with it the written leaf of page 3.
+    let exit = is_dirty(frames[3]);
+    for frame in frames {
+        crate::free_frame(crate::PhysFrame::new(frame));
+    }
+    let freed = frames.iter().all(|frame| !is_dirty(*frame));
+    match result {
+        TestResult::Pass if !exit => TestResult::Fail("exit lost what a written leaf said"),
+        TestResult::Pass if !freed => TestResult::Fail("a freed frame kept its page's dirty bit"),
+        other => other,
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_shmem_pages_are_dirty_as_pages);
+
+/// `madvise(MADV_DONTNEED)` of a shared mapping takes its leaves
+/// (`zap_page_range_single`) and leaves the pages with their object: a written
+/// shmem leaf leaves its page dirty, nothing is freed, and the next access maps
+/// the same page. A mapping that faults its pages in from its file gives them
+/// up from its RSS too.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_dontneed_zaps_shared_mappings() -> TestResult {
+    use crate::paging::{translate, update_4kb_range_existing, LeafUpdate, PtFlags};
+    const SHMEM_BASE: u64 = 0x0000_0080_0380_0000;
+    const FILE_BASE: u64 = 0x0000_0080_0390_0000;
+    const SHMEM: RegionPerms = RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::SHMEM.0);
+    const FILE: RegionPerms =
+        RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::FILE_DEMAND.0);
+    let mut frames = [PhysAddr::new(0); 4];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    let result = with_space(|space| {
+        for (base, perms, pages) in [
+            (SHMEM_BASE, SHMEM, &frames[..2]),
+            (FILE_BASE, FILE, &frames[2..]),
+        ] {
+            space
+                .with_vma_transaction(|| {
+                    crate::with_shared_mapping_transaction(|| {
+                        // SAFETY: both transactions are held; the frames stay
+                        // live for the mapping, which owns none of them.
+                        unsafe {
+                            space.map_shared_region_locked(Region {
+                                base: VirtAddr::new(base),
+                                len: 2 * PAGE,
+                                perms,
+                                phys: pages.to_vec().into(),
+                            })
+                        }
+                    })
+                })
+                .map_err(|_| "map")?;
+            fault_in(space, base, 2)?;
+        }
+        // SAFETY: the live root; the dirty bit gives no right.
+        let written = unsafe {
+            update_4kb_range_existing(
+                space.root,
+                va(SHMEM_BASE, 1),
+                1,
+                true,
+                |_, _, old| LeafUpdate::Flags(old | PtFlags::DIRTY),
+                |_, _, _| {},
+            )
+        };
+        if written != Ok(1) {
+            return Err("could not write the leaf");
+        }
+        let before = space.memory_stats().resident_pages;
+        space
+            .madvise_dontneed(va(SHMEM_BASE, 0), 2 * PAGE)
+            .map_err(|_| "MADV_DONTNEED of a shmem mapping failed")?;
+        space
+            .madvise_dontneed(va(FILE_BASE, 0), 2 * PAGE)
+            .map_err(|_| "MADV_DONTNEED of a file mapping failed")?;
+        for base in [SHMEM_BASE, FILE_BASE] {
+            for page in 0..2 {
+                // SAFETY: the live root of the fixture.
+                if unsafe { translate(space.root, va(base, page)) }.is_some() {
+                    return Err("a shared leaf stayed");
+                }
+            }
+        }
+        if !crate::page_flags::is_dirty(frames[1]) {
+            return Err("the written shmem leaf did not leave its page dirty");
+        }
+        let backing = |base: u64| {
+            space
+                .regions_snapshot()
+                .into_iter()
+                .find(|region| region.base.as_u64() == base)
+                .map(|region| region.phys.iter().copied().collect::<alloc::vec::Vec<_>>())
+        };
+        if backing(SHMEM_BASE).as_deref() != Some(&frames[..2]) {
+            return Err("the shmem mapping lost the pages it was given");
+        }
+        if backing(FILE_BASE).is_some_and(|phys| phys.iter().any(|p| p.raw() != 0)) {
+            return Err("the file mapping kept its pages");
+        }
+        if space.memory_stats().resident_pages != before - 2 {
+            return Err("the file mapping's pages stayed in its RSS");
+        }
+        // The shmem mapping maps the same page again.
+        fault_in(space, SHMEM_BASE, 1)?;
+        // SAFETY: as above.
+        if unsafe { translate(space.root, va(SHMEM_BASE, 0)) } != Some(frames[0]) {
+            return Err("the next access did not map the same page");
+        }
+        Ok(())
+    });
+    for frame in frames {
+        crate::free_frame(crate::PhysFrame::new(frame));
+    }
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_dontneed_zaps_shared_mappings);
+
+/// mbind(MPOL_MF_MOVE) moves the pages of shared memory in its range too, as
+/// Linux moves shmem folios: each misplaced page goes to the owner's mover,
+/// with no lock of the address space held. One left because others map it is
+/// no failure (`migrate_folio_add`); one that could not move is.
+fn smoke_memory_conform_range_moves_shared_pages() -> TestResult {
+    const BASE: u64 = 0x0000_0080_03A0_0000;
+    const SHMEM: RegionPerms = RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::SHMEM.0);
+    let mut frames = [PhysAddr::new(0); 2];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    // SAFETY: narf-frame supplies the topology hook.
+    let node = unsafe { crate::frame::narf_phys_node(frames[0].raw()) };
+    // SAFETY: as above.
+    let other = unsafe { crate::frame::narf_phys_node(frames[1].raw()) };
+    let elsewhere = (0..crate::frame::MAX_NUMA_NODES).find(|n| *n != node && *n != other);
+    let result = with_space(|space| {
+        let Some(elsewhere) = elsewhere else {
+            return Ok(());
+        };
+        space
+            .with_vma_transaction(|| {
+                crate::with_shared_mapping_transaction(|| {
+                    // SAFETY: both transactions are held; the frames stay live
+                    // for the mapping, which owns none of them.
+                    unsafe {
+                        space.map_shared_region_locked(Region {
+                            base: VirtAddr::new(BASE),
+                            len: 2 * PAGE,
+                            perms: SHMEM,
+                            phys: frames.to_vec().into(),
+                        })
+                    }
+                })
+            })
+            .map_err(|_| "map")?;
+        let asked = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let mut mover = |at: VirtAddr, to: usize| {
+            // The mover takes the region lock of the address space, as the
+            // registry's does.
+            let _ = space.page_backing(at);
+            let mut asked = asked.borrow_mut();
+            asked.push((at.as_u64(), to));
+            if asked.len() == 1 {
+                Ok(())
+            } else {
+                Err(crate::AddressSpaceError::CowShared)
+            }
+        };
+        let target = 1u64 << elsewhere;
+        // SAFETY: the live fixture; nothing else changes it.
+        let audit = unsafe {
+            space.conform_range_to_nodes(va(BASE, 0), 2 * PAGE, target, false, false, &mut mover)
+        };
+        if audit != Ok(2) {
+            return Err("the audit did not count both misplaced shared pages");
+        }
+        if !asked.borrow().is_empty() {
+            return Err("an audit moved a page");
+        }
+        // SAFETY: as above.
+        let moved = unsafe {
+            space.conform_range_to_nodes(va(BASE, 0), 2 * PAGE, target, true, false, &mut mover)
+        };
+        if moved != Ok(0) {
+            return Err("a shared page left to its other mappings counted as a failure");
+        }
+        if *asked.borrow() != [(BASE, elsewhere), (BASE + PAGE, elsewhere)] {
+            return Err("the shared pages did not go to the mover");
+        }
+        let mut refuse = |_: VirtAddr, _: usize| Err(crate::AddressSpaceError::Pinned);
+        // SAFETY: as above.
+        let failed = unsafe {
+            space.conform_range_to_nodes(va(BASE, 0), 2 * PAGE, target, true, false, &mut refuse)
+        };
+        if failed != Ok(2) {
+            return Err("shared pages that could not move were not counted");
+        }
+        Ok(())
+    });
+    for frame in frames {
+        crate::free_frame(crate::PhysFrame::new(frame));
+    }
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_conform_range_moves_shared_pages);
+
+/// `queue_pages_test_walk`: `mbind` walks a `VM_PFNMAP` VMA only for
+/// `MPOL_MF_STRICT`, and finds no folio there (`vm_normal_folio`), so a
+/// driver's pages on another node are neither counted (no `EIO`) nor moved,
+/// while the VMA still covers its part of the range.
+fn smoke_memory_conform_range_passes_over_pfn_mappings() -> TestResult {
+    const BASE: u64 = 0x0000_0080_03B0_0000;
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("no frames");
+    };
+    let frame = frame.start_address();
+    // SAFETY: narf-frame supplies the topology hook.
+    let node = unsafe { crate::frame::narf_phys_node(frame.raw()) };
+    let elsewhere = (0..crate::frame::MAX_NUMA_NODES).find(|n| *n != node);
+    let result = with_space(|space| {
+        let Some(elsewhere) = elsewhere else {
+            return Ok(());
+        };
+        // A driver's pages: `SHARED | LOCK_EXEMPT` without `PINNABLE_RAM`.
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: PAGE,
+                perms: RW | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![frame].into(),
+            })
+            .map_err(|_| "map")?;
+        let asked = core::cell::Cell::new(0);
+        let mut mover = |_: VirtAddr, _: usize| {
+            asked.set(asked.get() + 1);
+            Ok(())
+        };
+        let target = 1u64 << elsewhere;
+        for do_move in [false, true] {
+            // SAFETY: the live fixture; nothing else changes it.
+            let misplaced = unsafe {
+                space.conform_range_to_nodes(va(BASE, 0), PAGE, target, do_move, true, &mut mover)
+            };
+            if misplaced != Ok(0) {
+                return Err("a page of a VM_PFNMAP mapping counted as misplaced");
+            }
+        }
+        if asked.get() != 0 {
+            return Err("a page of a VM_PFNMAP mapping was moved");
+        }
+        Ok(())
+    });
+    // SHARED regions borrow their frames; the test owns this one.
+    crate::free_frame(crate::PhysFrame::new(frame));
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "memory",
+    smoke_memory_conform_range_passes_over_pfn_mappings
+);

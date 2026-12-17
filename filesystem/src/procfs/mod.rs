@@ -6032,8 +6032,9 @@ kernel_test_in!("filesystem/procfs", smoke_smaps_pss_is_sharer_weighted);
 
 /// `show_smap_vma_flags` for a perf ring, a `VM_IO | VM_PFNMAP` mapping that
 /// `perf_mmap` makes `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`: the flags
-/// print in the order of their bits, with `madvise`'s among them, and
-/// `clear_refs` (which skips a `VM_PFNMAP` VMA) leaves it soft-dirty.
+/// print in the order of their bits, with `madvise`'s among them, and "4" to
+/// `clear_refs` clears its `VM_SOFTDIRTY` as any VMA's, though it skips its
+/// pages (`clear_refs_write`, `clear_refs_test_walk`).
 fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
     use narf_memory::RegionPerms;
     let vma = ProcVma {
@@ -6050,6 +6051,7 @@ fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
             no_split: true,
             io: true,
             pfn_map: true,
+            pfn_mkwrite: true,
         },
         advice: 0b0101, // VM_SEQ_READ | VM_HUGEPAGE
         ..ProcVma::default()
@@ -6060,21 +6062,50 @@ fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
             | RegionPerms::WRITE
             | RegionPerms::SHARED
             | RegionPerms::LOCK_EXEMPT
-            | RegionPerms::SOFT_CLEAN,
+            | RegionPerms::SOFT_CLEAN
+            | RegionPerms::DONTCOPY
+            | RegionPerms::DONTDUMP,
         stats: narf_memory::MemSizeStats::default(),
     };
     let body = task_mmu::render_smaps(&[smap]);
-    let expected = if cfg!(target_arch = "x86_64") {
-        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd sd hg "
-    } else {
-        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd hg "
-    };
-    if body.lines().last() != Some(expected) {
+    if body.lines().last() != Some("VmFlags: rd wr sh mr mw me ms pf io sr dc de dd hg ") {
         return TestResult::Fail("smaps does not show a PFN mapping's flags as Linux does");
     }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_smaps_vm_flags_of_a_pfn_mapping);
+
+/// The flags `madvise` sets on a private anonymous mapping print where their
+/// bits are: `dc` (`MADV_DONTFORK`), `wf` (`MADV_WIPEONFORK`) and `dd`
+/// (`MADV_DONTDUMP`), between `ac` and `hg`.
+fn smoke_smaps_vm_flags_of_madvise() -> TestResult {
+    use narf_memory::RegionPerms;
+    let vma = ProcVma {
+        start: 0x1000,
+        end: 0x3000,
+        readable: true,
+        writable: true,
+        kernel_page_kb: 4,
+        advice: 0b0100, // VM_HUGEPAGE
+        ..ProcVma::default()
+    };
+    let smap = task_mmu::Smap {
+        vma: &vma,
+        perms: RegionPerms::READ
+            | RegionPerms::WRITE
+            | RegionPerms::SOFT_CLEAN
+            | RegionPerms::DONTCOPY
+            | RegionPerms::WIPEONFORK
+            | RegionPerms::DONTDUMP,
+        stats: narf_memory::MemSizeStats::default(),
+    };
+    let body = task_mmu::render_smaps(&[smap]);
+    if body.lines().last() != Some("VmFlags: rd wr mr mw me dc ac wf dd hg ") {
+        return TestResult::Fail("smaps does not show madvise's flags as Linux does");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs", smoke_smaps_vm_flags_of_madvise);
 
 /// /proc/[pid]/stat now renders 52 real fields — ppid/pgrp/session
 /// (4-6), utime (14), starttime (22), vsize/rss (23-24) — instead of

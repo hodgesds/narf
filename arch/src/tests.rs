@@ -3344,6 +3344,55 @@ fn smoke_cpu_facts_record_current() -> TestResult {
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 kernel_test_in!("arch/cpu_facts", smoke_cpu_facts_record_current);
 
+/// Who gets which of `TCR_EL1.{HA,HD}`, and that this CPU has what it can do.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_hafdbs_enabled_per_cpu() -> TestResult {
+    use crate::aarch64::{
+        cpu_facts::{midr_model, record_current},
+        hafdbs::{access_flag, tcr_bits, TCR_HA, TCR_HD},
+        sysreg::read_tcr_el1,
+    };
+    let revision = |variant: u32, revision: u32| variant << 20 | revision;
+    let a510 = midr_model(0x41, 0xd46);
+    let kryo = midr_model(0x51, 0x805);
+    for (hafdbs, midr, bits) in [
+        (0, 0, 0),
+        (1, 0, TCR_HA),
+        (2, 0, TCR_HA | TCR_HD),
+        // FEAT_HAFT and later levels include the first two.
+        (3, 0, TCR_HA | TCR_HD),
+        (2, midr_model(0x41, 0xd05) | revision(2, 0), TCR_HA),
+        (2, a510 | revision(0, 2), TCR_HA),
+        (2, a510 | revision(0, 3), TCR_HA | TCR_HD),
+        (2, a510 | revision(1, 0), TCR_HA | TCR_HD),
+        (2, kryo | revision(0xd, 0xe), TCR_HA),
+        (2, kryo | revision(0xd, 0xf), TCR_HA | TCR_HD),
+    ] {
+        // The other fields of the register must not matter.
+        if tcr_bits(!0xf | hafdbs, midr) != bits {
+            return TestResult::Fail("wrong hardware access flag or dirty state for a CPU");
+        }
+    }
+    let before = crate::aarch64::cpu_facts::facts(crate::aarch64::cpu::current_cpu() as usize);
+    let facts = record_current();
+    crate::aarch64::cpu_facts::__set_for_test(
+        crate::aarch64::cpu::current_cpu() as usize,
+        before.or(Some(facts)),
+    );
+    let wanted = tcr_bits(facts.mmfr1, facts.midr);
+    // SAFETY: the kernel runs at EL1.
+    let tcr = unsafe { read_tcr_el1() };
+    if tcr & (TCR_HA | TCR_HD) != wanted {
+        return TestResult::Fail("TCR_EL1 does not have what this CPU can do");
+    }
+    if access_flag() && wanted & TCR_HA == 0 {
+        return TestResult::Fail("the access flag counts as automatic on a CPU without it");
+    }
+    TestResult::Pass
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/hafdbs", smoke_hafdbs_enabled_per_cpu);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_mce_supported_and_snapshot() -> TestResult {
     use crate::x86_64::mce;

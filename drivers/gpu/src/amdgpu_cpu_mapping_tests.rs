@@ -152,12 +152,9 @@ fn translated(space: &AddressSpace, va: u64) -> Option<(u64, bool)> {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            use narf_memory::aarch64::paging::{flags_at, translate, PtFlags};
+            use narf_memory::aarch64::paging::{flags_at, translate};
             let flags = flags_at(space.root, va)?;
-            Some((
-                translate(space.root, va)?.raw(),
-                flags.bits() & PtFlags::AP_RO_EL0.bits() != PtFlags::AP_RO_EL0.bits(),
-            ))
+            Some((translate(space.root, va)?.raw(), flags.writable()))
         }
     }
 }

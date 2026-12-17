@@ -1712,6 +1712,8 @@ impl FilePage {
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr().add(within), src.len());
         }
+        // `shmem_write_end`.
+        self.mark_dirty();
     }
 
     /// Zero `[within, within + len)` of the page.
@@ -1721,6 +1723,15 @@ impl FilePage {
         unsafe {
             core::ptr::write_bytes(self.ptr().add(within), 0, len);
         }
+        // `shmem_undo_range` on the partial page it keeps.
+        self.mark_dirty();
+    }
+
+    /// The page has data that is nowhere else (`folio_mark_dirty`). A tmpfs
+    /// page has nowhere to be written to, so it stays dirty; one that was
+    /// only read from, or faulted in by a load, is clean.
+    fn mark_dirty(&self) {
+        narf_memory::frame::mark_frame_dirty(self.frame);
     }
 }
 
@@ -2591,6 +2602,9 @@ impl FileOps for MemFile {
                     }
                 }
                 for (index, page) in allocated {
+                    // `shmem_fallocate` marks what it allocates dirty, so
+                    // that it is swapped rather than dropped.
+                    page.mark_dirty();
                     data.pages.insert(index, page);
                 }
             }
@@ -2631,11 +2645,10 @@ impl FileOps for MemFile {
     /// this inode, so a present key is a resident page and an absent one is
     /// a hole. There is nothing to approximate.
     ///
-    /// `nr_dirty` equals `nr_cache` because a tmpfs page has nowhere to be
-    /// written back TO. Linux marks shmem folios dirty for that reason
-    /// (`shmem_write_end` -> `folio_mark_dirty`), and reporting 0 here would
-    /// tell a caller these pages could be dropped cheaply, which is the one
-    /// thing that is never true of them.
+    /// `nr_dirty` is 0. `filemap_cachestat` counts the pages with
+    /// `PAGECACHE_TAG_DIRTY`, and a shmem page is never tagged so: shmem's
+    /// `dirty_folio` is `noop_dirty_folio`, which sets the page's own dirty
+    /// bit (that `FileOps::page_dirty` reports) and no tag of its mapping.
     ///
     /// `nr_writeback` is 0 — there is no writeback path to be in the middle
     /// of. `nr_evicted`/`nr_recently_evicted` are 0 because nothing is ever
@@ -2647,7 +2660,7 @@ impl FileOps for MemFile {
         let nr_cache = data.pages.range(first..=last).count() as u64;
         Some(CacheStat {
             nr_cache,
-            nr_dirty: nr_cache,
+            nr_dirty: 0,
             nr_writeback: 0,
             nr_evicted: 0,
             nr_recently_evicted: 0,
@@ -2660,6 +2673,14 @@ impl FileOps for MemFile {
 
     fn is_shmem(&self) -> bool {
         true
+    }
+
+    /// A tmpfs page is dirty as a page (`PG_dirty`), which its frame records.
+    fn page_dirty(&self, offset: u64) -> Option<bool> {
+        let data = self.data.lock();
+        data.pages
+            .get(&(offset / PAGE_SIZE))
+            .map(|page| narf_memory::frame::frame_dirty(page.frame))
     }
 
     fn supports_mmap_fault(&self) -> bool {

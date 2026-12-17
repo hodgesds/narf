@@ -1103,6 +1103,11 @@ pub struct MmapVmFlags {
     /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
     /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
     pub pfn_map: bool,
+    /// `vm_ops->pfn_mkwrite`: the first store to each page of the mapping is
+    /// put to [`FileOps::mmap_pfn_mkwrite`] before it reaches the page, so the
+    /// pages are mapped read-only until then (`mm/mmap.c::vma_wants_writenotify`,
+    /// `mm/memory.c::wp_pfn_shared`).
+    pub pfn_mkwrite: bool,
 }
 
 impl MmapVmFlags {
@@ -1151,7 +1156,8 @@ pub struct FsIoctlReply {
 /// user left (`mmget_not_zero` fails) every pin is `BadAddress`.
 pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     /// [`IoctlContext::pin_user_pages`] in the held address space, faulting
-    /// pages in and resolving COW there (`get_user_pages_remote`).
+    /// pages in and resolving COW there (`get_user_pages_remote`). Nobody's
+    /// protection keys apply.
     fn pin_user_pages(
         &self,
         address: u64,
@@ -1214,7 +1220,9 @@ pub trait IoctlContext: Sync {
     /// splits do not move them, and nothing is freed under them. Unmapped or
     /// unreadable pages are `BadAddress`; a write pin over a read-only mapping
     /// is `OperationNotPermitted` (hmm_range_fault's -EPERM). Device/PFN
-    /// mappings are refused. All-or-nothing: an error releases every pin.
+    /// mappings are refused, and so are pages that the calling thread's
+    /// protection keys close to it (`check_vma_flags`). All-or-nothing: an
+    /// error releases every pin.
     fn pin_user_pages(
         &self,
         _address: u64,
@@ -1222,6 +1230,18 @@ pub trait IoctlContext: Sync {
         _writable: bool,
     ) -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError> {
         Err(FsError::Unsupported)
+    }
+    /// [`Self::pin_user_pages`] for a driver that mirrors the calling process's
+    /// memory into a device with `hmm_range_fault`. The accesses are the
+    /// device's (`FAULT_FLAG_REMOTE`), so protection keys do not apply. The
+    /// default is for contexts without them.
+    fn mirror_user_pages(
+        &self,
+        address: u64,
+        pages: u64,
+        writable: bool,
+    ) -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError> {
+        self.pin_user_pages(address, pages, writable)
     }
     /// Linux `mmu_interval_notifier_insert(current->mm, ...)`: watch
     /// `[address, address + length)` of the calling process's address space.
@@ -2415,7 +2435,7 @@ pub trait FileOps: Send + Sync {
     /// userspace gets a direct CPU-drawable mapping.
     ///
     /// The default returns [`FsError::Unsupported`]; the syscall layer
-    /// then falls back to its private-copy file-mapping path. Only
+    /// then falls back to its page-cache file-mapping path. Only
     /// device nodes whose memory is safe to alias into userspace
     /// override this.
     fn mmap_frames(&self, _offset: u64, _len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
@@ -2489,6 +2509,17 @@ pub trait FileOps: Send + Sync {
         MmapVmFlags::default()
     }
 
+    /// `vm_ops->pfn_mkwrite` of a mapping whose [`Self::mmap_vm_flags`] set
+    /// `pfn_mkwrite`: the first store to the page at file `offset` is about to
+    /// happen. An error is `VM_FAULT_SIGBUS`: SIGBUS for a store of the user,
+    /// `EFAULT` for the kernel's (`copy_to_user`). Linux `perf_mmap_pfn_mkwrite`
+    /// lets only the ring's first page, its user page, be written. Called from
+    /// the fault path with no address-space lock held; it must not wait. The
+    /// default allows every store.
+    fn mmap_pfn_mkwrite(&self, _offset: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
     /// Called after shared device PTEs and their lifetime owner are published,
     /// while the address-space shared-mapping transaction remains held.
     fn mmap_published(&self, _lifetime: Option<&Arc<dyn MmapLifetime>>) {}
@@ -2504,6 +2535,17 @@ pub trait FileOps: Send + Sync {
     /// anonymous memory), and its mapped pages are counted as shmem.
     fn is_shmem(&self) -> bool {
         false
+    }
+
+    /// `folio_test_dirty` of this file's own cached page at byte `offset`
+    /// (page-aligned): whether the page has data its file does not have yet,
+    /// or for tmpfs data it has nowhere else. `None` when this file keeps no
+    /// page there, which is the answer of a file with no page cache of its
+    /// own. A private mapping of the file asks it for a page it has not
+    /// written: Linux maps the file's page there, and `smaps` counts it dirty
+    /// if the page is.
+    fn page_dirty(&self, _offset: u64) -> Option<bool> {
+        None
     }
 
     /// Whether [`FileOps::mmap_fault_async`] is a supported backing path.

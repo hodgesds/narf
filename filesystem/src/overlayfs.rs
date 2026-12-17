@@ -1611,6 +1611,10 @@ impl FileOps for OverlayFile {
         self.active().is_shmem()
     }
 
+    fn page_dirty(&self, offset: u64) -> Option<bool> {
+        self.active().page_dirty(offset)
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         self.active().supports_mmap_fault()
     }
@@ -1674,6 +1678,9 @@ impl FileOps for OverlayFile {
     }
     fn mmap_vm_flags(&self, offset: u64) -> crate::MmapVmFlags {
         self.active().mmap_vm_flags(offset)
+    }
+    fn mmap_pfn_mkwrite(&self, offset: u64) -> Result<(), FsError> {
+        self.active().mmap_pfn_mkwrite(offset)
     }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {

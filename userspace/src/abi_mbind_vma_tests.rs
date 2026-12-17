@@ -257,3 +257,128 @@ fn smoke_abi_mbind_mpol_equal_is_exact() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_mpol_equal_is_exact);
+
+/// `do_mbind`: a range with a hole is EFAULT before anything is bound
+/// (`queue_pages_range`), whatever the flags. `mbind_range` splits the VMAs
+/// at the range's ends where the policy changes (`vma_modify_policy`), so
+/// each policy is a VMA's: `mremap` of a range across the boundary is EFAULT
+/// (`check_prep_vma`), a bound VMA moves with its policy, and a new mapping
+/// next to it stays apart (`is_mergeable_vma`).
+fn smoke_abi_mbind_splits_vmas() -> TestResult {
+    let mremap = |old: u64, pages: u64, flags: u64, new: u64| {
+        call(
+            Syscall::Mremap.raw(),
+            a4(old, pages * PAGE, pages * PAGE, flags, new),
+        )
+    };
+    with_space(|| {
+        let space = crate::handlers::current_address_space().ok_or("no test address space")?;
+        let vmas = |lo: u64, hi: u64| {
+            space
+                .regions_metadata_snapshot()
+                .iter()
+                .filter(|r| r.base.as_u64() < hi && lo < r.base.as_u64() + r.len)
+                .count()
+        };
+        let area = anon(0, 16, false)?;
+        let _ = call(Syscall::Munmap.raw(), a1(area, 16 * PAGE));
+        let base = anon(area, 3, true)?;
+        if mbind(base + 2 * PAGE, 2, MPOL_BIND, NODE0) != Some(EFAULT) || bound(base + 2 * PAGE) {
+            return Err("mbind over a hole was not EFAULT before binding anything");
+        }
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0) || !bound(base + PAGE) {
+            return Err("mbind of the middle page failed");
+        }
+        if vmas(base, base + 3 * PAGE) != 3 {
+            return Err("mbind did not split the VMA at its range's ends");
+        }
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0) || vmas(base, base + 3 * PAGE) != 3 {
+            return Err("mbind of a VMA to the policy it has split something");
+        }
+        let target = area + 8 * PAGE;
+        if mremap(base, 2, MREMAP_MAYMOVE | MREMAP_FIXED, target) != Some(EFAULT) {
+            return Err("mremap across a policy boundary was not EFAULT");
+        }
+        if mremap(base + PAGE, 1, MREMAP_MAYMOVE | MREMAP_FIXED, target) != Some(target as i64) {
+            return Err("mremap of the bound VMA failed");
+        }
+        if bound(base + PAGE) || !bound(target) {
+            return Err("the bound VMA did not take its policy along");
+        }
+        if anon(target + PAGE, 1, true)? != target + PAGE || vmas(target, target + 2 * PAGE) != 2 {
+            return Err("a new mapping merged into a bound VMA");
+        }
+        if bound(target + PAGE) {
+            return Err("a new mapping next to a bound VMA took its policy");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(area, 16 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_splits_vmas);
+
+/// `set_mempolicy_home_node` gives part of a VMA a home node through
+/// `mbind_range`, which splits it there.
+fn smoke_abi_mbind_home_node_splits_vmas() -> TestResult {
+    with_space(|| {
+        let space = crate::handlers::current_address_space().ok_or("no test address space")?;
+        let base = anon(0, 3, false)?;
+        let vmas = || {
+            space
+                .regions_metadata_snapshot()
+                .iter()
+                .filter(|r| r.base.as_u64() < base + 3 * PAGE && base < r.base.as_u64() + r.len)
+                .count()
+        };
+        if mbind(base, 3, MPOL_BIND, NODE0) != Some(0) || vmas() != 1 {
+            return Err("mbind of a whole VMA split it");
+        }
+        let home = call(
+            Syscall::SetMempolicyHomeNode.raw(),
+            a3(base + PAGE, PAGE, 0, 0),
+        );
+        if home != Some(0) || vmas() != 3 {
+            return Err("set_mempolicy_home_node did not split the VMA at its range's ends");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(base, 3 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_home_node_splits_vmas);
+
+/// `vma_modify_policy` merges what `mbind_range` changes with the VMAs next
+/// to it once their policies are equal (`is_mergeable_vma` →
+/// `mpol_equal`): `MPOL_DEFAULT` over a bound middle VMA, and the same
+/// policy over the VMAs on either side, each make one VMA again.
+fn smoke_abi_mbind_merges_vmas() -> TestResult {
+    const MPOL_DEFAULT: u64 = 0;
+    with_space(|| {
+        let space = crate::handlers::current_address_space().ok_or("no test address space")?;
+        let base = anon(0, 3, false)?;
+        let vmas = || {
+            space
+                .regions_metadata_snapshot()
+                .iter()
+                .filter(|r| r.base.as_u64() < base + 3 * PAGE && base < r.base.as_u64() + r.len)
+                .count()
+        };
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0) || vmas() != 3 {
+            return Err("mbind of the middle page did not split the VMA");
+        }
+        if mbind(base + PAGE, 1, MPOL_DEFAULT, 0) != Some(0) || vmas() != 1 || bound(base + PAGE) {
+            return Err("MPOL_DEFAULT over the bound VMA did not merge it back");
+        }
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0)
+            || mbind(base, 1, MPOL_BIND, NODE0) != Some(0)
+            || vmas() != 2
+        {
+            return Err("binding a neighbour to the same policy did not merge it");
+        }
+        if mbind(base + 2 * PAGE, 1, MPOL_BIND, NODE0) != Some(0) || vmas() != 1 {
+            return Err("binding the last VMA to the same policy did not merge it");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(base, 3 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_merges_vmas);

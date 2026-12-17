@@ -4339,9 +4339,10 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
     // present."
     //
     // Linux keeps the segment mapped from the file and clears that tail with
-    // `clear_user` right after `elf_map`, which faults the page in to do it.
-    // Here the window travels with the mapping owner and the fault clears the
-    // tail of the private copy it just filled — same bytes, page still lazy.
+    // `clear_user` right after `elf_map`, a store that copies the file's page
+    // into the mapping. The loader does the same, so the split page is the
+    // mapping's own copy when the load returns, and the pages before it still
+    // map the file's.
     //
     // The image below puts 0xFF immediately after the segment's file image, so
     // a missing zero fill cannot be mistaken for anything else.

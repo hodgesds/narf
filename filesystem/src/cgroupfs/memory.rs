@@ -392,6 +392,11 @@ fn ensure_hook_installed() {
             memcg_oom_hook,
         );
         narf_memory::install_page_stat_hook(page_stat_hook);
+        narf_memory::install_swap_charge_hooks(
+            charge_swap_hook,
+            uncharge_swap_hook,
+            charge_page_to_hook,
+        );
         narf_scheduler::install_memory_pid_provider();
     }
 }
@@ -512,7 +517,7 @@ pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
 }
 
 /// Release `id` if its cgroup is offline and nothing is charged to it any
-/// more. Allocation-free: the free-id list has room for every id, and the
+/// more, memory or swap: a slot records the id until it is freed. Allocation-free: the free-id list has room for every id, and the
 /// final `Arc` of the state, if this is it, is dropped after every lock is
 /// released.
 fn release_if_drained(id: narf_memory::MemcgId) {
@@ -526,7 +531,10 @@ fn release_if_drained(id: narf_memory::MemcgId) {
                 && e.state
                     .as_any()
                     .downcast_ref::<MemoryState>()
-                    .is_some_and(|m| m.current.load(Ordering::Acquire) == 0)
+                    .is_some_and(|m| {
+                        m.current.load(Ordering::Acquire) == 0
+                            && m.swap_current.load(Ordering::Acquire) == 0
+                    })
         });
         if drained {
             entry.take()
@@ -558,21 +566,9 @@ fn charge_page_hook(
     if bytes == 0 {
         return Ok(0);
     }
-    let cpu = narf_lib::percpu::current_cpu();
-    if BYPASS_CHARGE[cpu].load(Ordering::Acquire) != 0 {
+    let Some(_guard) = ChargeGuard::enter() else {
         return Ok(0);
-    }
-    if IN_CHARGE[cpu].swap(true, Ordering::AcqRel) {
-        return Ok(0);
-    }
-    struct Guard(usize);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            IN_CHARGE[self.0].store(false, Ordering::Release);
-        }
-    }
-    let _guard = Guard(cpu);
-
+    };
     let mut levels: Vec<Arc<dyn ControllerState>> = Vec::new();
     super::with_chain_states(pid, "memory", |state| levels.push(state.clone()));
     // The id the page records: the nearest level that has one. Every level
@@ -585,7 +581,40 @@ fn charge_page_hook(
     }) else {
         return Ok(0);
     };
-    let levels = &levels[first..];
+    charge_levels(&levels[first..], bytes, force)
+}
+
+/// This CPU is in a charge, which a charge it causes must not enter again,
+/// and is not one that the cgroup metadata asked to skip.
+struct ChargeGuard(usize);
+
+impl ChargeGuard {
+    fn enter() -> Option<Self> {
+        let cpu = narf_lib::percpu::current_cpu();
+        if BYPASS_CHARGE[cpu].load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        if IN_CHARGE[cpu].swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self(cpu))
+    }
+}
+
+impl Drop for ChargeGuard {
+    fn drop(&mut self) {
+        IN_CHARGE[self.0].store(false, Ordering::Release);
+    }
+}
+
+/// Charge `bytes` to the memory cgroups of `levels`, nearest first, whose
+/// first one has an id: that id, or the id of the one whose `memory.max`
+/// refused, after the levels before it were given their charge back.
+fn charge_levels(
+    levels: &[Arc<dyn ControllerState>],
+    bytes: u64,
+    force: bool,
+) -> Result<narf_memory::MemcgId, narf_memory::MemcgId> {
     let leaf = levels[0]
         .as_any()
         .downcast_ref::<MemoryState>()
@@ -663,6 +692,121 @@ fn uncharge_page_hook(id: narf_memory::MemcgId, bytes: u64) {
     }
 }
 
+/// The memory states of cgroup `id` and of the cgroups above it, nearest
+/// first, and whether `id` is offline; `None` if `id` names nothing.
+fn chain_of_id(id: narf_memory::MemcgId) -> Option<(Vec<Arc<dyn ControllerState>>, bool)> {
+    let slots = memcg_slots()?;
+    let mut levels = Vec::new();
+    let mut offline = None;
+    let mut next = id;
+    for _ in 0..MEMCG_ID_MAX {
+        if next == 0 || next as usize > MEMCG_ID_MAX {
+            break;
+        }
+        let (state, parent, gone) = {
+            let entry = slots[next as usize - 1].entry.lock();
+            let e = entry.as_ref()?;
+            (e.state.clone(), e.parent, e.offline)
+        };
+        offline.get_or_insert(gone);
+        levels.push(state);
+        next = parent;
+    }
+    Some((levels, offline?))
+}
+
+/// `narf_memory` hook that charges a page read back from swap to the cgroup its
+/// slot names (`mem_cgroup_swapin_charge_folio`). `None` if that cgroup is
+/// gone or offline: the caller charges the current task's instead.
+fn charge_page_to_hook(
+    id: narf_memory::MemcgId,
+    bytes: u64,
+    force: bool,
+) -> Option<Result<narf_memory::MemcgId, narf_memory::MemcgId>> {
+    let Some(_guard) = ChargeGuard::enter() else {
+        return Some(Ok(0));
+    };
+    let (levels, offline) = chain_of_id(id)?;
+    if offline {
+        return None;
+    }
+    Some(charge_levels(&levels, bytes, force))
+}
+
+/// `narf_memory` hook that charges a swap slot for a page charged to `id`
+/// (`__mem_cgroup_try_charge_swap`): the nearest online cgroup at or above
+/// `id` and every one above that, against `memory.swap.max`. Returns the
+/// cgroup charged, which the slot records, or `None` if a limit refuses.
+fn charge_swap_hook(id: narf_memory::MemcgId, bytes: u64) -> Option<narf_memory::MemcgId> {
+    let (levels, _) = chain_of_id(id)?;
+    // `mem_cgroup_id_get_online`.
+    let online = |state: &Arc<dyn ControllerState>| {
+        state
+            .as_any()
+            .downcast_ref::<MemoryState>()
+            .is_some_and(|m| {
+                memcg_slots()
+                    .and_then(|slots| slots.get((m.memcg_id() as usize).wrapping_sub(1)))
+                    .is_some_and(|slot| slot.entry.lock().as_ref().is_some_and(|e| !e.offline))
+            })
+    };
+    let first = levels.iter().position(online)?;
+    let levels = &levels[first..];
+    for (index, state) in levels.iter().enumerate() {
+        let Some(m) = state.as_any().downcast_ref::<MemoryState>() else {
+            continue;
+        };
+        if m.try_reserve_swap(bytes).is_err() {
+            // `memcg_memory_event` on the cgroup charged, as Linux does.
+            if let Some(charged) = levels[0].as_any().downcast_ref::<MemoryState>() {
+                charged.memory_event(MemoryEvent::SwapMax);
+                charged.memory_event(MemoryEvent::SwapFail);
+            }
+            for state in &levels[..index] {
+                if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+                    m.uncharge_swap(bytes);
+                }
+            }
+            return None;
+        }
+    }
+    levels[0]
+        .as_any()
+        .downcast_ref::<MemoryState>()
+        .map(MemoryState::memcg_id)
+}
+
+/// `narf_memory` hook that returns the charge of a freed slot to cgroup `id`
+/// and the ones above it. Runs where slots are freed, with any lock held:
+/// allocation-free.
+fn uncharge_swap_hook(id: narf_memory::MemcgId, bytes: u64) {
+    let Some(slots) = memcg_slots() else {
+        return;
+    };
+    let mut next = id;
+    for _ in 0..MEMCG_ID_MAX {
+        if next == 0 || next as usize > MEMCG_ID_MAX {
+            break;
+        }
+        let current = next;
+        let (state, parent, offline) = {
+            let entry = slots[current as usize - 1].entry.lock();
+            match entry.as_ref() {
+                Some(e) => (e.state.clone(), e.parent, e.offline),
+                None => break,
+            }
+        };
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.uncharge_swap(bytes);
+        }
+        drop(state);
+        if offline {
+            release_if_drained(current);
+        }
+        next = parent;
+    }
+}
+
 /// `narf_memory` memcg-OOM hook, run by the OOM reaper with no allocator or
 /// address-space lock held (Linux `mem_cgroup_out_of_memory`): kill one
 /// process inside memory cgroup `id`'s subtree, chosen by the OOM policy; if
@@ -724,6 +868,22 @@ pub fn uncharge_page_for_test(id: u32, bytes: u64) {
     uncharge_page_hook(id, bytes);
 }
 
+/// Test seams for the swap charge hooks.
+#[doc(hidden)]
+pub fn charge_swap_for_test(id: u32, bytes: u64) -> Option<u32> {
+    charge_swap_hook(id, bytes)
+}
+
+#[doc(hidden)]
+pub fn uncharge_swap_for_test(id: u32, bytes: u64) {
+    uncharge_swap_hook(id, bytes);
+}
+
+#[doc(hidden)]
+pub fn charge_page_to_for_test(id: u32, bytes: u64) -> Option<Result<u32, u32>> {
+    charge_page_to_hook(id, bytes, false)
+}
+
 #[derive(Debug)]
 pub struct MemoryController;
 
@@ -770,18 +930,20 @@ pub struct MemoryState {
     current: AtomicU64,
     /// `memory.peak` — high-water mark of `current`.
     peak: AtomicU64,
+    /// `memory.swap.current` — bytes of swap slots charged to this level and
+    /// the levels below it.
     swap_current: AtomicU64,
     /// `memory.swap.peak` — high-water mark of `swap_current`.
     swap_peak: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
-    /// allocator), so this stays 0 like `swap_current`.
+    /// allocator), so this stays 0.
     zswap_current: AtomicU64,
     min: IrqSafeSpinLock<u64>,
     low: IrqSafeSpinLock<u64>,
     /// `None` = "max".
     high: IrqSafeSpinLock<Option<u64>>,
     max: IrqSafeSpinLock<Option<u64>>,
-    /// `memory.swap.high` — stored; swap is not charged to cgroups yet.
+    /// `memory.swap.high` — stored; swap usage above it does not throttle.
     swap_high: IrqSafeSpinLock<Option<u64>>,
     swap_max: IrqSafeSpinLock<Option<u64>>,
     /// `memory.zswap.max` — stored limit, accounting-only (no effect),
@@ -1001,6 +1163,39 @@ impl MemoryState {
         let current = self.current.load(Ordering::Acquire);
         self.uncharge(amount);
         result.is_err() && current == amount
+    }
+
+    /// Reserve `amount` bytes of swap against `memory.swap.max`, as
+    /// [`Self::try_reserve_charge`] does against `memory.max`.
+    fn try_reserve_swap(&self, amount: u64) -> Result<u64, ()> {
+        let limit = self.swap_max.lock();
+        let mut current = self.swap_current.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(amount).ok_or(())?;
+            if limit.is_some_and(|max| next > max) {
+                return Err(());
+            }
+            match self.swap_current.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.swap_peak.fetch_max(next, Ordering::AcqRel);
+                    return Ok(next);
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn uncharge_swap(&self, amount: u64) {
+        let _ = self
+            .swap_current
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(amount))
+            });
     }
 
     /// Uncharge `amount` bytes, saturating at 0 so a free that races a

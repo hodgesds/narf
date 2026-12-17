@@ -6638,6 +6638,19 @@ impl FileOps for PerfEventFile {
             no_split: true,
             io: true,
             pfn_map: true,
+            pfn_mkwrite: true,
+        }
+    }
+
+    /// `perf_mmap_pfn_mkwrite`: "The first page is the user control page,
+    /// others are read-only." `map_range` maps every page read-only, and a
+    /// store to any page but the first, of the ring or of its AUX area, is
+    /// `VM_FAULT_SIGBUS`.
+    fn mmap_pfn_mkwrite(&self, offset: u64) -> Result<(), FsError> {
+        if offset == 0 {
+            Ok(())
+        } else {
+            Err(FsError::PermissionDenied)
         }
     }
 

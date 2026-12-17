@@ -103,7 +103,9 @@ fn smoke_memory_guard_install_faults_and_remove_restores() -> TestResult {
         if a.copy_user_bytes_nofault(va(BASE, 2), &mut byte) != 0 {
             return Err("a nofault kernel read crossed a guard page");
         }
-        if a.pin_user_page(va(BASE, 1)).is_some() {
+        if a.pin_user_page(va(BASE, 1), crate::PageAccess::Write)
+            .is_some()
+        {
             return Err("pin_user_page pinned a guard page");
         }
         // Idempotent: installing over an installed guard is a success.
@@ -189,6 +191,125 @@ fn smoke_memory_guard_walk_errors_match_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_memory_guard_walk_errors_match_linux);
+
+/// The same walk for MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE: a hole
+/// is ENOMEM after the pages around it were given up, and a locked mapping is
+/// EINVAL (`madvise_dontneed_free_valid_vma`) after the ones before it were.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_discard_walk_errors_match_linux() -> TestResult {
+    const BASE: u64 = 0x0000_0080_0090_0000;
+    // [0,1) plain | [1,2) hole | [2,3) plain | [3,4) locked | [4,5) plain
+    let layout = || -> Result<AddressSpace, TestResult> {
+        let a = faulted_space(BASE, 5)?;
+        if a.punch_fixed(va(BASE, 1), PAGE).is_err() || a.mlock_range(va(BASE, 3), PAGE).is_err() {
+            core::mem::forget(a);
+            return Err(TestResult::Fail("build the walk layout"));
+        }
+        Ok(a)
+    };
+    let resident =
+        |a: &AddressSpace| [0, 2, 3, 4].map(|page| backing(a, va(BASE, page)).raw() != 0);
+
+    let a = match layout() {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let dontneed = (|| {
+        if a.madvise_dontneed(va(BASE, 1), PAGE) != Err(AddressSpaceError::Unmapped) {
+            return Err("a range without a mapping was not ENOMEM");
+        }
+        if a.madvise_dontneed(va(BASE, 0), 3 * PAGE) != Err(AddressSpaceError::Unmapped)
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_DONTNEED over a hole did not do the mapped parts");
+        }
+        if a.madvise_dontneed(va(BASE, 2), 3 * PAGE) != Err(AddressSpaceError::OutOfRange)
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_DONTNEED of a locked mapping was not EINVAL");
+        }
+        if a.madvise_dontneed_locked(va(BASE, 2), 3 * PAGE) != Ok(()) || resident(&a) != [false; 4]
+        {
+            return Err("MADV_DONTNEED_LOCKED did not take a locked mapping");
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    if let Err(why) = dontneed {
+        return TestResult::Fail(why);
+    }
+
+    let a = match layout() {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let free = (|| {
+        if a.madvise_free(va(BASE, 0), 3 * PAGE) != Err(AddressSpaceError::Unmapped)
+            || a.discard_lazyfree_pages(16) != 2
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_FREE over a hole did not do the mapped parts");
+        }
+        // SAFETY: the page lies in a region of the live root.
+        unsafe { a.demand_alloc_page(va(BASE, 2)) }.map_err(|_| "fault back in")?;
+        if a.madvise_free(va(BASE, 1), 4 * PAGE) != Err(AddressSpaceError::OutOfRange)
+            || a.discard_lazyfree_pages(16) != 1
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_FREE did not stop at the locked mapping");
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    match free {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_discard_walk_errors_match_linux);
+
+/// `can_madv_lru_vma`: `MADV_COLD` and `MADV_PAGEOUT` refuse a locked VMA with
+/// EINVAL, after doing the VMAs before it, and a hole with ENOMEM; the locked
+/// page stays resident.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_cold_and_pageout_refuse_locked_vmas() -> TestResult {
+    const BASE: u64 = 0x0000_0080_00B0_0000;
+    // [0,1) plain | [1,2) hole | [2,3) plain | [3,4) locked | [4,5) plain
+    let a = match faulted_space(BASE, 5) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let result = (|| {
+        if a.punch_fixed(va(BASE, 1), PAGE).is_err() || a.mlock_range(va(BASE, 3), PAGE).is_err() {
+            return Err("build the walk layout");
+        }
+        type Advice = fn(&AddressSpace, VirtAddr, u64) -> Result<(), AddressSpaceError>;
+        let advice: [Advice; 2] = [AddressSpace::madvise_cold, AddressSpace::madvise_pageout];
+        for advise in advice {
+            if advise(&a, va(BASE, 3), PAGE) != Err(AddressSpaceError::OutOfRange) {
+                return Err("MADV_COLD/MADV_PAGEOUT of a locked VMA was not EINVAL");
+            }
+            if advise(&a, va(BASE, 2), 3 * PAGE) != Err(AddressSpaceError::OutOfRange) {
+                return Err("MADV_COLD/MADV_PAGEOUT did not stop at a locked VMA");
+            }
+            if advise(&a, va(BASE, 0), 2 * PAGE) != Err(AddressSpaceError::Unmapped) {
+                return Err("MADV_COLD/MADV_PAGEOUT over a hole was not ENOMEM");
+            }
+            if backing(&a, va(BASE, 3)).raw() == 0 {
+                return Err("MADV_COLD/MADV_PAGEOUT took a locked page");
+            }
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_cold_and_pageout_refuse_locked_vmas);
 
 /// `is_valid_guard_vma(vma, allow_locked)`: install refuses an mlocked VMA,
 /// remove accepts it. A populate (mlock after install) skips the guard.
@@ -470,7 +591,9 @@ fn smoke_memory_guard_shared_page_keeps_frame_without_leaf() -> TestResult {
         if a.copy_user_bytes_nofault(va(BASE, 0), &mut byte) != 0 {
             return Err("a nofault kernel read went through a shared guard");
         }
-        if a.pin_user_page(va(BASE, 0)).is_some() {
+        if a.pin_user_page(va(BASE, 0), crate::PageAccess::Write)
+            .is_some()
+        {
             return Err("pin_user_page pinned a shared guard page");
         }
         // SAFETY: BASE lies in a live region of `a`.
@@ -497,3 +620,71 @@ kernel_test_in!(
     "memory",
     smoke_memory_guard_shared_page_keeps_frame_without_leaf
 );
+
+/// `is_valid_guard_vma` refuses `VM_SPECIAL`, hugetlb and locked VMAs only: a
+/// mapping of a file's cache takes a guard as anonymous memory does. Its page
+/// leaves the mapping (`zap_page_range_single`) and stays with the file, and
+/// nothing maps it again until the guard goes.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_guard_on_a_file_mapping() -> TestResult {
+    const BASE: u64 = 0x0000_0080_00A0_0000;
+    const FILE: RegionPerms = RegionPerms(
+        RegionPerms::READ.0
+            | RegionPerms::WRITE.0
+            | RegionPerms::SHARED.0
+            | RegionPerms::FILE_DEMAND.0
+            | RegionPerms::LOCK_EXEMPT.0
+            | RegionPerms::PINNABLE_RAM.0,
+    );
+    // SAFETY: a fresh user address space; its root is live until forgotten.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let frame = match crate::alloc_frame() {
+        Ok(frame) => frame.start_address(),
+        Err(_) => {
+            core::mem::forget(a);
+            return TestResult::Skip("frame drained");
+        }
+    };
+    let result = (|| {
+        a.map_region(Region {
+            base: va(BASE, 0),
+            len: PAGE,
+            perms: FILE,
+            phys: alloc::vec![frame].into(),
+        })
+        .map_err(|_| "map the file page")?;
+        // SAFETY: BASE lies in a live region of `a`.
+        unsafe { a.demand_alloc_page(va(BASE, 0)) }.map_err(|_| "fault the file page in")?;
+        if leaf(&a, va(BASE, 0)) != Some(frame) {
+            return Err("setup: the file page is not mapped");
+        }
+        if a.madvise_guard_install(va(BASE, 0), PAGE).is_err() {
+            return Err("a guard over a file mapping was refused");
+        }
+        if !a.is_guard_page(va(BASE, 0)) || leaf(&a, va(BASE, 0)).is_some() {
+            return Err("the guarded file page is still mapped");
+        }
+        if backing(&a, va(BASE, 0)).raw() != 0 {
+            return Err("the mapping still holds the file's page");
+        }
+        // SAFETY: as above.
+        if unsafe { a.demand_alloc_page(va(BASE, 0)) } != Err(AddressSpaceError::GuardPage) {
+            return Err("a fault on the guard was not GuardPage");
+        }
+        if a.madvise_guard_remove(va(BASE, 0), PAGE).is_err() || a.is_guard_page(va(BASE, 0)) {
+            return Err("remove over a file mapping failed");
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    crate::free_frame(crate::PhysFrame::new(frame));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_guard_on_a_file_mapping);

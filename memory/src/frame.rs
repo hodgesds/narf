@@ -2268,12 +2268,79 @@ pub fn alloc_frame_on_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, F
 
 /// Reserve-respecting variant of [`alloc_frame_anywhere`].
 pub fn alloc_frame_anywhere_ctx(ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_anywhere_charging(ctx, true)
+}
+
+fn alloc_frame_anywhere_charging(
+    ctx: AllocContext,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     let node = current_cpu_node();
     reserve_permits(ctx, node)?;
-    let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
+    let charge = charge_user_alloc(
+        if charge { ctx } else { AllocContext::Kernel },
+        node,
+        PAGE_SIZE,
+    )?;
     let r = with_installed(|a| a.alloc_frame_anywhere());
     commit_user_charge(charge, &r, PAGE_SIZE);
     r
+}
+
+/// `User`-context allocation on `node` (falling back as
+/// [`alloc_frame_on_ctx`] does), `anywhere` for the allocator's choice, or
+/// strictly on `node` preferring `preferred`'s distance order, without a
+/// memory-cgroup charge: for a page that is charged to a cgroup other than the
+/// current task's ([`charge_frame_to_memcg`]).
+pub(crate) fn alloc_user_frame_uncharged(
+    node: usize,
+    strict: Option<usize>,
+    anywhere: bool,
+) -> Result<PhysFrame, FrameAllocError> {
+    match strict {
+        Some(preferred) => alloc_frame_on_strict_inner(node, preferred, AllocContext::User, false),
+        None if anywhere => alloc_frame_anywhere_charging(AllocContext::User, false),
+        None => alloc_frame_on_charging(node, AllocContext::User, false),
+    }
+}
+
+/// Charge `frame`, a user page allocated without a charge, to memory cgroup
+/// `id`, or to the current task's if `id` is gone (Linux
+/// `mem_cgroup_swapin_charge_folio`). On `Err` nothing was charged, the caller
+/// frees the frame, and the cgroup at its limit has a memcg OOM queued, as for
+/// a refused charge of the current task's.
+pub(crate) fn charge_frame_to_memcg(frame: PhysFrame, id: u32) -> Result<(), FrameAllocError> {
+    #[cfg(feature = "cgroup")]
+    match crate::cgroup_charge::charge_memcg(id, PAGE_SIZE, false) {
+        Ok((charged, _)) => record_frame_charge(
+            frame.start_address(),
+            charged,
+            crate::cgroup_charge::MemcgPageKind::Anon,
+            PAGE_SIZE,
+        ),
+        Err((refused, pid)) => {
+            crate::cgroup_charge::request_memcg_oom(refused, pid);
+            let node = current_cpu_node().min(MAX_NUMA_NODES - 1);
+            return Err(crate::reclaim::request_reclaim_ticket(node, 1, false)
+                .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure));
+        }
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = (frame, id);
+    Ok(())
+}
+
+/// The memory cgroup that the user page `phys` is charged to; 0 for none.
+pub(crate) fn page_memcg(phys: PhysAddr) -> u32 {
+    #[cfg(feature = "cgroup")]
+    {
+        cow::frame_memcg(phys)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    {
+        let _ = phys;
+        0
+    }
 }
 
 /// `User`-context strict per-node allocation of a page-migration destination.
@@ -2298,6 +2365,17 @@ pub fn user_charged_bytes() -> u64 {
     {
         0
     }
+}
+
+/// Mark the page in `frame` dirty (`folio_mark_dirty`), as a filesystem whose
+/// pages are memory (tmpfs, `shmem_write_end`) does when it writes to one.
+pub fn mark_frame_dirty(frame: PhysFrame) {
+    crate::page_flags::mark_dirty(frame.start_address());
+}
+
+/// Whether the page in `frame` is dirty (`folio_test_dirty`).
+pub fn frame_dirty(frame: PhysFrame) -> bool {
+    crate::page_flags::is_dirty(frame.start_address())
 }
 
 /// Move the memory-cgroup charge of a migrating page from `old` to `new`.
@@ -3392,12 +3470,27 @@ const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
 fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_on_charging(node, ctx, true)
+}
+
+/// [`alloc_frame_on_inner_ctx`], with the memory-cgroup charge of a user
+/// allocation made only when `charge` is set (a page read back from swap is
+/// charged to the cgroup its slot names instead).
+fn alloc_frame_on_charging(
+    node: usize,
+    ctx: AllocContext,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     reserve_permits(ctx, node)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
     // the frame so its final free uncharges the same cgroup. Kernel
     // allocations (`alloc_frame`, the heap) are not charged.
-    let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
+    let charge = charge_user_alloc(
+        if charge { ctx } else { AllocContext::Kernel },
+        node,
+        PAGE_SIZE,
+    )?;
     let mut r = with_installed(|a| a.alloc_frame_on(node));
     if r.is_err() {
         // The slab grows one size-class at a time and parks emptied frames in
@@ -4015,6 +4108,12 @@ fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
         // here came from a stale page-table addr or bad pointer.)
         return;
     }
+    // `free_pages_prepare` clears the flags of every page of the block, as
+    // the single-frame path does: a page that a block's owner let a mapping
+    // see (a file page, a dirty one) must not lend that to the next owner.
+    for page in 0..1u64 << order {
+        crate::page_flags::clear_at_free(PhysAddr::new(phys + page * PAGE_SIZE));
+    }
     let node = phys_to_node(phys);
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return;
@@ -4071,9 +4170,80 @@ fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
 pub fn free_frame(f: PhysFrame) {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_free_caller(core::panic::Location::caller());
+    // The zero page is every mapping's and nobody's: no reference to it is
+    // counted, so none may free it.
+    if is_zero_page(f.start_address()) {
+        return;
+    }
     if let Some(a) = current_alloc() {
         a.free_frame(f);
     }
+}
+
+/// The zero page: Linux `ZERO_PAGE()` (`empty_zero_page` on x86 and arm64).
+/// A load from private anonymous memory that nothing has stored to maps it
+/// read-only instead of a page of its own (`do_anonymous_page`); the first
+/// store copies it (`wp_page_copy`). It is a frame of RAM taken once and
+/// never given back, rather than a page of the kernel image, so that a user
+/// leaf maps memory with the attributes and tags of any user page.
+///
+/// It is no page that a mapping has (`vm_normal_page` reports none): its
+/// references, pins and reverse-map entries are not kept ([`cow`] and
+/// `crate::rmap` ignore it, [`free_frame`] never frees it), it is in no RSS
+/// and no memory cgroup, and reclaim, migration and KSM pass it by. A leaf of
+/// it is never writable.
+static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// What [`cow::count`] reports for the zero page: always shared, so no path
+/// that reuses an exclusive page in place takes it, with room to add to it.
+pub(crate) const ZERO_PAGE_REFS: u32 = u32::MAX / 2;
+
+/// The zero page, taken from the allocator the first time it is asked for.
+/// `None` only if that first allocation fails; the caller then backs the page
+/// with a page of its own, as before.
+pub fn zero_page() -> Option<PhysAddr> {
+    let current = ZERO_PAGE.load(Ordering::Acquire);
+    if current != 0 {
+        return Some(PhysAddr::new(current));
+    }
+    let frame = alloc_frame().ok()?.start_address();
+    // SAFETY: a fresh frame that nothing else has, through the direct map.
+    unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, PAGE_SIZE as usize) };
+    match ZERO_PAGE.compare_exchange(0, frame.raw(), Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(frame),
+        Err(winner) => {
+            free_frame(PhysFrame::new(frame));
+            Some(PhysAddr::new(winner))
+        }
+    }
+}
+
+/// `frames` with the zero page in them replaced by 0, which the batch
+/// operations of [`cow`] pass over, or `None` if it is not among them.
+fn without_zero_page(frames: &[PhysAddr]) -> Option<Vec<PhysAddr>> {
+    if ZERO_PAGE.load(Ordering::Relaxed) == 0 || !frames.iter().any(|&phys| is_zero_page(phys)) {
+        return None;
+    }
+    Some(
+        frames
+            .iter()
+            .map(|&phys| {
+                if is_zero_page(phys) {
+                    PhysAddr::new(0)
+                } else {
+                    phys
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether `phys` is the zero page (`is_zero_pfn`). A frame can only be
+/// compared with it once it was published, which the region lock that handed
+/// the frame out orders after the publication.
+#[inline]
+pub fn is_zero_page(phys: PhysAddr) -> bool {
+    phys.raw() != 0 && ZERO_PAGE.load(Ordering::Relaxed) == phys.raw()
 }
 
 /// Reserve a fully-free physical frame range: pull it out of the buddy free
@@ -4311,7 +4481,8 @@ fn buddy_free_frame(f: PhysFrame) {
     // buddy (see `donate_range`), so any caller handing one to
     // `free_frame` has a bad source phys — typically a page-table
     // entry whose `addr()` mask resolved to a sentinel.
-    if f.start_address().raw() < LOW_RESERVED_BYTES {
+    // Nor is the zero page ever freed.
+    if f.start_address().raw() < LOW_RESERVED_BYTES || is_zero_page(f.start_address()) {
         return;
     }
     if cow::dec_ref(f.start_address()) > 0 {
@@ -4347,6 +4518,7 @@ fn buddy_return_unreferenced_frame(f: PhysFrame) {
 
 /// Complete work that must precede publication of a final-owner frame.
 fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
+    crate::page_flags::clear_at_free(phys);
     // DEBUG_VM analogue of Linux `free_pages_prepare`'s "nonzero mapcount"
     // `bad_page` check (mm/page_alloc.c): a frame genuinely returning to the
     // buddy (COW refcount just reached 0) must have no reverse-map owners. A
@@ -4533,7 +4705,8 @@ fn buddy_free_frame_batch(frames: &[PhysFrame]) -> usize {
     let mut freed = 0usize;
     for frame in frames {
         let phys = frame.start_address();
-        if phys.raw() < LOW_RESERVED_BYTES {
+        // The zero page is never freed.
+        if phys.raw() < LOW_RESERVED_BYTES || is_zero_page(phys) {
             continue;
         }
         valid[valid_len] = phys;
@@ -4558,7 +4731,8 @@ pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) {
     let mut valid = [PhysAddr::new(0); FREE_BATCH_WINDOW];
     let mut valid_len = 0usize;
     for &phys in phys_list {
-        if phys.raw() < LOW_RESERVED_BYTES {
+        // The zero page is never freed.
+        if phys.raw() < LOW_RESERVED_BYTES || is_zero_page(phys) {
             continue;
         }
         valid[valid_len] = phys;
@@ -4582,7 +4756,8 @@ unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) {
     let mut valid = [PhysAddr::new(0); FREE_BATCH_WINDOW];
     let mut valid_len = 0usize;
     for &phys in phys_list {
-        if phys.raw() < LOW_RESERVED_BYTES {
+        // The zero page is never freed.
+        if phys.raw() < LOW_RESERVED_BYTES || is_zero_page(phys) {
             continue;
         }
         valid[valid_len] = phys;
@@ -5523,6 +5698,10 @@ pub mod cow {
     /// Retain RAM independently of its mappings. The caller holds the mapping
     /// lock so fork cannot observe the count increment before pin publication.
     pub(crate) fn pin_ref(phys: PhysAddr) {
+        // `try_grab_folio`: the zero page is not pinned.
+        if super::is_zero_page(phys) {
+            return;
+        }
         inc_ref(phys);
         if let Some(pins) = flat_pins(phys.raw()) {
             pins.fetch_add(1, Ordering::Release);
@@ -5539,6 +5718,9 @@ pub mod cow {
     /// which sees no marker must also see the completed owner decrement;
     /// otherwise it could mistake a remaining pin for an already-COW mapping.
     pub(crate) fn unpin_ref(phys: PhysAddr) {
+        if super::is_zero_page(phys) {
+            return;
+        }
         super::free_frame(super::PhysFrame::new(phys));
         if let Some(pins) = flat_pins(phys.raw()) {
             let previous = pins.fetch_sub(1, Ordering::AcqRel);
@@ -5554,7 +5736,25 @@ pub mod cow {
         }
     }
 
+    /// How many of the frame's references are pins.
+    pub(crate) fn pin_count(phys: PhysAddr) -> u32 {
+        if super::is_zero_page(phys) {
+            return 0;
+        }
+        match flat_pins(phys.raw()) {
+            Some(pins) => pins.load(Ordering::Acquire),
+            None => SPILL_PINS[ref_shard(phys.raw())]
+                .lock()
+                .as_ref()
+                .and_then(|map| map.get(&phys.raw()).copied())
+                .unwrap_or(0),
+        }
+    }
+
     pub(crate) fn is_pinned(phys: PhysAddr) -> bool {
+        if super::is_zero_page(phys) {
+            return false;
+        }
         match flat_pins(phys.raw()) {
             Some(pins) => pins.load(Ordering::Acquire) != 0,
             None => SPILL_PINS[ref_shard(phys.raw())]
@@ -5708,6 +5908,7 @@ pub mod cow {
         }
         #[cfg(feature = "cgroup")]
         init_memcg_words(frames);
+        crate::page_flags::init(frames);
         FLAT_FRAMES.store(frames, Ordering::Relaxed);
         FLAT.store(base, Ordering::Release);
         // Page tables registered before the table existed (kernel tables
@@ -5721,6 +5922,9 @@ pub mod cow {
     /// owner plus the "1" for the new sharer. Subsequent
     /// `inc_ref`s add one each.
     pub fn inc_ref(phys: PhysAddr) -> u32 {
+        if super::is_zero_page(phys) {
+            return super::ZERO_PAGE_REFS;
+        }
         let key = phys.raw();
         if let Some(slot) = flat_slot(key) {
             let (previous, _) = flat_increment(slot, 0);
@@ -5748,6 +5952,9 @@ pub mod cow {
     /// frame occurs more than once, every occurrence is marked so every parent
     /// alias loses WRITE before the child can observe it.
     pub fn inc_ref_batch(frames: &[PhysAddr]) -> Vec<bool> {
+        if let Some(frames) = super::without_zero_page(frames) {
+            return inc_ref_batch(&frames);
+        }
         if !FLAT.load(Ordering::Acquire).is_null() {
             let epoch = flat_next_epoch();
             let mut newly_shared = alloc::vec![false; frames.len()];
@@ -5876,6 +6083,10 @@ pub mod cow {
         pub(crate) fn retain(&mut self, phys: PhysAddr) -> bool {
             let key = phys.raw();
             debug_assert_ne!(key, 0, "COW retain requires a resident frame");
+            // The zero page is shared already and keeps no count.
+            if super::is_zero_page(phys) {
+                return false;
+            }
             if let Some(slot) = flat_slot(key) {
                 if self.flat_epoch == 0 {
                     self.flat_epoch = flat_next_epoch();
@@ -5909,7 +6120,7 @@ pub mod cow {
             let mut guard = None;
             for &phys in frames {
                 let key = phys.raw();
-                if key == 0 || ref_shard(key) != shard {
+                if key == 0 || ref_shard(key) != shard || super::is_zero_page(phys) {
                     continue;
                 }
                 if let Some(slot) = flat_slot(key) {
@@ -5935,6 +6146,9 @@ pub mod cow {
     /// 0 — `free_frame` then returns the frame to the bin
     /// directly, matching pre-COW semantics.
     pub fn dec_ref(phys: PhysAddr) -> u32 {
+        if super::is_zero_page(phys) {
+            return super::ZERO_PAGE_REFS;
+        }
         let key = phys.raw();
         if let Some(slot) = flat_slot(key) {
             return flat_decrement(slot, false).map_or(0, |(_, next)| next);
@@ -5958,6 +6172,9 @@ pub mod cow {
     /// are processed as distinct owner drops. Each touched shard is locked
     /// once, eliminating per-page IRQ disable/restore cycles during teardown.
     pub fn dec_ref_batch(frames: &[PhysAddr]) -> Vec<PhysAddr> {
+        if let Some(frames) = super::without_zero_page(frames) {
+            return dec_ref_batch(&frames);
+        }
         if !FLAT.load(Ordering::Acquire).is_null() {
             let mut releasable = Vec::with_capacity(frames.len());
             for &phys in frames {
@@ -6112,6 +6329,9 @@ pub mod cow {
     /// Read-only peek at a frame's refcount. Returns 0 if the
     /// frame was never registered; otherwise the current count.
     pub fn count(phys: PhysAddr) -> u32 {
+        if super::is_zero_page(phys) {
+            return super::ZERO_PAGE_REFS;
+        }
         let key = phys.raw();
         if let Some(slot) = flat_slot(key) {
             return slot.load(Ordering::Acquire) as u32;
@@ -6130,6 +6350,15 @@ pub mod cow {
     /// lock acquisition per leaf. Zero/unregistered frames report zero and
     /// duplicate inputs receive identical snapshots.
     pub fn count_batch(frames: &[PhysAddr]) -> Vec<u32> {
+        if let Some(filtered) = super::without_zero_page(frames) {
+            let mut counts = count_batch(&filtered);
+            for (count, &phys) in counts.iter_mut().zip(frames) {
+                if super::is_zero_page(phys) {
+                    *count = super::ZERO_PAGE_REFS;
+                }
+            }
+            return counts;
+        }
         if !FLAT.load(Ordering::Acquire).is_null() {
             let mut counts = alloc::vec![0; frames.len()];
             for (index, phys) in frames.iter().enumerate() {

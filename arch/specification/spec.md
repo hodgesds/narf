@@ -290,6 +290,19 @@ pub mod aarch64::cpu_facts {
     pub fn facts(cpu: usize) -> Option<CpuFacts>;
 }
 
+/// FEAT_HAFDBS: hardware management of the access flag and, through DBM, of
+/// the dirty state. `enable_this_cpu` runs on every CPU before EL0 does and sets
+/// `TCR_EL1.HA`, and `HD` unless an erratum breaks it (1024718, 2051678).
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::hafdbs {
+    pub const TCR_HA: u64;
+    pub const TCR_HD: u64;
+    pub const fn tcr_bits(mmfr1: u64, midr: u32) -> u64;
+    pub fn enable_this_cpu();
+    /// Every CPU sets the access flag itself (`cpu_has_hw_af`).
+    pub fn access_flag() -> bool;
+}
+
 /// FSGSBASE is enabled independently on every supporting CPU before EL0 runs.
 /// The accessors use RDFSBASE/WRFSBASE only when the current CPU's CR4 cache
 /// confirms the enable bit and otherwise use the architectural MSR fallback.
