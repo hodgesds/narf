@@ -7,7 +7,7 @@
 //! (`perf_cgroup_connect`, `perf_cgroup_match`).
 
 use super::*;
-use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DISABLED, PERF_FLAG_PID_CGROUP};
+use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DISABLED, PERF_FLAG_PID_CGROUP, PERF_SAMPLE_CGROUP};
 
 const PARENT: &[u8] = b"/sys/fs/cgroup/t_perfcg\0";
 const CHILD: &[u8] = b"/sys/fs/cgroup/t_perfcg/c\0";
@@ -293,4 +293,68 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
 kernel_test_in!(
     "syscall_abi/perf",
     smoke_perf_cgroup_event_clock_follows_members
+);
+
+/// #4100: `PERF_SAMPLE_CGROUP` is accepted and renders the sampled
+/// task's cgroup id (captured at sample time) after the IP field.
+fn smoke_perf_sample_cgroup_renders_task_cgroup() -> TestResult {
+    with_cgroups(|_cg| {
+        narf_filesystem::cgroupfs::attach_by_path("/t_perfcg/c", FAKE_TASK)
+            .map_err(|_| "moving the test task into the child cgroup failed")?;
+        let want = narf_filesystem::cgroupfs::cgroup_by_path("/t_perfcg/c")
+            .map(|cg| cg.cgroup_id())
+            .ok_or("child cgroup vanished")?;
+        let attr = PerfEventAttr {
+            sample_type: 1 | PERF_SAMPLE_CGROUP, // PERF_SAMPLE_IP | CGROUP
+            ..sw_attr(PERF_COUNT_SW_DUMMY)
+        };
+        let cpu = narf_lib::percpu::current_cpu() as i64;
+        let fd = perf_open(&attr, 0, cpu, -1, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("PERF_SAMPLE_CGROUP event did not open")?;
+        let outcome = (|| {
+            let ops = crate::fd::with_table(FAKE_TASK, |t| {
+                t.get(fd as u32).map(|entry| entry.ops.clone())
+            })
+            .flatten()
+            .ok_or("perf fd absent from the fd table")?;
+            let ring = ops
+                .mmap_backing(0, 3 * 4096)
+                .map_err(|_| "perf sample mmap failed")?;
+            let frames = ring.frames.clone();
+            enable(fd)?;
+            if !crate::perf_event::sample_fd_for_test(fd as u32, FAKE_TASK, 0x1234) {
+                return Err("sample_fd_for_test did not sample");
+            }
+            // SAFETY: ops owns the metadata frame; data_head at +1024.
+            let data_head = unsafe {
+                core::ptr::read_volatile(
+                    narf_memory::PhysAddr::new(frames[0] + 1024).kernel_ptr::<u64>(),
+                )
+            };
+            if data_head != 24 {
+                return Err("PERF_SAMPLE_CGROUP record has the wrong wire size");
+            }
+            // SAFETY: the record starts at data page 0.
+            let record = unsafe {
+                core::slice::from_raw_parts(
+                    narf_memory::PhysAddr::new(frames[1]).kernel_ptr::<u8>(),
+                    24,
+                )
+            };
+            if u32::from_ne_bytes(record[0..4].try_into().unwrap()) != 9
+                || u64::from_ne_bytes(record[8..16].try_into().unwrap()) != 0x1234
+                || u64::from_ne_bytes(record[16..24].try_into().unwrap()) != want
+            {
+                return Err("PERF_SAMPLE_CGROUP did not render the task's cgroup id");
+            }
+            Ok(())
+        })();
+        close(fd);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_sample_cgroup_renders_task_cgroup
 );

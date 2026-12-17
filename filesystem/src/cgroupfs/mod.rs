@@ -842,6 +842,30 @@ pub fn task_in_cgroup_subtree(pid: Option<u64>, tid: u64, cgroup_id: u64) -> boo
     }
 }
 
+/// The id of the cgroup thread `tid` of process `pid` runs in: Linux
+/// `cgroup_id(task_dfl_cgroup(current))`, the value `PERF_SAMPLE_CGROUP`
+/// renders. A task with no process, or one not placed yet, is in the
+/// root; 0 only before the root exists. Allocation-free like
+/// [`task_in_cgroup_subtree`]: the perf capture path calls it in IRQ
+/// context, so it must not clone or drop an `Arc`.
+pub fn task_cgroup_id(pid: Option<u64>, tid: u64) -> u64 {
+    let root_id = || CGROUP_ROOT.get().map_or(0, |root| root.ino);
+    let Some(pid) = pid else {
+        return root_id();
+    };
+    {
+        let threads = THREAD_CGROUP.lock();
+        if let Some(cg) = threads.get(&tid) {
+            return cg.ino;
+        }
+    }
+    let tasks = TASK_CGROUP.lock();
+    match tasks.get(&pid) {
+        Some(cg) => cg.ino,
+        None => root_id(),
+    }
+}
+
 /// The cgroup at cgroupfs-relative `path` (`""` or `"/"` is the root).
 pub fn cgroup_by_path(path: &str) -> Option<Arc<Cgroup>> {
     let mut cur = root();
