@@ -12183,41 +12183,15 @@ impl AddressSpace {
                 .fold(0usize, |sum, range| sum.saturating_add(range.pages)),
             ..crate::swap::SwapBatchReport::default()
         };
-        let batch_pages = crate::swap::swap_batch_pages();
         for range in &plan.ranges {
             if range.address_space_root != self.root {
                 report.error = Some(crate::swap::SwapError::InvalidBatch);
                 return report;
             }
-            let mut offset = 0usize;
-            while offset < range.pages {
-                let pages = (range.pages - offset).min(batch_pages);
-                let byte_offset = match (offset as u64).checked_mul(4096) {
-                    Some(offset) => offset,
-                    None => {
-                        report.error = Some(crate::swap::SwapError::InvalidBatch);
-                        return report;
-                    }
-                };
-                let base = match range.base.as_u64().checked_add(byte_offset) {
-                    Some(base) => VirtAddr::new(base),
-                    None => {
-                        report.error = Some(crate::swap::SwapError::InvalidBatch);
-                        return report;
-                    }
-                };
-                report.attempted_pages = report.attempted_pages.saturating_add(pages);
-                report.submissions = report.submissions.saturating_add(1);
-                // SAFETY: forwarded live-root contract; the callee validates
-                // and transactionally pins every Region backing slot.
-                match unsafe { self.swap_out_private_batch(base, pages) } {
-                    Ok(done) => report.swapped_pages = report.swapped_pages.saturating_add(done),
-                    Err(error) => {
-                        report.error = Some(error);
-                        return report;
-                    }
-                }
-                offset += pages;
+            // SAFETY: forwarded live-root contract; the callee validates and
+            // transactionally pins every Region backing slot.
+            if !unsafe { self.swap_out_run(range.base, range.pages, &mut report) } {
+                return report;
             }
         }
         report

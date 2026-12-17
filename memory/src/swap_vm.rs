@@ -22,7 +22,7 @@ use super::{
     is_device_mapping, leaf_for_access, leaf_marks, take_leaf, AddressSpace, AddressSpaceError,
     PageAccess, PageMarks, RegionPerms, RegionTable,
 };
-use crate::swap::{SwapError, SwapLookup, SwapPte};
+use crate::swap::{SwapBatchReport, SwapError, SwapLookup, SwapPte};
 use crate::{PhysAddr, VirtAddr};
 
 /// Whether reclaim may take the pages of a region with these permissions to
@@ -538,5 +538,44 @@ impl AddressSpace {
         crate::rmap::add(frame, self.root, page);
         table.swap_pages.remove(&v);
         Some(taken)
+    }
+
+    /// Swap out the `pages` pages from `base` that are in memory, in batches of
+    /// up to the batch knob's pages ([`Self::swap_out_private_batch`]), and add
+    /// what happened to `report`. False once a batch fails; its error is in
+    /// `report`, and the batches before it stay done.
+    ///
+    /// # Safety
+    /// As [`Self::swap_out_private_batch`].
+    pub(super) unsafe fn swap_out_run(
+        &self,
+        base: VirtAddr,
+        pages: usize,
+        report: &mut SwapBatchReport,
+    ) -> bool {
+        let batch_pages = crate::swap::swap_batch_pages();
+        let mut offset = 0usize;
+        while offset < pages {
+            let chunk = (pages - offset).min(batch_pages);
+            let at = (offset as u64)
+                .checked_mul(4096)
+                .and_then(|bytes| base.as_u64().checked_add(bytes));
+            let Some(at) = at else {
+                report.error = Some(SwapError::InvalidBatch);
+                return false;
+            };
+            report.attempted_pages = report.attempted_pages.saturating_add(chunk);
+            report.submissions = report.submissions.saturating_add(1);
+            // SAFETY: forwarded.
+            match unsafe { self.swap_out_private_batch(VirtAddr::new(at), chunk) } {
+                Ok(done) => report.swapped_pages = report.swapped_pages.saturating_add(done),
+                Err(error) => {
+                    report.error = Some(error);
+                    return false;
+                }
+            }
+            offset += chunk;
+        }
+        true
     }
 }
