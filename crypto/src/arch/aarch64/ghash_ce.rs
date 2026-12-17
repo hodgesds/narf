@@ -26,8 +26,47 @@
 //!
 //! Four blocks are folded per reduction: `Y' = (Y ⊕ X0)·H⁴ ⊕ X1·H³ ⊕
 //! X2·H² ⊕ X3·H`.
+//!
+//! A [`Key`] can instead run on the 8-bit `PMULL` of baseline AdvSIMD
+//! ([`super::ghash_neon`], one block per multiplication) for cores
+//! without FEAT_PMULL; the representation and conversions are shared.
 
 use zeroize::Zeroize;
+
+use super::ghash_neon;
+
+/// Which multiplier a [`Key`] runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gf {
+    /// FEAT_PMULL (64×64-bit `PMULL`), four blocks per reduction.
+    Pmull,
+    /// The 8-bit `PMULL` every AdvSIMD core has.
+    P8,
+}
+
+impl Gf {
+    /// FEAT_PMULL when the CPU has it, else the 8-bit multiplier.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn best() -> Self {
+        if super::cpu::has(super::cpu::PMULL) {
+            Gf::Pmull
+        } else {
+            Gf::P8
+        }
+    }
+
+    /// As [`Gf::best`] for the library dispatch (honours the test
+    /// mask); `None` while the NEON paths are hidden too.
+    pub(crate) fn lib() -> Option<Self> {
+        if super::cpu::lib_has(super::cpu::PMULL) {
+            Some(Gf::Pmull)
+        } else if super::cpu::lib_has(super::cpu::NEON) {
+            Some(Gf::P8)
+        } else {
+            None
+        }
+    }
+}
 
 /// One block `v$x` times `v$h` (and its swapped halves `v$s`) added to
 /// the unreduced accumulators `v4` (low 128), `v5` (high 128) and `v6`
@@ -152,15 +191,25 @@ unsafe fn gmul(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-/// A GHASH or POLYVAL key: `H⁴, H³, H², H` in the representation above.
+/// The multiplier's key material.
+enum Mul {
+    /// `H⁴, H³, H², H` in the representation above.
+    Pmull([[u8; 16]; 4]),
+    /// `H` prepared for the 8-bit multiplier.
+    P8(ghash_neon::Table),
+}
+
+/// A GHASH or POLYVAL key.
 pub(crate) struct Key {
-    pw: [[u8; 16]; 4],
+    mul: Mul,
     polyval: bool,
 }
 
 impl Drop for Key {
     fn drop(&mut self) {
-        self.pw.zeroize();
+        if let Mul::Pmull(pw) = &mut self.mul {
+            pw.zeroize();
+        }
     }
 }
 
@@ -168,45 +217,53 @@ impl core::fmt::Debug for Key {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ghash_ce::Key")
             .field("polyval", &self.polyval)
+            .field("p8", &matches!(self.mul, Mul::P8(_)))
             .finish_non_exhaustive()
     }
 }
 
 impl Key {
-    fn from_natural(mut h: [u8; 16], polyval: bool) -> Self {
-        // SAFETY: constructors check FEAT_PMULL before getting here.
-        let h2 = unsafe { gmul(&h, &h) };
-        // SAFETY: as above.
-        let h3 = unsafe { gmul(&h2, &h) };
-        // SAFETY: as above.
-        let h4 = unsafe { gmul(&h3, &h) };
-        let k = Self {
-            pw: [h4, h3, h2, h],
-            polyval,
+    /// [`Gf::Pmull`] falls back to [`Gf::P8`] on a CPU without
+    /// FEAT_PMULL.
+    fn from_natural(mut h: [u8; 16], polyval: bool, gf: Gf) -> Self {
+        let mul = if gf == Gf::Pmull && super::cpu::has(super::cpu::PMULL) {
+            // SAFETY: FEAT_PMULL checked above.
+            let h2 = unsafe { gmul(&h, &h) };
+            // SAFETY: as above.
+            let h3 = unsafe { gmul(&h2, &h) };
+            // SAFETY: as above.
+            let h4 = unsafe { gmul(&h3, &h) };
+            Mul::Pmull([h4, h3, h2, h])
+        } else {
+            Mul::P8(ghash_neon::Table::new(&h))
         };
         h.zeroize();
-        k
+        Self { mul, polyval }
     }
 
-    /// GHASH key `H` (SP 800-38D: `E(K, 0^128)`). `None` without
-    /// FEAT_PMULL.
+    /// GHASH key `H` (SP 800-38D: `E(K, 0^128)`) on FEAT_PMULL. `None`
+    /// without it.
     pub(crate) fn ghash(h: &[u8; 16]) -> Option<Self> {
-        if !super::cpu::has(super::cpu::PMULL) {
-            return None;
-        }
+        super::cpu::has(super::cpu::PMULL).then(|| Self::ghash_on(h, Gf::Pmull))
+    }
+
+    /// GHASH key `H` on the multiplier `gf`.
+    pub(crate) fn ghash_on(h: &[u8; 16], gf: Gf) -> Self {
         let mut n = [0u8; 16];
         for (o, b) in n.iter_mut().zip(h.iter()) {
             *o = b.reverse_bits();
         }
-        Some(Self::from_natural(n, false))
+        Self::from_natural(n, false, gf)
     }
 
-    /// POLYVAL key `H` (RFC 8452): the GHASH key
-    /// `mulX_GHASH(ByteReverse(H))`. `None` without FEAT_PMULL.
+    /// POLYVAL key `H` (RFC 8452) on FEAT_PMULL. `None` without it.
     pub(crate) fn polyval(h: &[u8; 16]) -> Option<Self> {
-        if !super::cpu::has(super::cpu::PMULL) {
-            return None;
-        }
+        super::cpu::has(super::cpu::PMULL).then(|| Self::polyval_on(h, Gf::Pmull))
+    }
+
+    /// POLYVAL key `H` on the multiplier `gf`: the GHASH key
+    /// `mulX_GHASH(ByteReverse(H))`.
+    pub(crate) fn polyval_on(h: &[u8; 16], gf: Gf) -> Self {
         let mut n = [0u8; 16];
         for (i, o) in n.iter_mut().enumerate() {
             *o = h[15 - i].reverse_bits();
@@ -214,7 +271,16 @@ impl Key {
         let v = u128::from_le_bytes(n);
         let v = (v << 1) ^ (0u128.wrapping_sub(v >> 127) & 0x87);
         n.zeroize();
-        Some(Self::from_natural(v.to_le_bytes(), true))
+        Self::from_natural(v.to_le_bytes(), true, gf)
+    }
+
+    /// Which multiplier this key runs on.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn gf(&self) -> Gf {
+        match self.mul {
+            Mul::Pmull(_) => Gf::Pmull,
+            Mul::P8(_) => Gf::P8,
+        }
     }
 
     /// Fold whole 16-byte blocks of `data` into the accumulator `y`
@@ -224,6 +290,13 @@ impl Key {
         if n == 0 {
             return;
         }
+        let pw = match &self.mul {
+            Mul::Pmull(pw) => pw,
+            Mul::P8(t) => {
+                ghash_neon::update(t, y, data, self.polyval);
+                return;
+            }
+        };
         macro_rules! body {
             ($t:ident) => {
                 // SAFETY: FEAT_PMULL (construction); `y` is 16 bytes, the
@@ -270,7 +343,7 @@ impl Key {
                         "b.ne 4b",
                         "5:",
                         "st1 {{v16.16b}}, [{y}]",
-                        hp = in(reg) self.pw.as_ptr(),
+                        hp = in(reg) pw.as_ptr(),
                         y = in(reg) y.as_mut_ptr(),
                         p = inout(reg) data.as_ptr() => _,
                         n = inout(reg) n => _,

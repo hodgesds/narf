@@ -100,7 +100,7 @@ pub fn seal(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(k) = crate::arch::aarch64::GcmCe::new(key) {
+    if let Some(k) = crate::arch::aarch64::GcmKey::new(key) {
         return k.seal(nonce, aad, body);
     }
     Cipher::new(key)?.seal(nonce, aad, body)
@@ -125,7 +125,7 @@ pub fn open(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(k) = crate::arch::aarch64::GcmCe::new(key) {
+    if let Some(k) = crate::arch::aarch64::GcmKey::new(key) {
         return k.open(nonce, aad, body, tag);
     }
     Cipher::new(key)?.open(nonce, aad, body, tag)
@@ -170,9 +170,10 @@ pub struct Key {
     /// The raw key, for the CPU fast path (which expands it per call).
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
     raw: zeroize::Zeroizing<alloc::vec::Vec<u8>>,
-    /// The Crypto Extensions + PMULL path, when the CPU has them.
+    /// The arm64 path (Crypto Extensions + `PMULL`, or NEON without
+    /// them), unless the NEON paths are hidden.
     #[cfg(target_arch = "aarch64")]
-    ce: Option<crate::arch::aarch64::GcmCe>,
+    ce: Option<crate::arch::aarch64::GcmKey>,
 }
 impl core::fmt::Debug for Key {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -207,7 +208,7 @@ impl Key {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             raw: zeroize::Zeroizing::new(key.to_vec()),
             #[cfg(target_arch = "aarch64")]
-            ce: crate::arch::aarch64::GcmCe::new(key),
+            ce: crate::arch::aarch64::GcmKey::new(key),
         })
     }
     pub fn tag_len(&self) -> usize {

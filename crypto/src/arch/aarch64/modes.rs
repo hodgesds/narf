@@ -254,20 +254,19 @@ pub(crate) fn xts_area<C: BlockCipher>(
 }
 
 /// `essiv(cbc(aes),sha256)`: the IV is encrypted under AES-256 keyed by
-/// SHA-256 of the key (Linux `crypto/essiv.c`), then CBC.
-pub(crate) fn essiv_iv(key: &[u8], iv: &[u8; 16]) -> Option<Zeroizing<[u8; 16]>> {
+/// SHA-256 of the key (Linux `crypto/essiv.c`), then CBC. `make` builds
+/// the salt cipher on the driver's engine.
+pub(crate) fn essiv_iv<C: BlockCipher>(
+    key: &[u8],
+    iv: &[u8; 16],
+    make: impl FnOnce(&[u8]) -> Option<C>,
+) -> Option<Zeroizing<[u8; 16]>> {
     let mut salt = Zeroizing::new([0u8; 32]);
     let mut h = crate::sha256::Sha256::new();
     h.update(key);
     salt.copy_from_slice(&h.finalize());
     let mut out = Zeroizing::new(*iv);
-    if super::cpu::has(super::cpu::AES) {
-        let k = super::aes_ce::AesCe::new(&salt[..], false)?;
-        k.encrypt_blocks(&mut out[..]);
-    } else {
-        let k = super::neonbs::Bs::new(&salt[..])?;
-        k.encrypt_blocks(&mut out[..]);
-    }
+    make(&salt[..])?.encrypt_blocks(&mut out[..]);
     Some(out)
 }
 
@@ -358,56 +357,11 @@ pub(crate) fn cbcmac<C: BlockCipher>(c: &C, data: &[u8]) -> [u8; 16] {
 
 // ── GCM ────────────────────────────────────────────────────────────
 
-/// The GHASH engine of a [`Gcm`]: `PMULL`, or the constant-time portable
-/// `ghash` crate on CPUs without it.
-enum GhashKey {
-    Ce(ghash_ce::Key),
-    Soft(Zeroizing<[u8; 16]>),
-}
-
-enum GhashAcc<'a> {
-    Ce(ghash_ce::Hasher<'a>),
-    Soft(ghash::GHash),
-}
-
-impl GhashKey {
-    fn start(&self) -> GhashAcc<'_> {
-        match self {
-            GhashKey::Ce(k) => GhashAcc::Ce(ghash_ce::Hasher::new(k)),
-            GhashKey::Soft(h) => {
-                use ghash::universal_hash::KeyInit;
-                GhashAcc::Soft(ghash::GHash::new(ghash::Key::from_slice(&h[..])))
-            }
-        }
-    }
-}
-
-impl GhashAcc<'_> {
-    fn update_padded(&mut self, d: &[u8]) {
-        match self {
-            GhashAcc::Ce(h) => h.update_padded(d),
-            GhashAcc::Soft(g) => {
-                use ghash::universal_hash::UniversalHash;
-                g.update_padded(d);
-            }
-        }
-    }
-
-    fn finish(self) -> [u8; 16] {
-        match self {
-            GhashAcc::Ce(h) => h.finish(),
-            GhashAcc::Soft(g) => {
-                use ghash::universal_hash::UniversalHash;
-                g.finalize().into()
-            }
-        }
-    }
-}
-
-/// AES-GCM (SP 800-38D) with a 96-bit nonce over a [`BlockCipher`].
+/// AES-GCM (SP 800-38D) with a 96-bit nonce over a [`BlockCipher`],
+/// GHASH on `PMULL` or on the 8-bit multiplier ([`ghash_ce::Gf`]).
 pub(crate) struct Gcm<C: BlockCipher> {
     c: C,
-    gh: GhashKey,
+    gh: ghash_ce::Key,
 }
 
 /// Bytes per CTR/GHASH pass: both passes over a chunk run while it is in
@@ -415,15 +369,25 @@ pub(crate) struct Gcm<C: BlockCipher> {
 const CHUNK: usize = 2048;
 
 impl<C: BlockCipher> Gcm<C> {
-    /// Derive `H = E(K, 0)` and the GHASH key.
+    /// Derive `H = E(K, 0)` and the GHASH key, on FEAT_PMULL when the
+    /// CPU has it.
+    #[cfg(feature = "kernel")]
     pub(crate) fn new(c: C) -> Self {
+        Self::with_gf(c, ghash_ce::Gf::best())
+    }
+
+    /// As [`Gcm::new`] with GHASH on the multiplier `gf`.
+    pub(crate) fn with_gf(c: C, gf: ghash_ce::Gf) -> Self {
         let mut h = Zeroizing::new([0u8; 16]);
         c.encrypt_blocks(&mut h[..]);
-        let gh = match ghash_ce::Key::ghash(&h) {
-            Some(k) => GhashKey::Ce(k),
-            None => GhashKey::Soft(h),
-        };
+        let gh = ghash_ce::Key::ghash_on(&h, gf);
         Self { c, gh }
+    }
+
+    /// The multiplier GHASH runs on.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn gf(&self) -> ghash_ce::Gf {
+        self.gh.gf()
     }
 
     fn j0(nonce: &[u8; 12]) -> [u8; 16] {
@@ -446,7 +410,13 @@ impl<C: BlockCipher> Gcm<C> {
         }
     }
 
-    fn tag(&self, j0: &[u8; 16], mut g: GhashAcc<'_>, alen: usize, clen: usize) -> [u8; 16] {
+    fn tag(
+        &self,
+        j0: &[u8; 16],
+        mut g: ghash_ce::Hasher<'_>,
+        alen: usize,
+        clen: usize,
+    ) -> [u8; 16] {
         let mut lens = [0u8; 16];
         lens[..8].copy_from_slice(&((alen as u64) * 8).to_be_bytes());
         lens[8..].copy_from_slice(&((clen as u64) * 8).to_be_bytes());
@@ -463,7 +433,7 @@ impl<C: BlockCipher> Gcm<C> {
         let j0 = Self::j0(nonce);
         let mut ctr = j0;
         ctr[15] = 2;
-        let mut g = self.gh.start();
+        let mut g = ghash_ce::Hasher::new(&self.gh);
         g.update_padded(aad);
         for chunk in body.chunks_mut(CHUNK) {
             self.ctr(&mut ctr, chunk);
@@ -475,7 +445,7 @@ impl<C: BlockCipher> Gcm<C> {
     /// The tag over ciphertext `ct`.
     pub(crate) fn tag_over(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16] {
         let j0 = Self::j0(nonce);
-        let mut g = self.gh.start();
+        let mut g = ghash_ce::Hasher::new(&self.gh);
         g.update_padded(aad);
         g.update_padded(ct);
         self.tag(&j0, g, aad.len(), ct.len())

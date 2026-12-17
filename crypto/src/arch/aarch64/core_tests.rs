@@ -606,6 +606,173 @@ fn arm64_gcm_ce_matches_aes_gcm() -> TestResult {
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_gcm_ce_matches_aes_gcm);
 
+/// GHASH and POLYVAL on the 8-bit multiplier (`ghash_neon`, the path of
+/// cores without FEAT_PMULL; it needs only NEON, so it runs here):
+/// against the RustCrypto crates (split and resumed mid-stream), the GCM
+/// specification's GHASH example and RFC 8452's POLYVAL example, and
+/// GCM over each AES engine with it.
+fn arm64_ghash_neon_matches_reference() -> TestResult {
+    use ghash::universal_hash::{KeyInit, UniversalHash};
+    use ghash_ce::Gf;
+    let mut rng = Rng(0x6ae5_0002);
+    for round in 0..60 {
+        let h = a16(&rng.bytes(16));
+        let len = LENS.get(round).copied().unwrap_or_else(|| rng.below(700));
+        let data = rng.bytes(len);
+        let split = rng.below(len + 1);
+        let gk = ghash_ce::Key::ghash_on(&h, Gf::P8);
+        let pk = ghash_ce::Key::polyval_on(&h, Gf::P8);
+        if gk.gf() != Gf::P8 || pk.gf() != Gf::P8 {
+            return TestResult::Fail("key is not on the 8-bit multiplier");
+        }
+
+        let mut g = ghash::GHash::new(ghash::Key::from_slice(&h));
+        g.update_padded(&data);
+        let want: [u8; 16] = g.finalize().into();
+        let mut s = ghash_ce::Hasher::new(&gk);
+        s.update(&data[..split]);
+        s.update(&data[split..]);
+        if s.finish() != want {
+            return TestResult::Fail("GHASH (8-bit PMULL) differs from the ghash crate");
+        }
+        // Export a block-aligned prefix and resume from it.
+        let aligned = split & !15;
+        let mut s = ghash_ce::Hasher::new(&gk);
+        s.update(&data[..aligned]);
+        let mid = s.finish();
+        let mut s = ghash_ce::Hasher::resume(&gk, &mid);
+        s.update(&data[aligned..]);
+        if s.finish() != want {
+            return TestResult::Fail("resumed GHASH (8-bit PMULL) differs");
+        }
+
+        let mut p = polyval::Polyval::new(polyval::Key::from_slice(&h));
+        p.update_padded(&data);
+        let want: [u8; 16] = p.finalize().into();
+        let mut s = ghash_ce::Hasher::new(&pk);
+        s.update(&data[..split]);
+        s.update(&data[split..]);
+        if s.finish() != want {
+            return TestResult::Fail("POLYVAL (8-bit PMULL) differs from the polyval crate");
+        }
+    }
+    // McGrew and Viega, "The Galois/Counter Mode of Operation (GCM)",
+    // Test Case 2: GHASH(H, {}, C) over C and the length block.
+    let gk = ghash_ce::Key::ghash_on(&a16(&unhex("66e94bd4ef8a2c3b884cfa59ca342b2e")), Gf::P8);
+    let mut s = ghash_ce::Hasher::new(&gk);
+    s.update(&unhex(
+        "0388dace60b6a392f328c2b971b2fe7800000000000000000000000000000080",
+    ));
+    if s.finish()[..] != unhex("f38cbb1ad69223dcc3457ae5b6b0f885")[..] {
+        return TestResult::Fail("GHASH (8-bit PMULL) differs from the GCM specification");
+    }
+    // RFC 8452 Appendix A POLYVAL example.
+    let pk = ghash_ce::Key::polyval_on(&a16(&unhex("25629347589242761d31f826ba4b757b")), Gf::P8);
+    let mut s = ghash_ce::Hasher::new(&pk);
+    s.update(&unhex(
+        "4f4f95668c83dfb6401762bb2d01a262d1a24ddd2721d006bbe45f20d3c9f362",
+    ));
+    if s.finish()[..] != unhex("f7a3b47b846119fae5b7866cf5e5b77e")[..] {
+        return TestResult::Fail("POLYVAL (8-bit PMULL) differs from RFC 8452");
+    }
+    for klen in [16, 32] {
+        let key = rng.bytes(klen);
+        let (Some(n), Some(bs)) = (
+            super::aes_neon::AesNeon::new(&key),
+            super::neonbs::Bs::new(&key),
+        ) else {
+            return TestResult::Fail("key setup");
+        };
+        let g = modes::Gcm::with_gf(n, Gf::P8);
+        if g.gf() != Gf::P8 {
+            return TestResult::Fail("GCM is not on the 8-bit multiplier");
+        }
+        if let Err(what) = check_gcm(&g, &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+        if let Err(what) = check_gcm(&modes::Gcm::with_gf(bs, Gf::P8), &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+        if cpu::has(cpu::AES) {
+            let Some(c) = AesCe::new(&key, false) else {
+                return TestResult::Fail("key setup");
+            };
+            if let Err(what) = check_gcm(&modes::Gcm::with_gf(c, Gf::P8), &key, &mut rng) {
+                return TestResult::Fail(what);
+            }
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_ghash_neon_matches_reference);
+
+/// The library GCM (`crate::gcm`) with the Crypto Extensions hidden runs
+/// bit-sliced AES with GHASH on the 8-bit multiplier and agrees with the
+/// portable `aes-gcm` path: one-shot seal and open, truncated tags
+/// through `gcm::Key`, a corrupted tag refused with the body untouched.
+fn arm64_gcm_library_without_crypto_extensions() -> TestResult {
+    use ghash_ce::Gf;
+    const NO_CE: u32 = cpu::AES | cpu::PMULL;
+    let mut rng = Rng(0x6c3e_0002);
+    for klen in [16, 32] {
+        let key = rng.bytes(klen);
+        let gf = cpu::with_masked(NO_CE, || super::GcmKey::new(&key).map(|k| k.gf()));
+        if gf != Some(Gf::P8) {
+            return TestResult::Fail("library GCM without PMULL is not on the 8-bit multiplier");
+        }
+        if cpu::with_masked(u32::MAX, || super::GcmKey::new(&key).is_some()) {
+            return TestResult::Fail("library GCM took NEON with every path hidden");
+        }
+        for (i, &len) in LENS.iter().enumerate() {
+            let nonce: [u8; 12] = core::array::from_fn(|_| rng.next() as u8);
+            let alen = rng.below(70);
+            let aad = rng.bytes(alen);
+            let data = rng.bytes(len);
+            let tag_len = [16usize, 12, 8, 4][i % 4];
+            let run = |mask: u32| {
+                cpu::with_masked(mask, || {
+                    let mut out: Vec<Vec<u8>> = Vec::new();
+                    let mut d = data.clone();
+                    let Ok(tag) = crate::gcm::seal(&key, &nonce, &aad, &mut d) else {
+                        return None;
+                    };
+                    let mut o = d.clone();
+                    let opened = crate::gcm::open(&key, &nonce, &aad, &mut o, &tag).is_ok();
+                    let mut bad = tag;
+                    bad[i % 16] ^= 0x10;
+                    let mut b = d.clone();
+                    let refused = crate::gcm::open(&key, &nonce, &aad, &mut b, &bad).is_err();
+                    out.push(d.clone());
+                    out.push(tag.to_vec());
+                    out.push(o);
+                    out.push(alloc::vec![u8::from(opened), u8::from(refused && b == d)]);
+                    let k = crate::gcm::Key::new(&key, tag_len).ok()?;
+                    let mut d2 = data.clone();
+                    let mut t2 = alloc::vec![0u8; tag_len];
+                    k.seal(&nonce, &aad, &mut d2, &mut t2).ok()?;
+                    let mut o2 = d2.clone();
+                    let ok2 = k.open(&nonce, &aad, &mut o2, &t2).is_ok() && o2 == data;
+                    out.push(d2);
+                    out.push(t2);
+                    out.push(alloc::vec![u8::from(ok2)]);
+                    Some(out)
+                })
+            };
+            let (Some(neon), Some(portable)) = (run(NO_CE), run(u32::MAX)) else {
+                return TestResult::Fail("library GCM refused a valid request");
+            };
+            if neon != portable {
+                return TestResult::Fail("library GCM without PMULL differs from portable");
+            }
+            if neon[3] != [1, 1] || neon[6] != [1] {
+                return TestResult::Fail("library GCM without PMULL failed to open or refuse");
+            }
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_gcm_library_without_crypto_extensions);
+
 // ── Mode known answers ─────────────────────────────────────────────
 
 /// Linux `aes_hctr2_tv_template` entries 1, 2, 4 and 9 (generated with the
@@ -882,7 +1049,8 @@ pub(super) fn check_mode_kats<C: BlockCipher>(
     for (k, iv, p, c) in ESSIV_KAT {
         let key = unhex(k);
         let e = make(&key, true).ok_or("key")?;
-        let iv2 = modes::essiv_iv(&key, &a16(&unhex(iv))).ok_or("ESSIV salt key")?;
+        let iv2 =
+            modes::essiv_iv(&key, &a16(&unhex(iv)), |k| make(k, false)).ok_or("ESSIV salt key")?;
         let mut d = unhex(p);
         let mut ch = *iv2;
         e.cbc_encrypt(&mut ch, &mut d);
@@ -1122,6 +1290,121 @@ fn arm64_sha_ce_match_portable() -> TestResult {
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_sha_ce_match_portable);
 
+/// The SHA-2 code for cores without the extensions (it needs only NEON
+/// or nothing, so it runs on every core): against the portable
+/// compression from random states, and the FIPS 180-4 examples ("abc"
+/// and the two-block messages) as whole digests.
+fn arm64_sha2_arm64_match_portable() -> TestResult {
+    use super::sha2_arm64::{sha256_blocks_neon, sha256_blocks_scalar, sha512_blocks_scalar};
+    let mut rng = Rng(0x5a40_0002);
+    for nblocks in [0usize, 1, 2, 3, 7, 16] {
+        let data = rng.bytes(64 * nblocks);
+        let a: [u32; 8] = core::array::from_fn(|_| rng.next() as u32);
+        let mut want = a;
+        for blk in data.chunks_exact(64) {
+            crate::sha256::Sha256::compress_portable(&mut want, &a64(blk));
+        }
+        let (mut n, mut s) = (a, a);
+        sha256_blocks_neon(&mut n, &data);
+        sha256_blocks_scalar(&mut s, &data);
+        if n != want {
+            return TestResult::Fail("SHA-256 (NEON schedule) differs from portable");
+        }
+        if s != want {
+            return TestResult::Fail("SHA-256 (scalar) differs from portable");
+        }
+
+        let data = rng.bytes(128 * nblocks);
+        let mut a: [u64; 8] = core::array::from_fn(|_| rng.next());
+        let mut want = a;
+        for blk in data.chunks_exact(128) {
+            let mut x = [0u8; 128];
+            x.copy_from_slice(blk);
+            crate::sha512::Sha512::compress_block(&mut want, &x);
+        }
+        sha512_blocks_scalar(&mut a, &data);
+        if a != want {
+            return TestResult::Fail("SHA-512 (scalar) differs from portable");
+        }
+    }
+    // FIPS 180-4 examples (NIST CSRC "Examples with Intermediate
+    // Values"): SHA-256 and SHA-512 of "abc" and of the 448-bit and
+    // 896-bit two-block messages.
+    let pad = |msg: &[u8], block: usize, len_bytes: usize| {
+        let mut p = msg.to_vec();
+        p.push(0x80);
+        while p.len() % block != block - len_bytes {
+            p.push(0);
+        }
+        let bits = (msg.len() as u128) * 8;
+        p.extend_from_slice(&bits.to_be_bytes()[16 - len_bytes..]);
+        p
+    };
+    const IV256: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    const IV512: [u64; 8] = [
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+    for (msg, d256) in [
+        (
+            &b"abc"[..],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            &b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..],
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    ] {
+        let p = pad(msg, 64, 8);
+        for f in [sha256_blocks_neon, sha256_blocks_scalar] {
+            let mut s = IV256;
+            f(&mut s, &p);
+            let out: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
+            if out != unhex(d256) {
+                return TestResult::Fail("SHA-256 (no extensions) differs from FIPS 180-4");
+            }
+        }
+    }
+    for (msg, d512) in [
+        (
+            &b"abc"[..],
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        ),
+        (
+            &b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno\
+               ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"[..],
+            "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018\
+             501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+        ),
+    ] {
+        let p = pad(msg, 128, 16);
+        let mut s = IV512;
+        sha512_blocks_scalar(&mut s, &p);
+        let out: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
+        if out != unhex(d512) {
+            return TestResult::Fail("SHA-512 (scalar) differs from FIPS 180-4");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_sha2_arm64_match_portable);
+
 fn a64(b: &[u8]) -> [u8; 64] {
     let mut o = [0u8; 64];
     o.copy_from_slice(b);
@@ -1151,6 +1434,131 @@ fn arm64_keccak_ce_matches_portable() -> TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_keccak_ce_matches_portable);
+
+// ── Register-lookup NEON AES ───────────────────────────────────────
+
+/// The NEON cipher (it needs no CPU feature beyond NEON, so it runs on
+/// every core): FIPS 197 Appendix C, every mode loop against the
+/// portable cipher, the modes over many lengths, the mode known
+/// answers, XTS and GCM.
+fn arm64_aes_neon_matches_reference() -> TestResult {
+    use super::aes_neon::AesNeon;
+    let pt = unhex("00112233445566778899aabbccddeeff");
+    let key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    for (klen, ct) in [
+        (16, "69c4e0d86a7b0430d8cdb78070b4c55a"),
+        (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
+        (32, "8ea2b7ca516745bfeafc49904b496089"),
+    ] {
+        let Some(c) = AesNeon::new(&key[..klen]) else {
+            return TestResult::Fail("AesNeon::new refused a valid key");
+        };
+        let mut b = a16(&pt);
+        c.encrypt_block(&mut b);
+        if b[..] != unhex(ct)[..] {
+            return TestResult::Fail("AES NEON encryption differs from FIPS 197");
+        }
+        c.decrypt_blocks(&mut b);
+        if b[..] != pt[..] {
+            return TestResult::Fail("AES NEON decryption differs from FIPS 197");
+        }
+    }
+    if AesNeon::new(&key[..20]).is_some() {
+        return TestResult::Fail("AesNeon::new took a 20-byte key");
+    }
+    let mut rng = Rng(0xae5e_0001);
+    for klen in [16, 24, 32] {
+        let key = rng.bytes(klen);
+        let (Some(c), Some(r)) = (AesNeon::new(&key), RefAes::new(&key)) else {
+            return TestResult::Fail("key setup");
+        };
+        if let Err(what) = check_engine(&c, &r, &mut rng, usize::MAX) {
+            return TestResult::Fail(what);
+        }
+        if let Err(what) = check_mode_lengths(&c, &r, &mut rng, cpu::has(cpu::PMULL)) {
+            return TestResult::Fail(what);
+        }
+    }
+    for klen in [32, 64] {
+        let key = rng.bytes(klen);
+        let h = klen / 2;
+        let (Some(k1), Some(k2)) = (AesNeon::new(&key[..h]), AesNeon::new(&key[h..])) else {
+            return TestResult::Fail("key setup");
+        };
+        if let Err(what) = check_xts(&k1, &k1, &k2, &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+    }
+    if let Err(what) = check_mode_kats(&|k, _| AesNeon::new(k), cpu::has(cpu::PMULL)) {
+        return TestResult::Fail(what);
+    }
+    for klen in [16, 32] {
+        let key = rng.bytes(klen);
+        let Some(c) = AesNeon::new(&key) else {
+            return TestResult::Fail("key setup");
+        };
+        if let Err(what) = check_gcm(&modes::Gcm::new(c), &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_aes_neon_matches_reference);
+
+/// The library's serial AES paths (CMAC, CCM, Adiantum's single block)
+/// with the Crypto Extensions hidden take the NEON cipher and agree with
+/// the same calls on the portable code.
+fn arm64_aes_neon_library_fallbacks() -> TestResult {
+    const NO_CE: u32 = cpu::AES | cpu::PMULL;
+    let mut rng = Rng(0xae5e_0002);
+    for &len in LENS {
+        let data = rng.bytes(len);
+        let k16: [u8; 16] = core::array::from_fn(|_| rng.next() as u8);
+        let k32: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
+        let n13: [u8; 13] = core::array::from_fn(|_| rng.next() as u8);
+        let aad = rng.bytes(len % 29);
+        let blk0 = a16(&rng.bytes(16));
+        let run = |mask: u32| {
+            cpu::with_masked(mask, || {
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                let (s1, s2) = crate::cmac_aes128::derive_subkeys(&k16);
+                out.push(
+                    crate::cmac_aes128::cmac_aes128_with_subkeys(&k16, &s1, &s2, &data).to_vec(),
+                );
+                let mut d = data.clone();
+                if let Ok(tag) = crate::aes_ccm::seal(&k16, &n13, &aad, &mut d) {
+                    let mut o = d.clone();
+                    let ok =
+                        crate::aes_ccm::open(&k16, &n13, &aad, &mut o, &tag).is_ok() && o == data;
+                    d.extend_from_slice(&tag);
+                    d.push(u8::from(ok));
+                }
+                out.push(d);
+                let mut blk = blk0;
+                if !super::aes256_block(&k32, &mut blk, true) {
+                    crate::adiantum::block_portable(&k32, &mut blk, true);
+                }
+                out.push(blk.to_vec());
+                let mut blk = blk0;
+                if !super::aes256_block(&k32, &mut blk, false) {
+                    crate::adiantum::block_portable(&k32, &mut blk, false);
+                }
+                out.push(blk.to_vec());
+                (super::Engine::serial(&k16).is_some(), out)
+            })
+        };
+        let (took_neon, neon) = run(NO_CE);
+        let (took_none, portable) = run(u32::MAX);
+        if !took_neon || took_none {
+            return TestResult::Fail("Engine::serial did not follow the mask");
+        }
+        if neon != portable {
+            return TestResult::Fail("a NEON AES library path differs from portable");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_aes_neon_library_fallbacks);
 
 // ── Bit-sliced AES ─────────────────────────────────────────────────
 

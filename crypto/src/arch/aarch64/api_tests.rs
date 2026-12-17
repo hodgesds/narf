@@ -5,8 +5,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `crypto/arm64` API tests: each aarch64 driver registered, passed
-//! its known-answer vectors, is what the registry selects (or is the
-//! bit-sliced fallback below the Crypto Extensions), and agrees with
+//! its known-answer vectors, is what the registry selects (or is a
+//! NEON fallback below the Crypto Extensions), and agrees with
 //! the generic implementation on 2000 pseudorandom requests.
 //!
 //! A driver absent from `/proc/crypto` (the CPU lacks the feature, or
@@ -74,11 +74,27 @@ fuzz_tests! {
     arm64_fuzz_cbc_aes_neonbs => "cbc-aes-neonbs",
     arm64_fuzz_ctr_aes_neonbs => "ctr-aes-neonbs",
     arm64_fuzz_xts_aes_neonbs => "xts-aes-neonbs",
+    arm64_fuzz_cts_cbc_aes_neon => "cts-cbc-aes-neon",
+    arm64_fuzz_essiv_cbc_aes_sha256_neon => "essiv-cbc-aes-sha256-neon",
+    arm64_fuzz_xctr_aes_neon => "xctr-aes-neon",
+    arm64_fuzz_cmac_aes_neon => "cmac-aes-neon",
+    arm64_fuzz_xcbc_aes_neon => "xcbc-aes-neon",
+    arm64_fuzz_cbcmac_aes_neon => "cbcmac-aes-neon",
+    arm64_fuzz_ghash_neon => "ghash-neon",
+    arm64_fuzz_gcm_base_ctr_aes_neonbs => "gcm_base(ctr-aes-neonbs,ghash-lib)",
+    arm64_fuzz_rfc4106_gcm_base_ctr_aes_neonbs => "rfc4106(gcm_base(ctr-aes-neonbs,ghash-lib))",
+    arm64_fuzz_rfc4543_gcm_base_ctr_aes_neonbs => "rfc4543(gcm_base(ctr-aes-neonbs,ghash-lib))",
     arm64_fuzz_sha1_ce => "sha1-ce",
     arm64_fuzz_sha224_ce => "sha224-ce",
     arm64_fuzz_sha256_ce => "sha256-ce",
     arm64_fuzz_sha384_ce => "sha384-ce",
     arm64_fuzz_sha512_ce => "sha512-ce",
+    arm64_fuzz_sha224_arm64 => "sha224-arm64",
+    arm64_fuzz_sha256_arm64 => "sha256-arm64",
+    arm64_fuzz_sha224_arm64_neon => "sha224-arm64-neon",
+    arm64_fuzz_sha256_arm64_neon => "sha256-arm64-neon",
+    arm64_fuzz_sha384_arm64 => "sha384-arm64",
+    arm64_fuzz_sha512_arm64 => "sha512-arm64",
     arm64_fuzz_sha3_224_ce => "sha3-224-ce",
     arm64_fuzz_sha3_256_ce => "sha3-256-ce",
     arm64_fuzz_sha3_384_ce => "sha3-384-ce",
@@ -120,3 +136,79 @@ fn name_of(driver: &str) -> alloc::string::String {
         .map(|(i, _)| i.name)
         .unwrap_or_default()
 }
+
+/// Whether `driver` is a Crypto Extensions one (`*-ce`, or a template
+/// instance over one).
+fn is_ce(driver: &str) -> bool {
+    driver.ends_with("-ce") || driver.contains("-ce,") || driver.contains("-ce)")
+}
+
+/// The driver set of a core with NEON alone (a Cortex-A72), built from
+/// [`super::drivers::algorithms_for`]: no Crypto Extensions driver, every
+/// NEON fallback present, and each one passing its known-answer vectors
+/// and agreeing with the generic driver (on a core with the extensions
+/// the fallbacks gated on their absence are not registered, so the fuzz
+/// tests above skip them). The set for this CPU must not carry those
+/// fallbacks where it has the extension.
+fn arm64_drivers_without_crypto_extensions() -> TestResult {
+    const WANT: &[&str] = &[
+        "ecb-aes-neonbs",
+        "cbc-aes-neonbs",
+        "ctr-aes-neonbs",
+        "xts-aes-neonbs",
+        "cts-cbc-aes-neon",
+        "essiv-cbc-aes-sha256-neon",
+        "xctr-aes-neon",
+        "cmac-aes-neon",
+        "xcbc-aes-neon",
+        "cbcmac-aes-neon",
+        "ghash-neon",
+        "gcm_base(ctr-aes-neonbs,ghash-lib)",
+        "rfc4106(gcm_base(ctr-aes-neonbs,ghash-lib))",
+        "rfc4543(gcm_base(ctr-aes-neonbs,ghash-lib))",
+        "sha224-arm64",
+        "sha256-arm64",
+        "sha224-arm64-neon",
+        "sha256-arm64-neon",
+        "sha384-arm64",
+        "sha512-arm64",
+    ];
+    /// Gated on the absence of FEAT_PMULL (FEAT_AES for the GCM set).
+    const NO_PMULL_ONLY: &[&str] = &["ghash-neon", "gcm_base("];
+    let set = super::drivers::algorithms_for(super::cpu::NEON);
+    for want in WANT {
+        if !set.iter().any(|(i, _)| i.driver == *want) {
+            return TestResult::Fail("a NEON fallback driver is missing without the extensions");
+        }
+    }
+    if set.iter().any(|(i, _)| is_ce(&i.driver)) {
+        return TestResult::Fail("a Crypto Extensions driver is in the NEON-only set");
+    }
+    let here = super::drivers::algorithms_for(super::cpu::all());
+    if super::cpu::has(super::cpu::AES | super::cpu::PMULL)
+        && here
+            .iter()
+            .any(|(i, _)| NO_PMULL_ONLY.iter().any(|n| i.driver.contains(n)))
+    {
+        return TestResult::Fail("a no-PMULL fallback is in the set of a core with PMULL");
+    }
+    let generic = api::generic::algorithms();
+    for (info, imp) in &set {
+        if !(api::testmgr::has_vectors(&info.name) || api::testmgr::has_vectors(&info.driver)) {
+            continue;
+        }
+        if !api::testmgr::run(info, imp) {
+            return TestResult::Fail("a NEON-only driver failed its known-answer vectors");
+        }
+        let reference = generic
+            .iter()
+            .find(|(g, _)| g.name == info.name && g.kind == info.kind);
+        if let Some((_, r)) = reference {
+            if !api::testmgr::fuzz(info, imp, r, 300) {
+                return TestResult::Fail("a NEON-only driver differs from the generic one");
+            }
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_drivers_without_crypto_extensions);
