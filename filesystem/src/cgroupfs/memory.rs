@@ -50,8 +50,10 @@
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
-//!   counts on the victim's own cgroup. `low` and `oom_group_kill` stay 0:
-//!   `memory.low` and `memory.oom.group` are not acted on.
+//!   counts on the victim's own cgroup. `low` stays 0
+//!   (`memory.low` is not acted on); `oom_group_kill` counts
+//!   group kills under `memory.oom.group=1`, which the memcg
+//!   OOM hook acts on by queueing every member for the reaper.
 //! * **swap / zswap — accounting-only zero.** No swap/zswap accounting
 //!   seam exists in the allocator; `memory.swap.current`,
 //!   `memory.swap.peak`, `memory.swap.events` and `memory.zswap.current`
@@ -686,16 +688,52 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
     {
         m.memory_event(MemoryEvent::Oom);
     }
-    let killed = members
-        .as_deref()
-        .filter(|pids| !pids.is_empty())
-        .and_then(narf_memory::oom::request_oom_relief_in)
-        .or_else(|| {
-            (pid != 0)
-                .then(|| narf_memory::oom::request_oom_relief_in(&[pid]))
-                .flatten()
-        });
-    if let Some(victim) = killed {
+    // `memory.oom.group=1` (Linux `mem_cgroup_out_of_memory` with
+    // `memcg->oom_group`): the cgroup is an indivisible workload,
+    // so queue every member for the reaper instead of picking
+    // one victim, and count one `oom_group_kill` on this cgroup
+    // when at least one member was queued. Per-victim `oom_kill`
+    // counting below runs for each queued member. Eligibility
+    // still goes through the OOM policy per pid, so a protected
+    // task (oom_score_adj -1000 shape) is skipped, not forced.
+    let group = state
+        .as_ref()
+        .and_then(|s| s.as_any().downcast_ref::<MemoryState>())
+        .is_some_and(|m| m.oom_group.load(Ordering::Acquire));
+    let mut victims: Vec<u64> = Vec::new();
+    if group {
+        if let Some(pids) = members.as_deref() {
+            for member in pids {
+                if let Some(victim) = narf_memory::oom::request_oom_relief_in(&[*member]) {
+                    victims.push(victim);
+                }
+            }
+        }
+        if !victims.is_empty() {
+            if let Some(m) = state
+                .as_ref()
+                .and_then(|s| s.as_any().downcast_ref::<MemoryState>())
+            {
+                m.memory_event(MemoryEvent::OomGroupKill);
+            }
+        }
+    }
+    if victims.is_empty() {
+        if let Some(victim) = members
+            .as_deref()
+            .filter(|pids| !pids.is_empty())
+            .and_then(narf_memory::oom::request_oom_relief_in)
+            .or_else(|| {
+                (pid != 0)
+                    .then(|| narf_memory::oom::request_oom_relief_in(&[pid]))
+                    .flatten()
+            })
+        {
+            victims.push(victim);
+        }
+    }
+    let killed_any = !victims.is_empty();
+    for victim in victims {
         // Linux counts `oom_kill` on the victim's own memory cgroup (and so on
         // every ancestor up through the one that ran out). A victim that has
         // already left every cgroup is counted where the OOM ran.
@@ -710,7 +748,7 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
             m.memory_event(MemoryEvent::OomKill);
         }
     }
-    killed.is_some()
+    killed_any
 }
 
 /// Test seams for the per-page charge hooks.
@@ -797,9 +835,10 @@ pub struct MemoryState {
     /// Charged user-page bytes by node and [`MemcgPageKind`], this cgroup's
     /// and every descendant's: `memory.stat` and `memory.numa_stat`.
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
-    /// `memory.oom.group` — kill the cgroup as a unit on OOM. systemd
-    /// writes this for units with `OOMPolicy=kill`; NARF has no OOM
-    /// killer, so the bit is stored + reported, never acted on.
+    /// `memory.oom.group` — kill the cgroup as a unit on OOM
+    /// (systemd `OOMPolicy=kill`). Acted on in
+    /// [`memcg_oom_hook`]: every member is queued for the OOM
+    /// reaper and `oom_group_kill` counts the group kill.
     oom_group: AtomicBool,
 }
 
