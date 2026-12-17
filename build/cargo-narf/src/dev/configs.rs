@@ -1308,7 +1308,7 @@ mod tests {
             "unspecified usb keys default to \"y\": {:?}",
             resolved.features
         );
-        for key in USB_KEYS {
+        for &key in USB_KEYS {
             let resolved = resolve_text(&format!("[drivers.usb]\n{key} = \"m\"\n"))
                 .expect("usb \"m\" resolves");
             assert_eq!(resolved.modules.len(), 1, "key {key:?}");
