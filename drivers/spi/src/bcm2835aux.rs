@@ -678,6 +678,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let child = narf_interrupts::of_irq::resolve_aux_by_path(blob, path, 0)
         .filter(|hwirq| matches!(*hwirq, 1 | 2))
         .and_then(|hwirq| {
+            // SAFETY: see the cascade/lifetime argument above;
+            // the child stays masked until `enable` after BOUND push.
             unsafe {
                 narf_interrupts::bcm2835_aux_intc::request_child(
                     blob,
