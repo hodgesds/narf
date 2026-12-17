@@ -39,9 +39,10 @@
 //!
 //! # Design notes
 //!
-//! The kobject tree is represented as `Arc<Kobject>` nodes in a
-//! parent→children `Vec`.  Attributes are `fn() -> String` function
-//! pointers stored by `&'static str` key in a `BTreeMap`.
+//! The kobject tree is represented as `Arc<Kobject>` nodes. Each keeps its
+//! children, attributes (show callbacks keyed by `&'static str`), binary
+//! attributes and symlinks under one lock, and publishes them for lookups
+//! as a name index in kernfs order (`kobj_nodes`), read under RCU.
 //!
 //! The FS side (`SysFs` / `SysRoot` / `SysKobjDir`) wraps the tree
 //! so that `lookup`/`iter` reflect the live kobject graph.  Attr
@@ -81,6 +82,7 @@ mod firmware_memmap;
 mod hugetlb;
 mod hw_random;
 pub(crate) mod kernel_irq;
+mod kobj_nodes;
 mod ksm;
 mod ksysfs;
 #[cfg(target_arch = "x86_64")]
@@ -118,6 +120,9 @@ use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
 use narf_lib::smp;
 use narf_lib::sync::IrqSafeSpinLock;
+
+use kobj_nodes::{KobjNodes, NodeIndex, SysLink, SysNode};
+use narf_rcu::{Atomic as RcuAtomic, Owned as RcuOwned};
 
 use crate::uevent::UeventAction;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
@@ -467,18 +472,20 @@ pub struct Kobject {
     /// Strong reference to parent so we can compute the full path.
     /// `None` for the tree root.
     parent: Option<Arc<Kobject>>,
-    /// Direct children.
-    children: IrqSafeSpinLock<Vec<Arc<Kobject>>>,
-    /// Text attribute files (`show` callbacks).
-    attrs: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
+    /// The directory's entries: children, text and binary attributes and
+    /// symlinks. Changed under this lock (`kernfs_rwsem` held for write);
+    /// see [`Kobject::change_nodes`].
+    nodes: IrqSafeSpinLock<KobjNodes>,
+    /// `nodes` as published for lookups, reads and readdir, which read it
+    /// under RCU without the lock. Null after a change, until the next VFS
+    /// lookup, read or readdir builds it.
+    index: RcuAtomic<NodeIndex>,
     /// Lazily allocated kernfs notification state, shared by all opens of an
     /// attribute. The observed event is separate in each `SysAttrFile`.
     attr_events: IrqSafeSpinLock<BTreeMap<&'static str, Arc<AttrEvents>>>,
     /// Write callbacks for read-write attributes.
     /// Linux ref: `struct attribute / store` (include/linux/sysfs.h:26).
     store_attrs: IrqSafeSpinLock<BTreeMap<&'static str, AttrStore>>,
-    /// Binary attribute files.
-    bin_attrs: IrqSafeSpinLock<BTreeMap<&'static str, BinAttrRead>>,
     /// The `mode` an attribute was declared with, where it is not the
     /// default (0444, or 0644 with a store; 0444 for a binary one) — a
     /// root-only 0400 one, say. Linux ref: `struct attribute::mode`.
@@ -486,10 +493,6 @@ pub struct Kobject {
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
     bin_sizes: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
-    /// Symlink children: name → target path (verbatim, as `readlink`
-    /// returns it). udev relies on `subsystem`/`device`/`driver` links and
-    /// the `/sys/dev/char/<maj>:<min>` layout.
-    symlinks: IrqSafeSpinLock<BTreeMap<String, String>>,
 }
 
 impl fmt::Debug for Kobject {
@@ -510,14 +513,12 @@ impl Kobject {
             ino: SYSFS_ROOT_INO,
             node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             parent: None,
-            children: IrqSafeSpinLock::new(Vec::new()),
-            attrs: IrqSafeSpinLock::new(BTreeMap::new()),
+            nodes: IrqSafeSpinLock::new(KobjNodes::default()),
+            index: RcuAtomic::null(),
             attr_events: IrqSafeSpinLock::new(BTreeMap::new()),
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
-            symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -529,16 +530,14 @@ impl Kobject {
             ino: kernfs_next_ino(),
             node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             parent: Some(parent.clone()),
-            children: IrqSafeSpinLock::new(Vec::new()),
-            attrs: IrqSafeSpinLock::new(BTreeMap::new()),
+            nodes: IrqSafeSpinLock::new(KobjNodes::default()),
+            index: RcuAtomic::null(),
             attr_events: IrqSafeSpinLock::new(BTreeMap::new()),
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
-            symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         });
-        parent.children.lock().push(child.clone());
+        parent.change_nodes(|nodes| nodes.add_child(child.clone()));
         child
     }
 
@@ -595,60 +594,132 @@ impl Kobject {
         path
     }
 
-    /// List child names.
+    /// Change this directory's entries, then retire the published index:
+    /// `kernfs_add_one` / `kernfs_remove` under `kernfs_rwsem`.
+    fn change_nodes<R>(&self, change: impl FnOnce(&mut KobjNodes) -> R) -> R {
+        let guard = narf_rcu::pin();
+        let mut nodes = self.nodes.lock();
+        let changed = change(&mut nodes);
+        nodes.generation = nodes.generation.wrapping_add(1);
+        self.index.clear(&guard);
+        drop(nodes);
+        changed
+    }
+
+    /// Run `f` on the published index, building it first when a change
+    /// has retired it: for the VFS, whose lookups, reads and readdirs then
+    /// take no lock until the directory changes again. The entries are
+    /// copied under the lock and sorted outside it; the result is published
+    /// only if no change landed in between, and answers this call either
+    /// way.
+    fn with_index<R>(&self, f: impl FnOnce(&NodeIndex) -> R) -> R {
+        let guard = narf_rcu::pin();
+        if let Some(index) = self.index.load(&guard).as_ref() {
+            return f(index);
+        }
+        let (generation, snapshot) = {
+            let nodes = self.nodes.lock();
+            (nodes.generation, nodes.snapshot())
+        };
+        let built = NodeIndex::build(snapshot);
+        let nodes = self.nodes.lock();
+        if nodes.generation != generation || !self.index.load(&guard).is_null() {
+            drop(nodes);
+            return f(&built);
+        }
+        self.index.store(RcuOwned::new(built), &guard);
+        // Loaded under the lock: a change after it retires this index, which
+        // stays valid while `guard` is held.
+        let published = self.index.load(&guard);
+        drop(nodes);
+        f(published.as_ref().expect("index published under the lock"))
+    }
+
+    /// Answer from the published index without building it: when a change
+    /// has retired it, answer from the entries under the lock. Kernel code
+    /// registering entries one at a time asks between each, and rebuilding
+    /// the index for every question would make a burst of n registrations
+    /// cost O(n² log n).
+    fn query<R>(
+        &self,
+        published: impl FnOnce(&NodeIndex) -> R,
+        locked: impl FnOnce(&KobjNodes) -> R,
+    ) -> R {
+        let guard = narf_rcu::pin();
+        if let Some(index) = self.index.load(&guard).as_ref() {
+            return published(index);
+        }
+        drop(guard);
+        locked(&self.nodes.lock())
+    }
+
+    /// List child names, in registration order.
     pub fn child_names(&self) -> Vec<String> {
-        self.children
+        self.nodes
             .lock()
+            .children
             .iter()
             .map(|c| c.name.clone())
             .collect()
     }
 
-    /// Look up a child by name.
+    /// The direct children, in registration order.
+    fn children(&self) -> Vec<Arc<Kobject>> {
+        self.nodes.lock().children.clone()
+    }
+
+    /// Look up a child by name (`kernfs_find_ns`).
     pub fn get_child(&self, name: &str) -> Option<Arc<Kobject>> {
-        self.children
-            .lock()
-            .iter()
-            .find(|c| c.name == name)
-            .cloned()
+        self.query(
+            |index| index.dir(name).cloned(),
+            |nodes| nodes.child(name).cloned(),
+        )
     }
 
     /// Remove a direct child by name. Dynamic kernel subsystems use this
     /// when their backing object is finally reclaimed.
     pub fn remove_child(&self, name: &str) -> bool {
-        let mut children = self.children.lock();
-        let Some(index) = children.iter().position(|child| child.name == name) else {
-            return false;
-        };
-        children.swap_remove(index);
-        true
+        // The removed child drops here, after the lock is released.
+        self.change_nodes(|nodes| nodes.remove_child(name)).is_some()
     }
 
     /// Add (or replace) a symlink child `name` pointing at `target`.
     /// `target` is stored verbatim (relative or absolute); `readlink`
     /// returns it as-is, which is all udev needs (it basenames the result).
     pub fn add_symlink(&self, name: impl Into<String>, target: impl Into<String>) {
-        self.symlinks.lock().insert(name.into(), target.into());
+        let link = Arc::new(SysLink {
+            name: name.into(),
+            target: target.into(),
+        });
+        self.change_nodes(|nodes| nodes.symlinks.insert(link.name.clone(), link));
     }
 
     /// Remove a discovery link when its backing device is unregistered.
     pub fn remove_symlink(&self, name: &str) -> bool {
-        self.symlinks.lock().remove(name).is_some()
+        self.change_nodes(|nodes| nodes.symlinks.remove(name)).is_some()
+    }
+
+    /// Install (or replace) the show callback of text attribute `name`.
+    fn set_attr_show(&self, name: &'static str, show: FallibleAttrShow) {
+        self.change_nodes(|nodes| nodes.attrs.insert(name, show));
     }
 
     /// Symlink target for `name`, if any.
     pub fn get_symlink(&self, name: &str) -> Option<String> {
-        self.symlinks.lock().get(name).cloned()
+        self.query(
+            |index| index.link(name).map(|link| link.target.clone()),
+            |nodes| nodes.symlinks.get(name).map(|link| link.target.clone()),
+        )
     }
 
     /// List symlink child names.
     pub fn symlink_names(&self) -> Vec<String> {
-        self.symlinks.lock().keys().cloned().collect()
+        self.nodes.lock().symlinks.keys().cloned().collect()
     }
 
     /// List text attribute names.
     pub fn attr_names(&self) -> Vec<&'static str> {
-        self.attrs.lock().keys().copied().collect()
+        self.nodes.lock().attrs.keys().copied().collect()
     }
 
     /// List binary attribute names.
@@ -658,12 +729,15 @@ impl Kobject {
     /// looked up is invisible to userspace, and reads of it fail with ENOENT
     /// indistinguishably from never having been registered at all.
     pub fn bin_attr_names(&self) -> Vec<&'static str> {
-        self.bin_attrs.lock().keys().copied().collect()
+        self.nodes.lock().bin_attrs.keys().copied().collect()
     }
 
     /// Recover the `&'static str` key of a BINARY attr matching `name`.
     pub fn find_bin_attr_key(&self, name: &str) -> Option<&'static str> {
-        self.bin_attrs.lock().keys().copied().find(|&k| k == name)
+        self.query(
+            |index| index.bin_attr(name).map(|(key, _)| key),
+            |nodes| nodes.bin_attrs.get_key_value(name).map(|(&key, _)| key),
+        )
     }
 
     /// The `mode` attribute `name` was declared with, when it is not the
@@ -684,12 +758,26 @@ impl Kobject {
 
     /// Render a text attribute, preserving a device read error for the caller.
     pub fn attr_show_result(&self, name: &str) -> Result<String, FsError> {
-        let show = self
-            .attrs
-            .lock()
-            .get(name)
-            .cloned()
-            .ok_or(FsError::NotFound)?;
+        self.show(name, false)
+    }
+
+    /// [`Self::attr_show_result`] for a read of the attribute file, which
+    /// builds the index after a change so the reads that follow take no
+    /// lock (`sysfs_kf_seq_show`).
+    fn read_attr(&self, name: &str) -> Result<String, FsError> {
+        self.show(name, true)
+    }
+
+    fn show(&self, name: &str, vfs: bool) -> Result<String, FsError> {
+        let published = |index: &NodeIndex| index.attr(name).map(|(_, show)| show.clone());
+        // Clone the callback and leave the RCU section before calling it:
+        // a show may sleep or touch sysfs again.
+        let show = if vfs {
+            self.with_index(published)
+        } else {
+            self.query(published, |nodes| nodes.attrs.get(name).cloned())
+        };
+        let show = show.ok_or(FsError::NotFound)?;
         show()
     }
 
@@ -706,26 +794,40 @@ impl Kobject {
         self.store_attrs.lock().contains_key(name)
     }
 
-    /// Recover the `&'static str` key matching `name` by scanning the
-    /// attrs BTreeMap.  Used by VFS lookup so that any attr registered
-    /// via `kobject_add_attr` / `kobject_add_writable_attr` is
-    /// automatically visible in the VFS without a separate static list.
+    /// Recover the `&'static str` key of the text attribute `name`, so any
+    /// attr registered via `kobject_add_attr` / `kobject_add_writable_attr`
+    /// is visible in the VFS without a separate static list. One O(log n)
+    /// search of the published index (`kernfs_find_ns`).
     pub fn find_attr_key(&self, name: &str) -> Option<&'static str> {
-        self.attrs.lock().keys().copied().find(|&k| k == name)
+        self.query(
+            |index| index.attr(name).map(|(key, _)| key),
+            |nodes| nodes.attrs.get_key_value(name).map(|(&key, _)| key),
+        )
     }
 
     /// Call the bin-attr read function for `name`.
     pub fn bin_attr_read(&self, name: &str, offset: usize, buf: &mut [u8]) -> Option<usize> {
-        // Clone the Arc and DROP the map lock before calling out: a reader
-        // that touches sysfs again would otherwise re-enter this
-        // non-reentrant lock.
-        let read = self.bin_attrs.lock().get(name)?.clone();
+        self.read_bin(name, offset, buf, false)
+    }
+
+    fn read_bin(&self, name: &str, offset: usize, buf: &mut [u8], vfs: bool) -> Option<usize> {
+        let published = |index: &NodeIndex| index.bin_attr(name).map(|(_, read)| read.clone());
+        // Clone the callback and leave the RCU section before calling it,
+        // as `show` does.
+        let read = if vfs {
+            self.with_index(published)
+        } else {
+            self.query(published, |nodes| nodes.bin_attrs.get(name).cloned())
+        }?;
         Some(read(offset, buf))
     }
 
     /// True if `name` is a registered text or binary attribute.
     pub fn has_attr(&self, name: &str) -> bool {
-        self.attrs.lock().contains_key(name) || self.bin_attrs.lock().contains_key(name)
+        self.query(
+            |index| index.attr(name).is_some() || index.bin_attr(name).is_some(),
+            |nodes| nodes.attrs.contains_key(name) || nodes.bin_attrs.contains_key(name),
+        )
     }
 }
 
@@ -842,7 +944,7 @@ pub fn kobject_add_fallible_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
 {
-    kobj.attrs.lock().insert(name, Arc::new(show));
+    kobj.set_attr_show(name, Arc::new(show));
 }
 
 /// Notify poll/epoll observers of a text attribute after publishing its value.
@@ -859,7 +961,7 @@ pub fn kobject_notify(kobj: &Kobject, name: &str) {
 /// Remove a text attribute (and its store, mode and notification state).
 /// Linux ref: `sysfs_remove_file` / `sysfs_unmerge_group`.
 pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
-    kobj.attrs.lock().remove(name);
+    kobj.change_nodes(|nodes| nodes.attrs.remove(name));
     kobj.store_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
     kobj.attr_events.lock().remove(name);
@@ -868,7 +970,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
 /// Add a binary attribute to a kobject.
 /// Linux ref: `sysfs_create_bin_file` (fs/sysfs/bin.c:209).
 pub fn kobject_add_bin_attr(kobj: &Kobject, name: &'static str, read: BinAttrRead) {
-    kobj.bin_attrs.lock().insert(name, read);
+    kobj.change_nodes(|nodes| nodes.bin_attrs.insert(name, read));
 }
 
 /// [`kobject_add_attr`] for an attribute declared with `mode` rather than
@@ -1143,8 +1245,8 @@ fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
         *count += 1;
     }
     // Snapshot children so the emit above (and the recursion below) never runs
-    // while holding this node's children lock.
-    let children: Vec<Arc<Kobject>> = kobj.children.lock().iter().cloned().collect();
+    // while holding this node's lock.
+    let children = kobj.children();
     for child in &children {
         coldplug_walk(child, count);
     }
@@ -5942,58 +6044,40 @@ impl FsInstance for SysFs {
 
 // ── VFS nodes ─────────────────────────────────────────────────────────
 
-/// The `/sys` root directory: delegates to the root Kobject.
+/// The `/sys` root directory: the root kobject's directory. It follows
+/// `get_root()` rather than holding one kobject, so a mount made before a
+/// test resets the tree shows the new one.
 #[derive(Debug)]
 struct SysRoot;
 
+impl SysRoot {
+    fn dir() -> SysKobjDir {
+        SysKobjDir { kobj: get_root() }
+    }
+}
+
 impl DirOps for SysRoot {
     fn ino(&self) -> u64 {
-        get_root().ino()
+        SYSFS_ROOT_INO
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        let kobj = get_root();
-        // Text attrs: use find_attr_key so any dynamically-registered attr
-        // is visible without a separate static allowlist.
-        if let Some(attr_s) = kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(kobj.clone(), attr_s)));
-        }
-        // Sub-kobjects look like directories
-        if let Some(child) = kobj.get_child(name) {
-            return Some(Arc::new(SysDirMarker { kobj: child }));
-        }
-        None
+        Self::dir().lookup(name)
     }
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        get_root()
-            .get_child(name)
-            .map(|child| Arc::new(SysKobjDir { kobj: child }) as Arc<dyn DirOps>)
+        Self::dir().lookup_dir(name)
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        let root = get_root();
-        let names = root.child_names();
-        let entries: Vec<DirEntry> = names
-            .into_iter()
-            .map(|n| DirEntry {
-                name: n.into(),
-                file_type: FileType::Dir,
-            })
-            .collect();
+        let entries: Vec<DirEntry> = Self::dir().iter().collect();
         Box::new(entries.into_iter())
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        get_root()
-            .child_names()
-            .into_iter()
-            .skip(cursor)
-            .take(max)
-            .map(|n| (n, FileType::Dir))
-            .collect()
+        Self::dir().enumerate(cursor, max)
     }
 
     fn enumerate_async<'a>(
@@ -6007,7 +6091,7 @@ impl DirOps for SysRoot {
 
     /// `kernfs_fop_readdir`: positions are name hashes.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        let entries = crate::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
+        let entries = Self::dir().readdir(pos, max);
         Box::pin(async move { Ok(entries) })
     }
 }
@@ -6018,6 +6102,34 @@ pub struct SysKobjDir {
     pub kobj: Arc<Kobject>,
 }
 
+impl SysKobjDir {
+    /// `kernfs_fop_readdir` from position `pos`, read from the index.
+    fn readdir(&self, pos: u64, max: usize) -> Vec<crate::ReaddirEntry> {
+        self.kobj.with_index(|index| index.readdir(pos, max))
+    }
+
+    /// The file a lookup of `node` returns: an attribute file, a symlink, or
+    /// for a child the marker that stats as a directory.
+    fn node_file(&self, node: &SysNode) -> Arc<dyn FileOps> {
+        match node {
+            SysNode::Attr(name, _) => Arc::new(SysAttrFile::new(self.kobj.clone(), *name)),
+            SysNode::BinAttr(name, _) => Arc::new(SysBinAttrFile {
+                kobj: self.kobj.clone(),
+                attr_name: *name,
+            }),
+            // Symlinks (subsystem/device/driver, …): readlink reads the target.
+            SysNode::Link(link) => Arc::new(SysSymlinkFile {
+                target: link.target.clone(),
+                ino: self.kobj.node_ino(&link.name),
+            }),
+            // Child dirs look like files so resolve() can stat them.
+            SysNode::Dir(child) => Arc::new(SysDirMarker {
+                kobj: child.clone(),
+            }),
+        }
+    }
+}
+
 impl DirOps for SysKobjDir {
     fn ino(&self) -> u64 {
         self.kobj.ino()
@@ -6025,93 +6137,44 @@ impl DirOps for SysKobjDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    /// `kernfs_iop_lookup`: one search of the name index finds whichever
+    /// node the name denotes. Binary attributes are found here too: when
+    /// lookup skipped them every one was unreachable, which hid the DRM
+    /// card's PCI `config` blob from libdrm and `/sys/kernel/notes`.
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        // Text attrs: use find_attr_key so any dynamically-registered attr
-        // (backlight, leds, hwmon, etc.) is visible without a static list.
-        if let Some(attr_s) = self.kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(self.kobj.clone(), attr_s)));
-        }
-        // Binary attrs. Previously omitted, which made every bin attr
-        // UNREACHABLE: `kobject_add_bin_attr` registered it, `has_attr`
-        // reported it, and userspace still got ENOENT because neither lookup
-        // nor enumerate consulted the map. That silently defeated the DRM
-        // card's PCI `config` blob (libdrm reads it to identify the device)
-        // and `/sys/kernel/notes`.
-        if let Some(bin) = self.kobj.find_bin_attr_key(name) {
-            return Some(Arc::new(SysBinAttrFile {
-                kobj: self.kobj.clone(),
-                attr_name: bin,
-            }));
-        }
-        // Symlinks (subsystem/device/driver, …) — readlink reads the target.
-        if let Some(target) = self.kobj.get_symlink(name) {
-            return Some(Arc::new(SysSymlinkFile {
-                target,
-                ino: self.kobj.node_ino(name),
-            }));
-        }
-        // Child dirs look like files so resolve() can stat them
-        if let Some(child) = self.kobj.get_child(name) {
-            return Some(Arc::new(SysDirMarker { kobj: child }));
-        }
-        None
+        let node = self.kobj.with_index(|index| index.resolve(name).cloned())?;
+        Some(self.node_file(&node))
     }
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        self.kobj
-            .get_child(name)
-            .map(|child| Arc::new(SysKobjDir { kobj: child }) as Arc<dyn DirOps>)
+        let child = self.kobj.with_index(|index| index.dir(name).cloned())?;
+        Some(Arc::new(SysKobjDir { kobj: child }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        let child_names = self.kobj.child_names();
-        let attr_names = self.kobj.attr_names();
-        let symlink_names = self.kobj.symlink_names();
-        let mut entries: Vec<DirEntry> = Vec::new();
-        for n in child_names {
-            entries.push(DirEntry {
-                name: n.into(),
-                file_type: FileType::Dir,
-            });
-        }
-        for n in attr_names {
-            entries.push(DirEntry {
-                name: n.into(),
-                file_type: FileType::File,
-            });
-        }
-        for n in symlink_names {
-            entries.push(DirEntry {
-                name: n.into(),
-                file_type: FileType::Symlink,
-            });
-        }
+        let entries: Vec<DirEntry> = self.kobj.with_index(|index| {
+            index
+                .nodes()
+                .map(|node| DirEntry {
+                    name: String::from(node.name()).into(),
+                    file_type: node.file_type(),
+                })
+                .collect()
+        });
         Box::new(entries.into_iter())
     }
 
+    /// The `cursor`-th entry on, in readdir order. Binary attributes are
+    /// listed: leaving them out made `ls` deny files a by-name open found.
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let child_names = self.kobj.child_names();
-        let attr_names = self.kobj.attr_names();
-        // Binary attrs are files too. Omitting them here left every bin attr
-        // absent from readdir — so `ls` denied the file existed even when a
-        // by-name open would have worked, and consumers that scan a directory
-        // (rather than opening a fixed path) never found it.
-        let bin_attr_names = self.kobj.bin_attr_names();
-        let symlink_names = self.kobj.symlink_names();
-        let mut all: Vec<(String, FileType)> = Vec::new();
-        for n in child_names {
-            all.push((n, FileType::Dir));
-        }
-        for n in attr_names {
-            all.push((n.to_string(), FileType::File));
-        }
-        for n in bin_attr_names {
-            all.push((n.to_string(), FileType::File));
-        }
-        for n in symlink_names {
-            all.push((n, FileType::Symlink));
-        }
-        all.into_iter().skip(cursor).take(max).collect()
+        self.kobj.with_index(|index| {
+            index
+                .nodes()
+                .skip(cursor)
+                .take(max)
+                .map(|node| (String::from(node.name()), node.file_type()))
+                .collect()
+        })
     }
 
     fn enumerate_async<'a>(
@@ -6128,7 +6191,7 @@ impl DirOps for SysKobjDir {
     /// `kernfs_fop_readdir`: positions are name hashes, so a device or
     /// attribute removed while a directory is listed moves no other name.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        let entries = crate::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
+        let entries = self.readdir(pos, max);
         Box::pin(async move { Ok(entries) })
     }
 }
@@ -6249,7 +6312,7 @@ impl FileOps for SysBinAttrFile {
         }
         let n = self
             .kobj
-            .bin_attr_read(self.attr_name, offset as usize, buf)
+            .read_bin(self.attr_name, offset as usize, buf, true)
             .unwrap_or(0);
         Box::pin(async move { Ok(n) })
     }
@@ -6298,8 +6361,8 @@ struct AttrEvents {
 
 struct SysAttrFile {
     kobj: Arc<Kobject>,
-    /// The key into `kobj.attrs`; must be `&'static str` because it
-    /// is stored as such in the `BTreeMap`.
+    /// The attribute's name; `&'static str` because the kobject keys its
+    /// attributes so.
     attr_name: &'static str,
     events: Arc<AttrEvents>,
     observed: AtomicU64,
@@ -6406,7 +6469,7 @@ impl FileOps for SysAttrFile {
                 Ordering::Release,
             );
         }
-        let content = self.kobj.attr_show_result(self.attr_name);
+        let content = self.kobj.read_attr(self.attr_name);
         Box::pin(async move {
             let content = content?;
             let bytes = content.as_bytes();
@@ -6442,9 +6505,8 @@ impl FileOps for SysAttrFile {
         let is_writable = self.kobj.attr_is_writable(self.attr_name);
         let size = self
             .kobj
-            .attr_show(self.attr_name)
-            .map(|s| s.len() as u64)
-            .unwrap_or(0);
+            .read_attr(self.attr_name)
+            .map_or(0, |s| s.len() as u64);
         Stat {
             size,
             blocks: 0,

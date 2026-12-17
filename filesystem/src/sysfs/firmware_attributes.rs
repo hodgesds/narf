@@ -130,7 +130,7 @@ pub fn add_attr(
     store: Option<Store>,
 ) {
     let show: Show = show.unwrap_or_else(|| Arc::new(|| Err(eio())));
-    kobj.attrs.lock().insert(name, show);
+    kobj.set_attr_show(name, show);
     match store {
         Some(store) => {
             kobj.store_attrs.lock().insert(name, store);
