@@ -19,9 +19,13 @@
 //!
 //! Some HID-class mice send a longer report (4–5 bytes with a
 //! vertical-wheel byte and/or a horizontal-wheel byte) even in boot
-//! mode; we accept anything ≥ 3 bytes and ignore the trailing data.
-//! Wheel handling lands with the Report-Descriptor parser, where
-//! we'll switch off boot protocol.
+//! mode; we accept anything ≥ 3 bytes and decode byte 3 as the
+//! vertical wheel (Generic Desktop Wheel usage) and byte 4 as the
+//! horizontal wheel (Consumer AC Pan), the layout those mice's
+//! report descriptors declare and Linux `usbmouse.c` reads. Wheel
+//! deltas reach the evdev node as `REL_WHEEL`/`REL_HWHEEL`; the
+//! legacy global ring's `PointerEvent` has no wheel field, so it
+//! still sees motion/buttons only.
 //!
 //! Pipeline mirrors `hid::mod` (boot keyboard):
 //!   1. `enumerate_and_attach_mice` — walk every connected port,
@@ -38,8 +42,8 @@ use super::{
 use crate::xhci::{EndpointConfig, Xhci};
 use narf_input::{
     evdev::{
-        dispatch_key_to_node, dispatch_rel_to_node, key, rel, DeviceCaps, DeviceId, DeviceNode,
-        ROUTER,
+        dispatch_key_to_node, dispatch_rel_axis_to_node, dispatch_rel_to_node, key, rel,
+        DeviceCaps, DeviceId, DeviceNode, ROUTER,
     },
     push_global, InputEvent, PointerButtons, PointerEvent,
 };
@@ -64,11 +68,16 @@ pub struct MouseReport {
     pub buttons: u8,
     pub dx: i8,
     pub dy: i8,
+    /// Vertical wheel delta (byte 3 when present, else 0).
+    pub wheel: i8,
+    /// Horizontal wheel delta (byte 4 when present, else 0).
+    pub hwheel: i8,
 }
 
 impl MouseReport {
     /// Decode from the wire format. Accepts any slice of length ≥ 3;
-    /// trailing bytes (wheel etc.) are ignored in boot mode.
+    /// byte 3 is the vertical wheel and byte 4 the horizontal wheel
+    /// when the device sends them; further bytes are ignored.
     pub fn from_bytes(b: &[u8]) -> Self {
         if b.len() < 3 {
             return Self::default();
@@ -77,6 +86,8 @@ impl MouseReport {
             buttons: b[0],
             dx: b[1] as i8,
             dy: b[2] as i8,
+            wheel: b.get(3).map_or(0, |&v| v as i8),
+            hwheel: b.get(4).map_or(0, |&v| v as i8),
         }
     }
 }
@@ -118,13 +129,17 @@ pub fn find_boot_mouse(cfg: &[u8]) -> Result<(u8, EndpointConfig), HidError> {
 }
 
 /// Build the `DeviceCaps` for a USB boot-protocol mouse.
-/// Registers REL_X/REL_Y axes and the three standard buttons.
+/// Registers REL_X/REL_Y/REL_WHEEL/REL_HWHEEL axes (Linux
+/// `usbmouse.c` advertises both wheels unconditionally — a 3-byte
+/// device simply never reports them) and the three standard buttons.
 /// Mirrors the PS/2 mouse capability setup in
 /// `drivers/input/src/i8042_mouse.rs::init`.
 pub fn boot_mouse_evdev_caps() -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     caps.add_rel(rel::REL_X);
     caps.add_rel(rel::REL_Y);
+    caps.add_rel(rel::REL_WHEEL);
+    caps.add_rel(rel::REL_HWHEEL);
     caps.add_key(key::BTN_LEFT);
     caps.add_key(key::BTN_RIGHT);
     caps.add_key(key::BTN_MIDDLE);
@@ -241,8 +256,9 @@ impl BootMouse {
     pub fn translate_report(&mut self, report: MouseReport) -> usize {
         let buttons_changed = report.buttons != self.last_buttons;
         let moved = report.dx != 0 || report.dy != 0;
+        let scrolled = report.wheel != 0 || report.hwheel != 0;
 
-        if !buttons_changed && !moved {
+        if !buttons_changed && !moved && !scrolled {
             return 0;
         }
 
@@ -261,6 +277,11 @@ impl BootMouse {
         if moved {
             dispatch_rel_to_node(&self.evdev_node, dx, dy);
         }
+
+        // evdev ROUTER — wheel deltas, sign as reported (the generic
+        // HID path passes the Wheel/AC Pan usages through as-is).
+        dispatch_rel_axis_to_node(&self.evdev_node, rel::REL_WHEEL, i32::from(report.wheel));
+        dispatch_rel_axis_to_node(&self.evdev_node, rel::REL_HWHEEL, i32::from(report.hwheel));
 
         // evdev ROUTER — button transitions (EV_KEY BTN_LEFT/RIGHT/MIDDLE).
         if buttons_changed {
