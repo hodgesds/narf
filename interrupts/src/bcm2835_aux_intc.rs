@@ -136,8 +136,13 @@ struct Child {
 }
 
 /// Bound parent line, in whichever cascade the DT
-/// described (module docs).
+/// described (module docs). The payload is retained,
+/// never read after binding: dropping the line would
+/// unregister the chained handler (`SharedLine`'s
+/// `Drop`) / release the ARMCTRL child, so `State`
+/// holds it for the controller's lifetime.
 #[derive(Debug)]
+#[allow(dead_code)]
 enum Parent {
     Gic(crate::shared_intx::SharedLine),
     Armctrl(crate::bcm2835_intc::ChildLine),
