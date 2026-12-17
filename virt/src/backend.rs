@@ -26,7 +26,8 @@
 //!   through the pin token on every entry and marks steal
 //!   preempted on exit to the VMM. CPUID claims
 //!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|
-//!   PV_SEND_IPI` (hypercalls serviced in `host`, #4171).
+//!   PV_TLB_FLUSH|PV_SEND_IPI` (hypercalls serviced in
+//!   `host`, #4171).
 //! - **VMX**: the run loop, VMX chardev bridge and per-CPU
 //!   VMXON live in [`crate::vmx_backend`] and
 //!   [`crate::vmx_cpu`]; this module supplies the shared

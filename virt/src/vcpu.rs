@@ -1543,10 +1543,10 @@ mod tests {
         let ext1 = lookup_cpuid(&entries, 0x8000_0001, 0).unwrap();
         assert_eq!(ext1.2 & (1 << 2), 0, "SVM hidden");
         assert_ne!(ext1.3 & (1 << 29), 0, "LM kept");
-        // Exactly the guest-honoured PV set (#4155).
+        // Exactly the guest-honoured PV set (#4155, #4171).
         let feat = lookup_cpuid(&entries, KVM_CPUID_FEATURES, 0).unwrap();
         assert_eq!(feat.0, KVM_FEATURES_IMPLEMENTED);
-        assert_eq!(feat.0, 0x29);
+        assert_eq!(feat.0, 0xaa9);
         // Leaves dispatch does not answer are not claimed.
         assert_eq!(lookup_cpuid(&entries, 0x8000_000a, 0), None);
         assert_eq!(lookup_cpuid(&entries, 2, 0), None);

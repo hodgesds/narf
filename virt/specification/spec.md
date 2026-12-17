@@ -189,7 +189,7 @@ skipped, return = delivered count) and `KVM_HC_KICK_CPU`
 (wake halted target) hypercalls in-kernel and re-enters,
 bounded per `KVM_RUN`; unclaimed hypercall numbers still
 exit to the VMM. CPUID leaf `0x40000001` claims exactly
-`CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|PV_SEND_IPI`
+`CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|PV_TLB_FLUSH|PV_SEND_IPI`
 (`KVM_FEATURES_IMPLEMENTED`, mirrored in both arch CPUID
 filters). TSC offset/scaling types
 (`tsc_to_system_mul`/`tsc_shift` maths fixture-checked);

@@ -80,7 +80,7 @@
 //!   run loop services SEND_IPI/KICK_CPU hypercalls
 //!   in-kernel (#4171); CPUID claims
 //!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|
-//!   PV_SEND_IPI`.
+//!   PV_TLB_FLUSH|PV_SEND_IPI`.
 //! - [`chardev`]: the `/dev/kvm` bridge contract — node spec
 //!   (misc 10:232), capability-gated open, ioctl marshalling
 //!   plans, fd-creation rollback, run-area mmap validation.
