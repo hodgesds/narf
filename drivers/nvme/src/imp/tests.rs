@@ -1547,6 +1547,78 @@ fn smoke_admin_sanitize_status_log_decode() -> TestResult {
 }
 kernel_test_in!("drivers/nvme/admin", smoke_admin_sanitize_status_log_decode);
 
+fn smoke_admin_ana_log_decode() -> TestResult {
+    use super::admin::{get_ana_log, AnaLog, AnaState, LID_ANA, OPC_GET_LOG_PAGE};
+    // Builder: Get Log Page, LID 0x0C, controller NSID, caller numd.
+    let sqe = get_ana_log(3, 0x2000, 255);
+    if sqe.opcode != OPC_GET_LOG_PAGE
+        || sqe.cdw10 & 0xff != LID_ANA as u32
+        || sqe.nsid != 0xFFFF_FFFF
+        || (sqe.cdw10 >> 16) & 0xffff != 255
+    {
+        return TestResult::Fail("ANA log SQE layout wrong");
+    }
+    // Two groups: group 1 optimized with NSIDs 1,2; group 2
+    // inaccessible with NSID 3. Header 16 B, descriptors 32 B each.
+    let mut buf = alloc::vec![0u8; 16 + (32 + 8) + (32 + 4)];
+    buf[0..8].copy_from_slice(&9u64.to_le_bytes());
+    buf[8..10].copy_from_slice(&2u16.to_le_bytes());
+    let g1 = 16;
+    buf[g1..g1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[g1 + 4..g1 + 8].copy_from_slice(&2u32.to_le_bytes());
+    buf[g1 + 8..g1 + 16].copy_from_slice(&4u64.to_le_bytes());
+    buf[g1 + 16] = 1;
+    buf[g1 + 32..g1 + 36].copy_from_slice(&1u32.to_le_bytes());
+    buf[g1 + 36..g1 + 40].copy_from_slice(&2u32.to_le_bytes());
+    let g2 = g1 + 40;
+    buf[g2..g2 + 4].copy_from_slice(&2u32.to_le_bytes());
+    buf[g2 + 4..g2 + 8].copy_from_slice(&1u32.to_le_bytes());
+    buf[g2 + 16] = 3;
+    buf[g2 + 32..g2 + 36].copy_from_slice(&3u32.to_le_bytes());
+    let Some(log) = AnaLog::decode(&buf) else {
+        return TestResult::Fail("ANA log refused");
+    };
+    if log.change_count != 9
+        || log.groups.len() != 2
+        || log.groups[0].group_id != 1
+        || log.groups[0].change_count != 4
+        || log.groups[0].state != AnaState::Optimized
+        || !log.groups[0].state.is_accessible()
+        || log.groups[0].nsids != [1, 2]
+        || log.groups[1].state != AnaState::Inaccessible
+        || log.groups[1].state.is_accessible()
+        || log.group_for_nsid(3).map(|g| g.group_id) != Some(2)
+        || log.group_for_nsid(99).is_some()
+    {
+        return TestResult::Fail("ANA log fields wrong");
+    }
+    // Truncations refuse: short header, cut descriptor, cut NSID
+    // list, and a namespace count that overruns the buffer.
+    if AnaLog::decode(&buf[..15]).is_some()
+        || AnaLog::decode(&buf[..40]).is_some()
+        || AnaLog::decode(&buf[..buf.len() - 1]).is_some()
+    {
+        return TestResult::Fail("truncated ANA log accepted");
+    }
+    buf[g1 + 4..g1 + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    if AnaLog::decode(&buf).is_some() {
+        return TestResult::Fail("ANA log with overrunning nnsids accepted");
+    }
+    // Reserved state kept raw; zero groups is a valid empty log.
+    buf[g1 + 4..g1 + 8].copy_from_slice(&2u32.to_le_bytes());
+    buf[g1 + 16] = 0x77;
+    if AnaLog::decode(&buf).map(|l| l.groups[0].state) != Some(AnaState::Reserved(0x77)) {
+        return TestResult::Fail("reserved ANA state not kept raw");
+    }
+    let mut empty = [0u8; 16];
+    empty[0..8].copy_from_slice(&1u64.to_le_bytes());
+    if AnaLog::decode(&empty).map(|l| l.groups.len()) != Some(0) {
+        return TestResult::Fail("empty ANA log refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/admin", smoke_admin_ana_log_decode);
+
 fn smoke_admin_get_log_page_smart_layout() -> TestResult {
     use super::admin::{get_smart_log, LID_SMART_HEALTH, OPC_GET_LOG_PAGE};
     let sqe = get_smart_log(2, 0xCAFE_F000_0000_0000);
