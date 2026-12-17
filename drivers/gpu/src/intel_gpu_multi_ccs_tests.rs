@@ -362,7 +362,7 @@ fn smoke_multi_ccs_timeout_bans_only_physical_ccs3_after_terminal_retirement() -
     for now in 5_000_001_001..5_000_001_060 {
         service_contexts(&w, &mut registered, false);
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if bad.result().is_some() {
+        if bad.result().is_some() && registered.is_empty() {
             break;
         }
     }

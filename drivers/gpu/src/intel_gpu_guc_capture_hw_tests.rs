@@ -156,7 +156,7 @@ fn smoke_hardware_guc_capture_ads_g2h_extraction_and_guc_engine_snapshot() -> Te
     for now in 134..200 {
         ready(&mut gt, now);
         service_contexts(&w, &mut registered, false);
-        if hung.result().is_some() {
+        if hung.result().is_some() && registered.is_empty() {
             break;
         }
     }
@@ -222,7 +222,7 @@ fn smoke_hardware_guc_capture_timeout_manual_fallback_snapshot() -> TestResult {
     for now in HANG_TIMEOUT + 131..HANG_TIMEOUT + 200 {
         ready(&mut gt, now);
         service_contexts(&w, &mut registered, false);
-        if hung.result().is_some() {
+        if hung.result().is_some() && registered.is_empty() {
             break;
         }
     }

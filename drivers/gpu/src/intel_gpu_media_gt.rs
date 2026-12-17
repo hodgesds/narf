@@ -1266,8 +1266,8 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
     }
 
     /// One GSC kernel job on GSCCS0 while GT1 runs (`gsc->q`). The worker
-    /// polls its fence; it retires only after deregistration, as every NARF
-    /// kernel job does.
+    /// polls its fence, which signals at the breadcrumb like every NARF
+    /// kernel job; retirement (deregistration, reclamation) follows.
     pub(crate) fn submit_gsc(
         &mut self,
         now: u64,

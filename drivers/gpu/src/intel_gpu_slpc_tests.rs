@@ -174,6 +174,13 @@ fn smoke_slpc_fused_bounds_and_acknowledged_controls() -> TestResult {
                 min_mhz: 0,
                 max_mhz: 2000,
             },
+            // Below the fused RPn floor: max < min alone is a valid
+            // fixed-frequency request (Linux xe), each bound is checked
+            // against the fused limits on its own.
+            FrequencyRange {
+                min_mhz: 200,
+                max_mhz: 1700,
+            },
             FrequencyRange {
                 min_mhz: 1200,
                 max_mhz: 3001,

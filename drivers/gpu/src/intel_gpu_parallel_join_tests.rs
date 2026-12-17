@@ -289,7 +289,7 @@ fn smoke_parallel_gpu_join_reset_close_and_corruption_retain_all_dma() -> TestRe
                 for now in 540..590 {
                     assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
                     service_contexts(&w, &mut registered, false);
-                    if fence.result().is_some() {
+                    if fence.result().is_some() && registered.is_empty() {
                         break;
                     }
                 }

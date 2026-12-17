@@ -905,6 +905,7 @@ fn smoke_tgl_huc_ct_reply_dispatch_busy_retry_and_loss() -> TestResult {
             if probe.completion.result().is_some()
                 && gt.contexts_retired()
                 && gt.slpc() == crate::intel_gpu_guc_sched::SlpcState::Running
+                && contexts.is_empty()
             {
                 completed_at = Some(now);
                 break;

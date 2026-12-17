@@ -395,7 +395,7 @@ fn smoke_parallel_wide_every_lane_runtime_and_high_child_reset_retire_as_group()
             for now in start..start + 50 {
                 service_contexts(&w, &mut registered, false);
                 assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-                if fence.result().is_some() {
+                if fence.result().is_some() && registered.is_empty() {
                     break;
                 }
             }

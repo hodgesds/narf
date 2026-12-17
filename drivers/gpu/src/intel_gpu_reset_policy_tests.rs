@@ -360,7 +360,7 @@ fn smoke_guc_source_engine_saves_survive_actual_isolated_reset() -> TestResult {
             for now in start + 30..start + 100 {
                 assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
                 service_contexts(&w, &mut registered, false);
-                if fence.result().is_some() {
+                if fence.result().is_some() && registered.is_empty() {
                     break;
                 }
             }
