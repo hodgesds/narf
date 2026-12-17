@@ -149,8 +149,10 @@ pub fn apic_id_from_cpuid(max_leaf: u32, leaf1_ebx: u32, leaf_b_edx: u32) -> u32
 pub fn current_apic_id() -> u32 {
     // SAFETY: CPUID is legal at CPL=0 for any leaf.
     let (max_leaf, _, _, _) = unsafe { crate::x86_64::cpuid::cpuid(0, 0) };
+    // SAFETY: as above; leaf 1 exists on every x86_64 CPU.
     let (_, leaf1_ebx, _, _) = unsafe { crate::x86_64::cpuid::cpuid(1, 0) };
     let leaf_b_edx = if max_leaf >= 0xB {
+        // SAFETY: as above; leaf 0xB is within the reported maximum.
         unsafe { crate::x86_64::cpuid::cpuid(0xB, 0) }.3
     } else {
         0
