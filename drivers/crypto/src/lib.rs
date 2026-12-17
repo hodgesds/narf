@@ -4,19 +4,10 @@
 
 //! Crypto hardware driver crate.
 //!
-//! - `amd_ccp`: CCP v5 register map, command descriptors and the RSA
-//!   and ECC descriptor builders.
-//! - `ccp`: the CCP v5 PCI driver: every command queue with an LSB
-//!   region, a request queue with Linux's backlog rules, completion
-//!   by MSI-X / MSI interrupt (polling without one), and the
-//!   passthrough engine as a memcpy channel in the DMA engine (Linux
-//!   `ccp-dev*.c`, `sp-pci.c`, `ccp-dmaengine`).
-//! - `ccp_ops`: the engine command flows (AES, XTS, CMAC, GCM, 3DES,
-//!   SHA, RSA, ECC; Linux `ccp-ops.c`).
-//! - `ccp_crypto`: the crypto API bindings at offload priority
-//!   (Linux `ccp-crypto-*.c`).
-//! - `ccp_rng`: the CCP TRNG as an hwrng source (Linux
-//!   `ccp_trng_read`).
+//! - `amd_ccp`, `ccp`, `ccp_ops`, `ccp_crypto`, `ccp_rng`: the AMD
+//!   CCP v5, re-exported from its own crate
+//!   (`narf-drivers-crypto-ccp`, which also builds as a loadable
+//!   module) so the kernel binds it exactly as before the split.
 //! - `bcm2711_rng200`: the BCM2711 (Pi 4) iProc RNG200
 //!   hardware RNG, an hwrng source (`iproc-rng200`).
 //! - `smccc_trng` (aarch64): the Arm SMCCC TRNG firmware interface,
@@ -28,16 +19,10 @@
 
 extern crate alloc;
 
-pub mod amd_ccp;
 pub mod bcm2711_rng200;
-pub mod ccp;
-pub mod ccp_crypto;
 #[cfg(feature = "kernel-test")]
-pub mod ccp_model;
-pub mod ccp_ops;
-pub mod ccp_rng;
-#[cfg(feature = "kernel-test")]
-mod ccp_tests;
+pub use narf_drivers_crypto_ccp::ccp_model;
+pub use narf_drivers_crypto_ccp::{amd_ccp, ccp, ccp_crypto, ccp_ops, ccp_rng};
 #[cfg(target_arch = "aarch64")]
 pub mod smccc_trng;
 
@@ -52,7 +37,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "amd-ccp", || {
-        ccp::register_pci_driver();
+        narf_drivers_crypto_ccp::register_pci_driver();
         InitResult::Ok
     });
     // Arm SMCCC TRNG (DEN0098): firmware discovery after PSCI has

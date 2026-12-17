@@ -1766,10 +1766,14 @@ kernel_abi! {
 
     /// Queue a crypto API algorithm served by this module (Linux
     /// `crypto_register_alg`). `desc` is a `kabi_crypto::AlgDesc` of
-    /// `desc_len` bytes; the handle is written to `out_handle`. The
+    /// `desc_len` bytes for `version` 1 (hash, skcipher, AEAD), or a
+    /// `kabi_crypto::AlgDescV2` for `version` 2 (adds kpp, akcipher and
+    /// the fallback flag); the handle is written to `out_handle`. The
     /// self-test runs after this call returns; poll
-    /// `narf_crypto_alg_state`. `-EINVAL` for a bad descriptor or
-    /// callback, `-EEXIST` for a driver name already queued.
+    /// `narf_crypto_alg_state`. `-EINVAL` for an unknown version, a bad
+    /// descriptor or callback, `-EEXIST` for a driver name already
+    /// queued, `-EACCES` outside a module's init or callbacks (the
+    /// registration could not be swept on unload).
     ///
     /// # Safety
     /// `desc` must name `desc_len` readable bytes and `out_handle`
@@ -1779,17 +1783,30 @@ kernel_abi! {
     /// the algorithm is unregistered.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_register_alg(version: u32, desc: *const u8, desc_len: usize, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
-        if version != crate::kabi_crypto::VERSION
-            || desc.is_null()
-            || out_handle.is_null()
-            || desc_len != core::mem::size_of::<crate::kabi_crypto::AlgDesc>()
-        {
+        use crate::kabi_crypto::{AlgDesc, AlgDescV2, VERSION_1, VERSION_2};
+        if desc.is_null() || out_handle.is_null() {
             return -22;
         }
-        // SAFETY: non-null, `desc_len` bytes promised readable; the
-        // descriptor is plain data, read unaligned.
-        let d = unsafe { desc.cast::<crate::kabi_crypto::AlgDesc>().read_unaligned() };
-        match crate::kabi_crypto::register_alg(crate::symbols::current_execution_id().0, &d, callback, cookie) {
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registrations are never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
+        let r = match version {
+            VERSION_1 if desc_len == core::mem::size_of::<AlgDesc>() => {
+                // SAFETY: non-null, `desc_len` bytes promised readable;
+                // the descriptor is plain data, read unaligned.
+                let d = unsafe { desc.cast::<AlgDesc>().read_unaligned() };
+                crate::kabi_crypto::register_alg(owner, &d, callback, cookie)
+            }
+            VERSION_2 if desc_len == core::mem::size_of::<AlgDescV2>() => {
+                // SAFETY: as above, for the version-2 layout.
+                let d = unsafe { desc.cast::<AlgDescV2>().read_unaligned() };
+                crate::kabi_crypto::register_alg_v2(owner, &d, callback, cookie)
+            }
+            _ => return -22,
+        };
+        match r {
             Ok(handle) => {
                 // SAFETY: non-null; the module promises writable storage.
                 unsafe { out_handle.write_unaligned(handle) };
@@ -1807,7 +1824,7 @@ kernel_abi! {
     /// None beyond the ABI's blanket contract; it holds the calling upcall.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_alg_state(handle: u64) -> i32 {
-        crate::kabi_crypto::alg_state(crate::symbols::current_execution_id().0, handle)
+        crate::kabi_crypto::alg_state(crate::symbols::calling_owner().0, handle)
     }
 
     /// Remove this module's algorithm `handle` from the crypto API
@@ -1818,12 +1835,13 @@ kernel_abi! {
     /// None beyond the ABI's blanket contract; it holds the calling upcall.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_crypto_unregister_alg(handle: u64) -> i32 {
-        crate::kabi_crypto::unregister_alg(crate::symbols::current_execution_id().0, handle)
+        crate::kabi_crypto::unregister_alg(crate::symbols::calling_owner().0, handle)
     }
 
     /// Register an entropy source (Linux `hwrng_register`); `quality`
     /// is entropy bits per 1024 bits, 0 for the default. Errors are
-    /// `-EEXIST` (name taken), `-EINVAL`, `-EIO` (its init failed).
+    /// `-EEXIST` (name taken), `-EINVAL`, `-EIO` (its init failed),
+    /// `-EACCES` outside a module's init or callbacks.
     ///
     /// # Safety
     /// `name` must name `name_len` readable UTF-8 bytes. Callback is
@@ -1832,7 +1850,11 @@ kernel_abi! {
     /// (`kabi_crypto::RngCallback`), mapped until unregistered.
     requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
     fn narf_hwrng_register(version: u32, name: *const u8, name_len: usize, quality: u32, callback: usize, cookie: u64) -> i32 {
-        if version != crate::kabi_crypto::VERSION || name.is_null() || name_len == 0 || name_len > 64 {
+        if !(crate::kabi_crypto::VERSION_1..=crate::kabi_crypto::VERSION).contains(&version)
+            || name.is_null()
+            || name_len == 0
+            || name_len > 64
+        {
             return -22;
         }
         // SAFETY: non-null; the module promises `name_len` readable bytes.
@@ -1841,7 +1863,12 @@ kernel_abi! {
             return -22;
         };
         let quality = u16::try_from(quality).unwrap_or(u16::MAX);
-        crate::kabi_crypto::register_hwrng(crate::symbols::current_execution_id().0, name, quality, callback, cookie)
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // As for narf_crypto_register_alg.
+            return -13; // -EACCES
+        }
+        crate::kabi_crypto::register_hwrng(owner, name, quality, callback, cookie)
     }
 
     /// Remove this module's entropy source `name`.
@@ -1858,7 +1885,66 @@ kernel_abi! {
         let Ok(name) = core::str::from_utf8(raw) else {
             return -22;
         };
-        crate::kabi_crypto::unregister_hwrng(crate::symbols::current_execution_id().0, name)
+        crate::kabi_crypto::unregister_hwrng(crate::symbols::calling_owner().0, name)
+    }
+
+    /// Register a DMA engine memcpy device served by this module for its
+    /// bound device `dev` (Linux `dma_async_device_register` with
+    /// `DMA_MEMCPY`, as `ccp-dmaengine.c` offers the CCP passthrough):
+    /// `channels` channels (1..=16), segments up to `max_segment` bytes,
+    /// named `name` (1..=64 printable ASCII bytes, unique among DMA
+    /// devices). The kernel runs each descriptor through `callback`
+    /// synchronously, with the channel lock held; it must return once
+    /// the copy has finished. The handle is written to `out_handle`.
+    /// `-EINVAL`, `-EEXIST` (name taken), `-ENODEV` (`dev` is not this
+    /// module's live device), `-EACCES` outside a module's init or
+    /// callbacks. The device goes away with `dev`, on
+    /// `narf_dmaengine_unregister` and at unload.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes and `out_handle`
+    /// writable storage. Callback is valid module text with signature
+    /// `extern "C" fn(u64, u32, u64, u64, u64) -> i32`
+    /// (`kabi_dmaengine::MemcpyCallback`), mapped until unregistered.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_dmaengine_register_memcpy(version: u32, dev: u64, name: *const u8, name_len: usize, channels: u32, max_segment: u64, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
+        if version != crate::kabi_dmaengine::VERSION
+            || name.is_null()
+            || name_len == 0
+            || name_len > crate::kabi_dmaengine::NAME_LEN
+            || out_handle.is_null()
+        {
+            return -22;
+        }
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registrations are never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        match crate::kabi_dmaengine::register_memcpy(owner, dev, name, channels, max_segment, callback, cookie) {
+            Ok(handle) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_handle.write_unaligned(handle) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Remove this module's memcpy device `handle` (Linux
+    /// `dma_async_device_unregister`); channels clients still hold fail
+    /// with `Gone` from then on.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_dmaengine_unregister(handle: u64) -> i32 {
+        crate::kabi_dmaengine::unregister(crate::symbols::calling_owner().0, handle)
     }
 
     /// Copy the firmware's SMBIOS structure table, starting `off` bytes in,

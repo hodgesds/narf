@@ -2718,6 +2718,116 @@ fn e2e_amdgpu_module_registration() -> TestResult {
 }
 kernel_test_in!("modules/e2e/amdgpu", e2e_amdgpu_module_registration);
 
+/// The AMD CCP's module build (`narf-drivers-crypto-ccp --features
+/// module`: the no-alloc engine, the crypto / hwrng / DMA engine
+/// registrations and the PCI binding, over the KABI only). Its
+/// relocations resolve and init runs; it lands in the crypto domain,
+/// claims exactly Linux's four `sp_pci_table` rows under its own match
+/// name (the built-in `ccp` rows stay untouched), rolls back when one
+/// row is taken, refuses a probe with no device context before any
+/// device access, and its exit hook (`sp_pci_remove` for every bound
+/// CCP) runs safely with none bound and leaves no match behind. QEMU
+/// has no CCP; the engine itself runs against the register model in
+/// the `drivers/crypto` smokes.
+fn e2e_ccp_module_registration() -> TestResult {
+    use narf_bus::driver_match::{__module_thunk_for_test, count, registered};
+
+    const CCP_IDS: [u16; 4] = [0x1456, 0x1468, 0x1486, 0x15df];
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/ccp.ko.lz4")
+    else {
+        return TestResult::Fail("CCP module fixture absent from staged initramfs");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("CCP module has no ABI placeholder");
+    };
+    let builtin_rows = || registered().iter().filter(|m| m.name == "ccp").count();
+    let (before, builtin_before) = (count(), builtin_rows());
+
+    // A row already taken by another module fails init, and the rows
+    // registered before it are withdrawn.
+    const OWNER: u64 = u64::MAX - 3;
+    extern "C" fn decline(_: u64, _: u64) -> i32 {
+        -19
+    }
+    // SAFETY: the static C callback remains valid until the test removes it.
+    if unsafe {
+        narf_bus::register_module_pci_driver(OWNER, "ccp-fixture", 0x1022, 0x15df, decline as usize)
+    } != 0
+    {
+        return TestResult::Fail("could not install a conflicting CCP PCI match");
+    }
+    let conflict = sys_init_module(&image);
+    let rolled_back = matches!(
+        conflict,
+        Err(ModuleSyscallError::InitFailed(
+            crate::lifecycle::LifecycleError::InitFailed(-16)
+        ))
+    ) && count() == before + 1
+        && __module_thunk_for_test(0x1022, 0x1456).is_none();
+    narf_bus::unregister_module_pci_drivers(OWNER);
+    if !rolled_back {
+        let _ = sys_delete_module("ccp");
+        return TestResult::Fail("failed CCP module init did not roll back on EBUSY");
+    }
+
+    let Ok(module) = sys_init_module(&image) else {
+        return TestResult::Fail("could not load the CCP module after resolving the conflict");
+    };
+    let identity_ok = module.name() == "ccp"
+        && module.domain == narf_lib::id::DomainId::DRIVER_4
+        && *module.state.lock() == crate::lifecycle::ModuleState::Live;
+    let rows = count().saturating_sub(before);
+    let named = registered()
+        .iter()
+        .filter(|m| m.name == "ccp-module")
+        .count();
+    let ids_ok = CCP_IDS
+        .iter()
+        .all(|&id| __module_thunk_for_test(0x1022, id).is_some())
+        // PSP-only functions and the v3 CCP must not be claimed.
+        && [0x1537u16, 0x1649, 0x14ca, 0x15c7, 0xffff]
+            .iter()
+            .all(|&id| __module_thunk_for_test(0x1022, id).is_none());
+    // No device context: refused before any device access.
+    let bogus = __module_thunk_for_test(0x1022, 0x1456).map(|probe| probe(0, 0));
+    drop(module);
+    let unloaded = sys_delete_module("ccp").is_ok();
+
+    if !identity_ok {
+        return TestResult::Fail("CCP module name, crypto domain or Live state mismatch");
+    }
+    if rows != CCP_IDS.len() || named != CCP_IDS.len() || !ids_ok {
+        narf_console::write_str(&format!(
+            "ccp: module installed {rows} PCI matches ({named} named ccp-module)\n"
+        ));
+        return TestResult::Fail("CCP module PCI match set differs from sp_pci_table");
+    }
+    if bogus != Some(-19) {
+        return TestResult::Fail("CCP module probe accepted a token with no device context");
+    }
+    if !unloaded {
+        return TestResult::Fail("could not unload the CCP module");
+    }
+    if count() != before
+        || builtin_rows() != builtin_before
+        || CCP_IDS
+            .iter()
+            .any(|&id| __module_thunk_for_test(0x1022, id).is_some())
+    {
+        return TestResult::Fail("CCP module unload left a PCI match or disturbed the built-in");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/ccp", e2e_ccp_module_registration);
+
 /// The real ath11k `.ko` (`narf-drivers-wireless-ath11k --features module`:
 /// the whole WCN6855 station driver — MHI, QMI, CE, WMI, DP, MAC and its
 /// supplicant — over `narf-module-rt` and the KABI). The compiler's

@@ -48,6 +48,8 @@ narf-kernel-test  = { path = "../verification/kernel-test" }
 narf-filesystem   = { path = "../filesystem" }
 narf-initramfs    = { path = "../initramfs" }
 narf-crypto       = { path = "../crypto" }
+# Module memcpy channels (kabi_dmaengine.rs) register with the DMA engine.
+narf-drivers-dma  = { path = "../drivers/dma" }
 zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 # `narf_wireless_regdomain`: the installed regulatory domain, for USB Wi-Fi
 # modules (rtw88.ko) that cannot reach the regulatory database otherwise.

@@ -1,0 +1,78 @@
+# narf-drivers-crypto-ccp — AMD CCP v5 crypto co-processor driver, dual-build.
+#
+# Split out of `narf-drivers-crypto`, which depends on this crate and
+# re-exports it, so the built-in kernel binds the CCP exactly as before. It
+# builds two ways from one source, selected by cargo feature (the shape of
+# drivers/net/e1000):
+#
+#   * `builtin` (default): an rlib for the kernel. The async driver (request
+#     queue, interrupt completion, crypto API / DMA engine / hwrng bindings)
+#     lives in `ccp*.rs` and links the kernel crates.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module -p narf-drivers-crypto-ccp
+#     --no-default-features --features module`. The kernel crates are dropped
+#     from the graph; `module_probe.rs` drives the no-alloc engine in
+#     `engine.rs` through the PCI / BAR / DMA KSYMTAB exports and registers
+#     the algorithms, the TRNG and the memcpy channel through the kabi_crypto
+#     and kabi_dmaengine exports.
+
+[package]
+name         = "narf-drivers-crypto-ccp"
+description  = "AMD CCP v5 crypto co-processor: crypto API algorithms, DMA engine memcpy channel and hwrng — built-in or loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_crypto_ccp"
+path = "src/lib.rs"
+# rlib, for the built-in facade dependency. The `.ko` build overrides this to
+# `staticlib` with `cargo rustc --crate-type staticlib` in
+# `cargo narf build build-module`, only ever in the `module` config, where the
+# crate does not allocate and the driver macro supplies the panic handler.
+
+[dependencies]
+# Always present: a decl-macro crate with no object code of its own.
+narf-driver-macros = { path = "../../../driver-macros" }
+# Volatile zeroing of key material; no allocator needed (the `builtin`
+# feature turns on its `alloc` impls).
+zeroize            = { version = "1", default-features = false }
+
+# Real kernel crates — present for `builtin`, absent for `module`.
+narf-lib          = { path = "../../../lib", optional = true }
+narf-bus          = { path = "../../../bus", optional = true }
+narf-console      = { path = "../../../console", optional = true }
+narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
+narf-capabilities = { path = "../../../capabilities", optional = true }
+narf-io           = { path = "../../../io", optional = true }
+narf-crypto       = { path = "../../../crypto", optional = true }
+narf-drivers-dma  = { path = "../../dma", optional = true }
+narf-interrupts   = { path = "../../../interrupts", optional = true }
+# The CCP register model's SHA engine (kernel tests only).
+sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
+# Kernel tests register the module engine's algorithms, TRNG and memcpy
+# channel through the module ABI's kernel side.
+narf-modules      = { path = "../../../modules", optional = true }
+
+[features]
+default = ["builtin"]
+builtin = [
+    "dep:narf-lib",
+    "dep:narf-bus",
+    "dep:narf-console",
+    "dep:narf-kernel-test",
+    "dep:narf-capabilities",
+    "dep:narf-io",
+    "dep:narf-crypto",
+    "dep:narf-drivers-dma",
+    "dep:narf-interrupts",
+    "zeroize/alloc",
+]
+# Loadable module: no kernel crates.
+module = []
+kernel-test = ["builtin", "dep:sha2", "dep:narf-modules"]
+
+[lints]
+workspace = true

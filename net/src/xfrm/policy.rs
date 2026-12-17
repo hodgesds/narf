@@ -8,7 +8,10 @@
 // - net/xfrm/xfrm_user.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
 //   Original authors: David S. Miller; changes by Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro
-// Modified for NARF. Attribution updated 2026-12-15.
+// - include/net/xfrm.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
+// Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
 //! The Security Policy Database (RFC 4301 §4.4.1, Linux
@@ -632,6 +635,8 @@ pub struct SpEntry {
     pub if_id: u32,
     pub sel: Selector,
     pub flags: u8,
+    /// `xfrm_state_kern`: an IPComp tunnel SA.
+    pub kern: bool,
 }
 
 impl SpEntry {
@@ -649,12 +654,19 @@ impl SpEntry {
             if_id: x.if_id(),
             sel: x.dynm.lock().sel,
             flags: x.flags,
+            kern: x.kern(),
         }
     }
 }
 
 /// `xfrm_state_ok`.
 fn state_ok(t: &XfrmTmpl, x: &SpEntry, if_id: u32) -> bool {
+    if x.kern {
+        // The tunnel SA of an IPComp packet sent uncompressed stands in
+        // for an optional template.
+        let f = t.encap_family;
+        return t.optional != 0 && (addr_any(&t.saddr, f) || addr_equal(&t.saddr, &x.saddr, f));
+    }
     let algs_ok = t.allalgs
         || t.aalgos & 1u32.checked_shl(u32::from(x.aalgo)).unwrap_or(0) != 0
         || !proto_match(t.id.proto, IPSEC_PROTO_ANY);

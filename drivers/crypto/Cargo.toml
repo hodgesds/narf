@@ -1,6 +1,6 @@
 [package]
 name         = "narf-drivers-crypto"
-description  = "Crypto hardware drivers: the AMD CCP v5 bound into the crypto API and DMA engine, and the BCM2711 RNG200."
+description  = "Crypto hardware drivers: the BCM2711 RNG200, the Arm SMCCC TRNG, and the AMD CCP v5 (narf-drivers-crypto-ccp) bound into the kernel."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -19,18 +19,14 @@ narf-firmware-fdt = { path = "../../firmware/fdt" }
 narf-init         = { path = "../../init" }
 narf-memory       = { path = "../../memory" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
-narf-capabilities = { path = "../../capabilities" }
-narf-io           = { path = "../../io" }
 narf-arch         = { path = "../../arch" }
 narf-crypto       = { path = "../../crypto" }
-narf-drivers-dma  = { path = "../dma" }
-narf-interrupts   = { path = "../../interrupts" }
-zeroize           = { version = "1", default-features = false, features = ["alloc"] }
-# The CCP register model's SHA engine (kernel tests only).
-sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
+# The AMD CCP, in its own crate so it can also build as a `.ko`; linked in
+# here and re-exported.
+narf-drivers-crypto-ccp = { path = "ccp" }
 
 [features]
-kernel-test = ["dep:sha2", "narf-arch/kernel-test"]
+kernel-test = ["narf-arch/kernel-test", "narf-drivers-crypto-ccp/kernel-test"]
 
 [lints]
 workspace = true

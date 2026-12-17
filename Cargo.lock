@@ -1389,17 +1389,31 @@ version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
+ "narf-console",
+ "narf-crypto",
+ "narf-drivers-crypto-ccp",
+ "narf-firmware-fdt",
+ "narf-init",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+]
+
+[[package]]
+name = "narf-drivers-crypto-ccp"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
  "narf-capabilities",
  "narf-console",
  "narf-crypto",
+ "narf-driver-macros",
  "narf-drivers-dma",
- "narf-firmware-fdt",
- "narf-init",
  "narf-interrupts",
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
- "narf-memory",
+ "narf-modules",
  "sha2",
  "zeroize",
 ]
@@ -4111,6 +4125,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-drivers-backlight",
+ "narf-drivers-dma",
  "narf-drivers-hwmon",
  "narf-drivers-leds",
  "narf-drivers-serial",
@@ -4144,6 +4159,7 @@ name = "narf-net"
 version = "7.0.0"
 dependencies = [
  "aes-gcm",
+ "miniz_oxide",
  "narf-boot",
  "narf-capabilities",
  "narf-console",

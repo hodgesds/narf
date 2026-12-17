@@ -50,19 +50,28 @@
 //!   sequence-number advance (`tls_advance_record_sn`), the TLS 1.3 inner
 //!   content type and padding (`tls_padding_length`);
 //! - [`parse_header`]: the record-boundary checks of `tls_rx_msg_size`;
-//! - [`stats`]: the `/proc/net/tls_stat` MIB.
+//! - [`stats`]: the `/proc/net/tls_stat` MIB;
+//! - [`device`]: NIC offload (`tls_device.c`, `tls_device_fallback.c`):
+//!   `tlsdev_ops`, the TX record list and its software fallback, RX
+//!   decrypted-byte accounting and resynchronisation;
+//! - [`async_crypto`]: `tls_sw`'s asynchronous AEAD path, for an
+//!   offload engine whose requests complete out of band;
+//! - [`info`]: the `INET_ULP_INFO_TLS` attributes (`tls_get_info`).
 //!
 //! Key material is held in `Zeroizing` buffers and scrubbed when a
 //! direction is dropped (detach, rekey, close).
 
 use alloc::vec::Vec;
-use narf_crypto::api::{alloc_aead_sync, AeadTfm, CryptoError};
+use narf_crypto::api::{alloc_aead, alloc_aead_driver, AeadTfm, CryptoError, CryptoFuture};
 use narf_lib::errno;
 use zeroize::Zeroize;
 /// Scrubbed-on-drop buffer for key material and plaintext, re-exported so
 /// the socket glue holds TLS data the same way without its own dependency.
 pub use zeroize::Zeroizing;
 
+pub mod async_crypto;
+pub mod device;
+pub mod info;
 pub mod stats;
 
 /// `SOL_TLS` (include/linux/socket.h).
@@ -197,6 +206,33 @@ static CIPHERS: [CipherDesc; 8] = [
 /// `TLS_CIPHER_MIN..=TLS_CIPHER_MAX`.
 pub fn cipher_desc(cipher_type: u16) -> Option<&'static CipherDesc> {
     CIPHERS.iter().find(|d| d.cipher_type == cipher_type)
+}
+
+impl CipherDesc {
+    /// `tls_cipher_desc.offloadable`: the ciphers a NIC may take over
+    /// (`tls_set_device_offload`, `tls_sw_fallback_init`): AES-GCM-128 and
+    /// AES-GCM-256.
+    pub fn offloadable(&self) -> bool {
+        matches!(
+            self.cipher_type,
+            TLS_CIPHER_AES_GCM_128 | TLS_CIPHER_AES_GCM_256
+        )
+    }
+
+    /// Byte offset of the key in the crypto-info struct.
+    pub fn key_offset(&self) -> usize {
+        CRYPTO_INFO_HDR + self.iv
+    }
+
+    /// Byte offset of the implicit salt in the crypto-info struct.
+    pub fn salt_offset(&self) -> usize {
+        self.key_offset() + self.key
+    }
+
+    /// Byte offset of the record sequence number in the crypto-info struct.
+    pub fn rec_seq_offset(&self) -> usize {
+        self.salt_offset() + self.salt
+    }
 }
 
 /// The `version` / `cipher_type` header of a crypto-info buffer.
@@ -385,7 +421,7 @@ impl core::fmt::Debug for RecordCipher {
 }
 
 /// `crypto_alloc_aead` failures as `tls_set_sw_offload` returns them.
-fn crypto_errno(e: CryptoError) -> i32 {
+pub(crate) fn crypto_errno(e: CryptoError) -> i32 {
     match e {
         CryptoError::NotFound => errno::ENOENT as i32,
         CryptoError::NoKey | CryptoError::BadKey | CryptoError::BadIv => errno::EINVAL as i32,
@@ -396,20 +432,40 @@ fn crypto_errno(e: CryptoError) -> i32 {
 
 impl RecordCipher {
     /// `tls_set_sw_offload` for one direction: allocate and key the AEAD
-    /// from a crypto-info buffer [`validate_conf`] accepted.
+    /// from a crypto-info buffer [`validate_conf`] accepted. Like Linux
+    /// (`crypto_alloc_aead(name, 0, 0)`) this takes the best implementation,
+    /// which may be an offload engine: [`RecordCipher::async_capable`] then
+    /// says so, and the socket glue must run requests through
+    /// [`async_crypto`] rather than the polling [`RecordCipher::seal`] /
+    /// [`RecordCipher::open`].
     pub fn new(desc: &'static CipherDesc, optval: &[u8]) -> Result<Self, i32> {
+        Self::with_aead(desc, optval, alloc_aead(desc.alg).map_err(crypto_errno)?)
+    }
+
+    /// [`RecordCipher::new`] on the implementation registered as `driver`
+    /// (which must serve the cipher's algorithm name).
+    pub fn new_with_driver(
+        desc: &'static CipherDesc,
+        optval: &[u8],
+        driver: &str,
+    ) -> Result<Self, i32> {
+        let aead = alloc_aead_driver(driver).map_err(crypto_errno)?;
+        if aead.info().name != desc.alg {
+            return Err(errno::ENOENT as i32);
+        }
+        Self::with_aead(desc, optval, aead)
+    }
+
+    fn with_aead(desc: &'static CipherDesc, optval: &[u8], mut aead: AeadTfm) -> Result<Self, i32> {
         let (version, _) = info_header(optval).ok_or(errno::EINVAL as i32)?;
         if optval.len() != desc.info_len {
             return Err(errno::EINVAL as i32);
         }
         let info = Zeroizing::new(optval.to_vec());
         let iv_at = CRYPTO_INFO_HDR;
-        let key_at = iv_at + desc.iv;
-        let salt_at = key_at + desc.key;
-        let seq_at = salt_at + desc.salt;
-        // Seal and open run to completion where they stand, under the
-        // socket's TLS lock: no offload engine (`CRYPTO_ALG_ASYNC` mask).
-        let mut aead = alloc_aead_sync(desc.alg).map_err(crypto_errno)?;
+        let key_at = desc.key_offset();
+        let salt_at = desc.salt_offset();
+        let seq_at = desc.rec_seq_offset();
         if desc.ccm && aead.info().iv_size != 16 {
             return Err(errno::ENOENT as i32);
         }
@@ -427,6 +483,17 @@ impl RecordCipher {
             iv,
             rec_seq,
         })
+    }
+
+    /// The AEAD runs on an offload engine (`CRYPTO_ALG_ASYNC`): its
+    /// requests may complete later, out of band (`async_capable`).
+    pub fn async_capable(&self) -> bool {
+        self.aead.info().offload
+    }
+
+    /// The implementation's driver name (`cra_driver_name`).
+    pub fn driver(&self) -> &str {
+        &self.aead.info().driver
     }
 
     /// The framing this direction uses.
@@ -583,6 +650,269 @@ impl RecordCipher {
     }
 }
 
+impl RecordCipher {
+    /// The pieces of the next record [`RecordCipher::seal`] would build,
+    /// with the sequence advanced: header plus explicit nonce, the AEAD IV
+    /// and additional data, and the plaintext (TLS 1.3: with its type
+    /// byte).
+    fn next_record(&mut self, content_type: u8, data: &[u8]) -> SealParts {
+        let prot = self.prot;
+        let mut pt = Zeroizing::new(Vec::with_capacity(data.len() + 1));
+        pt.extend_from_slice(data);
+        if prot.tls13() {
+            pt.push(content_type);
+        }
+        let nonce = self.nonce(None);
+        let aad = self.aad(content_type, pt.len());
+        let body = prot.explicit_nonce() + pt.len() + prot.desc.tag;
+        let mut prefix = Vec::with_capacity(prot.prepend_size());
+        prefix.push(if prot.tls13() {
+            TLS_RECORD_TYPE_DATA
+        } else {
+            content_type
+        });
+        prefix.extend_from_slice(&[3, 3]);
+        prefix.extend_from_slice(&(body as u16).to_be_bytes());
+        prefix.extend_from_slice(&nonce[prot.desc.salt..prot.desc.salt + prot.explicit_nonce()]);
+        let iv = self.aead_iv(&nonce);
+        let seq_wrapped = self.advance();
+        SealParts {
+            prefix,
+            iv,
+            aad,
+            pt,
+            seq_wrapped,
+        }
+    }
+
+    /// The record a NIC encrypts (`tls_device_record_close` +
+    /// `tls_push_record`): header and explicit nonce filled in
+    /// (`tls_fill_prepend`), the plaintext, and a zeroed placeholder for
+    /// the tag the device writes; the sequence advances as after a
+    /// [`RecordCipher::seal`]. TLS 1.2 only (the only version a device
+    /// offloads). Returns the record and whether the sequence wrapped.
+    pub fn frame_plain(
+        &mut self,
+        content_type: u8,
+        data: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, bool), i32> {
+        if self.prot.tls13() {
+            return Err(errno::EOPNOTSUPP as i32);
+        }
+        let tag = self.prot.desc.tag;
+        let parts = self.next_record(content_type, data);
+        let mut rec = Zeroizing::new(Vec::with_capacity(parts.prefix.len() + data.len() + tag));
+        rec.extend_from_slice(&parts.prefix);
+        rec.extend_from_slice(&parts.pt);
+        let framed = rec.len() + tag;
+        rec.resize(framed, 0);
+        Ok((rec, parts.seq_wrapped))
+    }
+
+    /// Account for a record the NIC already decrypted in place
+    /// (`tls_decrypt_device` returning 1): no AEAD runs, the content type
+    /// is the header's (TLS 1.2), and the sequence advances
+    /// (`tls_advance_record_sn`).
+    pub fn open_decrypted(&mut self, record: &[u8]) -> Result<Opened, i32> {
+        let prot = self.prot;
+        let pre = prot.prepend_size();
+        if prot.tls13() || record.len() < pre + prot.desc.tag {
+            return Err(errno::EBADMSG as i32);
+        }
+        let data = record[pre..record.len() - prot.desc.tag].to_vec();
+        let _ = self.advance();
+        Ok(Opened {
+            content_type: record[0],
+            data,
+            padded: false,
+        })
+    }
+
+    /// The GCM keystream that covers the data of `record` (a whole TLS
+    /// 1.2 record, header first) under this direction's next sequence
+    /// number: the bytes `tls_device_reencrypt` XORs back into the parts
+    /// a NIC decrypted, so the record is ciphertext again. Does not
+    /// advance the sequence.
+    pub fn keystream(&self, record: &[u8]) -> Result<Zeroizing<Vec<u8>>, i32> {
+        let prot = self.prot;
+        let pre = prot.prepend_size();
+        if prot.tls13() || !prot.desc.offloadable() || record.len() < pre + prot.desc.tag {
+            return Err(errno::EINVAL as i32);
+        }
+        let n = record.len() - pre - prot.desc.tag;
+        let nonce = self.nonce(Some(&record[TLS_HEADER_SIZE..pre]));
+        let zeros = Zeroizing::new(alloc::vec![0u8; n]);
+        let mut ks = Zeroizing::new(
+            self.aead
+                .seal_sync(&self.aead_iv(&nonce), &[], &zeros)
+                .map_err(crypto_errno)?,
+        );
+        ks.truncate(n);
+        Ok(ks)
+    }
+
+    /// Submit the encryption of one record to the AEAD without waiting
+    /// (`tls_do_encryption` with `tls_encrypt_done` as the callback): the
+    /// sequence advances now, the ciphertext arrives when the returned
+    /// request completes.
+    pub fn seal_async(&mut self, content_type: u8, data: &[u8]) -> PendingSeal {
+        let parts = self.next_record(content_type, data);
+        let fut = self.aead.seal(&parts.iv, parts.aad, parts.pt.to_vec());
+        PendingSeal {
+            prefix: parts.prefix,
+            fut: Some(fut),
+            done: None,
+            seq_wrapped: parts.seq_wrapped,
+        }
+    }
+
+    /// Submit the decryption of one whole record without waiting
+    /// (`tls_do_decryption` with `darg->async`): the sequence advances now
+    /// (`tls_rx_one_record`), the plaintext arrives when the returned
+    /// request completes.
+    pub fn open_async(&mut self, record: &[u8]) -> Result<PendingOpen, i32> {
+        let prot = self.prot;
+        let pre = prot.prepend_size();
+        if record.len() < pre + prot.desc.tag {
+            return Err(errno::EBADMSG as i32);
+        }
+        let explicit = (prot.explicit_nonce() != 0).then(|| &record[TLS_HEADER_SIZE..pre]);
+        let nonce = self.nonce(explicit);
+        let ct = &record[pre..];
+        let aad = self.aad(record[0], ct.len() - prot.desc.tag);
+        let fut = self.aead.open(&self.aead_iv(&nonce), aad, ct.to_vec());
+        let _ = self.advance();
+        Ok(PendingOpen {
+            fut: Some(fut),
+            done: None,
+            header_type: record[0],
+            tls13: prot.tls13(),
+            len: record.len(),
+        })
+    }
+}
+
+struct SealParts {
+    prefix: Vec<u8>,
+    iv: Zeroizing<Vec<u8>>,
+    aad: Vec<u8>,
+    pt: Zeroizing<Vec<u8>>,
+    seq_wrapped: bool,
+}
+
+/// A record whose encryption an AEAD is running (Linux's `tls_rec` on
+/// `tx_list` while `encrypt_pending`).
+pub struct PendingSeal {
+    prefix: Vec<u8>,
+    fut: Option<CryptoFuture>,
+    done: Option<Result<Vec<u8>, CryptoError>>,
+    /// The record used the last sequence number.
+    pub seq_wrapped: bool,
+}
+
+impl core::fmt::Debug for PendingSeal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingSeal")
+            .field("in_flight", &self.fut.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingSeal {
+    /// Poll the request once; `true` once it has completed.
+    pub fn poll(&mut self, cx: &mut core::task::Context<'_>) -> bool {
+        if let Some(fut) = self.fut.as_mut() {
+            if let core::task::Poll::Ready(r) = fut.as_mut().poll(cx) {
+                self.fut = None;
+                self.done = Some(r);
+            }
+        }
+        self.done.is_some()
+    }
+
+    /// The completed record's wire bytes, or the positive errno the
+    /// request failed with. `None` while it is in flight.
+    pub fn take(&mut self) -> Option<Result<Vec<u8>, i32>> {
+        let r = self.done.take()?;
+        Some(r.map_err(crypto_errno).map(|sealed| {
+            let mut wire = core::mem::take(&mut self.prefix);
+            wire.extend_from_slice(&sealed);
+            wire
+        }))
+    }
+}
+
+/// A record whose decryption an AEAD is running (`decrypt_pending`).
+pub struct PendingOpen {
+    fut: Option<CryptoFuture>,
+    done: Option<Result<Vec<u8>, CryptoError>>,
+    header_type: u8,
+    tls13: bool,
+    len: usize,
+}
+
+impl core::fmt::Debug for PendingOpen {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingOpen")
+            .field("in_flight", &self.fut.is_some())
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingOpen {
+    /// Poll the request once; `true` once it has completed.
+    pub fn poll(&mut self, cx: &mut core::task::Context<'_>) -> bool {
+        if let Some(fut) = self.fut.as_mut() {
+            if let core::task::Poll::Ready(r) = fut.as_mut().poll(cx) {
+                self.fut = None;
+                self.done = Some(r);
+            }
+        }
+        self.done.is_some()
+    }
+
+    /// Wire length of the record.
+    pub fn record_len(&self) -> usize {
+        self.len
+    }
+
+    /// The decrypted record, or `EBADMSG` (authentication failure or a TLS
+    /// 1.3 record with no content type) / the engine's errno. `None` while
+    /// in flight.
+    pub fn take(&mut self) -> Option<Result<Opened, i32>> {
+        let r = self.done.take()?;
+        Some(match r {
+            Err(CryptoError::Auth) => Err(errno::EBADMSG as i32),
+            Err(e) => Err(crypto_errno(e)),
+            Ok(pt) => {
+                let mut pt = Zeroizing::new(pt);
+                if self.tls13 {
+                    match pt.iter().rposition(|&b| b != 0) {
+                        None => Err(errno::EBADMSG as i32),
+                        Some(at) => {
+                            let ty = pt[at];
+                            let padded = at + 1 != pt.len();
+                            pt.truncate(at);
+                            Ok(Opened {
+                                content_type: ty,
+                                data: core::mem::take(&mut *pt),
+                                padded,
+                            })
+                        }
+                    }
+                } else {
+                    Ok(Opened {
+                        content_type: self.header_type,
+                        data: core::mem::take(&mut *pt),
+                        padded: false,
+                    })
+                }
+            }
+        })
+    }
+}
+
 impl Drop for RecordCipher {
     fn drop(&mut self) {
         self.rec_seq.zeroize();
@@ -600,5 +930,11 @@ fn bigint_increment(buf: &mut [u8]) -> bool {
     true
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod async_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+pub mod device_model;
+#[cfg(any(test, feature = "kernel-test"))]
+mod device_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) mod tests;

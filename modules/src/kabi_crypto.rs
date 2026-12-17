@@ -3,8 +3,10 @@
 // NARF references: modules/src/kabi_accel.rs, modules/src/kabi_gpu.rs,
 // crypto/src/api/mod.rs, crypto/src/hwrng.rs.
 // Related Linux source (v7.3-rc4): crypto/algapi.c (crypto_register_alg,
-// crypto_unregister_alg), drivers/char/hw_random/core.c (hwrng_register,
-// hwrng_unregister).
+// crypto_unregister_alg), crypto/kpp.c (crypto_register_kpp),
+// crypto/akcipher.c (crypto_register_akcipher), crypto/ecdh.c
+// (ecdh_compute_value input checks), drivers/char/hw_random/core.c
+// (hwrng_register, hwrng_unregister).
 // Linux kernel credits: see LICENSES.md.
 
 //! Crypto API algorithms and hwrng sources provided by loadable
@@ -14,21 +16,43 @@
 //! The boundary is plain data plus one C-ABI callback per
 //! registration, so nothing of `narf_crypto`'s Rust types crosses it:
 //!
-//! - an algorithm is described by an [`AlgDesc`] and served by
+//! - an algorithm is described by an [`AlgDesc`] (version 1) or
+//!   [`AlgDescV2`] (version 2) and served by
 //!   `extern "C" fn(cookie, op, req, req_len, reply, reply_cap,
 //!   out_len) -> i32` ([`AlgCallback`]); the kernel wraps it in a
-//!   `HashImpl` / `SkcipherImpl` / `AeadImpl` and registers that with
-//!   the crypto API at the priority the module asked for, behind the
-//!   same known-answer self-test and differential fuzz as a built-in
+//!   `HashImpl` / `SkcipherImpl` / `AeadImpl` (and, from version 2, a
+//!   `KppImpl` / `AkcipherImpl`) and registers that with the crypto
+//!   API at the priority the module asked for, behind the same
+//!   known-answer self-test and differential fuzz as a built-in
 //!   driver;
 //! - an entropy source is a name, a quality and
 //!   `extern "C" fn(cookie, buf, len, wait) -> i64` ([`RngCallback`]),
 //!   wrapped as a `narf_crypto::hwrng::HwRng`.
 //!
-//! Requests are synchronous across the boundary (version 1): the
-//! callback fills the reply before it returns, and the request future
-//! the API hands out is already complete. A module that drives
-//! interrupt-completed hardware waits inside the callback.
+//! Requests are synchronous across the boundary: the callback fills
+//! the reply before it returns, and the request future the API hands
+//! out is already complete. A module that drives interrupt-completed
+//! hardware waits inside the callback.
+//!
+//! Version 2 adds, without changing version 1:
+//!
+//! - the key-agreement ([`KIND_KPP`]: [`OP_PUBLIC_KEY`],
+//!   [`OP_SHARED_SECRET`]) and raw public-key encryption
+//!   ([`KIND_AKCIPHER`]: [`OP_ENCRYPT`] under the public key,
+//!   [`OP_DECRYPT`] under the private key) kinds, keys in the
+//!   encodings the generic implementations take (DER RSA keys, raw
+//!   ECDH scalars and `X ‖ Y` points);
+//! - for the NIST ECDH curves the kernel checks the secret is a valid
+//!   scalar and the peer value a point on the curve before the module
+//!   sees either (an engine that multiplies whatever it is given, as
+//!   the CCP's does, is then safe to bind), failing them with
+//!   `BadKey` as the generic implementation does;
+//! - a fallback ([`FLAG_NEED_FALLBACK`], Linux
+//!   `CRYPTO_ALG_NEED_FALLBACK`): a callback that answers
+//!   [`ENOTSUPP`] hands that request to the best tested CPU
+//!   implementation of the same algorithm name, which the module
+//!   cannot link itself (the CCP's `xts(aes)` runs only whole engine
+//!   units).
 //!
 //! The kernel never calls a module from inside one of the module's
 //! own export calls. Registering an algorithm therefore only queues
@@ -51,107 +75,23 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use narf_crypto::api::{
-    self as capi, AeadImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp, Kind,
-    SkcipherImpl,
+    self as capi, AeadImpl, AkcipherImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
+    Kind, KppImpl, SkcipherImpl,
 };
 use narf_crypto::hwrng::{self, HwRng, HwRngError};
 use narf_lib::sync::IrqSafeSpinLock;
 use zeroize::Zeroize;
 
-/// ABI version a module passes to every registration.
-pub const VERSION: u32 = 1;
-/// Bytes of an algorithm or driver name, NUL-padded.
-pub const NAME_LEN: usize = 64;
-/// Key sizes an [`AlgDesc`] can list.
-pub const MAX_KEY_SIZES: usize = 8;
+#[path = "kabi_crypto_abi.rs"]
+pub mod abi;
+pub use abi::*;
 
-/// [`AlgDesc::kind`]: a hash or MAC (`digest`).
-pub const KIND_HASH: u32 = 0;
-/// [`AlgDesc::kind`]: a symmetric cipher (`encrypt` / `decrypt`).
-pub const KIND_SKCIPHER: u32 = 1;
-/// [`AlgDesc::kind`]: an AEAD (`encrypt` seals, `decrypt` opens).
-pub const KIND_AEAD: u32 = 2;
-
-/// Callback op: digest `data` under `key` (empty for unkeyed hashes).
-pub const OP_DIGEST: u32 = 1;
-/// Callback op: encrypt (skcipher) or seal (AEAD: reply is
-/// ciphertext ‖ tag of `tag_len` bytes).
-pub const OP_ENCRYPT: u32 = 2;
-/// Callback op: decrypt (skcipher) or open (AEAD: `data` is
-/// ciphertext ‖ tag; return [`EBADMSG`] on a tag mismatch).
-pub const OP_DECRYPT: u32 = 3;
-
-/// Callback result: bad length (`CryptoError::BadLength`).
-pub const EINVAL: i32 = -22;
-/// Callback result: authentication failed (`CryptoError::Auth`).
-pub const EBADMSG: i32 = -74;
-/// Callback result: key refused (`CryptoError::BadKey`).
-pub const EKEYREJECTED: i32 = -129;
-/// Callback result: IV refused (`CryptoError::BadIv`).
-pub const EDOM: i32 = -33;
 const ENODEV: i32 = -19;
 const EEXIST: i32 = -17;
 const EPERM: i32 = -1;
 const ENOENT: i32 = -2;
 const EAGAIN: i32 = -11;
 const ELIBBAD: i32 = -80;
-
-/// An algorithm a module registers (`struct crypto_alg` reduced to
-/// what NARF's API keeps).
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct AlgDesc {
-    /// Algorithm name (`cra_name`), e.g. `cbc(aes)`; NUL-padded UTF-8.
-    pub name: [u8; NAME_LEN],
-    /// Implementation name (`cra_driver_name`), unique.
-    pub driver: [u8; NAME_LEN],
-    /// [`KIND_HASH`], [`KIND_SKCIPHER`] or [`KIND_AEAD`].
-    pub kind: u32,
-    /// `cra_priority`.
-    pub priority: u32,
-    /// Block size (1 for stream modes).
-    pub block_size: u32,
-    /// Digest size (hash) or maximum tag size (AEAD).
-    pub out_size: u32,
-    /// IV / nonce size.
-    pub iv_size: u32,
-    /// AEAD: bit `n` set when an `n`-byte tag is accepted.
-    pub tag_mask: u32,
-    /// Entries of `key_sizes` in use; 0 for unkeyed hashes.
-    pub n_key_sizes: u32,
-    /// Accepted key sizes in bytes.
-    pub key_sizes: [u32; MAX_KEY_SIZES],
-}
-
-/// Request header, followed by `key ‖ iv ‖ aad ‖ data`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct ReqHeader {
-    pub key_len: u32,
-    pub iv_len: u32,
-    pub aad_len: u32,
-    pub data_len: u32,
-    /// AEAD tag length; 0 otherwise.
-    pub tag_len: u32,
-    pub reserved: u32,
-}
-
-/// Bytes of [`ReqHeader`].
-pub const REQ_HEADER_LEN: usize = core::mem::size_of::<ReqHeader>();
-
-/// `extern "C" fn(cookie, op, req, req_len, reply, reply_cap,
-/// out_len) -> i32`: 0 with `*out_len` reply bytes written, or a
-/// negative errno from this module's list.
-pub type AlgCallback = extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
-
-/// `extern "C" fn(cookie, buf, len, wait) -> i64`: bytes written
-/// (0 when nothing is available), or a negative errno (`-EAGAIN`
-/// counts as nothing available, anything else as a failed device).
-pub type RngCallback = extern "C" fn(u64, *mut u8, usize, u32) -> i64;
-
-/// Where a queued registration stands ([`alg_state`]).
-const STATE_PENDING: i32 = 0;
-const STATE_LIVE: i32 = 1;
 
 struct Alg {
     owner: u64,
@@ -178,7 +118,7 @@ static FLUSH_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// `callback` lies in `owner`'s module image. Kernel-owned
 /// registrations (tests) are trusted.
-fn callback_ok(owner: u64, callback: usize) -> bool {
+pub(crate) fn callback_ok(owner: u64, callback: usize) -> bool {
     if callback == 0 {
         return false;
     }
@@ -211,32 +151,120 @@ fn map_rc(rc: i32) -> CryptoError {
     }
 }
 
+/// Kernel-side failures of a module call that are not the module's
+/// answer: the module is going away, or the call would land inside
+/// its own export call.
+const CALL_REFUSED: i32 = -5;
+
+/// A key-agreement name whose inputs the kernel validates before the
+/// module sees them (Linux `ecdh_compute_value` / `ecc_is_pubkey_valid_full`
+/// and the curve25519 all-zero checks), so a module engine that
+/// multiplies whatever it is given cannot be fed an invalid-curve or
+/// out-of-range input through the API.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum KppCurve {
+    P256,
+    P384,
+    X25519,
+}
+
+impl KppCurve {
+    fn of(name: &str) -> Option<Self> {
+        match name {
+            "ecdh-nist-p256" => Some(Self::P256),
+            "ecdh-nist-p384" => Some(Self::P384),
+            "curve25519" => Some(Self::X25519),
+            _ => None,
+        }
+    }
+
+    /// Secret and shared-secret bytes.
+    fn len(self) -> usize {
+        match self {
+            Self::P256 | Self::X25519 => 32,
+            Self::P384 => 48,
+        }
+    }
+
+    /// Public-value bytes.
+    fn public_len(self) -> usize {
+        match self {
+            Self::P256 => 64,
+            Self::P384 => 96,
+            Self::X25519 => 32,
+        }
+    }
+
+    /// `1 <= d < n` for the NIST curves; 32 bytes, not all zero, for
+    /// X25519.
+    fn secret_ok(self, secret: &[u8]) -> bool {
+        match self {
+            Self::P256 => <[u8; 32]>::try_from(secret).is_ok_and(|mut b| {
+                let ok = narf_crypto::p256::scalar::Scalar::from_bytes_be(&b)
+                    .is_some_and(|d| !d.is_zero());
+                b.zeroize();
+                ok
+            }),
+            Self::P384 => {
+                narf_crypto::ecc::ecdsa::private_scalar(&narf_crypto::ecc::P384, secret).is_some()
+            }
+            Self::X25519 => secret.len() == 32 && !all_zero(secret),
+        }
+    }
+
+    /// The peer's `X ‖ Y` is on the curve (each coordinate below `p`);
+    /// a 32-byte u-coordinate for X25519.
+    fn peer_ok(self, peer: &[u8]) -> bool {
+        match self {
+            Self::P256 => narf_crypto::p256::point::AffinePoint::from_encoded(peer).is_some(),
+            Self::P384 => narf_crypto::ecc::P384.decode_xy(peer).is_some(),
+            Self::X25519 => peer.len() == 32,
+        }
+    }
+}
+
+/// OR of every byte is zero (no early exit).
+fn all_zero(b: &[u8]) -> bool {
+    b.iter().fold(0u8, |a, &x| a | x) == 0
+}
+
 /// The kernel side of one module algorithm.
 struct ModAlg {
     owner: u64,
     callback: usize,
     cookie: u64,
     live: Arc<AtomicBool>,
+    /// Algorithm name, for the fallback lookup.
+    name: String,
+    kind: Kind,
+    /// [`FLAG_NEED_FALLBACK`].
+    flags: u32,
+    /// Digest, shared-secret or largest akcipher output size.
     out_size: usize,
     tag_mask: u32,
+    /// Set for [`KIND_KPP`].
+    curve: Option<KppCurve>,
 }
 
 impl ModAlg {
+    /// One callback round trip: the reply, or the module's (or the
+    /// gate's) negative errno. The request, which carries the key, is
+    /// zeroized either way, and so is the reply on failure.
     fn call(
         &self,
         op: u32,
         hdr: ReqHeader,
         parts: &[&[u8]],
         reply_cap: usize,
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Vec<u8>, i32> {
         if !self.live.load(Ordering::Acquire) {
-            return Err(CryptoError::NotFound);
+            return Err(ENODEV);
         }
         if crate::symbols::current_execution_id().0 == self.owner
             && self.owner != crate::symbols::KERNEL_MODULE_ID.0
         {
             // Inside the owner's own export call.
-            return Err(CryptoError::Hardware);
+            return Err(CALL_REFUSED);
         }
         let mut req =
             Vec::with_capacity(REQ_HEADER_LEN + parts.iter().map(|p| p.len()).sum::<usize>());
@@ -267,16 +295,50 @@ impl ModAlg {
         });
         // The request carried the key.
         req.zeroize();
-        if rc != 0 {
+        if rc != 0 || out_len > reply_cap {
             reply.zeroize();
-            return Err(map_rc(rc));
-        }
-        if out_len > reply_cap {
-            reply.zeroize();
-            return Err(CryptoError::Hardware);
+            return Err(if rc != 0 { rc } else { CALL_REFUSED });
         }
         reply.truncate(out_len);
         Ok(reply)
+    }
+
+    /// The module's answer, or — when it asked for one with
+    /// [`ENOTSUPP`] and registered [`FLAG_NEED_FALLBACK`] — the
+    /// fallback's.
+    fn answer(
+        &self,
+        r: Result<Vec<u8>, i32>,
+        fallback: impl FnOnce(&str) -> Result<Vec<u8>, CryptoError>,
+        key_len: usize,
+    ) -> Result<Vec<u8>, CryptoError> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(ENOTSUPP) if self.flags & FLAG_NEED_FALLBACK != 0 => {
+                fallback(&self.fallback_driver(key_len)?)
+            }
+            Err(rc) => Err(map_rc(rc)),
+        }
+    }
+
+    /// The best self-tested CPU implementation of this algorithm's
+    /// name taking `key_len`-byte keys (Linux allocates the fallback
+    /// by name with `CRYPTO_ALG_NEED_FALLBACK` masked out, which skips
+    /// every driver that itself needs one; here every module and
+    /// device driver is an offload one).
+    fn fallback_driver(&self, key_len: usize) -> Result<String, CryptoError> {
+        capi::list()
+            .into_iter()
+            .filter(|r| {
+                r.info.name == self.name
+                    && r.info.kind == self.kind
+                    && !r.info.offload
+                    && r.state == capi::TestState::Passed
+                    && (r.info.key_sizes.is_empty() || r.info.key_sizes.contains(&key_len))
+            })
+            .max_by_key(|r| r.info.priority)
+            .map(|r| r.info.driver)
+            .ok_or(CryptoError::NotFound)
     }
 
     fn sym(
@@ -287,7 +349,7 @@ impl ModAlg {
         data: &[u8],
         tag: usize,
         dir: Dir,
-    ) -> CryptoFuture {
+    ) -> Result<Vec<u8>, i32> {
         let hdr = ReqHeader {
             key_len: key.len() as u32,
             iv_len: iv.len() as u32,
@@ -300,7 +362,58 @@ impl ModAlg {
             Dir::Encrypt => OP_ENCRYPT,
             Dir::Decrypt => OP_DECRYPT,
         };
-        capi::ready(self.call(op, hdr, &[key, iv, aad, data], data.len() + tag))
+        self.call(op, hdr, &[key, iv, aad, data], data.len() + tag)
+    }
+
+    /// A kpp request on a validated secret (and peer); the reply must
+    /// be `want` bytes, and an all-zero X25519 result is refused as
+    /// the generic implementation refuses it.
+    fn kpp(
+        &self,
+        op: u32,
+        secret: &[u8],
+        peer: &[u8],
+        want: usize,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let Some(curve) = self.curve else {
+            return Err(CryptoError::NotFound);
+        };
+        if !curve.secret_ok(secret) || (op == OP_SHARED_SECRET && !curve.peer_ok(peer)) {
+            return Err(CryptoError::BadKey);
+        }
+        let hdr = ReqHeader {
+            key_len: secret.len() as u32,
+            data_len: peer.len() as u32,
+            ..ReqHeader::default()
+        };
+        let r = self.call(op, hdr, &[secret, peer], want);
+        let mut out = self.answer(
+            r,
+            |driver| {
+                let mut t = capi::alloc_kpp_driver(driver)?;
+                t.set_secret(secret);
+                if op == OP_PUBLIC_KEY {
+                    capi::run_sync(t.public_key())
+                } else {
+                    capi::run_sync(t.shared_secret(peer.to_vec()))
+                }
+            },
+            secret.len(),
+        )?;
+        let err = if out.len() != want {
+            Some(CryptoError::Hardware)
+        } else if curve == KppCurve::X25519 && all_zero(&out) {
+            Some(CryptoError::BadKey)
+        } else {
+            None
+        };
+        match err {
+            Some(e) => {
+                out.zeroize();
+                Err(e)
+            }
+            None => Ok(out),
+        }
     }
 }
 
@@ -311,8 +424,19 @@ impl HashImpl for ModAlg {
             data_len: data.len() as u32,
             ..ReqHeader::default()
         };
+        let r = self.call(OP_DIGEST, hdr, &[key, &data], self.out_size);
         let r = self
-            .call(OP_DIGEST, hdr, &[key, &data], self.out_size)
+            .answer(
+                r,
+                |driver| {
+                    let mut t = capi::alloc_hash_driver(driver)?;
+                    if !key.is_empty() {
+                        t.setkey(key)?;
+                    }
+                    t.digest_sync(&data)
+                },
+                key.len(),
+            )
             .and_then(|d| {
                 if d.len() == self.out_size {
                     Ok(d)
@@ -326,7 +450,19 @@ impl HashImpl for ModAlg {
 
 impl SkcipherImpl for ModAlg {
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
-        self.sym(key, iv, &[], &data, 0, dir)
+        let r = self.sym(key, iv, &[], &data, 0, dir);
+        capi::ready(self.answer(
+            r,
+            |driver| {
+                let mut t = capi::alloc_skcipher_driver(driver)?;
+                t.setkey(key)?;
+                match dir {
+                    Dir::Encrypt => t.encrypt_sync(iv, &data),
+                    Dir::Decrypt => t.decrypt_sync(iv, &data),
+                }
+            },
+            key.len(),
+        ))
     }
 }
 
@@ -343,7 +479,20 @@ impl AeadImpl for ModAlg {
         if !self.tag_ok(tag_len) {
             return capi::ready(Err(CryptoError::BadLength));
         }
-        self.sym(key, nonce, &aad, &data, tag_len, dir)
+        let r = self.sym(key, nonce, &aad, &data, tag_len, dir);
+        capi::ready(self.answer(
+            r,
+            |driver| {
+                let mut t = capi::alloc_aead_driver(driver)?;
+                t.setkey(key)?;
+                t.set_tag_len(tag_len)?;
+                match dir {
+                    Dir::Encrypt => t.seal_sync(nonce, &aad, &data),
+                    Dir::Decrypt => t.open_sync(nonce, &aad, &data),
+                }
+            },
+            key.len(),
+        ))
     }
 
     fn tag_ok(&self, tag_len: usize) -> bool {
@@ -351,10 +500,73 @@ impl AeadImpl for ModAlg {
     }
 }
 
-/// Queue `owner`'s algorithm `desc` served by `callback(cookie, ..)`;
-/// returns its handle. The self-test and registration run later,
-/// from a kernel task ([`flush_pending`]).
+impl KppImpl for ModAlg {
+    fn public_key(&self, secret: &[u8]) -> CryptoFuture {
+        let want = self.curve.map_or(0, KppCurve::public_len);
+        capi::ready(self.kpp(OP_PUBLIC_KEY, secret, &[], want))
+    }
+
+    fn shared_secret(&self, secret: &[u8], peer: Vec<u8>) -> CryptoFuture {
+        capi::ready(self.kpp(OP_SHARED_SECRET, secret, &peer, self.out_size))
+    }
+}
+
+impl ModAlg {
+    fn akcipher(&self, op: u32, key: &[u8], data: &[u8]) -> CryptoFuture {
+        if key.is_empty() || data.is_empty() {
+            return capi::ready(Err(CryptoError::BadLength));
+        }
+        let hdr = ReqHeader {
+            key_len: key.len() as u32,
+            data_len: data.len() as u32,
+            ..ReqHeader::default()
+        };
+        let r = self.call(op, hdr, &[key, data], self.out_size);
+        capi::ready(self.answer(
+            r,
+            |driver| {
+                let mut t = capi::alloc_akcipher_driver(driver)?;
+                if op == OP_ENCRYPT {
+                    t.set_pub_key(key);
+                    capi::run_sync(t.encrypt(data.to_vec()))
+                } else {
+                    t.set_priv_key(key);
+                    capi::run_sync(t.decrypt(data.to_vec()))
+                }
+            },
+            0,
+        ))
+    }
+}
+
+impl AkcipherImpl for ModAlg {
+    fn encrypt(&self, pk: &[u8], data: Vec<u8>) -> CryptoFuture {
+        self.akcipher(OP_ENCRYPT, pk, &data)
+    }
+
+    fn decrypt(&self, sk: &[u8], data: Vec<u8>) -> CryptoFuture {
+        self.akcipher(OP_DECRYPT, sk, &data)
+    }
+}
+
+/// Queue `owner`'s version-1 algorithm `desc` (kinds hash, skcipher
+/// and AEAD only) served by `callback(cookie, ..)`; returns its
+/// handle. The self-test and registration run later, from a kernel
+/// task ([`flush_pending`]).
 pub fn register_alg(owner: u64, desc: &AlgDesc, callback: usize, cookie: u64) -> Result<u64, i32> {
+    if desc.kind > KIND_AEAD {
+        return Err(EINVAL);
+    }
+    register_alg_v2(owner, &AlgDescV2::from(desc), callback, cookie)
+}
+
+/// Queue `owner`'s version-2 algorithm `desc`, as [`register_alg`].
+pub fn register_alg_v2(
+    owner: u64,
+    desc: &AlgDescV2,
+    callback: usize,
+    cookie: u64,
+) -> Result<u64, i32> {
     if !callback_ok(owner, callback) {
         return Err(EINVAL);
     }
@@ -365,22 +577,36 @@ pub fn register_alg(owner: u64, desc: &AlgDesc, callback: usize, cookie: u64) ->
         KIND_HASH => Kind::Hash,
         KIND_SKCIPHER => Kind::Skcipher,
         KIND_AEAD => Kind::Aead,
+        KIND_KPP => Kind::Kpp,
+        KIND_AKCIPHER => Kind::Akcipher,
         _ => return Err(EINVAL),
     };
     let n_keys = desc.n_key_sizes as usize;
+    let curve = KppCurve::of(&name);
+    let asym = matches!(kind, Kind::Kpp | Kind::Akcipher);
     if n_keys > MAX_KEY_SIZES
-        || (kind == Kind::Hash && desc.out_size == 0)
+        || desc.flags & !FLAGS_V2 != 0
+        || desc.reserved != [0; 3]
+        || (kind == Kind::Hash && !(1..=MAX_DIGEST).contains(&desc.out_size))
         || (kind == Kind::Aead && desc.tag_mask == 0)
+        || (asym && (n_keys != 0 || desc.iv_size != 0 || desc.tag_mask != 0))
+        || (kind == Kind::Kpp && curve.is_none_or(|c| c.len() != desc.out_size as usize))
+        || (kind == Kind::Akcipher && !(1..=MAX_ASYM_OUT).contains(&desc.out_size))
     {
         return Err(EINVAL);
     }
     let info = AlgInfo {
-        name,
+        name: name.clone(),
         driver: driver.clone(),
         priority: desc.priority,
         kind,
-        block_size: desc.block_size as usize,
-        out_size: desc.out_size as usize,
+        block_size: if asym { 0 } else { desc.block_size as usize },
+        // An akcipher's output follows the key's modulus.
+        out_size: if kind == Kind::Akcipher {
+            0
+        } else {
+            desc.out_size as usize
+        },
         iv_size: desc.iv_size as usize,
         key_sizes: desc.key_sizes[..n_keys]
             .iter()
@@ -394,12 +620,18 @@ pub fn register_alg(owner: u64, desc: &AlgDesc, callback: usize, cookie: u64) ->
         callback,
         cookie,
         live: live.clone(),
+        name,
+        kind,
+        flags: desc.flags,
         out_size: desc.out_size as usize,
         tag_mask: desc.tag_mask,
+        curve: if kind == Kind::Kpp { curve } else { None },
     });
     let imp = match kind {
         Kind::Hash => Imp::Hash(adapter),
         Kind::Skcipher => Imp::Skcipher(adapter),
+        Kind::Kpp => Imp::Kpp(adapter),
+        Kind::Akcipher => Imp::Akcipher(adapter),
         _ => Imp::Aead(adapter),
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);

@@ -5862,6 +5862,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-accel", "intel_npu", "Intel NPU"),
     ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
     ("narf-drivers-gpu-amdgpu", "amdgpu", "AMD GPU"),
+    // The AMD CCP over the PCI, DMA, crypto and DMA engine KABI.
+    ("narf-drivers-crypto-ccp", "ccp", "AMD CCP module"),
     ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-mlx5", "mlx5", "ConnectX-4 module"),
@@ -5955,6 +5957,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-igc", &["modules/e2e/igc"]),
     ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
     ("narf-drivers-gpu-amdgpu", &["modules/e2e/amdgpu"]),
+    ("narf-drivers-crypto-ccp", &["modules/e2e/ccp"]),
     ("narf-drivers-net-realtek", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx5", &["modules/e2e/wired"]),
@@ -6737,14 +6740,16 @@ mod narf_versions_tests {
         // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
         // fixed-event, fs-geometry, LED multicolor and DT/clock/
         // PWM/serial leaf-framework exports, the narf_led_fw_*
-        // firmware-LED exports and the kabi_crypto exports
-        // (narf_crypto_register_alg and friends)) plus this PR's
-        // narf_led_activity. The hash folds the whole `kernel_abi!`
+        // firmware-LED exports, the kabi_crypto exports
+        // (narf_crypto_register_alg and friends) and
+        // narf_led_activity) plus this PR's kabi_dmaengine exports
+        // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister).
+        // The hash folds the whole `kernel_abi!`
         // table, so any export add/remove/signature change moves it —
         // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xaf47_fa06
+            0x8e81_110c
         );
     }
 

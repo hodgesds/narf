@@ -86,13 +86,36 @@ Crypto offload modules register algorithms and entropy sources
 through the exports in `kabi_crypto.rs` gated on `HwCrypto` with Write
 (`narf_crypto_register_alg`, `narf_crypto_alg_state`,
 `narf_crypto_unregister_alg`, `narf_hwrng_register`,
-`narf_hwrng_unregister`): a plain-data `AlgDesc` or a name and quality,
-plus one C-ABI callback each. The kernel never calls a module from
+`narf_hwrng_unregister`): a plain-data `AlgDesc` (ABI version 1: hash,
+skcipher, AEAD) or `AlgDescV2` (version 2: adds kpp, akcipher and the
+`FLAG_NEED_FALLBACK` fallback to the best CPU implementation) or a
+name and quality, plus one C-ABI callback each. Key-agreement inputs
+are validated on the kernel side before a module sees them, and every
+request buffer, which carries the key, is zeroized after the call.
+The kernel never calls a module from
 inside one of that module's own export calls, so a registered
 algorithm's self-test runs later from a kernel task, once the module
 is Live; the module polls `narf_crypto_alg_state` for the outcome.
 Unregistering or unloading removes both kinds and fails transforms
 still held with `NotFound` rather than calling freed module text.
+The plain data of both ABIs (versions, descriptor and request layouts,
+ops, callback signatures) is in `kabi_crypto_abi.rs` and
+`kabi_dmaengine_abi.rs`, shared source a module compiles with
+`#[path]`, as the sound and control-channel ABIs are; the AMD CCP
+module (`drivers/crypto/ccp`) is the in-tree user of both.
+
+DMA engine memcpy devices (`kabi_dmaengine.rs`, gated on `DmaBuffer`
+with Write: `narf_dmaengine_register_memcpy`,
+`narf_dmaengine_unregister`) let a module offer a copy engine to DMA
+engine clients, as Linux's CCP does through `ccp-dmaengine.c`. A
+registration names one of the module's live PCI device tokens, a
+device name, a channel count and a segment limit, plus one C-ABI
+callback `(cookie, ch, dst, src, len) -> i32` that the kernel's
+`Provider` runs synchronously for each descriptor, with the channel
+lock held, through the module call gate. Transfers fail rather than
+enter module text once the module is going away or the device context
+is retired; unregistering, device retirement and unload unregister the
+DMA device, so held channels fail with `Gone`.
 
 The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `0x008B`), added for ACPI platform drivers as loadable modules

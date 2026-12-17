@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2002 David S. Miller (davem@redhat.com)
+// Copyright (c) 2002 James Morris <jmorris@intercode.com.au>
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_user.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
 //   Original authors: David S. Miller; changes by Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro
-// Modified for NARF. Attribution updated 2026-12-15.
+// - net/xfrm/xfrm_algo.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_algo.c
+//   Original authors: James Morris
+// Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
 //! `NETLINK_XFRM` (protocol 6): the key-manager interface `ip xfrm`,
@@ -568,6 +572,14 @@ fn attach(kind: AlgKind, d: &[u8], hdr: usize) -> Result<AlgSpec, i32> {
             let desc = by_name(kind, &name, None).ok_or(ENOSYS)?;
             (desc, desc.icv_trunc)
         }
+        // `xfrm_calg_get_byname(name, 1)`: a compression algorithm
+        // needs a compressor (`crypto_has_acomp`).
+        AlgKind::Comp => (
+            by_name(kind, &name, None)
+                .filter(|d| super::ipcomp::available(d.name))
+                .ok_or(ENOSYS)?,
+            0,
+        ),
         _ => (by_name(kind, &name, None).ok_or(ENOSYS)?, 0),
     };
     Ok(AlgSpec {
@@ -640,6 +652,7 @@ fn construct(n: &NetXfrm, p: &UsersaInfo, a: &Attrs) -> Result<Arc<XfrmState>, i
         nat_keepalive_interval: a.u32(XFRMA_NAT_KEEPALIVE_INTERVAL).unwrap_or(0),
         mapping_maxage: a.u32(XFRMA_MTIMER_THRESH).unwrap_or(0),
         pcpu_num,
+        x6spi: None,
     };
     XfrmState::build(n.net_ns_id, cfg)
 }
@@ -684,6 +697,10 @@ fn user_state_lookup(n: &NetXfrm, id: &UsersaId, a: &Attrs) -> Result<Arc<XfrmSt
 fn del_sa(r: &Req) -> Result<(), i32> {
     let id = UsersaId::parse(r.body);
     let x = user_state_lookup(&r.n, &id, &r.attrs)?;
+    // A tunnel SA IPComp SAs use goes with the last of them.
+    if x.kern() {
+        return Err(EPERM);
+    }
     if !r.n.state_delete(&x) {
         return Err(ESRCH);
     }

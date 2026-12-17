@@ -50,6 +50,7 @@ pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
+mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
@@ -5856,6 +5857,11 @@ impl SocketFile {
             }
             other => other,
         };
+        // An ESP-in-TCP socket's data path (`socket/ulp.rs`).
+        let op = match self.ulp_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
+        };
         // A kernel-TLS socket's data path (`socket/ktls.rs`).
         let op = match self.ktls_dispatch(op) {
             Ok(r) => return r,
@@ -7977,10 +7983,17 @@ impl SocketFile {
                         inode: socket.inode,
                     })
                     .collect();
+                // `tcp_diag_get_aux` reports ULP info to `net_admin` only.
+                let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
                     udp4: &udp4,
                     udp6: &udp6,
                     tcp_identity: crate::handlers::tcb_socket,
+                    tcp_ulp_info: if net_admin {
+                        ktls::diag_ulp_info
+                    } else {
+                        |_| None
+                    },
                 };
                 let mut replies = match narf_net::netlink_diag::build_replies_in_with(
                     self.net_ns_id(),
@@ -8519,6 +8532,10 @@ impl SocketFile {
         // default is ENOPROTOOPT.
         if level == IPPROTO_TCP && self.kind != SOCK_STREAM {
             return SocketOpResult::Err(SockError::NoProtoOpt);
+        }
+        // `TCP_ULP "espintcp"` (`socket/ulp.rs`).
+        if let Some(r) = self.ulp_setsockopt(level, name, value) {
+            return r;
         }
         // `TCP_ULP "tls"` and the `SOL_TLS` options (kernel TLS).
         if let Some(r) = self.ktls_setsockopt(level, name, value) {
@@ -9147,6 +9164,9 @@ impl SocketFile {
     /// returns the byte count via `OptValue`. Integers are
     /// native-endian 4 bytes per Linux ABI.
     fn handle_getsockopt(&self, level: u32, name: u32, buf: &mut [u8]) -> SocketOpResult {
+        if let Some(r) = self.ulp_getsockopt(level, name, buf) {
+            return r;
+        }
         if let Some(r) = self.ktls_getsockopt(level, name, buf) {
             return r;
         }
@@ -13155,6 +13175,8 @@ impl Drop for SocketFile {
     fn drop(&mut self) {
         // Push sealed TLS records TCP will still take, scrub the keys.
         self.ktls_release();
+        // `espintcp_close`.
+        self.ulp_release();
         // sock_map_close: leave every sockmap and sockhash.
         self.psock_release();
         // Reports for frames still in flight would reach a socket nobody
