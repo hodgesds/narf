@@ -508,10 +508,10 @@ pub fn register_sysfs_tpm0(transport: Arc<dyn TpmTransport>) {
 ///
 /// Linux removes both in `tpm_chip_unregister` → `tpm_sysfs_del_device`
 /// + `tpm_bios_log_teardown` (drivers/char/tpm/tpm-chip.c,
-/// eventlog/common.c). Idempotent: unregistering a node that was
-/// never registered (or already removed) is a no-op, so the shutdown
-/// hook needs no presence check. Attribute closures holding a
-/// transport `Arc` die with the kobject once readers drop it.
+///   eventlog/common.c). Idempotent: unregistering a node that was
+///   never registered (or already removed) is a no-op, so the shutdown
+///   hook needs no presence check. Attribute closures holding a
+///   transport `Arc` die with the kobject once readers drop it.
 pub fn unregister_sysfs_tpm0() {
     let class_tpm = class_register("tpm");
     let _ = class_device_unregister(&class_tpm, "tpm0");
