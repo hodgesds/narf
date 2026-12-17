@@ -319,14 +319,39 @@ pub fn alloc_kpp(name: &str) -> Result<KppTfm, CryptoError>;        // "ecdh-nis
 pub fn alloc_akcipher(name: &str) -> Result<AkcipherTfm, CryptoError>; // "rsa"
 pub fn alloc_rng(name: &str) -> Result<RngTfm, CryptoError>;        // "stdrng" (SP 800-90A DRBG)
 pub fn alloc_kem(name: &str) -> Result<KemTfm, CryptoError>;        // ML-KEM and hybrids (NARF type)
+pub fn alloc_cipher(name: &str) -> Result<CipherTfm, CryptoError>;  // "aes", "des", "des3_ede", "cipher_null"
 pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError>;
 pub fn list() -> Vec<AlgRecord>;                                    // /proc/crypto
 ```
 
 Each `alloc_*` has an `alloc_*_driver(driver)` twin that names one
 implementation. The kinds follow Linux's types (`ahash`, `skcipher`,
-`aead`, `sig`, `kpp`, `akcipher`, `rng`); `kem` is NARF's own, since
-Linux has no key-encapsulation type. Signature requests carry a context
+`aead`, `sig`, `kpp`, `akcipher`, `rng`, `cipher`); `kem` is NARF's own,
+since Linux has no key-encapsulation type. `Kind::Cipher` is the
+single-block cipher (Linux `crypto_cipher`), synchronous, that the mode
+templates build on:
+
+```rust
+pub trait CipherImpl: Send + Sync {
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError>;
+}
+pub trait CipherKey: Send + Sync {             // the schedule, zeroed on drop
+    fn encrypt(&self, blocks: &mut [u8]);      // each whole block, in place
+    fn decrypt(&self, blocks: &mut [u8]);
+}
+impl CipherTfm {
+    pub fn setkey(&mut self, key: &[u8]) -> Result<(), CryptoError>;
+    pub fn block_size(&self) -> usize;
+    pub fn encrypt_blocks(&self, blocks: &mut [u8]) -> Result<(), CryptoError>;
+    pub fn decrypt_blocks(&self, blocks: &mut [u8]) -> Result<(), CryptoError>;
+}
+```
+
+The ciphers are `aes` (`aes-generic`, `aes-aesni`, `aes-ce`), `des`,
+`des3_ede` and `cipher_null` (identity, 1-byte blocks, key length 0);
+the null hash `digest_null` (empty digest, any key; Linux
+`crypto/crypto_null.c`) is registered beside them. A cipher or
+skcipher whose only key length is 0 needs no `setkey`. Signature requests carry a context
 string and explicit randomness (FIPS 204 / 205), KEM requests their
 seed and encapsulation randomness, so self-tests can pin outputs; the
 handles supply fresh kernel entropy for ordinary callers.
@@ -342,6 +367,34 @@ handles supply fresh kernel entropy for ordinary callers.
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- The block-cipher mode templates (`api::templates_sym`) are
+  instantiated the same way, composed as Linux 7.3 composes them:
+  `ecb`, `cbc`, `ctr`, `xctr`, `cmac`, `xcbc` and `cbcmac` over a cipher;
+  `cts(<cbc skcipher>)`; `xts(...)` and `lrw(...)` over an `ecb(...)`
+  skcipher (an argument that is not one is retried as `ecb(<arg>)`;
+  XTS takes its tweak cipher by the cipher's name);
+  `essiv(<skcipher>,<unkeyed hash>)`; `gcm(X)` = `gcm_base(ctr(X),ghash)`
+  and `ccm(X)` = `ccm_base(ctr(X),cbcmac(X))`; `rfc4106` / `rfc4543`
+  over a 12-byte-IV AEAD and `rfc4309` over a 16-byte-IV one. An
+  instance is named `tmpl(<inner names>)`, has the driver name
+  `tmpl(<inner drivers>)` (`gcm_base(...)` / `ccm_base(...)` for GCM and
+  CCM) and its inner's priority (the mean of the two for `gcm_base` /
+  `ccm_base`); a lookup by name or by driver name is satisfied only by
+  an instance carrying that name, as Linux's larval is. A name a driver
+  implements resolves to that driver, since templates are consulted only
+  on a miss. An instance whose name has no known-answer vectors is not
+  registered (the self-test gate applies to instances too), so the
+  vector set lists the names served only by templates (`cbc(des)`,
+  `ctr(des3_ede)`, `lrw(aes)`, `cmac(des3_ede)`, `ecb(cipher_null)`, …).
+- Template instances record the entries they were built on (Linux's
+  spawns). A registration that passes retires the instances built on
+  any other implementation of its name and kind whose priority is not
+  above its own (`crypto_alg_finish_registration`); `unregister`
+  removes the instances built on the driver, and those built on them
+  (`crypto_remove_spawns`); `user::set_priority` does the same for the
+  entry it replaces. Handles already allocated keep working; the next
+  lookup builds over the current best. A driver's own registration
+  whose driver name looks like an instance is never removed this way.
 - The network templates (`api::templates_net`) are instantiated the
   same way: `authenc(<hmac>,<skcipher>)` and `authencesn(...)` (keyed
   with the `crypto_authenc_extractkeys` blob, `authenc_key_blob` /
@@ -365,7 +418,9 @@ handles supply fresh kernel entropy for ordinary callers.
   `CONFIG_CRYPTO_SELFTESTS_FULL` comparison). Lengths are drawn to land
   on the block strides the SIMD loops branch on. For `hmac(<hash>)`,
   which the generic set does not register, the reference is the
-  template over the generic `<hash>` (Linux's `hmac-<hash>-lib`).
+  template over the generic `<hash>` (Linux's `hmac-<hash>-lib`); for a
+  mode template name no generic driver implements (`lrw(aes)`), the
+  template over the generic set.
 - CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
   registered after the generic set, under Linux's driver names
   (`gcm-aes-aesni`, `sha256-ce`, …). Where Linux v7.3 dispatches inside
@@ -414,8 +469,10 @@ handles supply fresh kernel entropy for ordinary callers.
   registered on demand (`generic::on_demand`, the analogue of Linux's
   `crypto_larval_lookup` module load: SLH-DSA, whose self-tests are
   slow, registers on the first lookup of its name rather than at
-  boot); a template instance (`templates_net`, the asymmetric
-  templates below). Otherwise `NotFound`.
+  boot); a template instance (`templates_net`, the block-cipher mode
+  templates, the asymmetric templates below). `alloc_*_driver` with a
+  template driver name (`cbc(des-generic)`) instantiates it too.
+  Otherwise `NotFound`.
 - Asymmetric algorithms follow Linux 7.3's names and encodings
   (`api::asym`): `rsa` (DER `RSAPublicKey` / `RSAPrivateKey`, 512 to
   4096-bit moduli, CRT with a fault check, constant-time Montgomery
@@ -440,7 +497,8 @@ handles supply fresh kernel entropy for ordinary callers.
   Unit `i` is `data[i * unit..]` under the IV at `ivs[i * iv_size..]`.
   Implementations with a multi-unit path (`SkcipherImpl::crypt_units`:
   the generic modes and XTS, the AES-NI / VAES ECB, CBC and XTS
-  drivers) process the run in one call; others get one request per
+  drivers, the `ecb` / `cbc` / `ctr` / `xctr` template instances)
+  process the run in one call; others get one request per
   unit. Registration checks that the multi-unit path matches single
   requests.
 - The user-space interfaces (`AF_ALG`, `NETLINK_CRYPTO`; `userspace/`

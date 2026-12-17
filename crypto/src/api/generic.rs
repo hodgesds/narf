@@ -19,9 +19,11 @@
 //! big-endian counter, XCTR, CTS-CBC, ESSIV, HCTR2, GCM and its
 //! RFC 4106/4543 forms, CCM and RFC 4309, CMAC, XCBC and CBC-MAC.
 //! The in-tree TDEA ([`crate::des`]) backs `ecb(des3_ede)` and
-//! `cbc(des3_ede)`. NARF has no single-block `cipher` type, so the
-//! `des3_ede` primitive itself is [`crate::des::Des3Ede`], reached
-//! through those two modes, as `aes` is reached through its modes.
+//! `cbc(des3_ede)`. The single-block ciphers the mode templates build
+//! on are here too ([`Kind::Cipher`]: `aes-generic`, `des-generic`,
+//! `des3_ede-generic`, and `cipher_null-generic` with its hash
+//! counterpart `digest_null-generic`, Linux `crypto/crypto_null.c`), so
+//! `cbc(des)` or `lrw(aes)` is a template instance over them.
 //!
 //! These are the references every CPU and offload implementation is
 //! fuzzed against ([`super::testmgr::fuzz`]), so none of them may
@@ -44,8 +46,8 @@ use zeroize::Zeroizing;
 
 use super::testmgr::{KppVector, SigVector};
 use super::{
-    ready, AeadImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp, Kind, KppImpl,
-    SigImpl, SkcipherImpl,
+    ready, AeadImpl, AlgInfo, CipherImpl, CipherKey, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
+    Kind, KppImpl, SigImpl, SkcipherImpl,
 };
 
 // ── Hashes ─────────────────────────────────────────────────────────
@@ -750,6 +752,120 @@ fn hctr2(key: &[u8], tweak: &[u8], mut data: Vec<u8>, dir: Dir) -> Result<Vec<u8
 impl SkcipherImpl for Hctr2Aes {
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
         ready(hctr2(key, iv, data, dir))
+    }
+}
+
+// ── Single-block ciphers ───────────────────────────────────────────
+
+/// `aes` (FIPS 197) over the portable block function: `aes-generic`.
+struct AesCipher;
+
+struct AesCipherKey(Aes);
+
+impl CipherImpl for AesCipher {
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError> {
+        Ok(Box::new(AesCipherKey(Aes::new(key)?)))
+    }
+}
+
+impl CipherKey for AesCipherKey {
+    fn encrypt(&self, blocks: &mut [u8]) {
+        blocks.chunks_exact_mut(16).for_each(|b| self.0.enc(b));
+    }
+
+    fn decrypt(&self, blocks: &mut [u8]) {
+        blocks.chunks_exact_mut(16).for_each(|b| self.0.dec(b));
+    }
+}
+
+/// `des` (FIPS 46-3) over the in-tree table-driven DES:
+/// `des-generic`. Weak keys are accepted, as Linux's generic driver
+/// does outside FIPS mode without `CRYPTO_TFM_REQ_FORBID_WEAK_KEYS`.
+struct DesCipher;
+
+struct DesCipherKey(crate::des::Des);
+
+impl CipherImpl for DesCipher {
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError> {
+        let k = Zeroizing::new(<[u8; 8]>::try_from(key).map_err(|_| CryptoError::BadKey)?);
+        Ok(Box::new(DesCipherKey(crate::des::Des::new(&k))))
+    }
+}
+
+impl CipherKey for DesCipherKey {
+    fn encrypt(&self, blocks: &mut [u8]) {
+        for b in blocks.chunks_exact_mut(8) {
+            let x = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            b.copy_from_slice(&self.0.encrypt_block(x).to_be_bytes());
+        }
+    }
+
+    fn decrypt(&self, blocks: &mut [u8]) {
+        for b in blocks.chunks_exact_mut(8) {
+            let x = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            b.copy_from_slice(&self.0.decrypt_block(x).to_be_bytes());
+        }
+    }
+}
+
+/// `des3_ede` (SP 800-67 TDEA, three keys): `des3_ede-generic`.
+struct Des3Cipher;
+
+struct Des3CipherKey(crate::des::Des3Ede);
+
+impl CipherImpl for Des3Cipher {
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError> {
+        let k = Zeroizing::new(<[u8; 24]>::try_from(key).map_err(|_| CryptoError::BadKey)?);
+        Ok(Box::new(Des3CipherKey(crate::des::Des3Ede::new(&k))))
+    }
+}
+
+impl CipherKey for Des3CipherKey {
+    fn encrypt(&self, blocks: &mut [u8]) {
+        for b in blocks.chunks_exact_mut(8) {
+            if let Ok(blk) = <&mut [u8; 8]>::try_from(b) {
+                self.0.encrypt_block(blk);
+            }
+        }
+    }
+
+    fn decrypt(&self, blocks: &mut [u8]) {
+        for b in blocks.chunks_exact_mut(8) {
+            if let Ok(blk) = <&mut [u8; 8]>::try_from(b) {
+                self.0.decrypt_block(blk);
+            }
+        }
+    }
+}
+
+/// `cipher_null`: the identity on 1-byte blocks with an empty key, the
+/// cipher `ecb(cipher_null)` (IPsec ESP's ENCR_NULL, RFC 2410) is the
+/// `ecb` template over. Linux 7.3 registers `ecb(cipher_null)` directly
+/// and no `cipher_null` cipher; earlier kernels had both.
+struct NullCipher;
+
+impl CipherImpl for NullCipher {
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError> {
+        if !key.is_empty() {
+            return Err(CryptoError::BadKey);
+        }
+        Ok(Box::new(NullCipher))
+    }
+}
+
+impl CipherKey for NullCipher {
+    fn encrypt(&self, _blocks: &mut [u8]) {}
+
+    fn decrypt(&self, _blocks: &mut [u8]) {}
+}
+
+/// `digest_null` (Linux `crypto/crypto_null.c`): an empty digest, any
+/// key accepted and ignored; ESP's AUTH_NONE half.
+struct DigestNull;
+
+impl HashImpl for DigestNull {
+    fn digest(&self, _key: &[u8], _data: Vec<u8>) -> CryptoFuture {
+        ready(Ok(Vec::new()))
     }
 }
 
@@ -1628,6 +1744,42 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
         (
             info("ghash", "ghash-generic", Kind::Hash, 16, 16, 0, &[16]),
             Imp::Hash(Arc::new(Ghash)),
+        ),
+        (
+            info("aes", "aes-generic", Kind::Cipher, 16, 0, 0, aes_keys),
+            Imp::Cipher(Arc::new(AesCipher)),
+        ),
+        (
+            info("des", "des-generic", Kind::Cipher, 8, 0, 0, &[8]),
+            Imp::Cipher(Arc::new(DesCipher)),
+        ),
+        (
+            info("des3_ede", "des3_ede-generic", Kind::Cipher, 8, 0, 0, &[24]),
+            Imp::Cipher(Arc::new(Des3Cipher)),
+        ),
+        (
+            info(
+                "cipher_null",
+                "cipher_null-generic",
+                Kind::Cipher,
+                1,
+                0,
+                0,
+                &[0],
+            ),
+            Imp::Cipher(Arc::new(NullCipher)),
+        ),
+        (
+            info(
+                "digest_null",
+                "digest_null-generic",
+                Kind::Hash,
+                1,
+                0,
+                0,
+                &[],
+            ),
+            Imp::Hash(Arc::new(DigestNull)),
         ),
         (
             info("polyval", "polyval-generic", Kind::Hash, 16, 16, 0, &[16]),

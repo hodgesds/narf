@@ -38,7 +38,18 @@
 //! - `hmac(<hash>)` is a template: asking for it when nothing is
 //!   registered under that name instantiates it over the best
 //!   registered hash, self-tests it and registers it (Linux
-//!   `crypto_lookup_template`).
+//!   `crypto_lookup_template`). The block-cipher modes are templates
+//!   too ([`templates_sym`]): `ecb`, `cbc`, `ctr`, `xctr`, `cts`, `xts`,
+//!   `lrw`, `essiv`, `cmac`, `xcbc`, `cbcmac`, `gcm`/`gcm_base`,
+//!   `ccm`/`ccm_base`, `rfc4106`, `rfc4543` and `rfc4309`, over the
+//!   single-block ciphers ([`Kind::Cipher`], Linux `crypto_cipher`:
+//!   `aes`, `des`, `des3_ede`, `cipher_null`) and over each other, as
+//!   Linux composes them. A name a dedicated driver serves resolves to
+//!   that driver; a template is instantiated only on a miss. An instance
+//!   records the entries it was built on (Linux's spawns): registering
+//!   an implementation of an inner's name at an equal or higher priority
+//!   retires the instances built on the old one, and unregistering an
+//!   inner retires them too, so the next lookup builds over the best.
 //! - Besides hashes, skciphers and AEADs the registry carries the
 //!   asymmetric and generator types: signatures ([`Kind::Sig`],
 //!   Linux `crypto_sig`), key agreement ([`Kind::Kpp`], `crypto_kpp`),
@@ -62,6 +73,7 @@ pub mod drbg;
 pub mod generic;
 pub mod jent;
 pub mod templates_net;
+mod templates_sym;
 pub mod testmgr;
 mod units;
 pub mod user;
@@ -133,6 +145,9 @@ pub enum Kind {
     Rng,
     /// Key encapsulation mechanism (NARF; ML-KEM and hybrids).
     Kem,
+    /// Single-block cipher (`cipher`, Linux `crypto_cipher`): the block
+    /// function the mode templates are built on. Synchronous.
+    Cipher,
 }
 
 impl Kind {
@@ -148,6 +163,7 @@ impl Kind {
             Kind::Akcipher => "akcipher",
             Kind::Rng => "rng",
             Kind::Kem => "kem",
+            Kind::Cipher => "cipher",
         }
     }
 }
@@ -204,7 +220,7 @@ pub struct AlgInfo {
     /// Digest size (hash), maximum tag size (AEAD), maximum
     /// signature size (sig), shared-secret size (kpp, kem), modulus
     /// size or 0 when key-dependent (akcipher), seed size (rng); 0 for
-    /// skciphers.
+    /// skciphers and ciphers.
     pub out_size: usize,
     /// IV / nonce size; 0 for hashes.
     pub iv_size: usize,
@@ -399,6 +415,27 @@ pub trait KemImpl: Send + Sync {
     fn decaps(&self, dk: &[u8], ct: Vec<u8>) -> CryptoFuture;
 }
 
+/// Single-block cipher implementation (`cipher_alg`, Linux
+/// `crypto_cipher`): the block function the mode templates
+/// ([`templates_sym`]) build on. Synchronous, as Linux's is; an offload
+/// engine registers modes, not a cipher.
+pub trait CipherImpl: Send + Sync {
+    /// Expand `key` (`cia_setkey`); the registry has checked its length
+    /// against [`AlgInfo::key_sizes`].
+    fn expand(&self, key: &[u8]) -> Result<Box<dyn CipherKey>, CryptoError>;
+}
+
+/// An expanded cipher key: the block function under it (`cia_encrypt` /
+/// `cia_decrypt`, applied to each block of a run). Implementations zero
+/// their schedule when dropped.
+pub trait CipherKey: Send + Sync {
+    /// Encrypt each whole block of `blocks` in place, independently (the
+    /// caller passes a multiple of the block size).
+    fn encrypt(&self, blocks: &mut [u8]);
+    /// Decrypt each whole block of `blocks` in place.
+    fn decrypt(&self, blocks: &mut [u8]);
+}
+
 /// An implementation of one of the kinds.
 #[derive(Clone)]
 pub enum Imp {
@@ -418,6 +455,8 @@ pub enum Imp {
     Rng(Arc<dyn RngImpl>),
     /// KEM.
     Kem(Arc<dyn KemImpl>),
+    /// Single-block cipher.
+    Cipher(Arc<dyn CipherImpl>),
 }
 
 impl core::fmt::Debug for Imp {
@@ -431,6 +470,7 @@ impl core::fmt::Debug for Imp {
             Imp::Akcipher(_) => "Imp::Akcipher",
             Imp::Rng(_) => "Imp::Rng",
             Imp::Kem(_) => "Imp::Kem",
+            Imp::Cipher(_) => "Imp::Cipher",
         })
     }
 }
@@ -446,6 +486,7 @@ impl Imp {
             Imp::Akcipher(_) => Kind::Akcipher,
             Imp::Rng(_) => Kind::Rng,
             Imp::Kem(_) => Kind::Kem,
+            Imp::Cipher(_) => Kind::Cipher,
         }
     }
 }
@@ -464,6 +505,10 @@ struct Entry {
     info: AlgInfo,
     imp: Imp,
     state: TestState,
+    /// Built by a template on a lookup (`CRYPTO_ALG_INSTANCE`), not
+    /// registered by a driver: the registry may take it down and build
+    /// it again over other inners.
+    instance: bool,
 }
 
 static ALGS: IrqSafeSpinLock<Vec<Arc<Entry>>> = IrqSafeSpinLock::new(Vec::new());
@@ -502,6 +547,12 @@ fn ensure_generic() {
     });
 }
 
+/// Template instances and the registered entries each was built on
+/// (Linux's `crypto_spawn`s): `(instance driver, inners)`. Instances a
+/// template module tracks itself ([`asym_tmpl`]) or never retires
+/// ([`templates_net`]) are not here.
+static SPAWNS: IrqSafeSpinLock<Vec<(String, Vec<Arc<Entry>>)>> = IrqSafeSpinLock::new(Vec::new());
+
 /// The tested generic implementation of `name`, if any.
 ///
 /// The generic set registers no `hmac(<hash>)`: it is a template, and
@@ -510,7 +561,10 @@ fn ensure_generic() {
 /// instance ever exists. For that name the reference is the template
 /// over the generic `<hash>`, built here and not registered, as
 /// Linux's testmgr compares an `hmac(...)` driver with
-/// `hmac-<hash>-lib` / `hmac(<hash>-lib)` (its `generic_driver`).
+/// `hmac-<hash>-lib` / `hmac(<hash>-lib)` (its `generic_driver`). The
+/// block-cipher mode templates are handled the same way
+/// ([`templates_sym::reference`]): `lrw(aes)` over a CPU `ecb(aes)` is
+/// compared with `lrw` over `ecb-aes-generic`.
 fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
     let found = ALGS
         .lock()
@@ -522,9 +576,17 @@ fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
                 && e.state == TestState::Passed
         })
         .cloned();
-    if found.is_some() || kind != Kind::Hash {
+    if found.is_some() {
         return found;
     }
+    if kind == Kind::Hash && name.starts_with("hmac(") {
+        return hmac_reference(name);
+    }
+    templates_sym::reference(name, kind)
+}
+
+/// `hmac(<hash>)` over the generic `<hash>`, unregistered.
+fn hmac_reference(name: &str) -> Option<Arc<Entry>> {
     let inner = name.strip_prefix("hmac(")?.strip_suffix(')')?;
     let base = generic_of(inner, Kind::Hash)?;
     // `lookup` refuses the template over a keyed hash too.
@@ -551,6 +613,7 @@ fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
             block: base.info.block_size,
         })),
         state: TestState::Passed,
+        instance: true,
     }))
 }
 
@@ -560,7 +623,16 @@ fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
 /// (Linux `alg_test` looks up both); runs the vectors, then adds the
 /// entry either way, returning [`CryptoError::SelfTest`] if it
 /// failed (it is kept, marked failed, never selected).
+///
+/// A registration that passes retires the template instances built on
+/// any other implementation of its name whose priority is not above its
+/// own (`crypto_alg_finish_registration`), so the next lookup of such a
+/// template builds over the newcomer.
 pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
+    register_as(info, imp, false)
+}
+
+fn register_as(info: AlgInfo, imp: Imp, instance: bool) -> Result<(), CryptoError> {
     if imp.kind() != info.kind
         || !(testmgr::has_vectors(&info.name) || testmgr::has_vectors(&info.driver))
     {
@@ -581,26 +653,141 @@ pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
     } else {
         TestState::Failed
     };
-    let mut algs = ALGS.lock();
-    if algs.iter().any(|e| e.info.driver == info.driver) {
-        return Err(CryptoError::Duplicate);
+    let entry = Arc::new(Entry {
+        info,
+        imp,
+        state,
+        instance,
+    });
+    {
+        let mut algs = ALGS.lock();
+        if algs.iter().any(|e| e.info.driver == entry.info.driver) {
+            return Err(CryptoError::Duplicate);
+        }
+        algs.push(entry.clone());
     }
-    algs.push(Arc::new(Entry { info, imp, state }));
     if state == TestState::Failed {
-        Err(CryptoError::SelfTest)
-    } else {
-        Ok(())
+        return Err(CryptoError::SelfTest);
+    }
+    retire_displaced(&entry);
+    Ok(())
+}
+
+/// Register a template instance a template module retires itself
+/// ([`asym_tmpl`]) or that names its inners in its driver name
+/// ([`templates_net`]; [`user::set_priority`] finds those by name).
+fn register_spawned(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
+    register_as(info, imp, true)
+}
+
+/// Register a template instance built on `inners` (registered entries):
+/// [`register`], then record the spawns so the instance is retired with
+/// any of them.
+fn register_instance(info: AlgInfo, imp: Imp, inners: Vec<Arc<Entry>>) -> Result<(), CryptoError> {
+    let driver = info.driver.clone();
+    let r = register_as(info, imp, true);
+    if !matches!(r, Ok(()) | Err(CryptoError::SelfTest)) {
+        return r;
+    }
+    {
+        let algs = ALGS.lock();
+        let mut spawns = SPAWNS.lock();
+        // Records of instances removed some other way (`api::user`).
+        spawns.retain(|(d, _)| *d != driver && algs.iter().any(|e| e.info.driver == *d));
+        spawns.push((driver, inners.clone()));
+    }
+    // An inner that left while the instance was being built.
+    let gone: Vec<Arc<Entry>> = {
+        let algs = ALGS.lock();
+        inners
+            .into_iter()
+            .filter(|i| !algs.iter().any(|e| Arc::ptr_eq(e, i)))
+            .collect()
+    };
+    if !gone.is_empty() {
+        remove_spawns(gone);
+    }
+    r
+}
+
+/// Retire the instances built on implementations `fresh` displaces: the
+/// same name and kind, another driver, a priority not above its own.
+fn retire_displaced(fresh: &Arc<Entry>) {
+    if SPAWNS.lock().is_empty() {
+        return;
+    }
+    let victims: Vec<Arc<Entry>> = ALGS
+        .lock()
+        .iter()
+        .filter(|q| {
+            !Arc::ptr_eq(q, fresh)
+                && q.info.kind == fresh.info.kind
+                && q.info.name == fresh.info.name
+                && q.info.driver != fresh.info.driver
+                && q.info.priority <= fresh.info.priority
+        })
+        .cloned()
+        .collect();
+    if !victims.is_empty() {
+        remove_spawns(victims);
+    }
+}
+
+/// Unregister every tracked instance built on one of `victims`, then
+/// those built on the instances removed, and so on
+/// (`crypto_remove_spawns`). Handles already allocated keep working.
+fn remove_spawns(mut victims: Vec<Arc<Entry>>) {
+    while !victims.is_empty() {
+        let doomed: Vec<String> = {
+            let mut spawns = SPAWNS.lock();
+            let mut doomed = Vec::new();
+            spawns.retain(|(driver, inners)| {
+                let hit = inners
+                    .iter()
+                    .any(|i| victims.iter().any(|v| Arc::ptr_eq(i, v)));
+                if hit {
+                    doomed.push(driver.clone());
+                }
+                !hit
+            });
+            doomed
+        };
+        if doomed.is_empty() {
+            return;
+        }
+        let removed: Vec<Arc<Entry>> = {
+            let mut algs = ALGS.lock();
+            let removed = algs
+                .iter()
+                .filter(|e| doomed.contains(&e.info.driver))
+                .cloned()
+                .collect();
+            algs.retain(|e| !doomed.contains(&e.info.driver));
+            removed
+        };
+        victims = removed;
     }
 }
 
 /// Remove the implementation registered as `driver`
-/// (`crypto_unregister_alg`). Handles already allocated from it
-/// keep working with it; new lookups no longer see it.
+/// (`crypto_unregister_alg`), and the template instances built on it.
+/// Handles already allocated from it keep working with it; new lookups
+/// no longer see it.
 pub fn unregister(driver: &str) -> bool {
-    let mut algs = ALGS.lock();
-    let before = algs.len();
-    algs.retain(|e| e.info.driver != driver);
-    before != algs.len()
+    let removed: Vec<Arc<Entry>> = {
+        let mut algs = ALGS.lock();
+        let removed = algs
+            .iter()
+            .filter(|e| e.info.driver == driver)
+            .cloned()
+            .collect();
+        algs.retain(|e| e.info.driver != driver);
+        removed
+    };
+    let found = !removed.is_empty();
+    SPAWNS.lock().retain(|(d, _)| d != driver);
+    remove_spawns(removed);
+    found
 }
 
 fn best(name: &str, kind: Kind) -> Option<Arc<Entry>> {
@@ -621,19 +808,28 @@ fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
             })
             .cloned()
     };
-    find().or_else(|| {
-        let (info, imp) = generic::on_demand(driver, kind)?;
-        if info.driver != driver {
-            return None;
-        }
-        let _ = register(info, imp);
-        find()
-    })
+    find()
+        .or_else(|| {
+            let (info, imp) = generic::on_demand(driver, kind)?;
+            if info.driver != driver {
+                return None;
+            }
+            let _ = register(info, imp);
+            find()
+        })
+        .or_else(|| {
+            // A template instance named by its driver name
+            // (`cbc(des-generic)`), built on this lookup.
+            templates_sym::instantiate(driver, kind)?.ok()?;
+            find()
+        })
 }
 
 /// Resolve `name`, instantiating the `hmac(...)` template on a miss
-/// (`crypto_larval_lookup` → `crypto_lookup_template`) and the
-/// asymmetric templates ([`asym_tmpl`]) over the current best inner.
+/// (`crypto_larval_lookup` → `crypto_lookup_template`), the asymmetric
+/// templates ([`asym_tmpl`]) over the current best inner, the network
+/// templates ([`templates_net`]) and the block-cipher mode templates
+/// ([`templates_sym`]).
 fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
     ensure_generic();
     asym_tmpl::instantiate(name, kind);
@@ -666,7 +862,7 @@ fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
             }));
             // A racing instantiation may have registered it first;
             // either way the lookup below finds a tested entry.
-            let _ = register(info, imp);
+            let _ = register_instance(info, imp, alloc::vec![base.clone()]);
             return best(name, kind).ok_or(CryptoError::NotFound);
         }
     }
@@ -693,6 +889,11 @@ fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
     if let Some(r) = templates_net::instantiate(name, kind) {
         return r.and_then(|()| best(name, kind).ok_or(CryptoError::NotFound));
     }
+    // The block-cipher mode templates (`ecb(...)`, `cbc(...)`, `gcm(...)`,
+    // …), by algorithm or driver name.
+    if let Some(r) = templates_sym::instantiate(name, kind) {
+        return r;
+    }
     Err(CryptoError::NotFound)
 }
 
@@ -708,9 +909,17 @@ fn check_key(info: &AlgInfo, key: &[u8]) -> Result<(), CryptoError> {
 }
 
 /// HMAC keys may be any length: an empty `key_sizes` on a hash
-/// named `hmac(...)` means "keyed, any length".
+/// named `hmac(...)` means "keyed, any length". `digest_null` too takes
+/// (and ignores) a key of any length (Linux `null_hash_setkey`).
 fn hash_keyed(info: &AlgInfo) -> bool {
-    !info.key_sizes.is_empty() || info.name.starts_with("hmac(")
+    !info.key_sizes.is_empty() || info.name.starts_with("hmac(") || info.name == "digest_null"
+}
+
+/// A cipher whose only key length is 0 (`cipher_null`,
+/// `ecb(cipher_null)`) needs no `setkey` (Linux sets
+/// `CRYPTO_TFM_NEED_KEY` only when the maximum key size is not 0).
+pub(crate) fn keyless(info: &AlgInfo) -> bool {
+    info.key_sizes == [0]
 }
 
 /// A hash / MAC handle (`struct crypto_ahash`).
@@ -799,8 +1008,16 @@ impl SkcipherTfm {
         Ok(())
     }
 
+    fn key(&self) -> Option<&[u8]> {
+        match &self.key {
+            Some(k) => Some(k),
+            None if keyless(&self.entry.info) => Some(&[]),
+            None => None,
+        }
+    }
+
     fn crypt(&self, iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
-        let Some(key) = &self.key else {
+        let Some(key) = self.key() else {
             return ready(Err(CryptoError::NoKey));
         };
         if iv.len() != self.entry.info.iv_size {
@@ -844,7 +1061,7 @@ impl SkcipherTfm {
         data: &mut [u8],
         dir: Dir,
     ) -> Result<(), CryptoError> {
-        let Some(key) = &self.key else {
+        let Some(key) = self.key() else {
             return Err(CryptoError::NoKey);
         };
         if unit == 0 || data.len() % unit != 0 {
@@ -869,6 +1086,80 @@ impl SkcipherTfm {
             chunk.copy_from_slice(&out);
         }
         Ok(())
+    }
+}
+
+/// A single-block cipher handle (`struct crypto_cipher`): the block
+/// function, for callers that build their own mode (CMAC over TDEA,
+/// key wrapping, a tweak). Synchronous.
+pub struct CipherTfm {
+    entry: Arc<Entry>,
+    key: Option<Box<dyn CipherKey>>,
+}
+
+impl core::fmt::Debug for CipherTfm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CipherTfm")
+            .field("driver", &self.entry.info.driver)
+            .field("keyed", &self.key.is_some())
+            .finish()
+    }
+}
+
+impl CipherTfm {
+    /// The selected implementation.
+    pub fn info(&self) -> &AlgInfo {
+        &self.entry.info
+    }
+
+    /// Block size (`crypto_cipher_blocksize`).
+    pub fn block_size(&self) -> usize {
+        self.entry.info.block_size
+    }
+
+    /// Expand `key` (`crypto_cipher_setkey`).
+    pub fn setkey(&mut self, key: &[u8]) -> Result<(), CryptoError> {
+        check_key(&self.entry.info, key)?;
+        let Imp::Cipher(c) = &self.entry.imp else {
+            return Err(CryptoError::NotFound);
+        };
+        self.key = Some(c.expand(key)?);
+        Ok(())
+    }
+
+    fn apply(&self, blocks: &mut [u8], dir: Dir) -> Result<(), CryptoError> {
+        let bs = self.entry.info.block_size.max(1);
+        if blocks.len() % bs != 0 {
+            return Err(CryptoError::BadLength);
+        }
+        if self.key.is_none() && keyless(&self.entry.info) {
+            let Imp::Cipher(c) = &self.entry.imp else {
+                return Err(CryptoError::NotFound);
+            };
+            let k = c.expand(&[])?;
+            match dir {
+                Dir::Encrypt => k.encrypt(blocks),
+                Dir::Decrypt => k.decrypt(blocks),
+            }
+            return Ok(());
+        }
+        let k = self.key.as_ref().ok_or(CryptoError::NoKey)?;
+        match dir {
+            Dir::Encrypt => k.encrypt(blocks),
+            Dir::Decrypt => k.decrypt(blocks),
+        }
+        Ok(())
+    }
+
+    /// Encrypt each block of `blocks` in place (`crypto_cipher_encrypt_one`
+    /// per block); its length must be a multiple of the block size.
+    pub fn encrypt_blocks(&self, blocks: &mut [u8]) -> Result<(), CryptoError> {
+        self.apply(blocks, Dir::Encrypt)
+    }
+
+    /// Decrypt each block of `blocks` in place.
+    pub fn decrypt_blocks(&self, blocks: &mut [u8]) -> Result<(), CryptoError> {
+        self.apply(blocks, Dir::Decrypt)
     }
 }
 
@@ -1003,6 +1294,18 @@ pub fn alloc_skcipher(name: &str) -> Result<SkcipherTfm, CryptoError> {
 pub fn alloc_skcipher_driver(driver: &str) -> Result<SkcipherTfm, CryptoError> {
     by_driver(driver, Kind::Skcipher)
         .map(|entry| SkcipherTfm { entry, key: None })
+        .ok_or(CryptoError::NotFound)
+}
+
+/// Best tested single-block cipher named `name` (`crypto_alloc_cipher`).
+pub fn alloc_cipher(name: &str) -> Result<CipherTfm, CryptoError> {
+    lookup(name, Kind::Cipher).map(|entry| CipherTfm { entry, key: None })
+}
+
+/// The single-block cipher implementation registered as `driver`.
+pub fn alloc_cipher_driver(driver: &str) -> Result<CipherTfm, CryptoError> {
+    by_driver(driver, Kind::Cipher)
+        .map(|entry| CipherTfm { entry, key: None })
         .ok_or(CryptoError::NotFound)
 }
 
