@@ -762,24 +762,35 @@ pub(crate) fn resolve_pause(
     (false, false)
 }
 
+/// The negotiated (rx, tx) pause for the configured policy: link
+/// down or autoneg incomplete resolves to no pause, exactly as
+/// [`update_pause`] programs it. Shared by the programming path
+/// and `igc_get_pauseparam`'s report so the two cannot drift.
+#[cfg(feature = "builtin")]
+pub(crate) fn negotiated_pause(
+    r: &impl Registers,
+    pause: narf_net::nic::Pause,
+) -> Result<(bool, bool), IgcError> {
+    if r.read(8) & 3 != 3 {
+        return Ok((false, false));
+    }
+    phy_transaction(r, || {
+        let _ = mdio(r, 1, None)?;
+        let status = mdio(r, 1, None)?;
+        if pause.autoneg && status & 0x20 == 0 {
+            return Ok((false, false));
+        }
+        Ok(resolve_pause(mdio(r, 4, None)?, mdio(r, 5, None)?, pause))
+    })
+}
+
 #[cfg(feature = "builtin")]
 pub(crate) fn update_pause(
     r: &impl Registers,
     pause: narf_net::nic::Pause,
     mtu: u32,
 ) -> Result<(), IgcError> {
-    let (rx, tx) = if r.read(8) & 3 != 3 {
-        (false, false)
-    } else {
-        phy_transaction(r, || {
-            let _ = mdio(r, 1, None)?;
-            let status = mdio(r, 1, None)?;
-            if pause.autoneg && status & 0x20 == 0 {
-                return Ok((false, false));
-            }
-            Ok(resolve_pause(mdio(r, 4, None)?, mdio(r, 5, None)?, pause))
-        })?
-    };
+    let (rx, tx) = negotiated_pause(r, pause)?;
     r.write(
         0,
         (r.read(0) & !0x18000000)

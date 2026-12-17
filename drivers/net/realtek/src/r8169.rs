@@ -507,9 +507,17 @@ pub struct RtlNic {
     counters_inited: AtomicBool,
     /// `netdev_warn_once` latch for "ASPM disabled on Tx timeout".
     aspm_off_logged: AtomicBool,
-    /// Pause / Asym_Pause still advertised: `rtl_jumbo_config` drops
-    /// them for good once the MTU goes jumbo.
-    pause_adv: AtomicBool,
+    /// Configured pause (`rtl8169_get/set_pauseparam`): autoneg
+    /// plus the rx/tx advertisement. Default is the long-standing
+    /// Pause | Asym_Pause advertisement (`phy_support_asym_pause`).
+    pause: IrqSafeSpinLock<narf_net::nic::Pause>,
+    /// Pause advertisement withdrawn for jumbo (`rtl_jumbo_config`
+    /// drops Pause / Asym_Pause for good once the MTU goes jumbo,
+    /// "Chip doesn't support pause in jumbo mode"). While set the
+    /// effective advertisement is no pause whatever `pause` holds;
+    /// a later `set_pauseparam` stores but does not re-advertise,
+    /// matching Linux never re-adding it on the jumbo path.
+    pause_withdrawn: AtomicBool,
     /// The pump channel halves, handed to the pumps when open completes.
     pump_halves: IrqSafeSpinLock<Option<PumpHalves>>,
     /// Weak self-reference, so `&self` callbacks (the TX watchdog) can
@@ -700,7 +708,12 @@ impl RtlNic {
             up: AtomicBool::new(false),
             counters_inited: AtomicBool::new(false),
             aspm_off_logged: AtomicBool::new(false),
-            pause_adv: AtomicBool::new(true),
+            pause: IrqSafeSpinLock::new(narf_net::nic::Pause {
+                autoneg: true,
+                rx: true,
+                tx: true,
+            }),
+            pause_withdrawn: AtomicBool::new(false),
             pump_halves: IrqSafeSpinLock::new(Some((rx_prod, tx_cons))),
             self_ref: IrqSafeSpinLock::new(None),
             mac_version,
@@ -865,6 +878,38 @@ impl RtlNic {
         Ok(())
     }
 
+    /// The pause actually advertised: the configured policy, or
+    /// no pause once jumbo withdrew it.
+    fn effective_pause(&self) -> narf_net::nic::Pause {
+        let pause = *self.pause.lock();
+        if self.pause_withdrawn.load(Ordering::Acquire) {
+            narf_net::nic::Pause {
+                autoneg: pause.autoneg,
+                rx: false,
+                tx: false,
+            }
+        } else {
+            pause
+        }
+    }
+
+    /// `rtl8169_set_pauseparam`: store the policy and restart
+    /// autoneg with the new advertisement when the PHY window is
+    /// reachable (`config_aneg` gates VER_40+; pre-VER_40 keeps
+    /// the firmware advertisement, the existing LINUX-GAP there).
+    /// Forced (non-autoneg) pause has no phylib path on this
+    /// driver: autoneg off is accepted only to disable pause.
+    fn set_pause(&self, pause: narf_net::nic::Pause) -> Result<(), i32> {
+        if !pause.autoneg && (pause.rx || pause.tx) {
+            return Err(22);
+        }
+        *self.pause.lock() = pause;
+        if self.is_up() {
+            self.config_aneg();
+        }
+        Ok(())
+    }
+
     /// `phy_start_aneg` for this chip's PHY (VER_40+, OCP window):
     /// EEE per `rtl_supports_eee`, pause unless withdrawn for jumbo.
     /// LINUX-GAP: pre-VER_40 PHYs (PHYAR / 8168dp windows) keep the
@@ -874,7 +919,7 @@ impl RtlNic {
             return;
         }
         let eee = crate::features::eee_supported(self.ver());
-        let pause = self.pause_adv.load(Ordering::Acquire);
+        let pause = self.effective_pause();
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2; PHY access is serialised
         // by its callers (open, MTU change, resume).
@@ -1498,7 +1543,7 @@ impl RtlNic {
         // "Chip doesn't support pause in jumbo mode": withdraw Pause /
         // Asym_Pause and restart autoneg (rtl_jumbo_config,
         // r8169_main.c:2652-2661). Linux never re-adds them.
-        if program.jumbo && self.pause_adv.swap(false, Ordering::AcqRel) {
+        if program.jumbo && !self.pause_withdrawn.swap(true, Ordering::AcqRel) {
             self.config_aneg();
         }
     }
@@ -2742,6 +2787,14 @@ impl narf_net::nic::NicControl for RtlMtuControl {
             sopass: [0; 6],
         })
     }
+    /// Linux `rtl8169_get_pauseparam`: the effective (post-jumbo
+    /// withdrawal) advertisement.
+    fn pause_status(&self) -> Result<narf_net::nic::Pause, i32> {
+        Ok(self.controller.effective_pause())
+    }
+    fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> Result<(), i32> {
+        self.controller.set_pause(pause)
+    }
     fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
         let opts = wol_opts_from_ethtool(wol.wolopts).ok_or(22)?;
         self.controller
@@ -3095,7 +3148,12 @@ mod tests {
                 up: AtomicBool::new(true),
                 counters_inited: AtomicBool::new(false),
                 aspm_off_logged: AtomicBool::new(false),
-                pause_adv: AtomicBool::new(true),
+                pause: IrqSafeSpinLock::new(narf_net::nic::Pause {
+                    autoneg: true,
+                    rx: true,
+                    tx: true,
+                }),
+                pause_withdrawn: AtomicBool::new(false),
                 pump_halves: IrqSafeSpinLock::new(None),
                 self_ref: IrqSafeSpinLock::new(None),
                 mac_version: Some(17),
