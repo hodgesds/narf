@@ -168,8 +168,11 @@ pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps
         caps.add_abs_info(abs::ABS_MT_PRESSURE, p);
     }
     caps.add_key(evkey::BTN_TOUCH);
-    if profile.button1.is_some() {
+    if profile.button1.is_some() || profile.button2.is_some() {
         caps.add_key(evkey::BTN_LEFT);
+    }
+    if profile.button3.is_some() {
+        caps.add_key(evkey::BTN_RIGHT);
     }
     caps.add_prop(prop::POINTER);
     caps.add_prop(prop::BUTTONPAD);
@@ -1049,7 +1052,8 @@ pub fn pump_ptp_report_to_evdev(
     let frames = state.accum.feed(
         decoded.contact_count,
         scan_key,
-        decoded.button1,
+        decoded.button1 || decoded.button2,
+        decoded.button3,
         &decoded.contacts,
         &active_ids,
     );
@@ -1198,7 +1202,7 @@ fn dispatch_ptp_frame(
     }
     state
         .evdev
-        .dispatch_frame(node, &updates, frame.button1, false, false)
+        .dispatch_frame(node, &updates, frame.button1, frame.button_right, false)
 }
 
 /// Per-device pen state carried between reports.

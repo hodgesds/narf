@@ -101,6 +101,14 @@ pub struct PtpProfile {
     /// Button 1 (primary touchpad button), Usage Page Button (0x09)
     /// usage 0x01.
     pub button1: Option<Field>,
+    /// Button 2 (external left button on Win8 PTP devices),
+    /// Usage Page Button (0x09) usage 0x02. Linux
+    /// `mt_touch_input_mapping` maps it to `BTN_LEFT` (the
+    /// `code--` adjustment for usages > 1), OR-ed with Button 1
+    /// under `MT_QUIRK_WIN8_PTP_BUTTONS`.
+    pub button2: Option<Field>,
+    /// Button 3, usage 0x03 — Linux maps it to `BTN_RIGHT`.
+    pub button3: Option<Field>,
     /// Configuration TLC report id (Feature) — present iff the
     /// descriptor exposes a Device Mode Feature item.
     pub config_report_id: Option<u8>,
@@ -142,6 +150,8 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     let mut contact_count = None;
     let mut scan_time = None;
     let mut button1 = None;
+    let mut button2 = None;
+    let mut button3 = None;
     for f in d
         .fields
         .iter()
@@ -183,6 +193,12 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         if let Some(field) = usage_field(f, button::PAGE, button::PRIMARY) {
             button1 = Some(field);
         }
+        if let Some(field) = usage_field(f, button::PAGE, button::SECONDARY) {
+            button2 = Some(field);
+        }
+        if let Some(field) = usage_field(f, button::PAGE, button::TERTIARY) {
+            button3 = Some(field);
+        }
     }
     if let Some(contact) = finish_contact(&mut current) {
         contacts.push(contact);
@@ -214,6 +230,8 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         contact_count,
         scan_time,
         button1,
+        button2,
+        button3,
         config_report_id,
         device_mode_feature,
         device_mode_report_bytes,
@@ -234,6 +252,10 @@ pub struct DecodedReport {
     pub scan_time: u32,
     /// State of the touchpad's primary mechanical button.
     pub button1: bool,
+    /// Button 2 (external left); absent field decodes false.
+    pub button2: bool,
+    /// Button 3 (right); absent field decodes false.
+    pub button3: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -316,12 +338,22 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
         Some(f) => first_value(f, body)? != 0,
         None => false,
     };
+    let button2 = match &p.button2 {
+        Some(f) => first_value(f, body)? != 0,
+        None => false,
+    };
+    let button3 = match &p.button3 {
+        Some(f) => first_value(f, body)? != 0,
+        None => false,
+    };
 
     Ok(DecodedReport {
         contacts,
         contact_count,
         scan_time,
         button1,
+        button2,
+        button3,
     })
 }
 

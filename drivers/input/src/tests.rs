@@ -4921,6 +4921,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 0,
             button1: false,
+            button2: false,
+            button3: false,
         }
     }
 
@@ -4929,7 +4931,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         // First touch: no last position → dx/dy=0, suppressed.
         push_ptp_pointer(&one_contact(100, 200, true), &mut lx, &mut ly, &mut lb);
@@ -4962,7 +4964,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         let mut r = one_contact(50, 50, true);
         // First sample primes the deltas; suppressed (no motion).
@@ -4997,7 +4999,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         push_ptp_pointer(&one_contact(10, 20, true), &mut lx, &mut ly, &mut lb);
         push_ptp_pointer(&one_contact(15, 25, true), &mut lx, &mut ly, &mut lb);
@@ -5077,6 +5079,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 0,
             button1: true,
+            button2: false,
+            button3: false,
         };
         let n = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         if n == 0 {
@@ -5110,6 +5114,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 0,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &up);
         let mut events = alloc::vec::Vec::new();
@@ -5177,6 +5183,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 0,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let mut issued = alloc::vec::Vec::new();
         for tip in [true, false, true] {
@@ -5251,6 +5259,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &p1) != 0 {
             ROUTER.unregister_device(id);
@@ -5266,6 +5276,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 0,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &p2) == 0 {
             ROUTER.unregister_device(id);
@@ -5347,6 +5359,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 100,
             button1: true,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         while reader.poll_event().is_some() {}
@@ -5357,6 +5371,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 0,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &sentinel) == 0 {
             ROUTER.unregister_device(id);
@@ -5437,6 +5453,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         while reader.poll_event().is_some() {}
@@ -5447,6 +5465,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &partial) == 0 {
             ROUTER.unregister_device(id);
@@ -5522,6 +5542,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 100,
             button1: true,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         while reader.poll_event().is_some() {}
@@ -5532,6 +5554,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 0,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &sentinel);
         let mut events = alloc::vec::Vec::new();
@@ -5613,6 +5637,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &hover);
         let mut events = alloc::vec::Vec::new();
@@ -5631,6 +5657,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &touch);
         let mut events = alloc::vec::Vec::new();
@@ -11820,6 +11848,56 @@ fn smoke_mt_button1_press_emits_pointer_left() -> TestResult {
 kernel_test_in!(
     "drivers/input/hid-multitouch",
     smoke_mt_button1_press_emits_pointer_left
+);
+
+fn smoke_mt_ptp_button2_external_left_button3_right() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_pointer, PointerButtons};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // External Button 2 alone is BTN_LEFT (Linux code-- mapping /
+    // WIN8_PTP_BUTTONS OR), Button 3 is BTN_RIGHT (issue #2804).
+    let mut f = __build_ptp_decoded_for_test(&[(1, false, 0, 0)], false);
+    f.button2 = true;
+    let _ = dev.pump_ptp(&f);
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent on button2 press"),
+    };
+    if p.buttons != PointerButtons::LEFT {
+        return TestResult::Fail("button2 must emit LEFT only");
+    }
+    let mut f = __build_ptp_decoded_for_test(&[(1, false, 0, 0)], false);
+    f.button2 = true;
+    f.button3 = true;
+    let _ = dev.pump_ptp(&f);
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent on button3 press"),
+    };
+    if p.buttons != PointerButtons::LEFT | PointerButtons::RIGHT {
+        return TestResult::Fail("button3 must add RIGHT beside LEFT");
+    }
+    // Release both: one empty-buttons transition, no stuck right.
+    let f = __build_ptp_decoded_for_test(&[(1, false, 0, 0)], false);
+    let _ = dev.pump_ptp(&f);
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent on button release"),
+    };
+    if p.buttons != PointerButtons::EMPTY {
+        return TestResult::Fail("release must clear LEFT and RIGHT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_ptp_button2_external_left_button3_right
 );
 
 fn smoke_mt_class_pump_emits_btn_touch_and_tool_keys() -> TestResult {
