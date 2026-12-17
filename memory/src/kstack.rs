@@ -625,7 +625,7 @@ fn smoke_kstack_domain_keyed() -> TestResult {
         ) {
             return TestResult::Fail("aarch64 domain stack not refused by name");
         }
-        return TestResult::Pass;
+        TestResult::Pass
     }
     #[cfg(target_arch = "x86_64")]
     {
