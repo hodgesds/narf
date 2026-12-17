@@ -1473,6 +1473,22 @@ pub fn dispatch_key_to_node(node: &DeviceNode, code: u16, pressed: bool) {
     node.dispatch(EvdevEvent::syn_report(now));
 }
 
+/// Convenience helper for switch drivers (lid/tablet/dock): dispatch an
+/// `EV_SW` state change to the given `DeviceNode`, followed by
+/// `EV_SYN SYN_REPORT` (Linux `input_report_switch` + `input_sync`).
+/// The node's switch state is what `EVIOCGSW` later reads back, so a
+/// consumer joining late sees the primed state, not just transitions.
+pub fn dispatch_sw_to_node(node: &DeviceNode, code: u16, on: bool) {
+    let now = narf_time::monotonic_ns();
+    node.dispatch(EvdevEvent {
+        time: now,
+        type_: EventType::Sw,
+        code,
+        value: if on { 1 } else { 0 },
+    });
+    node.dispatch(EvdevEvent::syn_report(now));
+}
+
 pub fn dispatch_abs_to_node(node: &DeviceNode, code: u16, value: i32) {
     let now = narf_time::monotonic_ns();
     node.dispatch(EvdevEvent {
