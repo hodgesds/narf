@@ -155,6 +155,16 @@ pub struct Slice1Image<'a> {
     pub ext_name_by_id: &'a dyn Fn(u32) -> Option<String>,
 }
 
+impl core::fmt::Debug for Slice1Image<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Slice1Image")
+            .field("inventory", self.inventory)
+            .field("pstree", &self.pstree)
+            .field("fdinfo", &self.fdinfo)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Decide the slice-1 restore plan, or refuse naming why not.
 ///
 /// Refusal order is deliberate: the named fd refusals (EXT/GPU/
