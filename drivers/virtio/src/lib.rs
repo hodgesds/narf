@@ -29,6 +29,7 @@ pub mod iommu_pci;
 pub mod mem_pci;
 pub mod net_pci;
 pub mod p9_pci;
+pub mod packed;
 pub mod pci;
 pub mod pmem_pci;
 pub mod queue;
