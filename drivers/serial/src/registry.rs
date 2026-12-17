@@ -90,6 +90,15 @@ pub fn register(info: UartInfo) {
     REGISTRY.lock().push(info);
 }
 
+/// Drop the entry at `base` published under `name`, if any (a
+/// loadable module's port on unload). Name+base both must match, so
+/// one publisher cannot withdraw another's entry at the same base.
+pub fn unregister(base: UartBase, name: &str) {
+    REGISTRY
+        .lock()
+        .retain(|u| !(u.base == base && u.name == name));
+}
+
 /// Return a snapshot of all registered UARTs.
 pub fn uarts() -> Vec<UartInfo> {
     let g = REGISTRY.lock();

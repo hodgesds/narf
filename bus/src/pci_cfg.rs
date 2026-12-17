@@ -254,7 +254,7 @@ pub(crate) fn is_bridge(device: &BusDevice) -> bool {
 pub(crate) fn pcie_addr(device: &BusDevice) -> Option<crate::PcieAddr> {
     match device.kind {
         BusKind::Pcie { addr, .. } => Some(addr),
-        BusKind::VirtioMmio { .. } => None,
+        _ => None,
     }
 }
 

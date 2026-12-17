@@ -2099,6 +2099,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-module-rt",
  "narf-net",
  "narf-scheduler",
  "narf-time",
@@ -2464,6 +2465,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-platform-bcm2835-aux-clk"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
+]
+
+[[package]]
+name = "narf-drivers-platform-bcm2835-i2s"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
+]
+
+[[package]]
+name = "narf-drivers-platform-bcm2835-pwm"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
+]
+
+[[package]]
 name = "narf-drivers-platform-samsung-hotkey"
 version = "7.0.0"
 dependencies = [
@@ -2580,6 +2608,15 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+]
+
+[[package]]
+name = "narf-drivers-serial-bcm2835-aux-uart"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+ "narf-module-rt",
 ]
 
 [[package]]
@@ -4013,10 +4050,12 @@ dependencies = [
  "narf-boot",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-drivers-hwmon",
  "narf-drivers-leds",
+ "narf-drivers-serial",
  "narf-drivers-sound",
  "narf-drivers-usb",
  "narf-efi",
@@ -4035,6 +4074,7 @@ dependencies = [
  "narf-memory",
  "narf-net",
  "narf-power",
+ "narf-pwm",
  "narf-scheduler",
  "narf-time",
  "narf-wireless",

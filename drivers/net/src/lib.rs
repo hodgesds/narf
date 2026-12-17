@@ -139,7 +139,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "bnxt",
     #[cfg(feature = "enic")]
     "enic",
-    #[cfg(feature = "genet")]
+    #[cfg(all(feature = "genet", not(feature = "genet-module-only")))]
     "genet",
     #[cfg(feature = "realtek")]
     "rtl8127-phy-firmware",
@@ -311,7 +311,7 @@ pub fn register_initcalls() {
         narf_drivers_net_enic::register();
         InitResult::Ok
     });
-    #[cfg(feature = "genet")]
+    #[cfg(all(feature = "genet", not(feature = "genet-module-only")))]
     narf_init::register(Stage::Subsys, "genet", || {
         narf_drivers_net_genet::register();
         InitResult::Ok

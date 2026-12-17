@@ -6201,20 +6201,17 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value with the LED trigger-attribute exports (#3898), the
-        // uvcvideo exports (#3909), and the ten exports added after them
-        // (narf_fs_register2, the narf_input_* and narf_snd_* sets,
-        // narf_usb4_native_control, narf_usb_netif_set_ipv4) and the
-        // narf_gpu_* register/scanout exports, then
-        // narf_pci_vmd_child_bus_*, narf_acpi_fixed_event_* and
-        // narf_fs_blk_geometry, then narf_led_register_multicolor in the
-        // table.
-        // The hash folds the whole `kernel_abi!` table, so any export
-        // add/remove/signature change moves it — update this in the same
-        // PR as the KABI change.
+        // Golden value recomputed for this tree: main's table
+        // (incl. the LED trigger-attribute, uvcvideo, fs/input/
+        // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
+        // fixed-event, fs-geometry and LED multicolor exports) plus
+        // this PR's DT/clock/PWM/serial leaf-framework exports. The
+        // hash folds the whole `kernel_abi!` table, so any export
+        // add/remove/signature change moves it — update this in
+        // the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x2829_b234
+            0x1022_e1c0
         );
     }
 
@@ -6596,6 +6593,8 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
         ("platform", "system76_kbd") => "drivers/platform/system76_kbd/Cargo.toml".to_string(),
         ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led/Cargo.toml".to_string(),
+        ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+        ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
         ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
@@ -6773,6 +6772,7 @@ mod config_module_tests {
                 manifest.display()
             );
             let expected = root.join(match (group, key) {
+                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
                 ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6782,7 +6782,8 @@ mod config_module_tests {
                 ("platform", "thinkpad_led") => {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()
                 }
-                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+                ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+                ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
                 ("bluetooth", "btintel_pcie") => {
                     "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()

@@ -36,6 +36,10 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 # ACPI smokes can use the scoped-namespace fixture
 # (`__test_namespace_scope`, same pattern as power/wireless).
 kernel-test = ["narf-aml/kernel-test"]
+# Config `"m"`/`"n"` suppression for the mini-UART leaf
+# (tracker #3944, Lane 8): skip the built-in DT registration so
+# the loadable leaf crate (or nothing) owns the node.
+bcm2835-aux-uart-module-only = []
 
 [lints]
 workspace = true
