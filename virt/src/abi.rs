@@ -244,14 +244,19 @@ pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
 
-/// Features this host actually implements at the model layer:
-/// kvmclock (both MSR generations) and steal-time production.
-/// PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH need the execution backend
-/// and an in-kernel LAPIC story, so they are masked out of any
-/// guest CPUID a VMM tries to install — advertising them would
-/// make a Linux guest take paths that fault.
-pub const KVM_FEATURES_IMPLEMENTED: u32 =
-    KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME;
+/// Features a guest may be told about: none yet. The model
+/// layer has kvmclock/steal-time page images and MSR storage,
+/// but no guest path honours them — PV MSR writes from the
+/// guest are not accepted by either vendor dispatch and the
+/// pvclock/steal pages are not produced into guest memory
+/// (tracker #3436 remainder). Advertising CLOCKSOURCE /
+/// CLOCKSOURCE2 / STEAL_TIME would make a Linux guest take
+/// paths that fault, so they stay masked out of any guest
+/// CPUID a VMM tries to install, exactly like
+/// PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH. Flip the bits here
+/// when the guest MSR path and page production land; this
+/// mask is the single place that decides.
+pub const KVM_FEATURES_IMPLEMENTED: u32 = 0;
 
 /// `struct kvm_interrupt` (4 bytes): vector to inject.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -598,8 +603,11 @@ mod tests {
             | KVM_FEATURE_PV_SEND_IPI
             | KVM_FEATURE_POLL_CONTROL;
         assert_eq!(KVM_FEATURES_IMPLEMENTED & !named, 0);
-        // The execution-backend features must stay masked out.
-        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_SEND_IPI, 0);
-        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_TLB_FLUSH, 0);
+        // No PV feature is guest-honoured yet: clocksource and
+        // steal-time have model-layer images but no guest MSR
+        // path or page production into guest memory, and the
+        // execution-backend features need an in-kernel LAPIC
+        // story. All stay masked until those land (#3436).
+        assert_eq!(KVM_FEATURES_IMPLEMENTED, 0);
     }
 }
