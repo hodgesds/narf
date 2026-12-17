@@ -5862,6 +5862,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-accel", "intel_npu", "Intel NPU"),
     ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
     ("narf-drivers-gpu-amdgpu", "amdgpu", "AMD GPU"),
+    // The AMD CCP over the PCI, DMA, crypto and DMA engine KABI.
+    ("narf-drivers-crypto-ccp", "ccp", "AMD CCP module"),
     ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-mlx5", "mlx5", "ConnectX-4 module"),
@@ -5955,6 +5957,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-igc", &["modules/e2e/igc"]),
     ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
     ("narf-drivers-gpu-amdgpu", &["modules/e2e/amdgpu"]),
+    ("narf-drivers-crypto-ccp", &["modules/e2e/ccp"]),
     ("narf-drivers-net-realtek", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx5", &["modules/e2e/wired"]),

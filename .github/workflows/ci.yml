@@ -323,12 +323,12 @@ jobs:
   # net/usb/audio/wwan/video/storage/bluetooth/platform/serial/fs
   # step below (issue #2860; #3944), plus the four GPU/display crates, the eight
   # LED trigger modules and two LED drivers, the three sound crates, and
-  # the x86_64-only Intel NPU module (`narf-accel`) in their own steps
-  # below.
+  # the x86_64-only Intel NPU module (`narf-accel`) and the AMD CCP
+  # crypto module in their own steps below.
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): seventy-seven `.ko` builds on x86_64
-  # (seventy-six on aarch64) is the most expensive unconditional work in
+  # docs-only diff (`docs_only`): seventy-eight `.ko` builds on x86_64
+  # (seventy-seven on aarch64) is the most expensive unconditional work in
   # the workflow, and a documentation change cannot break it. The job
   # builds `.ko` outputs only; it uploads no artifacts.
   build-module:
@@ -516,6 +516,20 @@ jobs:
             narf-drivers-audio-snd-dummy \
             narf-drivers-audio-hda \
             narf-drivers-audio-acp; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
+      # Crypto offload: the AMD CCP (`drivers/crypto/ccp`) as a module
+      # over the crypto (kabi_crypto v2), hwrng and DMA engine memcpy
+      # exports, with its no-alloc engine. Same invocation and `nm -u`
+      # gate as above.
+      - name: Build crypto crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-crypto-ccp; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
