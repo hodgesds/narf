@@ -696,6 +696,93 @@ fn smoke_sink_negotiated_rev_r2_ready_replies() -> TestResult {
 }
 kernel_test_in!("usbpd/tcpm", smoke_sink_negotiated_rev_r2_ready_replies);
 
+/// Sink Ready renegotiation: fresh Source_Capabilities under an
+/// explicit contract re-evaluates and re-requests (Linux tcpm
+/// SNK_READY + SRC_CAP), Alert is accepted without disturbing the
+/// contract, and a rejected renegotiation falls back to the old
+/// contract instead of hard-resetting it.
+fn smoke_sink_ready_renegotiation_and_alert() -> TestResult {
+    use crate::bootstrap_usbpd_authority;
+
+    let tcpc = Arc::new(FakeTcpc::new());
+    let port = Arc::new(SinkPort::new(tcpc.clone()));
+    let cap = bootstrap_usbpd_authority();
+    tcpc.set_cc(CcState::Rp3A0, CcState::Open);
+    for _ in 0..5 {
+        let _ = port.step(&cap).unwrap();
+    }
+    let caps = |ma: u32| {
+        [SourcePdo::Fixed {
+            voltage_mv: 5000,
+            max_current_ma: ma,
+            epr_mode_capable: false,
+        }]
+    };
+    tcpc.enqueue_rx(source_caps_frame(&caps(3000), 0));
+    for _ in 0..3 {
+        let _ = port.step(&cap).unwrap();
+    }
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::Accept, 1));
+    let _ = port.step(&cap).unwrap();
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::PsRdy, 2));
+    let _ = port.step(&cap).unwrap();
+    if port.state() != SinkState::Ready || port.contract().map(|c| c.op_current_ma) != Some(3000) {
+        return TestResult::Fail("did not reach Ready at 5V/3A");
+    }
+    // Alert in Ready: accepted, contract untouched.
+    let alert_h = Header::data(
+        DataMsg::Alert,
+        DataRole::Dfp,
+        PowerRole::Source,
+        SpecRev::R3_0,
+        3,
+        1,
+    );
+    tcpc.enqueue_rx(encode_message(alert_h, &[0]));
+    if port.step(&cap).unwrap() != StepOutcome::Idle(SinkState::Ready)
+        || port.contract().map(|c| c.op_current_ma) != Some(3000)
+    {
+        return TestResult::Fail("Alert in Ready disturbed the contract");
+    }
+    // Source caps change to 5V/1.5A: renegotiate to the new contract.
+    tcpc.enqueue_rx(source_caps_frame(&caps(1500), 4));
+    if port.step(&cap).unwrap() != StepOutcome::Advanced(SinkState::EvaluateCaps) {
+        return TestResult::Fail("fresh caps in Ready did not start renegotiation");
+    }
+    let _ = port.step(&cap).unwrap(); // EvaluateCaps -> SelectCapability
+    let _ = port.step(&cap).unwrap(); // Request sent
+    let sent = tcpc.sent_frames();
+    let Some((_, objs)) = sent.last().and_then(|f| decode_message(f)) else {
+        return TestResult::Fail("no renegotiation Request");
+    };
+    if FixedRdo::decode(objs[0]).op_current_ma != 1500 {
+        return TestResult::Fail("renegotiation Request did not pick the new caps");
+    }
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::Accept, 5));
+    let _ = port.step(&cap).unwrap();
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::PsRdy, 6));
+    match port.step(&cap).unwrap() {
+        StepOutcome::Ready { contract } if contract.op_current_ma == 1500 => {}
+        _ => return TestResult::Fail("renegotiation did not land the new contract"),
+    }
+    // Another caps change, but the Request is rejected: the 1.5A
+    // contract stays in force, no HardReset.
+    tcpc.enqueue_rx(source_caps_frame(&caps(3000), 7));
+    let _ = port.step(&cap).unwrap();
+    let _ = port.step(&cap).unwrap();
+    let _ = port.step(&cap).unwrap();
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::Reject, 8));
+    match port.step(&cap) {
+        Ok(StepOutcome::Ready { contract }) if contract.op_current_ma == 1500 => {}
+        _ => return TestResult::Fail("rejected renegotiation did not fall back"),
+    }
+    if port.state() != SinkState::Ready {
+        return TestResult::Fail("rejected renegotiation left Ready");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/tcpm", smoke_sink_ready_renegotiation_and_alert);
+
 /// #1193: after `reset()`, a sink that held a contract must report
 /// no contract and must run a *fresh* negotiation on re-attach —
 /// the new partner's capabilities, not the stale ones, decide the
