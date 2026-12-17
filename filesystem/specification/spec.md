@@ -2062,7 +2062,23 @@ count an attachment on the dentry; an unmount (lazy or not), a move off
 it and dropping a namespace uncount it. `Dentry::d_mountpoint()` is the
 count's nonzero test (`DCACHE_MOUNTED`), over every namespace;
 `mount_at_dentry` answers `None` without taking the table lock when it
-is clear.
+is clear. Each routing snapshot a table publishes (under its writer lock, at every
+mutation) carries Linux's `mount_hashtable` — `(parent mount id,
+mountpoint dentry)` to the topmost mount there — plus the case-folded
+leaf name of every mount path, the components above each leaf, and an
+id index. The walk's mount consults read these lock-free first:
+`mount_to_follow_down` proceeds only when `d_mountpoint()` holds and
+the hash has the `(covering, dentry)` key, or when a mount in the
+covering subtree is filed under the leaf the dentry renders to (the
+by-path match below); `mount_at_child` only when such a mount carries
+the child's leaf name; `has_mount_below_child` only when the child's
+name sits above some mount's leaf; and the walk looks for a cached
+mountpoint placeholder only when `may_mount_at_or_below_child` says
+either consult could answer. A component nothing is mounted on
+therefore costs no writer lock, table scan, path render or
+allocation. A gate that passes runs the consult as before, with the
+direct hit and `mount_by_id` found through the snapshot's hash and id
+index under the writer lock.
 
 The pinned walk (`resolve_pinned_async`, Refs #3177) is the dentry
 resolver userspace's `resolve_from_pin` drives: it walks components
@@ -2093,8 +2109,10 @@ Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders
 from the longest resolved prefix. `PinnedMountLookup` is the trait
 `MountNamespace` and `VfsRegistry` both implement for the walk's
-lookups. Dentry identity is not the only crossing: before honouring a
-negative dentry and before publishing one, and whenever a resolved
+lookups (`mount_to_follow_down`, `mount_by_id`, `mount_at_child`,
+`has_mount_below_child`, `may_mount_at_or_below_child`,
+`covering_mount_of`). Dentry identity is not the only crossing: before
+honouring a negative dentry and before publishing one, and whenever a resolved
 component did not cross by identity (an alias or evicted mountpoint,
 a placeholder, a moved mount), the walk consults the mount table by
 child path (`mount_at_child`), with attachment-order visibility — a

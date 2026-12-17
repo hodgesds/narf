@@ -161,6 +161,24 @@ impl Dentry {
         self.name.load(guard).as_ref().map(String::as_str)
     }
 
+    /// Run `f` on this dentry's current name without copying it: the
+    /// sequence-validated read [`Self::name`] makes, re-run when a
+    /// same-directory rename lands while `f` looks at the name. `None`
+    /// when the dentry was dropped from the dcache (or its sequence moved
+    /// while it was sampled), the cases in which [`Self::d_path`] renders
+    /// nothing either.
+    pub(crate) fn with_name<R>(&self, mut f: impl FnMut(&str) -> R) -> Option<R> {
+        loop {
+            let sequence = self.live_sequence()?;
+            let guard = narf_rcu::pin();
+            let result = f(self.name_under(&guard)?);
+            drop(guard);
+            if self.live_sequence_valid(sequence) {
+                return Some(result);
+            }
+        }
+    }
+
     /// Whether any mount, in any namespace, is attached at this dentry —
     /// Linux `d_mountpoint()` (`DCACHE_MOUNTED`). A walk tests this
     /// before it asks a mount table for the mount keyed on
