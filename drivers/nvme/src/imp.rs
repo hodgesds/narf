@@ -1333,22 +1333,39 @@ impl Controller {
     /// leaves the reset + replay to the block entry points
     /// ([`run_with_replay`]).
     fn submit_io_sync(&mut self, sqe: Sqe, res: CmdResources) -> Result<u32, NvmeError> {
+        let opcode = (sqe.cdw0 & 0xFF) as u8;
+        match self.submit_io_sync_status(sqe, res)? {
+            PassthruResult { status: 0, result } => Ok(result),
+            PassthruResult { status, .. } => Err(NvmeError::CommandFailed {
+                cmd: opcode,
+                status,
+            }),
+        }
+    }
+
+    /// [`Self::submit_io_sync`] returning the raw completion status
+    /// instead of mapping a nonzero status to an error — the I/O
+    /// passthrough path, where Linux returns the status word to
+    /// userspace (`nvme_submit_user_cmd`).
+    fn submit_io_sync_status(
+        &mut self,
+        sqe: Sqe,
+        res: CmdResources,
+    ) -> Result<PassthruResult, NvmeError> {
         if self.dead {
             return Err(NvmeError::ControllerDead);
         }
         let q = self.pick_queue().ok_or(NvmeError::NoIoQueue)?;
-        let opcode = (sqe.cdw0 & 0xFF) as u8;
         let tag = alloc_tag_sync(&q).ok_or(NvmeError::CompletionTimeout)?;
         let id = q.post(tag, sqe, res)?;
         match Cmd::new(Arc::clone(&q), id).wait_sync() {
             CmdOutcome::Completed {
-                status: 0,
+                status,
                 cmd_specific,
                 ..
-            } => Ok(cmd_specific),
-            CmdOutcome::Completed { status, .. } => Err(NvmeError::CommandFailed {
-                cmd: opcode,
+            } => Ok(PassthruResult {
                 status,
+                result: cmd_specific,
             }),
             CmdOutcome::Reset => Err(NvmeError::ControllerDead),
             CmdOutcome::TimedOut => {
@@ -1357,6 +1374,111 @@ impl Controller {
                 Err(NvmeError::CompletionTimeout)
             }
         }
+    }
+
+    /// Execute an arbitrary I/O command on an I/O queue on behalf of
+    /// userspace (`NVME_IOCTL_IO_CMD` / `NVME_IOCTL_IO64_CMD` /
+    /// `NVME_IOCTL_SUBMIT_IO`, Linux `nvme_submit_user_cmd` with an
+    /// I/O queue). Same staging and status contract as
+    /// [`Self::admin_passthrough`]; the opcode is interpreted in the
+    /// I/O command set, never the admin one. The caller (chardev)
+    /// forces `cmd.nsid` to the opened namespace and applies the
+    /// destructive-opcode gate before this runs.
+    pub fn io_passthrough(
+        &mut self,
+        cmd: &admin::AdminSqe,
+        data: &mut [u8],
+    ) -> Result<PassthruResult, NvmeError> {
+        if self.dead {
+            return Err(NvmeError::ControllerDead);
+        }
+        if self.io_queues.is_empty() {
+            return Err(NvmeError::NoIoQueue);
+        }
+        let dir = cmd.opcode & 0x3;
+        let to_host = dir == 0b10 || dir == 0b11;
+        let to_dev = dir == 0b01 || dir == 0b11;
+        let mut sqe = Sqe::zero();
+        sqe.cdw0 = cmd.opcode as u32;
+        sqe.nsid = cmd.nsid;
+        sqe.cdw10 = cmd.cdw10;
+        sqe.cdw11 = cmd.cdw11;
+        sqe.cdw12 = cmd.cdw12;
+        sqe.cdw13 = cmd.cdw13;
+        sqe.cdw14 = cmd.cdw14;
+        sqe.cdw15 = cmd.cdw15;
+        let mut res = CmdResources::default();
+        if !data.is_empty() {
+            let page = PAGE_SIZE as usize;
+            let n_pages = data.len().div_ceil(page);
+            const MAX_PASSTHRU_PAGES: usize = 512; // 2 MiB ceiling.
+            if n_pages > MAX_PASSTHRU_PAGES {
+                return Err(NvmeError::TooManyPages);
+            }
+            for _ in 0..n_pages {
+                res.holds.push(Arc::new(
+                    alloc_coherent(page, DomainId::DRIVER_0)
+                        .map_err(|_| NvmeError::OutOfDmaMemory)?,
+                ));
+            }
+            if to_dev {
+                let mut off = 0usize;
+                for buf in &res.holds {
+                    let take = core::cmp::min(page, data.len() - off);
+                    // SAFETY: staging page owned by `res`, not yet
+                    // posted; no device access until submit below.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data[off..off + take].as_ptr(),
+                            buf.as_mut_ptr(),
+                            take,
+                        );
+                    }
+                    off += take;
+                    if off == data.len() {
+                        break;
+                    }
+                }
+            }
+            sqe.prp1 = res.holds[0].dma_addr().raw();
+            match n_pages {
+                1 => {}
+                2 => sqe.prp2 = res.holds[1].dma_addr().raw(),
+                _ => {
+                    let list = alloc_coherent(page, DomainId::DRIVER_0)
+                        .map_err(|_| NvmeError::OutOfDmaMemory)?;
+                    // SAFETY: as admin passthrough's PRP list.
+                    unsafe {
+                        let entries = list.as_mut_ptr() as *mut u64;
+                        for (i, buf) in res.holds[1..].iter().enumerate() {
+                            core::ptr::write_volatile(entries.add(i), buf.dma_addr().raw());
+                        }
+                    }
+                    sqe.prp2 = list.dma_addr().raw();
+                    res.prp_list = Some(list);
+                }
+            }
+        }
+        // Keep a second handle on the staging pages so a
+        // controller-to-host reply can be copied out after the
+        // queue releases its hold at terminal completion. On
+        // timeout the queue keeps `res` (device may still DMA);
+        // these Arcs then only pin, never read.
+        let holds = res.holds.clone();
+        let result = self.submit_io_sync_status(sqe, res)?;
+        if to_host && result.status == 0 && !data.is_empty() {
+            let page = PAGE_SIZE as usize;
+            let mut off = 0usize;
+            for buf in &holds {
+                let take = core::cmp::min(page, data.len() - off);
+                data[off..off + take].copy_from_slice(&buf.as_slice()[..take]);
+                off += take;
+                if off == data.len() {
+                    break;
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// The controller stopped answering: refuse further I/O until the
@@ -6080,6 +6202,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
                     state: sysfs_state,
                     ps_max_latency_us: sysfs_ps_max_latency_us,
                     set_ps_max_latency_us: sysfs_set_ps_max_latency_us,
+                    reset_controller: sysfs_reset_controller,
+                    rescan_controller: sysfs_rescan_controller,
                 },
             );
         }
@@ -6108,6 +6232,18 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // `/dev/nvme<C>`: admin passthrough (smartctl / nvme-cli) for this
     // controller. devfs gates it on every one of its namespaces being
     // writable under `narf.disks`.
+    // Namespace ioctl handlers (`NVME_IOCTL_ID` / IO_CMD / SUBMIT_IO
+    // on the `/dev/nvme<C>n<N>` block fd, Linux `nvme_ns_ioctl`):
+    // devfs routes them by block name and applies the same writable
+    // gate as the controller node.
+    for (index, ns) in namespaces.iter().enumerate() {
+        if let Some(name) = names.get(index) {
+            narf_filesystem::devfs::register_nvme_namespace(
+                name,
+                alloc::sync::Arc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
+            );
+        }
+    }
     narf_filesystem::devfs::register_nvme_controller(
         instance,
         alloc::sync::Arc::new(chardev::NvmeCharDev::new(instance)),
@@ -6156,6 +6292,7 @@ fn withdraw_controller_publications(instance: u32) {
         }
     }
     narf_filesystem::devfs::unregister_nvme_controller(instance);
+    narf_filesystem::devfs::unregister_nvme_namespaces(instance);
     narf_filesystem::sysfs::block_host::unpublish_nvme_controller(instance);
 }
 
@@ -6196,6 +6333,19 @@ fn sysfs_set_ps_max_latency_us(instance: u32, value: u64) -> bool {
         return false;
     }
     ctrl.configure_apst(value).is_ok()
+}
+
+/// `reset_controller` sysfs store (Linux `nvme_dev_attrs`,
+/// write-only): same synchronous identity-gated reset as
+/// `NVME_IOCTL_RESET`.
+fn sysfs_reset_controller(instance: u32) -> bool {
+    reset_controller_at(instance).is_ok()
+}
+
+/// `rescan_controller` sysfs store (write-only): same synchronous
+/// rescan as `NVME_IOCTL_RESCAN`.
+fn sysfs_rescan_controller(instance: u32) -> bool {
+    rescan_controller_at(instance).is_ok()
 }
 
 /// Recover installed controller `instance` after it was marked
@@ -6894,6 +7044,23 @@ pub fn admin_passthrough_at(
 ) -> Option<Result<PassthruResult, NvmeError>> {
     let mut g = controller_at(instance)?;
     Some(g.admin_passthrough(cmd, data))
+}
+
+/// I/O-queue counterpart of [`admin_passthrough_at`]
+/// (`NVME_IOCTL_IO_CMD` on a namespace handle).
+pub fn io_passthrough_at(
+    instance: u32,
+    cmd: &admin::AdminSqe,
+    data: &mut [u8],
+) -> Option<Result<PassthruResult, NvmeError>> {
+    let mut g = controller_at(instance)?;
+    Some(g.io_passthrough(cmd, data))
+}
+
+/// Logical block size of namespace `nsid` on controller `instance`
+/// (`NVME_IOCTL_SUBMIT_IO` transfer sizing), if registered.
+pub fn namespace_lba_bytes(instance: u32, nsid: u32) -> Option<u32> {
+    with_controller_at(instance, |c| c.ns_geom(nsid).map(|n| n.lba_bytes)).flatten()
 }
 
 // ── Typed parameter surface ───────────────────────────────────────────

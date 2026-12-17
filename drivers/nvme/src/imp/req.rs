@@ -251,6 +251,7 @@ pub(crate) fn build_rw_sqe(
         prp_list: None,
         hold,
         pages: None,
+        holds: alloc::vec::Vec::new(),
     };
     let pair = if prp::prp_list_pages_needed(dma, bytes) == 0 {
         prp::setup_prps(dma, bytes, &mut [], &[])
@@ -328,6 +329,7 @@ pub(crate) fn build_rw_sqe_segments(
         prp_list: None,
         hold: None,
         pages,
+        holds: alloc::vec::Vec::new(),
     };
     let (prp1, prp2) = match prps.len() {
         1 => (prps[0], 0),

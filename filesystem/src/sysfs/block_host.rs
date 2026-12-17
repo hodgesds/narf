@@ -64,6 +64,11 @@ pub struct NvmeController {
     /// (Linux `ps_max_latency_us` store); `false` refuses the
     /// write.
     pub set_ps_max_latency_us: fn(u32, u64) -> bool,
+    /// Reset the controller (Linux write-only `reset_controller`);
+    /// `false` refuses the write.
+    pub reset_controller: fn(u32) -> bool,
+    /// Rescan namespaces (Linux write-only `rescan_controller`).
+    pub rescan_controller: fn(u32) -> bool,
 }
 
 /// A virtio device on a virtio-pci function: Linux `struct virtio_device`.
@@ -425,6 +430,23 @@ fn materialize_nvme(c: &NvmeController) {
             }
         },
     );
+    // `reset_controller` / `rescan_controller` (Linux
+    // `nvme_dev_attrs`, DEVICE_ATTR_WO 0200): any write triggers
+    // the synchronous reset/rescan; read is refused.
+    for (attr, store) in [
+        ("reset_controller", c.reset_controller),
+        ("rescan_controller", c.rescan_controller),
+    ] {
+        let instance = c.instance;
+        kobject_add_writable_attr(&node, attr, alloc::string::String::new, move |_buf| {
+            if store(instance) {
+                Ok(())
+            } else {
+                Err(crate::FsError::Io(narf_block::BlockError::IOError))
+            }
+        });
+        node.modes.lock().insert(attr, 0o200);
+    }
     let root = get_root();
     let chr = get_or_create_child(&get_or_create_child(&root, "dev"), "char");
     chr.add_symlink(
@@ -631,6 +653,8 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         state: |_| "live",
         ps_max_latency_us: |_| 25_000,
         set_ps_max_latency_us: |_, v| v == 0,
+        reset_controller: |_| true,
+        rescan_controller: |_| true,
     });
     register_block_device_with_identity(
         "smoke-nvme247n1",
