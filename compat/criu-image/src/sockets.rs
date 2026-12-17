@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! CRIU sockets — `inetsk.img` / `unixsk.img` decode and the
+//! socket restore plan (#4262, remainder of #4054/#4157).
+//!
+//! Policy, decided before any tree is built (all-or-nothing):
+//!
+//! - **Connected TCP refuses by name (v1 stands).** Recreating a
+//!   live TCP connection needs a TCP-repair seam (sequence numbers,
+//!   windows, queues — `tcp-stream.img`) that NARF does not have;
+//!   silently restoring a fresh socket would corrupt the peer's
+//!   view. Any TCP state other than LISTEN/CLOSE refuses, whatever
+//!   the recorded ports say.
+//! - **Listening TCP, bound/unconnected UDP, and bound/listening
+//!   unix sockets are plannable**: bind address, port, backlog,
+//!   shutdown mask, and (for unix) pathname/abstract name are all
+//!   in the image and recreation is bind+listen with no peer state.
+//! - **Connected unix and connected UDP refuse by name** until
+//!   peer-pair reconstruction and `sk-queues` (queued datagrams /
+//!   stream bytes, not in the pinned subset) land — restoring the
+//!   socket without its queue would silently drop data.
+//! - A unix peer outside the image, a pathname socket deleted
+//!   after bind, duplicate ids/inos, an fd whose socket entry is
+//!   missing, and an ephemeral (port 0) listener whose assigned
+//!   port cannot be recreated all refuse by name.
+//!
+//! This also tightens the slice-0 classifier contract: an INETSK
+//! fd with no resolved inet head is *not* restorable (see
+//! [`crate::classify_fd`]) — a missing head is a corrupt or
+//! incomplete image set, not a socket to approximate.
+//!
+//! This module still restores nothing: it decodes and plans.
+//!
+//! Format grounding: upstream CRIU `images/sk-inet.proto`
+//! (`inet_sk_entry { id = 1, ino = 2, family = 3, type = 4,
+//! proto = 5, state = 6, src_port = 7, dst_port = 8, flags = 9,
+//! backlog = 10, src_addr = 11, dst_addr = 12, fown = 13,
+//! opts = 14, v6only = 15, ip_opts = 16, ifname = 17, ns_id = 18,
+//! shutdown = 19, tcp_opts = 20, uid = 21 }`),
+//! `images/sk-unix.proto` (`unix_sk_entry { id = 1, ino = 2,
+//! type = 3, state = 4, flags = 5, uflags = 6, backlog = 7,
+//! peer = 8, fown = 9, opts = 10, name = 11, shutdown = 12,
+//! file_perms = 13, name_dir = 14, deleted = 15, ns_id = 16,
+//! mnt_id = 17 }`, unix state uses the TCP state values
+//! LISTEN/ESTABLISHED/CLOSE per `criu/sk-unix.c`), and
+//! `sk_shutdown { NONE = 0, READ = 1, WRITE = 2, BOTH = 3 }`
+//! from `images/sk-opts.proto`, checkpoint-restore/criu @
+//! b4ebcc721708 (the slice-0 pin). Nothing is guessed; unknown
+//! fields refuse (refuse-unknown).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::{
+    as_bool, as_str, as_u32, expect_kind, FdType, FdinfoEntry, ImageKind, Refusal, Result, Value,
+    Wire, IPPROTO_TCP, TCP_CLOSE, TCP_ESTABLISHED, TCP_LISTEN,
+};
+
+/// `IPPROTO_UDP` (Linux).
+pub const IPPROTO_UDP: u32 = 17;
+pub const AF_INET: u32 = 2;
+pub const AF_INET6: u32 = 10;
+pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
+pub const SOCK_SEQPACKET: u32 = 5;
+/// `SOCK_NONBLOCK` / `SOCK_CLOEXEC` bits that may ride in `type`.
+const SOCK_TYPE_FLAGS: u32 = 0x800 | 0x8_0000;
+/// Cap for untrusted socket input (see crate-level caps).
+pub const MAX_SOCKETS: usize = 65_536;
+
+fn unsupported(what: String) -> Refusal {
+    Refusal::UnsupportedImage { what }
+}
+
+fn invalid(what: String) -> Refusal {
+    Refusal::InvalidImage { what }
+}
+
+fn submessage(message: &'static str, field: u32, value: Value<'_>) -> Result<()> {
+    match value {
+        Value::Bytes(_) => Ok(()),
+        _ => Err(Refusal::UnknownField { message, field }),
+    }
+}
+
+/// Repeated uint32 (packed or unpacked) — address words.
+fn repeated_u32(
+    message: &'static str,
+    field: u32,
+    value: Value<'_>,
+    out: &mut Vec<u32>,
+) -> Result<()> {
+    match value {
+        Value::Varint(v) => out.push(u32::try_from(v).map_err(|_| Refusal::BadWire {
+            reason: "repeated uint32 element overflows",
+        })?),
+        Value::Bytes(packed) => {
+            let mut inner = Wire::new(packed);
+            while inner.at < packed.len() {
+                let v = inner.varint()?;
+                out.push(u32::try_from(v).map_err(|_| Refusal::BadWire {
+                    reason: "repeated uint32 element overflows",
+                })?);
+            }
+        }
+        _ => return Err(Refusal::UnknownField { message, field }),
+    }
+    Ok(())
+}
+
+/// One decoded `inet_sk_entry`, with the bind/peer addressing the
+/// slice-0 head decode dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InetSkEntry {
+    pub id: u32,
+    pub ino: u32,
+    pub family: u32,
+    pub sock_type: u32,
+    pub proto: u32,
+    pub state: u32,
+    pub src_port: u32,
+    pub dst_port: u32,
+    pub flags: u32,
+    pub backlog: u32,
+    /// Address words as recorded (1 for IPv4, 4 for IPv6, empty
+    /// for wildcard); byte order is the executor seam's concern.
+    pub src_addr: Vec<u32>,
+    pub dst_addr: Vec<u32>,
+    pub v6only: Option<bool>,
+    pub ifname: Option<String>,
+    pub ns_id: Option<u32>,
+    /// `sk_shutdown` mask (0 none, 1 read, 2 write, 3 both).
+    pub shutdown: u32,
+    pub uid: Option<u32>,
+}
+
+/// Decode `inetsk.img`.
+pub fn parse_inet_sk(bytes: &[u8]) -> Result<Vec<InetSkEntry>> {
+    let image = expect_kind(bytes, ImageKind::InetSk)?;
+    if image.entries.len() > MAX_SOCKETS {
+        return Err(Refusal::TooManyEntries);
+    }
+    let mut out = Vec::with_capacity(image.entries.len());
+    for entry in image.entries {
+        let mut wire = Wire::new(entry);
+        let mut e = InetSkEntry {
+            id: 0,
+            ino: 0,
+            family: 0,
+            sock_type: 0,
+            proto: 0,
+            state: 0,
+            src_port: 0,
+            dst_port: 0,
+            flags: 0,
+            backlog: 0,
+            src_addr: Vec::new(),
+            dst_addr: Vec::new(),
+            v6only: None,
+            ifname: None,
+            ns_id: None,
+            shutdown: 0,
+            uid: None,
+        };
+        let mut seen = [false; 22];
+        while let Some((field, value)) = wire.next()? {
+            if (1..=21).contains(&field) {
+                seen[field as usize] = true;
+            }
+            match field {
+                1 => e.id = as_u32("inet_sk_entry", field, value)?,
+                2 => e.ino = as_u32("inet_sk_entry", field, value)?,
+                3 => e.family = as_u32("inet_sk_entry", field, value)?,
+                4 => e.sock_type = as_u32("inet_sk_entry", field, value)?,
+                5 => e.proto = as_u32("inet_sk_entry", field, value)?,
+                6 => e.state = as_u32("inet_sk_entry", field, value)?,
+                7 => e.src_port = as_u32("inet_sk_entry", field, value)?,
+                8 => e.dst_port = as_u32("inet_sk_entry", field, value)?,
+                9 => e.flags = as_u32("inet_sk_entry", field, value)?,
+                10 => e.backlog = as_u32("inet_sk_entry", field, value)?,
+                11 => repeated_u32("inet_sk_entry", field, value, &mut e.src_addr)?,
+                12 => repeated_u32("inet_sk_entry", field, value, &mut e.dst_addr)?,
+                // 13 fown, 14 opts, 16 ip_opts, 20 tcp_opts:
+                // submessages, wire-validated. Socket options
+                // restore is an executor remainder (#4262); a
+                // tcp_opts on a listener is carried by refusal
+                // policy below only insofar as connected TCP
+                // already refuses.
+                13 | 14 | 16 | 20 => submessage("inet_sk_entry", field, value)?,
+                15 => e.v6only = Some(as_bool("inet_sk_entry", field, value)?),
+                17 => e.ifname = Some(String::from(as_str("inet_sk_entry", field, value)?)),
+                18 => e.ns_id = Some(as_u32("inet_sk_entry", field, value)?),
+                19 => e.shutdown = as_u32("inet_sk_entry", field, value)?,
+                21 => e.uid = Some(as_u32("inet_sk_entry", field, value)?),
+                _ => {
+                    return Err(Refusal::UnknownField {
+                        message: "inet_sk_entry",
+                        field,
+                    })
+                }
+            }
+        }
+        for field in 1..=10u32 {
+            if !seen[field as usize] {
+                return Err(Refusal::MissingField {
+                    message: "inet_sk_entry",
+                    field,
+                });
+            }
+        }
+        if out
+            .iter()
+            .any(|s: &InetSkEntry| s.id == e.id || s.ino == e.ino)
+        {
+            return Err(invalid(alloc::format!(
+                "inetsk image carries socket id {} / ino {} twice",
+                e.id,
+                e.ino
+            )));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// One decoded `unix_sk_entry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixSkEntry {
+    pub id: u32,
+    pub ino: u32,
+    pub sock_type: u32,
+    /// TCP-state values: LISTEN / ESTABLISHED / CLOSE.
+    pub state: u32,
+    pub flags: u32,
+    pub uflags: u32,
+    pub backlog: u32,
+    /// Peer socket ino, 0 if none.
+    pub peer: u32,
+    /// Raw name bytes: empty = unnamed, leading NUL = abstract,
+    /// otherwise a filesystem pathname.
+    pub name: Vec<u8>,
+    pub shutdown: u32,
+    pub name_dir: Option<String>,
+    /// Pathname unlinked after bind.
+    pub deleted: bool,
+    pub ns_id: Option<u32>,
+}
+
+/// Decode `unixsk.img`.
+pub fn parse_unix_sk(bytes: &[u8]) -> Result<Vec<UnixSkEntry>> {
+    let image = expect_kind(bytes, ImageKind::UnixSk)?;
+    if image.entries.len() > MAX_SOCKETS {
+        return Err(Refusal::TooManyEntries);
+    }
+    let mut out = Vec::with_capacity(image.entries.len());
+    for entry in image.entries {
+        let mut wire = Wire::new(entry);
+        let mut e = UnixSkEntry {
+            id: 0,
+            ino: 0,
+            sock_type: 0,
+            state: 0,
+            flags: 0,
+            uflags: 0,
+            backlog: 0,
+            peer: 0,
+            name: Vec::new(),
+            shutdown: 0,
+            name_dir: None,
+            deleted: false,
+            ns_id: None,
+        };
+        let mut seen = [false; 18];
+        while let Some((field, value)) = wire.next()? {
+            if (1..=17).contains(&field) {
+                seen[field as usize] = true;
+            }
+            match field {
+                1 => e.id = as_u32("unix_sk_entry", field, value)?,
+                2 => e.ino = as_u32("unix_sk_entry", field, value)?,
+                3 => e.sock_type = as_u32("unix_sk_entry", field, value)?,
+                4 => e.state = as_u32("unix_sk_entry", field, value)?,
+                5 => e.flags = as_u32("unix_sk_entry", field, value)?,
+                6 => e.uflags = as_u32("unix_sk_entry", field, value)?,
+                7 => e.backlog = as_u32("unix_sk_entry", field, value)?,
+                8 => e.peer = as_u32("unix_sk_entry", field, value)?,
+                // 9 fown, 10 opts, 13 file_perms: submessages,
+                // wire-validated; perms/opts restore is an
+                // executor remainder (#4262).
+                9 | 10 | 13 => submessage("unix_sk_entry", field, value)?,
+                11 => match value {
+                    Value::Bytes(b) => e.name = b.to_vec(),
+                    _ => {
+                        return Err(Refusal::UnknownField {
+                            message: "unix_sk_entry",
+                            field,
+                        })
+                    }
+                },
+                12 => e.shutdown = as_u32("unix_sk_entry", field, value)?,
+                14 => e.name_dir = Some(String::from(as_str("unix_sk_entry", field, value)?)),
+                15 => e.deleted = as_bool("unix_sk_entry", field, value)?,
+                16 => e.ns_id = Some(as_u32("unix_sk_entry", field, value)?),
+                17 => {
+                    as_u32("unix_sk_entry", field, value)?;
+                }
+                _ => {
+                    return Err(Refusal::UnknownField {
+                        message: "unix_sk_entry",
+                        field,
+                    })
+                }
+            }
+        }
+        for field in 1..=11u32 {
+            if !seen[field as usize] {
+                return Err(Refusal::MissingField {
+                    message: "unix_sk_entry",
+                    field,
+                });
+            }
+        }
+        if out
+            .iter()
+            .any(|s: &UnixSkEntry| s.id == e.id || s.ino == e.ino)
+        {
+            return Err(invalid(alloc::format!(
+                "unixsk image carries socket id {} / ino {} twice",
+                e.id,
+                e.ino
+            )));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// What the executor will recreate for one socket fd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedSocketKind {
+    TcpListener {
+        family: u32,
+        addr: Vec<u32>,
+        port: u32,
+        backlog: u32,
+        shutdown: u32,
+    },
+    /// Created but never bound/connected.
+    TcpUnconnected {
+        family: u32,
+        shutdown: u32,
+    },
+    UdpBound {
+        family: u32,
+        addr: Vec<u32>,
+        port: u32,
+        shutdown: u32,
+    },
+    UdpUnbound {
+        family: u32,
+        shutdown: u32,
+    },
+    UnixListener {
+        sock_type: u32,
+        name: Vec<u8>,
+        backlog: u32,
+        shutdown: u32,
+    },
+    /// Bound (named) but not listening/connected, or unnamed and
+    /// unconnected.
+    UnixBound {
+        sock_type: u32,
+        name: Vec<u8>,
+        shutdown: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSocket {
+    pub fd: u32,
+    pub id: u32,
+    pub kind: PlannedSocketKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketPlan {
+    pub sockets: Vec<PlannedSocket>,
+}
+
+fn check_shutdown(fd: u32, shutdown: u32) -> Result<()> {
+    if shutdown > 3 {
+        return Err(invalid(alloc::format!(
+            "fd {fd}: sk_shutdown value {shutdown} outside NONE/READ/WRITE/BOTH"
+        )));
+    }
+    Ok(())
+}
+
+fn base_type(fd: u32, sock_type: u32) -> Result<u32> {
+    let base = sock_type & !SOCK_TYPE_FLAGS;
+    if sock_type & !(SOCK_TYPE_FLAGS | 0xf) != 0 || base == 0 {
+        return Err(invalid(alloc::format!(
+            "fd {fd}: socket type {sock_type:#x} outside the known set"
+        )));
+    }
+    Ok(base)
+}
+
+fn check_addr(fd: u32, family: u32, addr: &[u32], which: &str) -> Result<()> {
+    let want = match family {
+        AF_INET => 1,
+        AF_INET6 => 4,
+        other => {
+            return Err(unsupported(alloc::format!(
+                "fd {fd}: inet socket family {other}; only AF_INET/AF_INET6 \
+                 are in this slice"
+            )))
+        }
+    };
+    if !addr.is_empty() && addr.len() != want {
+        return Err(invalid(alloc::format!(
+            "fd {fd}: {which} address has {} words, family {family} wants {want}",
+            addr.len()
+        )));
+    }
+    Ok(())
+}
+
+fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
+    check_shutdown(fd, e.shutdown)?;
+    check_addr(fd, e.family, &e.src_addr, "src")?;
+    check_addr(fd, e.family, &e.dst_addr, "dst")?;
+    if e.src_port > 65_535 || e.dst_port > 65_535 {
+        return Err(invalid(alloc::format!(
+            "fd {fd}: inet port {} -> {} outside 0..=65535",
+            e.src_port,
+            e.dst_port
+        )));
+    }
+    let base = base_type(fd, e.sock_type)?;
+    match e.proto {
+        IPPROTO_TCP => {
+            if base != SOCK_STREAM {
+                return Err(invalid(alloc::format!(
+                    "fd {fd}: TCP socket with type {base}, not SOCK_STREAM"
+                )));
+            }
+            match e.state {
+                TCP_LISTEN => {
+                    if e.dst_port != 0 {
+                        return Err(invalid(alloc::format!(
+                            "fd {fd}: listening TCP socket with peer port {}",
+                            e.dst_port
+                        )));
+                    }
+                    if e.src_port == 0 {
+                        return Err(unsupported(alloc::format!(
+                            "fd {fd}: listening TCP socket on ephemeral port 0; \
+                             the assigned port is not in the image and cannot \
+                             be recreated"
+                        )));
+                    }
+                    Ok(PlannedSocketKind::TcpListener {
+                        family: e.family,
+                        addr: e.src_addr.clone(),
+                        port: e.src_port,
+                        backlog: e.backlog,
+                        shutdown: e.shutdown,
+                    })
+                }
+                TCP_CLOSE if e.dst_port == 0 => Ok(PlannedSocketKind::TcpUnconnected {
+                    family: e.family,
+                    shutdown: e.shutdown,
+                }),
+                // Connected TCP refuse-by-name v1 stands: no
+                // TCP-repair seam, whatever the ports claim.
+                state => Err(unsupported(alloc::format!(
+                    "fd {fd}: connected TCP socket (state {state}, {} -> {}); \
+                     no TCP-repair seam yet",
+                    e.src_port,
+                    e.dst_port
+                ))),
+            }
+        }
+        IPPROTO_UDP => {
+            if base != SOCK_DGRAM {
+                return Err(invalid(alloc::format!(
+                    "fd {fd}: UDP socket with type {base}, not SOCK_DGRAM"
+                )));
+            }
+            let peered = e.dst_port != 0 || e.dst_addr.iter().any(|w| *w != 0);
+            if peered {
+                return Err(unsupported(alloc::format!(
+                    "fd {fd}: connected UDP socket ({} -> {}); peer and \
+                     queued datagrams (sk-queues) are not in this slice",
+                    e.src_port,
+                    e.dst_port
+                )));
+            }
+            if e.src_port == 0 {
+                Ok(PlannedSocketKind::UdpUnbound {
+                    family: e.family,
+                    shutdown: e.shutdown,
+                })
+            } else {
+                Ok(PlannedSocketKind::UdpBound {
+                    family: e.family,
+                    addr: e.src_addr.clone(),
+                    port: e.src_port,
+                    shutdown: e.shutdown,
+                })
+            }
+        }
+        proto => Err(unsupported(alloc::format!(
+            "fd {fd}: inet socket protocol {proto}; only TCP/UDP are in this slice"
+        ))),
+    }
+}
+
+fn plan_unix(fd: u32, e: &UnixSkEntry, all: &[UnixSkEntry]) -> Result<PlannedSocketKind> {
+    check_shutdown(fd, e.shutdown)?;
+    let base = base_type(fd, e.sock_type)?;
+    if !matches!(base, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET) {
+        return Err(unsupported(alloc::format!(
+            "fd {fd}: unix socket type {base}; only stream/dgram/seqpacket \
+             are in this slice"
+        )));
+    }
+    if e.deleted && !e.name.is_empty() && e.name[0] != 0 {
+        return Err(unsupported(alloc::format!(
+            "fd {fd}: unix pathname socket deleted after bind ({}); \
+             rebinding the path would create a different socket",
+            String::from_utf8_lossy(&e.name)
+        )));
+    }
+    match e.state {
+        TCP_LISTEN => {
+            if e.name.is_empty() {
+                return Err(invalid(alloc::format!(
+                    "fd {fd}: listening unix socket with no name to rebind"
+                )));
+            }
+            Ok(PlannedSocketKind::UnixListener {
+                sock_type: base,
+                name: e.name.clone(),
+                backlog: e.backlog,
+                shutdown: e.shutdown,
+            })
+        }
+        TCP_CLOSE => {
+            if e.peer != 0 {
+                return Err(invalid(alloc::format!(
+                    "fd {fd}: unconnected unix socket naming peer ino {}",
+                    e.peer
+                )));
+            }
+            Ok(PlannedSocketKind::UnixBound {
+                sock_type: base,
+                name: e.name.clone(),
+                shutdown: e.shutdown,
+            })
+        }
+        TCP_ESTABLISHED => {
+            // Name the peer situation precisely; all refuse until
+            // peer-pair + sk-queues land.
+            if e.peer == 0 {
+                Err(unsupported(alloc::format!(
+                    "fd {fd}: connected unix socket with no peer in the image; \
+                     peer-pair reconstruction and sk-queues are not in this slice"
+                )))
+            } else if all.iter().any(|s| s.ino == e.peer) {
+                Err(unsupported(alloc::format!(
+                    "fd {fd}: connected unix socket pair (peer ino {} in image); \
+                     peer-pair reconstruction and sk-queues are not in this slice",
+                    e.peer
+                )))
+            } else {
+                Err(unsupported(alloc::format!(
+                    "fd {fd}: connected unix socket whose peer ino {} is \
+                     outside the image; the peer cannot be recreated",
+                    e.peer
+                )))
+            }
+        }
+        state => Err(invalid(alloc::format!(
+            "fd {fd}: unix socket state {state} outside LISTEN/ESTABLISHED/CLOSE"
+        ))),
+    }
+}
+
+/// Build the socket restore plan over an fd table, or refuse
+/// naming the first socket outside the slice. Non-socket fds are
+/// other slices' business and are skipped here; socket fds whose
+/// entry is missing refuse (never approximated).
+pub fn plan_sockets(
+    fdinfo: &[FdinfoEntry],
+    inet: &[InetSkEntry],
+    unix: &[UnixSkEntry],
+) -> Result<SocketPlan> {
+    let mut sockets = Vec::new();
+    for entry in fdinfo {
+        if sockets.iter().any(|s: &PlannedSocket| s.fd == entry.fd) {
+            return Err(invalid(alloc::format!(
+                "fd {} appears twice in fdinfo",
+                entry.fd
+            )));
+        }
+        let kind = match entry.fd_type {
+            FdType::InetSk => {
+                let e = inet.iter().find(|s| s.id == entry.id).ok_or_else(|| {
+                    invalid(alloc::format!(
+                        "fd {}: INETSK id {} has no inet_sk_entry in the image set",
+                        entry.fd,
+                        entry.id
+                    ))
+                })?;
+                plan_inet(entry.fd, e)?
+            }
+            FdType::UnixSk => {
+                let e = unix.iter().find(|s| s.id == entry.id).ok_or_else(|| {
+                    invalid(alloc::format!(
+                        "fd {}: UNIXSK id {} has no unix_sk_entry in the image set",
+                        entry.fd,
+                        entry.id
+                    ))
+                })?;
+                plan_unix(entry.fd, e, unix)?
+            }
+            _ => continue,
+        };
+        sockets.push(PlannedSocket {
+            fd: entry.fd,
+            id: entry.id,
+            kind,
+        });
+    }
+    Ok(SocketPlan { sockets })
+}
