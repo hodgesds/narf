@@ -387,6 +387,11 @@ impl Vm {
                 self.clock
                     .set_clock_at(clock, host_tsc, (now_ns != 0).then_some(now_ns));
                 self.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
+                // realtime (offset 16) anchors the pvclock
+                // wall-clock page when the VMM supplies it.
+                if flags & KVM_CLOCK_REALTIME != 0 {
+                    self.clock.set_realtime(get_u64(buf, 16));
+                }
                 Ok(0)
             }
             KVM_GET_CLOCK => {
@@ -460,6 +465,10 @@ impl Vm {
         backend: &mut dyn VcpuBackend,
         now_ns: u64,
     ) -> KvmResult<i64> {
+        // PV production anchor for this run (#4155).
+        if cmd == KVM_RUN {
+            backend.set_run_clock(self.clock, now_ns, self.host_tsc_khz);
+        }
         // Split borrow: KVM_RUN hands the backend the VM's
         // memslot registry alongside the vCPU.
         let Vm {

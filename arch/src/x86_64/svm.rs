@@ -1637,6 +1637,20 @@ pub enum VcpuState {
 /// state, and dispatch bookkeeping. The caller owns the
 /// VMCB page itself and passes `&mut Vmcb` to dispatch, so
 /// this struct never aliases it.
+/// KVM paravirt MSR values the guest registered
+/// (asm/kvm_para.h): bit 0 enables, the rest is the
+/// guest-physical address of the shared page. The virt
+/// layer syncs these in/out and produces the pages; this
+/// layer only accepts, validates and stores the writes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PvMsrs {
+    pub wall_clock: u64,
+    pub system_time: u64,
+    pub wall_clock_new: u64,
+    pub system_time_new: u64,
+    pub steal_time: u64,
+}
+
 #[derive(Debug)]
 pub struct Vcpu {
     vmcb_pa: u64,
@@ -1647,6 +1661,8 @@ pub struct Vcpu {
     pub cr8: u64,
     /// Guest XCR0, validated on XSETBV against the host mask.
     pub guest_xcr0: u64,
+    /// Registered KVM paravirt pages (see [`PvMsrs`]).
+    pub pv_msrs: PvMsrs,
     pub exit_count: u64,
     nrip_save: bool,
     decode_assists: bool,
@@ -1680,6 +1696,7 @@ impl Vcpu {
             state: VcpuState::Ready,
             cr8: 0,
             guest_xcr0: 0b11, // x87 + SSE, the architectural minimum
+            pv_msrs: PvMsrs::default(),
             exit_count: 0,
             nrip_save: caps.nrip_save,
             decode_assists: caps.decode_assists,
@@ -2020,17 +2037,19 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
         // KVM hypervisor signature, matching the table the
         // virt layer forces into SET_CPUID2: max leaf
         // 0x40000001, "KVMKVMKVM\0\0\0" in EBX/ECX/EDX. The
-        // features leaf answers zero — no PV feature
-        // (kvmclock, steal time, …) is guest-honoured yet,
-        // and claiming one would send a Linux guest down a
-        // path that faults on the PV MSR write.
+        // features leaf claims exactly the PV features the
+        // guest path honours end to end (#4155): kvmclock
+        // both generations + steal time, matching
+        // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
+        // PV_EOI/UNHALT/TLB_FLUSH/SEND_IPI/POLL_CONTROL stay
+        // clear — no dispatch honours them.
         (0x4000_0000, _) => (
             0x4000_0001,
             u32::from_le_bytes(*b"KVMK"),
             u32::from_le_bytes(*b"VMKV"),
             u32::from_le_bytes(*b"M\0\0\0"),
         ),
-        (0x4000_0001, _) => (0, 0, 0, 0),
+        (0x4000_0001, _) => ((1 << 0) | (1 << 3) | (1 << 5), 0, 0, 0),
         (0x8000_0000, _) => (0x8000_0008, AMD_EBX, AMD_ECX, AMD_EDX),
         (0x8000_0001, _) => {
             // ECX whitelist: LAHF/SAHF, LZCNT, PREFETCHW.
@@ -2275,6 +2294,31 @@ mod guest_msr {
     pub const FS_BASE: u32 = 0xC000_0100;
     pub const GS_BASE: u32 = 0xC000_0101;
     pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
+    // KVM paravirt MSRs (asm/kvm_para.h).
+    pub const KVM_WALL_CLOCK: u32 = 0x0000_0011;
+    pub const KVM_SYSTEM_TIME: u32 = 0x0000_0012;
+    pub const KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
+    pub const KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
+    pub const KVM_STEAL_TIME: u32 = 0x4B56_4D03;
+}
+
+/// A paravirt page registration is acceptable when it
+/// disables the feature (bit 0 clear), or names a whole
+/// page inside writable guest RAM: page-aligned GPA, first
+/// and last byte both writable (so the page cannot straddle
+/// a slot edge into MMIO or a read-only slot). Anything
+/// else #GPs, as a write to a reserved MSR would — the
+/// guest must never be able to aim host page production at
+/// memory it does not own writable.
+fn pv_registration_ok(value: u64, writable_gpa: &dyn Fn(u64) -> bool) -> bool {
+    if value & 1 == 0 {
+        return true;
+    }
+    let gpa = value & !1;
+    gpa & 0xFFF == 0
+        && gpa
+            .checked_add(0xFFF)
+            .is_some_and(|last| writable_gpa(gpa) && writable_gpa(last))
 }
 
 /// Emulate one intercepted RDMSR/WRMSR against VMCB save
@@ -2284,7 +2328,12 @@ mod guest_msr {
 /// only on false (Linux injects the #GP and does not skip
 /// the instruction; skipping would make the handler's
 /// IRET resume after an access that never happened).
-fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
+fn emulate_msr(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    write: bool,
+    writable_gpa: &dyn Fn(u64) -> bool,
+) -> bool {
     let msr = vcpu.regs.rcx as u32;
     let value_in = (vcpu.regs.rdx << 32) | (vmcb.save.rax & 0xFFFF_FFFF);
     if !write {
@@ -2302,6 +2351,11 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
             guest_msr::SYSENTER_ESP => Some(vmcb.save.sysenter_esp),
             guest_msr::SYSENTER_EIP => Some(vmcb.save.sysenter_eip),
             guest_msr::PAT => Some(vmcb.save.g_pat),
+            guest_msr::KVM_WALL_CLOCK => Some(vcpu.pv_msrs.wall_clock),
+            guest_msr::KVM_SYSTEM_TIME => Some(vcpu.pv_msrs.system_time),
+            guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.pv_msrs.wall_clock_new),
+            guest_msr::KVM_SYSTEM_TIME_NEW => Some(vcpu.pv_msrs.system_time_new),
+            guest_msr::KVM_STEAL_TIME => Some(vcpu.pv_msrs.steal_time),
             _ => None,
         };
         match read_value {
@@ -2375,6 +2429,26 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
             vmcb.save.g_pat = value_in;
             true
         }
+        guest_msr::KVM_WALL_CLOCK if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.wall_clock = value_in;
+            true
+        }
+        guest_msr::KVM_SYSTEM_TIME if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.system_time = value_in;
+            true
+        }
+        guest_msr::KVM_WALL_CLOCK_NEW if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.wall_clock_new = value_in;
+            true
+        }
+        guest_msr::KVM_SYSTEM_TIME_NEW if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.system_time_new = value_in;
+            true
+        }
+        guest_msr::KVM_STEAL_TIME if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.steal_time = value_in;
+            true
+        }
         // Default-deny: denied writes (including TSC) and
         // non-canonical bases.
         _ => false,
@@ -2431,6 +2505,41 @@ pub fn dispatch_exit_with_cpuid(
     vmcb: &mut Vmcb,
     vcpu: &mut Vcpu,
     in_memslot: &dyn Fn(u64) -> bool,
+    cpuid_table: &dyn Fn(u32, u32) -> Option<(u32, u32, u32, u32)>,
+) -> Dispatch {
+    // Legacy predicate has no writability bit: RAM it names
+    // is treated writable for PV registration. Callers with
+    // read-only slots use [`dispatch_exit_full`].
+    dispatch_exit_full(
+        vmcb,
+        vcpu,
+        &|gpa| {
+            if in_memslot(gpa) {
+                GpaKind::Ram { writable: true }
+            } else {
+                GpaKind::Mmio
+            }
+        },
+        cpuid_table,
+    )
+}
+
+/// What backs a guest-physical address, for NPF
+/// classification and paravirt page registration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpaKind {
+    Mmio,
+    Ram { writable: bool },
+}
+
+/// [`dispatch_exit_with_cpuid`] with the full GPA
+/// classification: a read-only slot is RAM for NPF
+/// purposes but refuses PV page registration, since host
+/// production writes the page.
+pub fn dispatch_exit_full(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    gpa_kind: &dyn Fn(u64) -> GpaKind,
     cpuid_table: &dyn Fn(u32, u32) -> Option<(u32, u32, u32, u32)>,
 ) -> Dispatch {
     // Dispatch mutates VMCB state the guest resumes with
@@ -2501,7 +2610,11 @@ pub fn dispatch_exit_with_cpuid(
             // stale NPT leaf maps a page no slot owns.
             // All fault the vCPU for the VMM to reset,
             // rather than fabricating an MMIO exit.
-            if in_memslot(npf.gpa) || npf.reserved_bit || npf.insn_fetch || npf.present {
+            if gpa_kind(npf.gpa) != GpaKind::Mmio
+                || npf.reserved_bit
+                || npf.insn_fetch
+                || npf.present
+            {
                 vcpu.state = VcpuState::Faulted;
                 Dispatch::Exit(Exit::NpfInMemslot(npf))
             } else {
@@ -2542,7 +2655,9 @@ pub fn dispatch_exit_with_cpuid(
         }
         ExitReason::Msr => {
             let write = info1 & 1 != 0;
-            if emulate_msr(vmcb, vcpu, write) {
+            if emulate_msr(vmcb, vcpu, write, &|gpa| {
+                gpa_kind(gpa) == GpaKind::Ram { writable: true }
+            }) {
                 // #GP injected: RIP stays on the MSR
                 // instruction (see emulate_msr).
                 return Dispatch::Reenter;
@@ -3116,14 +3231,14 @@ pub mod tests {
         let (eax, _, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
         assert_eq!(eax, 0x0F12);
         assert_eq!(ecx, 0, "one vCPU");
-        // Hypervisor leaves: KVM signature with the features
-        // leaf in range, but no PV feature claimed yet.
+        // Hypervisor leaves: KVM signature, features leaf
+        // claiming kvmclock (both generations) + steal.
         let (eax, ebx, ecx, edx) = filter_cpuid(0x4000_0000, 0, host);
         assert_eq!(eax, 0x4000_0001);
         assert_eq!(ebx, u32::from_le_bytes(*b"KVMK"));
         assert_eq!(ecx, u32::from_le_bytes(*b"VMKV"));
         assert_eq!(edx, u32::from_le_bytes(*b"M\0\0\0"));
-        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0, 0, 0, 0));
+        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0x29, 0, 0, 0));
         assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
         TestResult::Pass
     }
@@ -3259,6 +3374,55 @@ pub mod tests {
         let inj = vmcb.control.event_inj;
         assert_eq!(inj & 0xFF, 13);
         vmcb.control.event_inj = 0;
+
+        // PV MSRs (#4155): registration inside the slot is
+        // stored and reads back; a page outside RAM, an
+        // unaligned page, and a page straddling the slot end
+        // all #GP and store nothing; disabling always works.
+        vmcb.control.exit_info_1 = 1; // write
+        vcpu.regs.rcx = u64::from(guest_msr::KVM_SYSTEM_TIME_NEW);
+        vmcb.save.rax = 0x8001;
+        vcpu.regs.rdx = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.system_time_new, 0x8001);
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 0);
+        vmcb.control.exit_info_1 = 0; // read back
+        vmcb.save.rax = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vmcb.save.rax & 0xFFFF_FFFF, 0x8001);
+        vmcb.control.exit_info_1 = 1;
+        for bad in [0x1_0001u64, 0x8101] {
+            vmcb.save.rax = bad;
+            vcpu.regs.rdx = 0;
+            assert_eq!(
+                dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+                Dispatch::Reenter
+            );
+            let inj = vmcb.control.event_inj;
+            assert_eq!(inj & 0xFF, 13, "bad PV GPA {bad:#x}");
+            vmcb.control.event_inj = 0;
+            assert_eq!(vcpu.pv_msrs.system_time_new, 0x8001);
+        }
+        vcpu.regs.rcx = u64::from(guest_msr::KVM_STEAL_TIME);
+        vmcb.save.rax = 0x9001;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.steal_time, 0x9001);
+        vmcb.save.rax = 0; // disable
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.steal_time, 0);
 
         // VMMCALL hypercall exit.
         vmcb.control.exit_code = 0x081;
