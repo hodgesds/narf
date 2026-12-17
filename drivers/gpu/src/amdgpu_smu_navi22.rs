@@ -812,6 +812,9 @@ impl<I: Io> Engine<I> {
             Ok(())
         })??;
         let deadline = narf_time::Deadline::after_ms(MESSAGE_TIMEOUT_MS);
+        // Linux polls every microsecond; this sleeps between reads with the
+        // platform owner held, so it starts short (`MailboxPoll`).
+        let mut poll = crate::amdgpu_smu::MailboxPoll::new();
         #[cfg(feature = "kernel-test")]
         let mut polls = self.io.wait_poll_limit();
         loop {
@@ -836,7 +839,7 @@ impl<I: Io> Engine<I> {
                 );
                 return Err(Error::Timeout);
             }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+            poll.sleep().await;
         }
     }
     /// smu_v11_0_check_fw_status: PMFW must have enabled its interrupts before

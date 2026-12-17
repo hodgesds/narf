@@ -2888,3 +2888,53 @@ kernel_test_in!(
     "drivers/gpu/smu-navi22/media-power",
     rdna2_vcn_media_power_is_linuxs_by_default
 );
+
+/// The mailbox wait's sleeps (`amdgpu_smu::MailboxPoll`, shared with SMU14).
+/// Linux re-reads the response every microsecond (`__smu_msg_v1_poll_stat`);
+/// the async wait holds the platform owner, so a fixed 1 ms sleep held it a
+/// millisecond per message however fast PMFW answered. It now starts at
+/// 10 us and doubles to 1 ms: a prompt reply is seen within about one step,
+/// and a hung PMFW still costs about one wakeup per millisecond.
+fn smu_mailbox_poll_sees_prompt_replies_without_a_millisecond_step() -> TestResult {
+    use crate::amdgpu_smu::{MailboxPoll, MAILBOX_POLL_MAX_US, MAILBOX_POLL_MIN_US};
+    let mut poll = MailboxPoll::new();
+    let steps: Vec<u64> = (0..10).map(|_| poll.next_us()).collect();
+    if steps != [10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000] {
+        return TestResult::Fail("10 us doubling to a 1 ms cap");
+    }
+    // When the wait first reads a reply that arrived `reply_us` after the
+    // message (the read right after the write misses it).
+    let seen = |reply_us: u64| {
+        let mut poll = MailboxPoll::new();
+        let mut at = 0;
+        while at < reply_us {
+            at += poll.next_us();
+        }
+        at
+    };
+    if seen(1) != MAILBOX_POLL_MIN_US || seen(50) != 70 || seen(300) != 310 {
+        return TestResult::Fail("a prompt reply is seen within a step");
+    }
+    for reply_us in 1..=4_000 {
+        if seen(reply_us)
+            >= (2 * reply_us + MAILBOX_POLL_MIN_US).max(reply_us + MAILBOX_POLL_MAX_US)
+        {
+            return TestResult::Fail("a reply waits at most one step past it");
+        }
+    }
+    // SMU11's 2 s bound with a PMFW that never answers.
+    let mut poll = MailboxPoll::new();
+    let (mut at, mut wakeups) = (0, 0);
+    while at < MESSAGE_TIMEOUT_MS * 1000 {
+        at += poll.next_us();
+        wakeups += 1;
+    }
+    if wakeups > MESSAGE_TIMEOUT_MS + 8 {
+        return TestResult::Fail("a hung PMFW wakes the wait about once per ms");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_mailbox_poll_sees_prompt_replies_without_a_millisecond_step
+);
