@@ -42,7 +42,7 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
                     unix_blocking_send(ctx, flags, &sock, buf_ptr, buf_len, resumed, false);
                     return;
                 }
-                if let Some(tcb) = sock.kernel_tcb_stream_id() {
+                if let Some(tcb) = sock.tcp_fast_path_id() {
                     tcp_blocking_send(ctx, fd, flags, &sock, tcb, buf_ptr, buf_len, resumed);
                     return;
                 }

@@ -120,7 +120,7 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     // generic FileOps error enum cannot represent ECONNRESET and the other
     // TCP errors; using it here turned a failed vector read into EINVAL.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-        if let Some(tcb) = sock.kernel_tcb_stream_id() {
+        if let Some(tcb) = sock.tcp_fast_path_id() {
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
             let nonblock = endpoint.nonblocking() || sock.is_nonblock();
             let mut staging = alloc::vec![0u8; count.min(1 << 20)];
