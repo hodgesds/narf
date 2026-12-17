@@ -213,6 +213,8 @@ mod rps_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rx_meta_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod sockmap_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tcp_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_robust_tests;
