@@ -46,7 +46,9 @@
 //!   `otg` is forced to its host side. Channels can be
 //!   allocated and programmed ([`program_channel`]) but no
 //!   root-port power/reset sequencing, device enumeration,
-//!   or FIFO data movement exists — that is the transfer
+//!   or FIFO data movement exists — root-port (`HPRT`)
+//!   power/reset sequencing is decoded below for that slice,
+//!   but nothing calls it in production yet; that is the transfer
 //!   slice, and claiming a working host before it would be
 //!   fabrication.
 //! - The interrupt is recorded from the tree, not bound:
@@ -673,6 +675,141 @@ pub fn program_channel<T: Dwc2Io>(
     io.write32(regs::hc(ch, regs::HCTSIZ), hctsiz);
     io.write32(regs::hc(ch, regs::HCCHAR), hcchar | hcchar::CHENA);
     Ok(())
+}
+
+/// `HPRT` bits (Linux `drivers/usb/dwc2/hw.h`). The three
+/// change bits are write-1-to-clear: a read-modify-write that
+/// writes them back as read would clear a pending connect /
+/// enable / overcurrent event nobody handled, so every write
+/// helper below masks them out (Linux `dwc2_hprt_clear_*` and
+/// the `HPRT` handling in `dwc2_hcd.c` do the same).
+pub mod hprt {
+    /// Device connected.
+    pub const PRTCONNSTS: u32 = 1 << 0;
+    /// Connect detected (W1C).
+    pub const PRTCONNDET: u32 = 1 << 1;
+    /// Port enabled.
+    pub const PRTENA: u32 = 1 << 2;
+    /// Enable changed (W1C).
+    pub const PRTENCHNG: u32 = 1 << 3;
+    /// Overcurrent active.
+    pub const PRTOVRCURRACT: u32 = 1 << 4;
+    /// Overcurrent changed (W1C).
+    pub const PRTOVRCURRCHNG: u32 = 1 << 5;
+    /// Resume signalling.
+    pub const PRTRES: u32 = 1 << 6;
+    /// Suspend.
+    pub const PRTSUSP: u32 = 1 << 7;
+    /// Reset signalling.
+    pub const PRTRST: u32 = 1 << 8;
+    /// Line status, bits 11:10.
+    pub const PRTLNSTS_SHIFT: u32 = 10;
+    /// Port power.
+    pub const PRTPWR: u32 = 1 << 12;
+    /// Test control, bits 16:13.
+    pub const PRTTSTCTL_SHIFT: u32 = 13;
+    /// Enumerated speed, bits 18:17: 0 high, 1 full, 2 low.
+    pub const PRTSPD_SHIFT: u32 = 17;
+    /// All W1C change bits; never written back as read.
+    pub const W1C: u32 = PRTCONNDET | PRTENCHNG | PRTOVRCURRCHNG;
+}
+
+/// Enumerated root-port speed (`HPRT.PRTSPD`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PortSpeed {
+    High,
+    Full,
+    Low,
+    /// Reserved encoding 3; reported, not guessed at.
+    Reserved,
+}
+
+/// One decoded `HPRT` read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RootPort {
+    pub connected: bool,
+    pub connect_detected: bool,
+    pub enabled: bool,
+    pub enable_changed: bool,
+    pub overcurrent: bool,
+    pub overcurrent_changed: bool,
+    pub suspended: bool,
+    pub resetting: bool,
+    pub powered: bool,
+    pub speed: PortSpeed,
+}
+
+impl RootPort {
+    pub fn decode(raw: u32) -> Self {
+        Self {
+            connected: raw & hprt::PRTCONNSTS != 0,
+            connect_detected: raw & hprt::PRTCONNDET != 0,
+            enabled: raw & hprt::PRTENA != 0,
+            enable_changed: raw & hprt::PRTENCHNG != 0,
+            overcurrent: raw & hprt::PRTOVRCURRACT != 0,
+            overcurrent_changed: raw & hprt::PRTOVRCURRCHNG != 0,
+            suspended: raw & hprt::PRTSUSP != 0,
+            resetting: raw & hprt::PRTRST != 0,
+            powered: raw & hprt::PRTPWR != 0,
+            speed: match (raw >> hprt::PRTSPD_SHIFT) & 3 {
+                0 => PortSpeed::High,
+                1 => PortSpeed::Full,
+                2 => PortSpeed::Low,
+                _ => PortSpeed::Reserved,
+            },
+        }
+    }
+}
+
+/// Read and decode the root port.
+pub fn root_port<T: Dwc2Io>(io: &T) -> RootPort {
+    RootPort::decode(io.read32(regs::HPRT))
+}
+
+/// Write `HPRT` with `set` bits set and `clear` bits cleared,
+/// never writing a W1C change bit back (see [`hprt`]).
+fn hprt_modify<T: Dwc2Io>(io: &T, set: u32, clear: u32) {
+    let raw = io.read32(regs::HPRT);
+    io.write32(regs::HPRT, (raw & !hprt::W1C & !clear) | set);
+}
+
+/// Power the root port on or off (`PRTPWR`; Linux
+/// `dwc2_hcd` hub-control `USB_PORT_FEAT_POWER` arm). Powering
+/// off also drops reset/suspend signalling, which must not
+/// outlive the rail.
+pub fn root_port_power<T: Dwc2Io>(io: &T, on: bool) {
+    if on {
+        hprt_modify(io, hprt::PRTPWR, 0);
+    } else {
+        hprt_modify(
+            io,
+            0,
+            hprt::PRTPWR | hprt::PRTRST | hprt::PRTSUSP | hprt::PRTRES,
+        );
+    }
+}
+
+/// Begin root-port reset signalling (`PRTRST`, port powered).
+/// The caller owns the reset duration (USB `tDRST`, 10 ms
+/// minimum; Linux holds 50 ms) and then calls
+/// [`root_port_reset_end`] — no delay is invented or hidden in
+/// this polled slice.
+pub fn root_port_reset_begin<T: Dwc2Io>(io: &T) {
+    hprt_modify(io, hprt::PRTPWR | hprt::PRTRST, hprt::PRTSUSP);
+}
+
+/// End root-port reset signalling. The port enables itself
+/// (`PRTENA`) when a device answers; poll [`root_port`] for
+/// `enabled` + `speed` before enumerating.
+pub fn root_port_reset_end<T: Dwc2Io>(io: &T) {
+    hprt_modify(io, 0, hprt::PRTRST);
+}
+
+/// Clear exactly the W1C change bits in `bits` (masked to
+/// [`hprt::W1C`]), leaving every other bit as read.
+pub fn root_port_clear_changes<T: Dwc2Io>(io: &T, bits: u32) {
+    let raw = io.read32(regs::HPRT);
+    io.write32(regs::HPRT, (raw & !hprt::W1C) | (bits & hprt::W1C));
 }
 
 fn first_cell(value: &[u8]) -> Option<u32> {

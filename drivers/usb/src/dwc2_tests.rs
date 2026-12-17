@@ -363,3 +363,55 @@ fn smoke_dwc2_host_init_and_channels() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_host_init_and_channels);
+
+fn smoke_dwc2_hprt_root_port() -> TestResult {
+    // Decode: connected+enabled+powered, FS, connect-detect pending.
+    let raw = hprt::PRTCONNSTS
+        | hprt::PRTCONNDET
+        | hprt::PRTENA
+        | hprt::PRTPWR
+        | (1 << hprt::PRTSPD_SHIFT);
+    let port = RootPort::decode(raw);
+    if !port.connected
+        || !port.connect_detected
+        || !port.enabled
+        || !port.powered
+        || port.overcurrent
+        || port.speed != PortSpeed::Full
+        || RootPort::decode(3 << hprt::PRTSPD_SHIFT).speed != PortSpeed::Reserved
+    {
+        return TestResult::Fail("hprt decode");
+    }
+    // Power/reset writes never write W1C bits back as read.
+    let model = Model::new();
+    model.preset(regs::HPRT, hprt::W1C | hprt::PRTCONNSTS);
+    let io = Shared(model.clone());
+    root_port_power(&io, true);
+    root_port_reset_begin(&io);
+    root_port_reset_end(&io);
+    let writes = model.writes();
+    if writes.len() != 3
+        || writes.iter().any(|(_, v)| v & hprt::W1C != 0)
+        || writes[0].1 & hprt::PRTPWR == 0
+        || writes[1].1 & hprt::PRTRST == 0
+        || writes[2].1 & hprt::PRTRST != 0
+        || writes[2].1 & hprt::PRTPWR == 0
+    {
+        return TestResult::Fail("hprt power/reset sequencing");
+    }
+    // Clearing changes writes exactly the requested W1C bits.
+    root_port_clear_changes(&io, hprt::PRTCONNDET | hprt::PRTPWR);
+    let last = model.writes().pop().map(|(_, v)| v).unwrap_or(0);
+    if last & hprt::W1C != hprt::PRTCONNDET {
+        return TestResult::Fail("hprt clear changes");
+    }
+    // Power off drops reset/suspend with the rail.
+    model.preset(regs::HPRT, hprt::PRTPWR | hprt::PRTRST | hprt::PRTSUSP);
+    root_port_power(&io, false);
+    let off = model.writes().pop().map(|(_, v)| v).unwrap_or(u32::MAX);
+    if off & (hprt::PRTPWR | hprt::PRTRST | hprt::PRTSUSP) != 0 {
+        return TestResult::Fail("hprt power off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_hprt_root_port);
