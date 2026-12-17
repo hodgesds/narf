@@ -441,7 +441,7 @@ fn materialize_nvme(c: &NvmeController) {
         kobject_add_writable_attr(
             &node,
             attr,
-            || alloc::string::String::new(),
+            alloc::string::String::new,
             move |_buf| {
                 if store(instance) {
                     Ok(())
