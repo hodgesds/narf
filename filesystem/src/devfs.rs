@@ -1102,7 +1102,9 @@ pub fn nvme_ns_ioctl<'a>(
     if cmd != NVME_IOCTL_ID && !writable {
         return Some(Box::pin(async { Err(FsError::ReadOnly) }));
     }
-    Some(node.ioctl_user(cmd, arg, context))
+    Some(Box::pin(
+        async move { node.ioctl_user(cmd, arg, context).await },
+    ))
 }
 
 // ── /dev/tpm0 + /dev/tpmrm0 ──────────────────────────────────────────
