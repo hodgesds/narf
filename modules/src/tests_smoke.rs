@@ -1871,6 +1871,7 @@ fn arc_test_module(name: &str, abi: u32) -> Arc<crate::loader::Module> {
         // consumer treats `None` as "already released".
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
         placements: Vec::new(),
+        kallsyms: Vec::new(),
         init_addr: noop_init as usize,
         exit_addr: Some(noop_exit as usize),
         params: Vec::new(),
@@ -1897,6 +1898,7 @@ fn arc_test_module_with_params(
         image_size: m.image_size,
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
         placements: Vec::new(),
+        kallsyms: Vec::new(),
         init_addr: m.init_addr,
         exit_addr: m.exit_addr,
         params: slots,
