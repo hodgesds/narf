@@ -387,6 +387,19 @@ pub fn efi_config_parse_tables(
     }
     let nr = u64::from_le_bytes(st[104..112].try_into().unwrap());
     let tables = u64::from_le_bytes(st[112..120].try_into().unwrap());
+    Some(parse_config_table_array(nr, tables, read))
+}
+
+/// The GUID walk of [`efi_config_parse_tables`] over the array at
+/// physical `tables` with `nr` entries. Split out for the kexec
+/// path, where the array address comes from `SETUP_EFI` (physical)
+/// rather than the systab field `SetVirtualAddressMap` converted
+/// to the previous kernel's runtime VA.
+fn parse_config_table_array(
+    nr: u64,
+    tables: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> EfiConfigTables {
     let mut out = EfiConfigTables::default();
     for i in 0..nr.min(MAX_EFI_CONFIG_TABLES) {
         // efi_config_table_64_t { efi_guid_t guid; u64 table; }
@@ -413,7 +426,7 @@ pub fn efi_config_parse_tables(
         };
         *slot = Some(table);
     }
-    Some(out)
+    out
 }
 
 static mut EFI_CONFIG_TABLES: Option<EfiConfigTables> = None;
@@ -431,6 +444,80 @@ pub(crate) unsafe fn record_efi_config_tables(read: &dyn Fn(u64, &mut [u8]) -> b
         .and_then(|systab| efi_config_parse_tables(systab, read));
     // SAFETY: caller contract — single writer before any reader.
     unsafe { core::ptr::addr_of_mut!(EFI_CONFIG_TABLES).write(tables) };
+}
+
+/// Record the configuration tables on the kexec path (#4269):
+/// signature and entry count from the physical systab `efi_info`
+/// named, the array itself at the physical `tables` address from
+/// `SETUP_EFI`. The systab's own `ConfigurationTable` field is
+/// never read here — Linux's `SetVirtualAddressMap` converted it
+/// to a runtime VA in the previous kernel's address space, and
+/// walking it as physical would read whatever RAM that VA happens
+/// to name. Returns whether tables were recorded. Recording them
+/// is what lets DMI and the TPM event log carry over; it does not
+/// adopt runtime services (`firmware_handoff().efi_system_table`
+/// stays `None`, efivarfs keeps refusing).
+///
+/// # Safety
+/// Single-threaded boot path: no reader may run concurrently.
+pub(crate) unsafe fn record_efi_config_tables_kexec(
+    systab: u64,
+    tables: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> bool {
+    if systab == 0 || tables == 0 {
+        return false;
+    }
+    let mut st = [0u8; 112];
+    if !read(systab, &mut st)
+        || u64::from_le_bytes(st[0..8].try_into().unwrap()) != EFI_SYSTEM_TABLE_SIGNATURE
+    {
+        return false;
+    }
+    let nr = u64::from_le_bytes(st[104..112].try_into().unwrap());
+    let parsed = parse_config_table_array(nr, tables, read);
+    // SAFETY: caller contract — single writer before any reader.
+    unsafe { core::ptr::addr_of_mut!(EFI_CONFIG_TABLES).write(Some(parsed)) };
+    true
+}
+
+/// Firmware state a kexec loader carried over, recorded at
+/// `parse_raw` for the EFI-runtime adoption slice (#4269).
+/// Presence here is not adoption: runtime services stay absent
+/// and efivarfs refuses until that slice maps the runtime regions
+/// at the virtual addresses the previous kernel chose.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KexecFirmware {
+    pub systab: u64,
+    /// Loader's copy of the EFI runtime memory map.
+    pub memmap: u64,
+    pub memmap_size: u32,
+    pub memdesc_size: u32,
+    /// `secure_boot` byte as carried; recorded, not trusted for
+    /// policy while runtime services are absent.
+    pub secure_boot: u8,
+    pub setup_data_nodes: u32,
+    pub setup_data_malformed: bool,
+}
+
+static mut KEXEC_FIRMWARE: Option<KexecFirmware> = None;
+
+/// Record [`KexecFirmware`]. Called once from the bzImage
+/// `parse_raw` when `efi_info` + `SETUP_EFI` were present.
+///
+/// # Safety
+/// Single-threaded boot path: no reader may run concurrently.
+pub(crate) unsafe fn record_kexec_firmware(fw: KexecFirmware) {
+    // SAFETY: caller contract — single writer before any reader.
+    unsafe { core::ptr::addr_of_mut!(KEXEC_FIRMWARE).write(Some(fw)) };
+}
+
+/// The kexec firmware carryover, `None` on every non-kexec boot
+/// and when the loader carried no EFI state.
+pub fn kexec_firmware() -> Option<KexecFirmware> {
+    // SAFETY: written once in `parse_raw` before any other CPU or
+    // task runs; every later access is a read of a `Copy` value.
+    unsafe { core::ptr::addr_of!(KEXEC_FIRMWARE).read() }
 }
 
 /// `efi_enabled(EFI_CONFIG_TABLES)` and the entries

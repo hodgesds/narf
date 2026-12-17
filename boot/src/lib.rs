@@ -36,8 +36,8 @@ pub mod aarch64;
 
 pub use args::KernelCmdline;
 pub use firmware::{
-    efi_config_tables, find_efi_config_table, firmware_handoff, EfiConfigTables, FirmwareHandoff,
-    SmbiosEntryCopy,
+    efi_config_tables, find_efi_config_table, firmware_handoff, kexec_firmware, EfiConfigTables,
+    FirmwareHandoff, KexecFirmware, SmbiosEntryCopy,
 };
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
 
