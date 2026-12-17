@@ -120,7 +120,29 @@ async fn probe_whiteout_async(dir: &dyn DirOps, name: &str) -> Result<bool, FsEr
 }
 
 async fn probe_opaque_async(dir: &dyn DirOps) -> Result<bool, FsError> {
-    Ok(probe_file_async(dir, OPAQUE_MARKER).await?.is_some())
+    if probe_file_async(dir, OPAQUE_MARKER).await?.is_some() {
+        return Ok(true);
+    }
+    Ok(has_opaque_xattr(dir).await)
+}
+
+/// Linux overlayfs's on-disk opaque-directory mark (`ovl_is_opaque`):
+/// the `trusted.overlay.opaque` xattr set to `"y"` — or, on a
+/// `userxattr` mount (rootless podman, where `trusted.*` is not
+/// writable), `user.overlay.opaque`. A layer produced by Linux carries
+/// this form, not NARF's `.wh..wh..opq` marker; without recognising it,
+/// names from layers below an opaque directory leak into the merged
+/// view. Both names are probed regardless of mount options: a layer
+/// does not record which form its creator used, and either mark means
+/// the same thing. Async only — `get_xattr` has no synchronous form,
+/// so the sync probes keep seeing the marker form alone.
+async fn has_opaque_xattr(dir: &dyn DirOps) -> bool {
+    for name in ["trusted.overlay.opaque", "user.overlay.opaque"] {
+        if dir.get_xattr(name).await.is_ok_and(|value| value == b"y") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Lazily materialized upper-directory path. Each lower-only descendant has
@@ -381,7 +403,9 @@ impl OverlayDir {
 
         for layer in layers {
             let entries = layer.enumerate_async(0, usize::MAX).await?;
-            let mut opaque = false;
+            // A Linux-created opaque directory carries the xattr form,
+            // not the marker entry scanned for below.
+            let mut opaque = has_opaque_xattr(layer.as_ref()).await;
             for (name, file_type) in &entries {
                 if name == OPAQUE_MARKER {
                     opaque = true;
