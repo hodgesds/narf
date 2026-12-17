@@ -101,6 +101,42 @@ kernel_test_in!(
     pci_probe_refuses_missing_or_revoked_functions
 );
 
+fn pci_park_inherited_mastering_only_clears_bme() -> TestResult {
+    let cfg = FakeWindow::new(4096);
+    // SAFETY: the owned page outlives this scoped ECAM registration.
+    let _mapping = unsafe {
+        crate::ecam::__test_windows(&[(narf_memory::PhysAddr::new(cfg.phys), cfg.ptr, 4096)])
+    };
+    let device = fake_pcie(0x7f32, 4, 0x8086, 0x15f3, 0x020000, cfg.phys);
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    // Linux left IO+MEM decode and mastering on, INTx not disabled:
+    // parking clears BME alone and reports the park.
+    cfg.write32(0x04, 0x0010_0007);
+    if pci::park_inherited_mastering(&cap, &device) != Ok(true)
+        || cfg.read32(0x04) != 0x0010_0003
+        || pci::parked_command(0x0407) != 0x0403
+    {
+        return TestResult::Fail("inherited mastering park touched decode/INTx or status");
+    }
+    // Already parked: no write, reported as such.
+    if pci::park_inherited_mastering(&cap, &device) != Ok(false) || cfg.read32(0x04) != 0x0010_0003
+    {
+        return TestResult::Fail("already-parked function was rewritten or misreported");
+    }
+    // Absent function: refused, never written.
+    cfg.write32(0x04, u32::MAX);
+    if pci::park_inherited_mastering(&cap, &device) != Err(PciError::NotReady)
+        || cfg.read32(0x04) != u32::MAX
+    {
+        return TestResult::Fail("absent function was accepted or written by park");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/pci-probe",
+    pci_park_inherited_mastering_only_clears_bme
+);
+
 fn bridge_fixture(
     cfg: &FakeWindow,
     segment: u16,
