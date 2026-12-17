@@ -409,12 +409,12 @@ impl<M: MmioWindow, A: BootAllocator> core::fmt::Debug for GuCBoot<M, A> {
 /// are one DMA-contiguous run of host frames (`xe_bo_sg_is_contiguous`
 /// in `guc_ads_init`): the GAM writes fault descriptors through
 /// `base_dpa` without the GGTT, so a discontiguous backing must never
-/// be registered.
+/// be registered. Like Linux, which places the rings at a `PAGE_ALIGN`
+/// offset of the ADS object (`guc_ads_um_queues_offset`) and derives
+/// `base_dpa` from its first page (`guc_um_init_params`), only page
+/// alignment is required, not ring-size alignment.
 fn um_dpa(backing: &impl GpuBacking) -> Option<u64> {
     let base = backing.host_frame(0)?;
-    if base % u64::from(UM_QUEUE_BYTES) != 0 {
-        return None;
-    }
     let ring_pages = UM_QUEUE_BYTES / PAGE;
     (0..UM_QUEUES * ring_pages)
         .all(|page| backing.host_frame(page) == Some(base + u64::from(page) * u64::from(PAGE)))

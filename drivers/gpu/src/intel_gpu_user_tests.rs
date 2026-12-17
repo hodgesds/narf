@@ -71,7 +71,10 @@ fn complete(
                 saw = true;
             }
         }
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb (Linux
+        // __i915_request_is_complete, i915_request.h:607); deregistration
+        // and the retire invalidation follow before `registered` empties.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -612,7 +615,8 @@ fn smoke_userspace_i915_copy_engine_legacy_ring_and_engine_map() -> TestResult {
         for now in start..start + 60 {
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
             service_contexts(&w, &mut registered, true);
-            if fence.result().is_some() {
+            // A fresh map per run: the job must also deregister in this one.
+            if fence.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -991,10 +995,12 @@ fn smoke_userspace_hung_job_is_retired_alone() -> TestResult {
             let (_, done) = gt
                 .submit_user_batch(200, innocent.clone(), UserBatch(batch))
                 .unwrap();
+            // `hung` stays registered: wait for the innocent job's own
+            // retirement, not the breadcrumb that signals `done`.
             for now in 201..260 {
                 ready(&mut gt, now);
                 service_contexts(&w, &mut registered, true);
-                if done.result().is_some() {
+                if done.result().is_some() && !innocent.busy() {
                     break;
                 }
             }
@@ -1066,7 +1072,7 @@ fn smoke_userspace_hung_job_is_retired_alone() -> TestResult {
             for now in HANG_TIMEOUT + 301..HANG_TIMEOUT + 360 {
                 ready(&mut gt, now);
                 service_contexts(&w, &mut registered, true);
-                if later.result().is_some() {
+                if later.result().is_some() && gt.contexts_retired() {
                     break;
                 }
             }
@@ -1171,10 +1177,12 @@ fn smoke_userspace_job_finishing_at_its_deadline_retires() -> TestResult {
     complete_by_hand(&w, base);
     // Seen before the deadline (enable ACK after 100, plus 5 s).
     ready(&mut gt, HANG_TIMEOUT + 100);
+    // The fence signalled at that breadcrumb; the retirement past the
+    // deadline is what this test checks, so wait for it too.
     for now in HANG_TIMEOUT + 200..HANG_TIMEOUT + 260 {
         ready(&mut gt, now);
         service_contexts(&w, &mut registered, false);
-        if fence.result().is_some() {
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -1220,8 +1228,10 @@ fn context_policies(w: &Window) -> (Vec<(u32, u32, u32)>, Vec<(u32, u32)>) {
     (full, updates)
 }
 
-/// Poll `range` (stopping once `fence` completes), collecting every
-/// UPDATE_CONTEXT_POLICIES the scheduler queued.
+/// Poll `range` (stopping once `fence` completes and its context retires;
+/// the fence signals at the breadcrumb), collecting every
+/// UPDATE_CONTEXT_POLICIES the scheduler queued. Every caller passing a
+/// fence has that job alone in flight.
 #[allow(clippy::type_complexity)]
 fn drive_policies(
     gt: &mut GuCGt<Window, Arena>,
@@ -1238,7 +1248,7 @@ fn drive_policies(
         full.extend(f);
         updates.extend(u);
         service_contexts(w, registered, execute);
-        if fence.is_some_and(|fence| fence.result().is_some()) {
+        if fence.is_some_and(|fence| fence.result().is_some()) && gt.contexts_retired() {
             break;
         }
     }
@@ -1487,7 +1497,7 @@ fn smoke_userspace_runtime_excludes_queueing_and_preemption() -> TestResult {
     for now in 7 * HANG_TIMEOUT + 130..7 * HANG_TIMEOUT + 170 {
         ready(&mut gt, now);
         service_contexts(&w, &mut registered, false);
-        if fence.result().is_some() {
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -1627,18 +1637,21 @@ fn smoke_userspace_runtime_engine_watchdog_counts_short_completions() -> TestRes
     for iteration in 0..6 {
         let start = 200 + iteration * 3_000_000_000;
         let (batch, short_result) = PpgttProbeResult::prepare(platform).unwrap();
+        let short = UserContext::new();
         let (id, done) = gt
-            .submit_user_batch(start, UserContext::new(), UserBatch(batch))
+            .submit_user_batch(start, short.clone(), UserBatch(batch))
             .unwrap();
         for now in start + 1..start + 30 {
             ready(&mut gt, now);
             service_contexts(&w, &mut registered, false);
         }
         complete_by_hand(&w, registered[&u32::from(id)]);
+        // `pending` stays queued: wait for this short job's own retirement,
+        // not just the breadcrumb that signals `done`.
         for now in start + 31..start + 70 {
             ready(&mut gt, now);
             service_contexts(&w, &mut registered, false);
-            if done.result().is_some() {
+            if done.result().is_some() && !short.busy() {
                 break;
             }
         }
@@ -1733,7 +1746,9 @@ fn smoke_userspace_i915_copy1_query_map_and_execution() -> TestResult {
     for now in 201..260 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         service_contexts(&w, &mut registered, true);
-        if fence.result().is_some() {
+        // The fence signals at its breadcrumb; retire the job too, so the
+        // stop below finds an idle GT rather than a retirement in flight.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

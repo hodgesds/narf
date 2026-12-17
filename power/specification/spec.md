@@ -1280,14 +1280,20 @@ below `minimum_image_size`; the reserve also widens the copy margin),
 `sync_on_suspend` (`pm_sync::pm_sleep_fs_sync`: one `sync_all` task, the
 `pm_fs_sync_work`, waited for with a pending-wakeup check every 5 jiffies,
 `-EBUSY` → `Aborted`; run by `suspend_async` / `suspend_to_idle_async` when
-set and by `hibernate` always) and `pm_async` (`pm_async=off`; gates the
-asynchronous `device_pm` phases above). Not offered for want of backing:
-`pm_test`.
+set and by `hibernate` always), `pm_async` (`pm_async=off`; gates the
+asynchronous `device_pm` phases above) and the `CONFIG_PM_DEBUG` knobs
+`pm_test` / `pm_print_times` / `pm_debug_messages` (`pm_debug`: `pm_test`
+offers `none freezer devices platform` — the abort points the S3/s2idle
+cores have; Linux's `processors`/`core` join when nonboot-CPU disable and
+syscore suspend exist — waits 5 s at the level, unwinds and reports
+success; `pm_print_times` times device-PM callbacks, `pm_debug_messages`
+gates the PM core's extra console lines).
 
 ```rust
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
 pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sync_on_suspend_enabled, pm_async_enabled};
+pub fn pm_debug::{test_level, set_test_level, suspend_test, print_times, debug_messages};
 pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
 pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);

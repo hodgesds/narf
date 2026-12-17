@@ -79,7 +79,9 @@ fn smoke_bcs8_discovery_ads_private_probe_and_retirement() -> TestResult {
                 );
                 saw_copy8 = true;
             }
-            if probe.completion.result().is_some() {
+            // The fence signals at the breadcrumb; the probe's LRC, ring
+            // and tables are reclaimed once its context retires.
+            if probe.completion.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -152,7 +154,7 @@ fn smoke_bcs8_timeout_isolates_copy1_from_copy0() -> TestResult {
     for now in 5_000_000_301..5_000_000_380 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         service_contexts(&w, &mut registered, false);
-        if bad.result().is_some() && good.result().is_some() {
+        if bad.result().is_some() && good.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

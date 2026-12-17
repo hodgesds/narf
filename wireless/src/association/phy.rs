@@ -476,6 +476,7 @@ pub struct ApElements {
     uhr_cap: Option<UhrCapability>,
     uhr_op: Option<UhrOperation>,
     ml_basic: bool,
+    ext_twt_responder: bool,
 }
 impl ApElements {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
@@ -548,6 +549,11 @@ impl ApElements {
                     }
                     _ => {}
                 },
+                he::EXTENDED_CAPABILITIES => {
+                    // Last wins, as mac80211 `ieee802_11_parse_elems`
+                    // overwrites `ext_capab` on each occurrence.
+                    value.ext_twt_responder = he::ext_cap_twt_responder(body);
+                }
                 1 | 50 => {
                     let index = usize::from(id == 50);
                     if rates[index] || body.is_empty() || id == 1 && body.len() > 8 {
@@ -635,6 +641,10 @@ impl ApElements {
     /// A Basic Multi-Link element is present.
     pub fn basic_multi_link(&self) -> bool {
         self.ml_basic
+    }
+    /// AP Extended Capabilities TWT Responder Support (element 127).
+    pub fn ext_twt_responder(&self) -> bool {
+        self.ext_twt_responder
     }
 }
 fn singleton<const N: usize>(slot: &mut Option<[u8; N]>, body: &[u8]) -> Result<(), Error> {
@@ -1371,6 +1381,7 @@ fn select(local: LocalPhy, ap: ApElements, primary: u8, native: bool) -> Result<
         selected.vht.is_some(),
         selected.width,
         selected.center2 != 0,
+        ap.ext_twt_responder,
     )?;
     let primary80 = if selected.width == Width::OneSixty && selected.center2 == 0 {
         if primary < selected.center {

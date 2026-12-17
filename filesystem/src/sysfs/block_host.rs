@@ -32,7 +32,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     add_writable_uevent, class_register, get_or_create_child, get_root, kobject_add_attr,
-    pci_host_name, pci_slot_name, Kobject,
+    kobject_add_writable_attr, kstrtoull10, pci_host_name, pci_slot_name, Kobject,
 };
 
 /// An NVMe controller: Linux `nvme_ctrl.ctrl_device`, class `nvme`.
@@ -57,6 +57,13 @@ pub struct NvmeController {
     pub devt: (u32, u32),
     /// The controller's live `nvme_ctrl_state` name, by instance.
     pub state: fn(u32) -> &'static str,
+    /// APST exit-latency budget by instance (Linux
+    /// `ps_max_latency_us` show).
+    pub ps_max_latency_us: fn(u32) -> u64,
+    /// Record a new APST budget and reconfigure the controller
+    /// (Linux `ps_max_latency_us` store); `false` refuses the
+    /// write.
+    pub set_ps_max_latency_us: fn(u32, u64) -> bool,
 }
 
 /// A virtio device on a virtio-pci function: Linux `struct virtio_device`.
@@ -402,6 +409,22 @@ fn materialize_nvme(c: &NvmeController) {
     const_attr(&node, "address", format!("{}\n", pci_slot_name(c.pci)));
     let (state, instance) = (c.state, c.instance);
     kobject_add_attr(&node, "state", move || format!("{}\n", state(instance)));
+    // `ps_max_latency_us` (Linux `nvme_dev_attrs`, 0644): show the
+    // APST budget, store reconfigures APST (0 disables it).
+    let (show_ps, set_ps, instance) = (c.ps_max_latency_us, c.set_ps_max_latency_us, c.instance);
+    kobject_add_writable_attr(
+        &node,
+        "ps_max_latency_us",
+        move || format!("{}\n", show_ps(instance)),
+        move |buf| {
+            let value = kstrtoull10(buf)?;
+            if set_ps(instance, value) {
+                Ok(())
+            } else {
+                Err(crate::FsError::Io(narf_block::BlockError::IOError))
+            }
+        },
+    );
     let root = get_root();
     let chr = get_or_create_child(&get_or_create_child(&root, "dev"), "char");
     chr.add_symlink(
@@ -606,6 +629,8 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         sqsize: 256,
         devt: (240, 247),
         state: |_| "live",
+        ps_max_latency_us: |_| 25_000,
+        set_ps_max_latency_us: |_, v| v == 0,
     });
     register_block_device_with_identity(
         "smoke-nvme247n1",
@@ -701,6 +726,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
             || show(&ctrl, "transport") != "pcie\n"
             || show(&ctrl, "address") != "fffe:12:03.0\n"
             || show(&ctrl, "state") != "live\n"
+            || show(&ctrl, "ps_max_latency_us") != "25000\n"
             || show(&ctrl, "dev") != "240:247\n"
             || !show(&ctrl, "uevent").ends_with("DEVNAME=nvme247\nNVME_TRTYPE=pcie\n")
             || ctrl.get_symlink("device").as_deref() != Some("../../../fffe:12:03.0")

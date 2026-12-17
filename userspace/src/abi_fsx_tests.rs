@@ -3806,6 +3806,70 @@ fn smoke_abi_fsx_pivot_root_same_root_busy_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_pivot_root_same_root_busy_neg);
 
+// `path_pivot_root`'s topology arms: a new_root that is not a mountpoint
+// and a put_old that is not at or underneath new_root are both -EINVAL.
+// Both used to succeed, installing a root the runtime had not assembled
+// (or parking the old root where the post-pivot detach cannot reach it).
+fn smoke_abi_fsx_pivot_root_topology_einval_neg() -> TestResult {
+    with_setup(|| {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        crate::handlers::__test_root_dir_reset();
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+            return Err("unshare(CLONE_NEWNS) failed");
+        }
+        let mkdir = |path: &'static [u8]| {
+            call(
+                Syscall::Mkdirat.raw(),
+                a3(AT_FDCWD, path.as_ptr() as u64, 0o755, 0),
+            ) == Some(0)
+        };
+        // A plain directory as new_root (put_old inside it, so only the
+        // mountpoint arm can refuse).
+        if !mkdir(b"/abi-pvr-plain\0") || !mkdir(b"/abi-pvr-plain/old\0") {
+            return Err("setup mkdir of the plain new root failed");
+        }
+        let plain = call(
+            Syscall::PivotRoot.raw(),
+            a2(
+                c"/abi-pvr-plain".as_ptr() as u64,
+                c"/abi-pvr-plain/old".as_ptr() as u64,
+                0,
+            ),
+        );
+        if plain != Some(EINVAL) {
+            return Err("pivot_root into a non-mountpoint must return -EINVAL");
+        }
+        // A real mount as new_root, but put_old outside it.
+        let margs = SyscallArgs {
+            arg0: c"none".as_ptr() as u64,
+            arg1: c"/abi-pvr-topo".as_ptr() as u64,
+            arg2: c"tmpfs".as_ptr() as u64,
+            ..Default::default()
+        };
+        if call(Syscall::Mount.raw(), margs) != Some(0) || !mkdir(b"/abi-pvr-outside\0") {
+            return Err("setup mount/mkdir for the put_old arm failed");
+        }
+        let outside = call(
+            Syscall::PivotRoot.raw(),
+            a2(
+                c"/abi-pvr-topo".as_ptr() as u64,
+                c"/abi-pvr-outside".as_ptr() as u64,
+                0,
+            ),
+        );
+        let root_unchanged = crate::handlers::root_dir_of(FAKE_TASK).is_none_or(|root| root == "/");
+        crate::handlers::__test_root_dir_reset();
+        if outside != Some(EINVAL) {
+            return Err("pivot_root with put_old outside new_root must return -EINVAL");
+        }
+        if !root_unchanged {
+            return Err("a refused pivot_root installed the new root anyway");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_pivot_root_topology_einval_neg);
+
 // Positive pin: the container idiom must keep working. A real directory
 // mount as new_root, with put_old inside it, still returns 0 — so the errno
 // arms above cannot be tightened into rejecting a legitimate pivot.

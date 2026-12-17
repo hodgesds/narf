@@ -112,7 +112,8 @@ fn run_policy(
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         observed |= policy(w, priority, timeslice);
         service_contexts(w, registered, true);
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; retirement follows it.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

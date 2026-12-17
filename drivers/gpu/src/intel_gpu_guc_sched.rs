@@ -993,7 +993,15 @@ impl<A: BootAllocator> GuCScheduler<A> {
 
     /// No firmware context is registered, in flight or retiring.
     pub(crate) fn idle(&self) -> bool {
-        self.defaults_ready() && self.resources.contexts.is_empty()
+        self.defaults_ready() && self.retired()
+    }
+
+    /// Every submitted context has retired: disabled, deregistered, its
+    /// retire invalidation acknowledged and its backing reclaimed. A job's
+    /// fence signals earlier, at its breadcrumb, so a signalled fence does
+    /// not imply this. Unlike [`Self::idle`], it holds before priming.
+    pub(crate) fn retired(&self) -> bool {
+        self.resources.contexts.is_empty()
     }
 
     /// Continue the user epoch of a previous scheduler that stopped cleanly

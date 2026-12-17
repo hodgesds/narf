@@ -16,9 +16,8 @@
 //! | `pm_freeze_timeout` (rw) | [`crate::freezer::freeze_timeout_msecs`] |
 //! | `pm_wakeup_irq` (ro) | [`narf_interrupts::wake::last_wakeup`] |
 //! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
-//!
-//! Not offered, because nothing in NARF backs them: the debug knobs
-//! (`pm_test`, `pm_print_times`, `pm_debug_messages`).
+//! | `pm_test` (rw) | [`crate::pm_debug`]: suspend test level |
+//! | `pm_print_times`, `pm_debug_messages` (rw) | [`crate::pm_debug`] |
 //!
 //! Access control is the files' root-owned 0644 mode, as for `state`.
 
@@ -75,6 +74,19 @@ pub fn populate(power: &Arc<Kobject>) {
         pm_freeze_timeout_store,
     );
     kobject_add_fallible_attr(power, "pm_wakeup_irq", pm_wakeup_irq_show);
+    kobject_add_writable_attr(power, "pm_test", pm_test_show, pm_test_store);
+    kobject_add_writable_attr(
+        power,
+        "pm_print_times",
+        pm_print_times_show,
+        pm_print_times_store,
+    );
+    kobject_add_writable_attr(
+        power,
+        "pm_debug_messages",
+        pm_debug_messages_show,
+        pm_debug_messages_store,
+    );
     populate_suspend_stats(power);
 }
 
@@ -498,6 +510,51 @@ fn populate_suspend_stats(power: &Arc<Kobject>) {
             format!("{}\n", snapshot().max_hw_sleep)
         });
     }
+}
+
+// ── pm_test / pm_print_times / pm_debug_messages ───────────────────
+
+/// `kernel/power/main.c::pm_test_show`: offered levels, current
+/// bracketed. `processors` / `core` are absent until the suspend
+/// core has those phases (see [`crate::pm_debug`]).
+fn pm_test_show() -> String {
+    let current = crate::pm_debug::test_level();
+    bracketed(
+        crate::pm_debug::PmTestLevel::ALL
+            .into_iter()
+            .map(|level| (level.label(), level == current)),
+    )
+}
+
+/// `kernel/power/main.c::pm_test_store`: an offered label, up to an
+/// optional newline, else `-EINVAL`.
+fn pm_test_store(data: &[u8]) -> Result<(), FsError> {
+    let level =
+        crate::pm_debug::PmTestLevel::parse(first_line(data)).ok_or(FsError::InvalidData)?;
+    crate::pm_debug::set_test_level(level);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_print_times_show`.
+fn pm_print_times_show() -> String {
+    format!("{}\n", u8::from(crate::pm_debug::print_times()))
+}
+
+/// `kernel/power/main.c::pm_print_times_store` (0/1 switch).
+fn pm_print_times_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_debug::set_print_times(parse_switch(data)? == 1);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_debug_messages_show`.
+fn pm_debug_messages_show() -> String {
+    format!("{}\n", u8::from(crate::pm_debug::debug_messages()))
+}
+
+/// `kernel/power/main.c::pm_debug_messages_store` (0/1 switch).
+fn pm_debug_messages_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_debug::set_debug_messages(parse_switch(data)? == 1);
+    Ok(())
 }
 
 /// Forget written `resume` / `resume_offset` values.

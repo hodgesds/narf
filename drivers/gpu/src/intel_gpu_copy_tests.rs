@@ -22,7 +22,9 @@ fn finish_copy(gt: &mut GuCGt<Window, Arena>, w: &Window, fence: &CompletionFenc
     for now in start..start + 200 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         service_contexts(w, &mut registered, true);
-        if fence.result().is_some() {
+        // A copy fence signals at its breadcrumb (Linux xe_hw_fence); the
+        // job's context, tables and object references go at retirement.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
