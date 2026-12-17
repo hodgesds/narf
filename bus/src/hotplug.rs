@@ -157,6 +157,11 @@ struct DefaultDispatcher;
 
 impl HotplugListener for DefaultDispatcher {
     fn on_event(&self, ev: HotplugEvent) {
+        // `pciehp_configure_device` / `pciehp_unconfigure_device` take
+        // `pci_lock_rescan_remove`: a slot's bind or unbind is serialised
+        // with every other slot's and with the sysfs `rescan` and `remove`
+        // stores.
+        let _rescan_remove = crate::pci_remove::lock_rescan_remove_blocking();
         match ev {
             HotplugEvent::Attach { .. } => {
                 // Try to bind the new device. probe_all_pci is

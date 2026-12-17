@@ -64,7 +64,9 @@ pub(crate) fn record_host_window(base: PhysAddr, segment: u16, first_bus: u8, la
 /// `pci_rescan_remove_lock`.
 static RESCAN_REMOVE: AtomicBool = AtomicBool::new(false);
 
-struct RescanRemoveGuard;
+/// A held `pci_rescan_remove_lock`; dropping it unlocks.
+#[derive(Debug)]
+pub(crate) struct RescanRemoveGuard;
 
 impl Drop for RescanRemoveGuard {
     fn drop(&mut self) {
@@ -72,19 +74,47 @@ impl Drop for RescanRemoveGuard {
     }
 }
 
+fn take_rescan_remove() -> bool {
+    RESCAN_REMOVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// `pci_lock_rescan_remove()` without waiting: the guard if the lock was
+/// free.
+pub(crate) fn try_lock_rescan_remove() -> Option<RescanRemoveGuard> {
+    if take_rescan_remove() {
+        Some(RescanRemoveGuard)
+    } else {
+        None
+    }
+}
+
+/// `pci_lock_rescan_remove()` as the PCIe hot-plug slot thread takes it
+/// around a slot's driver bind or unbind (`pciehp_configure_device`,
+/// `pciehp_unconfigure_device`): wait until the lock is free, however
+/// long the holder takes, as `mutex_lock` does. On a kernel thread the
+/// wait yields the CPU, so a holder descheduled on it runs and unlocks.
+pub(crate) fn lock_rescan_remove_blocking() -> RescanRemoveGuard {
+    loop {
+        if let Some(guard) = try_lock_rescan_remove() {
+            return guard;
+        }
+        if !narf_scheduler::cooperative_yield() {
+            narf_scheduler::sleep_pumps::run();
+            core::hint::spin_loop();
+        }
+    }
+}
+
 fn lock_rescan_remove() -> Result<RescanRemoveGuard, PciOpError> {
-    let take = || {
-        RESCAN_REMOVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    };
-    if take() {
+    if take_rescan_remove() {
         return Ok(RescanRemoveGuard);
     }
     let mut taken = false;
     let _ = narf_scheduler::responsive_spin_until(
         || {
-            taken = take();
+            taken = take_rescan_remove();
             taken
         },
         narf_time::Deadline::after_ms(30_000),
