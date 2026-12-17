@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): crypto/crypto_user.c, crypto/algapi.c,
+// crypto/api.c, crypto/af_alg.c, include/linux/crypto.h.
+// Linux kernel credits: see LICENSES.md.
+
+//! Registry hooks for the user-facing interfaces.
+//!
+//! `AF_ALG` binds a socket to an algorithm by name or driver name and
+//! needs to know whether a handle still wants a key (Linux's
+//! `CRYPTO_TFM_NEED_KEY`, which decides between a keyed and a "nokey"
+//! operation socket). `NETLINK_CRYPTO` reports each registration with its
+//! use count, changes a priority (`CRYPTO_MSG_UPDATEALG`) and deletes a
+//! template instance nothing uses (`CRYPTO_MSG_DELALG`). Neither needs
+//! more of the registry than this module exposes.
+//!
+//! Use counts are the registry's own references: a handle allocated from
+//! an entry holds it, so an entry's users are its live handles plus the
+//! template instances built on it (Linux counts a spawn as a reference
+//! too). A priority change replaces the entry; handles still holding the
+//! old one keep counting toward the driver until they are freed.
+
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::{
+    by_driver, ensure_generic, generic, hash_keyed, register, AeadTfm, AlgInfo, CryptoError, Entry,
+    HashTfm, Imp, Kind, RngTfm, SkcipherTfm, TestState, ALGS,
+};
+
+/// Entries a priority change replaced while handles still held them,
+/// with their driver names: those handles still use the driver.
+static RETIRED: IrqSafeSpinLock<Vec<(String, Weak<Entry>)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Every kind, in the order a kind-less lookup tries them.
+const KINDS: [Kind; 8] = [
+    Kind::Hash,
+    Kind::Skcipher,
+    Kind::Aead,
+    Kind::Sig,
+    Kind::Kpp,
+    Kind::Akcipher,
+    Kind::Rng,
+    Kind::Kem,
+];
+
+/// Whether the driver name `instance` names `driver` as a template
+/// argument at any depth (`"hmac(sha256-generic)"` is built on
+/// `"sha256-generic"`): the instances Linux's `crypto_remove_spawns`
+/// takes down with the algorithm they were built on.
+pub fn spawned_on(instance: &str, driver: &str) -> bool {
+    if driver.is_empty() || instance.len() <= driver.len() {
+        return false;
+    }
+    let bytes = instance.as_bytes();
+    let mut from = 0;
+    while let Some(at) = instance[from..].find(driver) {
+        let start = from + at;
+        let end = start + driver.len();
+        let before = start.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(end).copied();
+        if matches!(before, Some(b'(' | b',')) && matches!(after, Some(b')' | b',')) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Whether `driver` names a template instance (`CRYPTO_ALG_INSTANCE`):
+/// NARF's instances are the registrations a template made, whose driver
+/// names carry their arguments in parentheses.
+pub fn is_instance(driver: &str) -> bool {
+    driver.contains('(')
+}
+
+fn users_locked(algs: &[Arc<Entry>], retired: &[(String, Weak<Entry>)], e: &Arc<Entry>) -> u32 {
+    let held = Arc::strong_count(e).saturating_sub(1);
+    let old = retired
+        .iter()
+        .filter(|(d, _)| *d == e.info.driver)
+        .map(|(_, w)| w.strong_count())
+        .sum::<usize>();
+    let spawns = algs
+        .iter()
+        .filter(|o| spawned_on(&o.info.driver, &e.info.driver))
+        .count();
+    (held + old + spawns).min(u32::MAX as usize) as u32
+}
+
+/// One registration with its use count, for `CRYPTO_MSG_GETALG`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserAlgRecord {
+    /// The implementation's description.
+    pub info: AlgInfo,
+    /// Self-test outcome.
+    pub state: TestState,
+    /// Live handles and template instances using it (Linux's
+    /// `cra_refcnt` less the registration's own reference).
+    pub users: u32,
+}
+
+/// Every registration with its use count, in registration order (the
+/// order Linux's `crypto_alg_list` walk reports them).
+pub fn registered() -> Vec<UserAlgRecord> {
+    ensure_generic();
+    let algs = ALGS.lock();
+    let mut retired = RETIRED.lock();
+    retired.retain(|(_, w)| w.strong_count() > 0);
+    algs.iter()
+        .map(|e| UserAlgRecord {
+            info: e.info.clone(),
+            state: e.state,
+            users: users_locked(&algs, &retired, e),
+        })
+        .collect()
+}
+
+/// Use count of the registration `driver` (see [`UserAlgRecord::users`]).
+pub fn users(driver: &str) -> Option<u32> {
+    let algs = ALGS.lock();
+    let retired = RETIRED.lock();
+    algs.iter()
+        .find(|e| e.info.driver == driver)
+        .map(|e| users_locked(&algs, &retired, e))
+}
+
+/// Change the priority of the registration `driver`
+/// (`CRYPTO_MSG_UPDATEALG`). Template instances built on it are removed
+/// first, as `crypto_remove_spawns` does, so the next lookup of such a
+/// template instantiates it over whatever is best under the new
+/// priorities. Handles already allocated keep working.
+pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
+    ensure_generic();
+    let mut algs = ALGS.lock();
+    if !algs.iter().any(|e| e.info.driver == driver) {
+        return Err(CryptoError::NotFound);
+    }
+    let mut removed = Vec::new();
+    algs.retain(|e| {
+        let spawn = spawned_on(&e.info.driver, driver);
+        if spawn {
+            removed.push(e.clone());
+        }
+        !spawn
+    });
+    let Some(pos) = algs.iter().position(|e| e.info.driver == driver) else {
+        return Err(CryptoError::NotFound);
+    };
+    let old = algs[pos].clone();
+    let mut info = old.info.clone();
+    info.priority = priority;
+    algs[pos] = Arc::new(Entry {
+        info,
+        imp: old.imp.clone(),
+        state: old.state,
+    });
+    {
+        let mut retired = RETIRED.lock();
+        retired.retain(|(_, w)| w.strong_count() > 0);
+        // `old` itself is one reference; anything beyond it is a handle.
+        if Arc::strong_count(&old) > 1 {
+            retired.push((String::from(driver), Arc::downgrade(&old)));
+        }
+    }
+    drop(algs);
+    drop(old);
+    drop(removed);
+    Ok(())
+}
+
+/// Remove the registration `driver` if nothing uses it
+/// (`CRYPTO_MSG_DELALG`'s `cra_refcnt > 2` test and the unregister, done
+/// under one hold of the registry lock). `None` when nothing is
+/// registered under that name, `Some(false)` when it is in use.
+pub fn unregister_unused(driver: &str) -> Option<bool> {
+    let mut algs = ALGS.lock();
+    let retired = RETIRED.lock();
+    let pos = algs.iter().position(|e| e.info.driver == driver)?;
+    if users_locked(&algs, &retired, &algs[pos]) != 0 {
+        return Some(false);
+    }
+    drop(retired);
+    let entry = algs.remove(pos);
+    drop(algs);
+    drop(entry);
+    Some(true)
+}
+
+/// Build `hmac(<driver>)` over the hash registered as `driver`, the
+/// template instantiation `crypto_lookup_template` performs when the
+/// argument is a driver name rather than an algorithm name.
+fn hmac_over_driver(name: &str) {
+    let Some(inner) = name.strip_prefix("hmac(").and_then(|s| s.strip_suffix(')')) else {
+        return;
+    };
+    let Some(base) = by_driver(inner, Kind::Hash) else {
+        return;
+    };
+    if !base.info.key_sizes.is_empty() {
+        return;
+    }
+    let Imp::Hash(h) = &base.imp else {
+        return;
+    };
+    let info = AlgInfo {
+        name: alloc::format!("hmac({})", base.info.name),
+        driver: String::from(name),
+        priority: base.info.priority,
+        kind: Kind::Hash,
+        block_size: base.info.block_size,
+        out_size: base.info.out_size,
+        iv_size: 0,
+        key_sizes: Vec::new(),
+        offload: base.info.offload,
+    };
+    let imp = Imp::Hash(Arc::new(generic::Hmac {
+        inner: h.clone(),
+        block: base.info.block_size,
+    }));
+    // A racing instantiation may have registered it first; the caller's
+    // driver lookup finds whichever won.
+    let _ = register(info, imp);
+}
+
+/// Resolve `name` the way `crypto_alg_mod_lookup` does for a user
+/// request: a registration whose driver name is exactly `name` wins,
+/// then the best tested implementation of the algorithm `name`
+/// (instantiating a template on a miss). `by_driver` and `by_name` are
+/// the kind's `alloc_*_driver` / `alloc_*`.
+fn resolve<T>(
+    name: &str,
+    kind: Kind,
+    by_driver: fn(&str) -> Result<T, CryptoError>,
+    by_name: fn(&str) -> Result<T, CryptoError>,
+) -> Result<T, CryptoError> {
+    ensure_generic();
+    match by_driver(name) {
+        Err(CryptoError::NotFound) => {}
+        found => return found,
+    }
+    match by_name(name) {
+        Err(CryptoError::NotFound) if kind == Kind::Hash => {
+            hmac_over_driver(name);
+            by_driver(name)
+        }
+        other => other,
+    }
+}
+
+fn resolve_info(name: &str, kind: Kind) -> Result<AlgInfo, CryptoError> {
+    use super::*;
+    match kind {
+        Kind::Hash => resolve(name, kind, alloc_hash_driver, alloc_hash).map(|t| t.info().clone()),
+        Kind::Skcipher => {
+            resolve(name, kind, alloc_skcipher_driver, alloc_skcipher).map(|t| t.info().clone())
+        }
+        Kind::Aead => resolve(name, kind, alloc_aead_driver, alloc_aead).map(|t| t.info().clone()),
+        Kind::Sig => resolve(name, kind, alloc_sig_driver, alloc_sig).map(|t| t.info().clone()),
+        Kind::Kpp => resolve(name, kind, alloc_kpp_driver, alloc_kpp).map(|t| t.info().clone()),
+        Kind::Akcipher => {
+            resolve(name, kind, alloc_akcipher_driver, alloc_akcipher).map(|t| t.info().clone())
+        }
+        Kind::Rng => resolve(name, kind, alloc_rng_driver, alloc_rng).map(|t| t.info().clone()),
+        Kind::Kem => resolve(name, kind, alloc_kem_driver, alloc_kem).map(|t| t.info().clone()),
+    }
+}
+
+/// Instantiate `name` (an algorithm or a driver name) as `CRYPTO_MSG_NEWALG`
+/// does, trying every kind (or only `kind`), and describe the
+/// registration found.
+pub fn instantiate(name: &str, kind: Option<Kind>) -> Result<AlgInfo, CryptoError> {
+    let mut err = CryptoError::NotFound;
+    for k in KINDS
+        .iter()
+        .copied()
+        .filter(|k| kind.is_none_or(|want| want == *k))
+    {
+        match resolve_info(name, k) {
+            Ok(info) => return Ok(info),
+            Err(CryptoError::NotFound) => {}
+            Err(e) => err = e,
+        }
+    }
+    Err(err)
+}
+
+/// A hash / MAC handle on `name`, by driver or algorithm name.
+pub fn alloc_hash_user(name: &str) -> Result<HashTfm, CryptoError> {
+    resolve(
+        name,
+        Kind::Hash,
+        super::alloc_hash_driver,
+        super::alloc_hash,
+    )
+}
+
+/// A symmetric cipher handle on `name`, by driver or algorithm name.
+pub fn alloc_skcipher_user(name: &str) -> Result<SkcipherTfm, CryptoError> {
+    resolve(
+        name,
+        Kind::Skcipher,
+        super::alloc_skcipher_driver,
+        super::alloc_skcipher,
+    )
+}
+
+/// An AEAD handle on `name`, by driver or algorithm name; the tag length
+/// starts at the algorithm's maximum.
+pub fn alloc_aead_user(name: &str) -> Result<AeadTfm, CryptoError> {
+    resolve(
+        name,
+        Kind::Aead,
+        super::alloc_aead_driver,
+        super::alloc_aead,
+    )
+}
+
+/// A DRBG handle on `name`, by driver or algorithm name.
+pub fn alloc_rng_user(name: &str) -> Result<RngTfm, CryptoError> {
+    resolve(name, Kind::Rng, super::alloc_rng_driver, super::alloc_rng)
+}
+
+/// Key state and duplication of a keyed handle, for interfaces that share
+/// one handle between several users (`AF_ALG`'s bound socket and the
+/// operation sockets accepted from it).
+pub trait UserTfm: Sized {
+    /// Whether the algorithm takes a key at all.
+    fn takes_key(&self) -> bool;
+    /// Whether it takes one and has none yet (`CRYPTO_TFM_NEED_KEY`).
+    fn needs_key(&self) -> bool;
+    /// A second handle on the same implementation with the same key
+    /// (and, for an AEAD, the same tag length).
+    fn duplicate(&self) -> Self;
+    /// A second handle on the same implementation with no key (an AEAD
+    /// keeps its tag length): what a failed `setkey` leaves behind, since
+    /// Linux sets `CRYPTO_TFM_NEED_KEY` again when one fails.
+    fn unkeyed(&self) -> Self;
+}
+
+impl UserTfm for HashTfm {
+    fn takes_key(&self) -> bool {
+        hash_keyed(&self.entry.info)
+    }
+
+    fn needs_key(&self) -> bool {
+        self.takes_key() && self.key.is_none()
+    }
+
+    fn duplicate(&self) -> Self {
+        HashTfm {
+            entry: self.entry.clone(),
+            key: self.key.clone(),
+        }
+    }
+
+    fn unkeyed(&self) -> Self {
+        HashTfm {
+            entry: self.entry.clone(),
+            key: None,
+        }
+    }
+}
+
+impl UserTfm for SkcipherTfm {
+    fn takes_key(&self) -> bool {
+        true
+    }
+
+    fn needs_key(&self) -> bool {
+        self.key.is_none()
+    }
+
+    fn duplicate(&self) -> Self {
+        SkcipherTfm {
+            entry: self.entry.clone(),
+            key: self.key.clone(),
+        }
+    }
+
+    fn unkeyed(&self) -> Self {
+        SkcipherTfm {
+            entry: self.entry.clone(),
+            key: None,
+        }
+    }
+}
+
+impl UserTfm for AeadTfm {
+    fn takes_key(&self) -> bool {
+        true
+    }
+
+    fn needs_key(&self) -> bool {
+        self.key.is_none()
+    }
+
+    fn duplicate(&self) -> Self {
+        AeadTfm {
+            entry: self.entry.clone(),
+            key: self.key.clone(),
+            tag_len: self.tag_len,
+        }
+    }
+
+    fn unkeyed(&self) -> Self {
+        AeadTfm {
+            entry: self.entry.clone(),
+            key: None,
+            tag_len: self.tag_len,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_instance, spawned_on};
+
+    #[test]
+    fn spawn_matches_whole_arguments_at_any_depth() {
+        assert!(spawned_on("hmac(sha256-generic)", "sha256-generic"));
+        assert!(spawned_on(
+            "authenc(hmac(sha256-generic),cbc-aes-generic)",
+            "cbc-aes-generic"
+        ));
+        assert!(spawned_on(
+            "authenc(hmac(sha256-generic),cbc-aes-generic)",
+            "hmac(sha256-generic)"
+        ));
+        assert!(spawned_on(
+            "authenc(hmac(sha256-generic),cbc-aes-generic)",
+            "sha256-generic"
+        ));
+        // A prefix or suffix of an argument is a different driver.
+        assert!(!spawned_on("hmac(sha256-generic)", "sha256"));
+        assert!(!spawned_on("hmac(xsha256-generic)", "sha256-generic"));
+        assert!(!spawned_on("sha256-generic", "sha256-generic"));
+        assert!(!spawned_on("hmac(sha256-generic)", ""));
+    }
+
+    #[test]
+    fn instances_are_parenthesised_drivers() {
+        assert!(is_instance("hmac(sha256-generic)"));
+        assert!(!is_instance("cbc-aes-generic"));
+    }
+}

@@ -162,6 +162,7 @@ pub mod vdso;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
+mod abi_af_alg_tests;
 mod abi_aio_tests;
 mod abi_alarm_clock_tests;
 mod abi_async_tests;
@@ -203,6 +204,7 @@ mod abi_ipc_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;
+mod abi_ktls_tests;
 mod abi_lookup_error_tests;
 mod abi_mbind_vma_tests;
 mod abi_mem2_tests;

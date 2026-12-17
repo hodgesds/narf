@@ -1348,7 +1348,9 @@ fn e2e_real_rust_module_loads_raw_and_compressed() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
 
@@ -1472,7 +1474,9 @@ fn e2e_runtime_module_allocates_and_runs_futures() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
 
@@ -1531,7 +1535,9 @@ fn e2e_runtime_module_reads_load_parameters() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
     let Some(image) = stamp_fixture_abi(staged, abi) else {

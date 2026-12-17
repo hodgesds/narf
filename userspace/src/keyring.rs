@@ -93,6 +93,23 @@ pub fn __test_keyring_reset() {
     NEXT_SERIAL.store(1000, Ordering::Relaxed);
 }
 
+/// The payload of key `serial` for an in-kernel consumer that takes its
+/// secret from a `user` or `logon` key, as `AF_ALG`'s
+/// `ALG_SET_KEY_BY_KEY_SERIAL` does (`key_data_ptr_user` in
+/// `crypto/af_alg.c`): `ENOKEY` for no such key, `EKEYREVOKED` for a
+/// revoked one, `ENOPROTOOPT` for a key of another type. NARF has no
+/// `encrypted` or `trusted` key types to unwrap.
+pub(crate) fn user_key_payload(serial: i32) -> Result<zeroize::Zeroizing<Vec<u8>>, i64> {
+    with_keys(|m| match m.get(&serial) {
+        None => Err(ENOKEY),
+        Some(k) if k.revoked => Err(EKEYREVOKED),
+        Some(k) if k.ktype == "user" || k.ktype == "logon" => {
+            Ok(zeroize::Zeroizing::new(k.payload.clone()))
+        }
+        Some(_) => Err(ENOPROTOOPT),
+    })
+}
+
 /// `add_key(type, description, payload, plen, keyring)` → key serial.
 ///
 /// Adding a `(type, description)` that already names a live key updates its
@@ -176,6 +193,33 @@ pub fn sys_request_key(ctx: &mut dyn TrapContext) {
         Some(s) => ctx.set_return(ok(s as u64)),
         None => ctx.set_return(err(ENOKEY)),
     }
+}
+
+/// A kernel caller's key lookup (Linux `request_key` from inside the kernel,
+/// then the payload read under the key's semaphore): the payload of the live
+/// key of `ktype` and `desc`, or the positive errno `ENOKEY` (none) /
+/// `EKEYREVOKED` (only a revoked one). dm-crypt's `:<size>:logon:<desc>`
+/// table keys come through here; userspace never reads a `logon` key back.
+pub fn kernel_key_payload(
+    ktype: &str,
+    desc: &str,
+) -> Result<narf_block::dm_crypt::KeyPayload, i32> {
+    use narf_block::dm_crypt::errno::{EKEYREVOKED, ENOKEY};
+    use narf_block::dm_crypt::KeyPayload;
+    with_keys(|m| {
+        let mut revoked = false;
+        for k in m.values() {
+            if k.ktype != ktype || k.description != desc {
+                continue;
+            }
+            if k.revoked {
+                revoked = true;
+                continue;
+            }
+            return Ok(KeyPayload::new(k.payload.clone()));
+        }
+        Err(if revoked { EKEYREVOKED } else { ENOKEY })
+    })
 }
 
 fn find_serial(ktype: &str, desc: &str) -> Option<i32> {

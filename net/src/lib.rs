@@ -61,6 +61,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    // `wg_netns_pre_exit`: devices whose socket lived here.
+    wireguard::device::netns_pre_exit(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
@@ -73,6 +75,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
+    xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
 }
@@ -105,6 +108,7 @@ pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_stack;
+pub mod ktls;
 pub mod macsec;
 pub mod mqtt;
 pub mod napi;
@@ -119,6 +123,7 @@ pub mod netdev_printk;
 pub use narf_console as __console;
 pub mod netfilter;
 pub mod netlink_audit;
+pub mod netlink_crypto;
 pub mod netlink_diag;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
@@ -163,6 +168,7 @@ pub mod tcp;
 pub mod tcp_stack;
 pub mod tls;
 pub mod tls_client;
+pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
 pub mod txq;
@@ -172,6 +178,7 @@ pub mod vlan;
 pub mod watchdog;
 pub mod wireguard;
 pub mod ws;
+pub mod xfrm;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
     AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
@@ -211,7 +218,11 @@ mod tcp_timer_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tls_client_suite_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_pq_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]

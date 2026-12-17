@@ -37,10 +37,12 @@
 //! no XMM/YMM/ZMM or NEON state, no MXCSR, no `#NM` under CR0.TS.
 //! They are therefore safe in any kernel context, including early
 //! boot and interrupt context, with no section and no interrupt
-//! masking. PCLMULQDQ folding (x86) and VPCLMULQDQ (VEX/EVEX) are
-//! *not* used: the former would need the guarded section (which
-//! lives in `crypto`, above this crate) and the latter cannot run
-//! under the current guard at all. Both are tracked as follow-ups.
+//! masking. On x86, buffers of 504 bytes and more run three
+//! interleaved `crc32` streams joined by table-driven shifts
+//! (`crc32c_x86.rs`), still general-purpose registers only.
+//! PCLMULQDQ / VPCLMULQDQ folding needs a SIMD section, which lives in
+//! `crypto` above this crate: the crypto API's `crc32c-pclmul` /
+//! `crc32c-vpclmul` drivers fold there.
 //!
 //! Feature detection: x86 CPUID.01H:ECX bit 20 (SSE4.2); aarch64
 //! `ID_AA64ISAR0_EL1` CRC32 field (bits 19:16) >= 1 (FEAT_CRC32).
@@ -51,6 +53,11 @@
 //! the booted CPU selects.
 
 use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Three interleaved `crc32` streams for long buffers (x86 SSE4.2).
+#[cfg(target_arch = "x86_64")]
+#[path = "crc32c_x86.rs"]
+mod x86;
 
 /// Reflected Castagnoli polynomial (0x1EDC6F41 bit-reversed).
 const POLY: u32 = 0x82F6_3B78;
@@ -162,19 +169,7 @@ fn probe_hw() -> bool {
 
 #[cfg(all(target_arch = "aarch64", not(test)))]
 fn probe_hw() -> bool {
-    let isar0: u64;
-    // SAFETY: ID_AA64ISAR0_EL1 is readable at EL1 (the kernel and
-    // loadable modules) and the read has no side effects. Host test
-    // builds compile the `not(test)`-gated stub below instead.
-    unsafe {
-        core::arch::asm!(
-            "mrs {v}, ID_AA64ISAR0_EL1",
-            v = out(reg) isar0,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    // CRC32 field, bits 19:16: >= 1 means FEAT_CRC32 (crc32c*).
-    (isar0 >> 16) & 0xF >= 1
+    crate::crc_arm64::features().0
 }
 
 #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(test)))))]
@@ -188,6 +183,8 @@ fn probe_hw() -> bool {
 /// The caller must have probed CPUID.01H:ECX bit 20 (SSE4.2).
 #[cfg(target_arch = "x86_64")]
 unsafe fn crc32c_hw(seed: u32, data: &[u8]) -> u32 {
+    // SAFETY: SSE4.2 probed by the caller, as `three_way` requires.
+    let (seed, data) = unsafe { x86::three_way(seed, data) };
     let mut crc = u64::from(seed);
     let mut words = data.chunks_exact(8);
     for word in &mut words {
@@ -248,78 +245,19 @@ unsafe fn crc32c_hw(seed: u32, data: &[u8]) -> u32 {
     crc
 }
 
-/// aarch64 FEAT_CRC32 `crc32c*`: Castagnoli, GP registers only. The
-/// `c` forms are the Castagnoli polynomial; the plain `crc32b/h/w/x`
-/// forms are the IEEE polynomial and must not be used here.
+/// aarch64 FEAT_CRC32 `crc32c*` (the `c` forms are Castagnoli; the
+/// plain `crc32b/h/w/x` forms are IEEE), with three interleaved streams
+/// merged by `PMULL` on long buffers where FEAT_PMULL is present (see
+/// [`crate::crc_arm64`]).
 ///
 /// # Safety
 /// The caller must have probed FEAT_CRC32
 /// (`ID_AA64ISAR0_EL1` bits 19:16 >= 1).
 #[cfg(all(target_arch = "aarch64", not(test)))]
 unsafe fn crc32c_hw(seed: u32, data: &[u8]) -> u32 {
-    let mut crc = seed;
-    let mut words = data.chunks_exact(8);
-    for word in &mut words {
-        let v = u64::from_le_bytes([
-            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-        ]);
-        // SAFETY: FEAT_CRC32 probed by the caller; `crc32cx` touches
-        // no SIMD state. `.arch_extension crc` lets the assembler
-        // accept the instruction on a baseline target-cpu; the probe
-        // is the actual gate.
-        unsafe {
-            core::arch::asm!(
-                ".arch_extension crc",
-                "crc32cx {crc:w}, {crc:w}, {v:x}",
-                crc = inout(reg) crc,
-                v = in(reg) v,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-    }
-    let mut rem = words.remainder();
-    if rem.len() >= 4 {
-        let v = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
-        // SAFETY: as above, `crc32cw`.
-        unsafe {
-            core::arch::asm!(
-                ".arch_extension crc",
-                "crc32cw {crc:w}, {crc:w}, {v:w}",
-                crc = inout(reg) crc,
-                v = in(reg) v,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        rem = &rem[4..];
-    }
-    if rem.len() >= 2 {
-        let v = u32::from(u16::from_le_bytes([rem[0], rem[1]]));
-        // SAFETY: as above, `crc32ch`.
-        unsafe {
-            core::arch::asm!(
-                ".arch_extension crc",
-                "crc32ch {crc:w}, {crc:w}, {v:w}",
-                crc = inout(reg) crc,
-                v = in(reg) v,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        rem = &rem[2..];
-    }
-    if let [last] = rem {
-        let v = u32::from(*last);
-        // SAFETY: as above, `crc32cb`.
-        unsafe {
-            core::arch::asm!(
-                ".arch_extension crc",
-                "crc32cb {crc:w}, {crc:w}, {v:w}",
-                crc = inout(reg) crc,
-                v = in(reg) v,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-    }
-    crc
+    let pmull = crate::crc_arm64::features().1;
+    // SAFETY: FEAT_CRC32 probed by the caller; FEAT_PMULL just checked.
+    unsafe { crate::crc_arm64::crc32c(seed, data, pmull) }
 }
 
 /// No hardware path on this target; `probe_hw` never reports one,
@@ -384,6 +322,21 @@ fn smoke_lib_crc32c_vectors_and_dispatch() -> narf_kernel_test::TestResult {
         let whole = crc32c(seed, &buf[..97]);
         if crc32c(crc32c(seed, &buf[..13]), &buf[13..97]) != whole {
             return TestResult::Fail("crc32c: split chaining mismatch");
+        }
+    }
+    // Long buffers: the aarch64 three-stream PMULL merge starts at 768
+    // bytes and works in 768-byte rounds.
+    let mut long = [0u8; 4100];
+    let mut x = 0x9e37_79b9u32;
+    for b in long.iter_mut() {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *b = (x >> 24) as u8;
+    }
+    for len in [767usize, 768, 769, 1024, 1535, 1536, 1537, 2311, 3072, 4099] {
+        for seed in [0u32, !0] {
+            if crc32c(seed, &long[1..=len]) != crc32c_portable(seed, &long[1..=len]) {
+                return TestResult::Fail("crc32c: long dispatched != portable");
+            }
         }
     }
     TestResult::Pass

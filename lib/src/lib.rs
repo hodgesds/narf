@@ -26,6 +26,8 @@ pub mod cpumask;
 pub mod cputime;
 pub mod crc32;
 pub mod crc32c;
+#[cfg(all(target_arch = "aarch64", not(test)))]
+mod crc_arm64;
 pub mod deferred_wake;
 pub mod directmap;
 pub mod errno;

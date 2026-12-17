@@ -701,9 +701,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     async fn zero_tail_past_eof(&self, inode: &Inode) -> Result<(), FsError> {
         let bs = self.block_size() as u64;
         let tail = inode.size % bs;
+        // An encrypted file's key is never present at mount: Linux skips
+        // the tail then (`ext4_block_truncate_page`), since zeroing
+        // ciphertext would garble the plaintext before EOF.
         if tail == 0
             || inode.mode & 0xF000 != 0x8000
             || inode.flags & super::super::inode::I_FLAGS_INLINE_DATA != 0
+            || inode.flags & super::fscrypt::EXT4_ENCRYPT_FL != 0
         {
             return Ok(());
         }

@@ -1,6 +1,27 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2013-2019 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - include/linux/ccp.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/linux/ccp.h
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-dev.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-dev.h
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-dev-v5.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-dev-v5.c
+//   Original authors: Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-ops.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-ops.c
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-crypto-aes-xts.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-crypto-aes-xts.c
+//   Original authors: Gary R Hook, Tom Lendacky (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/sp-pci.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/sp-pci.c
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
 // Linux kernel credits: see LICENSES.md.
+// Modified for NARF. Attribution updated 2026-12-15.
 
 //! AMD CCP (Crypto Co-Processor) v5 driver.
 //!
@@ -120,10 +141,14 @@ pub const SUPPORTED_INTERRUPTS: u32 = INT_COMPLETION | INT_ERROR;
 
 pub const ENGINE_AES: u8 = 0;
 pub const ENGINE_XTS_AES_128: u8 = 1;
+pub const ENGINE_DES3: u8 = 2;
 pub const ENGINE_SHA: u8 = 3;
 pub const ENGINE_RSA: u8 = 4;
 pub const ENGINE_PASSTHRU: u8 = 5;
-pub const ENGINE_ECC: u8 = 6; // CCP_ENGINE_ECC
+/// `CCP_ENGINE_ZLIB_DECOMPRESS` (no NARF user).
+pub const ENGINE_ZLIB: u8 = 6;
+/// `CCP_ENGINE_ECC` (after ZLIB in `enum ccp_engine`).
+pub const ENGINE_ECC: u8 = 7;
 
 // ── Memory type selectors (CCP_MEMTYPE_*, ccp-dev.h) ──────────────────
 
@@ -152,6 +177,11 @@ pub enum AesMode {
     Cfb = 3,
     Ctr = 4,
     Cmac = 5,
+    /// GHASH over AAD (`CCP_AES_GHASHAAD`, the decrypt action) or the
+    /// final length block (`CCP_AES_GHASHFINAL`, the encrypt action).
+    Ghash = 6,
+    /// GCM's counter mode, hashing the ciphertext as it goes.
+    Gctr = 7,
     Gcm = 8,
 }
 
@@ -375,6 +405,70 @@ pub fn aes_function(key_size: AesKeySize, mode: AesMode, action: AesAction) -> u
     (size & 0x7F) | (encrypt << 7) | (mode_val << 8) | (type_val << 13)
 }
 
+/// XTS data-unit size selector (`enum ccp_xts_aes_unit_size`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum XtsUnit {
+    U16 = 0,
+    U512 = 1,
+    U1024 = 2,
+    U2048 = 3,
+    U4096 = 4,
+}
+
+impl XtsUnit {
+    /// The unit for a request of exactly `len` bytes, if the engine
+    /// has one (`xts_unit_sizes` in `ccp-crypto-aes-xts.c`).
+    pub fn for_len(len: usize) -> Option<Self> {
+        Some(match len {
+            16 => XtsUnit::U16,
+            512 => XtsUnit::U512,
+            1024 => XtsUnit::U1024,
+            2048 => XtsUnit::U2048,
+            4096 => XtsUnit::U4096,
+            _ => return None,
+        })
+    }
+
+    /// Bytes per unit.
+    pub fn bytes(self) -> usize {
+        match self {
+            XtsUnit::U16 => 16,
+            XtsUnit::U512 => 512,
+            XtsUnit::U1024 => 1024,
+            XtsUnit::U2048 => 2048,
+            XtsUnit::U4096 => 4096,
+        }
+    }
+}
+
+/// Function word for an XTS-AES descriptor (`ccp_function.aes_xts`:
+/// size = unit selector in bits[6:0], encrypt in bit 7, type in
+/// bits[14:13]; only AES-128 and AES-256).
+#[inline]
+pub fn xts_function(key_size: AesKeySize, action: AesAction, unit: XtsUnit) -> u16 {
+    (unit as u16 & 0x7f) | ((action as u16) << 7) | ((key_size as u16) << 13)
+}
+
+/// 3DES mode (`enum ccp_des3_mode`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Des3Mode {
+    Ecb = 0,
+    Cbc = 1,
+    Cfb = 2,
+}
+
+/// `CCP_DES3_TYPE_168`: three-key TDEA, the only type.
+pub const DES3_TYPE_168: u16 = 1;
+
+/// Function word for a 3DES descriptor (`ccp_function.des3`: encrypt
+/// in bit 7, mode in bits[12:8], type in bits[14:13]).
+#[inline]
+pub fn des3_function(mode: Des3Mode, action: AesAction) -> u16 {
+    ((action as u16) << 7) | ((mode as u16) << 8) | (DES3_TYPE_168 << 13)
+}
+
 /// Encode the 15-bit function word for a SHA descriptor.
 /// SHA sub-fields (Linux `union ccp_function sha`):
 ///   bits[13:10] = type (SHA-1=1, SHA-256=3, ...)
@@ -432,6 +526,17 @@ pub enum CcpError {
     LsbExhausted,
     /// ECC input parameter is out of range or missing.
     BadEccParam,
+    /// The ECC engine finished without its success flag: the result
+    /// is the point at infinity or an operand was invalid.
+    EccFailed,
+    /// The device's command list is full and the request may not wait
+    /// in the backlog (`ccp_enqueue_cmd` without `CCP_CMD_MAY_BACKLOG`,
+    /// `-ENOSPC`).
+    QueueFull,
+    /// The device is being removed; the request was not run.
+    Stopped,
+    /// An authentication tag did not match (`-EBADMSG`).
+    AuthFailed,
 }
 
 // ── LSB (Local Storage Block) allocator ──────────────────────────────
@@ -630,7 +735,8 @@ pub fn rsa_modexp_submit<M: CcpMmio>(
 // ccp_run_ecc_pm_cmd + ccp5_perform_ecc in Linux
 // drivers/crypto/ccp/{ccp-ops.c,ccp-dev-v5.c} (GPL-2.0-or-later).
 //
-// CCP ECC function codes live in union ccp_function .ecc.mode bits[2:0]:
+// CCP ECC function codes live in union ccp_function .ecc.mode, bits
+// [14:12] of the function word (after size[9:0] and type[11:10]):
 //   MMUL=0, MADD=1, MINV=2, PADD=3, PMUL=4, PDBL=5
 //
 // PMUL (point multiplication) is used for ECDH scalar * base-point.
@@ -647,7 +753,8 @@ pub fn rsa_modexp_submit<M: CcpMmio>(
 // PMUL output buffer (CCP_ECC_DST_BUF_SIZE=192 = 3 * 64):
 //   slot 0: R.x (LE)
 //   slot 1: R.y (LE)
-//   slot 2: flags — CCP_ECC_RESULT_SUCCESS (0x0001) at byte offset 60
+//   flags — CCP_ECC_RESULT_SUCCESS (0x0001) as a 16-bit LE word at
+//   byte 60 of the buffer (inside R.x's slot, past its 48 bytes)
 
 /// ECC function code: point multiplication (ECDH compute-shared-secret).
 pub const ECC_FUNC_PMUL: u16 = 4; // CCP_ECC_FUNCTION_PMUL_384BIT
@@ -675,10 +782,11 @@ pub const ECC_RESULT_SUCCESS: u16 = 0x0001;
 /// Maximum ECC field size in bytes — 384 bits (CCP_ECC_MODULUS_BYTES=48).
 pub const ECC_MODULUS_BYTES: usize = 48;
 
-/// Encode the ECC function field (bits[2:0] = mode).
+/// Encode the ECC function field: `ccp_function.ecc.mode`, bits
+/// [14:12] (`ccp5_perform_ecc` sets nothing else).
 #[inline]
 pub fn ecc_function(mode: u16) -> u16 {
-    mode & 0x7
+    (mode & 0x7) << 12
 }
 
 // ── ECC public API ────────────────────────────────────────────────────
@@ -1411,13 +1519,17 @@ kernel_test_in!("drivers/crypto", smoke_ccp_rsa_descriptor_encoding);
 
 /// Smoke 10: ECC descriptor encoding — engine=ECC, function=PMUL.
 fn smoke_ccp_ecc_descriptor_encoding() -> TestResult {
+    // ccp_function.ecc.mode is bits [14:12]; CCP_ENGINE_ECC is 7.
     let f = ecc_function(ECC_FUNC_PMUL);
-    if f != 4 {
-        return TestResult::Fail("ECC PMUL function code should be 4");
+    if f != 4 << 12 {
+        return TestResult::Fail("ECC PMUL function code should be 4 in bits 14:12");
     }
     let f_padd = ecc_function(ECC_FUNC_PADD);
-    if f_padd != 3 {
-        return TestResult::Fail("ECC PADD function code should be 3");
+    if f_padd != 3 << 12 {
+        return TestResult::Fail("ECC PADD function code should be 3 in bits 14:12");
+    }
+    if ENGINE_ECC != 7 || ENGINE_DES3 != 2 {
+        return TestResult::Fail("engine ids must follow enum ccp_engine");
     }
 
     let mut desc = Desc::new();
@@ -1432,7 +1544,7 @@ fn smoke_ccp_ecc_descriptor_encoding() -> TestResult {
     if desc.engine() != ENGINE_ECC {
         return TestResult::Fail("ECC descriptor engine field wrong");
     }
-    if desc.function() != ECC_FUNC_PMUL {
+    if desc.function() != ECC_FUNC_PMUL << 12 {
         return TestResult::Fail("ECC descriptor function field wrong");
     }
     if desc.length() != ECC_SRC_BUF_SIZE as u32 {
@@ -1553,8 +1665,10 @@ fn smoke_ccp_ecdh_fake_mmio_descriptor() -> TestResult {
         return TestResult::Fail("ring descriptor engine should be ENGINE_ECC");
     }
     let func = ((ring[0] >> 5) & 0x7FFF) as u16;
-    if func != ECC_FUNC_PMUL {
-        return TestResult::Fail("ECC descriptor function should be ECC_FUNC_PMUL (4)");
+    if func != ECC_FUNC_PMUL << 12 {
+        return TestResult::Fail(
+            "ECC descriptor function should be ECC_FUNC_PMUL (4) in bits 14:12",
+        );
     }
     if ring[1] != ECC_SRC_BUF_SIZE as u32 {
         return TestResult::Fail("ECC descriptor length should be 448");

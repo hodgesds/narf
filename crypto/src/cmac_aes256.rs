@@ -48,6 +48,10 @@ fn gf128_double(block: &[u8; 16]) -> [u8; 16] {
 
 /// Compute the full 128-bit AES-256-CMAC tag over `data`.
 pub fn cmac_aes256(aes_key: &[u8; 32], data: &[u8]) -> [u8; CMAC_TAG_LEN] {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if let Some(tag) = crate::arch::x86_64::cmac(aes_key, None, data) {
+        return tag;
+    }
     let (k1, k2) = derive_subkeys(aes_key);
     cmac_aes256_with_subkeys(aes_key, &k1, &k2, data)
 }
@@ -60,6 +64,14 @@ pub fn cmac_aes256_with_subkeys(
     k2: &[u8; 16],
     data: &[u8],
 ) -> [u8; CMAC_TAG_LEN] {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if let Some(tag) = crate::arch::x86_64::cmac(aes_key, Some((k1, k2)), data) {
+        return tag;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(tag) = crate::arch::aarch64::aes_cmac(aes_key, k1, k2, data) {
+        return tag;
+    }
     let cipher = Aes256::new(GenericArray::from_slice(aes_key));
     let block_count = data.len().div_ceil(16);
     let complete_last = block_count != 0 && data.len() % 16 == 0;

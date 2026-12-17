@@ -3212,6 +3212,14 @@ impl narf_filesystem::FileOps for DirFdFile {
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
         self.dir.ioctl_async(cmd, arg, input, out_size)
     }
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> narf_filesystem::FsFuture<'a, u64> {
+        self.dir.ioctl_user(cmd, arg, context)
+    }
     /// A directory fd has no readable/writable stream (read/write are
     /// EISDIR; enumeration is getdents64). Report NOT ready so a poll/epoll
     /// consumer never spuriously wakes on it — the always-ready FileOps
@@ -4500,14 +4508,11 @@ pub(crate) fn exec_commit(
         {
             // Linux arm64 flush_thread clears TLS and FPSIMD during exec.
             // NARF does not stage an AArch64 TLS image here, so the new image
-            // begins with an explicit zero thread pointer and clean Q/FP state.
-            // SAFETY: TPIDR_EL0 is writable at EL1; `reset_fp` is aligned and
-            // FPEN is enabled on every booted CPU.
+            // begins with an explicit zero thread pointer. The clean Q/FP
+            // state is loaded right before the jump into the new image below.
+            // SAFETY: TPIDR_EL0 is writable at EL1.
             unsafe { narf_scheduler::set_user_tls_base(0) };
             narf_scheduler::stackful::set_current_user_tls_base(0);
-            let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-            // SAFETY: `reset_fp` is live and aligned; FPEN is enabled at EL1.
-            unsafe { narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr()) };
         }
         // The new AS is active and referenced by the slot; the pre-exec AS
         // (if Step 5 displaced one) is dead to this task. Release both local
@@ -4538,6 +4543,12 @@ pub(crate) fn exec_commit(
         // the tracer left in them.
         let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
+        // `flush_thread`'s clean FPSIMD state for the new image. Loaded last,
+        // right before each jump: kernel code is hard-float, so anything
+        // compiled in between could leave kernel values in the vector
+        // registers the new image starts with.
+        #[cfg(target_arch = "aarch64")]
+        let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
         // This jump skips the syscall return path and its CPU-time hook.
         narf_scheduler::cputime::user_enter();
         if traced {
@@ -4552,9 +4563,14 @@ pub(crate) fn exec_commit(
                         narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(state, top)
                     };
                 }
-                // SAFETY: new AS active; the state is the new image's, as the
-                // tracer left it; resets the kernel stack to this task's top.
-                unsafe { narf_scheduler::enter_user_mode_resume_at_top(state, top) };
+                // SAFETY: `reset_fp` is live and aligned and FPEN is enabled;
+                // new AS active; the state is the new image's, as the tracer
+                // left it; resets the kernel stack to this task's top.
+                unsafe {
+                    #[cfg(target_arch = "aarch64")]
+                    narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr());
+                    narf_scheduler::enter_user_mode_resume_at_top(state, top)
+                };
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -4566,9 +4582,14 @@ pub(crate) fn exec_commit(
                 narf_arch::x86_64::user_mode::enter_user_mode_compat_at_top(entry, rsp, top)
             };
         }
-        // SAFETY: new AS active; entry/rsp mapped by the loader; resets the EL1
-        // exception stack to this task's top and enters the new image.
-        unsafe { narf_scheduler::enter_user_mode_at_top(entry, rsp, top) };
+        // SAFETY: `reset_fp` (aarch64) is live and aligned and FPEN is
+        // enabled; new AS active; entry/rsp mapped by the loader; resets the
+        // EL1 exception stack to this task's top and enters the new image.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr());
+            narf_scheduler::enter_user_mode_at_top(entry, rsp, top)
+        };
     }
 
     // Tell the tracer the exec happened (see the own-stack path above).
@@ -17711,6 +17732,13 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
             // name is reported through `move_addr_to_user` BEFORE the new fd
             // is installed; a faulting addrlen/address (-EFAULT) or a negative
             // *addrlen (-EINVAL) fails the call and the connection is dropped.
+            // AF_ALG has no getname (`sock_no_getname`): asking for the
+            // peer fails the accept with -ECONNABORTED and drops the new
+            // socket.
+            if addr_out != 0 && socket.domain == crate::socket::AF_ALG {
+                ctx.set_return(errno_ret(ECONNABORTED));
+                return;
+            }
             if addr_out != 0 {
                 let peer = peer.or_else(|| socket.peer_addr()).or_else(|| {
                     // `unix_getname(peer=2)` of an unbound client: family only.
@@ -17815,6 +17843,9 @@ struct ScmSendAncillary {
     ts_opt_id: Option<u32>,
     /// `sockc.priority` from an `SO_PRIORITY` cmsg (`__sock_cmsg_send`).
     priority: Option<u32>,
+    /// kTLS `tls_process_cmsg`: the last `TLS_SET_RECORD_TYPE`, or the
+    /// -EINVAL of the first malformed `SOL_TLS` record.
+    tls: Option<Result<u8, i64>>,
 }
 
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
@@ -17843,6 +17874,7 @@ fn parse_scm_send_ancillary(
         tsflags: None,
         ts_opt_id: None,
         priority: None,
+        tls: None,
     };
     if ctrl_len == 0 {
         return Ok(out);
@@ -17965,6 +17997,18 @@ fn parse_scm_send_ancillary(
                 out.udp_gso = Some(
                     if ctype as u32 == narf_net::udp_gso::UDP_SEGMENT && cmsg_len == 16 + 2 {
                         Ok(u16::from_ne_bytes([ctrl[off + 16], ctrl[off + 17]]))
+                    } else {
+                        Err(EINVAL)
+                    },
+                );
+            }
+        } else if level == narf_net::ktls::SOL_TLS as i32 {
+            // `tls_process_cmsg`: TLS_SET_RECORD_TYPE needs CMSG_LEN(1);
+            // any other SOL_TLS type is -EINVAL.
+            if !matches!(out.tls, Some(Err(_))) {
+                out.tls = Some(
+                    if ctype == narf_net::ktls::TLS_SET_RECORD_TYPE && cmsg_len > 16 {
+                        Ok(ctrl[off + 16])
                     } else {
                         Err(EINVAL)
                     },

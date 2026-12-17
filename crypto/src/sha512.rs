@@ -11,7 +11,7 @@
 
 use core::fmt;
 
-const K: [u64; 80] = [
+pub(crate) const K: [u64; 80] = [
     0x428a2f98d728ae22,
     0x7137449123ef65cd,
     0xb5c0fbcfec4d3b2f,
@@ -94,7 +94,7 @@ const K: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 
-const H0: [u64; 8] = [
+pub(crate) const H0: [u64; 8] = [
     0x6a09e667f3bcc908,
     0xbb67ae8584caa73b,
     0x3c6ef372fe94f82b,
@@ -145,24 +145,25 @@ impl Sha512 {
 
     pub fn update(&mut self, data: &[u8]) {
         self.total_len += (data.len() as u128) * 8;
-        let mut pos = 0;
-        while pos < data.len() {
-            let take = if 128 - self.buffer_len < data.len() - pos {
-                128 - self.buffer_len
-            } else {
-                data.len() - pos
-            };
-            self.buffer[self.buffer_len..self.buffer_len + take]
-                .copy_from_slice(&data[pos..pos + take]);
+        let mut data = data;
+        if self.buffer_len > 0 {
+            let take = core::cmp::min(data.len(), 128 - self.buffer_len);
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
             self.buffer_len += take;
-            pos += take;
-
-            if self.buffer_len == 128 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.buffer_len = 0;
+            data = &data[take..];
+            if self.buffer_len < 128 {
+                return;
             }
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
         }
+        // Whole blocks straight from the input, so the accelerated paths
+        // see them all at once.
+        let (blocks, rest) = crate::as_blocks::<128>(data);
+        Self::compress_blocks(&mut self.h, blocks);
+        self.buffer[..rest.len()].copy_from_slice(rest);
+        self.buffer_len = rest.len();
     }
 
     pub fn finalize(mut self) -> [u8; 64] {
@@ -200,7 +201,24 @@ impl Sha512 {
     }
 
     fn compress(&mut self, block: &[u8; 128]) {
-        Self::compress_block(&mut self.h, block);
+        Self::compress_blocks(&mut self.h, core::slice::from_ref(block));
+    }
+
+    /// Compress whole blocks into `state` on the fastest path this CPU
+    /// has (`crate::arch::x86_64::sha512`: the SHA512 extension, AVX2,
+    /// AVX, SSSE3), or in portable code.
+    pub(crate) fn compress_blocks(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha512_blocks(state, blocks.as_flattened()) {
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if crate::arch::x86_64::sha512::lib_blocks(state, blocks) {
+            return;
+        }
+        for b in blocks {
+            Self::compress_block(state, b);
+        }
     }
 
     /// One SHA-512 compression of `block` into `state` (FIPS 180-4 §6.4.2).

@@ -1130,6 +1130,17 @@ pub fn deliver_in(
     if udp_len > datagram.len() || udp_len < UDP_HDR_LEN {
         return;
     }
+    // `udp_queue_rcv_one_skb` → `encap_rcv`: a UDP tunnel socket (a
+    // `wireguard` device's) takes the datagram before the socket table.
+    if crate::wireguard::device::encap_rcv_v4(
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        &datagram[..udp_len],
+        in_ifindex,
+    ) {
+        return;
+    }
     let payload = &datagram[UDP_HDR_LEN..udp_len];
 
     let src_addr = SocketAddrV4::new(src_ip, src_port);

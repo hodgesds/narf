@@ -56,11 +56,19 @@ architecture-comparison overview, see the workspace-root
 > before loading it on a kernel with per-symbol CRC enforcement on the
 > load path.
 >
-> Production kernels require an Ed25519 signature. Configure their trusted
-> raw public keys with the absolute build-time path
-> `NARF_MODULE_TRUSTED_KEYS`, one 64-hex-digit key per line. Have the release
-> signer sign the exact final raw or compressed module bytes. For a compressed
-> production module, build the envelope first and attach the signature second:
+> Production kernels require a module signature from a trusted signer:
+> Ed25519, ML-DSA-65 (FIPS 204, post-quantum), or both. Configure the
+> trusted raw public keys with absolute build-time paths, one key per line
+> in hex: `NARF_MODULE_TRUSTED_KEYS` for Ed25519 (64 hex digits) and
+> `NARF_MODULE_TRUSTED_MLDSA_KEYS` for ML-DSA-65 (3904 hex digits, the
+> 1952-byte encoded key). `NARF_MODULE_SIGNATURE_POLICY` picks what the
+> kernel requires: `any` (default; either kind or both), `pq` (an
+> ML-DSA-65 signature, alone or with Ed25519) or `dual` (both). Every
+> signature a module carries must verify, whatever the policy.
+>
+> Have the release signer sign the exact final raw or compressed module
+> bytes. For a compressed production module, build the envelope first and
+> attach the signature second:
 >
 > ```sh
 > cargo narf build build-module --package <your-crate> --arch x86_64 \
@@ -70,12 +78,31 @@ architecture-comparison overview, see the workspace-root
 >   --signature module.sig --public-key module.pub
 > ```
 >
-> cargo narf verifies the detached signature before writing the fixed `NRFM`
-> trailer. The signature covers the compressed `NRFCMOD` header and LZ4 bytes,
-> so production kernels authenticate before allocating the bounded (32 MiB
-> maximum) output buffer or running the decompressor. Unsigned modules are
-> accepted only by kernels built with the explicit developer/CI
-> `module-allow-unsigned` feature.
+> The ML-DSA-65 signature is pure ML-DSA over the module bytes themselves
+> (as Linux signs modules with ML-DSA), with the FIPS 204 context string
+> `narf-module-v2`, so a module signature is valid for nothing else the
+> key signs. With OpenSSL 3.5 or later:
+>
+> ```sh
+> openssl pkeyutl -sign -rawin -inkey mldsa65.pem -in module.ko.lz4 \
+>   -pkeyopt context-string:narf-module-v2 -out module.mldsa
+> openssl pkey -in mldsa65.pem -pubout -outform DER -out mldsa65.pub.der
+> # ML-DSA-65 only; add --signature/--public-key as well for a dual signature.
+> cargo narf build attach-module-signature --module module.ko.lz4 \
+>   --mldsa-signature module.mldsa --mldsa-public-key mldsa65.pub.der
+> ```
+>
+> `--mldsa-public-key` takes the raw 1952-byte key or the DER
+> SubjectPublicKeyInfo above. `build-module` accepts the same four signing
+> options. cargo narf verifies every detached signature before writing the
+> `NRFM` trailer: the fixed 104-byte version 1 trailer for Ed25519 alone
+> (unchanged, so existing signed modules keep loading), a version 2
+> trailer otherwise (layout in `modules/src/sign.rs`). The signature covers
+> the compressed `NRFCMOD` header and LZ4 bytes, so production kernels
+> authenticate before allocating the bounded (32 MiB maximum) output buffer
+> or running the decompressor. Unsigned modules are accepted only by
+> kernels built with the explicit developer/CI `module-allow-unsigned`
+> feature.
 >
 > Out-of-line `core`, `alloc` and `compiler_builtins` code, and code
 > from kernel-free dependency crates, is linked into the `.ko` from the
@@ -1043,7 +1070,7 @@ contexts, disks and interfaces before unmapping the image.
 | Cap requirements | `EXPORT_SYMBOL_GPL` ± LSM hooks | Per-symbol `required_cap` + manifest declare |
 | Isolation | None (driver in TCB) | PKS/MTE per-domain |
 | ABI versioning | per-symbol CRC + `vermagic` | per-symbol CRC + per-kernel `kernel_abi` hash |
-| Signature | Linux-signing-keys / PKCS#7 | `sign::Ed25519Verifier` (Ed25519-over-BLAKE3, fail-closed: unsigned / untrusted-signer / invalid-signature images rejected; unsigned loads only under the developer/CI-only `module-allow-unsigned` feature) |
+| Signature | Linux-signing-keys / PKCS#7 (RSA, ECDSA, ML-DSA) | `sign::SignatureVerifier` (Ed25519-over-BLAKE3, ML-DSA-65, or both; `NARF_MODULE_SIGNATURE_POLICY` any / pq / dual; fail-closed: unsigned / untrusted-signer / invalid-signature images rejected; unsigned loads only under the developer/CI-only `module-allow-unsigned` feature) |
 | Parameters | `module_param!` macro | `.narf_kparams` section + `params::find` |
 
 ## Diagnostics

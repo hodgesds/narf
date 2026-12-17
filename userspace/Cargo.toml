@@ -34,6 +34,8 @@ narf-filesystem   = { path = "../filesystem" }
 narf-block        = { path = "../block" }
 narf-drivers-fs-fat = { path = "../drivers/fs/fat" }
 narf-net          = { path = "../net" }
+# AF_ALG binds sockets to the crypto API's registry.
+narf-crypto       = { path = "../crypto" }
 narf-ipc          = { path = "../ipc", optional = true }
 narf-firmware     = { path = "../firmware" }
 narf-memory       = { path = "../memory" }
@@ -54,6 +56,8 @@ narf-power        = { path = "../power" }
 # hidraw ABI tests: a CTAPHID authenticator behind a scripted HID transport.
 narf-ctap2        = { path = "../ctap2", optional = true }
 async-trait       = { version = "0.1", optional = true }
+# AF_ALG keys and queued plaintext are wiped when a socket drops them.
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
 # Native Bootstrap/RingKick ABI and per-task sessions. Off by default.

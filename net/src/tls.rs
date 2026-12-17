@@ -133,23 +133,32 @@ pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 
 // ── CipherSuite (RFC 8446 §B.4) ─────────────────────────────────────
 //
-// Only the two suites the client implements (SHA-256 HKDF only, so no
-// SHA-384 suite and no P-384).
+// The three AEAD suites the client implements.
 pub const CIPHER_TLS_AES_128_GCM_SHA256: u16 = 0x1301;
-pub const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1302;
+pub const CIPHER_TLS_AES_256_GCM_SHA384: u16 = 0x1302;
+pub const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 
 // ── SignatureScheme (RFC 8446 §4.2.3) ───────────────────────────────
 //
-// Only the SHA-256 schemes the client verifies.
+// The schemes the client verifies (`tls_crypto::TLS_SCHEMES`).
 pub const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
 pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+pub const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 pub const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 pub const SIG_ED25519: u16 = 0x0807;
 
 // ── NamedGroup (RFC 8446 §4.2.7) ─────────────────────────────────────
 //
-// X25519 only — the only Diffie-Hellman group implemented.
+// X25519 and the X25519MLKEM768 post-quantum hybrid — the only groups
+// implemented.
 pub const GROUP_X25519: u16 = 0x001d;
+/// `X25519MLKEM768` (draft-ietf-tls-ecdhe-mlkem-05 §4; IANA value
+/// 4588). The ML-KEM part comes first in every object: client share =
+/// ML-KEM-768 encapsulation key (1184) ‖ X25519 public key (32); server
+/// share = ML-KEM-768 ciphertext (1088) ‖ X25519 public key (32);
+/// shared secret = ML-KEM shared secret (32) ‖ X25519 shared secret
+/// (32), fed to the key schedule as one 64-byte input.
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
 /// The HelloRetryRequest magic random (RFC 8446 §4.1.3): a ServerHello
 /// carrying this random is a HelloRetryRequest, not a real ServerHello.

@@ -115,7 +115,17 @@ fn smoke_crypto_api_hash_and_hmac() -> TestResult {
     let Ok(mut m) = alloc_hash("hmac(sha256)") else {
         return TestResult::Fail("hmac(sha256) template did not instantiate");
     };
-    kt_assert_eq!(m.info().driver.as_str(), "hmac(sha256-generic)");
+    // The instance is built over the best tested `sha256` (a CPU driver
+    // such as `sha256-ni` or `sha256-ce` where the CPU has one, else
+    // `sha256-generic`), is named after it and takes its priority.
+    let Ok(inner) = alloc_hash("sha256") else {
+        return TestResult::Fail("sha256 not found");
+    };
+    kt_assert_eq!(
+        m.info().driver,
+        alloc::format!("hmac({})", inner.info().driver)
+    );
+    kt_assert_eq!(m.info().priority, inner.info().priority);
     kt_assert_eq!(m.digest_sync(b"x"), Err(CryptoError::NoKey));
     kt_assert_eq!(m.setkey(b"Jefe"), Ok(()));
     kt_assert_eq!(
@@ -218,7 +228,8 @@ fn smoke_crypto_api_aead() -> TestResult {
     };
     kt_assert_eq!(g.set_tag_len(12), Ok(()));
     kt_assert_eq!(g.set_tag_len(5), Err(CryptoError::BadLength));
-    kt_assert_eq!(g.setkey(&[0; 24]), Err(CryptoError::BadKey));
+    // AES-192 is a GCM key (Linux parity); 20 bytes is not.
+    kt_assert_eq!(g.setkey(&[0; 20]), Err(CryptoError::BadKey));
     kt_assert_eq!(g.setkey(&[0; 16]), Ok(()));
     let sealed = g.seal_sync(&[0; 12], b"", b"short tag").unwrap_or_default();
     kt_assert_eq!(sealed.len(), 9 + 12);
@@ -230,14 +241,34 @@ fn smoke_crypto_api_aead() -> TestResult {
 }
 kernel_test_in!("crypto", smoke_crypto_api_aead);
 
+/// Unregisters a smoke's driver when dropped, so a smoke that fails
+/// part-way leaves no test driver selected for the smokes after it.
+struct Unregister(&'static str);
+
+impl Drop for Unregister {
+    fn drop(&mut self) {
+        unregister(self.0);
+    }
+}
+
 fn smoke_crypto_api_offload_priority() -> TestResult {
+    // What lookups pick now: a CPU driver (`sha256-ni`, `sha256-ce`,
+    // above the offload priority) where the CPU has one, else
+    // `sha256-generic`. The engine registers at its own priority or,
+    // when that would not outrank the current pick, just above it.
+    let Ok(prev) = alloc_hash("sha256") else {
+        return TestResult::Fail("sha256 not found");
+    };
+    let prev_driver = prev.info().driver.clone();
+    let priority = PRIORITY_OFFLOAD.max(prev.info().priority + 1);
     let polls = Arc::new(AtomicUsize::new(0));
     let imp = Imp::Hash(Arc::new(SlowSha256 {
         polls: polls.clone(),
     }));
+    let _cleanup = Unregister("sha256-kt-offload");
     kt_assert_eq!(
         register(
-            sha256_info("sha256-kt-offload", PRIORITY_OFFLOAD, true),
+            sha256_info("sha256-kt-offload", priority, true),
             imp.clone()
         ),
         Ok(())
@@ -245,10 +276,7 @@ fn smoke_crypto_api_offload_priority() -> TestResult {
     // The self-test awaited the pending request.
     kt_assert!(polls.load(Ordering::Relaxed) >= 4);
     kt_assert_eq!(
-        register(
-            sha256_info("sha256-kt-offload", PRIORITY_OFFLOAD, true),
-            imp
-        ),
+        register(sha256_info("sha256-kt-offload", priority, true), imp),
         Err(CryptoError::Duplicate)
     );
 
@@ -267,13 +295,13 @@ fn smoke_crypto_api_offload_priority() -> TestResult {
         .any(|(n, d)| n == "sha256" && d == "sha256-kt-offload"));
     kt_assert!(alloc_hash_driver("sha256-generic").is_ok());
 
-    // Unregistering hands the name back to the generic driver; the
+    // Unregistering hands the name back to the driver it displaced; the
     // handle already allocated keeps working.
     kt_assert!(unregister("sha256-kt-offload"));
     kt_assert!(!unregister("sha256-kt-offload"));
     kt_assert_eq!(
         alloc_hash("sha256").map(|t| t.info().driver.clone()),
-        Ok(String::from("sha256-generic"))
+        Ok(prev_driver)
     );
     kt_assert!(h.digest_sync(b"abc").is_ok());
     TestResult::Pass
@@ -281,12 +309,16 @@ fn smoke_crypto_api_offload_priority() -> TestResult {
 kernel_test_in!("crypto", smoke_crypto_api_offload_priority);
 
 fn smoke_crypto_api_selftest_gate() -> TestResult {
+    // Registered above every tested `sha256`, the broken driver would
+    // win the lookup if the self-test did not keep it out.
+    let Ok(best) = alloc_hash("sha256") else {
+        return TestResult::Fail("sha256 not found");
+    };
+    let best_driver = best.info().driver.clone();
+    let above = best.info().priority + 1;
     let imp = Imp::Hash(Arc::new(BrokenSha256));
     kt_assert_eq!(
-        register(
-            sha256_info("sha256-kt-broken", PRIORITY_CPU + 1, true),
-            imp.clone()
-        ),
+        register(sha256_info("sha256-kt-broken", above, true), imp.clone()),
         Err(CryptoError::SelfTest)
     );
     let rec = list()
@@ -298,7 +330,7 @@ fn smoke_crypto_api_selftest_gate() -> TestResult {
     );
     kt_assert_eq!(
         alloc_hash("sha256").map(|t| t.info().driver.clone()),
-        Ok(String::from("sha256-generic"))
+        Ok(best_driver)
     );
     kt_assert!(alloc_hash_driver("sha256-kt-broken").is_err());
     kt_assert!(unregister("sha256-kt-broken"));
@@ -314,3 +346,177 @@ fn smoke_crypto_api_selftest_gate() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto", smoke_crypto_api_selftest_gate);
+
+/// A SHA-256 that is right for short inputs only: it passes the
+/// one-block "abc" vector and must still be refused, by the fuzz
+/// comparison against `sha256-generic`.
+struct ShortOnlySha256;
+
+impl HashImpl for ShortOnlySha256 {
+    fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        if data.len() < 100 {
+            ready(Ok(sha2::Sha256::digest(&data).to_vec()))
+        } else {
+            ready(Ok(vec![0u8; 32]))
+        }
+    }
+}
+
+fn smoke_crypto_api_fuzz_gate() -> TestResult {
+    let imp = Imp::Hash(Arc::new(ShortOnlySha256));
+    kt_assert_eq!(
+        register(sha256_info("sha256-kt-short", PRIORITY_CPU + 2, false), imp),
+        Err(CryptoError::SelfTest)
+    );
+    kt_assert_eq!(
+        alloc_hash("sha256").map(|t| t.info().driver != "sha256-kt-short"),
+        Ok(true)
+    );
+    kt_assert!(unregister("sha256-kt-short"));
+    // A correct implementation passes both gates and the explicit
+    // fuzz entry point agrees.
+    let ok = Imp::Hash(Arc::new(SlowSha256 {
+        polls: Arc::new(AtomicUsize::new(0)),
+    }));
+    kt_assert_eq!(
+        register(sha256_info("sha256-kt-fuzzed", PRIORITY_CPU + 2, true), ok),
+        Ok(())
+    );
+    kt_assert_eq!(fuzz_driver("sha256-kt-fuzzed", 64), Ok(true));
+    kt_assert!(unregister("sha256-kt-fuzzed"));
+    kt_assert_eq!(
+        fuzz_driver("sha256-kt-fuzzed", 1),
+        Err(CryptoError::NotFound)
+    );
+    TestResult::Pass
+}
+kernel_test_in!("crypto", smoke_crypto_api_fuzz_gate);
+
+fn smoke_crypto_api_sha3() -> TestResult {
+    let Ok(h) = alloc_hash("sha3-256") else {
+        return TestResult::Fail("sha3-256 not registered");
+    };
+    kt_assert_eq!(
+        h.digest_sync(b"abc"),
+        Ok(hex(
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        ))
+    );
+    kt_assert_eq!(
+        h.digest_sync(&[0x5a; 1000])
+            .map(|d| d == crate::sha3::sha3_256(&[0x5a; 1000]).to_vec()),
+        Ok(true)
+    );
+    let Ok(mut m) = alloc_hash("hmac(sha3-512)") else {
+        return TestResult::Fail("hmac(sha3-512) not instantiated");
+    };
+    kt_assert!(m.setkey(&[7u8; 200]).is_ok());
+    kt_assert_eq!(m.digest_sync(b"x").map(|d| d.len()), Ok(64));
+    TestResult::Pass
+}
+kernel_test_in!("crypto", smoke_crypto_api_sha3);
+
+fn smoke_crypto_api_sig_and_kpp() -> TestResult {
+    // Ed25519: sign with a fresh handle, verify, reject a forgery.
+    let Ok(mut s) = alloc_sig("ed25519") else {
+        return TestResult::Fail("ed25519 not registered");
+    };
+    kt_assert!(s.set_priv_key(&[0x42; 32]).is_ok());
+    kt_assert_eq!(s.public_key().map(|p| p.len()), Some(32));
+    let Ok(sig) = s.sign_sync(b"narf") else {
+        return TestResult::Fail("ed25519 sign failed");
+    };
+    kt_assert!(s.verify_sync(b"narf", &sig).is_ok());
+    kt_assert_eq!(s.verify_sync(b"narF", &sig), Err(CryptoError::Auth));
+    kt_assert_eq!(
+        run_sync(s.sign_with(b"narf".to_vec(), b"ctx", &[])),
+        Err(CryptoError::BadLength)
+    );
+
+    // ECDSA P-256: verify-only handle from a public key.
+    let Ok(mut v) = alloc_sig("ecdsa-nist-p256") else {
+        return TestResult::Fail("ecdsa-nist-p256 not registered");
+    };
+    v.set_pub_key(&hex(
+        "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+         7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+    ));
+    let digest = hex("af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf");
+    let sig = hex(
+        "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716\
+         f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+    );
+    kt_assert!(v.verify_sync(&digest, &sig).is_ok());
+    kt_assert_eq!(v.verify_sync(&digest, &sig[..63]), Err(CryptoError::Auth));
+
+    // ECDH P-256: two parties agree.
+    let (Ok(mut a), Ok(mut b)) = (alloc_kpp("ecdh-nist-p256"), alloc_kpp("ecdh-nist-p256")) else {
+        return TestResult::Fail("ecdh-nist-p256 not registered");
+    };
+    a.set_secret(&[0x11; 32]);
+    b.set_secret(&[0x22; 32]);
+    let (Ok(pa), Ok(pb)) = (run_sync(a.public_key()), run_sync(b.public_key())) else {
+        return TestResult::Fail("ecdh public key failed");
+    };
+    let (Ok(za), Ok(zb)) = (run_sync(a.shared_secret(pb)), run_sync(b.shared_secret(pa))) else {
+        return TestResult::Fail("ecdh shared secret failed");
+    };
+    kt_assert_eq!(za.len(), 32);
+    kt_assert_eq!(za, zb);
+    kt_assert_eq!(
+        run_sync(a.shared_secret(vec![0u8; 64])),
+        Err(CryptoError::BadKey)
+    );
+    TestResult::Pass
+}
+kernel_test_in!("crypto", smoke_crypto_api_sig_and_kpp);
+
+fn smoke_crypto_api_kinds_in_list() -> TestResult {
+    let all = list();
+    for (name, kind) in [
+        ("sha3-256", Kind::Hash),
+        ("ed25519", Kind::Sig),
+        ("ecdsa-nist-p256", Kind::Sig),
+        ("ecdh-nist-p256", Kind::Kpp),
+    ] {
+        let rec = all.iter().find(|r| r.info.name == name && r.selected);
+        kt_assert_eq!(
+            rec.map(|r| (r.info.kind, r.state)),
+            Some((kind, TestState::Passed))
+        );
+    }
+    kt_assert_eq!(Kind::Sig.proc_name(), "sig");
+    kt_assert_eq!(Kind::Hash.proc_name(), "ahash");
+    TestResult::Pass
+}
+kernel_test_in!("crypto", smoke_crypto_api_kinds_in_list);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_crypto_simd_wide_section() -> TestResult {
+    let caps = crate::simd::caps();
+    if !caps.avx2 {
+        return TestResult::Skip("no AVX2");
+    }
+    // Inside the section a VEX instruction runs and its result is
+    // read back; outside, the caller's state is the guard's to restore.
+    let got = crate::simd::section_wide(false, || {
+        let mut out = [0u64; 4];
+        // SAFETY: inside a wide section on a CPU with AVX2 (checked);
+        // `out` is 32 writable bytes.
+        unsafe {
+            core::arch::asm!(
+                "vpcmpeqd ymm0, ymm0, ymm0",
+                "vpsrlq ymm0, ymm0, 1",
+                "vmovdqu [{o}], ymm0",
+                o = in(reg) out.as_mut_ptr(),
+                out("xmm0") _,
+                options(nostack, preserves_flags),
+            );
+        }
+        out
+    });
+    kt_assert_eq!(got, Some([u64::MAX >> 1; 4]));
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("crypto", smoke_crypto_simd_wide_section);

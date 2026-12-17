@@ -382,8 +382,12 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   address-list sync through `DeviceControl` (`macsec_change_mtu` -ERANGE,
   `macsec_set_mac_address`, `macsec_dev_change_rx_flags`,
   `macsec_dev_set_rx_mode`), the software datapath (`macsec_start_xmit` /
-  `macsec_encrypt` with GCM-AES-128/256 and XPN through
-  `narf_crypto::gcm::Key`, `macsec_handle_frame` as the lower device's
+  `macsec_encrypt` with GCM-AES-128/256 and XPN through the crypto API's
+  `gcm(aes)`: one transform per SA (`macsec_alloc_tfm`) from
+  `narf_crypto::api::alloc_aead_sync`, i.e. synchronous implementations
+  only (`CRYPTO_ALG_ASYNC` masked, as mac80211 allocates; Linux macsec
+  accepts async and parks the skb), each request run to completion with
+  no lock held; `macsec_handle_frame` as the lower device's
   `rx_handler`: SecTAG validation, replay window, validation modes,
   `macsec_post_decrypt`, `handle_not_macsec`, the `nosci` path) and the
   counters Linux keeps (per-SA / per-SC / per-SecY, `tstats` packets and
@@ -1968,6 +1972,29 @@ not confer NARF audit authority. Obsolete `AUDIT_LIST`/`AUDIT_ADD`/`AUDIT_DEL`
 and unimplemented read queries return `EOPNOTSUPP`; unknown message types
 return `EINVAL` (`audit_netlink_ok`).
 
+`NETLINK_CRYPTO` (protocol 21, `narf_net::netlink_crypto`) answers
+`crypto_user` against the crypto API registry. `CRYPTO_MSG_GETALG` reports
+the first registration (in registration order) whose driver name — or, with
+no driver given, algorithm name — matches after the `cru_type`/`cru_mask`
+flag filter, as `struct crypto_user_alg` (module `kernel`, `cru_refcnt` = 2 +
+users: the lookup holds one; a dump reports 1 + users) plus `CRYPTOCFGA_PRIORITY_VAL` and the type's report attribute
+(`REPORT_HASH` for every hash, `REPORT_BLKCIPHER`, `REPORT_AEAD`,
+`REPORT_RNG`, `REPORT_AKCIPHER`, `REPORT_KPP`, `REPORT_SIG`; a KEM has
+none); with `NLM_F_DUMP` it reports every registration, one datagram each,
+then `NLMSG_DONE`. `cru_flags` carries the `CRYPTO_ALG_TYPE_*` bits,
+`CRYPTO_ALG_TESTED` for a passed self-test, `CRYPTO_ALG_ASYNC |
+CRYPTO_ALG_KERN_DRIVER_ONLY` for an offload driver and `CRYPTO_ALG_INSTANCE`
+for a template instance (a driver name with arguments). `UPDATEALG` (exact
+driver match; a priority needs a driver name) removes the instances built on
+the driver and sets its priority; `DELALG` deletes an instance nothing uses
+(`EBUSY` while one does, `EINVAL` for a core algorithm); `NEWALG`
+instantiates a template (`EEXIST` if it is registered); `DELRNG` succeeds
+with nothing to free. All four need `CAP_NET_ADMIN` in the initial user
+namespace for opener and sender (`EPERM`). `CRYPTO_MSG_GETSTAT` is
+`-ENOTSUPP` (524), types past it `EINVAL`, a short `crypto_user_alg` or an
+unterminated name `EINVAL`, a short `CRYPTOCFGA_PRIORITY_VAL` `ERANGE`. Acks
+follow `netlink_ack` (`NETLINK_CAP_ACK` caps the echoed request).
+
 AF_NETLINK sockets retain their bound `sockaddr_nl` port ID and group mask,
 support a connected kernel or userspace destination, auto-bind before the
 first send, and expose Linux `SOL_NETLINK` membership and feature-option
@@ -2167,6 +2194,71 @@ or modulo by a zero X returns 0, a failed packet load returns 0, `SKF_NET_OFF`
 / `SKF_LL_OFF` relative loads, and every `SKF_AD_*` ancillary load
 (`SKF_AD_PAY_OFFSET` dissects Ethernet IPv4/IPv6 only — LINUX-GAP for other
 encapsulations).
+
+### 3.6c IPsec (`xfrm`, Linux `net/xfrm`, `esp4/6`, `ah4/6`)
+
+`net/src/xfrm/` is the IPsec layer that strongSwan, libreswan and
+`ip xfrm` drive over `NETLINK_XFRM`, following RFC 4301/4302/4303/4106/
+4309/4543/7634/3948 and the `xfrm.h` uapi:
+
+- **State.** `xfrm::net(ns)` is a namespace's `NetXfrm`: the SAD
+  (`state.rs`: lookup by SPI/proto/daddr/family and mark, larval SAs,
+  `ALLOCSPI`, `find_acq`/`state_find`, soft/hard byte, packet, add and use
+  lifetimes on a 1 s timer, `XFRMA_REPLAY_THRESH`/`ETIMER_THRESH`, marks,
+  `if_id`, `XFRMA_SA_DIR`), the SPD (`policy.rs`: in/out/fwd, priorities,
+  selectors, templates, `SETDEFAULT`, policy lifetimes) and the
+  `LINUX_MIB_XFRM*` counters (`Mib`, `stat_snapshot`). `remove_namespace`
+  drops both. `replay.rs` is the legacy, bitmap and ESN windows.
+  `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
+  `narf_crypto::api` transforms; keys are `Zeroizing` and freed with
+  the SA.
+- **Netlink.** `netlink::handle(ns, admin, portid, datagram)` is
+  `xfrm_netlink_rcv`: NEWSA/UPDSA/DELSA/GETSA (+dump with
+  `XFRMA_PROTO`/`XFRMA_ADDRESS_FILTER`), ALLOCSPI, FLUSHSA,
+  NEWPOLICY/UPDPOLICY/DELPOLICY/GETPOLICY (+dump), FLUSHPOLICY,
+  POLEXPIRE, EXPIRE (user), NEWAE/GETAE, GETSADINFO, GETSPDINFO/
+  NEWSPDINFO, SETDEFAULT/GETDEFAULT, with Linux's minimum sizes,
+  attribute policy and acks. Every message needs `CAP_NET_ADMIN`
+  (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE, NEWSA/DELSA,
+  policy changes, NEWAE, MAPPING) go through the sink set by
+  `install_event_sink`. As on a kernel without `CONFIG_XFRM_SUB_POLICY`
+  and `CONFIG_XFRM_MIGRATE`, sub policies are `-EINVAL` and MIGRATE is
+  `-ENOPROTOOPT`.
+- **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
+  in transport, tunnel and BEET modes for IPv4 and IPv6. ESP runs on
+  the crypto API names Linux builds: `seqiv(<aead>)` for
+  `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, and
+  `echainiv|seqiv(authenc[esn](<auth>,<enc>))` for cipher + MAC pairs,
+  allocated with `alloc_aead_sync` (no offload engine: the packet path
+  cannot park a request); only `ecb(cipher_null)` and `digest_null`,
+  which the API does not register, are composed in `algo.rs`. ICV
+  truncation, ESN, TFC padding (tunnel), ESP-in-UDP
+  (RFC 3948) with keepalives and `XFRM_MSG_MAPPING`. Hooks: IPv4 local
+  delivery (`input::local_deliver4`, after raw sockets), IPv4 forwarding
+  (FWD check and `output::forward`), `nf_tx_filter_in` after
+  POST_ROUTING (`output::local_out`, verdict `Stolen` when taken), IPv6
+  `dispatch_l4` (`input::dispatch6`), and IPv6 UDP, ICMPv6 and TCP
+  transmit (`output::local_out6` / `local_out`). Decapsulated packets
+  re-enter IPv4/IPv6 receive with a per-CPU security path, which the
+  inbound policy check reads. A forwarded IPv4 tunnel packet with DF
+  that no longer fits gets ICMP fragmentation-needed.
+- **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
+  `userspace/src/socket/xfrm.rs`. `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY`
+  set per-socket policies (`sock::user_policy`); `IP_IPSEC_POLICY`/
+  `IPV6_IPSEC_POLICY` answer `-EOPNOTSUPP` as Linux does without
+  `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
+  `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
+  `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
+- **Not yet:** PF_KEY v2 (`AF_KEY`), xfrm interfaces (`IFLA_INFO_KIND`
+  "xfrm"; `if_id` matching itself works), IPComp (SAs are accepted, no
+  compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
+  TCP MSS reduction for transforms, the `replay_maxage` timer event
+  (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent), and
+  MIGRATE. xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
+  which the interface layer does not have yet. NARF has no IPv6
+  forwarding path, so there is no IPv6 FWD policy check.
+
+Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`).
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
@@ -2773,6 +2865,66 @@ bond down with no slaves (-EBUSY otherwise).
   `/proc/net/bonding/<dev>`, ARP monitoring, `fail_over_mac`, peer
   notifiers, 802.3ad/tlb/alb (remainder of #4060).
 
+### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
+
+`net::wireguard` is the WireGuard device and its generic-netlink family.
+The wire codec is clean-room from the whitepaper and wireguard.com.
+`noise`, `cookie`, `timers`, `device` and `netlink` follow the protocol
+documents and Linux `drivers/net/wireguard/` (Copyright (C) 2015-2019
+Jason A. Donenfeld, GPL-2.0) and are GPL-2.0-only derived works;
+`allowedips`, `replay`, `ratelimiter`, `addr` and `primitives` are NARF's
+own code with the driver's observable behaviour.
+
+- *Link kind* `wireguard` (`device::WG_LINK_OPS`, registered by
+  `link_ops::ensure_builtin`): `ip link add <name> type wireguard` creates
+  the device in the sender's namespace (`device::create(name, net_ns_id,
+  mtu, ifindex)`), default MTU 1420, `MIN_MTU`..`MAX_MTU` (68..65475)
+  else -EINVAL; no `IFLA_INFO_DATA`. The device is Ethernet-framed in
+  NARF (the stack has no `ARPHRD_NONE` path), so `ip link` shows
+  `link/ether` with a random local address; `arp_cache::lookup` /
+  `ipv6::ndp::neigh_lookup_in` answer its neighbours at once
+  (`device::noarp_ha`, Linux `IFF_NOARP`).
+- *Socket namespace* (`creating_net`): the namespace the device was
+  created in holds its UDP port, also after the device moves; `ndo_open`
+  binds the port there (0: random) and sends the persistent keepalives,
+  `ndo_stop` drops every session, handshake and staged packet. When that
+  namespace goes (`release_network_namespace` → `device::netns_pre_exit`)
+  a device still in it is unregistered and one elsewhere loses its socket
+  (open then fails -ENODEV). Outer datagrams enter through
+  `device::encap_rcv_v4` / `encap_rcv_v6`, called by `udp_sock::deliver_in`
+  and `ipv6_stack::handle_udp6` before the socket table (Linux
+  `encap_rcv`); a route back into a `wireguard` device is -ELOOP.
+  `fwmark` is stored and reported; NARF has no policy routing.
+- *Data path*: transmit routes by allowed IPs (no peer: tx error; no
+  endpoint: tx error), stages at most 128 packets per peer while a
+  handshake runs, pads to 16 under the MTU and encrypts with no device
+  lock held; receive decrypts in the UDP receive path, checks the replay
+  window after authentication, roams the endpoint, and delivers only a
+  packet whose source the peer's allowed IPs contain (else rx error).
+  Handshake messages go to one workqueue item (`system_unbound_wq`); a
+  backlog of 512 or one within the last second means "under load":
+  MAC2 / cookie replies and the per-source rate limiter (20/s, burst 5).
+- *Timers* (`timers::PeerTimers`): the whitepaper table — retransmit
+  after Rekey-Timeout + jitter, give up after 18 retries, keepalive after
+  Keepalive-Timeout, new handshake after Keepalive + Rekey-Timeout of
+  silence, zero keys after 3 × Reject-After-Time, persistent keepalive —
+  driven by one kernel timer per peer at its next deadline.
+- *Generic netlink*: family `wireguard`, version 1, id
+  `netlink::WG_GENL_ID` (0x1F, resolved by name), registered from
+  `netlink_generic::build_one`. `WG_CMD_GET_DEVICE` (dump,
+  `GENL_UNS_ADMIN_PERM`) and `WG_CMD_SET_DEVICE` (do,
+  `GENL_UNS_ADMIN_PERM`) with Linux's attribute set, policies and errnos:
+  exactly one of `WGDEVICE_A_IFINDEX` / `IFNAME` (-EBADR), -ENODEV,
+  -EOPNOTSUPP for another kind, -EPFNOSUPPORT for a protocol version other
+  than 1, listen port / fwmark needing `CAP_NET_ADMIN` over the socket
+  namespace (-EPERM), `WGDEVICE_F_REPLACE_PEERS`, `WGPEER_F_REMOVE_ME`,
+  `WGPEER_F_REPLACE_ALLOWEDIPS`, `WGPEER_F_UPDATE_ONLY`,
+  `WGALLOWEDIP_F_REMOVE_ME`. The dump puts one message per pass; a peer
+  list or one peer's allowed IPs that do not fit continue in the next
+  message (the peer's public key repeated), as `wg` expects;
+  `DumpSkb::tailroom()` gives a dumpit the space left. Request
+  attributes holding keys are zeroed after use.
+
 ### Receive pumps in softirq context (`napi`)
 
 A NIC queue's receive pump runs the way Linux runs NAPI from
@@ -2808,6 +2960,45 @@ runs (`cond_resched`), and hands the queue back when a poll leaves the
 ring empty; the pump's next run completes it.
 
 The igc, igb and e1000 receive pumps use this model.
+
+### 3.8 Kernel TLS record layer (`ktls`)
+
+`narf_net::ktls` is the socket-free half of Linux's `net/tls` software
+path (v7.3): uapi constants (`SOL_TLS`, `TLS_TX` … `TLS_TX_MAX_PAYLOAD_LEN`,
+`TLS_SET/GET_RECORD_TYPE`, versions, `TLS_CIPHER_*` 51–58) and
+`cipher_desc(cipher)` (Linux's `tls_cipher_desc`: iv / key / salt / tag /
+rec_seq sizes, crypto-info length, crypto API name).
+
+- `validate_conf(optval, this, alt) -> Result<(&CipherDesc, update), ConfError>`:
+  the checks `do_tls_setsockopt_conf` runs before any crypto, in Linux's
+  order (short → `EINVAL`; a configured TLS 1.2 direction → `EBUSY`; a
+  rekey must keep version and cipher; `validate_crypto_info`; length must
+  equal the cipher's struct). `ConfError::rekey` marks the
+  `Tls{Tx,Rx}RekeyError` cases.
+- `RecordCipher::new(desc, optval)` allocates and keys the AEAD with
+  `narf_crypto::api::alloc_aead_sync(desc.alg)` (`gcm(aes)`, `ccm(aes)`
+  with Linux's 16-byte IV, `rfc7539(chacha20,poly1305)`; SM4 / ARIA
+  resolve only if registered, else `ENOENT`). Records are sealed and
+  opened in place under the socket's TLS lock, so offload engines are
+  excluded (Linux's software path also accepts async ones). `seal(type, data) -> Sealed { wire,
+  seq_wrapped }` frames one record (TLS 1.2 AES: nonce = salt + the 8-byte
+  crypto_info IV, sent as the explicit nonce and incremented per record,
+  13-byte AAD; TLS 1.3 and ChaCha20: nonce = IV XOR sequence;
+  TLS 1.3: outer type 23, inner type byte, 5-byte AAD). `open(record) ->
+  Opened { content_type, data, padded }` reverses it (`EBADMSG` on
+  authentication failure or an all-zero TLS 1.3 plaintext).
+  `crypto_info()` is the `getsockopt` read-back with the live IV and
+  sequence. Keys, IVs and plaintext are `Zeroizing`.
+- `parse_header(prot, buf) -> Result<Option<len>, errno>` is
+  `tls_rx_msg_size`: waits for `prepend_size` bytes; `EMSGSIZE` past
+  2^14 + overhead, `EBADMSG` below tag (+ explicit nonce), `EINVAL` for a
+  version other than `03 03`.
+- `stats`: the per-namespace `LINUX_MIB_TLS*` counters and
+  `render(ns)` for `/proc/net/tls_stat` (`%-32s\t%lu` in `tls_mib_list`
+  order).
+
+The socket glue (TCP_ULP, `SOL_TLS`, send/receive/poll/splice) is the
+userspace crate's (`userspace/specification/spec.md` §3.8).
 
 ## 4. Invariants & safety properties
 
@@ -3272,7 +3463,7 @@ its Ethernet driver brings up a link. References (public-only):
   ExtensionType values (server_name = 0, supported_versions = 43,
   key_share = 51, etc.). **No crypto** — codec-only.
 
-### TLS 1.3 client (`tls_client`, `tls_x25519`, `tls_x509`)
+### TLS 1.3 client (`tls_client`, `tls_crypto`, `tls_x25519`, `tls_x509`)
 - **RFC 8446** — TLS 1.3 (E. Rescorla, Aug 2018). §4.1.2 ClientHello
   (extension order: SNI, renegotiation_info, supported_groups,
   session_ticket, key_share, supported_versions,
@@ -3288,23 +3479,43 @@ its Ethernet driver brings up a link. References (public-only):
   §4.6.1 NewSessionTicket (parsed, discarded — no PSK resumption).
   **RFC 8448** — §3 full-handshake test vectors (fixture anchor).
   **RFC 7748** — §5.2 X25519 (Montgomery ladder, all-zero shared
-  secret rejected).
+  secret rejected). **draft-ietf-tls-ecdhe-mlkem-05** — §4
+  X25519MLKEM768 (group 0x11ec): shares and shared secret ML-KEM-768
+  part first.
 - Surfaced: `TlsClient::connect` / `send_app_data` /
   `recv_app_data` / `close` / `negotiated_cipher` over a
   `Transport` trait (`SliceTransport` for fixtures, `TcpTransport`
   over `tcp::core`); `ClientConfig` (server_name, roots, offered
-  suites/groups/sig-algs, hostname-check flag); `RootStore`
+  suites/groups/sig-algs, `key_share_groups`, hostname-check flag); `RootStore`
   (empty by default, `add_root_der` provisioning; a pinned
   non-CA cert authenticates only itself as a leaf, never as an
-  issuer). Production ciphersuites: TLS_AES_128_GCM_SHA256
-  (0x1301) + TLS_CHACHA20_POLY1305_SHA256 (0x1302); groups:
-  X25519 only; signature schemes: rsa_pkcs1_sha256,
-  ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, ed25519 (SHA-256
-  only — no SHA-384 suite, no P-384). Cert validity uses an
-  injected `now_unix`; the caller owns clock accuracy (no
-  SNTP/NTP client in tree). Known gap: no full ChaCha handshake
-  fixture (record layer + derivation covered; a ChaCha handshake
-  needs re-signing CertificateVerify for a different transcript).
+  issuer). Production ciphersuites (`Cipher`): TLS_AES_128_GCM_SHA256
+  (0x1301), TLS_AES_256_GCM_SHA384 (0x1302) and
+  TLS_CHACHA20_POLY1305_SHA256 (0x1303); a ServerHello selecting a
+  suite not offered is refused. Record protection, the key schedule
+  and the Ed25519 / ECDSA checks run on the kernel crypto API (the
+  plain X25519 key share does not): per direction and key change one
+  `alloc_aead` transform
+  (`gcm(aes)` / `rfc7539(chacha20,poly1305)`, any implementation, as
+  Linux's software TLS path takes); HKDF and the transcript hash over
+  `hmac(sha256|sha384)` / `sha256|sha384` (`tls_crypto::SuiteHash`);
+  signatures through `tls_crypto::verify` (`alloc_sig`: `ed25519`,
+  `ecdsa-nist-p256`, `ecdsa-nist-p384`; RSA PKCS#1 v1.5 / PSS on the
+  `tls_x509` verifier until the API registers RSA signature names).
+  `tls_crypto::TLS_SCHEMES` is the SignatureScheme table. Groups:
+  X25519MLKEM768 (preferred; the crypto API's `x25519-mlkem768` KEM,
+  left out when that is not registered) and X25519. The default
+  ClientHello carries a share for both, so a server without the hybrid
+  completes in one round trip; a HelloRetryRequest may select either
+  offered group that has no share yet, and the ServerHello must then
+  answer that group. Signature schemes offered: rsa_pkcs1_sha256,
+  ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 (only when an
+  `ecdsa-nist-p384` implementation is registered), rsa_pss_rsae_sha256,
+  ed25519. X.509: `Spki::EcP384` keys (secp384r1) and
+  `SigAlg::EcdsaSha384` (ecdsa-with-SHA384) parse; a P-384 check fails
+  closed without an `ecdsa-nist-p384` implementation. Cert validity uses
+  an injected `now_unix`; the caller owns clock accuracy (no SNTP/NTP
+  client in tree).
 
 ### HTTP/1.1 framing (`http`)
 - **RFC 9112** — HTTP/1.1 (R. Fielding et al, June 2022). §3

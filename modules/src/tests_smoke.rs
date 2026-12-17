@@ -1653,7 +1653,9 @@ fn smoke_ed25519_module_signature_and_tamper() -> TestResult {
 
     crate::sign::__reset_for_test();
     crate::sign::install_build_trusted_signers();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let mut image = b"abc".to_vec();
     image.extend_from_slice(&SIGNATURE);
     image.extend_from_slice(&FINGERPRINT);
@@ -1714,7 +1716,9 @@ fn smoke_signed_compressed_envelope_authenticates_exact_bytes() -> TestResult {
     crate::sign::__reset_for_test();
     crate::sign::install_build_trusted_signers();
     crate::sign::register_trusted_signer(FINGERPRINT, PUBLIC);
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     if crate::sign::verify(&image) != crate::sign::VerifyDecision::Allow {
         return TestResult::Fail("signed compressed envelope was rejected");
     }
@@ -2734,3 +2738,6 @@ kernel_test_in!(
     "modules/params",
     smoke_param_overrides_follow_cmdline_then_load_string
 );
+
+#[path = "tests_sign_pq.rs"]
+mod sign_pq;
