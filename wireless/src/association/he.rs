@@ -37,6 +37,12 @@ const PHY6_PPE_PRESENT: u8 = 0x80;
 const MAC0_HTC_HE: u8 = 0x01;
 const MAC0_TWT_REQ: u8 = 0x02;
 const MAC0_TWT_RES: u8 = 0x04;
+/// Extended Capabilities element ID (IEEE802.11-2020 Table 9-92) and its
+/// octet-10 TWT Responder Support bit (`WLAN_EXT_CAPA10_TWT_RESPONDER_SUPPORT`,
+/// include/linux/ieee80211.h): mac80211 `ieee80211_twt_req_supported`
+/// requires it in addition to the HE MAC TWT bits.
+pub const EXTENDED_CAPABILITIES: u8 = 127;
+const EXT_CAP10_TWT_RESPONDER: u8 = 1 << 6;
 
 const OP_VHT_INFO: u32 = 0x0000_4000;
 const OP_CO_HOSTED: u32 = 0x0000_8000;
@@ -58,6 +64,12 @@ fn ppe_size(header: u8) -> usize {
 }
 fn le16(bytes: &[u8]) -> u16 {
     u16::from_le_bytes([bytes[0], bytes[1]])
+}
+/// Whether an Extended Capabilities body advertises TWT responder
+/// support (octet 10, bit 6); a short or absent element does not.
+pub fn ext_cap_twt_responder(body: &[u8]) -> bool {
+    body.get(9)
+        .is_some_and(|v| v & EXT_CAP10_TWT_RESPONDER != 0)
 }
 fn nss1(map: u16) -> bool {
     map & 3 != 3
@@ -380,6 +392,8 @@ pub struct HeNegotiation {
     tx: u16,
     /// Directional features still permitted by the original offer.
     allowed: u8,
+    /// AP Extended Capabilities TWT Responder Support (element 127).
+    peer_ext_twt_responder: bool,
 }
 impl HeNegotiation {
     /// HE PPDU bandwidth: the shared selection narrowed to both sides' HE
@@ -454,11 +468,17 @@ impl HeNegotiation {
             && self.local.0.mac[0] & MAC0_HTC_HE != 0
             && self.peer.mac[0] & MAC0_HTC_HE != 0
     }
-    /// Local TWT requester and AP TWT responder (individual TWT).
+    /// Individual TWT requester, mac80211 `ieee80211_twt_req_supported`:
+    /// local HE TWT_REQ, AP HE TWT_RES, and AP Extended Capabilities
+    /// TWT Responder Support must all be present. No driver profile in
+    /// tree sets TWT_REQ today (iwlwifi/mt76/rtw89 station caps clear
+    /// it, as upstream), so this stays false there; ath11k gates its
+    /// own path the same way (`twt_request_supported`).
     pub fn twt_requester(&self) -> bool {
         self.allowed & FLAG_TWT != 0
             && self.local.0.mac[0] & MAC0_TWT_REQ != 0
             && self.peer.mac[0] & MAC0_TWT_RES != 0
+            && self.peer_ext_twt_responder
     }
     fn flags(&self) -> u8 {
         [
@@ -525,6 +545,7 @@ pub(super) fn negotiate(
     vht_selected: bool,
     width: Width,
     discontiguous: bool,
+    peer_ext_twt_responder: bool,
 ) -> Result<Option<HeNegotiation>, Error> {
     let (Some(local), Some(peer), Some(operation)) = (local, cap, op) else {
         return Ok(None);
@@ -580,6 +601,7 @@ pub(super) fn negotiate(
         discontiguous: he_discontiguous,
         tx,
         allowed: 0xff,
+        peer_ext_twt_responder,
     }))
 }
 
@@ -596,6 +618,7 @@ pub(super) fn negotiate_6ghz(
     operation: HeOperation,
     width: Width,
     discontiguous: bool,
+    peer_ext_twt_responder: bool,
 ) -> Option<HeNegotiation> {
     if operation.vht.is_some()
         || !nss1(peer.mcs.rx80)
@@ -626,6 +649,7 @@ pub(super) fn negotiate_6ghz(
         discontiguous: he_discontiguous,
         tx,
         allowed: 0xff,
+        peer_ext_twt_responder,
     })
 }
 

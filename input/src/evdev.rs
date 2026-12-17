@@ -53,8 +53,12 @@ pub enum EventType {
     Abs = 0x03,
     /// Miscellaneous event (`EV_MSC = 0x04`).
     Msc = 0x04,
+    /// Switch state change (`EV_SW = 0x05`): lid, tablet mode, dock.
+    Sw = 0x05,
     /// LED state change (`EV_LED = 0x11`).
     Led = 0x11,
+    /// Sound state change (`EV_SND = 0x12`).
+    Snd = 0x12,
     /// Force feedback upload (`EV_FF = 0x15`).
     Ff = 0x15,
 }
@@ -69,7 +73,9 @@ impl EventType {
             0x02 => EventType::Rel,
             0x03 => EventType::Abs,
             0x04 => EventType::Msc,
+            0x05 => EventType::Sw,
             0x11 => EventType::Led,
+            0x12 => EventType::Snd,
             0x15 => EventType::Ff,
             _ => return None,
         })
@@ -369,6 +375,13 @@ impl CapBitmap {
         }
     }
 
+    pub fn clear(&mut self, code: u16) {
+        let c = code as usize;
+        if c < CAP_BITS {
+            self.words[c / 64] &= !(1u64 << (c % 64));
+        }
+    }
+
     pub fn get(&self, code: u16) -> bool {
         let c = code as usize;
         if c < CAP_BITS {
@@ -481,6 +494,10 @@ pub struct DeviceCaps {
     pub absbit: CapBitmap,
     /// Supported `EV_LED` codes (`ledbit` in Linux `struct input_dev`).
     pub ledbit: CapBitmap,
+    /// Supported `EV_SW` codes (`swbit` in Linux `struct input_dev`).
+    pub swbit: CapBitmap,
+    /// Supported `EV_SND` codes (`sndbit` in Linux `struct input_dev`).
+    pub sndbit: CapBitmap,
     /// Per-axis absolute-range info (`min`/`max`/…), keyed by ABS code.
     /// Reported to userspace via `EVIOCGABS` — libinput needs a non-zero
     /// range to map an absolute pointer's position onto the output.
@@ -504,6 +521,8 @@ impl Default for DeviceCaps {
             relbit: CapBitmap::new(),
             absbit: CapBitmap::new(),
             ledbit: CapBitmap::new(),
+            swbit: CapBitmap::new(),
+            sndbit: CapBitmap::new(),
             abs_info: Vec::new(),
             evbit: 0,
         }
@@ -549,6 +568,20 @@ impl DeviceCaps {
         self.evbit |= 1 << (EventType::Syn as u16);
     }
 
+    /// Declare support for `EV_SW` code `c` (lid / tablet / dock).
+    pub fn add_sw(&mut self, c: u16) {
+        self.swbit.set(c);
+        self.evbit |= 1 << (EventType::Sw as u16);
+        self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
+    /// Declare support for `EV_SND` code `c`.
+    pub fn add_snd(&mut self, c: u16) {
+        self.sndbit.set(c);
+        self.evbit |= 1 << (EventType::Snd as u16);
+        self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
     /// Declare an `EV_ABS` axis `c` together with its range `info`. The range
     /// is what makes an absolute pointer usable: libinput maps the reported
     /// position onto the output using `min`/`max` from `EVIOCGABS`, and drops
@@ -574,6 +607,8 @@ impl DeviceCaps {
             EventType::Rel => self.relbit.get(code),
             EventType::Abs => self.absbit.get(code),
             EventType::Led => self.ledbit.get(code),
+            EventType::Sw => self.swbit.get(code),
+            EventType::Snd => self.sndbit.get(code),
             EventType::Syn => true, // every device supports EV_SYN
             _ => false,
         }
@@ -614,9 +649,131 @@ const RING_CAP: usize = 256;
 /// crate that consumes this readiness bit.
 const POLL_IN: u32 = 0x0001;
 
+/// Slots of MT state kept per device (Linux allocates
+/// `dev->mt->num_slots` from the driver; NARF caps advertised
+/// contacts at 32 — see tracker #3723 — so 32 covers every
+/// node the pumps register).
+pub const MT_STATE_SLOTS: usize = 32;
+/// First MT axis (`ABS_MT_SLOT`); MT axes run to `ABS_MT_TOOL_Y`.
+pub const ABS_MT_FIRST: u16 = 0x2f;
+/// Last MT axis (`ABS_MT_TOOL_Y`), the `EVIOCGMTSLOTS` bound.
+pub const ABS_MT_LAST: u16 = 0x3d;
+
+/// Current device state the input core maintains for the
+/// `EVIOCGKEY` / `EVIOCGSW` / `EVIOCGSND` / `EVIOCGABS` /
+/// `EVIOCGMTSLOTS` ioctls (Linux `dev->key` / `dev->sw` /
+/// `dev->snd` / `dev->absinfo[].value` / `dev->mt->slots[]`,
+/// `drivers/input/input.c` `input_handle_event`). Before this
+/// the devfs layer synthesised all-zero state, so a reader
+/// joining after `SYN_DROPPED` (libevdev's resync) or polling
+/// a held key / closed lid / live contact saw a device at
+/// rest. Updated in [`DeviceNode::dispatch`] after the
+/// secret-entry and SysRq filters, so withheld credential
+/// keys never appear here either.
+#[derive(Clone, Debug)]
+pub struct DeviceState {
+    /// Currently-pressed `EV_KEY` codes.
+    pub key: CapBitmap,
+    /// Currently-on `EV_SW` codes.
+    pub sw: CapBitmap,
+    /// Currently-on `EV_SND` codes.
+    pub snd: CapBitmap,
+    /// Latest value per `EV_ABS` axis (`ABS_CNT` entries).
+    pub abs: [i32; 0x40],
+    /// Latest MT axis values per slot, indexed
+    /// `[slot][code - ABS_MT_FIRST]`. `ABS_MT_TRACKING_ID`
+    /// starts at -1 (no contact), as in Linux.
+    pub mt: [[i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]; MT_STATE_SLOTS],
+    /// Slot selected by the latest `ABS_MT_SLOT` event.
+    pub current_slot: usize,
+}
+
+impl Default for DeviceState {
+    fn default() -> Self {
+        let mut mt = [[0i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]; MT_STATE_SLOTS];
+        let trkid = (crate::abs::ABS_MT_TRACKING_ID - ABS_MT_FIRST) as usize;
+        for slot in mt.iter_mut() {
+            slot[trkid] = -1;
+        }
+        Self {
+            key: CapBitmap::new(),
+            sw: CapBitmap::new(),
+            snd: CapBitmap::new(),
+            abs: [0; 0x40],
+            mt,
+            current_slot: 0,
+        }
+    }
+}
+
+impl DeviceState {
+    /// Fold one dispatched event into the state (Linux
+    /// `input_handle_event` disposition): key press/repeat
+    /// sets, release clears; switch/sound carry absolute
+    /// state; abs axes keep the latest value, with MT axes
+    /// also recorded against the selected slot.
+    fn note(&mut self, ev: EvdevEvent) {
+        match ev.type_ {
+            EventType::Key => {
+                if ev.value == 0 {
+                    self.key.clear(ev.code);
+                } else {
+                    self.key.set(ev.code);
+                }
+            }
+            EventType::Sw => {
+                if ev.value == 0 {
+                    self.sw.clear(ev.code);
+                } else {
+                    self.sw.set(ev.code);
+                }
+            }
+            EventType::Snd => {
+                if ev.value == 0 {
+                    self.snd.clear(ev.code);
+                } else {
+                    self.snd.set(ev.code);
+                }
+            }
+            EventType::Abs => {
+                if (ev.code as usize) < self.abs.len() {
+                    self.abs[ev.code as usize] = ev.value;
+                }
+                if ev.code == crate::abs::ABS_MT_SLOT {
+                    if ev.value >= 0 && (ev.value as usize) < MT_STATE_SLOTS {
+                        self.current_slot = ev.value as usize;
+                    }
+                } else if (ABS_MT_FIRST..=ABS_MT_LAST).contains(&ev.code) {
+                    let idx = (ev.code - ABS_MT_FIRST) as usize;
+                    self.mt[self.current_slot][idx] = ev.value;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Per-slot values of MT axis `code` for `slots` slots
+    /// (`EVIOCGMTSLOTS`); `None` when `code` is not an MT axis.
+    pub fn mt_slot_values(&self, code: u16, slots: usize) -> Option<Vec<i32>> {
+        if !(ABS_MT_FIRST..=ABS_MT_LAST).contains(&code) {
+            return None;
+        }
+        let idx = (code - ABS_MT_FIRST) as usize;
+        Some(
+            self.mt
+                .iter()
+                .take(slots.min(MT_STATE_SLOTS))
+                .map(|slot| slot[idx])
+                .collect(),
+        )
+    }
+}
+
 /// Internal mutable state of a device node's reader set + ring.
 struct DeviceNodeInner {
     ring: alloc::collections::VecDeque<EvdevEvent>,
+    /// Input-core device state for the `EVIOCG*` state ioctls.
+    state: DeviceState,
     /// One waker slot per reader. The waker is filled when the reader
     /// polls and the ring is empty; cleared once an event arrives.
     wakers: Vec<Option<Waker>>,
@@ -626,6 +783,7 @@ impl DeviceNodeInner {
     fn new() -> Self {
         Self {
             ring: alloc::collections::VecDeque::with_capacity(RING_CAP),
+            state: DeviceState::default(),
             wakers: Vec::new(),
         }
     }
@@ -822,6 +980,13 @@ impl DeviceNode {
         self.leds.load(Ordering::Acquire)
     }
 
+    /// Snapshot of the input-core device state (`EVIOCGKEY` /
+    /// `EVIOCGSW` / `EVIOCGSND` / `EVIOCGABS` value /
+    /// `EVIOCGMTSLOTS`).
+    pub fn device_state(&self) -> DeviceState {
+        self.inner.lock().state.clone()
+    }
+
     /// Register the producer's LED output hook. Called with the new
     /// LED bitmap each time it changes, from whatever context
     /// dispatched the triggering event (IRQ or task) — the hook must
@@ -901,6 +1066,7 @@ impl DeviceNode {
         let led_change = self.note_led_effect(ev.type_, ev.code, ev.value);
         {
             let mut g = self.inner.lock();
+            g.state.note(ev);
             let before = g.ring.len();
             g.push(ev);
             let after = g.ring.len();
@@ -1249,6 +1415,18 @@ impl Router {
             .iter()
             .find(|n| n.id == id && n.is_alive())
             .map(|n| n.led_state())
+    }
+
+    /// Input-core device-state snapshot of a registered
+    /// device, or `None` if unknown/removed. Used by the
+    /// `EVIOCGKEY`/`GSW`/`GSND`/`GABS`/`GMTSLOTS` handlers.
+    pub fn device_state(&self, id: DeviceId) -> Option<DeviceState> {
+        self.inner
+            .lock()
+            .devices
+            .iter()
+            .find(|n| n.id == id && n.is_alive())
+            .map(|n| n.device_state())
     }
 }
 

@@ -199,10 +199,18 @@ impl Frame {
         } else {
             None
         };
-        if buf.len() < p + length {
+        // A declared length near 2^63 makes `p + length` overflow: in a
+        // debug build that panics on a peer-controlled header, in release
+        // it wraps and the slice below panics instead. Either way a large
+        // frame header must be a plain `Short`, like any other payload
+        // that has not arrived yet.
+        let Some(end) = p.checked_add(length) else {
+            return Err(WsError::Short);
+        };
+        if buf.len() < end {
             return Err(WsError::Short);
         }
-        let mut payload = buf[p..p + length].to_vec();
+        let mut payload = buf[p..end].to_vec();
         if let Some(key) = mask {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= key[i & 3];
@@ -221,7 +229,7 @@ impl Frame {
                 mask,
                 payload,
             },
-            p + length,
+            end,
         ))
     }
 }

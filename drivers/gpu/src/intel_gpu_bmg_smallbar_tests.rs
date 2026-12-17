@@ -1169,8 +1169,12 @@ fn smoke_bmg_smallbar_pending_quota_follows_actual_job_graph() -> TestResult {
     let mut rig = Rig::new(2, false);
     let file = RenderFile::new();
     let user = Cpu::new();
-    // Byte quota is charged before any range/clear, including not-yet-queued
-    // targets. No physical host pages back these two128MiB local reservations.
+    // Pending usage is charged before any range/clear, including
+    // not-yet-queued targets, so publication transfers it exactly once. Like
+    // Linux, which has no per-open object or byte cap (i915_gem_create,
+    // xe_bo_create), it does not gate admission (f94ee8f0b): allocation, the
+    // VRAM pool and the global system-memory charge do. No physical host
+    // pages back these two 128 MiB local reservations.
     let a = file
         .gem
         .prepare_vram_class(128 << 20, None, &rig.pool, false)
@@ -1180,39 +1184,35 @@ fn smoke_bmg_smallbar_pending_quota_follows_actual_job_graph() -> TestResult {
         .prepare_vram_class(128 << 20, None, &rig.pool, false)
         .unwrap();
     assert_eq!(file.gem.fixture_pending_usage(), (2, 256 << 20));
-    assert_eq!(
-        file.gem
-            .prepare_vram_class(PAGE, None, &rig.pool, false)
-            .err(),
-        Some(FsError::OutOfMemory)
-    );
-    assert_eq!(
-        file.gem.create(PAGE, |_, _| Ok(())),
-        Err(FsError::OutOfMemory)
-    );
+    let c = file
+        .gem
+        .prepare_vram_class(PAGE, None, &rig.pool, false)
+        .unwrap();
+    assert_eq!(file.gem.fixture_pending_usage(), (3, (256 << 20) + PAGE));
+    drop(c);
     let foreign = crate::intel_gpu_gem::GemState::new();
     let ordinary = foreign
         .object(foreign.create(PAGE, |_, _| Ok(())).unwrap())
         .unwrap();
-    assert_eq!(file.gem.import(&ordinary), Err(FsError::OutOfMemory));
     drop(a);
     assert_eq!(file.gem.fixture_pending_usage(), (1, 128 << 20));
     drop(b);
     assert_eq!(file.gem.fixture_pending_usage(), (0, 0));
+    // Past the removed 4096-object cap, pending targets still admit ordinary
+    // creates and imports.
     let mut pending = Vec::new();
-    for _ in 0..4096 {
+    for _ in 0..4097 {
         pending.push(
             file.gem
                 .prepare_vram_class(PAGE, None, &rig.pool, false)
                 .unwrap(),
         );
     }
-    assert_eq!(file.gem.fixture_pending_usage(), (4096, 16 << 20));
-    assert_eq!(
-        file.gem.create(PAGE, |_, _| Ok(())),
-        Err(FsError::OutOfMemory)
-    );
-    assert_eq!(file.gem.import(&ordinary), Err(FsError::OutOfMemory));
+    assert_eq!(file.gem.fixture_pending_usage(), (4097, 4097 * PAGE));
+    let created = file.gem.create(PAGE, |_, _| Ok(())).unwrap();
+    let imported = file.gem.import(&ordinary).unwrap();
+    file.gem.close(imported).unwrap();
+    file.gem.close(created).unwrap();
     drop(pending);
     assert_eq!(file.gem.fixture_pending_usage(), (0, 0));
     request(&user, BO, 0, false);

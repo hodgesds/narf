@@ -49,6 +49,9 @@ mod tests;
 #[cfg(feature = "kernel-test")]
 mod spd5118_tests;
 
+#[cfg(feature = "kernel-test")]
+mod i2c_sensors_tests;
+
 /// Shared hwmon device trait. Every hardware-monitoring driver exposes
 /// temperatures, fan speeds, and voltages through this interface.
 ///
@@ -67,6 +70,20 @@ pub trait HwmonDevice: core::fmt::Debug {
 
     /// Read a voltage input by label. Returns millivolts, or `None`.
     fn read_voltage(&self, label: &str) -> Option<i32>;
+
+    /// Read a current input by label. Returns milliamps (Linux
+    /// `curr<n>_input`), or `None` if the label is unknown, the
+    /// channel is uncalibrated, or the read fails. Default: none.
+    fn read_current(&self, _label: &str) -> Option<i32> {
+        None
+    }
+
+    /// Read a power input by label. Returns microwatts (Linux
+    /// `power<n>_input`), or `None` as [`HwmonDevice::read_current`].
+    /// Default: none.
+    fn read_power(&self, _label: &str) -> Option<i64> {
+        None
+    }
 
     /// Set a fan PWM output level (0–255). Returns `false` if the label
     /// is not a controllable fan or the chip does not support fan control.
@@ -163,6 +180,9 @@ pub enum TempAttr {
     Min,
     /// `temp<n>_max`: high limit, millidegrees.
     Max,
+    /// `temp<n>_max_hyst`: high-limit hysteresis, millidegrees
+    /// (the LM75 family's Tos/Thyst pair).
+    MaxHyst,
     /// `temp<n>_crit`: high critical limit, millidegrees.
     Crit,
     /// `temp<n>_lcrit_alarm`.
@@ -177,11 +197,12 @@ pub enum TempAttr {
 
 impl TempAttr {
     /// Every attribute, in Linux's `hwmon_temp_attr_templates` order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Enable,
         Self::Lcrit,
         Self::Min,
         Self::Max,
+        Self::MaxHyst,
         Self::Crit,
         Self::LcritAlarm,
         Self::MinAlarm,
@@ -196,6 +217,7 @@ impl TempAttr {
             Self::Lcrit => "lcrit",
             Self::Min => "min",
             Self::Max => "max",
+            Self::MaxHyst => "max_hyst",
             Self::Crit => "crit",
             Self::LcritAlarm => "lcrit_alarm",
             Self::MinAlarm => "min_alarm",
@@ -268,6 +290,14 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-spd5118", || {
         spd5118::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-lm75", || {
+        lm75::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-ina226", || {
+        ina226::register_initcalls();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "hwmon-bcm-thermal", || {

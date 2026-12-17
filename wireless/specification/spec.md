@@ -230,7 +230,12 @@ Information must agree with the VHT Operation element and is refused on
 duration, TWT required, TXOP RTS threshold, ER SU disable, basic set,
 co-hosted indicator), `local_capability()` and directional
 `tx_ldpc/rx_ldpc/tx_stbc/rx_stbc/su_beamformee/su_beamformer/mu_beamformee/
-htc_he/twt_requester`. The association request carries the local HE
+htc_he/twt_requester` (`twt_requester` is mac80211
+`ieee80211_twt_req_supported`: local HE TWT_REQ, AP HE TWT_RES and AP
+Extended Capabilities octet-10 TWT Responder Support, element 127, parsed
+last-wins as `ieee802_11_parse_elems`; no in-tree station profile sets
+TWT_REQ, so it is false until a family advertises it with an agreement
+engine). The association request carries the local HE
 Capabilities element only when HE was negotiated (`ieee80211_add_he_ie`);
 an HE offer requires HE in the response and vice versa, and a response can
 neither widen the HE width nor enable a TX map entry or directional feature
@@ -3161,12 +3166,19 @@ and 16. `RegulatoryDomain::max_bandwidth(index) -> u32` is
 `reg_get_max_bandwidth` as `handle_channel` applies it (net/wireless/reg.c):
 under AUTO_BW the span of the run of rules adjacent in policy order
 (`reg_get_max_bandwidth_from_range`), else the rule's own maximum; NO_160MHZ
-caps either at 80. `RegulatoryDomain::allows_bandwidth(low, high, width)`
-holds when every rule overlapping `low..high` allows `width`, so a 160 MHz
-channel crosses a rule boundary (US 5170-5250 / 5250-5330) only when both
-rules carry AUTO_BW. Coverage, DFS, NO_IR, indoor and power checks are
-unchanged and stay per rule. A driver that does not use these helpers must
-still reject an AUTO_BW or NO_160MHZ rule it does not understand.
+caps either at 80. `RegulatoryDomain::covers_span(low, high)` holds when
+the union of the rule ranges covers `low..high` with no gap (adjacent rules
+sharing an edge cover across it). `RegulatoryDomain::allows_bandwidth(low,
+high, width)` holds when the span is covered and every rule overlapping
+`low..high` allows `width`, so a 160 MHz channel crosses a rule boundary
+(US 5170-5250 / 5250-5330) only when both rules carry AUTO_BW, and an
+uncovered span is never vacuously allowed. DFS, NO_IR, indoor and power
+checks are unchanged and stay per rule; AUTO_BW and NO_160MHZ are bandwidth
+shaping, not transmit prohibitions, and a grant owner that enforces them
+through `allows_bandwidth` must not also refuse a rule for carrying them
+(wireless-regdb's KR/GT/VN 6 GHz rules carry AUTO-BW). A driver that does
+not use these helpers must still reject an AUTO_BW or NO_160MHZ rule it
+does not understand.
 
 **Regulatory WMM rule (`reg::{WmmRule, WmmAcRule}`).** `RegRule::wmm_rule()
 -> Option<WmmRule>` is cfg80211 `ieee80211_reg_rule.wmm_rule` with

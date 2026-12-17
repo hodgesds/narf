@@ -125,8 +125,37 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     // new root may not be the root the caller is already standing on, or the
     // swap would have nothing to move the old root onto. NARF compares the
     // task root path, which is the whole of its root identity.
-    if new_root_resolved.trim_end_matches('/') == prior_root.trim_end_matches('/') {
+    // `old_mnt == root_mnt` is the same -EBUSY: put_old may not be the
+    // current root itself either.
+    if new_root_resolved.trim_end_matches('/') == prior_root.trim_end_matches('/')
+        || put_old_resolved.trim_end_matches('/') == prior_root.trim_end_matches('/')
+    {
         ctx.set_return(errno_ret(EBUSY));
+        return;
+    }
+    // `path_pivot_root`'s remaining topology checks, which were missing:
+    // a pivot that Linux refuses succeeded here and installed a root the
+    // runtime had not actually assembled (a plain directory, or an old
+    // root parked outside the new one where the post-pivot detach can
+    // never reach it). Both are -EINVAL in the man page's terms:
+    //   * "new_root is not a mount point" — runtimes bind-mount the
+    //     assembled root onto itself first precisely to satisfy this;
+    //   * "put_old is not at or underneath new_root" — `is_subdir`
+    //     admits put_old == new_root (the `pivot_root(".", ".")` idiom).
+    // The comparison is on the resolved host paths, the same identity
+    // the rest of this handler swaps.
+    if !path_is_mountpoint(task, &new_root_resolved) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    let new_trimmed = new_root_resolved.trim_end_matches('/');
+    let old_trimmed = put_old_resolved.trim_end_matches('/');
+    let put_old_under_new = old_trimmed == new_trimmed
+        || old_trimmed
+            .strip_prefix(new_trimmed)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !put_old_under_new {
+        ctx.set_return(errno_ret(EINVAL));
         return;
     }
     // `path_pivot_root` attaches the old root mount at put_old with its
