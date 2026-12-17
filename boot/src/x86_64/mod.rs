@@ -493,12 +493,16 @@ fn reserve_tpm_eventlog(regions: &'static [MemRegion]) -> &'static [MemRegion] {
 /// address of the zero page (`struct boot_params`) purgatory handed
 /// the entry shim in `%rsi`.
 ///
-/// Unlike the firmware paths there is no EFI handoff here: the
-/// firmware record stays `EMPTY`, so EFI runtime services and the
-/// ESRT/BGRT/memattr/TPM reservations are simply absent on this path
-/// (the `SETUP_EFI` setup-data chain is a later slice; until then
-/// efivars on a kexec boot refuse honestly rather than reaching for
-/// runtime services nobody preserved). ACPI comes from
+/// Unlike the firmware paths there is no EFI runtime handoff
+/// here: the firmware record stays `EMPTY`, so EFI runtime
+/// services and the ESRT/BGRT/memattr reservations are absent on
+/// this path and efivars refuse honestly rather than reaching for
+/// runtime services nobody preserved. What does carry over
+/// (#4269) is the configuration-table set: `efi_info` + the
+/// `SETUP_EFI` setup-data node name the systab and the physical
+/// config-table array, which are recorded so DMI and the TPM
+/// event log survive the handoff (see
+/// [`kexec_firmware_carryover`]). ACPI comes from
 /// `acpi_rsdp_addr`, with the EBDA scan as fallback, as on PVH.
 ///
 /// # Safety
@@ -581,9 +585,12 @@ unsafe fn parse_raw_bzimage(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // so `/proc/cmdline` still echoes it for userspace.
     bzimage::record_cmdline_classification(cmdline());
 
-    // No EFI handoff on this path (see the fn docs).
+    // No EFI runtime handoff on this path (see the fn docs): the
+    // handoff record stays EMPTY so nothing reaches for runtime
+    // services, while the config-table carryover runs separately.
     // SAFETY: single-threaded boot, before any reader runs.
     unsafe { crate::firmware::store(crate::firmware::FirmwareHandoff::EMPTY) };
+    let regions = kexec_firmware_carryover(regions, &parsed);
 
     Ok(BootInfo {
         memory_map: regions,
@@ -600,6 +607,48 @@ unsafe fn parse_raw_bzimage(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         }),
         framebuffer: parsed.framebuffer,
     })
+}
+
+/// Firmware carryover on the kexec path (#4269): walk the
+/// `setup_data` chain, and when both `efi_info` and a `SETUP_EFI`
+/// node are present, record the configuration tables from the
+/// physical array the node names (never the systab field Linux's
+/// `SetVirtualAddressMap` converted) plus the
+/// [`crate::firmware::KexecFirmware`] summary, then keep the TPM
+/// event logs out of usable RAM exactly as the firmware path
+/// does. DMI reads the recorded tables, so SMBIOS survives even
+/// where the legacy 0xF0000 anchor does not exist. Anything
+/// missing or malformed leaves `regions` and the recorded state
+/// untouched — carryover is never a boot requirement, and runtime
+/// services stay absent either way.
+fn kexec_firmware_carryover(
+    regions: &'static [MemRegion],
+    parsed: &bzimage::ParsedBootParams,
+) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let summary = bzimage::walk_setup_data(parsed.setup_data, &read);
+    let (Some(efi), Some(esd)) = (parsed.efi, summary.efi) else {
+        return regions;
+    };
+    // SAFETY: single-threaded boot, before any reader runs.
+    let recorded =
+        unsafe { crate::firmware::record_efi_config_tables_kexec(efi.systab, esd.tables, &read) };
+    if !recorded {
+        return regions;
+    }
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe {
+        crate::firmware::record_kexec_firmware(crate::firmware::KexecFirmware {
+            systab: efi.systab,
+            memmap: efi.memmap,
+            memmap_size: efi.memmap_size,
+            memdesc_size: efi.memdesc_size,
+            secure_boot: parsed.secure_boot,
+            setup_data_nodes: summary.nodes,
+            setup_data_malformed: summary.malformed,
+        })
+    };
+    reserve_tpm_eventlog(regions)
 }
 
 /// `regions` with `[lo, hi)` page-rounded and carved out of usable

@@ -77,8 +77,14 @@ including the terminating NUL).
   first.
 - **No EFI runtime services.** `xloadflags` claims only the 64-bit
   entry — no EFI handover. ACPI comes from `acpi_rsdp_addr` (EBDA
-  scan fallback); efivars writes refuse honestly until the
-  `SETUP_EFI` setup-data slice lands.
+  scan fallback). The loader's `efi_info` + `SETUP_EFI` setup-data
+  node are parsed and the configuration tables recorded from the
+  physical array the node names (#4269), so DMI/SMBIOS and the TPM
+  event log carry over; but `SetVirtualAddressMap` already ran
+  under Linux, so runtime services are not adopted yet: efivarfs
+  mount refuses, `/sys/firmware/efi` is absent, Secure Boot mode
+  reports `Unknown` (the carried `secure_boot` byte is recorded,
+  not trusted), and no fake efivars are substituted.
 - **`.bss` rides in the file.** Linux zeroes `.bss` in its
   decompressor; NARF has none and the stub does not clear it, while
   kexec copies exactly `syssize` paragraphs — so the payload carries

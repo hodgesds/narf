@@ -159,6 +159,21 @@ pub fn efi_config_parse_tables(efi_system_table: u64,
     -> Option<EfiConfigTables>;
 pub fn efi_config_tables() -> Option<EfiConfigTables>;
 
+// kexec (bzImage) firmware carryover (#4269): parse_raw walks the
+// setup_data chain and, with efi_info + a SETUP_EFI node, records
+// efi_config_tables() from the physical array the node names (the
+// systab ConfigurationTable field was converted to the previous
+// kernel's runtime VA and is never walked). DMI + TPM event log
+// carry over; firmware_handoff() stays EMPTY and EFI runtime
+// services stay absent (efivarfs refuses) until adoption maps the
+// runtime regions at the previous kernel's virtual addresses.
+pub struct KexecFirmware {
+    pub systab: u64, pub memmap: u64, pub memmap_size: u32,
+    pub memdesc_size: u32, pub secure_boot: u8, // recorded, not policy
+    pub setup_data_nodes: u32, pub setup_data_malformed: bool,
+}
+pub fn kexec_firmware() -> Option<KexecFirmware>; // None off kexec
+
 // One configuration-table entry by GUID (first match), for the
 // parse_raw lookups that keep a table (ESRT, BGRT, MAT):
 pub fn find_efi_config_table(efi_system_table: u64, guid: &[u8; 16],
