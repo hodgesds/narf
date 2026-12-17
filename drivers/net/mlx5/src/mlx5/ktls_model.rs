@@ -135,11 +135,24 @@ struct TxCur {
     bytes: Zeroizing<Vec<u8>>,
 }
 
-#[derive(Default)]
+/// A TIS's state. The static parameters are kept with their salt moved
+/// out to `salt`, which is scrubbed when the TIS goes.
 struct TxHw {
     sp: Option<StaticParams>,
+    salt: Zeroizing<[u8; 4]>,
     next_sn: u64,
     cur: Option<TxCur>,
+}
+
+impl Default for TxHw {
+    fn default() -> Self {
+        Self {
+            sp: None,
+            salt: Zeroizing::new([0; 4]),
+            next_sn: 0,
+            cur: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,8 +169,10 @@ enum RxState {
     Resume { next: u32 },
 }
 
+/// A TIR's state; the salt as for [`TxHw`].
 struct RxHw {
     sp: Option<StaticParams>,
+    salt: Zeroizing<[u8; 4]>,
     state: RxState,
     /// Header and explicit nonce of the record being decrypted.
     hdr: Vec<u8>,
@@ -169,6 +184,7 @@ impl RxHw {
     fn new() -> Self {
         Self {
             sp: None,
+            salt: Zeroizing::new([0; 4]),
             state: RxState::Searching,
             hdr: Vec::new(),
             off: 0,
@@ -442,7 +458,8 @@ impl Mlx5KtlsModel {
         let Some(key) = deks.get(&sp.dek_index) else {
             return CQE_TLS_OFFLOAD_ERROR;
         };
-        hw.receive(key, &sp.gcm_iv, seq, payload, lost)
+        let salt = hw.salt.clone();
+        hw.receive(key, &salt, seq, payload, lost)
     }
 
     fn command(fw: &mut Fw, input: &[u8]) -> Result<(usize, usize, u32), u8> {
@@ -542,7 +559,7 @@ impl Mlx5KtlsModel {
         let hw = tx.get_mut(&tisn).ok_or(EINVAL)?;
         let sp = hw.sp.ok_or(EINVAL)?;
         let key = deks.get(&sp.dek_index).ok_or(EINVAL)?;
-        let salt = &sp.gcm_iv;
+        let salt = &hw.salt.clone();
         let mut at = 0;
         while at < payload.len() {
             let next_sn = hw.next_sn;
@@ -607,7 +624,9 @@ impl Mlx5KtlsModel {
                 {
                     return Err(EINVAL);
                 }
-                let sp = StaticParams::decode(&wqe[STATIC_PARAMS_OFF..]).ok_or(EINVAL)?;
+                let mut sp = StaticParams::decode(&wqe[STATIC_PARAMS_OFF..]).ok_or(EINVAL)?;
+                let salt = Zeroizing::new(sp.gcm_iv);
+                sp.gcm_iv = [0; 4];
                 if !fw.deks.contains_key(&sp.dek_index) {
                     return Err(EINVAL);
                 }
@@ -615,7 +634,9 @@ impl Mlx5KtlsModel {
                     if !fw.tis.get(&p.objn).copied().unwrap_or(false) {
                         return Err(EINVAL);
                     }
-                    fw.tx.entry(p.objn).or_default().sp = Some(sp);
+                    let hw = fw.tx.entry(p.objn).or_default();
+                    hw.sp = Some(sp);
+                    hw.salt = salt;
                 } else {
                     if !fw.tir.get(&p.objn).is_some_and(|t| t.0) {
                         return Err(EINVAL);
@@ -627,6 +648,7 @@ impl Mlx5KtlsModel {
                         }
                     }
                     hw.sp = Some(sp);
+                    hw.salt = salt;
                 }
             }
             (KtlsSq::Tx, MLX5_OPCODE_SET_PSV, MLX5_OPC_MOD_TLS_TIS_PROGRESS_PARAMS)

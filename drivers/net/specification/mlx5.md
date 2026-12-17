@@ -806,7 +806,8 @@ ICOSQ would call `get_psv_completion` from its completion handler.
 
 `src/mlx5/ktls_model.rs` models the firmware and datapath: it parses
 the commands and WQEs from their `mlx5_ifc.h` layouts and refuses
-malformed ones, keeps DEKs, TISes and TIRs, encrypts TLS sends through
+malformed ones, keeps DEKs, TISes and TIRs (keys and salts in storage
+scrubbed when their object is destroyed), encrypts TLS sends through
 a per-TIS record tracker (DUMPs advance it silently), and decrypts RX
 in sequence, searches for a header after a gap, tracks it until the
 static parameters confirm it and resumes at the next record boundary.
