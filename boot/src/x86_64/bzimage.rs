@@ -99,6 +99,9 @@ mod off {
     pub const EXT_RAMDISK_SIZE: usize = 0xc4;
     pub const EXT_CMD_LINE_PTR: usize = 0xc8;
     pub const E820_ENTRIES: usize = 0x1e8;
+    // Only the test fixtures stamp these header fields; the parser
+    // reads them via `SetupHeader`, so the re-export is test-only.
+    #[cfg(any(test, feature = "kernel-test"))]
     pub use narf_boot_protocol::bzimage::off::{
         HDR_CMD_LINE_PTR, HDR_RAMDISK_IMAGE, HDR_RAMDISK_SIZE, HDR_VERSION, HDR_XLOADFLAGS,
     };
