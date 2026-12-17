@@ -48,6 +48,7 @@ pub mod aead;
 pub mod aes_ccm;
 pub mod aes_ctr;
 pub mod aes_kw;
+pub(crate) mod aes_lib;
 pub mod aes_siv;
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 mod aes_xts_ni;

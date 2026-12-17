@@ -67,6 +67,11 @@ fn cavp_vectors_pass() {
 }
 
 #[test]
+fn ctr_drbg_cpu_matches_portable() {
+    assert_eq!(super::kernel_tests::ctr_cpu_matches_portable(), Ok(()));
+}
+
+#[test]
 fn reseed_counter_counts_requests() {
     let mut d = Drbg::instantiate(Mech::HmacSha512, &[7u8; 48], b"pers");
     assert_eq!(d.reseed_counter(), 1);

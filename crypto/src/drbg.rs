@@ -19,6 +19,11 @@
 //! tests run it over the NIST CAVP vectors.
 //!
 //! Every working value is a fixed-size array zeroized on drop.
+//!
+//! CTR_DRBG runs on the library AES (`crate::aes_lib`): AES-NI on
+//! x86_64 and the ARMv8 Crypto Extensions on aarch64 where the CPU has
+//! them, the generate keystream also on the bit-sliced NEON cipher of
+//! aarch64 cores without FEAT_AES, else the portable cipher.
 
 use sha2::Digest;
 use zeroize::Zeroize;
@@ -133,21 +138,19 @@ impl Aes {
         }
     }
 
-    /// Encrypt each 16-byte block of `blocks` in place under `key`.
-    fn encrypt(self, key: &[u8], blocks: &mut [[u8; 16]]) {
-        use aes::cipher::generic_array::GenericArray;
-        use aes::cipher::{BlockEncrypt, KeyInit};
-        fn run<C: KeyInit + BlockEncrypt>(key: &[u8], blocks: &mut [[u8; 16]]) {
-            let c = C::new(GenericArray::from_slice(key));
-            for b in blocks {
-                c.encrypt_block(GenericArray::from_mut_slice(b));
-            }
-        }
-        match self {
-            Aes::K128 => run::<aes::Aes128>(key, blocks),
-            Aes::K192 => run::<aes::Aes192>(key, blocks),
-            Aes::K256 => run::<aes::Aes256>(key, blocks),
-        }
+    /// The library AES under `key` (`crate::aes_lib`: AES-NI or the
+    /// ARMv8 Crypto Extensions where the CPU has them); `bulk` for the
+    /// generate keystream, which on aarch64 without FEAT_AES also takes
+    /// the bit-sliced NEON cipher. The key is always `keylen` bytes.
+    fn cipher(self, key: &[u8], bulk: bool) -> crate::aes_lib::Aes {
+        let key = &key[..self.keylen()];
+        let c = if bulk {
+            crate::aes_lib::Aes::new_bulk(key)
+        } else {
+            crate::aes_lib::Aes::new(key)
+        };
+        // `keylen` is 16, 24 or 32, which every engine takes.
+        c.unwrap_or_else(|| unreachable!("CTR_DRBG: AES key of {} bytes", key.len()))
     }
 }
 
@@ -413,48 +416,47 @@ impl Drbg {
     }
 
     /// CTR_DRBG_Update (§10.2.1.2): `provided_data` is `seedlen` bytes.
+    /// `temp` is the CTR keystream of `V + 1, V + 2, …` under `Key`.
     fn ctr_update(&mut self, provided: &[u8]) {
         let aes = self.ctr_aes();
         let kl = aes.keylen();
         let sl = self.mech.seedlen();
-        let mut blocks = [[0u8; 16]; 3];
         let nb = sl.div_ceil(16);
-        for blk in blocks.iter_mut().take(nb) {
-            add_be(&mut self.a[..16], &[1]);
-            blk.copy_from_slice(&self.a[..16]);
-        }
-        let key = self.b;
-        aes.encrypt(&key[..kl], &mut blocks[..nb]);
         let mut temp = [0u8; 48];
-        for (i, blk) in blocks.iter().take(nb).enumerate() {
-            temp[i * 16..i * 16 + 16].copy_from_slice(blk);
-        }
+        let mut ctr = [0u8; 16];
+        ctr.copy_from_slice(&self.a[..16]);
+        add_be(&mut ctr, &[1]);
+        aes.cipher(&self.b, false)
+            .ctr128(&mut ctr, &mut temp[..nb * 16]);
         for (t, p) in temp[..sl].iter_mut().zip(provided) {
             *t ^= p;
         }
         self.b[..kl].copy_from_slice(&temp[..kl]);
         self.a[..16].copy_from_slice(&temp[kl..kl + 16]);
-        blocks.as_flattened_mut().zeroize();
+        ctr.zeroize();
         temp.zeroize();
     }
 
     fn ctr_generate(&mut self, aes: Aes, addtl: &[u8], out: &mut [u8]) {
         let sl = self.mech.seedlen();
-        let kl = aes.keylen();
         let mut adf = [0u8; 48];
         if !addtl.is_empty() {
             block_cipher_df(aes, &[addtl], &mut adf[..sl]);
             self.ctr_update(&adf[..sl]);
         }
-        let key = self.b;
-        for chunk in out.chunks_mut(16) {
-            add_be(&mut self.a[..16], &[1]);
-            let mut blk = [[0u8; 16]];
-            blk[0].copy_from_slice(&self.a[..16]);
-            aes.encrypt(&key[..kl], &mut blk);
-            chunk.copy_from_slice(&blk[0][..chunk.len()]);
-            blk[0].zeroize();
-        }
+        // §10.2.1.5.2 step 4: `V = V + 1; output E(Key, V)` per block,
+        // i.e. the CTR keystream from `V + 1`, after which `V` has moved
+        // by the blocks used (a partial last block included).
+        let mut ctr = [0u8; 16];
+        ctr.copy_from_slice(&self.a[..16]);
+        add_be(&mut ctr, &[1]);
+        out.fill(0);
+        aes.cipher(&self.b, true).ctr128(&mut ctr, out);
+        add_be(
+            &mut self.a[..16],
+            &(out.len().div_ceil(16) as u64).to_be_bytes(),
+        );
+        ctr.zeroize();
         self.ctr_update(&adf[..sl]);
         adf.zeroize();
     }
@@ -481,21 +483,9 @@ fn hash_df(h: Hash, input: &[&[u8]], out: &mut [u8]) {
     buf.zeroize();
 }
 
-/// BCC (§10.3.3) over the 16-byte blocks of `data` under `key`.
-fn bcc(aes: Aes, key: &[u8], data: &[u8], out: &mut [u8; 16]) {
-    let mut chain = [[0u8; 16]];
-    for block in data.chunks(16) {
-        for (c, d) in chain[0].iter_mut().zip(block) {
-            *c ^= d;
-        }
-        aes.encrypt(key, &mut chain);
-    }
-    *out = chain[0];
-    chain[0].zeroize();
-}
-
 /// Block_Cipher_df (§10.3.2): `out.len()` bytes (at most 48) derived
-/// from the concatenation of `input`.
+/// from the concatenation of `input`. Each BCC (§10.3.3) is a CBC-MAC
+/// under the fixed key `00 01 … 1F` (truncated to the key length).
 fn block_cipher_df(aes: Aes, input: &[&[u8]], out: &mut [u8]) {
     let kl = aes.keylen();
     let l: usize = input.iter().map(|p| p.len()).sum();
@@ -516,25 +506,86 @@ fn block_cipher_df(aes: Aes, input: &[&[u8]], out: &mut [u8]) {
         *b = i as u8;
     }
     let mut temp = [0u8; 48];
+    let bcc = aes.cipher(&k, false);
     let mut i = 0u32;
     while (i as usize) * 16 < kl + 16 {
         data[..4].copy_from_slice(&i.to_be_bytes());
-        let mut blk = [0u8; 16];
-        bcc(aes, &k[..kl], &data, &mut blk);
-        temp[i as usize * 16..i as usize * 16 + 16].copy_from_slice(&blk);
+        let mut chain = [0u8; 16];
+        bcc.cbcmac_blocks(&mut chain, &data);
+        temp[i as usize * 16..i as usize * 16 + 16].copy_from_slice(&chain);
+        chain.zeroize();
         i += 1;
     }
+    drop(bcc);
     k[..kl].copy_from_slice(&temp[..kl]);
-    let mut x = [[0u8; 16]];
-    x[0].copy_from_slice(&temp[kl..kl + 16]);
+    let mut x = [0u8; 16];
+    x.copy_from_slice(&temp[kl..kl + 16]);
+    let c = aes.cipher(&k, false);
     for chunk in out.chunks_mut(16) {
-        aes.encrypt(&k[..kl], &mut x);
-        chunk.copy_from_slice(&x[0][..chunk.len()]);
+        c.encrypt_block(&mut x);
+        chunk.copy_from_slice(&x[..chunk.len()]);
     }
     data.zeroize();
     k.zeroize();
     temp.zeroize();
-    x[0].zeroize();
+    x.zeroize();
+}
+
+/// Kernel tests: CTR_DRBG on the CPU engines against the portable AES.
+/// (The NIST CAVP vectors run in the host unit tests and, per driver,
+/// in `api::drbg`'s registration self-test.)
+pub mod kernel_tests {
+    use super::{Drbg, Mech};
+    use alloc::vec;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// One instance's outputs over requests that cross the bit-sliced
+    /// and AES-NI interleave widths, the 8 KiB section size and SP
+    /// 800-90A's 64 KiB request, with and without additional input.
+    fn transcript(mech: Mech, seed: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut d = Drbg::instantiate(mech, seed, b"narf ctr_drbg");
+        let mut all = alloc::vec::Vec::new();
+        for (i, len) in [1usize, 15, 16, 17, 64, 127, 128, 129, 4096, 8193, 65536]
+            .into_iter()
+            .enumerate()
+        {
+            let mut out = vec![0u8; len];
+            let addtl = [i as u8; 21];
+            d.generate(if i % 2 == 0 { &addtl[..] } else { &[] }, &mut out);
+            if i == 5 {
+                d.reseed(&seed[..32], b"reseed");
+            }
+            all.extend_from_slice(&out);
+        }
+        all
+    }
+
+    /// CTR_DRBG-AES-128/192/256 through instantiate, reseed and
+    /// generate gives the same bytes on the library's CPU AES as on the
+    /// portable cipher.
+    pub(crate) fn ctr_cpu_matches_portable() -> Result<(), &'static str> {
+        let seed: alloc::vec::Vec<u8> = (0..48u32)
+            .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8)
+            .collect();
+        for mech in [Mech::CtrAes128, Mech::CtrAes192, Mech::CtrAes256] {
+            let fast = transcript(mech, &seed);
+            crate::simd::force_portable_for_test(true);
+            let slow = transcript(mech, &seed);
+            crate::simd::force_portable_for_test(false);
+            if fast != slow {
+                return Err("CTR_DRBG: CPU AES differs from the portable cipher");
+            }
+        }
+        Ok(())
+    }
+
+    fn smoke_drbg_ctr_cpu_matches_portable() -> TestResult {
+        match ctr_cpu_matches_portable() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("crypto/drbg", smoke_drbg_ctr_cpu_matches_portable);
 }
 
 #[cfg(test)]

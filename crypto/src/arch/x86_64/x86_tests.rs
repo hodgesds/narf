@@ -519,6 +519,35 @@ fn smoke_x86_crc_folding() -> TestResult {
 }
 kernel_test_in!("crypto/x86", smoke_x86_crc_folding);
 
+/// `narf_lib::crc32::crc32_le` folds with PCLMULQDQ / VPCLMULQDQ once
+/// registration installed the fold (Linux `crc32_le_arch`), and equals
+/// the table code with SIMD on and forced off.
+fn smoke_x86_crc32_le_library_fold() -> TestResult {
+    use narf_lib::crc32::{crc32_le, crc32_le_accelerated, crc32_le_portable};
+    if caps().pclmul && super::crc::verified() && !crc32_le_accelerated() {
+        return TestResult::Fail("crc32_le: no fold installed on a PCLMULQDQ CPU");
+    }
+    for forced in [false, true] {
+        force_portable_for_test(forced);
+        for &n in LENS {
+            let m = pattern(n + 3, n as u8);
+            for (seed, off) in [(0u32, 0usize), (!0, 1), (0x1234_5678, 3)] {
+                let d = &m[off..off + n];
+                if crc32_le(seed, d) != crc32_le_portable(seed, d) {
+                    force_portable_for_test(false);
+                    return fail(format!("crc32_le differs at {n} bytes (forced {forced})"));
+                }
+            }
+        }
+    }
+    force_portable_for_test(false);
+    if !crc32_le(!0, b"123456789") != 0xcbf4_3926 {
+        return TestResult::Fail("crc32_le: CRC-32 check value");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_crc32_le_library_fold);
+
 /// NH on SSE2 / AVX2 against the portable NH, and the `nhpoly1305-*`
 /// drivers (once the generic name exists) against the generic one.
 fn smoke_x86_nh() -> TestResult {

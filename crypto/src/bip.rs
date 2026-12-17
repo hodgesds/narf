@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): net/mac80211/aes_cmac.c,
+// net/mac80211/aes_gmac.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! The BIP management-frame integrity variants implemented by mac80211.
@@ -10,6 +12,11 @@
 //! replay-number encoding, and their CMAC / GMAC constructions.
 //!
 //! References: IEEE 802.11-2020 §12.5.4 and NIST SP 800-38B/-38D.
+//!
+//! The MICs run on the library AES-CMAC (`crate::cmac_aes128` /
+//! `crate::cmac_aes256`) and AES-GCM (`crate::gcm`), which take AES-NI
+//! (x86_64) or the ARMv8 Crypto Extensions (aarch64) where the CPU has
+//! them, as mac80211's BIP takes `cmac(aes)` / `gcm(aes)` on Linux.
 
 #![allow(dead_code)]
 
@@ -17,12 +24,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use aes_gcm::{
-    aead::{AeadInPlace, KeyInit},
-    Aes128Gcm, Aes256Gcm, Key as GcmKey, Nonce,
-};
-
-use crate::{bip_cmac, cmac_aes128, cmac_aes256};
+use crate::{bip_cmac, cmac_aes128, cmac_aes256, gcm};
 
 /// The host-protected BIP suite selected by an IGTK.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,33 +131,15 @@ fn compute_mic(
             let input = bip_cmac::authenticated_bytes(aad, body);
             out.copy_from_slice(&cmac_aes256::cmac_aes256(&key, &input));
         }
-        Cipher::Gmac128 => {
-            let key: [u8; 16] = key.try_into().map_err(|_| Error::BadKey)?;
-            let cipher = Aes128Gcm::new(GcmKey::<Aes128Gcm>::from_slice(&key));
+        // GMAC: GCM with an empty plaintext over `BIP AAD || body`
+        // (§12.5.4.3) on NARF's GCM (`crate::gcm`: VAES/AES-NI with
+        // PCLMULQDQ, or the Crypto Extensions with PMULL, where the CPU
+        // has them), as mac80211's `ieee80211_aes_gmac` takes the
+        // kernel's `gcm(aes)`.
+        Cipher::Gmac128 | Cipher::Gmac256 => {
             let nonce = gmac_nonce(aad, ipn);
-            let mut empty = Vec::new();
-            let tag = cipher
-                .encrypt_in_place_detached(
-                    Nonce::from_slice(&nonce),
-                    &bip_cmac::authenticated_bytes(aad, body),
-                    &mut empty,
-                )
-                .map_err(|_| Error::CryptoFailed)?;
-            out.copy_from_slice(tag.as_slice());
-        }
-        Cipher::Gmac256 => {
-            let key: [u8; 32] = key.try_into().map_err(|_| Error::BadKey)?;
-            let cipher = Aes256Gcm::new(GcmKey::<Aes256Gcm>::from_slice(&key));
-            let nonce = gmac_nonce(aad, ipn);
-            let mut empty = Vec::new();
-            let tag = cipher
-                .encrypt_in_place_detached(
-                    Nonce::from_slice(&nonce),
-                    &bip_cmac::authenticated_bytes(aad, body),
-                    &mut empty,
-                )
-                .map_err(|_| Error::CryptoFailed)?;
-            out.copy_from_slice(tag.as_slice());
+            let data = zeroize::Zeroizing::new(bip_cmac::authenticated_bytes(aad, body));
+            out = gcm::gmac(key, &nonce, &data).map_err(|_| Error::CryptoFailed)?;
         }
     }
     Ok(out)
@@ -338,4 +322,84 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("crypto/bip", smoke_bip_refuses_bad_key_id_and_ipn_wrap);
+
+    /// BIP-GMAC-128/256 over a broadcast Deauthentication (802.11ac D7.0
+    /// M.9.1, the vectors hostap `wlantest/test_vectors.c` carries and
+    /// `gcm_tests` checks on raw GMAC): IGTK 4ea9543e… (the 256-bit key
+    /// appends 00..0f), Key ID 4, IPN 4, reason 2. Through
+    /// `protect_mmie` / `verify_mmie` on the dispatching GCM and on the
+    /// portable cipher.
+    fn bip_gmac_m91() -> Result<(), &'static str> {
+        let igtk128: [u8; 16] = [
+            0x4e, 0xa9, 0x54, 0x3e, 0x09, 0xcf, 0x2b, 0x1e, 0xca, 0x66, 0xff, 0xc5, 0x8b, 0xde,
+            0xcb, 0xcf,
+        ];
+        let mut igtk256 = [0u8; 32];
+        igtk256[..16].copy_from_slice(&igtk128);
+        for (i, b) in igtk256[16..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let hdr: [u8; 24] = [
+            0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00,
+        ];
+        let vectors: [(Cipher, &[u8], [u8; 16]); 2] = [
+            (
+                Cipher::Gmac128,
+                &igtk128,
+                [
+                    0x3e, 0xd8, 0x62, 0xfb, 0x0f, 0x33, 0x38, 0xdd, 0x33, 0x86, 0xc8, 0x97, 0xe2,
+                    0xed, 0x05, 0x3d,
+                ],
+            ),
+            (
+                Cipher::Gmac256,
+                &igtk256,
+                [
+                    0x23, 0xbe, 0x59, 0xdc, 0xc7, 0x02, 0x2e, 0xe3, 0x83, 0x62, 0x7e, 0xbb, 0x10,
+                    0x17, 0xdd, 0xfc,
+                ],
+            ),
+        ];
+        for forced in [false, true] {
+            crate::simd::force_portable_for_test(forced);
+            for (cipher, key, mic) in vectors {
+                let mut body = alloc::vec![0x02, 0x00];
+                let mut ipn = 3;
+                if protect_mmie(cipher, key, 4, &mut ipn, &hdr, &mut body) != Ok(4) {
+                    crate::simd::force_portable_for_test(false);
+                    return Err("BIP-GMAC protect failed");
+                }
+                let mmie = [0x4c, 0x18, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
+                if body[..2] != [0x02, 0x00] || body[2..12] != mmie || body[12..] != mic {
+                    crate::simd::force_portable_for_test(false);
+                    return Err("BIP-GMAC M.9.1 MMIE or MIC");
+                }
+                let ok = verify_mmie(cipher, key, &hdr, &body).map(|m| m.ipn) == Ok(4);
+                body[1] ^= 1;
+                let forged = verify_mmie(cipher, key, &hdr, &body) == Err(Error::MicFailed);
+                if !ok || !forged {
+                    crate::simd::force_portable_for_test(false);
+                    return Err("BIP-GMAC verify");
+                }
+            }
+        }
+        crate::simd::force_portable_for_test(false);
+        Ok(())
+    }
+
+    fn smoke_bip_gmac_ieee_m91_vectors() -> TestResult {
+        bip_gmac_m91().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    }
+    kernel_test_in!("crypto/bip", smoke_bip_gmac_ieee_m91_vectors);
+
+    #[cfg(test)]
+    #[test]
+    fn kernel_smokes_pass_on_the_host() {
+        assert_eq!(bip_gmac_m91(), Ok(()));
+        assert_eq!(
+            smoke_bip_all_advertised_suites_round_trip(),
+            TestResult::Pass
+        );
+    }
 }
