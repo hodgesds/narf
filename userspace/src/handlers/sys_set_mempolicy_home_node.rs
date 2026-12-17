@@ -39,8 +39,8 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
     let space = current_address_space();
     let walk = || {
         let (walk_end, refused) = match space.as_ref() {
-            // SAFETY: the VMA transaction is held (`walk` runs under it).
             Some(space) => {
+                // SAFETY: the VMA transaction is held (`walk` runs under it).
                 match unsafe { split_for_home_node(space, scope, start, end, home_node) } {
                     Ok(split) => split,
                     Err(errno) => return errno,
