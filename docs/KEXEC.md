@@ -122,12 +122,28 @@ remains the probe-time device reset, and functions discovered
 after enumeration (VMD children, hotplug, SR-IOV VFs) still rely
 on that probe path alone (#4158).
 
+
+## Installer script (slices 5+7 prep)
+
+`packaging/kexec-install.sh` is the verify-first front
+end for the curl demo path: HTTPS-only download of
+bzImage + initrd + SHA256 manifest, hash verification of
+both files before any `sudo` step, and a Secure-Boot-on
+refusal while the image is unsigned. Default is dry-run
+(prints the exact `kexec -s -l` it would run); `--load`
+and `--exec` each need a typed confirmation. No release
+artifacts are published yet, so URLs are required
+arguments and there is no default download location;
+signing-key ownership (slice 5) is still Daniel's call,
+and the script's hash gate is not a substitute for it.
+
 ## Remainder (#4008)
 
 Remaining device-state tolerance (per-driver reset-first audit,
 IOMMU state Linux leaves behind; #4158 slice 2 remainder),
 Secure Boot signing
-(slice 5), QEMU guest-kexec then real-hardware validation
-(slice 6), and the curl installer script (slice 7). Reverse
+(slice 5; installer prep landed, key ownership owed), QEMU
+guest-kexec then real-hardware validation (slice 6), and
+publishing the artifacts the installer downloads (slice 7). Reverse
 kexec (NARF → Linux) and kdump are separate issues when those
 land.
