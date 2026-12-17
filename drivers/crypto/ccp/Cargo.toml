@@ -1,0 +1,39 @@
+# narf-drivers-crypto-ccp — AMD CCP v5 crypto co-processor driver.
+#
+# Split out of `narf-drivers-crypto` so the CCP can be built as a loadable
+# module without the RNG200 / SMCCC TRNG drivers that crate also carries.
+# `narf-drivers-crypto` depends on this crate and re-exports it, so the
+# built-in kernel binds the CCP exactly as it did before the split.
+
+[package]
+name         = "narf-drivers-crypto-ccp"
+description  = "AMD CCP v5 crypto co-processor: crypto API algorithms, DMA engine memcpy channel and hwrng."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_crypto_ccp"
+path = "src/lib.rs"
+
+[dependencies]
+narf-lib          = { path = "../../../lib" }
+narf-bus          = { path = "../../../bus" }
+narf-console      = { path = "../../../console" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-io           = { path = "../../../io" }
+narf-crypto       = { path = "../../../crypto" }
+narf-drivers-dma  = { path = "../../dma" }
+narf-interrupts   = { path = "../../../interrupts" }
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
+# The CCP register model's SHA engine (kernel tests only).
+sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
+
+[features]
+kernel-test = ["dep:sha2"]
+
+[lints]
+workspace = true

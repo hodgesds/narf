@@ -111,6 +111,7 @@ members = [
     "drivers/gpu/nvidia",
     "drivers/psp",
     "drivers/crypto",
+    "drivers/crypto/ccp",
     "drivers/dma",
     "drivers/storage",
     "drivers/storage/core",
