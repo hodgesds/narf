@@ -765,8 +765,10 @@ flow-steering tables Linux creates when RX is enabled
 Each offloaded direction gets one DEK: `CREATE_GENERAL_OBJECT` of type
 `ENCRYPTION_KEY` (0xc), purpose TLS, the key in `key[1]` (128-bit) or
 `key` (256-bit), the device PD (`mlx5_crypto_create_dek_key`; the bulk
-DEK pool is not ported). The command buffer is scrubbed when dropped;
-the key is never logged. TX adds a TIS with `tls_en` (Linux takes it from
+DEK pool is not ported). The DEK commands live in `src/mlx5/dek.rs`
+(`dek::create` / `dek::destroy` with a `DekPurpose`), shared with IPsec
+(§12.2). The command buffer is scrubbed when dropped; the key is never
+logged. TX adds a TIS with `tls_en` (Linux takes it from
 a pre-created pool; NARF creates it per connection), RX a TIR with
 `tls_en`, indirect dispatch over the channel RQT, `INVERTED_XOR8` and
 self-loopback blocked. `tls_dev_del` destroys them; a command status

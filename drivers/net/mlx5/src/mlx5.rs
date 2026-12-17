@@ -54,6 +54,7 @@ pub mod caps;
 pub mod cmd;
 pub mod cq;
 pub mod cqe;
+pub mod dek;
 pub mod eq;
 pub mod eqe;
 pub mod ktls;

@@ -29,8 +29,7 @@
 // - drivers/net/ethernet/mellanox/mlx5/core/lib/crypto.c (GPL-2.0 OR Linux-OpenIB)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/mellanox/mlx5/core/lib/crypto.c
 //   Original authors: Mellanox Technologies
-//   mlx5_crypto_create_dek_key / mlx5_crypto_destroy_dek_key (one DEK per
-//   key; the bulk pool is not ported).
+//   The DEK commands, now in dek.rs and shared with IPsec.
 // - drivers/net/ethernet/mellanox/mlx5/core/en/tir.c, en/txrx.h, cmd.c (GPL-2.0 OR Linux-OpenIB)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/mellanox/mlx5/core/en/tir.c
 //   Original authors: Mellanox Technologies
@@ -48,7 +47,7 @@
 // Related Linux source (v7.3-rc4): net/tls/tls_device.c.
 // The mlx5 sources are dual-licensed; this file takes the GPL-2.0 option.
 // Modified for NARF (Rust rewrite over narf_net::ktls::device; the command
-// interface and send queues sit behind the KtlsHw trait). Attribution updated 2026-12-16.
+// interface and send queues sit behind the KtlsHw trait). Attribution updated 2026-12-17.
 // Linux kernel credits: see LICENSES.md.
 
 //! mlx5 kTLS offload (`en_accel/ktls*.c`): ConnectX-6 Dx and later
@@ -106,16 +105,16 @@ pub const MLX5_CMD_OP_CREATE_TIR: u16 = 0x900;
 pub const MLX5_CMD_OP_DESTROY_TIR: u16 = 0x902;
 pub const MLX5_CMD_OP_CREATE_TIS: u16 = 0x912;
 pub const MLX5_CMD_OP_DESTROY_TIS: u16 = 0x914;
-pub const MLX5_CMD_OP_CREATE_GENERAL_OBJECT: u16 = 0xa00;
-pub const MLX5_CMD_OP_DESTROY_GENERAL_OBJECT: u16 = 0xa03;
-
-/// `MLX5_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY`.
-pub const MLX5_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY: u16 = 0xc;
-/// `MLX5_HCA_CAP_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY`.
-pub const MLX5_HCA_CAP_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY: u64 = 1 << 0xc;
-pub const MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_128: u8 = 0x0;
-pub const MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_256: u8 = 0x1;
-pub const MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_PURPOSE_TLS: u8 = 0x1;
+// The DEK object (`lib/crypto.c`) is shared with IPsec.
+pub use super::dek::{
+    create_dek_in, destroy_dek_in, DekPurpose, CREATE_ENCRYPTION_KEY_IN_LEN, DEK_KEY_BYTE,
+    DEK_KEY_PURPOSE, DEK_KEY_SIZE, DEK_OBJ, DEK_PD, GENERAL_OBJ_HDR_LEN,
+    MLX5_CMD_OP_CREATE_GENERAL_OBJECT, MLX5_CMD_OP_DESTROY_GENERAL_OBJECT,
+    MLX5_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY, MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_128,
+    MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_256,
+    MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_PURPOSE_TLS,
+    MLX5_HCA_CAP_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY, OBJ_HDR_OBJ_ID, OBJ_HDR_OBJ_TYPE,
+};
 
 pub const MLX5_TIRC_DISP_TYPE_INDIRECT: u8 = 0x1;
 pub const MLX5_RX_HASH_FN_INVERTED_XOR8: u8 = 0x1;
@@ -160,9 +159,7 @@ const ENCRYPTION_STANDARD_TLS: u64 = 0x1;
 // Structure sizes in bytes.
 pub const CMD_HCA_CAP_LEN: usize = 0x100;
 pub const TLS_CAP_LEN: usize = 0x100;
-pub const GENERAL_OBJ_HDR_LEN: usize = 0x10;
 pub const CMD_OUT_LEN: usize = 0x10;
-pub const CREATE_ENCRYPTION_KEY_IN_LEN: usize = 0x210;
 pub const CREATE_TIS_IN_LEN: usize = 0xc0;
 pub const CREATE_TIR_IN_LEN: usize = 0x110;
 pub const TLS_STATIC_PARAMS_LEN: usize = 0x40;
@@ -185,15 +182,6 @@ pub const HCA_CAP_GENERAL_OBJ_TYPES: usize = 0x400;
 pub const HCA_CAP_TLS_TX: usize = 0x481;
 pub const HCA_CAP_TLS_RX: usize = 0x482;
 pub const HCA_CAP_LOG_MAX_DEK: usize = 0x5b3;
-pub const OBJ_HDR_OBJ_TYPE: usize = 0x30;
-pub const OBJ_HDR_OBJ_ID: usize = 0x40;
-/// `create_encryption_key_in.encryption_key_object`.
-pub const DEK_OBJ: usize = 0x80;
-pub const DEK_KEY_SIZE: usize = 0x54;
-pub const DEK_KEY_PURPOSE: usize = 0x5c;
-pub const DEK_PD: usize = 0x68;
-/// `encryption_key_obj.key` (bytes).
-pub const DEK_KEY_BYTE: usize = 0x40;
 /// `create_tis_in.ctx` / `create_tir_in.ctx`.
 pub const CMD_CTX: usize = 0x100;
 pub const TISC_TLS_EN: usize = 0x1;
@@ -332,51 +320,6 @@ impl KtlsCaps {
 }
 
 // ── Commands ───────────────────────────────────────────────────────
-
-/// `mlx5_crypto_create_dek_key`'s `create_encryption_key_in`: a TLS DEK
-/// holding `key` (16 or 32 bytes; a 128-bit key sits in `key[1]`, the
-/// reserved high half left zero). The caller drops the buffer right after
-/// the command, which scrubs it (`memzero_explicit`).
-pub fn create_dek_in(key: &[u8], pdn: u32) -> Result<Zeroizing<Vec<u8>>, i32> {
-    let size = match key.len() {
-        16 => MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_128,
-        32 => MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_256,
-        _ => return Err(EINVAL),
-    };
-    let mut b = Zeroizing::new(vec![0u8; CREATE_ENCRYPTION_KEY_IN_LEN]);
-    set(&mut b, 0, 16, MLX5_CMD_OP_CREATE_GENERAL_OBJECT.into());
-    set(
-        &mut b,
-        OBJ_HDR_OBJ_TYPE,
-        16,
-        MLX5_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY.into(),
-    );
-    set(
-        &mut b,
-        DEK_OBJ + DEK_KEY_PURPOSE,
-        4,
-        MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_PURPOSE_TLS.into(),
-    );
-    set(&mut b, DEK_OBJ + DEK_PD, 24, u64::from(pdn & 0xff_ffff));
-    set(&mut b, DEK_OBJ + DEK_KEY_SIZE, 4, size.into());
-    let at = DEK_OBJ / 8 + DEK_KEY_BYTE + if key.len() == 16 { 16 } else { 0 };
-    b[at..at + key.len()].copy_from_slice(key);
-    Ok(b)
-}
-
-/// `mlx5_crypto_destroy_dek_key`'s `general_obj_in_cmd_hdr`.
-pub fn destroy_dek_in(obj_id: u32) -> [u8; GENERAL_OBJ_HDR_LEN] {
-    let mut b = [0u8; GENERAL_OBJ_HDR_LEN];
-    set(&mut b, 0, 16, MLX5_CMD_OP_DESTROY_GENERAL_OBJECT.into());
-    set(
-        &mut b,
-        OBJ_HDR_OBJ_TYPE,
-        16,
-        MLX5_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY.into(),
-    );
-    set(&mut b, OBJ_HDR_OBJ_ID, 32, obj_id.into());
-    b
-}
 
 /// `mlx5e_ktls_create_tis`: a TIS with `tls_en` in the device's PD and
 /// transport domain.
@@ -1005,17 +948,19 @@ impl Mlx5Ktls {
         cmd_out(&out, id_bit, id_width)
     }
 
-    /// `mlx5_ktls_create_key` → `mlx5_crypto_create_dek_key`.
+    /// `mlx5_ktls_create_key` → `mlx5_create_encryption_key`.
     fn create_key(&self, key: &[u8]) -> Result<u32, i32> {
-        if self.caps.general_obj_types & MLX5_HCA_CAP_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY == 0 {
-            return Err(EINVAL);
-        }
-        let input = create_dek_in(key, self.res.pdn)?;
-        self.exec(&input, OBJ_HDR_OBJ_ID, 32)
+        super::dek::create(
+            |input| self.hw.exec(input, CMD_OUT_LEN),
+            self.caps.general_obj_types,
+            self.res.pdn,
+            key,
+            DekPurpose::Tls,
+        )
     }
 
     fn destroy_key(&self, dek: u32) {
-        let _ = self.hw.exec(&destroy_dek_in(dek), CMD_OUT_LEN);
+        super::dek::destroy(|input| self.hw.exec(input, CMD_OUT_LEN), dek);
     }
 
     fn destroy_obj(&self, opcode: u16, objn: u32) {

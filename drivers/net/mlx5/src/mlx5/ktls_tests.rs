@@ -164,7 +164,7 @@ fn smoke_mlx5_ktls_caps_and_layouts() -> TestResult {
 
     // CREATE_GENERAL_OBJECT (ENCRYPTION_KEY, TLS).
     let key16: Vec<u8> = (0..16).map(|i| 0xc0 | i as u8).collect();
-    let Ok(b) = create_dek_in(&key16, 0x12_3456) else {
+    let Ok(b) = create_dek_in(&key16, 0x12_3456, DekPurpose::Tls) else {
         return TestResult::Fail("create_dek_in(128)");
     };
     kt_assert_eq!(b.len(), 0x210);
@@ -175,12 +175,15 @@ fn smoke_mlx5_ktls_caps_and_layouts() -> TestResult {
     kt_assert_eq!(&b[0x1d..0x20], &[0x12, 0x34, 0x56]);
     kt_assert!(b[0x50..0x60].iter().all(|&x| x == 0));
     kt_assert_eq!(&b[0x60..0x70], &key16[..]);
-    let Ok(b) = create_dek_in(&[7u8; 32], 1) else {
+    let Ok(b) = create_dek_in(&[7u8; 32], 1, DekPurpose::Tls) else {
         return TestResult::Fail("create_dek_in(256)");
     };
     kt_assert_eq!(b[0x1a] & 0x0f, 1);
     kt_assert_eq!(&b[0x50..0x70], &[7u8; 32]);
-    kt_assert_eq!(create_dek_in(&[0u8; 24], 1).err(), Some(22));
+    kt_assert_eq!(
+        create_dek_in(&[0u8; 24], 1, DekPurpose::Tls).err(),
+        Some(22)
+    );
     let d = destroy_dek_in(0xdead_beef);
     kt_assert_eq!(&d[0..2], &[0x0a, 0x03]);
     kt_assert_eq!(&d[6..8], &[0x00, 0x0c]);

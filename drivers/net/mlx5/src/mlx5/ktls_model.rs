@@ -484,27 +484,15 @@ impl Mlx5KtlsModel {
         match opcode {
             MLX5_CMD_OP_CREATE_GENERAL_OBJECT => {
                 need(CREATE_ENCRYPTION_KEY_IN_LEN)?;
-                if obj_type() != MLX5_GENERAL_OBJECT_TYPES_ENCRYPTION_KEY
-                    || read_bits_be(input, DEK_OBJ + DEK_KEY_PURPOSE, 4)
-                        != u64::from(MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_PURPOSE_TLS)
-                {
-                    return Err(STAT_BAD_PARAM);
-                }
-                let at = DEK_OBJ / 8 + DEK_KEY_BYTE;
-                let key = match read_bits_be(input, DEK_OBJ + DEK_KEY_SIZE, 4) as u8 {
-                    MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_128 => {
-                        // The high half of a 128-bit key is reserved.
-                        if input[at..at + 16].iter().any(|&b| b != 0) {
-                            return Err(STAT_BAD_PARAM);
-                        }
-                        &input[at + 16..at + 32]
+                let key = match super::dek::parse_create_in(input) {
+                    Some((p, key)) if p == MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_PURPOSE_TLS => {
+                        key
                     }
-                    MLX5_GENERAL_OBJECT_TYPE_ENCRYPTION_KEY_KEY_SIZE_256 => &input[at..at + 32],
                     _ => return Err(STAT_BAD_PARAM),
                 };
                 let id = fw.next_id;
                 fw.next_id += 1;
-                fw.deks.insert(id, Zeroizing::new(key.to_vec()));
+                fw.deks.insert(id, key);
                 Ok((OBJ_HDR_OBJ_ID, 32, id))
             }
             MLX5_CMD_OP_DESTROY_GENERAL_OBJECT => {
