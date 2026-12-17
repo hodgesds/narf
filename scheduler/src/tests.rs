@@ -3146,6 +3146,80 @@ fn smoke_block_on_spin_drives_yield_chain() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_block_on_spin_drives_yield_chain);
 
+/// `block_on` on a stackful kernel thread sleeps instead of panicking: the
+/// thread parks until the future's waker fires, the executor runs other
+/// tasks meanwhile, and here only one of those completes the future.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_block_on_sleeps_on_kernel_thread() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::task::{Poll, Waker};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    // Executor rounds here until `done`, for at most `ms`: the thread may
+    // be placed on another CPU, whose executor runs it meanwhile.
+    let rounds_until = |ms: u64, done: &dyn Fn() -> bool| {
+        let end = narf_time::monotonic_ns() + ms * 1_000_000;
+        while narf_time::monotonic_ns() < end && !done() {
+            let _ = crate::poll_one_round();
+            core::hint::spin_loop();
+        }
+        done()
+    };
+    crate::__reset_queues_for_test();
+    let released = Arc::new(AtomicBool::new(false));
+    let waiter: Arc<IrqSafeSpinLock<Option<Waker>>> = Arc::new(IrqSafeSpinLock::new(None));
+    let result = Arc::new(AtomicU32::new(0));
+    let polls = Arc::new(AtomicU32::new(0));
+    {
+        let (released, waiter, result, polls) = (
+            released.clone(),
+            waiter.clone(),
+            result.clone(),
+            polls.clone(),
+        );
+        crate::spawn_stackful(async move {
+            let got = crate::block_on(core::future::poll_fn(|cx| {
+                polls.fetch_add(1, Ordering::AcqRel);
+                *waiter.lock() = Some(cx.waker().clone());
+                if released.load(Ordering::Acquire) {
+                    Poll::Ready(7u32)
+                } else {
+                    Poll::Pending
+                }
+            }));
+            result.store(got, Ordering::Release);
+        });
+    }
+    // The thread polls its future once and goes to sleep in `block_on`.
+    let parked = rounds_until(1_000, &|| polls.load(Ordering::Acquire) != 0)
+        && result.load(Ordering::Acquire) == 0;
+    // Another task completes the wait: the parked thread did not hold the
+    // executor.
+    {
+        let (released, waiter) = (released.clone(), waiter.clone());
+        crate::spawn(async move {
+            released.store(true, Ordering::Release);
+            let waker = waiter.lock().take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    }
+    let _ = rounds_until(1_000, &|| result.load(Ordering::Acquire) != 0);
+    let finished = result.load(Ordering::Acquire);
+    crate::__reset_queues_for_test();
+    if !parked {
+        TestResult::Fail("block_on on a kernel thread did not wait for its future")
+    } else if finished != 7 {
+        TestResult::Fail("block_on on a kernel thread did not resume after its wake")
+    } else {
+        TestResult::Pass
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("scheduler", smoke_block_on_sleeps_on_kernel_thread);
+
 // ── deep scheduler coverage ────────────────────────────────────────
 //
 // New tests go deep on:

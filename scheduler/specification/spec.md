@@ -158,6 +158,19 @@ pub fn set_max_threads(threads: usize) -> Result<(), ThreadsMaxOutOfRange>; // [
 pub fn live_user_task_count() -> usize;
 pub fn user_nproc_available() -> bool; // live_user_task_count() < max_threads()
 pub fn yield_now() -> impl Future<Output=()>;
+/// Sync -> async bridge. Outside any task it polls `fut`, running the sleep
+/// pumps and halting until an interrupt between polls. Inside an executor
+/// poll it panics, except on a stackful kernel task's own continuation, run
+/// by that task (not a task a nested round polls on its stack), not a user
+/// task, outside interrupt and trap handlers, with interrupts enabled and
+/// preempt_count() == 0: there it parks the task (yield_current_stackful)
+/// until the future's waker fires, as a Linux kthread sleeps in
+/// wait_for_completion. Drivers' sync paths (a probe the PCIe hot-plug slot
+/// thread runs) may call it there.
+pub fn block_on<F: Future>(fut: F) -> F::Output;
+/// Never halts or parks: busy-polls `fut` with the sleep pumps; valid with
+/// interrupts masked or an IrqSafeSpinLock held, and inside any task poll.
+pub fn block_on_spin<F: Future>(fut: F) -> F::Output;
 /// Handle sched_yield for the current own-stack task; an eligible local peer
 /// may use the bounded direct-transfer path; false selects fallback.
 pub fn stackful::sched_yield_current() -> bool;
@@ -2170,6 +2183,13 @@ contract.
   hook relies on poll-boundary release; holding a non-sleepable guard
   across await is a UAF waiting to happen. Enforced by `!Send` + type
   discipline in `rcu/`; the scheduler treats the invariant as given.
+- **`block_on` parks only its own kernel thread.** Inside an executor poll
+  it switches out only the current stackful kernel task, on that task's own
+  continuation and with that task's executor waker (the wake cell names the
+  task `CURRENT_TASK` names), in process context with interrupts enabled and
+  preemption enabled; every other in-task call panics as before. The park is
+  the `yield_current_stackful` switch-out below, with its checks; the task's
+  saved domain state travels with it (§4 above, `memory/` §4).
 - **A stackful continuation gives up its CPU holding no CPU-local state.**
   The type discipline above covers `async fn` state machines only: a
   stackful continuation is switched as a stack, so a `ReadGuard` or a

@@ -12522,13 +12522,23 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
 ///   disable IRQs while held, and `halt_until_irq` waits for an
 ///   IRQ — would deadlock forever. Use [`block_on_spin`] for the
 ///   IRQ-disabled / lock-held variant.
-/// - Caller MUST NOT be inside an executor poll. block_on doesn't
-///   yield to the executor; nested invocation deadlocks the
-///   polling loop. (No runtime check; callers are expected to
-///   know which context they're in.)
+/// - Caller MUST NOT be inside an executor poll, except on a kernel
+///   thread's own stack (below). Elsewhere block_on doesn't yield to
+///   the executor, and nested invocation would deadlock the polling
+///   loop: it panics instead.
 /// - The awaited future must be IRQ-driven or self-waking. A
 ///   future that depends on another scheduler task to make
 ///   progress will hang because block_on doesn't run the executor.
+///
+/// **On a kernel thread it sleeps.** Called on the own stack of a stackful
+/// kernel task ([`spawn_stackful`] and friends, not a user task), by that
+/// task itself, in process context — interrupts enabled, preemption not
+/// disabled, outside interrupt and trap handlers — block_on parks the
+/// task until the future's waker fires and the CPU runs other tasks
+/// meanwhile, as a Linux kthread sleeps in `schedule()` inside
+/// `wait_for_completion`. So a synchronous path that waits — a driver
+/// probe run by a hot-plug thread — may run on such a thread. The
+/// future may then also depend on other tasks.
 ///
 /// **A bridged wait takes interrupts.** Entered with IRQs masked from
 /// process context (the kernel-test harness on the BSP), `block_on`
@@ -12537,6 +12547,56 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
 /// production path is known to do it.
 pub fn block_on<F: Future>(fut: F) -> F::Output {
     block_on_inner(fut, /* allow_halt = */ true)
+}
+
+/// The executor waker of the task running here, when a [`block_on`] may
+/// park it: Linux's `might_sleep` process context. That is a stackful
+/// kernel task on its own continuation (not a user task, whose waits
+/// park through the userspace layer and keep its syscall bookkeeping),
+/// the task itself rather than one a nested executor round polls on top
+/// of its stack (the round publishes that task as current, and parking
+/// would switch the outer task out from under the round's poll), outside
+/// interrupt and trap handlers, with interrupts enabled and preemption
+/// not disabled. A park with an `IrqSafeSpinLock` held or preemption
+/// disabled would leave this CPU's next task spinning on the holder.
+///
+/// Out of line: [`block_on_inner`] is inlined into every caller.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(never)]
+fn kernel_thread_sleep_waker() -> Option<Waker> {
+    if narf_lib::context::in_irq()
+        || narf_lib::context::in_trap_handler()
+        || !narf_arch::interrupts_enabled()
+        || stackful::preempt_count() != 0
+        || !stackful::current_user_context().is_null()
+    {
+        return None;
+    }
+    let waker = stackful::current_stackful_waker()?;
+    let cell = scheduler_wake_cell(&waker)?;
+    (cell.task == current_task_slot().load(Ordering::Acquire)).then_some(waker)
+}
+
+/// [`block_on`] on a kernel thread: poll with the thread's own waker and
+/// park it between polls, the park `filesystem::sync_wait` makes for a
+/// kernel task. The executor keeps running other tasks, timers and
+/// pumps meanwhile.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(never)]
+fn sleep_on_kernel_thread<F: Future>(fut: F, waker: Waker) -> F::Output {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+            return v;
+        }
+        // SAFETY: `kernel_thread_sleep_waker` found this CPU running the
+        // current stackful task's own continuation, as that task, in
+        // process context, and `waker` is the task's executor waker: the
+        // future's wake makes it runnable again, and a wake that landed
+        // before the switch leaves it runnable, so the park returns.
+        unsafe { stackful::yield_current_stackful() };
+    }
 }
 
 /// Interrupt state of a [`block_on`] wait: a sleeping wait runs with
@@ -12647,10 +12707,17 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
     // SMP startup, sleep_pump re-entry) may legitimately observe
     // CURRENT_TASK != 0.
     if allow_halt && current_task_slot().load(Ordering::Acquire) != 0 {
+        // A kernel thread on its own continuation sleeps instead
+        // (`block_on`'s documentation).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(waker) = kernel_thread_sleep_waker() {
+            return sleep_on_kernel_thread(fut, waker);
+        }
         panic!(
             "narf_scheduler::block_on called from inside executor poll \
              (CURRENT_TASK != 0) — would deadlock the polling loop. \
-             Use yield_now().await or restructure the caller as async."
+             Use yield_now().await, restructure the caller as async, \
+             or run it on a stackful kernel thread."
         );
     }
     // Pin the future on the stack. Sound because `fut` is owned
