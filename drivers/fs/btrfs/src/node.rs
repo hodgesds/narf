@@ -627,6 +627,17 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
         Box::pin(async move {
+            if crate::info_ioctl::handles(cmd) {
+                let vol = self.volume()?;
+                // The tree `BTRFS_IOC_TREE_SEARCH` with `tree_id` 0 searches.
+                let own_id = self.tree_id.unwrap_or_else(|| vol.fs_tree_id());
+                let own_root = match self.tree_root {
+                    Some(root) => root,
+                    None => self.fresh_root(&vol).await?,
+                };
+                return crate::info_ioctl::dispatch(&vol, (own_id, own_root), cmd, input, out_size)
+                    .await;
+            }
             match cmd {
                 BTRFS_IOC_SUBVOL_GETFLAGS if out_size != core::mem::size_of::<u64>() => {
                     return Err(FsError::InvalidData);

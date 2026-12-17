@@ -2376,6 +2376,19 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     return;
                 }
             }
+            // `BTRFS_IOC_FS_INFO` is `_IOR`, but `btrfs_ioctl_fs_info` reads
+            // the whole argument first (`memdup_user`): its `flags` field
+            // asks for the checksum, generation and metadata UUID.
+            const BTRFS_IOC_FS_INFO: u32 = 0x8400_941f;
+            if cmd == BTRFS_IOC_FS_INFO && input.is_empty() {
+                input.resize(1024, 0);
+                // SAFETY: the fixed UAPI structure is 1024 bytes and
+                // copy_from_user validates the whole pointed-to range.
+                if unsafe { copy_from_user(&mut input, arg as u64) }.is_err() {
+                    ctx.set_return(errno_ret(EFAULT));
+                    return;
+                }
+            }
             // `btrfs_ioctl_vol_args_v2` carries qgroup inheritance through a
             // second userspace pointer. Flatten that bounded payload after the
             // 4096-byte ioctl struct so the filesystem driver never
@@ -2436,11 +2449,23 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EPERM));
                 return;
             }
+            // `btrfs_ioctl_tree_search` likewise starts with
+            // `if (!capable(CAP_SYS_ADMIN)) return -EPERM;`: it reads any
+            // tree of the filesystem.
+            const BTRFS_IOC_TREE_SEARCH: u32 = 0xd000_9411;
+            if cmd == BTRFS_IOC_TREE_SEARCH && !task_capable(task, CAP_SYS_ADMIN) {
+                ctx.set_return(errno_ret(EPERM));
+                return;
+            }
             match poll_blocking(ops.ioctl_async(cmd, arg as u64, &input, out_size)) {
                 Some(Ok(reply)) => {
                     if !reply.output.is_empty() {
-                        // SAFETY: output length was bounded by _IOC_SIZE in
-                        // the filesystem layer; copy_to_user validates arg.
+                        // SAFETY: copy_to_user validates the whole range at
+                        // arg. The output is _IOC_SIZE bytes, except for
+                        // `BTRFS_IOC_SPACE_INFO`, whose entries follow the
+                        // 16-byte header in the caller's buffer, up to the
+                        // `space_slots` it asked for (`btrfs_ioctl_space_info`
+                        // writes them there too).
                         if unsafe { copy_to_user(arg as u64, &reply.output) }.is_err() {
                             ctx.set_return(errno_ret(EFAULT));
                             return;
@@ -2483,6 +2508,15 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 Some(Err(narf_filesystem::FsError::ArgumentListTooLong)) => {
                     ctx.set_return(errno_ret(E2BIG));
+                }
+                // `BTRFS_IOC_DEV_INFO` for a devid the filesystem does not
+                // have (`btrfs_ioctl_dev_info`): btrfs-progs walks every
+                // devid up to `max_id` and skips the ENODEV ones.
+                Some(Err(narf_filesystem::FsError::NoDevice)) => {
+                    ctx.set_return(errno_ret(ENODEV));
+                }
+                Some(Err(narf_filesystem::FsError::Io(_))) => {
+                    ctx.set_return(errno_ret(EIO));
                 }
                 _ => ctx.set_return(errno_ret(EINVAL)),
             }

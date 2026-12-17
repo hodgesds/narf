@@ -270,6 +270,8 @@ pub(crate) const OFF_INCOMPAT_FLAGS: usize = 188;
 const OFF_CSUM_TYPE: usize = 196;
 pub(crate) const OFF_ROOT_LEVEL: usize = 198;
 pub(crate) const OFF_CHUNK_ROOT_LEVEL: usize = 199;
+/// `metadata_uuid`, meaningful with `INCOMPAT_METADATA_UUID`.
+pub(crate) const OFF_METADATA_UUID: usize = 571;
 const OFF_FSID: usize = 32;
 /// Embedded member-specific `struct btrfs_dev_item` in each superblock.
 pub const SUPERBLOCK_DEV_ITEM_OFFSET: usize = 201;

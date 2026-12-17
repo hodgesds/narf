@@ -46,6 +46,7 @@ pub(crate) mod discard;
 pub mod extent;
 pub mod format;
 pub mod harness;
+pub(crate) mod info_ioctl;
 pub mod inode;
 pub mod interop;
 pub mod lzo;
