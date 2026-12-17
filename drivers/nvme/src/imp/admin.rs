@@ -506,6 +506,126 @@ pub fn get_sanitize_status_log(cid: u16, prp1: u64) -> AdminSqe {
     get_log_page(cid, 0xFFFF_FFFF, LID_SANITIZE_STATUS, 127, prp1, 0)
 }
 
+/// One Sanitize action (§5.21 SANACT), as a type so a plan cannot
+/// carry a reserved action code.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SanitizeAction {
+    ExitFailureMode,
+    BlockErase,
+    Overwrite,
+    CryptoErase,
+}
+
+impl SanitizeAction {
+    pub fn sanact(self) -> u8 {
+        match self {
+            Self::ExitFailureMode => SANACT_EXIT_FAILURE_MODE,
+            Self::BlockErase => SANACT_BLOCK_ERASE,
+            Self::Overwrite => SANACT_OVERWRITE,
+            Self::CryptoErase => SANACT_CRYPTO_ERASE,
+        }
+    }
+
+    /// The SANICAP bit advertising this action (bits 2..0: crypto,
+    /// block, overwrite). Exit Failure Mode has no capability bit:
+    /// it is available exactly when a failure mode exists to exit.
+    fn sanicap_bit(self) -> Option<u32> {
+        match self {
+            Self::ExitFailureMode => None,
+            Self::CryptoErase => Some(1 << 0),
+            Self::BlockErase => Some(1 << 1),
+            Self::Overwrite => Some(1 << 2),
+        }
+    }
+}
+
+/// Why a sanitize plan was refused before any command was built.
+/// Each is a state the execute slice must surface, not paper over
+/// by issuing the command and letting the controller fail it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SanitizeRefusal {
+    /// SANICAP does not advertise the requested action.
+    UnsupportedAction,
+    /// A sanitize is already in progress; poll the status log.
+    InProgress,
+    /// The last sanitize failed: only Exit Failure Mode may run.
+    FailureMode,
+    /// Exit Failure Mode requested with no failure to exit.
+    NotInFailureMode,
+    /// The status log reported a reserved SSTAT value.
+    ReservedStatus,
+}
+
+/// A validated Sanitize command plus the controller's own time
+/// estimate for it, when the status log reported one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SanitizePlan {
+    pub sqe: AdminSqe,
+    /// Estimated seconds from the status log's ET* fields; `None`
+    /// when the controller reported 0 or 0xFFFF_FFFF (no estimate).
+    pub estimate_s: Option<u32>,
+}
+
+/// Gate and build a Sanitize command (#3752 remainder 3, the pure
+/// half): the action must be SANICAP-advertised, no sanitize may
+/// be in progress, a failed sanitize must be exited before any
+/// other action, and Exit Failure Mode is refused without a
+/// failure. `no_deallocate` sets CDW10 bit 9 (ND: do not
+/// deallocate LBAs after the sanitize). Quiesce/execute/sysfs
+/// wiring stays the remainder; this is what it will call, so the
+/// destructive command can only be built through the gate.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_sanitize(
+    cid: u16,
+    id: &IdentifyControllerData,
+    status: &SanitizeStatusLog,
+    action: SanitizeAction,
+    ause: bool,
+    owpass: u8,
+    oipbp: bool,
+    no_deallocate: bool,
+    overwrite_pattern: u32,
+) -> Result<SanitizePlan, SanitizeRefusal> {
+    if let Some(bit) = action.sanicap_bit() {
+        if id.sanicap & bit == 0 {
+            return Err(SanitizeRefusal::UnsupportedAction);
+        }
+    }
+    match status.status {
+        SanitizeStatus::InProgress => return Err(SanitizeRefusal::InProgress),
+        SanitizeStatus::Reserved(_) => return Err(SanitizeRefusal::ReservedStatus),
+        SanitizeStatus::CompletedFailed => {
+            if action != SanitizeAction::ExitFailureMode {
+                return Err(SanitizeRefusal::FailureMode);
+            }
+        }
+        SanitizeStatus::NeverSanitized | SanitizeStatus::CompletedSuccess => {
+            if action == SanitizeAction::ExitFailureMode {
+                return Err(SanitizeRefusal::NotInFailureMode);
+            }
+        }
+    }
+    let mut sqe = sanitize(cid, action.sanact(), ause, owpass, oipbp, overwrite_pattern);
+    if no_deallocate {
+        sqe.cdw10 |= 1 << 9;
+    }
+    let estimate = match (action, no_deallocate) {
+        (SanitizeAction::BlockErase, false) => status.est_block_erase_s,
+        (SanitizeAction::BlockErase, true) => status.est_block_erase_no_dealloc_s,
+        (SanitizeAction::Overwrite, _) => status.est_overwrite_s,
+        (SanitizeAction::CryptoErase, false) => status.est_crypto_erase_s,
+        (SanitizeAction::CryptoErase, true) => status.est_crypto_erase_no_dealloc_s,
+        (SanitizeAction::ExitFailureMode, _) => 0,
+    };
+    Ok(SanitizePlan {
+        sqe,
+        estimate_s: match estimate {
+            0 | 0xFFFF_FFFF => None,
+            secs => Some(secs),
+        },
+    })
+}
+
 /// Set Features — Boot Partition Write Protection Configuration
 /// (FID 0x1A, §5.31). `bpid` selects the boot partition (0 or 1);
 /// `bpwps` is the Boot Partition Write Protection State (table 297).
@@ -1270,4 +1390,116 @@ pub fn encode_opal_discovery(revision: u32, features: &[(u16, &[u8])]) -> Vec<u8
         pos += 4 + data.len();
     }
     buf
+}
+
+// Ungated like the apst/tests_* smokes: `imp` only builds under the
+// `builtin` feature, which always deps narf-kernel-test, and this crate
+// declares no `kernel-test` feature for a cfg gate to name.
+mod sanitize_plan_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn id_with_sanicap(sanicap: u32) -> IdentifyControllerData {
+        let mut buf = alloc::vec![0u8; 4096];
+        buf[328..332].copy_from_slice(&sanicap.to_le_bytes());
+        IdentifyControllerData::parse(&buf).expect("identify buffer")
+    }
+
+    fn status(sstat: u16) -> SanitizeStatusLog {
+        let mut buf = [0u8; 512];
+        buf[2..4].copy_from_slice(&sstat.to_le_bytes());
+        buf[8..12].copy_from_slice(&60u32.to_le_bytes()); // ETBE
+        buf[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ETCE
+        SanitizeStatusLog::decode(&buf).expect("status log")
+    }
+
+    fn smoke_nvme_sanitize_plan_gate() -> TestResult {
+        // Block-erase only controller (SANICAP bit 1), never sanitized.
+        let id = id_with_sanicap(1 << 1);
+        let plan = plan_sanitize(
+            7,
+            &id,
+            &status(0),
+            SanitizeAction::BlockErase,
+            false,
+            0,
+            false,
+            true,
+            0,
+        );
+        match plan {
+            Ok(p)
+                if p.sqe.opcode == OPC_SANITIZE
+                    && p.sqe.cdw10 == u32::from(SANACT_BLOCK_ERASE) | (1 << 9)
+                    && p.estimate_s.is_none() => {}
+            _ => return TestResult::Fail("gated block-erase plan wrong"),
+        }
+        // Unadvertised action, in-progress, failure-mode and
+        // exit-without-failure all refuse before building a command.
+        if plan_sanitize(
+            7,
+            &id,
+            &status(0),
+            SanitizeAction::CryptoErase,
+            false,
+            0,
+            false,
+            false,
+            0,
+        ) != Err(SanitizeRefusal::UnsupportedAction)
+            || plan_sanitize(
+                7,
+                &id,
+                &status(1),
+                SanitizeAction::BlockErase,
+                false,
+                0,
+                false,
+                false,
+                0,
+            ) != Err(SanitizeRefusal::InProgress)
+            || plan_sanitize(
+                7,
+                &id,
+                &status(3),
+                SanitizeAction::BlockErase,
+                false,
+                0,
+                false,
+                false,
+                0,
+            ) != Err(SanitizeRefusal::FailureMode)
+            || plan_sanitize(
+                7,
+                &id,
+                &status(2),
+                SanitizeAction::ExitFailureMode,
+                false,
+                0,
+                false,
+                false,
+                0,
+            ) != Err(SanitizeRefusal::NotInFailureMode)
+        {
+            return TestResult::Fail("sanitize gate accepted a refused state");
+        }
+        // Exit Failure Mode is the one action a failure admits.
+        if plan_sanitize(
+            7,
+            &id,
+            &status(3),
+            SanitizeAction::ExitFailureMode,
+            false,
+            0,
+            false,
+            false,
+            0,
+        )
+        .is_err()
+        {
+            return TestResult::Fail("exit-failure-mode refused in failure mode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/nvme/sanitize", smoke_nvme_sanitize_plan_gate);
 }
