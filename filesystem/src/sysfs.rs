@@ -70,6 +70,7 @@ pub mod class_glue;
 mod clocksource;
 #[cfg(target_arch = "aarch64")]
 mod cpu_arm64;
+mod domain_slab;
 mod edac;
 mod firmware;
 pub mod firmware_acpi;
@@ -3465,6 +3466,7 @@ pub fn populate_kernel_dir() {
     populate_thp_dir(&mm);
     hugetlb::populate(&mm);
     ksm::populate(&mm);
+    domain_slab::populate(&mm);
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────

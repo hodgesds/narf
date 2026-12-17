@@ -1897,6 +1897,51 @@ pub fn slab::shrink() -> usize;
 /// `slab::shrink`. Backs `/proc/sys/vm/drop_caches`.
 pub fn reclaim::drop_slab() -> usize;
 
+/// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
+/// flag (off by default; runtime-toggleable via
+/// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
+/// inside a non-FRAME domain scope is served from that domain's own slab
+/// pages — one central list per (domain, class), no page ever shared
+/// between domains, no shared-heap fallback — and charged against the
+/// domain's quota. Frees route by the owner recorded in the frame
+/// descriptor, so cross-domain frees return home. Pages are not yet
+/// PKS-keyed/MTE-tagged and FRAME stays open (slice 4); there is no
+/// (cpu, domain, class) magazine layer yet.
+/// Bootstrap phases: pre-domain (bump/shared FRAME slab; domain allocation
+/// refused, fail-closed) -> transition -> ready, opened by
+/// `mark_domains_ready` once standard domains are installed, before driver
+/// probe. Domain pages are lazy (unused domain = no pages) and empty pages
+/// are reclaimed on watermark drain/quota pressure/shrink. Tight
+/// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
+/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// (`total_limit_bytes`).
+pub fn slab::domain::mark_domains_ready();
+pub fn slab::domain::phase() -> BootstrapPhase;
+pub fn slab::domain::set_enabled(on: bool);
+pub fn slab::domain::enabled() -> bool;
+pub fn slab::domain::alloc_in_domain(layout: Layout, domain: DomainId)
+    -> Result<NonNull<u8>, SlabError>;
+pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
+/// Hard per-domain cap on live usage and footprint (0 = unlimited) and
+/// soft reclaim watermark (0 = disabled; must not exceed a nonzero
+/// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
+/// `limit_bytes` / `watermark_bytes`; accounting (`usage_bytes`,
+/// `footprint_bytes`, `peak_usage_bytes`, `live_objects`, `pages`,
+/// `empty_pages`, `quota_rejects`, `cross_domain_frees`, ...) is readable
+/// in the same directory. Lowering a limit evicts nothing live.
+pub fn slab::domain::set_limit(domain: DomainId, bytes: usize)
+    -> Result<(), DomainSlabError>;
+pub fn slab::domain::set_watermark(domain: DomainId, bytes: usize)
+    -> Result<(), DomainSlabError>;
+pub fn slab::domain::stats(domain: DomainId) -> DomainSlabStats;
+/// Parallel per-domain reclaim: claim distinct over-watermark domains on
+/// distinct CPUs and run the installed hook (default: return that
+/// domain's empty pages to the buddy).
+pub fn slab::domain::reclaim_domain(domain: DomainId, target_pages: usize) -> usize;
+pub fn slab::domain::claim_reclaim_work() -> Option<DomainId>;
+pub fn slab::domain::finish_reclaim_claim(domain: DomainId);
+pub fn slab::domain::install_reclaim_hook(hook: Option<DomainReclaimHook>);
+
 /// Ordinary slab frames use per-frame central chains and intrusive partial /
 /// empty frame lists. Frame descriptors keep their 64-byte footprint: slab
 /// bookkeeping occupies existing padding independently of COW and pin atomics.

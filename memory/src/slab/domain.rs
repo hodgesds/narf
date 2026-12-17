@@ -1,0 +1,1094 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Per-domain slab backing — slice 2 of #4165 (Asterinas-style isolation).
+//!
+//! Behind the `domain_slab` boot flag (off by default; also toggleable at
+//! runtime through `/sys/kernel/mm/domain_slab/enabled`), an allocation made
+//! while a non-FRAME protection domain is current is served from that
+//! domain's own slab pages instead of the shared heap:
+//!
+//!   * One central free list per `(domain, class)` — 16 domains × 9 size
+//!     classes, each with its own lock, so allocation and reclaim for
+//!     different domains proceed in parallel and never share a page.
+//!     There is deliberately no `(cpu, domain, class)` magazine layer yet:
+//!     at `MAX_CPUS = 1024` that static array would cost tens of MiB of BSS
+//!     before a single domain allocates. Slice 2 measures footprint and
+//!     central-lock throughput first; magazines are the follow-up if the
+//!     numbers demand them.
+//!   * Slab pages are uniform per-domain pages on both architectures (the
+//!     #4165 lean), never shared between domains. Pages are NOT yet
+//!     PKS-keyed / MTE-tagged and the FRAME key stays open — that is
+//!     slice 4. What slice 2 buys is segregation, accounting, quotas and
+//!     the free-routing machinery slice 4 needs.
+//!   * Cross-domain free routing: the owning `(domain, class)` is recovered
+//!     from the permanent PFN frame record (see `central::frame_owner`),
+//!     never from whoever happens to be running, so a block allocated in
+//!     domain A and freed from domain B or frame context returns to A's
+//!     central list. Because pages are not keyed yet, that push writes the
+//!     free-list link into A's page directly; before slice 4 keys the
+//!     pages, this must become a deferred queue drained in A's scope.
+//!   * Large allocations (> largest class) in a domain get domain-owned
+//!     contiguous buddy pages recorded in a fixed registry — no vmalloc
+//!     scatter and no silent shared-heap fallback. If the registry is full
+//!     the allocation fails rather than landing in shared memory.
+//!   * Per-domain watermarks and quotas: `limit_bytes` is a hard cap on
+//!     both live usage and footprint (0 = unlimited); an allocation that
+//!     would cross it fails with `NoMemory` after first reclaiming the
+//!     domain's empty pages. `watermark_bytes` is the soft threshold that
+//!     flags the domain for background reclaim of its empty pages.
+//!     Both are root-writable through sysfs (`domain<N>/limit_bytes`,
+//!     `domain<N>/watermark_bytes`); lowering a limit below current usage
+//!     evicts nothing live — new allocations simply reject until usage
+//!     falls back under the cap.
+//!   * Parallel reclaim hooks: `claim_reclaim_work` hands distinct
+//!     over-watermark domains to distinct callers (per-domain claim flag +
+//!     rotating cursor), so several CPUs can reclaim several domains
+//!     concurrently; `install_reclaim_hook` lets a subsystem replace the
+//!     default per-domain empty-page reclaim.
+//!   * Early-boot bootstrap: the allocator starts in a pre-domain phase
+//!     (bump allocator, then the shared FRAME slab) where no domain scope
+//!     may allocate at all. `mark_domains_ready` — called once the standard
+//!     domains are installed, before any driver probe — runs the
+//!     transition (domain allocation refused, footprint verified zero by
+//!     construction) and opens the ready phase. With the flag on, a
+//!     non-FRAME allocation before ready fails closed with `NoMemory`
+//!     rather than silently landing in the shared heap; FRAME allocations
+//!     are unaffected in every phase.
+//!   * Small-machine footprint budget: domain pages are lazy (nothing is
+//!     preallocated per domain; an unused domain costs only its static
+//!     accounting), empty pages are reclaimed on watermark drain, quota
+//!     pressure and shrink, and the defaults are tight — 2 MiB limit /
+//!     1 MiB watermark per non-FRAME domain and a 16 MiB global domain
+//!     footprint budget — all root-raisable through sysfs when a driver
+//!     legitimately needs more (`quota_rejects` shows when it does).
+//!   * Footprint accounting: per-domain usage (live bytes charged at class
+//!     size / large page count), footprint (pages held, slab + large),
+//!     peak usage, live objects, empty pages, quota rejects, cross-domain
+//!     frees and reclaimed pages — all readable through sysfs.
+
+use core::alloc::Layout;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use narf_lib::id::DomainId;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::central;
+use super::{
+    canary_arm, canary_clear_fresh, canary_matches, canary_on_alloc, canary_set_fresh, canary_word,
+    class_for, class_size, pages_to_order, CentralList, FreeBlock, SlabError, MIN_BLOCK, N_CLASSES,
+    PAGE_SIZE_USIZE,
+};
+use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
+
+/// Protection domains are a 4-bit hardware budget (PKS keys / MTE tags).
+pub const N_DOMAINS: usize = 16;
+
+/// Master switch. Off by default; set from the `domain_slab` boot flag or
+/// sysfs. Turning it off stops new domain allocations; frees of existing
+/// domain blocks keep routing by owner regardless (see `ever_used`).
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Latched once any domain allocation has happened, so the free path knows
+/// it must consult the frame-owner record. Before that, frees pay nothing.
+static EVER_USED: AtomicBool = AtomicBool::new(false);
+
+/// Bootstrap phase of the domain allocator (see module docs).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BootstrapPhase {
+    /// Bump/shared FRAME slab only; domain allocation refused.
+    PreDomain,
+    /// Domains being installed; domain allocation still refused.
+    Transition,
+    /// Domains installed; domain allocation open (subject to the flag).
+    Ready,
+}
+
+static PHASE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn phase() -> BootstrapPhase {
+    match PHASE.load(Ordering::Acquire) {
+        1 => BootstrapPhase::Transition,
+        2 => BootstrapPhase::Ready,
+        _ => BootstrapPhase::PreDomain,
+    }
+}
+
+/// Run the pre-domain → ready transition. Called once the standard domains
+/// are installed and before driver probe; idempotent. No domain page can
+/// exist before this point (allocation was refused), so there is nothing
+/// to migrate — the transition is a quiesce-and-open gate, not a copy.
+pub fn mark_domains_ready() {
+    if PHASE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        debug_assert_eq!(slab_pages_held(), 0, "domain pages before ready");
+        PHASE.store(2, Ordering::Release);
+    }
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_enabled(on: bool) {
+    if on {
+        EVER_USED.store(true, Ordering::Relaxed);
+    }
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn ever_used() -> bool {
+    EVER_USED.load(Ordering::Relaxed)
+}
+
+/// One `(domain, class)` central pool. No magazines (see module docs).
+struct DomainClass {
+    head: IrqSafeSpinLock<CentralList>,
+    grown: AtomicUsize,
+    central_free: AtomicUsize,
+}
+
+impl DomainClass {
+    const fn new() -> Self {
+        Self {
+            head: IrqSafeSpinLock::new(CentralList::new()),
+            grown: AtomicUsize::new(0),
+            central_free: AtomicUsize::new(0),
+        }
+    }
+}
+
+// SAFETY: as `SizeClass` — the lock guards the free list; the pointers it
+// holds reference frames the allocator owns for the kernel's lifetime.
+unsafe impl Sync for DomainClass {}
+
+static DOMAIN_CLASSES: [[DomainClass; N_CLASSES]; N_DOMAINS] =
+    [const { [const { DomainClass::new() }; N_CLASSES] }; N_DOMAINS];
+
+/// Per-domain accounting and policy. All counters are relaxed atomics:
+/// exact when quiescent, a close snapshot under concurrency — the same
+/// contract as the shared slab's stats.
+struct DomainState {
+    limit_bytes: AtomicUsize,
+    watermark_bytes: AtomicUsize,
+    usage_bytes: AtomicUsize,
+    slab_footprint_bytes: AtomicUsize,
+    large_footprint_bytes: AtomicUsize,
+    peak_usage_bytes: AtomicUsize,
+    live_objects: AtomicUsize,
+    large_live: AtomicUsize,
+    allocs: AtomicU64,
+    frees: AtomicU64,
+    cross_domain_frees: AtomicU64,
+    quota_rejects: AtomicU64,
+    reclaim_pages: AtomicU64,
+    wants_reclaim: AtomicBool,
+    reclaim_claimed: AtomicBool,
+}
+
+/// Tight small-machine defaults (root-raisable via sysfs): per-domain
+/// hard limit and soft watermark for every non-FRAME domain.
+pub const DEFAULT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_WATERMARK_BYTES: usize = 1024 * 1024;
+/// Global cap on summed domain footprint, so 15 domains at their
+/// per-domain limits cannot collectively exhaust a small machine.
+pub const DEFAULT_GLOBAL_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+static GLOBAL_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_GLOBAL_LIMIT_BYTES);
+static GLOBAL_FOOTPRINT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn global_limit() -> usize {
+    GLOBAL_LIMIT_BYTES.load(Ordering::Relaxed)
+}
+
+/// Set the global domain footprint budget (0 = unlimited).
+pub fn set_global_limit(bytes: usize) {
+    GLOBAL_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+pub fn global_footprint() -> usize {
+    GLOBAL_FOOTPRINT_BYTES.load(Ordering::Relaxed)
+}
+
+fn charge_global(bytes: usize) -> bool {
+    let limit = GLOBAL_LIMIT_BYTES.load(Ordering::Relaxed);
+    loop {
+        let cur = GLOBAL_FOOTPRINT_BYTES.load(Ordering::Relaxed);
+        if limit != 0 && cur.saturating_add(bytes) > limit {
+            return false;
+        }
+        if GLOBAL_FOOTPRINT_BYTES
+            .compare_exchange_weak(cur, cur + bytes, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn uncharge_global(bytes: usize) {
+    GLOBAL_FOOTPRINT_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+impl DomainState {
+    const fn new(domain: usize) -> Self {
+        // FRAME (0) is the shared heap and is never charged; every other
+        // domain starts tight.
+        let (limit, watermark) = if domain == 0 {
+            (0, 0)
+        } else {
+            (DEFAULT_LIMIT_BYTES, DEFAULT_WATERMARK_BYTES)
+        };
+        Self {
+            limit_bytes: AtomicUsize::new(limit),
+            watermark_bytes: AtomicUsize::new(watermark),
+            usage_bytes: AtomicUsize::new(0),
+            slab_footprint_bytes: AtomicUsize::new(0),
+            large_footprint_bytes: AtomicUsize::new(0),
+            peak_usage_bytes: AtomicUsize::new(0),
+            live_objects: AtomicUsize::new(0),
+            large_live: AtomicUsize::new(0),
+            allocs: AtomicU64::new(0),
+            frees: AtomicU64::new(0),
+            cross_domain_frees: AtomicU64::new(0),
+            quota_rejects: AtomicU64::new(0),
+            reclaim_pages: AtomicU64::new(0),
+            wants_reclaim: AtomicBool::new(false),
+            reclaim_claimed: AtomicBool::new(false),
+        }
+    }
+
+    fn footprint(&self) -> usize {
+        self.slab_footprint_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.large_footprint_bytes.load(Ordering::Relaxed))
+    }
+}
+
+const fn make_domains() -> [DomainState; N_DOMAINS] {
+    let mut out = [const { DomainState::new(0) }; N_DOMAINS];
+    let mut d = 1;
+    while d < N_DOMAINS {
+        out[d] = DomainState::new(d);
+        d += 1;
+    }
+    out
+}
+
+static DOMAINS: [DomainState; N_DOMAINS] = make_domains();
+
+fn state(domain: DomainId) -> &'static DomainState {
+    &DOMAINS[usize::from(domain.raw()) % N_DOMAINS]
+}
+
+/// Why a policy write was refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DomainSlabError {
+    /// Watermark above a nonzero limit: the soft threshold must be
+    /// reachable before the hard cap starts rejecting.
+    WatermarkAboveLimit,
+}
+
+/// Set the hard per-domain cap in bytes (0 = unlimited). Enforced on both
+/// live usage and footprint; see module docs.
+pub fn set_limit(domain: DomainId, bytes: usize) -> Result<(), DomainSlabError> {
+    let st = state(domain);
+    let wm = st.watermark_bytes.load(Ordering::Relaxed);
+    if bytes != 0 && wm > bytes {
+        return Err(DomainSlabError::WatermarkAboveLimit);
+    }
+    st.limit_bytes.store(bytes, Ordering::Relaxed);
+    if bytes != 0 && st.footprint() > bytes {
+        st.wants_reclaim.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Set the soft reclaim watermark in bytes (0 = disabled). Crossing it
+/// flags the domain for background empty-page reclaim.
+pub fn set_watermark(domain: DomainId, bytes: usize) -> Result<(), DomainSlabError> {
+    let st = state(domain);
+    let limit = st.limit_bytes.load(Ordering::Relaxed);
+    if limit != 0 && bytes > limit {
+        return Err(DomainSlabError::WatermarkAboveLimit);
+    }
+    st.watermark_bytes.store(bytes, Ordering::Relaxed);
+    if bytes != 0 && st.usage_bytes.load(Ordering::Relaxed) >= bytes {
+        st.wants_reclaim.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Reserve `bytes` of live usage against the domain's limit. On success the
+/// caller owns the charge and must `uncharge_usage` if the allocation then
+/// fails for another reason.
+fn charge_usage(domain: DomainId, bytes: usize) -> bool {
+    let st = state(domain);
+    let limit = st.limit_bytes.load(Ordering::Relaxed);
+    loop {
+        let cur = st.usage_bytes.load(Ordering::Relaxed);
+        if limit != 0 && cur.saturating_add(bytes) > limit {
+            st.quota_rejects.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if st
+            .usage_bytes
+            .compare_exchange_weak(cur, cur + bytes, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            st.peak_usage_bytes
+                .fetch_max(cur + bytes, Ordering::Relaxed);
+            let wm = st.watermark_bytes.load(Ordering::Relaxed);
+            if wm != 0 && cur + bytes >= wm {
+                st.wants_reclaim.store(true, Ordering::Relaxed);
+            }
+            return true;
+        }
+    }
+}
+
+fn uncharge_usage(domain: DomainId, bytes: usize) {
+    state(domain)
+        .usage_bytes
+        .fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// Reserve one slab page of footprint against the limit, reclaiming the
+/// domain's empty pages once before refusing.
+fn charge_slab_page(domain: DomainId) -> bool {
+    let st = state(domain);
+    for attempt in 0..2 {
+        let limit = st.limit_bytes.load(Ordering::Relaxed);
+        if limit == 0 || st.footprint().saturating_add(PAGE_SIZE_USIZE) <= limit {
+            if charge_global(PAGE_SIZE_USIZE) {
+                st.slab_footprint_bytes
+                    .fetch_add(PAGE_SIZE_USIZE, Ordering::Relaxed);
+                return true;
+            }
+            // Global budget exhausted: reclaim empty pages everywhere once.
+            if attempt == 0 && reclaim_all_domains(usize::MAX) > 0 {
+                continue;
+            }
+            st.quota_rejects.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if attempt == 0 && reclaim_domain(domain, usize::MAX) > 0 {
+            continue;
+        }
+        st.quota_rejects.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    false
+}
+
+/// Allocate `layout` from `domain`'s slab. The caller (the shared slab
+/// dispatcher) has already decided this allocation belongs to the domain;
+/// there is no shared-heap fallback from here — failure is `NoMemory`.
+pub fn alloc_in_domain(layout: Layout, domain: DomainId) -> Result<NonNull<u8>, SlabError> {
+    if layout.align() > PAGE_SIZE_USIZE {
+        return Err(SlabError::LayoutUnsupported);
+    }
+    // No allocation before domains are ready: fail closed, never fall
+    // back to the shared heap (see bootstrap phase docs).
+    if phase() != BootstrapPhase::Ready {
+        return Err(SlabError::NoMemory);
+    }
+    EVER_USED.store(true, Ordering::Relaxed);
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    match class_for(need) {
+        Some(c) => alloc_class(domain, c),
+        None => alloc_large(domain, layout),
+    }
+}
+
+fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let block = class_size(c);
+    if !charge_usage(domain, block) {
+        // Quota: shed empty pages so footprint drops, then fail honestly.
+        // (Usage itself cannot be reclaimed — those objects are live.)
+        let _ = reclaim_domain(domain, usize::MAX);
+        return Err(SlabError::NoMemory);
+    }
+    // Fast path: pop from the domain's central list. The lock is per
+    // (domain, class), so domains never contend with each other.
+    {
+        let mut g = class.head.lock();
+        // SAFETY: the class lock covers the tracked central list.
+        if let Some(head) = unsafe { g.front() } {
+            // SAFETY: `head` is the live central queue head under the lock;
+            // `pop_front` re-verifies its canary.
+            let blk = unsafe { g.pop_front() }.expect("head present");
+            debug_assert!(core::ptr::eq(blk.as_ptr(), head.as_ptr()));
+            // SAFETY: just popped; sole reference.
+            unsafe { canary_on_alloc(blk, c) };
+            class.central_free.fetch_sub(1, Ordering::Relaxed);
+            drop(g);
+            let st = state(domain);
+            st.live_objects.fetch_add(1, Ordering::Relaxed);
+            st.allocs.fetch_add(1, Ordering::Relaxed);
+            return Ok(blk.cast());
+        }
+    }
+    // Grow: reserve footprint, pull a frame with no lock held (the buddy
+    // can re-enter the allocator), then carve it into this domain's class.
+    if !charge_slab_page(domain) {
+        uncharge_usage(domain, block);
+        return Err(SlabError::NoMemory);
+    }
+    let frame: PhysFrame = match alloc_frame() {
+        Ok(f) => f,
+        Err(e) => {
+            state(domain)
+                .slab_footprint_bytes
+                .fetch_sub(PAGE_SIZE_USIZE, Ordering::Relaxed);
+            uncharge_global(PAGE_SIZE_USIZE);
+            uncharge_usage(domain, block);
+            return Err(SlabError::from(e));
+        }
+    };
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    if !central::frame_tracked(base as usize) {
+        // A domain page without a PFN record could never be routed home on
+        // a cross-domain free. Refuse it rather than leak it into the
+        // shared slab's accounting.
+        crate::frame::free_frame(frame);
+        state(domain)
+            .slab_footprint_bytes
+            .fetch_sub(PAGE_SIZE_USIZE, Ordering::Relaxed);
+        uncharge_global(PAGE_SIZE_USIZE);
+        uncharge_usage(domain, block);
+        return Err(SlabError::NoMemory);
+    }
+    let n_blocks = PAGE_SIZE_USIZE / block;
+    // SAFETY: `base..base+PAGE_SIZE_USIZE` is a fresh frame exclusively
+    // owned by this grow, reached through the kernel mapping.
+    let ret = unsafe {
+        let mut g = class.head.lock();
+        let registered = g.frames.register_domain(base as usize, d, c);
+        debug_assert!(registered, "tracked frame refused registration");
+        for i in 0..(n_blocks - 1) {
+            let blk = NonNull::new_unchecked(base.add(i * block) as *mut FreeBlock);
+            canary_set_fresh(blk);
+            // SAFETY: freshly carved, exclusively owned, registered above.
+            g.push_back(blk);
+        }
+        class
+            .central_free
+            .fetch_add(n_blocks - 1, Ordering::Relaxed);
+        class.grown.fetch_add(n_blocks, Ordering::Relaxed);
+        drop(g);
+        let ret = NonNull::new_unchecked(base.add((n_blocks - 1) * block) as *mut FreeBlock);
+        canary_clear_fresh(ret);
+        ret
+    };
+    let st = state(domain);
+    st.live_objects.fetch_add(1, Ordering::Relaxed);
+    st.allocs.fetch_add(1, Ordering::Relaxed);
+    Ok(ret.cast())
+}
+
+/// Owning `(domain, class)` of a slab block, from its frame record.
+/// `None` for shared-slab blocks whose frame is untracked, large
+/// allocations, and foreign pointers.
+pub fn owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)> {
+    let (d, c) = central::frame_owner(ptr.as_ptr() as usize)?;
+    if c >= N_CLASSES {
+        return None;
+    }
+    Some((DomainId::new(d as u8), c))
+}
+
+/// Free a block known to belong to `domain`'s slab class `c`. Routing is
+/// by owner, so this is also the cross-domain free path.
+///
+/// # Safety
+/// `ptr` must be a live block from `alloc_in_domain` for this domain/class
+/// (or the dispatcher's equivalent), freed exactly once.
+pub unsafe fn dealloc_in_domain(ptr: NonNull<u8>, domain: DomainId, c: usize) {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let blk = ptr.cast::<FreeBlock>();
+    let mut g = class.head.lock();
+    // Double-free disambiguation against THIS domain's central list (the
+    // shared slab's scan would never find a domain block). A canary match
+    // on a block not parked here is live owner data; see slab.rs.
+    // SAFETY: caller owns the block being freed; word 1 is in bounds.
+    unsafe {
+        let w1 = canary_word(blk).read();
+        if canary_matches(blk, w1) && g.frames.contains(blk) {
+            panic!(
+                "domain slab: double free of block {:p} (domain {}, class {} B)",
+                blk.as_ptr(),
+                d,
+                class_size(c),
+            );
+        }
+        canary_arm(blk);
+        // SAFETY: exclusively owned free block; class lock held.
+        g.push_back(blk);
+    }
+    class.central_free.fetch_add(1, Ordering::Relaxed);
+    drop(g);
+    let st = state(domain);
+    st.live_objects.fetch_sub(1, Ordering::Relaxed);
+    st.frees.fetch_add(1, Ordering::Relaxed);
+    if narf_lib::assert::current_domain() != domain {
+        st.cross_domain_frees.fetch_add(1, Ordering::Relaxed);
+    }
+    uncharge_usage(domain, class_size(c));
+    let wm = st.watermark_bytes.load(Ordering::Relaxed);
+    if wm != 0 && st.footprint() > wm {
+        st.wants_reclaim.store(true, Ordering::Relaxed);
+    }
+}
+
+// ── Large domain allocations ────────────────────────────────────────
+
+const LARGE_REGISTRY: usize = 256;
+
+#[derive(Copy, Clone)]
+struct LargeEntry {
+    base: usize,
+    domain: u8,
+    pages: usize,
+}
+
+static LARGE_ENTRIES: IrqSafeSpinLock<[LargeEntry; LARGE_REGISTRY]> = IrqSafeSpinLock::new(
+    [LargeEntry {
+        base: 0,
+        domain: 0,
+        pages: 0,
+    }; LARGE_REGISTRY],
+);
+
+fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabError> {
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    if n_pages == 0 {
+        return Err(SlabError::LayoutUnsupported);
+    }
+    let order = pages_to_order(n_pages)?;
+    let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+    // Usage and footprint are the same pages here; charge both against the
+    // limit (usage first, footprint checked before reserving).
+    if !charge_usage(domain, bytes) {
+        return Err(SlabError::NoMemory);
+    }
+    let st = state(domain);
+    let limit = st.limit_bytes.load(Ordering::Relaxed);
+    if limit != 0 && st.footprint().saturating_add(bytes) > limit {
+        let _ = reclaim_domain(domain, usize::MAX);
+        if st.footprint().saturating_add(bytes) > limit {
+            uncharge_usage(domain, bytes);
+            st.quota_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err(SlabError::NoMemory);
+        }
+    }
+    if !charge_global(bytes) {
+        let _ = reclaim_all_domains(usize::MAX);
+        if !charge_global(bytes) {
+            uncharge_usage(domain, bytes);
+            st.quota_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err(SlabError::NoMemory);
+        }
+    }
+    st.large_footprint_bytes.fetch_add(bytes, Ordering::Relaxed);
+    // Contiguous buddy pages only: the vmalloc scatter fallback would mix
+    // this domain's pages into a shared VA window with no owner record.
+    let frame = match alloc_pages_on(current_cpu_node(), order) {
+        Ok(f) => f,
+        Err(e) => {
+            st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            uncharge_global(bytes);
+            uncharge_usage(domain, bytes);
+            return Err(SlabError::from(e));
+        }
+    };
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    {
+        let mut entries = LARGE_ENTRIES.lock();
+        match entries.iter_mut().find(|e| e.base == 0) {
+            Some(slot) => {
+                *slot = LargeEntry {
+                    base: base as usize,
+                    domain: domain.raw(),
+                    pages: 1usize << order,
+                };
+            }
+            None => {
+                drop(entries);
+                free_pages(frame, order);
+                st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                uncharge_global(bytes);
+                uncharge_usage(domain, bytes);
+                return Err(SlabError::NoMemory);
+            }
+        }
+    }
+    super::note_large_alloc(order);
+    st.large_live.fetch_add(1, Ordering::Relaxed);
+    st.live_objects.fetch_add(1, Ordering::Relaxed);
+    st.allocs.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: page-aligned frame start through the kernel mapping.
+    Ok(unsafe { NonNull::new_unchecked(base) })
+}
+
+/// Free `ptr` if it is a registered large domain allocation. Returns false
+/// when it is not one (the shared large path then owns it).
+///
+/// # Safety
+/// Same contract as `slab::dealloc` for large layouts.
+pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
+    let entry = {
+        let mut entries = LARGE_ENTRIES.lock();
+        match entries.iter_mut().find(|e| e.base == ptr.as_ptr() as usize) {
+            Some(slot) => {
+                let e = *slot;
+                slot.base = 0;
+                slot.pages = 0;
+                e
+            }
+            None => return false,
+        }
+    };
+    let domain = DomainId::new(entry.domain);
+    let order = entry.pages.trailing_zeros() as u8;
+    let bytes = entry.pages * PAGE_SIZE_USIZE;
+    let phys = crate::PhysAddr::from_kernel_ptr(ptr.as_ptr());
+    free_pages(PhysFrame::new(phys), order);
+    super::note_large_free(order);
+    let st = state(domain);
+    st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    uncharge_global(bytes);
+    st.large_live.fetch_sub(1, Ordering::Relaxed);
+    st.live_objects.fetch_sub(1, Ordering::Relaxed);
+    st.frees.fetch_add(1, Ordering::Relaxed);
+    if narf_lib::assert::current_domain() != domain {
+        st.cross_domain_frees.fetch_add(1, Ordering::Relaxed);
+    }
+    uncharge_usage(domain, bytes);
+    true
+}
+
+// ── Reclaim ─────────────────────────────────────────────────────────
+
+/// Return up to `target_pages` fully-empty slab pages of `domain` to the
+/// buddy, largest class first. Safe to run concurrently for different
+/// domains (disjoint locks); concurrent runs for the same domain serialize
+/// on its class locks. Sleepable, lock-free context only — it calls the
+/// buddy.
+pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let mut freed = 0usize;
+    for c in (0..N_CLASSES).rev() {
+        if freed >= target_pages {
+            break;
+        }
+        let class = &DOMAIN_CLASSES[d][c];
+        let n_blocks = PAGE_SIZE_USIZE / class_size(c);
+        loop {
+            if freed >= target_pages {
+                break;
+            }
+            let mut frames = [0usize; 64];
+            let want = (target_pages - freed).min(frames.len());
+            let detached = {
+                let mut g = class.head.lock();
+                // SAFETY: class lock held; detached frames are consumed
+                // exactly once below, after unlocking.
+                let (n, _examined) = unsafe {
+                    g.frames
+                        .detach(d, c, &mut frames[..want], super::SLAB_RECLAIM_SCAN_BLOCKS)
+                };
+                if n > 0 {
+                    class
+                        .central_free
+                        .fetch_sub(n * n_blocks, Ordering::Relaxed);
+                    class.grown.fetch_sub(n * n_blocks, Ordering::Relaxed);
+                }
+                n
+            };
+            if detached == 0 {
+                break;
+            }
+            // SAFETY: exactly the detached prefix, once, no class lock held.
+            unsafe { super::free_detached_slab_frames(&frames[..detached]) };
+            freed += detached;
+        }
+    }
+    if freed > 0 {
+        let st = state(domain);
+        st.slab_footprint_bytes
+            .fetch_sub(freed * PAGE_SIZE_USIZE, Ordering::Relaxed);
+        uncharge_global(freed * PAGE_SIZE_USIZE);
+        st.reclaim_pages.fetch_add(freed as u64, Ordering::Relaxed);
+    }
+    let st = state(domain);
+    let wm = st.watermark_bytes.load(Ordering::Relaxed);
+    let limit = st.limit_bytes.load(Ordering::Relaxed);
+    let still_over = (wm != 0 && st.usage_bytes.load(Ordering::Relaxed) >= wm)
+        || (limit != 0 && st.footprint() > limit);
+    if !still_over {
+        st.wants_reclaim.store(false, Ordering::Relaxed);
+    }
+    freed
+}
+
+/// Empty (fully central-free) slab pages across all domains: the domain
+/// shrinker's reclaimable count.
+pub fn reclaimable_pages() -> usize {
+    let mut n = 0usize;
+    for classes in &DOMAIN_CLASSES {
+        for class in classes {
+            let g = class.head.lock();
+            n += g.frames.counts().1;
+        }
+    }
+    n
+}
+
+/// Reclaim up to `target_pages` empty domain pages, spreading across
+/// domains so one domain's hoard cannot starve the others' share.
+pub fn reclaim_all_domains(target_pages: usize) -> usize {
+    let mut freed = 0usize;
+    while freed < target_pages {
+        let pass_start = freed;
+        for d in 0..N_DOMAINS {
+            if freed >= target_pages {
+                break;
+            }
+            freed += reclaim_domain(DomainId::new(d as u8), target_pages - freed);
+        }
+        if freed == pass_start {
+            break;
+        }
+    }
+    freed
+}
+
+/// A subsystem reclaim hook for one domain: free up to `target_pages` of
+/// that domain's empty pages, return pages freed. The default is
+/// [`reclaim_domain`].
+pub type DomainReclaimHook = fn(DomainId, usize) -> usize;
+
+static RECLAIM_HOOK: IrqSafeSpinLock<Option<DomainReclaimHook>> = IrqSafeSpinLock::new(None);
+
+/// Install (or clear, with `None`) the per-domain reclaim hook the
+/// background drain runs for claimed domains.
+pub fn install_reclaim_hook(hook: Option<DomainReclaimHook>) {
+    *RECLAIM_HOOK.lock() = hook;
+}
+
+fn reclaim_hook() -> DomainReclaimHook {
+    RECLAIM_HOOK.lock().unwrap_or(reclaim_domain)
+}
+
+/// Rotating cursor so parallel claimants spread across domains instead of
+/// convoying on domain 0.
+static CLAIM_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Claim one over-watermark / over-limit domain for reclaim. Distinct
+/// callers get distinct domains (per-domain claim flag), so N CPUs reclaim
+/// N domains in parallel. Pair with [`finish_reclaim_claim`].
+pub fn claim_reclaim_work() -> Option<DomainId> {
+    let start = CLAIM_CURSOR.fetch_add(1, Ordering::Relaxed) % N_DOMAINS;
+    for i in 0..N_DOMAINS {
+        let d = (start + i) % N_DOMAINS;
+        let st = &DOMAINS[d];
+        if !st.wants_reclaim.load(Ordering::Relaxed) {
+            continue;
+        }
+        if st
+            .reclaim_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(DomainId::new(d as u8));
+        }
+    }
+    None
+}
+
+/// Release a claim from [`claim_reclaim_work`].
+pub fn finish_reclaim_claim(domain: DomainId) {
+    state(domain)
+        .reclaim_claimed
+        .store(false, Ordering::Release);
+}
+
+/// Background drain: claim over-watermark domains one at a time and run
+/// the reclaim hook for each. Several CPUs may run this concurrently;
+/// claims keep them on disjoint domains. Returns pages freed by this
+/// caller. Called from the slab maintenance tick.
+pub fn drain_over_watermark() -> usize {
+    let mut freed = 0usize;
+    while let Some(domain) = claim_reclaim_work() {
+        freed += (reclaim_hook())(domain, usize::MAX);
+        finish_reclaim_claim(domain);
+        // A domain still over its watermark after reclaiming every empty
+        // page has live usage above the soft threshold; nothing more the
+        // drain can do until frees arrive, and re-claiming it in this loop
+        // would spin. Clear the flag — the next charge crossing (or limit
+        // write) re-arms it.
+        state(domain).wants_reclaim.store(false, Ordering::Relaxed);
+    }
+    freed
+}
+
+// ── Accounting snapshot ─────────────────────────────────────────────
+
+/// Per-domain footprint/policy snapshot behind sysfs.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DomainSlabStats {
+    pub domain: u8,
+    pub limit_bytes: usize,
+    pub watermark_bytes: usize,
+    pub usage_bytes: usize,
+    pub footprint_bytes: usize,
+    pub slab_footprint_bytes: usize,
+    pub large_footprint_bytes: usize,
+    pub peak_usage_bytes: usize,
+    pub live_objects: usize,
+    pub large_live: usize,
+    /// Slab pages currently held.
+    pub pages: usize,
+    /// Fully-empty slab pages, reclaimable as they stand.
+    pub empty_pages: usize,
+    pub allocs: u64,
+    pub frees: u64,
+    pub cross_domain_frees: u64,
+    pub quota_rejects: u64,
+    pub reclaim_pages: u64,
+}
+
+pub fn stats(domain: DomainId) -> DomainSlabStats {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let st = &DOMAINS[d];
+    let slab_fp = st.slab_footprint_bytes.load(Ordering::Relaxed);
+    let large_fp = st.large_footprint_bytes.load(Ordering::Relaxed);
+    let mut empty_pages = 0usize;
+    for class in &DOMAIN_CLASSES[d] {
+        let g = class.head.lock();
+        empty_pages += g.frames.counts().1;
+    }
+    DomainSlabStats {
+        domain: d as u8,
+        limit_bytes: st.limit_bytes.load(Ordering::Relaxed),
+        watermark_bytes: st.watermark_bytes.load(Ordering::Relaxed),
+        usage_bytes: st.usage_bytes.load(Ordering::Relaxed),
+        footprint_bytes: slab_fp.saturating_add(large_fp),
+        slab_footprint_bytes: slab_fp,
+        large_footprint_bytes: large_fp,
+        peak_usage_bytes: st.peak_usage_bytes.load(Ordering::Relaxed),
+        live_objects: st.live_objects.load(Ordering::Relaxed),
+        large_live: st.large_live.load(Ordering::Relaxed),
+        pages: slab_fp / PAGE_SIZE_USIZE,
+        empty_pages,
+        allocs: st.allocs.load(Ordering::Relaxed),
+        frees: st.frees.load(Ordering::Relaxed),
+        cross_domain_frees: st.cross_domain_frees.load(Ordering::Relaxed),
+        quota_rejects: st.quota_rejects.load(Ordering::Relaxed),
+        reclaim_pages: st.reclaim_pages.load(Ordering::Relaxed),
+    }
+}
+
+/// Total slab footprint across domains, in pages. `frames_held` adds this
+/// to the shared heap's count (large domain pages are already counted in
+/// the shared large counters).
+pub fn slab_pages_held() -> usize {
+    DOMAINS
+        .iter()
+        .map(|st| st.slab_footprint_bytes.load(Ordering::Relaxed) / PAGE_SIZE_USIZE)
+        .sum()
+}
+
+// ── Kernel smokes ───────────────────────────────────────────────────
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// Segregation + cross-domain free routing + footprint/reclaim accounting.
+fn smoke_domain_slab_segregation_and_cross_free() -> TestResult {
+    // Idempotent: in a normal boot the modules initcall already ran the
+    // transition; this keeps the smoke valid in a harness that runs
+    // before it.
+    mark_domains_ready();
+    if phase() != BootstrapPhase::Ready {
+        return TestResult::Fail("bootstrap phase did not reach ready");
+    }
+    // Lazy pages + tight defaults: an untouched domain holds no pages and
+    // starts at the small-machine limit/watermark.
+    let untouched = stats(DomainId::DRIVER_4);
+    if untouched.limit_bytes != DEFAULT_LIMIT_BYTES
+        || untouched.watermark_bytes != DEFAULT_WATERMARK_BYTES
+    {
+        return TestResult::Fail("tight default limit/watermark not in force");
+    }
+    let domain = DomainId::DRIVER_2;
+    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let before = stats(domain);
+    let ptr = match alloc_in_domain(layout, domain) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("domain alloc failed"),
+    };
+    match owner(ptr) {
+        Some((d, _)) if d == domain => {}
+        _ => return TestResult::Fail("owner() did not recover the allocating domain"),
+    }
+    let mid = stats(domain);
+    if mid.usage_bytes != before.usage_bytes + 64 || mid.live_objects != before.live_objects + 1 {
+        return TestResult::Fail("usage/live accounting did not charge the object");
+    }
+    if mid.footprint_bytes < PAGE_SIZE_USIZE {
+        return TestResult::Fail("footprint does not cover a slab page");
+    }
+    // Free from frame context: routing is by owner, not by current domain.
+    // SAFETY: matching layout/domain; freed exactly once.
+    unsafe { super::dealloc(ptr, layout) };
+    let after = stats(domain);
+    if after.usage_bytes != before.usage_bytes || after.live_objects != before.live_objects {
+        return TestResult::Fail("cross-domain free did not uncharge the owner");
+    }
+    if after.cross_domain_frees <= before.cross_domain_frees {
+        return TestResult::Fail("cross-domain free was not counted");
+    }
+    // Reclaim returns the now-empty page(s); footprint must fall.
+    let freed = reclaim_domain(domain, usize::MAX);
+    let drained = stats(domain);
+    if freed > 0 && drained.footprint_bytes >= after.footprint_bytes {
+        return TestResult::Fail("reclaim did not reduce footprint");
+    }
+    TestResult::Pass
+}
+
+/// Quota enforcement: a hard limit rejects, sysfs-style setters validate,
+/// and raising the limit admits allocations again.
+fn smoke_domain_slab_quota_and_watermark() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::DRIVER_3;
+    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let _ = reclaim_domain(domain, usize::MAX);
+    if set_watermark(domain, 8192).is_err() || set_limit(domain, 4096).is_ok() {
+        let _ = set_watermark(domain, 0);
+        return TestResult::Fail("limit below watermark was accepted");
+    }
+    if set_watermark(domain, 0).is_err() || set_limit(domain, 128).is_err() {
+        return TestResult::Fail("valid limit/watermark writes were refused");
+    }
+    let a = alloc_in_domain(layout, domain);
+    let b = alloc_in_domain(layout, domain);
+    let c = alloc_in_domain(layout, domain);
+    let (a, b) = match (a, b) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => {
+            let _ = set_limit(domain, 0);
+            return TestResult::Fail("allocations under the limit were refused");
+        }
+    };
+    if let Ok(c) = c {
+        let _ = set_limit(domain, 0);
+        // SAFETY: matching layouts; each freed once.
+        unsafe {
+            super::dealloc(a, layout);
+            super::dealloc(b, layout);
+            super::dealloc(c, layout);
+        }
+        return TestResult::Fail("allocation over the limit was admitted");
+    }
+    if stats(domain).quota_rejects == 0 {
+        let _ = set_limit(domain, 0);
+        return TestResult::Fail("quota reject was not counted");
+    }
+    // Raising the limit (root via sysfs) admits again; then clean up and
+    // restore the tight default.
+    if set_limit(domain, DEFAULT_LIMIT_BYTES).is_err() {
+        return TestResult::Fail("clearing the limit was refused");
+    }
+    // SAFETY: matching layouts; each freed once.
+    unsafe {
+        super::dealloc(a, layout);
+        super::dealloc(b, layout);
+    }
+    let _ = reclaim_domain(domain, usize::MAX);
+    TestResult::Pass
+}
+
+/// Large domain allocation: domain-owned pages, cross-domain free uncharges.
+fn smoke_domain_slab_large() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::DRIVER_2;
+    let layout = Layout::from_size_align(8192, 16).expect("layout");
+    let before = stats(domain);
+    let ptr = match alloc_in_domain(layout, domain) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("large domain alloc failed"),
+    };
+    let mid = stats(domain);
+    if mid.large_live != before.large_live + 1 || mid.usage_bytes < before.usage_bytes + 8192 {
+        return TestResult::Fail("large allocation was not charged to the domain");
+    }
+    // SAFETY: matching layout; freed exactly once, from frame context.
+    unsafe { super::dealloc(ptr, layout) };
+    let after = stats(domain);
+    if after.large_live != before.large_live || after.usage_bytes != before.usage_bytes {
+        return TestResult::Fail("large cross-domain free did not uncharge");
+    }
+    TestResult::Pass
+}
+
+/// Parallel reclaim claims hand distinct domains to distinct callers.
+fn smoke_domain_slab_parallel_reclaim_claims() -> TestResult {
+    mark_domains_ready();
+    // Arm two domains over a tiny watermark via a live charge.
+    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let mut ptrs = [None; 2];
+    for (i, domain) in [DomainId::DRIVER_2, DomainId::DRIVER_3].iter().enumerate() {
+        if set_watermark(*domain, 64).is_err() {
+            return TestResult::Fail("watermark write refused");
+        }
+        match alloc_in_domain(layout, *domain) {
+            Ok(p) => ptrs[i] = Some(p),
+            Err(_) => return TestResult::Fail("arming alloc failed"),
+        }
+    }
+    let first = claim_reclaim_work();
+    let second = claim_reclaim_work();
+    let distinct = match (first, second) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    if let Some(d) = first {
+        finish_reclaim_claim(d);
+    }
+    if let Some(d) = second {
+        finish_reclaim_claim(d);
+    }
+    for (i, domain) in [DomainId::DRIVER_2, DomainId::DRIVER_3].iter().enumerate() {
+        let _ = set_watermark(*domain, DEFAULT_WATERMARK_BYTES);
+        state(*domain).wants_reclaim.store(false, Ordering::Relaxed);
+        if let Some(p) = ptrs[i].take() {
+            // SAFETY: matching layout; freed exactly once.
+            unsafe { super::dealloc(p, layout) };
+        }
+        let _ = reclaim_domain(*domain, usize::MAX);
+    }
+    if distinct {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("parallel reclaim claims were not distinct domains")
+    }
+}
+
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_segregation_and_cross_free
+);
+kernel_test_in!("memory/slab/domain", smoke_domain_slab_quota_and_watermark);
+kernel_test_in!("memory/slab/domain", smoke_domain_slab_large);
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_parallel_reclaim_claims
+);
