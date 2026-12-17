@@ -166,6 +166,10 @@ fn espintcp_attached(s: &SocketFile) -> bool {
 
 /// `espintcp_init_sk`.
 fn espintcp_init(s: &SocketFile) -> Result<(), SockError> {
+    // `espintcp_init_sk`: sockmap is not compatible with espintcp.
+    if s.psock().is_some() {
+        return Err(SockError::from_stack(narf_lib::errno::EBUSY as i32));
+    }
     let tcb = s.wired_tcb()?;
     narf_net::xfrm::espintcp::attach(s.net_ns_id(), tcb).map_err(SockError::from_stack)
 }

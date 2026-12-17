@@ -524,15 +524,14 @@ impl SocketFile {
         }
     }
 
-    /// Sockmap seam: whether a BPF psock is attached to this socket. In
-    /// Linux v7.3 TLS and sockmap are mutually exclusive:
-    /// `do_tls_setsockopt_conf` and `tls_sw_recvmsg` refuse a socket with
-    /// a psock with `EINVAL`, and `sk_psock_init` refuses a socket with a
-    /// ULP (here `self.ktls.on`, set by `TCP_ULP "tls"`). NARF has no
-    /// sockmap yet; the sockmap work answers this and adds the
-    /// `sk_psock_init` check on its side.
+    /// Whether a BPF psock is attached to this socket (`sk_psock(sk)`): some
+    /// sockmap or sockhash holds it (`socket/sockmap.rs`). In Linux v7.3 TLS
+    /// and sockmap are mutually exclusive: `do_tls_setsockopt_conf` and
+    /// `tls_sw_recvmsg` refuse a socket with a psock with `EINVAL`, and
+    /// `sk_psock_init` refuses a socket with a ULP
+    /// (`SocketFile::psock_for_map`).
     fn ktls_psock_attached(&self) -> bool {
-        false
+        self.psock().is_some()
     }
 
     /// `tls_set_device_offload` / `tls_set_device_offload_rx` for a

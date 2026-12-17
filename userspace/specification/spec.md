@@ -4325,11 +4325,12 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
   `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
   no-pad, max payload) for TLS sockets.
-- Sockmap seam: TLS and sockmap are mutually exclusive (Linux v7.3).
-  `ktls_psock_attached()` (always `false` until sockmap exists) makes
-  `TLS_TX` / `TLS_RX` and TLS `recvmsg` `EINVAL` like Linux's psock checks
-  in `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; sockmap's
-  `sk_psock_init` must refuse a socket whose TLS ULP is set.
+- TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
+  sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
+  TLS `recvmsg` are `EINVAL`, like Linux's psock checks in
+  `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; `TCP_ULP "tls"` itself
+  still attaches. A socket with the TLS ULP cannot join a sockmap
+  (`EINVAL`, `sk_psock_init`).
 
 ### 3.9 ESP-in-TCP (`TCP_ULP "espintcp"`)
 
@@ -4340,7 +4341,8 @@ the kTLS hooks; `"espintcp"` is its one entry and `"tls"` can join it.
 - `setsockopt(IPPROTO_TCP, TCP_ULP, "espintcp")` on a kernel-TCP
   connection attaches `narf_net::xfrm::espintcp` (RFC 8229, net spec
   §3.6c). Any attached ULP, kTLS included, → `EEXIST` (and `"tls"` on an
-  ESP-in-TCP socket → `EEXIST`); not connected or listening →
+  ESP-in-TCP socket → `EEXIST`); a socket in a sockmap → `EBUSY`
+  (`espintcp_init_sk`); not connected or listening →
   `ENOTCONN` (Linux attaches before `connect` too); an in-process
   loopback connection → `EOPNOTSUPP`. `getsockopt(TCP_ULP)` reads back
   `espintcp`. Close detaches.
@@ -4364,7 +4366,8 @@ map flags), and serves their elements with `sock_map_*`'s errnos:
 `S32_MAX`, `EBADF`, `ENOTSOCK`, `EOPNOTSUPP` for a socket that is not an
 ESTABLISHED or LISTENing AF_INET / AF_INET6 TCP socket, `EINVAL` past
 `BPF_EXIST`, `E2BIG` past a sockmap's `max_entries` or a full sockhash,
-`EINVAL` for a socket with an upper-layer protocol, `EBUSY` for a program
+`EINVAL` for a socket with an upper-layer protocol — `"tls"` or
+`"espintcp"` — unless a map already holds it (`sk_psock_init`), `EBUSY` for a program
 conflict, `EEXIST` / `ENOENT` for the flags); lookup returns the 8-byte
 socket cookie (`ENOSPC` for a 4-byte value). `BPF_PROG_ATTACH`,
 `BPF_PROG_DETACH`, `BPF_PROG_QUERY` and `BPF_LINK_CREATE` with the

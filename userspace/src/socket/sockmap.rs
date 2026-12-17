@@ -26,6 +26,11 @@
 //! * **Admission** ([`SocketFile::psock_for_map`]): an AF_INET / AF_INET6
 //!   TCP socket that is ESTABLISHED or LISTENing, with no upper-layer
 //!   protocol, gets one psock however many maps hold it.
+//! * **ULPs**: TLS and sockmap exclude each other as in Linux v7.3. A socket
+//!   with `TCP_ULP "tls"` or `"espintcp"` cannot get a psock (`EINVAL`); a
+//!   socket with a psock cannot configure `TLS_TX` / `TLS_RX` or take a TLS
+//!   receive (`EINVAL`, `ktls.rs`) nor take `"espintcp"` (`EBUSY`,
+//!   `ulp.rs`).
 //! * **Send**: [`SocketFile::sockmap_dispatch`] runs each send through the
 //!   SK_MSG verdict (`tcp_bpf_sendmsg`). What the verdict passes goes out the
 //!   ordinary way; the syscall fast paths that write TCP directly are closed
@@ -187,13 +192,15 @@ impl SocketFile {
         (est, false)
     }
 
-    /// Whether an upper-layer protocol (`TCP_ULP`) is attached.
+    /// `inet_csk_has_ulp`: an upper-layer protocol (`TCP_ULP`) is attached,
+    /// `"tls"` (`ktls.rs`) or one of `ulp.rs`'s (`"espintcp"`).
     fn psock_has_ulp(&self) -> bool {
         let mut name = [0u8; 16];
-        matches!(
+        let tls = matches!(
             self.ktls_getsockopt(IPPROTO_TCP, TCP_ULP, &mut name),
             Some(SocketOpResult::OptValue { n }) if n != 0
-        )
+        );
+        tls || self.ulp_owns_stream()
     }
 
     /// The psock a sockmap or sockhash update puts in the map: this socket's,
@@ -207,7 +214,9 @@ impl SocketFile {
     ///
     /// `EOPNOTSUPP` for a socket that is not TCP, or a TCP socket neither
     /// ESTABLISHED nor LISTENing; `precheck`'s error; `EINVAL` for a socket
-    /// with an upper-layer protocol (`sk_psock_init`: `inet_csk_has_ulp`).
+    /// with an upper-layer protocol and no psock yet (`sk_psock_init`:
+    /// `inet_csk_has_ulp`), kTLS and `"espintcp"` alike. A socket that has a
+    /// psock keeps it: Linux only asks `sk_psock_init` for a new one.
     pub(crate) fn psock_for_map(
         self: &Arc<Self>,
         precheck: impl FnOnce() -> Result<(), i32>,
@@ -223,6 +232,9 @@ impl SocketFile {
             return Err(EOPNOTSUPP);
         }
         precheck()?;
+        if let Some(p) = self.psock().filter(|p| p.is_live()) {
+            return Ok(p);
+        }
         if self.psock_has_ulp() {
             return Err(EINVAL);
         }
