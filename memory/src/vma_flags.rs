@@ -236,6 +236,24 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Merge the base-page VMAs at every boundary in `[lo, hi]`, both ends
+    /// included, wherever their flags and the merge hook
+    /// ([`super::install_vma_merge_hook`]) allow it: Linux `vma_modify`
+    /// merging what a change over `[lo, hi)` that the layers above keep (a
+    /// range policy, `vma_modify_policy`) left equal. Costs the backing slots
+    /// of each VMA merged into the one before it; a VMA whose backing cannot
+    /// grow stays apart.
+    ///
+    /// # Safety
+    /// The caller holds [`Self::with_vma_transaction`], and no lock that the
+    /// merge hook takes.
+    pub unsafe fn merge_vmas_locked(&self, lo: u64, hi: u64) {
+        let id = self.identity();
+        self.regions
+            .lock()
+            .merge_range(lo, hi, &|boundary| vma_merge_allowed(id, boundary));
+    }
+
     /// The start of the VMA, base-page or hugetlb, that `at` lies in.
     pub fn vma_start(&self, at: u64) -> Option<u64> {
         let huge = self.huge_regions.lock();

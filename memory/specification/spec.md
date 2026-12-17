@@ -2173,6 +2173,11 @@ impl AddressSpace {
     /// (`split_vma` for `mbind_range`); a hugetlb VMA refuses off its huge
     /// page boundary (OutOfRange). Caller holds the VMA transaction.
     pub unsafe fn split_vma_locked(&self, at: u64) -> Result<(), AddressSpaceError>;
+    /// Merge the base-page VMAs at every boundary in `[lo, hi]` where their
+    /// flags and the merge hook allow it (`vma_modify` after a change the
+    /// layers above keep, `vma_modify_policy`). Caller holds the VMA
+    /// transaction and no lock the hook takes.
+    pub unsafe fn merge_vmas_locked(&self, lo: u64, hi: u64);
     /// The start of the VMA, base-page or hugetlb, that `at` lies in.
     pub fn vma_start(&self, at: u64) -> Option<u64>;
     /// A device mapping (`VM_PFNMAP`) covers its part of the range but has no

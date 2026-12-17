@@ -247,6 +247,14 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             }
             ranges.sort_by_key(|&(start, _, _)| start);
         }
+        // `vma_modify_policy` merges the VMAs the range leaves with their
+        // neighbours where the policies are now equal (`mpol_equal` in
+        // `is_mergeable_vma`, asked through the merge hook).
+        if let Some(space) = space.as_ref().filter(|_| addr < end) {
+            // SAFETY: the VMA transaction is held (`bind` runs under it), and
+            // MBIND_TABLE, which the hook takes, is not.
+            unsafe { space.merge_vmas_locked(addr, end) };
+        }
         Ok(refused)
     };
     let refused = match space.as_ref() {

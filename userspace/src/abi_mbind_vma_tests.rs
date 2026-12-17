@@ -345,3 +345,40 @@ fn smoke_abi_mbind_home_node_splits_vmas() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_home_node_splits_vmas);
+
+/// `vma_modify_policy` merges what `mbind_range` changes with the VMAs next
+/// to it once their policies are equal (`is_mergeable_vma` →
+/// `mpol_equal`): `MPOL_DEFAULT` over a bound middle VMA, and the same
+/// policy over the VMAs on either side, each make one VMA again.
+fn smoke_abi_mbind_merges_vmas() -> TestResult {
+    const MPOL_DEFAULT: u64 = 0;
+    with_space(|| {
+        let space = crate::handlers::current_address_space().ok_or("no test address space")?;
+        let base = anon(0, 3, false)?;
+        let vmas = || {
+            space
+                .regions_metadata_snapshot()
+                .iter()
+                .filter(|r| r.base.as_u64() < base + 3 * PAGE && base < r.base.as_u64() + r.len)
+                .count()
+        };
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0) || vmas() != 3 {
+            return Err("mbind of the middle page did not split the VMA");
+        }
+        if mbind(base + PAGE, 1, MPOL_DEFAULT, 0) != Some(0) || vmas() != 1 || bound(base + PAGE) {
+            return Err("MPOL_DEFAULT over the bound VMA did not merge it back");
+        }
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0)
+            || mbind(base, 1, MPOL_BIND, NODE0) != Some(0)
+            || vmas() != 2
+        {
+            return Err("binding a neighbour to the same policy did not merge it");
+        }
+        if mbind(base + 2 * PAGE, 1, MPOL_BIND, NODE0) != Some(0) || vmas() != 1 {
+            return Err("binding the last VMA to the same policy did not merge it");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(base, 3 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_merges_vmas);

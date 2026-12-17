@@ -47,11 +47,19 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
             },
             None => (end, false),
         };
-        match set_home_node(scope, start, walk_end, home_node) {
+        let errno = match set_home_node(scope, start, walk_end, home_node) {
             EOPNOTSUPP => EOPNOTSUPP,
             _ if refused => EINVAL,
             errno => errno,
+        };
+        // `mbind_range` → `vma_modify_policy` merges what the walk changed
+        // with its neighbours where the policies are now equal.
+        if let Some(space) = space.as_ref() {
+            // SAFETY: the VMA transaction is held (`walk` runs under it), and
+            // MBIND_TABLE, which the merge hook takes, is not.
+            unsafe { space.merge_vmas_locked(start, walk_end) };
         }
+        errno
     };
     let errno = match space.as_ref() {
         Some(space) => space.with_vma_transaction(walk),
