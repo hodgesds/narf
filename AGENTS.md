@@ -133,7 +133,8 @@ on the console. `block_on_spin` keeps the caller's masked state.
 **Constraints both `block_on` variants share:**
 - **Never call from inside an executor poll** — re-entrant deadlock; the
   executor's polling loop blocks waiting for a future that needs the
-  same loop to make progress. No runtime check; caller's responsibility.
+  same loop to make progress. Checked at run time (see the panic rule
+  below); `block_on` on a stackful kernel thread is the one exception.
 - **The awaited future must be IRQ-driven or self-waking.** A future
   that depends on another scheduler task to make progress will hang
   because `block_on` doesn't run the executor.
@@ -162,6 +163,17 @@ real HW. `block_on_spin` is fine because it doesn't disable IRQs.
 `block_on` and `block_on_spin` both **panic on call from inside an
 executor poll** (`CURRENT_TASK != 0`) — caught at the call site
 instead of becoming a silent re-entrant deadlock.
+
+**One exception: `block_on` on a stackful kernel thread sleeps.** On a
+thread started with `spawn_stackful` (no user context, not in an IRQ
+or trap, IRQs on, `preempt_count() == 0`, and the current stackful
+waker is this task's own), `block_on` parks the thread between polls
+(`yield_current_stackful`, as `wait_sync` does) instead of panicking —
+the NARF analogue of a kthread that may sleep. PCIe hot-plug slot
+threads (`bus/` §3.5, Linux `pciehp_ist`) rely on it so a hot-added
+device's probe may wait. A stackless task, workqueue work, or a
+stackless task polled by a nested round on that thread's stack still
+panics. Scheduler spec §3.1 / §4 hold the full rule.
 
 **Compile-time enforcement: `IrqSafeSpinLockGuard` is `!Send`.** Any
 `async fn` that holds an `IrqSafeSpinLock` guard across `.await`

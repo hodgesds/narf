@@ -3930,3 +3930,55 @@ kernel_test_in!(
     "filesystem/sysfs/dcache",
     smoke_sysfs_dcache_caches_and_changes_invalidate
 );
+
+/// The mounted `/sys` directory's dcache identity is a constant, the root
+/// kobject's: the dentry cache's writers ask for it under a bucket lock,
+/// where taking the sysfs root lock (or creating the root) would nest a
+/// sysfs lock inside the dcache's. A change to the root kobject unhashes
+/// what a walk from `/sys` cached, and no other root kobject shares the
+/// identity.
+fn smoke_sysfs_dcache_root_identity_is_constant() -> TestResult {
+    use crate::pathwalk::{resolve_file, Dentry, FastFile};
+    use crate::sysfs::{get_root, kobject_remove_attr, SysKobjDir};
+    use crate::DirOps;
+    const NAME: &str = "dcache-root-identity";
+    let mounted = SysFs::new().root();
+    let identity = mounted.dcache_identity();
+    if SysFs::new().root().dcache_identity() != identity
+        || (SysKobjDir { kobj: get_root() }).dcache_identity() != identity
+    {
+        return TestResult::Fail("/sys must have the root kobject's dcache identity");
+    }
+    let other = SysKobjDir {
+        kobj: Kobject::new_root("dcache-other-root"),
+    };
+    if other.dcache_identity() == identity {
+        return TestResult::Fail("another root kobject shares the /sys dcache identity");
+    }
+    let root = Dentry::root(mounted);
+    if crate::resolve_dentry(root.clone(), NAME).is_ok()
+        || !matches!(resolve_file(root.clone(), NAME), FastFile::Negative)
+    {
+        return TestResult::Fail("a missing /sys name must leave a negative dentry");
+    }
+    kobject_add_attr(&get_root(), NAME, || "root\n".into());
+    let unhashed = !matches!(resolve_file(root.clone(), NAME), FastFile::Negative);
+    let found = crate::resolve_dentry(root.clone(), NAME).ok();
+    let value = found.as_ref().and_then(read_text);
+    kobject_remove_attr(&get_root(), NAME);
+    let gone = crate::resolve_dentry(root, NAME).is_err();
+    if !unhashed {
+        return TestResult::Fail("a root kobject change left the /sys negative dentry");
+    }
+    if value.as_deref() != Some("root\n") {
+        return TestResult::Fail("an attribute added to the root kobject did not resolve");
+    }
+    if !gone {
+        return TestResult::Fail("an attribute removed from the root kobject still resolves");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/dcache",
+    smoke_sysfs_dcache_root_identity_is_constant
+);

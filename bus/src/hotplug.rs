@@ -14,19 +14,24 @@
 //!
 //! Cap-gating: `register_listener` requires a live
 //! `Cap<BusRegistryCap, Grant>`. Dispatch is not cap-gated — the
-//! intent is that only the bus driver (TCB) calls it, and Stage-4's
-//! PCIe-bridge IRQ handler will be the sole caller on real hardware.
+//! intent is that only the bus driver (TCB) calls it. On real hardware
+//! the caller is a slot's thread ([`start_slot`]), which the PCIe port
+//! interrupt wakes ([`slot_isr`]): an attach probes drivers and a detach
+//! removes them, and either may sleep. Linux runs this in `pciehp_ist`,
+//! the interrupt's thread, never in the hard-IRQ handler.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::{Context, Poll, Waker};
 use narf_memory::PhysAddr;
 
 use narf_capabilities::{Cap, CapError, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
-use crate::device::DeviceId;
+use crate::device::{BusDevice, DeviceId};
 use crate::registry::BusRegistryCap;
 
 /// A hot-plug event. `Attach` carries full device identification so
@@ -153,6 +158,11 @@ struct DefaultDispatcher;
 
 impl HotplugListener for DefaultDispatcher {
     fn on_event(&self, ev: HotplugEvent) {
+        // `pciehp_configure_device` / `pciehp_unconfigure_device` take
+        // `pci_lock_rescan_remove`: a slot's bind or unbind is serialised
+        // with every other slot's and with the sysfs `rescan` and `remove`
+        // stores.
+        let _rescan_remove = crate::pci_remove::lock_rescan_remove_blocking();
         match ev {
             HotplugEvent::Attach { .. } => {
                 // Try to bind the new device. probe_all_pci is
@@ -480,60 +490,236 @@ pub unsafe fn enable_slot_irqs(cfg_phys: u64, pcie_off: u8, bits: u16) {
     }
 }
 
-/// Hot-plug ISR — runs in IRQ context. Walks every PCIe
-/// device, reads SlotStatus on every hot-plug-capable bridge,
-/// dispatches the corresponding `HotplugEvent` via the
-/// existing dispatcher.
-///
-/// Detach vs attach: PRESENCE_DETECT_CHANGED indicates a state
-/// transition; SlotStatus.PresenceDetectState (bit 6) tells us
-/// the new state. The dispatched event uses the bridge's own
-/// BusAddr as the slot identifier — consumers (the bus rescan
-/// path) re-probe to learn the new device's actual function.
-///
-/// Stateless re-walk on every fire — acceptable because hot-
-/// plug is rare. Caller wires this into a vector when MSI for
-/// the bridge is set up.
-pub fn hotplug_isr() {
-    use core::sync::atomic::Ordering;
-    for d in crate::devices().iter() {
-        let cfg_phys = match d.kind {
-            crate::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
-            _ => continue,
-        };
-        // SAFETY: cfg_phys from ECAM enumeration; cap walker
-        // bounded.
-        // SAFETY: Valid memory or trusted environment
-        let pcie_off = match unsafe { find_pcie_cap_offset(cfg_phys) } {
-            Some(o) => o,
-            None => continue,
-        };
-        // SAFETY: cap offset just validated.
-        let scap = unsafe { read_slot_capabilities(cfg_phys, pcie_off) };
-        if scap & slot_cap::HOT_PLUG_CAPABLE == 0 {
-            continue;
+// ── Slot interrupt and slot thread (Linux `pciehp_isr` / `pciehp_ist`) ──
+//
+// Linux requests each hot-plug port's interrupt with
+// `request_threaded_irq(irq, pciehp_isr, pciehp_ist)`: the hard-IRQ half
+// reads and clears Slot Status, ORs the event bits into
+// `ctrl->pending_events` and returns `IRQ_WAKE_THREAD`; the port's IRQ
+// thread (`irq_thread`, one kthread per handler) takes the bits with
+// `atomic_xchg` and handles them. Handling an event binds or unbinds
+// drivers, which sleeps, and one slot's events are handled one at a time.
+// NARF gives each slot a stackful kernel task for that thread: a driver
+// probe or remove it runs may wait (`narf_scheduler::block_on` parks the
+// task while the executor keeps running), and no shared worker is held
+// while it does. Slots serialise with each other only through
+// `pci_lock_rescan_remove`, as in Linux.
+
+/// Slot Status bit 8, Data Link Layer State Changed
+/// (`PCI_EXP_SLTSTA_DLLSC`).
+const SLOT_STATUS_DLL_STATE_CHANGED: u16 = 1 << 8;
+
+/// The Slot Status event bits `pciehp_isr` keeps. The others are state
+/// (presence detect, MRL sensor, electromechanical interlock).
+const SLOT_EVENT_BITS: u16 = slot_bits::ATTENTION_BUTTON_PRESSED
+    | slot_bits::POWER_FAULT_DETECTED
+    | slot_bits::PRESENCE_DETECT_CHANGED
+    | slot_bits::COMMAND_COMPLETED
+    | SLOT_STATUS_DLL_STATE_CHANGED;
+
+/// One hot-plug slot: Linux's `struct controller` (`pciehp.h`) reduced to
+/// the hand-off between the port interrupt and the slot's thread.
+pub struct HotplugSlot {
+    /// The root or downstream port the Slot registers belong to.
+    port: BusDevice,
+    cfg_phys: u64,
+    pcie_off: u8,
+    /// `ctrl->pending_events`: event bits the interrupt took from Slot
+    /// Status that the thread has not handled yet.
+    pending: AtomicU32,
+    /// The thread's waker while it waits for events. The interrupt wakes
+    /// it by reference: dropping a waker there could free its task's wake
+    /// state in interrupt context.
+    waiter: IrqSafeSpinLock<Option<Waker>>,
+}
+
+impl HotplugSlot {
+    /// The slot of `port`, whose PCI Express capability is at `pcie_off`
+    /// in the config space at `cfg_phys`. Nothing runs until
+    /// [`start_slot`].
+    pub fn new(port: BusDevice, cfg_phys: u64, pcie_off: u8) -> Self {
+        Self {
+            port,
+            cfg_phys,
+            pcie_off,
+            pending: AtomicU32::new(0),
+            waiter: IrqSafeSpinLock::new(None),
         }
-        // SAFETY: same.
-        let sts = unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) };
-        if sts & slot_bits::PRESENCE_DETECT_CHANGED != 0 {
-            HOTPLUG_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: same.
-            // Through the mapped ECAM window; the raw address faults.
-            let pd_state = unsafe { slot_presence_detected(cfg_phys, pcie_off) };
-            if pd_state {
-                dispatch_event(HotplugEvent::Attach {
-                    addr: d.addr,
-                    device_id: d.id,
-                });
+    }
+
+    /// The port this slot belongs to.
+    pub fn port(&self) -> BusDevice {
+        self.port
+    }
+
+    /// Event bits latched and not yet taken by the thread.
+    pub fn pending_events(&self) -> u16 {
+        self.pending.load(Ordering::Acquire) as u16
+    }
+
+    /// The thread's wait: `irq_thread` sleeping until the interrupt wakes
+    /// it, then `pciehp_ist`'s `atomic_xchg(&ctrl->pending_events, 0)`.
+    fn poll_events(&self, cx: &mut Context<'_>) -> Poll<u16> {
+        let taken = self.pending.swap(0, Ordering::AcqRel);
+        if taken != 0 {
+            narf_scheduler::set_idle_worker(cx.waker(), false);
+            return Poll::Ready(taken as u16);
+        }
+        let stale = {
+            let mut waiter = self.waiter.lock();
+            if waiter.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                None
             } else {
-                dispatch_event(HotplugEvent::Detach { addr: d.addr });
+                waiter.replace(cx.waker().clone())
             }
+        };
+        // Outside the lock: the waker this replaced may be the last
+        // reference to an old wake state.
+        drop(stale);
+        // Events latched after the swap above may have found no waker.
+        // Both sides read-modify-write `pending`, so either this swap sees
+        // them or their latch sees the waker stored above.
+        let taken = self.pending.swap(0, Ordering::AcqRel);
+        if taken != 0 {
+            narf_scheduler::set_idle_worker(cx.waker(), false);
+            Poll::Ready(taken as u16)
+        } else {
+            // Waiting for an interrupt is not work: a CPU whose only parked
+            // tasks are idle threads like this one counts as empty, as with
+            // idle workqueue workers.
+            narf_scheduler::set_idle_worker(cx.waker(), true);
+            Poll::Pending
         }
     }
 }
 
-/// Hot-plug event count — bumped by `hotplug_isr` each time
-/// it observes a presence-detect change. Diagnostic.
+impl fmt::Debug for HotplugSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotplugSlot")
+            .field("port", &self.port.addr)
+            .field("pcie_off", &self.pcie_off)
+            .field("pending", &self.pending_events())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every slot started, for the life of its port. NARF never removes a
+/// port, so a slot and its thread are never torn down.
+static SLOTS: IrqSafeSpinLock<Vec<&'static HotplugSlot>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The slots started so far.
+pub fn slots() -> Vec<&'static HotplugSlot> {
+    SLOTS.lock().clone()
+}
+
+/// Start `slot`'s thread and keep the slot (`request_threaded_irq`, which
+/// creates the handler's IRQ thread). Events [`slot_isr`] latched before
+/// the thread first runs are handled then.
+pub fn start_slot(slot: &'static HotplugSlot) {
+    SLOTS.lock().push(slot);
+    spawn_slot_thread(slot);
+}
+
+/// Spawn the thread that handles `slot`'s events, without recording the
+/// slot.
+pub(crate) fn spawn_slot_thread(slot: &'static HotplugSlot) -> narf_scheduler::TaskId {
+    narf_scheduler::spawn_stackful(slot_thread(slot))
+}
+
+/// `pciehp_ist` for one slot, as its IRQ thread runs it: sleep until the
+/// interrupt latches events, take them all, handle them, and sleep
+/// again.
+async fn slot_thread(slot: &'static HotplugSlot) {
+    loop {
+        let events = core::future::poll_fn(|cx| slot.poll_events(cx)).await;
+        handle_slot_events(slot, events);
+    }
+}
+
+/// Hot-plug interrupt for `slot`, the hard-IRQ half (`pciehp_isr`): read
+/// and clear Slot Status until presence-detect stays clear, latch the
+/// event bits for the slot's thread and wake it (`IRQ_WAKE_THREAD`).
+/// Returns whether there were events (`IRQ_NONE` when not). It neither
+/// allocates nor blocks; the probe or remove an event leads to runs on
+/// the thread.
+pub fn slot_isr(slot: &HotplugSlot) -> bool {
+    let status = drain_slot_events(|| {
+        // SAFETY: the port's config space and its PCI Express capability
+        // offset were validated when the port was wired (`pcie_port`).
+        unsafe { read_and_clear_slot_status(slot.cfg_phys, slot.pcie_off) }
+    });
+    latch_slot_events(slot, status)
+}
+
+/// `pciehp_isr`'s tail: keep the event bits of `status`, OR them into the
+/// slot's pending events (`atomic_or(events, &ctrl->pending_events)`)
+/// and wake the thread. Returns whether there were any.
+pub(crate) fn latch_slot_events(slot: &HotplugSlot, status: u16) -> bool {
+    let events = status & SLOT_EVENT_BITS;
+    if events == 0 {
+        return false;
+    }
+    slot.pending.fetch_or(u32::from(events), Ordering::AcqRel);
+    if let Some(waker) = slot.waiter.lock().as_ref() {
+        waker.wake_by_ref();
+    }
+    true
+}
+
+/// Read and clear a slot's events with `read_and_clear` until
+/// presence-detect reads clear, and return every bit read. In MSI mode a
+/// port sends a new message only once every enabled event bit is clear
+/// (PCIe r6.0 §6.7.3.4), and `pcie_port` enables presence-detect alone:
+/// a change between a read and its clear would leave the bit set and the
+/// slot silent from then on. `pciehp_isr` re-reads Slot Status for the
+/// same reason (`goto read_status`).
+///
+/// A read of all ones is a port that no longer answers (surprise-removed
+/// with the device above it), whose presence-detect bit would read set
+/// forever: it ends the drain and contributes nothing, as `pciehp_isr`
+/// returns `IRQ_NONE` on `PCI_POSSIBLE_ERROR(status)`.
+pub(crate) fn drain_slot_events(mut read_and_clear: impl FnMut() -> u16) -> u16 {
+    let mut events = 0;
+    loop {
+        let sts = read_and_clear();
+        if sts == u16::MAX {
+            return events;
+        }
+        events |= sts;
+        if sts & slot_bits::PRESENCE_DETECT_CHANGED == 0 {
+            return events;
+        }
+    }
+}
+
+/// `pciehp_ist`'s handling of the events `pcie_port` enables: on a
+/// presence-detect change, read Presence Detect State and dispatch an
+/// attach or a detach for the slot's port
+/// (`pciehp_handle_presence_or_link_change`). Runs on the slot's thread,
+/// so a listener — the default dispatcher's driver probe or remove — may
+/// sleep.
+fn handle_slot_events(slot: &HotplugSlot, events: u16) {
+    if events & slot_bits::PRESENCE_DETECT_CHANGED == 0 {
+        return;
+    }
+    HOTPLUG_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: as in `slot_isr`. Through the mapped ECAM window; the raw
+    // address faults.
+    let present = unsafe { slot_presence_detected(slot.cfg_phys, slot.pcie_off) };
+    if present {
+        dispatch_event(HotplugEvent::Attach {
+            addr: slot.port.addr,
+            device_id: slot.port.id,
+        });
+    } else {
+        dispatch_event(HotplugEvent::Detach {
+            addr: slot.port.addr,
+        });
+    }
+}
+
+/// Hot-plug event count — bumped by a slot's thread each time it
+/// handles a presence-detect change. Diagnostic.
 pub static HOTPLUG_EVENT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 

@@ -550,12 +550,42 @@ Hot-plug paths:
 As implemented today, hot-plug events flow as `HotplugEvent` via
 `hotplug::dispatch_event`; the default dispatcher re-runs
 `probe_all` on attach and routes detach to the bound driver's
-remove hook (§9.6). The bridge-ISR event source is
-`pcie_port` (Linux `pcieport`): a class-06:04 match that wires
-one MSI vector per root/downstream port to `pcie_aer::aer_isr`
-+ `hotplug::hotplug_isr`, enables AER root-error reporting on
-root ports and Slot Control `HPIE|PDC` on hot-plug-capable
-slots. PME/DPC port services and INTx fallback remain unwired.
+remove hook (§9.6), holding `pci_lock_rescan_remove` (the lock the
+sysfs `rescan` / `remove` stores take) for either, as
+`pciehp_configure_device` / `pciehp_unconfigure_device` do. The
+bridge-ISR event source is `pcie_port` (Linux `pcieport`): a
+class-06:04 match that wires one MSI vector per root/downstream port
+to `pcie_aer::aer_isr` + `hotplug::slot_isr`, enables AER
+root-error reporting on root ports and Slot Control `HPIE|PDC` on
+hot-plug-capable slots. Each hot-plug-capable port gets a
+`hotplug::HotplugSlot` (Linux `struct controller`), passed to the
+interrupt as its cookie, and a thread (`hotplug::start_slot`, a
+stackful kernel task: Linux `request_threaded_irq`'s IRQ thread).
+`slot_isr` is the hard-IRQ half, `pciehp_isr`: it reads and clears
+Slot Status (again until presence-detect reads clear, as
+`pciehp_isr` re-reads in MSI mode; a port reading all ones is
+ignored), ORs the event bits into the slot's pending events and
+wakes the thread. The thread is `pciehp_ist`: it takes every pending
+event at once, reads Presence Detect State on a presence change and
+calls `dispatch_event`. Listeners, and the driver probes and removes
+the default dispatcher starts, therefore run in process context on
+that slot's own kernel thread and may sleep: `narf_scheduler::block_on`
+parks the thread (scheduler §3.1). One slot's events are handled one
+at a time. The thread counts as an idle worker while it waits.
+
+```rust
+pub struct HotplugSlot;
+impl HotplugSlot {
+    pub fn new(port: BusDevice, cfg_phys: u64, pcie_off: u8) -> Self;
+    pub fn port(&self) -> BusDevice;
+    pub fn pending_events(&self) -> u16;
+}
+pub fn start_slot(slot: &'static HotplugSlot);
+pub fn slots() -> Vec<&'static HotplugSlot>;
+pub fn slot_isr(slot: &HotplugSlot) -> bool; // false: IRQ_NONE
+```
+
+PME/DPC port services and INTx fallback remain unwired.
 The VMD LTR final fixup (`device_link::vmd_ltr_quirk_write`,
 Linux `quirk_intel_vmd` LTR half) also runs from
 `pci_fixup_final` before a storage endpoint binds.

@@ -2264,6 +2264,296 @@ kernel_test_in!("bus/pci", smoke_pci_read_command_revoked_cap_rejected);
 
 // ── bus/hotplug ───────────────────────────────────────────────────
 
+/// A hot-plug slot whose Slot registers live in ordinary memory: Slot
+/// Status reads Presence Detect State as given and no event. Leaked, as a
+/// wired port's slot is: its thread keeps it.
+fn fake_hotplug_slot(bus: u8, present: bool) -> &'static crate::hotplug::HotplugSlot {
+    use crate::hotplug::{pcie_cap, HotplugSlot, SLOT_STATUS_PRESENCE_DETECT_STATE};
+    use alloc::boxed::Box;
+    const PCIE_OFF: u8 = 0x40;
+    let regs: &'static mut [u16; 0x80] = Box::leak(Box::new([0u16; 0x80]));
+    if present {
+        regs[(usize::from(PCIE_OFF) + usize::from(pcie_cap::SLOT_STATUS)) / 2] =
+            SLOT_STATUS_PRESENCE_DETECT_STATE;
+    }
+    let addr = crate::addr::PcieAddr::new(0, bus, 0, 0);
+    let port = crate::BusDevice {
+        addr: crate::addr::BusAddr::Pcie(addr),
+        id: crate::DeviceId {
+            vendor: 0x8086,
+            device: 0x464d,
+            class: 0x060400,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: crate::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    };
+    Box::leak(Box::new(HotplugSlot::new(port, regs.as_ptr() as u64, PCIE_OFF)))
+}
+
+/// Run executor rounds on this CPU until `done`, for at most `ms`. A slot
+/// thread spawned elsewhere runs on its own CPU meanwhile.
+fn hotplug_rounds_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = narf_time::monotonic_ns() + ms * 1_000_000;
+    while narf_time::monotonic_ns() < end {
+        let _ = narf_scheduler::poll_one_round();
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    done()
+}
+
+/// The PCIe-port hot-plug interrupt only latches the slot's events and
+/// wakes the slot's thread (`pciehp_isr` returning `IRQ_WAKE_THREAD`):
+/// the thread takes them and dispatches the event, in process context on
+/// its own task, never in the interrupt. State bits alone are no event.
+fn smoke_hotplug_slot_isr_wakes_slot_thread() -> TestResult {
+    use crate::hotplug::slot_bits::PRESENCE_DETECT_CHANGED;
+    use crate::hotplug::{
+        __clear_listeners, latch_slot_events, register_listener, spawn_slot_thread,
+        HotplugEvent, HotplugListener, HOTPLUG_EVENT_COUNT, SLOT_STATUS_PRESENCE_DETECT_STATE,
+    };
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    static DETACHES: AtomicU32 = AtomicU32::new(0);
+    static OTHER: AtomicU32 = AtomicU32::new(0);
+    static IN_IRQ: AtomicBool = AtomicBool::new(false);
+    static OUTSIDE_TASK: AtomicBool = AtomicBool::new(false);
+    struct Tally;
+    impl HotplugListener for Tally {
+        fn on_event(&self, ev: HotplugEvent) {
+            if narf_lib::context::in_irq() {
+                IN_IRQ.store(true, Ordering::Release);
+            }
+            if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
+                OUTSIDE_TASK.store(true, Ordering::Release);
+            }
+            match ev {
+                HotplugEvent::Detach { .. } => DETACHES.fetch_add(1, Ordering::AcqRel),
+                HotplugEvent::Attach { .. } => OTHER.fetch_add(1, Ordering::AcqRel),
+            };
+        }
+    }
+
+    __clear_listeners();
+    DETACHES.store(0, Ordering::Release);
+    OTHER.store(0, Ordering::Release);
+    IN_IRQ.store(false, Ordering::Release);
+    OUTSIDE_TASK.store(false, Ordering::Release);
+    if register_listener(&crate::bootstrap_registry_authority(), Arc::new(Tally)).is_err() {
+        return TestResult::Fail("register the tally listener");
+    }
+    let slot = fake_hotplug_slot(0x7c, false);
+    if latch_slot_events(slot, SLOT_STATUS_PRESENCE_DETECT_STATE) || slot.pending_events() != 0 {
+        __clear_listeners();
+        return TestResult::Fail("Presence Detect State alone was latched as an event");
+    }
+    spawn_slot_thread(slot);
+    // Let the thread start and go to sleep on its slot.
+    let _ = hotplug_rounds_until(20, || false);
+    let count = HOTPLUG_EVENT_COUNT.load(Ordering::Acquire);
+
+    narf_lib::context::enter_irq();
+    let latched = latch_slot_events(slot, PRESENCE_DETECT_CHANGED);
+    narf_lib::context::exit_irq();
+    let ran = hotplug_rounds_until(2_000, || DETACHES.load(Ordering::Acquire) != 0);
+    __clear_listeners();
+
+    if !latched {
+        return TestResult::Fail("a presence-detect change was not latched");
+    }
+    if !ran {
+        return TestResult::Fail("the slot thread did not handle the latched event");
+    }
+    if IN_IRQ.load(Ordering::Acquire) {
+        return TestResult::Fail("the event was dispatched in interrupt context");
+    }
+    if OUTSIDE_TASK.load(Ordering::Acquire) {
+        return TestResult::Fail("the event was not dispatched on the slot's thread");
+    }
+    if DETACHES.load(Ordering::Acquire) != 1 || OTHER.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("an empty slot's change must dispatch exactly one detach");
+    }
+    if slot.pending_events() != 0 {
+        return TestResult::Fail("the thread left latched events behind");
+    }
+    if HOTPLUG_EVENT_COUNT.load(Ordering::Acquire) == count {
+        return TestResult::Fail("the handled change was not counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/hotplug", smoke_hotplug_slot_isr_wakes_slot_thread);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+static SLOT_PROBE_RESULT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+static SLOT_PROBE_IN_TASK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// A probe that waits, as one that sleeps on its device does: one future
+/// that is not ready at first, so `block_on` has to put the thread to
+/// sleep and resume it, and one that is.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn slot_thread_sleeping_probe(
+    _device: crate::BusDevice,
+    _cap: narf_capabilities::Cap<crate::registry::BusDeviceCap, narf_capabilities::Write>,
+) -> Result<(), crate::driver_match::ProbeError> {
+    use core::sync::atomic::Ordering;
+    let later = narf_scheduler::block_on(async {
+        narf_scheduler::yield_now().await;
+        5u32
+    });
+    let ready = narf_scheduler::block_on(core::future::ready(2u32));
+    SLOT_PROBE_IN_TASK.store(
+        narf_scheduler::current_task_id() != narf_scheduler::TaskId::NONE,
+        Ordering::Release,
+    );
+    SLOT_PROBE_RESULT.store(later + ready, Ordering::Release);
+    Ok(())
+}
+
+/// A driver probe the hot-plug slot thread runs may `block_on`: on the
+/// slot's kernel thread the wait sleeps instead of panicking (Linux's
+/// `pciehp_ist` sleeps through `pci_bus_add_devices` and the probes). The
+/// attach reaches the probe through the default dispatcher, as on
+/// hardware.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_hotplug_slot_thread_probe_may_block_on() -> TestResult {
+    use crate::driver_match::{__reset_for_test, bound_count, MatchKind, PciMatch};
+    use crate::hotplug::slot_bits::PRESENCE_DETECT_CHANGED;
+    use crate::hotplug::{
+        __clear_listeners, install_default_dispatcher, latch_slot_events, spawn_slot_thread,
+    };
+    use core::sync::atomic::Ordering;
+
+    let _restore = RegistryRestore::capture();
+    __reset_for_test();
+    __clear_listeners();
+    SLOT_PROBE_RESULT.store(0, Ordering::Release);
+    SLOT_PROBE_IN_TASK.store(false, Ordering::Release);
+    crate::driver_match::register(PciMatch {
+        name: "hp-sleeping-probe",
+        kind: MatchKind::VendorDevice {
+            vendor: 0x1B36,
+            device: 0x0011,
+        },
+        probe: slot_thread_sleeping_probe,
+    });
+    let addr = crate::addr::PcieAddr::new(0, 0x7b, 0, 0);
+    crate::registry::install(alloc::vec![crate::BusDevice {
+        addr: crate::addr::BusAddr::Pcie(addr),
+        id: crate::DeviceId {
+            vendor: 0x1B36,
+            device: 0x0011,
+            class: 0x010802,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: crate::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    }]);
+    if install_default_dispatcher().is_err() {
+        return TestResult::Fail("install_default_dispatcher failed");
+    }
+    // The port above the new device: its slot reads a device present.
+    let slot = fake_hotplug_slot(0x7a, true);
+    spawn_slot_thread(slot);
+    let latched = latch_slot_events(slot, PRESENCE_DETECT_CHANGED);
+    let probed = hotplug_rounds_until(2_000, || {
+        SLOT_PROBE_RESULT.load(Ordering::Acquire) != 0 && bound_count() == 1
+    });
+    // The dispatch is over once it lets go of the rescan/remove lock. The
+    // thread may be on this CPU, so keep running rounds while it holds it.
+    let released =
+        hotplug_rounds_until(2_000, || crate::pci_remove::try_lock_rescan_remove().is_some());
+    __clear_listeners();
+    __reset_for_test();
+
+    if !latched {
+        return TestResult::Fail("a presence-detect change was not latched");
+    }
+    if !probed {
+        return TestResult::Fail("the slot thread did not bind the device");
+    }
+    if !released {
+        return TestResult::Fail("the slot thread kept the rescan/remove lock");
+    }
+    if SLOT_PROBE_RESULT.load(Ordering::Acquire) != 7 {
+        return TestResult::Fail("block_on in the probe returned the wrong values");
+    }
+    if !SLOT_PROBE_IN_TASK.load(Ordering::Acquire) {
+        return TestResult::Fail("the probe did not run on the slot's thread");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("bus/hotplug", smoke_hotplug_slot_thread_probe_may_block_on);
+
+/// The slot interrupt re-reads Slot Status until presence-detect reads
+/// clear, as `pciehp_isr` does in MSI mode: a change landing between a
+/// read and its clear is taken, not left set, which would keep the port
+/// from ever sending another message. A port that reads all ones ends the
+/// drain.
+fn smoke_hotplug_drain_rereads_until_presence_clear() -> TestResult {
+    use crate::hotplug::drain_slot_events;
+    use crate::hotplug::slot_bits::{
+        ATTENTION_BUTTON_PRESSED, COMMAND_COMPLETED, PRESENCE_DETECT_CHANGED,
+    };
+    // Slot Status bit 6, Presence Detect State: read-only, never an event.
+    const PRESENT: u16 = 1 << 6;
+    let script = [
+        PRESENCE_DETECT_CHANGED | PRESENT,
+        PRESENCE_DETECT_CHANGED,
+        COMMAND_COMPLETED,
+        ATTENTION_BUTTON_PRESSED,
+    ];
+    let mut reads = 0;
+    let events = drain_slot_events(|| {
+        let sts = script.get(reads).copied().unwrap_or(0);
+        reads += 1;
+        sts
+    });
+    if reads != 3 {
+        return TestResult::Fail("the drain must re-read until presence-detect reads clear");
+    }
+    if events != PRESENCE_DETECT_CHANGED | PRESENT | COMMAND_COMPLETED {
+        return TestResult::Fail("the drain must return every bit it read");
+    }
+    let mut reads = 0;
+    let events = drain_slot_events(|| {
+        reads += 1;
+        PRESENT
+    });
+    if reads != 1 || events != PRESENT {
+        return TestResult::Fail("a read without presence-detect must end the drain");
+    }
+    // A port that stopped answering reads all ones, presence-detect
+    // included: it must end the drain and count as no event.
+    let script = [PRESENCE_DETECT_CHANGED, u16::MAX, PRESENCE_DETECT_CHANGED];
+    let mut reads = 0;
+    let events = drain_slot_events(|| {
+        let sts = script.get(reads).copied().unwrap_or(0);
+        reads += 1;
+        sts
+    });
+    if reads != 2 || events != PRESENCE_DETECT_CHANGED {
+        return TestResult::Fail("an all-ones read must end the drain and add nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/hotplug",
+    smoke_hotplug_drain_rereads_until_presence_clear
+);
+
 fn smoke_hotplug_error_variants_distinct() -> TestResult {
     use crate::hotplug::HotplugError;
     // Only one variant today; verify its shape compiles + Eq works

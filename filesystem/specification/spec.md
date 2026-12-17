@@ -443,8 +443,10 @@ name resolves to the first registered until it is removed.
 
 sysfs directories are RCU-walkable and their dentries stay in the dentry
 cache. A kobject directory's `dcache_identity` is its kobject's, built from
-an id unique for the life of the system (a child's kernfs id; a fresh one
-for a root, since every root is inode 1), so the `SysKobjDir` wrappers
+an id no other directory shares (a child's kernfs id; for the global root
+the constant 1, which the kernfs counter never hands out, so the mounted
+`/sys` directory names itself without a lock; a fresh kernfs id for any
+other root, since every root is inode 1), so the `SysKobjDir` wrappers
 `lookup_dir` makes are one directory. Every change of a name
 (`Kobject::new_child`, `remove_child`, `add_symlink`, `remove_symlink`,
 `kobject_add_*attr*`, `kobject_remove_attr`) runs under a
@@ -453,7 +455,23 @@ for a root, since every root is inode 1), so the `SysKobjDir` wrappers
 directory known by its identity rather than a `DirOps`): it unhashes the
 name's dentries and voids any racing lookup's right to cache. That is
 NARF's form of `kernfs_dop_revalidate` checking `kernfs_dir_changed`, done
-eagerly at the change instead of at the next walk.
+eagerly at the change instead of at the next walk. The lock order is the
+dentry bucket writer lock, then nothing sysfs owns: the guard's counters
+never wait, a bucket's writer lock (an `IrqSafeSpinLock`) is taken only to
+unhash and publish, and the kobject's node lock is taken after the guard
+is in place. When no dentry of the name is cached the guard costs a hash
+and a few atomics, with no lock or allocation, so the boot registration
+burst stays cheap.
+
+Changes of names are process context, as Linux's `kernfs_rwsem` makes
+`kernfs_add_one` / `kernfs_remove`: never from an interrupt handler (a
+debug-build assertion of `narf_memory::context::is_sleepable`, NARF's
+`might_sleep`). An interrupt source that changes sysfs hands the change to a
+thread (a PCIe hot-plug slot's thread, the workqueue for `pci_bus`'s
+driver links).
+Masked interrupts alone are allowed: boot and callers under an
+`IrqSafeSpinLock` run with them masked, and every lock a change takes is
+a leaf that masks them too.
 
 `sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
 attribute whose callback returns `Result<String, FsError>`. A nonempty file
