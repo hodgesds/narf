@@ -13,6 +13,8 @@
 //! - [`ghash_ce`]: GHASH and POLYVAL on `PMULL`.
 //! - [`neonbs`]: bit-sliced AES on plain NEON (Käsper–Schwabe) for
 //!   cores without FEAT_AES (Cortex-A72 in the Raspberry Pi 4).
+//! - [`aes_neon`]: AES on plain NEON with the S-box in vector registers
+//!   (`TBL`/`TBX`), the serial modes and single blocks on those cores.
 //! - [`modes`]: CTS, XTS stealing, ESSIV, CMAC, XCBC, CBC-MAC, GCM, CCM
 //!   and HCTR2 over either cipher.
 //! - [`sha_ce`]: SHA-1, SHA-256, SHA-512 and Keccak-f\[1600\].
@@ -61,6 +63,7 @@ macro_rules! neon_asm {
 }
 
 pub(crate) mod aes_ce;
+pub(crate) mod aes_neon;
 pub(crate) mod chacha_neon;
 pub(crate) mod ghash_ce;
 pub(crate) mod modes;
@@ -167,14 +170,17 @@ pub(crate) fn register_all() -> Vec<String> {
 // falls through to its portable code.
 
 /// The AES engine of the library paths: the Crypto Extensions, else the
-/// bit-sliced NEON cipher.
+/// bit-sliced NEON cipher (parallel modes) or the register-lookup NEON
+/// cipher (serial modes).
 ///
-/// The Crypto Extensions schedule stays inline so the common path
-/// allocates nothing; only the much larger bit-sliced schedule is boxed.
+/// The Crypto Extensions and register-lookup schedules stay inline so
+/// those paths allocate nothing; only the much larger bit-sliced
+/// schedule is boxed.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Engine {
     Ce(aes_ce::AesCe),
     Bs(alloc::boxed::Box<neonbs::Bs>),
+    Neon(aes_neon::AesNeon),
 }
 
 impl Engine {
@@ -203,12 +209,20 @@ impl Engine {
         neonbs::Bs::new(key).map(|b| Engine::Bs(alloc::boxed::Box::new(b)))
     }
 
+    /// The register-lookup NEON engine (drivers).
+    #[cfg(feature = "kernel")]
+    pub(crate) fn neon(key: &[u8]) -> Option<Self> {
+        aes_neon::AesNeon::new(key).map(Engine::Neon)
+    }
+
     /// Expand `key` for the serial modes (CBC-MAC, CMAC, CCM): the Crypto
-    /// Extensions only, since the eight-wide bit-sliced cipher would run
-    /// one block per pass there and lose to the portable code.
+    /// Extensions, else the register-lookup NEON cipher (one block at a
+    /// time, where the eight-wide bit-sliced one would waste a pass).
     pub(crate) fn serial(key: &[u8]) -> Option<Self> {
         if cpu::lib_has(cpu::AES) {
             aes_ce::AesCe::new(key, false).map(Engine::Ce)
+        } else if cpu::lib_has(cpu::NEON) {
+            aes_neon::AesNeon::new(key).map(Engine::Neon)
         } else {
             None
         }
@@ -223,6 +237,7 @@ macro_rules! engine_dispatch {
                 let $c: &neonbs::Bs = b;
                 $e
             }
+            Engine::Neon($c) => $e,
         }
     };
 }
@@ -484,18 +499,30 @@ pub(crate) fn nh(key: &[u32], msg: &[u8]) -> Option<[u64; 4]> {
     nh_neon::nh(key, msg)
 }
 
-/// One AES-256 block on the Crypto Extensions (`crate::adiantum`).
+/// One AES-256 block on the Crypto Extensions, else on the
+/// register-lookup NEON cipher (`crate::adiantum`).
 pub(crate) fn aes256_block(key: &[u8; 32], b: &mut [u8; 16], encrypt: bool) -> bool {
-    if !cpu::lib_has(cpu::AES) {
+    if cpu::lib_has(cpu::AES) {
+        let Some(c) = aes_ce::AesCe::new(key, !encrypt) else {
+            return false;
+        };
+        if encrypt {
+            c.encrypt_block(b);
+        } else {
+            modes::BlockCipher::decrypt_blocks(&c, &mut b[..]);
+        }
+        return true;
+    }
+    if !cpu::lib_has(cpu::NEON) {
         return false;
     }
-    let Some(c) = aes_ce::AesCe::new(key, !encrypt) else {
+    let Some(c) = aes_neon::AesNeon::new(key) else {
         return false;
     };
     if encrypt {
         c.encrypt_block(b);
     } else {
-        modes::BlockCipher::decrypt_blocks(&c, &mut b[..]);
+        c.decrypt_blocks(&mut b[..]);
     }
     true
 }

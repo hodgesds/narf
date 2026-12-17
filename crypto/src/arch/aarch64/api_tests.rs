@@ -5,8 +5,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `crypto/arm64` API tests: each aarch64 driver registered, passed
-//! its known-answer vectors, is what the registry selects (or is the
-//! bit-sliced fallback below the Crypto Extensions), and agrees with
+//! its known-answer vectors, is what the registry selects (or is a
+//! NEON fallback below the Crypto Extensions), and agrees with
 //! the generic implementation on 2000 pseudorandom requests.
 //!
 //! A driver absent from `/proc/crypto` (the CPU lacks the feature, or
@@ -74,6 +74,12 @@ fuzz_tests! {
     arm64_fuzz_cbc_aes_neonbs => "cbc-aes-neonbs",
     arm64_fuzz_ctr_aes_neonbs => "ctr-aes-neonbs",
     arm64_fuzz_xts_aes_neonbs => "xts-aes-neonbs",
+    arm64_fuzz_cts_cbc_aes_neon => "cts-cbc-aes-neon",
+    arm64_fuzz_essiv_cbc_aes_sha256_neon => "essiv-cbc-aes-sha256-neon",
+    arm64_fuzz_xctr_aes_neon => "xctr-aes-neon",
+    arm64_fuzz_cmac_aes_neon => "cmac-aes-neon",
+    arm64_fuzz_xcbc_aes_neon => "xcbc-aes-neon",
+    arm64_fuzz_cbcmac_aes_neon => "cbcmac-aes-neon",
     arm64_fuzz_sha1_ce => "sha1-ce",
     arm64_fuzz_sha224_ce => "sha224-ce",
     arm64_fuzz_sha256_ce => "sha256-ce",

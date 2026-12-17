@@ -254,20 +254,19 @@ pub(crate) fn xts_area<C: BlockCipher>(
 }
 
 /// `essiv(cbc(aes),sha256)`: the IV is encrypted under AES-256 keyed by
-/// SHA-256 of the key (Linux `crypto/essiv.c`), then CBC.
-pub(crate) fn essiv_iv(key: &[u8], iv: &[u8; 16]) -> Option<Zeroizing<[u8; 16]>> {
+/// SHA-256 of the key (Linux `crypto/essiv.c`), then CBC. `make` builds
+/// the salt cipher on the driver's engine.
+pub(crate) fn essiv_iv<C: BlockCipher>(
+    key: &[u8],
+    iv: &[u8; 16],
+    make: impl FnOnce(&[u8]) -> Option<C>,
+) -> Option<Zeroizing<[u8; 16]>> {
     let mut salt = Zeroizing::new([0u8; 32]);
     let mut h = crate::sha256::Sha256::new();
     h.update(key);
     salt.copy_from_slice(&h.finalize());
     let mut out = Zeroizing::new(*iv);
-    if super::cpu::has(super::cpu::AES) {
-        let k = super::aes_ce::AesCe::new(&salt[..], false)?;
-        k.encrypt_blocks(&mut out[..]);
-    } else {
-        let k = super::neonbs::Bs::new(&salt[..])?;
-        k.encrypt_blocks(&mut out[..]);
-    }
+    make(&salt[..])?.encrypt_blocks(&mut out[..]);
     Some(out)
 }
 

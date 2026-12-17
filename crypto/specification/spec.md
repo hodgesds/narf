@@ -292,7 +292,7 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 
 | Feature                    | x86_64 path                                  | aarch64 path                                   |
 | -------------------------- | -------------------------------------------- | ---------------------------------------------- |
-| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; bit-sliced NEON without CE |
+| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; without CE, bit-sliced NEON (parallel modes) and `TBL` S-box NEON (serial modes, MACs, single blocks) |
 | SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
 | SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
 | ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |

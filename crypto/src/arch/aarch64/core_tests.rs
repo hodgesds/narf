@@ -882,7 +882,8 @@ pub(super) fn check_mode_kats<C: BlockCipher>(
     for (k, iv, p, c) in ESSIV_KAT {
         let key = unhex(k);
         let e = make(&key, true).ok_or("key")?;
-        let iv2 = modes::essiv_iv(&key, &a16(&unhex(iv))).ok_or("ESSIV salt key")?;
+        let iv2 =
+            modes::essiv_iv(&key, &a16(&unhex(iv)), |k| make(k, false)).ok_or("ESSIV salt key")?;
         let mut d = unhex(p);
         let mut ch = *iv2;
         e.cbc_encrypt(&mut ch, &mut d);
@@ -1151,6 +1152,131 @@ fn arm64_keccak_ce_matches_portable() -> TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_keccak_ce_matches_portable);
+
+// ── Register-lookup NEON AES ───────────────────────────────────────
+
+/// The NEON cipher (it needs no CPU feature beyond NEON, so it runs on
+/// every core): FIPS 197 Appendix C, every mode loop against the
+/// portable cipher, the modes over many lengths, the mode known
+/// answers, XTS and GCM.
+fn arm64_aes_neon_matches_reference() -> TestResult {
+    use super::aes_neon::AesNeon;
+    let pt = unhex("00112233445566778899aabbccddeeff");
+    let key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    for (klen, ct) in [
+        (16, "69c4e0d86a7b0430d8cdb78070b4c55a"),
+        (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
+        (32, "8ea2b7ca516745bfeafc49904b496089"),
+    ] {
+        let Some(c) = AesNeon::new(&key[..klen]) else {
+            return TestResult::Fail("AesNeon::new refused a valid key");
+        };
+        let mut b = a16(&pt);
+        c.encrypt_block(&mut b);
+        if b[..] != unhex(ct)[..] {
+            return TestResult::Fail("AES NEON encryption differs from FIPS 197");
+        }
+        c.decrypt_blocks(&mut b);
+        if b[..] != pt[..] {
+            return TestResult::Fail("AES NEON decryption differs from FIPS 197");
+        }
+    }
+    if AesNeon::new(&key[..20]).is_some() {
+        return TestResult::Fail("AesNeon::new took a 20-byte key");
+    }
+    let mut rng = Rng(0xae5e_0001);
+    for klen in [16, 24, 32] {
+        let key = rng.bytes(klen);
+        let (Some(c), Some(r)) = (AesNeon::new(&key), RefAes::new(&key)) else {
+            return TestResult::Fail("key setup");
+        };
+        if let Err(what) = check_engine(&c, &r, &mut rng, usize::MAX) {
+            return TestResult::Fail(what);
+        }
+        if let Err(what) = check_mode_lengths(&c, &r, &mut rng, cpu::has(cpu::PMULL)) {
+            return TestResult::Fail(what);
+        }
+    }
+    for klen in [32, 64] {
+        let key = rng.bytes(klen);
+        let h = klen / 2;
+        let (Some(k1), Some(k2)) = (AesNeon::new(&key[..h]), AesNeon::new(&key[h..])) else {
+            return TestResult::Fail("key setup");
+        };
+        if let Err(what) = check_xts(&k1, &k1, &k2, &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+    }
+    if let Err(what) = check_mode_kats(&|k, _| AesNeon::new(k), cpu::has(cpu::PMULL)) {
+        return TestResult::Fail(what);
+    }
+    for klen in [16, 32] {
+        let key = rng.bytes(klen);
+        let Some(c) = AesNeon::new(&key) else {
+            return TestResult::Fail("key setup");
+        };
+        if let Err(what) = check_gcm(&modes::Gcm::new(c), &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_aes_neon_matches_reference);
+
+/// The library's serial AES paths (CMAC, CCM, Adiantum's single block)
+/// with the Crypto Extensions hidden take the NEON cipher and agree with
+/// the same calls on the portable code.
+fn arm64_aes_neon_library_fallbacks() -> TestResult {
+    const NO_CE: u32 = cpu::AES | cpu::PMULL;
+    let mut rng = Rng(0xae5e_0002);
+    for &len in LENS {
+        let data = rng.bytes(len);
+        let k16: [u8; 16] = core::array::from_fn(|_| rng.next() as u8);
+        let k32: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
+        let n13: [u8; 13] = core::array::from_fn(|_| rng.next() as u8);
+        let aad = rng.bytes(len % 29);
+        let blk0 = a16(&rng.bytes(16));
+        let run = |mask: u32| {
+            cpu::with_masked(mask, || {
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                let (s1, s2) = crate::cmac_aes128::derive_subkeys(&k16);
+                out.push(
+                    crate::cmac_aes128::cmac_aes128_with_subkeys(&k16, &s1, &s2, &data).to_vec(),
+                );
+                let mut d = data.clone();
+                if let Ok(tag) = crate::aes_ccm::seal(&k16, &n13, &aad, &mut d) {
+                    let mut o = d.clone();
+                    let ok =
+                        crate::aes_ccm::open(&k16, &n13, &aad, &mut o, &tag).is_ok() && o == data;
+                    d.extend_from_slice(&tag);
+                    d.push(u8::from(ok));
+                }
+                out.push(d);
+                let mut blk = blk0;
+                if !super::aes256_block(&k32, &mut blk, true) {
+                    crate::adiantum::block_portable(&k32, &mut blk, true);
+                }
+                out.push(blk.to_vec());
+                let mut blk = blk0;
+                if !super::aes256_block(&k32, &mut blk, false) {
+                    crate::adiantum::block_portable(&k32, &mut blk, false);
+                }
+                out.push(blk.to_vec());
+                (super::Engine::serial(&k16).is_some(), out)
+            })
+        };
+        let (took_neon, neon) = run(NO_CE);
+        let (took_none, portable) = run(u32::MAX);
+        if !took_neon || took_none {
+            return TestResult::Fail("Engine::serial did not follow the mask");
+        }
+        if neon != portable {
+            return TestResult::Fail("a NEON AES library path differs from portable");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_aes_neon_library_fallbacks);
 
 // ── Bit-sliced AES ─────────────────────────────────────────────────
 
