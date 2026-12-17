@@ -46,7 +46,10 @@
 //! stays built in either way, and `[drivers.platform]` is the
 //! dual-build platform leaf crates under `drivers/platform/`
 //! (`acpi_input`, `samsung_hotkey`, `system76_kbd`,
-//! `thinkpad_hkey`, `thinkpad_led`).
+//! `thinkpad_hkey`, `thinkpad_led`), and `[drivers.video]` is
+//! the dual-build UVC leaf `uvcvideo`
+//! (`drivers/video/uvcvideo`; built-in binder in the USB
+//! facade, suppressed via its `uvc-module-only` feature).
 //! `[drivers.platform]` / `[drivers.serial]` also carry the
 //! bcm2835 leaf keys (tracker #3944, Lane 8): their facades are
 //! always linked, so `"y"` is the plain built-in registration and
@@ -279,6 +282,19 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 /// only, disclosed in that crate.
 pub const THUNDERBOLT_KEYS: &[&str] = &["nhi"];
 
+/// Per-driver keys of `[drivers.video]`: the dual-build UVC
+/// webcam leaf (`drivers/video/uvcvideo`, #4080 remainder). The
+/// built-in binder lives in the USB facade
+/// (`narf-drivers-usb::uvc`, attach cascade), whose existing
+/// `uvc-module-only` feature already leaves VideoControl
+/// (0e/01) interfaces — and the camera's microphone function —
+/// unclaimed built in, so `"m"`/`"n"` emit that facade feature
+/// directly (the usb shape, no frame forwarding feature). The
+/// `.ko` datapath is real: PROBE/COMMIT negotiation and
+/// streaming over the `narf_usb_*` exports, `/dev/video<N>`
+/// through `narf_video_*`, allocating only when probed.
+pub const VIDEO_KEYS: &[&str] = &["uvcvideo"];
+
 /// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
 /// crates under `drivers/usb/` (#4080 remainder item 1). Every
 /// leaf's `.ko` is real and CI build-module covers all eleven;
@@ -320,9 +336,9 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (51 of 58: 15 net + 4 storage + `intel_npu`
+/// Valid `"m"` keys (52 of 59: 15 net + 4 storage + `intel_npu`
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
-/// + 1 thunderbolt):
+/// + 1 thunderbolt + 1 video):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -412,6 +428,12 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// * thunderbolt `nhi` — USB4 NHI ring-0 control channel over
 ///   the PCI/DMA KABI (native CM stand-down rules intact,
 ///   polled); topology/tunnels remain built-in only (#4080).
+/// * video `uvcvideo` — UVC webcam over the
+///   `narf_register_usb_driver` match (PROBE/COMMIT, streaming,
+///   `/dev/video<N>` publish); the USB facade's
+///   `uvc-module-only` suppression leaves the whole camera,
+///   microphone included, to the `.ko` under `"m"`/`"n"`
+///   (#4080).
 ///
 /// NOT valid `"m"` (7 keys): every other net key (`bnxt`, `cxgb4`,
 /// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
@@ -522,6 +544,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("usb", "rndis", "narf-drivers-usb-rndis"),
     ("usb", "storage", "narf-drivers-usb-storage"),
     ("thunderbolt", "nhi", "narf-drivers-thunderbolt"),
+    ("video", "uvcvideo", "narf-drivers-video-uvcvideo"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -605,6 +628,8 @@ pub struct DriverConfig {
     /// `[drivers.thunderbolt]`, one entry per key in
     /// [`THUNDERBOLT_KEYS`].
     pub thunderbolt: BTreeMap<&'static str, Selection>,
+    /// `[drivers.video]`, one entry per key in [`VIDEO_KEYS`].
+    pub video: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -628,6 +653,7 @@ impl DriverConfig {
                 .iter()
                 .map(|k| (*k, Selection::Yes))
                 .collect(),
+            video: VIDEO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -729,6 +755,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "bluetooth" => (BLUETOOTH_KEYS, &mut config.bluetooth),
                 "usb" => (USB_KEYS, &mut config.usb),
                 "thunderbolt" => (THUNDERBOLT_KEYS, &mut config.thunderbolt),
+                "video" => (VIDEO_KEYS, &mut config.video),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -869,6 +896,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("bluetooth", &config.bluetooth),
         ("usb", &config.usb),
         ("thunderbolt", &config.thunderbolt),
+        ("video", &config.video),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -996,6 +1024,12 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // the .ko via the module set above.
     if config.thunderbolt["nhi"] != Selection::Yes {
         features.push("thunderbolt-nhi-no-builtin".to_string());
+    }
+    // Video UVC: the usb shape — "m"/"n" unclaim the camera
+    // built in via the USB facade's existing suppression
+    // feature, "m" additionally staging the .ko.
+    if config.video["uvcvideo"] != Selection::Yes {
+        features.push("narf-drivers-usb/uvc-module-only".to_string());
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1162,7 +1196,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 9] = [
+        let groups: [(&str, &[&str]); 10] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1172,6 +1206,7 @@ mod tests {
             ("bluetooth", BLUETOOTH_KEYS),
             ("usb", USB_KEYS),
             ("thunderbolt", THUNDERBOLT_KEYS),
+            ("video", VIDEO_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1188,8 +1223,9 @@ mod tests {
             }
         }
         // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
-        // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt.
-        assert_eq!(expressed, 58);
+        // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
+        // 1 video.
+        assert_eq!(expressed, 59);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1248,6 +1284,7 @@ mod tests {
             )
         }));
         expected.push("thunderbolt-nhi-no-builtin".to_string());
+        expected.push("narf-drivers-usb/uvc-module-only".to_string());
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -1396,6 +1433,11 @@ mod tests {
                 THUNDERBOLT_KEYS,
                 "preset {name} is missing thunderbolt keys"
             );
+            assert_eq!(
+                config.video.keys().copied().collect::<Vec<_>>(),
+                VIDEO_KEYS,
+                "preset {name} is missing video keys"
+            );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
         assert!(available_presets(&root).contains(&"minimal".to_string()));
@@ -1493,13 +1535,14 @@ mod tests {
                 ("bluetooth", "btintel_pcie") => "btintel-pcie-no-builtin".to_string(),
                 ("bluetooth", "btusb") => "btusb-no-builtin".to_string(),
                 ("thunderbolt", "nhi") => "thunderbolt-nhi-no-builtin".to_string(),
+                ("video", "uvcvideo") => "narf-drivers-usb/uvc-module-only".to_string(),
                 _ => format!("narf-drivers-{group}/{key}"),
             };
-            // Accel/bluetooth/thunderbolt "m" keys DO emit their no-builtin
+            // Accel/bluetooth/thunderbolt/video "m" keys DO emit their no-builtin
             // suppression feature (that is what keeps the linked
             // built-in from binding); every other "m" key must
             // emit no built-in feature at all.
-            if matches!(group, "accel" | "bluetooth" | "thunderbolt") {
+            if matches!(group, "accel" | "bluetooth" | "thunderbolt" | "video") {
                 assert!(
                     resolved.features.contains(&builtin),
                     "valid \"m\" key {key:?} must emit suppression feature {builtin:?}"
@@ -2008,6 +2051,7 @@ mod tests {
             ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm".to_string(),
             ("usb", key) => format!("drivers/usb/{key}"),
             ("thunderbolt", "nhi") => "drivers/thunderbolt".to_string(),
+            ("video", "uvcvideo") => "drivers/video/uvcvideo".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
@@ -2250,22 +2294,31 @@ mod tests {
         let root = workspace_root();
         let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
             .expect("read .github/workflows/release.yml");
-        // Wireless rows are the one overlap: they are valid config
-        // "m" keys (#3944 lane 4) AND release keyless crates,
-        // because configs/release.toml keeps every wireless key
-        // "y" — the explicit list is their only release source.
-        // The exclusion assertions below therefore cover the
-        // non-wireless rows; if the release preset ever selects a
-        // wireless "m", that key must leave the keyless lists in
-        // the same change (double staging otherwise).
+        // Wireless rows and the usb rows the release lists name
+        // explicitly (ftdi/storage in the EFI list, the
+        // package-only serial leaves in the standalone list) are
+        // the
+        // overlap: valid config "m" keys (#3944 lane 4, #4080)
+        // AND release keyless crates, because
+        // configs/release.toml keeps those keys "y" — the
+        // explicit list is their only release source. The
+        // exclusion assertions below therefore cover the other
+        // rows; if the release preset ever selects one of those
+        // keys "m", it must leave the keyless lists in the same
+        // change (double staging otherwise).
+        let keyless_overlap = |group: &str, key: &str| {
+            group == "wireless"
+                || (group == "usb"
+                    && matches!(key, "ftdi" | "storage" | "ch341" | "cp210x" | "pl2303"))
+        };
         let module_packages: Vec<&str> = MODULE_CRATES
             .iter()
-            .filter(|(group, _, _)| *group != "wireless")
+            .filter(|(group, key, _)| !keyless_overlap(group, key))
             .map(|(_, _, package)| *package)
             .collect();
         let module_manifests: Vec<String> = MODULE_CRATES
             .iter()
-            .filter(|(group, _, _)| *group != "wireless")
+            .filter(|(group, key, _)| !keyless_overlap(group, key))
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
