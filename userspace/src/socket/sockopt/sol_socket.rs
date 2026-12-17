@@ -193,9 +193,10 @@ impl SocketFile {
                     // `tcp_set_rcvlowat`: capped at half of tcp_rmem[2].
                     v = v.min(6_291_456 >> 1);
                 }
-                // LINUX-GAP: sk_setsockopt SO_RCVLOWAT — stored and reported;
-                // readiness and blocking reads do not wait for the low-water
-                // mark.
+                // `sk_setsockopt` SO_RCVLOWAT: stream readiness and
+                // blocking reads wait for this many buffered bytes
+                // (`tcp_poll` / `sock_rcvlowat`); datagram poll does not
+                // consult it (Linux `datagram_poll`).
                 self.options.lock().ext.rcvlowat = if v == 0 { 1 } else { v };
                 OK
             }
