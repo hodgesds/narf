@@ -2214,12 +2214,44 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok((offset, bytes))
     }
 
+    /// Bytes of a bitmap the checksum covers. Linux
+    /// `ext4_block_bitmap_csum_set` / `ext4_inode_bitmap_csum_set` (and
+    /// e2fsprogs' `ext2fs_*_bitmap_csum_set`) hash
+    /// `s_blocks_per_group / 8` resp. `s_inodes_per_group / 8` — floor,
+    /// not ceil. Real geometry is a multiple of 8 either way, but a
+    /// crafted superblock with, say, 63 blocks per group gets the
+    /// checksum Linux and e2fsck compute, and theirs verify here.
     fn bitmap_bytes(&self, kind: BitmapKind) -> usize {
         let bits = match kind {
             BitmapKind::Block => self.superblock.blocks_per_group,
             BitmapKind::Inode => self.superblock.inodes_per_group,
         };
-        (bits as usize).div_ceil(8)
+        bits as usize / 8
+    }
+
+    /// A free/used counter update had to clamp: the on-disk count and
+    /// the bitmap disagree (drift, or a stale zero counter on a
+    /// damaged-but-mountable volume). The clamp itself stays — the
+    /// bitmap is authoritative and rejecting the allocation would
+    /// strand the bit already written — but it is no longer silent:
+    /// the error is logged once and `errors_seen` makes the clean
+    /// unmount leave `EXT2_ERROR_FS` set for e2fsck, instead of the
+    /// drift being absorbed until a recount. `fs_error` itself cannot
+    /// run here: every caller holds `allocation_lock`, which
+    /// `fs_error`'s superblock record (`sb_update`) also takes.
+    fn note_counter_drift(&self, func: &'static str) {
+        use core::fmt::Write as _;
+        if !self
+            .errors_seen
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = writeln!(
+                narf_console::Writer,
+                "EXT4-fs error ({}): {}: free-count drift clamped; bitmap is authoritative",
+                sb_state::uuid_string(&self.superblock),
+                func
+            );
+        }
     }
 
     async fn verify_bitmap(
@@ -2275,8 +2307,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // Historic ext2 fixtures and damaged-but-mountable volumes can
             // carry stale zero counters even when the bitmap is authoritative.
             // Preserve the existing scan-the-bitmap recovery policy and clamp
-            // the accounting field instead of rejecting a valid allocation.
-            let updated = current.saturating_add(delta).max(0) as u64;
+            // the accounting field instead of rejecting a valid allocation —
+            // but record the drift (`note_counter_drift`) rather than
+            // absorbing it silently. The field is 32 bits with the high
+            // half, 16 without; clamp to that width too, so an overflowing
+            // count saturates instead of wrapping through the truncation
+            // below.
+            let max = if has_hi { i64::from(u32::MAX) } else { 0xffff };
+            let raw = current.saturating_add(delta);
+            if !(0..=max).contains(&raw) {
+                self.note_counter_drift("update_group_desc");
+            }
+            let updated = raw.clamp(0, max) as u64;
             desc[lo_off..lo_off + 2].copy_from_slice(&(updated as u16).to_le_bytes());
             if has_hi {
                 desc[hi_off..hi_off + 2].copy_from_slice(&((updated >> 16) as u16).to_le_bytes());
@@ -2389,7 +2431,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 ) as i64
             });
             let current = (hi << 32) | lo;
-            let updated = current.saturating_add(delta).max(0) as u64;
+            // As in `update_group_desc`: clamp (the bitmap is
+            // authoritative, and the descriptor update has already
+            // landed), but record the drift instead of masking it.
+            // `s_free_blocks_count` is 64 bits with its high half;
+            // `s_free_inodes_count` is 32 — clamp to the field width
+            // so overflow saturates rather than wraps.
+            let max = if hi_off.is_some() {
+                i64::MAX
+            } else {
+                i64::from(u32::MAX)
+            };
+            let raw = current.saturating_add(delta);
+            if !(0..=max).contains(&raw) {
+                self.note_counter_drift("update_superblock_counters");
+            }
+            let updated = raw.clamp(0, max) as u64;
             bytes[lo_off..lo_off + 4].copy_from_slice(&(updated as u32).to_le_bytes());
             if let Some(off) = hi_off {
                 bytes[off..off + 4].copy_from_slice(&((updated >> 32) as u32).to_le_bytes());
@@ -2673,7 +2730,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///   updates. Without it a block freed by the scan could be
     ///   reallocated before its discard lands, and a live block
     ///   would be trimmed. A bitmap whose checksum does not verify
-    ///   aborts the ioctl rather than trimming on untrusted bits.
+    ///   aborts the ioctl rather than trimming on untrusted bits. A
+    ///   `BLOCK_UNINIT` group has no on-disk bitmap to verify: its
+    ///   bitmap is computed (`ext4_init_block_bitmap`, as Linux's
+    ///   `ext4_read_block_bitmap` does for `ext4_trim_fs`) and the
+    ///   group is trimmed on that, without writing it out.
     ///
     /// FITRIM writes no filesystem metadata, so it is allowed on a
     /// read-only volume. No `CAP_SYS_ADMIN` gate is enforced here:
@@ -2709,7 +2770,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let _allocation = self.allocation_lock.lock().await;
         let bpg = self.superblock.blocks_per_group as u64;
         let first_block = self.superblock.first_data_block as u64;
-        for (gi, gd) in self.group_descs.iter().enumerate() {
+        for gi in 0..self.group_descs.len() {
             let group_first = first_block + gi as u64 * bpg;
             let group_last = (group_first + bpg).min(self.superblock.total_blocks());
             let bits_in_group = group_last.saturating_sub(group_first);
@@ -2718,9 +2779,34 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if scan_last <= scan_first {
                 continue;
             }
-            let mut bitmap = vec![0u8; bs as usize];
-            self.read_block(gd.block_bitmap, &mut bitmap).await?;
-            self.verify_bitmap(gi, BitmapKind::Block, &bitmap).await?;
+            // A `BLOCK_UNINIT` group's on-disk bitmap was never written
+            // (mke2fs lazy init): Linux `ext4_trim_fs` reads it through
+            // `ext4_read_block_bitmap`, which computes it
+            // (`ext4_init_block_bitmap`) instead of trusting the disk
+            // bytes. Do the same, in memory only — FITRIM writes no
+            // metadata, so the flag and the unwritten bitmap stay as
+            // they are, and a read-only volume still trims. The
+            // descriptor is re-read: the mount-time snapshot's flags
+            // do not follow an allocation that initialized the group.
+            // A computed bitmap disagreeing with the descriptor's free
+            // count is untrusted bits, like a checksum failure: abort
+            // rather than discard on it.
+            let current = self.current_group_desc(gi).await?;
+            let bitmap = if uninit::has_group_desc_csum(&self.superblock)
+                && current.flags & super::group_desc::BG_BLOCK_UNINIT != 0
+            {
+                let bitmap = uninit::init_block_bitmap(&self.superblock, gi as u32, &current)
+                    .ok_or(FsError::Corrupted)?;
+                if uninit::free_bits(&bitmap, bits_in_group as u32) != current.free_blocks_count {
+                    return Err(FsError::Corrupted);
+                }
+                bitmap
+            } else {
+                let mut bitmap = vec![0u8; bs as usize];
+                self.read_block(current.block_bitmap, &mut bitmap).await?;
+                self.verify_bitmap(gi, BitmapKind::Block, &bitmap).await?;
+                bitmap
+            };
             let bit_is_free = |block: u64| -> bool {
                 let bit = (block - group_first) as usize;
                 bit < bits_in_group as usize

@@ -525,9 +525,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         entries: Vec<XEntry>,
         mode: Option<u16>,
     ) -> Result<(), FsError> {
-        if !entries.is_empty() {
-            self.ensure_ext_attr_feature().await?;
-        }
+        let has_entries = !entries.is_empty();
         // The authoritative inode: its `i_blocks` already counts the old
         // xattr block (if any) and every deferred data allocation, so the
         // block accounting below is a delta on it, never on the raw
@@ -557,6 +555,24 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         in_block.sort_by(|a, b| {
             (a.index, a.name.len(), &a.name).cmp(&(b.index, b.name.len(), &b.name))
         });
+        // The `i_blocks` this store will leave: the old block's sectors
+        // come off when it goes away, a fresh block's go on when there
+        // was none, a rewrite in place or a copy-on-write changes
+        // nothing. Encode it now, before anything is allocated or
+        // written: `ext4_inode_blocks_set` can refuse a count that
+        // needs `huge_file`, and that refusal must not strand a fresh
+        // xattr block or a half-updated slot.
+        let final_blocks = if in_block.is_empty() && st.block_no != 0 {
+            inode.blocks.saturating_sub(spb)
+        } else if !in_block.is_empty() && st.block_no == 0 {
+            inode.blocks.saturating_add(spb)
+        } else {
+            inode.blocks
+        };
+        let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(final_blocks)?;
+        if has_entries {
+            self.ensure_ext_attr_feature().await?;
+        }
         if let Some(magic_at) = region {
             if in_body.is_empty() {
                 // Linux leaves an empty body without its magic.
@@ -568,7 +584,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }
             }
         }
-        let mut blocks = inode.blocks;
         let mut block_no = st.block_no;
         // The old block is released only after the inode slot below no
         // longer names it. Releasing first (the old order) left a crash
@@ -582,7 +597,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut release_old = None;
         if in_block.is_empty() {
             if block_no != 0 {
-                blocks = blocks.saturating_sub(spb);
                 release_old = Some(block_no);
                 block_no = 0;
             }
@@ -597,12 +611,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             if block_no != 0 {
                 release_old = Some(block_no);
-            } else {
-                blocks = blocks.saturating_add(spb);
             }
             block_no = fresh;
         }
-        inode.blocks = blocks;
+        inode.blocks = final_blocks;
+        // Keep the cached inode's flag in step with the encoding below,
+        // so the cache installed after the write names the same units
+        // the slot does.
+        if huge_file_fl {
+            inode.flags |= super::super::inode::I_FLAGS_HUGE_FILE;
+        } else {
+            inode.flags &= !super::super::inode::I_FLAGS_HUGE_FILE;
+        }
         inode.file_acl = block_no;
         inode.has_xattrs = block_no != 0 || !in_body.is_empty();
         if let Some(perms) = mode {
@@ -612,8 +632,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Overlay the authoritative inode on the raw slot. `encode_into`
         // writes neither `i_file_acl` nor the in-inode region, so the
         // attribute bytes laid out above survive; `i_file_acl` is then
-        // written explicitly, as before.
+        // written explicitly, as before. `i_blocks` likewise goes
+        // through `ext4_inode_blocks_set` exactly as the `write_inode`
+        // funnel stores it — low half, high half at 116 and
+        // `EXT4_HUGE_FILE_FL` together — instead of `encode_into`'s
+        // low half alone over the raw slot's stale high half and flag,
+        // which mis-scales or truncates the count past 2 TiB.
         inode.encode_into(&mut st.raw);
+        st.raw[28..32].copy_from_slice(&blocks_lo.to_le_bytes());
+        st.raw[116..118].copy_from_slice(&blocks_high.to_le_bytes());
+        let mut flags = u32::from_le_bytes([st.raw[32], st.raw[33], st.raw[34], st.raw[35]])
+            & !super::super::inode::I_FLAGS_HUGE_FILE;
+        if huge_file_fl {
+            flags |= super::super::inode::I_FLAGS_HUGE_FILE;
+        }
+        st.raw[32..36].copy_from_slice(&flags.to_le_bytes());
         st.raw[104..108].copy_from_slice(&(block_no as u32).to_le_bytes());
         st.raw[118..120].copy_from_slice(&((block_no >> 32) as u16).to_le_bytes());
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut st.raw);

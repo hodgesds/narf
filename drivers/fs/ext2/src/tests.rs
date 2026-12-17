@@ -8740,6 +8740,197 @@ fn smoke_ext2_fitrim_ioctl_paths() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_fitrim_ioctl_paths);
 
+/// #3590: the bitmap checksum covers `s_blocks_per_group / 8` bytes
+/// (floor, as Linux `ext4_block_bitmap_csum_set` and e2fsprogs hash
+/// it), not the ceil. A crafted 63-blocks-per-group volume signed the
+/// Linux way allocates; hashing the eighth byte too would fail the
+/// checksum and quarantine the only group.
+fn smoke_ext4_bitmap_csum_length_is_floor() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+    let mut img = build_ext4_extent_image(b"x");
+    if sign_ext4_metadata_csum_fixture(&mut img).is_err() {
+        return TestResult::Fail("could not sign the metadata_csum fixture");
+    }
+    // 63 blocks per group: the checksum covers 7 bitmap bytes.
+    put_u32(&mut img, 1024 + 32, 63);
+    let sb = match Superblock::parse(&img[1024..2048]) {
+        Some(sb) => sb,
+        None => return TestResult::Fail("crafted superblock did not parse"),
+    };
+    let bitmap = img[3 * 1024..3 * 1024 + 7].to_vec();
+    if write_bitmap_checksum(&sb, &mut img[2 * 1024..2 * 1024 + 32], &bitmap, false).is_none()
+        || write_group_desc_checksum(&sb, 0, &mut img[2 * 1024..2 * 1024 + 32]).is_none()
+        || write_superblock_checksum(&sb, &mut img[1024..2048]).is_none()
+    {
+        return TestResult::Fail("could not re-sign the 63-per-group fixture");
+    }
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("63-blocks-per-group volume did not mount"),
+    };
+    // First free bit is 11, absolute block 12.
+    if poll_once(volume.alloc_block()) != Some(Ok(12)) {
+        return TestResult::Fail("allocation refused a Linux-signed bitmap checksum");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_bitmap_csum_length_is_floor);
+
+/// #3590: FITRIM on a `BLOCK_UNINIT` group trims the computed bitmap
+/// (`ext4_init_block_bitmap`, as Linux `ext4_read_block_bitmap` gives
+/// `ext4_trim_fs`), not the unwritten on-disk bytes — and writes no
+/// metadata doing it, so the flag and the garbage bitmap survive.
+fn smoke_ext4_fitrim_block_uninit_group() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+    let mut img = build_ext4_extent_image(b"x");
+    if sign_ext4_metadata_csum_fixture(&mut img).is_err() {
+        return TestResult::Fail("could not sign the metadata_csum fixture");
+    }
+    // Group 0 holds blocks 1..=63; the computed bitmap marks the base
+    // metadata (bits 0,1), both bitmaps (2,3) and the inode table
+    // (4..=7) used, leaving 55 free. Say so, set BLOCK_UNINIT, and
+    // leave the on-disk bitmap all-ones garbage.
+    put_u16(&mut img, 2 * 1024 + 12, 55);
+    put_u16(&mut img, 2 * 1024 + 18, super::group_desc::BG_BLOCK_UNINIT);
+    img[3 * 1024..4 * 1024].fill(0xff);
+    let sb = match Superblock::parse(&img[1024..2048]) {
+        Some(sb) => sb,
+        None => return TestResult::Fail("fixture superblock did not parse"),
+    };
+    if write_group_desc_checksum(&sb, 0, &mut img[2 * 1024..2 * 1024 + 32]).is_none() {
+        return TestResult::Fail("could not re-sign the group descriptor");
+    }
+    let device = alloc::sync::Arc::new(RecordingDiscardBlock {
+        inner: RamBlockDevice::from_image(512, img),
+        discards: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+    });
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device.clone(),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("BLOCK_UNINIT volume did not mount"),
+    };
+    let fs_bytes = volume.superblock.total_blocks() * volume.block_size() as u64;
+    if poll_once(volume.fitrim(0, fs_bytes, 0)) != Some(Ok(55 * 1024)) {
+        return TestResult::Fail("FITRIM did not trim the computed uninit bitmap");
+    }
+    // Free blocks are 9..=63, in 512-byte device LBAs 18..=127.
+    if !discards_cover(&device.discards.lock(), 18, 110) {
+        return TestResult::Fail("FITRIM discards do not cover the uninit free run");
+    }
+    drop(volume);
+    let after = device.inner.snapshot();
+    if after[3 * 1024..4 * 1024].iter().any(|&b| b != 0xff)
+        || u16::from_le_bytes([after[2 * 1024 + 18], after[2 * 1024 + 19]])
+            & super::group_desc::BG_BLOCK_UNINIT
+            == 0
+    {
+        return TestResult::Fail("FITRIM wrote metadata for an uninit group");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_fitrim_block_uninit_group);
+
+/// #3590: a free-count clamp is recorded, not silent. With
+/// `s_free_blocks_count` stale at zero the allocation still proceeds
+/// on the authoritative bitmap and the count stays clamped at zero,
+/// but the clean unmount leaves `EXT2_ERROR_FS` set for e2fsck.
+fn smoke_ext4_free_count_drift_is_recorded() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+    let mut img = clean_ext4_extent_image(b"x");
+    put_u32(&mut img, 1024 + 12, 0); // s_free_blocks_count, stale
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device.clone(),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("stale-counter volume did not mount"),
+    };
+    if !matches!(poll_once(volume.alloc_block()), Some(Ok(_))) {
+        return TestResult::Fail("allocation on a stale zero counter was refused");
+    }
+    if !matches!(poll_once(volume.remount_read_only()), Some(Ok(()))) {
+        return TestResult::Fail("remount read-only failed");
+    }
+    drop(volume);
+    let after = device.snapshot();
+    let free = u32::from_le_bytes([
+        after[1024 + 12],
+        after[1024 + 13],
+        after[1024 + 14],
+        after[1024 + 15],
+    ]);
+    if free != 0 {
+        return TestResult::Fail("clamped free count did not stay at zero");
+    }
+    if sb_on(&device).state & super::superblock::EXT2_ERROR_FS == 0 {
+        return TestResult::Fail("free-count drift was absorbed silently");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_free_count_drift_is_recorded);
+
+/// #3590: `xattr_store` stores `i_blocks` through
+/// `ext4_inode_blocks_set` (low half, high half, `EXT4_HUGE_FILE_FL`)
+/// like the `write_inode` funnel, instead of the low half alone over
+/// the raw slot's stale high half and flag. An inode counting in
+/// filesystem blocks under the flag comes back counting sectors with
+/// the flag clear and the high half rewritten, xattr block included.
+fn smoke_ext4_xattr_store_encodes_i_blocks_huge_file() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    const DATA_INODE: usize = 5 * 1024 + 11 * 128;
+    let mut img = build_ext2_image(b"data");
+    put_u32(
+        &mut img,
+        1024 + 100,
+        super::superblock::ro_compat::HUGE_FILE,
+    );
+    // i_blocks = (1 << 32) | 2 filesystem blocks under HUGE_FILE_FL:
+    // ((1 << 32) + 2) << 1 sectors at 1 KiB blocks. The xattr block
+    // adds 2 sectors, so the stored count is (2 << 32) | 6 sectors,
+    // flag clear.
+    put_u32(&mut img, DATA_INODE + 28, 2);
+    put_u16(&mut img, DATA_INODE + 116, 1);
+    put_u32(&mut img, DATA_INODE + 32, super::inode::I_FLAGS_HUGE_FILE);
+    let device = RamBlockDevice::from_image(512, img);
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if !matches!(poll_once(file.set_xattr("user.k", b"v", 0)), Some(Ok(()))) {
+        return TestResult::Fail("setxattr on a huge-file inode failed");
+    }
+    drop((file, volume));
+    let after = device.snapshot();
+    let lo = u32::from_le_bytes([
+        after[DATA_INODE + 28],
+        after[DATA_INODE + 29],
+        after[DATA_INODE + 30],
+        after[DATA_INODE + 31],
+    ]);
+    let high = u16::from_le_bytes([after[DATA_INODE + 116], after[DATA_INODE + 117]]);
+    let flags = u32::from_le_bytes([
+        after[DATA_INODE + 32],
+        after[DATA_INODE + 33],
+        after[DATA_INODE + 34],
+        after[DATA_INODE + 35],
+    ]);
+    if lo != 6 || high != 2 || flags & super::inode::I_FLAGS_HUGE_FILE != 0 {
+        return TestResult::Fail("xattr_store left a stale i_blocks high half or flag");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_xattr_store_encodes_i_blocks_huge_file
+);
+
 // ── Superblock lifecycle and the write gate (`volume::sb_state`) ─────
 
 fn sb_bytes_with(f: impl FnOnce(&mut [u8])) -> Option<super::superblock::Superblock> {
