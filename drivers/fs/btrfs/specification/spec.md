@@ -648,7 +648,15 @@ and the transid (`read_raw_superblock`), which is the end of the log.
 Log blocks are carved from the open batch's allocator and never recorded
 by the commit; they, and every data extent a log names that the
 transaction then drops, are pinned until the commit's superblock is durable
-(`log_gen`, `batch_stage_refs`). A log block is never rewritten: each
+(`log_gen`, `batch_stage_refs`). Linux pins every extent a transaction
+frees (`cleanup_ref_head`); here an extent the transaction both allocated
+and dropped is recycled within it unless a log of its generation has been
+written. The first logging of a generation sets that mark under the batch
+lock, before its blocks go out. The tree it derived its items from was
+sampled under an earlier hold of the lock, but nothing staged in between
+can have freed an extent the items name: the logged inode's own are kept
+by its lock, and any other inode logged with it is in an earlier log of the
+generation, which set the mark. A log block is never rewritten: each
 logging copies its path from the last log root, so an interrupted sync
 leaves the previous log whole. An inode logged earlier and changed since is
 logged again by the next logging, and one unlinked since stays as it was
