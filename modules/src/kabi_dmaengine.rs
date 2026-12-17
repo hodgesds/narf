@@ -40,17 +40,9 @@ use narf_drivers_dma::{
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
-/// ABI version a module passes to [`register_memcpy`].
-pub const VERSION: u32 = 1;
-/// Most channels one registration may ask for.
-pub const MAX_CHANNELS: u32 = 16;
-/// Bytes of a device name.
-pub const NAME_LEN: usize = 64;
-
-/// `extern "C" fn(cookie, ch, dst, src, len) -> i32`: copy `len`
-/// bytes from bus address `src` to bus address `dst` on channel `ch`
-/// and return when done; 0 or a negative errno.
-pub type MemcpyCallback = extern "C" fn(u64, u32, u64, u64, u64) -> i32;
+#[path = "kabi_dmaengine_abi.rs"]
+pub mod abi;
+pub use abi::*;
 
 /// Invalid argument.
 pub const EINVAL: i32 = -22;

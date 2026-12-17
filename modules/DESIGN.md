@@ -98,6 +98,11 @@ algorithm's self-test runs later from a kernel task, once the module
 is Live; the module polls `narf_crypto_alg_state` for the outcome.
 Unregistering or unloading removes both kinds and fails transforms
 still held with `NotFound` rather than calling freed module text.
+The plain data of both ABIs (versions, descriptor and request layouts,
+ops, callback signatures) is in `kabi_crypto_abi.rs` and
+`kabi_dmaengine_abi.rs`, shared source a module compiles with
+`#[path]`, as the sound and control-channel ABIs are; the AMD CCP
+module (`drivers/crypto/ccp`) is the in-tree user of both.
 
 DMA engine memcpy devices (`kabi_dmaengine.rs`, gated on `DmaBuffer`
 with Write: `narf_dmaengine_register_memcpy`,
