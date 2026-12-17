@@ -757,22 +757,56 @@ pub fn boot_cpu_apic_id_from_cpuid() -> u32 {
     unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24
 }
 
-/// Rebuild [`CPU_APIC_IDS`] from the enabled entries of [`APIC_IDS`]
-/// (`count` of them): `bsp` first when it is listed, the rest ascending.
-fn build_cpu_map(count: usize, bsp: Option<u32>) {
-    let mut ids = [u32::MAX; MAX_CPUS];
-    let n = count.min(MAX_CPUS);
-    for (i, slot) in ids.iter_mut().enumerate().take(n) {
-        *slot = APIC_IDS[i].load(Ordering::Acquire);
+/// Order MADT APIC IDs into logical CPU order, in place; returns
+/// the number of logical CPUs. Pure, so the kexec case is testable
+/// without touching the live map: after a Linux kexec the running
+/// boot CPU is whichever CPU purgatory ran on, not necessarily the
+/// lowest APIC ID or MADT entry 0. That CPU must be logical 0
+/// (every per-CPU structure keys the boot CPU there) and every
+/// other enabled processor — MADT entry 0 included — must still
+/// get a dense logical id so `start_aps` can bring it up as an AP
+/// (#4158 slice 1). The rest follow in ascending APIC-ID order,
+/// matching Linux's `x86_cpu_to_apicid` assignment closely enough
+/// that a firmware boot and a kexec boot of the same machine
+/// differ only in which CPU is logical 0.
+///
+/// Duplicate APIC IDs collapse to one logical CPU: two logical ids
+/// answering to one APIC ID would both take INIT/SIPI for the same
+/// core and share its trampoline entry. `u32::MAX` (the empty /
+/// broadcast marker) is never a CPU. A `bsp` the MADT does not list
+/// leaves the ascending order untouched — the map then describes
+/// the firmware topology and the boot CPU keeps whatever logical
+/// id its APIC ID sorts to, which `start_aps`'s boot-APIC
+/// exclusion still keeps safe.
+pub(crate) fn logical_apic_order(ids: &mut [u32], bsp: Option<u32>) -> usize {
+    ids.sort_unstable();
+    let mut n = 0;
+    for i in 0..ids.len() {
+        if ids[i] == u32::MAX || (n > 0 && ids[n - 1] == ids[i]) {
+            continue;
+        }
+        ids[n] = ids[i];
+        n += 1;
     }
     let ids = &mut ids[..n];
-    ids.sort_unstable();
-    let bsp_pos = bsp.and_then(|b| ids.iter().position(|&id| id == b));
-    if let Some(pos) = bsp_pos {
+    if let Some(pos) = bsp.and_then(|b| ids.iter().position(|&id| id == b)) {
         ids[..=pos].rotate_right(1);
     }
+    n
+}
+
+/// Rebuild [`CPU_APIC_IDS`] from the enabled entries of [`APIC_IDS`]
+/// (`count` of them) in [`logical_apic_order`]: the running boot
+/// CPU first when it is listed, the rest ascending.
+fn build_cpu_map(count: usize, bsp: Option<u32>) {
+    let mut ids = [u32::MAX; MAX_CPUS];
+    let listed = count.min(MAX_CPUS);
+    for (i, slot) in ids.iter_mut().enumerate().take(listed) {
+        *slot = APIC_IDS[i].load(Ordering::Acquire);
+    }
+    let n = logical_apic_order(&mut ids[..listed], bsp);
     for (i, slot) in CPU_APIC_IDS.iter().enumerate() {
-        slot.store(ids.get(i).copied().unwrap_or(u32::MAX), Ordering::Release);
+        slot.store(if i < n { ids[i] } else { u32::MAX }, Ordering::Release);
     }
     CPU_MAP_LEN.store(n as u32, Ordering::Release);
 }
