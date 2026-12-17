@@ -64,100 +64,11 @@ use crate::ccp::{
     ST_OUT,
 };
 
-// ── SHA parameters (ccp_run_sha_cmd, v5 branch) ─────────────────────
-
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct ShaParams {
-    pub(crate) block: usize,
-    pub(crate) digest: usize,
-    /// LSB slots the state occupies.
-    slots: usize,
-    /// Offset of the initial state in the staging buffer.
-    ioffset: usize,
-    /// Offset of the digest in the read-back buffer.
-    ooffset: usize,
-}
-
-pub(crate) fn sha_params(ty: ShaType) -> ShaParams {
-    let p = |block, digest, slots, ioffset, ooffset| ShaParams {
-        block,
-        digest,
-        slots,
-        ioffset,
-        ooffset,
-    };
-    match ty {
-        ShaType::Sha1 => p(64, 20, 1, 12, 12),
-        ShaType::Sha224 => p(64, 28, 1, 0, 4),
-        ShaType::Sha256 => p(64, 32, 1, 0, 0),
-        ShaType::Sha384 => p(128, 48, 2, 0, 16),
-        ShaType::Sha512 => p(128, 64, 2, 0, 0),
-    }
-}
-
-const SHA1_H: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
-const SHA224_H: [u32; 8] = [
-    0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
-];
-const SHA256_H: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-const SHA384_H: [u64; 8] = [
-    0xcbbb9d5dc1059ed8,
-    0x629a292a367cd507,
-    0x9159015a3070dd17,
-    0x152fecd8f70e5939,
-    0x67332667ffc00b31,
-    0x8eb44a8768581511,
-    0xdb0c2e0d64f98fa7,
-    0x47b5481dbefa4fa4,
-];
-const SHA512_H: [u64; 8] = [
-    0x6a09e667f3bcc908,
-    0xbb67ae8584caa73b,
-    0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1,
-    0x510e527fade682d1,
-    0x9b05688c2b3e6c1f,
-    0x1f83d9abfb41bd6b,
-    0x5be0cd19137e2179,
-];
-
-/// The initial state as big-endian bytes (`ccp_sha*_init`).
-fn sha_init_be(ty: ShaType) -> Vec<u8> {
-    match ty {
-        ShaType::Sha1 => SHA1_H.iter().flat_map(|w| w.to_be_bytes()).collect(),
-        ShaType::Sha224 => SHA224_H.iter().flat_map(|w| w.to_be_bytes()).collect(),
-        ShaType::Sha256 => SHA256_H.iter().flat_map(|w| w.to_be_bytes()).collect(),
-        ShaType::Sha384 => SHA384_H.iter().flat_map(|w| w.to_be_bytes()).collect(),
-        ShaType::Sha512 => SHA512_H.iter().flat_map(|w| w.to_be_bytes()).collect(),
-    }
-}
-
-fn aes_key_size(len: usize) -> Result<AesKeySize, CcpError> {
-    Ok(match len {
-        16 => AesKeySize::Aes128,
-        24 => AesKeySize::Aes192,
-        32 => AesKeySize::Aes256,
-        _ => return Err(CcpError::BadKey),
-    })
-}
-
-/// GF(2^128) doubling for CMAC subkeys (SP 800-38B §6.1, `Rb` 0x87).
-fn dbl(b: &[u8; 16]) -> [u8; 16] {
-    let v = u128::from_be_bytes(*b);
-    let r = (v << 1) ^ if v >> 127 != 0 { 0x87 } else { 0 };
-    r.to_be_bytes()
-}
-
-/// GCM's AES-128/256 operands: CCP GCM takes all three key sizes,
-/// but J0 is only defined here for the 96-bit IV Linux's glue uses.
-pub(crate) const GCM_IV_LEN: usize = 12;
-
-/// RSA key sizes Linux's CCP glue accepts (`ccp_check_key_length`).
-pub const RSA_MIN_BITS: usize = 8;
-/// See [`RSA_MIN_BITS`].
-pub const RSA_MAX_BITS: usize = 4096;
+// The SHA parameters and initial values, AES key sizes, CMAC
+// doubling and the GCM / RSA limits are shared with the module's
+// synchronous engine.
+use crate::engine::{aes_key_size, dbl, sha_init_be};
+pub use crate::engine::{sha_params, ShaParams, GCM_IV_LEN, RSA_MAX_BITS, RSA_MIN_BITS};
 
 /// A point on a curve the ECC engine works over, as big-endian
 /// coordinates no longer than the modulus.
@@ -256,13 +167,15 @@ impl QueueGrant {
     /// Digest `data` (`ccp_run_sha_cmd`, first and final).
     pub(crate) async fn sha(&mut self, ty: ShaType, data: &[u8]) -> Result<Vec<u8>, CcpError> {
         let p = sha_params(ty);
-        let init = Zeroizing::new(sha_init_be(ty));
+        let mut init_buf = [0u8; 64];
+        let init_len = sha_init_be(ty, &mut init_buf);
+        let init = &init_buf[..init_len];
         self.prepare().await?;
         let q = self.queue();
         // Initial state into the context slots. SHA-384/512 span two
         // slots with the right half of the state first.
         if p.slots == 1 {
-            self.load_slots(ST_CTX, &[(p.ioffset, &init)], q.sb_ctx, 1, BYTESWAP_256BIT)
+            self.load_slots(ST_CTX, &[(p.ioffset, init)], q.sb_ctx, 1, BYTESWAP_256BIT)
                 .await?;
         } else {
             self.load_slots(
