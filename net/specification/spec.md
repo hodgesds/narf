@@ -2980,19 +2980,27 @@ rec_seq sizes, crypto-info length, crypto API name).
   equal the cipher's struct). `ConfError::rekey` marks the
   `Tls{Tx,Rx}RekeyError` cases.
 - `RecordCipher::new(desc, optval)` allocates and keys the AEAD with
-  `narf_crypto::api::alloc_aead_sync(desc.alg)` (`gcm(aes)`, `ccm(aes)`
+  `narf_crypto::api::alloc_aead(desc.alg)` (`gcm(aes)`, `ccm(aes)`
   with Linux's 16-byte IV, `rfc7539(chacha20,poly1305)`; SM4 / ARIA
-  resolve only if registered, else `ENOENT`). Records are sealed and
-  opened in place under the socket's TLS lock, so offload engines are
-  excluded (Linux's software path also accepts async ones). `seal(type, data) -> Sealed { wire,
+  resolve only if registered, else `ENOENT`) — like Linux's
+  `crypto_alloc_aead(name, 0, 0)` the best implementation, which may be an
+  offload engine (`async_capable()`); `new_with_driver` picks one by
+  driver name. `seal(type, data) -> Sealed { wire,
   seq_wrapped }` frames one record (TLS 1.2 AES: nonce = salt + the 8-byte
   crypto_info IV, sent as the explicit nonce and incremented per record,
   13-byte AAD; TLS 1.3 and ChaCha20: nonce = IV XOR sequence;
   TLS 1.3: outer type 23, inner type byte, 5-byte AAD). `open(record) ->
   Opened { content_type, data, padded }` reverses it (`EBADMSG` on
-  authentication failure or an all-zero TLS 1.3 plaintext).
+  authentication failure or an all-zero TLS 1.3 plaintext); both poll an
+  asynchronous engine to completion. `seal_async` / `open_async` submit
+  without waiting (`PendingSeal` / `PendingOpen`, the sequence advances at
+  submission). `frame_plain(type, data)` frames a record for a NIC
+  (header, explicit nonce, plaintext, zero tag; TLS 1.2), `open_decrypted`
+  accounts for a record the NIC decrypted, `keystream(record)` is the GCM
+  keystream `tls_device_reencrypt` needs.
   `crypto_info()` is the `getsockopt` read-back with the live IV and
   sequence. Keys, IVs and plaintext are `Zeroizing`.
+  `CipherDesc::offloadable()` is Linux's flag (AES-GCM-128/256).
 - `parse_header(prot, buf) -> Result<Option<len>, errno>` is
   `tls_rx_msg_size`: waits for `prepend_size` bytes; `EMSGSIZE` past
   2^14 + overhead, `EBADMSG` below tag (+ explicit nonce), `EINVAL` for a
@@ -3000,6 +3008,58 @@ rec_seq sizes, crypto-info length, crypto API name).
 - `stats`: the per-namespace `LINUX_MIB_TLS*` counters and
   `render(ns)` for `/proc/net/tls_stat` (`%-32s\t%lu` in `tls_mib_list`
   order).
+- `async_crypto` (`tls_sw`'s asynchronous path): `TxQueue::new(waker)`,
+  `submit(cipher, type, data)`, `ready()` (completed records at the head,
+  in submission order; the first failed completion latches its errno and
+  empties the queue), `pending()` (`encrypt_pending`), `wait()`
+  (`tls_encrypt_async_wait`). `RxBatch::new(waker)`, `submit(cipher,
+  record)`, `pending()` (`decrypt_pending`), `wait(ns)` (results in record
+  order; `EBADMSG` counts `TlsDecryptError`). `rx_async_capable(cipher)`:
+  asynchronous AEAD and not TLS 1.3. The waker is the completion callback.
+- `device` (`tls_device.c`, `tls_device_fallback.c`):
+  `NETIF_F_HW_TLS_{TX,RX}{,_BIT}` (53/54), `OffloadDir`, `SyncType`
+  (`TLS_OFFLOAD_SYNC_TYPE_*`), `RESYNC_REQ*`, the resync intervals. A
+  driver implements `TlsDevOps` (`tls_dev_add(netdev, ctx, dir,
+  crypto_info, start_tcp_sn)`, `tls_dev_del`, `tls_dev_resync(netdev, ctx,
+  seq, rcd_sn, dir)`, and `tls_dev_xmit(netdev, ctx, seq, payload)` — the
+  TLS step of its `ndo_start_xmit`, since NARF's transmit hook carries no
+  socket) and installs it with `set_tlsdev_ops(name, ops)`
+  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier refuses
+  TLS features without ops (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs
+  `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
+  (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
+  on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
+  `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
+  copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
+  `EOPNOTSUPP` without the feature bit / ops or not TLS 1.2, `EINVAL`
+  non-GCM TX or device down, the driver's errno) and count
+  `Tls{Tx,Rx}Device` / `TlsCurr{Tx,Rx}Device`; `cleanup_tx` / `cleanup_rx`
+  release them. TX: `tx_push(ctx, cipher, type, data)` (plaintext record
+  onto the record list), `push_record`, `clean_acked(seq)`,
+  `tx_sync_info(seq)` (record and its bytes before a retransmitted
+  segment, for driver resync dumps), `tx_resync_request` /
+  `tx_resync_pending`, `sw_fallback(seq, payload)`, and
+  `validate_xmit(dev, seq, payload)` (device step on the bound device,
+  else fallback; `Ok(None)` pass, `Err` drop). RX: `mark_decrypted(seq,
+  len)` (the driver's `skb->decrypted`), `rx_resync_request(seq)`,
+  `rx_resync_async_{start,end,cancel}`, `set_resync_type`,
+  `rx_resync_new_rec(len, seq, rcd_sn, inq)`, `rx_decrypted(seq, len,
+  rcd_sn, inq) -> RxVerdict { Decrypted, Encrypted, Mixed }`, and
+  `rx_record(ctx, cipher, seq, record, inq)` (open without the AEAD,
+  re-encrypt a mixed record then decrypt, or decrypt).
+  `device_model` (kernel-test builds) is a software kTLS NIC for tests.
+- `info` (`tls_get_info`): `TLS_INFO_*`, `TLS_CONF_{BASE,SW,HW,HW_RECORD}`,
+  `TlsInfo`, `tls_get_info(&TlsInfo)` (the `INET_ULP_INFO_TLS` nest) and
+  `ulp_info_attr` (the whole `INET_DIAG_ULP_INFO` attribute).
+
+TCP (`tcp_stack`): `Tcb::tls_tx` holds the TX offload context; every
+data segment's payload goes through `validate_xmit` in `build_tcb_frame`
+before checksumming and ACKs call `clean_acked`. `set_tls_tx(id, ctx)`
+installs it, `tls_sock_info(id) -> TlsSockInfo { net_ns_id, write_seq,
+copied_seq, inq, egress, flow }` is what offload setup reads.
+`ethtool` features: bit 56 has no name (Linux retired
+`NETIF_F_HW_TLS_RECORD`); `netdev_fix_features` drops TLS TX without IP or
+HW checksum offload and TLS RX without RX checksum offload.
 
 The socket glue (TCP_ULP, `SOL_TLS`, send/receive/poll/splice) is the
 userspace crate's (`userspace/specification/spec.md` §3.8).

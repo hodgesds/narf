@@ -438,6 +438,11 @@ pub struct Tcb {
     /// `SO_TIMESTAMPING`: the requests of unacknowledged sends and the
     /// receive timestamps of unread data ([`super::tstamp`]).
     pub tstamp: Option<Box<super::tstamp::TcpTstamp>>,
+    /// kTLS device offload of the transmit side (`sk_validate_xmit_skb`
+    /// plus `icsk_clean_acked`): every data segment's payload passes
+    /// through it before the frame is built, and acknowledgements trim
+    /// its record list.
+    pub tls_tx: Option<Arc<crate::ktls::device::TlsDevCtx>>,
 }
 
 /// Cached per-connection egress: the chosen NIC's source MAC and its
@@ -1156,6 +1161,7 @@ impl Tcb {
             rcv_shutdown: false,
             egress: None,
             tstamp: None,
+            tls_tx: None,
         }
     }
 
@@ -3758,6 +3764,23 @@ fn build_tcb_frame(
     payload: &[u8],
     offload_csum: bool,
 ) -> TxFrame {
+    // `sk_validate_xmit_skb` (kTLS device offload): the offloading device
+    // gets the plaintext through its driver step, any other device the
+    // software-encrypted record bytes; a segment that cannot be encrypted
+    // is dropped (an empty frame is discarded by the emitter) and TCP
+    // retransmits what is still unacknowledged.
+    let tls_payload;
+    let payload = match t.tls_tx.as_ref() {
+        Some(ctx) if !payload.is_empty() => match ctx.validate_xmit(dev, seq, payload) {
+            Ok(Some(p)) => {
+                tls_payload = p;
+                &tls_payload[..]
+            }
+            Ok(None) => payload,
+            Err(_) => return TxFrame::Owned(Vec::new()),
+        },
+        _ => payload,
+    };
     // When the egress iface offers zero-copy TX and a pool buffer is big
     // enough for this frame, build straight into it — no copy before the DMA.
     // A TSO super-frame larger than the pool buffer, or a non-zero-copy iface,
@@ -6556,6 +6579,10 @@ fn handle_ack(
         let acked = ack.wrapping_sub(t.snd_una);
         let prior_snd_una = t.snd_una;
         t.snd_una = ack;
+        // `icsk_clean_acked` (`tls_tcp_clean_acked`).
+        if let Some(tls) = t.tls_tx.as_ref() {
+            tls.clean_acked(ack);
+        }
         // `tcp_clean_rtx_queue` → `tcp_ack_tstamp`.
         if t.tstamp.is_some() {
             acked_tstamps = super::tstamp::ack_tstamps(&mut t, prior_snd_una, ack);
@@ -7059,6 +7086,74 @@ pub fn __send_rst_for_test(id: u32) -> Option<()> {
     let seq = arc.lock().snd_nxt;
     send_rst(&arc, seq, 0, false);
     Some(())
+}
+
+/// What kTLS reads of a connection when it offloads a direction
+/// (`tls_set_device_offload{,_rx}`, `tls_device_rx_resync_new_rec`).
+#[derive(Clone, Debug)]
+pub struct TlsSockInfo {
+    /// Network namespace.
+    pub net_ns_id: u64,
+    /// `tp->write_seq`: sequence number of the next byte written.
+    pub write_seq: u32,
+    /// `tp->copied_seq`: sequence number of the next byte read.
+    pub copied_seq: u32,
+    /// `tcp_inq`: bytes readable now.
+    pub inq: u32,
+    /// The device the connection's segments leave through
+    /// (`get_netdev_for_sock`); `None` without a route.
+    pub egress: Option<iface::NetIfaceSnapshot>,
+    /// The 4-tuple.
+    pub flow: crate::ktls::device::TlsFlow,
+}
+
+/// [`TlsSockInfo`] of connection `id`.
+pub fn tls_sock_info(id: u32) -> Option<TlsSockInfo> {
+    let arc = lookup_tcb(id)?;
+    let t = arc.lock();
+    let egress = match &t.egress {
+        Some(e) => Some(e.dev.clone()),
+        None => iface_for_tcb(&t),
+    };
+    let inq = t.recv_buf.in_order_len() as u32;
+    let mut flow = crate::ktls::device::TlsFlow {
+        ipv6: t.is_ipv6,
+        sport: t.local_port,
+        dport: t.remote_port,
+        ..Default::default()
+    };
+    if t.is_ipv6 {
+        flow.saddr = t.local_addr6;
+        flow.daddr = t.remote_addr6;
+    } else {
+        flow.saddr[..4].copy_from_slice(&t.local_addr);
+        flow.daddr[..4].copy_from_slice(&t.remote_addr);
+    }
+    Some(TlsSockInfo {
+        net_ns_id: t.net_ns_id,
+        write_seq: t
+            .send_buf
+            .unacked_head_seq
+            .wrapping_add(t.send_buf.len() as u32),
+        copied_seq: t.rcv_nxt.wrapping_sub(inq),
+        inq,
+        egress,
+        flow,
+    })
+}
+
+/// Install (or with `None` remove) connection `id`'s kTLS transmit
+/// offload hook (`sk_validate_xmit_skb` + `icsk_clean_acked`). Returns
+/// `false` for an unknown connection.
+pub fn set_tls_tx(id: u32, ctx: Option<Arc<crate::ktls::device::TlsDevCtx>>) -> bool {
+    let Some(arc) = lookup_tcb(id) else {
+        return false;
+    };
+    // Dropped outside the connection lock: the context's last reference
+    // may go with it.
+    let old = core::mem::replace(&mut arc.lock().tls_tx, ctx);
+    drop(old);
+    true
 }
 
 /// Test-only: borrow the TCB lock for assertion.
