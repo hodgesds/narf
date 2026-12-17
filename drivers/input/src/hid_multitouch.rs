@@ -779,6 +779,11 @@ pub struct CompletedFrame<C: FrameContact> {
     /// (`mt_touch_report` `first_packet`); a continuation packet's
     /// button bits are ignored so a held button does not re-fire.
     pub button1: bool,
+    /// Right-button state (PTP Button 3) from the frame's FIRST
+    /// packet, same first-packet rule as `button1`. `button1`
+    /// itself is the OR of Button 1 and the external Button 2
+    /// (Linux `MT_QUIRK_WIN8_PTP_BUTTONS` / `code--` mapping).
+    pub button_right: bool,
     /// Scan Time of the frame (100 µs ticks); `None` when the
     /// reports carry no Scan Time (touchscreens, or a PTP
     /// descriptor without the field, decoded as 0).
@@ -837,6 +842,7 @@ pub struct FrameAccumulator<C: FrameContact> {
     received: usize,
     contacts: Vec<C>,
     button1: bool,
+    button_right: bool,
 }
 
 impl<C: FrameContact> FrameAccumulator<C> {
@@ -848,6 +854,7 @@ impl<C: FrameContact> FrameAccumulator<C> {
             received: 0,
             contacts: Vec::new(),
             button1: false,
+            button_right: false,
         }
     }
 
@@ -868,6 +875,7 @@ impl<C: FrameContact> FrameAccumulator<C> {
         contact_count: u8,
         scan_time: Option<u32>,
         button1: bool,
+        button_right: bool,
         contacts: &[C],
         active_ids: &[u8],
     ) -> Vec<CompletedFrame<C>> {
@@ -899,6 +907,7 @@ impl<C: FrameContact> FrameAccumulator<C> {
             self.received = 0;
             self.contacts.clear();
             self.button1 = button1;
+            self.button_right = button_right;
         }
 
         if contact_count == 0 {
@@ -970,11 +979,13 @@ impl<C: FrameContact> FrameAccumulator<C> {
         let frame = CompletedFrame {
             contacts: core::mem::take(&mut self.contacts),
             button1: self.button1,
+            button_right: self.button_right,
             scan_time: self.scan_time,
         };
         self.expected = 0;
         self.received = 0;
         self.button1 = false;
+        self.button_right = false;
         frame
     }
 }
@@ -1243,7 +1254,8 @@ impl MtDevice {
         let frames = st.accum_ptp.feed(
             decoded.contact_count,
             scan_key,
-            decoded.button1,
+            decoded.button1 || decoded.button2,
+            decoded.button3,
             &decoded.contacts,
             &active_ids,
         );
@@ -1272,6 +1284,7 @@ impl MtDevice {
         let frames = st.accum_screen.feed(
             decoded.contact_count,
             None,
+            false,
             false,
             &decoded.contacts,
             &active_ids,
@@ -1534,21 +1547,25 @@ fn emit_ptp_frame(
     // pointer pipeline (cursor pump, libinput-style gesture
     // engine) already listens. We emit a zero-delta PointerEvent
     // on transition so the consumer sees the button-state change
-    // without a synthetic motion event. BTN_RIGHT comes from a
-    // hypothetical Button 2 the PTP profile doesn't yet expose;
-    // when it does, the same diff path adds it.
-    if frame.button1 != state.last_left {
-        let buttons = if frame.button1 {
-            PointerButtons::LEFT
-        } else {
-            PointerButtons::EMPTY
-        };
+    // without a synthetic motion event. `frame.button1` is
+    // Button 1 OR the external Button 2 (Linux
+    // `MT_QUIRK_WIN8_PTP_BUTTONS`); Button 3 rides
+    // `PointerButtons::RIGHT` (`BTN_RIGHT`).
+    if frame.button1 != state.last_left || frame.button_right != state.last_right {
+        let mut buttons = PointerButtons::EMPTY;
+        if frame.button1 {
+            buttons |= PointerButtons::LEFT;
+        }
+        if frame.button_right {
+            buttons |= PointerButtons::RIGHT;
+        }
         let _ = push_global(InputEvent::Pointer(PointerEvent {
             dx: 0,
             dy: 0,
             buttons,
         }));
         state.last_left = frame.button1;
+        state.last_right = frame.button_right;
         MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
         emitted += 1;
     }
@@ -1936,6 +1953,8 @@ pub fn __build_ptp_decoded_full_for_test(
         contact_count,
         scan_time,
         button1,
+        button2: false,
+        button3: false,
     }
 }
 
@@ -1968,6 +1987,8 @@ pub fn __build_ptp_decoded_flags_for_test(
         contact_count: n,
         scan_time: 0,
         button1,
+        button2: false,
+        button3: false,
     }
 }
 

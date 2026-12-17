@@ -226,7 +226,9 @@ pub struct PtpTouchpad {
     /// relative motion. `None` until the first in-range contact.
     last_xy: IrqSafeSpinLock<Option<(i32, i32)>>,
     /// Last seen mechanical button state, for press/release diff.
-    last_button: IrqSafeSpinLock<bool>,
+    /// Last PointerButtons bits (LEFT = Button1|Button2,
+    /// RIGHT = Button3; issue #2804).
+    last_button: IrqSafeSpinLock<u8>,
     /// evdev ROUTER device id — for unregister on detach.
     pub(crate) evdev_id: DeviceId,
     /// evdev DeviceNode — pointer events dispatched here.
@@ -517,7 +519,7 @@ pub async fn try_bind_touchpad_already_addressed(
         profile,
         mt,
         last_xy: IrqSafeSpinLock::new(None),
-        last_button: IrqSafeSpinLock::new(false),
+        last_button: IrqSafeSpinLock::new(0),
         ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
             contacts_max,
             hid_multitouch::lookup_class(MtClass::Win8).quirks,
@@ -665,11 +667,13 @@ fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
         .find(|c| c.in_range && c.confidence);
     let mut emitted = 0usize;
 
-    let buttons = if r.button1 {
-        PointerButtons::LEFT
-    } else {
-        PointerButtons::from_bits_truncate(0)
-    };
+    let mut buttons = PointerButtons::from_bits_truncate(0);
+    if r.button1 || r.button2 {
+        buttons |= PointerButtons::LEFT;
+    }
+    if r.button3 {
+        buttons |= PointerButtons::RIGHT;
+    }
 
     // Pointer motion based on first-contact xy diff.
     if let Some(c) = primary {
@@ -696,8 +700,8 @@ fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
     // Button transition.
     {
         let mut last_btn = pad.last_button.lock();
-        if *last_btn != r.button1 {
-            *last_btn = r.button1;
+        if *last_btn != buttons.bits() {
+            *last_btn = buttons.bits();
             // Legacy ring.
             push_global(InputEvent::Pointer(PointerEvent {
                 dx: 0,
@@ -972,7 +976,7 @@ pub(crate) mod tests {
             profile,
             mt: None,
             last_xy: IrqSafeSpinLock::new(None),
-            last_button: IrqSafeSpinLock::new(false),
+            last_button: IrqSafeSpinLock::new(0),
             ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
                 contacts_max,
                 hid_multitouch::lookup_class(MtClass::Win8).quirks,

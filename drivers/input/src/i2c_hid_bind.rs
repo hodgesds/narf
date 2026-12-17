@@ -1623,7 +1623,7 @@ async fn pump_task_inner(
     // on first contact movement).
     let mut last_x: Option<i32> = None;
     let mut last_y: Option<i32> = None;
-    let mut last_button = false;
+    let mut last_button = 0u8;
     // Per-device PTP evdev slot tracker (the evdev node gets every
     // contact; the global-ring feed keeps first-contact
     // relative-pointer semantics for in-kernel consumers — that is
@@ -2228,7 +2228,7 @@ fn push_ptp_pointer(
     decoded: &narf_hid::ptp::DecodedReport,
     last_x: &mut Option<i32>,
     last_y: &mut Option<i32>,
-    last_button: &mut bool,
+    last_button: &mut u8,
 ) {
     let active = decoded
         .contacts
@@ -2255,16 +2255,18 @@ fn push_ptp_pointer(
             (0, 0)
         }
     };
-    let buttons = if decoded.button1 {
-        narf_input::PointerButtons::LEFT
-    } else {
-        narf_input::PointerButtons::EMPTY
-    };
+    let mut buttons = narf_input::PointerButtons::EMPTY;
+    if decoded.button1 || decoded.button2 {
+        buttons |= narf_input::PointerButtons::LEFT;
+    }
+    if decoded.button3 {
+        buttons |= narf_input::PointerButtons::RIGHT;
+    }
     // Emit on any motion or any button transition; suppress
     // zero-delta no-button-change frames so the ring doesn't fill
     // with idle hover noise.
-    let button_changed = decoded.button1 != *last_button;
-    *last_button = decoded.button1;
+    let button_changed = buttons.bits() != *last_button;
+    *last_button = buttons.bits();
     if dx == 0 && dy == 0 && !button_changed {
         return;
     }
@@ -2772,7 +2774,7 @@ pub fn __push_ptp_pointer_for_test(
     decoded: &narf_hid::ptp::DecodedReport,
     last_x: &mut Option<i32>,
     last_y: &mut Option<i32>,
-    last_button: &mut bool,
+    last_button: &mut u8,
 ) {
     push_ptp_pointer(decoded, last_x, last_y, last_button);
 }
