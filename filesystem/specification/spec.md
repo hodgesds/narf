@@ -4320,7 +4320,8 @@ pub mod keyring; // Keyring (per superblock): add / add_hw_wrapped / begin_remov
                  // evicted from the device on drop)
 pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
                  //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
-                 // crypt_block (async, per data unit), encrypt_name /
+                 // crypt_block (async, per data unit), crypt_data_unit_sync
+                 // (one short unit: UBIFS data nodes), encrypt_name /
                  // decrypt_name, iv(index); is_inline(), inline_crypt(lblk)
                  //   -> Option<BioCryptContext> (key + fscrypt_generate_dun)
 pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of

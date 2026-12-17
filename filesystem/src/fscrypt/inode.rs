@@ -435,6 +435,29 @@ impl InodeKey {
         Ok(out)
     }
 
+    /// `fscrypt_crypt_data_unit` on `data` alone as data unit `index`, for
+    /// a filesystem that stores less than a whole unit (UBIFS data nodes:
+    /// `fscrypt_encrypt_block_inplace` / `_decrypt_`). `data` must be a
+    /// non-empty multiple of 16 bytes, at most one data unit (`EINVAL`).
+    pub fn crypt_data_unit_sync(
+        &self,
+        encrypt: bool,
+        index: u64,
+        data: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
+        if data.is_empty() || data.len() % 16 != 0 || data.len() > 1usize << self.du_bits {
+            return Err(FsError::InvalidData);
+        }
+        let tfm = self.tfm()?;
+        let iv = self.iv(index);
+        if encrypt {
+            tfm.encrypt_sync(&iv, data)
+        } else {
+            tfm.decrypt_sync(&iv, data)
+        }
+        .map_err(crypto_err)
+    }
+
     /// `fscrypt_fname_encrypted_size` with `max_len`: `None` if `len`
     /// exceeds it (`-ENAMETOOLONG`).
     pub fn encrypted_name_len(&self, len: usize, max_len: usize) -> Option<usize> {
