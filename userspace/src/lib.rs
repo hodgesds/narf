@@ -163,6 +163,7 @@ pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
 mod abi_af_alg_tests;
+mod abi_af_key_tests;
 mod abi_aio_tests;
 mod abi_alarm_clock_tests;
 mod abi_async_tests;

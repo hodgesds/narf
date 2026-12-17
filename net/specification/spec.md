@@ -2319,21 +2319,55 @@ encapsulations).
   does not bind an IPv6 outer route; ICMPv6 errors reach only a local
   sender through `lo`.
 - **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
-  `userspace/src/socket/xfrm.rs`. `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY`
-  set per-socket policies (`sock::user_policy`); `IP_IPSEC_POLICY`/
-  `IPV6_IPSEC_POLICY` answer `-EOPNOTSUPP` as Linux does without
-  `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
-  `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
-  `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
-- **Not yet:** PF_KEY v2 (`AF_KEY`), IPComp (SAs are accepted, no
+  `userspace/src/socket/xfrm.rs`. `sock::user_policy` is
+  `xfrm_user_policy`: the netlink key manager compiles
+  `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY` (an `xfrm_userpolicy_info` and
+  templates), then PF_KEY's `key::compile_policy` compiles
+  `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
+  `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
+  else the last error stands (so a malformed `IP_XFRM_POLICY` is
+  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
+  reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
+  counters.
+- **PF_KEY v2.** `net/src/key/` is `net/key/af_key.c` (RFC 2367 with
+  the KAME `SADB_X_*` extensions) over the same SAD and SPD.
+  `key::PfkeySock::create(ns, rcvbuf, sndbuf)` is a socket past
+  `pfkey_create`'s checks (the socket layer enforces `CAP_NET_ADMIN`,
+  `SOCK_RAW` and `PF_KEY_V2`); `sendmsg(data, flags)` takes one
+  message: a bad base header fails the call (`-EINVAL` / `-EMSGSIZE`),
+  any later error is returned as a header-only reply with
+  `sadb_msg_errno`, and the call succeeds. `recv(buf, flags)` returns
+  (copied, length) or `-EAGAIN`; `readiness()` / `poll_mask()` / `inq()`
+  serve poll, `set_bufs` follows `SO_RCVBUF`/`SO_SNDBUF`, `release()`
+  leaves the table and zeroes what was queued. Every `SADB_*` and
+  `SADB_X_*` type is handled with Linux's extension checks and errnos
+  (GETSPI, UPDATE, ADD, DELETE, GET, ACQUIRE, REGISTER, EXPIRE, FLUSH,
+  DUMP, X_PROMISC, X_SPDADD/UPDATE/SETIDX/DELETE/GET/DELETE2/DUMP/FLUSH,
+  X_MIGRATE as with `CONFIG_NET_KEY_MIGRATE`), with the `pfkey_broadcast`
+  delivery modes, `ENOBUFS` at the receive buffer and dumps that pause
+  at two thirds of it. PF_KEY sees main-type policies only: its SPD
+  messages act on `XFRM_POLICY_TYPE_MAIN`, and sub-policy changes and
+  flushes are not reported to it. PF_KEY is the second key manager:
+  every SA and policy change, flush, expire, ACQUIRE (`km_query`,
+  success if either delivers), NAT-T mapping change (`km_new_mapping`,
+  only if netlink delivered none) and MIGRATE (`km_migrate`) made
+  through either interface reaches both. Algorithms are the
+  `aalg_list`/`ealg_list`/`calg_list` PF_KEY ids (`key::algs`), probed
+  against `narf_crypto::api` at `SADB_REGISTER`; AEADs are not
+  nameable, as on Linux.
+- **Not yet:** IPComp (SAs are accepted, no
   compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
   TCP MSS reduction for transforms, and the `replay_maxage` timer event
   (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent).
   MIGRATE cannot move an SA onto packet offload (`XFRMA_OFFLOAD_DEV`
   with `XFRM_OFFLOAD_PACKET` fails the copy). NARF has no IPv6
-  forwarding path, so there is no IPv6 FWD policy check.
+  forwarding path, so there is no IPv6 FWD policy check. PF_KEY has no
+  `/proc/net/pfkey`, ignores `SADB_X_EXT_SEC_CTX` past its length
+  check (no LSM), and its ACQUIRE carries the xfrm state's sequence
+  number rather than a separate PF_KEY counter.
 
-Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`).
+Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`, `net/src/key/tests.rs`).
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 

@@ -70,6 +70,11 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         // has been attached to the socket.
         sock.init_packet(proto);
     }
+    if domain == crate::socket::AF_KEY {
+        // pfkey_create links the socket into its network namespace's
+        // table, so (as for AF_PACKET) only once the namespace is set.
+        sock.init_pfkey();
+    }
     if domain == crate::socket::AF_NETLINK {
         if let Some(owner) = crate::task::task_get(task) {
             crate::network_daemon::delegate_socket(&owner, &sock);
@@ -119,6 +124,19 @@ fn task_net_raw_capable(task: u64) -> bool {
     task_capable(task, CAP_NET_RAW)
 }
 
+/// `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the creator's network
+/// namespace (`pfkey_create`), as [`task_net_raw_capable`] is for
+/// CAP_NET_RAW.
+fn task_net_admin_capable(task: u64) -> bool {
+    #[cfg(feature = "container")]
+    {
+        if let Some(net) = crate::namespaces::current_net_ns(task) {
+            return task_ns_capable(task, &net.owner_user_ns(), CAP_NET_ADMIN);
+        }
+    }
+    task_capable(task, CAP_NET_ADMIN)
+}
+
 /// `sock_create` validation shared by `socket(2)` and `socketpair(2)`, in the
 /// order Linux applies it. `kind` has already had SOCK_CLOEXEC/SOCK_NONBLOCK
 /// stripped. Returns the (family, type, protocol) the socket is built with:
@@ -139,6 +157,9 @@ fn task_net_raw_capable(task: u64) -> bool {
 ///     SOCK_RAW without CAP_NET_RAW → -EPERM.
 ///   - `netlink_create`: a type other than RAW/DGRAM → -ESOCKTNOSUPPORT;
 ///     protocol outside `[0, MAX_LINKS)` → -EPROTONOSUPPORT.
+///   - `pfkey_create`: no CAP_NET_ADMIN over the network namespace →
+///     -EPERM; a type other than RAW → -ESOCKTNOSUPPORT; a protocol other
+///     than PF_KEY_V2 → -EPROTONOSUPPORT.
 ///
 /// AF_INET6 registers TCP and UDP. Raw IPv6 remains unavailable until its
 /// checksum and ICMPv6 filtering ABI is implemented; unlike UDP, it must not
@@ -150,7 +171,8 @@ pub(super) fn validate_socket_create(
     task: u64,
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
-        AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_XDP,
+        AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET, AF_UNIX,
+        AF_XDP, PF_KEY_V2,
         BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, IPPROTO_ICMP,
         IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
@@ -239,6 +261,18 @@ pub(super) fn validate_socket_create(
                 return Err(EPROTONOSUPPORT);
             }
             Ok((domain, kind, 0))
+        }
+        AF_KEY => {
+            if !task_net_admin_capable(task) {
+                return Err(EPERM);
+            }
+            if kind != SOCK_RAW {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            if protocol != PF_KEY_V2 as i32 {
+                return Err(EPROTONOSUPPORT);
+            }
+            Ok((domain, kind, PF_KEY_V2))
         }
         AF_PACKET => {
             // packet_create checks authority before type, and treats protocol
