@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bzimage;
+pub mod kexec;
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;

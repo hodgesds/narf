@@ -2667,6 +2667,19 @@ pub enum Syscall {
     /// POWER_OFF and HALT to the ACPI S5 path.
     Reboot,
 
+    /// `kexec_load(entry, nr_segments, segments, flags)` — load a
+    /// kernel image for a later `reboot(LINUX_REBOOT_CMD_KEXEC)`.
+    /// Linux (x86_64=246, aarch64=104). CAP_SYS_BOOT; segment list
+    /// validated by `narf_boot::kexec`; execute is refused by name
+    /// until the quiesce/jump slice (#4008).
+    KexecLoad,
+
+    /// `kexec_file_load(kernel_fd, initrd_fd, cmdline_len, cmdline,
+    /// flags)` — fd-based form; the image must be a bzImage this
+    /// kernel's parser accepts (NARF-emitted or Linux).
+    /// Linux (x86_64=320, aarch64=294).
+    KexecFileLoad,
+
     /// `geteuid()` — effective uid (== real uid in NARF).
     /// Linux (x86_64=107, aarch64=175).
     Geteuid,
@@ -3189,6 +3202,8 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::Mount, 165),
     (Syscall::Umount2, 166),
     (Syscall::Reboot, 169),
+    (Syscall::KexecLoad, 246),
+    (Syscall::KexecFileLoad, 320),
     (Syscall::SetHostname, 170),
     (Syscall::Gettid, 186),
     (Syscall::Tkill, 200),
@@ -3613,6 +3628,8 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     // Wave-72 — UTS/IPC syscalls (gated `container`).
     (Syscall::Uname, 160),
     (Syscall::Reboot, 142),
+    (Syscall::KexecLoad, 104),
+    (Syscall::KexecFileLoad, 294),
     (Syscall::Setdomainname, 162),
     (Syscall::Shmget, 194),
     (Syscall::Semget, 190),
