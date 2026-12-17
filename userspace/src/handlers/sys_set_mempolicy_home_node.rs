@@ -40,11 +40,12 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
     let walk = || {
         let (walk_end, refused) = match space.as_ref() {
             // SAFETY: the VMA transaction is held (`walk` runs under it).
-            Some(space) => match unsafe { split_for_home_node(space, scope, start, end, home_node) }
-            {
-                Ok(split) => split,
-                Err(errno) => return errno,
-            },
+            Some(space) => {
+                match unsafe { split_for_home_node(space, scope, start, end, home_node) } {
+                    Ok(split) => split,
+                    Err(errno) => return errno,
+                }
+            }
             None => (end, false),
         };
         let errno = match set_home_node(scope, start, walk_end, home_node) {
@@ -95,7 +96,8 @@ unsafe fn split_for_home_node(
             .and_then(|ranges| mbind_policy_at(ranges, at))
     };
     let changes = |at: u64| {
-        policy_at(at).is_some_and(|policy| takes_home_node(&policy) && policy.home_node != home_node)
+        policy_at(at)
+            .is_some_and(|policy| takes_home_node(&policy) && policy.home_node != home_node)
     };
     let split = |at: u64| -> Result<bool, i64> {
         // SAFETY: the caller holds the VMA transaction.

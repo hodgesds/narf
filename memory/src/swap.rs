@@ -782,7 +782,9 @@ impl SlotAllocator {
         let base = slot - run;
         let top = base.checked_add(n as u64).ok_or(SwapError::NoSlots)?;
         if top > SwapPte::MAX_OFFSET
-            || self.capacity.is_some_and(|capacity| top - FIRST_SLOT > capacity)
+            || self
+                .capacity
+                .is_some_and(|capacity| top - FIRST_SLOT > capacity)
         {
             return Err(SwapError::NoSlots);
         }

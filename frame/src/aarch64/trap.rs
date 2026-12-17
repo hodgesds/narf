@@ -695,10 +695,7 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
             };
             if healed {
                 // It heals without I/O: a minor fault.
-                narf_lib::kstat::account_fault(
-                    narf_userspace::handlers::current_task_id(),
-                    false,
-                );
+                narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
                 return HealOutcome::Healed;
             }
         }
