@@ -36,32 +36,42 @@ pub(crate) fn sys_getcwd(ctx: &mut dyn TrapContext) {
     // Linux takes `unsigned long size`; a "negative" size is simply huge.
     let len = args.arg1 as usize;
     let task = current_task_id();
-    let cwd = task_map_get(&CWD_TABLE, fs_key(task)).unwrap_or_else(|| alloc::string::String::from("/"));
-    // `if (unlikely(d_unlinked(pwd.dentry))) { error = -ENOENT; }` — and it
-    // is the FIRST thing decided, ahead of the length and copy checks, so a
-    // task whose working directory was removed gets -ENOENT even when its
-    // buffer is also too small.
-    //
-    // NARF keeps the cwd as a string with no dentry to invalidate, so
-    // "removed" is tested by re-resolving it. The two agree on the case that
-    // matters — `rmdir` under a task's feet, which is how a shell discovers
-    // its cwd is gone — and differ only if the same path is RE-CREATED
-    // afterwards: Linux still reports ENOENT there, because the dentry the
-    // task holds stays unlinked, while this resolves the new directory and
-    // succeeds. That is a smaller divergence than answering a valid path for
-    // a directory that no longer exists.
-    //
-    // The cwd is stored in the caller's view (relative to its root, the
-    // frame chdir records), while the stat resolver walks host paths, so the
-    // probe must be re-rooted first — `resolve_cwd_path`, the same rewrite
-    // chdir validated the directory through. Probing the bare cwd tested the
-    // root-relative spelling against the HOST root: under a root other than
-    // "/" (every task below a directly rooted PID 1; any chroot) a live
-    // directory that has no twin at that spelling outside the root read as
-    // removed. That was the `getcwd: cannot access parent directories`
-    // every SSH login printed from its home directory, while a cwd like
-    // /tmp, which happens to exist on both sides, kept working.
-    if stat_ino_path_dir_aware_ext(&resolve_cwd_path(task, &cwd), true).is_err() {
+    // Render from the fs_struct pins when they can answer (Refs
+    // #3177): Linux `prepend_path(&pwd, &root)` reports the cwd
+    // dentry's CURRENT path, so a renamed cwd reports its new name,
+    // and `d_unlinked(pwd.dentry)` is ENOENT even if the same path
+    // was re-created afterwards. The cwd string can express neither.
+    let (cwd, pinned) = match cwd_from_pin(task) {
+        PinnedCwd::Path(path) => (path, true),
+        PinnedCwd::Deleted => {
+            // `if (unlikely(d_unlinked(pwd.dentry))) { error = -ENOENT; }`
+            // — the FIRST thing decided, ahead of the length and copy
+            // checks, so a task whose working directory was removed
+            // gets -ENOENT even when its buffer is also too small.
+            ctx.set_return(errno_ret(ENOENT));
+            return;
+        }
+        PinnedCwd::Unavailable => (
+            task_map_get(&CWD_TABLE, fs_key(task))
+                .unwrap_or_else(|| alloc::string::String::from("/")),
+            false,
+        ),
+    };
+    // String-funnel fallback (no pin, lazy-detached mount, cwd
+    // outside the root pin): "removed" is tested by re-resolving the
+    // stored cwd. The cwd is stored in the caller's view (relative
+    // to its root, the frame chdir records), while the stat resolver
+    // walks host paths, so the probe must be re-rooted first —
+    // `resolve_cwd_path`, the same rewrite chdir validated the
+    // directory through. Probing the bare cwd tested the
+    // root-relative spelling against the HOST root: under a root
+    // other than "/" (every task below a directly rooted PID 1; any
+    // chroot) a live directory that has no twin at that spelling
+    // outside the root read as removed. That was the `getcwd: cannot
+    // access parent directories` every SSH login printed from its
+    // home directory, while a cwd like /tmp, which happens to exist
+    // on both sides, kept working.
+    if !pinned && stat_ino_path_dir_aware_ext(&resolve_cwd_path(task, &cwd), true).is_err() {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
