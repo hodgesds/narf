@@ -2438,6 +2438,7 @@ fn smoke_input_prop_codes_match_linux() -> TestResult {
         (prop::TOPBUTTONPAD, 0x04),
         (prop::POINTING_STICK, 0x05),
         (prop::ACCELEROMETER, 0x06),
+        (prop::PRESSUREPAD, 0x07),
     ];
     for (i, (got, want)) in codes.iter().enumerate() {
         if got != want {

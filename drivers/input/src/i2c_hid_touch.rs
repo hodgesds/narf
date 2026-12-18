@@ -148,8 +148,16 @@ pub fn add_mt_distance_axis(caps: &mut DeviceCaps) {
 
 /// Caps for a Precision Touchpad collection: slot-protocol-B axes over
 /// the profile's logical ranges, clickpad button, `INPUT_PROP_POINTER
-/// | INPUT_PROP_BUTTONPAD`.
-pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps {
+/// | INPUT_PROP_BUTTONPAD`, plus `INPUT_PROP_PRESSUREPAD` when the
+/// probe-time Button Type says pressurepad (Linux
+/// `mt_touch_input_configured`: pressurepad is BUTTONPAD +
+/// PRESSUREPAD; clickpad and unknown keep BUTTONPAD alone, the
+/// `buttons_count == 1` inference). Issue #2804.
+pub fn build_ptp_caps(
+    profile: &PtpProfile,
+    identity: &DeviceCaps,
+    button_type: crate::hid_mt_features::ButtonType,
+) -> DeviceCaps {
     let mut caps = identity.clone();
     let first = profile.contacts.first();
     let x = first
@@ -185,6 +193,9 @@ pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps
     }
     caps.add_prop(prop::POINTER);
     caps.add_prop(prop::BUTTONPAD);
+    if button_type == crate::hid_mt_features::ButtonType::Pressurepad {
+        caps.add_prop(prop::PRESSUREPAD);
+    }
     caps
 }
 

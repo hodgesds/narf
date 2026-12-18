@@ -1053,9 +1053,9 @@ pub struct MtDevice {
     pub quirks: MtQuirks,
     pub max_contacts: u8,
     /// Button Type from `GET_FEATURE` at probe (issue #2801):
-    /// clickpad vs pressurepad. Recorded here for the button
-    /// semantics of issue #2804; the pump does not branch on it
-    /// yet.
+    /// clickpad vs pressurepad. The evdev caps publish it as
+    /// `INPUT_PROP_BUTTONPAD` / `INPUT_PROP_PRESSUREPAD`
+    /// (issue #2804); the pump does not branch on it.
     pub button_type: mt_features::ButtonType,
     pub profile: MtProfile,
     state: IrqSafeSpinLock<MtPumpState>,

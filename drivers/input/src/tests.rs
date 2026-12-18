@@ -5056,7 +5056,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         if !caps.has_prop(prop::BUTTONPAD) || !caps.has_prop(prop::POINTER) {
             return TestResult::Fail("PTP caps must carry POINTER+BUTTONPAD props");
         }
@@ -5170,7 +5174,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
@@ -5244,7 +5252,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
@@ -5340,7 +5352,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         // The 0x0018 class carries `NOT_SEEN_MEANS_UP`, so a
@@ -5439,7 +5455,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x27C6, 0x01E8, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         // Goodix 0x0018 class: NOT_SEEN_MEANS_UP + HOVERING +
@@ -5535,7 +5555,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
@@ -5619,7 +5643,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let mut caps = build_ptp_caps(&profile, &identity);
+        let mut caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         add_mt_distance_axis(&mut caps);
         if caps.abs_info(abs::ABS_MT_DISTANCE).map(|i| i.max) != Some(1) {
             return TestResult::Fail("ABS_MT_DISTANCE axis must be declared 0..=1");
@@ -14878,7 +14906,11 @@ fn smoke_ptp_caps_finger_tools_and_physical_resolution() -> TestResult {
     y.unit = 0x13;
     y.unit_exp = -2;
     let identity = DeviceCaps::new();
-    let caps = build_ptp_caps(&profile, &identity);
+    let caps = build_ptp_caps(
+        &profile,
+        &identity,
+        crate::hid_mt_features::ButtonType::Unknown,
+    );
     for key in [
         btn::BTN_TOOL_FINGER,
         btn::BTN_TOOL_DOUBLETAP,
@@ -14901,9 +14933,13 @@ fn smoke_ptp_caps_finger_tools_and_physical_resolution() -> TestResult {
         }
     }
     profile.contacts[0].x.as_mut().unwrap().unit = 0;
-    if build_ptp_caps(&profile, &identity)
-        .abs_info(abs::ABS_X)
-        .map(|i| i.res)
+    if build_ptp_caps(
+        &profile,
+        &identity,
+        crate::hid_mt_features::ButtonType::Unknown,
+    )
+    .abs_info(abs::ABS_X)
+    .map(|i| i.res)
         != Some(0)
     {
         return TestResult::Fail("unsupported physical units must remain unknown");
@@ -14945,7 +14981,11 @@ fn smoke_hid_goodix_ptp_publication_buttonpad() -> TestResult {
         "",
         InputId::new(bus::I2C, GOODIX_VENDOR_ID, GOODIX_GT7868Q_01E8, 0x0001),
     );
-    let caps = build_ptp_caps(&profile, &identity);
+    let caps = build_ptp_caps(
+        &profile,
+        &identity,
+        crate::hid_mt_features::ButtonType::Unknown,
+    );
     if !caps.has_prop(prop::BUTTONPAD) || !caps.has_prop(prop::POINTER) {
         return TestResult::Fail("GT7868Q PTP caps must carry POINTER+BUTTONPAD props");
     }
@@ -14955,6 +14995,37 @@ kernel_test_in!(
     "drivers/input/hid-goodix",
     smoke_hid_goodix_ptp_publication_buttonpad
 );
+
+fn smoke_ptp_caps_pressurepad_prop() -> TestResult {
+    use crate::hid_mt_features::ButtonType;
+    use crate::i2c_hid_touch::build_ptp_caps;
+    use narf_input::evdev::{prop, DeviceCaps};
+    let blob = narf_hid::ptp::__ptp_descriptor_blob();
+    let parsed = match narf_hid::parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+    };
+    let profile = match narf_hid::ptp::detect(&parsed) {
+        Some(p) => p,
+        None => return TestResult::Fail("PTP detect rejected the descriptor"),
+    };
+    let identity = DeviceCaps::new();
+    // Linux `mt_touch_input_configured` (issue #2804): pressurepad
+    // publishes BUTTONPAD + PRESSUREPAD; clickpad and unknown
+    // (no Button Type field / GET failed) publish BUTTONPAD alone.
+    let pressure = build_ptp_caps(&profile, &identity, ButtonType::Pressurepad);
+    if !pressure.has_prop(prop::BUTTONPAD) || !pressure.has_prop(prop::PRESSUREPAD) {
+        return TestResult::Fail("pressurepad caps must carry BUTTONPAD+PRESSUREPAD");
+    }
+    for button_type in [ButtonType::Clickpad, ButtonType::Unknown] {
+        let caps = build_ptp_caps(&profile, &identity, button_type);
+        if !caps.has_prop(prop::BUTTONPAD) || caps.has_prop(prop::PRESSUREPAD) {
+            return TestResult::Fail("clickpad/unknown caps must carry BUTTONPAD only");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/i2c-hid", smoke_ptp_caps_pressurepad_prop);
 
 fn smoke_hid_goodix_nsmu_class_attach_synthesises_release() -> TestResult {
     // The NSMU class entry must flow through `MtDevice::attach`

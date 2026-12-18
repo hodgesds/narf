@@ -457,6 +457,9 @@ pub mod prop {
     pub const POINTING_STICK: u16 = 0x05;
     /// The device is an accelerometer.
     pub const ACCELEROMETER: u16 = 0x06;
+    /// Pressurepad: pressure triggers clicks (set in addition to
+    /// `BUTTONPAD`, never instead of it).
+    pub const PRESSUREPAD: u16 = 0x07;
 }
 
 /// Stable hardware identity for one evdev device — the in-kernel form of
