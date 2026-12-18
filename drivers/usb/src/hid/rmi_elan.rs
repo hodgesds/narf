@@ -2331,7 +2331,46 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                     total += pump_report(binding, &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)]);
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(e) => {
+                    // Pump errors were swallowed silently: a
+                    // persistent poll failure ended the pump with
+                    // contacts possibly held down and no trace
+                    // (issue #2795). `poll_interrupt_in` already
+                    // re-arms on a transfer-error completion; for
+                    // the other error shapes (DMA buffer gone,
+                    // re-arm itself failing) re-arm explicitly so
+                    // the endpoint is never left unarmed, release
+                    // tracked contacts so no finger stays down in
+                    // userspace, and log rate-limited (first, then
+                    // every 64th) so a wedged endpoint is visible
+                    // without flooding the console. The binding
+                    // stays registered: a transient error must not
+                    // unbind the touchpad (Linux usbhid resubmits
+                    // the URB the same way); controller-recovery
+                    // re-probe is the #2795 remainder.
+                    use core::fmt::Write as _;
+                    use core::sync::atomic::{AtomicU32, Ordering};
+                    static PUMP_ERRORS: AtomicU32 = AtomicU32::new(0);
+                    let count = PUMP_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == 1 || count % 64 == 0 {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  usb-hid: rmi-elan slot={} pump poll error ({:?}, #{count}); re-arming endpoint, contacts released",
+                            binding.slot_id, e
+                        );
+                    }
+                    total += binding.pump.lock().release_all(
+                        binding.x_range,
+                        binding.y_range,
+                        &binding.evdev_node,
+                    );
+                    let _ = xhci_dev.arm_interrupt_in(
+                        binding.slot_id,
+                        binding.in_dci,
+                        RMI_ELAN_IN_BUF_BYTES as u32,
+                    );
+                    break;
+                }
             }
         }
         // Completed interrupt-IN transfers are activity on the
