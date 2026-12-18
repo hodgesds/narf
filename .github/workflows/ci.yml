@@ -281,6 +281,32 @@ jobs:
       - name: Host unit-test gate
         run: cargo narf test host-test
 
+  # verification/btrfs-host: the host-side crash-cut harness (btrfs
+  # check oracle) existed but no CI job ran it (#3611), so a btrfs
+  # change could break crash consistency while every gate stayed
+  # green. Reduced root scenario (1 seed, 1000 ops, 16 crash cuts)
+  # on diffs that touch btrfs/filesystem subsystems or a full run;
+  # the full scenario set stays a local/nightly-scale run.
+  btrfs-host:
+    name: btrfs-host crash harness (root, reduced)
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.full == 'true' || contains(needs.changes.outputs.subsystems, 'btrfs') || contains(needs.changes.outputs.subsystems, 'filesystem')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+
+      - name: Install btrfs-progs (mkfs.btrfs / btrfs check oracle)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs
+
+      - name: btrfs-host root scenario with crash cuts
+        run: cargo narf smoke btrfs-host-rw --scenario root --seeds 1 --ops 1000 --cuts 16
+
   packaging:
     name: native package and UEFI layout tests
     needs: [changes, lint-gate]
