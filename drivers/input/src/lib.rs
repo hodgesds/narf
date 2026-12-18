@@ -23,6 +23,7 @@ pub mod goodix;
 pub mod goodix_berlin;
 pub mod goodix_berlin_dt;
 pub mod goodix_berlin_irq;
+pub mod hid_desc_validate;
 pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_apple_touchbar;
