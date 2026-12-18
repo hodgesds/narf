@@ -189,10 +189,11 @@ pub fn ip_checksum(buf: &[u8]) -> u16 {
 /// a pseudo-header and an L4 segment in place instead of first copying both
 /// into a scratch `Vec`.
 ///
-/// Speed: buffers of 256 bytes or more first try the AVX2 path in
-/// `narf_crypto::simd` (#3616), which owns the wide-SIMD guard;
-/// below that the section entry would cost more than it saves, and
-/// where AVX2 is unavailable the scalar path below runs. The scalar
+/// Speed: buffers of 256 bytes or more first try the vector path
+/// in `narf_crypto::simd` (#3616: AVX-512BW/AVX2 in the wide-SIMD
+/// guard on x86, NEON on aarch64); below that the section entry
+/// would cost more than it saves, and where no vector path is
+/// available the scalar path below runs. The scalar
 /// sum is accumulated 8 bytes per step into a `u64` (as two 32-bit
 /// halves, so it cannot overflow for any buffer under 16 GiB) rather than 2
 /// bytes per step into a `u32`. Two RFC 1071 properties make this exact: the sum is
@@ -211,7 +212,7 @@ pub fn ones_complement_sum(buf: &[u8]) -> u16 {
 }
 
 /// The scalar [`ones_complement_sum`], kept as the small-buffer and
-/// no-AVX2 path and as the fixture oracle for the vector path.
+/// no-vector path and as the fixture oracle for the vector path.
 #[inline]
 pub(crate) fn ones_complement_sum_scalar(buf: &[u8]) -> u16 {
     let mut acc: u64 = 0;
