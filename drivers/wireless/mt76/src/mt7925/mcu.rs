@@ -1895,3 +1895,146 @@ pub fn parse_uni_efuse_read_resp(bytes: &[u8], offset: u32) -> Option<u8> {
     }
     Some(b[48 + (offset as usize & 15)])
 }
+
+/// Live UNI BA admission for MT7925 (remainder item 1): the peer must be
+/// associated, the link id must exist, TID is the 802.11 0..=7 range, and
+/// the BA window is bounded by the HE maximum of 1024. The per-link UNI
+/// builders consume only admitted requests.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mt7925UniBaInput {
+    /// link id.
+    pub link_id: u32,
+    /// link count.
+    pub link_count: u32,
+    /// ba window.
+    pub ba_window: u32,
+    /// tid.
+    pub tid: u32,
+    /// peer associated.
+    pub peer_associated: bool,
+}
+
+/// Outcome of the MT7925 UNI BA programming admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mt7925UniBaDecision {
+    /// ProgramUniBa.
+    ProgramUniBa,
+    /// RefusePeer.
+    RefusePeer,
+    /// RefuseLink.
+    RefuseLink,
+    /// RefuseTid.
+    RefuseTid,
+    /// RefuseWindow.
+    RefuseWindow,
+}
+
+/// Decide the mt7925 uni ba outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_mt7925_uni_ba(input: Mt7925UniBaInput) -> Mt7925UniBaDecision {
+    if !input.peer_associated {
+        return Mt7925UniBaDecision::RefusePeer;
+    }
+    if input.link_id >= input.link_count {
+        return Mt7925UniBaDecision::RefuseLink;
+    }
+    if input.tid > 7 {
+        return Mt7925UniBaDecision::RefuseTid;
+    }
+    if input.ba_window == 0 || input.ba_window > 1024 {
+        return Mt7925UniBaDecision::RefuseWindow;
+    }
+    Mt7925UniBaDecision::ProgramUniBa
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn mt7925_uni_ba_decision_code(decision: Mt7925UniBaDecision) -> u32 {
+    match decision {
+        Mt7925UniBaDecision::ProgramUniBa => 0,
+        Mt7925UniBaDecision::RefusePeer => 1,
+        Mt7925UniBaDecision::RefuseLink => 2,
+        Mt7925UniBaDecision::RefuseTid => 3,
+        Mt7925UniBaDecision::RefuseWindow => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn mt7925_uni_ba_is_refusal(decision: Mt7925UniBaDecision) -> bool {
+    matches!(
+        decision,
+        Mt7925UniBaDecision::RefusePeer
+            | Mt7925UniBaDecision::RefuseLink
+            | Mt7925UniBaDecision::RefuseTid
+            | Mt7925UniBaDecision::RefuseWindow
+    )
+}
+
+#[cfg(test)]
+mod mt7925_uni_ba_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn mt7925_uni_ba_decision_table() {
+        assert_eq!(
+            decide_mt7925_uni_ba(Mt7925UniBaInput {
+                link_id: 0,
+                link_count: 2,
+                ba_window: 64,
+                tid: 0,
+                peer_associated: false
+            }),
+            Mt7925UniBaDecision::RefusePeer
+        );
+        assert_eq!(
+            decide_mt7925_uni_ba(Mt7925UniBaInput {
+                link_id: 2,
+                link_count: 2,
+                ba_window: 64,
+                tid: 0,
+                peer_associated: true
+            }),
+            Mt7925UniBaDecision::RefuseLink
+        );
+        assert_eq!(
+            decide_mt7925_uni_ba(Mt7925UniBaInput {
+                link_id: 0,
+                link_count: 2,
+                ba_window: 64,
+                tid: 8,
+                peer_associated: true
+            }),
+            Mt7925UniBaDecision::RefuseTid
+        );
+        assert_eq!(
+            decide_mt7925_uni_ba(Mt7925UniBaInput {
+                link_id: 0,
+                link_count: 2,
+                ba_window: 2048,
+                tid: 0,
+                peer_associated: true
+            }),
+            Mt7925UniBaDecision::RefuseWindow
+        );
+        assert_eq!(
+            decide_mt7925_uni_ba(Mt7925UniBaInput {
+                link_id: 1,
+                link_count: 2,
+                ba_window: 256,
+                tid: 6,
+                peer_associated: true
+            }),
+            Mt7925UniBaDecision::ProgramUniBa
+        );
+        assert_eq!(
+            mt7925_uni_ba_decision_code(Mt7925UniBaDecision::ProgramUniBa),
+            0
+        );
+        assert!(mt7925_uni_ba_is_refusal(Mt7925UniBaDecision::RefusePeer));
+    }
+}
