@@ -19,6 +19,7 @@
 //! | /proc/sys/kernel/keys/maxkeys      | "200\n"   | no keyring subsystem |
 //! | /proc/sys/user/max_*_namespaces    | "0\n"     | namespace support disabled in this build |
 //! | (container builds)                 | INT_MAX   | real ucount limits, writable (#4120) |
+//! | /proc/sys/kernel/unprivileged_userns_clone | 0/1 | userns clone policy (#4120) |
 //!
 //! NOTE: `/proc/<pid>/cgroup` is a per-task stub that lives in `pid_ext.rs`
 //! because it is served through the per-pid `DirOps` path.
@@ -133,10 +134,9 @@ fn read_maxkeys() -> String {
 //
 // LINUX-GAP (#4120 remainder): the limits are stored and writable
 // but not yet enforced — per-real-uid counting across namespace
-// creation (`inc_ucount`) and the `kernel/unprivileged_userns_clone`
-// sysctl are the follow-on. Publishing the surface first is what
-// container runtimes probe; a stored limit is not claimed as an
-// enforced one.
+// creation (`inc_ucount`) is the follow-on. Publishing the surface
+// first is what container runtimes probe; a stored limit is not
+// claimed as an enforced one.
 //
 // Linux ref: kernel/ucount.c::create_user_ns_sysctl_table.
 
@@ -181,6 +181,46 @@ fn ucount_write<const I: usize>(value: &str) -> Result<(), crate::FsError> {
     Ok(())
 }
 
+// ── /proc/sys/kernel/unprivileged_userns_clone ───────────────────
+//
+// Debian/Ubuntu kernel patch surface (not upstream): 1 allows
+// unprivileged user-namespace creation, 0 restricts it to
+// privileged callers. Container builds default to 1, matching
+// the unprivileged creation those builds permit today; builds
+// without the container feature have no user namespaces and
+// report 0 read-only, like the max_*_namespaces stubs above.
+//
+// LINUX-GAP (#4120 remainder): the value is stored and
+// range-checked but not yet enforced at CLONE_NEWUSER; writing
+// 0 does not yet refuse unprivileged creation. Stored surface
+// first, enforcement with the ucount counting follow-on.
+
+#[cfg(feature = "container")]
+static UNPRIVILEGED_USERNS_CLONE: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(1);
+
+#[cfg(feature = "container")]
+fn unprivileged_userns_clone_read() -> String {
+    alloc::format!(
+        "{}\n",
+        UNPRIVILEGED_USERNS_CLONE.load(core::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+#[cfg(feature = "container")]
+fn unprivileged_userns_clone_write(value: &str) -> Result<(), crate::FsError> {
+    // proc_dointvec_minmax with extra1=0, extra2=1.
+    let parsed: i64 = value
+        .trim()
+        .parse()
+        .map_err(|_| crate::FsError::InvalidData)?;
+    if !(0..=1).contains(&parsed) {
+        return Err(crate::FsError::InvalidData);
+    }
+    UNPRIVILEGED_USERNS_CLONE.store(parsed as i32, core::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 // ── Registration ─────────────────────────────────────────────────
 
 /// Register every arch-divergence stub. Called once from boot init;
@@ -197,6 +237,22 @@ pub fn register_all() {
         read: read_maxkeys,
         write: None,
         perms: 0o444,
+    });
+
+    #[cfg(not(feature = "container"))]
+    register_sysctl(SysctlEntry {
+        path: "kernel/unprivileged_userns_clone",
+        read: read_zero,
+        write: None,
+        perms: 0o444,
+    });
+
+    #[cfg(feature = "container")]
+    register_sysctl(SysctlEntry {
+        path: "kernel/unprivileged_userns_clone",
+        read: unprivileged_userns_clone_read,
+        write: Some(unprivileged_userns_clone_write),
+        perms: 0o644,
     });
 
     #[cfg(not(feature = "container"))]
@@ -374,3 +430,32 @@ fn smoke_proc_key_users_empty() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/stubs", smoke_proc_key_users_empty);
+
+fn smoke_unprivileged_userns_clone() -> TestResult {
+    register_all();
+    let snap = lookup_registry(&["sys", "kernel", "unprivileged_userns_clone"]);
+    let Some(ProcNodeSnapshot::File(f)) = snap else {
+        return TestResult::Fail("unprivileged_userns_clone missing");
+    };
+    #[cfg(feature = "container")]
+    {
+        if f.read() != b"1\n" {
+            return TestResult::Fail("container default is not 1");
+        }
+        if f.write(b"0\n").is_err() || f.read() != b"0\n" {
+            return TestResult::Fail("write 0 refused");
+        }
+        if f.write(b"2\n").is_ok() || f.write(b"-1\n").is_ok() || f.read() != b"0\n" {
+            return TestResult::Fail("out-of-range write accepted");
+        }
+        if f.write(b"1\n").is_err() {
+            return TestResult::Fail("restore refused");
+        }
+    }
+    #[cfg(not(feature = "container"))]
+    if f.read() != b"0\n" {
+        return TestResult::Fail("non-container value is not 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/stubs", smoke_unprivileged_userns_clone);
