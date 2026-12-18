@@ -219,3 +219,38 @@ pub fn __reset_for_test() {
         let _ = dummy_dellink(&name);
     }
 }
+
+/// `IFF_*` bits (include/uapi/linux/if.h) a dummy device carries.
+pub const IFF_BROADCAST: u32 = 0x2;
+pub const IFF_NOARP: u32 = 0x80;
+pub const IFF_MULTICAST: u32 = 0x1000;
+
+/// Flags `dummy_setup` leaves on the device: Ethernet defaults
+/// (broadcast + multicast) with `IFF_NOARP` set and
+/// `IFF_MULTICAST` cleared, so ARP is not run over a sink and
+/// multicast membership is not advertised. The interface
+/// registry has no per-device flags word yet (#4078 remainder);
+/// this is the decision that word will store, kept pure so the
+/// dump path and the ARP path agree when it lands.
+pub fn dummy_if_flags(ethernet_defaults: u32) -> u32 {
+    (ethernet_defaults | IFF_NOARP) & !IFF_MULTICAST
+}
+
+/// Whether ARP should run over a device with `flags`
+/// (`IFF_NOARP` suppresses it, Linux `arp.c`).
+pub fn arp_allowed(flags: u32) -> bool {
+    flags & IFF_NOARP == 0
+}
+
+#[cfg(test)]
+mod lanef_dummy_flags_tests {
+    use super::*;
+
+    #[test]
+    fn dummy_flags_noarp_no_multicast() {
+        let flags = dummy_if_flags(IFF_BROADCAST | IFF_MULTICAST);
+        assert_eq!(flags, IFF_BROADCAST | IFF_NOARP);
+        assert!(!arp_allowed(flags));
+        assert!(arp_allowed(IFF_BROADCAST | IFF_MULTICAST));
+    }
+}
