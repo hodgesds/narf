@@ -119,7 +119,7 @@ pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRU
 /// One wired port, for dedupe across `probe_all` re-runs (the
 /// hot-plug dispatcher re-runs the walk on Attach; a port must
 /// not allocate a second vector or re-enable its sources).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone)]
 pub struct WiredPort {
     pub addr: crate::BusAddr,
     pub vector: u8,
@@ -127,6 +127,12 @@ pub struct WiredPort {
     /// ECAM config base + DPC cap offset when the DPC service is
     /// wired, so `port_isr` can service `dpc_isr` per port.
     pub dpc: Option<(u64, u16)>,
+    /// ECAM config base + PCIe cap offset + slot caps for
+    /// the resume slot rescan (#1847); `None` without
+    /// hot-plug service.
+    pub slot: Option<(u64, u8, crate::hotplug::SlotCaps)>,
+    /// Device id for the rescan insert policy.
+    pub device_id: crate::device::DeviceId,
 }
 
 static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
@@ -228,6 +234,13 @@ fn drive_dpc_recovery(
         // SAFETY: as above.
         unsafe { crate::pcie_dpc::reset_link(cfg_phys, dpc_off) };
     }
+    // Re-arm DPC after recovery (#1845): reset_link clears
+    // TRIGGERED, but the trigger/interrupt enables must be
+    // re-asserted or the next containment is silent —
+    // Linux `dpc_process_error` re-enables via
+    // `dpc_enable` on the way out.
+    // SAFETY: cfg_phys/dpc_off captured at probe.
+    unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, dpc_off) };
     match outcome {
         RecoveryOutcome::Recovered => {
             DPC_RECOVERY_RECOVERED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -432,6 +445,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             .collect();
         crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
         crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
+        // LTR (#1848): enable the mechanism on downstream
+        // endpoints preserving firmware latency words;
+        // program_ltr had no probe-time caller, so LTR
+        // never turned on.
+        crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
     }
     WIRED.lock().push(WiredPort {
         addr: device.addr,
@@ -442,8 +460,43 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         } else {
             None
         },
+        slot: if services.hotplug {
+            match (pcie_off, slot_caps) {
+                (Some(off), Some(caps)) => {
+                    Some((cfg_phys, off, crate::hotplug::SlotCaps::decode(caps)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        },
+        device_id: device.id,
     });
     Ok(())
+}
+
+/// Resume slot rescan (#1847): re-run the boot slot scan
+/// on every wired hot-plug port — a card inserted while
+/// suspended (or powered off by firmware across S3) is
+/// powered and attached instead of waiting for a presence
+/// transition that already happened. Returns slots
+/// powered. The PM resume hook calls this; it is also
+/// safe to call from a periodic supervisor pass.
+pub fn rescan_wired_slots() -> usize {
+    let ports = WIRED.lock().clone();
+    let mut powered = 0;
+    for port in &ports {
+        if let Some((cfg_phys, off, caps)) = port.slot {
+            // SAFETY: cfg_phys/off/caps captured at probe
+            // from the enumerated ECAM window and cap walk.
+            if unsafe {
+                crate::hotplug::boot_scan_slot(cfg_phys, off, &caps, port.addr, port.device_id)
+            } {
+                powered += 1;
+            }
+        }
+    }
+    powered
 }
 
 /// Register the class match. Exact-match drivers still win by

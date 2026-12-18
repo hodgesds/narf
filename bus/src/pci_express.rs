@@ -425,6 +425,43 @@ pub fn reapply_aspm_policy_all() -> usize {
     applied
 }
 
+/// Driver ASPM save/disable (issue #1849): a driver that
+/// must quiesce ASPM around firmware download (ath11k
+/// shape) saves the current ASPM Control field and
+/// disables it through the platform-policy owner instead
+/// of open-coding Link Control RMW. Returns the saved
+/// field for [`aspm_restore`]. Linux drivers use
+/// `pcie_aspm_pm_state_change` / link-state save-restore
+/// for the same contract.
+pub fn aspm_save_and_disable(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<u16, PcieCapError> {
+    let prev = clear_and_set_link_control(cap, device, LNKCTL_ASPMC, 0)?;
+    Ok(prev & LNKCTL_ASPMC)
+}
+
+/// Driver ASPM restore (issue #1849): put back the field
+/// [`aspm_save_and_disable`] saved — but only the bits
+/// the platform policy in force allows, so a driver
+/// restore cannot re-enable a state a `performance`
+/// policy write disabled while it was away. Under
+/// `Default` the saved field stands verbatim.
+pub fn aspm_restore(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    saved: u16,
+) -> Result<u16, PcieCapError> {
+    let allowed = match aspm_policy() {
+        AspmPolicy::Default | AspmPolicy::Powersave => LNKCTL_ASPMC,
+        AspmPolicy::L1Only => 0x2,
+        AspmPolicy::Performance => 0,
+    };
+    let field = saved & allowed;
+    clear_and_set_link_control(cap, device, LNKCTL_ASPMC, field)?;
+    Ok(field)
+}
+
 /// Read-modify-write Link Control (PCIe cap + 0x10): clear `clear`,
 /// then set `set`. Returns the value *before* the write so callers
 /// can restore it — Linux `pcie_capability_clear_and_set_word(dev,
@@ -754,6 +791,71 @@ pub fn program_ltr(
         );
     }
     Ok(true)
+}
+
+/// Enable LTR on `device` preserving firmware's latency
+/// words (#1848): set `DEVCTL2_LTR_EN` when the function
+/// advertises the mechanism and carries an LTR capability,
+/// without overwriting the max snoop/non-snoop values
+/// firmware programmed — Linux `pci_enable_ltr` likewise
+/// only flips the enable when the platform already set
+/// latencies. `Ok(false)` touches nothing when absent, so
+/// probe may offer it unconditionally. This is the
+/// probe-time caller [`program_ltr`] lacked: values stay
+/// firmware's, the mechanism actually turns on.
+pub fn enable_ltr(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<bool, PcieCapError> {
+    cap.check_live()?;
+    let cfg_phys = pcie_cfg_phys(device)?;
+    // SAFETY: cap-list walker bounded; cfg-space reads aligned.
+    let off = unsafe { pci_cap::find_cap(device, PCIE_CAP_ID) }
+        .map_err(|_| PcieCapError::NotPcie)?
+        .ok_or(PcieCapError::NotExpress)?;
+    // SAFETY: off + 0x2a < 0x100 by spec for v2 caps.
+    let (version, devcap2) = unsafe {
+        (
+            cfg_read16(cfg_phys, off + 0x2) & 0xf,
+            cfg_read32(cfg_phys, off + 0x24),
+        )
+    };
+    if version < 2 || devcap2 & crate::pci_cfg::exp::DEVCAP2_LTR == 0 {
+        return Ok(false);
+    }
+    let read = cap
+        .derive::<Read>()
+        .map_err(|_| PcieCapError::AuthorityRevoked)?;
+    if crate::pci_cap_ext::find_cap(&read, device, EXT_CAP_ID_LTR)
+        .map_err(|_| PcieCapError::NotPcie)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    // SAFETY: bounded Device Control 2 inside the PCIe cap.
+    unsafe {
+        let ctl2 = cfg_read16(cfg_phys, off + 0x28);
+        cfg_write16(
+            cfg_phys,
+            off + 0x28,
+            ctl2 | crate::pci_cfg::exp::DEVCTL2_LTR_EN,
+        );
+    }
+    LTR_ENABLED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Functions whose LTR mechanism probe-time programming
+/// enabled (#1848).
+pub static LTR_ENABLED_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Offer LTR enable to every endpoint below `bridge`
+/// (#1848), the probe-time caller in `pcieport`.
+pub fn enable_ltr_downstream(cap: &Cap<BusDeviceCap, Write>, endpoints: &[BusDevice]) -> usize {
+    endpoints
+        .iter()
+        .filter(|e| matches!(enable_ltr(cap, e), Ok(true)))
+        .count()
 }
 
 /// Apply the CLKREQ# decision ([`crate::pci_link::clkreq_enable`],
