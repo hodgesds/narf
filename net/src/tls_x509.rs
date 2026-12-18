@@ -1014,6 +1014,51 @@ pub fn decode_pem_bundle(pem: &[u8]) -> Result<Vec<Vec<u8>>, X509Error> {
     Ok(out)
 }
 
+/// A provisioned production root store (#1802): the owned DER
+/// certificates decoded from a PEM bundle (Mozilla roots, an
+/// enterprise CA file), held for the process lifetime so callers
+/// can build a borrowing [`RootStore`] per connection without
+/// leaking or hand-managing DER lifetimes — the ownership
+/// contract `decode_pem_bundle` left to every caller.
+///
+/// Construction is fail-closed and all-or-nothing: a malformed
+/// bundle, or any certificate that does not parse, provisions
+/// nothing. A partial trust store is worse than none: it would
+/// verify some chains and mysteriously refuse others.
+#[derive(Debug)]
+pub struct ProvisionedRoots {
+    ders: Vec<Vec<u8>>,
+}
+
+impl ProvisionedRoots {
+    /// Provision from a PEM bundle. Every block must decode and
+    /// parse as a certificate.
+    pub fn from_pem_bundle(pem: &[u8]) -> Result<Self, X509Error> {
+        let ders = decode_pem_bundle(pem)?;
+        for der in &ders {
+            parse_certificate(der)?;
+        }
+        Ok(Self { ders })
+    }
+
+    /// Number of provisioned roots.
+    pub fn root_count(&self) -> usize {
+        self.ders.len()
+    }
+
+    /// Build a [`RootStore`] borrowing this provisioned set.
+    /// Infallible in practice (construction already parsed every
+    /// certificate); the `Result` keeps the parse contract in one
+    /// place rather than unwrapping.
+    pub fn store(&self) -> Result<RootStore<'_>, X509Error> {
+        let mut store = RootStore::new();
+        for der in &self.ders {
+            store.add_root_der(der)?;
+        }
+        Ok(store)
+    }
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -1110,4 +1155,40 @@ mod pem_tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tls-x509", smoke_pem_bundle_decode);
+
+    fn smoke_provisioned_roots() -> TestResult {
+        // The EC test CA (tls_fixtures/ca_ec.der) as a PEM bundle.
+        let pem = b"-----BEGIN CERTIFICATE-----\n\
+            MIIBkDCCATWgAwIBAgIUKPLiGyKLDozHgFXIRDzohIYJbBAwCgYIKoZIzj0EAwIwFTETMBEGA1UE\n\
+            AwwKVGVzdCBDQSBFQzAeFw0yNjExMDgwMzQwNTdaFw00MTExMDQwMzQwNTdaMBUxEzARBgNVBAMM\n\
+            ClRlc3QgQ0EgRUMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQivmfd94oBMSBdKKO0YX9n3H8S\n\
+            CgvUHqVASknFDP/rsUkeh5G9YHrmUfiJWGUO3j+aEB6c33aFsL/WirlFT3x6o2MwYTAdBgNVHQ4E\n\
+            FgQUafUDoa6w8MgKZIGKvoe7ig2wbTYwHwYDVR0jBBgwFoAUafUDoa6w8MgKZIGKvoe7ig2wbTYw\n\
+            DwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAOoy2NuW\n\
+            A7jRj4bKLm3RFfJuBMVXaLLyPD0IdJYB1gToAiEAo+x5OeQsdG5bL8pLZKrIe59Jn2rCjhsArCdW\n\
+            JUAZLUc=\n\
+            -----END CERTIFICATE-----\n";
+        let Ok(roots) = ProvisionedRoots::from_pem_bundle(pem) else {
+            return TestResult::Fail("valid PEM bundle must provision");
+        };
+        if roots.root_count() != 1 {
+            return TestResult::Fail("provisioned root count drift");
+        }
+        match roots.store() {
+            Ok(store) if store.root_count() == 1 => {}
+            _ => return TestResult::Fail("provisioned store must pin the root"),
+        }
+        // Fail closed: malformed bundle, and a decodable block
+        // that is not a certificate, provision nothing.
+        if ProvisionedRoots::from_pem_bundle(b"no certs").is_ok()
+            || ProvisionedRoots::from_pem_bundle(
+                b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+            )
+            .is_ok()
+        {
+            return TestResult::Fail("malformed/non-certificate bundle must fail closed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tls-x509", smoke_provisioned_roots);
 }
