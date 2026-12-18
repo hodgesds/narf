@@ -154,6 +154,43 @@ impl MadtGic {
         out
     }
 }
+    /// GIC redistributor discovery ranges (issue #3222):
+    /// nonzero-length `(base, length)` ranges in MADT
+    /// order, deduplicated, capped at `cap`. A zero-length
+    /// range discovers no redistributors and is refused
+    /// rather than mapped.
+    pub fn redistributor_ranges(&self, cap: usize) -> Vec<(u64, u32)> {
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        for gicr in &self.redistributors {
+            if out.len() >= cap {
+                break;
+            }
+            let range = (
+                gicr.discovery_range_base_address,
+                gicr.discovery_range_length,
+            );
+            if range.1 != 0 && !out.contains(&range) {
+                out.push(range);
+            }
+        }
+        out
+    }
+
+    /// GIC ITS translation ids (issue #3222), deduplicated
+    /// in MADT order, capped at `cap`.
+    pub fn translator_ids(&self, cap: usize) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for its in &self.translators {
+            if out.len() >= cap {
+                break;
+            }
+            if !out.contains(&its.translation_id) {
+                out.push(its.translation_id);
+            }
+        }
+        out
+    }
+}
 
 /// Decode the GIC subtables from MADT bytes (the whole table,
 /// including the 36-byte SDT header and the 8-byte MADT header tail;
