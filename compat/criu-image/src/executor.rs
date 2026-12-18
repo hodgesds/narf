@@ -105,6 +105,10 @@ pub enum MalformedPlan {
     FdCollision { fd: u32 },
     /// The mapped-file plan is internally inconsistent.
     MappedPlan(&'static str),
+    /// The plan claims PID preservation (slice 3) or carries
+    /// no image pid at all: slice 1 renumbers, and the plan
+    /// must disclose that rather than promise the image pid.
+    PidClaim(&'static str),
 }
 
 impl fmt::Display for MalformedPlan {
@@ -127,6 +131,9 @@ impl fmt::Display for MalformedPlan {
             }
             Self::MappedPlan(what) => {
                 write!(f, "mapped-file plan is inconsistent: {what}")
+            }
+            Self::PidClaim(what) => {
+                write!(f, "restore plan pid claim: {what}")
             }
         }
     }
@@ -153,6 +160,18 @@ impl<E: fmt::Display> fmt::Display for ExecError<E> {
 }
 
 fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
+    // Slice 1 renumbers (PID preservation is slice 3): a
+    // hand-built plan that does not disclose renumbering, or
+    // that names no image pid, must not reach a backend that
+    // might promise the checkpointed pid to the resumed task.
+    if plan.image_pid == 0 {
+        return Err(MalformedPlan::PidClaim("image pid is zero"));
+    }
+    if !plan.pid_renumbered {
+        return Err(MalformedPlan::PidClaim(
+            "pid preservation is slice 3; slice 1 renumbers",
+        ));
+    }
     let steps = &plan.steps;
     if steps.is_empty() {
         return Err(MalformedPlan::Empty);
@@ -430,6 +449,12 @@ mod tests {
         cases.push(p);
         let mut p = plan();
         p.stdio.pop(); // stdio steps disagree with fd list
+        cases.push(p);
+        let mut p = plan();
+        p.pid_renumbered = false; // claims slice-3 PID preservation
+        cases.push(p);
+        let mut p = plan();
+        p.image_pid = 0; // no image pid to disclose
         cases.push(p);
         for case in &cases {
             let mut fake = Fake::default();
