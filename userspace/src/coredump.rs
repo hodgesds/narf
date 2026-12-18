@@ -1144,13 +1144,31 @@ fn dump_create(
 ) -> Option<Arc<dyn FileOps>> {
     let parent = parent.clone();
     let leaf = String::from(leaf);
-    let created = crate::killable_wait::wait(Box::pin(async move {
-        parent.create_with_attrs(&leaf, 0o600, uid, gid).await
-    }));
-    match created {
-        Ok(Some(Ok(file))) => Some(file),
-        _ => None,
+    // Retry once (#2402): on real hardware the first
+    // create can fail transiently (killable wait with no
+    // executor to park on in trap context, or a stale
+    // entry racing the unlink); a second attempt after
+    // re-unlinking distinguishes transient from permanent.
+    for attempt in 0..2 {
+        let parent2 = parent.clone();
+        let leaf2 = leaf.clone();
+        let created = crate::killable_wait::wait(Box::pin(async move {
+            parent2.create_with_attrs(&leaf2, 0o600, uid, gid).await
+        }));
+        match created {
+            Ok(Some(Ok(file))) => return Some(file),
+            _ if attempt == 0 => {
+                let parent3 = parent.clone();
+                let leaf3 = leaf.clone();
+                let _ =
+                    crate::killable_wait::wait(Box::pin(
+                        async move { parent3.unlink(&leaf3).await },
+                    ));
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 pub fn write_coredump(
@@ -1306,17 +1324,36 @@ fn dump_to_file(
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
-    let path = resolve_from_pin(task, name);
+    let mut path = resolve_from_pin(task, name);
 
-    // Open/Create core file
+    // Open/Create core file. Fallback (#2402): if the
+    // cwd-relative parent cannot resolve on the live
+    // rootfs (the hardware failure mode), retry at the
+    // filesystem root with the same leaf name rather than
+    // writing nothing.
     let (parent, leaf) = match resolve_parent_dir_async(&path) {
         Some(x) => x,
         None => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
-            );
-            return;
+            let leaf_name = path.rsplit('/').next().unwrap_or(name).to_string();
+            let mut fallback = String::from("/");
+            fallback.push_str(&leaf_name);
+            match resolve_parent_dir_async(&fallback) {
+                Some(x) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "coredump: pid={pid} parent {path} unresolvable; falling back to {fallback}"
+                    );
+                    path = fallback;
+                    x
+                }
+                None => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
+                    );
+                    return;
+                }
+            }
         }
     };
     if dump_interrupted(task) {
