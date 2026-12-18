@@ -407,3 +407,89 @@ fn run_saved<R>(f: impl FnOnce() -> R) -> R {
     zeroize::Zeroize::zeroize(&mut save.0);
     r
 }
+
+/// RFC 1071 one's-complement sum of `buf` (big-endian 16-bit words,
+/// odd trailing byte zero-padded), folded to 16 bits but not
+/// complemented, computed with AVX2 inside [`section_wide`].
+/// `None` when AVX2 is unavailable or the wide section cannot be
+/// granted; the caller keeps its scalar path. This is the public
+/// seam for non-crypto consumers (net's internet checksum, #3616):
+/// the guard stays owned here, callers never touch SIMD state.
+///
+/// `vpmaddwd` pair-sums signed 16-bit lanes, so each word is biased
+/// by XOR `0x8000` first (signed value = unsigned - 32768) and the
+/// scalar fold adds back 65536 per pair. Sections process at most
+/// 16 KiB so interrupt masking stays bounded and the signed 32-bit
+/// lanes cannot overflow (512 blocks * 65536 magnitude per lane).
+/// The sub-32-byte remainder and the end-around-carry fold are
+/// scalar, in native-endian word order undone by `u16::from_be`,
+/// exactly as net's scalar sum.
+pub fn ones_complement_sum(buf: &[u8]) -> Option<u16> {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    {
+        if !caps().avx2 {
+            return None;
+        }
+        let vector_len = buf.len() & !31;
+        let mut acc: u64 = 0;
+        let mut offset = 0;
+        while offset < vector_len {
+            let chunk_len = (vector_len - offset).min(16 * 1024);
+            let chunk = &buf[offset..offset + chunk_len];
+            let lanes = section_wide(false, || {
+                let mut out = [0i32; 8];
+                // SAFETY: inside a wide section on an AVX2 CPU
+                // (checked above); reads `chunk.len()` bytes (a
+                // multiple of 32), writes 32 bytes to `out`.
+                unsafe {
+                    core::arch::asm!(
+                        "vpxor ymm0, ymm0, ymm0",
+                        "vpcmpeqw ymm1, ymm1, ymm1",
+                        "vpsrlw ymm1, ymm1, 15",
+                        "vpcmpeqw ymm3, ymm3, ymm3",
+                        "vpsllw ymm3, ymm3, 15",
+                        "2:",
+                        "vmovdqu ymm2, [{p}]",
+                        "vpxor ymm2, ymm2, ymm3",
+                        "vpmaddwd ymm2, ymm2, ymm1",
+                        "vpaddd ymm0, ymm0, ymm2",
+                        "add {p}, 32",
+                        "sub {n}, 32",
+                        "jnz 2b",
+                        "vmovdqu [{o}], ymm0",
+                        "vzeroupper",
+                        p = inout(reg) chunk.as_ptr() => _,
+                        n = inout(reg) chunk.len() => _,
+                        o = in(reg) out.as_mut_ptr(),
+                        out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+                        options(nostack),
+                    );
+                }
+                out
+            })?;
+            let pairs = (chunk_len / 4) as i64;
+            let signed: i64 = lanes.iter().map(|&l| i64::from(l)).sum();
+            acc += (signed + pairs * 65_536) as u64;
+            offset += chunk_len;
+        }
+        let mut rem = &buf[vector_len..];
+        while rem.len() >= 2 {
+            acc += u64::from(u16::from_ne_bytes([rem[0], rem[1]]));
+            rem = &rem[2..];
+        }
+        if let [last] = rem {
+            acc += u64::from(u16::from_ne_bytes([*last, 0]));
+        }
+        let s = (acc & 0xFFFF_FFFF) + (acc >> 32);
+        let s = (s & 0xFFFF_FFFF) + (s >> 32);
+        let mut s = s as u32;
+        s = (s & 0xFFFF) + (s >> 16);
+        s = (s & 0xFFFF) + (s >> 16);
+        Some(u16::from_be(s as u16))
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(test, feature = "kernel"))))]
+    {
+        let _ = buf;
+        None
+    }
+}

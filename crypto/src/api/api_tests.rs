@@ -520,3 +520,46 @@ fn smoke_crypto_simd_wide_section() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("crypto", smoke_crypto_simd_wide_section);
+#[cfg(target_arch = "x86_64")]
+fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
+    if !crate::simd::caps().avx2 {
+        return TestResult::Skip("no AVX2");
+    }
+    // Scalar oracle: RFC 1071 definition over big-endian words.
+    let oracle = |buf: &[u8]| -> u16 {
+        let mut acc: u64 = 0;
+        let mut chunks = buf.chunks_exact(2);
+        for w in &mut chunks {
+            acc += u64::from(u16::from_be_bytes([w[0], w[1]]));
+        }
+        if let [last] = chunks.remainder() {
+            acc += u64::from(*last) << 8;
+        }
+        while acc >> 16 != 0 {
+            acc = (acc & 0xFFFF) + (acc >> 16);
+        }
+        acc as u16
+    };
+    let mut buf = [0u8; 20_000];
+    let mut state = 0x1234_5678u32;
+    for b in buf.iter_mut() {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *b = (state >> 24) as u8;
+    }
+    // Sizes across the vector/remainder boundary, the 16 KiB section
+    // chunk, odd lengths, and unaligned starts; all-ones stresses the
+    // signed-lane bias correction.
+    for len in [
+        0usize, 1, 31, 32, 33, 255, 256, 257, 1500, 16_384, 16_385, 19_999,
+    ] {
+        for start in [0usize, 1, 3] {
+            let slice = &buf[start..start + len];
+            kt_assert_eq!(crate::simd::ones_complement_sum(slice), Some(oracle(slice)));
+        }
+    }
+    let ones = [0xFFu8; 4097];
+    kt_assert_eq!(crate::simd::ones_complement_sum(&ones), Some(oracle(&ones)));
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("crypto", smoke_crypto_simd_ones_complement_sum);

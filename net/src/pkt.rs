@@ -189,16 +189,31 @@ pub fn ip_checksum(buf: &[u8]) -> u16 {
 /// a pseudo-header and an L4 segment in place instead of first copying both
 /// into a scratch `Vec`.
 ///
-/// Speed: the sum is accumulated 8 bytes per step into a `u64` (as two 32-bit
+/// Speed: buffers of 256 bytes or more first try the AVX2 path in
+/// `narf_crypto::simd` (#3616), which owns the wide-SIMD guard;
+/// below that the section entry would cost more than it saves, and
+/// where AVX2 is unavailable the scalar path below runs. The scalar
+/// sum is accumulated 8 bytes per step into a `u64` (as two 32-bit
 /// halves, so it cannot overflow for any buffer under 16 GiB) rather than 2
 /// bytes per step into a `u32`. Two RFC 1071 properties make this exact: the sum is
 /// independent of word width (2^16 ≡ 1 mod 0xFFFF, so a 32-bit word sums to
 /// the same residue as its two 16-bit halves), and of byte order (summing
 /// native-endian words yields the byte-swapped sum, undone once at the end by
-/// `u16::from_be`). The kernel target has no SIMD, so this is plain scalar
-/// code; the win is 4x fewer loads, half the adds and no per-word byte swap.
+/// `u16::from_be`).
 #[inline]
 pub fn ones_complement_sum(buf: &[u8]) -> u16 {
+    if buf.len() >= 256 {
+        if let Some(sum) = narf_crypto::simd::ones_complement_sum(buf) {
+            return sum;
+        }
+    }
+    ones_complement_sum_scalar(buf)
+}
+
+/// The scalar [`ones_complement_sum`], kept as the small-buffer and
+/// no-AVX2 path and as the fixture oracle for the vector path.
+#[inline]
+pub(crate) fn ones_complement_sum_scalar(buf: &[u8]) -> u16 {
     let mut acc: u64 = 0;
     let mut words = buf.chunks_exact(8);
     for w in &mut words {
