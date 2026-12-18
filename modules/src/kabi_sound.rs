@@ -43,7 +43,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_drivers_sound::format::{ChannelCount, HwParams, SampleFormat, SampleRate};
-use narf_drivers_sound::hardware::{PcmCapabilities, PcmDevice, PcmHardware};
+use narf_drivers_sound::hardware::{ControlWire, PcmCapabilities, PcmDevice, PcmHardware};
 use narf_drivers_sound::mixer::{ControlId, ControlKind, ControlValue};
 use narf_drivers_sound::{CardInfo, SoundError};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -323,6 +323,9 @@ struct ModuleCard {
     /// Per-PCM-device static halves from the registration's
     /// trailing section: (capture, device, caps, name).
     pcm_devices: Vec<(bool, u32, PcmCapabilities, Option<String>)>,
+    /// Per-control ALSA id placements from the registration's
+    /// second trailing section: (control index, wire).
+    control_wires: Vec<(u32, ControlWire)>,
     long_name: Option<String>,
     mixer_name: Option<String>,
     components: Option<String>,
@@ -404,6 +407,13 @@ impl PcmDevice for ModuleCard {
 
     fn controls(&self) -> Vec<ControlId> {
         self.controls.clone()
+    }
+
+    fn control_wire(&self, id: ControlId) -> Option<ControlWire> {
+        self.control_wires
+            .iter()
+            .find(|(index, _)| *index == id.index)
+            .map(|(_, wire)| wire.clone())
     }
 
     fn long_name(&self) -> Option<String> {
@@ -770,6 +780,35 @@ pub(crate) fn card_register(
             (!name.is_empty()).then(|| String::from(name)),
         ));
     }
+    let mut control_wires = Vec::new();
+    for wire in &info.control_wires {
+        // The placement must name a registered control, sit
+        // inside ALSA's device/index space, and be the only
+        // placement for that control.
+        if !controls.iter().any(|c| c.index == wire.control_index)
+            || wire.device >= 16
+            || wire.index >= 16
+            || control_wires
+                .iter()
+                .any(|(index, _)| *index == wire.control_index)
+        {
+            return Err(EINVAL);
+        }
+        let name_len = wire
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(wire.name.len());
+        let name = core::str::from_utf8(&wire.name[..name_len]).map_err(|_| EINVAL)?;
+        control_wires.push((
+            wire.control_index,
+            ControlWire {
+                device: wire.device,
+                index: wire.index,
+                name: (!name.is_empty()).then(|| String::from(name)),
+            },
+        ));
+    }
     // `dev == 0` is a virtual card with no bus function (Linux's
     // platform device: snd-dummy), owned by the module execution
     // context itself. It needs no device context, and the owner's
@@ -794,6 +833,7 @@ pub(crate) fn card_register(
         noninterleaved: info.noninterleaved,
         controls,
         pcm_devices,
+        control_wires,
         long_name: (!info.long_name.is_empty()).then_some(info.long_name),
         mixer_name: (!info.mixer_name.is_empty()).then_some(info.mixer_name),
         components: (!info.components.is_empty()).then_some(info.components),
@@ -1048,6 +1088,16 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         capture_default: default,
         noninterleaved: false,
         controls: alloc::vec![snd_abi::CSndControl { index: 0, kind: 0 }],
+        control_wires: alloc::vec![snd_abi::CSndControlWire {
+            control_index: 0,
+            device: 3,
+            index: 1,
+            name: {
+                let mut name = [0u8; 44];
+                name[..18].copy_from_slice(b"HDMI/DP,pcm=3 Jack");
+                name
+            },
+        }],
         pcm_devices: alloc::vec![snd_abi::CSndPcmDevice {
             capture: 0,
             device: 3,
@@ -1118,6 +1168,15 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
             }),
         narf_drivers_sound::pcm_device_capabilities(card, 3, false)
             .is_ok_and(|c| c.formats == alloc::vec![SampleFormat::S16LE]),
+        // Control-wire placement: master sits at device 3,
+        // index 1, under the module's element name.
+        narf_drivers_sound::mixer(card).is_ok_and(|m| {
+            m.control_wire(master).is_some_and(|wire| {
+                wire.device == 3
+                    && wire.index == 1
+                    && wire.name.as_deref() == Some("HDMI/DP,pcm=3 Jack")
+            })
+        }),
         control_changed(
             OWNER,
             TOKEN,

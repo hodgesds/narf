@@ -233,6 +233,7 @@ fn card_info() -> snd_abi::SndCardInfo {
         noninterleaved: false,
         controls: Vec::new(),
         pcm_devices: Vec::new(),
+        control_wires: Vec::new(),
     }
 }
 
