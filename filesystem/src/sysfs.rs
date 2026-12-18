@@ -6891,3 +6891,219 @@ pub fn __reset_for_test() {
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;
 }
+
+/// tracefs event registry projection (#4099; Linux tracefs
+/// `events/<system>/<event>/{id,format,enable}` + `available_events`,
+/// kernel/trace/trace_events.c): `perf list`/`perf record -e
+/// sched:sched_switch` discover tracepoints by name, and an unknown
+/// tracepoint id fails open with `-ENOENT` instead of silently
+/// counting zero. The registry decision: name validation, id
+/// allocation stability, and the format-file field layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceEventDef {
+    pub system: &'static str,
+    pub name: &'static str,
+    pub id: u32,
+}
+
+/// Tracepoint system/event names are C identifiers (Linux registers
+/// them from TRACE_EVENT macros); anything else cannot be a real
+/// event and must not be projected into tracefs.
+pub fn trace_event_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parse a `system:event` specifier as perf passes it. A bare event
+/// name is accepted only if it is unambiguous in the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceEventLookup {
+    Found(u32),
+    UnknownSystem,
+    UnknownEvent,
+    Ambiguous,
+    Malformed,
+}
+
+pub fn trace_event_lookup(registry: &[TraceEventDef], spec: &str) -> TraceEventLookup {
+    match spec.split_once(':') {
+        Some((system, name)) => {
+            if !trace_event_name_valid(system) || !trace_event_name_valid(name) {
+                return TraceEventLookup::Malformed;
+            }
+            if !registry.iter().any(|e| e.system == system) {
+                return TraceEventLookup::UnknownSystem;
+            }
+            match registry
+                .iter()
+                .find(|e| e.system == system && e.name == name)
+            {
+                Some(event) => TraceEventLookup::Found(event.id),
+                None => TraceEventLookup::UnknownEvent,
+            }
+        }
+        None => {
+            if !trace_event_name_valid(spec) {
+                return TraceEventLookup::Malformed;
+            }
+            let mut found: Option<u32> = None;
+            for event in registry.iter().filter(|e| e.name == spec) {
+                if found.is_some() {
+                    return TraceEventLookup::Ambiguous;
+                }
+                found = Some(event.id);
+            }
+            match found {
+                Some(id) => TraceEventLookup::Found(id),
+                None => TraceEventLookup::UnknownEvent,
+            }
+        }
+    }
+}
+
+/// Id allocation: ids are stable once published (perf.data files
+/// embed them), never reused, and 0 is reserved. The next id is
+/// max+1; a registry with a duplicate id is corrupt.
+pub fn trace_event_next_id(registry: &[TraceEventDef]) -> Option<u32> {
+    let mut seen_max = 0u32;
+    for event in registry {
+        if event.id == 0 {
+            return None;
+        }
+        seen_max = seen_max.max(event.id);
+    }
+    // Duplicate check (registries are small; O(n^2) is fine and
+    // allocation-free).
+    for (i, a) in registry.iter().enumerate() {
+        for b in &registry[i + 1..] {
+            if a.id == b.id {
+                return None;
+            }
+        }
+    }
+    seen_max.checked_add(1)
+}
+
+/// `format` file common-field layout: every event record starts
+/// with common_type (u16, offset 0), common_flags (u8, 2),
+/// common_preempt_count (u8, 3), common_pid (s32, 4). The planner
+/// pins those offsets so the projection and the record writer agree.
+pub const TRACE_COMMON_FIELDS: &[(&str, usize, usize)] = &[
+    ("common_type", 0, 2),
+    ("common_flags", 2, 1),
+    ("common_preempt_count", 3, 1),
+    ("common_pid", 4, 4),
+];
+
+pub const TRACE_COMMON_HEADER_BYTES: usize = 8;
+
+/// Enable-file write domain: `0`, `1`, or a filter expression.
+/// Writing `1` to a system-level enable enables all its events;
+/// the verdict distinguishes the three shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceEnableWrite {
+    Disable,
+    Enable,
+    Filter,
+    Invalid,
+}
+
+pub fn trace_enable_write_verdict(text: &str) -> TraceEnableWrite {
+    match text.trim() {
+        "0" => TraceEnableWrite::Disable,
+        "1" => TraceEnableWrite::Enable,
+        "" => TraceEnableWrite::Invalid,
+        _ => TraceEnableWrite::Filter,
+    }
+}
+
+#[cfg(test)]
+mod wave3_tracefs_registry_tests {
+    use super::*;
+
+    const REGISTRY: &[TraceEventDef] = &[
+        TraceEventDef {
+            system: "sched",
+            name: "sched_switch",
+            id: 1,
+        },
+        TraceEventDef {
+            system: "sched",
+            name: "sched_wakeup",
+            id: 2,
+        },
+        TraceEventDef {
+            system: "irq",
+            name: "irq_handler_entry",
+            id: 3,
+        },
+    ];
+
+    #[test]
+    fn name_domain() {
+        assert!(trace_event_name_valid("sched_switch"));
+        assert!(!trace_event_name_valid("sched-switch"));
+        assert!(!trace_event_name_valid("9lives"));
+        assert!(!trace_event_name_valid(""));
+    }
+
+    #[test]
+    fn lookup_matrix() {
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched:sched_switch"),
+            TraceEventLookup::Found(1)
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched_wakeup"),
+            TraceEventLookup::Found(2)
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "bogus:event"),
+            TraceEventLookup::UnknownSystem
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched:bogus"),
+            TraceEventLookup::UnknownEvent
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched:bad-name"),
+            TraceEventLookup::Malformed
+        );
+    }
+
+    #[test]
+    fn id_allocation_stability() {
+        assert_eq!(trace_event_next_id(REGISTRY), Some(4));
+        let dup = [
+            TraceEventDef {
+                system: "a",
+                name: "x",
+                id: 1,
+            },
+            TraceEventDef {
+                system: "a",
+                name: "y",
+                id: 1,
+            },
+        ];
+        assert_eq!(trace_event_next_id(&dup), None);
+    }
+
+    #[test]
+    fn common_fields_and_enable() {
+        assert_eq!(TRACE_COMMON_FIELDS[0], ("common_type", 0, 2));
+        assert_eq!(TRACE_COMMON_HEADER_BYTES, 8);
+        assert_eq!(trace_enable_write_verdict("1\n"), TraceEnableWrite::Enable);
+        assert_eq!(trace_enable_write_verdict("0"), TraceEnableWrite::Disable);
+        assert_eq!(
+            trace_enable_write_verdict("pid == 42"),
+            TraceEnableWrite::Filter
+        );
+        assert_eq!(trace_enable_write_verdict(""), TraceEnableWrite::Invalid);
+    }
+}
