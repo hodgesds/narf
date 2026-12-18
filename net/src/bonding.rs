@@ -51,8 +51,11 @@
 //!   primary, xmit hash policy, min links, resend IGMP. A mode change
 //!   needs the bond down with no slaves, as Linux requires.
 //!
+//! `/proc/net/bonding/<dev>` (`bond_procfs.c`) renders through
+//! [`proc_dev_show`] + the proc hooks frame installs.
+//!
 //! Not here (remainder): sysfs `bonding/*` and
-//! `/sys/class/net/bonding_masters`, `/proc/net/bonding/<dev>`, ARP
+//! `/sys/class/net/bonding_masters`, ARP
 //! monitoring (`arp_interval`/`arp_ip_target` are refused), MII
 //! monitoring beyond the stored `miimon` value (carrier events drive
 //! failover directly), `fail_over_mac`, peer notifiers, and the
@@ -401,6 +404,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         g.push(bond);
         NR_BONDS.store(g.len(), Ordering::Release);
     }
+    proc_add_dev(&name);
     let _ = iface::set_device_control(&name, Arc::new(BondControl { name: name.clone() }));
     iface::set_ndo_open_stop(&name, bond_open_stop);
     // `bond_init`: carrier off until a slave is usable.
@@ -474,6 +478,7 @@ fn bond_dellink(name: &str) -> Result<(), i32> {
         g.retain(|b| b.name != name);
         NR_BONDS.store(g.len(), Ordering::Release);
     }
+    proc_rem_dev(name);
     iface::unregister(name);
     Ok(())
 }
@@ -1096,6 +1101,102 @@ fn ensure_notifier() {
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         let _ = nn::register_netdevice_notifier(&BOND_NOTIFIER);
     }
+}
+
+// ── /proc/net/bonding/<dev> (`bond_procfs.c`) ─────────────────────
+
+type ProcHooks = (fn(&str), fn(&str));
+static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the `/proc/net/bonding/<dev>` add/remove hooks, and add
+/// files for bonds that already exist (vlan shape).
+pub fn install_proc_hooks(add: fn(&str), remove: fn(&str)) {
+    *PROC_HOOKS.lock() = Some((add, remove));
+    let names: Vec<String> = BONDS.lock().iter().map(|b| b.name.clone()).collect();
+    for name in names {
+        add(&name);
+    }
+}
+
+fn proc_add_dev(name: &str) {
+    let hooks = *PROC_HOOKS.lock();
+    if let Some((add, _)) = hooks {
+        add(name);
+    }
+}
+
+fn proc_rem_dev(name: &str) {
+    let hooks = *PROC_HOOKS.lock();
+    if let Some((_, remove)) = hooks {
+        remove(name);
+    }
+}
+
+/// `bond_mode_name` as `bond_procfs.c` prints it.
+fn proc_mode_name(mode: u8) -> &'static str {
+    match mode {
+        BOND_MODE_ROUNDROBIN => "load balancing (round-robin)",
+        BOND_MODE_ACTIVEBACKUP => "fault-tolerance (active-backup)",
+        BOND_MODE_XOR => "load balancing (xor)",
+        BOND_MODE_BROADCAST => "fault-tolerance (broadcast)",
+        BOND_MODE_8023AD => "IEEE 802.3ad Dynamic link aggregation",
+        BOND_MODE_TLB => "transmit load balancing",
+        BOND_MODE_ALB => "adaptive load balancing",
+        _ => "unknown",
+    }
+}
+
+/// `bond_seq_show`: `/proc/net/bonding/<dev>`.
+pub fn proc_dev_show(name: &str) -> String {
+    use core::fmt::Write;
+    let Some(bond) = bond_by_name(name) else {
+        return String::new();
+    };
+    let slave_name = |ifindex: u32| {
+        bond.slaves
+            .iter()
+            .find(|s| s.ifindex == ifindex)
+            .map(|s| s.name.as_str())
+            .unwrap_or("None")
+    };
+    let any_usable = bond
+        .slaves
+        .iter()
+        .any(|s| iface::lookup_ifindex(s.ifindex).is_some_and(|d| slave_usable(&d)));
+    let mut out = String::new();
+    let _ = writeln!(out, "Ethernet Channel Bonding Driver: v5.4.0");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Bonding Mode: {}", proc_mode_name(bond.mode));
+    if bond.mode == BOND_MODE_ACTIVEBACKUP {
+        let _ = writeln!(out, "Primary Slave: {}", slave_name(bond.primary));
+        let _ = writeln!(out, "Currently Active Slave: {}", slave_name(bond.active));
+    }
+    let _ = writeln!(
+        out,
+        "MII Status: {}",
+        if any_usable { "up" } else { "down" }
+    );
+    let _ = writeln!(out, "MII Polling Interval (ms): {}", bond.miimon);
+    let _ = writeln!(out, "Up Delay (ms): 0");
+    let _ = writeln!(out, "Down Delay (ms): 0");
+    for slave in &bond.slaves {
+        let dev = iface::lookup_ifindex(slave.ifindex);
+        let up = dev.as_ref().is_some_and(slave_usable);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Slave Interface: {}", slave.name);
+        let _ = writeln!(out, "MII Status: {}", if up { "up" } else { "down" });
+        let _ = writeln!(out, "Speed: Unknown");
+        let _ = writeln!(out, "Duplex: Unknown");
+        let _ = writeln!(out, "Link Failure Count: 0");
+        let mac = slave.orig_mac;
+        let _ = writeln!(
+            out,
+            "Permanent HW addr: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        let _ = writeln!(out, "Slave queue ID: 0");
+    }
+    out
 }
 
 /// Every bond, for tests.

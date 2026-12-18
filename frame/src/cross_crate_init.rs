@@ -482,6 +482,22 @@ fn install_net_stack() {
 fn install_procfs_net_hooks() {
     use narf_filesystem::procfs::net as pn;
 
+    // /proc/net/bonding/<dev> (#4074): net owns the bond state,
+    // filesystem owns the proc registry.
+    fn bond_proc_add(name: &str) {
+        let path = alloc::format!("net/bonding/{name}");
+        narf_filesystem::procfs::net::register_named_table(
+            &path,
+            name,
+            narf_net::bonding::proc_dev_show,
+        );
+    }
+    fn bond_proc_remove(name: &str) {
+        let path = alloc::format!("net/bonding/{name}");
+        narf_filesystem::procfs::net::unregister_named_table(&path);
+    }
+    narf_net::bonding::install_proc_hooks(bond_proc_add, bond_proc_remove);
+
     pn::install_hooks(
         tcp_adapter,
         udp_adapter,
