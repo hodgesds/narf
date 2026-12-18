@@ -935,6 +935,7 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
     drop_advice_records(address_space_id);
     // A fork child dropped before `finish_fork_address_space` ran.
     let _ = FORK_DONT_COPY.lock().remove(&address_space_id);
+    let _ = MADV_DONTDUMP_RANGES.lock().remove(&address_space_id);
 }
 
 /// Device page restrictions survive fd close and VMA splitting. Resolve the
@@ -4836,17 +4837,76 @@ pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
     })
 }
 
+/// `MADV_DONTDUMP` ranges per address space (#3812): anonymous VMAs
+/// have no owner row to carry `VM_DONTDUMP`, so the madvise state
+/// lives here as merged `(base, len)` ranges and
+/// [`dont_dump_ranges`] unions it with the owner-row flags. Ranges
+/// die with the address space (teardown above); a fork child starts
+/// without them (Linux copies `VM_DONTDUMP` in `dup_mmap` — the
+/// fork-copy of madvise ranges is the disclosed remainder).
+static MADV_DONTDUMP_RANGES: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// `madvise(MADV_DONTDUMP / MADV_DODUMP)`: add or remove
+/// `[start, end)` from the space's dont-dump set, keeping it merged
+/// and address-ordered.
+pub(crate) fn madvise_dontdump(address_space_id: u64, start: u64, end: u64, on: bool) {
+    if start >= end {
+        return;
+    }
+    let mut map = MADV_DONTDUMP_RANGES.lock();
+    let ranges = map.entry(address_space_id).or_default();
+    if on {
+        ranges.push((start, end - start));
+    } else {
+        let mut kept = Vec::new();
+        for &(base, len) in ranges.iter() {
+            let (rstart, rend) = (base, base + len);
+            if rend <= start || rstart >= end {
+                kept.push((base, len));
+                continue;
+            }
+            if rstart < start {
+                kept.push((rstart, start - rstart));
+            }
+            if rend > end {
+                kept.push((end, rend - end));
+            }
+        }
+        *ranges = kept;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (base, len) in ranges.drain(..) {
+        match merged.last_mut() {
+            Some((mbase, mlen)) if base <= *mbase + *mlen => {
+                *mlen = (*mbase + *mlen).max(base + len) - *mbase;
+            }
+            _ => merged.push((base, len)),
+        }
+    }
+    if merged.is_empty() {
+        map.remove(&address_space_id);
+    } else {
+        map.insert(address_space_id, merged);
+    }
+}
+
 /// The `VM_DONTDUMP` and `VM_IO` rows of an address space, as `(base, len)`
 /// in address order: `vma_dump_size` writes none of their contents.
 pub(crate) fn dont_dump_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
-    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
+    let mut out = existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
         bucket
             .lock()
             .iter()
             .filter(|m| m.vm_flags.dont_dump || m.vm_flags.io)
             .map(|m| (m.base, m.len))
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    });
+    if let Some(ranges) = MADV_DONTDUMP_RANGES.lock().get(&address_space_id) {
+        out.extend_from_slice(ranges);
+    }
+    out
 }
 
 /// A `no_split` row an operation on `[start, end)` would cut in two.
@@ -6750,4 +6810,27 @@ mod tests {
         "userspace/perf",
         smoke_shared_file_iso9660_cross_open_retention
     );
+
+    /// #3812: MADV_DONTDUMP range set merges, MADV_DODUMP subtracts
+    /// (splitting a range), and `dont_dump_ranges` reports the set
+    /// the coredump path excludes.
+    fn smoke_madvise_dontdump_ranges() -> TestResult {
+        const ID: u64 = 0xD0D0_3812;
+        let _ = MADV_DONTDUMP_RANGES.lock().remove(&ID);
+        madvise_dontdump(ID, 0x1000, 0x3000, true);
+        madvise_dontdump(ID, 0x3000, 0x4000, true);
+        if dont_dump_ranges(ID) != alloc::vec![(0x1000, 0x3000)] {
+            return TestResult::Fail("adjacent DONTDUMP ranges did not merge");
+        }
+        madvise_dontdump(ID, 0x2000, 0x3000, false);
+        if dont_dump_ranges(ID) != alloc::vec![(0x1000, 0x1000), (0x3000, 0x1000)] {
+            return TestResult::Fail("DODUMP did not split the range");
+        }
+        madvise_dontdump(ID, 0, 0x1_0000, false);
+        if !dont_dump_ranges(ID).is_empty() {
+            return TestResult::Fail("DODUMP over everything left ranges behind");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/mapped_file", smoke_madvise_dontdump_ranges);
 }

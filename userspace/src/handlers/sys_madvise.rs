@@ -64,6 +64,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     const MADV_UNMERGEABLE: i32 = 13;
     const MADV_HUGEPAGE: i32 = 14;
     const MADV_NOHUGEPAGE: i32 = 15;
+    const MADV_DONTDUMP: i32 = 16;
+    const MADV_DODUMP: i32 = 17;
     const MADV_COLD: i32 = 20;
     const MADV_PAGEOUT: i32 = 21;
     const MADV_POPULATE_READ: i32 = 22;
@@ -83,6 +85,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             | MADV_UNMERGEABLE
             | MADV_HUGEPAGE
             | MADV_NOHUGEPAGE
+            | MADV_DONTDUMP
+            | MADV_DODUMP
             | MADV_COLD
             | MADV_PAGEOUT
             | MADV_POPULATE_READ
@@ -90,8 +94,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             | MADV_GUARD_INSTALL
             | MADV_GUARD_REMOVE
     );
-    // DONTFORK/DOFORK, WIPEONFORK/KEEPONFORK, DONTDUMP/DODUMP,
-    // REMOVE, COLLAPSE, and unknown values have observable
+    // DONTFORK/DOFORK, WIPEONFORK/KEEPONFORK, REMOVE, COLLAPSE,
+    // and unknown values have observable
     // semantics beyond a hint. Fail explicitly until those state machines
     // exist. LINUX-GAP: Linux accepts the named ones; only a genuinely
     // unknown `advice` is EINVAL there.
@@ -314,6 +318,23 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             {
                 ctx.set_return(errno_ret(EINVAL));
             } else if as_ref.range_fully_mapped(base, len) {
+                ctx.set_return(SyscallReturn::ok(0));
+            } else {
+                ctx.set_return(errno_ret(ENOMEM));
+            }
+        }
+        // MADV_DONTDUMP / MADV_DODUMP (`madvise_vma_behavior`):
+        // set/clear VM_DONTDUMP over the range; the coredump path
+        // already excludes those ranges (`dont_dump_ranges`). A
+        // hole is ENOMEM after the mapped parts, as for hints.
+        MADV_DONTDUMP | MADV_DODUMP => {
+            crate::mapped_file::madvise_dontdump(
+                as_ref.identity(),
+                base.as_u64(),
+                base.as_u64() + len,
+                advice == MADV_DONTDUMP,
+            );
+            if as_ref.range_fully_mapped(base, len) {
                 ctx.set_return(SyscallReturn::ok(0));
             } else {
                 ctx.set_return(errno_ret(ENOMEM));
