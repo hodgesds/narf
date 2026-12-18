@@ -86,6 +86,7 @@ pub mod accounting;
 pub mod admission;
 pub mod affinity;
 mod blocking;
+pub mod bootstrap_slot_plan;
 pub mod budget;
 #[cfg(target_arch = "x86_64")]
 pub mod cache_allocation;
