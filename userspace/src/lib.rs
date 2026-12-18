@@ -48,6 +48,7 @@ pub mod container;
 pub mod linux_compat;
 
 pub mod anon_reclaim;
+pub mod branch_filter;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
