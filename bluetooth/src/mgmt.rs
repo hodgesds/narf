@@ -104,6 +104,8 @@ const OP_GET_ADV_SIZE_INFO: u16 = 0x0040;
 const OP_START_LIMITED_DISCOVERY: u16 = 0x0041;
 const OP_READ_EXT_INFO: u16 = 0x0042;
 const OP_SET_APPEARANCE: u16 = 0x0043;
+const OP_GET_PHY_CONFIGURATION: u16 = 0x0044;
+const OP_SET_PHY_CONFIGURATION: u16 = 0x0045;
 const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
 // Events (mgmt.h MGMT_EV_*).
@@ -373,6 +375,12 @@ static ADVERTISING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// (`MGMT_ADV_FLAG_APPEARANCE`).
 static APPEARANCE: IrqSafeSpinLock<BTreeMap<u16, u16>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// Selected PHYs recorded by SET_PHY_CONFIGURATION (0x0045), keyed
+/// by HCI index (`hdev->le_selected_phys`): a `MGMT_PHY_*` bitmask.
+/// Absent means the default selection — every supported PHY, which
+/// is what a controller comes up with before userspace narrows it.
+static SELECTED_PHY: IrqSafeSpinLock<BTreeMap<u16, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
+
 /// The appearance recorded for controller `index` (0 = Unknown).
 pub(crate) fn appearance(index: u16) -> u16 {
     APPEARANCE.lock().get(&index).copied().unwrap_or(0)
@@ -482,6 +490,7 @@ pub fn __test_reset() {
     DISCOV_TIMEOUT.lock().clear();
     ADVERTISING.lock().clear();
     APPEARANCE.lock().clear();
+    SELECTED_PHY.lock().clear();
     ADV_INSTANCE.lock().clear();
     STATIC_ADDR.lock().clear();
     PRIVACY.lock().clear();
@@ -769,6 +778,19 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     // the default power-on issues no extra commands.
     program_random_address(index, settings)?;
     apply_resolving_list(index)?;
+    // A recorded PHY selection survives the reset only if it is
+    // re-programmed (HCI_LE_Set_Default_PHY); no selection recorded
+    // means the controller default, so the common power-on issues
+    // no extra command.
+    if settings & SETTING_LE != 0 {
+        if let Some(selected) = SELECTED_PHY.lock().get(&index).copied() {
+            issue(
+                index,
+                op::HCI_LE_SET_DEFAULT_PHY,
+                &[0, selected as u8, selected as u8],
+            )?;
+        }
+    }
     if settings & SETTING_ADVERTISING != 0 {
         apply_advertising_with(index, settings)?;
     }
@@ -2700,6 +2722,115 @@ fn set_appearance(index: u16, params: &[u8]) -> Vec<u8> {
     cmd_complete(index, OP_SET_APPEARANCE, STATUS_SUCCESS, &[])
 }
 
+/// Supported PHYs for controller `index` as a `MGMT_PHY_*` mask,
+/// derived from the LE feature bitmap read at bring-up (§7.8.3):
+/// LE 1M is mandatory for any LE controller, bit 8 adds LE 2M and
+/// bit 11 adds LE Coded. A controller whose features were never
+/// read (BR/EDR-only, or registered before this read existed)
+/// reports 1M only — never a PHY it did not claim.
+fn supported_phys(index: u16) -> u32 {
+    let mut phys = MGMT_PHY_LE_1M;
+    if let Some(ctrl) = controller(index) {
+        let features = ctrl.info().le_features;
+        if features[1] & 0x01 != 0 {
+            phys |= MGMT_PHY_LE_2M;
+        }
+        if features[1] & 0x08 != 0 {
+            phys |= MGMT_PHY_LE_CODED;
+        }
+    }
+    phys
+}
+
+/// The selected PHYs in force: the recorded SET_PHY_CONFIGURATION
+/// selection intersected with what the controller supports (a
+/// selection recorded against a previous controller at this index
+/// must not claim a PHY the new one lacks), or every supported
+/// PHY when userspace never narrowed it.
+fn selected_phys(index: u16) -> u32 {
+    let supported = supported_phys(index);
+    match SELECTED_PHY.lock().get(&index).copied() {
+        Some(selected) if selected & supported != 0 => selected & supported,
+        _ => supported,
+    }
+}
+
+/// `mgmt_rp_get_phy_configuration`: supported, configurable and
+/// selected PHY masks. Configurable equals supported here: every
+/// supported PHY can be dropped from the selection (Linux reports
+/// the same set unless the controller pins a PHY, which no
+/// in-tree controller does).
+fn phy_configuration_rp(index: u16) -> [u8; 12] {
+    let supported = supported_phys(index);
+    let mut data = [0u8; 12];
+    data[0..4].copy_from_slice(&supported.to_le_bytes());
+    data[4..8].copy_from_slice(&supported.to_le_bytes());
+    data[8..12].copy_from_slice(&selected_phys(index).to_le_bytes());
+    data
+}
+
+/// GET_PHY_CONFIGURATION (0x0044): no parameters; the three PHY
+/// masks out. LE off is NOT_SUPPORTED, as for the advertising
+/// read ops.
+fn get_phy_configuration(index: u16) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_PHY_CONFIGURATION, STATUS_INVALID_INDEX);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_GET_PHY_CONFIGURATION, STATUS_NOT_SUPPORTED);
+    }
+    cmd_complete(
+        index,
+        OP_GET_PHY_CONFIGURATION,
+        STATUS_SUCCESS,
+        &phy_configuration_rp(index),
+    )
+}
+
+/// SET_PHY_CONFIGURATION (0x0045): `selected_phys (4, LE)` in, the
+/// PHY-configuration reply out (Linux `mgmt_set_phy` replies with
+/// the same `mgmt_rp_get_phy_configuration`). An empty selection,
+/// unknown bits, or a PHY the controller does not support is
+/// INVALID_PARAMS — silently narrowing would leave userspace
+/// believing a PHY set the controller never accepted (see
+/// [`phy_selection_valid`]). While powered the selection is
+/// programmed at once with HCI_LE_Set_Default_PHY (ALL_PHYS = 0,
+/// the mask for both TX and RX; per-connection LE_Set_PHY for
+/// live links is the pump's follow-up) and recorded only on
+/// success; while unpowered it is recorded and re-programmed on
+/// power-on, like every other recorded setting.
+fn set_phy_configuration(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 4 {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_NOT_SUPPORTED);
+    }
+    let selected = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+    if !phy_selection_valid(selected, supported_phys(index)) {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_POWERED != 0 {
+        if let Err(status) = issue(
+            index,
+            op::HCI_LE_SET_DEFAULT_PHY,
+            &[0, selected as u8, selected as u8],
+        ) {
+            return cmd_status(index, OP_SET_PHY_CONFIGURATION, status);
+        }
+    }
+    SELECTED_PHY.lock().insert(index, selected);
+    cmd_complete(
+        index,
+        OP_SET_PHY_CONFIGURATION,
+        STATUS_SUCCESS,
+        &phy_configuration_rp(index),
+    )
+}
+
 /// SET_BREDR (0x002a): `val` 0x00/0x01 (mgmt(7)). LE off →
 /// REJECTED; other values → INVALID_PARAMS. Disabling while
 /// powered is REJECTED; re-enabling while powered is REJECTED
@@ -3725,6 +3856,8 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_REMOVE_ADVERTISING,
                 OP_GET_ADV_SIZE_INFO,
                 OP_SET_APPEARANCE,
+                OP_GET_PHY_CONFIGURATION,
+                OP_SET_PHY_CONFIGURATION,
                 OP_SET_WIDEBAND_SPEECH,
             ];
             let events = [
@@ -3876,6 +4009,8 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_REMOVE_ADVERTISING => alloc::vec![remove_advertising(index, params)],
         OP_GET_ADV_SIZE_INFO => alloc::vec![get_adv_size_info(index, params)],
         OP_SET_APPEARANCE => alloc::vec![set_appearance(index, params)],
+        OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
+        OP_SET_PHY_CONFIGURATION => alloc::vec![set_phy_configuration(index, params)],
         OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
         OP_REMOVE_DEVICE => alloc::vec![remove_device(index, params)],
         OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
@@ -3940,6 +4075,7 @@ pub fn forget_settings(index: u16) {
     SETTINGS.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
     APPEARANCE.lock().remove(&index);
+    SELECTED_PHY.lock().remove(&index);
     DEVICE_ID.lock().remove(&index);
     BLOCKED.lock().remove(&index);
     STATIC_ADDR.lock().remove(&index);
@@ -6407,6 +6543,116 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_adv_features_and_appearance);
 
+    /// #4064 PHY slice: GET_PHY_CONFIGURATION derives supported
+    /// PHYs from the LE feature bitmap (2M + Coded here), the
+    /// default selection is every supported PHY, SET records
+    /// while unpowered (no HCI), rejects empty/unknown/unsupported
+    /// selections, and programs HCI_LE_Set_Default_PHY live once
+    /// powered — including the recorded selection on power-on.
+    fn smoke_mgmt_phy_configuration() -> TestResult {
+        let info = controller::ControllerInfo {
+            le_features: [0, 0x09, 0, 0, 0, 0, 0, 0],
+            ..controller::ControllerInfo::default()
+        };
+        let (lt, index) = setup_controller(info);
+        let all = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M | MGMT_PHY_LE_CODED;
+        let masks = |r: &Vec<Vec<u8>>| {
+            (
+                u32::from_le_bytes([r[0][9], r[0][10], r[0][11], r[0][12]]),
+                u32::from_le_bytes([r[0][13], r[0][14], r[0][15], r[0][16]]),
+                u32::from_le_bytes([r[0][17], r[0][18], r[0][19], r[0][20]]),
+            )
+        };
+        let r = handle(&mgmt_cmd(OP_GET_PHY_CONFIGURATION, index, &[]));
+        let initial = is_cmd_complete(&r, OP_GET_PHY_CONFIGURATION, STATUS_SUCCESS)
+            && r[0].len() == 21
+            && masks(&r) == (all, all, all);
+        let bad = handle(&mgmt_cmd(OP_GET_PHY_CONFIGURATION, 0x00ff, &[]));
+        let bad_index = is_cmd_status(&bad, OP_GET_PHY_CONFIGURATION, STATUS_INVALID_INDEX);
+        // Invalid selections: empty, unknown bit, short params.
+        let empty = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &0u32.to_le_bytes(),
+        ));
+        let unknown = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &(1u32 << 9).to_le_bytes(),
+        ));
+        let short = handle(&mgmt_cmd(OP_SET_PHY_CONFIGURATION, index, &[1, 0]));
+        let invalid = is_cmd_status(&empty, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS)
+            && is_cmd_status(&unknown, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS)
+            && is_cmd_status(&short, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS);
+        // Record 1M|2M while unpowered: no HCI, reply shows it.
+        let sent_before = lt.sent_commands().len();
+        let want = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M;
+        let r = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &want.to_le_bytes(),
+        ));
+        let recorded = is_cmd_complete(&r, OP_SET_PHY_CONFIGURATION, STATUS_SUCCESS)
+            && masks(&r) == (all, all, want)
+            && lt.sent_commands().len() == sent_before;
+        // Power-on re-programs the recorded selection.
+        enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_DEFAULT_PHY, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS)
+            && lt.sent_commands().iter().any(|c| {
+                c.opcode == op::HCI_LE_SET_DEFAULT_PHY
+                    && c.params.as_slice() == [0, want as u8, want as u8]
+            });
+        // Live SET to 1M only programs the controller at once.
+        lt.enqueue_event(cc(op::HCI_LE_SET_DEFAULT_PHY, 0, &[]));
+        let r = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &MGMT_PHY_LE_1M.to_le_bytes(),
+        ));
+        let live = is_cmd_complete(&r, OP_SET_PHY_CONFIGURATION, STATUS_SUCCESS)
+            && masks(&r) == (all, all, MGMT_PHY_LE_1M)
+            && lt.sent_commands().last().is_some_and(|c| {
+                c.opcode == op::HCI_LE_SET_DEFAULT_PHY && c.params.as_slice() == [0, 1, 1]
+            });
+        // LE off: both ops NOT_SUPPORTED.
+        lt.enqueue_event(cc(op::HCI_WRITE_LE_HOST_SUPPORT, 0, &[]));
+        let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[0]));
+        let r = handle(&mgmt_cmd(OP_GET_PHY_CONFIGURATION, index, &[]));
+        let le_off = is_cmd_status(&r, OP_GET_PHY_CONFIGURATION, STATUS_NOT_SUPPORTED);
+        // READ_COMMANDS advertises both ops.
+        let r = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
+        let listed = [OP_GET_PHY_CONFIGURATION, OP_SET_PHY_CONFIGURATION]
+            .iter()
+            .all(|op| {
+                r[0][13..]
+                    .windows(2)
+                    .any(|w| u16::from_le_bytes([w[0], w[1]]) == *op)
+            });
+        cleanup_mgmt();
+        if !initial || !bad_index {
+            return TestResult::Fail("GET_PHY_CONFIGURATION reply shape mismatch");
+        }
+        if !invalid {
+            return TestResult::Fail("invalid PHY selection not INVALID_PARAMS");
+        }
+        if !recorded {
+            return TestResult::Fail("unpowered SET_PHY not recorded silently");
+        }
+        if !powered {
+            return TestResult::Fail("power-on did not re-program recorded PHY selection");
+        }
+        if !live {
+            return TestResult::Fail("live SET_PHY did not program LE Set Default PHY");
+        }
+        if !le_off || !listed {
+            return TestResult::Fail("PHY ops LE-off / READ_COMMANDS listing wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_phy_configuration);
+
     /// #4064 slice 2: ADD/REMOVE_ADVERTISING over the legacy set —
     /// recorded while unpowered, carried at power-on ahead of the
     /// global mode, updated in place, a second instance BUSY,
@@ -7574,7 +7820,7 @@ mod tests {
 /// refuses an empty selection, unknown bits, or a PHY the
 /// controller does not support — silently narrowing the
 /// selection would advertise a PHY set userspace did not ask
-/// for. Pure decision; handler/HCI wiring is the remainder.
+/// for. The GET/SET_PHY_CONFIGURATION handlers above consume it.
 pub const MGMT_PHY_LE_1M: u32 = 1 << 0;
 pub const MGMT_PHY_LE_2M: u32 = 1 << 1;
 pub const MGMT_PHY_LE_CODED: u32 = 1 << 2;

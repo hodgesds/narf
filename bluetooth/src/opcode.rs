@@ -63,6 +63,18 @@ pub const HCI_READ_BUFFER_SIZE: u16 = opcode(OGF_INFORMATIONAL, 0x0005);
 
 // ── LE basics (§7.8) — needed even for "is BLE here?" probes ───────
 pub const HCI_LE_READ_BUFFER_SIZE_V1: u16 = opcode(OGF_LE_CONTROLLER, 0x0002);
+/// HCI_LE_Read_PHY (§7.8.47): connection_handle (2 LE) in;
+/// status + handle + TX_PHY + RX_PHY out (1 = 1M, 2 = 2M, 3 = Coded).
+pub const HCI_LE_READ_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0030);
+/// HCI_LE_Set_Default_PHY (§7.8.48): ALL_PHYS (1) + TX_PHYS (1) +
+/// RX_PHYS (1); a PHY bitmask (bit 0 = 1M, bit 1 = 2M, bit 2 = Coded)
+/// for each direction, ALL_PHYS bit 0/1 meaning "host has no
+/// preference" for TX/RX. This is what mgmt SET_PHY_CONFIGURATION
+/// programs (Linux `hci_set_default_phy`).
+pub const HCI_LE_SET_DEFAULT_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0031);
+/// HCI_LE_Set_PHY (§7.8.49): connection_handle (2) + ALL_PHYS (1) +
+/// TX_PHYS (1) + RX_PHYS (1) + PHY_options (2, Coded S=2/S=8).
+pub const HCI_LE_SET_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0032);
 pub const HCI_LE_READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(OGF_LE_CONTROLLER, 0x0003);
 pub const HCI_LE_SET_EVENT_MASK: u16 = opcode(OGF_LE_CONTROLLER, 0x0001);
 
