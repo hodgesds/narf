@@ -7013,13 +7013,31 @@ fn boot_userspace_init() {
     // disk-load once the storage IRQ path is healthy on Zen2 FCH.
     let _ = try_load_from_root; // keep symbol referenced
 
+    // A generic `init=<path>` that already resolves in the root
+    // filesystem (the initramfs at `/`) owns that rootfs: the demo
+    // MemFs mounts below would shadow its /bin, /etc and /lib —
+    // kexec-guest 50408003426 mounted /bin over the initramfs
+    // busybox, then reported init=/bin/busybox unavailable and
+    // fell back to the baked getty. Skip the demo mounts then;
+    // the rootfs init sees the filesystem it was shipped in.
+    let rootfs_init = narf_boot::args()
+        .init_path()
+        .is_some_and(|path| narf_userspace::process::resolve_exec_file(path).is_some());
+    if rootfs_init {
+        let _ = writeln!(
+            console::Writer,
+            "  boot-init: init={} resolves in rootfs; demo mounts skipped",
+            narf_boot::args().init_path().unwrap_or("")
+        );
+    }
+
     // Wave-49: mount a MemFs at /bin and seed it with the baked
     // coreutil ELFs. The shell's fork+exec resolves /bin/<name>
     // through libc::execve → posix_open(path, O_RDONLY) → kernel
     // VFS, so this single mount is the whole story for shipping
     // pwd / cat / ls / ps under `qemu -kernel` (no Limine
     // initramfs CPIO module is delivered there).
-    {
+    if !rootfs_init {
         use narf_filesystem::{bootstrap_mount_authority, registry, MemFs};
         let auth = bootstrap_mount_authority();
         let fs = MemFs::with_seeds(
