@@ -1027,24 +1027,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         })
     }
 
-    /// `ext4_ext_remove_space(inode, 0, EXT_MAX_BLOCKS - 1)`: free every
-    /// extent and every tree block, leave an empty depth-0 root. Returns the
-    /// number of 512-byte sectors released.
-    pub(super) async fn extent_free_all(
-        &self,
-        inode: &mut Inode,
-        deferred: &mut FreeList,
-    ) -> Result<u32, FsError> {
-        let freed = self
-            .extent_free_subtree(0, root_bytes(inode), deferred)
-            .await?;
-        let mut root = root_bytes(inode);
-        root.iter_mut().for_each(|b| *b = 0);
-        write_header(&mut root, 0, ROOT_MAX, 0);
-        store_root(inode, &root);
-        Ok(freed)
-    }
-
     /// `ext4_ext_remove_space(inode, first, end - 1)`: free every block
     /// mapped at logical `first..end` (`end = u64::MAX` for "to the end of
     /// the file"). An extent wholly inside the range is freed, one crossing
