@@ -671,3 +671,102 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         );
     }
 }
+
+// ── Overlapping transactions + ordering planner (#3276, #3586) ──────
+// Linux jbd2 runs a committing transaction beside a running one;
+// revoke records stop a checkpointed metadata block being replayed
+// over newer data. This planner is the admission layer for lifting
+// `inode_update_lock` from allocating writeback: a metadata write may
+// join the running transaction only while its block is not in the
+// committing set unless a revoke is recorded first, and commit may
+// start only when no writer holds the per-inode lock for an inode
+// with uncommitted block-map changes.
+pub mod journal_overlap {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum WriteRoute {
+        /// Join the running transaction directly.
+        Running,
+        /// Record a revoke for the block, then join running.
+        RevokeThenRunning,
+        /// Wait for the committing transaction to checkpoint.
+        WaitForCheckpoint,
+    }
+
+    pub fn route_metadata_write(
+        block_in_committing: bool,
+        block_in_running: bool,
+        revoke_supported: bool,
+    ) -> WriteRoute {
+        if !block_in_committing || block_in_running {
+            WriteRoute::Running
+        } else if revoke_supported {
+            WriteRoute::RevokeThenRunning
+        } else {
+            WriteRoute::WaitForCheckpoint
+        }
+    }
+
+    /// Allocating writeback may drop the volume lock only when the
+    /// per-inode lock is held, journal writes are per-block
+    /// serialised, and overlap routing above is live.
+    pub fn allocating_writeback_unlocked(
+        per_inode_lock_held: bool,
+        journal_write_serialised: bool,
+        overlap_live: bool,
+    ) -> bool {
+        per_inode_lock_held && journal_write_serialised && overlap_live
+    }
+
+    /// Non-journaled ordering (#3586): the crash-visible intermediate
+    /// must be the repairable one — bitmap slot claimed before the
+    /// dirent names it, dirent removed before link count drops.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum OrderStep {
+        ClaimBitmap,
+        WriteInode,
+        InsertDirent,
+        RemoveDirent,
+        DropLinkCount,
+        FreeBitmap,
+    }
+
+    pub fn create_order() -> [OrderStep; 3] {
+        [
+            OrderStep::ClaimBitmap,
+            OrderStep::WriteInode,
+            OrderStep::InsertDirent,
+        ]
+    }
+
+    pub fn unlink_order() -> [OrderStep; 3] {
+        [
+            OrderStep::RemoveDirent,
+            OrderStep::DropLinkCount,
+            OrderStep::FreeBitmap,
+        ]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn routing_and_ordering() {
+            assert_eq!(
+                route_metadata_write(false, false, false),
+                WriteRoute::Running
+            );
+            assert_eq!(
+                route_metadata_write(true, false, true),
+                WriteRoute::RevokeThenRunning
+            );
+            assert_eq!(
+                route_metadata_write(true, false, false),
+                WriteRoute::WaitForCheckpoint
+            );
+            assert!(!allocating_writeback_unlocked(true, true, false));
+            assert!(allocating_writeback_unlocked(true, true, true));
+            assert_eq!(create_order()[2], OrderStep::InsertDirent);
+            assert_eq!(unlink_order()[0], OrderStep::RemoveDirent);
+        }
+    }
+}
