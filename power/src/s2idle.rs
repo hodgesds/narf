@@ -425,6 +425,9 @@ pub fn suspend_to_idle(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     })();
     // pm_suspend: dpm_save_errno(error).
     crate::suspend_stats::record_suspend(result);
+    if result.is_ok() {
+        crate::autosleep::on_resume();
+    }
     result
 }
 

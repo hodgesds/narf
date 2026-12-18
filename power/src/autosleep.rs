@@ -17,12 +17,11 @@
 //! discipline is unchanged: this module requests, the policy
 //! service executes.
 //!
-//! LINUX-GAP: Linux runs a dedicated `autosleep` kernel thread that
-//! re-enters suspend after every wakeup while the state stays set.
-//! Here the re-entry points are the store/unlock attempts above; a
-//! wakeup that clears with no subsequent unlock does not re-trigger
-//! until the next store/unlock. That thread (and its interaction
-//! with the lid/button policy, #750) is the remainder, and whether
+//! Re-entry: the suspend cores call [`on_resume`] after a
+//! successful transition; it re-requests only when the wakeup
+//! count is unchanged and settled (Linux `try_to_suspend`), so a
+//! real wakeup event stops the loop. Interaction with the
+//! lid/button policy (#750) and whether
 //! opportunistic suspend is wanted at all on a laptop-first OS is
 //! the Daniel call recorded on #4084 — default-off keeps it inert
 //! until then.
@@ -31,7 +30,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -199,14 +198,44 @@ pub fn should_suspend(state: Autosleep, locks_held: usize, wakeup_settled: bool)
 /// Attempt an opportunistic suspend now. A refused/unavailable
 /// request (no policy hook yet, state unsupported) is dropped, as
 /// Linux's loop simply retries on the next wakeup.
+/// Wakeup count saved before the last autosleep entry
+/// (`pm_save_wakeup_count`), compared on resume.
+static SAVED_COUNT: AtomicU64 = AtomicU64::new(0);
+static SAVED_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub fn attempt() {
     let current = state();
     let Some(target) = current.target() else {
         return;
     };
-    let (_count, settled) = narf_bus::wakeup_count::pm_get_wakeup_count();
+    let (count, settled) = narf_bus::wakeup_count::pm_get_wakeup_count();
     if should_suspend(current, active_locks().len(), settled) {
+        SAVED_COUNT.store(count, Ordering::Release);
+        SAVED_ARMED.store(true, Ordering::Release);
         let _ = request_sleep(target);
+    }
+}
+
+/// Resume re-entry point (#4084): called by the suspend cores
+/// after a successful transition returns. Re-enters only under
+/// [`reentry_allowed`] — a wakeup event that changed the count
+/// stops the loop until the next store/unlock, as Linux's
+/// autosleep thread does. Requests queue through the policy
+/// service; nothing executes inline here.
+pub fn on_resume() {
+    if !SAVED_ARMED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let current = state();
+    let (count, settled) = narf_bus::wakeup_count::pm_get_wakeup_count();
+    if reentry_allowed(
+        current,
+        active_locks().len(),
+        SAVED_COUNT.load(Ordering::Acquire),
+        count,
+        settled,
+    ) {
+        attempt();
     }
 }
 

@@ -937,7 +937,11 @@ fn acpi_leave_sleep_state_s3() {
 /// Request S3 through the full suspend/resume pipeline, including driver
 /// quiescing. Returns NotImplemented unless supported and explicitly armed.
 pub fn s3_enter(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
-    suspend(cap)
+    let result = suspend(cap);
+    if result.is_ok() {
+        crate::autosleep::on_resume();
+    }
+    result
 }
 
 // ── IRQ-source mask snapshot ────────────────────────────────────────
