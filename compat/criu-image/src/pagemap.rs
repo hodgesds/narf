@@ -245,6 +245,23 @@ pub fn plan_population(
     let mut offset: u64 = 0;
     let mut prev_end: u64 = 0;
     for entry in &pagemap.entries {
+        // Revalidate what the decoder already guarantees, so a
+        // hand-built Pagemap cannot smuggle unknown PE bits or a
+        // zero-page run past the planner: unknown bits are state
+        // this slice does not restore, never dropped silently.
+        if entry.nr_pages == 0 {
+            return Err(invalid(alloc::format!(
+                "pagemap run at {:#x} covers zero pages",
+                entry.vaddr
+            )));
+        }
+        if entry.flags & !PE_KNOWN != 0 {
+            return Err(unsupported(alloc::format!(
+                "pagemap run at {:#x} with unknown PE flags {:#x}",
+                entry.vaddr,
+                entry.flags & !PE_KNOWN
+            )));
+        }
         if entry.flags & PE_PARENT != 0 {
             return Err(unsupported(alloc::format!(
                 "pagemap run at {:#x} is PE_PARENT (pages in a parent checkpoint); \
