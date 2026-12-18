@@ -163,6 +163,16 @@ pub fn validate_kexec_load(
             .mem
             .checked_add(segment.memsz)
             .ok_or(Error::Overflow)?;
+        // The user buffer range must not wrap either: staging will
+        // copy `bufsz` bytes from `buf`, and a wrapping range would
+        // pass a naive end-pointer check and copy from low memory.
+        // (Range-in-user-space is the syscall layer's check; this
+        // pure validator only refuses arithmetic that cannot name
+        // a real buffer.)
+        segment
+            .buf
+            .checked_add(segment.bufsz)
+            .ok_or(Error::Overflow)?;
         if segment.memsz == 0
             || segment.bufsz > segment.memsz
             || segment.mem % crate::PAGE_SIZE != 0
@@ -513,6 +523,23 @@ mod tests {
         assert!(validate_kexec_load(0x1000_0000, &[good], 0x4).is_err());
         let many = vec![good; KEXEC_SEGMENT_MAX + 1];
         assert!(validate_kexec_load(0x1000_0000, &many, 0).is_err());
+        // Wrapping user buffer range and wrapping physical range.
+        let mut wrap_buf = good;
+        wrap_buf.buf = u64::MAX - 0xfff;
+        wrap_buf.bufsz = 0x1000;
+        assert_eq!(
+            validate_kexec_load(0x1000_0000, &[wrap_buf], 0),
+            Err(KexecError::Invalid(Error::Overflow))
+        );
+        let wrap_mem = segment(u64::MAX - 0xfff, 0x1000);
+        assert_eq!(
+            validate_kexec_load(u64::MAX - 0xfff, &[wrap_mem], 0),
+            Err(KexecError::Invalid(Error::Overflow))
+        );
+        // Null buffer with bytes to copy.
+        let mut null_buf = good;
+        null_buf.buf = 0;
+        assert!(validate_kexec_load(0x1000_0000, &[null_buf], 0).is_err());
     }
 
     fn bzimage_file() -> std::vec::Vec<u8> {
