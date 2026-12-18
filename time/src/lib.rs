@@ -23,6 +23,7 @@ pub mod clockevent;
 pub mod clocksource;
 pub mod hctosys;
 pub mod hpet;
+pub mod idle_residency;
 pub mod hrtimer;
 pub mod ntp;
 pub mod phc;
