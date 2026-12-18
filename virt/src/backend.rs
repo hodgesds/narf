@@ -1373,6 +1373,26 @@ pub fn msrs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
     }
 }
 
+/// Stored `kvm_debugregs` DR6/DR7 into the VMCB save area
+/// (#3436): the two debug registers SVM swaps in hardware.
+/// DR0..DR3 have no VMCB home — loading them into the host
+/// DRs around VMRUN (and restoring the host's) is the
+/// remainder, so breakpoints cannot fire yet and
+/// `KVM_CAP_DEBUGREGS` stays 0; what this closes is
+/// SET_DEBUGREGS DR6/DR7 silently never reaching the guest.
+pub fn debugregs_to_svm(vcpu: &Vcpu, vmcb: &mut Vmcb) {
+    vmcb.save.dr6 = vcpu.debugregs.dr6;
+    vmcb.save.dr7 = vcpu.debugregs.dr7;
+}
+
+/// Guest DR6/DR7 back into stored state after an exit, so
+/// `KVM_GET_DEBUGREGS` sees what the guest (or a #DB)
+/// left there.
+pub fn debugregs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
+    vcpu.debugregs.dr6 = vmcb.save.dr6;
+    vcpu.debugregs.dr7 = vmcb.save.dr7;
+}
+
 /// VMM-set PV registrations into the SVM guest state.
 /// Only explicitly set values sync in, as with
 /// [`msrs_to_svm`]; a guest registration from a previous
@@ -1853,6 +1873,7 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
         regs_to_svm(&vcpu.regs, vmcb, &mut guest.regs);
         sregs_to_svm(&vcpu.sregs, vmcb, &mut guest.cr8);
         msrs_to_svm(vcpu, vmcb);
+        debugregs_to_svm(vcpu, vmcb);
         pv_msrs_to_svm(vcpu, &mut guest.pv_msrs);
         vmcb.control.nested_cr3 = npt.pa();
         vmcb.control.misc_ctl |= svm::misc_ctl::NP_ENABLE;
@@ -2002,6 +2023,7 @@ fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<Xsave
     vcpu.regs = regs_from_svm(vmcb, &guest.regs);
     vcpu.sregs = sregs_from_svm(vmcb, guest.cr8, &vcpu.sregs);
     msrs_from_svm(vmcb, vcpu);
+    debugregs_from_svm(vmcb, vcpu);
     pv_msrs_from_svm(&guest.pv_msrs, vcpu);
     if let Some(areas) = xsave {
         // SAFETY: constructor contract, as sync-in; the
@@ -3024,6 +3046,18 @@ mod tests {
         vmcb.save.star = 0x23;
         msrs_from_svm(&vmcb, &mut vcpu);
         assert_eq!(vcpu.msrs.get(MSR_STAR), Ok(0x23));
+
+        // DEBUGREGS DR6/DR7 sync through the VMCB save
+        // area both ways (#3436); DR0..DR3 stay stored.
+        vcpu.debugregs.dr6 = 0xffff_0ff1;
+        vcpu.debugregs.dr7 = 0x401;
+        debugregs_to_svm(&vcpu, &mut vmcb);
+        assert_eq!({ vmcb.save.dr6 }, 0xffff_0ff1);
+        assert_eq!({ vmcb.save.dr7 }, 0x401);
+        vmcb.save.dr6 = 0xffff_0ff0;
+        debugregs_from_svm(&vmcb, &mut vcpu);
+        assert_eq!(vcpu.debugregs.dr6, 0xffff_0ff0);
+        assert_eq!(vcpu.debugregs.dr7, 0x401);
     }
 
     /// Fixture guest RAM behind synthetic HPAs

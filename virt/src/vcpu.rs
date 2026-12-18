@@ -592,9 +592,11 @@ impl XcrsState {
 /// `kvm_debugregs` storage: DR0..DR3, DR6, DR7. flags must
 /// be cleared on SET (api.rst §4.34) and DR6/DR7 must fit
 /// in 32 bits, both `EINVAL` as in Linux; flags/reserved
-/// marshal as zero. The backend does not yet load these
-/// on guest entry, so `KVM_CAP_DEBUGREGS` answers 0
-/// (stored-but-not-applied, as XSAVE above).
+/// marshal as zero. The SVM backend loads DR6/DR7 from
+/// here into the VMCB save area on entry and reads them
+/// back on exit; DR0..DR3 have no VMCB home and are not
+/// yet loaded into the host DRs, so breakpoints cannot
+/// fire and `KVM_CAP_DEBUGREGS` answers 0.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DebugregsState {
     pub db: [u64; 4],
