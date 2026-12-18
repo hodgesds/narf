@@ -2628,3 +2628,89 @@ mod tests {
         }
     }
 }
+
+// ── Footprint enforcement verdict (#1062 remainder) ──────────────
+
+/// A measured embedded footprint, in the budget table's units.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintMeasurement {
+    pub image_compressed_bytes: u64,
+    pub image_uncompressed_bytes: u64,
+    pub idle_ram_bytes: u64,
+}
+
+/// One exceeded budget: name, ceiling, measured value, overage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintExcess {
+    pub budget: &'static str,
+    pub ceiling_bytes: u64,
+    pub measured_bytes: u64,
+}
+
+impl FootprintExcess {
+    pub fn overage_bytes(&self) -> u64 {
+        self.measured_bytes.saturating_sub(self.ceiling_bytes)
+    }
+}
+
+impl FootprintBudget {
+    /// Enforcement verdict: `Ok(())` when the measurement fits
+    /// every budget (ceilings are `<=`), otherwise every excess
+    /// in table order so one build failure names all of them.
+    pub fn enforce(self, measured: FootprintMeasurement) -> Result<(), Vec<FootprintExcess>> {
+        let rows = [
+            (
+                "image_compressed",
+                self.image_compressed_bytes,
+                measured.image_compressed_bytes,
+            ),
+            (
+                "image_uncompressed",
+                self.image_uncompressed_bytes,
+                measured.image_uncompressed_bytes,
+            ),
+            ("idle_ram", self.idle_ram_bytes, measured.idle_ram_bytes),
+        ];
+        let excess: Vec<FootprintExcess> = rows
+            .into_iter()
+            .filter(|(_, ceiling, value)| value > ceiling)
+            .map(|(budget, ceiling_bytes, measured_bytes)| FootprintExcess {
+                budget,
+                ceiling_bytes,
+                measured_bytes,
+            })
+            .collect();
+        if excess.is_empty() {
+            Ok(())
+        } else {
+            Err(excess)
+        }
+    }
+}
+
+#[cfg(test)]
+mod footprint_enforce_tests {
+    use super::*;
+
+    #[test]
+    fn footprint_enforcement_verdict() {
+        let budget = FootprintBudget::EMBEDDED;
+        let fits = FootprintMeasurement {
+            image_compressed_bytes: budget.image_compressed_bytes,
+            image_uncompressed_bytes: budget.image_uncompressed_bytes,
+            idle_ram_bytes: budget.idle_ram_bytes,
+        };
+        assert_eq!(budget.enforce(fits), Ok(()));
+
+        let over = FootprintMeasurement {
+            image_compressed_bytes: budget.image_compressed_bytes + 1024,
+            idle_ram_bytes: budget.idle_ram_bytes + 1,
+            ..fits
+        };
+        let excess = budget.enforce(over).expect_err("over budget");
+        assert_eq!(excess.len(), 2);
+        assert_eq!(excess[0].budget, "image_compressed");
+        assert_eq!(excess[0].overage_bytes(), 1024);
+        assert_eq!(excess[1].budget, "idle_ram");
+    }
+}
