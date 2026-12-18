@@ -240,13 +240,13 @@ pub fn read_setup_header(page: &[u8]) -> Result<SetupHeader, Error> {
 /// the loader validates them in the file, then builds the zero page
 /// itself, and not every loader carries the marks into the page it
 /// constructs (Linux's protected-mode kernel does not re-validate
-/// them in `boot_params` either). A zeroed mark is therefore
-/// accepted here; a mark that is present but wrong is still
-/// [`Error::BadMagic`], and every other field — protocol version,
-/// `XLF_KERNEL_64` — is validated exactly as in the file. The
-/// kexec-guest run 50388929838 reached the banner and then failed
-/// `boot parse failed: BadMagic` on a zero page kexec-tools built,
-/// which is the loader shape this accepts.
+/// them in `boot_params` either). A zeroed `HdrS` is therefore
+/// accepted here and a wrong one is still [`Error::BadMagic`]; the
+/// boot flag is not judged at all in a zero page — kexec-tools
+/// delivers it as `0x0055` (kexec-guest 50401852026 header dump:
+/// `HdrS` intact, version/xloadflags/cmdline/ramdisk/e820 all
+/// sane, boot_flag half-zeroed). Every other field — protocol
+/// version, `XLF_KERNEL_64` — is validated exactly as in the file.
 pub fn read_boot_params_header(page: &[u8]) -> Result<SetupHeader, Error> {
     read_setup_header_inner(page, false)
 }
@@ -259,8 +259,7 @@ fn read_setup_header_inner(page: &[u8], file_marks_required: bool) -> Result<Set
     if magic != HDRS_MAGIC && (file_marks_required || magic != [0; 4]) {
         return Err(Error::BadMagic);
     }
-    let boot_flag = rd_u16(page, off::HDR_BOOT_FLAG)?;
-    if boot_flag != BOOT_FLAG && (file_marks_required || boot_flag != 0) {
+    if file_marks_required && rd_u16(page, off::HDR_BOOT_FLAG)? != BOOT_FLAG {
         return Err(Error::BadMagic);
     }
     let version = rd_u16(page, off::HDR_VERSION)?;
@@ -1027,12 +1026,15 @@ mod tests {
         let hdr = read_boot_params_header(&page).unwrap();
         assert_eq!(hdr.code32_start, params.code32_start);
         assert_eq!(hdr.version, PROTOCOL_VERSION);
-        // Marks present but wrong are still BadMagic in both readers.
+        // A wrong HdrS is still BadMagic in both readers.
         page[off::HDR_MAGIC] = b'X';
         assert_eq!(read_boot_params_header(&page), Err(Error::BadMagic));
         page[off::HDR_MAGIC..off::HDR_MAGIC + 4].fill(0);
+        // The boot flag as kexec-tools delivers it (0x0055): judged
+        // in a file, ignored in a zero page.
         page[off::HDR_BOOT_FLAG] = 0x55;
-        assert_eq!(read_boot_params_header(&page), Err(Error::BadMagic));
+        assert_eq!(read_setup_header(&page), Err(Error::BadMagic));
+        assert!(read_boot_params_header(&page).is_ok());
     }
 
     /// The guest memmap from the failing kexec-guest run (#4158):
