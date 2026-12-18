@@ -882,3 +882,70 @@ mod query_upiu_tests {
         assert_eq!(set[12], query_opcode::SET_FLAG);
     }
 }
+
+// ── Descriptor header parse (JESD220 descriptors) ────────────────
+
+/// Every UFS descriptor starts with length + descriptor ID bytes.
+/// The length is the descriptor's total size; a reply shorter
+/// than its own length field is truncated and must not be parsed
+/// as if complete.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DescriptorHeader {
+    pub length: u8,
+    pub id: u8,
+}
+
+pub fn parse_descriptor_header(buf: &[u8], want_id: u8) -> Option<DescriptorHeader> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let header = DescriptorHeader {
+        length: buf[0],
+        id: buf[1],
+    };
+    if header.id != want_id || (header.length as usize) < 2 || buf.len() < header.length as usize {
+        return None;
+    }
+    Some(header)
+}
+
+/// Whether `id` is a descriptor ID this codec knows; unknown IDs
+/// are refused at enumeration instead of misparsed.
+pub fn descriptor_id_known(id: u8) -> bool {
+    matches!(
+        id,
+        descriptor_id::DEVICE
+            | descriptor_id::CONFIGURATION
+            | descriptor_id::UNIT
+            | descriptor_id::INTERCONNECT
+            | descriptor_id::STRING
+            | descriptor_id::GEOMETRY
+            | descriptor_id::POWER
+            | descriptor_id::DEVICE_HEALTH
+    )
+}
+
+#[cfg(test)]
+mod ufs_descriptor_header_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_header_bounds_and_id() {
+        let unit = [0x23u8, descriptor_id::UNIT, 0, 0];
+        // Declared length exceeds the buffer: truncated reply.
+        assert_eq!(parse_descriptor_header(&unit, descriptor_id::UNIT), None);
+        let mut full = [0u8; 0x23];
+        full[0] = 0x23;
+        full[1] = descriptor_id::UNIT;
+        assert_eq!(
+            parse_descriptor_header(&full, descriptor_id::UNIT),
+            Some(DescriptorHeader {
+                length: 0x23,
+                id: descriptor_id::UNIT
+            })
+        );
+        assert_eq!(parse_descriptor_header(&full, descriptor_id::DEVICE), None);
+        assert!(descriptor_id_known(descriptor_id::GEOMETRY));
+        assert!(!descriptor_id_known(0x03));
+    }
+}
