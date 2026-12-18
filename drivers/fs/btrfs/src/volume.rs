@@ -2362,6 +2362,51 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// Persist `BTRFS_SUPER_FLAG_ERROR` into the last durable superblock
+    /// image, best-effort (Linux `btrfs_handle_fs_error` sets the flag and
+    /// calls `write_all_supers`). Without it the abort is in-memory only:
+    /// a remount would mount read-write over a filesystem whose last
+    /// transaction was lost, where Linux refuses RW until the error state
+    /// is cleared. The image written is the last committed one with only
+    /// the flag added — never the failed transaction's roots. Failure to
+    /// persist (the device is presumably why we aborted) is ignored; the
+    /// in-memory abort still holds for this mount.
+    pub(crate) async fn persist_super_error_flag(&self) {
+        if self.core_read_only() || self.degraded {
+            return;
+        }
+        // Read the on-disk image directly, never the staged one: a staged
+        // image may name the very transaction whose write-out just failed,
+        // and publishing it here would commit roots the device may not
+        // have. Only the flag changes; generation and roots stay at the
+        // last durable commit.
+        let (devid, source) = self.state.lock().superblock_source;
+        let mut raw = alloc::vec![0u8; format::SUPERBLOCK_SIZE];
+        if self
+            .read_physical_on(devid, source, &mut raw)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let off = crate::rw_gate::OFF_SUPER_FLAGS;
+        let Some(flags) = raw
+            .get(off..off + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+        else {
+            return;
+        };
+        if flags & crate::rw_gate::SUPER_FLAG_ERROR != 0 {
+            return;
+        }
+        raw[off..off + 8]
+            .copy_from_slice(&(flags | crate::rw_gate::SUPER_FLAG_ERROR).to_le_bytes());
+        let _ = self
+            .write_all_supers(&raw, format::SUPERBLOCK_MIRROR_OFFSETS.len())
+            .await;
+    }
+
     /// Whether `BTRFS_FS_QUOTA_OVERRIDE` is set on this filesystem.
     ///
     /// Half of the condition; the other half is the RESERVING caller holding
@@ -5077,6 +5122,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         drop(slot);
         if let Err(error) = result {
             self.abort_transaction();
+            self.persist_super_error_flag().await;
             for &(tree, (root, level)) in job.iter().flat_map(|job| &job.rollback) {
                 BtrfsVolume::view_for_tree(self.core(), tree).advance_fs_root(root, level);
             }
@@ -5807,6 +5853,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let result = self.write_all_supers(raw, 1).await;
         if result.is_err() {
             self.abort_transaction();
+            self.persist_super_error_flag().await;
         }
         result
     }
@@ -5825,6 +5872,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             // trees in memory are ahead of anything durable, so the only
             // honest state is the filesystem error state — read-only.
             self.abort_transaction();
+            self.persist_super_error_flag().await;
         }
         result
     }
