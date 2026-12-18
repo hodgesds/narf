@@ -878,3 +878,73 @@ mod lanef_nft_class_tests {
         assert_eq!(NF_ACCEPT, 1);
     }
 }
+
+/// `nft_cmp_ops` (`include/uapi/linux/netfilter/nf_tables.h`)
+/// for the expression subset (#4097): the comparison a
+/// `cmp` expression applies between a register and its
+/// immediate. Decode is total and refuses unknown operators
+/// rather than defaulting to equality — a rule that compares
+/// differently than written is worse than no rule.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NftCmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+impl NftCmpOp {
+    pub const fn from_u32(op: u32) -> Option<NftCmpOp> {
+        match op {
+            0 => Some(NftCmpOp::Eq),
+            1 => Some(NftCmpOp::Neq),
+            2 => Some(NftCmpOp::Lt),
+            3 => Some(NftCmpOp::Lte),
+            4 => Some(NftCmpOp::Gt),
+            5 => Some(NftCmpOp::Gte),
+            _ => None,
+        }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            NftCmpOp::Eq => 0,
+            NftCmpOp::Neq => 1,
+            NftCmpOp::Lt => 2,
+            NftCmpOp::Lte => 3,
+            NftCmpOp::Gt => 4,
+            NftCmpOp::Gte => 5,
+        }
+    }
+
+    /// Apply the comparison to two register values.
+    pub const fn apply(self, lhs: u64, rhs: u64) -> bool {
+        match self {
+            NftCmpOp::Eq => lhs == rhs,
+            NftCmpOp::Neq => lhs != rhs,
+            NftCmpOp::Lt => lhs < rhs,
+            NftCmpOp::Lte => lhs <= rhs,
+            NftCmpOp::Gt => lhs > rhs,
+            NftCmpOp::Gte => lhs >= rhs,
+        }
+    }
+}
+
+#[cfg(test)]
+mod w2l5_nft_cmp_tests {
+    use super::NftCmpOp;
+
+    #[test]
+    fn cmp_op_decode_and_apply() {
+        for op in 0..=5u32 {
+            assert_eq!(NftCmpOp::from_u32(op).map(|o| o.to_u32()), Some(op));
+        }
+        assert_eq!(NftCmpOp::from_u32(6), None);
+        assert!(NftCmpOp::Eq.apply(7, 7));
+        assert!(NftCmpOp::Lt.apply(6, 7));
+        assert!(!NftCmpOp::Gte.apply(6, 7));
+        assert!(NftCmpOp::Neq.apply(6, 7));
+    }
+}
