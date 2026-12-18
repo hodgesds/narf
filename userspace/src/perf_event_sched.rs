@@ -511,3 +511,203 @@ mod x86 {
         }
     }
 }
+
+/// perf context-switch / namespaces records (#4100; Linux
+/// PERF_RECORD_SWITCH, SWITCH_CPU_WIDE, NAMESPACES in perf_event.h +
+/// `perf_event_context_switch`): `context_switch` attr asks for a
+/// record on every switch in/out of the monitored task;
+/// `namespaces` asks for namespace ids on switch. Both are refused
+/// honestly today; this is the record-shape and emission decision
+/// the scheduler seam will consume.
+pub const PERF_RECORD_SWITCH: u32 = 14;
+pub const PERF_RECORD_SWITCH_CPU_WIDE: u32 = 15;
+pub const PERF_RECORD_NAMESPACES: u32 = 16;
+pub const PERF_RECORD_KSYMBOL: u32 = 17;
+pub const PERF_RECORD_BPF_EVENT: u32 = 18;
+pub const PERF_RECORD_CGROUP: u32 = 19;
+pub const PERF_RECORD_TEXT_POKE: u32 = 20;
+
+/// SWITCH record misc flags: PERF_RECORD_MISC_SWITCH_OUT marks the
+/// outgoing direction; the preempt bit marks involuntary switches.
+pub const PERF_RECORD_MISC_SWITCH_OUT: u16 = 1 << 13;
+pub const PERF_RECORD_MISC_SWITCH_OUT_PREEMPT: u16 = 1 << 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfSwitchDirection {
+    In,
+    Out { preempted: bool },
+}
+
+pub const fn perf_switch_misc(direction: PerfSwitchDirection) -> u16 {
+    match direction {
+        PerfSwitchDirection::In => 0,
+        PerfSwitchDirection::Out { preempted } => {
+            PERF_RECORD_MISC_SWITCH_OUT
+                | if preempted {
+                    PERF_RECORD_MISC_SWITCH_OUT_PREEMPT
+                } else {
+                    0
+                }
+        }
+    }
+}
+
+/// Emission decision: a per-task event emits SWITCH on its own
+/// task's switches; a CPU-wide event emits SWITCH_CPU_WIDE with the
+/// next/prev pid pair; inherit children emit for the child task.
+/// No record when the attr did not ask, however interesting the
+/// switch is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PerfSwitchFacts {
+    pub context_switch_attr: bool,
+    pub cpu_wide: bool,
+    pub task_is_monitored: bool,
+    pub namespaces_attr: bool,
+    pub namespace_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfSwitchEmission {
+    None,
+    Switch,
+    SwitchCpuWide,
+    SwitchAndNamespaces,
+}
+
+pub fn perf_switch_emission(facts: PerfSwitchFacts) -> PerfSwitchEmission {
+    if !facts.context_switch_attr && !facts.namespaces_attr {
+        return PerfSwitchEmission::None;
+    }
+    if !facts.cpu_wide && !facts.task_is_monitored {
+        return PerfSwitchEmission::None;
+    }
+    if facts.namespaces_attr && facts.namespace_changed {
+        return PerfSwitchEmission::SwitchAndNamespaces;
+    }
+    if facts.cpu_wide {
+        PerfSwitchEmission::SwitchCpuWide
+    } else {
+        PerfSwitchEmission::Switch
+    }
+}
+
+/// NAMESPACES record payload: nr_namespaces then {dev, inode} pairs
+/// for the namespace types Linux reports (net, uts, ipc, pid, user,
+/// mnt, cgroup). Size planner for the ring writer.
+pub const PERF_NAMESPACES_REPORTED: usize = 7;
+
+pub const fn perf_namespaces_record_bytes(nr: usize) -> usize {
+    8 + 8 + nr * 16
+}
+
+/// inherit_stat decision: with inherit, child counts fold into the
+/// parent at exit only if inherit_stat is set; otherwise children
+/// are counted separately and the parent total excludes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfInheritStatVerdict {
+    FoldChildIntoParent,
+    CountSeparately,
+    RefuseInheritStatWithoutInherit,
+}
+
+pub fn perf_inherit_stat_verdict(inherit: bool, inherit_stat: bool) -> PerfInheritStatVerdict {
+    match (inherit, inherit_stat) {
+        (true, true) => PerfInheritStatVerdict::FoldChildIntoParent,
+        (true, false) | (false, false) => PerfInheritStatVerdict::CountSeparately,
+        (false, true) => PerfInheritStatVerdict::RefuseInheritStatWithoutInherit,
+    }
+}
+
+/// exclude_idle decision: idle-task samples are dropped only for
+/// CPU-wide events (per-task events never sample the idle task);
+/// asking exclude_idle on a per-task event is a no-op Linux accepts,
+/// not an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfExcludeIdleVerdict {
+    DropIdleSamples,
+    NoOpPerTask,
+    KeepIdleSamples,
+}
+
+pub fn perf_exclude_idle_verdict(exclude_idle: bool, cpu_wide: bool) -> PerfExcludeIdleVerdict {
+    match (exclude_idle, cpu_wide) {
+        (true, true) => PerfExcludeIdleVerdict::DropIdleSamples,
+        (true, false) => PerfExcludeIdleVerdict::NoOpPerTask,
+        (false, _) => PerfExcludeIdleVerdict::KeepIdleSamples,
+    }
+}
+
+#[cfg(test)]
+mod wave3_perf_switch_record_tests {
+    use super::*;
+
+    #[test]
+    fn misc_flags() {
+        assert_eq!(perf_switch_misc(PerfSwitchDirection::In), 0);
+        assert_eq!(
+            perf_switch_misc(PerfSwitchDirection::Out { preempted: false }),
+            PERF_RECORD_MISC_SWITCH_OUT
+        );
+        assert_eq!(
+            perf_switch_misc(PerfSwitchDirection::Out { preempted: true }),
+            PERF_RECORD_MISC_SWITCH_OUT | PERF_RECORD_MISC_SWITCH_OUT_PREEMPT
+        );
+    }
+
+    #[test]
+    fn emission_matrix() {
+        let base = PerfSwitchFacts {
+            context_switch_attr: true,
+            task_is_monitored: true,
+            ..Default::default()
+        };
+        assert_eq!(perf_switch_emission(base), PerfSwitchEmission::Switch);
+        assert_eq!(
+            perf_switch_emission(PerfSwitchFacts {
+                cpu_wide: true,
+                task_is_monitored: false,
+                ..base
+            }),
+            PerfSwitchEmission::SwitchCpuWide
+        );
+        assert_eq!(
+            perf_switch_emission(PerfSwitchFacts {
+                context_switch_attr: false,
+                ..base
+            }),
+            PerfSwitchEmission::None
+        );
+        assert_eq!(
+            perf_switch_emission(PerfSwitchFacts {
+                namespaces_attr: true,
+                namespace_changed: true,
+                ..base
+            }),
+            PerfSwitchEmission::SwitchAndNamespaces
+        );
+    }
+
+    #[test]
+    fn inherit_stat_and_exclude_idle() {
+        assert_eq!(
+            perf_inherit_stat_verdict(true, true),
+            PerfInheritStatVerdict::FoldChildIntoParent
+        );
+        assert_eq!(
+            perf_inherit_stat_verdict(false, true),
+            PerfInheritStatVerdict::RefuseInheritStatWithoutInherit
+        );
+        assert_eq!(
+            perf_exclude_idle_verdict(true, true),
+            PerfExcludeIdleVerdict::DropIdleSamples
+        );
+        assert_eq!(
+            perf_exclude_idle_verdict(true, false),
+            PerfExcludeIdleVerdict::NoOpPerTask
+        );
+        assert_eq!(
+            perf_namespaces_record_bytes(PERF_NAMESPACES_REPORTED),
+            8 + 8 + 7 * 16
+        );
+    }
+}
