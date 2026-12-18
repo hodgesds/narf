@@ -268,6 +268,52 @@ pub fn pump_suspended() -> bool {
     PUMP_SUSPENDED.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// In-flight pump reads (issue #2817): Linux
+/// `i2c_hid_suspend` disables the IRQ and waits for
+/// in-flight work to drain before `SET_POWER(SLEEP)`. The
+/// pause gate above stops new reads; this counter is the
+/// drain half — a read that began before suspend is
+/// counted until it ends, and suspend may only sleep the
+/// device once [`pump_drained`] holds.
+static PUMP_IN_FLIGHT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Begin one pump read: `false` when suspended (the pump
+/// parks instead), otherwise the read is counted in flight
+/// until [`pump_read_end`].
+pub fn pump_read_begin() -> bool {
+    if pump_suspended() {
+        return false;
+    }
+    PUMP_IN_FLIGHT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    // Re-check after counting: a suspend that raced the
+    // first check must see this read in the drain count,
+    // and this read must not proceed into a sleeping
+    // device.
+    if pump_suspended() {
+        pump_read_end();
+        return false;
+    }
+    true
+}
+
+/// End one pump read begun with [`pump_read_begin`].
+/// Saturating: an unmatched end never wraps the count.
+pub fn pump_read_end() {
+    let _ = PUMP_IN_FLIGHT.fetch_update(
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+        |n| Some(n.saturating_sub(1)),
+    );
+}
+
+/// Whether no pump read is in flight — the drain predicate
+/// suspend waits on before `SET_POWER(SLEEP)`.
+pub fn pump_drained() -> bool {
+    PUMP_IN_FLIGHT.load(core::sync::atomic::Ordering::Acquire) == 0
+}
+
+
 /// Whether the "i2c-hid" async hook is registered. `register_pm`
 /// is called once from the `i2c-hid-probe` initcalls; the flag
 /// keeps a second call (e.g. a re-run of the initcalls) from
@@ -1663,5 +1709,39 @@ pub mod tests {
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
         smoke_i2c_hid_pm_empty_prepare_is_noop_success
+    );
+
+    fn smoke_i2c_hid_pm_pump_drain_counter() -> TestResult {
+        // Issue #2817: in-flight drain accounting.
+        __reset_for_test();
+        if !pump_drained() || !pump_read_begin() || pump_drained() {
+            return TestResult::Fail("begin must count the read in flight");
+        }
+        if !pump_read_begin() {
+            return TestResult::Fail("second concurrent read must begin");
+        }
+        pump_read_end();
+        if pump_drained() {
+            return TestResult::Fail("one read still in flight must not drain");
+        }
+        pump_read_end();
+        if !pump_drained() {
+            return TestResult::Fail("all reads ended must drain");
+        }
+        pump_read_end();
+        if !pump_drained() {
+            return TestResult::Fail("unmatched end must saturate, not wrap");
+        }
+        PUMP_SUSPENDED.store(true, core::sync::atomic::Ordering::Release);
+        if pump_read_begin() || !pump_drained() {
+            PUMP_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+            return TestResult::Fail("suspended pump must refuse new reads");
+        }
+        PUMP_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_pump_drain_counter
     );
 }
