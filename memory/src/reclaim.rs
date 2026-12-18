@@ -400,6 +400,11 @@ pub fn watermark_low_node(node: usize) -> u64 {
     watermark_low_node_zone(node, Zone::Dma32) + watermark_low_node_zone(node, Zone::Normal)
 }
 
+/// NUMA `node`'s share of the `high` watermark, summed over zones (`0` when unset).
+pub fn watermark_high_node(node: usize) -> u64 {
+    watermark_high_node_zone(node, Zone::Dma32) + watermark_high_node_zone(node, Zone::Normal)
+}
+
 /// True when NUMA `node`'s free pages in ANY zone have fallen below
 /// that zone's share of its `low` watermark — the per-zone signal that
 /// its `kswapd<node>` should reclaim. `false` when watermarks are unset.

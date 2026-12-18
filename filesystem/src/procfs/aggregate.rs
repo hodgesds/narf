@@ -751,7 +751,13 @@ fn gen_vmstat() -> Vec<u8> {
         narf_memory::slab::frames_held()
     );
     let _ = writeln!(s, "nr_page_table_pages 0");
-    let _ = writeln!(s, "nr_kernel_stack 0");
+    // Kernel-stack pages from the kstack allocator's mapped-byte
+    // accounting (Linux NR_KERNEL_STACK_KB in page units), not 0.
+    let _ = writeln!(
+        s,
+        "nr_kernel_stack {}",
+        narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize
+    );
     let _ = writeln!(s, "nr_anon_pages 0");
     let _ = writeln!(s, "nr_mapped 0");
     // The filesystem page cache's counters (`crate::writeback`); the
@@ -886,7 +892,19 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      nr_active_file 0");
         let _ = writeln!(s, "      nr_unevictable 0");
         let _ = writeln!(s, "      nr_slab_reclaimable 0");
-        let _ = writeln!(s, "      nr_slab_unreclaimable 0");
+        // Slab frames are kept system-wide (like the file-cache
+        // counters below): all of it shows on node 0, matching
+        // vmstat's nr_slab_unreclaimable instead of contradicting
+        // it with a per-node 0 (#3705).
+        let _ = writeln!(
+            s,
+            "      nr_slab_unreclaimable {}",
+            if node == 0 {
+                narf_memory::slab::frames_held()
+            } else {
+                0
+            }
+        );
         let _ = writeln!(s, "      nr_isolated_anon 0");
         let _ = writeln!(s, "      nr_isolated_file 0");
         let _ = writeln!(s, "      workingset_nodes 0");
@@ -916,9 +934,23 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      numa_other {}", nv.other_node);
         // Per-zone fields
         let _ = writeln!(s, "  pages free     {}", node_free);
-        let _ = writeln!(s, "        min      0");
-        let _ = writeln!(s, "        low      0");
-        let _ = writeln!(s, "        high     0");
+        // Per-node watermark shares from reclaim (the same
+        // numbers the kswapd low-watermark gate reads), not 0.
+        let _ = writeln!(
+            s,
+            "        min      {}",
+            narf_memory::reclaim::watermark_min_node(node)
+        );
+        let _ = writeln!(
+            s,
+            "        low      {}",
+            narf_memory::reclaim::watermark_low_node(node)
+        );
+        let _ = writeln!(
+            s,
+            "        high     {}",
+            narf_memory::reclaim::watermark_high_node(node)
+        );
         let _ = writeln!(s, "        spanned  {}", total);
         let _ = writeln!(s, "        present  {}", total);
         let _ = writeln!(s, "        managed  {}", total);
@@ -1952,11 +1984,30 @@ fn smoke_vmstat_numa_counters_sum_per_node() -> TestResult {
         line.strip_prefix("numa_hit ")
             .and_then(|value| value.parse::<u64>().ok())
     });
-    if reported.is_some_and(|hit| (before..=after).contains(&hit)) {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("vmstat numa_hit is not the per-node sum")
+    if !reported.is_some_and(|hit| (before..=after).contains(&hit)) {
+        return TestResult::Fail("vmstat numa_hit is not the per-node sum");
     }
+    // nr_kernel_stack is the kstack mapped-page count, and
+    // zoneinfo's node-0 slab/watermark lines agree with the
+    // system-wide counters instead of hardcoded 0 (#3705).
+    let stack_pages = narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize;
+    let reported_stack = text.lines().find_map(|line| {
+        line.strip_prefix("nr_kernel_stack ")
+            .and_then(|value| value.parse::<usize>().ok())
+    });
+    if reported_stack != Some(stack_pages) {
+        return TestResult::Fail("vmstat nr_kernel_stack is not the kstack page count");
+    }
+    let zone_bytes = gen_zoneinfo();
+    let Ok(zone_text) = core::str::from_utf8(&zone_bytes) else {
+        return TestResult::Fail("zoneinfo is not valid UTF-8");
+    };
+    let low = narf_memory::reclaim::watermark_low_node(0);
+    let low_line = alloc::format!("        low      {low}");
+    if !zone_text.lines().any(|line| line == low_line) {
+        return TestResult::Fail("zoneinfo low watermark is not the per-node share");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/procfs/aggregate",
