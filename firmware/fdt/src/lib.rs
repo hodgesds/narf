@@ -56,6 +56,7 @@ pub struct ReservedRegion {
 }
 
 pub mod console;
+pub mod compatible_match;
 pub mod cpus;
 pub mod dma;
 #[cfg(test)]
