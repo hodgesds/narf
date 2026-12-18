@@ -8339,3 +8339,21 @@ fn smoke_memops_dispatch_and_correctness() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/memops", smoke_memops_dispatch_and_correctness);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_memcpy_simd_level_selection() -> TestResult {
+    // Issue #3110: scalar below threshold, widest available above.
+    use crate::x86_64::kernel_fpu::{memcpy_simd_level, SimdLevel, MEMCPY_SIMD_MIN_LEN};
+    if memcpy_simd_level(MEMCPY_SIMD_MIN_LEN - 1, true, true).is_some() {
+        return TestResult::Fail("small copy must stay scalar");
+    }
+    if memcpy_simd_level(MEMCPY_SIMD_MIN_LEN, true, true) != Some(SimdLevel::Avx512)
+        || memcpy_simd_level(4096, false, true) != Some(SimdLevel::Avx)
+        || memcpy_simd_level(4096, false, false) != Some(SimdLevel::Sse)
+    {
+        return TestResult::Fail("widest available level must win");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/kernel_fpu", smoke_memcpy_simd_level_selection);
