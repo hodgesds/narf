@@ -652,12 +652,24 @@ pub fn aer_isr() {
                     (cfg_phys + aer + regs::ERROR_SOURCE_IDENTIFICATION as u64) as *const u32,
                 )
             };
-            drive_recovery(
-                d,
+            // Threaded deferral (#1844, Linux
+            // `aer_isr_one_error` runs in a thread): latch
+            // the event and let the recovery worker drive
+            // `do_recovery` outside IRQ context. Inline
+            // fallback when the queue is full.
+            if !enqueue_recovery(
+                d.addr,
                 cfg_phys,
                 decode_error_source_ids(source_id).uncorrectable,
                 fatal,
-            );
+            ) {
+                drive_recovery(
+                    d,
+                    cfg_phys,
+                    decode_error_source_ids(source_id).uncorrectable,
+                    fatal,
+                );
+            }
         }
         crate::pcie_aer_stats::record_rootport(d.addr, sts);
         // Clear the consumed status bits (W1C).
@@ -1087,6 +1099,50 @@ fn clear_correctable_status(source: crate::BusAddr) {
 /// The subtree is the source function plus every other
 /// callback-registered function downstream of the root port
 /// (#1844, `pcie_recovery::recovery_subtree`).
+/// Deferred AER recovery queue (#1844): (root addr, cfg,
+/// source id, fatal). Bounded; overflow falls back inline.
+static RECOVERY_QUEUE: narf_lib::sync::IrqSafeSpinLock<
+    alloc::vec::Vec<(crate::BusAddr, u64, u16, bool)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static RECOVERY_WORKER_RUNNING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Events driven by the deferred worker (diagnostic).
+pub static AER_DEFERRED_RECOVERY_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn enqueue_recovery(root: crate::BusAddr, cfg_phys: u64, source_id: u16, fatal: bool) -> bool {
+    {
+        let mut queue = RECOVERY_QUEUE.lock();
+        if queue.len() >= 16 {
+            return false;
+        }
+        queue.push((root, cfg_phys, source_id, fatal));
+    }
+    if !RECOVERY_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        narf_scheduler::spawn(async move {
+            loop {
+                let next = {
+                    let mut queue = RECOVERY_QUEUE.lock();
+                    if queue.is_empty() {
+                        RECOVERY_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::Release);
+                        None
+                    } else {
+                        Some(queue.remove(0))
+                    }
+                };
+                let Some((addr, cfg, source, fatal)) = next else {
+                    break;
+                };
+                if let Some(root) = crate::devices().into_iter().find(|d| d.addr == addr) {
+                    drive_recovery(&root, cfg, source, fatal);
+                    AER_DEFERRED_RECOVERY_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    true
+}
+
 fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal: bool) {
     use crate::pcie_recovery::{
         do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
