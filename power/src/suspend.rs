@@ -295,11 +295,29 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
     }
+    // Nonboot-CPU phase (#4086): Linux disable_nonboot_cpus()
+    // before syscore; pm_test processors aborts after it.
+    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
+        let _ = crate::device_pm::resume_all_devices();
+        invoke_fb_resume();
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Err(SuspendError::Aborted);
+    }
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Processors) {
+        crate::nonboot_cpu::enable_nonboot_cpus();
+        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
+        let _ = crate::device_pm::resume_all_devices();
+        invoke_fb_resume();
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Ok(());
+    }
     // Syscore phase (#4086): after devices + platform prepare,
     // before platform-off — Linux `syscore_suspend()` in
     // `suspend_devices_and_enter`. A failing op has already
     // rolled syscore back; unwind devices and abort.
     if crate::syscore::syscore_suspend().is_err() {
+        crate::nonboot_cpu::enable_nonboot_cpus();
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
@@ -310,6 +328,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     // syscore suspended, wait, resume syscore then devices.
     if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Core) {
         crate::syscore::syscore_resume();
+        crate::nonboot_cpu::enable_nonboot_cpus();
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
@@ -343,6 +362,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
             match enter_s3_prepared(cap) {
                 Ok(()) => {
                     crate::syscore::syscore_resume();
+                    crate::nonboot_cpu::enable_nonboot_cpus();
                     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
                     let _ = crate::device_pm::resume_all_devices();
                     invoke_fb_resume();
@@ -357,6 +377,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
                     // a clean return-to-Idle.
                     PHASE.store(SuspendPhase::RestoringCpuState as u8, Ordering::Release);
                     crate::syscore::syscore_resume();
+                    crate::nonboot_cpu::enable_nonboot_cpus();
                     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
                     let _ = crate::device_pm::resume_all_devices();
                     invoke_fb_resume();
@@ -375,6 +396,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     // hypervisors that don't expose S3.
     PHASE.store(SuspendPhase::RestoringCpuState as u8, Ordering::Release);
     crate::syscore::syscore_resume();
+    crate::nonboot_cpu::enable_nonboot_cpus();
     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
     let _resume_report = crate::device_pm::resume_all_devices();
     invoke_fb_resume();

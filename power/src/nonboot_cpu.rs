@@ -11,9 +11,14 @@
 //! is the sequencing core: which CPUs disable in which order,
 //! rollback when one refuses, re-enable in reverse, and where
 //! the `pm_test` abort points sit relative to the phase. The
-//! CPU-hotplug execution itself remains the remainder.
+//! Execution runs through hooks the composition root installs
+//! (CPU hotplug); without hooks the phase is a no-op and the
+//! `processors` pm_test level stays unoffered.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// The disable/enable plan for one suspend transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +118,75 @@ impl PmTestLevel {
     /// run (so the unwind must re-enable nonboot CPUs)?
     pub const fn after_cpu_phase(self) -> bool {
         matches!(self, PmTestLevel::Processors | PmTestLevel::Core)
+    }
+}
+
+/// CPU hotplug hooks installed by the composition root:
+/// disable/enable one CPU, `Err(errno)` refuses.
+pub type CpuHotplugHook = fn(u32) -> Result<(), i32>;
+
+static DISABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static ENABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static DISABLED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static PHASE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Install the hotplug hooks (composition root, once).
+pub fn set_hotplug_hooks(disable: CpuHotplugHook, enable: CpuHotplugHook) {
+    DISABLE_HOOK.store(disable as usize, Ordering::Release);
+    ENABLE_HOOK.store(enable as usize, Ordering::Release);
+}
+
+/// Whether the phase can actually disable CPUs (hooks present
+/// and more than the boot CPU online) — gates offering the
+/// `processors` pm_test level.
+pub fn phase_available() -> bool {
+    DISABLE_HOOK.load(Ordering::Acquire) != 0 && narf_lib::smp::cpu_count() > 1
+}
+
+fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
+    let v = slot.load(Ordering::Acquire);
+    // SAFETY: slot only holds a CpuHotplugHook from set_hotplug_hooks.
+    (v != 0).then(|| unsafe { core::mem::transmute::<usize, CpuHotplugHook>(v) })
+}
+
+/// `disable_nonboot_cpus()`: disable every nonboot CPU in plan
+/// order; a refusal rolls back the CPUs already disabled.
+/// No hooks installed is a no-op success (phase unavailable).
+pub fn disable_nonboot_cpus() -> Result<(), i32> {
+    let Some(disable) = hook(&DISABLE_HOOK) else {
+        return Ok(());
+    };
+    let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
+    let boot = narf_arch::current_cpu_id().raw() as u32;
+    let plan = plan(&online, boot);
+    let mut done = Vec::new();
+    for cpu in &plan.disable_order {
+        if let Err(e) = disable(*cpu) {
+            if let Some(enable) = hook(&ENABLE_HOOK) {
+                for cpu in plan.rollback(*cpu) {
+                    let _ = enable(cpu);
+                }
+            }
+            return Err(e);
+        }
+        done.push(*cpu);
+    }
+    *DISABLED.lock() = done;
+    PHASE_ACTIVE.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// `enable_nonboot_cpus()`: re-enable in reverse disable order.
+/// Idempotent when the phase never ran.
+pub fn enable_nonboot_cpus() {
+    if !PHASE_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let disabled = core::mem::take(&mut *DISABLED.lock());
+    if let Some(enable) = hook(&ENABLE_HOOK) {
+        for cpu in disabled.iter().rev() {
+            let _ = enable(*cpu);
+        }
     }
 }
 

@@ -71,6 +71,9 @@ impl PmTestLevel {
     }
 
     pub fn parse(label: &[u8]) -> Option<PmTestLevel> {
+        if label == b"processors" && PmTestLevel::Processors.offered() {
+            return Some(PmTestLevel::Processors);
+        }
         PmTestLevel::ALL
             .into_iter()
             .find(|level| level.label().as_bytes() == label)
@@ -83,6 +86,7 @@ impl PmTestLevel {
     /// point that never fires.
     pub fn offered(self) -> bool {
         Self::ALL.contains(&self)
+            || (self == PmTestLevel::Processors && crate::nonboot_cpu::phase_available())
     }
 
     /// The suspend phases that have run when this level's test
