@@ -132,11 +132,10 @@ fn read_maxkeys() -> String {
 // `INT_MAX` for every type, mode 0644, writes range-checked
 // 0..=INT_MAX (`proc_dointvec_minmax`, `kernel/ucount.c`).
 //
-// LINUX-GAP (#4120 remainder): the limits are stored and writable
-// but not yet enforced — per-real-uid counting across namespace
-// creation (`inc_ucount`) is the follow-on. Publishing the surface
-// first is what container runtimes probe; a stored limit is not
-// claimed as an enforced one.
+// Enforcement: narf-userspace charges each unshare creation
+// against these limits per real uid (`inc_ucount`, #4120);
+// clone(CLONE_NEW*) charging and release on namespace teardown
+// remain the remainder.
 //
 // Linux ref: kernel/ucount.c::create_user_ns_sysctl_table.
 
@@ -157,6 +156,24 @@ static UCOUNT_MAX: [core::sync::atomic::AtomicI32; 8] = [
     core::sync::atomic::AtomicI32::new(i32::MAX),
     core::sync::atomic::AtomicI32::new(i32::MAX),
 ];
+
+/// Current `max_*_namespaces` limit by ucount index (0=user,
+/// 1=pid, 2=net, 3=mnt, 4=ipc, 5=uts, 6=cgroup, 7=time), for
+/// the creation-path enforcement in narf-userspace (#4120).
+/// Non-container builds publish 0, as the sysctl does.
+pub fn ucount_max(index: usize) -> i64 {
+    #[cfg(feature = "container")]
+    {
+        UCOUNT_MAX.get(index).map_or(0, |v| {
+            i64::from(v.load(core::sync::atomic::Ordering::Relaxed))
+        })
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = index;
+        0
+    }
+}
 
 #[cfg(feature = "container")]
 fn ucount_read<const I: usize>() -> String {
