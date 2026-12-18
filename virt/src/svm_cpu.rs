@@ -892,3 +892,138 @@ mod wave3_svm_vmcb_clean_tests {
         );
     }
 }
+
+/// SVM entry speculation/preemption decision (#3542): the controls a
+/// VMRUN entry must apply, decided from host capability facts already
+/// decoded in-tree (V_SPEC_CTRL swap, PRED_CMD/IBPB on exit, PAUSE
+/// filter). No control is claimed the host cannot perform: without
+/// V_SPEC_CTRL the guest SPEC_CTRL is not swapped and entry is refused
+/// for a guest that programmed IBRS/STIBP/SSBD, rather than running it
+/// with host speculation settings. Preemption bound: a run slice is
+/// bounded so a spinning guest cannot hold a CPU past the slice; the
+/// bound is a decision input, the timer is the scheduler's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvmEntryControls {
+    pub v_spec_ctrl: bool,
+    pub ibpb_on_exit: bool,
+    pub pause_filter: bool,
+    /// Max guest run slice before a forced exit, ns; 0 = unbounded
+    /// (refused for untrusted guests by the verdict below).
+    pub run_slice_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvmEntryVerdict {
+    Admit {
+        swap_spec_ctrl: bool,
+        ibpb_after_exit: bool,
+    },
+    RefuseSpecCtrlUnswappable,
+    RefuseUnboundedRun,
+}
+
+pub fn svm_entry_verdict(
+    controls: SvmEntryControls,
+    guest_spec_ctrl: u64,
+    untrusted: bool,
+) -> SvmEntryVerdict {
+    // SPEC_CTRL IBRS/STIBP/SSBD are bits 0..=2 (vcpu.rs allowlist).
+    if guest_spec_ctrl & 0b111 != 0 && !controls.v_spec_ctrl {
+        return SvmEntryVerdict::RefuseSpecCtrlUnswappable;
+    }
+    if untrusted && controls.run_slice_ns == 0 {
+        return SvmEntryVerdict::RefuseUnboundedRun;
+    }
+    SvmEntryVerdict::Admit {
+        swap_spec_ctrl: controls.v_spec_ctrl,
+        ibpb_after_exit: controls.ibpb_on_exit,
+    }
+}
+
+/// Word-5 feature-intercept gate (#3542): an intercept the host has
+/// not decoded a handler for must not be enabled, and a feature the
+/// guest can observe must be intercepted or honestly absent from
+/// guest CPUID. `decoded`/`guest_visible` are bit masks over the
+/// caller's feature numbering; the verdict names the offending bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureInterceptVerdict {
+    Admit,
+    RefuseUndecodedEnabled(u64),
+    RefuseVisibleUnintercepted(u64),
+}
+
+pub const fn feature_intercept_verdict(
+    enabled: u64,
+    decoded: u64,
+    guest_visible: u64,
+) -> FeatureInterceptVerdict {
+    let undecoded = enabled & !decoded;
+    if undecoded != 0 {
+        return FeatureInterceptVerdict::RefuseUndecodedEnabled(undecoded);
+    }
+    let visible = guest_visible & !enabled;
+    if visible != 0 {
+        return FeatureInterceptVerdict::RefuseVisibleUnintercepted(visible);
+    }
+    FeatureInterceptVerdict::Admit
+}
+
+#[cfg(test)]
+mod lane8_svm_tests {
+    use super::*;
+    #[test]
+    fn entry_controls_matrix() {
+        let full = SvmEntryControls {
+            v_spec_ctrl: true,
+            ibpb_on_exit: true,
+            pause_filter: true,
+            run_slice_ns: 10_000_000,
+        };
+        assert_eq!(
+            svm_entry_verdict(full, 0b101, true),
+            SvmEntryVerdict::Admit {
+                swap_spec_ctrl: true,
+                ibpb_after_exit: true
+            }
+        );
+        let no_swap = SvmEntryControls {
+            v_spec_ctrl: false,
+            ..full
+        };
+        assert_eq!(
+            svm_entry_verdict(no_swap, 1, false),
+            SvmEntryVerdict::RefuseSpecCtrlUnswappable
+        );
+        assert!(matches!(
+            svm_entry_verdict(no_swap, 0, false),
+            SvmEntryVerdict::Admit { .. }
+        ));
+        let unbounded = SvmEntryControls {
+            run_slice_ns: 0,
+            ..full
+        };
+        assert_eq!(
+            svm_entry_verdict(unbounded, 0, true),
+            SvmEntryVerdict::RefuseUnboundedRun
+        );
+        assert!(matches!(
+            svm_entry_verdict(unbounded, 0, false),
+            SvmEntryVerdict::Admit { .. }
+        ));
+    }
+    #[test]
+    fn feature_intercept_gate() {
+        assert_eq!(
+            feature_intercept_verdict(0b101, 0b111, 0b101),
+            FeatureInterceptVerdict::Admit
+        );
+        assert_eq!(
+            feature_intercept_verdict(0b1000, 0b111, 0),
+            FeatureInterceptVerdict::RefuseUndecodedEnabled(0b1000)
+        );
+        assert_eq!(
+            feature_intercept_verdict(0b001, 0b111, 0b101),
+            FeatureInterceptVerdict::RefuseVisibleUnintercepted(0b100)
+        );
+    }
+}

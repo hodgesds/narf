@@ -994,3 +994,152 @@ mod wave3_kvm_clock_tests {
         assert_eq!(guest_tsc_freq(None, None), GuestTscFreqSource::Unknown);
     }
 }
+
+/// Pause/resume production of `PVCLOCK_GUEST_STOPPED` (#4171 item 3).
+/// Linux sets the flag on the first pvclock page produced after a
+/// guest was stopped (suspend/pause) so the guest knows time may have
+/// jumped, then clears it. A pause that never resumes produces no
+/// page; a resume without a pause sets nothing. The ledger is the
+/// state the backend's page producer consumes once per resume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestPauseLedger {
+    paused_at_ns: Option<u64>,
+    stopped_pending: bool,
+    pub total_paused_ns: u64,
+    pub pauses: u64,
+}
+
+impl GuestPauseLedger {
+    /// Record a pause; idempotent (nested pause keeps first stamp).
+    pub fn pause(&mut self, now_ns: u64) {
+        if self.paused_at_ns.is_none() {
+            self.paused_at_ns = Some(now_ns);
+            self.pauses = self.pauses.wrapping_add(1);
+        }
+    }
+    /// Record a resume; returns paused duration charged (0 if not paused).
+    pub fn resume(&mut self, now_ns: u64) -> u64 {
+        match self.paused_at_ns.take() {
+            Some(at) => {
+                let d = now_ns.saturating_sub(at);
+                self.total_paused_ns = self.total_paused_ns.wrapping_add(d);
+                self.stopped_pending = true;
+                d
+            }
+            None => 0,
+        }
+    }
+    pub const fn is_paused(&self) -> bool {
+        self.paused_at_ns.is_some()
+    }
+    /// Flags for the next pvclock page: consumes the pending
+    /// GUEST_STOPPED bit exactly once, OR-ing caller flags (stable).
+    pub fn take_page_flags(&mut self, base_flags: u8) -> u8 {
+        let mut f = base_flags & PVCLOCK_TSC_STABLE_BIT;
+        if self.stopped_pending {
+            f |= PVCLOCK_GUEST_STOPPED;
+            self.stopped_pending = false;
+        }
+        f
+    }
+}
+
+/// Mid-run steal charging (#4171 item 2): host preemption of the VMM
+/// thread while a vCPU is inside `KVM_RUN` is charged from scheduler
+/// residency intervals, not only at run exit/entry. Intervals are
+/// charged once; overlapping/duplicate notifications and intervals
+/// wholly inside an already-charged span add nothing, and an interval
+/// still open at query time charges up to `now` without closing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StealResidencyLedger {
+    charged_until_ns: u64,
+    open_since_ns: Option<u64>,
+    pub steal_ns: u64,
+}
+
+impl StealResidencyLedger {
+    pub fn preempted(&mut self, now_ns: u64) {
+        if self.open_since_ns.is_none() {
+            self.open_since_ns = Some(now_ns.max(self.charged_until_ns));
+        }
+    }
+    /// Close an open preemption, charging [open, now) once.
+    pub fn resumed(&mut self, now_ns: u64) -> u64 {
+        match self.open_since_ns.take() {
+            Some(open) => {
+                let end = now_ns.max(open);
+                let d = end.saturating_sub(open.max(self.charged_until_ns));
+                self.steal_ns = self.steal_ns.wrapping_add(d);
+                self.charged_until_ns = self.charged_until_ns.max(end);
+                d
+            }
+            None => 0,
+        }
+    }
+    /// Charge a completed interval directly (notifier batching);
+    /// the part already charged is not double-counted.
+    pub fn charge_interval(&mut self, start_ns: u64, end_ns: u64) -> u64 {
+        if end_ns <= start_ns {
+            return 0;
+        }
+        let eff = start_ns.max(self.charged_until_ns);
+        if end_ns <= eff {
+            return 0;
+        }
+        let d = end_ns - eff;
+        self.steal_ns = self.steal_ns.wrapping_add(d);
+        self.charged_until_ns = end_ns;
+        d
+    }
+    pub const fn is_preempted(&self) -> bool {
+        self.open_since_ns.is_some()
+    }
+}
+
+/// PV_EOI claim gate (#4171 item 6): the feature bit may be claimed
+/// only when both the MSR dispatch honours `MSR_KVM_PV_EOI_EN` and an
+/// in-kernel LAPIC EOI path consumes the guest's EOI write. Either
+/// half alone would strand EOIs.
+pub const fn pv_eoi_claimable(msr_dispatch: bool, lapic_eoi_wired: bool) -> bool {
+    msr_dispatch && lapic_eoi_wired
+}
+
+#[cfg(test)]
+mod lane8_clock_tests {
+    use super::*;
+    #[test]
+    fn guest_stopped_once_per_resume() {
+        let mut l = GuestPauseLedger::default();
+        assert_eq!(
+            l.take_page_flags(PVCLOCK_TSC_STABLE_BIT),
+            PVCLOCK_TSC_STABLE_BIT
+        );
+        l.pause(100);
+        l.pause(150);
+        assert!(l.is_paused());
+        assert_eq!(l.resume(400), 300);
+        assert_eq!(l.resume(500), 0);
+        assert_eq!(l.take_page_flags(0), PVCLOCK_GUEST_STOPPED);
+        assert_eq!(l.take_page_flags(0), 0);
+        assert_eq!(l.total_paused_ns, 300);
+        assert_eq!(l.pauses, 1);
+    }
+    #[test]
+    fn steal_intervals_charge_once() {
+        let mut s = StealResidencyLedger::default();
+        s.preempted(100);
+        s.preempted(120);
+        assert_eq!(s.resumed(250), 150);
+        assert_eq!(s.resumed(300), 0);
+        assert_eq!(s.charge_interval(200, 400), 150);
+        assert_eq!(s.charge_interval(0, 400), 0);
+        assert_eq!(s.charge_interval(500, 450), 0);
+        assert_eq!(s.steal_ns, 300);
+    }
+    #[test]
+    fn pv_eoi_gate() {
+        assert!(pv_eoi_claimable(true, true));
+        assert!(!pv_eoi_claimable(true, false));
+        assert!(!pv_eoi_claimable(false, true));
+    }
+}
