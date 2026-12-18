@@ -31,6 +31,7 @@ pub mod acpi_opregion;
 pub mod amd_fch;
 pub mod bcm2835;
 pub mod chardev;
+pub mod gpiochip_dev;
 pub mod intel_pch;
 pub mod registry;
 
@@ -196,6 +197,10 @@ pub fn register_initcalls() {
     // GeneralPurposeIo OpRegions (Linux `acpi_gpiochip_request_regions`):
     // installed once the controllers above have registered, so AML that
     // drives a GPIO line from `_PS0` / `_RST` reaches the hardware.
+    narf_init::register(Stage::Device, "gpiochip-devfs", || {
+        gpiochip_dev::init();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Device, "acpi-gpio-opregion", || {
         acpi_opregion::install();
         InitResult::Ok
