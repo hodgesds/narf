@@ -889,3 +889,52 @@ mod navi31_stage_gate_wave3700_tests {
         ));
     }
 }
+
+/// ColdBoot stage execution matrix (#3795 census closure):
+/// the first eight stages execute; Submitter/Vcn/Dcn fail
+/// closed by name until verified GFX11/MES kernel queues and
+/// the DCN executor exist. This table is the single record
+/// the census tracker closes against -- a stage may move to
+/// `Executes` only with its owner in tree, never by editing
+/// this table alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageExecution {
+    Executes,
+    FailsClosedNamed,
+}
+
+pub const NAVI31_STAGE_EXECUTION: [(Stage, StageExecution); 11] = [
+    (Stage::MemoryTraining, StageExecution::Executes),
+    (Stage::Psp, StageExecution::Executes),
+    (Stage::Smu, StageExecution::Executes),
+    (Stage::Gmc, StageExecution::Executes),
+    (Stage::Ih, StageExecution::Executes),
+    (Stage::Thermal, StageExecution::Executes),
+    (Stage::Cp, StageExecution::Executes),
+    (Stage::Sdma, StageExecution::Executes),
+    (Stage::Submitter, StageExecution::FailsClosedNamed),
+    (Stage::Vcn, StageExecution::FailsClosedNamed),
+    (Stage::Dcn, StageExecution::FailsClosedNamed),
+];
+
+pub const fn navi31_executing_stages() -> u32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < NAVI31_STAGE_EXECUTION.len() {
+        if matches!(NAVI31_STAGE_EXECUTION[i].1, StageExecution::Executes) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+#[cfg(test)]
+mod navi31_stage_matrix_tests {
+    use super::*;
+    #[test]
+    fn eight_execute_three_fail_closed() {
+        assert_eq!(navi31_executing_stages(), 8);
+        assert_eq!(NAVI31_STAGE_EXECUTION.len(), 11);
+    }
+}

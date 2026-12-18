@@ -304,3 +304,42 @@ mod acp_pdm_capture_wave3700_tests {
         ));
     }
 }
+
+/// ACP `.ko` body probe sequence (#3963 slice 2): PDM capture
+/// first (single-direction card), then the SoundWire manager
+/// with its codecs. Registration follows the same rule as
+/// HDA: only when the body answers every advertised op
+/// (`REQUIRED_PDM_CAPTURE_OPS`, plus controls for SoundWire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpBodyStep {
+    FirmwareLoad,
+    PdmCaptureStart,
+    SoundWireManager,
+    CardRegister,
+}
+
+pub const ACP_BODY_PROBE: [AcpBodyStep; 4] = [
+    AcpBodyStep::FirmwareLoad,
+    AcpBodyStep::PdmCaptureStart,
+    AcpBodyStep::SoundWireManager,
+    AcpBodyStep::CardRegister,
+];
+
+pub const fn acp_body_may_register(answered_ops: u32, soundwire: bool) -> bool {
+    let mut required = REQUIRED_PDM_CAPTURE_OPS;
+    if soundwire {
+        required |= op_bit(SND_OP_GET_CONTROL) | op_bit(SND_OP_SET_CONTROL);
+    }
+    answered_ops & required == required
+}
+
+#[cfg(test)]
+mod acp_body_tests {
+    use super::*;
+    #[test]
+    fn pdm_then_soundwire_ops() {
+        assert!(acp_body_may_register(REQUIRED_PDM_CAPTURE_OPS, false));
+        assert!(!acp_body_may_register(REQUIRED_PDM_CAPTURE_OPS, true));
+        assert_eq!(ACP_BODY_PROBE[1], AcpBodyStep::PdmCaptureStart);
+    }
+}

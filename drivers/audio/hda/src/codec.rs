@@ -420,3 +420,62 @@ mod hda_analog_rate_wave3700_tests {
         ));
     }
 }
+
+/// HDA `.ko` body probe sequence (#3963 slice 1): the order
+/// the module body runs behind the PCM+mixer KABI and the
+/// rollback on failure. The card registers only after the
+/// codec walk answers every advertised `SND_OP_*`
+/// (`card_register_verdict`); a failure before registration
+/// publishes nothing, and unregister precedes CORB/RIRB stop
+/// on remove. Zero-copy mmap stays refused by that verdict
+/// until the datapath stage exists -- no bounce-buffer fake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdaBodyStep {
+    ControllerReset,
+    CorbRirbStart,
+    CodecWalk,
+    CardRegister,
+}
+
+pub const HDA_BODY_PROBE: [HdaBodyStep; 4] = [
+    HdaBodyStep::ControllerReset,
+    HdaBodyStep::CorbRirbStart,
+    HdaBodyStep::CodecWalk,
+    HdaBodyStep::CardRegister,
+];
+
+/// Whether the body may register: every required op answered
+/// for the directions the card advertises.
+pub const fn hda_body_may_register(
+    answered_ops: u32,
+    capture: bool,
+    mmap_advertised: bool,
+    zero_copy_datapath: bool,
+) -> bool {
+    matches!(
+        card_register_verdict(answered_ops, capture, mmap_advertised, zero_copy_datapath),
+        CardRegisterVerdict::Admit
+    )
+}
+
+#[cfg(test)]
+mod hda_body_tests {
+    use super::*;
+    #[test]
+    fn register_only_with_full_ops() {
+        assert!(hda_body_may_register(
+            REQUIRED_PLAYBACK_OPS,
+            false,
+            false,
+            false
+        ));
+        assert!(!hda_body_may_register(0, false, false, false));
+        assert!(!hda_body_may_register(
+            REQUIRED_PLAYBACK_OPS,
+            false,
+            true,
+            false
+        ));
+        assert_eq!(HDA_BODY_PROBE[3], HdaBodyStep::CardRegister);
+    }
+}

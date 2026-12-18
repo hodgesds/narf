@@ -152,3 +152,88 @@ mod tests {
         );
     }
 }
+
+/// Display-list budget allocation (#3681 HVS phase): each HVS
+/// channel owns a fixed display-list word budget supplied by
+/// the grounding lane (the layout itself is not modelled
+/// here); plane entries reserve words against it and a commit
+/// that overruns is refused whole, never partially written.
+/// Freeing a plane returns exactly its reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DlistBudget {
+    pub total_words: u32,
+    pub used_words: u32,
+}
+
+impl DlistBudget {
+    pub const fn new(total_words: u32) -> Self {
+        Self {
+            total_words,
+            used_words: 0,
+        }
+    }
+    pub fn reserve(&mut self, words: u32) -> bool {
+        if words == 0 || self.used_words.saturating_add(words) > self.total_words {
+            return false;
+        }
+        self.used_words += words;
+        true
+    }
+    pub fn release(&mut self, words: u32) {
+        self.used_words = self.used_words.saturating_sub(words);
+    }
+    pub const fn free_words(&self) -> u32 {
+        self.total_words - self.used_words
+    }
+}
+
+/// Sysfb hand-over sequencing (#3681 KMS phase): simpledrm is
+/// removed before VC4 KMS registers, and a failed KMS
+/// registration restores simpledrm -- scanout is never owned
+/// by both and never by neither after a failed hand-over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoverStep {
+    RemoveSimpledrm,
+    RegisterVc4Kms,
+    RestoreSimpledrm,
+}
+
+pub const fn handover_plan(kms_registration_succeeds: bool) -> ([HandoverStep; 3], usize) {
+    if kms_registration_succeeds {
+        (
+            [
+                HandoverStep::RemoveSimpledrm,
+                HandoverStep::RegisterVc4Kms,
+                HandoverStep::RestoreSimpledrm,
+            ],
+            2,
+        )
+    } else {
+        (
+            [
+                HandoverStep::RemoveSimpledrm,
+                HandoverStep::RegisterVc4Kms,
+                HandoverStep::RestoreSimpledrm,
+            ],
+            3,
+        )
+    }
+}
+
+#[cfg(test)]
+mod vc4_budget_tests {
+    use super::*;
+    #[test]
+    fn budget_refuses_overrun_whole() {
+        let mut b = DlistBudget::new(100);
+        assert!(b.reserve(60));
+        assert!(!b.reserve(41));
+        assert_eq!(b.free_words(), 40);
+        b.release(60);
+        assert!(b.reserve(100));
+        let (_, n) = handover_plan(true);
+        assert_eq!(n, 2);
+        let (steps, n) = handover_plan(false);
+        assert_eq!(steps[n - 1], HandoverStep::RestoreSimpledrm);
+    }
+}

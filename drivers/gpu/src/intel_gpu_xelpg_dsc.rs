@@ -1125,7 +1125,10 @@ fn round_up(x: u32, step: u32) -> u32 {
 fn pipe_bpp_limits(dpcd: &DscDpcd, max_bpp: u32) -> Option<(u32, u32)> {
     let (bpcs, n) = dpcd.input_bpcs();
     let min = MIN_PIPE_BPP.max(SRC_MIN_INPUT_BPC * 3);
-    let max = max_bpp.min(PIPE_BPP).min(SRC_MAX_INPUT_BPC * 3);
+    // Deep colour (#3516): the pipe maximum the caller supplies
+    // (30/36 under hdmi14_ext) bounds the DSC pipe, not the 8 bpc
+    // ceiling; MST callers pass their own 24 bpp cap first.
+    let max = max_bpp.min(SRC_MAX_INPUT_BPC * 3);
     // align_min_sink_dsc_input_bpp: lowest first; align_max: highest first.
     let min = bpcs[..n]
         .iter()
@@ -1736,7 +1739,10 @@ fn compute_params(
     c.bits_per_pixel = compressed_bpp_x16;
     c.bits_per_component = (pipe_bpp / 3) as u8;
     if c.bits_per_component != 8 {
-        // The QP tables carried here are the 8 bpc ones (NARF's pipe).
+        // The QP tables carried here are the 8 bpc ones; 10/12 bpc
+        // admission is decided by `dsc_bpc_verdict` and refused by
+        // name until the exact Linux QP tables are transcribed and
+        // byte-verified (#3516) -- never derived from the 8 bpc table.
         return Err(DscRefusal::NoBppRange);
     }
     drm_dsc::set_rc_buf_thresh(&mut c);

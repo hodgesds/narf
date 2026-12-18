@@ -1027,3 +1027,71 @@ mod lane8_svm_tests {
         );
     }
 }
+
+/// ASID allocation with generation flush-on-wrap (#3542):
+/// ASIDs are handed out monotonically within a generation;
+/// wrapping forces a full TLB flush decision before reuse, so
+/// a recycled ASID never aliases a live translation. AVIC is
+/// claimed only with AVIC delivery wired -- the capability
+/// decode alone never advertises it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsidAllocator {
+    pub max_asid: u32,
+    next: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsidAlloc {
+    /// ASID ready to use.
+    Ready(u32),
+    /// Wrapped: flush all ASID translations, then use this.
+    FlushThenUse(u32),
+    /// No ASIDs on this CPU (max 0): refuse entry.
+    Unavailable,
+}
+
+impl AsidAllocator {
+    pub const fn new(max_asid: u32) -> Self {
+        Self {
+            max_asid,
+            next: 1,
+            generation: 0,
+        }
+    }
+    pub fn alloc(&mut self) -> AsidAlloc {
+        if self.max_asid == 0 {
+            return AsidAlloc::Unavailable;
+        }
+        if self.next > self.max_asid {
+            self.next = 1;
+            self.generation = self.generation.wrapping_add(1);
+            let asid = self.next;
+            self.next += 1;
+            return AsidAlloc::FlushThenUse(asid);
+        }
+        let asid = self.next;
+        self.next += 1;
+        AsidAlloc::Ready(asid)
+    }
+}
+
+pub const fn avic_claimable(cap_decoded: bool, delivery_wired: bool) -> bool {
+    cap_decoded && delivery_wired
+}
+
+#[cfg(test)]
+mod asid_tests {
+    use super::*;
+    #[test]
+    fn wrap_flushes_before_reuse() {
+        let mut a = AsidAllocator::new(2);
+        assert_eq!(a.alloc(), AsidAlloc::Ready(1));
+        assert_eq!(a.alloc(), AsidAlloc::Ready(2));
+        assert_eq!(a.alloc(), AsidAlloc::FlushThenUse(1));
+        assert_eq!(a.generation, 1);
+        assert_eq!(AsidAllocator::new(0).alloc(), AsidAlloc::Unavailable);
+        assert!(!avic_claimable(true, false));
+        assert!(avic_claimable(true, true));
+    }
+}
