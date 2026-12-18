@@ -280,3 +280,75 @@ pub fn bus_speeds(bridge: &BusDevice) -> (u8, u8) {
         .map_or(PCI_SPEED_UNKNOWN, |s| link_speed(u32::from(s)));
     (max, cur)
 }
+
+/// Negotiated-vs-capable link downgrade (#1846). Linux surfaces this
+/// only via sysfs current/max pairs; nothing compared them, so a x16
+/// GPU training at x1 or Gen4 falling back to Gen1 was invisible.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkDowngrade {
+    /// Current Link Speed below Max Link Speed.
+    pub speed: bool,
+    /// Negotiated Link Width below Maximum Link Width.
+    pub width: bool,
+}
+
+impl LinkDowngrade {
+    pub fn any(self) -> bool {
+        self.speed || self.width
+    }
+}
+
+/// Pure classifier over raw LNKCAP / LNKSTA. Zero/unknown fields make
+/// no claim (a port that reads 0 is absent, not downgraded).
+pub const fn classify_downgrade(lnkcap: u32, lnksta: u16) -> LinkDowngrade {
+    let max_speed = lnkcap & 0xf;
+    let cur_speed = u32::from(lnksta) & 0xf;
+    let max_width = (lnkcap >> 4) & 0x3f;
+    let cur_width = (u32::from(lnksta) >> 4) & 0x3f;
+    LinkDowngrade {
+        speed: max_speed != 0 && cur_speed != 0 && cur_speed < max_speed,
+        width: max_width != 0 && cur_width != 0 && cur_width < max_width,
+    }
+}
+
+/// Downgrade verdict for a live device, or `None` without a PCIe cap.
+pub fn link_downgrade(device: &BusDevice) -> Option<LinkDowngrade> {
+    let lnkcap = pci_cfg::pcie_read32(device, exp::LNKCAP)?;
+    let lnksta = pci_cfg::pcie_read16(device, exp::LNKSTA)?;
+    Some(classify_downgrade(lnkcap, lnksta))
+}
+
+/// Ports observed training below capability at probe (#1846).
+pub static LINK_DOWNGRADE_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_link_downgrade_classifier() -> TestResult {
+        // Gen4 x16 capable (speed 4, width 16), trained Gen4 x16.
+        let cap = 4 | (16 << 4);
+        if classify_downgrade(cap, (16 << 4) | 4).any() {
+            return TestResult::Fail("full-rate link must not flag downgrade");
+        }
+        // x16 GPU at x1: width only.
+        let w = classify_downgrade(cap, (1 << 4) | 4);
+        if !w.width || w.speed {
+            return TestResult::Fail("x1 on x16 must flag width only");
+        }
+        // Gen4 falling back to Gen1: speed only.
+        let s = classify_downgrade(cap, (16 << 4) | 1);
+        if !s.speed || s.width {
+            return TestResult::Fail("Gen1 on Gen4 must flag speed only");
+        }
+        // Absent/zero reads make no claim.
+        if classify_downgrade(0, 0).any() || classify_downgrade(cap, 0).any() {
+            return TestResult::Fail("zero fields must not flag downgrade");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_link", smoke_link_downgrade_classifier);
+}

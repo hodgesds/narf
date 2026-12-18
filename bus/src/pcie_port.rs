@@ -232,6 +232,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         return Err(ProbeError::BadDevice);
     }
 
+    // Link downgrade detection (#1846): record ports training
+    // below capability; retrain policy is the remainder.
+    if crate::pci_link::link_downgrade(&device).is_some_and(|d| d.any()) {
+        crate::pci_link::LINK_DOWNGRADE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     WIRED.lock().push(WiredPort {
         addr: device.addr,
         vector,
