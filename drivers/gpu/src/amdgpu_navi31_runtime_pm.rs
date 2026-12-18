@@ -264,3 +264,37 @@ pub fn execution_ready() -> bool {
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_navi31_runtime_pm_tests.rs"]
 mod tests;
+
+/// Execution-owner admission (#3530 remainders 2,3,5): runtime PM
+/// may be registered only when the SMU13 BACO enter/exit messages
+/// are grounded (constants not in tree — never invented), the
+/// ColdBoot resume post rebuilds PSP/SMU firmware, VRAM
+/// evict/restore is wired, and wakeup-source accounting is
+/// exposed. `execution_ready()` stays false until a caller can
+/// supply all four; this verdict names what is missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Navi31ExecutionFacts {
+    pub smu13_baco_grounded: bool,
+    pub coldboot_resume_post: bool,
+    pub vram_evict_restore: bool,
+    pub wakeup_sysfs: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navi31ExecutionVerdict {
+    Ready,
+    NotReady(Navi31ExecutionFacts),
+}
+
+pub const fn navi31_execution_verdict(f: Navi31ExecutionFacts) -> Navi31ExecutionVerdict {
+    if f.smu13_baco_grounded && f.coldboot_resume_post && f.vram_evict_restore && f.wakeup_sysfs {
+        Navi31ExecutionVerdict::Ready
+    } else {
+        Navi31ExecutionVerdict::NotReady(Navi31ExecutionFacts {
+            smu13_baco_grounded: !f.smu13_baco_grounded,
+            coldboot_resume_post: !f.coldboot_resume_post,
+            vram_evict_restore: !f.vram_evict_restore,
+            wakeup_sysfs: !f.wakeup_sysfs,
+        })
+    }
+}
