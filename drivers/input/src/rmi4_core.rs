@@ -2163,6 +2163,23 @@ pub fn optional_functions(table: &[PdtEntry]) -> RmiOptionalFunctions {
     }
 }
 
+/// F$1A capacitive-button edges (Linux
+/// `rmi_f1a_attention`, issue #2783): the attention data
+/// is a button bitmap; report only transitions, and mask
+/// bits at or beyond the probed button count so a stray
+/// data bit can never report a phantom key. Returns
+/// `(pressed, released)` masks for the keymap consumer.
+pub fn f1a_button_edges(prev: u32, current: u32, button_count: u32) -> (u32, u32) {
+    let valid = if button_count >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << button_count) - 1
+    };
+    let prev = prev & valid;
+    let current = current & valid;
+    (current & !prev, prev & !current)
+}
+
 // ── Shared device probe (HID + SMBus) ─────────────────────────────
 //
 // Both transports run the same probe — full multi-page PDT scan,

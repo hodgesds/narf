@@ -27809,6 +27809,25 @@ fn smoke_hid_mt_orientation() -> TestResult {
 }
 kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_orientation);
 
+fn smoke_rmi4_f1a_button_edges() -> TestResult {
+    // Issue #2783: F$1A press/release edges, phantom masking.
+    use crate::rmi4_core::f1a_button_edges;
+    if f1a_button_edges(0b000, 0b101, 3) != (0b101, 0) {
+        return TestResult::Fail("press edges wrong");
+    }
+    if f1a_button_edges(0b101, 0b100, 3) != (0, 0b001) {
+        return TestResult::Fail("release edges wrong");
+    }
+    if f1a_button_edges(0, 0b1_1000, 3) != (0, 0) {
+        return TestResult::Fail("bits beyond button count must mask off");
+    }
+    if f1a_button_edges(u32::MAX, 0, 32) != (0, u32::MAX) {
+        return TestResult::Fail("32-button release mask wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f1a_button_edges);
+
 fn smoke_rmi4_kernel_tracking_dmax() -> TestResult {
     // Issue #2780: dmax off/explicit/default/unknown-size arms.
     use crate::rmi4_platform::Rmi2dSensorPlatformData;
