@@ -1288,3 +1288,88 @@ mod sense_parse_tests {
         assert_eq!(parse_sense_data(&[]), None);
     }
 }
+
+// ── Ready IU + task-mgmt response class (#833) ───────────────────
+
+/// A READ READY / WRITE READY IU: the device asking the host to
+/// move data for `tag` on the data pipe. Fixed 8-byte layout
+/// (IU id, reserved, big-endian tag, reserved).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReadyIu {
+    pub write: bool,
+    pub tag: u16,
+}
+
+pub fn decode_ready_iu(buf: &[u8]) -> Option<ReadyIu> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let write = match buf[0] {
+        IU_ID_READ_READY => false,
+        IU_ID_WRITE_READY => true,
+        _ => return None,
+    };
+    Some(ReadyIu {
+        write,
+        tag: u16::from_be_bytes([buf[2], buf[3]]),
+    })
+}
+
+/// What a task-management Response IU code means for the waiter:
+/// only `Complete`/`Succeeded` release the tag as done; the rest
+/// keep the error visible instead of collapsing to success.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TmfOutcome {
+    Complete,
+    Rejected,
+    Failed,
+}
+
+pub fn classify_tmf_response(code: u8) -> Option<TmfOutcome> {
+    Some(match code {
+        RC_TMF_COMPLETE | RC_TMF_SUCCEEDED => TmfOutcome::Complete,
+        RC_INVALID_INFO_UNIT | RC_TMF_NOT_SUPPORTED | RC_INCORRECT_LOGICAL_UNIT_NUMBER => {
+            TmfOutcome::Rejected
+        }
+        RC_TMF_FAILED => TmfOutcome::Failed,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod uas_ready_iu_tests {
+    use super::*;
+
+    #[test]
+    fn ready_iu_and_tmf_classification() {
+        let read = [IU_ID_READ_READY, 0, 0x12, 0x34, 0, 0, 0, 0];
+        assert_eq!(
+            decode_ready_iu(&read),
+            Some(ReadyIu {
+                write: false,
+                tag: 0x1234
+            })
+        );
+        let write = [IU_ID_WRITE_READY, 0, 0, 7, 0, 0, 0, 0];
+        assert_eq!(
+            decode_ready_iu(&write).map(|r| (r.write, r.tag)),
+            Some((true, 7))
+        );
+        assert_eq!(decode_ready_iu(&read[..4]), None);
+        assert_eq!(decode_ready_iu(&[IU_ID_COMMAND; 8]), None);
+
+        assert_eq!(
+            classify_tmf_response(RC_TMF_COMPLETE),
+            Some(TmfOutcome::Complete)
+        );
+        assert_eq!(
+            classify_tmf_response(RC_TMF_NOT_SUPPORTED),
+            Some(TmfOutcome::Rejected)
+        );
+        assert_eq!(
+            classify_tmf_response(RC_TMF_FAILED),
+            Some(TmfOutcome::Failed)
+        );
+        assert_eq!(classify_tmf_response(0x7f), None);
+    }
+}
