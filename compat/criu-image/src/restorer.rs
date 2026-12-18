@@ -186,6 +186,17 @@ pub fn build_sigreturn_frame(input: &RestorerInput<'_>) -> Result<[u8; FRAME_LEN
             return Err(FrameRefusal::BadSelector { field, selector });
         }
     }
+    // ds/es/fs/gs ride in the same sigcontext selector group.
+    // A null selector is legitimate for a 64-bit task; a
+    // non-null one must be a ring-3 selector that fits the
+    // u16 slot — truncating a wider or ring-0 value into the
+    // frame would silently restore different segment state
+    // than the image recorded.
+    for (field, selector) in [("ds", r.ds), ("es", r.es), ("fs", r.fs), ("gs", r.gs)] {
+        if selector != 0 && (selector & 0x3 != 0x3 || selector > u64::from(u16::MAX)) {
+            return Err(FrameRefusal::BadSelector { field, selector });
+        }
+    }
     if r.flags & (FLAGS_IOPL | FLAGS_VM) != 0 || r.flags & !FLAGS_ALLOWED != 0 {
         return Err(FrameRefusal::BadFlags { flags: r.flags });
     }
@@ -308,6 +319,18 @@ mod tests {
         assert!(matches!(
             build_sigreturn_frame(&input(&r)),
             Err(FrameRefusal::BadAddress { field: "rip", .. })
+        ));
+        let mut r = regs();
+        r.fs = 0x10; // ring-0 selector in the sigcontext group
+        assert!(matches!(
+            build_sigreturn_frame(&input(&r)),
+            Err(FrameRefusal::BadSelector { field: "fs", .. })
+        ));
+        let mut r = regs();
+        r.gs = 0x1_0003; // would truncate into the u16 slot
+        assert!(matches!(
+            build_sigreturn_frame(&input(&r)),
+            Err(FrameRefusal::BadSelector { field: "gs", .. })
         ));
         let r = regs();
         let mut bad = input(&r);
