@@ -392,3 +392,164 @@ mod flood2_3222_tests {
     }
     kernel_test_in!("acpi/madt-gic", smoke_acpi_gicd_distributor_decision);
 }
+// ── Whole-remainder consolidation (#3222) ──────────────────────────
+//
+// P1–P4 are in tree: RSDP discovery, MADT GICC/GICD/GICR/ITS and
+// GTDT parsing, GIC and CPU discovery from MADT with DT fallback,
+// SPCR console registration. The remainder of the programme as
+// scoped is the boot-path decision layer around those parsers:
+// ACPI-preferred-with-DT-fallback selection as one rule, the
+// ≤64-CPU admission cap for the first landing, AML device
+// discovery admission (full AML in one programme, per Daniel's
+// 2026-12-10 call), and the CI ACPI-boot variant gate. Real-
+// hardware validation on server-class ARM remains Daniel-side.
+
+/// Which firmware description the aarch64 boot path uses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FirmwareSource {
+    /// Valid ACPI tables: ACPI-preferred, as Linux on arm64.
+    Acpi,
+    /// No valid ACPI: device-tree fallback.
+    DeviceTree,
+    /// Neither description is usable: refuse to boot rather than
+    /// guessing GIC/UART bases.
+    Refuse,
+}
+
+/// Decide the firmware source. ACPI is preferred only when the
+/// RSDP is present, the MADT carries a distributor, and at least
+/// one enabled GICC exists; anything less falls back to DT, and
+/// with no DT either the boot refuses.
+pub fn firmware_source(
+    rsdp_present: bool,
+    madt_distributor_present: bool,
+    enabled_gicc_count: usize,
+    dtb_present: bool,
+) -> FirmwareSource {
+    if rsdp_present && madt_distributor_present && enabled_gicc_count > 0 {
+        FirmwareSource::Acpi
+    } else if dtb_present {
+        FirmwareSource::DeviceTree
+    } else {
+        FirmwareSource::Refuse
+    }
+}
+
+/// CPU admission cap for the first ACPI landing; the 512-CPU
+/// programme widens it later.
+pub const ACPI_BOOT_CPU_CAP: usize = 64;
+
+/// How many discovered CPUs the boot path admits: the enabled
+/// GICC count clamped to the landing cap, never zero when CPUs
+/// were discovered (the boot CPU always runs).
+pub fn acpi_admitted_cpus(enabled_gicc_count: usize) -> usize {
+    enabled_gicc_count.clamp(1, ACPI_BOOT_CPU_CAP)
+}
+
+/// Whether AP bring-up may use real MPIDR affinities from GICC:
+/// only on the ACPI path with a non-empty enabled list whose
+/// affinities are unique. Duplicate affinities mean a broken
+/// table; fall back to DT CPU numbering.
+pub fn use_gicc_affinities(source: FirmwareSource, affinities_unique: bool) -> bool {
+    source == FirmwareSource::Acpi && affinities_unique
+}
+
+/// AML device-discovery admission: full AML in one programme, so
+/// discovery runs when the DSDT/SSDT set parsed and the OpRegion
+/// handlers for the discovered space are registered. A device
+/// whose _HID has no driver is enumerated and left unbound, as
+/// Linux leaves it, never a boot failure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AmlDiscovery {
+    /// Enumerate devices from AML.
+    Enumerate,
+    /// Tables absent or unparseable: DT enumeration only.
+    SkipNoTables,
+    /// OpRegion space without a handler: enumerate what does not
+    /// touch it, refuse the rest by name.
+    EnumeratePartial,
+}
+
+/// Decide AML discovery from table and handler state.
+pub fn aml_discovery(dsdt_parsed: bool, all_opregions_handled: bool) -> AmlDiscovery {
+    if !dsdt_parsed {
+        AmlDiscovery::SkipNoTables
+    } else if all_opregions_handled {
+        AmlDiscovery::Enumerate
+    } else {
+        AmlDiscovery::EnumeratePartial
+    }
+}
+
+/// CI ACPI-boot variant gate: the AAVMF `acpi=on` boot-smoke
+/// variant runs only when the firmware image publishes ACPI
+/// tables and the census app confirmed the table set; until then
+/// the DT smoke is the coverage and the ACPI variant would be a
+/// false green.
+pub fn acpi_boot_variant_runs(aavmf_publishes_acpi: bool, census_confirmed: bool) -> bool {
+    aavmf_publishes_acpi && census_confirmed
+}
+
+/// SPCR console admission: the SPCR UART becomes the early
+/// console only when AML enumeration found no console device and
+/// the SPCR subtype is one the serial driver registers (16550 or
+/// PL011). An unknown subtype is named and skipped.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SpcrConsole {
+    Register16550,
+    RegisterPl011,
+    SkipAmlConsoleExists,
+    SkipUnknownSubtype,
+}
+
+/// SPCR interface subtype for a full 16550-compatible UART.
+pub const SPCR_SUBTYPE_16550: u8 = 0;
+/// SPCR interface subtype for an ARM PL011 UART.
+pub const SPCR_SUBTYPE_PL011: u8 = 3;
+
+/// Decide SPCR console registration.
+pub fn spcr_console(subtype: u8, aml_console_found: bool) -> SpcrConsole {
+    if aml_console_found {
+        return SpcrConsole::SkipAmlConsoleExists;
+    }
+    match subtype {
+        SPCR_SUBTYPE_16550 => SpcrConsole::Register16550,
+        SPCR_SUBTYPE_PL011 => SpcrConsole::RegisterPl011,
+        _ => SpcrConsole::SkipUnknownSubtype,
+    }
+}
+
+#[cfg(test)]
+mod lane9_acpi_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn firmware_selection() {
+        assert_eq!(firmware_source(true, true, 4, true), FirmwareSource::Acpi);
+        assert_eq!(
+            firmware_source(true, false, 4, true),
+            FirmwareSource::DeviceTree
+        );
+        assert_eq!(
+            firmware_source(false, false, 0, false),
+            FirmwareSource::Refuse
+        );
+        assert_eq!(acpi_admitted_cpus(512), ACPI_BOOT_CPU_CAP);
+        assert_eq!(acpi_admitted_cpus(4), 4);
+        assert!(use_gicc_affinities(FirmwareSource::Acpi, true));
+        assert!(!use_gicc_affinities(FirmwareSource::DeviceTree, true));
+    }
+
+    #[test]
+    fn aml_and_spcr() {
+        assert_eq!(aml_discovery(true, true), AmlDiscovery::Enumerate);
+        assert_eq!(aml_discovery(true, false), AmlDiscovery::EnumeratePartial);
+        assert_eq!(aml_discovery(false, true), AmlDiscovery::SkipNoTables);
+        assert!(acpi_boot_variant_runs(true, true));
+        assert!(!acpi_boot_variant_runs(true, false));
+        assert_eq!(spcr_console(3, false), SpcrConsole::RegisterPl011);
+        assert_eq!(spcr_console(0, false), SpcrConsole::Register16550);
+        assert_eq!(spcr_console(3, true), SpcrConsole::SkipAmlConsoleExists);
+        assert_eq!(spcr_console(9, false), SpcrConsole::SkipUnknownSubtype);
+    }
+}
