@@ -196,3 +196,124 @@ mod tests {
         smoke_cxgb4_probe_refuses_and_falls_through
     );
 }
+
+/// cxgb4 port-link publication: a down link publishes down regardless of
+/// stale speed or FEC state, an up link with zero speed is a firmware-
+/// report error, and an unknown FEC mode is refused instead of being
+/// published as a guessed mode.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cxgb4PortLinkInput {
+    /// link up.
+    pub link_up: bool,
+    /// speed mbps.
+    pub speed_mbps: u32,
+    /// fec mode.
+    pub fec_mode: u32,
+    /// fec mode count.
+    pub fec_mode_count: u32,
+}
+
+/// Outcome of the port link publication decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cxgb4PortLinkDecision {
+    /// PublishLink.
+    PublishLink,
+    /// PublishDown.
+    PublishDown,
+    /// RefuseSpeed.
+    RefuseSpeed,
+    /// RefuseFec.
+    RefuseFec,
+}
+
+/// Decide the cxgb4 port link outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_cxgb4_port_link(input: Cxgb4PortLinkInput) -> Cxgb4PortLinkDecision {
+    if !input.link_up {
+        return Cxgb4PortLinkDecision::PublishDown;
+    }
+    if input.speed_mbps == 0 {
+        return Cxgb4PortLinkDecision::RefuseSpeed;
+    }
+    if input.fec_mode >= input.fec_mode_count {
+        return Cxgb4PortLinkDecision::RefuseFec;
+    }
+    Cxgb4PortLinkDecision::PublishLink
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn cxgb4_port_link_decision_code(decision: Cxgb4PortLinkDecision) -> u32 {
+    match decision {
+        Cxgb4PortLinkDecision::PublishLink => 0,
+        Cxgb4PortLinkDecision::PublishDown => 1,
+        Cxgb4PortLinkDecision::RefuseSpeed => 2,
+        Cxgb4PortLinkDecision::RefuseFec => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn cxgb4_port_link_is_refusal(decision: Cxgb4PortLinkDecision) -> bool {
+    matches!(
+        decision,
+        Cxgb4PortLinkDecision::RefuseSpeed | Cxgb4PortLinkDecision::RefuseFec
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod cxgb4_port_link_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_cxgb4_port_link_wave3700() -> TestResult {
+        if decide_cxgb4_port_link(Cxgb4PortLinkInput {
+            link_up: false,
+            speed_mbps: 0,
+            fec_mode: 9,
+            fec_mode_count: 4,
+        }) != Cxgb4PortLinkDecision::PublishDown
+        {
+            return TestResult::Fail("cxgb4-port-link decision wrong");
+        }
+        if decide_cxgb4_port_link(Cxgb4PortLinkInput {
+            link_up: true,
+            speed_mbps: 0,
+            fec_mode: 0,
+            fec_mode_count: 4,
+        }) != Cxgb4PortLinkDecision::RefuseSpeed
+        {
+            return TestResult::Fail("cxgb4-port-link decision wrong");
+        }
+        if decide_cxgb4_port_link(Cxgb4PortLinkInput {
+            link_up: true,
+            speed_mbps: 25000,
+            fec_mode: 4,
+            fec_mode_count: 4,
+        }) != Cxgb4PortLinkDecision::RefuseFec
+        {
+            return TestResult::Fail("cxgb4-port-link decision wrong");
+        }
+        if decide_cxgb4_port_link(Cxgb4PortLinkInput {
+            link_up: true,
+            speed_mbps: 25000,
+            fec_mode: 1,
+            fec_mode_count: 4,
+        }) != Cxgb4PortLinkDecision::PublishLink
+        {
+            return TestResult::Fail("cxgb4-port-link decision wrong");
+        }
+        if cxgb4_port_link_decision_code(Cxgb4PortLinkDecision::PublishLink) != 0 {
+            return TestResult::Fail("cxgb4-port-link decision code wrong");
+        }
+        if !cxgb4_port_link_is_refusal(Cxgb4PortLinkDecision::RefuseSpeed) {
+            return TestResult::Fail("cxgb4-port-link refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/cxgb4/src", smoke_cxgb4_port_link_wave3700);
+}
