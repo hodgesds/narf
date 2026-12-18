@@ -208,6 +208,55 @@ pub fn efi_memory_map_descriptor_size() -> usize {
 
 /// Descriptor version the handoff's map was copied with (0 when no
 /// map is stored).
+/// Parse the loader's copy of the EFI runtime memory map on the
+/// kexec path (#4269): `efi_info` names its physical address,
+/// total size and descriptor size/version. Descriptors are copied
+/// into the same store the firmware handoff fills, bounded by
+/// the store capacity and the descriptor-stride rules
+/// [`record_efi_memory_map`] enforces; anything malformed records
+/// nothing and returns `false`. This does not adopt runtime
+/// services — the map is evidence for ESRT/BGRT reservation and
+/// the later adoption slice, and efivars keep refusing while
+/// `firmware_handoff().efi_system_table` stays `None`.
+///
+/// # Safety
+/// Single-threaded boot path: called once from `parse_raw`
+/// before any reader runs.
+pub(crate) unsafe fn record_kexec_efi_memory_map(
+    memmap: u64,
+    memmap_size: u32,
+    memdesc_size: u32,
+    memdesc_version: u32,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> bool {
+    let stride = memdesc_size as usize;
+    if memmap == 0 || stride < 40 || stride > MAX_EFI_DESCRIPTOR_SIZE {
+        return false;
+    }
+    let count = memmap_size as usize / stride;
+    if count == 0 || count > MAX_EFI_MEMORY_DESCRIPTORS {
+        return false;
+    }
+    // SAFETY: caller contract — single writer before any reader.
+    let storage = unsafe { efi_memory_map_storage_mut() };
+    for (i, slot) in storage.iter_mut().enumerate().take(count) {
+        let mut raw = [0u8; 40];
+        let at = memmap.wrapping_add((i * stride) as u64);
+        if !read(at, &mut raw) {
+            return false;
+        }
+        *slot = narf_efi::runtime::EfiMemoryDescriptor {
+            memory_type: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            physical_start: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            virtual_start: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            number_of_pages: u64::from_le_bytes(raw[24..32].try_into().unwrap()),
+            attribute: u64::from_le_bytes(raw[32..40].try_into().unwrap()),
+        };
+    }
+    // SAFETY: caller contract; store filled above.
+    unsafe { record_efi_memory_map(count, stride, memdesc_version) }.is_ok()
+}
+
 pub fn efi_memory_map_descriptor_version() -> u32 {
     // SAFETY: written once in `parse_raw`; every later access is a read.
     unsafe { *core::ptr::addr_of!(EFI_MEMORY_MAP_DESC_VERSION) }
@@ -348,6 +397,11 @@ pub struct EfiConfigTables {
     /// `efi.acpi`: the `ACPI_TABLE_GUID` entry point (RSDP rev 1,
     /// RSDT only). Fallback when no ACPI 2.0 entry exists.
     pub acpi: Option<u64>,
+    /// `efi.esrt`: the `EFI_SYSTEM_RESOURCE_TABLE_GUID` entry.
+    /// Recorded so the kexec path can reserve the ESRT from the
+    /// physical array `SETUP_EFI` named, never by walking the
+    /// systab field `SetVirtualAddressMap` converted (#4269).
+    pub esrt: Option<u64>,
 }
 
 impl EfiConfigTables {
@@ -421,6 +475,8 @@ fn parse_config_table_array(
             &mut out.acpi20
         } else if guid == ACPI_TABLE_GUID {
             &mut out.acpi
+        } else if guid == crate::esrt::EFI_SYSTEM_RESOURCE_TABLE_GUID {
+            &mut out.esrt
         } else {
             continue;
         };

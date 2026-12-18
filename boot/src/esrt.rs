@@ -81,6 +81,18 @@ pub fn find(
         &EFI_SYSTEM_RESOURCE_TABLE_GUID,
         read,
     )?;
+    find_at(phys, map, read)
+}
+
+/// [`find`] from an already-resolved ESRT physical address: the
+/// kexec path, where the address comes from the recorded
+/// configuration tables (physical array from `SETUP_EFI`) and
+/// walking the systab would follow a runtime VA (#4269).
+pub fn find_at(
+    phys: u64,
+    map: &[EfiMemoryDescriptor],
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<Esrt> {
     // efi_mem_desc_lookup: the descriptor containing the address.
     let md = map
         .iter()
