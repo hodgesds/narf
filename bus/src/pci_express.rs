@@ -206,6 +206,62 @@ pub fn set_device_control(
 /// Linux `PCI_EXP_LNKCTL_ASPMC`.
 pub const LNKCTL_ASPMC: u16 = 0x0003;
 
+/// ASPM Support field of Link Capabilities (bits[11:10]) — Linux
+/// `PCI_EXP_LNKCAP_ASPMS`: 0 = none, 1 = L0s, 2 = L1, 3 = both.
+/// The encoding matches the ASPM Control field bit-for-bit, which
+/// is what makes the policy intersection below a plain AND.
+pub const LNKCAP_ASPMS_SHIFT: u32 = 10;
+pub const LNKCAP_ASPMS_MASK: u32 = 0x3 << LNKCAP_ASPMS_SHIFT;
+
+/// Platform ASPM policy — Linux `aspm_policy`
+/// (drivers/pci/pcie/aspm.c), the same names the
+/// `/sys/module/pcie_aspm/parameters/policy` file already prints
+/// (`power::pcie_aspm_param`), which today reports `default` with
+/// the OS not in control. This is the decision layer that file's
+/// write side and a probe-time programmer consume.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AspmPolicy {
+    /// Leave firmware's ASPM programming untouched.
+    Default,
+    /// Enable every link state both ends support.
+    Powersave,
+    /// L1 only: L0s exit latency hurts more than it saves on
+    /// latency-sensitive links (Linux `POLICY_POWERSAVE` enables
+    /// both; `powersupersave` is the L1-only one — named here for
+    /// what it does, mapped at the sysfs boundary).
+    L1Only,
+    /// Disable ASPM on the link.
+    Performance,
+}
+
+/// The ASPM Control field a policy programs for one link, from the
+/// endpoint and upstream-bridge Link Capabilities. A state is
+/// enabled only when BOTH ends advertise it (Linux
+/// `pcie_aspm_cap_init` intersects `aspm_support` the same way);
+/// `Default` returns `None` — firmware's choice stands, which is
+/// also the only safe answer when either capability read is
+/// absent (all-ones / zero from a missing function).
+pub const fn aspm_policy_control(
+    policy: AspmPolicy,
+    endpoint_lnkcap: u32,
+    bridge_lnkcap: u32,
+) -> Option<u16> {
+    if endpoint_lnkcap == 0 || endpoint_lnkcap == u32::MAX {
+        return None;
+    }
+    if bridge_lnkcap == 0 || bridge_lnkcap == u32::MAX {
+        return None;
+    }
+    let supported = ((endpoint_lnkcap & LNKCAP_ASPMS_MASK) >> LNKCAP_ASPMS_SHIFT)
+        & ((bridge_lnkcap & LNKCAP_ASPMS_MASK) >> LNKCAP_ASPMS_SHIFT);
+    match policy {
+        AspmPolicy::Default => None,
+        AspmPolicy::Powersave => Some(supported as u16),
+        AspmPolicy::L1Only => Some((supported & 0x2) as u16),
+        AspmPolicy::Performance => Some(0),
+    }
+}
+
 /// Read-modify-write Link Control (PCIe cap + 0x10): clear `clear`,
 /// then set `set`. Returns the value *before* the write so callers
 /// can restore it — Linux `pcie_capability_clear_and_set_word(dev,
@@ -490,4 +546,31 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_express", smoke_flr_supported_bit);
+
+    fn smoke_aspm_policy_control() -> TestResult {
+        let both = 0x3 << LNKCAP_ASPMS_SHIFT;
+        let l1_only = 0x2 << LNKCAP_ASPMS_SHIFT;
+        let l0s_only = 0x1 << LNKCAP_ASPMS_SHIFT;
+        // Powersave enables the intersection of both ends.
+        if aspm_policy_control(AspmPolicy::Powersave, both, both) != Some(0x3)
+            || aspm_policy_control(AspmPolicy::Powersave, both, l1_only) != Some(0x2)
+            || aspm_policy_control(AspmPolicy::Powersave, l0s_only, l1_only) != Some(0)
+        {
+            return TestResult::Fail("ASPM powersave must intersect both ends' support");
+        }
+        if aspm_policy_control(AspmPolicy::L1Only, both, both) != Some(0x2)
+            || aspm_policy_control(AspmPolicy::Performance, both, both) != Some(0)
+        {
+            return TestResult::Fail("ASPM L1-only/performance control drift");
+        }
+        // Default never touches firmware state; absent reads neither.
+        if aspm_policy_control(AspmPolicy::Default, both, both).is_some()
+            || aspm_policy_control(AspmPolicy::Powersave, 0, both).is_some()
+            || aspm_policy_control(AspmPolicy::Powersave, both, u32::MAX).is_some()
+        {
+            return TestResult::Fail("ASPM default/absent must leave the link untouched");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_aspm_policy_control);
 }
