@@ -11,13 +11,16 @@
 //! (`struct acpi_table_gtdt`). This is #3222 phase P2's parser half:
 //! pure decoders over table bytes, fixture-tested; wiring the GIC
 //! bases into the aarch64 boot arm is the follow-up that consumes
-//! them (DT remains the fallback until then).
+//! them; `parse_madt_gic_tables` in the crate root publishes the
+//! discovery for the aarch64 boot arm, with DT as the fallback when
+//! ACPI does not describe a usable distributor (#3222).
 //!
 //! Shorter historical GICC lengths are accepted: fields past the
 //! entry's length read as zero, as Linux's `acpi_parse_madt` walk
 //! tolerates length variation by revision.
 
 use alloc::vec::Vec;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// MADT subtable type: GIC CPU Interface (GICC).
 pub const MADT_TYPE_GICC: u8 = 0x0b;
@@ -287,6 +290,45 @@ pub fn parse_gtdt(table: &[u8]) -> Option<Gtdt> {
     })
 }
 
+/// Discovery published by the boot arm (`parse_madt_gic_tables`):
+/// the MADT GIC subtables and GTDT of the running machine, when
+/// ACPI described a usable distributor. `None` keeps every
+/// consumer on the device-tree path, as Linux falls back when
+/// `acpi_disabled` / the MADT has no GICD.
+static DISCOVERED: IrqSafeSpinLock<Option<MadtGic>> = IrqSafeSpinLock::new(None);
+static DISCOVERED_GTDT: IrqSafeSpinLock<Option<Gtdt>> = IrqSafeSpinLock::new(None);
+
+/// Publish boot discovery. Refused (returns `false`, nothing
+/// stored) when the MADT carries no usable distributor: a
+/// half-described interrupt controller must not displace the
+/// working DT description.
+pub fn publish_discovery(madt: MadtGic, gtdt: Option<Gtdt>) -> bool {
+    if madt.distributor().is_none() {
+        return false;
+    }
+    *DISCOVERED.lock() = Some(madt);
+    *DISCOVERED_GTDT.lock() = gtdt;
+    true
+}
+
+/// The published MADT GIC discovery, if ACPI won over DT.
+pub fn discovered() -> Option<MadtGic> {
+    DISCOVERED.lock().clone()
+}
+
+/// The published GTDT, when firmware provided one alongside a
+/// usable MADT.
+pub fn discovered_gtdt() -> Option<Gtdt> {
+    *DISCOVERED_GTDT.lock()
+}
+
+/// Test-only reset of the published discovery.
+#[doc(hidden)]
+pub fn __reset_discovery_for_test() {
+    *DISCOVERED.lock() = None;
+    *DISCOVERED_GTDT.lock() = None;
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "madt_gic_tests.rs"]
 mod tests;
@@ -316,9 +358,9 @@ mod flood2_3222_tests {
     use super::*;
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
 
     fn smoke_acpi_gicd_distributor_decision() -> TestResult {
-
         let mut madt = MadtGic {
             cpu_interfaces: Vec::new(),
             distributor: None,

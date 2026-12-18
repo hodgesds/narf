@@ -191,3 +191,62 @@ kernel_test_in!(
     "acpi/madt_gic",
     smoke_madt_gic_redistributor_and_translator_lists
 );
+
+fn smoke_madt_gic_discovery_publication() -> TestResult {
+    // #3222: publication is the ACPI-over-DT decision point. A
+    // MADT without a usable distributor publishes nothing (DT
+    // stands); a usable one publishes MADT + GTDT for consumers.
+    __reset_discovery_for_test();
+    if discovered().is_some() || discovered_gtdt().is_some() {
+        return TestResult::Fail("discovery present before publish");
+    }
+    let no_gicd = MadtGic::default();
+    if publish_discovery(no_gicd, Some(Gtdt::default())) {
+        return TestResult::Fail("distributor-less MADT published");
+    }
+    if discovered().is_some() || discovered_gtdt().is_some() {
+        return TestResult::Fail("refused publish leaked state");
+    }
+    let usable = MadtGic {
+        cpu_interfaces: alloc::vec![Gicc {
+            flags: GICC_ENABLED,
+            mpidr: 0,
+            ..Gicc::default()
+        }],
+        distributor: Some(Gicd {
+            gic_id: 0,
+            physical_base_address: 0x0800_0000,
+            system_vector_base: 0,
+            gic_version: 3,
+        }),
+        redistributors: alloc::vec![Gicr {
+            discovery_range_base_address: 0x080a_0000,
+            discovery_range_length: 0x0040_0000,
+        }],
+        translators: alloc::vec![GicIts {
+            translation_id: 0,
+            physical_base_address: 0x0808_0000,
+        }],
+    };
+    let gtdt = Gtdt {
+        virtual_timer_interrupt: 27,
+        ..Gtdt::default()
+    };
+    if !publish_discovery(usable, Some(gtdt)) {
+        return TestResult::Fail("usable MADT refused");
+    }
+    match discovered() {
+        Some(m)
+            if m.distributor() == Some((0x0800_0000, 3))
+                && m.enabled_mpidrs(64) == alloc::vec![0]
+                && m.redistributor_ranges(64) == alloc::vec![(0x080a_0000, 0x0040_0000)]
+                && m.translator_ids(64) == alloc::vec![0] => {}
+        _ => return TestResult::Fail("published discovery wrong"),
+    }
+    if discovered_gtdt().map(|g| g.virtual_timer_interrupt) != Some(27) {
+        return TestResult::Fail("published GTDT wrong");
+    }
+    __reset_discovery_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("acpi/madt_gic", smoke_madt_gic_discovery_publication);

@@ -3984,6 +3984,103 @@ pub fn __test_parse_spcr_body(body: &[u8]) {
     SPCR_PARSED.store(true, Ordering::Release);
 }
 
+/// Summary of a successful [`parse_madt_gic_tables`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadtGicDiscovery {
+    /// GICC entries flagged enabled or online-capable.
+    pub cpus: usize,
+    /// GIC redistributor discovery ranges.
+    pub redistributor_ranges: usize,
+    /// GIC ITS translators.
+    pub translators: usize,
+    /// Whether a GTDT accompanied the MADT.
+    pub gtdt: bool,
+}
+
+/// Discover the aarch64 interrupt/timer description from ACPI
+/// (#3222 P2/P4): walk the XSDT for the MADT (`APIC`) and GTDT,
+/// checksum-verify both, decode the GIC subtables, and publish
+/// them via [`madt_gic::publish_discovery`]. Publication is
+/// refused when the MADT has no usable GIC distributor, so the
+/// caller keeps the device-tree description (ACPI-preferred, DT
+/// fallback — Daniel, 2026-12-10; Linux `acpi_parse_madt` +
+/// `gic_acpi_init` shape). Also parses SPCR so the serial
+/// consumer can find the firmware console UART; its absence is
+/// normal and does not fail discovery.
+///
+/// # Safety
+/// `rsdp_phys` must point at identity-mapped memory; the XSDT
+/// chain it leads to must likewise be identity-mapped.
+pub unsafe fn parse_madt_gic_tables(rsdp_phys: PhysAddr) -> Result<MadtGicDiscovery, AcpiError> {
+    // SPCR first: independent of the GIC outcome, and a machine
+    // whose MADT is unusable may still name its console UART.
+    // SAFETY: caller assertion, same chain as below.
+    let _ = unsafe { parse_spcr(rsdp_phys) };
+    // SAFETY: caller assertion.
+    let xsdt = unsafe { parse_rsdp(rsdp_phys)? };
+    let mut madt_phys: Option<u64> = None;
+    let mut gtdt_phys: Option<u64> = None;
+    // SAFETY: caller assertion.
+    unsafe {
+        walk_xsdt(xsdt, |phys, hdr| {
+            if &hdr.signature == b"APIC" && madt_phys.is_none() {
+                madt_phys = Some(phys);
+            }
+            if &hdr.signature == b"GTDT" && gtdt_phys.is_none() {
+                gtdt_phys = Some(phys);
+            }
+        })?;
+    }
+    let madt_phys = madt_phys.ok_or(AcpiError::NoSrat)?;
+    // SAFETY: caller assertion; walk_xsdt validated the child
+    // header and declared length against the mapped window.
+    let madt_body = unsafe { table_body(madt_phys)? };
+    let madt = madt_gic::parse_madt_gic(madt_body).ok_or(AcpiError::BadXsdtSignature)?;
+    let gtdt = match gtdt_phys {
+        Some(phys) => {
+            // SAFETY: same validated chain as the MADT.
+            let body = unsafe { table_body(phys)? };
+            madt_gic::parse_gtdt(body)
+        }
+        None => None,
+    };
+    let summary = MadtGicDiscovery {
+        cpus: madt.enabled_mpidrs(usize::MAX).len(),
+        redistributor_ranges: madt.redistributor_ranges(usize::MAX).len(),
+        translators: madt.translator_ids(usize::MAX).len(),
+        gtdt: gtdt.is_some(),
+    };
+    if !madt_gic::publish_discovery(madt, gtdt) {
+        return Err(AcpiError::BadXsdtSignature);
+    }
+    Ok(summary)
+}
+
+/// Checksum-verified body of the table at `phys`.
+///
+/// # Safety
+/// `phys` must point at an identity-mapped ACPI table whose
+/// header `walk_xsdt` already validated.
+unsafe fn table_body<'a>(phys: u64) -> Result<&'a [u8], AcpiError> {
+    // SAFETY: caller assertion.
+    let total = unsafe {
+        (narf_memory::PhysAddr::new(phys).kernel_ptr::<SdtHeader>())
+            .read_unaligned()
+            .length as usize
+    };
+    if total < SDT_HEADER_SIZE {
+        return Err(AcpiError::BadXsdtSignature);
+    }
+    // SAFETY: caller assertion; length from the validated header.
+    let body = unsafe {
+        core::slice::from_raw_parts(narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>(), total)
+    };
+    if checksum(body) != 0 {
+        return Err(AcpiError::BadTableChecksum);
+    }
+    Ok(body)
+}
+
 // ───────────────────────────────────────────────────────────────────
 // HEST — Hardware Error Source Table.
 // Spec: `acpi/specification/tables-ras-cxl-locality.md` §1.
