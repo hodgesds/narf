@@ -413,6 +413,9 @@ struct Config {
 pub struct Igc {
     hw: Hardware,
     device: BusDevice,
+    /// Per-device DMA scope from `narf_bus::dma::configure`
+    /// (#4015), cloned into every queue (and queue resize).
+    dma: narf_io::DmaDevice,
     config: IrqSafeSpinLock<Config>,
     mtu: AtomicU32,
     queues: crate::queue_set::QueueSet,
@@ -713,10 +716,17 @@ impl Igc {
         let pci_revision = narf_bus::pci::read_config32(cap, device, 8)
             .map(|v| v as u8)
             .unwrap_or(0);
+        // Per-device DMA scoping before any ring allocation
+        // (#4015): under per-domain translation this attaches the
+        // function to its (group-shared) default domain; a device
+        // that cannot be scoped refuses probe instead of DMAing
+        // physical addresses.
+        let dma = narf_bus::dma::configure(device)
+            .map_err(|_| IgcError::Other("DMA configure failed"))?;
         let mut queues = Vec::new();
         let count = narf_scheduler::online_cpu_set().len().clamp(1, 4) as usize;
         for _ in 0..count {
-            queues.push(Arc::new(Queue::new()?));
+            queues.push(Arc::new(Queue::new_for(dma.clone())?));
         }
         let rss = narf_net::rss::RssConfig::standard(count, 128);
         let (msix, irq_routes) = Self::try_enable_msix(cap, device).unwrap_or((None, Vec::new()));
@@ -726,6 +736,7 @@ impl Igc {
         let controller = Arc::new(Self {
             hw,
             device: *device,
+            dma,
             config: IrqSafeSpinLock::new(Config {
                 mac,
                 permanent_mac: mac,

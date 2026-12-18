@@ -2580,6 +2580,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // stack off its unguarded .bss static.
                 crate::x86_64::percpu::guard_irq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
+                crate::x86_64::gdt::guard_rsp0_stack();
 
                 // Pre-populate the vmalloc window's kernel PML4 slot in the
                 // live kernel root, BEFORE the per-domain PML4 clones and any

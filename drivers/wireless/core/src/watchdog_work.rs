@@ -56,7 +56,22 @@ pub fn start<D: Watchdog>(device: &Arc<D>, period_ms: u64) {
 /// [`start`] with the period in jiffies (tests use a short one).
 pub fn start_jiffies<D: Watchdog>(device: &Arc<D>, period: u64) {
     let work = Box::leak(Box::new(WatchdogWork {
-        dw: DelayedWork::new(WorkFn::Async(run::<D>), false),
+        // Built-in domain scoping (#4011 S4, census in
+        // `docs/BUILTIN_DOMAIN_SCOPING.md`): the watchdog step runs
+        // in DRIVER_0 ("net") with the rest of the net family.
+        // Audit: the step is the owning driver's own dynamic-
+        // mechanism / radio state under its device mutex, over
+        // FRAME-heap state and DRIVER_0-tagged coherent DMA
+        // buffers; a module wifi driver's callbacks nest their
+        // own domain via the call gate, and no foreign tagged
+        // heap, private slot or BPF window is touched. Async
+        // work, so the scope is per-poll and sleeping in the step
+        // is fine.
+        dw: DelayedWork::new_in_domain(
+            WorkFn::Async(run::<D>),
+            false,
+            narf_scheduler::workqueue::DomainId::DRIVER_0,
+        ),
         device: Arc::downgrade(device),
         period,
     }));

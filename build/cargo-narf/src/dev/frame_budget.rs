@@ -31,17 +31,25 @@
 //! `NARF_FRAME_BUDGET_REPORT=1` prints the over-budget set to help
 //! author an allowlist entry; it does not write the list.
 //!
-//! Two further layers ride on the same image data, report-only until
-//! their censuses are known (ratcheting them blind would break the
-//! queue on unknown counts):
+//! Two further layers ride on the same image data:
 //!
 //! * **Recursion / worst-path estimate.** `--emit-relocs` is already
 //!   on every kernel link, so direct-call relocations give a static
 //!   call graph for free. [`check`] reports direct self-recursion and
-//!   the longest acyclic call path by summed frame bytes. Indirect
+//!   the longest acyclic call path by summed frame bytes, with the
+//!   verdict against the 16 KiB IRQ and 64 KiB task stacks. Indirect
 //!   calls and async poll chains are invisible to it, so the number
 //!   is a floor, not a bound — but a floor that already exceeds a
-//!   stack size is a bug found before hardware finds it.
+//!   stack size is a bug found before hardware finds it. The
+//!   recursion ratchet (#4035) enforces once its census file
+//!   (`build/frame-recursion.txt`, same `<function> # <reason>`
+//!   form, reason = the bounded-depth argument) exists beside the
+//!   frame allowlist: an unlisted self-recursive function fails, and
+//!   a listed function present in the build but no longer recursive
+//!   fails until its entry is removed, so that list only shrinks
+//!   too. Until the census is taken from a kernel-test build
+//!   (`NARF_FRAME_BUDGET_REPORT=1` lists the recursive set) the
+//!   layer stays report-only rather than ratcheting blind.
 //! * **alloca ban.** A dynamic stack allocation has no static frame
 //!   size, so it would silently escape this gate. Any `alloca` symbol
 //!   in the image fails the check outright; there is no allowlist.
@@ -485,6 +493,37 @@ fn worst_path(
     (*bytes, path)
 }
 
+/// Recursion-ratchet problems (#4035): unlisted self-recursive
+/// functions, plus listed functions that are present in this build
+/// but no longer self-recursive (remove the entry; the list only
+/// shrinks). A listed function absent from this build is arch /
+/// feature variance, not a problem — the same rule as the frame
+/// allowlist.
+fn recursion_problems(
+    recursive: &BTreeSet<&str>,
+    allowed: &BTreeMap<String, String>,
+    frames: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in recursive {
+        if !allowed.contains_key(*name) {
+            problems.push(format!(
+                "  {name}  (directly self-recursive, unlisted; \
+                 add a bounded-depth reason to frame-recursion.txt)"
+            ));
+        }
+    }
+    for name in allowed.keys() {
+        if frames.contains_key(name) && !recursive.contains(name.as_str()) {
+            problems.push(format!(
+                "  {name}  (listed but no longer self-recursive: \
+                 remove the entry)"
+            ));
+        }
+    }
+    problems
+}
+
 /// Check `elf` against the budget and the allowlist at `list`.
 ///
 /// With `enforce`, fails on an unlisted function over the budget and
@@ -593,6 +632,30 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
             format!(" ({} frames deep, head: {})", path.len(), path[0])
         }
     );
+    // Worst-path verdict against the stacks it would run on: a
+    // floor over the 16 KiB IRQ stack must never be reachable from
+    // IRQ context, and a floor over the 64 KiB task stack is a bug
+    // on any stack. Report-only until the census sets a budget.
+    if path_bytes > 64 * 1024 {
+        println!(
+            "cargo narf: frame budget: worst direct-call path floor \
+             {path_bytes} bytes exceeds the 64 KiB task stack"
+        );
+    } else if path_bytes > 16 * 1024 {
+        println!(
+            "cargo narf: frame budget: worst direct-call path floor \
+             {path_bytes} bytes exceeds the 16 KiB IRQ stack \
+             (task-stack only)"
+        );
+    }
+    // Recursion ratchet: enforced only once the census file exists
+    // beside the frame allowlist (see module docs).
+    let recursion_list = list.with_file_name("frame-recursion.txt");
+    if let Ok(text) = std::fs::read_to_string(&recursion_list) {
+        let allowed_recursion = parse_allowlist(&text)?;
+        let recursive: BTreeSet<&str> = self_recursive.iter().map(|name| name.as_str()).collect();
+        problems.extend(recursion_problems(&recursive, &allowed_recursion, &frames));
+    }
     if report {
         for name in &self_recursive {
             println!("  self-recursive: {name}");
@@ -627,7 +690,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_allowlist, parse_stack_sizes, worst_path};
+    use super::{parse_allowlist, parse_stack_sizes, recursion_problems, worst_path};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
@@ -661,6 +724,31 @@ mod tests {
         assert!(parse_allowlist("a::b #\n").is_err());
         assert!(parse_allowlist("29816 a::b # old registry form\n").is_err());
         assert!(parse_allowlist("a::b # one\na::b # two\n").is_err());
+    }
+
+    #[test]
+    fn recursion_ratchet_only_shrinks() {
+        let frames: BTreeMap<String, u64> = [
+            ("a::rec".to_string(), 64),
+            ("b::flat".to_string(), 64),
+        ]
+        .into_iter()
+        .collect();
+        let recursive: BTreeSet<&str> = ["a::rec"].into_iter().collect();
+        // Unlisted recursion is a problem.
+        let none = BTreeMap::new();
+        assert_eq!(recursion_problems(&recursive, &none, &frames).len(), 1);
+        // Listed with a bounded-depth reason: clean.
+        let listed = parse_allowlist("a::rec # depth bounded by tree height\n").unwrap();
+        assert!(recursion_problems(&recursive, &listed, &frames).is_empty());
+        // Listed but no longer recursive (and present): remove it.
+        let stale = parse_allowlist("b::flat # was recursive\n").unwrap();
+        let problems = recursion_problems(&recursive, &stale, &frames);
+        assert_eq!(problems.len(), 2);
+        // Listed but absent from this build: arch variance, clean
+        // apart from the unlisted recursion itself.
+        let absent = parse_allowlist("c::other_arch # bounded\n").unwrap();
+        assert_eq!(recursion_problems(&recursive, &absent, &frames).len(), 1);
     }
 
     #[test]

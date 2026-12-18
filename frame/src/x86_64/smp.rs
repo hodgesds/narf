@@ -306,6 +306,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
         super::gdt::guard_ist_stacks();
+        super::gdt::guard_rsp0_stack();
         super::syscall::enable();
         // EFER.NXE — the BSP sets this in bare_main before userspace;
         // each AP must set it too. Without it, every user data/stack PTE

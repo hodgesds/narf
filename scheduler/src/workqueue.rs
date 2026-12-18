@@ -137,6 +137,11 @@ const PENDING: u32 = 1 << 0;
 const ON_POOL: u32 = 1 << 1;
 /// Linked into its workqueue's inactive list (`max_active` reached).
 const INACTIVE: u32 = 1 << 2;
+/// Domain a work item runs in, re-exported so work owners can
+/// declare a scope (`new_in_domain`) without a direct `narf-lib`
+/// dependency.
+pub use narf_lib::id::DomainId;
+
 /// Linked into its workqueue's rescuer list.
 const ON_RESCUER: u32 = 1 << 3;
 /// A canceler owns `PENDING`; queueing fails until it is done.
