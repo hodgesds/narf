@@ -9250,6 +9250,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         f12_sensor: None,
         interrupt_map: map,
         platform: Default::default(),
+        optional: crate::rmi4_core::optional_functions(&table),
     };
     if probe.irq_source_count() != 11 {
         return TestResult::Fail("irq_source_count must be 11");
@@ -9257,11 +9258,12 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
     if probe.num_irq_status_regs() != 2 {
         return TestResult::Fail("num_irq_status_regs must be 2");
     }
-    // Enabled: F$01 bit 0, F$11 abs bit 6, F$12 abs bit 8,
-    // F$30 bit 10 — and nothing else (no F$54 bit 1, no
-    // F$34/F$03/F$1A/F$21 bits, no rel bits 7/9).
-    if probe.enabled_irq_mask() != 0x541 {
-        return TestResult::Fail("enabled_irq_mask must be 0x541");
+    // Enabled: F$01 bit 0, F$03 bit 3, F$1A bit 4, F$21
+    // bit 5 (issue #2783 handlers), F$11 abs bit 6, F$12
+    // abs bit 8, F$30 bit 10 — and nothing else (no F$54
+    // bit 1, no F$34 bit 2, no rel bits 7/9).
+    if probe.enabled_irq_mask() != 0x579 {
+        return TestResult::Fail("enabled_irq_mask must be 0x579");
     }
     // HAS_PHYS_BUTTONS (issue #2781, Linux `gpio_data.disable`):
     // the F$30 source (bit 10) is never enabled, the rest of the
@@ -9270,7 +9272,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         f30_gpio_disabled: true,
         ..probe.clone()
     };
-    if disabled.enabled_irq_mask() != 0x141 {
+    if disabled.enabled_irq_mask() != 0x179 {
         return TestResult::Fail("disabled F$30 must drop bit 10 from enabled_irq_mask");
     }
     if probe.function_for_source(8) != Some(F12_2D_TOUCHPAD_NEXT) {

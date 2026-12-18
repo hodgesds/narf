@@ -1786,8 +1786,37 @@ async fn pump_task_inner(
             narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
             continue;
         }
+        // In-flight accounting + generation fence (issue
+        // #2817): count this read so suspend's drain waits
+        // for it, and stamp it so a completion that lands
+        // after the suspend boundary is dropped as stale
+        // rather than delivered against post-resume state.
+        // The gate check above is not enough on its own: a
+        // suspend landing between it and the read must see
+        // this read in the drain count (`pump_read_begin`
+        // re-checks the gate after counting).
+        if !crate::i2c_hid_pm::pump_read_begin() {
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+            continue;
+        }
+        let Some(pump_stamp) = crate::i2c_hid_pm::pump_stamp() else {
+            crate::i2c_hid_pm::pump_read_end();
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+            continue;
+        };
 
-        let n = match driver.read_input_report(&mut buf).await {
+        let read_result = driver.read_input_report(&mut buf).await;
+        crate::i2c_hid_pm::pump_read_end();
+        if crate::i2c_hid_pm::pump_admit(pump_stamp)
+            != crate::i2c_hid_pump_fence::CompletionAdmission::Deliver
+        {
+            // Stale/paused completion: the report predates
+            // the suspend boundary; drop it (counted in the
+            // fence) and let resume's generation release
+            // held contacts before the next fresh report.
+            continue;
+        }
+        let n = match read_result {
             Ok(n) => {
                 recovery.on_report_ok();
                 n

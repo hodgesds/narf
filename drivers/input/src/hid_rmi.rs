@@ -1835,6 +1835,7 @@ impl<'d> HidRmiSession<'d> {
             f12_sensor,
             interrupt_map,
             platform: crate::rmi4_platform::RmiDevicePlatformData::laptop_default(),
+            optional: crate::rmi4_core::optional_functions(&table),
         };
         // F$01 status at bring-up (issue #2774): a device that
         // reset before probe finished reports UNCONFIGURED here.
