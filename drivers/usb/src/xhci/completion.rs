@@ -261,3 +261,157 @@ pub(super) fn transfer_matches(event: &Event, slot: u8, dci: u8, pointer: u64) -
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "completion_tests.rs"]
 mod tests;
+
+/// Bulk-stream completion demux for census gap 3: streams exist only on
+/// bulk endpoints, stream ids start at 1 and are bounded by the negotiated
+/// maximum, a halted endpoint recovers before delivery, and a completion
+/// for an inactive transfer is dropped as stale.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XhciStreamCompletionInput {
+    /// stream id.
+    pub stream_id: u32,
+    /// max streams.
+    pub max_streams: u32,
+    /// endpoint is bulk.
+    pub endpoint_is_bulk: bool,
+    /// transfer active.
+    pub transfer_active: bool,
+    /// halted.
+    pub halted: bool,
+}
+
+/// Outcome of the bulk-stream completion demux decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XhciStreamCompletionDecision {
+    /// Deliver.
+    Deliver,
+    /// DropStale.
+    DropStale,
+    /// RecoverEndpoint.
+    RecoverEndpoint,
+    /// RefuseNonBulk.
+    RefuseNonBulk,
+    /// RefuseStreamId.
+    RefuseStreamId,
+}
+
+/// Decide the xhci stream completion outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_xhci_stream_completion(
+    input: XhciStreamCompletionInput,
+) -> XhciStreamCompletionDecision {
+    if !input.endpoint_is_bulk {
+        return XhciStreamCompletionDecision::RefuseNonBulk;
+    }
+    if input.stream_id == 0 || input.stream_id > input.max_streams {
+        return XhciStreamCompletionDecision::RefuseStreamId;
+    }
+    if input.halted {
+        return XhciStreamCompletionDecision::RecoverEndpoint;
+    }
+    if !input.transfer_active {
+        return XhciStreamCompletionDecision::DropStale;
+    }
+    XhciStreamCompletionDecision::Deliver
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn xhci_stream_completion_decision_code(decision: XhciStreamCompletionDecision) -> u32 {
+    match decision {
+        XhciStreamCompletionDecision::Deliver => 0,
+        XhciStreamCompletionDecision::DropStale => 1,
+        XhciStreamCompletionDecision::RecoverEndpoint => 2,
+        XhciStreamCompletionDecision::RefuseNonBulk => 3,
+        XhciStreamCompletionDecision::RefuseStreamId => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn xhci_stream_completion_is_refusal(decision: XhciStreamCompletionDecision) -> bool {
+    matches!(
+        decision,
+        XhciStreamCompletionDecision::RefuseNonBulk | XhciStreamCompletionDecision::RefuseStreamId
+    )
+}
+
+#[cfg(test)]
+mod xhci_stream_completion_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn xhci_stream_completion_decision_table() {
+        assert_eq!(
+            decide_xhci_stream_completion(XhciStreamCompletionInput {
+                stream_id: 1,
+                max_streams: 4,
+                endpoint_is_bulk: false,
+                transfer_active: true,
+                halted: false
+            }),
+            XhciStreamCompletionDecision::RefuseNonBulk
+        );
+        assert_eq!(
+            decide_xhci_stream_completion(XhciStreamCompletionInput {
+                stream_id: 0,
+                max_streams: 4,
+                endpoint_is_bulk: true,
+                transfer_active: true,
+                halted: false
+            }),
+            XhciStreamCompletionDecision::RefuseStreamId
+        );
+        assert_eq!(
+            decide_xhci_stream_completion(XhciStreamCompletionInput {
+                stream_id: 5,
+                max_streams: 4,
+                endpoint_is_bulk: true,
+                transfer_active: true,
+                halted: false
+            }),
+            XhciStreamCompletionDecision::RefuseStreamId
+        );
+        assert_eq!(
+            decide_xhci_stream_completion(XhciStreamCompletionInput {
+                stream_id: 2,
+                max_streams: 4,
+                endpoint_is_bulk: true,
+                transfer_active: true,
+                halted: true
+            }),
+            XhciStreamCompletionDecision::RecoverEndpoint
+        );
+        assert_eq!(
+            decide_xhci_stream_completion(XhciStreamCompletionInput {
+                stream_id: 2,
+                max_streams: 4,
+                endpoint_is_bulk: true,
+                transfer_active: false,
+                halted: false
+            }),
+            XhciStreamCompletionDecision::DropStale
+        );
+        assert_eq!(
+            decide_xhci_stream_completion(XhciStreamCompletionInput {
+                stream_id: 2,
+                max_streams: 4,
+                endpoint_is_bulk: true,
+                transfer_active: true,
+                halted: false
+            }),
+            XhciStreamCompletionDecision::Deliver
+        );
+        assert_eq!(
+            xhci_stream_completion_decision_code(XhciStreamCompletionDecision::Deliver),
+            0
+        );
+        assert!(xhci_stream_completion_is_refusal(
+            XhciStreamCompletionDecision::RefuseNonBulk
+        ));
+    }
+}
