@@ -1778,6 +1778,15 @@ async fn pump_task_inner(
             }
         }
 
+        // Pump pause gate (issue #2817): while suspend has
+        // quiesced the device, park instead of reading the
+        // input register of a sleeping device; resume clears
+        // the gate after power/mode restore.
+        if crate::i2c_hid_pm::pump_suspended() {
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+            continue;
+        }
+
         let n = match driver.read_input_report(&mut buf).await {
             Ok(n) => {
                 recovery.on_report_ok();
