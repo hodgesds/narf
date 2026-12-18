@@ -52,6 +52,7 @@ pub mod scan;
 pub mod station_security;
 pub mod tdls;
 pub mod txpower;
+pub mod tpe;
 pub mod txq;
 pub mod wmm;
 
