@@ -420,6 +420,44 @@ pub fn guard_ist_stacks() {
     }
 }
 
+/// Move this CPU's baseline kernel-entry stack (`TSS.rsp0` + SYSCALL
+/// `gs:[8]`) off its unguarded boot static (`KERNEL_RSP0_STACK` on the
+/// BSP, `ApCpuBlock::rsp0_stack` on an AP) onto a guarded
+/// `KernelStack`, the rsp0 counterpart of [`guard_ist_stacks`] and
+/// `percpu::guard_irq_stack` (#4036: the boot stacks were the
+/// unguarded remainder). The guarded top becomes the per-CPU
+/// baseline `set_task_kernel_stack(0)` restores, so a later per-task
+/// retarget cannot resurrect the .bss stack. If a task stack is the
+/// live entry target already, only the baseline moves; the live
+/// target is left alone. Allocation failure keeps the boot stack
+/// (logged by the caller's other guard steps' convention: silent
+/// here, the stack still works, it is just unguarded).
+pub fn guard_rsp0_stack() {
+    use core::sync::atomic::Ordering;
+    let Ok(stack) = narf_memory::kstack::KernelStack::alloc(KERNEL_RSP0_BYTES) else {
+        return;
+    };
+    let top = stack.top() & !0xF;
+    core::mem::forget(stack); // per-CPU baseline, lives as long as the CPU
+    let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
+    let old = KERNEL_STACK_BASELINE
+        .get(cpu)
+        .map(|b| b.swap(top, Ordering::AcqRel))
+        .unwrap_or(0);
+    // The live entry target is the boot baseline (or was never
+    // captured, in which case gs:[8] still names it): retarget both
+    // entry slots at the guarded stack. A live per-task target
+    // (old != 0 and gs:[8] != old) keeps running on its own stack.
+    if old == 0 || super::percpu::kernel_stack_top() == old {
+        // SAFETY: CPL=0 with kernel GS (boot / AP bring-up, as the
+        // other guard steps); `top` is the guarded stack just leaked.
+        unsafe {
+            set_kernel_rsp0(top);
+            super::percpu::set_kernel_stack_top(top);
+        }
+    }
+}
+
 /// Retarget the running CPU's kernel-entry stack (TSS.rsp0 + the SYSCALL
 /// `gs:[8]` kernel_stack_top) to `top`, or restore the per-CPU boot baseline
 /// when `top == 0`. Installed into the scheduler via `set_kernel_stack_hook`
