@@ -114,6 +114,9 @@ pub mod ipv6_stack;
 pub mod key;
 pub mod ktls;
 pub mod macsec;
+pub mod macvlan;
+#[cfg(any(test, feature = "kernel-test"))]
+mod macvlan_tests;
 pub mod mqtt;
 pub mod napi;
 pub mod native_emission;
