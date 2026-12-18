@@ -871,3 +871,156 @@ mod tests {
         assert_eq!(steal_counter_delta(u64::MAX - 5, 10), 0);
     }
 }
+
+/// pvclock page update protocol (#4171; Linux
+/// `kvmclock` pvclock_vcpu_time_info, arch/x86/kernel/kvmclock.c +
+/// Documentation/virt/kvm/cpuid.rst): the host updates the page by
+/// bumping version to odd, writing fields, then bumping to even;
+/// the guest retries if version is odd or changed mid-read. Flags:
+/// PVCLOCK_TSC_STABLE_BIT (bit 0), PVCLOCK_GUEST_STOPPED (bit 1).
+/// Getting the version dance wrong gives the guest torn time.
+pub const PVCLOCK_TSC_STABLE_BIT: u32 = 1 << 0;
+pub const PVCLOCK_GUEST_STOPPED: u32 = 1 << 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PvclockPage {
+    pub version: u32,
+    pub tsc_timestamp: u64,
+    pub system_time_ns: u64,
+    pub tsc_to_system_mul: u32,
+    pub tsc_shift: i8,
+    pub flags: u32,
+}
+
+/// Host-side update plan: the three writes in order. The planner
+/// returns the version values so the writer cannot accidentally
+/// publish an even version before the fields land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PvclockUpdatePlan {
+    pub odd_version: u32,
+    pub even_version: u32,
+}
+
+pub fn pvclock_update_plan(current_version: u32) -> PvclockUpdatePlan {
+    let odd = current_version.wrapping_add(1) | 1;
+    PvclockUpdatePlan {
+        odd_version: odd,
+        even_version: odd.wrapping_add(1),
+    }
+}
+
+/// Guest-side read verdict given the versions observed before and
+/// after reading the fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PvclockReadVerdict {
+    Accept,
+    RetryOddVersion,
+    RetryVersionChanged,
+}
+
+pub const fn pvclock_read_verdict(before: u32, after: u32) -> PvclockReadVerdict {
+    if before % 2 == 1 {
+        PvclockReadVerdict::RetryOddVersion
+    } else if before != after {
+        PvclockReadVerdict::RetryVersionChanged
+    } else {
+        PvclockReadVerdict::Accept
+    }
+}
+
+/// Guest time computation: system_time + ((tsc - tsc_timestamp)
+/// shifted and scaled by tsc_to_system_mul), the kvmclock formula.
+/// Shift is signed: positive shifts left before multiplying.
+pub fn pvclock_guest_time_ns(page: &PvclockPage, guest_tsc: u64) -> u64 {
+    let delta = guest_tsc.wrapping_sub(page.tsc_timestamp);
+    let shifted = if page.tsc_shift >= 0 {
+        delta << page.tsc_shift
+    } else {
+        delta >> (-page.tsc_shift)
+    };
+    let scaled = (u128::from(shifted) * u128::from(page.tsc_to_system_mul)) >> 32;
+    page.system_time_ns.saturating_add(scaled as u64)
+}
+
+/// tsc_to_system_mul / shift selection for a TSC frequency: the
+/// multiplier converts TSC ticks to ns as mul/2^32 after shifting.
+/// Linux picks shift so the multiplier fits 32 bits with maximum
+/// precision. Returns (mul, shift).
+pub fn pvclock_mul_shift(tsc_khz: u64) -> Option<(u32, i8)> {
+    if tsc_khz == 0 {
+        return None;
+    }
+    // ns per tick = 1e6 / tsc_khz. mul = ns_per_tick * 2^(32-shift).
+    let mut shift: i8 = 0;
+    let mut mul = (1_000_000u128 << 32) / u128::from(tsc_khz);
+    while mul > u128::from(u32::MAX) {
+        mul >>= 1;
+        shift += 1;
+        if shift > 31 {
+            return None;
+        }
+    }
+    while mul < (1u128 << 31) && shift > -31 {
+        mul <<= 1;
+        shift -= 1;
+    }
+    Some((mul as u32, shift))
+}
+
+/// GUEST_STOPPED decision (#4171 item 3): set when the vCPU is
+/// paused/suspended so the guest knows time may jump; cleared on
+/// resume with a fresh page update.
+pub const fn pvclock_flags(stable: bool, guest_stopped: bool) -> u32 {
+    (if stable { PVCLOCK_TSC_STABLE_BIT } else { 0 })
+        | (if guest_stopped {
+            PVCLOCK_GUEST_STOPPED
+        } else {
+            0
+        })
+}
+
+#[cfg(test)]
+mod wave3_kvm_pvclock_tests {
+    use super::*;
+
+    #[test]
+    fn version_dance() {
+        let plan = pvclock_update_plan(4);
+        assert_eq!(plan.odd_version, 5);
+        assert_eq!(plan.even_version, 6);
+        assert_eq!(pvclock_read_verdict(6, 6), PvclockReadVerdict::Accept);
+        assert_eq!(
+            pvclock_read_verdict(5, 6),
+            PvclockReadVerdict::RetryOddVersion
+        );
+        assert_eq!(
+            pvclock_read_verdict(6, 8),
+            PvclockReadVerdict::RetryVersionChanged
+        );
+    }
+
+    #[test]
+    fn guest_time_math() {
+        // 2 GHz TSC: 0.5 ns/tick.
+        let (mul, shift) = pvclock_mul_shift(2_000_000).unwrap();
+        let page = PvclockPage {
+            version: 2,
+            tsc_timestamp: 1_000_000,
+            system_time_ns: 5_000_000,
+            tsc_to_system_mul: mul,
+            tsc_shift: shift,
+            flags: 0,
+        };
+        // +2M ticks = +1ms.
+        let t = pvclock_guest_time_ns(&page, 3_000_000);
+        assert!((5_999_000..=6_001_000).contains(&t), "t={t}");
+        assert_eq!(pvclock_mul_shift(0), None);
+    }
+
+    #[test]
+    fn flags_composition() {
+        assert_eq!(pvclock_flags(true, false), PVCLOCK_TSC_STABLE_BIT);
+        assert_eq!(pvclock_flags(false, true), PVCLOCK_GUEST_STOPPED);
+        assert_eq!(pvclock_flags(false, false), 0);
+    }
+}
