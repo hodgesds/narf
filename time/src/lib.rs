@@ -28,6 +28,7 @@ pub mod ntp;
 pub mod nohz_housekeeping;
 pub mod phc;
 pub mod rtc;
+pub mod rtc_registry;
 pub mod steer;
 pub mod timer;
 pub mod timer_migration;
