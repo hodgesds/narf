@@ -917,3 +917,55 @@ unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
         }
     }
 }
+
+/// How a virtio PCI device id binds (VirtIO 1.2 \u{00a7}4.1.2):
+/// legacy-only ids `0x1000..=0x103f` speak only the legacy
+/// transport, transitional ids in that range with the modern
+/// caps present may use either, and `0x1040..` are modern-only
+/// (`0x1040 + virtio device type`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VirtioPciIdClass {
+    /// Not a virtio device id.
+    NotVirtio,
+    /// `0x1000..=0x103f`: legacy or transitional.
+    LegacyOrTransitional,
+    /// `0x1040..=0x107f`: modern only.
+    Modern,
+}
+
+/// Classify a PCI device id for transport binding. The caller
+/// still checks for the modern vendor caps before treating a
+/// legacy-range device as transitional; without them it is
+/// legacy-only and the modern bring-up must refuse it.
+pub fn virtio_pci_id_class(device_id: u16) -> VirtioPciIdClass {
+    match device_id {
+        0x1000..=0x103f => VirtioPciIdClass::LegacyOrTransitional,
+        0x1040..=0x107f => VirtioPciIdClass::Modern,
+        _ => VirtioPciIdClass::NotVirtio,
+    }
+}
+
+/// Virtio device type of a modern id (`0x1040 + type`); `None`
+/// outside the modern range, where the type lives in the
+/// subsystem id instead.
+pub fn virtio_modern_device_type(device_id: u16) -> Option<u16> {
+    match virtio_pci_id_class(device_id) {
+        VirtioPciIdClass::Modern => Some(device_id - 0x1040),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod lanef_virtio_transitional_tests {
+    use super::*;
+
+    #[test]
+    fn pci_id_classes() {
+        assert_eq!(virtio_pci_id_class(0x1000), VirtioPciIdClass::LegacyOrTransitional);
+        assert_eq!(virtio_pci_id_class(0x103f), VirtioPciIdClass::LegacyOrTransitional);
+        assert_eq!(virtio_pci_id_class(0x1041), VirtioPciIdClass::Modern);
+        assert_eq!(virtio_pci_id_class(0x0fff), VirtioPciIdClass::NotVirtio);
+        assert_eq!(virtio_modern_device_type(0x1042), Some(2));
+        assert_eq!(virtio_modern_device_type(0x1001), None);
+    }
+}
