@@ -324,8 +324,19 @@ pub fn global_limit() -> usize {
 }
 
 /// Set the global domain footprint budget (0 = unlimited).
+/// Lowering it below the current footprint flags every
+/// domain for reclaim (parity with [`set_limit`]): the
+/// budget is a hard cap on new footprint, and empty pages
+/// are the only footprint that can leave without evicting
+/// live objects, so the reclaim hooks must hear about it
+/// instead of the excess pinning silently (#4165).
 pub fn set_global_limit(bytes: usize) {
     GLOBAL_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+    if bytes != 0 && global_footprint() > bytes {
+        for st in &DOMAINS {
+            st.wants_reclaim.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn global_footprint() -> usize {
