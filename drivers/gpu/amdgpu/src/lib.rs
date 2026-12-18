@@ -84,3 +84,132 @@ fn register_driver() -> i32 {
     }
     0
 }
+
+/// amdgpu class-match bind core for the module-split remainder: a non-AMD
+/// vendor never matches, an exact id binds directly, a display-class match
+/// binds only when IP discovery can identify the hardware, and a class
+/// match without discovery is refused rather than guessed.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmdgpuClassMatchInput {
+    /// vendor amd.
+    pub vendor_amd: bool,
+    /// exact id match.
+    pub exact_id_match: bool,
+    /// class match.
+    pub class_match: bool,
+    /// ip discovery.
+    pub ip_discovery: bool,
+}
+
+/// Outcome of the class-match bind decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmdgpuClassMatchDecision {
+    /// BindExact.
+    BindExact,
+    /// BindClassDiscovery.
+    BindClassDiscovery,
+    /// RefuseNoDiscovery.
+    RefuseNoDiscovery,
+    /// NoMatch.
+    NoMatch,
+}
+
+/// Decide the amdgpu class match outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_amdgpu_class_match(input: AmdgpuClassMatchInput) -> AmdgpuClassMatchDecision {
+    if !input.vendor_amd {
+        return AmdgpuClassMatchDecision::NoMatch;
+    }
+    if input.exact_id_match {
+        return AmdgpuClassMatchDecision::BindExact;
+    }
+    if input.class_match && input.ip_discovery {
+        return AmdgpuClassMatchDecision::BindClassDiscovery;
+    }
+    if input.class_match {
+        return AmdgpuClassMatchDecision::RefuseNoDiscovery;
+    }
+    AmdgpuClassMatchDecision::NoMatch
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn amdgpu_class_match_decision_code(decision: AmdgpuClassMatchDecision) -> u32 {
+    match decision {
+        AmdgpuClassMatchDecision::BindExact => 0,
+        AmdgpuClassMatchDecision::BindClassDiscovery => 1,
+        AmdgpuClassMatchDecision::RefuseNoDiscovery => 2,
+        AmdgpuClassMatchDecision::NoMatch => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn amdgpu_class_match_is_refusal(decision: AmdgpuClassMatchDecision) -> bool {
+    matches!(decision, AmdgpuClassMatchDecision::RefuseNoDiscovery)
+}
+
+#[cfg(test)]
+mod amdgpu_class_match_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn amdgpu_class_match_decision_table() {
+        assert_eq!(
+            decide_amdgpu_class_match(AmdgpuClassMatchInput {
+                vendor_amd: false,
+                exact_id_match: true,
+                class_match: true,
+                ip_discovery: true
+            }),
+            AmdgpuClassMatchDecision::NoMatch
+        );
+        assert_eq!(
+            decide_amdgpu_class_match(AmdgpuClassMatchInput {
+                vendor_amd: true,
+                exact_id_match: true,
+                class_match: true,
+                ip_discovery: false
+            }),
+            AmdgpuClassMatchDecision::BindExact
+        );
+        assert_eq!(
+            decide_amdgpu_class_match(AmdgpuClassMatchInput {
+                vendor_amd: true,
+                exact_id_match: false,
+                class_match: true,
+                ip_discovery: true
+            }),
+            AmdgpuClassMatchDecision::BindClassDiscovery
+        );
+        assert_eq!(
+            decide_amdgpu_class_match(AmdgpuClassMatchInput {
+                vendor_amd: true,
+                exact_id_match: false,
+                class_match: true,
+                ip_discovery: false
+            }),
+            AmdgpuClassMatchDecision::RefuseNoDiscovery
+        );
+        assert_eq!(
+            decide_amdgpu_class_match(AmdgpuClassMatchInput {
+                vendor_amd: true,
+                exact_id_match: false,
+                class_match: false,
+                ip_discovery: true
+            }),
+            AmdgpuClassMatchDecision::NoMatch
+        );
+        assert_eq!(
+            amdgpu_class_match_decision_code(AmdgpuClassMatchDecision::BindExact),
+            0
+        );
+        assert!(amdgpu_class_match_is_refusal(
+            AmdgpuClassMatchDecision::RefuseNoDiscovery
+        ));
+    }
+}
