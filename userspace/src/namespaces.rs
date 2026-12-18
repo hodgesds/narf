@@ -2301,3 +2301,205 @@ pub fn __test_reset_all() {
     *GLOBAL_IPC.lock() = None;
     *GLOBAL_USER.lock() = None;
 }
+
+/// Namespace ucount limit domains (#4120; Linux kernel/ucount.c +
+/// kernel/sysctl.c `max_*_namespaces`): each namespace type has a
+/// per-real-uid count and a `max_*_namespaces` sysctl. Linux
+/// defaults are large (INT_MAX for most, derived from the user
+/// namespace nesting rules); writing 0 disables creation for
+/// unprivileged users, and the count check is `count >= max` at
+/// creation time in the creating user namespace's ucount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceKind {
+    User,
+    Pid,
+    Net,
+    Uts,
+    Ipc,
+    Mnt,
+    Cgroup,
+    Time,
+}
+
+pub const NAMESPACE_KINDS: &[NamespaceKind] = &[
+    NamespaceKind::User,
+    NamespaceKind::Pid,
+    NamespaceKind::Net,
+    NamespaceKind::Uts,
+    NamespaceKind::Ipc,
+    NamespaceKind::Mnt,
+    NamespaceKind::Cgroup,
+    NamespaceKind::Time,
+];
+
+/// `/proc/sys/user/max_<kind>_namespaces` sysctl name per kind.
+pub const fn namespace_max_sysctl_name(kind: NamespaceKind) -> &'static str {
+    match kind {
+        NamespaceKind::User => "max_user_namespaces",
+        NamespaceKind::Pid => "max_pid_namespaces",
+        NamespaceKind::Net => "max_net_namespaces",
+        NamespaceKind::Uts => "max_uts_namespaces",
+        NamespaceKind::Ipc => "max_ipc_namespaces",
+        NamespaceKind::Mnt => "max_mnt_namespaces",
+        NamespaceKind::Cgroup => "max_cgroup_namespaces",
+        NamespaceKind::Time => "max_time_namespaces",
+    }
+}
+
+/// CLONE_NEW* flag per kind (linux/sched.h).
+pub const fn namespace_clone_flag(kind: NamespaceKind) -> u64 {
+    match kind {
+        NamespaceKind::User => 0x1000_0000,
+        NamespaceKind::Pid => 0x2000_0000,
+        NamespaceKind::Net => 0x4000_0000,
+        NamespaceKind::Uts => 0x0400_0000,
+        NamespaceKind::Ipc => 0x0800_0000,
+        NamespaceKind::Mnt => 0x0002_0000,
+        NamespaceKind::Cgroup => 0x0200_0000,
+        NamespaceKind::Time => 0x0000_0080,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UcountVerdict {
+    Admit,
+    /// Count at limit: `-ENOSPC` in Linux `inc_ucount`.
+    RefuseAtLimit,
+    /// Limit is 0: creation disabled for this uid.
+    RefuseDisabled,
+    /// Time namespace has no implementation: honest `-EINVAL`
+    /// (CONFIG_TIME_NS=n parity) regardless of the sysctl value.
+    RefuseTimeNsUnimplemented,
+}
+
+pub fn ucount_creation_verdict(
+    kind: NamespaceKind,
+    current_count: u64,
+    max: u64,
+    privileged: bool,
+) -> UcountVerdict {
+    if kind == NamespaceKind::Time {
+        return UcountVerdict::RefuseTimeNsUnimplemented;
+    }
+    if max == 0 && !privileged {
+        return UcountVerdict::RefuseDisabled;
+    }
+    if current_count >= max && !privileged {
+        return UcountVerdict::RefuseAtLimit;
+    }
+    UcountVerdict::Admit
+}
+
+/// Sysctl write domain: 0..=INT_MAX, root-only. A non-container
+/// build publishes 0 read-only (namespaces unavailable); a container
+/// build publishes INT_MAX writable. Publishing 0 in a container
+/// build would claim namespaces are disabled, so the published
+/// default is decided here, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxNamespacesSysctl {
+    pub value: u64,
+    pub writable: bool,
+}
+
+pub const fn max_namespaces_default(container_build: bool) -> MaxNamespacesSysctl {
+    if container_build {
+        MaxNamespacesSysctl {
+            value: i32::MAX as u64,
+            writable: true,
+        }
+    } else {
+        MaxNamespacesSysctl {
+            value: 0,
+            writable: false,
+        }
+    }
+}
+
+pub fn max_namespaces_write_verdict(
+    sysctl: MaxNamespacesSysctl,
+    new_value: i64,
+    is_root: bool,
+) -> Option<u64> {
+    if !sysctl.writable || !is_root {
+        return None;
+    }
+    if (0..=i64::from(i32::MAX)).contains(&new_value) {
+        Some(new_value as u64)
+    } else {
+        None
+    }
+}
+
+/// User-namespace nesting depth limit (Linux `USERNS_MAX_DEPTH`):
+/// creation beyond depth 32 is refused `-EUSERS`.
+pub const USERNS_MAX_DEPTH: u32 = 32;
+
+pub const fn userns_depth_admissible(parent_depth: u32) -> bool {
+    parent_depth < USERNS_MAX_DEPTH
+}
+
+#[cfg(test)]
+mod wave3_ns_ucount_tests {
+    use super::*;
+
+    #[test]
+    fn sysctl_names_and_flags() {
+        assert_eq!(
+            namespace_max_sysctl_name(NamespaceKind::User),
+            "max_user_namespaces"
+        );
+        assert_eq!(
+            namespace_max_sysctl_name(NamespaceKind::Time),
+            "max_time_namespaces"
+        );
+        assert_eq!(namespace_clone_flag(NamespaceKind::User), 0x1000_0000);
+        assert_eq!(namespace_clone_flag(NamespaceKind::Time), 0x80);
+        assert_eq!(NAMESPACE_KINDS.len(), 8);
+    }
+
+    #[test]
+    fn creation_matrix() {
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::Net, 5, 10, false),
+            UcountVerdict::Admit
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::Net, 10, 10, false),
+            UcountVerdict::RefuseAtLimit
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::User, 0, 0, false),
+            UcountVerdict::RefuseDisabled
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::User, 0, 0, true),
+            UcountVerdict::Admit
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::Time, 0, i32::MAX as u64, true),
+            UcountVerdict::RefuseTimeNsUnimplemented
+        );
+    }
+
+    #[test]
+    fn sysctl_defaults_and_writes() {
+        let container = max_namespaces_default(true);
+        assert!(container.writable);
+        assert_eq!(container.value, i32::MAX as u64);
+        let plain = max_namespaces_default(false);
+        assert!(!plain.writable);
+        assert_eq!(
+            max_namespaces_write_verdict(container, 100, true),
+            Some(100)
+        );
+        assert_eq!(max_namespaces_write_verdict(container, 100, false), None);
+        assert_eq!(max_namespaces_write_verdict(container, -1, true), None);
+        assert_eq!(max_namespaces_write_verdict(plain, 100, true), None);
+    }
+
+    #[test]
+    fn depth_limit() {
+        assert!(userns_depth_admissible(31));
+        assert!(!userns_depth_admissible(32));
+    }
+}
