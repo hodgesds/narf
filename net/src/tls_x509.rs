@@ -1083,6 +1083,29 @@ impl ProvisionedRoots {
         }
         Ok(store)
     }
+
+    /// Build a [`RootStore`] of only the roots valid at
+    /// `now_unix` (#1802). A provisioned bundle is long-lived —
+    /// baked or store-directory roots outlive individual CA
+    /// windows — and pinning an expired root buys nothing: chain
+    /// verification rejects it, but its presence masks a bundle
+    /// that has silently rotted to zero usable anchors. Filtering
+    /// at store construction makes that visible: zero valid roots
+    /// fails closed with [`X509Error::Expired`] instead of
+    /// handing back a store that can never verify.
+    pub fn store_at(&self, now_unix: u64) -> Result<RootStore<'_>, X509Error> {
+        let mut store = RootStore::new();
+        for der in &self.ders {
+            let cert = parse_certificate(der)?;
+            if check_validity(&cert, now_unix).is_ok() {
+                store.add_root_der(der)?;
+            }
+        }
+        if store.root_count() == 0 {
+            return Err(X509Error::Expired);
+        }
+        Ok(store)
+    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1203,6 +1226,17 @@ mod pem_tests {
         match roots.store() {
             Ok(store) if store.root_count() == 1 => {}
             _ => return TestResult::Fail("provisioned store must pin the root"),
+        }
+        // Validity-filtered store (#1802): the test CA window is
+        // 2026-11-08..2041-11-08; inside it the root pins, before
+        // it the store fails closed instead of pinning a root
+        // that can never verify.
+        match roots.store_at(1_800_000_000) {
+            Ok(store) if store.root_count() == 1 => {}
+            _ => return TestResult::Fail("valid-at-now root must pin"),
+        }
+        if roots.store_at(0).is_ok() {
+            return TestResult::Fail("no valid roots must fail closed");
         }
         // Fail closed: malformed bundle, and a decodable block
         // that is not a certificate, provision nothing.
