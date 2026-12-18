@@ -597,3 +597,119 @@ mod tests {
     }
     kernel_test_in!("frame", smoke_reclaim_no_wait_never_parks_or_retries);
 }
+
+/// Reclaim fault-waiter core: no waiters is a no-op, a ticket at or behind
+/// the served ticket wakes immediately, a zero timeout parks until the next
+/// reclaim cycle, and a bounded timeout parks with a deadline so a stuck
+/// node cannot hang a fault forever.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReclaimFaultWaiterInput {
+    /// waiters.
+    pub waiters: u32,
+    /// ticket.
+    pub ticket: u64,
+    /// served ticket.
+    pub served_ticket: u64,
+    /// timeout ms.
+    pub timeout_ms: u64,
+}
+
+/// Outcome of the fault waiter wake decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimFaultWaiterDecision {
+    /// Wake.
+    Wake,
+    /// Park.
+    Park,
+    /// ParkWithTimeout.
+    ParkWithTimeout,
+    /// NoWaiters.
+    NoWaiters,
+}
+
+/// Decide the reclaim waiter outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_reclaim_fault_waiter(input: ReclaimFaultWaiterInput) -> ReclaimFaultWaiterDecision {
+    if input.waiters == 0 {
+        return ReclaimFaultWaiterDecision::NoWaiters;
+    }
+    if input.ticket <= input.served_ticket {
+        return ReclaimFaultWaiterDecision::Wake;
+    }
+    if input.timeout_ms == 0 {
+        return ReclaimFaultWaiterDecision::Park;
+    }
+    ReclaimFaultWaiterDecision::ParkWithTimeout
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn reclaim_fault_waiter_decision_code(decision: ReclaimFaultWaiterDecision) -> u32 {
+    match decision {
+        ReclaimFaultWaiterDecision::Wake => 0,
+        ReclaimFaultWaiterDecision::Park => 1,
+        ReclaimFaultWaiterDecision::ParkWithTimeout => 2,
+        ReclaimFaultWaiterDecision::NoWaiters => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn reclaim_fault_waiter_is_refusal(decision: ReclaimFaultWaiterDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(feature = "kernel-test")]
+mod reclaim_fault_waiter_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_reclaim_fault_waiter_wave3700() -> TestResult {
+        if decide_reclaim_fault_waiter(ReclaimFaultWaiterInput {
+            waiters: 0,
+            ticket: 1,
+            served_ticket: 0,
+            timeout_ms: 100,
+        }) != ReclaimFaultWaiterDecision::NoWaiters
+        {
+            return TestResult::Fail("reclaim-waiter decision wrong");
+        }
+        if decide_reclaim_fault_waiter(ReclaimFaultWaiterInput {
+            waiters: 2,
+            ticket: 3,
+            served_ticket: 3,
+            timeout_ms: 100,
+        }) != ReclaimFaultWaiterDecision::Wake
+        {
+            return TestResult::Fail("reclaim-waiter decision wrong");
+        }
+        if decide_reclaim_fault_waiter(ReclaimFaultWaiterInput {
+            waiters: 2,
+            ticket: 4,
+            served_ticket: 3,
+            timeout_ms: 0,
+        }) != ReclaimFaultWaiterDecision::Park
+        {
+            return TestResult::Fail("reclaim-waiter decision wrong");
+        }
+        if decide_reclaim_fault_waiter(ReclaimFaultWaiterInput {
+            waiters: 2,
+            ticket: 4,
+            served_ticket: 3,
+            timeout_ms: 100,
+        }) != ReclaimFaultWaiterDecision::ParkWithTimeout
+        {
+            return TestResult::Fail("reclaim-waiter decision wrong");
+        }
+        if reclaim_fault_waiter_decision_code(ReclaimFaultWaiterDecision::Wake) != 0 {
+            return TestResult::Fail("reclaim-waiter decision code wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/src", smoke_reclaim_fault_waiter_wave3700);
+}
