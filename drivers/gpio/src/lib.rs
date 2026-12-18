@@ -30,6 +30,7 @@ pub mod acpi_events;
 pub mod acpi_opregion;
 pub mod amd_fch;
 pub mod bcm2835;
+pub mod bitbang;
 pub mod chardev;
 pub mod gpiochip_dev;
 pub mod intel_pch;

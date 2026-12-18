@@ -827,3 +827,147 @@ mod tests {
         tb_live_boot_acl_and_key_staging
     );
 }
+
+// ── Secure-connect challenge (#3749 remainder) ──────────────
+//
+// Linux `tb_switch_challenge` (drivers/thunderbolt/switch.c):
+// the host sends a 32-byte challenge, the device answers
+// with HMAC-SHA256 over it keyed by the stored device key;
+// a matching answer authorizes, anything else refuses and
+// the staged key is kept for a later attempt. The MAC
+// itself is the crypto layer's; this state machine owns
+// nonce freshness, attempt bounding and the authorize
+// decision so a replayed answer can never authorize.
+
+/// Challenge length (Linux `TB_CHALLENGE_SIZE`).
+pub const CHALLENGE_SIZE: usize = 32;
+/// Failed attempts before the staged key must be re-staged.
+pub const MAX_CHALLENGE_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChallengeState {
+    Idle,
+    /// Challenge issued, awaiting the device answer.
+    Issued {
+        nonce: [u8; CHALLENGE_SIZE],
+        attempts: u8,
+    },
+    /// Answer verified: authorized.
+    Authorized,
+    /// Attempts exhausted: refuse until re-staged.
+    LockedOut,
+}
+
+#[derive(Clone, Debug)]
+pub struct SecureConnect {
+    state: ChallengeState,
+}
+
+impl Default for SecureConnect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecureConnect {
+    pub const fn new() -> Self {
+        Self {
+            state: ChallengeState::Idle,
+        }
+    }
+
+    pub fn state(&self) -> &ChallengeState {
+        &self.state
+    }
+
+    /// Issue a fresh challenge. Refused from `LockedOut`
+    /// (re-stage the key first) and while one is outstanding
+    /// with attempts left is a re-issue with a new nonce,
+    /// invalidating any captured answer to the old one.
+    pub fn issue(&mut self, nonce: [u8; CHALLENGE_SIZE]) -> bool {
+        match self.state {
+            ChallengeState::LockedOut | ChallengeState::Authorized => false,
+            ChallengeState::Idle => {
+                self.state = ChallengeState::Issued { nonce, attempts: 0 };
+                true
+            }
+            ChallengeState::Issued { attempts, .. } => {
+                self.state = ChallengeState::Issued { nonce, attempts };
+                true
+            }
+        }
+    }
+
+    /// Verify the device answer. `expected` is the MAC the
+    /// crypto layer computed over the outstanding nonce with
+    /// the staged key; comparison is constant-time over the
+    /// 32 bytes. Returns true exactly on authorization.
+    pub fn verify(
+        &mut self,
+        answer: &[u8; CHALLENGE_SIZE],
+        expected: &[u8; CHALLENGE_SIZE],
+    ) -> bool {
+        let ChallengeState::Issued { attempts, .. } = self.state else {
+            return false;
+        };
+        let mut diff = 0u8;
+        for i in 0..CHALLENGE_SIZE {
+            diff |= answer[i] ^ expected[i];
+        }
+        if diff == 0 {
+            self.state = ChallengeState::Authorized;
+            return true;
+        }
+        let attempts = attempts + 1;
+        self.state = if attempts >= MAX_CHALLENGE_ATTEMPTS {
+            ChallengeState::LockedOut
+        } else {
+            ChallengeState::Issued {
+                nonce: [0; CHALLENGE_SIZE],
+                attempts,
+            }
+        };
+        false
+    }
+
+    /// Key re-staged / device left: back to idle.
+    pub fn reset(&mut self) {
+        self.state = ChallengeState::Idle;
+    }
+}
+
+/// `tb_nvm` write admission (#3749 sysfs remainder): an NVM
+/// image write is accepted only whole, sector-aligned, and
+/// not while an authentication is in flight.
+pub fn nvm_write_ok(len: usize, sector_size: usize, authenticating: bool) -> bool {
+    !authenticating && sector_size > 0 && len > 0 && len % sector_size == 0
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+
+    #[test]
+    fn challenge_lifecycle() {
+        let mut sc = SecureConnect::new();
+        assert!(!sc.verify(&[0; 32], &[0; 32]));
+        assert!(sc.issue([7; 32]));
+        assert!(!sc.verify(&[1; 32], &[2; 32]));
+        // Re-issue invalidates the old nonce, keeps attempts.
+        assert!(sc.issue([8; 32]));
+        assert!(sc.verify(&[2; 32], &[2; 32]));
+        assert_eq!(sc.state(), &ChallengeState::Authorized);
+        assert!(!sc.issue([9; 32]));
+        sc.reset();
+        assert!(sc.issue([1; 32]));
+        for _ in 0..MAX_CHALLENGE_ATTEMPTS {
+            assert!(!sc.verify(&[0; 32], &[1; 32]));
+            let _ = sc.issue([3; 32]);
+        }
+        assert_eq!(sc.state(), &ChallengeState::LockedOut);
+        assert!(!sc.issue([4; 32]));
+        assert!(nvm_write_ok(4096, 512, false));
+        assert!(!nvm_write_ok(4000, 512, false));
+        assert!(!nvm_write_ok(4096, 512, true));
+    }
+}

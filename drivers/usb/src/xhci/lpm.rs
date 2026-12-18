@@ -210,3 +210,98 @@ mod tests {
         );
     }
 }
+
+// ── LPM enablement in enumeration (#3747 remainder) ─────────
+//
+// Linux `usb_enable_lpm` (drivers/usb/core/hub.c): compute
+// SEL from the BOS SuperSpeed exit latencies, send
+// SET_FEATURE(U1_ENABLE/U2_ENABLE) with the SEL in wIndex,
+// then program PORTPMSC timeouts. USB2 L1 uses
+// SET_FEATURE(L1_ENABLE) with BESL in wIndex bits 8..11.
+
+/// `USB_DEVICE_U1_ENABLE` feature selector.
+pub const FEATURE_U1_ENABLE: u16 = 48;
+/// `USB_DEVICE_U2_ENABLE` feature selector.
+pub const FEATURE_U2_ENABLE: u16 = 49;
+/// `USB_DEVICE_L1_ENABLE` (USB2 LPM) feature selector.
+pub const FEATURE_L1_ENABLE: u16 = 48;
+
+/// System Exit Latency (µs): device U1/U2 exit latency plus
+/// hub decode latency, as Linux `usb_calc_sel` sums them.
+/// Saturates at the 16-bit wIndex field.
+pub fn calc_sel_us(device_exit_us: u32, hub_decode_us: u32) -> u16 {
+    device_exit_us
+        .saturating_add(hub_decode_us)
+        .min(u32::from(u16::MAX)) as u16
+}
+
+/// One SET_FEATURE request of the LPM enable sequence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LpmFeatureRequest {
+    pub feature: u16,
+    /// wIndex: SEL for U1/U2, BESL<<8 for L1.
+    pub w_index: u16,
+}
+
+/// Plan the enable sequence for a SuperSpeed device.
+/// `None` when neither state is admissible (no exit
+/// latency advertised, or the quirk gate refused): LPM
+/// stays off rather than half-enabled.
+pub fn plan_u1_u2_enable(
+    timeouts: LpmTimeouts,
+    u1_sel_us: u16,
+    u2_sel_us: u16,
+) -> Option<[Option<LpmFeatureRequest>; 2]> {
+    let u1 = (timeouts.u1 != 0).then_some(LpmFeatureRequest {
+        feature: FEATURE_U1_ENABLE,
+        w_index: u1_sel_us,
+    });
+    let u2 = (timeouts.u2 != 0).then_some(LpmFeatureRequest {
+        feature: FEATURE_U2_ENABLE,
+        w_index: u2_sel_us,
+    });
+    if u1.is_none() && u2.is_none() {
+        return None;
+    }
+    Some([u1, u2])
+}
+
+/// USB2 L1 BESL encode: Best Effort Service Latency value
+/// 0..=15 in wIndex bits 8..11, HIRD in bits 0..3 (Linux
+/// `usb_enable_l1`); values clamp to the field width.
+pub fn l1_w_index(besl: u8, hird: u8) -> u16 {
+    (u16::from(besl.min(15)) << 8) | u16::from(hird.min(15))
+}
+
+/// LPM default policy admission: Linux enables U1/U2 by
+/// default for capable devices on quirk-listed controllers;
+/// a device quirk (`USB_QUIRK_NO_LPM`) or a hub in the path
+/// without LPM support disables it.
+pub fn lpm_default_enabled(
+    controller_listed: bool,
+    device_no_lpm_quirk: bool,
+    hub_supports_lpm: bool,
+) -> bool {
+    controller_listed && !device_no_lpm_quirk && hub_supports_lpm
+}
+
+#[cfg(test)]
+mod enable_tests {
+    use super::*;
+
+    #[test]
+    fn sel_and_plan() {
+        assert_eq!(calc_sel_us(10, 5), 15);
+        assert_eq!(calc_sel_us(u32::MAX, 5), u16::MAX);
+        let plan = plan_u1_u2_enable(LpmTimeouts { u1: 5, u2: 6 }, 10, 100).unwrap();
+        assert_eq!(plan[0].unwrap().feature, FEATURE_U1_ENABLE);
+        assert_eq!(plan[1].unwrap().w_index, 100);
+        assert!(plan_u1_u2_enable(LpmTimeouts::DISABLED, 0, 0).is_none());
+        let plan = plan_u1_u2_enable(LpmTimeouts { u1: 0, u2: 6 }, 0, 100).unwrap();
+        assert!(plan[0].is_none() && plan[1].is_some());
+        assert_eq!(l1_w_index(4, 2), (4 << 8) | 2);
+        assert_eq!(l1_w_index(99, 99), (15 << 8) | 15);
+        assert!(lpm_default_enabled(true, false, true));
+        assert!(!lpm_default_enabled(true, true, true));
+    }
+}

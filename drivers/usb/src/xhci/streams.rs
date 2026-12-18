@@ -115,3 +115,81 @@ mod tests {
         assert_eq!(doorbell_word(0x1FF, 0x1_0007), (7 << 16) | 0xFF);
     }
 }
+
+// ── Stream array allocation plan (#3747 remainder) ──────────
+//
+// Reconciles the slice-1 negotiation with the array sizing
+// note above: usable stream IDs are 1..entries, so a
+// request for `tags` usable streams needs the smallest
+// MaxPStreams whose array holds tags+1 entries (Linux
+// `usb_alloc_streams` rounding), capped by the endpoint's
+// MaxPSASize.
+
+/// Allocation plan for one bulk endpoint's stream array.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StreamAllocPlan {
+    /// Endpoint-context MaxPStreams field value.
+    pub max_pstreams: u8,
+    /// Primary Stream Context Array entries to allocate.
+    pub entries: u32,
+    /// Bytes to allocate for the array (16 B/entry).
+    pub bytes: u32,
+    /// Usable stream IDs: 1..=usable.
+    pub usable: u32,
+}
+
+/// Plan an allocation for `tags` usable streams, capped by
+/// `max_psa` (the HCSPARAMS MaxPSASize field, 0..=15).
+/// `None` for zero tags or a controller with no stream
+/// support (`max_psa == 0` means MaxPStreams must be 0).
+pub fn plan_stream_alloc(tags: u32, max_psa: u8) -> Option<StreamAllocPlan> {
+    if tags == 0 || max_psa == 0 {
+        return None;
+    }
+    // Smallest entries = 2^(m+1) with entries > tags.
+    let mut m: u8 = 0;
+    while m < max_psa && (1u32 << (m + 1)) <= tags {
+        m += 1;
+    }
+    let entries = 1u32 << (m + 1);
+    if entries <= tags {
+        // Request exceeds the controller cap: refuse rather
+        // than hand out IDs the array cannot hold.
+        return None;
+    }
+    Some(StreamAllocPlan {
+        max_pstreams: m,
+        entries,
+        bytes: entries * STREAM_CTX_BYTES as u32,
+        usable: entries - 1,
+    })
+}
+
+/// Tag -> stream ID assignment: tags are 1-based and map
+/// directly while within the usable range.
+pub fn tag_stream_id(plan: &StreamAllocPlan, tag: u32) -> Option<u32> {
+    (tag >= 1 && tag <= plan.usable).then_some(tag)
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    use super::*;
+
+    #[test]
+    fn alloc_plan_reconciles_off_by_one() {
+        // 31 tags fit MaxPStreams=4 (32 entries, IDs 1..=31).
+        let p = plan_stream_alloc(31, 15).unwrap();
+        assert_eq!((p.max_pstreams, p.entries, p.usable), (4, 32, 31));
+        assert_eq!(p.bytes, 32 * 16);
+        // 32 tags need the next size up.
+        let p = plan_stream_alloc(32, 15).unwrap();
+        assert_eq!((p.max_pstreams, p.entries), (5, 64));
+        assert_eq!(tag_stream_id(&p, 32), Some(32));
+        assert_eq!(tag_stream_id(&p, 64), None);
+        assert_eq!(tag_stream_id(&p, 0), None);
+        // Cap refusal and degenerate requests.
+        assert!(plan_stream_alloc(64, 4).is_none());
+        assert!(plan_stream_alloc(0, 15).is_none());
+        assert!(plan_stream_alloc(4, 0).is_none());
+    }
+}

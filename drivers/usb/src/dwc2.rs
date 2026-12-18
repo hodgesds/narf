@@ -2242,3 +2242,145 @@ mod dwc2_periodic_tests {
         assert_eq!(plan.peak_load, 300);
     }
 }
+
+// ── Core soft reset + IRQ bind decode (#4176 remainder) ──────
+//
+// Linux `dwc2_core_reset` (drivers/usb/dwc2/core.c): wait
+// for AHB master idle, set GRSTCTL.CSftRst, poll until the
+// core clears it. GINTSTS host bits (Linux `hw.h`):
+// HCIntr (25) is the channel cascade the ARMCTRL bind
+// services, HPRTIntr (24) root-port, SOF (3).
+
+/// `GRSTCTL_AHBIDLE` (bit 31).
+pub const GRSTCTL_AHBIDLE: u32 = 1 << 31;
+/// `GRSTCTL_CSFTRST` (bit 0).
+pub const GRSTCTL_CSFTRST: u32 = 1 << 0;
+/// `GINTSTS_HCINTR` (bit 25): a host channel interrupted;
+/// HAINT names which.
+pub const GINTSTS_HCINTR: u32 = 1 << 25;
+/// `GINTSTS_HPRTINTR` (bit 24).
+pub const GINTSTS_HPRTINTR: u32 = 1 << 24;
+/// `GINTSTS_SOF` (bit 3).
+pub const GINTSTS_SOF: u32 = 1 << 3;
+/// `GINTSTS_DISCONNINT` (bit 29).
+pub const GINTSTS_DISCONNINT: u32 = 1 << 29;
+
+/// Decoded host interrupt status for the cascade handler.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostIrq {
+    /// Channels with pending HCINT (from HAINT).
+    pub channels: u16,
+    pub port: bool,
+    pub sof: bool,
+    pub disconnect: bool,
+}
+
+pub fn decode_host_irq(gintsts: u32, haint: u32) -> HostIrq {
+    HostIrq {
+        channels: if gintsts & GINTSTS_HCINTR != 0 {
+            haint as u16
+        } else {
+            0
+        },
+        port: gintsts & GINTSTS_HPRTINTR != 0,
+        sof: gintsts & GINTSTS_SOF != 0,
+        disconnect: gintsts & GINTSTS_DISCONNINT != 0,
+    }
+}
+
+/// GINTMSK value arming the host cascade: channel, port and
+/// disconnect interrupts; SOF stays masked (polling cadence
+/// owns frame timing, as in Linux with `sof` unmasked only
+/// for periodic scheduling debug).
+pub const fn host_irq_mask() -> u32 {
+    GINTSTS_HCINTR | GINTSTS_HPRTINTR | GINTSTS_DISCONNINT
+}
+
+/// Core soft reset with bounded polls (Linux
+/// `dwc2_core_reset`): `Err` on timeout at either stage,
+/// never a silent proceed on a wedged core.
+pub fn core_soft_reset<T: Dwc2Io>(io: &T, max_polls: u32) -> Result<(), Dwc2Error> {
+    let mut polls = 0;
+    while io.read32(regs::GRSTCTL) & GRSTCTL_AHBIDLE == 0 {
+        polls += 1;
+        if polls > max_polls {
+            return Err(Dwc2Error::TransferTimeout);
+        }
+    }
+    io.write32(regs::GRSTCTL, GRSTCTL_CSFTRST);
+    polls = 0;
+    while io.read32(regs::GRSTCTL) & GRSTCTL_CSFTRST != 0 {
+        polls += 1;
+        if polls > max_polls {
+            return Err(Dwc2Error::TransferTimeout);
+        }
+    }
+    Ok(())
+}
+
+/// HCFG FS/LS PHY clock select (Linux `HCFG_FSLSSUPP` /
+/// `HCFG_FSLSPCLKSEL`): 30/48 MHz for FS PHYs. No rate is
+/// invented: the caller supplies the PHY clock it knows.
+pub fn hcfg_fsls_clock_select(clock_mhz: u32) -> Option<u32> {
+    // FSLSPCLKSEL field values (dwc2 hw.h): 0=30/60MHz,
+    // 1=48MHz, 2=6MHz.
+    match clock_mhz {
+        30 | 60 => Some(0),
+        48 => Some(1),
+        6 => Some(2),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod soft_reset_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    struct Model {
+        grstctl: AtomicU32,
+        gintmsk: AtomicU32,
+    }
+    impl Dwc2Io for Model {
+        fn read32(&self, off: usize) -> u32 {
+            match off {
+                regs::GRSTCTL => {
+                    let v = self.grstctl.load(Ordering::SeqCst);
+                    // Core clears CSftRst after one read.
+                    if v & GRSTCTL_CSFTRST != 0 {
+                        self.grstctl.store(GRSTCTL_AHBIDLE, Ordering::SeqCst);
+                    }
+                    v
+                }
+                _ => 0,
+            }
+        }
+        fn write32(&self, off: usize, val: u32) {
+            match off {
+                regs::GRSTCTL => self.grstctl.store(val, Ordering::SeqCst),
+                regs::GINTMSK => self.gintmsk.store(val, Ordering::SeqCst),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn reset_and_irq_decode() {
+        let m = Model {
+            grstctl: AtomicU32::new(GRSTCTL_AHBIDLE),
+            gintmsk: AtomicU32::new(0),
+        };
+        assert!(core_soft_reset(&m, 10).is_ok());
+        let wedged = Model {
+            grstctl: AtomicU32::new(0),
+            gintmsk: AtomicU32::new(0),
+        };
+        assert!(core_soft_reset(&wedged, 3).is_err());
+        let irq = decode_host_irq(GINTSTS_HCINTR | GINTSTS_HPRTINTR, 0b101);
+        assert_eq!(irq.channels, 0b101);
+        assert!(irq.port && !irq.sof);
+        assert_eq!(host_irq_mask() & GINTSTS_SOF, 0);
+        assert_eq!(hcfg_fsls_clock_select(48), Some(1));
+        assert_eq!(hcfg_fsls_clock_select(25), None);
+    }
+}

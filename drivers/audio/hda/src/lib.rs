@@ -35,6 +35,7 @@ use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pc
 pub mod codec;
 pub mod dyn_pcm;
 pub mod ids;
+pub mod pin_retask;
 pub mod sof;
 pub mod sof_dsp_param;
 

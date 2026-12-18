@@ -1752,3 +1752,100 @@ pub fn mailbox_pump_step_ipsec(
     }
     outcome
 }
+
+// ── Spoof-check + 32-VF mode admission (#3751 remainder) ────
+//
+// Linux ixgbe: `ixgbe_set_vf_spoofchk` programs the
+// per-VF spoof-check bit in MPSAR; a VF frame whose source
+// MAC differs from its assigned MAC is dropped when spoof
+// checking is on. 32-VF mode (82599/X540 with
+// `IXGBE_FLAG_32_VF_MODE`) halves queues per VF and is
+// refused when the requested VF count fits the 64-VF mode
+// queue budget better / exceeds the pool count.
+
+/// Spoof-check decision for one VF TX frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SpoofDecision {
+    Forward,
+    /// Source MAC mismatch with spoof checking on: drop.
+    DropSpoofed,
+    /// VF has no assigned MAC yet: drop until SET_MACADDR.
+    DropUnassigned,
+}
+
+pub fn spoof_check(
+    spoofchk_on: bool,
+    assigned_mac: Option<[u8; 6]>,
+    frame_src: [u8; 6],
+) -> SpoofDecision {
+    match assigned_mac {
+        None => SpoofDecision::DropUnassigned,
+        Some(mac) if spoofchk_on && mac != frame_src => SpoofDecision::DropSpoofed,
+        Some(_) => SpoofDecision::Forward,
+    }
+}
+
+/// VF mode selection: queues per VF for a requested VF
+/// count given the device's total queue pools. Linux
+/// 82599: 64 VFs x 1 queue or 32 VFs x 2 queues.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfModePlan {
+    pub num_vfs: u32,
+    pub queues_per_vf: u32,
+    /// True for the 32-VF (2-queue) mode.
+    pub mode_32: bool,
+}
+
+pub fn plan_vf_mode(requested_vfs: u32, total_pools: u32) -> Option<VfModePlan> {
+    if requested_vfs == 0 || total_pools == 0 || requested_vfs > total_pools {
+        return None;
+    }
+    if requested_vfs <= 32 && total_pools >= requested_vfs * 2 {
+        Some(VfModePlan {
+            num_vfs: requested_vfs,
+            queues_per_vf: 2,
+            mode_32: true,
+        })
+    } else {
+        Some(VfModePlan {
+            num_vfs: requested_vfs,
+            queues_per_vf: 1,
+            mode_32: false,
+        })
+    }
+}
+
+/// DCB+VT admission: DCB (PFC/ETS) and VT-d VMDq pools are
+/// mutually exclusive on 82599 (Linux refuses enabling
+/// both); X550 allows DCB with SR-IOV.
+pub fn dcb_vt_ok(is_x550_or_later: bool, dcb_on: bool, vt_on: bool) -> bool {
+    !(dcb_on && vt_on) || is_x550_or_later
+}
+
+#[cfg(test)]
+mod spoof_vf_tests {
+    use super::*;
+
+    #[test]
+    fn spoof_and_vf_mode() {
+        let mac = [0x52, 0x54, 0, 0, 0, 1];
+        assert_eq!(spoof_check(true, Some(mac), mac), SpoofDecision::Forward);
+        assert_eq!(
+            spoof_check(true, Some(mac), [0x52, 0x54, 0, 0, 0, 2]),
+            SpoofDecision::DropSpoofed
+        );
+        assert_eq!(
+            spoof_check(false, Some(mac), [1; 6]),
+            SpoofDecision::Forward
+        );
+        assert_eq!(spoof_check(true, None, mac), SpoofDecision::DropUnassigned);
+        let p = plan_vf_mode(32, 64).unwrap();
+        assert!(p.mode_32 && p.queues_per_vf == 2);
+        let p = plan_vf_mode(64, 64).unwrap();
+        assert!(!p.mode_32 && p.queues_per_vf == 1);
+        assert!(plan_vf_mode(65, 64).is_none());
+        assert!(plan_vf_mode(0, 64).is_none());
+        assert!(!dcb_vt_ok(false, true, true));
+        assert!(dcb_vt_ok(true, true, true));
+    }
+}
