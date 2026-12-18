@@ -49,7 +49,7 @@ EFI descriptor extension bytes are retained with their advertised stride.
 `bzimage::read_setup_header` / `write_setup_header` are the single
 setup-header reader/writer (protocol 2.12, header at file/zero-page offset
 `0x1f1`): `HdrS`/`0xAA55` magic, `XLF_KERNEL_64` required, and the writer
-stamps only honest fixed fields (`relocatable_kernel = 0`,
+stamps only honest fixed fields (`relocatable_kernel = 1` pref-bounded,
 `pref_address = code32_start`, `xloadflags = XLF_KERNEL_64`,
 `loadflags = LOADED_HIGH`, loader-filled initrd/cmdline fields zero).
 `bzimage::emit_bzimage(elf, out)` flattens a validated ELF behind a
@@ -58,9 +58,16 @@ the `.bss` tail zero-filled, `syssize` covering the whole payload,
 `init_size` the page-rounded load span — and round-trips the result
 through `bzimage::verify_bzimage`, which re-reads the header with the
 kernel's reader and checks the honesty fields, exact file sizing, zero
-setup area outside the header, and a non-padding entry shim at payload
-offset `0x200`. An ELF off the 2 MiB placement grid, or with its entry at
-or below the shim slot, is refused rather than misdescribed.
+setup area outside the header, and non-padding entries at the payload
+base (32-bit) and payload offset `0x200` (64-bit). An ELF off the 2 MiB
+placement grid, or with its entry at or below the shim slot, is refused
+rather than misdescribed. `bzimage::locate_hole` / `plan_bzimage_load`
+are the pure segment-placement core for a kexec source kernel
+(source-agnostic over `System RAM` ranges; kernel bottom-up from
+`pref_address` below 4 GiB, setup/purgatory below 640 KiB, initrd
+top-down under `initrd_addr_max`), fixture-tested against the guest
+memmap from #4158; wiring them to a `kexec_load` handler is the
+NARF-as-source slice, not claimed here.
 
 ## 4. Invariants
 

@@ -6,9 +6,9 @@
 # QEMU guest-kexec harness for #4008 slice 6 (validation):
 #
 #   QEMU -> Linux guest (kernel + generated initramfs)
-#        -> guest /init runs: kexec -l /narf-bzimage [--initrd=...]
+#        -> guest /init runs: kexec -c -l /narf-bzimage [--initrd=...]
 #                             --append=<append>; sync; kexec -e
-#        -> purgatory enters the NARF bzImage 64-bit entry shim
+#        -> purgatory enters the NARF bzImage 32-bit entry
 #        -> serial log must show the NARF banner AFTER the guest's
 #           exec marker (ordering is the point: a banner printed by
 #           anything before kexec -e proves nothing).
@@ -45,8 +45,8 @@ set -euo pipefail
 # grep for them, and classify_log() keys its verdicts off them.
 MARKER_READY='NARF-KEXEC-GUEST-READY'
 MARKER_LOAD_OK='NARF-KEXEC-LOAD-OK'
-# Which loader placed the image: the userspace bzImage64
-# loader (kexec_load) or the kernel's (kexec_file_load, -s).
+# Which loader placed the image: the userspace 32-bit-entry
+# loader (kexec_load, -c) or the kernel's (kexec_file_load, -s).
 # Both carry the LOAD-OK prefix classify_log keys on.
 MARKER_LOAD_OK_USERSPACE='NARF-KEXEC-LOAD-OK-USERSPACE'
 MARKER_LOAD_OK_FILE='NARF-KEXEC-LOAD-OK-FILE'
@@ -196,9 +196,15 @@ echo $MARKER_READY
 # back to /proc/iomem), so dump both (and meminfo) before
 # loading; a "Could not find a free area" failure is
 # undiagnosable without the guest's reserved-memory map.
-# (#4230's run: 2 GiB RAM, guest kernel at 0x27400000,
-# NARF pref 0x10000000 + init_size 0x133e9000 fits clear,
-# yet the userspace loader failed locate_hole on 0x9000.)
+# (Run 50174382840: 2 GiB RAM, System RAM 0x1000-0x9fbff and
+# 0x100000-0x7ffdffff, NARF pref 0x10000000 + init_size
+# 0x134f6000 fits clear, yet both load attempts failed
+# locate_hole on 0x9000. Diagnosed #4158: kexec-tools >= 2.0.27
+# implies --kexec-syscall-auto; the file-load probe rejects this
+# image (no XLF_CAN_BE_LOADED_ABOVE_4G) and the fallback reaches
+# the userspace loader with memory_ranges empty, so every
+# locate_hole fails regardless of the map. The dumps stay so a
+# recurrence is diagnosable from the serial log alone.)
 echo '--- /proc/iomem ---'
 cat /proc/iomem
 echo '--- /sys/firmware/memmap ---'
@@ -215,21 +221,27 @@ load_image() {
         /bin/kexec "\$@" -d -l /narf-bzimage --append="\$append"
     fi
 }
-# Userspace loader first (the documented demo path). If it
-# cannot place the image, retry through kexec_file_load:
-# the kernel bzImage64 loader does its own placement, so
-# the pair of outcomes separates a kexec-tools range-
-# parsing failure from a header/placement failure, and
-# either success still exercises the same entry shim.
-# The marker names which path loaded; LOAD-FAIL only when
-# both fail. (Unsigned image: file_load under lockdown/
-# Secure Boot would refuse by signature, a distinct
-# failure the -d output names; the QEMU guest has neither.)
-if load_image; then
+# Force the kexec_load syscall path (-c) first: it populates
+# the memory ranges and uses the 32-bit-entry userspace
+# loader this image supports (relocatable, pref-bounded;
+# kexec-tools >= 2.0.30 honors pref_address). Default auto
+# mode and -s both go through kexec_file_load first, whose
+# bzImage64 probe rejects the image for lacking
+# XLF_CAN_BE_LOADED_ABOVE_4G, and auto's fallback then dies
+# in locate_hole on empty ranges (#4158) -- that pair is
+# kept only as a diagnostic second attempt, with the guest
+# kernel log dumped so the probe rejection is visible
+# instead of masked by the fallback. The marker names which
+# path loaded; LOAD-FAIL only when both fail.
+if load_image -c; then
     echo $MARKER_LOAD_OK_USERSPACE
 elif load_image -s; then
     echo $MARKER_LOAD_OK_FILE
 else
+    echo '--- kexec_loaded ---'
+    cat /sys/kernel/kexec_loaded 2>/dev/null || echo '(unreadable)'
+    echo '--- dmesg (tail) ---'
+    dmesg 2>/dev/null | tail -30 || echo '(dmesg unavailable)'
     echo $MARKER_LOAD_FAIL
     poweroff -f
 fi
@@ -392,6 +404,7 @@ self_test() {
             fi
         done
         if grep -q "$MARKER_EXEC" "$tmp/stage/init" &&
+            grep -q 'load_image -c' "$tmp/stage/init" &&
             grep -q 'load_image -s' "$tmp/stage/init" &&
             grep -q '/sys/firmware/memmap' "$tmp/stage/init"; then
             echo "self-test ok: guest /init carries load+exec markers"

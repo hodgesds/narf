@@ -24,26 +24,53 @@
 //!                           zero-filled (see below)
 //! ```
 //!
-//! A kexec loader (`kexec -l`, `kexec_file_load`) copies the payload
-//! to `code32_start` and purgatory enters `code32_start + 0x200` in
-//! long mode with `%rsi` = `boot_params`. The linker script pins the
-//! `bzimage_entry64` shim at image offset `0x200`
-//! (`ASSERT(__bzimage_entry - __kernel_start == 0x200)`), and the host
-//! command additionally verifies the symbol in the ELF it flattens.
+//! A kexec loader copies the payload to a placement it chooses from
+//! the header and purgatory enters it at one of two protocol
+//! entries: `code32_start` in 32-bit protected mode with `%esi` =
+//! `boot_params` (`bzimage_entry32`, image offset 0), or
+//! `code32_start + 0x200` in long mode with `%rsi` = `boot_params`
+//! (`bzimage_entry64`, image offset `0x200`). The linker script pins
+//! both offsets with `ASSERT`s, and the host command additionally
+//! verifies the symbols in the ELF it flattens. Both entries exist
+//! because loader choice is not ours: the bzImage64 loaders
+//! (kexec-tools' and the kernel's `kexec_file_load` alike) require
+//! `XLF_CAN_BE_LOADED_ABOVE_4G` and probe-reject an image without
+//! it, falling back to the 32-bit-entry userspace loader — which,
+//! before `bzimage_entry32` existed, would have jumped into padding
+//! (#4158).
 //!
 //! Honesty contract, because loaders act on these fields:
 //!
-//! - `relocatable_kernel = 0`, `pref_address = code32_start` = the
-//!   ELF load base (256 MiB today). The 32-bit stub runs the image at
-//!   its link address or a 2 MiB multiple above it, never below, so
-//!   "load anywhere aligned" would be a lie a loader could act on
-//!   fatally. The runtime start is therefore `pref_address` by the
-//!   protocol's own algorithm, and that range must be free RAM on the
-//!   host or the load fails — visibly, at `kexec -l` time.
+//! - `relocatable_kernel = 1`, `pref_address = code32_start` = the
+//!   ELF load base (256 MiB today), `kernel_alignment` = 2 MiB. The
+//!   stub runs the image on the 2 MiB grid at or above its link
+//!   base and below 4 GiB, never below the base: `_start` stops
+//!   visibly on any other placement. The protocol's runtime-start
+//!   algorithm (load at `pref_address`, or the next aligned address
+//!   above it that is free) is exactly the supported window, and
+//!   loaders that honor `pref_address` (kexec-tools ≥ 2.0.30, the
+//!   kernel file loader) place inside it. The named caveat: the
+//!   protocol also permits a loader to place a relocatable image
+//!   *below* `pref_address` expecting self-relocation to the
+//!   runtime start; NARF does not self-relocate, so a loader that
+//!   ignores `pref_address` (kexec-tools < 2.0.30 placed a
+//!   relocatable kernel bottom-up from 1 MiB) gets a visible stop
+//!   in `_start`, not a boot. `relocatable_kernel = 0` was tried
+//!   first and is unloadable in practice: the userspace loader
+//!   then pins the payload at 1 MiB regardless of `pref_address`,
+//!   below the link base, so no loader could ever place the image
+//!   where it runs (#4158). Self-relocation to `pref_address` (or
+//!   negative-delta support) would retire the caveat; it is a
+//!   later slice, not a claim made here.
 //! - `xloadflags = XLF_KERNEL_64` only. No EFI handover, no
 //!   above-4 GiB load, no 5-level paging claim: none is implemented
-//!   on this path, so none is advertised. EFI runtime services are
-//!   absent on a kexec boot until the `SETUP_EFI` slice lands.
+//!   on this path, so none is advertised. In particular the
+//!   above-4 GiB bit stays clear even though setting it would make
+//!   the bzImage64/file-load probes pass: those loaders place
+//!   top-down with no 4 GiB cap, and the shim's 32-bit delta
+//!   arithmetic cannot run an image placed above 4 GiB, so the
+//!   claim would crash on big-RAM hosts instead of failing at load
+//!   time. EFI runtime services are absent on a kexec boot.
 //! - `loadflags = LOADED_HIGH` only. No `KASLR_FLAG` (loader-side
 //!   placement randomization is not accepted; the stub's own slide
 //!   still applies), no `CAN_USE_HEAP` (there is no real-mode setup
@@ -100,6 +127,10 @@ pub const PAYLOAD_OFFSET: usize = (SETUP_SECTS as usize + 1) * 512;
 /// Offset of the 64-bit entry (`bzimage_entry64`) within the payload,
 /// fixed by the boot protocol.
 pub const ENTRY64_OFFSET: usize = 0x200;
+
+/// Offset of the 32-bit entry (`bzimage_entry32`) within the payload:
+/// the payload base itself, fixed by the boot protocol.
+pub const ENTRY32_OFFSET: usize = 0;
 
 /// Alignment the image placement must satisfy: the 2 MiB grid the
 /// stub's delta arithmetic and kernel window require.
@@ -248,8 +279,9 @@ pub struct SetupParams {
     pub setup_sects: u8,
     /// Protected-mode payload size in 16-byte paragraphs (`syssize`).
     pub syssize_paragraphs: u32,
-    /// Where the payload is loaded: the kernel link load base. With
-    /// `relocatable_kernel = 0` this is also `pref_address`.
+    /// The kernel link load base: stamped as both `code32_start`
+    /// and `pref_address`, the floor of the placement window the
+    /// stub can run from (module docs).
     pub code32_start: u32,
     /// Alignment the image placement must satisfy. NARF's stub
     /// requires the 2 MiB grid, so this is 2 MiB in practice.
@@ -316,7 +348,10 @@ pub fn write_setup_header(image: &mut [u8], params: &SetupParams) -> Result<(), 
         off::HDR_KERNEL_ALIGNMENT,
         &params.kernel_alignment.to_le_bytes(),
     );
-    put(off::HDR_RELOCATABLE, &[0]);
+    // Relocatable with pref_address at the link base: the placement
+    // window loaders derive from these fields is the window the
+    // stub runs in (module docs, including the below-pref caveat).
+    put(off::HDR_RELOCATABLE, &[1]);
     put(off::HDR_MIN_ALIGNMENT, &[MIN_ALIGNMENT_LOG2]);
     put(off::HDR_XLOADFLAGS, &XLF_KERNEL_64.to_le_bytes());
     put(off::HDR_CMDLINE_SIZE, &params.cmdline_size.to_le_bytes());
@@ -463,10 +498,11 @@ pub fn emit_bzimage(elf: &ElfImage<'_>, out: &mut [u8]) -> Result<BzImageInfo, E
 /// reader, every honesty field matches what [`emit_bzimage`] stamps,
 /// sizes are exact (`file = setup area + syssize * 16`, no trailing
 /// bytes), the setup area outside the header is zero (no setup code
-/// is claimed or smuggled), and the 64-bit entry shim slot at
-/// payload + 0x200 holds code, not padding. This is deliberately a
-/// NARF-image verifier, not a generic bzImage validator: a Linux
-/// bzImage fails it, correctly.
+/// is claimed or smuggled), and both entry slots — the 32-bit entry
+/// at the payload base and the 64-bit shim at payload + 0x200 — hold
+/// code, not padding. This is deliberately a NARF-image verifier,
+/// not a generic bzImage validator: a Linux bzImage fails it,
+/// correctly.
 pub fn verify_bzimage(image: &[u8]) -> Result<BzImageInfo, Error> {
     let header = read_setup_header(image)?;
     if header.setup_sects == 0 || header.syssize == 0 {
@@ -483,7 +519,7 @@ pub fn verify_bzimage(image: &[u8]) -> Result<BzImageInfo, Error> {
     }
     let honest = header.version == PROTOCOL_VERSION
         && header.loadflags == LOADED_HIGH
-        && !header.relocatable
+        && header.relocatable
         && header.pref_address == u64::from(header.code32_start)
         && header.code32_start >= 0x10_0000
         && header.code32_start % KERNEL_ALIGNMENT == 0
@@ -508,6 +544,10 @@ pub fn verify_bzimage(image: &[u8]) -> Result<BzImageInfo, Error> {
     {
         return Err(Error::InvalidBzImage);
     }
+    let entry32 = &image[payload_offset + ENTRY32_OFFSET..payload_offset + ENTRY32_OFFSET + 16];
+    if entry32.iter().all(|&b| b == 0) {
+        return Err(Error::InvalidBzImage);
+    }
     let shim = &image[payload_offset + ENTRY64_OFFSET..payload_offset + ENTRY64_OFFSET + 16];
     if shim.iter().all(|&b| b == 0) {
         return Err(Error::InvalidBzImage);
@@ -517,6 +557,200 @@ pub fn verify_bzimage(image: &[u8]) -> Result<BzImageInfo, Error> {
         payload_offset,
         payload_len,
         file_len,
+    })
+}
+
+/// A usable-RAM range, end exclusive: one `System RAM` entry from
+/// `/sys/firmware/memmap` (whose `end` file is inclusive — callers
+/// add one) or the equivalent e820 entry. Source-kernel agnostic:
+/// Linux and NARF publish the same map, which is what makes the
+/// placement plan below reusable by a NARF kexec source (#4275/#4274), not only
+/// by reasoning about a Linux one (#4158).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RamRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Segment placements for one bzImage load, as a kexec source kernel
+/// must choose them before copying anything. Addresses are physical;
+/// choosing one does not authorize dereferencing it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoadPlan {
+    /// Payload placement (`code32_start` in the zero page): on the
+    /// `kernel_alignment` grid at or above `pref_address`, below
+    /// 4 GiB, with `init_size` bytes of RAM from here.
+    pub kernel: u64,
+    /// `boot_params` + cmdline segment, below 640 KiB where the
+    /// 32-bit entry contract expects the setup area.
+    pub setup: u64,
+    /// Purgatory (the copy-and-jump stub), below 640 KiB for the
+    /// 32-bit entry path, at or above 0x3000 as kexec-tools bounds
+    /// it.
+    pub purgatory: u64,
+    /// Initrd placement, top-down below `initrd_addr_max`, or
+    /// `None` when no initrd is loaded.
+    pub initrd: Option<u64>,
+}
+
+/// Find a free area of `size` bytes in `ranges`, kexec-tools'
+/// `locate_hole` semantics: `align` (a power of two), bounded to
+/// `[min, max)`, avoiding every `reserved` span, bottom-up or
+/// top-down. An empty range list finds nothing — that is the
+/// kexec-tools auto-mode regression shape (memory ranges never
+/// fetched, every hole lookup fails with "Could not find a free
+/// area"), reproduced here so the failure is a tested case, not a
+/// mystery (#4158).
+pub fn locate_hole(
+    ranges: &[RamRange],
+    reserved: &[(u64, u64)],
+    size: u64,
+    align: u64,
+    min: u64,
+    max: u64,
+    top_down: bool,
+) -> Option<u64> {
+    if size == 0 || align == 0 || !align.is_power_of_two() || min >= max {
+        return None;
+    }
+    let align_up = |v: u64| v.checked_add(align - 1).map(|v| v & !(align - 1));
+    let align_down = |v: u64| v & !(align - 1);
+    let fits = |cand: u64, lo: u64, hi: u64| {
+        cand >= lo && cand.checked_add(size).is_some_and(|end| end <= hi)
+    };
+    let overlaps = |cand: u64| {
+        reserved
+            .iter()
+            .find(|&&(s, e)| cand < e && s < cand.saturating_add(size))
+            .copied()
+    };
+    let mut try_range = |range: &RamRange| -> Option<u64> {
+        let lo = range.start.max(min);
+        let hi = range.end.min(max);
+        if lo >= hi {
+            return None;
+        }
+        if top_down {
+            let mut cand = align_down(hi.checked_sub(size)?);
+            loop {
+                if !fits(cand, lo, hi) {
+                    return None;
+                }
+                match overlaps(cand) {
+                    None => return Some(cand),
+                    Some((s, _)) => cand = align_down(s.checked_sub(size)?),
+                }
+            }
+        } else {
+            let mut cand = align_up(lo)?;
+            loop {
+                if !fits(cand, lo, hi) {
+                    return None;
+                }
+                match overlaps(cand) {
+                    None => return Some(cand),
+                    Some((_, e)) => cand = align_up(e)?,
+                }
+            }
+        }
+    };
+    if top_down {
+        ranges.iter().rev().find_map(&mut try_range)
+    } else {
+        ranges.iter().find_map(&mut try_range)
+    }
+}
+
+/// Plan segment placement for loading the bzImage `header`
+/// describes into the RAM `ranges` describe, with `setup_len` /
+/// `purgatory_len` / `initrd_len` the caller's segment sizes
+/// (initrd 0 = none). This is the placement core a kexec source
+/// kernel needs — today it serves preflight-style reasoning and
+/// fixture tests; wiring it to a `kexec_load` handler is the
+/// NARF-as-source slice, and nothing here claims that exists yet.
+///
+/// Rules, each from the stub or the protocol, none invented: kernel
+/// bottom-up from `pref_address` on the alignment grid (the runtime
+/// -start algorithm), capped below 4 GiB because the entry stub's
+/// delta arithmetic is 32-bit; setup and purgatory below 640 KiB
+/// for the 32-bit entry; initrd top-down under `initrd_addr_max`.
+/// Every segment must fit one RAM range and avoid the others; any
+/// failure is [`Error::InvalidBzImage`], reported before a byte is
+/// copied.
+pub fn plan_bzimage_load(
+    ranges: &[RamRange],
+    header: &SetupHeader,
+    setup_len: u64,
+    purgatory_len: u64,
+    initrd_len: u64,
+) -> Result<LoadPlan, Error> {
+    if !header.relocatable
+        || header.kernel_alignment == 0
+        || !header.kernel_alignment.is_power_of_two()
+        || header.init_size == 0
+        || setup_len == 0
+        || purgatory_len == 0
+    {
+        return Err(Error::InvalidBzImage);
+    }
+    let kernel = locate_hole(
+        ranges,
+        &[],
+        u64::from(header.init_size),
+        u64::from(header.kernel_alignment),
+        header.pref_address,
+        0x1_0000_0000,
+        false,
+    )
+    .ok_or(Error::InvalidBzImage)?;
+    let mut reserved = [
+        (kernel, kernel + u64::from(header.init_size)),
+        (0, 0),
+        (0, 0),
+    ];
+    let setup = locate_hole(
+        ranges,
+        &reserved[..1],
+        setup_len,
+        0x1000,
+        0,
+        0xa_0000,
+        false,
+    )
+    .ok_or(Error::InvalidBzImage)?;
+    reserved[1] = (setup, setup + setup_len);
+    let purgatory = locate_hole(
+        ranges,
+        &reserved[..2],
+        purgatory_len,
+        0x1000,
+        0x3000,
+        0xa_0000,
+        false,
+    )
+    .ok_or(Error::InvalidBzImage)?;
+    reserved[2] = (purgatory, purgatory + purgatory_len);
+    let initrd = if initrd_len == 0 {
+        None
+    } else {
+        Some(
+            locate_hole(
+                ranges,
+                &reserved[..3],
+                initrd_len,
+                0x1000,
+                0,
+                u64::from(header.initrd_addr_max) + 1,
+                true,
+            )
+            .ok_or(Error::InvalidBzImage)?,
+        )
+    };
+    Ok(LoadPlan {
+        kernel,
+        setup,
+        purgatory,
+        initrd,
     })
 }
 
@@ -530,7 +764,8 @@ mod tests {
     /// Synthetic kernel ELF: two PT_LOADs on the 2 MiB grid at the
     /// real 256 MiB load base, a gap between them, and a `.bss` tail
     /// (memsz > filesz) on the second. Entry `_start` sits after the
-    /// shim slot; shim bytes are planted at image offset 0x200.
+    /// shim slot; entry32 bytes are planted at image offset 0 and
+    /// shim bytes at image offset 0x200.
     fn kernel_elf() -> Vec<u8> {
         let mut image = vec![0u8; 0x8000];
         image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -564,7 +799,8 @@ mod tests {
         image[ph + 32..ph + 40].copy_from_slice(&0x800u64.to_le_bytes());
         image[ph + 40..ph + 48].copy_from_slice(&0x2000u64.to_le_bytes());
         image[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
-        // Shim marker at image offset 0x200, payload markers.
+        // Entry markers at image offsets 0 and 0x200, payload markers.
+        image[0x1000..0x1010].copy_from_slice(b"BZIMAGE-ENTRY32!");
         image[0x1000 + 0x200..0x1000 + 0x210].copy_from_slice(b"BZIMAGE-SHIM-64!");
         image[0x3000..0x3010].copy_from_slice(b"DATA-SEGMENT-OK!");
         image
@@ -591,7 +827,7 @@ mod tests {
             PROTOCOL_VERSION
         );
         assert_eq!(image[0x200], 0xeb, "jump over the header");
-        assert_eq!(image[0x234], 0, "relocatable must be honestly 0");
+        assert_eq!(image[0x234], 1, "relocatable, pref-bounded (module docs)");
         assert_eq!(image[0x235], 21, "min_alignment 2 MiB");
         // The reader the kernel parser uses round-trips the writer.
         let hdr = read_setup_header(&image).unwrap();
@@ -621,7 +857,9 @@ mod tests {
     fn emit_places_segments_gaps_and_bss_tail() {
         let image = emitted();
         let payload = &image[PAYLOAD_OFFSET..];
-        // Entry shim at payload + 0x200: where purgatory jumps.
+        // 32-bit entry at the payload base and 64-bit shim at
+        // payload + 0x200: the two places purgatory can jump.
+        assert_eq!(&payload[0..0x10], b"BZIMAGE-ENTRY32!");
         assert_eq!(&payload[0x200..0x210], b"BZIMAGE-SHIM-64!");
         // Second segment at its physical offset, gap zero-filled
         // (the 0xa5 prefill must not survive anywhere it should not).
@@ -672,9 +910,10 @@ mod tests {
             verify_bzimage(&image)
         };
         assert_eq!(corrupt(0x202, b'X'), Err(Error::BadMagic));
-        // Claiming relocatable / EFI handover / loader-filled fields
-        // the image does not implement must fail verification.
-        assert_eq!(corrupt(off::HDR_RELOCATABLE, 1), Err(Error::InvalidBzImage));
+        // Dropping the relocatable claim (which would pin placement
+        // at 1 MiB in the userspace loader), claiming EFI handover,
+        // or pre-filling loader fields must fail verification.
+        assert_eq!(corrupt(off::HDR_RELOCATABLE, 0), Err(Error::InvalidBzImage));
         assert_eq!(
             corrupt(off::HDR_XLOADFLAGS, (XLF_KERNEL_64 | 2) as u8),
             Err(Error::InvalidBzImage)
@@ -689,7 +928,10 @@ mod tests {
         let mut long = good.clone();
         long.extend_from_slice(&[0u8; 16]);
         assert_eq!(verify_bzimage(&long), Err(Error::InvalidBzImage));
-        // A zeroed shim slot is padding where purgatory would jump.
+        // A zeroed entry slot is padding where purgatory would jump.
+        let mut image = good.clone();
+        image[PAYLOAD_OFFSET + ENTRY32_OFFSET..PAYLOAD_OFFSET + ENTRY32_OFFSET + 16].fill(0);
+        assert_eq!(verify_bzimage(&image), Err(Error::InvalidBzImage));
         let mut image = good;
         image[PAYLOAD_OFFSET + ENTRY64_OFFSET..PAYLOAD_OFFSET + ENTRY64_OFFSET + 16].fill(0);
         assert_eq!(verify_bzimage(&image), Err(Error::InvalidBzImage));
@@ -712,7 +954,7 @@ mod tests {
         assert_eq!(hdr.setup_sects, params.setup_sects);
         assert_eq!(hdr.syssize, params.syssize_paragraphs);
         assert_eq!(hdr.init_size, params.init_size);
-        assert!(!hdr.relocatable);
+        assert!(hdr.relocatable);
         // Zero setup_sects / non-power-of-two alignment are refused,
         // and a short buffer is BufferTooSmall, not a panic.
         let mut bad = params;
@@ -732,5 +974,151 @@ mod tests {
             Err(Error::BufferTooSmall)
         );
         assert_eq!(read_setup_header(&page[..0x100]), Err(Error::Truncated));
+    }
+
+    /// The guest memmap from the failing kexec-guest run (#4158):
+    /// low RAM to 0x9fbff, main RAM 1 MiB..0x7ffdffff. A 0x9000
+    /// purgatory below 640 KiB and a pref-sized kernel both fit;
+    /// the load failed in kexec-tools because its range list was
+    /// empty, not because the holes were absent.
+    fn guest_ranges() -> [RamRange; 2] {
+        [
+            RamRange {
+                start: 0x1000,
+                end: 0x9_fc00,
+            },
+            RamRange {
+                start: 0x10_0000,
+                end: 0x7ffe_0000,
+            },
+        ]
+    }
+
+    #[test]
+    fn plan_places_every_segment_in_the_guest_map() {
+        let image = emitted();
+        let mut hdr = read_setup_header(&image).unwrap();
+        // The emitted fixture is tiny; plan with the real image's
+        // shape (init_size ~0x134f6000 in the failing run).
+        hdr.init_size = 0x134f_6000;
+        let plan = plan_bzimage_load(&guest_ranges(), &hdr, 0x1_0000, 0x9000, 0x20_0000).unwrap();
+        assert_eq!(plan.kernel, 0x1000_0000, "runtime start = pref_address");
+        assert!(plan.setup < 0xa_0000 && plan.setup + 0x1_0000 <= 0xa_0000);
+        assert!(plan.purgatory >= 0x3000 && plan.purgatory + 0x9000 <= 0xa_0000);
+        assert!(
+            plan.setup + 0x1_0000 <= plan.purgatory || plan.purgatory + 0x9000 <= plan.setup,
+            "setup and purgatory must not overlap"
+        );
+        let initrd = plan.initrd.unwrap();
+        assert!(initrd + 0x20_0000 <= u64::from(hdr.initrd_addr_max) + 1);
+        assert!(
+            initrd + 0x20_0000 <= plan.kernel || initrd >= plan.kernel + u64::from(hdr.init_size),
+            "initrd must not overlap the kernel reservation"
+        );
+        // No initrd is a plan with initrd: None, not an error.
+        let plan = plan_bzimage_load(&guest_ranges(), &hdr, 0x1_0000, 0x9000, 0).unwrap();
+        assert_eq!(plan.initrd, None);
+    }
+
+    #[test]
+    fn plan_refuses_maps_that_cannot_hold_the_image() {
+        let image = emitted();
+        let mut hdr = read_setup_header(&image).unwrap();
+        hdr.init_size = 0x134f_6000;
+        // Empty range list: the kexec-tools auto-mode regression
+        // shape — every hole lookup fails, including purgatory's.
+        assert_eq!(
+            locate_hole(&[], &[], 0x9000, 0x1000, 0x3000, 0xa_0000, false),
+            None
+        );
+        assert_eq!(
+            plan_bzimage_load(&[], &hdr, 0x1_0000, 0x9000, 0),
+            Err(Error::InvalidBzImage)
+        );
+        // RAM only below pref_address: no placement the stub can run.
+        let low_only = [RamRange {
+            start: 0x10_0000,
+            end: 0x800_0000,
+        }];
+        assert_eq!(
+            plan_bzimage_load(&low_only, &hdr, 0x1_0000, 0x9000, 0),
+            Err(Error::InvalidBzImage)
+        );
+        // Kernel fits only above 4 GiB: refused, not claimed.
+        let high_only = [
+            RamRange {
+                start: 0x1000,
+                end: 0x9_fc00,
+            },
+            RamRange {
+                start: 0x1_0000_0000,
+                end: 0x2_0000_0000,
+            },
+        ];
+        assert_eq!(
+            plan_bzimage_load(&high_only, &hdr, 0x1_0000, 0x9000, 0),
+            Err(Error::InvalidBzImage)
+        );
+        // Initrd that cannot fit under initrd_addr_max clear of the
+        // kernel reservation.
+        assert_eq!(
+            plan_bzimage_load(&guest_ranges(), &hdr, 0x1_0000, 0x9000, 0x7000_0000),
+            Err(Error::InvalidBzImage)
+        );
+        // A non-relocatable header is not a plan this code makes.
+        hdr.relocatable = false;
+        assert_eq!(
+            plan_bzimage_load(&guest_ranges(), &hdr, 0x1_0000, 0x9000, 0),
+            Err(Error::InvalidBzImage)
+        );
+    }
+
+    #[test]
+    fn locate_hole_honors_bounds_alignment_and_reserved() {
+        let ranges = guest_ranges();
+        // Bottom-up from pref, 2 MiB grid.
+        assert_eq!(
+            locate_hole(
+                &ranges,
+                &[],
+                0x1000,
+                0x20_0000,
+                0x1000_0000,
+                0x1_0000_0000,
+                false
+            ),
+            Some(0x1000_0000)
+        );
+        // Reserved span at pref pushes the hole to the next grid slot.
+        assert_eq!(
+            locate_hole(
+                &ranges,
+                &[(0x1000_0000, 0x1020_0000)],
+                0x1000,
+                0x20_0000,
+                0x1000_0000,
+                0x1_0000_0000,
+                false
+            ),
+            Some(0x1020_0000)
+        );
+        // Top-down under a cap, avoiding a reserved tail.
+        assert_eq!(
+            locate_hole(
+                &ranges,
+                &[(0x7ff0_0000, 0x7ffe_0000)],
+                0x10_0000,
+                0x1000,
+                0,
+                0x8000_0000,
+                true
+            ),
+            Some(0x7fe0_0000)
+        );
+        // A hole may not straddle the gap between ranges.
+        assert_eq!(
+            locate_hole(&ranges, &[], 0x20_0000, 0x1000, 0, 0x20_0000, false),
+            None
+        );
     }
 }

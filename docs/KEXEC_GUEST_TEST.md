@@ -1,7 +1,9 @@
 # Guest-kexec validation harness (#4008 slice 6)
 
 `packaging/test-kexec-guest.sh` is the scripted QEMU test for the
-Linux → NARF kexec path: boot a Linux guest, `kexec -l` the NARF
+Linux → NARF kexec path (the source-kernel half that exists today;
+NARF → NARF gets its own harness variant when NARF grows a kexec
+source, #4274): boot a Linux guest, `kexec -c -l` the NARF
 bzImage from inside it, `kexec -e`, and require NARF serial evidence
 **after** the guest's exec marker. Ordering is the verdict — a banner
 printed before `kexec -e` proves nothing, and the classifier rejects

@@ -1,15 +1,25 @@
-# Booting NARF via Linux kexec (bzImage)
+# Booting NARF via kexec (bzImage)
 
-NARF can be loaded straight from a running Linux host with `kexec` —
-no firmware reboot, disk untouched, and a reboot returns to Linux.
-This is the demo/installer path from issue #4008. Status: the
-`boot_params` parser and 64-bit entry shim (slices 1+2) and bzImage
-image emission (slice 1b) are in tree; the end-to-end guest-kexec
-validation (slice 6) has run in CI but has not passed yet: the first
-guest-kexec runs died before kexec was even issued (guest busybox
-init faulted on AVX under TCG `-cpu qemu64`; harness now uses
-`-cpu max`, #4158), so treat the first boot on any machine as a
-bring-up experiment, not a supported install path.
+NARF can be loaded straight from a running source kernel with
+`kexec` — no firmware reboot, disk untouched, and a reboot returns
+to the source kernel. This is general-purpose kexec, not a
+Linux-only path: Linux is the source that works today, and
+NARF-to-NARF (NARF as its own kexec source, and NARF-to-Linux) is
+the same mechanism once NARF implements the source side
+(`kexec_load`, segment placement, purgatory-equivalent copy, AP
+parking, device quiesce — draft #4275 loader core, remainder #4274). The installer,
+preflight and placement logic are written source-agnostically
+against the interfaces both kernels publish
+(`/sys/firmware/memmap`, efivars, kexec-tools); nothing here
+claims the NARF source exists yet. This is the demo/installer
+path from issue #4008. Status: the `boot_params` parser, both
+entry stubs (32-bit at the payload base, 64-bit at `+0x200`) and
+bzImage emission are in tree; the end-to-end guest-kexec
+validation (slice 6) has run in CI but has not passed yet. The
+guest reaches `/init` under TCG `-cpu max`; the load then failed
+`locate_hole` for reasons diagnosed below. Treat the first boot
+on any machine as a bring-up experiment, not a supported install
+path.
 
 ## Build the image
 
@@ -25,18 +35,38 @@ cargo narf build bzimage --verify target/narf-bzImage   # re-check a file
 (KASLR/kallsyms tables patched, `.symtab` retained) instead of
 rebuilding. Emission flattens the ELF's `PT_LOAD` span behind a
 2560-byte setup area carrying the protocol 2.12 setup header at
-offset `0x1f1`, verifies the `bzimage_entry64` shim sits at payload
-offset `0x200` (where purgatory jumps), and round-trips the written
+offset `0x1f1`, verifies `bzimage_entry32` sits at the payload base
+and the `bzimage_entry64` shim at payload offset `0x200` (the two
+places purgatory can jump), and round-trips the written
 file through the same header reader the kernel parser uses.
 
-## Load it from Linux
+## Load it from the source kernel
 
 ```sh
 sha256sum -c narf.sha256        # verify what you downloaded, always
-sudo kexec -l /tmp/narf-bzImage --initrd=/tmp/initrd.cpio \
+sudo kexec -c -l /tmp/narf-bzImage --initrd=/tmp/initrd.cpio \
   --append="init=/usr/lib/systemd/systemd root=PARTLABEL=NARF_ROOT"
 sync && sudo kexec -e
 ```
+
+`-c` is load-bearing, not a preference. kexec-tools ≥ 2.0.27
+implies `--kexec-syscall-auto`: it tries `kexec_file_load` first,
+whose bzImage64 probe (kernel and tools alike) requires
+`XLF_CAN_BE_LOADED_ABOVE_4G` and rejects this image, then falls
+back to the userspace loader with an empty memory-range list, so
+every `locate_hole` fails with "Could not find a free area of
+memory of 0x9000 bytes" no matter how much RAM is free — the
+guest failure in CI run 50174382840, where the dumped memmap
+showed the image fitting clear (#4158). `-s` (file load) hits the
+same probe rejection. `-c` forces the `kexec_load` syscall path,
+which populates the ranges and uses the 32-bit-entry userspace
+loader this image supports; it needs kexec-tools ≥ 2.0.30, the
+first release that honors `pref_address` when placing a
+relocatable kernel. The above-4 GiB bit stays clear on purpose:
+the bzImage64 loaders place top-down with no 4 GiB cap, and the
+entry stub's 32-bit delta arithmetic cannot run an image placed
+above 4 GiB, so claiming it would crash on big-RAM hosts instead
+of failing at load time.
 
 ## Initrd and cmdline handling
 
@@ -63,13 +93,22 @@ including the terminating NUL).
 
 ## Honest limits
 
-- **Not relocatable.** `relocatable_kernel = 0`,
+- **Relocatable, pref-bounded.** `relocatable_kernel = 1`,
   `pref_address = code32_start` = the 256 MiB link base, 2 MiB
-  alignment. The stub runs the image at its link address or a 2 MiB
-  multiple above it, never below, so the header does not claim
-  otherwise: the range `[256 MiB, 256 MiB + init_size)` must be free
-  RAM on the host or `kexec -l` fails visibly. Teaching the stub
-  negative deltas is a later slice; only then does the byte become 1.
+  alignment. The stub runs the image on the 2 MiB grid at or above
+  its link base and below 4 GiB, never below, and stops visibly on
+  any other placement. The protocol's runtime-start algorithm
+  (load at `pref_address`, or the next aligned free address above
+  it) is exactly that window, and loaders honoring `pref_address`
+  (kexec-tools ≥ 2.0.30, the kernel file loader) place inside it.
+  The named caveat: the protocol also permits placing a
+  relocatable image *below* `pref_address` expecting
+  self-relocation; NARF does not self-relocate, so a loader that
+  ignores `pref_address` gets a visible stop, not a boot.
+  `relocatable_kernel = 0` was tried first and is unloadable: the
+  userspace loader then pins the payload at 1 MiB regardless of
+  `pref_address`, below the link base (#4158). Self-relocation or
+  negative-delta support would retire the caveat; later slice.
 - **Unsigned.** With Secure Boot on, Linux lockdown restricts kexec
   to signed images and this image has no signature yet (slice 5).
   The demo path is Secure-Boot-off machines first. Never run a
@@ -91,14 +130,17 @@ including the terminating NUL).
   the zero tail. The file is larger than a Linux bzImage of the same
   kernel; trimming waits on a stub that clears `.bss` itself.
 - **No BIOS boot.** There is no real-mode setup code behind the
-  header; it exists for kexec loaders (`kexec-tools`,
-  `kexec_file_load`) to parse. GRUB/Limine/UEFI paths are unchanged.
+  header; it exists for kexec loaders to parse. GRUB/Limine/UEFI
+  paths are unchanged. `kexec_file_load` cannot load this image
+  until the stub can honestly claim above-4 GiB placement (see
+  the `-c` note above); the userspace loader is the path.
 - **x86_64 only.** aarch64 kexec (Image header + DTB) is a later
   slice; aarch64 already has a DTB handoff.
 
 ## AP bringup after kexec
 
-Linux parks the APs and purgatory runs on one CPU, which need not
+The source kernel parks the APs and purgatory runs on one CPU,
+which need not
 be MADT entry 0 or the lowest APIC ID. Logical CPU ids are
 assigned from the running boot CPU, not from firmware order: the
 MADT map (`acpi::logical_apic_order`) puts the boot CPU's APIC ID
@@ -111,9 +153,9 @@ one logical CPU. What is *not* yet verified is the end-to-end
 result: that is the guest-kexec harness run (slice 6) at
 `--cpus 4`, then real hardware.
 
-## Device state after Linux quiesce
+## Device state after source-kernel quiesce
 
-Linux quiesces its drivers before `kexec -e`, but config space
+The source kernel quiesces its drivers before `kexec -e`, but config space
 survives the handoff: a function it left with Bus Master Enable
 set — or one no NARF driver ever probes — could DMA into RAM
 this kernel has already reused, for the whole window between
@@ -134,7 +176,7 @@ behind (#4158). The same sweeps park inherited MSI/MSI-X
 delivery (`pci::park_inherited_interrupts`, #4268): MSI
 Enable clears, MSI-X Function Mask sets and Enable clears,
 so re-enabling mastering for DMA cannot re-arm a message
-naming Linux's APIC/vector; probe (`prepare_memory_probe`)
+naming the source kernel's APIC/vector; probe (`prepare_memory_probe`)
 parks both again.
 
 Before a load attempt on real hardware,
@@ -142,7 +184,8 @@ Before a load attempt on real hardware,
 read-only whether `[pref_address, pref_address+init_size)`
 fits one System RAM range of `/sys/firmware/memmap` (the
 range source `locate_hole` reads), the Secure Boot state,
-kexec-tools presence, and the IOMMU group count. It loads
+kexec-tools presence and version (≥ 2.0.30 for
+`pref_address` placement), and the IOMMU group count. It loads
 and executes nothing; a READY verdict is not a boot claim.
 
 
@@ -152,21 +195,31 @@ and executes nothing; a READY verdict is not a boot claim.
 end for the curl demo path: HTTPS-only download of
 bzImage + initrd + SHA256 manifest, hash verification of
 both files before any `sudo` step, and a Secure-Boot-on
-refusal while the image is unsigned. Default is dry-run
-(prints the exact `kexec -s -l` it would run); `--load`
-and `--exec` each need a typed confirmation. No release
-artifacts are published yet, so URLs are required
-arguments and there is no default download location;
-signing-key ownership (slice 5) is still Daniel's call,
-and the script's hash gate is not a substitute for it.
+refusal while the image is unsigned. A detached signature
+over the manifest (`--signature-url` + `--pubkey`) is
+verified before load, and `--load` refuses an unsigned
+image by default; `--allow-unsigned` is the explicit demo
+opt-in. Default is dry-run (prints the exact
+`kexec -c -l` it would run); `--load` and `--exec` each
+need a typed confirmation. No release artifacts are
+published yet, so URLs are required arguments and there is
+no default download location; signing-key ownership
+(slice 5) is still Daniel's call, and the script's hash
+gate is not a substitute for it.
 
 ## Remainder (#4008)
 
 Remaining device-state tolerance (per-driver reset-first audit,
-IOMMU state Linux leaves behind; #4158 slice 2 remainder),
-Secure Boot signing
-(slice 5; installer prep landed, key ownership owed), QEMU
-guest-kexec then real-hardware validation (slice 6), and
-publishing the artifacts the installer downloads (slice 7). Reverse
-kexec (NARF → Linux) and kdump are separate issues when those
-land.
+IOMMU state the source kernel leaves behind; #4158 remainder),
+Secure Boot signing (slice 5; installer signature gate landed,
+key ownership owed), QEMU guest-kexec then real-hardware
+validation (slice 6), publishing the artifacts the installer
+downloads (slice 7), the above-4 GiB stub that would let
+`kexec_file_load` place the image, and the NARF-as-source half
+of general-purpose kexec — `kexec_load`/`kexec_file_load`
+syscalls, segment placement (the pure planner is in
+`boot/protocol`), purgatory-equivalent copy-and-jump, AP
+parking and device quiesce on the exec path, signature policy
+(refuse unsigned by default), and a NARF-to-NARF guest harness
+— so NARF-to-NARF and NARF-to-Linux work, not only
+Linux-to-NARF. kdump is a separate issue when it lands.

@@ -6,27 +6,34 @@
 # Read-only kexec preflight report for #4158 (DMA-quiesce
 # follow-through + P14s validation prep).
 #
-# Run this on the Linux host you intend to kexec FROM,
-# before any load attempt. It answers, from evidence the
-# host itself exposes, the questions the guest harness
-# failures left open:
+# Run this on the source kernel you intend to kexec FROM
+# -- Linux today, NARF itself once it grows a kexec source
+# (#4275/#4274); the interfaces read here (/sys/firmware/memmap,
+# efivars, kexec-tools) are ones both publish. It answers,
+# from evidence the host itself exposes:
 #
 #   - Does [pref_address, pref_address+init_size) fit in
 #     one System RAM range of /sys/firmware/memmap — the
-#     range source kexec-tools' locate_hole reads, and
-#     the fit that failed in the guest for reasons still
-#     undiagnosed (#4158)? A range that straddles a
-#     reserved hole fails here visibly instead of inside
-#     `kexec -l`.
+#     range source kexec-tools' locate_hole reads? (The
+#     guest locate_hole failure was diagnosed in #4158:
+#     kexec-tools auto mode fell back from a probe-rejected
+#     kexec_file_load with an empty range list. The fit
+#     check stays: a range straddling a reserved hole
+#     fails here visibly instead of inside `kexec -c -l`,
+#     and fit is necessary, not sufficient.)
 #   - Is Secure Boot on (unsigned image + lockdown =
 #     refusal, slice 5)?
-#   - Is kexec-tools present, and does the kernel expose
-#     kexec_file_load support (/proc/kallsyms is not
-#     consulted; /sys/kernel/kexec_loaded readability is
-#     the honest signal available unprivileged)?
-#   - How many IOMMU groups exist — the state Linux may
-#     leave translation in is part of the device-quiesce
-#     audit, and the count belongs in the bring-up log.
+#   - Is kexec-tools present and new enough (>= 2.0.30
+#     honors pref_address placement; older releases place
+#     a relocatable kernel from 1 MiB, below NARF's link
+#     base, where the stub stops visibly)? Is
+#     /sys/kernel/kexec_loaded readable (the honest
+#     unprivileged signal of kexec support; absent on a
+#     NARF source until its kexec slice lands, hence warn)?
+#   - How many IOMMU groups exist — the translation state
+#     the source kernel may leave is part of the
+#     device-quiesce audit, and the count belongs in the
+#     bring-up log.
 #
 # This script loads nothing, executes nothing, writes
 # nothing, and needs no sudo. A READY verdict is not a
@@ -97,6 +104,22 @@ secure_boot_state() {
     echo unknown
 }
 
+# kexec-tools >= 2.0.30 honors pref_address when placing a
+# relocatable kernel; older releases place from 1 MiB.
+# Prints ok / old / unknown for a `kexec --version` line.
+kexec_tools_version_ok() {
+    local ver major minor patch
+    ver=$(printf '%s' "$1" | sed -n 's/.*\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p')
+    [ -n "$ver" ] || { echo unknown; return; }
+    read -r major minor patch <<<"$ver"
+    if [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -gt 0 ]; } \
+        || { [ "$major" -eq 2 ] && [ "$minor" -eq 0 ] && [ "$patch" -ge 30 ]; }; then
+        echo ok
+    else
+        echo old
+    fi
+}
+
 report() {
     local pref=$1 size=$2
     local memmap=${NARF_PREFLIGHT_MEMMAP_DIR:-/sys/firmware/memmap}
@@ -120,6 +143,13 @@ report() {
 
     if command -v kexec >/dev/null 2>&1; then
         echo "ok:   kexec-tools present ($(command -v kexec))"
+        local ver
+        ver=$(kexec --version 2>/dev/null | head -1)
+        case "$(kexec_tools_version_ok "$ver")" in
+            ok) echo "ok:   kexec-tools version honors pref_address ($ver)" ;;
+            old) echo "FAIL: kexec-tools too old to honor pref_address ($ver; need >= 2.0.30)"; fail=1 ;;
+            *) echo "warn: kexec-tools version unparseable ($ver); need >= 2.0.30 for pref_address placement" ;;
+        esac
     else
         echo "FAIL: kexec (kexec-tools) not in PATH"
         fail=1
@@ -132,12 +162,12 @@ report() {
 
     local groups=0 d
     for d in "$iommu"/*; do [ -d "$d" ] && groups=$((groups + 1)); done
-    echo "info: IOMMU groups: $groups (translation state Linux leaves is #4158 audit input)"
+    echo "info: IOMMU groups: $groups (translation state the source kernel leaves is #4158 audit input)"
 
     if [ "$fail" = 0 ]; then
         echo "READY: preflight checks pass (not a boot claim)"
     else
-        echo "NOT-READY: fix the FAIL lines before attempting kexec -l"
+        echo "NOT-READY: fix the FAIL lines before attempting kexec -c -l"
     fi
     return "$fail"
 }
@@ -149,7 +179,7 @@ self_test() {
     # Guest-shaped map: RAM either side of a reserved hole
     # at the 256 MiB pref base.
     printf '0x0000000000000000' > "$tmp/memmap/0/start"
-    printf '0x0000000009fbffff' > "$tmp/memmap/0/end"
+    printf '0x000000000009fbff' > "$tmp/memmap/0/end"
     printf 'System RAM' > "$tmp/memmap/0/type"
     printf '0x0000000010000000' > "$tmp/memmap/1/start"
     printf '0x000000007fffffff' > "$tmp/memmap/1/end"
@@ -173,6 +203,12 @@ self_test() {
         rm -rf "$tmp"; return 1
     fi
     echo "self-test ok: hole-straddling range refused"
+    [ "$(kexec_tools_version_ok 'kexec-tools 2.0.32')" = ok ] \
+        && [ "$(kexec_tools_version_ok 'kexec-tools 2.0.30')" = ok ] \
+        && [ "$(kexec_tools_version_ok 'kexec-tools 2.0.29')" = old ] \
+        && [ "$(kexec_tools_version_ok 'nonsense')" = unknown ] \
+        && echo "self-test ok: kexec-tools version gate" \
+        || { echo "self-test FAIL: kexec-tools version gate" >&2; rm -rf "$tmp"; return 1; }
     [ "$(secure_boot_state "$tmp/efivars")" = off ] \
         && echo "self-test ok: Secure Boot off decoded" \
         || { echo "self-test FAIL: Secure Boot decode" >&2; rm -rf "$tmp"; return 1; }

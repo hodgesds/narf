@@ -108,14 +108,21 @@ SECTIONS
 
     .boot : ALIGN(4K) {
         __boot_start = .;
-        /* bzImage 64-bit entry at image offset 0x200 (#4008): the
-         * Linux boot protocol enters the protected-mode payload at
-         * code32_start + 0x200, so the kexec shim sits exactly there
-         * and the first 512 bytes of the image are padding no entry
-         * protocol executes. The ASSERT at the end of this file
-         * pins the offset so a layout change cannot silently move
-         * the entry. */
-        . += 0x200;
+        /* bzImage entries (#4008/#4158): the Linux boot protocol's
+         * 32-bit entry is the protected-mode payload base itself
+         * (code32_start), entered in 32-bit protected mode with
+         * ESI = boot_params — the entry kexec-tools' userspace
+         * bzImage loader uses for an image without
+         * XLF_CAN_BE_LOADED_ABOVE_4G. Its stub sits at image offset
+         * 0. The 64-bit entry is code32_start + 0x200, so the long
+         * -mode shim sits exactly there. The ASSERTs at the end of
+         * this file pin both offsets so a layout change cannot
+         * silently move either entry; the `. =` assignment also
+         * fails the link if the 32-bit stub outgrows its 512-byte
+         * slot. */
+        __bzimage_entry32 = .;
+        KEEP(*(.boot.bzimage32))
+        . = __kernel_start + 0x200;
         __bzimage_entry = .;
         KEEP(*(.boot.bzimage))
         /* Multiboot2 header must live in the first 32 KiB of the
@@ -397,6 +404,8 @@ KASLR_SLIDE_MASK = KASLR_ENABLE * (
     + (KASLR_SLIDE_SLACK >= 0x00600000) * 0x00400000
     + (KASLR_SLIDE_SLACK >= 0x00200000) * 0x00200000);
 
+ASSERT(__bzimage_entry32 - __kernel_start == 0,
+       "bzImage 32-bit entry must sit at image offset 0")
 ASSERT(__bzimage_entry - __kernel_start == 0x200,
        "bzImage entry shim must sit at image offset 0x200")
 ASSERT(__boot_end <= __text_start - KERNEL_VIRT_BASE,

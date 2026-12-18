@@ -63,15 +63,17 @@ kernel IPC. CI checks both native-ring feature configurations.
   physical load addresses with gaps and the `.bss` zero tail
   included (kexec copies exactly `syssize` paragraphs and the stub
   does not clear `.bss`). The header is honest about placement:
-  `relocatable_kernel = 0`, `pref_address = code32_start` = the
-  256 MiB link base, `xloadflags = XLF_KERNEL_64` only,
-  `cmdline_size = 2048`, `initrd_addr_max = 0x7fffffff`. Initrd and
-  cmdline are loader-supplied at `kexec -l` time, never embedded;
+  `relocatable_kernel = 1` pref-bounded, `pref_address =
+  code32_start` = the 256 MiB link base, `xloadflags =
+  XLF_KERNEL_64` only (no above-4 GiB claim), `cmdline_size =
+  2048`, `initrd_addr_max = 0x7fffffff`. Initrd and
+  cmdline are loader-supplied at `kexec -c -l` time, never embedded;
   `--initrd`/`--append` validate what the printed recipe passes
   (uncompressed CPIO newc; cmdline fits the kernel buffer) and a
   distro `init=` selects the distro-PID1 kernel build as in
-  `efi-image`. Emission verifies `bzimage_entry64` at payload
-  offset `0x200` in the ELF and round-trips the written file
+  `efi-image`. Emission verifies `bzimage_entry32` at the payload
+  base and `bzimage_entry64` at payload offset `0x200` in the ELF
+  and round-trips the written file
   through the kernel's setup-header reader; `--verify` re-checks an
   existing file. See `docs/KEXEC.md`.
 - Commands with common kernel build arguments accept
