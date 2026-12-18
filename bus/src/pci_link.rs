@@ -385,6 +385,65 @@ pub const fn link_control2_with_target(lnkctl2: u16, field: u8) -> u16 {
     (lnkctl2 & !0x000f) | (field as u16 & 0x000f)
 }
 
+/// The highest speed field (1..=6) a link advertises, from its
+/// Supported Link Speeds vector — the target a downgraded link is
+/// steered back to. `None` when the vector is empty (pre-3.0
+/// function with no synthesized speeds, or an absent read).
+pub const fn max_supported_speed_field(lnkcap: u32, lnkcap2: u32) -> Option<u8> {
+    let speeds = supported_speeds(lnkcap, lnkcap2);
+    let mut field = 6u8;
+    while field >= 1 {
+        if speeds & (1u8 << field) != 0 {
+            return Some(field);
+        }
+        field -= 1;
+    }
+    None
+}
+
+/// Target Link Speed fields programmed at probe (#1846).
+pub static LINK_TARGET_SPEED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Program the Target Link Speed field on a live port (#1846),
+/// consuming the [`target_link_speed`] decision: read LNKCAP /
+/// LNKCAP2 / LNKSTA, refuse an unsupported request, and RMW
+/// LNKCTL2 preserving every other bit (Linux
+/// `pcie_capability_clear_and_set_word(dev, PCI_EXP_LNKCTL2,
+/// PCI_EXP_LNKCTL2_TLS, speed)` in the link-speed steering path).
+/// Returns the decision so the caller knows whether a retrain
+/// must follow — writing the field alone does not renegotiate.
+/// `None` when the port has no PCIe capability, a register read
+/// is absent, or the request is unsupported: the link is left
+/// exactly as firmware trained it.
+pub fn apply_target_link_speed(device: &BusDevice, requested: u8) -> Option<TargetLinkSpeed> {
+    let lnkcap = pci_cfg::pcie_read32(device, exp::LNKCAP)?;
+    let lnkcap2 = pci_cfg::pcie_read32(device, exp::LNKCAP2)?;
+    let lnksta = pci_cfg::pcie_read16(device, exp::LNKSTA)?;
+    let decision = target_link_speed(requested, lnkcap, lnkcap2, lnksta)?;
+    let lnkctl2 = pci_cfg::pcie_read16(device, exp::LNKCTL2)?;
+    pci_cfg::pcie_write16(
+        device,
+        exp::LNKCTL2,
+        link_control2_with_target(lnkctl2, decision.field),
+    );
+    LINK_TARGET_SPEED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Some(decision)
+}
+
+/// Steer a speed-downgraded port back to its maximum supported
+/// speed (#1846): the probe path retrained a downgraded link
+/// (#4363) but never told it what to train to, so a link whose
+/// Target Link Speed firmware left low retrained to the same
+/// downgrade. Programs the target and reports whether a retrain
+/// is needed for it to take effect.
+pub fn steer_to_max_speed(device: &BusDevice) -> Option<TargetLinkSpeed> {
+    let lnkcap = pci_cfg::pcie_read32(device, exp::LNKCAP)?;
+    let lnkcap2 = pci_cfg::pcie_read32(device, exp::LNKCAP2)?;
+    let target = max_supported_speed_field(lnkcap, lnkcap2)?;
+    apply_target_link_speed(device, target)
+}
+
 // ── LTR latency values + CLKREQ# (#1848) ────────────────────────────
 //
 // LTR discovery exists in pieces: `ltr_path` above reads the
@@ -597,4 +656,23 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_link", smoke_target_link_speed);
+
+    fn smoke_max_supported_speed_field() -> TestResult {
+        // Gen4 link, SLS Gen1..Gen4: steer target is Gen4.
+        if max_supported_speed_field(4 | (16 << 4), 0b1_1110) != Some(4) {
+            return TestResult::Fail("max supported field must be the SLS top bit");
+        }
+        // Pre-3.0 Gen2 function: synthesized vector tops at Gen2.
+        if max_supported_speed_field(2 | (1 << 4), 0) != Some(2) {
+            return TestResult::Fail("synthesized speeds must top at max link speed");
+        }
+        // Absent reads advertise nothing to steer to.
+        if max_supported_speed_field(0, 0).is_some()
+            || max_supported_speed_field(u32::MAX, 0).is_some()
+        {
+            return TestResult::Fail("absent link must not advertise a target");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_link", smoke_max_supported_speed_field);
 }

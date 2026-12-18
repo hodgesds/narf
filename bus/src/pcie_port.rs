@@ -343,6 +343,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             crate::pci_link::LINK_DOWNGRADE_COUNT
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if crate::pci_link::retrain_worthwhile(down, 0) {
+                // Steer first (#1846): a speed-downgraded link
+                // whose Target Link Speed firmware left low
+                // retrains to the same downgrade. Program the
+                // maximum supported speed into LNKCTL2 so the
+                // one retrain below trains toward it. Width-only
+                // downgrades have no speed target to steer.
+                if down.speed {
+                    let _ = crate::pci_link::steer_to_max_speed(&device);
+                }
                 if let Some(off) = pcie_off {
                     crate::pci_link::LINK_RETRAIN_COUNT
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
