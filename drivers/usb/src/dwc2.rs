@@ -286,6 +286,8 @@ pub enum Dwc2Error {
     /// A channel/transfer parameter is outside what the
     /// register fields (or USB) can encode.
     BadChannel,
+    /// A descriptor failed enumeration validation.
+    InvalidDescriptor,
 }
 
 /// A DWC2 core as `GSNPSID` + `GHWCFG2` + `GHWCFG3` describe
@@ -1239,6 +1241,154 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         host,
     });
     Ok(())
+}
+
+// ── Enumeration control-transfer codec (USB 2.0 §9) ─────────────
+//
+// The pure half of root-port enumeration (#4176 item 1): the
+// setup packets a default-address control transfer sends and the
+// device-descriptor validation that decides whether the attached
+// device may be addressed. The transfer engine that moves these
+// through the channel/FIFO path above is the next slice; nothing
+// here touches hardware, and no enumeration is claimed until it
+// runs on a Pi.
+
+/// One USB setup packet (USB 2.0 §9.3), 8 bytes on the wire.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SetupPacket {
+    pub request_type: u8,
+    pub request: u8,
+    pub value: u16,
+    pub index: u16,
+    pub length: u16,
+}
+
+impl SetupPacket {
+    pub fn to_bytes(self) -> [u8; 8] {
+        let v = self.value.to_le_bytes();
+        let i = self.index.to_le_bytes();
+        let l = self.length.to_le_bytes();
+        [
+            self.request_type,
+            self.request,
+            v[0],
+            v[1],
+            i[0],
+            i[1],
+            l[0],
+            l[1],
+        ]
+    }
+
+    /// `GET_DESCRIPTOR` (device, §9.4.3): descriptor type in the
+    /// high byte of wValue, index in the low byte.
+    pub fn get_descriptor(desc_type: u8, index: u8, length: u16) -> Self {
+        Self {
+            request_type: 0x80,
+            request: 6,
+            value: (u16::from(desc_type) << 8) | u16::from(index),
+            index: 0,
+            length,
+        }
+    }
+
+    /// `SET_ADDRESS` (§9.4.6): address 1..=127, no data stage.
+    /// `None` for the default address or an out-of-range one —
+    /// assigning either would strand the device.
+    pub fn set_address(address: u8) -> Option<Self> {
+        if address == 0 || address > 127 {
+            return None;
+        }
+        Some(Self {
+            request_type: 0x00,
+            request: 5,
+            value: u16::from(address),
+            index: 0,
+            length: 0,
+        })
+    }
+
+    /// `SET_CONFIGURATION` (§9.4.7).
+    pub fn set_configuration(configuration: u8) -> Self {
+        Self {
+            request_type: 0x00,
+            request: 9,
+            value: u16::from(configuration),
+            index: 0,
+            length: 0,
+        }
+    }
+}
+
+/// Descriptor types enumeration reads (USB 2.0 Table 9-5).
+pub const DESC_DEVICE: u8 = 1;
+pub const DESC_CONFIGURATION: u8 = 2;
+
+/// A decoded device descriptor (§9.6.1), the fields enumeration
+/// acts on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DeviceDescriptor {
+    pub usb_version: u16,
+    pub device_class: u8,
+    pub max_packet_size0: u8,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub num_configurations: u8,
+}
+
+/// Decode and validate an 18-byte device descriptor. Rejects a
+/// short buffer, wrong bLength/bDescriptorType, a bMaxPacketSize0
+/// outside the legal EP0 sizes (8/16/32/64), and zero
+/// configurations — each would make the next enumeration step
+/// guess.
+pub fn decode_device_descriptor(bytes: &[u8]) -> Result<DeviceDescriptor, Dwc2Error> {
+    if bytes.len() < 18 || bytes[0] != 18 || bytes[1] != DESC_DEVICE {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    let max_packet_size0 = bytes[7];
+    if !matches!(max_packet_size0, 8 | 16 | 32 | 64) {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    let num_configurations = bytes[17];
+    if num_configurations == 0 {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    Ok(DeviceDescriptor {
+        usb_version: u16::from_le_bytes([bytes[2], bytes[3]]),
+        device_class: bytes[4],
+        max_packet_size0,
+        vendor_id: u16::from_le_bytes([bytes[8], bytes[9]]),
+        product_id: u16::from_le_bytes([bytes[10], bytes[11]]),
+        num_configurations,
+    })
+}
+
+/// The enumeration steps for one attached device, in order
+/// (Linux `hub_port_init` shape): read the first 8 descriptor
+/// bytes at the default address to learn bMaxPacketSize0, reset
+/// again, read the full descriptor, assign an address, read the
+/// configuration header for wTotalLength, then set the first
+/// configuration. Pure plan; the transfer slice executes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EnumStep {
+    GetDeviceDescriptorHead,
+    ResetPort,
+    GetDeviceDescriptorFull,
+    SetAddress(u8),
+    GetConfigurationHeader,
+    SetConfiguration(u8),
+}
+
+pub fn enumeration_plan(address: u8) -> Option<[EnumStep; 6]> {
+    SetupPacket::set_address(address)?;
+    Some([
+        EnumStep::GetDeviceDescriptorHead,
+        EnumStep::ResetPort,
+        EnumStep::GetDeviceDescriptorFull,
+        EnumStep::SetAddress(address),
+        EnumStep::GetConfigurationHeader,
+        EnumStep::SetConfiguration(1),
+    ])
 }
 
 #[cfg(feature = "kernel-test")]
