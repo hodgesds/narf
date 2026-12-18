@@ -722,6 +722,14 @@ impl<H: HidIo> HidRmiTransport<H> {
 }
 
 impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
+    fn set_attn_mode(&mut self) -> Result<(), TransportError> {
+        // Linux `rmi_reset_attn_mode`: set_mode(RMI_MODE_ATTN_REPORTS)
+        // and drop the cached page-select — the mode switch can
+        // reset the device's page state (issue #2795).
+        self.invalidate_page_cache();
+        self.set_mode(RMI_MODE_ATTN_REPORTS)
+    }
+
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page)?;

@@ -1165,6 +1165,21 @@ impl PumpState {
         self.emit_frame(&[], Some(buttons), (0, 0), (0, 0), node)
     }
 
+    /// Release every tracked contact and button (Linux
+    /// `mt_release_contacts` shape): the device stopped sending
+    /// ATTN reports (mouse-mode fallback, issue #2795), so no
+    /// finger may stay down in userspace. Returns the number of
+    /// release events pushed.
+    pub fn release_all(
+        &mut self,
+        x_range: (i32, i32),
+        y_range: (i32, i32),
+        node: &DeviceNode,
+    ) -> usize {
+        let absent: Vec<PumpContact> = alloc::vec![PumpContact::absent(); self.slots.len()];
+        self.emit_frame(&absent, Some((false, false, false)), x_range, y_range, node)
+    }
+
     /// One frame: contacts plus the (left, right, middle) button
     /// state (`None` holds the previous state).
     fn emit_frame(
@@ -2255,14 +2270,43 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             // Physical-button report of a `HAS_PHYS_BUTTONS`
             // device (issue #2781, Linux `rmi_event`,
             // `hid-rmi.c:419`): its Button usages reach the RMI
-            // node. Any other report is an ATTN candidate.
+            // node. When the report also carries non-button
+            // usages (`needs_reset`), Linux schedules the
+            // ATTN-mode reset — the device fell back to mouse
+            // emulation. The I2C pump already honours this; the
+            // USB pump dropped it (issue #2795).
             if let Some(rep) = phys_buttons.as_ref().and_then(|p| p.decode(report)) {
-                return binding
+                let pushed = binding
                     .pump
                     .lock()
                     .emit_buttons(rep.buttons, &binding.evdev_node);
+                if rep.needs_reset {
+                    let _ = transport.lock().set_attn_mode();
+                }
+                return pushed;
             }
-            pump_rmi_report(binding, probe, transport, report)
+            // Report-ID dispatch (issue #2795, Linux
+            // `rmi_raw_event`, `hid-rmi.c:395-417`): read-data
+            // responses belong to a pending register read, which
+            // consumes them inside the transport — a stray one
+            // reaching the pump is dropped, never decoded as
+            // ATTN. A mouse-mode report (0x01) means the device
+            // fell out of RMI mode: re-enter ATTN mode and
+            // release tracked contacts, mirroring the I2C pump's
+            // mouse-report re-arm (#2792). Anything that is not
+            // ATTN is consumed and dropped.
+            match report[0] {
+                rmi::RMI_ATTN_REPORT_ID => pump_rmi_report(binding, probe, transport, report),
+                rmi::RMI_MOUSE_REPORT_ID => {
+                    let _ = transport.lock().set_attn_mode();
+                    binding.pump.lock().release_all(
+                        binding.x_range,
+                        binding.y_range,
+                        &binding.evdev_node,
+                    )
+                }
+                _ => 0,
+            }
         }
         RmiElanKind::Elan { params, .. } => pump_elan_report(binding, params.max_y, report),
     }
@@ -3631,6 +3675,74 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_phys_buttons_quirk_skips_f30
+    );
+
+    fn smoke_rmi_usb_pump_mouse_mode_rearm_releases() -> TestResult {
+        // Issue #2795: a mouse-mode report (0x01) on an RMI-bound
+        // USB device re-arms ATTN mode and releases tracked
+        // contacts; a stray read-data report (0x0B) is dropped
+        // without touching contact state.
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+            return TestResult::Fail("set_mode failed over fake HID");
+        }
+        let probe = match RmiProbe::probe(&mut transport) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("RMI probe failed over fake HID"),
+        };
+        let binding = rmi_binding_for_test(probe, transport);
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // One finger down via ATTN.
+        let attn: Vec<u8> = alloc::vec![
+            rmi::RMI_ATTN_REPORT_ID,
+            0x06,
+            0x01, // object type: FINGER
+            0x00,
+            0x01, // X = 0x0100
+            0x00,
+            0x02, // Y = 0x0200
+            0x40, // Z
+            0x05, // Wx
+            0x06, // Wy
+        ];
+        if pump_report(&binding, &attn) < 1 {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("ATTN pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => {
+                ROUTER.unregister_device(binding.evdev_id);
+                return TestResult::Fail("expected Down after ATTN");
+            }
+        }
+        // Stray read-data: dropped, contact stays down (no event).
+        if pump_report(&binding, &[rmi::RMI_READ_DATA_REPORT_ID, 0x00]) != 0
+            || pop_touch().is_some()
+        {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("stray read-data must be dropped silently");
+        }
+        // Mouse-mode report: re-arm + release the held finger.
+        if pump_report(&binding, &[rmi::RMI_MOUSE_REPORT_ID, 0x00, 0x05, 0x00]) < 1 {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("mouse-mode report must release contacts");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up => {}
+            _ => {
+                ROUTER.unregister_device(binding.evdev_id);
+                return TestResult::Fail("expected Up after mouse-mode re-arm");
+            }
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_usb_pump_mouse_mode_rearm_releases
     );
 
     fn smoke_rmi_attn_pump_flips_y() -> TestResult {
