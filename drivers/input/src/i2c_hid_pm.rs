@@ -251,6 +251,23 @@ pub fn resume_generation() -> u64 {
     RESUME_GENERATION.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Pump pause gate (issue #2817): set by `suspend_one`
+/// before the MT mode-set / `SET_POWER(SLEEP)` exchange and
+/// cleared by `resume_one` only after power and modes are
+/// restored — Linux `i2c_hid_suspend` disables the IRQ and
+/// drains in-flight work before SLEEP, and
+/// `i2c_hid_resume` re-enables it after the power state is
+/// restored. The bind pump parks instead of reading the
+/// input register of a sleeping device. Global rather than
+/// per-device: system suspend quiesces every bound device.
+static PUMP_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the i2c-hid pumps are paused for suspend (see
+/// [`PUMP_SUSPENDED`]).
+pub fn pump_suspended() -> bool {
+    PUMP_SUSPENDED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether the "i2c-hid" async hook is registered. `register_pm`
 /// is called once from the `i2c-hid-probe` initcalls; the flag
 /// keeps a second call (e.g. a re-run of the initcalls) from
@@ -533,6 +550,10 @@ impl AsyncSystemPm for I2cHidSystemPm {
 /// and the SLEEP still goes out — Linux's `mt_suspend` returns 0
 /// unconditionally.
 async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
+    // Pause the pumps before any bus exchange (issue #2817):
+    // a pump read racing the mode-set / SET_POWER(SLEEP)
+    // below would hit a device mid-power-down.
+    PUMP_SUSPENDED.store(true, core::sync::atomic::Ordering::Release);
     let driver = I2cHidDriver::from_descriptor(
         device.bus.clone(),
         device.addr,
@@ -714,6 +735,9 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
         .await
         .map_err(|_| DeviceSuspendError::DriverError)?;
     }
+    // Power and modes are restored: unpause the pumps (issue
+    // #2817, Linux re-enables the IRQ only after resume).
+    PUMP_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
     Ok(())
 }
 
