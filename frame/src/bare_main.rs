@@ -213,10 +213,7 @@ fn kswapd_spawn_workers(node: usize, want: usize) {
     feature = "idt-selftest"
 )))]
 fn kswapd_resize_hook() {
-    let nodes = (narf_memory::frame::online_node_count() as usize)
-        .min(narf_memory::frame::MAX_NUMA_NODES)
-        .max(1);
-    for node in 0..nodes {
+    for node in narf_memory::frame::online_nodes() {
         kswapd_spawn_workers(node, kswapd_effective_workers(node));
         for worker in 0..KSWAPD_SPAWNED[node].load(core::sync::atomic::Ordering::Acquire) {
             kswapd_wake_worker(node, worker);
@@ -6326,9 +6323,7 @@ fn run_async_demo() -> ! {
             narf_memory::reclaim::set_kswapd_threads_per_node(n);
         }
         narf_memory::reclaim::set_kswapd_resize_hook(kswapd_resize_hook);
-        let nodes = (narf_memory::frame::online_node_count() as usize)
-            .min(narf_memory::frame::MAX_NUMA_NODES);
-        for node in 0..nodes.max(1) {
+        for node in narf_memory::frame::online_nodes() {
             kswapd_spawn_workers(node, kswapd_effective_workers(node));
         }
     }
