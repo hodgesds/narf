@@ -94,6 +94,7 @@ pub mod qmi_wlfw;
 pub mod qrtr;
 #[cfg(feature = "builtin")]
 pub mod qrtr_glink;
+pub mod refill_policy;
 pub mod runtime;
 pub mod rx_descriptor;
 pub mod stats_debugfs;
