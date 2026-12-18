@@ -1273,9 +1273,18 @@ pub fn wake_kswapd(node: usize) {
 /// each node's kswapd should reclaim its own node in parallel and drain the OOM
 /// backlog. No-op before the kthreads are spawned.
 pub fn wake_all_kswapd() {
-    let nodes = (crate::frame::online_node_count() as usize).max(1);
-    for node in 0..nodes {
-        wake_kswapd(node);
+    // Iterate the online mask's bits, not `0..count`: sparse
+    // proximity domains (nodes {0, 2}) would wake a phantom
+    // node 1 and miss node 2 (#3822). Allocation-free, since
+    // this runs on global exhaustion; empty mask floors to
+    // node 0, matching `online_node_count`.
+    let mut mask = crate::frame::online_node_mask() | 1;
+    while mask != 0 {
+        let node = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if node < crate::frame::MAX_NUMA_NODES {
+            wake_kswapd(node);
+        }
     }
 }
 
