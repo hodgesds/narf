@@ -477,6 +477,82 @@ pub unsafe fn reset_link(cfg_phys: u64, dpc_off: u16) {
     }
 }
 
+/// Bounded secondary-bus wait after DPC link reset, mirroring
+/// Linux `pci_bridge_wait_for_secondary_bus` (60 s ceiling there;
+/// NARF caps at the same 1 s class as the RP wait so recovery
+/// resume is never held hostage by a dead downstream device).
+pub const SECONDARY_BUS_WAIT_MS: u64 = 1000;
+
+/// Secondary-bus readiness decision (#1845): the downstream bus
+/// is usable once the link is DLL-active and not training and a
+/// downstream Vendor ID reads back valid — resuming drivers
+/// before that replays config accesses into a link that drops
+/// them. Bounded: on expiry resume anyway and let driver error
+/// paths report the dead device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SecondaryBusWait {
+    Ready,
+    Wait,
+    ResumeAnyway,
+}
+
+pub const fn secondary_bus_wait_decision(
+    lnksta: u16,
+    downstream_vid: u16,
+    elapsed_ms: u64,
+) -> SecondaryBusWait {
+    let link_up = lnksta != u16::MAX
+        && lnksta & crate::pcie_aer::link_sts::DLL_ACTIVE != 0
+        && lnksta & crate::pcie_aer::link_sts::LINK_TRAINING == 0;
+    if link_up && downstream_vid != u16::MAX && downstream_vid != 0 {
+        return SecondaryBusWait::Ready;
+    }
+    if elapsed_ms >= SECONDARY_BUS_WAIT_MS {
+        return SecondaryBusWait::ResumeAnyway;
+    }
+    SecondaryBusWait::Wait
+}
+
+/// Wait for the secondary bus below a DPC port to become usable
+/// after [`reset_link`]: poll the port's Link Status and the
+/// first downstream function's Vendor ID. `downstream_cfg` is
+/// that function's ECAM page, when one is enumerated; without
+/// one only the link state gates. Returns whether the bus read
+/// ready before the bound.
+///
+/// # Safety
+/// `cfg_phys` / `downstream_cfg` live PCIe config; `pcie_off`
+/// from the validated cap walk.
+pub unsafe fn wait_secondary_bus(cfg_phys: u64, pcie_off: u8, downstream_cfg: Option<u64>) -> bool {
+    let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+    let downstream_va = downstream_cfg.map(|c| crate::ecam::va_for(PhysAddr::new(c)).unwrap_or(c));
+    let start_ns = narf_time::monotonic_ns();
+    let mut ready = false;
+    let _ = narf_scheduler::responsive_spin_until(
+        || {
+            // SAFETY: caller-asserted live config; status reads.
+            let (lnksta, vid) = unsafe {
+                let lnksta =
+                    core::ptr::read_volatile((cfg_va + pcie_off as u64 + 0x12) as *const u16);
+                let vid =
+                    downstream_va.map_or(0x8086, |va| core::ptr::read_volatile(va as *const u16));
+                (lnksta, vid)
+            };
+            let elapsed_ms = narf_time::monotonic_ns().saturating_sub(start_ns) / 1_000_000;
+            match secondary_bus_wait_decision(lnksta, vid, elapsed_ms) {
+                SecondaryBusWait::Ready => {
+                    ready = true;
+                    true
+                }
+                SecondaryBusWait::ResumeAnyway => true,
+                SecondaryBusWait::Wait => false,
+            }
+        },
+        narf_time::Deadline::after_ms(SECONDARY_BUS_WAIT_MS),
+    );
+    ready
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod rp_wait_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -495,4 +571,25 @@ mod rp_wait_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_dpc", smoke_dpc_rp_wait_decision);
+
+    fn smoke_dpc_secondary_bus_wait() -> TestResult {
+        use crate::pcie_aer::link_sts;
+        let up = link_sts::DLL_ACTIVE;
+        if secondary_bus_wait_decision(up, 0x8086, 0) != SecondaryBusWait::Ready {
+            return TestResult::Fail("DLL-active + valid VID must be ready");
+        }
+        // Training, link down, absent downstream: wait, then
+        // resume anyway at the bound.
+        if secondary_bus_wait_decision(up | link_sts::LINK_TRAINING, 0x8086, 0)
+            != SecondaryBusWait::Wait
+            || secondary_bus_wait_decision(0, 0x8086, 0) != SecondaryBusWait::Wait
+            || secondary_bus_wait_decision(up, u16::MAX, 0) != SecondaryBusWait::Wait
+            || secondary_bus_wait_decision(0, u16::MAX, SECONDARY_BUS_WAIT_MS)
+                != SecondaryBusWait::ResumeAnyway
+        {
+            return TestResult::Fail("secondary bus wait decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_dpc", smoke_dpc_secondary_bus_wait);
 }
