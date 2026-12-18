@@ -2782,3 +2782,158 @@ mod footprint_headroom_tests {
         assert_eq!(budget.tightest(over), None);
     }
 }
+
+/// Config row admission shared by the fan-out and module lanes: an unknown
+/// key is a hard error, an m row for a registration-only crate is refused,
+/// a boot-critical driver may not be modularised before autoload-before-
+/// root is proven, and an m row without CI build-module coverage is
+/// incomplete.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleConfigRowInput {
+    /// key known.
+    pub key_known: bool,
+    /// value is m.
+    pub value_is_m: bool,
+    /// real datapath.
+    pub real_datapath: bool,
+    /// ci covered.
+    pub ci_covered: bool,
+    /// boot critical.
+    pub boot_critical: bool,
+}
+
+/// Outcome of the module row admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleConfigRowDecision {
+    /// Accept.
+    Accept,
+    /// RefuseUnknownKey.
+    RefuseUnknownKey,
+    /// RefuseRegistrationOnly.
+    RefuseRegistrationOnly,
+    /// RefuseBootCritical.
+    RefuseBootCritical,
+    /// RequireCiCoverage.
+    RequireCiCoverage,
+}
+
+/// Decide the module config row outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_module_config_row(input: ModuleConfigRowInput) -> ModuleConfigRowDecision {
+    if !input.key_known {
+        return ModuleConfigRowDecision::RefuseUnknownKey;
+    }
+    if input.value_is_m && !input.real_datapath {
+        return ModuleConfigRowDecision::RefuseRegistrationOnly;
+    }
+    if input.value_is_m && input.boot_critical {
+        return ModuleConfigRowDecision::RefuseBootCritical;
+    }
+    if input.value_is_m && !input.ci_covered {
+        return ModuleConfigRowDecision::RequireCiCoverage;
+    }
+    ModuleConfigRowDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn module_config_row_decision_code(decision: ModuleConfigRowDecision) -> u32 {
+    match decision {
+        ModuleConfigRowDecision::Accept => 0,
+        ModuleConfigRowDecision::RefuseUnknownKey => 1,
+        ModuleConfigRowDecision::RefuseRegistrationOnly => 2,
+        ModuleConfigRowDecision::RefuseBootCritical => 3,
+        ModuleConfigRowDecision::RequireCiCoverage => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn module_config_row_is_refusal(decision: ModuleConfigRowDecision) -> bool {
+    matches!(
+        decision,
+        ModuleConfigRowDecision::RefuseUnknownKey
+            | ModuleConfigRowDecision::RefuseRegistrationOnly
+            | ModuleConfigRowDecision::RefuseBootCritical
+    )
+}
+
+#[cfg(test)]
+mod module_config_row_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn module_config_row_decision_table() {
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: false,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: true,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::RefuseUnknownKey
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: false,
+                ci_covered: true,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::RefuseRegistrationOnly
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: true,
+                boot_critical: true
+            }),
+            ModuleConfigRowDecision::RefuseBootCritical
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: false,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::RequireCiCoverage
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: true,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::Accept
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: false,
+                real_datapath: false,
+                ci_covered: false,
+                boot_critical: true
+            }),
+            ModuleConfigRowDecision::Accept
+        );
+        assert_eq!(
+            module_config_row_decision_code(ModuleConfigRowDecision::Accept),
+            0
+        );
+        assert!(module_config_row_is_refusal(
+            ModuleConfigRowDecision::RefuseUnknownKey
+        ));
+    }
+}
