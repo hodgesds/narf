@@ -54,6 +54,8 @@ pub(crate) use narf_drivers_wireless_core::{firmware_asset, future_heap};
 /// The driver. Built in, every layer; as a module, the kernel-free subset
 /// plus [`iwlwifi::module`] (see the crate docs).
 pub mod iwlwifi;
+pub mod iwlwifi_rx_napi_budget;
+pub mod iwlwifi_rx_queue_irq;
 
 narf_driver! {
     name: "iwlwifi",
