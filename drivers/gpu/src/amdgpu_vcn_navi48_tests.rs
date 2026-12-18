@@ -488,6 +488,88 @@ impl Io for Fake {
         self.store(at, value);
         self.dirty = true;
     }
+    fn memory_fill(&mut self, map: MmioRegion, at: u64, words: u64, value: u32) {
+        // #1965: bulk path for the codec arena — slice fill / sparse
+        // DPB counting instead of per-word model dispatch. Semantics
+        // match `memory_write` exactly (same asserts, same dirty).
+        if map.phys.raw() != 0x90004000 + BYTES + ib_words::IB_BYTES {
+            for n in 0..words {
+                self.memory_write(map, at + n * 4, value);
+            }
+            return;
+        }
+        use decode_words as d;
+        if self.decode_memory.is_empty() {
+            self.decode_memory.resize(
+                (decode_words::BYTES - (decode_words::TARGET_GUARD - decode_words::DPB)) as usize,
+                0x5a,
+            );
+        }
+        let bytes = value.to_le_bytes();
+        let mut offset = at;
+        let end = at + words * 4;
+        while offset < end {
+            if offset < d::DPB {
+                let run = (d::DPB - offset).min(end - offset) as usize;
+                let start = offset as usize;
+                for chunk in self.decode_memory[start..start + run].chunks_mut(4) {
+                    chunk.copy_from_slice(&bytes[..chunk.len()]);
+                }
+                offset += run as u64;
+            } else if offset < d::TARGET_GUARD {
+                assert_eq!(value, 0);
+                let run = (d::TARGET_GUARD - offset).min(end - offset);
+                self.decode_dpb_zeroes += run / 4;
+                offset += run;
+            } else {
+                let run = (end - offset) as usize;
+                let start = (offset - (d::TARGET_GUARD - d::DPB)) as usize;
+                for chunk in self.decode_memory[start..start + run].chunks_mut(4) {
+                    chunk.copy_from_slice(&bytes[..chunk.len()]);
+                }
+                offset = end;
+            }
+        }
+        self.dirty = true;
+    }
+    fn memory_sum(&mut self, map: MmioRegion, at: u64, words: u64) -> u64 {
+        if map.phys.raw() != 0x90004000 + BYTES + ib_words::IB_BYTES {
+            let mut sum = 0u64;
+            for n in 0..words {
+                for byte in self.memory_read(map, at + n * 4).to_le_bytes() {
+                    sum += u64::from(byte);
+                }
+            }
+            return sum;
+        }
+        // Codec arena: sparse DPB reads as zero; dense ranges sum
+        // directly from the backing slice.
+        use decode_words as d;
+        let mut sum = 0u64;
+        let mut offset = at;
+        let end = at + words * 4;
+        while offset < end {
+            if offset < d::DPB {
+                let run = (d::DPB - offset).min(end - offset) as usize;
+                sum += self.decode_memory[offset as usize..offset as usize + run]
+                    .iter()
+                    .map(|b| u64::from(*b))
+                    .sum::<u64>();
+                offset += run as u64;
+            } else if offset < d::TARGET_GUARD {
+                offset = d::TARGET_GUARD.min(end);
+            } else {
+                let run = (end - offset) as usize;
+                let start = (offset - (d::TARGET_GUARD - d::DPB)) as usize;
+                sum += self.decode_memory[start..start + run]
+                    .iter()
+                    .map(|b| u64::from(*b))
+                    .sum::<u64>();
+                offset = end;
+            }
+        }
+        sum
+    }
     fn memory_read8(&mut self, _: MmioRegion, at: u64) -> u8 {
         self.memory[at as usize]
     }
