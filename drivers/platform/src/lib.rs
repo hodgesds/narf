@@ -163,6 +163,7 @@ pub mod smbus;
 pub mod thermal;
 pub mod thermal_pm;
 pub mod tpm;
+pub mod tpm_slot_conversation;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
