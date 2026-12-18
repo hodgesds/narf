@@ -183,6 +183,32 @@ fn smoke_bond_create_enslave_release() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_create_enslave_release);
 
+fn smoke_bond_proc_dev_show() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        let text = bonding::proc_dev_show(BOND);
+        for want in [
+            "Ethernet Channel Bonding Driver: v5.4.0",
+            "Bonding Mode: fault-tolerance (active-backup)",
+            "MII Status: up",
+            "MII Polling Interval (ms): 100",
+            "Slave Interface: bondts0",
+            "Slave Interface: bondts1",
+            "Permanent HW addr: 02:00:00:00:b0:01",
+        ] {
+            if !text.contains(want) {
+                return Err("proc bonding show missing a line");
+            }
+        }
+        if !bonding::proc_dev_show("no-such-bond").is_empty() {
+            return Err("proc bonding show for missing bond not empty");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_proc_dev_show);
+
 fn smoke_bond_modes_datapath() -> TestResult {
     result((|| {
         // balance-rr alternates slaves.

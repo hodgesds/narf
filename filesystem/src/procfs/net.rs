@@ -1289,6 +1289,38 @@ pub fn register_private_table(path: &str, render: fn(u64) -> Vec<u8>) {
     register_proc(path, Arc::new(PrivateNetworkTable(NetworkTable(render))));
 }
 
+/// A per-device network table rendered by name (e.g.
+/// `/proc/net/bonding/<dev>`, `bond_procfs.c`): the render fn
+/// receives the device name captured at registration.
+#[derive(Debug)]
+struct NamedTable {
+    name: String,
+    render: fn(&str) -> String,
+}
+
+impl ProcFile for NamedTable {
+    fn read(&self) -> Vec<u8> {
+        (self.render)(&self.name).into_bytes()
+    }
+}
+
+/// Register a named per-device table at `path` (registry path,
+/// e.g. `net/bonding/bond0`).
+pub fn register_named_table(path: &str, name: &str, render: fn(&str) -> String) {
+    register_proc(
+        path,
+        Arc::new(NamedTable {
+            name: String::from(name),
+            render,
+        }),
+    );
+}
+
+/// Remove a named per-device table registered at `path`.
+pub fn unregister_named_table(path: &str) {
+    let _ = super::unregister_proc(path);
+}
+
 /// Register every /proc/net/* file. Called from a single boot-time
 /// initcall so the files appear together. Idempotent — repeated
 /// calls just replace the old `Arc<dyn ProcFile>` handles.
