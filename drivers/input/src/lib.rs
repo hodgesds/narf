@@ -20,6 +20,7 @@ pub mod amd_sfh;
 pub mod goodix;
 pub mod goodix_berlin;
 pub mod goodix_gt9xx_config;
+pub mod goodix_gt9xx_irq;
 pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_features;
