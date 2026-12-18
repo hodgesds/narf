@@ -531,6 +531,34 @@ pub async fn try_bind_touchpad_already_addressed(
     Ok(())
 }
 
+/// Consecutive transport errors before a USB touchpad
+/// binding is given up (issue #2806).
+pub const TRANSPORT_ERROR_LIMIT: u32 = 3;
+
+/// What the pump does after a transport error (issue
+/// #2806): Linux relies on hid-core transport recovery
+/// plus `mt_reset_resume`; NARF's pump silently broke its
+/// loop, leaving the binding registered with held
+/// contacts. Re-arm for transient errors, escalate to
+/// release-and-unregister at the cap so a dead endpoint
+/// cannot leave ghost fingers bound forever.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TransportErrorAction {
+    Rearm,
+    ReleaseAndUnregister,
+}
+
+/// Decide the recovery action for the `consecutive`-th
+/// transport error in a row (1-based; a successful report
+/// resets the count).
+pub fn transport_error_action(consecutive: u32) -> TransportErrorAction {
+    if consecutive >= TRANSPORT_ERROR_LIMIT {
+        TransportErrorAction::ReleaseAndUnregister
+    } else {
+        TransportErrorAction::Rearm
+    }
+}
+
 /// Unregister a touchpad's evdev DeviceNode from the ROUTER.
 /// Call when the device is detached / unplugged. Held contacts
 /// are released first (issue #2806, Linux `mt_remove` ->
@@ -1136,5 +1164,27 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/touchpad",
         smoke_usb_touchpad_relative_feed_is_first_contact_only
+    );
+
+    fn smoke_usb_touchpad_transport_error_action() -> TestResult {
+        // Issue #2806: re-arm transient errors, give up at cap.
+        if transport_error_action(1) != TransportErrorAction::Rearm
+            || transport_error_action(TRANSPORT_ERROR_LIMIT - 1)
+                != TransportErrorAction::Rearm
+        {
+            return TestResult::Fail("transient errors must re-arm");
+        }
+        if transport_error_action(TRANSPORT_ERROR_LIMIT)
+            != TransportErrorAction::ReleaseAndUnregister
+            || transport_error_action(TRANSPORT_ERROR_LIMIT + 5)
+                != TransportErrorAction::ReleaseAndUnregister
+        {
+            return TestResult::Fail("errors at/over cap must release+unregister");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_transport_error_action
     );
 }
