@@ -608,3 +608,183 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         self.write_sector(lba, &sector).await
     }
 }
+
+/// FAT cluster-chain classification (FATGEN103 §4, Linux `fat_ent_read` /
+/// `fat_get_cluster`): the value stored in a FAT entry for the current
+/// cluster decides whether the chain continues, ends, or is corrupt.
+/// Power-off safety (#3687) depends on never following a torn chain
+/// forever: a cycle or an out-of-range link must stop the walk with a
+/// named error instead of looping or reading outside the volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatChainStep {
+    /// Link to the next cluster (2..=max_cluster).
+    Next(u32),
+    /// End-of-chain marker (>= EOC threshold for the FAT width).
+    End,
+    /// Bad-cluster marker (0xFFF7 / 0x0FFFFFF7): chain is damaged.
+    Bad,
+    /// Free entry (0) inside a live chain: torn allocation.
+    FreeInChain,
+    /// Reserved / out-of-range link (1, or beyond the volume).
+    Corrupt(u32),
+}
+
+/// EOC threshold and bad-cluster value per FAT width (12/16/32).
+pub const fn fat_chain_thresholds(fat_bits: u32) -> Option<(u32, u32)> {
+    match fat_bits {
+        12 => Some((0x0FF8, 0x0FF7)),
+        16 => Some((0xFFF8, 0xFFF7)),
+        32 => Some((0x0FFF_FFF8, 0x0FFF_FFF7)),
+        _ => None,
+    }
+}
+
+/// Classify one FAT entry value. `max_cluster` is the highest valid data
+/// cluster number on the volume (`count_of_clusters + 1`); links above it
+/// that are not EOC/bad markers are corruption, as Linux treats them in
+/// `fat_chain_add`/`fat_ent_read` bounds checks.
+pub fn fat_chain_step(fat_bits: u32, entry: u32, max_cluster: u32) -> FatChainStep {
+    let Some((eoc, bad)) = fat_chain_thresholds(fat_bits) else {
+        return FatChainStep::Corrupt(entry);
+    };
+    let mask = if fat_bits == 32 {
+        0x0FFF_FFFF
+    } else {
+        (1u32 << fat_bits) - 1
+    };
+    let entry = entry & mask;
+    if entry >= eoc {
+        FatChainStep::End
+    } else if entry == bad {
+        FatChainStep::Bad
+    } else if entry == 0 {
+        FatChainStep::FreeInChain
+    } else if entry == 1 || entry > max_cluster {
+        FatChainStep::Corrupt(entry)
+    } else {
+        FatChainStep::Next(entry)
+    }
+}
+
+/// Whole-chain walk budget: a valid chain can visit each data cluster at
+/// most once, so `count_of_clusters` steps is the hard bound. Exceeding
+/// it proves a cycle (the classic torn-FAT power-off artefact) without
+/// needing a visited set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatChainWalk {
+    pub budget: u32,
+    pub visited: u32,
+    pub last: u32,
+}
+
+impl FatChainWalk {
+    pub const fn new(start_cluster: u32, count_of_clusters: u32) -> Self {
+        Self {
+            budget: count_of_clusters,
+            visited: 0,
+            last: start_cluster,
+        }
+    }
+
+    /// Record arriving at `cluster`; `Err(())` when the budget is spent,
+    /// which the caller reports as a cyclic chain rather than looping.
+    pub fn arrive(&mut self, cluster: u32) -> Result<(), ()> {
+        if self.visited >= self.budget {
+            return Err(());
+        }
+        self.visited += 1;
+        self.last = cluster;
+        Ok(())
+    }
+
+    pub const fn remaining(&self) -> u32 {
+        self.budget - self.visited
+    }
+}
+
+/// Byte length a chain of `clusters` clusters covers, capped at the file
+/// size Linux reports: a chain longer than the directory entry claims is
+/// truncated to `file_size`, a shorter one is a short read (torn write).
+pub fn fat_chain_bytes(clusters: u32, cluster_bytes: u32, file_size: u64) -> u64 {
+    let covered = u64::from(clusters) * u64::from(cluster_bytes);
+    covered.min(file_size)
+}
+
+/// Whether a chain length is consistent with `file_size`: Linux
+/// `fat_calc_dir_size`/truncate paths expect
+/// `ceil(file_size / cluster_bytes)` clusters (0 for an empty file,
+/// whose start cluster must also be 0).
+pub fn fat_chain_len_consistent(clusters: u32, cluster_bytes: u32, file_size: u64) -> bool {
+    if cluster_bytes == 0 {
+        return false;
+    }
+    if file_size == 0 {
+        return clusters == 0;
+    }
+    let want = file_size.div_ceil(u64::from(cluster_bytes));
+    u64::from(clusters) == want
+}
+
+#[cfg(test)]
+mod wave3_fat_chain_tests {
+    use super::*;
+
+    #[test]
+    fn thresholds_per_width() {
+        assert_eq!(fat_chain_thresholds(12), Some((0x0FF8, 0x0FF7)));
+        assert_eq!(fat_chain_thresholds(16), Some((0xFFF8, 0xFFF7)));
+        assert_eq!(fat_chain_thresholds(32), Some((0x0FFF_FFF8, 0x0FFF_FFF7)));
+        assert_eq!(fat_chain_thresholds(24), None);
+    }
+
+    #[test]
+    fn step_classification_fat32() {
+        let max = 100_000;
+        assert_eq!(fat_chain_step(32, 2, max), FatChainStep::Next(2));
+        assert_eq!(fat_chain_step(32, max, max), FatChainStep::Next(max));
+        assert_eq!(fat_chain_step(32, 0x0FFF_FFFF, max), FatChainStep::End);
+        assert_eq!(fat_chain_step(32, 0x0FFF_FFF8, max), FatChainStep::End);
+        assert_eq!(fat_chain_step(32, 0x0FFF_FFF7, max), FatChainStep::Bad);
+        assert_eq!(fat_chain_step(32, 0, max), FatChainStep::FreeInChain);
+        assert_eq!(fat_chain_step(32, 1, max), FatChainStep::Corrupt(1));
+        assert_eq!(
+            fat_chain_step(32, max + 1, max),
+            FatChainStep::Corrupt(max + 1)
+        );
+        // Reserved high nibble is masked, as Linux masks FAT32 entries.
+        assert_eq!(fat_chain_step(32, 0xF000_0005, max), FatChainStep::Next(5));
+    }
+
+    #[test]
+    fn step_classification_fat16_and_12() {
+        assert_eq!(fat_chain_step(16, 0xFFFF, 40_000), FatChainStep::End);
+        assert_eq!(fat_chain_step(16, 0xFFF7, 40_000), FatChainStep::Bad);
+        assert_eq!(fat_chain_step(12, 0x0FF8, 4_000), FatChainStep::End);
+        assert_eq!(fat_chain_step(12, 0x0FF7, 4_000), FatChainStep::Bad);
+        assert_eq!(
+            fat_chain_step(12, 4_001, 4_000),
+            FatChainStep::Corrupt(4_001)
+        );
+    }
+
+    #[test]
+    fn walk_budget_proves_cycle() {
+        let mut walk = FatChainWalk::new(2, 3);
+        assert!(walk.arrive(2).is_ok());
+        assert!(walk.arrive(3).is_ok());
+        assert!(walk.arrive(2).is_ok());
+        assert_eq!(walk.remaining(), 0);
+        assert!(walk.arrive(3).is_err());
+    }
+
+    #[test]
+    fn chain_bytes_and_consistency() {
+        assert_eq!(fat_chain_bytes(4, 4096, 10_000), 10_000);
+        assert_eq!(fat_chain_bytes(1, 4096, 10_000), 4096);
+        assert!(fat_chain_len_consistent(3, 4096, 10_000));
+        assert!(!fat_chain_len_consistent(2, 4096, 10_000));
+        assert!(fat_chain_len_consistent(0, 4096, 0));
+        assert!(!fat_chain_len_consistent(1, 4096, 0));
+        assert!(!fat_chain_len_consistent(1, 0, 10));
+    }
+}
