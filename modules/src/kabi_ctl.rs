@@ -1637,3 +1637,141 @@ fn smoke_kabi_ctl_pci_remove_upcall() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_ctl_pci_remove_upcall);
+
+/// Module unload admission with generation identity: a live reference count
+/// or bound devices refuse with EBUSY semantics, a stale generation never
+/// unloads its successor, and a module already retiring reports that state
+/// instead of double-freeing.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleUnloadGateInput {
+    /// refcount.
+    pub refcount: u32,
+    /// bound devices.
+    pub bound_devices: u32,
+    /// generation current.
+    pub generation_current: bool,
+    /// retiring.
+    pub retiring: bool,
+}
+
+/// Outcome of the unload admission gate decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleUnloadGateDecision {
+    /// Unload.
+    Unload,
+    /// AlreadyRetiring.
+    AlreadyRetiring,
+    /// RefuseBusy.
+    RefuseBusy,
+    /// RefuseBound.
+    RefuseBound,
+    /// RefuseStale.
+    RefuseStale,
+}
+
+/// Decide the module unload gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_module_unload_gate(input: ModuleUnloadGateInput) -> ModuleUnloadGateDecision {
+    if !input.generation_current {
+        return ModuleUnloadGateDecision::RefuseStale;
+    }
+    if input.retiring {
+        return ModuleUnloadGateDecision::AlreadyRetiring;
+    }
+    if input.refcount > 0 {
+        return ModuleUnloadGateDecision::RefuseBusy;
+    }
+    if input.bound_devices > 0 {
+        return ModuleUnloadGateDecision::RefuseBound;
+    }
+    ModuleUnloadGateDecision::Unload
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn module_unload_gate_decision_code(decision: ModuleUnloadGateDecision) -> u32 {
+    match decision {
+        ModuleUnloadGateDecision::Unload => 0,
+        ModuleUnloadGateDecision::AlreadyRetiring => 1,
+        ModuleUnloadGateDecision::RefuseBusy => 2,
+        ModuleUnloadGateDecision::RefuseBound => 3,
+        ModuleUnloadGateDecision::RefuseStale => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn module_unload_gate_is_refusal(decision: ModuleUnloadGateDecision) -> bool {
+    matches!(
+        decision,
+        ModuleUnloadGateDecision::RefuseBusy
+            | ModuleUnloadGateDecision::RefuseBound
+            | ModuleUnloadGateDecision::RefuseStale
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod module_unload_gate_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_module_unload_gate_wave3700() -> TestResult {
+        if decide_module_unload_gate(ModuleUnloadGateInput {
+            refcount: 0,
+            bound_devices: 0,
+            generation_current: false,
+            retiring: false,
+        }) != ModuleUnloadGateDecision::RefuseStale
+        {
+            return TestResult::Fail("module-unload-gate decision wrong");
+        }
+        if decide_module_unload_gate(ModuleUnloadGateInput {
+            refcount: 0,
+            bound_devices: 0,
+            generation_current: true,
+            retiring: true,
+        }) != ModuleUnloadGateDecision::AlreadyRetiring
+        {
+            return TestResult::Fail("module-unload-gate decision wrong");
+        }
+        if decide_module_unload_gate(ModuleUnloadGateInput {
+            refcount: 1,
+            bound_devices: 0,
+            generation_current: true,
+            retiring: false,
+        }) != ModuleUnloadGateDecision::RefuseBusy
+        {
+            return TestResult::Fail("module-unload-gate decision wrong");
+        }
+        if decide_module_unload_gate(ModuleUnloadGateInput {
+            refcount: 0,
+            bound_devices: 2,
+            generation_current: true,
+            retiring: false,
+        }) != ModuleUnloadGateDecision::RefuseBound
+        {
+            return TestResult::Fail("module-unload-gate decision wrong");
+        }
+        if decide_module_unload_gate(ModuleUnloadGateInput {
+            refcount: 0,
+            bound_devices: 0,
+            generation_current: true,
+            retiring: false,
+        }) != ModuleUnloadGateDecision::Unload
+        {
+            return TestResult::Fail("module-unload-gate decision wrong");
+        }
+        if module_unload_gate_decision_code(ModuleUnloadGateDecision::Unload) != 0 {
+            return TestResult::Fail("module-unload-gate decision code wrong");
+        }
+        if !module_unload_gate_is_refusal(ModuleUnloadGateDecision::RefuseBusy) {
+            return TestResult::Fail("module-unload-gate refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/src", smoke_module_unload_gate_wave3700);
+}
