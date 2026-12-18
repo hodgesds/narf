@@ -1035,6 +1035,38 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
     None
 }
 
+/// Why [`remove_swap_area`] refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RemoveSwapError {
+    /// No area is installed at that `swap_type`.
+    NotFound,
+    /// The area still holds resident pages. Linux `swapoff`
+    /// drains them back into RAM first; NARF has no drain walk
+    /// yet, so removal refuses instead of orphaning the swap
+    /// PTEs that name this area.
+    Resident(u64),
+}
+
+/// Remove the swap area at `swap_type` (the `swapoff(2)` core),
+/// freeing the id for a later [`add_swap_area`]. Refuses while
+/// pages are resident (see [`RemoveSwapError::Resident`]); the
+/// area is untouched on refusal.
+pub fn remove_swap_area(swap_type: u8) -> Result<(), RemoveSwapError> {
+    let mut swap = SWAP.lock();
+    let slot = swap
+        .areas
+        .get_mut(usize::from(swap_type))
+        .ok_or(RemoveSwapError::NotFound)?;
+    match slot {
+        None => Err(RemoveSwapError::NotFound),
+        Some(area) if area.resident != 0 => Err(RemoveSwapError::Resident(area.resident)),
+        Some(_) => {
+            *slot = None;
+            Ok(())
+        }
+    }
+}
+
 /// Snapshot every installed area, lowest `swap_type` first.
 pub fn swap_area_descs() -> Vec<SwapAreaDesc> {
     let swap = SWAP.lock();
@@ -3111,4 +3143,58 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/swap", smoke_swap_batch_knob);
+    fn smoke_swap_remove_area() -> TestResult {
+        __reset_for_test();
+        // Removing nothing refuses.
+        if remove_swap_area(0) != Err(RemoveSwapError::NotFound) {
+            return TestResult::Fail("remove of absent area accepted");
+        }
+        let first = match add_swap_area(ZramBackend::new(), 10) {
+            Some(t) => t,
+            None => return TestResult::Fail("add_swap_area failed"),
+        };
+        let second = match add_swap_area_tiered(ZramBackend::new(), 5, SwapTier::CompressedRam, 64)
+        {
+            Some(t) => t,
+            None => return TestResult::Fail("add_swap_area_tiered failed"),
+        };
+        if swap_area_descs().len() != 2 {
+            return TestResult::Fail("two areas not described");
+        }
+        // Simulate a resident page: removal must refuse and keep
+        // the area installed.
+        {
+            let mut swap = SWAP.lock();
+            swap.areas[usize::from(first)]
+                .as_mut()
+                .expect("first area")
+                .resident = 1;
+        }
+        if remove_swap_area(first) != Err(RemoveSwapError::Resident(1))
+            || swap_area_descs().len() != 2
+        {
+            return TestResult::Fail("resident area removal not refused cleanly");
+        }
+        {
+            let mut swap = SWAP.lock();
+            swap.areas[usize::from(first)]
+                .as_mut()
+                .expect("first area")
+                .resident = 0;
+        }
+        if remove_swap_area(first).is_err() || swap_area_descs().len() != 1 {
+            return TestResult::Fail("drained area removal failed");
+        }
+        // The freed swap_type is reused by the next add.
+        match add_swap_area(ZramBackend::new(), 1) {
+            Some(t) if t == first => {}
+            _ => return TestResult::Fail("freed swap_type not reused"),
+        }
+        if remove_swap_area(second).is_err() {
+            return TestResult::Fail("second area removal failed");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/swap", smoke_swap_remove_area);
 }
