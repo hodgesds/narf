@@ -47,6 +47,7 @@ default = ["builtin"]
 # Built-in: pull the real kernel crates. The driver body only compiles here.
 builtin = [
     "dep:narf-aml",
+    "dep:narf-console",
     "dep:narf-drivers-leds",
     "dep:narf-kernel-test",
     "dep:narf-lib",
@@ -65,6 +66,7 @@ narf-driver-macros = { path = "../../../driver-macros" }
 
 # Real kernel crates — present for `builtin`, absent for `module`.
 narf-aml          = { path = "../../../aml", optional = true }
+narf-console      = { path = "../../../console", optional = true }
 narf-drivers-leds = { path = "../../leds", optional = true }
 narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
 narf-lib          = { path = "../../../lib", optional = true }

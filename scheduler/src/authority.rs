@@ -69,6 +69,11 @@ pub struct CallerAuthority {
     pub(crate) domain: Arc<DomainState>,
     caps: IrqSafeSpinLock<CapTable>,
     watchers: IrqSafeSpinLock<Vec<Weak<AuthorityWatch>>>,
+    /// Bootstrap ring-id record (issue #2543): minted ids,
+    /// generation, already-bootstrapped latch. The dispatch
+    /// gate admits a presented ring id only through this
+    /// record plus the table entry it names.
+    bootstrap_rings: IrqSafeSpinLock<crate::bootstrap_ring_admission::BootstrapRingRecord>,
 }
 
 impl CallerAuthority {
@@ -78,6 +83,9 @@ impl CallerAuthority {
             domain: Arc::new(DomainState::new(domain, false)),
             caps: IrqSafeSpinLock::new(CapTable::new()),
             watchers: IrqSafeSpinLock::new(Vec::new()),
+            bootstrap_rings: IrqSafeSpinLock::new(
+                crate::bootstrap_ring_admission::BootstrapRingRecord::new(),
+            ),
         }
     }
 
@@ -146,6 +154,107 @@ impl CallerAuthority {
     /// Whether this task's bootstrap set was populated (#2543).
     pub fn bootstrap_populated(&self) -> bool {
         self.caps.lock().bootstrap_populated()
+    }
+
+    /// Mint this task's bootstrap ring ids (issue #2543):
+    /// the Bootstrap syscall's SQ/CQ pair, recorded so a
+    /// presented id can be admitted fail-closed. A second
+    /// mint in the same generation is refused.
+    pub fn mint_bootstrap_rings(
+        &self,
+        sq_id: u64,
+        cq_id: u64,
+    ) -> Result<(), crate::bootstrap_ring_admission::MintError> {
+        self.bootstrap_rings.lock().mint(sq_id, cq_id)
+    }
+
+    /// Admit a presented ring id for `expected` side
+    /// (issue #2543): only `Admit` may proceed to table
+    /// resolution; every refusal collapses to the gate's
+    /// `Revoked` at the syscall edge.
+    pub fn admit_bootstrap_ring(
+        &self,
+        expected: crate::bootstrap_ring_admission::RingSide,
+        presented: u64,
+        presented_generation: u32,
+    ) -> crate::bootstrap_ring_admission::RingAdmission {
+        crate::bootstrap_ring_admission::admit_ring_id(
+            &self.bootstrap_rings.lock(),
+            expected,
+            presented,
+            presented_generation,
+        )
+    }
+
+    /// Current bootstrap generation (issue #2543).
+    pub fn bootstrap_generation(&self) -> u32 {
+        self.bootstrap_rings.lock().generation()
+    }
+
+    /// Install a validated bootstrap plan as one
+    /// transaction (issue #2543): entries install in slot
+    /// order through `install_one` (the caller supplies
+    /// the cap for each entry, since kinds are typed);
+    /// the first failure rolls back the installed prefix
+    /// in reverse order via the merged transaction
+    /// decision, so a task never starts half-populated.
+    /// Returns entries installed on commit.
+    pub fn install_bootstrap_plan(
+        &self,
+        plan: &crate::bootstrap_slot_plan::BootstrapPlan,
+        install_one: &mut dyn FnMut(
+            crate::bootstrap_slot_plan::BootstrapEntry,
+        ) -> Result<u32, CapError>,
+    ) -> Result<usize, CapError> {
+        use crate::bootstrap_install_rollback::{
+            decide_transaction, judge_rollback, InstallOutcome, RollbackVerdict,
+            TransactionDecision,
+        };
+        let entries: Vec<_> = plan.install_order().collect();
+        let slots: Vec<u16> = entries.iter().map(|e| e.slot).collect();
+        let mut outcomes = Vec::new();
+        let mut positions: Vec<u32> = Vec::new();
+        let mut first_err = None;
+        for entry in &entries {
+            match install_one(*entry) {
+                Ok(position) => {
+                    positions.push(position);
+                    outcomes.push(InstallOutcome::Installed);
+                }
+                Err(e) => {
+                    outcomes.push(match e {
+                        CapError::CapTableFull => InstallOutcome::OutOfMemory,
+                        CapError::RightsTooWeak => InstallOutcome::RightsRejected,
+                        _ => InstallOutcome::SlotOccupied,
+                    });
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        match decide_transaction(&slots, &outcomes) {
+            TransactionDecision::Commit { installed } => Ok(installed),
+            TransactionDecision::Rollback { clear_count, .. } => {
+                // Roll back the installed prefix in reverse
+                // order; positions are in install order.
+                let mut clear_outcomes = Vec::new();
+                let mut table = self.caps.lock();
+                for position in positions.iter().rev().take(clear_count) {
+                    clear_outcomes.push(table.revoke_slot(*position));
+                }
+                drop(table);
+                // A poisoned table must not be reused: retire
+                // the authority so no dispatch resolves
+                // through the half-cleared set.
+                if let RollbackVerdict::PoisonedTable { .. } = judge_rollback(&clear_outcomes) {
+                    self.retire();
+                }
+                // The ring record must not claim a bootstrap
+                // whose caps were rolled back.
+                self.bootstrap_rings.lock().revoke();
+                Err(first_err.unwrap_or(CapError::Revoked))
+            }
+        }
     }
 
     pub fn transfer_to(

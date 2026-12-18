@@ -20327,7 +20327,20 @@ fn fsize_check_resize(task: u64, current_size: u64, new_size: u64) -> Result<(),
 /// `fs/coredump.c`: `cprm.limit = rlimit(RLIMIT_CORE)`, the ceiling on the
 /// core file a fatal signal may write.
 pub(crate) fn coredump_limit(task: u64) -> u64 {
-    read_rlimit(task, RLIMIT_CORE).map_or(RLIM_INFINITY, |p| p.cur)
+    // RLIMIT_CORE is a per-process limit (Linux
+    // `signal_struct->rlim`): a worker thread that crashes
+    // dumps under the thread-group leader's limit, not a
+    // per-thread default. Reading the crashing thread's
+    // own row gave worker-thread crashes the stock 0 even
+    // with `ulimit -c unlimited` set on the process
+    // (issue #2402). Resolve the leader first; fall back
+    // to the task itself when no leader is recorded.
+    let leader = task_to_pid_raw(task)
+        .and_then(pid_to_task_raw)
+        .unwrap_or(task);
+    read_rlimit(leader, RLIMIT_CORE)
+        .or_else(|| read_rlimit(task, RLIMIT_CORE))
+        .map_or(RLIM_INFINITY, |p| p.cur)
 }
 
 /// Linux `umh_coredump_setup`: a coredump helper runs with `RLIMIT_CORE`

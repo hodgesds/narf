@@ -1320,6 +1320,10 @@ fn dump_to_file(
         }
     };
     if dump_interrupted(task) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} dump interrupted after parent resolution; skipping core dump"
+        );
         return;
     }
 
@@ -1338,6 +1342,10 @@ fn dump_to_file(
         // Clear an old core dump file.
         dump_unlink(&parent, &leaf);
         if dump_interrupted(task) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} dump interrupted after unlinking old core; skipping core dump"
+            );
             return;
         }
     }
@@ -1360,7 +1368,14 @@ fn dump_to_file(
     match emit_dump(
         task, signum, state, fp, pid, &regions, &dont_dump, filters, &sink, limit,
     ) {
-        Ok(()) => {}
+        Ok(()) => {
+            // Success is named too (#2402): on hardware the
+            // absence of any line was the whole bug report.
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} core written to {path}"
+            );
+        }
         Err(failure) => {
             // #2402: a non-metadata emit failure truncated the
             // core silently; name it too.
@@ -1415,12 +1430,22 @@ fn dump_to_pipe(
         return;
     };
     if dump_interrupted(task) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} pipe dump interrupted before helper spawn; skipping core dump"
+        );
         return;
     }
 
     let as_ref = match narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)) {
         Some(a) => a,
-        None => return,
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} no live address space for pipe dump; skipping core dump"
+            );
+            return;
+        }
     };
     let regions = as_ref.regions_snapshot();
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
@@ -1462,17 +1487,18 @@ fn dump_to_pipe(
     // end's drop below.
     drop(sink);
     match emit {
-        Ok(()) => {}
+        Ok(()) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} core piped to helper"
+            );
+        }
         Err(failure) => {
-            if matches!(
-                failure.error,
-                DumpWriteError::Filesystem(FsError::BrokenPipe)
-            ) {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "coredump: pid={pid} pipe to core helper broke; dump truncated"
-                );
-            }
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} pipe dump write failed: {:?}; dump truncated",
+                failure.error
+            );
         }
     }
     // `wait_for_dump_helpers`, only when `core_pipe_limit` is nonzero: the

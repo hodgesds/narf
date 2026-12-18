@@ -323,7 +323,36 @@ impl LedDevice for DriverLed {
 /// logging. Unavailable LEDs are skipped (absent method, never an
 /// error in the other LED). The kbdlight level is re-seeded from
 /// hardware first, so a reload picks up the level left behind.
+/// Availability census for silicon validation (issue
+/// #2448): which mechanisms this machine actually exposes,
+/// so a hardware run can attribute a missing LED to an
+/// absent AML method instead of a driver defect. Order:
+/// generic EC LED, kbdlight, mute, micmute.
+pub fn availability_census() -> [bool; 4] {
+    [
+        method_available(EC_LED_PATH),
+        kbdlight_supported(),
+        mute_available(),
+        micmute_available(),
+    ]
+}
+
 pub fn register() {
+    // Census first (issue #2448): one boot line naming
+    // which mechanisms exist on this machine, so the
+    // P14s silicon run is attributable from the console.
+    let census = availability_census();
+    {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  thinkpad-led: generic={} kbdlight={} mute={} micmute={}",
+            census[0],
+            census[1],
+            census[2],
+            census[3]
+        );
+    }
     driver::seed_kbdlight(&BACKEND);
     for (idx, def) in LED_DEFS.iter().enumerate() {
         if !driver::def_available(&BACKEND, def) {
