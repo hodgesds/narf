@@ -26,6 +26,7 @@ pub mod can_mcan;
 pub mod phy;
 pub mod can_bittiming;
 pub mod publish;
+pub mod can_socket;
 pub mod rtl_phy;
 
 use narf_ipc::{Consumer, Producer};
