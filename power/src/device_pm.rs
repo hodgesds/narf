@@ -363,6 +363,7 @@ impl DevicePmEntry {
         if crate::pm_debug::debug_messages() {
             narf_console::write_str(&alloc::format!("PM: {} {} ...\n", phase.label(), self.name));
         }
+        crate::pm_debug::trace_device(&self.name, phase.label());
         let start = narf_time::wall::monotonic_ns();
         let result = self.run_inner(phase);
         crate::pm_debug::show_device_time(
