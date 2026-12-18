@@ -2182,3 +2182,50 @@ impl Interface for Registered {
         self.0.tx_ring()
     }
 }
+
+/// Monitor `set_iftype` admission (issue #2981): switching
+/// to the monitor vdev is down-only (Linux
+/// `ath10k_mac_op_change_interface` removes/creates vdevs
+/// while down) and refused when the firmware profile has
+/// no monitor vdev or another vdev still owns the radio.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Ath10kMonitorAdmission {
+    Allow,
+    BusyUp,
+    Unsupported,
+}
+
+/// Decide a monitor set_iftype request.
+#[allow(dead_code)] // wired by the set_iftype slice under #2981
+pub fn ath10k_monitor_admission(
+    capable: bool,
+    interface_up: bool,
+    other_vdevs: u8,
+) -> Ath10kMonitorAdmission {
+    if !capable {
+        Ath10kMonitorAdmission::Unsupported
+    } else if interface_up || other_vdevs != 0 {
+        Ath10kMonitorAdmission::BusyUp
+    } else {
+        Ath10kMonitorAdmission::Allow
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2981_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_ath10k_monitor_admission() -> TestResult {
+
+        if ath10k_monitor_admission(false, false, 0) != Ath10kMonitorAdmission::Unsupported
+            || ath10k_monitor_admission(true, true, 0) != Ath10kMonitorAdmission::BusyUp
+            || ath10k_monitor_admission(true, false, 1) != Ath10kMonitorAdmission::BusyUp
+            || ath10k_monitor_admission(true, false, 0) != Ath10kMonitorAdmission::Allow
+        {
+            return TestResult::Fail("capable + down + sole vdev only");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/ath10k", smoke_ath10k_monitor_admission);
+}
