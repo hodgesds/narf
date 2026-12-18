@@ -1207,6 +1207,54 @@ fn smoke_btrfs_sys_chunk_array_parse() -> TestResult {
     {
         return TestResult::Fail("RAID6 data/P/Q rotation mapped incorrectly");
     }
+    // Overlapping chunks are corruption, not first-match (#3611):
+    // a second sys-array chunk claiming part of the first chunk's
+    // logical range must refuse the seed, as must a zero-length
+    // chunk. Adjacent (touching) chunks stay legal.
+    let mut overlap = build_sys_chunk(
+        0x10_0000,
+        0x10_0000,
+        0x50_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    );
+    overlap.extend(build_sys_chunk(
+        0x18_0000,
+        0x10_0000,
+        0x60_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    ));
+    if !matches!(
+        ChunkMap::seed_from_sys_array(&overlap),
+        Err(FsError::InvalidData)
+    ) {
+        return TestResult::Fail("overlapping sys chunks must be InvalidData");
+    }
+    let zero = build_sys_chunk(0x10_0000, 0, 0x50_0000, format::BLOCK_GROUP_SYSTEM, 1);
+    if !matches!(
+        ChunkMap::seed_from_sys_array(&zero),
+        Err(FsError::InvalidData)
+    ) {
+        return TestResult::Fail("zero-length sys chunk must be InvalidData");
+    }
+    let mut adjacent = build_sys_chunk(
+        0x10_0000,
+        0x10_0000,
+        0x50_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    );
+    adjacent.extend(build_sys_chunk(
+        0x20_0000,
+        0x10_0000,
+        0x60_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    ));
+    if ChunkMap::seed_from_sys_array(&adjacent).is_err() {
+        return TestResult::Fail("adjacent sys chunks must parse");
+    }
     TestResult::Pass
 }
 

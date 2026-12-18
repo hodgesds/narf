@@ -150,6 +150,14 @@ impl ChunkMap {
             .iter()
             .position(|entry| entry.logical_start == logical_start)
             .ok_or(FsError::NotFound)?;
+        // The replacement must not grow over a neighbouring chunk
+        // (#3611): two chunks claiming one logical range make every
+        // later translation first-match arbitrary.
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i != slot && ranges_overlap(entry, &replacement) {
+                return Err(FsError::InvalidData);
+            }
+        }
         self.entries[slot] = replacement;
         Ok(())
     }
@@ -472,6 +480,25 @@ impl ChunkMap {
         if profile == ChunkProfile::Dup && stripes[0].devid != stripes[1].devid {
             return Err(FsError::InvalidData);
         }
+        // Chunk/block-group overlap validation (#3611): a zero-length
+        // or wrapping chunk, or one overlapping a chunk already in
+        // the map, is on-disk corruption (torn chunk-tree write,
+        // crafted image). Linux refuses it in `btrfs_read_chunk_tree`
+        // / `validate_chunk_item`; accepting it here made logical
+        // translation first-match arbitrary, so a write could land
+        // in the wrong block group after a hard poweroff. This
+        // covers the sys-array seed, the chunk-tree load, and
+        // balance/growth registration, which all funnel here.
+        let end = logical_start
+            .checked_add(length)
+            .filter(|_| length != 0)
+            .ok_or(FsError::InvalidData)?;
+        if self.entries.iter().any(|entry| {
+            logical_start < entry.logical_start.saturating_add(entry.length)
+                && entry.logical_start < end
+        }) {
+            return Err(FsError::InvalidData);
+        }
 
         self.entries.push(ChunkMapEntry {
             logical_start,
@@ -522,4 +549,10 @@ impl ChunkMap {
         }
         Ok(map)
     }
+}
+
+/// Whether two chunks claim any of the same logical range (#3611).
+fn ranges_overlap(a: &ChunkMapEntry, b: &ChunkMapEntry) -> bool {
+    a.logical_start < b.logical_start.saturating_add(b.length)
+        && b.logical_start < a.logical_start.saturating_add(a.length)
 }
