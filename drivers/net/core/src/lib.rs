@@ -22,6 +22,7 @@ extern crate alloc;
 
 /// CAN frame codec + fault confinement (#1060).
 pub mod can;
+pub mod can_mcan;
 pub mod phy;
 pub mod publish;
 pub mod rtl_phy;
