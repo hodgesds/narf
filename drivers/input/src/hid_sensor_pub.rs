@@ -65,6 +65,10 @@
 //! and `*_scale` attributes immediately (they exist from probe, as in
 //! IIO), while its `*_raw` attributes read as the empty string until
 //! the first reading lands — there is no fabricated zero sample.
+//! Per-channel `*_input` attributes carry the processed SI value
+//! (`(raw + offset) * scale`, offset 0) for consumers that do not
+//! apply scale themselves; they follow the same empty-until-first-
+//! reading rule.
 //!
 //! `sampling_frequency` (Hz) is writable on transports that can
 //! programme the report interval (SFH, ISH): the store queues a
@@ -380,6 +384,62 @@ fn iio_channel_attrs(kind: HidSensorKind) -> &'static [&'static str] {
     }
 }
 
+/// The `*_input` (processed SI) attribute names for a kind, in
+/// the same channel order as [`iio_channel_attrs`].
+fn iio_input_attrs(kind: HidSensorKind) -> &'static [&'static str] {
+    match kind {
+        HidSensorKind::Accelerometer3D => {
+            &["in_accel_x_input", "in_accel_y_input", "in_accel_z_input"]
+        }
+        HidSensorKind::Gyrometer3D => &[
+            "in_anglvel_x_input",
+            "in_anglvel_y_input",
+            "in_anglvel_z_input",
+        ],
+        HidSensorKind::Magnetometer3D => &["in_magn_x_input", "in_magn_y_input", "in_magn_z_input"],
+        HidSensorKind::AmbientLight => &["in_illuminance_input"],
+        HidSensorKind::Proximity => &["in_proximity_input"],
+        HidSensorKind::Inclinometer => {
+            &["in_incli_x_input", "in_incli_y_input", "in_incli_z_input"]
+        }
+    }
+}
+
+/// Format the processed SI value `raw * scale` (offset is 0) as
+/// a fixed-point decimal string, exact integer arithmetic only
+/// (no float in kernel). The scale rational matches
+/// [`iio_scale`]; decimals keep every exact digit for the
+/// rational scales and 12 places (rounded) for gyro.
+fn format_processed(kind: HidSensorKind, raw: i32) -> String {
+    let (num, den, decimals): (i128, i128, u32) = match kind {
+        HidSensorKind::Accelerometer3D => (980_665, 100_000_000, 8),
+        HidSensorKind::Gyrometer3D => (17_453_292_519_943_295, 1_000_000_000_000_000_000_000, 12),
+        HidSensorKind::Magnetometer3D => (1, 100, 2),
+        HidSensorKind::AmbientLight => (1, 1, 0),
+        HidSensorKind::Proximity => (1, 1_000, 3),
+        HidSensorKind::Inclinometer => (1, 1_000, 3),
+    };
+    let factor = 10i128.pow(decimals);
+    // Round half away from zero at the last printed digit.
+    let scaled_num = raw as i128 * num * factor;
+    let scaled = if scaled_num >= 0 {
+        (scaled_num + den / 2) / den
+    } else {
+        (scaled_num - den / 2) / den
+    };
+    if decimals == 0 {
+        return format!("{scaled}\n");
+    }
+    let sign = if scaled < 0 { "-" } else { "" };
+    let mag = scaled.unsigned_abs();
+    format!(
+        "{sign}{}.{:0width$}\n",
+        mag / factor as u128,
+        mag % factor as u128,
+        width = decimals as usize
+    )
+}
+
 /// Extract the channel values of an event as `[x, y, z]` (scalar
 /// kinds use slot 0). `None` slots are channels the kind lacks.
 fn event_channels(ev: &SensorEvent) -> [Option<i32>; 3] {
@@ -460,6 +520,17 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
         kobject_add_attr(&kobj, attr, move || match s.latest() {
             Some(ev) => match event_channels(&ev)[axis] {
                 Some(v) => format!("{v}\n"),
+                None => String::new(),
+            },
+            None => String::new(),
+        });
+    }
+    for (axis, attr) in iio_input_attrs(sensor.kind).iter().enumerate() {
+        let s = sensor.clone();
+        let kind = sensor.kind;
+        kobject_add_attr(&kobj, attr, move || match s.latest() {
+            Some(ev) => match event_channels(&ev)[axis] {
+                Some(v) => format_processed(kind, v),
                 None => String::new(),
             },
             None => String::new(),
@@ -704,6 +775,9 @@ pub mod tests {
                     ("in_accel_x_raw", "123\n"),
                     ("in_accel_y_raw", "-456\n"),
                     ("in_accel_z_raw", "1000\n"),
+                    ("in_accel_x_input", "1.20621795\n"),
+                    ("in_accel_y_input", "-4.47183240\n"),
+                    ("in_accel_z_input", "9.80665000\n"),
                 ],
             ),
             (
@@ -720,6 +794,9 @@ pub mod tests {
                     ("in_anglvel_x_raw", "1000\n"),
                     ("in_anglvel_y_raw", "-2000\n"),
                     ("in_anglvel_z_raw", "45000\n"),
+                    ("in_anglvel_x_input", "0.017453292520\n"),
+                    ("in_anglvel_y_input", "-0.034906585040\n"),
+                    ("in_anglvel_z_input", "0.785398163397\n"),
                 ],
             ),
             (
@@ -736,6 +813,9 @@ pub mod tests {
                     ("in_magn_x_raw", "100\n"),
                     ("in_magn_y_raw", "-200\n"),
                     ("in_magn_z_raw", "300\n"),
+                    ("in_magn_x_input", "1.00\n"),
+                    ("in_magn_y_input", "-2.00\n"),
+                    ("in_magn_z_input", "3.00\n"),
                 ],
             ),
             (
@@ -746,7 +826,10 @@ pub mod tests {
                 },
                 "als",
                 "1",
-                &[("in_illuminance_raw", "250\n")],
+                &[
+                    ("in_illuminance_raw", "250\n"),
+                    ("in_illuminance_input", "250\n"),
+                ],
             ),
             (
                 HidSensorKind::Proximity,
@@ -757,7 +840,10 @@ pub mod tests {
                 },
                 "prox",
                 "0.001",
-                &[("in_proximity_raw", "42\n")],
+                &[
+                    ("in_proximity_raw", "42\n"),
+                    ("in_proximity_input", "0.042\n"),
+                ],
             ),
             (
                 HidSensorKind::Inclinometer,
@@ -773,6 +859,9 @@ pub mod tests {
                     ("in_incli_x_raw", "1000\n"),
                     ("in_incli_y_raw", "-2000\n"),
                     ("in_incli_z_raw", "3000\n"),
+                    ("in_incli_x_input", "1.000\n"),
+                    ("in_incli_y_input", "-2.000\n"),
+                    ("in_incli_z_input", "3.000\n"),
                 ],
             ),
         ];
