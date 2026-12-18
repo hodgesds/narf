@@ -757,3 +757,101 @@ mod ehci_refusal_tests {
         smoke_ehci_probe_declines_without_binding
     );
 }
+
+// ── Periodic frame-list link pointer (EHCI §3.7) ────────────────
+
+/// Typ field of a frame-list / horizontal link pointer (§3.7):
+/// what structure the pointer addresses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LinkKind {
+    IsoTransferDescriptor = 0,
+    QueueHead = 1,
+    SplitIsoTransferDescriptor = 2,
+    FrameSpanTraversalNode = 3,
+}
+
+impl LinkKind {
+    pub fn from_bits(bits: u32) -> Option<Self> {
+        Some(match bits & 0x3 {
+            0 => Self::IsoTransferDescriptor,
+            1 => Self::QueueHead,
+            2 => Self::SplitIsoTransferDescriptor,
+            3 => Self::FrameSpanTraversalNode,
+            _ => return None,
+        })
+    }
+}
+
+/// One periodic frame-list entry / horizontal link pointer: a
+/// 32-byte-aligned DMA address (bits 31:5), the Typ field
+/// (bits 2:1), and the terminate bit (bit 0). A terminated entry
+/// ends the schedule walk for that frame; its address/Typ fields
+/// are ignored by hardware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FrameListLink {
+    pub address: u32,
+    pub kind: LinkKind,
+    pub terminate: bool,
+}
+
+impl FrameListLink {
+    /// Encode, refusing a misaligned address instead of silently
+    /// truncating it into a pointer at the wrong structure.
+    pub fn encode(self) -> Option<u32> {
+        if self.address & 0x1f != 0 {
+            return None;
+        }
+        Some(self.address | ((self.kind as u32) << 1) | u32::from(self.terminate))
+    }
+
+    pub fn decode(word: u32) -> Self {
+        Self {
+            address: word & !0x1f,
+            // Typ is two bits; from_bits cannot fail on a masked value.
+            kind: LinkKind::from_bits(word >> 1).unwrap_or(LinkKind::QueueHead),
+            terminate: word & 1 != 0,
+        }
+    }
+
+    /// The canonical terminated entry (T=1, no target).
+    pub const TERMINATED: Self = Self {
+        address: 0,
+        kind: LinkKind::QueueHead,
+        terminate: true,
+    };
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ehci_frame_list_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ehci_frame_list_link_codec() -> TestResult {
+        let link = FrameListLink {
+            address: 0x0010_0040,
+            kind: LinkKind::QueueHead,
+            terminate: false,
+        };
+        let Some(word) = link.encode() else {
+            return TestResult::Fail("ehci frame-list encode refused aligned QH");
+        };
+        if word != 0x0010_0042 || FrameListLink::decode(word) != link {
+            return TestResult::Fail("ehci frame-list link round-trip drift");
+        }
+        if FrameListLink::TERMINATED.encode() != Some(0x3) || !FrameListLink::decode(0x1).terminate
+        {
+            return TestResult::Fail("ehci terminated link misencoded");
+        }
+        let misaligned = FrameListLink {
+            address: 0x1004,
+            ..link
+        };
+        if misaligned.encode().is_some() {
+            return TestResult::Fail("ehci misaligned link must be refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ehci", smoke_ehci_frame_list_link_codec);
+}
