@@ -208,6 +208,58 @@ impl TscState {
     }
 }
 
+/// Evidence that the host TSC is stable enough to promise a
+/// guest (`KVM_FEATURE_CLOCKSOURCE_STABLE_BIT` /
+/// `PVCLOCK_TSC_STABLE_BIT`, #4171 item 3): a platform check
+/// sampled TSCs across CPUs and found them monotonic within a
+/// bounded skew at a known frequency. The record is the gate:
+/// without one, a VMM setting `KVM_CLOCK_TSC_STABLE` is an
+/// assertion this kernel has not verified, and the guest must
+/// not be told to trust cross-vCPU TSC reads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StableTscEvidence {
+    /// CPUs the check sampled (must cover more than one: a
+    /// single CPU is trivially monotonic with itself).
+    pub cpus_sampled: u32,
+    /// Samples taken per CPU.
+    pub samples_per_cpu: u32,
+    /// Worst cross-CPU skew observed, in TSC ticks.
+    pub max_skew_ticks: u64,
+    /// Platform TSC frequency the check ran at (kHz); zero
+    /// means unknown, and unknown frequency is not evidence.
+    pub host_tsc_khz: u32,
+    /// True when any sample pair went backwards across CPUs.
+    /// One backwards step voids the whole record.
+    pub saw_backwards: bool,
+}
+
+/// Skew ceiling for a stable claim: 1ms of TSC ticks at the
+/// recorded frequency. Linux's stable-TSC promise is that
+/// cross-CPU reads do not go backwards by more than the
+/// pvclock update granularity; a millisecond is the bound a
+/// guest clocksource can absorb without a visible step.
+pub const STABLE_SKEW_CEILING_NS: u64 = 1_000_000;
+
+impl StableTscEvidence {
+    /// Whether this record supports a stable claim: at least
+    /// two CPUs, at least two samples each (one sample cannot
+    /// show monotonicity), known frequency, nothing backwards,
+    /// and skew within [`STABLE_SKEW_CEILING_NS`].
+    pub const fn supports_claim(&self) -> bool {
+        if self.cpus_sampled < 2
+            || self.samples_per_cpu < 2
+            || self.host_tsc_khz == 0
+            || self.saw_backwards
+        {
+            return false;
+        }
+        // skew_ticks / khz = skew in ms; compare in ns without
+        // floating point: ticks * 1e6 / khz <= ceiling_ns.
+        let skew_ns = (self.max_skew_ticks as u128 * 1_000_000) / self.host_tsc_khz as u128;
+        skew_ns <= STABLE_SKEW_CEILING_NS as u128
+    }
+}
+
 /// Per-VM kvmclock state: the offset `KVM_SET_CLOCK` installs
 /// and the version counter every pvclock page shares.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -236,7 +288,16 @@ pub struct VmClock {
     /// when the VMM actually anchored it.
     pub host_tsc_valid: bool,
     pub version: u32,
+    /// VMM asserted `KVM_CLOCK_TSC_STABLE` on the last SET.
+    /// An assertion, not evidence: the guest-facing stable
+    /// promises (pvclock flag, CPUID stable bit) additionally
+    /// require [`StableTscEvidence`] — see
+    /// [`VmClock::stable_claimable`].
     pub tsc_stable: bool,
+    /// Recorded cross-vCPU TSC monotonicity evidence, when a
+    /// platform check has actually run one. `None` is the
+    /// honest default and keeps every stable claim masked.
+    pub stable_evidence: Option<StableTscEvidence>,
     /// A vCPU was stopped (`KVM_MP_STATE_STOPPED`, suspend)
     /// and resumed since the last `KVM_SET_CLOCK`. While set,
     /// pvclock pages carry `PVCLOCK_GUEST_STOPPED` so the
@@ -285,6 +346,22 @@ impl VmClock {
         // Move the version so a guest bracketing the resume
         // update cannot accept a torn pre/post-stop page.
         self.bump_version();
+    }
+
+    /// Record platform TSC-stability evidence. Recording a
+    /// record that does not support a claim is allowed (it is
+    /// still the audit trail); it just never unmasks one.
+    pub fn record_stable_evidence(&mut self, evidence: StableTscEvidence) {
+        self.stable_evidence = Some(evidence);
+    }
+
+    /// Whether the guest may be promised a stable TSC: the
+    /// VMM asserted it *and* recorded evidence supports it.
+    /// Either alone is insufficient — assertion without
+    /// evidence is unverified, evidence without assertion
+    /// overrides a VMM that knows its TSC is unstable.
+    pub fn stable_claimable(&self) -> bool {
+        self.tsc_stable && self.stable_evidence.is_some_and(|e| e.supports_claim())
     }
 
     /// Record the realtime anchor of the last SET
@@ -377,7 +454,10 @@ impl VmClock {
             system_time: self.clock_at(host_tsc, scaling),
             tsc_to_system_mul: scaling.tsc_to_system_mul,
             tsc_shift: scaling.tsc_shift,
-            flags: (if self.tsc_stable {
+            // The pvclock stable bit is a guest-facing
+            // promise, gated on evidence (#4171), not on the
+            // VMM's assertion alone.
+            flags: (if self.stable_claimable() {
                 PVCLOCK_TSC_STABLE_BIT
             } else {
                 0
@@ -625,6 +705,17 @@ mod tests {
         let mut clock = VmClock::default();
         clock.set_clock(1_000_000, 3_000_000);
         clock.tsc_stable = true;
+        // Assertion alone does not unmask the stable bit:
+        // evidence is the gate (#4171).
+        let img = clock.page_image(3_000_000, 3_000_000, scaling);
+        assert_eq!(img.flags & PVCLOCK_TSC_STABLE_BIT, 0);
+        clock.record_stable_evidence(StableTscEvidence {
+            cpus_sampled: 4,
+            samples_per_cpu: 16,
+            max_skew_ticks: 3_000,
+            host_tsc_khz: 3_000_000,
+            saw_backwards: false,
+        });
         let img = clock.page_image(3_000_000, 3_000_000, scaling);
         assert_eq!(img.flags, PVCLOCK_TSC_STABLE_BIT);
         // Resume from STOPPED: both bits, version moved.
@@ -637,6 +728,51 @@ mod tests {
         clock.set_clock(2_000_000, 6_000_000);
         let img = clock.page_image(6_000_000, 6_000_000, scaling);
         assert_eq!(img.flags & PVCLOCK_GUEST_STOPPED, 0);
+    }
+
+    #[test]
+    fn stable_evidence_gate_refuses_weak_records() {
+        let good = StableTscEvidence {
+            cpus_sampled: 8,
+            samples_per_cpu: 32,
+            max_skew_ticks: 30_000,
+            host_tsc_khz: 3_000_000,
+            saw_backwards: false,
+        };
+        assert!(good.supports_claim());
+        // One CPU, one sample, unknown frequency, a backwards
+        // step, and skew over the 1ms ceiling each void it.
+        assert!(!StableTscEvidence {
+            cpus_sampled: 1,
+            ..good
+        }
+        .supports_claim());
+        assert!(!StableTscEvidence {
+            samples_per_cpu: 1,
+            ..good
+        }
+        .supports_claim());
+        assert!(!StableTscEvidence {
+            host_tsc_khz: 0,
+            ..good
+        }
+        .supports_claim());
+        assert!(!StableTscEvidence {
+            saw_backwards: true,
+            ..good
+        }
+        .supports_claim());
+        assert!(!StableTscEvidence {
+            max_skew_ticks: 30_000_000,
+            ..good
+        }
+        .supports_claim());
+        // Evidence without the VMM assertion claims nothing.
+        let mut clock = VmClock::default();
+        clock.record_stable_evidence(good);
+        assert!(!clock.stable_claimable());
+        clock.tsc_stable = true;
+        assert!(clock.stable_claimable());
     }
 
     #[test]

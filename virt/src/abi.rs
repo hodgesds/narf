@@ -243,6 +243,13 @@ pub const KVM_FEATURE_PV_UNHALT: u32 = 1 << 7;
 pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
+/// `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT`: guest may treat the
+/// pvclock TSC as stable across vCPUs. Named here, deliberately
+/// NOT in [`KVM_FEATURES_IMPLEMENTED`]: claiming it needs
+/// recorded cross-vCPU monotonicity evidence (#4171 item 3),
+/// gated in `clock::StableTscEvidence`, not a VMM's
+/// `KVM_CLOCK_TSC_STABLE` assertion alone.
+pub const KVM_FEATURE_CLOCKSOURCE_STABLE_BIT: u32 = 1 << 24;
 
 /// KVM hypercall numbers (asm/kvm_para.h) the host dispatch
 /// honours in-kernel (#4171): `KVM_HC_KICK_CPU` is the
