@@ -3065,40 +3065,9 @@ impl AmdGpu {
     /// # Safety
     /// Caller owns BAR5 exclusively.
     pub unsafe fn set_backlight(&mut self, percent: u8) -> Result<(), AmdgpuError> {
-        if self.chip.family == Family::Navi4 {
-            return Err(AmdgpuError::UnknownAsic);
-        }
-        if self.mode.is_none() {
-            return Err(AmdgpuError::FirmwareLoadFailed);
-        }
-        let dcn_base = self
-            .ip_block_base(amdgpu_discovery::HW_ID_DCN, 0)
-            .ok_or(AmdgpuError::UnknownAsic)?;
         let brightness = crate::amdgpu_backlight::user_level_for_percent(percent);
-        // The duty count is the brightness scaled against the period VBIOS
-        // programmed, so the period has to be read back first — it is not a
-        // value this driver chooses.
-        // SAFETY: caller-asserted BAR5 ownership; the register is inside the
-        // DCN window `ip_block_base` resolved.
-        // `mm_read`/`mm_write` drive the helpers, which accept a **dword**
-        // register address — `reg_offset[IP][inst][BASE_IDX] + dword_id`, the
-        // same sum `SOC15_REG_OFFSET` forms. `ip_block_base` returns that
-        // dword base straight out of the discovery blob, so the dword id is
-        // added to it unshifted.
-        let period_cntl = unsafe {
-            mm_read(
-                &self.regs,
-                dcn_base + crate::amdgpu_backlight::BL_PWM_PERIOD_CNTL,
-            )
-        };
-        let writes = crate::amdgpu_backlight::build_set_user_level(0, brightness, period_cntl)
-            .map_err(|_| AmdgpuError::UnknownAsic)?;
-        // SAFETY: caller-asserted BAR5 ownership.
-        unsafe {
-            for w in &writes {
-                mm_write(&self.regs, dcn_base + w.addr, w.value);
-            }
-        }
+        // SAFETY: caller-asserted BAR5 ownership, forwarded.
+        unsafe { self.set_pwm_user_level(brightness)? };
         // Record the programmed level on the modeset state, so a
         // later modeset (including the PM resume re-modeset)
         // re-applies the level the user last set instead of the
@@ -3160,10 +3129,16 @@ impl AmdGpu {
     /// (DCN up) and a discovery-resolvable DCN base; Navi4 has
     /// neither and refuses.
     ///
-    /// Deliberately a small duplication of `set_backlight`'s
-    /// read-period → build → write body rather than a refactor of
-    /// it: #948 (AMD DC `set_backlight`) is a separate running
-    /// lane — consolidate the two once it lands.
+    /// The single read-period → build → write body both entry
+    /// points share: `set_backlight` converts percent and records
+    /// the level, then delegates here (#1690 consolidation; the
+    /// duplication existed only while #948 was a separate lane).
+    /// The duty count is the level scaled against the period
+    /// VBIOS programmed, so the period is read back first — it is
+    /// not a value this driver chooses. `mm_read`/`mm_write`
+    /// accept a **dword** register address — `ip_block_base`
+    /// returns that dword base straight out of the discovery
+    /// blob, so the dword id is added unshifted.
     ///
     /// # Safety
     /// Caller owns BAR5 exclusively.
