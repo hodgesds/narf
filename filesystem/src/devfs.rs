@@ -2345,6 +2345,9 @@ impl DirOps for DevDir {
                 }));
             }
         }
+        if let Some(id) = crate::devfs_rtc::secondary_rtc_id(name) {
+            return Some(Arc::new(crate::devfs_rtc::DevRtcSecondary { id }));
+        }
         if let Some((kind, vt)) = crate::devfs_vt::parse_vcs(name) {
             return Some(Arc::new(crate::devfs_vt::DevVcs { kind, vt }));
         }
