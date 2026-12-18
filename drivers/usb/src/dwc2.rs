@@ -1469,3 +1469,88 @@ pub fn enumeration_plan(address: u8) -> Option<[EnumStep; 6]> {
 #[cfg(feature = "kernel-test")]
 #[path = "dwc2_tests.rs"]
 mod tests;
+
+// ── Gadget endpoint descriptor codec (#1061) ─────────────────────
+
+/// USB endpoint descriptor (7 bytes) as a DWC2 gadget function
+/// publishes it: address+direction, transfer type, max packet,
+/// polling interval. Encoding validates the fields a host would
+/// reject (endpoint 0 is control-only, packet sizes per type).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EndpointDescriptor {
+    /// Endpoint number 1..=15.
+    pub number: u8,
+    pub direction_in: bool,
+    /// 0 control, 1 isochronous, 2 bulk, 3 interrupt.
+    pub transfer_type: u8,
+    pub max_packet: u16,
+    pub interval: u8,
+}
+
+pub const DESC_ENDPOINT: u8 = 5;
+
+impl EndpointDescriptor {
+    pub fn encode(self) -> Option<[u8; 7]> {
+        if !(1..=15).contains(&self.number) || self.transfer_type > 3 {
+            return None;
+        }
+        // Bulk/interrupt packet ceilings at full speed; isochronous
+        // may carry up to 1023. Zero never enumerates.
+        let ceiling = if self.transfer_type == 1 { 1023 } else { 512 };
+        if self.max_packet == 0 || self.max_packet > ceiling {
+            return None;
+        }
+        let addr = self.number | if self.direction_in { 0x80 } else { 0 };
+        let mps = self.max_packet.to_le_bytes();
+        Some([
+            7,
+            DESC_ENDPOINT,
+            addr,
+            self.transfer_type,
+            mps[0],
+            mps[1],
+            self.interval,
+        ])
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 7 || buf[0] != 7 || buf[1] != DESC_ENDPOINT {
+            return None;
+        }
+        let desc = Self {
+            number: buf[2] & 0x0f,
+            direction_in: buf[2] & 0x80 != 0,
+            transfer_type: buf[3] & 0x03,
+            max_packet: u16::from_le_bytes([buf[4], buf[5]]) & 0x07ff,
+            interval: buf[6],
+        };
+        desc.encode()?;
+        Some(desc)
+    }
+}
+
+#[cfg(test)]
+mod dwc2_ep_desc_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_descriptor_round_trip() {
+        let ep = EndpointDescriptor {
+            number: 1,
+            direction_in: true,
+            transfer_type: 2,
+            max_packet: 512,
+            interval: 0,
+        };
+        let encoded = ep.encode().expect("encode");
+        assert_eq!(encoded, [7, DESC_ENDPOINT, 0x81, 2, 0x00, 0x02, 0]);
+        assert_eq!(EndpointDescriptor::decode(&encoded), Some(ep));
+        let ep0 = EndpointDescriptor { number: 0, ..ep };
+        assert_eq!(ep0.encode(), None);
+        let oversized = EndpointDescriptor {
+            max_packet: 1024,
+            ..ep
+        };
+        assert_eq!(oversized.encode(), None);
+    }
+}
