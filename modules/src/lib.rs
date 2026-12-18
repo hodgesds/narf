@@ -50,6 +50,7 @@ pub mod elf;
 pub mod fault_guard;
 pub mod got;
 pub mod kabi;
+pub mod kabi_relocator;
 mod kabi_accel;
 pub mod kabi_cpufreq;
 pub mod kabi_crypto;
