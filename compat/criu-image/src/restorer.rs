@@ -230,6 +230,39 @@ pub fn build_sigreturn_frame(input: &RestorerInput<'_>) -> Result<[u8; FRAME_LEN
     Ok(frame)
 }
 
+/// Validate where the executor will place the frame and stub
+/// in the child, before either is mapped: the frame is
+/// [`FRAME_ALIGN`]-aligned, wholly inside user addresses, and
+/// the stub does not overlap the frame (sigreturn reads the
+/// frame at `%rsp`; a stub inside it would be overwritten by
+/// the frame bytes, and a frame over the stub would execute
+/// frame data after a refused sigreturn).
+pub fn validate_frame_placement(frame_addr: u64, restorer_addr: u64) -> Result<(), FrameRefusal> {
+    user_addr("frame", frame_addr, false)?;
+    user_addr("restorer", restorer_addr, false)?;
+    if frame_addr % FRAME_ALIGN as u64 != 0 {
+        return Err(FrameRefusal::BadAddress {
+            field: "frame",
+            addr: frame_addr,
+        });
+    }
+    let frame_end = frame_addr
+        .checked_add(FRAME_LEN as u64)
+        .filter(|end| *end <= USER_ADDR_MAX)
+        .ok_or(FrameRefusal::BadAddress {
+            field: "frame",
+            addr: frame_addr,
+        })?;
+    let stub_end = restorer_addr + RESTORER_STUB.len() as u64;
+    if restorer_addr < frame_end && frame_addr < stub_end {
+        return Err(FrameRefusal::BadAddress {
+            field: "restorer",
+            addr: restorer_addr,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +331,19 @@ mod tests {
         assert_eq!(FRAME_LEN, 432);
         assert_eq!(RESTORER_STUB[3], NR_RT_SIGRETURN as u8);
         assert_eq!(&RESTORER_STUB[7..], &[0x0f, 0x05]); // syscall
+    }
+
+    #[test]
+    fn frame_placement_refuses_overlap_and_misalignment() {
+        assert!(validate_frame_placement(0x7f00_0000, 0x7f00_1000).is_ok());
+        // Stub inside the frame.
+        assert!(validate_frame_placement(0x7f00_0000, 0x7f00_0010).is_err());
+        // Frame over the stub.
+        assert!(validate_frame_placement(0x7f00_1000, 0x7f00_1000).is_err());
+        // Misaligned frame.
+        assert!(validate_frame_placement(0x7f00_0008, 0x7f00_1000).is_err());
+        // Frame crossing the user ceiling.
+        assert!(validate_frame_placement(USER_ADDR_MAX - 16, 0x7f00_1000).is_err());
     }
 
     #[test]
