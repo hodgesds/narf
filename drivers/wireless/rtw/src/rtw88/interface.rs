@@ -1495,3 +1495,32 @@ impl<I: Io + 'static> Interface for Registered<I> {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "interface_tests.rs"]
 mod tests;
+
+/// Monitor advertisement decision (issue #2979): Linux
+/// rtw88 does not itself advertise MONITOR (mac80211 adds
+/// it), so NARF advertises the mode only once the capture
+/// gate can actually publish; advertising earlier would
+/// offer a mode whose frames go nowhere. A station
+/// association does not block advertisement, only capture
+/// readiness gates it.
+#[allow(dead_code)] // wired by the set_iftype slice under #2979
+pub fn rtw88_monitor_advertise(capture_ready: bool) -> bool {
+    capture_ready
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2979_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_rtw88_monitor_advertise() -> TestResult {
+
+        if rtw88_monitor_advertise(true) == rtw88_monitor_advertise(false)
+            || !rtw88_monitor_advertise(true)
+        {
+            return TestResult::Fail("advertise exactly when capture is ready");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/rtw88", smoke_rtw88_monitor_advertise);
+}
