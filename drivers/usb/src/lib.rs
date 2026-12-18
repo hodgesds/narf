@@ -34,6 +34,7 @@ pub mod dwc3;
 pub mod ehci;
 pub mod ehci_qtd;
 mod enumeration_wait;
+pub mod ehci_qh;
 pub mod fingerprint;
 pub mod firmware;
 pub mod hid;
