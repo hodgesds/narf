@@ -576,12 +576,32 @@ pub fn plan_execute(request: &ExecuteRequest) -> Result<ExecutePlan, KexecError>
     let staging = request
         .staging
         .ok_or(KexecError::Refused(Refusal::ExecuteNotYet))?;
+    // Revalidate the staging plan's own geometry: the copy
+    // step trusts these addresses after quiesce, when there is
+    // no way back, so a hand-built plan with an unaligned or
+    // overlapping control block must refuse here, decidably.
     if staging.segment_count == 0
+        || staging.segment_count > KEXEC_SEGMENT_MAX
         || staging.entry == 0
         || staging.purgatory == 0
-        || staging.zero_page == 0
+        || staging.purgatory % crate::PAGE_SIZE != 0
+        || staging.zero_page != staging.purgatory + crate::PAGE_SIZE
+        || (staging.cmdline != 0 && staging.cmdline != staging.zero_page + crate::PAGE_SIZE)
     {
         return Err(Error::InvalidSegment.into());
+    }
+    for (i, base) in staging.segment_staging[..staging.segment_count]
+        .iter()
+        .enumerate()
+    {
+        if *base == 0
+            || base % crate::PAGE_SIZE != 0
+            || staging.segment_staging[..i].contains(base)
+            || *base == staging.purgatory
+            || *base == staging.zero_page
+        {
+            return Err(Error::InvalidSegment.into());
+        }
     }
     Ok(ExecutePlan {
         entry: staging.entry,
