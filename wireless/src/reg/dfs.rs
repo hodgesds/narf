@@ -290,3 +290,37 @@ mod tests {
     }
     kernel_test_in!("wireless/reg", smoke_dfs_cac_nop_state_machine);
 }
+
+impl DfsChannel {
+    /// Milliseconds until this channel leaves its current
+    /// timed state (CAC -> usable, NOP -> available), for
+    /// nl80211 DFS state reporting and AP-start deferral
+    /// (#4071). `None` in the untimed states; `Some(0)` once
+    /// the deadline has passed but before `poll` runs, so a
+    /// caller never reports a negative or wrapped remainder.
+    pub fn remaining_ms(&self, now_ms: u64) -> Option<u64> {
+        match self.state {
+            DfsChannelState::CacRunning { deadline_ms } | DfsChannelState::Nop { deadline_ms } => {
+                Some(deadline_ms.saturating_sub(now_ms))
+            }
+            DfsChannelState::Available | DfsChannelState::Usable => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod w2l5_dfs_remaining_tests {
+    use super::*;
+
+    #[test]
+    fn remaining_counts_down_and_clamps() {
+        let mut ch = DfsChannel::new();
+        assert_eq!(ch.remaining_ms(0), None);
+        assert!(ch.start_cac(1_000, CAC_FLOOR_MS));
+        assert_eq!(ch.remaining_ms(1_000), Some(u64::from(CAC_FLOOR_MS)));
+        assert_eq!(ch.remaining_ms(31_000), Some(30_000));
+        assert_eq!(ch.remaining_ms(u64::MAX), Some(0));
+        ch.radar_detected(2_000);
+        assert_eq!(ch.remaining_ms(2_000), Some(NOP_MS));
+    }
+}
