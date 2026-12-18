@@ -25,6 +25,7 @@ pub mod caps;
 pub mod ccmp;
 pub mod cqm;
 pub mod eapol;
+pub mod ftie;
 pub mod ibss;
 pub mod iface;
 pub mod mfp;
