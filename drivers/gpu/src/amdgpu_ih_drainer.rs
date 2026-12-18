@@ -52,11 +52,12 @@
 //! already owned — the Navi22 native display path's `serve_hpd` holds
 //! the exclusive subscription whenever display engines are requested,
 //! and two owners of one HPD source would double-handle every plug.
-//! Which host should start this task on a given boot (legacy KMS vs
-//! native display ownership of HPD, and the Phoenix IH bring-up the
-//! APU path still lacks) is the #1785 wiring remainder: the drainer,
-//! the service entry point and the task are all here and
-//! fixture-validated, but nothing spawns the task yet.
+//! Ownership (#1855): `amdgpu_navi22_platform::start_hotplug`
+//! spawns this task on boots where the native display path is not
+//! requested; when display engines are requested the native
+//! `serve_hpd` owns the source and this task is not started. The
+//! exclusive subscription enforces never-both. The Phoenix IH
+//! bring-up the APU path still lacks remains a remainder.
 //!
 //! ## Timestamp source
 //!
