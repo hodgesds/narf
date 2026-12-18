@@ -551,6 +551,14 @@ impl FakeUsbHci {
                     &[0, 0x0C, 0x01, 0x00],
                 ));
             }
+            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES => {
+                // Status + LE features: byte 1 bit 0 (LE 2M PHY),
+                // bit 3 (LE Coded PHY), bit 4 (Extended Adv).
+                self.enqueue_event(Self::cc(
+                    op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+                    &[0, 0, 0x19, 0, 0, 0, 0, 0, 0],
+                ));
+            }
             _ => {
                 // Unmodelled command: recorded, unanswered (see
                 // module docs).
@@ -830,8 +838,9 @@ fn attach_firmware_bringup() -> Result<Arc<FakeUsbHci>, &'static str> {
         op::HCI_SET_EVENT_MASK,
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
     ];
-    if sent.len() != 16 || sent[9..] != want_tail {
+    if sent.len() != 17 || sent[9..] != want_tail {
         return Err("bring-up command order/count drifted");
     }
     // Every control transfer's Setup packet must equal the

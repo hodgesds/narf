@@ -597,6 +597,8 @@ pub mod tests {
             (0x0C01u16, alloc::vec![]),
             (0x0C14u16, name),
             (0x0C23u16, alloc::vec![0x0C, 0x01, 0x00]),
+            // LE features: LE 2M PHY (byte 1 bit 0) only.
+            (0x2003u16, alloc::vec![0, 0x01, 0, 0, 0, 0, 0, 0]),
         ];
         let (fake, transport) = fixture_transport(script);
         let transport: Arc<dyn HciTransport> = Arc::new(transport);
@@ -618,7 +620,8 @@ pub mod tests {
         kt_assert_eq!(info.sco_total_num, 2);
         kt_assert_eq!(&info.local_name[..6], b"narf-1");
         kt_assert_eq!(info.dev_class, [0x0C, 0x01, 0x00]);
-        // The seven bring-up commands, in order, as literal H4
+        kt_assert_eq!(info.le_features, [0, 0x01, 0, 0, 0, 0, 0, 0]);
+        // The eight bring-up commands, in order, as literal H4
         // frames — including the 8-byte default event mask
         // (0xFF×5, 0xDF, 0x3F, 0x3C) on Set Event Mask.
         kt_assert_eq!(
@@ -632,6 +635,7 @@ pub mod tests {
                 0x3C, // Set Event Mask
                 0x01, 0x14, 0x0C, 0x00, // Read Local Name
                 0x01, 0x23, 0x0C, 0x00, // Read Class of Device
+                0x01, 0x03, 0x20, 0x00, // LE Read Local Supported Features
             ]
         );
         TestResult::Pass

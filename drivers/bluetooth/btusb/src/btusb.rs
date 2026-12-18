@@ -1790,6 +1790,24 @@ pub async fn try_bind_btusb_already_addressed(
     .await?;
     apply_class_return(&mut info, &ret)?;
 
+    // LE features (§7.8.3), mirroring the sync bring-up: best-effort
+    // (a BR/EDR-only dongle refuses it and still registers; its
+    // supported PHY set stays empty for mgmt GET_PHY_CONFIGURATION).
+    if let Ok(ret) = send_command_and_await_complete(
+        xhci_dev,
+        slot_id,
+        eps.interface,
+        event_dci,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        &[],
+    )
+    .await
+    {
+        if ret.len() >= 9 && ret[0] == 0 {
+            info.le_features.copy_from_slice(&ret[1..9]);
+        }
+    }
+
     // Register a sync-context transport for Stage-1+ callers (L2CAP
     // pump, ACL data plane). Mandatory bring-up is done: every command
     // it issued used the async helper above. The SCO endpoints are
