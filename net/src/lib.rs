@@ -185,6 +185,7 @@ pub mod tun_pi;
 pub mod txq;
 pub mod udp_gso;
 pub mod udp_sock;
+pub mod user_timeout;
 pub mod unix_park;
 pub mod veth;
 #[cfg(any(test, feature = "kernel-test"))]
