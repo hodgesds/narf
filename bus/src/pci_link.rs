@@ -673,7 +673,7 @@ mod tests {
             return TestResult::Fail("L1SS without L1/common support must refuse");
         }
         // Control 1 RMW preserves PCIPM + threshold bits.
-        if l1ss_ctl1_with_aspm(0xffff_ffff, L1SS_ASPM_L1_1) != (0xffff_ffff & !L1SS_ASPM_L1_2) {
+        if l1ss_ctl1_with_aspm(0xffff_ffff, L1SS_ASPM_L1_1) != !L1SS_ASPM_L1_2 {
             return TestResult::Fail("L1SS ctl1 replacement drift");
         }
         TestResult::Pass

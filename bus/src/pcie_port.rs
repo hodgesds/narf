@@ -119,7 +119,7 @@ pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRU
 /// One wired port, for dedupe across `probe_all` re-runs (the
 /// hot-plug dispatcher re-runs the walk on Attach; a port must
 /// not allocate a second vector or re-enable its sources).
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct WiredPort {
     pub addr: crate::BusAddr,
     pub vector: u8,

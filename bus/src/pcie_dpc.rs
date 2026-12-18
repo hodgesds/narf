@@ -510,12 +510,11 @@ pub unsafe fn reset_link(cfg_phys: u64, dpc_off: u16) {
         let start_ns = narf_time::monotonic_ns();
         let _ = narf_scheduler::responsive_spin_until(
             || {
-                // SAFETY: caller-asserted live config; status read.
-                let status = unsafe {
-                    core::ptr::read_volatile(
-                        (cfg_va + dpc_off as u64 + regs::STATUS as u64) as *const u16,
-                    )
-                };
+                // SAFETY: caller-asserted live config; status read
+                // (inside reset_link's outer unsafe block).
+                let status = core::ptr::read_volatile(
+                    (cfg_va + dpc_off as u64 + regs::STATUS as u64) as *const u16,
+                );
                 let elapsed_ms = narf_time::monotonic_ns().saturating_sub(start_ns) / 1_000_000;
                 !matches!(rp_wait_decision(status, elapsed_ms), RpWait::Wait)
             },
