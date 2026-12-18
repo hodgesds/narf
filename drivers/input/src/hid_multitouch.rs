@@ -2287,3 +2287,32 @@ mod flood2_2800_tests {
     }
     kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_device_id_table);
 }
+
+/// Frame-boundary decision (issue #2808): Linux
+/// `mt_sync_frame` emits `input_mt_sync_frame` +
+/// `MSC_TIMESTAMP` + `input_sync` exactly once per frame
+/// that changed something. A frame with no dirty slot and
+/// no pending-palm release emits no sync (consumers must
+/// not see empty frames); a pending-palm-only frame still
+/// syncs so the deferred liftoff lands in its own frame.
+pub fn mt_frame_sync_due(dirty_slots: u32, pending_palm_slots: u32) -> bool {
+    dirty_slots != 0 || pending_palm_slots != 0
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2808_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_hid_mt_frame_sync_due() -> TestResult {
+        if mt_frame_sync_due(0, 0)
+            || !mt_frame_sync_due(0b1, 0)
+            || !mt_frame_sync_due(0, 0b10)
+            || !mt_frame_sync_due(0b1, 0b10)
+        {
+            return TestResult::Fail("sync iff dirty or pending-palm slots exist");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_frame_sync_due);
+}
