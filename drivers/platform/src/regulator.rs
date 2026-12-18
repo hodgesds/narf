@@ -456,3 +456,59 @@ mod dt_binding_tests {
         assert_eq!(bad.constraints(), Err(RegulatorError::InvalidRange));
     }
 }
+
+// ── Discrete-step voltage selection (#1053) ──────────────────────
+
+/// A provider with discrete voltage steps (PMIC buck/LDO): pick
+/// the lowest step inside the requested window, the Linux
+/// `regulator_list_voltage`/`set_voltage` selection rule. Steps
+/// are `min_uv + n * step_uv` up to `max_uv`. `None` when no step
+/// lands in `[want_min_uv, want_max_uv]` intersected with the
+/// board constraints — never round outside the window.
+pub fn select_step_voltage(
+    constraints: Constraints,
+    step_uv: u32,
+    want_min_uv: u32,
+    want_max_uv: u32,
+) -> Option<u32> {
+    if step_uv == 0 || constraints.validate().is_err() {
+        return None;
+    }
+    let lo = constraints.min_uv.max(want_min_uv);
+    let hi = constraints.max_uv.min(want_max_uv);
+    if lo > hi {
+        return None;
+    }
+    // First step at or above `lo`.
+    let offset = lo - constraints.min_uv;
+    let steps = offset.div_ceil(step_uv);
+    let chosen = constraints
+        .min_uv
+        .checked_add(steps.checked_mul(step_uv)?)?;
+    (chosen <= hi).then_some(chosen)
+}
+
+#[cfg(test)]
+mod regulator_step_select_tests {
+    use super::*;
+
+    #[test]
+    fn step_selection_stays_in_window() {
+        let c = Constraints {
+            min_uv: 800_000,
+            max_uv: 1_200_000,
+            always_on: false,
+            boot_on: false,
+        };
+        // Steps every 25 mV from 800 mV: 1.0 V window picks 1.0 V.
+        assert_eq!(
+            select_step_voltage(c, 25_000, 990_000, 1_050_000),
+            Some(1_000_000)
+        );
+        // Window between steps: refuse, do not round out.
+        assert_eq!(select_step_voltage(c, 25_000, 1_001_000, 1_024_000), None);
+        // Window clipped by constraints.
+        assert_eq!(select_step_voltage(c, 25_000, 0, 810_000), Some(800_000));
+        assert_eq!(select_step_voltage(c, 0, 0, 2_000_000), None);
+    }
+}
