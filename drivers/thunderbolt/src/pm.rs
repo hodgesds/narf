@@ -135,3 +135,142 @@ fn resume() -> Result<(), DeviceSuspendError> {
 #[cfg(feature = "kernel-test")]
 #[path = "pm_tests.rs"]
 mod tests;
+
+/// Runtime-PM admission for the NHI: a logged-in XDomain peer or any live
+/// tunnel vetoes suspend, wakeup must be armed first so a plug event is not
+/// lost, and the idle threshold must actually have elapsed. System suspend
+/// keeps its separate state-checked path.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TbRuntimePmInput {
+    /// tunnels active.
+    pub tunnels_active: u32,
+    /// xdomain logged in.
+    pub xdomain_logged_in: bool,
+    /// wake armed.
+    pub wake_armed: bool,
+    /// idle ms.
+    pub idle_ms: u64,
+    /// threshold ms.
+    pub threshold_ms: u64,
+}
+
+/// Outcome of the runtime-suspend admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TbRuntimePmDecision {
+    /// Suspend.
+    Suspend,
+    /// DeferIdle.
+    DeferIdle,
+    /// RefuseTunnels.
+    RefuseTunnels,
+    /// RefuseXdomain.
+    RefuseXdomain,
+    /// RefuseNoWake.
+    RefuseNoWake,
+}
+
+/// Decide the tb runtime pm outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_tb_runtime_pm(input: TbRuntimePmInput) -> TbRuntimePmDecision {
+    if input.xdomain_logged_in {
+        return TbRuntimePmDecision::RefuseXdomain;
+    }
+    if input.tunnels_active > 0 {
+        return TbRuntimePmDecision::RefuseTunnels;
+    }
+    if !input.wake_armed {
+        return TbRuntimePmDecision::RefuseNoWake;
+    }
+    if input.idle_ms < input.threshold_ms {
+        return TbRuntimePmDecision::DeferIdle;
+    }
+    TbRuntimePmDecision::Suspend
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn tb_runtime_pm_decision_code(decision: TbRuntimePmDecision) -> u32 {
+    match decision {
+        TbRuntimePmDecision::Suspend => 0,
+        TbRuntimePmDecision::DeferIdle => 1,
+        TbRuntimePmDecision::RefuseTunnels => 2,
+        TbRuntimePmDecision::RefuseXdomain => 3,
+        TbRuntimePmDecision::RefuseNoWake => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn tb_runtime_pm_is_refusal(decision: TbRuntimePmDecision) -> bool {
+    matches!(
+        decision,
+        TbRuntimePmDecision::RefuseTunnels
+            | TbRuntimePmDecision::RefuseXdomain
+            | TbRuntimePmDecision::RefuseNoWake
+    )
+}
+
+#[cfg(test)]
+mod tb_runtime_pm_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn tb_runtime_pm_decision_table() {
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: true,
+                wake_armed: true,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::RefuseXdomain
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 1,
+                xdomain_logged_in: false,
+                wake_armed: true,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::RefuseTunnels
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: false,
+                wake_armed: false,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::RefuseNoWake
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: false,
+                wake_armed: true,
+                idle_ms: 10,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::DeferIdle
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: false,
+                wake_armed: true,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::Suspend
+        );
+        assert_eq!(tb_runtime_pm_decision_code(TbRuntimePmDecision::Suspend), 0);
+        assert!(tb_runtime_pm_is_refusal(TbRuntimePmDecision::RefuseTunnels));
+    }
+}
