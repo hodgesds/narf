@@ -36,10 +36,12 @@
 //! capability get `configure_dpc` (Fatal-only trigger, Linux
 //! `dpc_enable` default) and `dpc_isr` service on the shared
 //! vector (the DPC Capability Interrupt Message Number defaults
-//! to vector 0). Recovery routing — `reset_link` plus the
-//! `do_recovery` subtree walk — is the #1845 remainder; the ISR
-//! clears the latched TRIGGERED/INTERRUPT bits and counts the
-//! event, so a contained link no longer sits unserviced.
+//! to vector 0). Recovery routing (#1845): the ISR drives
+//! `do_recovery` over the source function with `reset_link` as
+//! the reset arm, and clears TRIGGERED even when no driver
+//! registered a callback, so a contained link comes back instead
+//! of sitting dead until reboot. Widening the subtree walk past
+//! the named source function is the remainder.
 //!
 //! Not wired, deliberately: PME port service (no platform wake
 //! route yet, #1851), INTx fallback for ports without MSI
@@ -130,19 +132,85 @@ pub fn wired_ports() -> Vec<WiredPort> {
     WIRED.lock().clone()
 }
 
+/// DPC recovery outcomes driven from `port_isr` (#1845), by result.
+pub static DPC_RECOVERY_RECOVERED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static DPC_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static DPC_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Route one DPC event through `pcie_recovery::do_recovery` with
+/// the link-reset callback at `pcie_dpc::reset_link` (Linux
+/// `dpc_process_error` → `pcie_do_recovery` with `dpc_reset_link`).
+/// The subtree is the single source function the hardware named;
+/// widening to the full downstream subtree is the remainder, as
+/// on the AER path. A DL-protocol event (`run_recovery == false`)
+/// leaves the link down: the device is gone, not contained.
+fn drive_dpc_recovery(port: &WiredPort, cfg_phys: u64, dpc_off: u16, event: crate::pcie_dpc::DpcEvent) {
+    use crate::pcie_recovery::{
+        do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
+    };
+    use core::sync::atomic::Ordering;
+    if !event.run_recovery {
+        return;
+    }
+    let segment = match port.addr {
+        crate::BusAddr::Pcie(addr) => addr.segment,
+        crate::BusAddr::Mmio(_) => 0,
+    };
+    let subtree = [crate::pcie_aer::source_id_to_addr(segment, event.source_id)];
+    let mut reset_done = false;
+    let outcome = do_recovery(
+        &subtree,
+        PciErrSeverity::Fatal,
+        PciChannelState::Frozen,
+        &mut || {
+            // SAFETY: cfg_phys/dpc_off captured at probe from the
+            // enumerated ECAM window and the validated cap walk.
+            unsafe { crate::pcie_dpc::reset_link(cfg_phys, dpc_off) };
+            reset_done = true;
+            ResetResult::Recovered
+        },
+    );
+    // `do_recovery` returns NoDriver before the reset arm when no
+    // driver registered a callback. The link is still contained:
+    // clear TRIGGERED anyway or it stays dead until reboot, which
+    // is the #1845 defect. Linux `dpc_reset_link` runs regardless
+    // of driver participation.
+    if !reset_done {
+        // SAFETY: as above.
+        unsafe { crate::pcie_dpc::reset_link(cfg_phys, dpc_off) };
+    }
+    match outcome {
+        RecoveryOutcome::Recovered => {
+            DPC_RECOVERY_RECOVERED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        RecoveryOutcome::NoDriver => {
+            DPC_RECOVERY_NO_DRIVER_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        RecoveryOutcome::ResetFailed | RecoveryOutcome::Disconnected => {
+            DPC_RECOVERY_FAILED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     crate::pcie_aer::aer_isr();
     crate::hotplug::hotplug_isr();
     // DPC service (#1845): the shared vector carries every wired
     // port, so poll each DPC-armed port; `dpc_isr` returns None
     // (and touches nothing beyond the status read) when its port
-    // did not trigger. The event is counted inside `dpc_isr`;
-    // recovery routing is the #1845 remainder.
-    for port in WIRED.lock().iter() {
+    // did not trigger. Snapshot the wired list first: recovery
+    // callbacks must not run under the WIRED lock.
+    let ports = WIRED.lock().clone();
+    for port in &ports {
         if let Some((cfg_phys, dpc_off)) = port.dpc {
             // SAFETY: cfg_phys/dpc_off captured at probe from the
             // enumerated ECAM window and the validated cap walk.
-            let _ = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) };
+            if let Some(event) = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) } {
+                drive_dpc_recovery(port, cfg_phys, dpc_off, event);
+            }
         }
     }
     narf_interrupts::dispatch::IrqStatus::Handled
