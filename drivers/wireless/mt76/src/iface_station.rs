@@ -582,3 +582,126 @@ pub(crate) const CIPHER_SUITES: &[u32] = &[
     narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
     narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
 ];
+
+/// TDLS setup admission (remainder item 6): both ends must advertise TDLS,
+/// the peer must be associated through the AP first, and a channel switch
+/// is refused while multiple MLO links are active because the second-link
+/// SME does not own that transition yet.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mt76TdlsInput {
+    /// peer associated.
+    pub peer_associated: bool,
+    /// local tdls capable.
+    pub local_tdls_capable: bool,
+    /// peer tdls capable.
+    pub peer_tdls_capable: bool,
+    /// channel switch.
+    pub channel_switch: bool,
+    /// active links.
+    pub active_links: u32,
+}
+
+/// Outcome of the TDLS peer setup admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mt76TdlsDecision {
+    /// SetupTdls.
+    SetupTdls,
+    /// RefuseCapability.
+    RefuseCapability,
+    /// RefusePeer.
+    RefusePeer,
+    /// RefuseMloSwitch.
+    RefuseMloSwitch,
+}
+
+/// Decide the mt76 tdls outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_mt76_tdls(input: Mt76TdlsInput) -> Mt76TdlsDecision {
+    if !input.local_tdls_capable || !input.peer_tdls_capable {
+        return Mt76TdlsDecision::RefuseCapability;
+    }
+    if !input.peer_associated {
+        return Mt76TdlsDecision::RefusePeer;
+    }
+    if input.channel_switch && input.active_links > 1 {
+        return Mt76TdlsDecision::RefuseMloSwitch;
+    }
+    Mt76TdlsDecision::SetupTdls
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn mt76_tdls_decision_code(decision: Mt76TdlsDecision) -> u32 {
+    match decision {
+        Mt76TdlsDecision::SetupTdls => 0,
+        Mt76TdlsDecision::RefuseCapability => 1,
+        Mt76TdlsDecision::RefusePeer => 2,
+        Mt76TdlsDecision::RefuseMloSwitch => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn mt76_tdls_is_refusal(decision: Mt76TdlsDecision) -> bool {
+    matches!(
+        decision,
+        Mt76TdlsDecision::RefuseCapability
+            | Mt76TdlsDecision::RefusePeer
+            | Mt76TdlsDecision::RefuseMloSwitch
+    )
+}
+
+#[cfg(test)]
+mod mt76_tdls_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn mt76_tdls_decision_table() {
+        assert_eq!(
+            decide_mt76_tdls(Mt76TdlsInput {
+                peer_associated: true,
+                local_tdls_capable: true,
+                peer_tdls_capable: false,
+                channel_switch: false,
+                active_links: 1
+            }),
+            Mt76TdlsDecision::RefuseCapability
+        );
+        assert_eq!(
+            decide_mt76_tdls(Mt76TdlsInput {
+                peer_associated: false,
+                local_tdls_capable: true,
+                peer_tdls_capable: true,
+                channel_switch: false,
+                active_links: 1
+            }),
+            Mt76TdlsDecision::RefusePeer
+        );
+        assert_eq!(
+            decide_mt76_tdls(Mt76TdlsInput {
+                peer_associated: true,
+                local_tdls_capable: true,
+                peer_tdls_capable: true,
+                channel_switch: true,
+                active_links: 2
+            }),
+            Mt76TdlsDecision::RefuseMloSwitch
+        );
+        assert_eq!(
+            decide_mt76_tdls(Mt76TdlsInput {
+                peer_associated: true,
+                local_tdls_capable: true,
+                peer_tdls_capable: true,
+                channel_switch: true,
+                active_links: 1
+            }),
+            Mt76TdlsDecision::SetupTdls
+        );
+        assert_eq!(mt76_tdls_decision_code(Mt76TdlsDecision::SetupTdls), 0);
+        assert!(mt76_tdls_is_refusal(Mt76TdlsDecision::RefuseCapability));
+    }
+}
