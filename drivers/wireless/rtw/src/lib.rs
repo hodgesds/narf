@@ -52,6 +52,7 @@ pub(crate) use rtw88::platform::watchdog_work;
 pub mod rtw88;
 
 pub mod rtw88_monitor_iftype;
+pub mod rtw88_monitor_radiotap;
 #[cfg(feature = "builtin")]
 pub mod rtw89;
 
