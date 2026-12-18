@@ -156,3 +156,154 @@ mod tests {
         assert_eq!(a.total_wakes(), 4);
     }
 }
+// ── Whole-remainder consolidation (#675) ───────────────────────────
+//
+// The audit pinned the BSP-concentrated idle phantom: with an
+// unreliable tick, a CPU holding parked slots busy-spins in
+// `idle_wait()` instead of halting, and cpu0 is the CPU that
+// holds them. The wake-source accounting, housekeeping
+// selection, and residency modules landed; the remainder is the
+// decision layer for the fix sketches: when the unreliable-tick
+// fallback may halt anyway, how housekeeping spreads off the
+// BSP, and when the phantom is declared closed. The spin itself
+// defends against dropped ticks stranding sleepers, so every
+// rule here is gated on a wake source that cannot be dropped.
+
+/// Whether a CPU in the unreliable-tick fallback may HLT instead
+/// of busy-spinning. Halting is safe only when a wake is
+/// guaranteed: a reliable tick, a programmed one-shot deadline,
+/// or an interrupt source that will fire. Parked slots alone do
+/// not guarantee a wake — that is the dropped-tick hazard the
+/// spin defends against.
+pub fn idle_may_halt(
+    tick_reliable: bool,
+    oneshot_deadline_programmed: bool,
+    wake_irq_armed: bool,
+    has_parked_slots: bool,
+) -> bool {
+    if tick_reliable || oneshot_deadline_programmed || wake_irq_armed {
+        return true;
+    }
+    // No guaranteed wake: halt only when nothing is parked that a
+    // dropped tick could strand.
+    !has_parked_slots
+}
+
+/// Housekeeping spread decision: which CPU takes a housekeeping
+/// duty (timer wheel, RCU advancement, parked-slot lifecycle)
+/// currently concentrated on the BSP.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HousekeepingPlacement {
+    /// Keep on the BSP: the duty is BSP-bound by hardware.
+    BspBound,
+    /// Move to the least-loaded online CPU.
+    LeastLoaded,
+    /// Rotate among online CPUs by duty index.
+    Rotate,
+}
+
+/// Decide housekeeping placement. IRQ-affinity-bound duties stay;
+/// everything else spreads once more than one CPU is online.
+pub fn housekeeping_placement(
+    irq_affinity_bound: bool,
+    online_cpus: u32,
+    duty_is_periodic: bool,
+) -> HousekeepingPlacement {
+    if irq_affinity_bound || online_cpus <= 1 {
+        HousekeepingPlacement::BspBound
+    } else if duty_is_periodic {
+        HousekeepingPlacement::Rotate
+    } else {
+        HousekeepingPlacement::LeastLoaded
+    }
+}
+
+/// Pick the housekeeping CPU for a rotating duty: duty index
+/// modulo online CPUs, never the BSP alone when others exist.
+pub fn housekeeping_cpu(duty_index: u32, online_cpus: u32) -> u32 {
+    if online_cpus == 0 {
+        return 0;
+    }
+    duty_index % online_cpus
+}
+
+/// Phantom verdict: the idle phantom is closed when the BSP
+/// concentration and the aggregate awake ratio both fall to the
+/// level the APs already showed in the A/B experiment. Ratios
+/// are permille of the idle window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PhantomVerdict {
+    Closed,
+    StillConcentrated,
+    StillAwake,
+}
+
+/// Awake permille at or below which an idle CPU counts as
+/// actually idle (the APs sat near a fifth of the window awake
+/// under TCG; the BSP was near six sevenths).
+pub const IDLE_AWAKE_PERMILLE_MAX: u32 = 250;
+
+/// BSP share of total phantom permille at or below which the
+/// concentration counts as spread (parity across 4 CPUs is 250;
+/// the measured concentration was over half).
+pub const BSP_PHANTOM_SHARE_PERMILLE_MAX: u32 = 350;
+
+/// Decide the phantom verdict from a fresh idle-window sample.
+pub fn phantom_verdict(bsp_awake_permille: u32, bsp_phantom_share_permille: u32) -> PhantomVerdict {
+    if bsp_phantom_share_permille > BSP_PHANTOM_SHARE_PERMILLE_MAX {
+        PhantomVerdict::StillConcentrated
+    } else if bsp_awake_permille > IDLE_AWAKE_PERMILLE_MAX {
+        PhantomVerdict::StillAwake
+    } else {
+        PhantomVerdict::Closed
+    }
+}
+
+/// Whether `nohz_idle` is expected to help a given wake profile:
+/// tickless idle only removes tick wakes, so it helps only when
+/// the tick is a material share of wakes. The A/B experiment
+/// showed it does not help the BSP phantom, whose wakes are not
+/// the tick.
+pub fn nohz_expected_to_help(tick_wake_share_permille: u32) -> bool {
+    tick_wake_share_permille > 200
+}
+
+#[cfg(test)]
+mod lane9_idle_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn halt_gate() {
+        assert!(idle_may_halt(true, false, false, true));
+        assert!(idle_may_halt(false, true, false, true));
+        assert!(!idle_may_halt(false, false, false, true));
+        assert!(idle_may_halt(false, false, false, false));
+    }
+
+    #[test]
+    fn housekeeping_spread() {
+        assert_eq!(
+            housekeeping_placement(true, 4, true),
+            HousekeepingPlacement::BspBound
+        );
+        assert_eq!(
+            housekeeping_placement(false, 4, true),
+            HousekeepingPlacement::Rotate
+        );
+        assert_eq!(
+            housekeeping_placement(false, 4, false),
+            HousekeepingPlacement::LeastLoaded
+        );
+        assert_eq!(housekeeping_cpu(5, 4), 1);
+        assert_eq!(housekeeping_cpu(5, 0), 0);
+    }
+
+    #[test]
+    fn phantom_verdicts() {
+        assert_eq!(phantom_verdict(850, 570), PhantomVerdict::StillConcentrated);
+        assert_eq!(phantom_verdict(400, 300), PhantomVerdict::StillAwake);
+        assert_eq!(phantom_verdict(200, 300), PhantomVerdict::Closed);
+        assert!(!nohz_expected_to_help(50));
+        assert!(nohz_expected_to_help(500));
+    }
+}
