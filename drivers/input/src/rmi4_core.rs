@@ -1575,6 +1575,15 @@ pub trait Rmi4Transport {
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError>;
     /// Write `src` bytes to RMI4 register `addr`.
     fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError>;
+    /// Re-enter ATTN report mode after the device fell back to
+    /// mouse emulation (Linux `rmi_reset_attn_mode`,
+    /// `hid-rmi.c`): re-issue the RMI mode set. Only HID
+    /// transports have a mode to set; the default refuses, so a
+    /// caller on SMBus cannot silently pretend it re-armed
+    /// anything (issue #2795).
+    fn set_attn_mode(&mut self) -> Result<(), TransportError> {
+        Err(TransportError::Protocol)
+    }
     /// Drop the host-side transport state a device reset
     /// invalidates (issue #2774). The device flushes its own
     /// state on reset — the SMBus v2 mapping table, the cached
