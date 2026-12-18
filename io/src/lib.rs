@@ -32,6 +32,7 @@ pub mod p2pdma;
 pub mod pci_cfg;
 pub mod pool;
 pub mod sg;
+pub mod dma_device_scope;
 pub mod dma_streaming;
 pub mod smmuv3;
 mod tests;
