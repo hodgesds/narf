@@ -27,6 +27,8 @@ narf-scheduler    = { path = "../../scheduler" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-firmware-fdt = { path = "../../firmware/fdt" }
 narf-clk          = { path = "../../clk" }
+narf-filesystem   = { path = "../../filesystem" }
+narf-block        = { path = "../../block" }
 
 [features]
 kernel-test = []
