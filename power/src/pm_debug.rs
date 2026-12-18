@@ -289,3 +289,30 @@ pub fn __test_traced() -> u64 {
 pub fn __test_times_printed() -> u64 {
     TIMES_PRINTED.load(Ordering::Acquire)
 }
+
+/// Whether the `processors` pm_test level may be offered
+/// (#4086), pure for the sysfs projection: Linux tests it
+/// after `disable_nonboot_cpus()`, so offering it before
+/// NARF's suspend core has that phase would promise a test
+/// point that never fires. Admission needs the phase *and*
+/// more than one online CPU (on a uniprocessor the phase is
+/// a no-op and the level would silently equal `platform`).
+/// Until this returns true, `processors` stays unoffered.
+pub fn processors_level_admitted(nonboot_disable_phase: bool, online_cpus: usize) -> bool {
+    nonboot_disable_phase && online_cpus > 1
+}
+
+#[cfg(test)]
+mod w2l5_pm_test_processors_tests {
+    use super::{processors_level_admitted, PmTestLevel};
+
+    #[test]
+    fn processors_admission() {
+        assert!(!processors_level_admitted(false, 8));
+        assert!(!processors_level_admitted(true, 1));
+        assert!(!processors_level_admitted(true, 0));
+        assert!(processors_level_admitted(true, 2));
+        // Still unoffered today: the phase does not exist yet.
+        assert!(!PmTestLevel::Processors.offered());
+    }
+}
