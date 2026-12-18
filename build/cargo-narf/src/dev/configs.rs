@@ -2714,3 +2714,71 @@ mod footprint_enforce_tests {
         assert_eq!(excess[1].budget, "idle_ram");
     }
 }
+
+// ── Footprint headroom report (#1062) ────────────────────────────
+
+/// Per-budget headroom for a fitting measurement: how much room
+/// each budget has left and which is tightest, so growth is
+/// visible before it becomes an enforcement failure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintHeadroom {
+    pub budget: &'static str,
+    pub headroom_bytes: u64,
+}
+
+impl FootprintBudget {
+    /// Headroom rows in table order; `None` when the measurement
+    /// does not fit (callers use `enforce` for the failure list).
+    pub fn headroom(self, measured: FootprintMeasurement) -> Option<[FootprintHeadroom; 3]> {
+        self.enforce(measured).ok()?;
+        Some([
+            FootprintHeadroom {
+                budget: "image_compressed",
+                headroom_bytes: self.image_compressed_bytes - measured.image_compressed_bytes,
+            },
+            FootprintHeadroom {
+                budget: "image_uncompressed",
+                headroom_bytes: self.image_uncompressed_bytes - measured.image_uncompressed_bytes,
+            },
+            FootprintHeadroom {
+                budget: "idle_ram",
+                headroom_bytes: self.idle_ram_bytes - measured.idle_ram_bytes,
+            },
+        ])
+    }
+
+    /// The tightest (least headroom) budget for a fitting
+    /// measurement.
+    pub fn tightest(self, measured: FootprintMeasurement) -> Option<FootprintHeadroom> {
+        self.headroom(measured)?
+            .into_iter()
+            .min_by_key(|row| row.headroom_bytes)
+    }
+}
+
+#[cfg(test)]
+mod footprint_headroom_tests {
+    use super::*;
+
+    #[test]
+    fn headroom_and_tightest() {
+        let budget = FootprintBudget::EMBEDDED;
+        let measured = FootprintMeasurement {
+            image_compressed_bytes: budget.image_compressed_bytes - 10,
+            image_uncompressed_bytes: budget.image_uncompressed_bytes - 20,
+            idle_ram_bytes: budget.idle_ram_bytes - 5,
+        };
+        let rows = budget.headroom(measured).expect("fits");
+        assert_eq!(rows[0].headroom_bytes, 10);
+        assert_eq!(
+            budget.tightest(measured).map(|r| r.budget),
+            Some("idle_ram")
+        );
+        let over = FootprintMeasurement {
+            idle_ram_bytes: budget.idle_ram_bytes + 1,
+            ..measured
+        };
+        assert_eq!(budget.headroom(over), None);
+        assert_eq!(budget.tightest(over), None);
+    }
+}
