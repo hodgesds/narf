@@ -680,3 +680,138 @@ impl HeciModel {
         self.st.lock().h_bits
     }
 }
+
+/// MEI client connect admission for the HECI function in the Alder Lake
+/// census: the bus must be ready, the client UUID must be present, a zero
+/// maximum message length is a firmware-table error, and reconnecting a
+/// connected client is idempotent.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeiClientConnectInput {
+    /// bus ready.
+    pub bus_ready: bool,
+    /// uuid present.
+    pub uuid_present: bool,
+    /// max msg len.
+    pub max_msg_len: u32,
+    /// connected.
+    pub connected: bool,
+}
+
+/// Outcome of the client connect admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeiClientConnectDecision {
+    /// Connect.
+    Connect,
+    /// AlreadyConnected.
+    AlreadyConnected,
+    /// DeferBus.
+    DeferBus,
+    /// RefuseClient.
+    RefuseClient,
+    /// RefuseLength.
+    RefuseLength,
+}
+
+/// Decide the mei client connect outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_mei_client_connect(input: MeiClientConnectInput) -> MeiClientConnectDecision {
+    if !input.bus_ready {
+        return MeiClientConnectDecision::DeferBus;
+    }
+    if !input.uuid_present {
+        return MeiClientConnectDecision::RefuseClient;
+    }
+    if input.max_msg_len == 0 {
+        return MeiClientConnectDecision::RefuseLength;
+    }
+    if input.connected {
+        return MeiClientConnectDecision::AlreadyConnected;
+    }
+    MeiClientConnectDecision::Connect
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn mei_client_connect_decision_code(decision: MeiClientConnectDecision) -> u32 {
+    match decision {
+        MeiClientConnectDecision::Connect => 0,
+        MeiClientConnectDecision::AlreadyConnected => 1,
+        MeiClientConnectDecision::DeferBus => 2,
+        MeiClientConnectDecision::RefuseClient => 3,
+        MeiClientConnectDecision::RefuseLength => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn mei_client_connect_is_refusal(decision: MeiClientConnectDecision) -> bool {
+    matches!(
+        decision,
+        MeiClientConnectDecision::RefuseClient | MeiClientConnectDecision::RefuseLength
+    )
+}
+
+#[cfg(test)]
+mod mei_client_connect_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn mei_client_connect_decision_table() {
+        assert_eq!(
+            decide_mei_client_connect(MeiClientConnectInput {
+                bus_ready: false,
+                uuid_present: true,
+                max_msg_len: 512,
+                connected: false
+            }),
+            MeiClientConnectDecision::DeferBus
+        );
+        assert_eq!(
+            decide_mei_client_connect(MeiClientConnectInput {
+                bus_ready: true,
+                uuid_present: false,
+                max_msg_len: 512,
+                connected: false
+            }),
+            MeiClientConnectDecision::RefuseClient
+        );
+        assert_eq!(
+            decide_mei_client_connect(MeiClientConnectInput {
+                bus_ready: true,
+                uuid_present: true,
+                max_msg_len: 0,
+                connected: false
+            }),
+            MeiClientConnectDecision::RefuseLength
+        );
+        assert_eq!(
+            decide_mei_client_connect(MeiClientConnectInput {
+                bus_ready: true,
+                uuid_present: true,
+                max_msg_len: 512,
+                connected: true
+            }),
+            MeiClientConnectDecision::AlreadyConnected
+        );
+        assert_eq!(
+            decide_mei_client_connect(MeiClientConnectInput {
+                bus_ready: true,
+                uuid_present: true,
+                max_msg_len: 512,
+                connected: false
+            }),
+            MeiClientConnectDecision::Connect
+        );
+        assert_eq!(
+            mei_client_connect_decision_code(MeiClientConnectDecision::Connect),
+            0
+        );
+        assert!(mei_client_connect_is_refusal(
+            MeiClientConnectDecision::RefuseClient
+        ));
+    }
+}
