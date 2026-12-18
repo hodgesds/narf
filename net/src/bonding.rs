@@ -1262,37 +1262,130 @@ pub struct BondSysfsAttr {
 /// `bond_attrs` in Linux order, writability narrowed to the
 /// options `bond_changelink` already applies.
 pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
-    BondSysfsAttr { name: "mode", writable: true },
-    BondSysfsAttr { name: "miimon", writable: true },
-    BondSysfsAttr { name: "updelay", writable: false },
-    BondSysfsAttr { name: "downdelay", writable: false },
-    BondSysfsAttr { name: "use_carrier", writable: false },
-    BondSysfsAttr { name: "arp_interval", writable: false },
-    BondSysfsAttr { name: "arp_ip_target", writable: false },
-    BondSysfsAttr { name: "arp_validate", writable: false },
-    BondSysfsAttr { name: "arp_all_targets", writable: false },
-    BondSysfsAttr { name: "primary", writable: true },
-    BondSysfsAttr { name: "primary_reselect", writable: false },
-    BondSysfsAttr { name: "fail_over_mac", writable: false },
-    BondSysfsAttr { name: "xmit_hash_policy", writable: true },
-    BondSysfsAttr { name: "resend_igmp", writable: true },
-    BondSysfsAttr { name: "num_peer_notif", writable: false },
-    BondSysfsAttr { name: "all_slaves_active", writable: false },
-    BondSysfsAttr { name: "min_links", writable: true },
-    BondSysfsAttr { name: "lp_interval", writable: false },
-    BondSysfsAttr { name: "packets_per_slave", writable: false },
-    BondSysfsAttr { name: "ad_lacp_rate", writable: false },
-    BondSysfsAttr { name: "ad_select", writable: false },
-    BondSysfsAttr { name: "ad_actor_sys_prio", writable: false },
-    BondSysfsAttr { name: "ad_user_port_key", writable: false },
-    BondSysfsAttr { name: "ad_actor_system", writable: false },
-    BondSysfsAttr { name: "tlb_dynamic_lb", writable: false },
-    BondSysfsAttr { name: "peer_notif_delay", writable: false },
-    BondSysfsAttr { name: "ad_lacp_active", writable: false },
-    BondSysfsAttr { name: "missed_max", writable: false },
-    BondSysfsAttr { name: "ns_ip6_target", writable: false },
-    BondSysfsAttr { name: "active_slave", writable: true },
-    BondSysfsAttr { name: "slaves", writable: false },
+    BondSysfsAttr {
+        name: "mode",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "miimon",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "updelay",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "downdelay",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "use_carrier",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_interval",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_ip_target",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_validate",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_all_targets",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "primary",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "primary_reselect",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "fail_over_mac",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "xmit_hash_policy",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "resend_igmp",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "num_peer_notif",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "all_slaves_active",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "min_links",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "lp_interval",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "packets_per_slave",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_lacp_rate",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_select",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_actor_sys_prio",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_user_port_key",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_actor_system",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "tlb_dynamic_lb",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "peer_notif_delay",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_lacp_active",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "missed_max",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ns_ip6_target",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "active_slave",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "slaves",
+        writable: false,
+    },
 ];
 
 /// Look up a `bonding/*` attribute by name.
@@ -1311,11 +1404,131 @@ mod lanef_bonding_sysfs_tests {
             bond_sysfs_attr("arp_interval").map(|a| a.writable),
             Some(false)
         );
-        assert_eq!(bond_sysfs_attr("ad_lacp_rate").map(|a| a.writable), Some(false));
+        assert_eq!(
+            bond_sysfs_attr("ad_lacp_rate").map(|a| a.writable),
+            Some(false)
+        );
         assert!(bond_sysfs_attr("nope").is_none());
         let mut names: Vec<&str> = BOND_SYSFS_ATTRS.iter().map(|a| a.name).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), BOND_SYSFS_ATTRS.len());
+    }
+}
+
+/// One LACP actor/partner information set (IEEE 802.3ad
+/// §43.4.2.2): the identity a bond slave advertises and the
+/// partner state it records. Pure codec for the 802.3ad
+/// remainder (#4074); the aggregator state machine and slow-
+/// protocol socket wiring are the next slice.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LacpInfo {
+    pub system_priority: u16,
+    pub system: [u8; 6],
+    pub key: u16,
+    pub port_priority: u16,
+    pub port: u16,
+    /// State bits: activity/timeout/aggregation/sync/
+    /// collecting/distributing/defaulted/expired.
+    pub state: u8,
+}
+
+/// LACP state bits (802.3ad §43.4.2.2).
+pub const LACP_STATE_ACTIVITY: u8 = 1 << 0;
+pub const LACP_STATE_TIMEOUT: u8 = 1 << 1;
+pub const LACP_STATE_AGGREGATION: u8 = 1 << 2;
+pub const LACP_STATE_SYNC: u8 = 1 << 3;
+pub const LACP_STATE_COLLECTING: u8 = 1 << 4;
+pub const LACP_STATE_DISTRIBUTING: u8 = 1 << 5;
+pub const LACP_STATE_DEFAULTED: u8 = 1 << 6;
+pub const LACP_STATE_EXPIRED: u8 = 1 << 7;
+
+/// Encoded LACPDU length: subtype+version, actor TLV (20),
+/// partner TLV (20), collector TLV (16), terminator (2).
+pub const LACP_PDU_LEN: usize = 2 + 20 + 20 + 16 + 2;
+
+fn lacp_write_info(out: &mut [u8], tlv_type: u8, info: &LacpInfo) {
+    out[0] = tlv_type;
+    out[1] = 20;
+    out[2..4].copy_from_slice(&info.system_priority.to_be_bytes());
+    out[4..10].copy_from_slice(&info.system);
+    out[10..12].copy_from_slice(&info.key.to_be_bytes());
+    out[12..14].copy_from_slice(&info.port_priority.to_be_bytes());
+    out[14..16].copy_from_slice(&info.port.to_be_bytes());
+    out[16] = info.state;
+    out[17..20].fill(0);
+}
+
+fn lacp_read_info(bytes: &[u8], tlv_type: u8) -> Option<LacpInfo> {
+    if bytes.len() < 20 || bytes[0] != tlv_type || bytes[1] != 20 {
+        return None;
+    }
+    Some(LacpInfo {
+        system_priority: u16::from_be_bytes([bytes[2], bytes[3]]),
+        system: bytes[4..10].try_into().ok()?,
+        key: u16::from_be_bytes([bytes[10], bytes[11]]),
+        port_priority: u16::from_be_bytes([bytes[12], bytes[13]]),
+        port: u16::from_be_bytes([bytes[14], bytes[15]]),
+        state: bytes[16],
+    })
+}
+
+/// Encode an LACPDU (slow-protocols subtype 1, version 1)
+/// with actor, partner and a zero collector TLV.
+pub fn lacp_pdu_encode(actor: &LacpInfo, partner: &LacpInfo) -> [u8; LACP_PDU_LEN] {
+    let mut out = [0u8; LACP_PDU_LEN];
+    out[0] = 1;
+    out[1] = 1;
+    lacp_write_info(&mut out[2..22], 1, actor);
+    lacp_write_info(&mut out[22..42], 2, partner);
+    out[42] = 3;
+    out[43] = 16;
+    out
+}
+
+/// Decode an LACPDU; `None` on wrong subtype/version, TLV
+/// type/length, or a missing terminator — a malformed PDU
+/// must never update partner state.
+pub fn lacp_pdu_decode(bytes: &[u8]) -> Option<(LacpInfo, LacpInfo)> {
+    if bytes.len() < LACP_PDU_LEN || bytes[0] != 1 || bytes[1] != 1 {
+        return None;
+    }
+    if bytes[42] != 3 || bytes[43] != 16 || bytes[58] != 0 || bytes[59] != 0 {
+        return None;
+    }
+    Some((
+        lacp_read_info(&bytes[2..22], 1)?,
+        lacp_read_info(&bytes[22..42], 2)?,
+    ))
+}
+
+#[cfg(test)]
+mod w2l5_lacp_tests {
+    use super::*;
+
+    #[test]
+    fn lacp_pdu_round_trip_and_rejects() {
+        let actor = LacpInfo {
+            system_priority: 0x8000,
+            system: [0x02, 0, 0, 0, 0, 1],
+            key: 7,
+            port_priority: 0x8000,
+            port: 3,
+            state: LACP_STATE_ACTIVITY | LACP_STATE_AGGREGATION | LACP_STATE_SYNC,
+        };
+        let partner = LacpInfo {
+            system: [0x02, 0, 0, 0, 0, 2],
+            port: 9,
+            ..actor
+        };
+        let pdu = lacp_pdu_encode(&actor, &partner);
+        assert_eq!(lacp_pdu_decode(&pdu), Some((actor, partner)));
+        let mut bad = pdu;
+        bad[0] = 2;
+        assert!(lacp_pdu_decode(&bad).is_none());
+        bad = pdu;
+        bad[22] = 1;
+        assert!(lacp_pdu_decode(&bad).is_none());
+        assert!(lacp_pdu_decode(&pdu[..40]).is_none());
     }
 }
