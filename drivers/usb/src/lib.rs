@@ -30,6 +30,7 @@ pub mod ctap;
 pub mod device;
 pub mod dfu;
 pub mod dwc2;
+pub mod dwc3_gadget;
 pub mod dwc3;
 pub mod dwc3_glue;
 pub mod ehci;
