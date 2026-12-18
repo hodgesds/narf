@@ -24,6 +24,7 @@ pub mod clocksource;
 pub mod hctosys;
 pub mod hpet;
 pub mod hrtimer;
+pub mod idle_wake_account;
 pub mod ntp;
 pub mod phc;
 pub mod rtc;
