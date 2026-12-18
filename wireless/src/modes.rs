@@ -48,7 +48,9 @@ pub fn advertised_modes(caps: &ModeCaps) -> WirelessModes {
     if caps.monitor {
         modes |= WirelessModes::MONITOR;
     }
-    if caps.p2p {
+    // P2P is built from AP+station vifs (GO/client): never
+    // advertise it on negotiation surface alone (#4070).
+    if caps.p2p && caps.ap && caps.station {
         modes |= WirelessModes::P2P;
     }
     if caps.adhoc {

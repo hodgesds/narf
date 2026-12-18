@@ -27,6 +27,7 @@ pub mod cqm;
 pub mod dfs_csa;
 pub mod eapol;
 pub mod eht_caps;
+pub mod family_adoption;
 pub mod ftie;
 pub mod ibss;
 pub mod iface;
