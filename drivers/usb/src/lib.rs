@@ -29,6 +29,7 @@ pub mod control;
 pub mod ctap;
 pub mod ctap_fixture;
 pub mod device;
+pub mod ctap_hmac_secret;
 pub mod dfu;
 pub mod dwc2;
 pub mod dwc3;
