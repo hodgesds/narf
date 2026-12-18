@@ -11,7 +11,9 @@
 //! modules (credited in their headers); this file only drives them
 //! from the link task and the link interrupt.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1107,6 +1109,34 @@ pub struct Ixgbe {
     pub(crate) msix: Option<MsixTable>,
     pub rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     pub tx_ipc_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+    /// PTP clock state (#4076): hwtstamp config + dialed frequency.
+    ptp: IrqSafeSpinLock<PtpState>,
+    /// Registered PHC index (`/dev/ptpN`), -1 before probe registers
+    /// it / after detach unregisters it.
+    phc_index: AtomicI32,
+}
+
+/// ixgbe PTP clock state (Linux `ixgbe_ptp.c`): the SYSTIM block
+/// at `0xb600` driven through [`ptp`], registered as a PHC at
+/// probe so `/dev/ptpN` and ethtool `ts_info` report a real clock
+/// index. TX/RX packet-timestamp capture delivery is the named
+/// remainder: `timestamps()` refuses to enable it rather than
+/// claiming capture the datapath does not deliver.
+#[derive(Debug)]
+struct PtpState {
+    config: narf_net::nic::TimestampConfig,
+    ppb: i32,
+}
+impl PtpState {
+    const fn new() -> Self {
+        Self {
+            config: narf_net::nic::TimestampConfig {
+                tx: false,
+                rx: false,
+            },
+            ppb: 0,
+        }
+    }
 }
 
 /// The link task's MSI-X vector (Linux's `ixgbe_msix_other` vector).
@@ -1589,6 +1619,8 @@ impl Ixgbe {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(PtpState::new()),
+            phc_index: AtomicI32::new(-1),
         });
 
         // Spawn the device's per-queue pump set — probe spawns none,
@@ -1597,6 +1629,83 @@ impl Ixgbe {
         spawn_pumps(ixgbe.clone(), tx_cons, tx_prods, tx_cons_q);
 
         Ok(ixgbe)
+    }
+
+    /// Read the PTP clock (SYSTIML latch + SYSTIMH, #4076).
+    /// `Err(ENODEV)` while quiesced or when the nanoseconds field
+    /// reads out of range (clock unavailable / floating bus).
+    pub fn clock_read_ns(&self) -> Result<u64, i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ns = unsafe { self.mmio.read32(ptp::REG_SYSTIML) };
+        // SAFETY: same mapping; low read latches high.
+        let sec = unsafe { self.mmio.read32(ptp::REG_SYSTIMH) };
+        ptp::systim_join(ns, sec).ok_or(19)
+    }
+
+    /// Set the PTP clock. `Err(EINVAL)` past the 32-bit seconds
+    /// field, `Err(ENODEV)` while quiesced.
+    pub fn clock_set_ns(&self, ns: u64) -> Result<(), i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let (ns_field, sec_field) = ptp::systim_split(ns).ok_or(22)?;
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp::REG_SYSTIML, ns_field);
+            self.mmio.write32(ptp::REG_SYSTIMH, sec_field);
+        }
+        Ok(())
+    }
+
+    /// Adjust the PTP clock: `delta_ns` steps SYSTIM, `ppb`
+    /// programs TIMINCA (Linux `ixgbe_ptp_adjfine`/`adjtime`).
+    /// `Err(ERANGE)` past the TIMINCA ppb bound, with nothing
+    /// programmed.
+    pub fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let word = ptp::timinca_word(i64::from(ppb)).ok_or(34)?;
+        if delta_ns != 0 {
+            let now = self.clock_read_ns()?;
+            let next = u64::try_from(i128::from(now) + i128::from(delta_ns)).map_err(|_| 22)?;
+            self.clock_set_ns(next)?;
+        }
+        let mut ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe { self.mmio.write32(ptp::REG_TIMINCA, word) };
+        ptp.ppb = ppb;
+        Ok(())
+    }
+
+    /// Current hwtstamp config (always off until capture lands).
+    pub fn ptp_config(&self) -> narf_net::nic::TimestampConfig {
+        self.ptp.lock().config
+    }
+
+    /// Apply an hwtstamp config. Disabling clears the TSYNC
+    /// block; enabling TX or RX capture is `Err(EOPNOTSUPP)`
+    /// until the descriptor-timestamp delivery path lands.
+    pub fn set_ptp_config(&self, config: narf_net::nic::TimestampConfig) -> Result<(), i32> {
+        if config.tx || config.rx {
+            return Err(95);
+        }
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let mut ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp::REG_TSYNCTXCTL, 0);
+            self.mmio.write32(ptp::REG_TSYNCRXCTL, 0);
+        }
+        ptp.config = config;
+        Ok(())
     }
 
     /// Read the EERD-decoded MAC bytes (Stage 2 surface).
@@ -3878,6 +3987,32 @@ impl narf_net::nic::NicControl for IxgbeMtuControl {
         Err(95)
     }
 
+    /// ethtool `ts_info` (#4076): software timestamping plus
+    /// `SOF_TIMESTAMPING_RAW_HARDWARE` for the registered PHC;
+    /// TX/RX hardware capture is not claimed until its delivery
+    /// path lands, so tx_types/rx_filters stay OFF/NONE only.
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
+    }
+    fn clock_index(&self) -> i32 {
+        self.controller.phc_index.load(Ordering::Acquire)
+    }
+    fn clock_get(&self) -> narf_net::nic::Result<u64> {
+        self.controller.clock_read_ns()
+    }
+    fn clock_set(&self, ns: u64) -> narf_net::nic::Result<()> {
+        self.controller.clock_set_ns(ns)
+    }
+    fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> narf_net::nic::Result<()> {
+        self.controller.clock_adjust(delta_ns, ppb)
+    }
+    fn timestamp_config(&self) -> narf_net::nic::Result<narf_net::nic::TimestampConfig> {
+        Ok(self.controller.ptp_config())
+    }
+    fn timestamps(&self, config: narf_net::nic::TimestampConfig) -> narf_net::nic::Result<()> {
+        self.controller.set_ptp_config(config)
+    }
+
     /// Linux `ixgbe_get_pauseparam`: EOPNOTSUPP (95) off 82599/X540.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
         let p = self.controller.pause_params().map_err(|_| 95)?;
@@ -4225,6 +4360,10 @@ pub fn detach_controller(index: usize) {
         narf_net::xfrm::device::clear_xfrmdev_ops(dev.ifname());
     }
     *dev.ipsec.lock() = None;
+    let phc = dev.phc_index.swap(-1, Ordering::AcqRel);
+    if phc >= 0 {
+        narf_time::phc::unregister(phc as u32);
+    }
     dev.prepare_detach();
     let name = dev.ifname();
     if !name.is_empty() {
@@ -4270,6 +4409,28 @@ fn ixgbe_link_sample(links: u32) -> crate::publish::LinkSample {
         media_available: None,
         phy_type: None,
         phy_type_name: None,
+    }
+}
+
+/// PHC registry handle for one ixgbe port (#4076): weak, so an
+/// open `/dev/ptpN` never keeps a detached controller alive.
+#[derive(Debug)]
+struct IxgbePhcDevice(alloc::sync::Weak<Ixgbe>);
+impl narf_time::phc::HardwareClock for IxgbePhcDevice {
+    fn read_ns(&self) -> Result<u64, i32> {
+        self.0.upgrade().ok_or(19)?.clock_read_ns()
+    }
+    fn set_ns(&self, ns: u64) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_set_ns(ns)
+    }
+    fn adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_adjust(delta_ns, ppb)
+    }
+    fn max_adjust_ppb(&self) -> u32 {
+        ptp::MAX_PPB as u32
+    }
+    fn frequency_ppb(&self) -> i32 {
+        self.0.upgrade().map_or(0, |c| c.ptp.lock().ppb)
     }
 }
 
@@ -4360,6 +4521,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         },
     );
     dev.ifname.set(name);
+    // PTP hardware clock (#4076): register before publishing the
+    // datapath so ethtool ts_info never reports a clock index
+    // that /dev/ptpN cannot open. Detach unregisters it.
+    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(Arc::downgrade(&dev))));
+    dev.phc_index.store(phc as i32, Ordering::Release);
+    narf_filesystem::devfs_ptp::register();
     dev.init_ipsec_offload();
 
     // Device-PM registration (#793): system suspend fans out
@@ -4855,9 +5022,9 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut Ixgbe) -> R) -> 
 
 /// ixgbe PTP clock codec (#4076): the SYSTIM block igb/igc
 /// already drive, at the same offsets on 82599/X540/X550.
-/// Pure split/join plus the TIMINCA frequency word; PHC
-/// registration and TX/RX hwtstamp wiring are the remainder.
-/// No hardware claim.
+/// Pure split/join plus the TIMINCA frequency word, wired to
+/// PHC registration at probe (#4076); TX/RX packet-timestamp
+/// capture delivery remains the remainder.
 pub mod ptp {
     /// `SYSTIML`: nanoseconds; reading it latches `SYSTIMH`.
     pub const REG_SYSTIML: u64 = 0xb600;
@@ -4867,6 +5034,10 @@ pub mod ptp {
     pub const REG_TIMINCA: u64 = 0xb608;
     /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
     pub const MAX_PPB: i64 = 999_999_999;
+    /// `TSYNCTXCTL`: TX timestamp control.
+    pub const REG_TSYNCTXCTL: u64 = 0xb614;
+    /// `TSYNCRXCTL`: RX timestamp control.
+    pub const REG_TSYNCRXCTL: u64 = 0xb620;
 
     /// Split a nanosecond clock reading into SYSTIML/SYSTIMH.
     pub fn systim_split(ns: u64) -> Option<(u32, u32)> {

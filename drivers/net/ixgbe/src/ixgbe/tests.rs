@@ -5872,6 +5872,8 @@ impl SriovFixture {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(super::PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(None),
         };
@@ -5896,6 +5898,67 @@ fn fake_sriov_enabled(num_vfs: u16) -> narf_bus::sriov::SriovEnabled {
         vf_bars: [None; 6],
     }
 }
+
+/// #4076: ixgbe PHC clock over fake MMIO — set/read round-trip
+/// through SYSTIML/SYSTIMH, TIMINCA ppb programming, hwtstamp
+/// enable refused (capture not delivered), PHC registration.
+fn smoke_ixgbe_phc_clock() -> TestResult {
+    use narf_net::nic::NicControl;
+    let fixture = SriovFixture::new();
+    let device = alloc::sync::Arc::new(fixture.device);
+    if device.clock_set_ns(1_500_000_001).is_err() || device.clock_read_ns() != Ok(1_500_000_001) {
+        return TestResult::Fail("ixgbe SYSTIM set/read round-trip wrong");
+    }
+    if device.clock_set_ns(u64::MAX).is_ok() {
+        return TestResult::Fail("ixgbe clock accepted out-of-range set");
+    }
+    if device.clock_adjust(500_000_000, -1_000).is_err()
+        || device.clock_read_ns() != Ok(2_000_000_001)
+        || device.ptp.lock().ppb != -1_000
+    {
+        return TestResult::Fail("ixgbe clock adjust step/frequency wrong");
+    }
+    let control = super::IxgbeMtuControl {
+        controller: device.clone(),
+    };
+    if control.clock_index() != -1
+        || control.timestamp_info() != ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
+    {
+        return TestResult::Fail("ixgbe ts_info/clock_index wrong before registration");
+    }
+    if control
+        .timestamps(narf_net::nic::TimestampConfig {
+            tx: false,
+            rx: true,
+        })
+        .is_ok()
+    {
+        return TestResult::Fail("ixgbe claimed RX hwtstamp capture it does not deliver");
+    }
+    if control
+        .timestamps(narf_net::nic::TimestampConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe hwtstamp disable refused");
+    }
+    let index = narf_time::phc::register(alloc::sync::Arc::new(super::IxgbePhcDevice(
+        alloc::sync::Arc::downgrade(&device),
+    )));
+    device
+        .phc_index
+        .store(index as i32, core::sync::atomic::Ordering::Release);
+    let registered = control.clock_index() == index as i32
+        && narf_time::phc::get(index).is_some_and(|c| c.read_ns() == Ok(2_000_000_001));
+    narf_time::phc::unregister(index);
+    device
+        .phc_index
+        .store(-1, core::sync::atomic::Ordering::Release);
+    if !registered || narf_time::phc::get(index).is_some() {
+        return TestResult::Fail("ixgbe PHC registration/unregistration wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_phc_clock);
 
 fn smoke_ixgbe_sriov_admin_enable_disable() -> TestResult {
     use super::regs::REG_MRQC;
@@ -6720,6 +6783,8 @@ impl TxTimeoutFixture {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(super::PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(None),
         };
@@ -7360,6 +7425,8 @@ impl AtrFixture {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(super::PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(None),
         };
