@@ -56,6 +56,27 @@ pub enum Op {
         path: String,
     },
     Syncfs,
+    /// Set a `user.*` xattr (value generated at apply time), then
+    /// remove it again when `remove_after`. The model does not track
+    /// xattrs — `e2fsck` is the judge — but the crash pass cuts the
+    /// write stream inside the op, so the xattr ordering fix gets
+    /// crash-cut coverage (#3586).
+    Xattr {
+        path: String,
+        value_len: usize,
+        remove_after: bool,
+    },
+    /// `fallocate(2)`: mode 0x01 keep-size preallocation, 0x02|0x01
+    /// punch-hole, 0x10|0x01 zero-range keep-size. Punch/zero zero
+    /// the model range; keep-size preallocation leaves it untouched.
+    /// Unwritten-extent conversion ordering gets crash-cut coverage
+    /// (#3586).
+    Fallocate {
+        path: String,
+        mode: u32,
+        off: u64,
+        len: u64,
+    },
 }
 
 impl Op {
@@ -72,6 +93,8 @@ impl Op {
             Op::Rename { .. } => "rename",
             Op::Fsync { .. } => "fsync",
             Op::Syncfs => "syncfs",
+            Op::Xattr { .. } => "xattr",
+            Op::Fallocate { .. } => "fallocate",
         }
     }
 }
@@ -167,7 +190,7 @@ impl Workload {
         let is_any = |_: &Node| true;
         let roll = self.rng.below(100);
         Some(match roll {
-            0..=29 => {
+            0..=25 => {
                 let dir = if !p.hot_dirs.is_empty() && self.rng.chance(50) {
                     p.hot_dirs[self.rng.below(p.hot_dirs.len())].clone()
                 } else {
@@ -184,39 +207,39 @@ impl Workload {
                     len,
                 }
             }
-            30..=39 => {
+            26..=35 => {
                 let path = self.pick(&p.roots, is_file)?;
                 let len = 1 + self.rng.below(32 * 1024);
                 let off = self.rng.below(p.max_file + 8192) as u64;
                 Op::WriteAt { path, off, len }
             }
-            40..=46 => {
+            36..=42 => {
                 let path = self.pick(&p.roots, is_file)?;
                 Op::Append {
                     path,
                     len: 1 + self.rng.below(64 * 1024),
                 }
             }
-            47..=53 => {
+            43..=49 => {
                 let path = self.pick(&p.roots, is_file)?;
                 let len = self.rng.below(p.max_file) as u64;
                 Op::Truncate { path, len }
             }
-            54..=63 => Op::Unlink {
+            50..=59 => Op::Unlink {
                 path: self.pick(&p.roots, |n| !matches!(n, Node::Dir))?,
             },
-            64..=71 => Op::Mkdir {
+            60..=67 => Op::Mkdir {
                 dir: self.pick(&p.roots, is_dir)?,
                 name: self.fresh_name(),
             },
-            72..=75 => {
+            68..=71 => {
                 let path = self.pick(&p.roots, is_dir)?;
                 if p.roots.contains(&path) || !self.model.children(&path).is_empty() {
                     return None;
                 }
                 Op::Rmdir { path }
             }
-            76..=81 => {
+            72..=77 => {
                 let dir = self.pick(&p.roots, is_dir)?;
                 // Fast (inline) and slow (block) symlinks.
                 let target = if self.rng.chance(50) {
@@ -230,7 +253,7 @@ impl Workload {
                     target,
                 }
             }
-            82..=91 => {
+            78..=87 => {
                 let from = self.pick(&p.roots, is_any)?;
                 if p.roots.contains(&from) {
                     return None;
@@ -244,7 +267,32 @@ impl Workload {
                     to: join(&dir, &self.fresh_name()),
                 }
             }
-            92..=96 => Op::Fsync {
+            88..=91 => {
+                let path = self.pick(&p.roots, is_file)?;
+                // Inline-sized values and block-sized ones: the
+                // external xattr block path is the ordering risk.
+                let value_len = if self.rng.chance(50) {
+                    self.rng.below(64)
+                } else {
+                    256 + self.rng.below(1792)
+                };
+                Op::Xattr {
+                    path,
+                    value_len,
+                    remove_after: self.rng.chance(50),
+                }
+            }
+            92..=94 => {
+                let path = self.pick(&p.roots, is_file)?;
+                let mode = [0x01u32, 0x02 | 0x01, 0x10 | 0x01][self.rng.below(3)];
+                Op::Fallocate {
+                    path,
+                    mode,
+                    off: self.rng.below(p.max_file + 8192) as u64,
+                    len: 1 + self.rng.below(64 * 1024) as u64,
+                }
+            }
+            95..=98 => Op::Fsync {
                 path: self.pick(&p.roots, is_file)?,
             },
             _ => Op::Syncfs,
@@ -406,6 +454,51 @@ impl Workload {
             }
             Op::Syncfs => {
                 block_on(root.syncfs()).map_err(|e| fs("syncfs", "/", e))?;
+            }
+            Op::Xattr {
+                path,
+                value_len,
+                remove_after,
+            } => {
+                let value = self.rng.bytes(value_len);
+                block_on(async {
+                    let f = dir_at(&root, parent(&path))
+                        .await?
+                        .lookup_async(name_of(&path))
+                        .await?;
+                    f.set_xattr("user.narf_workload", &value, 0).await?;
+                    if remove_after {
+                        f.remove_xattr("user.narf_workload").await?;
+                    }
+                    Ok::<(), FsError>(())
+                })
+                .map_err(|e| fs("xattr", &path, e))?;
+            }
+            Op::Fallocate {
+                path,
+                mode,
+                off,
+                len,
+            } => {
+                block_on(async {
+                    let f = dir_at(&root, parent(&path))
+                        .await?
+                        .lookup_async(name_of(&path))
+                        .await?;
+                    f.fallocate(mode, off, len).await
+                })
+                .map_err(|e| fs("fallocate", &path, e))?;
+                // Punch-hole and zero-range (both keep-size here)
+                // zero the in-file part of the range in the model;
+                // keep-size preallocation changes no bytes.
+                if mode != 0x01 {
+                    let d = self.file_data(&path);
+                    let start = (off as usize).min(d.len());
+                    let end = ((off + len) as usize).min(d.len());
+                    if start < end {
+                        d[start..end].fill(0);
+                    }
+                }
             }
         }
         Ok(())
