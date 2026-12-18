@@ -800,3 +800,54 @@ pub mod tests {
     }
     kernel_test_in!("bluetooth/h4-transport", smoke_h4_boot_bind_name_parses);
 }
+
+// ── Discovery-signal decision (#1556) ────────────────────────────
+
+/// Decide whether a board-described UART child node names a
+/// Bluetooth module, from its compatible strings and optional
+/// `max-speed`. This is the signal auto-discovery was missing:
+/// bind only when the board description says a module is there,
+/// never blind. A compatible matches when it ends in `-bt` or
+/// contains `bluetooth` (the Linux DT binding shapes); the baud
+/// must be a rate H4 modules actually run at.
+pub fn discovery_bind_baud(compatibles: &[&str], max_speed: Option<u32>) -> Option<u32> {
+    let named = compatibles.iter().any(|c| {
+        let lower = c.as_bytes();
+        lower.ends_with(b"-bt") || c.contains("bluetooth")
+    });
+    if !named {
+        return None;
+    }
+    match max_speed {
+        None => Some(DEFAULT_H4_BAUD),
+        Some(baud)
+            if matches!(
+                baud,
+                9_600 | 57_600 | 115_200 | 460_800 | 921_600 | 3_000_000
+            ) =>
+        {
+            Some(baud)
+        }
+        Some(_) => None,
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod h4_discovery_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_h4_discovery_decision() -> TestResult {
+        if discovery_bind_baud(&["vendor,module-bt"], Some(921_600)) != Some(921_600)
+            || discovery_bind_baud(&["vendor,bluetooth"], None) != Some(DEFAULT_H4_BAUD)
+            || discovery_bind_baud(&["arm,pl011"], Some(115_200)).is_some()
+            || discovery_bind_baud(&["vendor,module-bt"], Some(12_345)).is_some()
+            || discovery_bind_baud(&[], None).is_some()
+        {
+            return TestResult::Fail("h4 discovery decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/h4-transport", smoke_h4_discovery_decision);
+}
