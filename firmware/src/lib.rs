@@ -55,6 +55,7 @@ pub mod registry;
 mod request;
 /// SCMI message framing + base-protocol codec (#1051).
 pub mod scmi;
+pub mod scmi_perf;
 mod signature;
 
 #[doc(hidden)]
