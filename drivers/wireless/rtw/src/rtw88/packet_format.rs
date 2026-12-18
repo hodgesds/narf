@@ -22,8 +22,12 @@ pub(super) const MAX_MPDU: usize = 2304;
 /// MPDU with the A-MSDU-present bit may exceed `MAX_MPDU`.
 pub(super) const MAX_TX_MPDU: usize = 3895 - 4;
 pub(super) const MAX_HT_RX: usize = 26 + 16 + narf_wireless::amsdu::MAX_BYTES;
-/// VHT RX MPDU bound including FCS (advertised maximum MPDU length 3895).
-pub(super) const MAX_VHT_RX: usize = 3895;
+/// VHT RX MPDU bound including FCS. Linux `rtw_rx_query_rx_desc`
+/// (rtw88/rx.c) admits up to `IEEE80211_MAX_MPDU_LEN_VHT_11454`
+/// regardless of the smaller advertised maximum MPDU length;
+/// the RX buffer geometry (`RX_BYTES`) already covers it.
+/// Audit #2947 rtw88 D5.
+pub(super) const MAX_VHT_RX: usize = 11454;
 pub(super) const RX_BYTES: usize = 11454 + RX_DESC;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Aggregation {
@@ -674,8 +678,8 @@ pub(super) fn receive_mcs(descriptor: &[u8; RX_DESC], mcs: u16) -> Result<Receiv
     receive_rates(descriptor, mcs, 0)
 }
 /// [`receive_mcs`] also admitting the locally advertised VHT RX set `vht`
-/// (`VhtRates::rx`, DESC_RATEVHT1SS_MCS0 0x2c onward) up to the advertised
-/// VHT maximum MPDU length 3895 (`IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895`).
+/// (`VhtRates::rx`, DESC_RATEVHT1SS_MCS0 0x2c onward) up to the Linux
+/// VHT RX bound 11454 (`IEEE80211_MAX_MPDU_LEN_VHT_11454`, #2947 D5).
 pub(super) fn receive_rates(
     descriptor: &[u8; RX_DESC],
     mcs: u16,
