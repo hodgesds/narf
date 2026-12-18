@@ -538,6 +538,12 @@ pub fn capture() {
 // Subsys is now 198, device 46, total 364. Derived from the
 // registration sites, not a fresh capture; CI's census smoke
 // is the judge.
+// DELTA (2026-12-17, #4329 ina219 lane): Subsys gains
+// `hwmon-ina219` (after `hwmon-ina226`, its registration order
+// in `drivers/hwmon/src/lib.rs`) and the `hwmon-sht3x` entry
+// the #4198 lane omitted; device gains `ina219` and `sht3x`
+// after `ina226`. Subsys is now 200, device 48. Derived from
+// the registration sites; CI's census smoke is the judge.
 //
 // The recording is reality, not an ideal: `ipmi`, `itco_wdt`,
 // and `usb-r8152` each register
@@ -717,6 +723,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-spd5118",
         "hwmon-lm75",
         "hwmon-ina226",
+        "hwmon-ina219",
+        "hwmon-sht3x",
         "hwmon-bcm-thermal",
         "watchdog-bcm2835",
         "rng200-bcm2711",
@@ -765,7 +773,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 198
+    ], // subsys: 200
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -826,7 +834,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "spd5118",
         "lm75",
         "ina226",
-    ], // device: 46
+        "ina219",
+        "sht3x",
+    ], // device: 48
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
