@@ -710,6 +710,29 @@ pub fn build_zero_page(page: &mut [u8], handoff: &Handoff<'_>) -> Result<(), Kex
             return Err(Error::InvalidModule.into());
         }
     }
+    if let Some(efi) = handoff.efi {
+        // Stamp only a carryover block the next kernel can
+        // parse: systab/memmap present and aligned, descriptor
+        // geometry sane (memmap_size a whole number of
+        // descriptors), secure_boot a boolean byte. A half-
+        // described block stamped anyway would be recorded as
+        // firmware truth by the receiving parser (#4269).
+        if efi.systab == 0
+            || efi.systab % 8 != 0
+            || efi.memmap == 0
+            || efi.memmap % 8 != 0
+            || efi.memdesc_size < 40
+            || efi.memdesc_version == 0
+            || efi.memmap_size == 0
+            || efi.memmap_size < efi.memdesc_size
+            || efi.secure_boot > 1
+        {
+            return Err(Error::InvalidMemoryMap.into());
+        }
+    }
+    if handoff.setup_data % 8 != 0 {
+        return Err(Error::InvalidMemoryMap.into());
+    }
     if handoff.rsdp != 0 && handoff.rsdp % 16 != 0 {
         return Err(Error::InvalidMemoryMap.into());
     }
