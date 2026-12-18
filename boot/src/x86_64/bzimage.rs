@@ -159,6 +159,13 @@ pub fn read_setup_header(page: &[u8]) -> Result<SetupHeader, BootError> {
     narf_boot_protocol::bzimage::read_setup_header(page).map_err(map_protocol_error)
 }
 
+/// Zero-page variant of [`read_setup_header`]: the loader built
+/// this page, so zeroed file marks (`HdrS` / boot flag) are
+/// accepted; see `narf_boot_protocol::bzimage::read_boot_params_header`.
+pub fn read_boot_params_header(page: &[u8]) -> Result<SetupHeader, BootError> {
+    narf_boot_protocol::bzimage::read_boot_params_header(page).map_err(map_protocol_error)
+}
+
 /// Stamp a setup header into `image[0x1f1..0x26c]`. Kernel-side
 /// wrapper over the shared builder the image post-processor uses;
 /// the fixtures below round-trip it through [`read_setup_header`]
@@ -342,7 +349,7 @@ pub fn parse_zero_page(
     if page.len() < ZERO_PAGE_SIZE {
         return Err(BootError::MalformedBootInfo);
     }
-    let setup = read_setup_header(page)?;
+    let setup = read_boot_params_header(page)?;
 
     let entries = usize::from(rd_u8(page, off::E820_ENTRIES)?);
     if entries == 0 || entries > E820_MAX_ENTRIES {
@@ -855,6 +862,17 @@ mod tests {
         page[0x202] = b'X';
         if parse_zero_page(&page, &mut out, &mut types).err() != Some(BootError::BadMagic) {
             return TestResult::Fail("bad HdrS accepted");
+        }
+
+        // A loader-constructed zero page may carry zeroed file marks
+        // (HdrS / boot flag); that page parses (kexec-guest run
+        // 50388929838 failed BadMagic here and panicked later on
+        // the missing memory map).
+        let mut page = zero_page();
+        page[0x202..0x206].fill(0);
+        page[0x1fe..0x200].fill(0);
+        if parse_zero_page(&page, &mut out, &mut types).is_err() {
+            return TestResult::Fail("zeroed file marks rejected");
         }
 
         let mut page = zero_page();

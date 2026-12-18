@@ -5856,7 +5856,17 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             }
         }
         Err(e) => {
-            let _ = writeln!(console::Writer, "  boot parse failed: {e:?}");
+            // Name the handoff that failed: magic + payload are the
+            // two facts that distinguish a lost register magic from
+            // a loader-built page the parser rejected (kexec-guest
+            // run 50388929838 printed only `BadMagic` here, then
+            // panicked later with no memory map donated).
+            let _ = writeln!(
+                console::Writer,
+                "  boot parse failed: {e:?} (magic={:#x} payload={:#x})",
+                raw.magic,
+                raw.payload.raw()
+            );
         }
     }
 
@@ -6534,11 +6544,16 @@ fn boot_userspace_init() {
 
     let bytes = narf_verification::NARF_INIT_ELF;
     if bytes.is_empty() {
+        // No baked init (built without musl-gcc, as the kexec-guest
+        // bzImage is): the syscall surface and the rootfs init
+        // spawn below still run — an `init=` path from the
+        // initramfs/root does not need the baked ELF. Only the
+        // baked init/getty spawns skip, via `spawn_one`'s own
+        // empty check.
         let _ = writeln!(
             console::Writer,
-            "  boot-init: NARF_INIT_ELF is empty — skipping init load"
+            "  boot-init: NARF_INIT_ELF is empty — baked init skipped, rootfs init still honored"
         );
-        return;
     }
 
     // Per-task subsystem stores. Idempotent — fine to call once.
@@ -6836,13 +6851,18 @@ fn boot_userspace_init() {
 
     /// Demand-page the installed init and set its filesystem root before
     /// publishing the task to the scheduler.
-    fn spawn_rooted_pid1(name: &'static str, path: &str, root: &str, envp: &[&str]) -> bool {
-        let argv = [name];
+    fn spawn_rooted_pid1(
+        name: &'static str,
+        path: &str,
+        root: &str,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> bool {
         // SAFETY: boot has the loader's identity mapping and frame allocator.
         let proc = match unsafe {
             narf_userspace::process::load_user_process_from_path(
                 path,
-                &argv,
+                argv,
                 envp,
                 &[],
                 Some(root),
@@ -6876,7 +6896,7 @@ fn boot_userspace_init() {
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
         #[cfg(feature = "cgroup")]
         narf_filesystem::cgroupfs::attach_to_root(pid.raw());
-        narf_userspace::handlers::set_proc_argv(tid.raw(), &argv);
+        narf_userspace::handlers::set_proc_argv(tid.raw(), argv);
         narf_userspace::handlers::set_proc_comm(tid.raw(), name);
         let _ = writeln!(
             console::Writer,
@@ -7832,10 +7852,16 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
 
         match init {
             DistroInit::Installed => {
-                spawn_rooted_pid1("init", "/mnt/sbin/init", "/mnt", &[PATH]);
+                spawn_rooted_pid1("init", "/mnt/sbin/init", "/mnt", &["init"], &[PATH]);
             }
             DistroInit::OpenRc => {
-                spawn_rooted_pid1("openrc-init", "/mnt/sbin/openrc-init", "/mnt", &[PATH]);
+                spawn_rooted_pid1(
+                    "openrc-init",
+                    "/mnt/sbin/openrc-init",
+                    "/mnt",
+                    &["openrc-init"],
+                    &[PATH],
+                );
             }
             DistroInit::Systemd => {
                 // Container-mode systemd reads ConditionKernelCommandLine from
@@ -7854,11 +7880,41 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
                         "  boot-init: init=/usr/lib/systemd/systemd requested but {path} is unavailable"
                     );
                 } else {
-                    spawn_rooted_pid1("systemd", path, "/mnt", env);
+                    spawn_rooted_pid1("systemd", path, "/mnt", &["systemd"], env);
                 }
             }
         }
         return;
+    }
+
+    // Generic `init=<path>` (Linux parity): exec that path as PID 1
+    // from the root filesystem — the initramfs mounted at `/`, or a
+    // mounted root — with the cmdline's init argv after it
+    // (`init=/bin/busybox -- sh /uname.sh` is the kexec-guest
+    // uname test). The distro paths above keep their /mnt-rooted
+    // launch; any other absolute path lands here instead of being
+    // silently ignored.
+    if let Some(path) = narf_boot::args().init_path() {
+        const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        let mut argv: alloc::vec::Vec<&str> = alloc::vec![path];
+        // Bare kernel flags before `--` are consumed by the kernel,
+        // not init argv (Linux subtracts its own params); everything
+        // after `--` passes verbatim.
+        argv.extend(narf_boot::args().init_argv().filter(|tok| {
+            !matches!(
+                *tok,
+                "quiet" | "debug" | "nosmp" | "no_redis" | "safe_mode" | "stop_at"
+            )
+        }));
+        if narf_userspace::process::resolve_exec_file(path).is_none() {
+            let _ = writeln!(
+                console::Writer,
+                "  boot-init: init={path} requested but {path} is unavailable"
+            );
+        } else {
+            spawn_rooted_pid1("init", path, "/", &argv, &[PATH]);
+            return;
+        }
     }
 
     spawn_one("init", baked_init);

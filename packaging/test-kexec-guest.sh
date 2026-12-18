@@ -11,7 +11,14 @@
 #        -> purgatory enters the NARF bzImage 32-bit entry
 #        -> serial log must show the NARF banner AFTER the guest's
 #           exec marker (ordering is the point: a banner printed by
-#           anything before kexec -e proves nothing).
+#           anything before kexec -e proves nothing), `uname -a`
+#           from BOTH kernels (Linux guest before the exec marker,
+#           NARF userspace after it, via --uname-both), and no
+#           kernel panic after the exec marker. A banner followed
+#           by a panic is a FAIL, not a pass (run 50388929838:
+#           banner, `boot parse failed: BadMagic`, scheduler panic
+#           on the missing memory map — and the old verdict said
+#           PASS).
 #
 # This script is deliberately independent of how the bzImage was
 # produced: it takes the image as an input file. Producing that image
@@ -26,7 +33,8 @@
 # synthetic inputs only; it boots nothing.
 #
 # Exit codes:
-#   0  PASS (banner seen after exec marker), or self-test passed
+#   0  PASS (banner + both uname -a lines, no panic after exec),
+#      or self-test passed
 #   1  FAIL (guest ran but the kexec path failed; see classification)
 #   2  usage / prerequisite error (missing tool or input, bad image)
 #   3  timeout with no verdict marker in the serial log
@@ -53,6 +61,12 @@ MARKER_LOAD_OK_FILE='NARF-KEXEC-LOAD-OK-FILE'
 MARKER_LOAD_FAIL='NARF-KEXEC-LOAD-FAIL'
 MARKER_EXEC='NARF-KEXEC-EXEC'
 MARKER_EXEC_FAIL='NARF-KEXEC-EXEC-FAIL'
+# `uname -a` evidence from both kernels. The Linux line is printed
+# by the guest /init before kexec; the NARF line by the initramfs
+# PID 1 (--uname-both) after the handoff. classify_log requires
+# both, in that order around the exec marker.
+MARKER_UNAME_LINUX='NARF-KEXEC-UNAME-LINUX:'
+MARKER_UNAME_NARF='NARF-KEXEC-UNAME-NARF:'
 
 # Default pass evidence: the first banner frame/src/bare_main.rs
 # prints on every boot path. It proves shim + boot_params parser +
@@ -84,6 +98,11 @@ Options:
                        (default: "console=ttyS0 init=/usr/lib/systemd/systemd")
   --expect REGEX       serial evidence required AFTER the exec marker
                        (default: "hello from a bare kernel")
+  --uname-both         stage a NARF initramfs (busybox + /uname.sh,
+                       uncompressed newc) as the kexec initrd; pair
+                       with --append 'console=ttyS0
+                       init=/bin/busybox -- sh /uname.sh' so NARF
+                       userspace prints its uname -a and powers off
   --timeout SECONDS    overall QEMU timeout (default: 180)
   --memory MIB         guest memory (default: 2048)
   --cpus N             guest vCPUs (default: 2; >1 exercises AP bringup)
@@ -103,10 +122,12 @@ die_usage() {
 # classify_log LOG EXPECT_REGEX
 # Prints one verdict line; returns 0 pass, 10 no guest, 11 load fail,
 # 12 exec fail, 13 exec happened but no expected banner after it,
-# 14 guest kernel panicked before reaching /init.
+# 14 guest kernel panicked before reaching /init, 15 kernel panic
+# after the exec marker, 16 a uname -a line missing or out of order.
 classify_log() {
     local log=$1 expect=$2
     local ready load_ok load_fail exec_line exec_fail banner
+    local uname_linux uname_narf panic_after
     ready=$(grep -n -F "$MARKER_READY" "$log" | head -1 | cut -d: -f1 || true)
     load_fail=$(grep -n -F "$MARKER_LOAD_FAIL" "$log" | head -1 | cut -d: -f1 || true)
     exec_fail=$(grep -n -F "$MARKER_EXEC_FAIL" "$log" | head -1 | cut -d: -f1 || true)
@@ -147,7 +168,29 @@ classify_log() {
         echo "FAIL no-banner: kexec -e issued at line $exec_line but /$expect/ never appeared after it"
         return 13
     fi
-    echo "PASS: /$expect/ at serial line $banner, after $MARKER_EXEC at line $exec_line"
+    # A panic after the exec marker is a failed boot, however good
+    # the banner looked (run 50388929838).
+    panic_after=$(awk -v start="$exec_line" \
+        'NR > start && (/KERNEL PANIC/ || /Kernel panic/) { print NR; exit }' \
+        "$log" || true)
+    if [[ -n $panic_after ]]; then
+        echo "FAIL panic-after-exec: kernel panicked at line $panic_after, after $MARKER_EXEC at line $exec_line"
+        return 15
+    fi
+    # uname -a from both kernels, ordered around the exec marker:
+    # Linux guest before it, NARF userspace after it.
+    uname_linux=$(grep -n -F "$MARKER_UNAME_LINUX" "$log" | head -1 | cut -d: -f1 || true)
+    uname_narf=$(awk -v start="$exec_line" -v pat="$MARKER_UNAME_NARF" \
+        'NR > start && index($0, pat) { print NR; exit }' "$log" || true)
+    if [[ -z $uname_linux || $uname_linux -gt $exec_line ]]; then
+        echo "FAIL uname: no Linux guest uname -a ($MARKER_UNAME_LINUX) before $MARKER_EXEC at line $exec_line"
+        return 16
+    fi
+    if [[ -z $uname_narf ]]; then
+        echo "FAIL uname: no NARF userspace uname -a ($MARKER_UNAME_NARF) after $MARKER_EXEC at line $exec_line"
+        return 16
+    fi
+    echo "PASS: /$expect/ at serial line $banner, after $MARKER_EXEC at line $exec_line; uname -a Linux line $uname_linux, NARF line $uname_narf; no panic after exec"
     return 0
 }
 
@@ -191,6 +234,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
 echo $MARKER_READY
+echo "$MARKER_UNAME_LINUX \$(uname -a)"
 # Load-failure evidence: kexec-tools' locate_hole reads
 # the guest memory ranges (/sys/firmware/memmap, falling
 # back to /proc/iomem), so dump both (and meminfo) before
@@ -295,6 +339,61 @@ PYEOF
     fi
 }
 
+# build_narf_uname_initrd OUT BUSYBOX STAGE
+# Uncompressed newc cpio (the format NARF's initramfs parser reads;
+# gzip is rejected there) carrying busybox and /uname.sh. PID 1 is
+# busybox itself via init=/bin/busybox -- sh /uname.sh: the script
+# prints the NARF uname -a marker and powers off, so a pass needs
+# initramfs staging, root mount, ELF exec and the uname syscall,
+# not just the banner.
+build_narf_uname_initrd() {
+    local out=$1 busybox=$2 stage=$3
+    mkdir -p "$stage/bin" "$stage/proc" "$stage/sys" "$stage/dev"
+    cp "$busybox" "$stage/bin/busybox"
+    cat >"$stage/uname.sh" <<EOF
+echo "$MARKER_UNAME_NARF \$(/bin/busybox uname -a)"
+/bin/busybox poweroff -f
+EOF
+    chmod +x "$stage/bin/busybox" "$stage/uname.sh"
+    if command -v cpio >/dev/null 2>&1; then
+        (cd "$stage" && find . -print0 | cpio --null -o -H newc --quiet >"$out")
+    else
+        python3 - "$stage" "$out" <<'PYEOF'
+import os, stat, sys
+stage, out = sys.argv[1], sys.argv[2]
+ino = 1
+def entry(name, mode, data=b""):
+    global ino
+    namesize = len(name) + 1
+    hdr = b"070701" + b"".join(
+        b"%08x" % v for v in
+        (ino, mode, 0, 0, 2 if stat.S_ISDIR(mode) else 1, 0,
+         len(data), 0, 0, 0, 0, namesize, 0))
+    ino += 1
+    blob = hdr + name.encode() + b"\0"
+    blob += b"\0" * (-len(blob) % 4)
+    blob += data + b"\0" * (-len(data) % 4)
+    return blob
+chunks = []
+for root, dirs, files in os.walk(stage):
+    dirs.sort()
+    for d in dirs:
+        path = os.path.join(root, d)
+        chunks.append(entry(os.path.relpath(path, stage),
+                            stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IFDIR))
+    for f in sorted(files):
+        path = os.path.join(root, f)
+        with open(path, "rb") as fh:
+            chunks.append(entry(os.path.relpath(path, stage),
+                                stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IFREG,
+                                fh.read()))
+chunks.append(entry("TRAILER!!!", 0))
+with open(out, "wb") as fh:
+    fh.write(b"".join(chunks))
+PYEOF
+    fi
+}
+
 require_command() {
     command -v "$1" >/dev/null 2>&1 || die_usage "required host command not found: $1"
 }
@@ -325,8 +424,9 @@ self_test() {
         fi
     }
 
-    printf 'linux boot\n%s\n%s\n%s\n[0.0] NARF Stage 1 — %s.\n' \
-        "$MARKER_READY" "$MARKER_LOAD_OK" "$MARKER_EXEC" "$DEFAULT_EXPECT" >"$tmp/pass.log"
+    printf 'linux boot\n%s\n%s Linux guest 7.0\n%s\n%s\n[0.0] NARF Stage 1 — %s.\n%s Linux narf 7.0.0-narf\n' \
+        "$MARKER_READY" "$MARKER_UNAME_LINUX" "$MARKER_LOAD_OK" "$MARKER_EXEC" \
+        "$DEFAULT_EXPECT" "$MARKER_UNAME_NARF" >"$tmp/pass.log"
     expect_classify pass 0 "$tmp/pass.log"
 
     # Banner before exec only: ordering must reject it.
@@ -344,9 +444,27 @@ self_test() {
 
     # File-load fallback success carries the LOAD-OK prefix
     # and classifies as a pass like the userspace path.
-    printf '%s\n%s\n%s\n[0.0] NARF Stage 1 — %s.\n' \
-        "$MARKER_READY" "$MARKER_LOAD_OK_FILE" "$MARKER_EXEC" "$DEFAULT_EXPECT" >"$tmp/passfile.log"
+    printf '%s\n%s Linux guest\n%s\n%s\n[0.0] NARF Stage 1 — %s.\n%s Linux narf\n' \
+        "$MARKER_READY" "$MARKER_UNAME_LINUX" "$MARKER_LOAD_OK_FILE" \
+        "$MARKER_EXEC" "$DEFAULT_EXPECT" "$MARKER_UNAME_NARF" >"$tmp/passfile.log"
     expect_classify pass-via-file-load 0 "$tmp/passfile.log"
+
+    # Banner then panic is a failed boot, not a pass (50388929838).
+    printf '%s\n%s Linux guest\n%s\n%s\n%s.\n  boot parse failed: BadMagic\n*** KERNEL PANIC ***\n' \
+        "$MARKER_READY" "$MARKER_UNAME_LINUX" "$MARKER_LOAD_OK" \
+        "$MARKER_EXEC" "$DEFAULT_EXPECT" >"$tmp/panicafter.log"
+    expect_classify panic-after-exec 15 "$tmp/panicafter.log"
+
+    # Banner without NARF userspace uname is not a pass either.
+    printf '%s\n%s Linux guest\n%s\n%s\n%s.\n' \
+        "$MARKER_READY" "$MARKER_UNAME_LINUX" "$MARKER_LOAD_OK" \
+        "$MARKER_EXEC" "$DEFAULT_EXPECT" >"$tmp/nouname.log"
+    expect_classify missing-narf-uname 16 "$tmp/nouname.log"
+
+    printf '%s\n%s\n%s\n%s.\n%s Linux narf\n' \
+        "$MARKER_READY" "$MARKER_LOAD_OK" "$MARKER_EXEC" \
+        "$DEFAULT_EXPECT" "$MARKER_UNAME_NARF" >"$tmp/nolinuxuname.log"
+    expect_classify missing-linux-uname 16 "$tmp/nolinuxuname.log"
 
     printf '%s\n%s\n%s\n%s\n' "$MARKER_READY" "$MARKER_LOAD_OK" \
         "$MARKER_EXEC" "$MARKER_EXEC_FAIL" >"$tmp/execfail.log"
@@ -406,6 +524,8 @@ self_test() {
         if grep -q "$MARKER_EXEC" "$tmp/stage/init" &&
             grep -q 'load_image -c' "$tmp/stage/init" &&
             grep -q 'load_image -s' "$tmp/stage/init" &&
+            grep -q "$MARKER_UNAME_LINUX" "$tmp/stage/init" &&
+            grep -q 'uname -a' "$tmp/stage/init" &&
             grep -q '/sys/firmware/memmap' "$tmp/stage/init"; then
             echo "self-test ok: guest /init carries load+exec markers"
         else
@@ -414,6 +534,21 @@ self_test() {
         fi
     else
         echo "self-test skip: gzip unavailable, initramfs staging untested" >&2
+    fi
+
+    # NARF uname initrd staging: uncompressed newc, busybox +
+    # uname.sh carrying the marker.
+    printf 'dummy' >"$tmp/busybox"
+    build_narf_uname_initrd "$tmp/narf.cpio" "$tmp/busybox" "$tmp/narf-stage"
+    if [[ $(head -c 6 "$tmp/narf.cpio") == '070701' ]] &&
+        grep -q "$MARKER_UNAME_NARF" "$tmp/narf-stage/uname.sh" &&
+        grep -q 'uname -a' "$tmp/narf-stage/uname.sh" &&
+        tr '\0' '\n' <"$tmp/narf.cpio" | grep -q 'bin/busybox' &&
+        tr '\0' '\n' <"$tmp/narf.cpio" | grep -q 'uname.sh'; then
+        echo "self-test ok: narf uname initrd staging (uncompressed newc)"
+    else
+        echo "self-test FAIL: narf uname initrd staging" >&2
+        failures=$((failures + 1))
     fi
 
     rm -rf "$tmp"
@@ -429,7 +564,7 @@ main() {
     local bzimage='' linux_kernel='' narf_initrd='' kexec_bin='' busybox='' guest_libs=''
     local append='console=ttyS0 init=/usr/lib/systemd/systemd'
     local expect=$DEFAULT_EXPECT timeout_s=180 memory=2048 cpus=2
-    local log='' keep_workdir=0 classify=''
+    local log='' keep_workdir=0 classify='' uname_both=0
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -446,6 +581,7 @@ main() {
             --cpus) cpus=$2; shift 2 ;;
             --log) log=$2; shift 2 ;;
             --keep-workdir) keep_workdir=1; shift ;;
+            --uname-both) uname_both=1; shift ;;
             --classify) classify=$2; shift 2 ;;
             --self-test) self_test; return $? ;;
             -h|--help) usage; return 0 ;;
@@ -501,6 +637,12 @@ main() {
     log=${log:-$workdir/serial.log}
     : >"$log"
 
+    if [[ $uname_both -eq 1 ]]; then
+        [[ -z $narf_initrd ]] || die_usage "--uname-both stages its own initrd; drop --narf-initrd"
+        narf_initrd="$workdir/narf-uname.cpio"
+        build_narf_uname_initrd "$narf_initrd" "$busybox" "$workdir/narf-stage"
+    fi
+
     build_guest_initramfs "$workdir/guest.cpio.gz" "$busybox" "$kexec_bin" \
         "$bzimage" "$narf_initrd" "$append" "$workdir/stage" "$guest_libs"
 
@@ -538,7 +680,8 @@ main() {
     while kill -0 "$qemu_pid" 2>/dev/null; do
         if grep -q -F "$MARKER_LOAD_FAIL" "$log" ||
             grep -q -F "$MARKER_EXEC_FAIL" "$log" ||
-            grep -q -F 'Kernel panic - not syncing' "$log"; then
+            grep -q -F 'Kernel panic - not syncing' "$log" ||
+            grep -q -F 'KERNEL PANIC' "$log"; then
             break
         fi
         if grep -q -E "${MARKER_EXEC}[[:space:]]*$" "$log" &&

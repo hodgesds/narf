@@ -230,13 +230,37 @@ pub struct SetupHeader {
 /// and `XLF_KERNEL_64` set (we are entered through the 64-bit entry;
 /// a header that does not claim one is not describing this image).
 pub fn read_setup_header(page: &[u8]) -> Result<SetupHeader, Error> {
+    read_setup_header_inner(page, true)
+}
+
+/// Read the setup header from a loader-constructed zero page
+/// (`boot_params`), as opposed to the head of a bzImage file.
+///
+/// The `HdrS` magic and `0xAA55` boot flag are file-format marks:
+/// the loader validates them in the file, then builds the zero page
+/// itself, and not every loader carries the marks into the page it
+/// constructs (Linux's protected-mode kernel does not re-validate
+/// them in `boot_params` either). A zeroed mark is therefore
+/// accepted here; a mark that is present but wrong is still
+/// [`Error::BadMagic`], and every other field — protocol version,
+/// `XLF_KERNEL_64` — is validated exactly as in the file. The
+/// kexec-guest run 50388929838 reached the banner and then failed
+/// `boot parse failed: BadMagic` on a zero page kexec-tools built,
+/// which is the loader shape this accepts.
+pub fn read_boot_params_header(page: &[u8]) -> Result<SetupHeader, Error> {
+    read_setup_header_inner(page, false)
+}
+
+fn read_setup_header_inner(page: &[u8], file_marks_required: bool) -> Result<SetupHeader, Error> {
     if page.len() < SETUP_HEADER_END {
         return Err(Error::Truncated);
     }
-    if &page[off::HDR_MAGIC..off::HDR_MAGIC + 4] != HDRS_MAGIC {
+    let magic = &page[off::HDR_MAGIC..off::HDR_MAGIC + 4];
+    if magic != HDRS_MAGIC && (file_marks_required || magic != [0; 4]) {
         return Err(Error::BadMagic);
     }
-    if rd_u16(page, off::HDR_BOOT_FLAG)? != BOOT_FLAG {
+    let boot_flag = rd_u16(page, off::HDR_BOOT_FLAG)?;
+    if boot_flag != BOOT_FLAG && (file_marks_required || boot_flag != 0) {
         return Err(Error::BadMagic);
     }
     let version = rd_u16(page, off::HDR_VERSION)?;
@@ -980,6 +1004,35 @@ mod tests {
             Err(Error::BufferTooSmall)
         );
         assert_eq!(read_setup_header(&page[..0x100]), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn boot_params_header_accepts_zeroed_file_marks_only() {
+        let params = SetupParams {
+            setup_sects: SETUP_SECTS,
+            syssize_paragraphs: 0x600,
+            code32_start: 0x1000_0000,
+            kernel_alignment: KERNEL_ALIGNMENT,
+            init_size: 0x6000,
+            cmdline_size: CMDLINE_CAP as u32,
+            initrd_addr_max: INITRD_ADDR_MAX,
+        };
+        let mut page = [0u8; 4096];
+        write_setup_header(&mut page, &params).unwrap();
+        // A loader-constructed zero page with the file marks zeroed
+        // parses through the boot-params reader and only there.
+        page[off::HDR_MAGIC..off::HDR_MAGIC + 4].fill(0);
+        page[off::HDR_BOOT_FLAG..off::HDR_BOOT_FLAG + 2].fill(0);
+        assert_eq!(read_setup_header(&page), Err(Error::BadMagic));
+        let hdr = read_boot_params_header(&page).unwrap();
+        assert_eq!(hdr.code32_start, params.code32_start);
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
+        // Marks present but wrong are still BadMagic in both readers.
+        page[off::HDR_MAGIC] = b'X';
+        assert_eq!(read_boot_params_header(&page), Err(Error::BadMagic));
+        page[off::HDR_MAGIC..off::HDR_MAGIC + 4].fill(0);
+        page[off::HDR_BOOT_FLAG] = 0x55;
+        assert_eq!(read_boot_params_header(&page), Err(Error::BadMagic));
     }
 
     /// The guest memmap from the failing kexec-guest run (#4158):
