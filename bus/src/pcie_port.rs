@@ -15,7 +15,7 @@
 //! (root ports `8086:464d`/`51b0`/`51b1`, TB4 root ports
 //! `466e`/`462f`) AER and presence-detect events could not fire.
 //!
-//! This module is that wiring, scoped to the two services whose
+//! This module is that wiring, scoped to the services whose
 //! ISRs exist:
 //!
 //! - one MSI vector per port (Linux may allocate one per service;
@@ -32,8 +32,17 @@
 //!   handling for them — enabling a source the ISR only clears
 //!   would silently eat the event).
 //!
-//! Not wired, deliberately: PME and DPC port services (no ISR /
-//! recovery owner yet), INTx fallback for ports without MSI
+//! DPC (#1845): root/downstream ports with a DPC extended
+//! capability get `configure_dpc` (Fatal-only trigger, Linux
+//! `dpc_enable` default) and `dpc_isr` service on the shared
+//! vector (the DPC Capability Interrupt Message Number defaults
+//! to vector 0). Recovery routing — `reset_link` plus the
+//! `do_recovery` subtree walk — is the #1845 remainder; the ISR
+//! clears the latched TRIGGERED/INTERRUPT bits and counts the
+//! event, so a contained link no longer sits unserviced.
+//!
+//! Not wired, deliberately: PME port service (no platform wake
+//! route yet, #1851), INTx fallback for ports without MSI
 //! (declined, stays unbound as before), and threaded deferral of
 //! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
 //! its existing contract specifies; Linux `pciehp` threads it.
@@ -60,11 +69,13 @@ pub struct PortServices {
     pub aer: bool,
     /// Native hot-plug presence-detect interrupt.
     pub hotplug: bool,
+    /// Downstream Port Containment trigger + interrupt (#1845).
+    pub dpc: bool,
 }
 
 impl PortServices {
     pub fn any(self) -> bool {
-        self.aer || self.hotplug
+        self.aer || self.hotplug || self.dpc
     }
 }
 
@@ -78,6 +89,7 @@ pub fn plan_services(
     port_type: u8,
     aer_cap_present: bool,
     slot_capabilities: Option<u32>,
+    dpc_cap_present: bool,
 ) -> PortServices {
     use crate::pci_cfg::port_type;
     let aer = port_type == port_type::ROOT_PORT && aer_cap_present;
@@ -85,7 +97,11 @@ pub fn plan_services(
         && slot_capabilities
             .map(|c| c & crate::hotplug::slot_cap::HOT_PLUG_CAPABLE != 0)
             .unwrap_or(false);
-    PortServices { aer, hotplug }
+    // DPC exists only on root and switch downstream ports
+    // (PCIe Base 6.0 section 7.9.14); Linux `dpc_probe` binds
+    // the same port types.
+    let dpc = matches!(port_type, port_type::ROOT_PORT | port_type::DOWNSTREAM) && dpc_cap_present;
+    PortServices { aer, hotplug, dpc }
 }
 
 /// Slot Control bits this driver sets: master hot-plug interrupt
@@ -102,6 +118,9 @@ pub struct WiredPort {
     pub addr: crate::BusAddr,
     pub vector: u8,
     pub services: PortServices,
+    /// ECAM config base + DPC cap offset when the DPC service is
+    /// wired, so `port_isr` can service `dpc_isr` per port.
+    pub dpc: Option<(u64, u16)>,
 }
 
 static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
@@ -114,6 +133,18 @@ pub fn wired_ports() -> Vec<WiredPort> {
 fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     crate::pcie_aer::aer_isr();
     crate::hotplug::hotplug_isr();
+    // DPC service (#1845): the shared vector carries every wired
+    // port, so poll each DPC-armed port; `dpc_isr` returns None
+    // (and touches nothing beyond the status read) when its port
+    // did not trigger. The event is counted inside `dpc_isr`;
+    // recovery routing is the #1845 remainder.
+    for port in WIRED.lock().iter() {
+        if let Some((cfg_phys, dpc_off)) = port.dpc {
+            // SAFETY: cfg_phys/dpc_off captured at probe from the
+            // enumerated ECAM window and the validated cap walk.
+            let _ = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) };
+        }
+    }
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
@@ -140,7 +171,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         // SAFETY: cap offset just validated by the walker.
         unsafe { crate::hotplug::read_slot_capabilities(cfg_phys, off) }
     });
-    let services = plan_services(port_type, aer_off.is_some(), slot_caps);
+    // SAFETY: as above.
+    let dpc_off = unsafe { crate::pcie_dpc::find_dpc_cap_offset(cfg_phys) };
+    let services = plan_services(port_type, aer_off.is_some(), slot_caps, dpc_off.is_some());
     if !services.any() {
         return Err(ProbeError::NotForThisDriver);
     }
@@ -183,6 +216,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             }
         }
     }
+    if services.dpc {
+        if let Some(off) = dpc_off {
+            // SAFETY: DPC cap offset validated above; ECAM window.
+            // Fatal-only trigger + interrupt enable (Linux
+            // `dpc_enable`); the Interrupt Message Number field
+            // defaults to vector 0, our shared vector.
+            unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, off) };
+        }
+    }
     // SAFETY: sources enabled, handler installed, message programmed.
     if unsafe { crate::msi::enable(&msi) }.is_err() {
         let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
@@ -194,6 +236,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         addr: device.addr,
         vector,
         services,
+        dpc: if services.dpc {
+            dpc_off.map(|off| (cfg_phys, off))
+        } else {
+            None
+        },
     });
     Ok(())
 }
@@ -227,12 +274,13 @@ mod tests {
             port_type::ROOT_PORT,
             true,
             Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+            true,
         );
-        if !both.aer || !both.hotplug {
-            return TestResult::Fail("root port with AER+HP slot must get both services");
+        if !both.aer || !both.hotplug || !both.dpc {
+            return TestResult::Fail("root port with AER+HP+DPC must get all services");
         }
         // Root port without a slot: AER only.
-        let aer_only = plan_services(port_type::ROOT_PORT, true, None);
+        let aer_only = plan_services(port_type::ROOT_PORT, true, None, false);
         if !aer_only.aer || aer_only.hotplug {
             return TestResult::Fail("slotless root port must get AER only");
         }
@@ -242,9 +290,16 @@ mod tests {
             port_type::DOWNSTREAM,
             true,
             Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+            true,
         );
-        if hp_only.aer || !hp_only.hotplug {
-            return TestResult::Fail("downstream port must get hot-plug only");
+        if hp_only.aer || !hp_only.hotplug || !hp_only.dpc {
+            return TestResult::Fail("downstream port must get hot-plug + DPC, never AER");
+        }
+        // DPC alone is a wireable service (root port, no AER cap,
+        // no slot): the port must not decline.
+        let dpc_only = plan_services(port_type::ROOT_PORT, false, None, true);
+        if dpc_only.aer || dpc_only.hotplug || !dpc_only.dpc || !dpc_only.any() {
+            return TestResult::Fail("DPC-only root port must get DPC service");
         }
         // Endpoint / upstream / legacy bridge: nothing, even with
         // caps present — declined, stays unbound as before.
@@ -254,13 +309,18 @@ mod tests {
             port_type::PCI_BRIDGE,
             port_type::RC_END,
         ] {
-            let none = plan_services(ty, true, Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE));
+            let none = plan_services(
+                ty,
+                true,
+                Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+                true,
+            );
             if none.any() {
                 return TestResult::Fail("non-port type must get no port services");
             }
         }
         // Slot present but not hot-plug capable, no AER cap: none.
-        if plan_services(port_type::ROOT_PORT, false, Some(0)).any() {
+        if plan_services(port_type::ROOT_PORT, false, Some(0), false).any() {
             return TestResult::Fail("root port with no AER and no HP slot must decline");
         }
         // Slot Control enable is exactly HPIE|PDC (bits 5 and 3).
