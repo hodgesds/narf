@@ -689,8 +689,7 @@ mod ip6_forward_tests {
 
     fn smoke_ip6_forward_decision() -> TestResult {
         let ok = packet(64, 100);
-        if ip6_forward_decision(true, &ok, 1500)
-            != (Ip6ForwardDecision::Forward { hop_limit: 63 })
+        if ip6_forward_decision(true, &ok, 1500) != (Ip6ForwardDecision::Forward { hop_limit: 63 })
         {
             return TestResult::Fail("ordinary transit packet must forward, hop limit -1");
         }
@@ -698,9 +697,7 @@ mod ip6_forward_tests {
             return TestResult::Fail("forwarding off must drop silently");
         }
         // Hop limit beats MTU, as in ip6_forward.
-        if ip6_forward_decision(true, &packet(1, 2000), 1500)
-            != Ip6ForwardDecision::TimeExceeded
-        {
+        if ip6_forward_decision(true, &packet(1, 2000), 1500) != Ip6ForwardDecision::TimeExceeded {
             return TestResult::Fail("hop limit 1 must yield Time Exceeded code 0");
         }
         if ip6_forward_decision(true, &packet(64, 2000), 1500)

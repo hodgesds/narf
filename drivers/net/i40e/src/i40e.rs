@@ -1088,9 +1088,8 @@ impl PhyAbilities {
     /// (non-autoneg) pause has no AQ encoding and is refused by
     /// the caller, never silently approximated.
     pub const fn pause_phy_config(self, rx: bool, tx: bool) -> PhyConfig {
-        let mut abilities = (self.abilities & !(PHY_PAUSE_TX | PHY_PAUSE_RX))
-            | PHY_ENABLE_LINK
-            | PHY_ENABLE_AN;
+        let mut abilities =
+            (self.abilities & !(PHY_PAUSE_TX | PHY_PAUSE_RX)) | PHY_ENABLE_LINK | PHY_ENABLE_AN;
         if rx {
             abilities |= PHY_PAUSE_RX;
         }

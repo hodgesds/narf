@@ -553,10 +553,7 @@ pub fn goodix_evdev_caps(id: &str, version: u16, config: &PanelConfig) -> Device
     caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis(0, y_max));
     caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_WIDTH_MAJOR, axis(0, 255));
-    caps.add_abs_info(
-        abs::ABS_MT_TOOL_TYPE,
-        axis(0, narf_input::mt::MT_TOOL_MAX),
-    );
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, narf_input::mt::MT_TOOL_MAX));
     caps.add_key(key::BTN_TOUCH);
     caps.add_key(key::BTN_TOOL_PEN);
     caps.add_prop(prop::DIRECT);

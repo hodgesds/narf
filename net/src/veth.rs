@@ -66,8 +66,7 @@ pub fn peer_of(name: &str) -> Option<String> {
     if !active() {
         return None;
     }
-    ENDS
-        .lock()
+    ENDS.lock()
         .iter()
         .find(|e| e.name == name)
         .map(|e| e.peer.clone())

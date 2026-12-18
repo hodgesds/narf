@@ -158,11 +158,9 @@ pub fn publish_bt_activity(index: usize, activity: BtActivity) {
 
 /// Current BT activity of one controller (empty when unknown).
 pub fn bt_activity(index: usize) -> BtActivity {
-    BT_ACTIVITY
-        .get(index)
-        .map_or(BtActivity::empty(), |slot| {
-            BtActivity::from_bits_truncate(slot.load(Ordering::Acquire))
-        })
+    BT_ACTIVITY.get(index).map_or(BtActivity::empty(), |slot| {
+        BtActivity::from_bits_truncate(slot.load(Ordering::Acquire))
+    })
 }
 
 /// Publish wifi activity (association/scan state changes).

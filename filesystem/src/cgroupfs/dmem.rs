@@ -131,12 +131,7 @@ impl ControllerState for DmemState {
                     s.push_str(" max 0\n");
                 }
                 "dmem.min" | "dmem.low" | "dmem.max" => {
-                    let limits = self
-                        .limits
-                        .lock()
-                        .get(region)
-                        .copied()
-                        .unwrap_or_default();
+                    let limits = self.limits.lock().get(region).copied().unwrap_or_default();
                     let value = match file {
                         "dmem.min" => limits.min,
                         "dmem.low" => limits.low,

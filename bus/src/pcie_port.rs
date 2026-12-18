@@ -151,7 +151,12 @@ pub static DPC_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
 /// widening to the full downstream subtree is the remainder, as
 /// on the AER path. A DL-protocol event (`run_recovery == false`)
 /// leaves the link down: the device is gone, not contained.
-fn drive_dpc_recovery(port: &WiredPort, cfg_phys: u64, dpc_off: u16, event: crate::pcie_dpc::DpcEvent) {
+fn drive_dpc_recovery(
+    port: &WiredPort,
+    cfg_phys: u64,
+    dpc_off: u16,
+    event: crate::pcie_dpc::DpcEvent,
+) {
     use crate::pcie_recovery::{
         do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
     };
@@ -286,9 +291,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
                 let _ = crate::hotplug::read_and_clear_slot_status(cfg_phys, off);
                 let enable = slot_caps
                     .map(|caps| {
-                        crate::hotplug::slot_control_enable(
-                            &crate::hotplug::SlotCaps::decode(caps),
-                        )
+                        crate::hotplug::slot_control_enable(&crate::hotplug::SlotCaps::decode(caps))
                     })
                     .unwrap_or(SLOT_CONTROL_ENABLE);
                 crate::hotplug::enable_slot_irqs(cfg_phys, off, enable);

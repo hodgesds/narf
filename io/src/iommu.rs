@@ -301,8 +301,8 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // it in the log is the audit evidence, and per-domain
         // mode (which reprograms the units) is the fix path.
         use crate::irq_remap::vtd::{
-            MmioRegs, VtdRegs, DMA_GSTS_IRES, DMA_GSTS_QIES, DMA_GSTS_TES, DMAR_GSTS_REG,
-            DMAR_RTADDR_REG,
+            MmioRegs, VtdRegs, DMAR_GSTS_REG, DMAR_RTADDR_REG, DMA_GSTS_IRES, DMA_GSTS_QIES,
+            DMA_GSTS_TES,
         };
         use core::fmt::Write;
         let mut units = [narf_acpi::DmarDrhd::default(); narf_acpi::MAX_DMAR_DRHDS];

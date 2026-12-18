@@ -65,16 +65,16 @@ use narf_hid::descriptor::{FieldKind, ReportDescriptor};
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, f01_probe_ctrl0_with_nosleep, f12_sensor_from_descriptors, f30_build_key_map,
-    f30_control_offsets, f30_control_size, find_function, parse_register_descriptor,
-    register_descriptor_header, F01DeviceStatus, F01ExtendedQuery, F01ProductInfo, F11SensorInfo,
-    F12SensorInfo, F30ButtonMap, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
-    RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
-    F11_CTRL_REG_COUNT, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT, F12_CTRL_DRIBBLE,
-    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F12_QUERY_HAS_DRIBBLE, F30_GPIO_LED,
-    F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE, PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET,
-    PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION, RMI4_MAX_PAGE, RMI_F01_BASIC_QUERY_LEN,
-    RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
+    build_interrupt_map, f01_probe_ctrl0_with_nosleep, f12_sensor_from_descriptors,
+    f30_build_key_map, f30_control_offsets, f30_control_size, find_function,
+    parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ExtendedQuery,
+    F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query, PdtEntry,
+    Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError,
+    F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F11_CTRL_REG_COUNT, F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+    F12_2D_TOUCHPAD_NEXT, F12_CTRL_DRIBBLE, F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS,
+    F12_QUERY_HAS_DRIBBLE, F30_GPIO_LED, F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE,
+    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION,
+    RMI4_MAX_PAGE, RMI_F01_BASIC_QUERY_LEN, RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────

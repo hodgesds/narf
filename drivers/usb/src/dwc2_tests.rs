@@ -543,10 +543,8 @@ fn smoke_dwc2_enumeration_codec() -> TestResult {
         18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x6b, 0x1d, 0x02, 0x00, 0x00, 0x01, 1, 2, 0, 1,
     ];
     match decode_device_descriptor(&desc) {
-        Ok(d)
-            if d.max_packet_size0 == 64
-                && d.vendor_id == 0x1d6b
-                && d.num_configurations == 1 => {}
+        Ok(d) if d.max_packet_size0 == 64 && d.vendor_id == 0x1d6b && d.num_configurations == 1 => {
+        }
         _ => return TestResult::Fail("device descriptor decode wrong"),
     }
     let mut bad = desc;

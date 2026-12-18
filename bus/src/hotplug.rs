@@ -567,8 +567,7 @@ pub static HOTPLUG_EVENT_COUNT: core::sync::atomic::AtomicU64 =
 pub static HOTPLUG_ATTENTION_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// MRL sensor changes observed by `hotplug_isr` (#1847).
-pub static HOTPLUG_MRL_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+pub static HOTPLUG_MRL_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Power faults observed by `hotplug_isr` (#1847). A fault cuts
 /// slot power when a power controller is present (Linux
 /// `pciehp` power-fault handling); the count is the record.

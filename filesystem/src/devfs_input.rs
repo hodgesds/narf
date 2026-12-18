@@ -397,8 +397,7 @@ static EVDEV_GRABS: IrqSafeSpinLock<Vec<(DeviceId, u64)>> = IrqSafeSpinLock::new
 /// reads fail `-ENODEV` (Linux `evdev_revoke`); the id is never
 /// reused, so the entry can stay.
 static EVDEV_REVOKED: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
-static EVDEV_NEXT_CLIENT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(1);
+static EVDEV_NEXT_CLIENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 fn next_evdev_client_id() -> u64 {
     EVDEV_NEXT_CLIENT.fetch_add(1, core::sync::atomic::Ordering::AcqRel)
@@ -1693,8 +1692,7 @@ fn smoke_evdev_eviocrevoke_errno() -> narf_kernel_test::TestResult {
     if !matches!(f.ioctl(EVIOCGRAB, 1), Err(FsError::Busy)) {
         return TestResult::Fail("second EVIOCGRAB must be -EBUSY");
     }
-    if !matches!(g.ioctl(EVIOCGRAB, 0), Ok(0)) || !evdev_client_may_read(DeviceId(1), f.client_id)
-    {
+    if !matches!(g.ioctl(EVIOCGRAB, 0), Ok(0)) || !evdev_client_may_read(DeviceId(1), f.client_id) {
         return TestResult::Fail("ungrab did not free the device");
     }
     TestResult::Pass

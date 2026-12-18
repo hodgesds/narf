@@ -1684,16 +1684,14 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             } else {
                 Some(frame.0)
             };
-            if let Some(frame) = normalized
-                .and_then(|f| {
-                    ethernet(&f, own, bssid).or_else(|| {
-                        data.security
-                            .is_none()
-                            .then(|| eapol_ethernet(&f, own, bssid))
-                            .flatten()
-                    })
+            if let Some(frame) = normalized.and_then(|f| {
+                ethernet(&f, own, bssid).or_else(|| {
+                    data.security
+                        .is_none()
+                        .then(|| eapol_ethernet(&f, own, bssid))
+                        .flatten()
                 })
-            {
+            }) {
                 data.last_peer = crate::ath10k::platform::time::Deadline::after_ms(5000);
                 if data.received.len() == RECEIVED_FRAMES {
                     return Err(Error::Exhausted);

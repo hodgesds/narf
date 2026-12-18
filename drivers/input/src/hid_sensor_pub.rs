@@ -475,7 +475,10 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
     // Both the device-level `sampling_frequency` and the
     // per-channel `in_<chan>_sampling_frequency` (Linux
     // hid-sensor-hub shape) drive the same requested interval.
-    for attr in ["sampling_frequency", iio_sampling_frequency_attr(sensor.kind)] {
+    for attr in [
+        "sampling_frequency",
+        iio_sampling_frequency_attr(sensor.kind),
+    ] {
         let show_sensor = sensor.clone();
         let store_sensor = sensor.clone();
         kobject_add_writable_attr(
@@ -492,9 +495,7 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
             },
         );
     }
-    kobject_add_attr(&kobj, iio_offset_attr(sensor.kind), || {
-        String::from("0\n")
-    });
+    kobject_add_attr(&kobj, iio_offset_attr(sensor.kind), || String::from("0\n"));
 
     // Linux path: /sys/bus/iio/devices/iio:device<N> is where
     // iio-sensor-proxy-style consumers look. The device itself
