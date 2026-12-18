@@ -31,6 +31,10 @@ pub enum AllocError {
     OutOfMemory,
     NotInitialised,
     AlreadyAllocated,
+    /// Root frame is zero or not page-aligned: registering it
+    /// would publish a root the switch primitive truncates or
+    /// treats as unregistered while a tag is already allocated.
+    InvalidRoot,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -78,6 +82,9 @@ pub fn register_root(domain: DomainId, root_phys: u64) -> Result<PerDomainRoot, 
     let idx = domain.raw() as usize;
     if idx >= N_DOMAINS {
         return Err(AllocError::OutOfMemory);
+    }
+    if root_phys == 0 || root_phys % 4096 != 0 {
+        return Err(AllocError::InvalidRoot);
     }
     let mut g = ROOTS.lock();
     if g[idx].root_phys != 0 {
@@ -127,6 +134,17 @@ pub fn unregister_root(domain: DomainId) {
     let mut g = ROOTS.lock();
     g[idx] = NONE_ROOT;
     asid_alloc::invalidate_tag(domain);
+    // Clear the x86 pcid mirror too: leaving it published
+    // would let a later domain switch load CR3 from the
+    // freed root frame this unregister just released.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: domain.raw() < 16 checked above; 0 is the
+        // registry's unregistered value.
+        unsafe {
+            narf_arch::x86_64::pcid::set_domain_pml4(domain.raw(), 0);
+        }
+    }
 }
 
 /// `(tag, generation)` snapshot for `domain`. Returns
