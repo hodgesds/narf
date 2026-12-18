@@ -28,6 +28,7 @@ pub mod hrtimer;
 pub mod idle_wake_account;
 pub mod ntp;
 pub mod nohz_housekeeping;
+pub mod ntp;
 pub mod phc;
 pub mod rtc;
 pub mod rtc_registry;

@@ -43,14 +43,14 @@
 
 extern crate alloc;
 
+pub mod callback_scope;
 pub mod compression;
 pub mod config_resolve;
 mod device_pm;
 pub mod domain;
 pub mod elf;
-pub mod fault_guard;
-pub mod callback_scope;
 pub mod fault_containment;
+pub mod fault_guard;
 pub mod got;
 pub mod kabi;
 pub mod kabi_export_gate;

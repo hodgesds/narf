@@ -17,6 +17,7 @@ pub mod mitigations;
 pub mod irq_entry_plan;
 pub mod irq_stack_model;
 pub mod dr7_codec;
+pub mod mitigations;
 pub mod mmio;
 pub mod percpu;
 pub mod simd_crypto_dispatch;
