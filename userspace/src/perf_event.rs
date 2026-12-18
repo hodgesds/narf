@@ -3469,6 +3469,12 @@ impl PerfEventFile {
                     }
                 }
             }
+            // Arm/start failure must not leave the event
+            // claiming ENABLED with a counter that never
+            // started (#3578): roll back below and report
+            // the Linux ERROR state (scheduling_error, read
+            // as EOF) instead of a fabricated zero count.
+            let mut arm_ok = true;
             #[cfg(target_arch = "x86_64")]
             {
                 let sample_period = self.sample_period.load(Ordering::Acquire);
@@ -3479,7 +3485,10 @@ impl PerfEventFile {
                             x86_sample_slot(&counter),
                             self,
                         );
-                        let _ = arm_pmu_on(counter, sample_period);
+                        if arm_pmu_on(counter, sample_period).is_err() {
+                            clear_active_sample(counter.cpu as usize, x86_sample_slot(&counter));
+                            arm_ok = false;
+                        }
                     }
                 }
             }
@@ -3494,12 +3503,24 @@ impl PerfEventFile {
                             self,
                         );
                         // SAFETY: this per-CPU file owns the current-CPU counter.
-                        let _ = unsafe { (*counter).arm(period) };
+                        if unsafe { (*counter).arm(period) }.is_err() {
+                            clear_active_sample(self.target_cpu as usize, counter.sample_slot());
+                            arm_ok = false;
+                        }
                     } else {
                         // SAFETY: this per-CPU file owns the current-CPU counter.
-                        let _ = unsafe { (*counter).start() };
+                        arm_ok = unsafe { (*counter).start() }.is_ok();
                     }
                 }
+            }
+            if !arm_ok {
+                if let Some(clock) = &self.software_clock {
+                    clock.disable();
+                }
+                self.enabled.store(false, Ordering::Release);
+                self.scheduling_error.store(true, Ordering::Release);
+                self.publish_mmap_state();
+                return;
             }
             self.enable_contexts(now);
             // A topdown group starts from zero (icl_set_topdown_event_period).
@@ -3518,11 +3539,17 @@ impl PerfEventFile {
             if let Some(clock) = &self.software_clock {
                 clock.disable();
             }
+            // A failed pause leaves the counter possibly
+            // still running while the event claims OFF
+            // (#3578): surface the ERROR state rather than
+            // a clean stop with a fabricated final count.
             #[cfg(target_arch = "x86_64")]
             if self.sample_period.load(Ordering::Acquire) != 0 {
                 if let Some(counter) = self.pmu_counter {
                     clear_active_sample(counter.cpu as usize, x86_sample_slot(&counter));
-                    let _ = pause_pmu_on(counter);
+                    if pause_pmu_on(counter).is_err() {
+                        self.scheduling_error.store(true, Ordering::Release);
+                    }
                 }
             }
             #[cfg(target_arch = "aarch64")]
@@ -3531,7 +3558,9 @@ impl PerfEventFile {
                     clear_active_sample(self.target_cpu as usize, counter.sample_slot());
                 }
                 // SAFETY: this per-CPU file owns the current-CPU counter.
-                let _ = unsafe { (*counter).pause() };
+                if unsafe { (*counter).pause() }.is_err() {
+                    self.scheduling_error.store(true, Ordering::Release);
+                }
             }
             let raw = self.raw_count();
             let base = self.count_base.load(Ordering::Acquire);
