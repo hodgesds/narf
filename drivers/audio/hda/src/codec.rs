@@ -185,3 +185,95 @@ mod tests {
         assert_eq!(sd_base(4), 0x100);
     }
 }
+
+/// Module-card registration gate (#3963): a `.ko` body may call
+/// `narf_snd_card_register` only when it answers every `SND_OP_*`
+/// its card advertises — no dead cards. Op numbers are
+/// `modules/src/kabi_sound_abi.rs` (OPEN=1 .. CONTROL_TLV=17);
+/// the mask bit for op `n` is `1 << n`. Playback-only HDA needs
+/// the stream set plus WRITE and controls; capture adds READ.
+pub const SND_OP_OPEN: u32 = 1;
+pub const SND_OP_CLOSE: u32 = 2;
+pub const SND_OP_CONFIGURE: u32 = 3;
+pub const SND_OP_PREPARE: u32 = 4;
+pub const SND_OP_START: u32 = 5;
+pub const SND_OP_STOP: u32 = 6;
+pub const SND_OP_DRAIN: u32 = 7;
+pub const SND_OP_POINTER: u32 = 11;
+pub const SND_OP_WRITE: u32 = 12;
+pub const SND_OP_READ: u32 = 13;
+pub const SND_OP_GET_CONTROL: u32 = 15;
+pub const SND_OP_SET_CONTROL: u32 = 16;
+
+const fn op_bit(op: u32) -> u32 {
+    1u32 << op
+}
+
+/// Ops a playback card must answer before registering.
+pub const REQUIRED_PLAYBACK_OPS: u32 = op_bit(SND_OP_OPEN)
+    | op_bit(SND_OP_CLOSE)
+    | op_bit(SND_OP_CONFIGURE)
+    | op_bit(SND_OP_PREPARE)
+    | op_bit(SND_OP_START)
+    | op_bit(SND_OP_STOP)
+    | op_bit(SND_OP_DRAIN)
+    | op_bit(SND_OP_POINTER)
+    | op_bit(SND_OP_WRITE)
+    | op_bit(SND_OP_GET_CONTROL)
+    | op_bit(SND_OP_SET_CONTROL);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardRegisterVerdict {
+    Admit,
+    /// Missing required ops, as an op mask.
+    RefuseMissingOps(u32),
+    /// Zero-copy/mmap advertised without the datapath ABI stage
+    /// that can honour it (#3963 slice 4: never fake mmap with a
+    /// bounce buffer).
+    RefuseFakeMmap,
+}
+
+pub const fn card_register_verdict(
+    answered_ops: u32,
+    capture: bool,
+    advertises_mmap: bool,
+    zero_copy_datapath: bool,
+) -> CardRegisterVerdict {
+    if advertises_mmap && !zero_copy_datapath {
+        return CardRegisterVerdict::RefuseFakeMmap;
+    }
+    let mut required = REQUIRED_PLAYBACK_OPS;
+    if capture {
+        required |= op_bit(SND_OP_READ);
+    }
+    let missing = required & !answered_ops;
+    if missing != 0 {
+        return CardRegisterVerdict::RefuseMissingOps(missing);
+    }
+    CardRegisterVerdict::Admit
+}
+
+#[cfg(test)]
+mod lane8_card_gate_tests {
+    use super::*;
+    #[test]
+    fn no_dead_cards() {
+        assert_eq!(
+            card_register_verdict(REQUIRED_PLAYBACK_OPS, false, false, false),
+            CardRegisterVerdict::Admit
+        );
+        // Capture without READ is a dead capture PCM.
+        assert!(matches!(
+            card_register_verdict(REQUIRED_PLAYBACK_OPS, true, false, false),
+            CardRegisterVerdict::RefuseMissingOps(_)
+        ));
+        assert_eq!(
+            card_register_verdict(REQUIRED_PLAYBACK_OPS, false, true, false),
+            CardRegisterVerdict::RefuseFakeMmap
+        );
+        assert_eq!(
+            card_register_verdict(0, false, false, false),
+            CardRegisterVerdict::RefuseMissingOps(REQUIRED_PLAYBACK_OPS)
+        );
+    }
+}
