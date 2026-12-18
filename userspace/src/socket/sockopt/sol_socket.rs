@@ -179,6 +179,9 @@ impl SocketFile {
                 // delivered inline in the normal stream (#4124);
                 // the wired-TCB URG pointer remains the remainder.
                 self.options.lock().ext.oobinline = on;
+                if let Some(id) = self.kernel_tcb_id() {
+                    narf_net::tcp_stack::set_oobinline(id, on);
+                }
                 OK
             }
             SO_NO_CHECK => {

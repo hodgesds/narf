@@ -57,7 +57,8 @@ use crate::pkt::{
     IP_PROTO_TCP,
 };
 use crate::pkt_tcp::{
-    ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, TCP_HDR_MIN,
+    ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, FLAG_URG,
+    TCP_HDR_MIN,
 };
 use crate::txq::TxRefusal;
 
@@ -263,6 +264,13 @@ pub struct Tcb {
     // ── Send / receive buffers ──
     pub send_buf: SendBuf,
     pub recv_buf: RecvBuf,
+    /// Sequence number of the pending urgent byte to mark with
+    /// URG + urgent pointer on the segment carrying it (#4124).
+    pub urg_send_seq: Option<u32>,
+    /// Receiver urgent state (mark, held byte, inline mode).
+    pub urgent: crate::urgent_state::UrgentState,
+    /// A new urgent mark advanced: SIGURG owed to the socket owner.
+    pub sigurg_pending: bool,
     /// Receive-buffer autotuning (`tcp_rcv_space_adjust`) and the user's
     /// `SO_RCVBUF` lock.
     pub rcv_space: super::autotune::RcvSpace,
@@ -1211,6 +1219,9 @@ impl Tcb {
             egress: None,
             tstamp: None,
             tls_tx: None,
+            urg_send_seq: None,
+            urgent: crate::urgent_state::UrgentState::new(),
+            sigurg_pending: false,
         }
     }
 
@@ -2777,6 +2788,8 @@ pub struct PollState {
     pub err: bool,
     pub hup: bool,
     pub rdhup: bool,
+    /// EPOLLPRI: an out-of-band urgent byte is held.
+    pub pri: bool,
 }
 
 /// See [`PollState`]. A reaped connection is readable and writable (the
@@ -2809,6 +2822,7 @@ fn poll_state_tcp(id: u32) -> PollState {
                         t.state,
                         TcpState::CloseWait | TcpState::Closed | TcpState::TimeWait
                     ),
+                pri: t.urgent.poll_pri(),
             }
         }
         None => PollState {
@@ -2822,6 +2836,7 @@ fn poll_state_tcp(id: u32) -> PollState {
                 .is_some_and(|t| t.err != 0),
             hup: true,
             rdhup: true,
+            pri: false,
         },
     }
 }
@@ -3098,6 +3113,84 @@ pub fn send_errno_sockc(
     }
     pump_send(&arc);
     Ok(n)
+}
+
+/// `send(MSG_OOB)` on a wired connection: queue the bytes and mark
+/// the last queued byte urgent; the segment carrying it goes out
+/// with URG and an urgent pointer naming it (Linux
+/// `tcp_sendmsg_locked` MSG_OOB path, #4124).
+pub fn send_oob_errno(id: u32, buf: &[u8]) -> Result<usize, i32> {
+    if buf.is_empty() {
+        return send_errno(id, buf);
+    }
+    let arc = lookup_tcb(id).ok_or(errno::EPIPE as i32)?;
+    let n = send_errno(id, buf)?;
+    if n > 0 {
+        let mut t = arc.lock();
+        let end = t
+            .send_buf
+            .unacked_head_seq
+            .wrapping_add(t.send_buf.len() as u32);
+        // Only mark when the whole buffer queued: a partial queue
+        // means the urgent (last) byte was not accepted yet.
+        if n == buf.len() {
+            t.urg_send_seq = Some(end.wrapping_sub(1));
+        }
+    }
+    if n == buf.len() {
+        pump_send(&arc);
+    }
+    Ok(n)
+}
+
+/// `recv(MSG_OOB)` on a wired connection (`tcp_recv_urg`): the held
+/// urgent byte, or `EINVAL` when none waits / inline mode.
+pub fn recv_oob_errno(id: u32, peek: bool) -> Result<u8, i32> {
+    let arc = lookup_tcb(id).ok_or(errno::EINVAL as i32)?;
+    let mut t = arc.lock();
+    if t.urgent.inline() {
+        return Err(errno::EINVAL as i32);
+    }
+    if peek {
+        // UrgentState has no peek; poll_pri + held byte via recv on
+        // a copy keeps the real state untouched.
+        let mut copy = t.urgent;
+        return copy.recv_oob().ok_or(errno::EINVAL as i32);
+    }
+    t.urgent.recv_oob().ok_or(errno::EINVAL as i32)
+}
+
+/// `SIOCATMARK` on a wired connection: read position at the mark.
+pub fn at_urgent_mark(id: u32) -> bool {
+    match lookup_tcb(id) {
+        Some(arc) => {
+            let t = arc.lock();
+            // Bytes ahead of the urgent byte still unread means not
+            // yet at the mark; mark offset is relative to irs+1.
+            let copied = t
+                .rcv_nxt
+                .wrapping_sub(t.recv_buf.in_order_len() as u32)
+                .wrapping_sub(u32::from(t.fin_received));
+            let read_offset = copied.wrapping_sub(t.irs.wrapping_add(1)) as u64;
+            t.urgent.at_mark(read_offset)
+        }
+        None => false,
+    }
+}
+
+/// Set `SO_OOBINLINE` on a wired connection.
+pub fn set_oobinline(id: u32, inline: bool) {
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().urgent.set_inline(inline);
+    }
+}
+
+/// Take the owed SIGURG notification, if a new urgent mark arrived.
+pub fn take_sigurg(id: u32) -> bool {
+    match lookup_tcb(id) {
+        Some(arc) => core::mem::take(&mut arc.lock().sigurg_pending),
+        None => false,
+    }
 }
 
 /// What `sock_set_timestamping` reads off connection `id` for
@@ -3638,6 +3731,7 @@ fn build_frame_into(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) {
     let opt_len = options.len();
     let tcp_hdr_len = TCP_HDR_MIN + opt_len;
@@ -3663,7 +3757,7 @@ fn build_frame_into(
         flags,
         window,
         checksum: 0,
-        urgent_ptr: 0,
+        urgent_ptr,
         options,
     };
     let bytes = hdr.encode();
@@ -3698,6 +3792,7 @@ fn build_frame(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) -> Vec<u8> {
     let mut frame = vec![0u8; ipv4_frame_len(options.len(), payload.len())];
     build_frame_into(
@@ -3715,6 +3810,7 @@ fn build_frame(
         options,
         payload,
         offload_csum,
+        urgent_ptr,
     );
     frame
 }
@@ -3746,6 +3842,7 @@ fn build_frame6_into(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) {
     use crate::pkt_ipv6::{Ipv6Header, IPV6_HDR_LEN, NEXT_HEADER_TCP};
     let tcp_hdr_len = TCP_HDR_MIN + options.len();
@@ -3774,7 +3871,7 @@ fn build_frame6_into(
         flags,
         window,
         checksum: 0,
-        urgent_ptr: 0,
+        urgent_ptr,
         options,
     };
     let bytes = hdr.encode();
@@ -3809,6 +3906,7 @@ fn build_frame6(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) -> Vec<u8> {
     let mut frame = vec![0u8; ipv6_frame_len(options.len(), payload.len())];
     build_frame6_into(
@@ -3826,6 +3924,7 @@ fn build_frame6(
         options,
         payload,
         offload_csum,
+        urgent_ptr,
     );
     frame
 }
@@ -3903,6 +4002,7 @@ fn build_tcb_frame(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) -> TxFrame {
     // `sk_validate_xmit_skb` (kTLS device offload): the offloading device
     // gets the plaintext through its driver step, any other device the
@@ -3982,6 +4082,7 @@ fn build_tcb_frame(
                     options,
                     payload,
                     offload_csum,
+                    urgent_ptr,
                 );
             } else {
                 build_frame_into(
@@ -3999,6 +4100,7 @@ fn build_tcb_frame(
                     options,
                     payload,
                     offload_csum,
+                    urgent_ptr,
                 );
             }
             return TxFrame::Dma(f);
@@ -4019,6 +4121,7 @@ fn build_tcb_frame(
             options,
             payload,
             offload_csum,
+            urgent_ptr,
         ))
     } else {
         TxFrame::Owned(build_frame(
@@ -4035,6 +4138,7 @@ fn build_tcb_frame(
             options,
             payload,
             offload_csum,
+            urgent_ptr,
         ))
     }
 }
@@ -4096,6 +4200,7 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
         opts,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
     // Track SYN in the retransmit queue so a missed SYN-ACK
@@ -4133,6 +4238,7 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         opt_bytes,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     let refused = emit_tcb_frame_on(
         arc,
@@ -4178,6 +4284,7 @@ fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool)
         Vec::new(),
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
@@ -4185,6 +4292,20 @@ fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool)
 /// Build & send one data segment carrying `payload` from sequence
 /// number `seq`. Honours options (timestamps when negotiated) and
 /// updates the retransmit queue.
+
+/// Urgent pointer for a segment at `seq` carrying `payload_len`
+/// bytes: nonzero (with URG) when the pending urgent byte lies in
+/// this segment. Linux `tcp_urg` reads the mark as
+/// `seq + urg_ptr - 1`, so the pointer is offset+1.
+fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
+    match t.urg_send_seq {
+        Some(urg) if seq_leq(seq, urg) && seq_lt(urg, seq.wrapping_add(payload_len as u32)) => {
+            (urg.wrapping_sub(seq) + 1).min(u16::MAX as u32) as u16
+        }
+        _ => 0,
+    }
+}
+
 fn send_data(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     seq: u32,
@@ -4217,17 +4338,20 @@ fn send_data(
     // the checksum seed in either offload case.
     let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
+    let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
+    let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
     let frame = build_tcb_frame(
         &egress.dev,
         &arc.lock(),
         egress.mac,
         seq,
         ack,
-        FLAG_ACK | extra_flags,
+        FLAG_ACK | extra_flags | urg_flag,
         window,
         opt_bytes,
         payload,
         csum_off,
+        urgent_ptr,
     );
     emit_tcb_frame(
         arc,
@@ -4735,6 +4859,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         opt_bytes,
         &payload,
         iface.offloads.tx_checksum,
+        0,
     );
     let refused = emit_tcb_frame_on(
         arc,
@@ -4840,6 +4965,7 @@ fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         opt_bytes,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
@@ -4932,6 +5058,7 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         opt_bytes,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
@@ -5535,17 +5662,20 @@ fn send_data_queued(
     };
     let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
+    let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
+    let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
     let frame = build_tcb_frame(
         &egress.dev,
         &arc.lock(),
         egress.mac,
         seq,
         ack,
-        FLAG_ACK | extra_flags,
+        FLAG_ACK | extra_flags | urg_flag,
         window,
         opt_bytes,
         payload,
         csum_off,
+        urgent_ptr,
     );
     let bind = tx_binding(arc, driver, frame.bytes());
     let result = emit_tcb_frame_on(
@@ -6499,6 +6629,25 @@ fn tick_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     }
 }
 
+/// `tcp_urg`: record an URG segment's urgent byte/mark and owe
+/// SIGURG when the mark advances (#4124).
+fn note_urgent(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
+    if hdr.flags & FLAG_URG == 0 || hdr.urgent_ptr == 0 {
+        return;
+    }
+    let urg_seq = hdr.sequence.wrapping_add(u32::from(hdr.urgent_ptr) - 1);
+    let idx = urg_seq.wrapping_sub(hdr.sequence) as usize;
+    let Some(&byte) = payload.get(idx) else {
+        return;
+    };
+    let mut t = arc.lock();
+    let offset = urg_seq.wrapping_sub(t.irs.wrapping_add(1)) as u64;
+    let (_how, sig) = t.urgent.on_urgent(offset, byte);
+    if sig {
+        t.sigurg_pending = true;
+    }
+}
+
 fn handle_in_established(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     hdr: &TcpHeader,
@@ -6507,6 +6656,7 @@ fn handle_in_established(
 ) {
     let win = rcv_window(arc);
     handle_ack(arc, hdr, parsed, payload.len());
+    note_urgent(arc, hdr, payload);
     let mut advanced = false;
     if !payload.is_empty() {
         rxtx_note_rx();
@@ -6632,6 +6782,7 @@ fn handle_in_fin_wait2(
 ) {
     let win = rcv_window(arc);
     handle_ack(arc, hdr, parsed, payload.len());
+    note_urgent(arc, hdr, payload);
     let mut advanced = false;
     if !payload.is_empty() {
         advanced = enqueue_recv(
@@ -7033,6 +7184,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32) {
         opt_bytes,
         &payload,
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
     let mut t = arc.lock();

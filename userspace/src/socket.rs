@@ -5419,6 +5419,7 @@ impl SocketFile {
                     | narf_filesystem::POLL_WRNORM
                     | narf_filesystem::POLL_ERR
                     | narf_filesystem::POLL_HUP
+                    | narf_filesystem::POLL_PRI
                     | crate::epoll::EPOLLRDHUP;
                 let interested = interest & directions;
                 let armed = arm_one(&cell, interested);
@@ -5442,6 +5443,10 @@ impl SocketFile {
                     0
                 }) | (if poll.rdhup {
                     crate::epoll::EPOLLRDHUP
+                } else {
+                    0
+                }) | (if poll.pri && !self.oobinline() {
+                    narf_filesystem::POLL_PRI
                 } else {
                     0
                 });
@@ -5962,6 +5967,12 @@ impl SocketFile {
                 if poll.writable {
                     bits |= narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM;
                 }
+                if poll.pri && !self.oobinline() {
+                    bits |= narf_filesystem::POLL_PRI;
+                }
+                if narf_net::tcp_stack::take_sigurg(*tcb_id) {
+                    crate::handlers::raise_signal_pending(crate::handlers::current_task_id(), 23);
+                }
                 // `tcp_poll`: EPOLLERR while an error is pending, EPOLLHUP
                 // once TCP_CLOSE — how a failed non-blocking connect(2)
                 // reports (with IN|OUT, as `tcp_done` shut both ways).
@@ -6235,6 +6246,9 @@ impl SocketFile {
         match &*state {
             SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
                 rx.has_urgent() && rx.len() == 0
+            }
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                narf_net::tcp_stack::at_urgent_mark(*tcb_id)
             }
             _ => false,
         }
@@ -12006,6 +12020,24 @@ impl SocketFile {
     /// `recv(MSG_OOB)` on an INET stream: consume the ring's urgent
     /// byte (peek with MSG_PEEK), or the no-urgent-byte error.
     fn recv_urgent(&self, buf: &mut [u8], flags: u32) -> SocketOpResult {
+        if let SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } =
+            &*self.state.lock()
+        {
+            let id = *tcb_id;
+            if buf.is_empty() {
+                return SocketOpResult::Received { n: 0, peer: None };
+            }
+            if self.oobinline() {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            return match narf_net::tcp_stack::recv_oob_errno(id, flags & MSG_PEEK != 0) {
+                Ok(byte) => {
+                    buf[0] = byte;
+                    SocketOpResult::Received { n: 1, peer: None }
+                }
+                Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+            };
+        }
         let rx = match &*self.state.lock() {
             SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
                 rx.clone()
@@ -13445,6 +13477,9 @@ impl SocketFile {
             // `sockc` keys its timestamp request (`tcp_tx_timestamp`).
             let sockc = self.send_sockc();
             let tstamp = (sockc.tsflags != 0).then_some((&self.tstamp, &sockc));
+            if flags & MSG_OOB != 0 {
+                return narf_net::tcp_stack::send_oob_errno(id, buf).map_err(SockError::from_stack);
+            }
             return narf_net::tcp_stack::send_errno_sockc(id, buf, tstamp)
                 .map_err(SockError::from_stack);
         }
