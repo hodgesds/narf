@@ -52,6 +52,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// Loadable-module firmware blob fetch broker (`narf_firmware_*` exports).
 pub mod module_fetch;
 pub mod registry;
+pub mod scmi_voltage;
 mod request;
 /// SCMI message framing + base-protocol codec (#1051).
 pub mod scmi;
