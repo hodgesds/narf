@@ -1370,3 +1370,60 @@ mod arm64_image_header_tests {
     }
     kernel_test_in!("boot/aarch64", smoke_arm64_image_header_parse);
 }
+
+// ── ACPI boot-arm consumer remainder (#3222) ────────────────────────
+// ACPI-preferred with DT fallback (Daniel, 2026-12-10): the boot arm
+// consumes ACPI only when RSDP + MADT validate and the GICC count is
+// within the landing cap; any failure falls back to DT wholesale —
+// never a mix of ACPI CPUs with DT interrupt routing.
+pub mod acpi_consumer {
+    pub const MAX_ACPI_CPUS: usize = 64;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum BootSource {
+        Acpi,
+        DeviceTree,
+    }
+
+    pub fn boot_source(
+        rsdp_valid: bool,
+        madt_valid: bool,
+        gicc_count: usize,
+        dt_present: bool,
+    ) -> Option<BootSource> {
+        if rsdp_valid && madt_valid && gicc_count > 0 && gicc_count <= MAX_ACPI_CPUS {
+            Some(BootSource::Acpi)
+        } else if dt_present {
+            Some(BootSource::DeviceTree)
+        } else {
+            None
+        }
+    }
+
+    /// SPCR console is taken only on the ACPI path with a recognised
+    /// interface type (16550=0, PL011=3 per ACPI SPCR); DT path keeps
+    /// its DT-described UART.
+    pub fn spcr_console_admissible(source: BootSource, interface_type: u8) -> bool {
+        source == BootSource::Acpi && matches!(interface_type, 0 | 3)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn acpi_preferred_dt_fallback() {
+            assert_eq!(boot_source(true, true, 8, true), Some(BootSource::Acpi));
+            assert_eq!(
+                boot_source(true, false, 8, true),
+                Some(BootSource::DeviceTree)
+            );
+            assert_eq!(
+                boot_source(true, true, 65, true),
+                Some(BootSource::DeviceTree)
+            );
+            assert_eq!(boot_source(false, false, 0, false), None);
+            assert!(spcr_console_admissible(BootSource::Acpi, 3));
+            assert!(!spcr_console_admissible(BootSource::DeviceTree, 3));
+        }
+    }
+}
