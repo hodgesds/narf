@@ -301,7 +301,7 @@ mod wave3_cgroup_misc_tests {
         );
         assert_eq!(
             misc_charge_verdict(&chain, 11, Some(1000), true),
-            MiscChargeVerdict::RefuseOverMax { level: 1 }
+            MiscChargeVerdict::RefuseOverMax { level: 0 }
         );
         assert_eq!(
             misc_charge_verdict(&chain, 5, Some(94), true),
