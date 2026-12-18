@@ -23,8 +23,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
     discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION,
-    CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
-    CC_DRIVER_FEATURE_SELECT, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER,
+    CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER,
     CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{Virtqueue, VirtqueueLayout};
@@ -235,74 +234,23 @@ impl VirtioBlkPci {
             return Err(VirtioPciError::InvalidArgument);
         }
 
-        // 3. Reset device.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-        }
-        // 4. ACK + DRIVER status bits.
-        // SAFETY: same.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // 5. Feature negotiation. We need at least VIRTIO_F_VERSION_1.
-        //    Read device features first (low 32 then high 32), pick
-        //    the bits we want, write them back.
-        // SAFETY: identity-mapped MMIO.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        // Driver agrees to VERSION_1 plus VIRTIO_BLK_F_FLUSH when
-        // the device offers it. Without the flush negotiation the
-        // driver could not drain a device write cache, and the
-        // SyncBlock Flush/Fua advertisement would be a lie (#841).
-        // Stage-4 follow-ups can opt into RING_PACKED,
-        // VIRTIO_BLK_F_SIZE_MAX, etc. Bit 9 sits in the low word.
-        let flush_supported = feats & (1u64 << VIRTIO_BLK_F_FLUSH) != 0;
-        let discard_offered = feats & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;
-        let write_zeroes_offered = feats & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES) != 0;
-        let mut driver_feats_lo: u32 = 0;
-        if flush_supported {
-            driver_feats_lo |= 1u32 << (VIRTIO_BLK_F_FLUSH as u32);
-        }
-        if discard_offered {
-            driver_feats_lo |= 1u32 << (VIRTIO_BLK_F_DISCARD as u32);
-        }
-        if write_zeroes_offered {
-            driver_feats_lo |= 1u32 << (VIRTIO_BLK_F_WRITE_ZEROES as u32);
-        }
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, driver_feats_lo);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post_feat = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post_feat & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // 3-5. Shared transport bring-up (#4102): reset+wait,
+        // ACK/DRIVER, VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when
+        // offered, plus FLUSH/DISCARD/WRITE_ZEROES when offered
+        // (without FLUSH the SyncBlock advertisement would be a lie,
+        // #841); FEATURES_OK verified, FAILED on rejection.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe {
+            crate::pci::bring_up(
+                &common,
+                (1u64 << VIRTIO_BLK_F_FLUSH)
+                    | (1u64 << VIRTIO_BLK_F_DISCARD)
+                    | (1u64 << VIRTIO_BLK_F_WRITE_ZEROES),
+            )
+        }?;
+        let flush_supported = negotiated & (1u64 << VIRTIO_BLK_F_FLUSH) != 0;
+        let discard_offered = negotiated & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;
+        let write_zeroes_offered = negotiated & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES) != 0;
         // Discard/write-zeroes limits (§5.2.4), read only when
         // negotiated and the config region covers the fields;
         // a short region or zero max leaves the op unsupported.
@@ -399,7 +347,8 @@ impl VirtioBlkPci {
         // SAFETY: Virtqueue::new wipes the layout regions; the
         // backing pages may be recycled (alloc_frame doesn't zero).
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let queue = unsafe { Virtqueue::new(layout) };
+        let mut queue = unsafe { Virtqueue::new(layout) };
+        queue.set_event_idx(negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0);
         let notify_off = (queue_notify_off as u64) * (notify_off_multiplier as u64);
         let mq = crate::blk_mq::BlkQueue::new(queue, qsize, notify, notify_off, pool);
 

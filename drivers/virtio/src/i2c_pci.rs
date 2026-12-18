@@ -44,14 +44,13 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
-    CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
-    CC_DRIVER_FEATURE_SELECT, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
+    CC_DEVICE_STATUS, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
     CC_QUEUE_MSIX_VECTOR, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_FEATURES_OK,
 };
 use narf_drivers_virtio_blk::defs::VIRTIO_F_ACCESS_PLATFORM;
 
@@ -144,78 +143,20 @@ impl VirtioI2cPci {
         let notify = unsafe { map_cap(device, &caps.notify) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset and wait for completion (§3.1.1), then ACK + DRIVER.
-        // SAFETY: identity-mapped MMIO common-cfg region.
-        unsafe { common.write8(CC_DEVICE_STATUS, 0) };
-        let reset = narf_scheduler::responsive_spin_until(
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // ZERO_LENGTH_REQUEST; FEATURES_OK verified, FAILED on
+        // rejection. ZERO_LENGTH_REQUEST is mandatory (Linux probe
+        // rule): a device not offering it is failed, not driven.
+        // SAFETY: caller-owned device.
+        let negotiated =
+            unsafe { crate::pci::bring_up(&common, 1u64 << VIRTIO_I2C_F_ZERO_LENGTH_REQUEST) }?;
+        if negotiated & (1u64 << VIRTIO_I2C_F_ZERO_LENGTH_REQUEST) == 0 {
             // SAFETY: same region.
-            || unsafe { common.read8(CC_DEVICE_STATUS) } == 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !reset {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
-        // SAFETY: same.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: VERSION_1 + ACCESS_PLATFORM +
-        // ZERO_LENGTH_REQUEST (mandatory, Linux probe rule).
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        let want = (1u64 << VIRTIO_F_VERSION_1)
-            | (1u64 << VIRTIO_F_ACCESS_PLATFORM)
-            | (1u64 << VIRTIO_I2C_F_ZERO_LENGTH_REQUEST);
-        let mandatory = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_I2C_F_ZERO_LENGTH_REQUEST);
-        if feats & mandatory != mandatory {
-            // SAFETY: same.
-            unsafe {
-                common.write8(
-                    CC_DEVICE_STATUS,
-                    (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FAILED) as u8,
-                );
-            }
+            unsafe { crate::pci::fail(&common) };
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let negotiated = feats & want;
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, negotiated as u32);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, (negotiated >> 32) as u32);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            // SAFETY: same.
-            unsafe {
-                common.write8(
-                    CC_DEVICE_STATUS,
-                    (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FAILED) as u8,
-                );
-            }
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Request queue (queue 0), depth enough for MAX_MSGS chains
         // of 3 descriptors where the device allows it.
@@ -266,7 +207,8 @@ impl VirtioI2cPci {
         }
 
         // SAFETY: layout over q_buf, kept alive in the struct.
-        let queue = unsafe { Virtqueue::new(layout) };
+        let mut queue = unsafe { Virtqueue::new(layout) };
+        queue.set_event_idx(event_idx);
         Ok(Self {
             dma,
             common,

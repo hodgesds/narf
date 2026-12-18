@@ -523,6 +523,20 @@ pub fn bring_up_want(want: u64) -> u64 {
 /// Caller owns the device's common-cfg region exclusively.
 pub unsafe fn bring_up(common: &VirtioRegion, want: u64) -> Result<u64, VirtioPciError> {
     // SAFETY: caller-owned common-cfg region.
+    unsafe { bring_up_select(common, |_| want) }
+}
+
+/// [`bring_up`] with the class want-mask chosen from the offered
+/// bitmap, for classes whose optional features are only meaningful
+/// in combination (virtio-gpu blob/context-init require VirGL).
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn bring_up_select(
+    common: &VirtioRegion,
+    want: impl FnOnce(u64) -> u64,
+) -> Result<u64, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
     unsafe {
         common.write8(CC_DEVICE_STATUS, 0);
     }
@@ -549,7 +563,7 @@ pub unsafe fn bring_up(common: &VirtioRegion, want: u64) -> Result<u64, VirtioPc
         let hi = common.read32(CC_DEVICE_FEATURE) as u64;
         lo | (hi << 32)
     };
-    let Some(negotiated) = crate::negotiate_features(offered, bring_up_want(want)) else {
+    let Some(negotiated) = crate::negotiate_features(offered, bring_up_want(want(offered))) else {
         // SAFETY: same region.
         unsafe { fail(common) };
         return Err(VirtioPciError::DeviceRejectedFeatures);
