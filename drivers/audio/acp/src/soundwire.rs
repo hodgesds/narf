@@ -231,6 +231,11 @@ pub struct StreamConfig {
     /// binding derives it from its manager clock and frame shape; e.g.
     /// a 4.8 Mbit/s bus carrying 48 kHz audio uses 100.
     pub sample_interval: u16,
+    /// Manager data-rate frequency in Hz (`curr_dr_freq`), the
+    /// input vendor clock-select programming keys on (RT711
+    /// `rt711_clock_config`, #1606). 0 = unknown: vendor clock
+    /// programming is skipped rather than guessed.
+    pub dr_freq_hz: u32,
 }
 
 /// A SoundWire bus behind one manager transport.
@@ -786,6 +791,7 @@ impl<T: Transport + 'static> PcmDevice for CodecCard<T> {
                 bus: self.bus.clone(),
                 dev_num: self.dev_num,
                 stream: self.stream,
+                profile: self.profile,
             },
             claim,
             port: port.port,
@@ -806,6 +812,7 @@ struct SdwCardRef<T: Transport> {
     bus: Arc<IrqSafeSpinLock<Bus<T>>>,
     dev_num: u8,
     stream: StreamConfig,
+    profile: CodecProfile,
 }
 
 #[derive(Debug)]
@@ -875,6 +882,16 @@ impl<T: Transport> PcmHardware for SdwPcm<T> {
         }
         let config = self.card.stream;
         let mask = self.ch_mask();
+        // RT711 clock select (#1606): program the bus-clock
+        // divider registers from the manager data rate before
+        // the port prepare, as `rt711_clock_config` runs in
+        // stream setup. Skipped when the binding did not report
+        // a data rate (0) — never guess a clock.
+        if self.card.profile == RT711_CODEC_PROFILE && config.dr_freq_hz != 0 {
+            self.bus_op(|bus| {
+                crate::soundwire_rt711::clock_config(bus, self.card.dev_num, config.dr_freq_hz)
+            })?;
+        }
         let result =
             self.bus_op(|bus| bus.port_prepare(self.card.dev_num, self.port, mask, config));
         if result.is_err() {
@@ -1294,6 +1311,7 @@ mod tests {
         let config = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         let base = regs::dpn_base(1);
         let before = bus.transport().log().len();
@@ -1384,6 +1402,7 @@ mod tests {
         let config = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         if bus.port_prepare(1, 1, 0b11, config) != Err(SdwError::Timeout) {
             return TestResult::Fail("stuck prepare must time out");
@@ -1590,6 +1609,7 @@ mod tests {
         let stream = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         let regs = FakeRegs::new();
         let mut card = CodecCard::new(
@@ -1694,6 +1714,7 @@ mod tests {
         let stream = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         let card = CodecCard::new(
             Arc::new(IrqSafeSpinLock::new(bus)),
@@ -1781,6 +1802,8 @@ mod tests {
     );
 
     fn vendor_profile_card_routing() -> TestResult {
+        // dr_freq_hz set below: RT711 prepare must also program
+        // the clock-select registers (#1606).
         // An RT711 card routes playback to DP3, capture device 0
         // to DP4 and capture device 1 to DP2; an RT1316 card
         // routes playback to DP1 and capture to DP2. The port
@@ -1789,6 +1812,7 @@ mod tests {
         let stream = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 9_600_000,
         };
         let mut bus = Bus::new(ModelTransport::new(&[RT711]));
         if bus.enumerate().map(|found| found.len()) != Ok(1) {
@@ -1836,6 +1860,15 @@ mod tests {
             .collect();
         if blockctrl != [0x0303, 0x0403, 0x0203] {
             return TestResult::Fail("RT711 port routing mismatch");
+        }
+        // #1606: each RT711 prepare programmed the clock-select
+        // registers 0xe0/0xf0 with the 9.6 MHz table value 0x3.
+        let clock_writes = log
+            .iter()
+            .filter(|xfer| (xfer.addr == 0xe0 || xfer.addr == 0xf0) && xfer.write == Some(0x3))
+            .count();
+        if clock_writes != 6 {
+            return TestResult::Fail("RT711 prepare must program clock select 0xe0/0xf0");
         }
         drop(playback);
         drop(capture0);

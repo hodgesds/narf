@@ -725,8 +725,9 @@ pub fn clock_value(dr_freq_hz: u32) -> Result<u8, SdwError> {
 }
 
 /// Program the bus-clock select registers for `dr_freq_hz`
-/// (`rt711_clock_config`). Wiring this into stream setup needs the
-/// manager's current data rate, so no in-tree caller uses it yet.
+/// (`rt711_clock_config`). Called from `SdwPcm::prepare` (#1606)
+/// with the binding-reported manager data rate
+/// (`StreamConfig::dr_freq_hz`) before the port prepare.
 pub fn clock_config<T: Transport>(bus: &Bus<T>, dev: u8, dr_freq_hz: u32) -> Result<(), SdwError> {
     let value = clock_value(dr_freq_hz)?;
     bus.write_reg(dev, 0xe0, value)?;
