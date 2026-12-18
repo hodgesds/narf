@@ -116,6 +116,15 @@ struct IommuState {
     /// Primary IOMMU unit's MMIO base address (from the first
     /// IVRS/DMAR entry). 0 until [`init`] succeeds.
     primary_mmio_base: AtomicU64,
+    /// Inherited-translation audit (#4268): units whose
+    /// translation-enable state was read at init, units found
+    /// translating under a previous kernel/firmware, and units
+    /// whose diagnostic mapping failed (state unknown — never
+    /// counted as clean).
+    inherited_seen: AtomicU8,
+    inherited_translating: AtomicU8,
+    inherited_unreadable: AtomicU8,
+    inherited_recorded: AtomicBool,
 }
 
 static STATE: IommuState = IommuState {
@@ -131,6 +140,10 @@ static STATE: IommuState = IommuState {
     }),
     units: AtomicU8::new(0),
     primary_mmio_base: AtomicU64::new(0),
+    inherited_seen: AtomicU8::new(0),
+    inherited_translating: AtomicU8::new(0),
+    inherited_unreadable: AtomicU8::new(0),
+    inherited_recorded: AtomicBool::new(false),
 };
 
 /// Why [`init`] gave up.
@@ -150,6 +163,100 @@ pub enum IommuInitError {
     /// all-ones), suggesting the BIOS lied about the base or the
     /// page isn't identity-mapped.
     DeadMmio,
+}
+
+/// Inherited IOMMU translation state at [`init`] (#4268): what
+/// the previous kernel (Linux, across kexec) or firmware left
+/// programmed, recorded as data instead of only a boot-log
+/// line. Config/MMIO state survives kexec, so a unit left
+/// translating walks tables pointing at the previous kernel's
+/// memory; identity DMA issued under it is not verified
+/// passthrough, and callers deciding whether to re-enable bus
+/// mastering need the verdict, not a grep of the log.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InheritedTranslation {
+    /// The audit ran (identity-mode init read the units).
+    /// `false` before init, in per-domain mode (which
+    /// reprograms the units), or with no IOMMU present.
+    pub recorded: bool,
+    /// Units whose translation-enable state was read.
+    pub units_seen: u8,
+    /// Units found with translation enabled by the previous
+    /// owner (AMD-Vi `IommuEn`, VT-d `TES`).
+    pub units_translating: u8,
+    /// Units whose diagnostic mapping failed: state unknown.
+    /// Unknown is never folded into clean.
+    pub units_unreadable: u8,
+}
+
+/// What identity-mode DMA may honestly claim, given the
+/// inherited state and the active mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IdentityDmaHonesty {
+    /// No IOMMU, or per-domain translation owns the units:
+    /// identity claims are not in play.
+    NotIdentity,
+    /// Audit ran, every unit read clean: identity DMA is
+    /// verified passthrough as far as translation state goes.
+    VerifiedPassthrough,
+    /// A previous owner left translation enabled: identity
+    /// DMA may walk stale tables. Bus mastering re-enable
+    /// under this verdict is the #4268 exposure; per-domain
+    /// mode (reprogramming) or translated-by-default (#1286,
+    /// Daniel's call) is the fix path, not silence.
+    StaleTranslation,
+    /// Audit did not run or a unit could not be read: the
+    /// state is unknown and must be reported as such.
+    Unknown,
+}
+
+impl InheritedTranslation {
+    /// The honesty verdict for `mode` under this record.
+    pub const fn honesty(&self, mode: IommuMode) -> IdentityDmaHonesty {
+        match mode {
+            IommuMode::Disabled | IommuMode::PerDomain => IdentityDmaHonesty::NotIdentity,
+            IommuMode::Identity => {
+                if !self.recorded || self.units_unreadable != 0 {
+                    IdentityDmaHonesty::Unknown
+                } else if self.units_translating != 0 {
+                    IdentityDmaHonesty::StaleTranslation
+                } else {
+                    IdentityDmaHonesty::VerifiedPassthrough
+                }
+            }
+        }
+    }
+}
+
+fn record_inherited(translating: Option<bool>) {
+    STATE.inherited_recorded.store(true, Ordering::Release);
+    match translating {
+        Some(true) => {
+            STATE.inherited_seen.fetch_add(1, Ordering::Relaxed);
+            STATE.inherited_translating.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(false) => {
+            STATE.inherited_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            STATE.inherited_unreadable.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The inherited-translation record from [`init`].
+pub fn inherited_translation() -> InheritedTranslation {
+    InheritedTranslation {
+        recorded: STATE.inherited_recorded.load(Ordering::Acquire),
+        units_seen: STATE.inherited_seen.load(Ordering::Relaxed),
+        units_translating: STATE.inherited_translating.load(Ordering::Relaxed),
+        units_unreadable: STATE.inherited_unreadable.load(Ordering::Relaxed),
+    }
+}
+
+/// [`IdentityDmaHonesty`] for the active mode and record.
+pub fn identity_dma_honesty() -> IdentityDmaHonesty {
+    inherited_translation().honesty(mode())
 }
 
 /// Probe the platform for an IOMMU. Reads ACPI tables (which
@@ -280,6 +387,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 // SAFETY: this is an IVRS-reported AMD-Vi register window;
                 // the boot path owns it and these accesses perform no writes.
                 let Some(regs) = (unsafe { MmioRegs::map(unit.base) }) else {
+                    record_inherited(None);
                     let _ = writeln!(narf_console::Writer,
                         "[iommu] AMD-Vi inherited unit{index} base={:#x}: diagnostic mapping unavailable (hardware unchanged)",
                         unit.base);
@@ -300,6 +408,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 // forwards password-protected requests past
                 // translation, which is likewise inherited
                 // policy, not this kernel's choice.
+                record_inherited(Some(iommu_en));
                 if iommu_en {
                     let _ = writeln!(narf_console::Writer,
                         "[iommu] WARNING: AMD-Vi unit{index} translation left enabled by previous kernel/firmware; identity DMA is not verified passthrough until per-domain mode reprograms it");
@@ -327,6 +436,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         for (index, unit) in units[..count].iter().enumerate() {
             // SAFETY: DMAR-reported VT-d register window; read-only.
             let Some(regs) = (unsafe { MmioRegs::map(unit.register_base, 4096) }) else {
+                record_inherited(None);
                 let _ = writeln!(narf_console::Writer,
                     "[iommu] VT-d inherited unit{index} base={:#x}: diagnostic mapping unavailable (hardware unchanged)",
                     unit.register_base);
@@ -340,6 +450,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 gsts & DMA_GSTS_TES != 0,
                 gsts & DMA_GSTS_QIES != 0,
                 gsts & DMA_GSTS_IRES != 0);
+            record_inherited(Some(gsts & DMA_GSTS_TES != 0));
             if gsts & DMA_GSTS_TES != 0 {
                 let _ = writeln!(narf_console::Writer,
                     "[iommu] WARNING: VT-d unit{index} translation left enabled by previous kernel/firmware; identity DMA is not verified passthrough until per-domain mode reprograms it");
