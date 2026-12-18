@@ -435,3 +435,34 @@ kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_rtw89_8922a_eht_txsb_sub_band_value
 );
+
+/// #4067: the core `LocalEht` conversion carries `eht_cap` output
+/// verbatim — extension ID, MAC/PHY bytes, then the MCS/NSS set
+/// (80 MHz, plus 160 MHz when wide) — with MCS 12/13 zero for the
+/// 8922AE variant gate.
+fn smoke_rtw89_local_eht_verbatim() -> TestResult {
+    let cap = match eht_cap(EHT_CAP_8922AE_INPUTS) {
+        Some(cap) => cap,
+        None => return TestResult::Fail("EHT cap unexpectedly None"),
+    };
+    let narrow = match local_eht(&cap, false) {
+        Some(eht) => eht.capability_body(),
+        None => return TestResult::Fail("local_eht narrow refused"),
+    };
+    let mut want = alloc::vec![108u8, 0x40, 0x00];
+    want.extend_from_slice(&cap.phy_cap_info);
+    want.extend_from_slice(&[0x22, 0x22, 0x00]);
+    if narrow != want {
+        return TestResult::Fail("local_eht narrow body not verbatim");
+    }
+    let wide = match local_eht(&cap, true) {
+        Some(eht) => eht.capability_body(),
+        None => return TestResult::Fail("local_eht wide refused"),
+    };
+    want.extend_from_slice(&[0x22, 0x22, 0x00]);
+    if wide != want {
+        return TestResult::Fail("local_eht wide body not verbatim");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/rtw89", smoke_rtw89_local_eht_verbatim);
