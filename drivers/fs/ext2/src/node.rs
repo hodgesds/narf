@@ -1690,6 +1690,29 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     return Err(error);
                 }
             }
+            // A linked shrink is recorded on the orphan
+            // list before any block is freed, with the new
+            // i_size committed first (#3587, Linux
+            // ext4_truncate): a crash mid-free is finished
+            // to i_size by orphan_cleanup at the next
+            // mount, instead of leaving freed blocks still
+            // mapped. Growing needs no record.
+            let orphaned = len < old_size && inode.links_count != 0;
+            if orphaned {
+                inode.size = new_size;
+                if let Err(error) = self.volume.orphan_add(inode_no, &mut inode).await {
+                    self.set_cached_inode(inode);
+                    return Err(error);
+                }
+                if let Err(error) = self.volume.write_inode(inode_no, &inode).await {
+                    self.set_cached_inode(inode);
+                    return Err(error);
+                }
+                if let Err(error) = self.volume.journal_commit().await {
+                    self.set_cached_inode(inode);
+                    return Err(error);
+                }
+            }
             if len == 0 {
                 if let Err(error) = self.volume.truncate_inode(inode_no, &mut inode).await {
                     self.set_cached_inode(inode);
@@ -1732,6 +1755,12 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             // `do_truncate` sets ATTR_MTIME | ATTR_CTIME: a truncate
             // moves both times, even to the size the file already has.
             inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+            if orphaned {
+                if let Err(error) = self.volume.orphan_del(inode_no, &mut inode).await {
+                    self.set_cached_inode(inode);
+                    return Err(error);
+                }
+            }
             if let Err(error) = self.volume.write_inode(inode_no, &inode).await {
                 self.set_cached_inode(inode);
                 return Err(error);

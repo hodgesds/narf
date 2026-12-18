@@ -3147,23 +3147,52 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if inode.is_fast_symlink(self.block_size() as u32) || end <= first {
             return Ok(());
         }
-        let mut deferred = free_list::FreeList::default();
-        let freed = if self.superblock.uses_extents() && inode.uses_extents() {
-            // Logical block numbers are 32-bit in an extent tree; nothing is
-            // mapped at or past 2^32.
-            match u32::try_from(first) {
-                Ok(first) => {
-                    self.extent_free_range(inode_no, inode, first, end, &mut deferred)
-                        .await?
+        // Free in bounded chunks, committing the journal
+        // between them once the running transaction reaches
+        // its limit (#3587): one huge truncate/punch in a
+        // single transaction can outgrow the whole log,
+        // aborting the journal and wedging the mount
+        // read-only. Linux splits large truncates across
+        // transactions the same way. A chunk that frees
+        // nothing is a hole: double the chunk so a sparse
+        // range is skipped in log steps, not walked block
+        // by block. Each chunk's trimmed inode is written
+        // before its blocks are freed (release_deferred),
+        // so a crash between chunks leaves a consistent
+        // inode mapping only blocks not yet freed; the
+        // caller's orphan record finishes the rest.
+        let mut at = first;
+        let mut chunk: u64 = 8192;
+        while at < end {
+            let chunk_end = end.min(at.saturating_add(chunk));
+            let mut deferred = free_list::FreeList::default();
+            let freed = if self.superblock.uses_extents() && inode.uses_extents() {
+                // Logical block numbers are 32-bit in an extent tree; nothing is
+                // mapped at or past 2^32.
+                match u32::try_from(at) {
+                    Ok(at32) => {
+                        self.extent_free_range(inode_no, inode, at32, chunk_end, &mut deferred)
+                            .await?
+                    }
+                    Err(_) => 0,
                 }
-                Err(_) => 0,
+            } else {
+                self.blockmap_free_range(inode, at, chunk_end, &mut deferred)
+                    .await?
+            };
+            inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
+            self.release_deferred(inode_no, inode, deferred).await?;
+            at = chunk_end;
+            if freed == 0 {
+                chunk = chunk.saturating_mul(2);
+            } else {
+                chunk = 8192;
+                if at < end && self.journal_due() {
+                    self.journal_commit().await?;
+                }
             }
-        } else {
-            self.blockmap_free_range(inode, first, end, &mut deferred)
-                .await?
-        };
-        inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
-        self.release_deferred(inode_no, inode, deferred).await
+        }
+        Ok(())
     }
 
     /// `ext4_alloc_file_blocks` over logical blocks `first..end`: every hole
@@ -3184,6 +3213,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         for logical in first..end {
             self.extent_prealloc(inode_no, inode, logical).await?;
+            // Bound the transaction like free_block_range
+            // (#3587): a huge fallocate must not outgrow
+            // the log in one transaction. The inode is
+            // written first so a committed chunk never
+            // publishes extent nodes the inode root does
+            // not yet name.
+            if self.journal_due() {
+                self.write_inode(inode_no, inode).await?;
+                self.journal_commit().await?;
+            }
         }
         Ok(())
     }
