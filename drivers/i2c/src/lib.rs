@@ -38,6 +38,7 @@ pub mod gsb;
 pub mod i2c_dev;
 pub mod i801;
 pub mod lpss;
+pub mod mux;
 pub mod piix4;
 pub mod registry;
 pub mod smbus;
