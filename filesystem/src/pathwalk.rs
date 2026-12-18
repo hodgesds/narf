@@ -2507,3 +2507,230 @@ mod tests {
         smoke_dcache_evict_inode_dentries_drops_cached_references
     );
 }
+
+/// Process root/cwd pinning decision core (#3177; Linux `fs_struct`
+/// root/pwd as `struct path` {mnt, dentry}, fs/fs_struct.c +
+/// namei.c `follow_dotdot`): storing root/cwd as strings lets a
+/// rename or a recreated path silently retarget them. The pinned
+/// form is (mount id, inode id); resolution of `..` and absolute
+/// paths is decided against the pin, never against a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsPin {
+    pub mount_id: u64,
+    pub inode_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathStart {
+    /// Absolute path: start at the pinned root.
+    Root(FsPin),
+    /// Relative path: start at the pinned cwd.
+    Cwd(FsPin),
+    /// `AT_FDCWD`-style explicit dirfd pin.
+    Dirfd(FsPin),
+}
+
+pub fn path_start(absolute: bool, root: FsPin, cwd: FsPin, dirfd: Option<FsPin>) -> PathStart {
+    if absolute {
+        PathStart::Root(root)
+    } else if let Some(pin) = dirfd {
+        PathStart::Dirfd(pin)
+    } else {
+        PathStart::Cwd(cwd)
+    }
+}
+
+/// `..` at a directory: Linux `follow_dotdot` climbs to the mount's
+/// mountpoint parent when at a mount root, stays at the process root
+/// (chroot jail: `..` at root is root), and otherwise goes to the
+/// parent directory. The jail check compares pins, so a renamed root
+/// directory is still the jail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotDotStep {
+    ParentDir,
+    CrossMountUp { mountpoint: FsPin },
+    StayAtRoot,
+}
+
+pub fn dotdot_step(
+    current: FsPin,
+    root: FsPin,
+    at_mount_root: bool,
+    mountpoint: Option<FsPin>,
+) -> DotDotStep {
+    if current == root {
+        DotDotStep::StayAtRoot
+    } else if at_mount_root {
+        match mountpoint {
+            Some(pin) => DotDotStep::CrossMountUp { mountpoint: pin },
+            None => DotDotStep::StayAtRoot,
+        }
+    } else {
+        DotDotStep::ParentDir
+    }
+}
+
+/// getcwd verdict from the pin: a deleted cwd (link count zero and
+/// unhashed) is `-ENOENT` even if the path string was recreated;
+/// a renamed cwd renders its new name (the pin followed the inode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GetcwdVerdict {
+    RenderFromPin,
+    DeletedCwdEnoent,
+    CwdOutsideRoot,
+}
+
+pub fn getcwd_verdict(cwd_deleted: bool, cwd_under_root: bool) -> GetcwdVerdict {
+    if cwd_deleted {
+        GetcwdVerdict::DeletedCwdEnoent
+    } else if !cwd_under_root {
+        GetcwdVerdict::CwdOutsideRoot
+    } else {
+        GetcwdVerdict::RenderFromPin
+    }
+}
+
+/// chroot admission (Linux `ksys_chroot`): needs CAP_SYS_CHROOT,
+/// target must be a directory, and chroot does not move cwd (a cwd
+/// outside the new root is the classic escape the caller must fix by
+/// chdir("/") itself — the kernel does not do it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChrootVerdict {
+    Admit { cwd_inside_new_root: bool },
+    RefuseNotDir,
+    RefuseNoCapability,
+}
+
+pub fn chroot_verdict(
+    has_cap_sys_chroot: bool,
+    target_is_dir: bool,
+    cwd_inside_new_root: bool,
+) -> ChrootVerdict {
+    if !has_cap_sys_chroot {
+        ChrootVerdict::RefuseNoCapability
+    } else if !target_is_dir {
+        ChrootVerdict::RefuseNotDir
+    } else {
+        ChrootVerdict::Admit {
+            cwd_inside_new_root,
+        }
+    }
+}
+
+/// pivot_root shape checks that need pins, not strings: new root and
+/// put_old must be directories, put_old must be under new root, new
+/// root must not be the current root, and neither may be on the
+/// initial ramfs mount (Linux `pivot_root` EINVAL arms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PivotRootVerdict {
+    Admit,
+    RefuseNotDir,
+    RefusePutOldOutsideNewRoot,
+    RefuseSameAsCurrentRoot,
+    RefuseInitramfs,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PivotRootFacts {
+    pub new_root_is_dir: bool,
+    pub put_old_is_dir: bool,
+    pub put_old_under_new_root: bool,
+    pub new_root_is_current_root: bool,
+    pub on_initramfs: bool,
+}
+
+pub fn pivot_root_verdict(facts: PivotRootFacts) -> PivotRootVerdict {
+    if !facts.new_root_is_dir || !facts.put_old_is_dir {
+        PivotRootVerdict::RefuseNotDir
+    } else if facts.on_initramfs {
+        PivotRootVerdict::RefuseInitramfs
+    } else if facts.new_root_is_current_root {
+        PivotRootVerdict::RefuseSameAsCurrentRoot
+    } else if !facts.put_old_under_new_root {
+        PivotRootVerdict::RefusePutOldOutsideNewRoot
+    } else {
+        PivotRootVerdict::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_pathwalk_root_pin_tests {
+    use super::*;
+
+    const ROOT: FsPin = FsPin {
+        mount_id: 1,
+        inode_id: 2,
+    };
+    const CWD: FsPin = FsPin {
+        mount_id: 1,
+        inode_id: 50,
+    };
+
+    #[test]
+    fn start_selection() {
+        assert_eq!(path_start(true, ROOT, CWD, None), PathStart::Root(ROOT));
+        assert_eq!(path_start(false, ROOT, CWD, None), PathStart::Cwd(CWD));
+        assert_eq!(
+            path_start(false, ROOT, CWD, Some(ROOT)),
+            PathStart::Dirfd(ROOT)
+        );
+        // Absolute wins over dirfd, as in Linux.
+        assert_eq!(
+            path_start(true, ROOT, CWD, Some(CWD)),
+            PathStart::Root(ROOT)
+        );
+    }
+
+    #[test]
+    fn dotdot_jail_and_mount_crossing() {
+        assert_eq!(dotdot_step(ROOT, ROOT, true, None), DotDotStep::StayAtRoot);
+        assert_eq!(
+            dotdot_step(CWD, ROOT, true, Some(ROOT)),
+            DotDotStep::CrossMountUp { mountpoint: ROOT }
+        );
+        assert_eq!(dotdot_step(CWD, ROOT, false, None), DotDotStep::ParentDir);
+    }
+
+    #[test]
+    fn getcwd_and_chroot() {
+        assert_eq!(getcwd_verdict(true, true), GetcwdVerdict::DeletedCwdEnoent);
+        assert_eq!(getcwd_verdict(false, false), GetcwdVerdict::CwdOutsideRoot);
+        assert_eq!(getcwd_verdict(false, true), GetcwdVerdict::RenderFromPin);
+        assert_eq!(
+            chroot_verdict(false, true, true),
+            ChrootVerdict::RefuseNoCapability
+        );
+        assert_eq!(
+            chroot_verdict(true, true, false),
+            ChrootVerdict::Admit {
+                cwd_inside_new_root: false
+            }
+        );
+    }
+
+    #[test]
+    fn pivot_root_arms() {
+        let ok = PivotRootFacts {
+            new_root_is_dir: true,
+            put_old_is_dir: true,
+            put_old_under_new_root: true,
+            new_root_is_current_root: false,
+            on_initramfs: false,
+        };
+        assert_eq!(pivot_root_verdict(ok), PivotRootVerdict::Admit);
+        assert_eq!(
+            pivot_root_verdict(PivotRootFacts {
+                put_old_under_new_root: false,
+                ..ok
+            }),
+            PivotRootVerdict::RefusePutOldOutsideNewRoot
+        );
+        assert_eq!(
+            pivot_root_verdict(PivotRootFacts {
+                on_initramfs: true,
+                ..ok
+            }),
+            PivotRootVerdict::RefuseInitramfs
+        );
+    }
+}
