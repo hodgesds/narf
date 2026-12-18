@@ -260,6 +260,23 @@ pub enum RmiRegState {
 /// `RMI_F11_DISABLE_ABS_REPORT`, `include/linux/rmi.h`).
 pub const RMI_DISABLE_ABS_REPORT: u32 = 1 << 0;
 
+/// Physical size of one axis in mm from electrode pitch
+/// (micrometres) × receiver count (#2780), rounded to nearest.
+/// `None` when either input is missing/zero or the result
+/// rounds to zero — an unset size stays unset.
+pub fn derive_physical_mm(pitch_um: Option<u32>, receivers: Option<u32>) -> Option<i32> {
+    let pitch = u64::from(pitch_um?);
+    let count = u64::from(receivers?);
+    if pitch == 0 || count == 0 {
+        return None;
+    }
+    let mm = (pitch * count + 500) / 1000;
+    if mm == 0 || mm > i32::MAX as u64 {
+        return None;
+    }
+    Some(mm as i32)
+}
+
 /// 2D-sensor platform data — Linux
 /// `struct rmi_2d_sensor_platform_data`, filled by
 /// `rmi_2d_sensor_of_probe` from the `rmi4-f11@11` /
@@ -270,7 +287,8 @@ pub struct Rmi2dSensorPlatformData {
     pub sensor_type: RmiSensorType,
     /// `touchscreen-x-mm` / `touchscreen-y-mm`: physical size;
     /// 0 when unset (Linux then derives it from the F$12 pitch
-    /// / DPM resolution — that derivation is remainder).
+    /// / DPM resolution — see `with_derived_size`; decoding
+    /// the pitch registers is remainder).
     pub x_mm: i32,
     pub y_mm: i32,
     /// `syna,disable-report-mask`.
@@ -378,7 +396,38 @@ impl Rmi2dSensorPlatformData {
         let res = |max: i32, mm: i32| (mm > 0).then(|| max / mm);
         (res(max_x, self.x_mm), res(max_y, self.y_mm))
     }
-}
+
+    /// Fill unset physical size from sensor geometry (#2780):
+    /// Linux derives `x_mm`/`y_mm` from the F$12 pitch and
+    /// receiver counts when firmware gives no
+    /// `touchscreen-*-mm` (`rmi_f12.c`). Pitch units are not
+    /// decoded in tree yet, so the caller supplies pitch in
+    /// micrometres explicitly — the unit contract is in the
+    /// parameter name, not invented from a register layout.
+    /// Only unset (<= 0) axes are filled; a firmware-provided
+    /// size always wins. Axes whose geometry is missing stay
+    /// unset (`resolution` then reports `None`, never a
+    /// fabricated size).
+    pub fn with_derived_size(
+        mut self,
+        x_pitch_um: Option<u32>,
+        x_receivers: Option<u32>,
+        y_pitch_um: Option<u32>,
+        y_receivers: Option<u32>,
+    ) -> Self {
+        if self.x_mm <= 0 {
+            if let Some(mm) = derive_physical_mm(x_pitch_um, x_receivers) {
+                self.x_mm = mm;
+            }
+        }
+        if self.y_mm <= 0 {
+            if let Some(mm) = derive_physical_mm(y_pitch_um, y_receivers) {
+                self.y_mm = mm;
+            }
+        }
+        self
+    }
+
     /// Kernel-tracking match distance in sensor units
     /// (issue #2780): `None` when kernel tracking is off
     /// (the consumer must not slot-track at all), the
@@ -531,4 +580,37 @@ impl RmiDevicePlatformData {
     pub fn reset_delay_or(&self, default_ms: u64) -> u64 {
         self.reset_delay_ms.map(u64::from).unwrap_or(default_ms)
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod derived_size_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_rmi_derived_physical_size() -> TestResult {
+        // 4.5 mm pitch x 24 receivers = 108 mm.
+        if derive_physical_mm(Some(4500), Some(24)) != Some(108) {
+            return TestResult::Fail("pitch x receivers derivation drift");
+        }
+        // Missing/zero geometry stays unset.
+        if derive_physical_mm(None, Some(24)).is_some()
+            || derive_physical_mm(Some(4500), None).is_some()
+            || derive_physical_mm(Some(0), Some(24)).is_some()
+            || derive_physical_mm(Some(10), Some(1)).is_some()
+        {
+            return TestResult::Fail("missing geometry must stay unset");
+        }
+        // Firmware size wins; only unset axes fill.
+        let data = Rmi2dSensorPlatformData {
+            x_mm: 100,
+            ..Default::default()
+        }
+        .with_derived_size(Some(4500), Some(24), Some(4500), Some(16));
+        if data.x_mm != 100 || data.y_mm != 72 {
+            return TestResult::Fail("derived size must fill unset axes only");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("input/rmi4-platform", smoke_rmi_derived_physical_size);
 }
