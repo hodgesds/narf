@@ -51,6 +51,7 @@ pub mod laptop_state;
 pub mod lps0;
 pub mod mem_sleep;
 pub mod monitor;
+pub mod nonboot_cpu;
 pub mod orderly;
 pub mod pci_acpi;
 pub mod pci_firmware;
