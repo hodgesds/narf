@@ -17,6 +17,7 @@ pub mod mitigations;
 pub mod dr7_codec;
 pub mod mmio;
 pub mod percpu;
+pub mod simd_crypto_dispatch;
 pub mod simd_memcpy_dispatch;
 pub mod speculation;
 
