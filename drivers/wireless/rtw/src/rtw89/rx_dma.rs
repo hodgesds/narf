@@ -9,7 +9,7 @@ use super::{
     mac::ChipId,
     pcie::Interface,
     power::{self, Io},
-    rx_packet::{self, Assembler, Event, BUFFER_SIZE},
+    rx_packet::{Assembler, Event, BUFFER_SIZE},
 };
 use alloc::vec::Vec;
 use narf_io::{alloc_coherent_masked, DmaBuffer};
@@ -23,7 +23,6 @@ pub(super) enum Error {
     Register(power::Error),
     Memory,
     Index,
-    Descriptor(rx_packet::Error),
     Terminal,
 }
 impl From<power::Error> for Error {
@@ -115,10 +114,21 @@ impl Ring {
             // pre-publication packet copy or turn its DMA address into a CPU VA.
             buffer.sync(0, BUFFER_SIZE);
             barrier();
-            let event = self
+            // A malformed segment drops that buffer only: free
+            // any partial assembly, repost the BD below and
+            // continue, as Linux `rtw89_pci_rxbd_deliver_skbs`
+            // does. Terminalizing RX on one bad descriptor was
+            // audit #2947 rtw89 D7.
+            let event = match self
                 .assembler
                 .segment(&buffer.as_slice()[..BUFFER_SIZE], reports)
-                .map_err(Error::Descriptor)?;
+            {
+                Ok(event) => event,
+                Err(_) => {
+                    self.assembler.reset();
+                    Some(Event::Dropped)
+                }
+            };
             if let Some(event) = event {
                 events.push(event);
             }

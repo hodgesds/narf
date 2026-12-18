@@ -331,6 +331,13 @@ impl Assembler {
     pub(super) fn assembling(&self) -> bool {
         self.partial.is_some()
     }
+    /// Discard any partial assembly after a malformed segment.
+    /// Linux `rtw89_pci_rxbd_deliver_skbs` frees the partial,
+    /// syncs the BD for the device and continues; a single bad
+    /// segment must not terminalize RX (#2947 rtw89 D7).
+    pub(super) fn reset(&mut self) {
+        self.partial = None;
+    }
     pub fn segment(&mut self, bytes: &[u8], reports: bool) -> Result<Option<Event>, Error> {
         let info = word(bytes, 0)?;
         let fs = info & (1 << 15) != 0;

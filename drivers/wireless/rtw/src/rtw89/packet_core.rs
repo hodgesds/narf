@@ -1018,6 +1018,11 @@ impl Core {
                 }
             }
             Some(rx_packet::Event::Wifi(meta, bytes)) => {
+                // Admission failures drop this frame only. Linux
+                // never terminalizes RX on a single frame's rate,
+                // bandwidth, length or descriptor mismatch; the
+                // previous Err here closed DMA and failed the
+                // whole core (audit #2947 rtw89 D8).
                 if meta.crc_error
                     || meta.icv_error
                     || meta.hardware_decrypted
@@ -1033,7 +1038,7 @@ impl Core {
                         }
                     || meta.size != bytes.len() + 4
                 {
-                    return Err(Error::Packet);
+                    return Ok(());
                 }
                 // An actual A-MPDU subframe is DONTFRAG. Raw fragment
                 // numbers cannot enter ordinary BA reorder as equal-SN DATA.
