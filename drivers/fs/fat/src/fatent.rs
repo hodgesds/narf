@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
-use super::fat::{parse_entry, write_entry, FatEntry};
+use super::fat::{parse_entry, write_entry, FatEntry, VolumeState};
 use super::volume::FatVolume;
 use super::FatVersion;
 
@@ -584,6 +584,66 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             self.fat.lock().await.fsinfo_dirty = true;
         }
         result
+    }
+
+    /// Write FAT[1]'s volume-state bits (#3687, Linux
+    /// `fat_set_state`): `clean` is the clean-shutdown bit, the
+    /// hard-error bit follows the volume's recorded error state.
+    /// The cached first FAT sector is patched in place when
+    /// resident — otherwise a later write-back of that sector
+    /// would resurrect the stale bits — and the sector is written
+    /// to every FAT copy the volume maintains (the active copy
+    /// only when mirroring is disabled).
+    pub(crate) async fn write_volume_state(&self, clean: bool) -> Result<(), FsError> {
+        let lbs = self.bpb.bytes_per_sec as usize;
+        let lba = u64::from(self.fat_start_sector());
+        let state = VolumeState {
+            clean_shutdown: clean,
+            hard_error: self.hard_error.load(core::sync::atomic::Ordering::Acquire),
+        };
+        let patch = |sector: &mut [u8]| {
+            let raw = match self.version {
+                FatVersion::Fat12 => return,
+                FatVersion::Fat16 => u32::from(u16::from_le_bytes([sector[2], sector[3]])),
+                FatVersion::Fat32 => {
+                    u32::from_le_bytes([sector[4], sector[5], sector[6], sector[7]])
+                }
+            };
+            let Some(applied) = state.apply_to_entry1(self.version, raw) else {
+                return;
+            };
+            match self.version {
+                FatVersion::Fat12 => {}
+                FatVersion::Fat16 => sector[2..4].copy_from_slice(&(applied as u16).to_le_bytes()),
+                FatVersion::Fat32 => sector[4..8].copy_from_slice(&applied.to_le_bytes()),
+            }
+        };
+        let bytes = {
+            let mut st = self.fat.lock().await;
+            match st.cache.get_mut(lba) {
+                Some(sector) => {
+                    patch(sector);
+                    sector.to_vec()
+                }
+                None => {
+                    drop(st);
+                    let mut sector = vec![0u8; lbs];
+                    self.read_sector(lba, &mut sector).await?;
+                    patch(&mut sector);
+                    sector
+                }
+            }
+        };
+        let fat_sz = u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
+        let copies = if self.fat_mirroring_disabled() {
+            1
+        } else {
+            u64::from(self.bpb.num_fats)
+        };
+        for copy in 0..copies {
+            self.write_sector_raw(lba + copy * fat_sz, &bytes).await?;
+        }
+        Ok(())
     }
 
     async fn patch_fsinfo(&self, lba: u64, free: Option<u32>, next: u32) -> Result<(), FsError> {

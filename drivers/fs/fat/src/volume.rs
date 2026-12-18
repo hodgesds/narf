@@ -188,10 +188,18 @@ pub struct FatVolume<B: BlockDevice> {
     /// whether the previous unmount was clean and whether a
     /// hard error was recorded. `None` on FAT12 (no state
     /// bits) or when the first FAT sector could not be read
-    /// at mount. Read-only reporting for now; clearing the
-    /// clean bit on read-write mount and setting it on
-    /// unmount is the write-back remainder.
+    /// at mount.
     mount_volume_state: Option<VolumeState>,
+    /// The clean-shutdown bit has been cleared for writes since
+    /// the last successful sync (#3687 write-back): the first
+    /// write after a sync clears it on disk before the write
+    /// lands, a successful sync sets it again. A hard poweroff
+    /// between therefore leaves the bit clear and a checker
+    /// knows to run, as Linux `fat_set_state` arranges.
+    pub(crate) state_dirty: AtomicBool,
+    /// A critical I/O error was seen on this mount: persisted
+    /// into FAT[1]'s hard-error bit at the next state write.
+    pub(crate) hard_error: AtomicBool,
     /// Per-file content generations backing
     /// `FileOps::mmap_cache_generation`, keyed by the same value
     /// `FatNode::inode_number` reports (the directory entry's position).
@@ -493,6 +501,8 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             tz_offset_secs: opts.tz_offset_secs,
             opts,
             poisoned: AtomicBool::new(false),
+            state_dirty: AtomicBool::new(false),
+            hard_error: AtomicBool::new(mount_volume_state.is_some_and(|state| state.hard_error)),
             mount_volume_state,
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -712,6 +722,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// `remount-ro` poisons the volume, `panic` panics as the
     /// mount requested, `continue` does nothing.
     fn note_io_error(&self) {
+        self.hard_error.store(true, Ordering::Release);
         match self.opts.errors {
             crate::mount_opts::ErrorsMode::Continue => {}
             crate::mount_opts::ErrorsMode::RemountRo => {
@@ -730,7 +741,35 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         Ok(())
     }
 
+    /// First write since the last successful sync: clear FAT[1]'s
+    /// clean-shutdown bit on disk before the write lands (#3687),
+    /// so a hard poweroff from here leaves the volume marked
+    /// dirty for a checker. Later writes are already covered.
+    /// FAT12 and read-only devices have no bit to maintain.
+    pub(crate) async fn mark_state_dirty(&self) -> Result<(), FsError> {
+        if self.version == FatVersion::Fat12 || self.device.is_read_only() {
+            return Ok(());
+        }
+        if self.state_dirty.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(error) = self.write_volume_state(false).await {
+            self.state_dirty.store(false, Ordering::Release);
+            self.note_io_error();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub async fn write_sector(&self, lba: u64, src: &[u8]) -> Result<(), FsError> {
+        self.check_write_allowed()?;
+        self.mark_state_dirty().await?;
+        self.write_sector_raw(lba, src).await
+    }
+
+    /// [`Self::write_sector`] without the volume-state transition:
+    /// the state write itself, and only it, uses this.
+    pub(crate) async fn write_sector_raw(&self, lba: u64, src: &[u8]) -> Result<(), FsError> {
         self.check_write_allowed()?;
         let io = self.io.lock().await;
         if src.len() != io.lbs {
@@ -776,6 +815,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// into one bio the same way).
     pub(crate) async fn write_file_sectors(&self, lba: u64, src: &[u8]) -> Result<usize, FsError> {
         self.check_write_allowed()?;
+        self.mark_state_dirty().await?;
         let mut io = self.io.lock().await;
         let lbs = io.lbs;
         let bytes = src.len().min(io.max_io_bytes);
@@ -1015,8 +1055,36 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         .await;
         if result.is_err() {
             self.note_io_error();
+            // Persist the hard-error bit best-effort: the device
+            // is presumably why sync failed, so failure here is
+            // ignored and the original error stands.
+            let _ = self.write_volume_state(false).await;
+            return result;
         }
-        result
+        // Everything is durable: mark the volume clean (FAT[1],
+        // #3687) and flush that too, so a poweroff after sync —
+        // including the unmount sync — leaves a clean volume.
+        // The next write clears the bit again before it lands.
+        // Only a volume this mount dirtied (or one already clean)
+        // earns the clean bit: a read-only mount of a crashed
+        // volume must not mark it clean for the checker.
+        let earn_clean = self.state_dirty.load(Ordering::Acquire)
+            || self
+                .mount_volume_state
+                .is_some_and(|state| state.clean_shutdown);
+        if earn_clean && self.version != FatVersion::Fat12 && !self.device.is_read_only() {
+            if let Err(error) = self.write_volume_state(true).await {
+                self.note_io_error();
+                return Err(error);
+            }
+            let _io = self.io.lock().await;
+            if let Err(error) = self.device.flush_result().await.map_err(FsError::Io) {
+                self.note_io_error();
+                return Err(error);
+            }
+            self.state_dirty.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 }
 
