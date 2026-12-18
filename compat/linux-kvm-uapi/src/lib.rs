@@ -335,3 +335,168 @@ mod tests {
         assert_eq!(run.exit_reason, 6);
     }
 }
+
+/// kvm_run exit-reason decode (#3436; Linux `struct kvm_run`
+/// exit_reason values, include/uapi/linux/kvm.h): the VMM reads
+/// exit_reason after KVM_RUN and dispatches on it; unknown reasons
+/// are a host bug. The union fields each reason carries (io, mmio,
+/// fail_entry, internal) are part of the ABI.
+pub const KVM_EXIT_UNKNOWN: u32 = 0;
+pub const KVM_EXIT_EXCEPTION: u32 = 1;
+pub const KVM_EXIT_IO: u32 = 2;
+pub const KVM_EXIT_HYPERCALL: u32 = 3;
+pub const KVM_EXIT_DEBUG: u32 = 4;
+pub const KVM_EXIT_HLT: u32 = 5;
+pub const KVM_EXIT_MMIO: u32 = 6;
+pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
+pub const KVM_EXIT_SHUTDOWN: u32 = 8;
+pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
+pub const KVM_EXIT_INTR: u32 = 10;
+pub const KVM_EXIT_SET_TPR: u32 = 11;
+pub const KVM_EXIT_TPR_ACCESS: u32 = 12;
+pub const KVM_EXIT_S390_SIEIC: u32 = 13;
+pub const KVM_EXIT_S390_RESET: u32 = 14;
+pub const KVM_EXIT_DCR: u32 = 15;
+pub const KVM_EXIT_NMI: u32 = 16;
+pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+pub const KVM_EXIT_OSI: u32 = 18;
+pub const KVM_EXIT_PAPR_HCALL: u32 = 19;
+pub const KVM_EXIT_WATCHDOG: u32 = 21;
+pub const KVM_EXIT_EPR: u32 = 23;
+pub const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
+pub const KVM_EXIT_IOAPIC_EOI: u32 = 26;
+pub const KVM_EXIT_HYPERV: u32 = 27;
+pub const KVM_EXIT_ARM_NISV: u32 = 28;
+pub const KVM_EXIT_X86_RDMSR: u32 = 29;
+pub const KVM_EXIT_X86_WRMSR: u32 = 30;
+pub const KVM_EXIT_DIRTY_RING_FULL: u32 = 31;
+pub const KVM_EXIT_AP_RESET_HOLD: u32 = 32;
+pub const KVM_EXIT_X86_BUS_LOCK: u32 = 33;
+pub const KVM_EXIT_XEN: u32 = 34;
+pub const KVM_EXIT_RISCV_SBI: u32 = 35;
+pub const KVM_EXIT_RISCV_CSR: u32 = 36;
+pub const KVM_EXIT_NOTIFY: u32 = 37;
+pub const KVM_EXIT_LOONGARCH_IOCSR: u32 = 38;
+pub const KVM_EXIT_MEMORY_FAULT: u32 = 39;
+pub const KVM_EXIT_TDX: u32 = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmExitClass {
+    /// VMM handles and re-enters (IO/MMIO/MSR/hypercall).
+    HandleAndReenter,
+    /// Guest stopped (HLT/SHUTDOWN/system event): VMM decides.
+    GuestStopped,
+    /// Entry failed or internal error: do not re-enter blindly.
+    Fatal,
+    /// Signal interruption: check pending signals, then re-enter.
+    Interrupted,
+    Unknown,
+}
+
+pub const fn kvm_exit_class(reason: u32) -> KvmExitClass {
+    match reason {
+        KVM_EXIT_IO
+        | KVM_EXIT_MMIO
+        | KVM_EXIT_HYPERCALL
+        | KVM_EXIT_X86_RDMSR
+        | KVM_EXIT_X86_WRMSR
+        | KVM_EXIT_IOAPIC_EOI
+        | KVM_EXIT_IRQ_WINDOW_OPEN
+        | KVM_EXIT_TPR_ACCESS
+        | KVM_EXIT_DEBUG
+        | KVM_EXIT_DIRTY_RING_FULL
+        | KVM_EXIT_NOTIFY => KvmExitClass::HandleAndReenter,
+        KVM_EXIT_HLT | KVM_EXIT_SHUTDOWN | KVM_EXIT_SYSTEM_EVENT | KVM_EXIT_AP_RESET_HOLD => {
+            KvmExitClass::GuestStopped
+        }
+        KVM_EXIT_FAIL_ENTRY
+        | KVM_EXIT_INTERNAL_ERROR
+        | KVM_EXIT_UNKNOWN
+        | KVM_EXIT_MEMORY_FAULT => KvmExitClass::Fatal,
+        KVM_EXIT_INTR | KVM_EXIT_NMI => KvmExitClass::Interrupted,
+        _ => KvmExitClass::Unknown,
+    }
+}
+
+/// IO exit direction/size domain: direction 0=in, 1=out; size
+/// 1/2/4 bytes; count repeats for string IO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmIoExitVerdict {
+    Admit { total_bytes: u64 },
+    RefuseBadDirection,
+    RefuseBadSize,
+}
+
+pub fn kvm_io_exit_verdict(direction: u8, size: u8, count: u32) -> KvmIoExitVerdict {
+    if direction > 1 {
+        return KvmIoExitVerdict::RefuseBadDirection;
+    }
+    if !matches!(size, 1 | 2 | 4) {
+        return KvmIoExitVerdict::RefuseBadSize;
+    }
+    KvmIoExitVerdict::Admit {
+        total_bytes: u64::from(size) * u64::from(count),
+    }
+}
+
+/// MMIO exit domain: len 1/2/4/8, is_write 0/1. The data field is
+/// 8 bytes; a len above 8 cannot be represented and is a host bug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmMmioExitVerdict {
+    Admit,
+    RefuseBadLen,
+    RefuseBadDirection,
+}
+
+pub fn kvm_mmio_exit_verdict(len: u32, is_write: u8) -> KvmMmioExitVerdict {
+    if !matches!(len, 1 | 2 | 4 | 8) {
+        return KvmMmioExitVerdict::RefuseBadLen;
+    }
+    if is_write > 1 {
+        return KvmMmioExitVerdict::RefuseBadDirection;
+    }
+    KvmMmioExitVerdict::Admit
+}
+
+/// immediate_exit / request_interrupt_window flags in kvm_run:
+/// setting immediate_exit makes KVM_RUN return -EINTR at once;
+/// the window request asks for an IRQ_WINDOW_OPEN exit.
+pub const KVM_RUN_IMMEDIATE_EXIT_OFFSET: usize = 8;
+
+#[cfg(test)]
+mod wave3_kvm_run_exit_tests {
+    use super::*;
+
+    #[test]
+    fn exit_classes() {
+        assert_eq!(
+            kvm_exit_class(KVM_EXIT_MMIO),
+            KvmExitClass::HandleAndReenter
+        );
+        assert_eq!(kvm_exit_class(KVM_EXIT_HLT), KvmExitClass::GuestStopped);
+        assert_eq!(kvm_exit_class(KVM_EXIT_FAIL_ENTRY), KvmExitClass::Fatal);
+        assert_eq!(kvm_exit_class(KVM_EXIT_INTR), KvmExitClass::Interrupted);
+        assert_eq!(kvm_exit_class(999), KvmExitClass::Unknown);
+    }
+
+    #[test]
+    fn io_and_mmio_domains() {
+        assert_eq!(
+            kvm_io_exit_verdict(1, 4, 16),
+            KvmIoExitVerdict::Admit { total_bytes: 64 }
+        );
+        assert_eq!(
+            kvm_io_exit_verdict(2, 4, 1),
+            KvmIoExitVerdict::RefuseBadDirection
+        );
+        assert_eq!(
+            kvm_io_exit_verdict(1, 8, 1),
+            KvmIoExitVerdict::RefuseBadSize
+        );
+        assert_eq!(kvm_mmio_exit_verdict(8, 1), KvmMmioExitVerdict::Admit);
+        assert_eq!(
+            kvm_mmio_exit_verdict(3, 1),
+            KvmMmioExitVerdict::RefuseBadLen
+        );
+    }
+}
