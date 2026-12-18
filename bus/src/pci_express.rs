@@ -445,6 +445,99 @@ pub fn function_level_reset(
     }
 }
 
+/// `PCI_EXT_CAP_ID_LTR` — Latency Tolerance Reporting extended
+/// capability (PCIe base §7.8.2).
+pub const EXT_CAP_ID_LTR: u16 = 0x0018;
+/// `PCI_LTR_MAX_SNOOP_LAT` offset within the LTR capability; the
+/// max non-snoop latency word follows it.
+pub const LTR_MAX_SNOOP_LAT: u64 = 0x04;
+/// `PCI_LTR_MAX_NOSNOOP_LAT` offset within the LTR capability.
+pub const LTR_MAX_NOSNOOP_LAT: u64 = 0x06;
+
+/// Largest latency the LTR word can report with a defined
+/// scale: value 0x3ff at scale 5 (33.554 ms units). Scales 6/7
+/// are reserved, so requests past this saturate here instead of
+/// encoding a reserved scale.
+const LTR_MAX_NS: u64 = 0x3ff * 33_554_432;
+
+/// Encode `ns` as an LTR latency word via the merged
+/// [`crate::pci_link::LtrLatency`] codec (#4349), clamping to
+/// [`LTR_MAX_NS`] first so saturation lands on scale 5 and the
+/// reserved scales 6/7 are never programmed. 0 ns encodes 0
+/// (no tolerance reported), matching a zeroed register.
+fn ltr_word(ns: u64) -> u16 {
+    crate::pci_link::LtrLatency::from_nanos(ns.min(LTR_MAX_NS), false)
+        .map_or((5 << 10) | 0x3ff, |lat| lat.encode())
+}
+
+/// Program Latency Tolerance Reporting on `device`: write the
+/// max snoop / non-snoop latency words in the LTR extended
+/// capability and set `DEVCTL2_LTR_EN` when Device Caps 2
+/// advertises the mechanism. Returns `Ok(false)` — touching
+/// nothing — when the function has no LTR capability or does
+/// not advertise the mechanism, so callers can offer it
+/// unconditionally at probe. CLKREQ#/L1-substate policy stays
+/// with the platform (#1848 remainder); this only makes the
+/// latency values programmable, which previously only the VMD
+/// quirk in `device_link` could do, for one bridge family.
+pub fn program_ltr(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    max_snoop_ns: u64,
+    max_nosnoop_ns: u64,
+) -> Result<bool, PcieCapError> {
+    cap.check_live()?;
+    let cfg_phys = pcie_cfg_phys(device)?;
+    // SAFETY: cap-list walker bounded; cfg-space reads aligned.
+    let off = unsafe { pci_cap::find_cap(device, PCIE_CAP_ID) }
+        .map_err(|_| PcieCapError::NotPcie)?
+        .ok_or(PcieCapError::NotExpress)?;
+    // Device Caps 2 / Control 2 exist only on PCIe cap v2+.
+    // SAFETY: off + 0x2a < 0x100 by spec for v2 caps; the version
+    // check below gates the reads that matter.
+    let (version, devcap2) = unsafe {
+        (
+            cfg_read16(cfg_phys, off + 0x2) & 0xf,
+            cfg_read32(cfg_phys, off + 0x24),
+        )
+    };
+    if version < 2 || devcap2 & crate::pci_cfg::exp::DEVCAP2_LTR == 0 {
+        return Ok(false);
+    }
+    let read = cap
+        .derive::<Read>()
+        .map_err(|_| PcieCapError::AuthorityRevoked)?;
+    let Some(hdr) = crate::pci_cap_ext::find_cap(&read, device, EXT_CAP_ID_LTR)
+        .map_err(|_| PcieCapError::NotPcie)?
+    else {
+        return Ok(false);
+    };
+    if hdr.offset + LTR_MAX_NOSNOOP_LAT + 2 > 0x1000 {
+        return Ok(false);
+    }
+    // SAFETY: bounded LTR latency words inside the extended cap
+    // the walker just validated; aligned 16-bit accesses.
+    unsafe {
+        cfg_write16(
+            cfg_phys,
+            hdr.offset + LTR_MAX_SNOOP_LAT,
+            ltr_word(max_snoop_ns),
+        );
+        cfg_write16(
+            cfg_phys,
+            hdr.offset + LTR_MAX_NOSNOOP_LAT,
+            ltr_word(max_nosnoop_ns),
+        );
+        let ctl2 = cfg_read16(cfg_phys, off + 0x28);
+        cfg_write16(
+            cfg_phys,
+            off + 0x28,
+            ctl2 | crate::pci_cfg::exp::DEVCTL2_LTR_EN,
+        );
+    }
+    Ok(true)
+}
+
 #[inline]
 fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PcieCapError> {
     match device.kind {
@@ -573,4 +666,25 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_express", smoke_aspm_policy_control);
+
+    fn smoke_ltr_word_saturates_at_defined_scale() -> TestResult {
+        // 0 = no tolerance; VMD quirk word 0x1003 = 3145728 ns
+        // round-trips through the merged pci_link codec.
+        if ltr_word(0) != 0 || ltr_word(500) != 500 || ltr_word(3_145_728) != 0x1003 {
+            return TestResult::Fail("LTR word encode drift");
+        }
+        // Rounding up never understates the requested tolerance.
+        for ns in [1u64, 1023, 1024, 1025, 100_000, 1_000_000, 33_000_000] {
+            if crate::pci_link::LtrLatency::decode(ltr_word(ns)).nanos() < ns {
+                return TestResult::Fail("LTR encode must not understate the tolerance");
+            }
+        }
+        // Past the defined-scale maximum: saturate at scale 5,
+        // never a reserved scale 6/7.
+        if ltr_word(u64::MAX) != (5 << 10) | 0x3ff {
+            return TestResult::Fail("LTR encode must saturate at scale 5 value 0x3ff");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_ltr_word_saturates_at_defined_scale);
 }
