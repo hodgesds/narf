@@ -24,6 +24,7 @@ pub mod bgrt;
 pub mod e820_map;
 pub mod bzimage;
 pub mod dtb_crc;
+pub mod psci_conduit;
 pub mod esrt;
 pub mod firmware;
 pub mod info;
