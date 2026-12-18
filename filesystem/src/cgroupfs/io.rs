@@ -48,8 +48,11 @@
 //! `blkcg_lookup_css` path in `block/blk-cgroup.c`): the row is not
 //! kept, so a typo'd device cannot silently pace nothing.
 //!
-//! `io.weight` and `io.latency` are stored and reported; nothing acts
-//! on them yet.
+//! `io.weight` scales the pacing delay inversely (proportional
+//! share under contention: a heavier cgroup waits less for the
+//! same budget) and `io.latency` caps the delay at the target
+//! (blk-iolatency expedite), both at the `io.max`/`io.cost`
+//! pacing seam in `charge_io`.
 //!
 //! Linux ref: `block/blk-cgroup.c`, `block/blk-throttle.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"IO".
@@ -172,13 +175,11 @@ pub struct IoState {
     /// Per-device pacing under `limits`: `[read, write]`.
     pace: IrqSafeSpinLock<BTreeMap<u64, [Pace; 2]>>,
     /// Per-device `io.latency` targets in µs (systemd
-    /// `IODeviceLatencyTargetSec=`). Stored + reported, not enforced —
-    /// nothing acts on them yet.
+    /// `IODeviceLatencyTargetSec=`); caps pacing delay in
+    /// `charge_io`.
     latency: IrqSafeSpinLock<BTreeMap<u64, u64>>,
     /// Per-device `io.weight` overrides (`MAJ:MIN WEIGHT` rows),
-    /// keyed by packed `dev`. Stored + reported like the default
-    /// weight; proportional-share enforcement is the remainder
-    /// (#4117), so nothing acts on these yet either.
+    /// keyed by packed `dev`; scales pacing delay in `charge_io`.
     dev_weight: IrqSafeSpinLock<BTreeMap<u64, u64>>,
     /// Per-device `io.cost.qos` rows (#4117). Enforced through the
     /// same pacing budget as `io.max`: the row's rates bound the
@@ -193,9 +194,7 @@ pub struct IoState {
 
 impl IoState {
     /// Effective `io.weight` for `dev`: per-device override if a
-    /// row exists, else the default. The seam proportional-share
-    /// enforcement (#4117 remainder) will consult.
-    #[allow(dead_code)]
+    /// row exists, else the default.
     fn weight_for(&self, dev: u64) -> u64 {
         self.dev_weight
             .lock()
@@ -687,11 +686,17 @@ pub(crate) fn charge_io(pid: u64, unit: &'static str, dir: IoDir, bytes: u64) ->
     // Charge, and find when every level would let it start.
     let mut start = now;
     let mut paced = false;
+    let mut weight = DEFAULT_WEIGHT;
+    let mut latency_us: Option<u64> = None;
     super::with_chain_states(pid, "io", |s| {
         if let Some(io) = s.as_any().downcast_ref::<IoState>() {
             io.charge(dev, dir, bytes);
             let at = io.earliest(dev, dir, now);
-            paced |= io.limits.lock().contains_key(&dev);
+            paced |= io.limits.lock().contains_key(&dev) || io.cost_qos.lock().contains_key(&dev);
+            weight = weight.min(io.weight_for(dev));
+            if let Some(target) = io.latency.lock().get(&dev) {
+                latency_us = Some(latency_us.map_or(*target, |cur| cur.min(*target)));
+            }
             start = start.max(at);
         }
     });
@@ -706,14 +711,25 @@ pub(crate) fn charge_io(pid: u64, unit: &'static str, dir: IoDir, bytes: u64) ->
             at = at.max(io.reserve(dev, dir, bytes, start));
         }
     });
-    at - now
+    // io.weight / io.latency (#4117) at the pacing seam: the
+    // delay is scaled inversely by weight relative to the
+    // default 100 (proportional share under contention), then
+    // capped at the latency target so a latency-sensitive
+    // cgroup is expedited instead of queued behind the budget.
+    let mut delay = at - now;
+    if weight > 0 && weight != DEFAULT_WEIGHT {
+        delay = delay.saturating_mul(DEFAULT_WEIGHT) / weight;
+    }
+    if let Some(target_us) = latency_us {
+        delay = delay.min(target_us.saturating_mul(1_000));
+    }
+    delay
 }
 
 /// One parsed `io.cost.qos` line (cgroup-v2.rst \u{00a7}IO): the
 /// device, control mode and cost model, with the linear-model
-/// coefficients when present. Parsing/validation only; cost
-/// enforcement (iocost proper) is the #4117 remainder, and
-/// nothing here charges.
+/// coefficients when present. The rates pace requests through
+/// `effective_limits` in `charge_io` (iocost linear model).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IoCostQos {
     pub dev: u64,

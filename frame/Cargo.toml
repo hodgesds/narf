@@ -283,6 +283,12 @@ cgroup-all = [
 # a long-lived heisenbug). `--no-default-features` pins user tasks to the
 # BSP; the per-CPU AP setup stays on either way.
 default = [
+    # Container stack default-on (#4120): namespaces + the full
+    # cgroup-v2 controller set ship in the default kernel, as a
+    # distro kernel ships CONFIG_NAMESPACES/CGROUP; opt out with
+    # --no-default-features / config selection.
+    "container",
+    "cgroup-all",
     "user-task-smp",
     "drivers-net",
     "drivers-storage",

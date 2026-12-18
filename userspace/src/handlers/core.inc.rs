@@ -13837,6 +13837,21 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // ucount enforcement on the clone path (#4120): charge every
+    // namespace this clone creates against the creator's real uid
+    // and the max_*_namespaces sysctls, as unshare does; refusal
+    // is -ENOSPC and no child is created.
+    #[cfg(feature = "container")]
+    if !crate::ns_ucount::charge_for_flags(read_uidgid(parent_pid).uid, flags) {
+        if let Some(fd) = reserved_pidfd {
+            let _ = crate::fd::with_table(parent_pid, |table| {
+                table.release_reserved(&[fd]);
+            });
+        }
+        ctx.set_return(errno_ret(28)); // ENOSPC
+        return;
+    }
+
     #[cfg(feature = "container")]
     let allocated_linux_id = pid_plan.outer();
     #[cfg(feature = "container")]

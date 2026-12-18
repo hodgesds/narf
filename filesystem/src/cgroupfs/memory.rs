@@ -35,8 +35,10 @@
 //! * **`memory.current` / `memory.peak` — REAL.** Live charged-byte
 //!   totals, summed from actual frame allocations attributed to the
 //!   cgroup's tasks (no fabricated numbers).
-//! * **`memory.min` / `memory.low` — STORED, NOT ACTED ON.** These are
-//!   reclaim-protection knobs; with no reclaim path they are accepted
+//! * **`memory.min` / `memory.low` — reclaim protection.** The
+//!   effective protection (own value capped by ancestors and by
+//!   usage) bounds the background-reclaim deficit a charge may
+//!   publish: reclaim stops at `low` under normal pressure. They are accepted
 //!   and echoed back but have no runtime effect.
 //! * **`memory.stat` / `memory.numa_stat` — REAL page split.** The frame
 //!   records what kind of user page it is beside its cgroup id: anonymous
@@ -1024,10 +1026,41 @@ impl MemoryState {
             if now > high {
                 // high is a throttle, not a wall: record only.
                 self.memory_event(MemoryEvent::High);
-                return now - high;
+                // memory.min/low protection (#4117): background
+                // reclaim may only take what is above the
+                // effective low floor, so the published deficit
+                // is capped at the reclaimable bytes.
+                let reclaimable =
+                    memory_reclaimable(now, self.effective_protection(now), MemoryPressure::Normal);
+                return (now - high).min(reclaimable);
             }
         }
         0
+    }
+
+    /// Effective `memory.min`/`memory.low` protection for this
+    /// level at `usage`: own values capped by every ancestor's
+    /// effective protection and by usage (Linux
+    /// `effective_protection`).
+    fn effective_protection(&self, usage: u64) -> MemoryProtection {
+        let own = MemoryProtection {
+            min: *self.min.lock(),
+            low: *self.low.lock(),
+        };
+        let parent = match self.parent.as_ref() {
+            Some(parent) => match parent.as_any().downcast_ref::<MemoryState>() {
+                Some(parent) => parent.effective_protection(usage),
+                None => MemoryProtection {
+                    min: u64::MAX,
+                    low: u64::MAX,
+                },
+            },
+            None => MemoryProtection {
+                min: u64::MAX,
+                low: u64::MAX,
+            },
+        };
+        memory_effective_protection(own, parent, usage)
     }
 
     /// Deterministically place a competing current update after this caller's

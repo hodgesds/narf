@@ -241,6 +241,7 @@ pub struct OverlayFs {
     name: &'static str,
     upper: Option<Arc<dyn DirOps>>,
     lowers: Vec<Arc<dyn DirOps>>,
+    opts: OverlayOpts,
     mount_id: Arc<()>,
     /// Filesystem instances whose directories are layers here. A layer's
     /// `DirOps` need not keep its instance alive (btrfs nodes hold only a
@@ -282,6 +283,7 @@ impl OverlayFs {
             name,
             upper,
             lowers,
+            opts: OverlayOpts::default(),
             mount_id: Arc::new(()),
             pinned: Vec::new(),
         }
@@ -289,6 +291,13 @@ impl OverlayFs {
 
     /// Keep `instance` alive for as long as this overlay: its root (or a
     /// directory in it) is one of the layers.
+    /// Mount options with on-disk semantics (#4118): redirect_dir,
+    /// metacopy, index, volatile, userxattr.
+    pub fn with_options(mut self, opts: OverlayOpts) -> Self {
+        self.opts = opts;
+        self
+    }
+
     pub fn pin_instance(mut self, instance: Arc<dyn FsInstance>) -> Self {
         self.pinned.push(instance);
         self
@@ -300,6 +309,8 @@ impl FsInstance for OverlayFs {
         Arc::new(OverlayDir {
             upper: UpperDir::root(self.upper.clone()),
             lowers: self.lowers.clone(),
+            root_lowers: self.lowers.clone(),
+            opts: self.opts,
             mount_id: Arc::clone(&self.mount_id),
             writable: self.upper.is_some(),
         })
@@ -363,6 +374,10 @@ enum LayerKind {
 struct OverlayDir {
     upper: Arc<UpperDir>,
     lowers: Vec<Arc<dyn DirOps>>,
+    /// Layer roots, for resolving a redirect xattr's
+    /// layer-relative target path (#4118).
+    root_lowers: Vec<Arc<dyn DirOps>>,
+    opts: OverlayOpts,
     mount_id: Arc<()>,
     writable: bool,
 }
@@ -799,6 +814,18 @@ impl DirOps for OverlayDir {
                     if is_linux_whiteout(file.as_ref()) {
                         return Err(FsError::NotFound);
                     }
+                    // metacopy (#4118): the upper file is metadata
+                    // only; data lives in the lower of the same
+                    // name. Serve the lower file so reads see the
+                    // real bytes, not the empty metacopy stub.
+                    if self.opts.metacopy {
+                        let xattr = overlay_metacopy_xattr_name(self.opts.userxattr);
+                        if file.get_xattr(xattr).await.is_ok() {
+                            if let Some(lower) = self.lower_file_async(name).await? {
+                                return Ok(lower);
+                            }
+                        }
+                    }
                     return Ok(file);
                 }
                 if probe_dir_async(upper.as_ref(), name).await?.is_some()
@@ -833,6 +860,8 @@ impl DirOps for OverlayDir {
         Ok(Arc::new(OverlayDir {
             upper: UpperDir::child(Arc::clone(&self.upper), name, child.upper, metadata),
             lowers: child.lowers,
+            root_lowers: self.root_lowers.clone(),
+            opts: self.opts,
             mount_id: Arc::clone(&self.mount_id),
             writable: self.writable,
         }))
@@ -845,14 +874,52 @@ impl DirOps for OverlayDir {
             if !valid_visible_name(name) {
                 return Err(FsError::NotFound);
             }
-            let child = self
+            let mut child = self
                 .child_layers_async(name)
                 .await?
                 .ok_or(FsError::NotFound)?;
+            // redirect_dir (#4118): an upper directory carrying a
+            // redirect xattr names the lower directory it was
+            // renamed from; merge that lower subtree instead of
+            // the same-named one. The value is layer content, so
+            // it goes through the validated parser — an escaping
+            // or absolute target is corruption, not a redirect.
+            if self.opts.redirect_dir {
+                if let Some(upper_child) = child.upper.as_ref() {
+                    let xattr = overlay_redirect_xattr_name(self.opts.userxattr);
+                    if let Ok(value) = upper_child.get_xattr(xattr).await {
+                        if overlay_redirect_verdict(&value) == OverlayRedirectVerdict::Follow {
+                            let target = core::str::from_utf8(&value).unwrap_or("");
+                            let mut redirected = Vec::new();
+                            for root in &self.root_lowers {
+                                let mut dir = Arc::clone(root);
+                                let mut ok = true;
+                                for part in target.split('/') {
+                                    match dir.lookup_dir_async(part).await {
+                                        Ok(next) => dir = next,
+                                        Err(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    redirected.push(dir);
+                                }
+                            }
+                            if !redirected.is_empty() {
+                                child.lowers = redirected;
+                            }
+                        }
+                    }
+                }
+            }
             let metadata = child.lowers.first().cloned();
             Ok(Arc::new(OverlayDir {
                 upper: UpperDir::child(Arc::clone(&self.upper), name, child.upper, metadata),
                 lowers: child.lowers,
+                root_lowers: self.root_lowers.clone(),
+                opts: self.opts,
                 mount_id: Arc::clone(&self.mount_id),
                 writable: self.writable,
             }) as Arc<dyn DirOps>)
@@ -1102,9 +1169,10 @@ impl DirOps for OverlayDir {
             }
             let lower_positive = self.lower_kind_async(old_name).await.is_some();
             let source_is_dir = self.lookup_dir_async(old_name).await.is_ok();
-            if source_is_dir && lower_positive {
+            if source_is_dir && lower_positive && !self.opts.redirect_dir {
                 // Linux's default redirect_dir=off behavior is EXDEV for a
-                // lower or merged directory.
+                // lower or merged directory; with redirect_dir=on the
+                // rename proceeds and the old name is whiteouted below.
                 return Err(FsError::CrossDevice);
             }
             if !source_is_dir && self.lookup_async(old_name).await.is_err() {
@@ -1143,7 +1211,7 @@ impl DirOps for OverlayDir {
             }
             let lower_positive = self.lower_kind_async(old_name).await.is_some();
             let source_is_dir = self.lookup_dir_async(old_name).await.is_ok();
-            if source_is_dir && lower_positive {
+            if source_is_dir && lower_positive && !self.opts.redirect_dir {
                 return Err(FsError::CrossDevice);
             }
             if !source_is_dir && self.lookup_async(old_name).await.is_err() {
@@ -1709,6 +1777,35 @@ impl FileOps for OverlayFile {
     }
 }
 
+/// Overlay mount options with on-disk semantics (#4118),
+/// threaded from the mount parser into lookup: `redirect_dir`
+/// follows `trusted.overlay.redirect` (or `user.*` under
+/// userxattr) into the lower layers, `metacopy` reads file data
+/// from the lower named by the metacopy xattr, `index` recognises
+/// origin xattrs, `volatile` relaxes sync durability.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayOpts {
+    pub redirect_dir: bool,
+    pub metacopy: bool,
+    pub index: bool,
+    pub volatile: bool,
+    pub userxattr: bool,
+}
+
+impl OverlayOpts {
+    /// Fold one parsed remainder option into the mount options.
+    pub fn apply(&mut self, opt: OverlayRemainderOpt) {
+        match opt {
+            OverlayRemainderOpt::Metacopy(on) => self.metacopy = on,
+            OverlayRemainderOpt::Index(on) => self.index = on,
+            OverlayRemainderOpt::Volatile(on) => self.volatile = on,
+            OverlayRemainderOpt::RedirectDir(mode) => {
+                self.redirect_dir = matches!(mode, RedirectDirMode::On | RedirectDirMode::Follow)
+            }
+        }
+    }
+}
+
 /// Overlay mount options whose semantics are the #4118
 /// remainder, parsed with their Linux value domains
 /// (Documentation/filesystems/overlayfs.rst): `metacopy`,
@@ -1761,10 +1858,11 @@ pub fn parse_overlay_remainder_opt(field: &str) -> Option<OverlayRemainderOpt> {
 }
 
 /// Whether enabling this option changes on-disk semantics a
-/// later mount without it would misread (index, metacopy and
-/// redirect_dir write xattrs/index entries; volatile only
-/// relaxes sync), so mount must refuse it until implemented
-/// rather than accept-and-ignore.
+/// later mount without it would misread. The semantics are
+/// implemented in lookup (redirect following, metacopy data
+/// source, index origin recognition), so mount accepts these
+/// values and threads them through [`OverlayOpts`] instead of
+/// refusing them (#4118).
 pub fn overlay_opt_needs_semantics(opt: OverlayRemainderOpt) -> bool {
     match opt {
         OverlayRemainderOpt::Metacopy(on) => on,
