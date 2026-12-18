@@ -186,6 +186,11 @@ crate::__mt_quirk_bitflags! {
         const YOGABOOK9I               = 1 << 24;
         const KEEP_LATENCY_ON_CLOSE    = 1 << 25;
         const IGNORE_FEATURE_ID_MISMATCH = 1 << 26;
+        /// Axis inversion (Linux hid-core `HID_QUIRK_X_INVERT` /
+        /// `Y_INVERT`, #2808); exactly one flipped also flips
+        /// orientation (`mt_probe` ORIENTATION_INVERT rule).
+        const X_INVERT                 = 1 << 27;
+        const Y_INVERT                 = 1 << 28;
     }
 }
 
@@ -1619,11 +1624,11 @@ fn emit_ptp_frame(
             } else {
                 TouchState::Down
             };
-            push_touch_for_ptp(slot, cid, c, st, distance);
+            push_touch_for_ptp(dev, slot, cid, c, st, distance);
             emitted += 1;
         } else if let Some(slot) = state.slot_of(cid) {
             // Tip Switch dropped and not hovering → release.
-            push_touch_for_ptp(slot, cid, c, TouchState::Up, 0);
+            push_touch_for_ptp(dev, slot, cid, c, TouchState::Up, 0);
             state.release(cid);
             emitted += 1;
         }
@@ -1689,6 +1694,8 @@ fn emit_ptp_frame(
     }
 
     emitted += emit_tool_keys(state, true);
+    let _ = push_global(InputEvent::TouchFrameEnd);
+    emitted += 1;
 
     // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
@@ -1819,6 +1826,8 @@ fn emit_screen_frame(
     }
 
     emitted += emit_tool_keys(state, false);
+    let _ = push_global(InputEvent::TouchFrameEnd);
+    emitted += 1;
 
     // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
@@ -1898,6 +1907,7 @@ pub fn mt_orientation(width: Option<i32>, height: Option<i32>, invert: bool) -> 
 }
 
 fn push_touch_for_ptp(
+    dev: &MtDevice,
     slot: u8,
     contact_id: u8,
     c: &narf_hid::ptp::DecodedContact,
@@ -1909,15 +1919,55 @@ fn push_touch_for_ptp(
         TouchState::Up => None,
         _ => Some(contact_id as i32),
     };
+    let (x_range, y_range) = match &dev.profile {
+        MtProfile::Pad(p) => (
+            p.contacts
+                .first()
+                .and_then(|f| f.x.as_ref())
+                .map(|f| (f.logical_min, f.logical_max)),
+            p.contacts
+                .first()
+                .and_then(|f| f.y.as_ref())
+                .map(|f| (f.logical_min, f.logical_max)),
+        ),
+        MtProfile::Screen(_) => (None, None),
+    };
+    let mut x = x_range.map_or(c.x, |(lo, hi)| {
+        TouchEvent::normalise_axis(c.x, lo, hi) as i32
+    });
+    let mut y = y_range.map_or(c.y, |(lo, hi)| {
+        TouchEvent::normalise_axis(c.y, lo, hi) as i32
+    });
+    if dev.quirks.contains(MtQuirks::X_INVERT) {
+        x = 65535 - x;
+    }
+    if dev.quirks.contains(MtQuirks::Y_INVERT) {
+        y = 65535 - y;
+    }
+    let (touch_major, touch_minor) = match (c.width, c.height) {
+        (Some(w), Some(h)) => (w.max(h), w.min(h)),
+        (Some(w), None) => (w, 0),
+        (None, Some(h)) => (h, 0),
+        (None, None) => (0, 0),
+    };
+    let orientation = mt_orientation(
+        c.width,
+        c.height,
+        dev.quirks.contains(MtQuirks::ORIENTATION_INVERT)
+            != (dev.quirks.contains(MtQuirks::X_INVERT) != dev.quirks.contains(MtQuirks::Y_INVERT)),
+    );
     let _ = push_global(InputEvent::Touch(TouchEvent {
         slot,
         tracking_id,
         id: contact_id as u16,
-        x: c.x,
-        y: c.y,
+        x,
+        y,
         pressure,
         state,
         distance,
+        touch_major,
+        touch_minor,
+        orientation,
     }));
     MT_TOUCH_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
 }
@@ -1950,6 +2000,9 @@ fn push_touch_for_screen(
         pressure,
         state,
         distance,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
     MT_TOUCH_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
 }
@@ -1967,6 +2020,9 @@ fn push_release_event(slot: u8, contact_id: u8) {
         pressure: 0,
         state: TouchState::Up,
         distance: 0,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
     MT_TOUCH_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
 }

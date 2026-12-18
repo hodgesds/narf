@@ -1236,6 +1236,9 @@ impl PumpState {
                     pressure: c.pressure,
                     state,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -1268,6 +1271,9 @@ impl PumpState {
                     pressure: 0,
                     state: TouchState::Up,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
