@@ -330,3 +330,171 @@ mod tests {
         assert!(validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, true).is_ok());
     }
 }
+
+/// perf sample record sizing (#4100; Linux `perf_output_sample` /
+/// PERF_SAMPLE_* layout, kernel/events/core.c + perf_event.h): the
+/// fields of a PERF_RECORD_SAMPLE appear in a fixed order regardless
+/// of attr bit order, each 8-byte aligned, and the header size must
+/// cover them exactly or `perf report` desynchronises. This planner
+/// computes the record size and field offsets from sample_type so
+/// capture and rendering agree.
+pub const PERF_SAMPLE_IP: u64 = 1 << 0;
+pub const PERF_SAMPLE_TID: u64 = 1 << 1;
+pub const PERF_SAMPLE_TIME: u64 = 1 << 2;
+pub const PERF_SAMPLE_ADDR: u64 = 1 << 3;
+pub const PERF_SAMPLE_READ: u64 = 1 << 4;
+pub const PERF_SAMPLE_CALLCHAIN: u64 = 1 << 5;
+pub const PERF_SAMPLE_ID: u64 = 1 << 6;
+pub const PERF_SAMPLE_CPU: u64 = 1 << 7;
+pub const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
+pub const PERF_SAMPLE_STREAM_ID: u64 = 1 << 9;
+pub const PERF_SAMPLE_RAW: u64 = 1 << 10;
+pub const PERF_SAMPLE_BRANCH_STACK: u64 = 1 << 11;
+pub const PERF_SAMPLE_REGS_USER: u64 = 1 << 12;
+pub const PERF_SAMPLE_STACK_USER: u64 = 1 << 13;
+pub const PERF_SAMPLE_WEIGHT: u64 = 1 << 14;
+pub const PERF_SAMPLE_DATA_SRC: u64 = 1 << 15;
+pub const PERF_SAMPLE_IDENTIFIER: u64 = 1 << 16;
+pub const PERF_SAMPLE_TRANSACTION: u64 = 1 << 17;
+pub const PERF_SAMPLE_REGS_INTR: u64 = 1 << 18;
+pub const PERF_SAMPLE_PHYS_ADDR: u64 = 1 << 19;
+pub const PERF_SAMPLE_AUX: u64 = 1 << 20;
+pub const PERF_SAMPLE_CGROUP: u64 = 1 << 21;
+pub const PERF_SAMPLE_DATA_PAGE_SIZE: u64 = 1 << 22;
+pub const PERF_SAMPLE_CODE_PAGE_SIZE: u64 = 1 << 23;
+pub const PERF_SAMPLE_WEIGHT_STRUCT: u64 = 1 << 24;
+
+pub const PERF_SAMPLE_KNOWN_MASK: u64 = (1 << 25) - 1;
+pub const PERF_RECORD_HEADER_BYTES: usize = 8;
+
+/// Fixed-size field bytes per sample bit, in record order. Variable
+/// fields (callchain, raw, branch stack, regs, stack user, aux,
+/// read-format groups) are sized by the caller.
+pub const PERF_SAMPLE_FIXED_FIELDS: &[(u64, usize)] = &[
+    (PERF_SAMPLE_IDENTIFIER, 8),
+    (PERF_SAMPLE_IP, 8),
+    (PERF_SAMPLE_TID, 8),
+    (PERF_SAMPLE_TIME, 8),
+    (PERF_SAMPLE_ADDR, 8),
+    (PERF_SAMPLE_ID, 8),
+    (PERF_SAMPLE_STREAM_ID, 8),
+    (PERF_SAMPLE_CPU, 8),
+    (PERF_SAMPLE_PERIOD, 8),
+    (PERF_SAMPLE_WEIGHT, 8),
+    (PERF_SAMPLE_DATA_SRC, 8),
+    (PERF_SAMPLE_TRANSACTION, 8),
+    (PERF_SAMPLE_PHYS_ADDR, 8),
+    (PERF_SAMPLE_CGROUP, 8),
+    (PERF_SAMPLE_DATA_PAGE_SIZE, 8),
+    (PERF_SAMPLE_CODE_PAGE_SIZE, 8),
+];
+
+/// Bytes of the fixed part of a sample record (excluding header).
+pub fn perf_sample_fixed_bytes(sample_type: u64) -> usize {
+    PERF_SAMPLE_FIXED_FIELDS
+        .iter()
+        .filter(|(bit, _)| sample_type & bit != 0)
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
+/// Offset of a fixed field within the record (after the 8-byte
+/// header), or `None` if the field is not in sample_type or is a
+/// variable field. IDENTIFIER is always first when present.
+pub fn perf_sample_field_offset(sample_type: u64, field: u64) -> Option<usize> {
+    if sample_type & field == 0 {
+        return None;
+    }
+    let mut offset = PERF_RECORD_HEADER_BYTES;
+    for (bit, bytes) in PERF_SAMPLE_FIXED_FIELDS {
+        if *bit == field {
+            return Some(offset);
+        }
+        if sample_type & bit != 0 {
+            offset += bytes;
+        }
+    }
+    None
+}
+
+/// Total record size given variable-field byte counts. Returns
+/// `None` on unknown sample bits (Linux refuses them at open with
+/// `-EINVAL`) or size overflow past the u16 header field.
+pub fn perf_sample_record_bytes(sample_type: u64, variable_bytes: usize) -> Option<usize> {
+    if sample_type & !PERF_SAMPLE_KNOWN_MASK != 0 {
+        return None;
+    }
+    let total = PERF_RECORD_HEADER_BYTES
+        .checked_add(perf_sample_fixed_bytes(sample_type))?
+        .checked_add(variable_bytes)?;
+    if total > u16::MAX as usize {
+        return None;
+    }
+    Some(total)
+}
+
+/// Callchain field bytes: nr (u64) + nr addresses (u64 each),
+/// including PERF_CONTEXT markers.
+pub fn perf_callchain_bytes(nr: u64) -> Option<usize> {
+    usize::try_from(nr.checked_add(1)?.checked_mul(8)?).ok()
+}
+
+/// Branch-stack field bytes: nr (u64) + nr entries of
+/// {from, to, flags} (24 bytes each), plus hw_idx (u64) when
+/// PERF_SAMPLE_BRANCH_HW_INDEX is set.
+pub fn perf_branch_stack_bytes(nr: u64, hw_index: bool) -> Option<usize> {
+    let entries = usize::try_from(nr.checked_mul(24)?).ok()?;
+    Some(8 + entries + if hw_index { 8 } else { 0 })
+}
+
+/// Raw field bytes: size (u32) + payload padded to 8-byte alignment.
+pub fn perf_raw_bytes(payload: usize) -> usize {
+    4 + payload.div_ceil(8) * 8
+}
+
+#[cfg(test)]
+mod wave3_perf_record_sizing_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_bytes_and_offsets() {
+        let sample = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME;
+        assert_eq!(perf_sample_fixed_bytes(sample), 24);
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_IP), Some(8));
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_TID), Some(16));
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_CPU), None);
+    }
+
+    #[test]
+    fn identifier_is_first() {
+        let sample = PERF_SAMPLE_IDENTIFIER | PERF_SAMPLE_IP;
+        assert_eq!(
+            perf_sample_field_offset(sample, PERF_SAMPLE_IDENTIFIER),
+            Some(8)
+        );
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_IP), Some(16));
+    }
+
+    #[test]
+    fn record_bytes_bounds() {
+        assert_eq!(
+            perf_sample_record_bytes(PERF_SAMPLE_IP, 0),
+            Some(PERF_RECORD_HEADER_BYTES + 8)
+        );
+        assert_eq!(perf_sample_record_bytes(1 << 40, 0), None);
+        assert_eq!(
+            perf_sample_record_bytes(PERF_SAMPLE_IP, u16::MAX as usize),
+            None
+        );
+    }
+
+    #[test]
+    fn variable_field_sizes() {
+        assert_eq!(perf_callchain_bytes(10), Some(88));
+        assert_eq!(perf_branch_stack_bytes(32, false), Some(8 + 32 * 24));
+        assert_eq!(perf_branch_stack_bytes(32, true), Some(16 + 32 * 24));
+        assert_eq!(perf_raw_bytes(5), 12);
+        assert_eq!(perf_raw_bytes(8), 12);
+        assert_eq!(perf_raw_bytes(9), 20);
+    }
+}
