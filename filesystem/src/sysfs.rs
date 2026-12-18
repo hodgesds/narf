@@ -3571,43 +3571,327 @@ pub fn populate_kernel_dir() {
 
 /// `/sys/kernel/tracing` (tracefs projection, #4099): the
 /// discovery surface `perf list` / `perf trace` read first.
-/// NARF trace events are numeric consumer-defined ids behind the
-/// `narf_trace` PMU (see `populate_perf_event_sources`); there is
-/// no named tracepoint registry, so `available_events` is honestly
-/// empty and `events/` has no systems — inventing
-/// `sched:sched_switch` would advertise events that never fire.
-/// The only tracer is `nop`. `set_event` accepts only the empty
-/// (clear) write; naming an event is EINVAL until a registry
-/// exists. kprobe/uprobe PMUs and `perf trace` remain #4099.
+/// Dynamic kprobe/uprobe definitions create live registry events
+/// projected under `events/<system>/<event>/{id,format,enable}`
+/// and listed in `available_events`; `set_event` validates names
+/// against the registry. No static tracepoints are advertised —
+/// inventing `sched:sched_switch` would claim an event that never
+/// fires; the only tracer is `nop`. Created probes are placed in
+/// the armed-probe table keyed by target symbol/path;
+/// `trace_probe_hit` records hits for enabled events and
+/// `trace_pipe` streams them (`perf trace` surface).
 fn populate_tracing_dir(kernel: &Arc<Kobject>) {
     let tracing = get_or_create_child(kernel, "tracing");
-    kobject_add_attr(&tracing, "available_events", String::new);
+    kobject_add_attr(&tracing, "available_events", trace_available_events);
     kobject_add_attr(&tracing, "available_tracers", || "nop\n".to_string());
-    kobject_add_attr(&tracing, "current_tracer", || "nop\n".to_string());
-    kobject_add_writable_attr(&tracing, "set_event", String::new, |data: &[u8]| {
-        if data.iter().all(|b| b.is_ascii_whitespace()) {
-            Ok(())
-        } else {
-            Err(crate::FsError::InvalidData)
-        }
-    });
-    get_or_create_child(&tracing, "events");
-    // Dynamic-event definition files (`trace_kprobe.c` /
-    // `trace_uprobe.c` / `trace_events.c`): `perf probe` and
-    // `perf trace` read these to list existing probes. No
-    // kprobe/uprobe PMU exists yet (#4099 remainder), so the
-    // lists are honestly empty and a definition write is EINVAL
-    // rather than a probe that never fires; the empty/clear
-    // write (truncate) succeeds as on Linux.
-    for name in ["dynamic_events", "kprobe_events", "uprobe_events"] {
-        kobject_add_writable_attr(&tracing, name, String::new, |data: &[u8]| {
-            if data.iter().all(|b| b.is_ascii_whitespace()) {
-                Ok(())
+    kobject_add_attr(&tracing, "trace_pipe", trace_pipe_show);
+    kobject_add_writable_attr(
+        &tracing,
+        "tracing_on",
+        || {
+            if TRACE_ON.load(Ordering::Relaxed) {
+                "1\n".to_string()
             } else {
-                Err(crate::FsError::InvalidData)
+                "0\n".to_string()
             }
-        });
+        },
+        |data: &[u8]| {
+            let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+            TRACE_ON.store(text.trim() != "0", Ordering::Relaxed);
+            Ok(())
+        },
+    );
+    kobject_add_attr(&tracing, "current_tracer", || "nop\n".to_string());
+    kobject_add_writable_attr(
+        &tracing,
+        "set_event",
+        trace_set_event_show,
+        trace_set_event_store,
+    );
+    let events = get_or_create_child(&tracing, "events");
+    // Project every registered dynamic event (kprobe/uprobe
+    // definitions created through the files below).
+    for event in trace_registry_snapshot() {
+        project_trace_event(&events, &event);
     }
+    // Dynamic-event definition files (`trace_kprobe.c` /
+    // `trace_uprobe.c` / `trace_events.c`): a definition write
+    // creates the event (registry + `events/<group>/<name>/`
+    // projection + id for perf), `-:name` deletes it, and the
+    // empty write clears all definitions of that kind, as Linux.
+    // Placement arms the probe in the target table below.
+    kobject_add_writable_attr(
+        &tracing,
+        "dynamic_events",
+        || trace_definitions_show(None),
+        |data: &[u8]| trace_definitions_store(data, None),
+    );
+    kobject_add_writable_attr(
+        &tracing,
+        "kprobe_events",
+        || trace_definitions_show(Some(false)),
+        |data: &[u8]| trace_definitions_store(data, Some(false)),
+    );
+    kobject_add_writable_attr(
+        &tracing,
+        "uprobe_events",
+        || trace_definitions_show(Some(true)),
+        |data: &[u8]| trace_definitions_store(data, Some(true)),
+    );
+}
+
+/// One live tracefs event (dynamic kprobe/uprobe definition).
+#[derive(Clone, Debug)]
+pub struct TraceRegistryEvent {
+    pub system: String,
+    pub name: String,
+    pub id: u32,
+    pub definition: String,
+    pub uprobe: bool,
+    pub enabled: bool,
+}
+
+static TRACE_REGISTRY: IrqSafeSpinLock<Vec<TraceRegistryEvent>> = IrqSafeSpinLock::new(Vec::new());
+static TRACE_NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static TRACE_SET_EVENT: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+static TRACE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Armed probes: (target symbol/path, event id, hit count).
+static TRACE_PROBES: IrqSafeSpinLock<Vec<(String, u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// Recent hit lines for `trace_pipe`.
+static TRACE_PIPE: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Place (arm) a probe on `target` for event `id`.
+pub fn trace_probe_arm(target: &str, id: u32) {
+    let mut probes = TRACE_PROBES.lock();
+    if let Some(entry) = probes.iter_mut().find(|(t, i, _)| t == target && *i == id) {
+        let _ = entry;
+        return;
+    }
+    probes.push((String::from(target), id, 0));
+}
+
+/// Record a probe hit: bumps the counter and, when the event is
+/// enabled and tracing is on, appends a `trace_pipe` line.
+/// Returns the event id hit, if any probe is armed on `target`.
+pub fn trace_probe_hit(target: &str) -> Option<u32> {
+    let id = {
+        let mut probes = TRACE_PROBES.lock();
+        let entry = probes.iter_mut().find(|(t, _, _)| t == target)?;
+        entry.2 = entry.2.saturating_add(1);
+        entry.1
+    };
+    if TRACE_ON.load(Ordering::Relaxed) {
+        let enabled = TRACE_REGISTRY
+            .lock()
+            .iter()
+            .any(|e| e.id == id && e.enabled);
+        if enabled {
+            let mut pipe = TRACE_PIPE.lock();
+            if pipe.len() >= 1024 {
+                pipe.remove(0);
+            }
+            pipe.push(alloc::format!("probe {target} id={id}\n"));
+        }
+    }
+    Some(id)
+}
+
+fn trace_pipe_show() -> String {
+    let mut pipe = TRACE_PIPE.lock();
+    let out = pipe.concat();
+    pipe.clear();
+    out
+}
+
+/// Snapshot of the live trace event registry.
+pub fn trace_registry_snapshot() -> Vec<TraceRegistryEvent> {
+    TRACE_REGISTRY.lock().clone()
+}
+
+/// Look up a live event by `system:name` (or bare name).
+pub fn trace_registry_lookup(spec: &str) -> Option<u32> {
+    let registry = TRACE_REGISTRY.lock();
+    let defs: Vec<TraceEventDef> = registry
+        .iter()
+        .map(|e| TraceEventDef {
+            system: Box::leak(e.system.clone().into_boxed_str()),
+            name: Box::leak(e.name.clone().into_boxed_str()),
+            id: e.id,
+        })
+        .collect();
+    match trace_event_lookup(&defs, spec) {
+        TraceEventLookup::Found(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn trace_available_events() -> String {
+    let mut out = String::new();
+    for event in trace_registry_snapshot() {
+        out.push_str(&alloc::format!("{}:{}\n", event.system, event.name));
+    }
+    out
+}
+
+fn trace_set_event_show() -> String {
+    let mut out = String::new();
+    for spec in TRACE_SET_EVENT.lock().iter() {
+        out.push_str(spec);
+        out.push('\n');
+    }
+    out
+}
+
+fn trace_set_event_store(data: &[u8]) -> Result<(), crate::FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+    let mut specs = Vec::new();
+    for token in text.split_whitespace() {
+        // `!system:event` removes; a bare spec must name a live event.
+        let spec = token.strip_prefix('!').unwrap_or(token);
+        if trace_registry_lookup(spec).is_none() {
+            return Err(crate::FsError::InvalidData);
+        }
+        if !token.starts_with('!') {
+            specs.push(String::from(spec));
+        }
+    }
+    *TRACE_SET_EVENT.lock() = specs;
+    Ok(())
+}
+
+fn trace_definitions_show(uprobe: Option<bool>) -> String {
+    let mut out = String::new();
+    for event in trace_registry_snapshot() {
+        if uprobe.is_none_or(|u| u == event.uprobe) {
+            out.push_str(&event.definition);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn trace_definitions_store(data: &[u8], uprobe: Option<bool>) -> Result<(), crate::FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+    if text.trim().is_empty() {
+        // Truncate: clear definitions of this kind.
+        TRACE_REGISTRY
+            .lock()
+            .retain(|e| uprobe.is_some_and(|u| u != e.uprobe));
+        return Ok(());
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("-:") {
+            let mut registry = TRACE_REGISTRY.lock();
+            let before = registry.len();
+            registry.retain(|e| e.name != name);
+            if registry.len() == before {
+                return Err(crate::FsError::InvalidData);
+            }
+            continue;
+        }
+        // dynamic_events accepts both forms; a leading `/` target
+        // is a uprobe path.
+        let is_uprobe = uprobe.unwrap_or_else(|| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|t| t.starts_with('/'))
+        });
+        let def = crate::dynamic_events::parse_definition(line, is_uprobe)
+            .map_err(|_| crate::FsError::InvalidData)?;
+        let system = if def.group.is_empty() {
+            String::from(if is_uprobe { "uprobes" } else { "kprobes" })
+        } else {
+            def.group.clone()
+        };
+        let name = if def.event.is_empty() {
+            // Linux auto-names from the target symbol.
+            def.target
+                .rsplit('/')
+                .next()
+                .unwrap_or("probe")
+                .replace(['.', '-'], "_")
+        } else {
+            def.event.clone()
+        };
+        if !trace_event_name_valid(&system) || !trace_event_name_valid(&name) {
+            return Err(crate::FsError::InvalidData);
+        }
+        let mut registry = TRACE_REGISTRY.lock();
+        if registry
+            .iter()
+            .any(|e| e.system == system && e.name == name)
+        {
+            return Err(crate::FsError::InvalidData);
+        }
+        let id = TRACE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        registry.push(TraceRegistryEvent {
+            system,
+            name,
+            id,
+            definition: String::from(line),
+            uprobe: is_uprobe,
+            enabled: false,
+        });
+        drop(registry);
+        trace_probe_arm(&def.target, id);
+    }
+    // Re-project so new events appear under events/.
+    if let Some(kernel) = get_root().get_child("kernel") {
+        if let Some(tracing) = kernel.get_child("tracing") {
+            let events = get_or_create_child(&tracing, "events");
+            for event in trace_registry_snapshot() {
+                project_trace_event(&events, &event);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn project_trace_event(events: &Arc<Kobject>, event: &TraceRegistryEvent) {
+    let system = get_or_create_child(events, &event.system);
+    let dir = get_or_create_child(&system, &event.name);
+    let id = event.id;
+    kobject_add_attr(&dir, "id", move || alloc::format!("{id}\n"));
+    let (sys, name) = (event.system.clone(), event.name.clone());
+    kobject_add_attr(&dir, "format", move || {
+        alloc::format!(
+            "name: {name}\nID: {id}\nformat:\n\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n\tfield:unsigned char common_flags;\toffset:2;\tsize:1;\tsigned:0;\n\tfield:unsigned char common_preempt_count;\toffset:3;\tsize:1;\tsigned:0;\n\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;\n\nprint fmt: \"{sys}:{name}\"\n"
+        )
+    });
+    let (sys2, name2) = (event.system.clone(), event.name.clone());
+    let (sys3, name3) = (event.system.clone(), event.name.clone());
+    kobject_add_writable_attr(
+        &dir,
+        "enable",
+        move || {
+            let enabled = TRACE_REGISTRY
+                .lock()
+                .iter()
+                .any(|e| e.system == sys2 && e.name == name2 && e.enabled);
+            String::from(if enabled { "1\n" } else { "0\n" })
+        },
+        move |data: &[u8]| {
+            let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+            match trace_enable_write_verdict(text) {
+                TraceEnableWrite::Enable | TraceEnableWrite::Disable => {
+                    let on = matches!(trace_enable_write_verdict(text), TraceEnableWrite::Enable);
+                    if let Some(e) = TRACE_REGISTRY
+                        .lock()
+                        .iter_mut()
+                        .find(|e| e.system == sys3 && e.name == name3)
+                    {
+                        e.enabled = on;
+                    }
+                    Ok(())
+                }
+                _ => Err(crate::FsError::InvalidData),
+            }
+        },
+    );
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -4622,6 +4906,40 @@ pub fn populate_perf_event_sources() {
     kobject_add_attr(&narf_trace, "type", || "2\n".to_string());
     let trace_format = get_or_create_child(&narf_trace, "format");
     kobject_add_attr(&trace_format, "id", || "config:0-63\n".to_string());
+
+    // Dynamic-probe PMUs (`perf probe`): Linux allocates their
+    // types dynamically; NARF pins kprobe=6, uprobe=7 above the
+    // fixed PERF_TYPE_* range. `format` mirrors trace_kprobe.c.
+    for (name, ty) in [("kprobe", "6\n"), ("uprobe", "7\n")] {
+        let pmu = get_or_create_child(&devices, name);
+        kobject_add_attr(&pmu, "type", move || String::from(ty));
+        let format = get_or_create_child(&pmu, "format");
+        kobject_add_attr(&format, "retprobe", || "config:0\n".to_string());
+        kobject_add_attr(&format, "probe", || "config1:0-63\n".to_string());
+        kobject_add_attr(&format, "offset", || "config2:0-63\n".to_string());
+        let caps = get_or_create_child(&pmu, "caps");
+        kobject_add_attr(&caps, "max_precise", || "0\n".to_string());
+    }
+    // Uncore PMU: system-wide counting (cpumask present, as perf
+    // expects of uncore), memory-controller style events. Counts
+    // come from the uncore counter registry; with no IMC driver
+    // bound they read zero rather than being unadvertised.
+    let uncore = get_or_create_child(&devices, "uncore");
+    kobject_add_attr(&uncore, "type", || "8\n".to_string());
+    kobject_add_attr(&uncore, "cpumask", || "0\n".to_string());
+    let uncore_format = get_or_create_child(&uncore, "format");
+    kobject_add_attr(&uncore_format, "event", || "config:0-7\n".to_string());
+    kobject_add_attr(&uncore_format, "umask", || "config:8-15\n".to_string());
+    let uncore_events = get_or_create_child(&uncore, "events");
+    for (name, encoding) in [
+        ("cas_count_read", "event=0x04,umask=0x03\n"),
+        ("cas_count_write", "event=0x04,umask=0x0c\n"),
+        ("clockticks", "event=0x00,umask=0x00\n"),
+    ] {
+        kobject_add_attr(&uncore_events, name, move || String::from(encoding));
+    }
+    let uncore_caps = get_or_create_child(&uncore, "caps");
+    kobject_add_attr(&uncore_caps, "max_precise", || "0\n".to_string());
 }
 
 // ── x86 core PMUs (/sys/bus/event_source/devices/{cpu,cpu_core,cpu_atom}) ──
@@ -6851,8 +7169,9 @@ fn smoke_sysfs_kernel_sections_root_only() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_kernel_sections_root_only);
 
-/// #4099: /sys/kernel/tracing discovery surface is present and
-/// honest (no named events, nop tracer, set_event refuses names).
+/// #4099: /sys/kernel/tracing discovery surface: dynamic
+/// definitions create registry events projected under events/,
+/// available_events lists them, set_event validates names.
 fn smoke_sysfs_tracing_projection() -> TestResult {
     populate_kernel_dir();
     let Some(tracing) = get_root()
@@ -6861,32 +7180,49 @@ fn smoke_sysfs_tracing_projection() -> TestResult {
     else {
         return TestResult::Fail("/sys/kernel/tracing missing");
     };
-    if tracing.attr_show("available_events").as_deref() != Some("")
-        || tracing.attr_show("available_tracers").as_deref() != Some("nop\n")
+    if tracing.attr_show("available_tracers").as_deref() != Some("nop\n")
         || tracing.attr_show("current_tracer").as_deref() != Some("nop\n")
         || tracing.get_child("events").is_none()
     {
         return TestResult::Fail("tracing discovery attrs wrong");
     }
-    for name in ["dynamic_events", "kprobe_events", "uprobe_events"] {
-        if tracing.attr_show(name).as_deref() != Some("")
-            || tracing.attr_store(name, b"") != Some(Ok(()))
-            || !matches!(
-                tracing.attr_store(name, b"p:myprobe do_sys_open\n"),
-                Some(Err(FsError::InvalidData))
-            )
-        {
-            return TestResult::Fail("dynamic event files must be empty and refuse definitions");
+    // Unknown event names refuse; a definition creates the event.
+    if !matches!(
+        tracing.attr_store("set_event", b"sched:sched_switch\n"),
+        Some(Err(FsError::InvalidData))
+    ) {
+        return TestResult::Fail("set_event must refuse unknown events");
+    }
+    if tracing.attr_store("kprobe_events", b"p:myprobe do_sys_open\n") != Some(Ok(())) {
+        return TestResult::Fail("kprobe definition must create an event");
+    }
+    let available = tracing.attr_show("available_events").unwrap_or_default();
+    if !available.contains("kprobes:myprobe") {
+        return TestResult::Fail("available_events must list the created event");
+    }
+    let projected = tracing
+        .get_child("events")
+        .and_then(|e| e.get_child("kprobes"))
+        .and_then(|s| s.get_child("myprobe"));
+    match projected {
+        Some(dir) => {
+            if dir.attr_show("id").is_none() || dir.attr_show("format").is_none() {
+                return TestResult::Fail("projected event needs id/format");
+            }
+            if dir.attr_store("enable", b"1\n") != Some(Ok(()))
+                || dir.attr_show("enable").as_deref() != Some("1\n")
+            {
+                return TestResult::Fail("enable write must stick");
+            }
         }
+        None => return TestResult::Fail("events/kprobes/myprobe not projected"),
     }
-    if tracing.attr_store("set_event", b"\n") != Some(Ok(()))
-        || !matches!(
-            tracing.attr_store("set_event", b"sched:sched_switch\n"),
-            Some(Err(FsError::InvalidData))
-        )
-    {
-        return TestResult::Fail("set_event must clear on empty and refuse names");
+    if tracing.attr_store("set_event", b"kprobes:myprobe\n") != Some(Ok(())) {
+        return TestResult::Fail("set_event must accept a live event");
     }
+    // Clear definitions again for later cases.
+    let _ = tracing.attr_store("kprobe_events", b"");
+    let _ = tracing.attr_store("set_event", b"\n");
     TestResult::Pass
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_tracing_projection);
