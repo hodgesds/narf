@@ -202,6 +202,32 @@ pub struct CSndOverwriteHead {
     pub frame: u64,
 }
 
+/// One PCM device's static half (per-PCM caps/numbering/name,
+/// #3963 slice 3): `capture` 0/1, the ALSA PCM device number
+/// (Linux HDA numbers analog 0, 2, ... and HDMI 3, 7, 8, ...),
+/// that device's own `snd_pcm_hardware`, and its `snd_pcm` name
+/// (NUL-padded; empty = the card's name stands in). Carried in
+/// the additive trailing registration section below.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CSndPcmDevice {
+    pub capture: u32,
+    pub device: u32,
+    pub caps: CSndCaps,
+    pub name: [u8; 32],
+}
+
+impl Default for CSndPcmDevice {
+    fn default() -> Self {
+        Self {
+            capture: 0,
+            device: 0,
+            caps: CSndCaps::default(),
+            name: [0; 32],
+        }
+    }
+}
+
 /// A control op's head.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -244,7 +270,8 @@ pod!(
     CSndReadReq = 8,
     CSndOverwriteHead = 16,
     CSndControlReq = 8,
-    CSndControlValue = 144
+    CSndControlValue = 144,
+    CSndPcmDevice = 84
 );
 
 /// A decoded registration (the card's static half).
@@ -264,6 +291,10 @@ pub struct SndCardInfo {
     pub capture_default: CSndParams,
     pub noninterleaved: bool,
     pub controls: Vec<CSndControl>,
+    /// Per-PCM-device static halves; empty for a card whose PCMs
+    /// all share the per-direction caps and `0..count` numbering
+    /// (every registration encoded before this section existed).
+    pub pcm_devices: Vec<CSndPcmDevice>,
 }
 
 /// The registration encoding of `info` (the module side).
@@ -294,6 +325,19 @@ pub fn encode_card(info: &SndCardInfo) -> Vec<u8> {
         w.bytes(s.as_bytes());
         w.bytes(&[0]);
     }
+    // Additive trailing section (#3963 slice 3): per-PCM-device
+    // records. Omitted entirely when empty, so an encoding
+    // without it is byte-identical to the original registration
+    // and an older kernel (which ignores trailing bytes) still
+    // registers the card with per-direction caps.
+    if !info.pcm_devices.is_empty() {
+        w.pod(&super::abi::CU32 {
+            v: info.pcm_devices.len() as u32,
+        });
+        for device in &info.pcm_devices {
+            w.pod(device);
+        }
+    }
     w.finish()
 }
 
@@ -317,6 +361,25 @@ pub fn decode_card(b: &[u8]) -> Option<SndCardInfo> {
         strings.push(String::from(core::str::from_utf8(&rest[..end]).ok()?));
         rest = &rest[end + 1..];
     }
+    // Optional trailing per-PCM section; absent in every
+    // encoding from before it existed. A present-but-defective
+    // section (overrun, implausible count, trailing garbage)
+    // refuses the whole registration rather than silently
+    // dropping per-device caps the module meant to publish.
+    let mut pcm_devices = Vec::new();
+    if !rest.is_empty() {
+        if rest.len() < 4 {
+            return None;
+        }
+        let n = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+        if n > 16 || rest.len() != 4 + n as usize * size_of::<CSndPcmDevice>() {
+            return None;
+        }
+        let mut r = Reader::new(&rest[4..]);
+        for _ in 0..n {
+            pcm_devices.push(r.pod::<CSndPcmDevice>()?);
+        }
+    }
     let mut strings = strings.into_iter();
     Some(SndCardInfo {
         driver: strings.next()?,
@@ -333,5 +396,6 @@ pub fn decode_card(b: &[u8]) -> Option<SndCardInfo> {
         capture_default: head.capture_default,
         noninterleaved: head.noninterleaved != 0,
         controls,
+        pcm_devices,
     })
 }
