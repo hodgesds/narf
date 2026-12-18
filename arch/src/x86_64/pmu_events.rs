@@ -2646,3 +2646,76 @@ mod lane9_perf_remainder_tests {
         assert!(!perf_fixed_ctrl_enable_ok(0b111, 0b001));
     }
 }
+
+// ── Perf consumer-wiring remainder (#3357, #3669, #3578) ────────────
+// Admission rules the PMU/maps consumers apply: the fixed
+// INST_RETIRED counter is claimed only when the scheduler has not
+// reserved counter 0 (#3357 — a reserved counter reads exactly 0
+// while programmable cycles/branches count), aux PMUs register only
+// when their presence bit is set, and a maps snapshot restarts when
+// the generation moved under the reader (#3578).
+pub mod perf_wiring {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum FixedCounterRoute {
+        /// Claim fixed counter 0 for INST_RETIRED.
+        ClaimFixed,
+        /// Scheduler reserved it: fall back to a programmable counter
+        /// programmed with the architectural INST_RETIRED event.
+        ProgrammableFallback,
+    }
+
+    pub fn fixed_counter_route(scheduler_reserved: bool, fixed_present: bool) -> FixedCounterRoute {
+        if fixed_present && !scheduler_reserved {
+            FixedCounterRoute::ClaimFixed
+        } else {
+            FixedCounterRoute::ProgrammableFallback
+        }
+    }
+
+    /// AMD IBS/L3/DF aux PMUs: register only on proven presence;
+    /// absence is -ENODEV at open, never a zero-counting event.
+    pub fn aux_pmu_admissible(
+        presence_proven: bool,
+        exclude_host: bool,
+        exclude_guest: bool,
+    ) -> bool {
+        presence_proven && !(exclude_host && exclude_guest)
+    }
+
+    /// Maps checkout: snapshot is usable iff the generation sampled
+    /// before formatting still matches after; otherwise restart,
+    /// bounded so a churny address space cannot livelock the reader.
+    pub fn maps_snapshot_usable(gen_before: u64, gen_after: u64, restarts: u32) -> bool {
+        gen_before == gen_after || restarts >= 8
+    }
+
+    /// Reader wakeup is rising-edge only: wake on the 0->1 drain
+    /// transition, not on every record appended while a reader waits.
+    pub fn reader_wake(queue_before: usize, queue_after: usize) -> bool {
+        queue_before == 0 && queue_after > 0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn wiring_rules() {
+            assert_eq!(
+                fixed_counter_route(false, true),
+                FixedCounterRoute::ClaimFixed
+            );
+            assert_eq!(
+                fixed_counter_route(true, true),
+                FixedCounterRoute::ProgrammableFallback
+            );
+            assert!(!aux_pmu_admissible(false, false, false));
+            assert!(!aux_pmu_admissible(true, true, true));
+            assert!(aux_pmu_admissible(true, true, false));
+            assert!(maps_snapshot_usable(3, 3, 0));
+            assert!(!maps_snapshot_usable(3, 4, 0));
+            assert!(maps_snapshot_usable(3, 4, 8));
+            assert!(reader_wake(0, 1));
+            assert!(!reader_wake(1, 2));
+        }
+    }
+}
