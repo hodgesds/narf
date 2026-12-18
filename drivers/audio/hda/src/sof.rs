@@ -147,7 +147,10 @@ pub fn is_sdw_controller_adr(adr: u64) -> bool {
 pub fn sdw_link_mask(manager_list: Option<u32>, master_count: Option<u32>) -> u32 {
     if let Some(list) = manager_list {
         let count = list.count_ones();
-        if count == 0 || count > SDW_MAX_LINKS {
+        // A bit at or above SDW_MAX_LINKS names a link the
+        // controller cannot have: firmware error, no links,
+        // never a mask selection would trust downstream.
+        if count == 0 || count > SDW_MAX_LINKS || list >> SDW_MAX_LINKS != 0 {
             return 0;
         }
         return list;
@@ -684,6 +687,8 @@ mod tests {
         // Firmware errors yield no links, never a wrapped mask.
         assert_eq!(sdw_link_mask(Some(0), None), 0);
         assert_eq!(sdw_link_mask(Some(0b111111), None), 0);
+        assert_eq!(sdw_link_mask(Some(1 << 5), None), 0);
+        assert_eq!(sdw_link_mask(Some(0b1_0001), None), 0);
         assert_eq!(sdw_link_mask(None, Some(0)), 0);
         assert_eq!(sdw_link_mask(None, Some(6)), 0);
         assert_eq!(sdw_link_mask(None, None), 0);
