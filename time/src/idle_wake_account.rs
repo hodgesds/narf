@@ -307,3 +307,76 @@ mod lane9_idle_remainder_tests {
         assert!(nohz_expected_to_help(500));
     }
 }
+
+// ── Closes-whole consumer wiring (#675) ─────────────────────────────
+// The idle path consumes the halt gate, housekeeping spread and
+// phantom verdict as one plan: halt only with a guaranteed wake,
+// spread housekeeping off the BSP, and judge a fresh idle-window
+// sample against the A/B thresholds. The fresh sample itself is
+// Daniel-side/CI, named not faked.
+
+/// Idle consumer plan for one CPU/duty/sample.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IdleConsumerPlan {
+    /// This CPU may HLT instead of busy-spinning.
+    pub may_halt: bool,
+    /// Where the housekeeping duty runs.
+    pub placement: HousekeepingPlacement,
+    /// CPU a rotating duty lands on.
+    pub housekeeping_cpu: u32,
+    /// Phantom verdict for the sampled window.
+    pub phantom: PhantomVerdict,
+    /// `nohz_idle` is expected to help this wake profile.
+    pub nohz_helps: bool,
+}
+
+/// Build the idle consumer plan.
+#[allow(clippy::too_many_arguments)]
+pub fn idle_consumer_plan(
+    tick_reliable: bool,
+    oneshot_deadline_programmed: bool,
+    wake_irq_armed: bool,
+    has_parked_slots: bool,
+    irq_affinity_bound: bool,
+    online_cpus: u32,
+    duty_is_periodic: bool,
+    duty_index: u32,
+    bsp_awake_permille: u32,
+    bsp_phantom_share_permille: u32,
+    tick_wake_share_permille: u32,
+) -> IdleConsumerPlan {
+    IdleConsumerPlan {
+        may_halt: idle_may_halt(
+            tick_reliable,
+            oneshot_deadline_programmed,
+            wake_irq_armed,
+            has_parked_slots,
+        ),
+        placement: housekeeping_placement(irq_affinity_bound, online_cpus, duty_is_periodic),
+        housekeeping_cpu: housekeeping_cpu(duty_index, online_cpus),
+        phantom: phantom_verdict(bsp_awake_permille, bsp_phantom_share_permille),
+        nohz_helps: nohz_expected_to_help(tick_wake_share_permille),
+    }
+}
+
+#[cfg(test)]
+mod closes_idle_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_plan_halts_spreads_and_judges() {
+        // Guaranteed wake + periodic duty: halt, rotate off BSP,
+        // phantom closed at AP-like ratios, nohz not the lever.
+        let plan = idle_consumer_plan(false, true, false, true, false, 4, true, 5, 200, 300, 50);
+        assert!(plan.may_halt);
+        assert_eq!(plan.placement, HousekeepingPlacement::Rotate);
+        assert_eq!(plan.housekeeping_cpu, 1);
+        assert_eq!(plan.phantom, PhantomVerdict::Closed);
+        assert!(!plan.nohz_helps);
+        // No guaranteed wake with parked slots: spin stays, and a
+        // BSP-concentrated sample keeps the verdict open.
+        let plan = idle_consumer_plan(false, false, false, true, false, 4, true, 0, 850, 570, 50);
+        assert!(!plan.may_halt);
+        assert_eq!(plan.phantom, PhantomVerdict::StillConcentrated);
+    }
+}
