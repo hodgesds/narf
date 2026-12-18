@@ -234,3 +234,145 @@ impl FileOps for PsiFile {
         }
     }
 }
+
+/// cgroup-v2 PSI pressure-trigger decision (#4117; Linux
+/// kernel/sched/psi.c + Documentation/accounting/psi.rst): writing
+/// `some 150000 1000000` to `memory.pressure` registers a trigger
+/// that poll()s readable when stall time in the window exceeds the
+/// threshold. Threshold/window domains and the trigger-fire rule
+/// are decided here; the poll plumbing consumes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsiKind {
+    Some,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsiTrigger {
+    pub kind: PsiKind,
+    /// Stall threshold in microseconds within the window.
+    pub threshold_us: u64,
+    /// Window in microseconds (Linux: 500ms..=10s).
+    pub window_us: u64,
+}
+
+pub const PSI_WINDOW_MIN_US: u64 = 500_000;
+pub const PSI_WINDOW_MAX_US: u64 = 10_000_000;
+
+/// Parse a pressure-trigger write: `<some|full> <threshold_us>
+/// <window_us>`. Linux refuses threshold >= window and windows
+/// outside 0.5s..=10s.
+pub fn psi_parse_trigger(text: &str) -> Option<PsiTrigger> {
+    let mut fields = text.split_whitespace();
+    let kind = match fields.next()? {
+        "some" => PsiKind::Some,
+        "full" => PsiKind::Full,
+        _ => return None,
+    };
+    let threshold_us: u64 = fields.next()?.parse().ok()?;
+    let window_us: u64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    if !(PSI_WINDOW_MIN_US..=PSI_WINDOW_MAX_US).contains(&window_us) {
+        return None;
+    }
+    if threshold_us == 0 || threshold_us >= window_us {
+        return None;
+    }
+    Some(PsiTrigger {
+        kind,
+        threshold_us,
+        window_us,
+    })
+}
+
+/// Trigger-fire rule: accumulated stall in the current window at or
+/// past the threshold fires once, then re-arms for the next window
+/// (Linux rate-limits to one notification per window).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PsiTriggerState {
+    pub stall_in_window_us: u64,
+    pub fired_this_window: bool,
+    pub total_fires: u64,
+}
+
+impl PsiTriggerState {
+    pub fn add_stall(&mut self, trigger: PsiTrigger, stall_us: u64) -> bool {
+        self.stall_in_window_us = self.stall_in_window_us.saturating_add(stall_us);
+        if !self.fired_this_window && self.stall_in_window_us >= trigger.threshold_us {
+            self.fired_this_window = true;
+            self.total_fires += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn roll_window(&mut self) {
+        self.stall_in_window_us = 0;
+        self.fired_this_window = false;
+    }
+}
+
+/// PSI average computation shape: avg10/60/300 are exponential
+/// averages of stall percentage; the fixed-point update Linux uses
+/// (exp_10s etc.) is approximated here as a rational decay so the
+/// reported value is monotonic in stall and bounded by 100.00.
+pub fn psi_avg_update(
+    current_centipercent: u64,
+    stall_centipercent: u64,
+    decay_num: u64,
+    decay_den: u64,
+) -> u64 {
+    let kept = current_centipercent.saturating_mul(decay_num) / decay_den.max(1);
+    let added =
+        stall_centipercent.saturating_mul(decay_den - decay_num.min(decay_den)) / decay_den.max(1);
+    (kept + added).min(10_000)
+}
+
+/// `cpu.pressure` has no `full` line on UP / non-SMP accounting in
+/// older kernels; modern Linux reports full for cpu too. The
+/// decision: full is reportable for memory/io always, cpu when
+/// full accounting is enabled.
+pub const fn psi_full_reportable(resource_is_cpu: bool, cpu_full_enabled: bool) -> bool {
+    !resource_is_cpu || cpu_full_enabled
+}
+
+#[cfg(test)]
+mod wave3_cgroup_psi_trigger_tests {
+    use super::*;
+
+    #[test]
+    fn trigger_parse_domain() {
+        let trigger = psi_parse_trigger("some 150000 1000000").unwrap();
+        assert_eq!(trigger.kind, PsiKind::Some);
+        assert_eq!(trigger.threshold_us, 150_000);
+        assert!(psi_parse_trigger("full 100000 500000").is_some());
+        assert_eq!(psi_parse_trigger("some 1000000 1000000"), None);
+        assert_eq!(psi_parse_trigger("some 100 1000"), None);
+        assert_eq!(psi_parse_trigger("bogus 100000 1000000"), None);
+        assert_eq!(psi_parse_trigger("some 0 1000000"), None);
+    }
+
+    #[test]
+    fn trigger_fires_once_per_window() {
+        let trigger = psi_parse_trigger("some 150000 1000000").unwrap();
+        let mut state = PsiTriggerState::default();
+        assert!(!state.add_stall(trigger, 100_000));
+        assert!(state.add_stall(trigger, 60_000));
+        assert!(!state.add_stall(trigger, 500_000));
+        state.roll_window();
+        assert!(state.add_stall(trigger, 200_000));
+        assert_eq!(state.total_fires, 2);
+    }
+
+    #[test]
+    fn avg_bounded_and_full_rule() {
+        assert!(psi_avg_update(0, 10_000, 9, 10) <= 10_000);
+        assert_eq!(psi_avg_update(10_000, 10_000, 9, 10), 10_000);
+        assert!(psi_full_reportable(false, false));
+        assert!(!psi_full_reportable(true, false));
+        assert!(psi_full_reportable(true, true));
+    }
+}
