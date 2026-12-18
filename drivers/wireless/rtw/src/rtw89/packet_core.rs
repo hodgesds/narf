@@ -1006,7 +1006,6 @@ impl Core {
                 if !meta.crc_error
                     && !meta.icv_error
                     && !meta.hardware_decrypted
-                    && !meta.aggregate
                     && meta.bandwidth <= self.rx_width
                     && (16..=format::MAX_MPDU).contains(&bytes.len())
                     && meta.size == bytes.len() + 4
@@ -1023,15 +1022,23 @@ impl Core {
                 // bandwidth, length or descriptor mismatch; the
                 // previous Err here closed DMA and failed the
                 // whole core (audit #2947 rtw89 D8).
+                // An A-MSDU MPDU (QoS A-MSDU-present, descriptor
+                // aggregate) is admitted up to the advertised HT
+                // A-MSDU limit plus QoS/CCMP overhead and
+                // de-aggregated by the station (audit #2947 D4);
+                // every other MPDU keeps the ordinary bound.
+                let amsdu = bytes.first() == Some(&0x88)
+                    && bytes.get(24).is_some_and(|qos| qos & 0x80 != 0);
                 if meta.crc_error
                     || meta.icv_error
                     || meta.hardware_decrypted
-                    || meta.aggregate
                     || meta.bandwidth > self.rx_width
                     || !self.admits_rate(meta.rate)
                     || bytes.len() < 24
                     || bytes.len()
-                        > if super::fragment_rx::fragmented(&bytes) {
+                        > if amsdu {
+                            26 + 16 + narf_wireless::amsdu::MAX_BYTES
+                        } else if super::fragment_rx::fragmented(&bytes) {
                             format::FRAGMENT_MAX_MPDU
                         } else {
                             format::MAX_MPDU

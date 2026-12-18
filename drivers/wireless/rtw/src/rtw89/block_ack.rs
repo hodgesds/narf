@@ -18,7 +18,10 @@ use alloc::vec::Vec;
 
 /// `rtw8852b_chip_info.max_rx_agg_num` (`max_rx_aggregation_subframes`).
 pub(super) const MAX_BUF: u16 = 64;
-/// mac80211 `HT_RX_REORDER_BUF_TIMEOUT` (HZ / 10).
+/// mac80211 `HT_RX_REORDER_BUF_TIMEOUT` (HZ / 10): the reorder release
+/// timer. The ADDBA session timer is separate and TU-based
+/// (`Session::timeout_tu`, enforced by the station tick), matching
+/// mac80211's two timers (audit #2947 P3).
 pub(super) const REORDER_TIMEOUT_NS: u64 = 100_000_000;
 pub(super) const STATUS_SUCCESS: u16 = 0;
 pub(super) const STATUS_REQUEST_DECLINED: u16 = 37;
@@ -143,8 +146,9 @@ fn header(own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
     bytes
 }
 
-/// `ieee80211_send_addba_resp`: policy immediate, no A-MSDU (this profile
-/// does not set `SUPPORTS_AMSDU_IN_AMPDU`), the request's timeout.
+/// `ieee80211_send_addba_resp`: policy immediate, A-MSDU supported
+/// (Linux rtw89 sets `SUPPORTS_AMSDU_IN_AMPDU`, core.c; the station
+/// de-aggregates RX A-MSDU, audit #2947 D4/D6), the request's timeout.
 pub(super) fn addba_response(
     own: [u8; 6],
     peer: [u8; 6],
@@ -153,7 +157,7 @@ pub(super) fn addba_response(
     buf: u16,
 ) -> Vec<u8> {
     let mut bytes = header(own, peer);
-    let capab = 1u16 << 1 | u16::from(request.tid & 0xf) << 2 | buf << 6;
+    let capab = 1u16 | 1 << 1 | u16::from(request.tid & 0xf) << 2 | buf << 6;
     bytes.extend_from_slice(&[3, 1, request.token]);
     bytes.extend_from_slice(&status.to_le_bytes());
     bytes.extend_from_slice(&capab.to_le_bytes());

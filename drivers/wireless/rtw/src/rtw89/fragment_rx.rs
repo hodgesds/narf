@@ -7,6 +7,12 @@
 //! cache instead, so plaintext cannot gain a cryptographic/controlled port proof.
 use alloc::{boxed::Box, vec::Vec};
 use zeroize::Zeroizing;
+/// Reassembled-size bound. mac80211 admits up to U16_MAX, but a
+/// conformant fragmented MSDU is at most the 2304-byte MSDU plus
+/// headers (A-MSDU is DONTFRAG), so 4096 loses no legal frame while
+/// bounding the four slots (audit #2947 P2). Protected fragments go
+/// through Security, which enforces sequential PN per fragment.
+const MAX_REASSEMBLED: usize = 4096;
 const SLOTS: usize = 4;
 struct Entry {
     header: Vec<u8>,
@@ -78,7 +84,7 @@ impl Plain {
             }
             _ => return None,
         };
-        if bytes.len() <= length || bytes.len() > 4096 {
+        if bytes.len() <= length || bytes.len() > MAX_REASSEMBLED {
             return None;
         }
         let number = bytes[22] & 15;
@@ -109,7 +115,7 @@ impl Plain {
             })
         })?;
         let entry = self.slots[at].as_mut()?;
-        if entry.header.len() + entry.body.len() + bytes.len() - length > 4096 {
+        if entry.header.len() + entry.body.len() + bytes.len() - length > MAX_REASSEMBLED {
             self.slots[at] = None;
             return None;
         }
