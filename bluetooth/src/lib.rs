@@ -60,6 +60,7 @@ pub mod coex;
 pub mod coex_pta;
 pub mod coex_publish;
 pub mod controller;
+pub mod datapath_admission;
 pub mod ertm;
 pub mod event;
 pub mod gap;
