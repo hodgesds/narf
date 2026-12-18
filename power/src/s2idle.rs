@@ -541,8 +541,24 @@ fn s2idle_after_claim(
         suspend::set_phase(SuspendPhase::Idle);
         return (Ok(()), ParkExit::NotParked);
     }
+    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Err(SuspendError::Aborted), ParkExit::NotParked);
+    }
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Processors) {
+        crate::nonboot_cpu::enable_nonboot_cpus();
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
     // Syscore phase (#4086), same position as the S3 core.
     if crate::syscore::syscore_suspend().is_err() {
+        crate::nonboot_cpu::enable_nonboot_cpus();
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();
@@ -551,6 +567,7 @@ fn s2idle_after_claim(
     }
     if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Core) {
         crate::syscore::syscore_resume();
+        crate::nonboot_cpu::enable_nonboot_cpus();
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();
@@ -573,6 +590,7 @@ fn s2idle_after_claim(
         // cycle — byte-for-byte the S3 core's unarmed shape.
         suspend::set_phase(SuspendPhase::RestoringCpuState);
         crate::syscore::syscore_resume();
+        crate::nonboot_cpu::enable_nonboot_cpus();
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();
@@ -626,6 +644,7 @@ fn s2idle_after_claim(
 
     suspend::set_phase(SuspendPhase::RestoringCpuState);
     crate::syscore::syscore_resume();
+    crate::nonboot_cpu::enable_nonboot_cpus();
     suspend::set_phase(SuspendPhase::ResumingDrivers);
     let _ = crate::device_pm::resume_all_devices();
     suspend::invoke_fb_resume();
