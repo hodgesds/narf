@@ -5165,7 +5165,12 @@ impl SocketFile {
                 // socket for RDHUP (a WebSocket peer's close) never woke
                 // from the cell and only a rescan could find it.
                 let (rx_mask, tx_mask) = (
-                    POLL_HUP | (interest & (POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP)),
+                    POLL_HUP
+                        | (interest
+                            & (POLL_IN
+                                | POLL_RDNORM
+                                | narf_filesystem::POLL_PRI
+                                | crate::epoll::EPOLLRDHUP)),
                     POLL_ERR | (interest & (POLL_OUT | POLL_WRNORM)),
                 );
                 let mut ready = 0;
@@ -5567,6 +5572,9 @@ impl SocketFile {
                 // instead of a half-close it could still answer on.
                 if rx_closed {
                     bits |= crate::epoll::EPOLLRDHUP;
+                }
+                if rx.has_urgent() {
+                    bits |= narf_filesystem::POLL_PRI;
                 }
                 if rx_closed && tx.is_closed() {
                     bits |= narf_filesystem::POLL_HUP;
@@ -11451,7 +11459,10 @@ impl SocketFile {
                     return self.inet_recv_error(buf);
                 }
                 if flags & MSG_OOB != 0 {
-                    return SocketOpResult::Err(self.inet_stream_oob_recv_error());
+                    // `tcp_recv_urg`: a queued urgent byte is the
+                    // answer; none queued is EINVAL (listener
+                    // ENOTCONN), as before (#4124).
+                    return self.recv_urgent(buf, flags);
                 }
                 match self.do_recv(buf, flags) {
                     Ok((n, peer)) => SocketOpResult::Received { n, peer },
@@ -11618,6 +11629,27 @@ impl SocketFile {
 
     /// `tcp_recvmsg_locked` with MSG_OOB: a listener is ENOTCONN; otherwise
     /// `tcp_recv_urg` finds no urgent byte (NARF carries none) → EINVAL.
+    /// `recv(MSG_OOB)` on an INET stream: consume the ring's urgent
+    /// byte (peek with MSG_PEEK), or the no-urgent-byte error.
+    fn recv_urgent(&self, buf: &mut [u8], flags: u32) -> SocketOpResult {
+        let rx = match &*self.state.lock() {
+            SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
+                rx.clone()
+            }
+            _ => return SocketOpResult::Err(self.inet_stream_oob_recv_error()),
+        };
+        if buf.is_empty() {
+            return SocketOpResult::Received { n: 0, peer: None };
+        }
+        match rx.take_urgent(flags & MSG_PEEK != 0) {
+            Some(byte) => {
+                buf[0] = byte;
+                SocketOpResult::Received { n: 1, peer: None }
+            }
+            None => SocketOpResult::Err(self.inet_stream_oob_recv_error()),
+        }
+    }
+
     fn inet_stream_oob_recv_error(&self) -> SockError {
         if matches!(
             &*self.state.lock(),
@@ -12822,7 +12854,10 @@ impl SocketFile {
                     return self.inet_recv_error(buf);
                 }
                 if flags & MSG_OOB != 0 {
-                    return SocketOpResult::Err(self.inet_stream_oob_recv_error());
+                    // `tcp_recv_urg`: a queued urgent byte is the
+                    // answer; none queued is EINVAL (listener
+                    // ENOTCONN), as before (#4124).
+                    return self.recv_urgent(buf, flags);
                 }
                 match self.do_recv(buf, flags) {
                     Ok((n, peer)) => SocketOpResult::Received { n, peer },
@@ -13061,6 +13096,23 @@ impl SocketFile {
         // As in `unix_sendmsg`: the ring is written, and its reader woken,
         // without this socket's state lock.
         drop(state);
+        // TCP urgent data on a loopback ring (#4124): every byte but
+        // the last is normal stream data; the last is the urgent byte,
+        // held for the peer's `recv(MSG_OOB)` and reported as
+        // POLL_PRI. (The wired TCB path above does not model the URG
+        // pointer yet — disclosed remainder on #4124.)
+        if flags & MSG_OOB != 0 && self.domain != AF_UNIX && !buf.is_empty() {
+            let normal = tx.write(&buf[..buf.len() - 1])?;
+            if normal < buf.len() - 1 {
+                if normal > 0 {
+                    tx.wake_reader();
+                }
+                return Ok(normal);
+            }
+            tx.set_urgent(buf[buf.len() - 1]);
+            tx.wake_reader();
+            return Ok(buf.len());
+        }
         let n = if self.kind == SOCK_SEQPACKET || self.kind == SOCK_DGRAM {
             tx.write_packet(buf, automatic_cred)
         } else if self.domain == AF_UNIX {
@@ -13648,6 +13700,7 @@ struct RingSample {
     space: bool,
     shutdown: u8,
     reset: bool,
+    urgent: bool,
 }
 
 struct RingInner {
@@ -13689,6 +13742,12 @@ struct RingInner {
     /// The sending endpoint's `sk_sndbuf` (SO_SNDBUF), refreshed on every
     /// send and on setsockopt.
     sndbuf: usize,
+    /// TCP urgent byte (`tp->urg_data`): the last byte of a
+    /// `send(MSG_OOB)` on a loopback INET stream, held out of the
+    /// normal stream until `recv(MSG_OOB)` consumes it. Its presence
+    /// is the POLL_PRI level (#4124). A newer urgent byte supersedes
+    /// an unconsumed one, as a new urgent pointer does.
+    urgent_byte: Option<u8>,
 }
 
 /// One AF_UNIX stream send unit (Linux: one skb from `unix_stream_sendmsg`).
@@ -13787,6 +13846,7 @@ impl RingBuf {
                 stream_units: VecDeque::new(),
                 stream_wmem: 0,
                 sndbuf: UNIX_DEFAULT_SNDBUF,
+                urgent_byte: None,
             }),
             shutdown: AtomicU8::new(0),
             reset: AtomicBool::new(false),
@@ -13877,6 +13937,7 @@ impl RingBuf {
             space,
             shutdown,
             reset,
+            urgent: urgent_pending,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
         let readable = data || closed;
@@ -13909,13 +13970,18 @@ impl RingBuf {
         if reset {
             add |= POLL_ERR;
         }
+        if urgent_pending {
+            // `tcp_poll`: EPOLLPRI while urgent data waits (#4124).
+            add |= narf_filesystem::POLL_PRI;
+        }
         let clear = (POLL_IN
             | POLL_RDNORM
             | POLL_OUT
             | POLL_WRNORM
             | POLL_HUP
             | crate::epoll::EPOLLRDHUP
-            | POLL_ERR)
+            | POLL_ERR
+            | narf_filesystem::POLL_PRI)
             & !add;
         if closed {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
@@ -13959,7 +14025,41 @@ impl RingBuf {
             space: g.has_space(),
             shutdown: self.shutdown.load(Ordering::Acquire),
             reset: self.reset.load(Ordering::Acquire),
+            urgent: g.urgent_byte.is_some(),
         }
+    }
+
+    /// Queue the TCP urgent byte and publish POLL_PRI (#4124).
+    fn set_urgent(&self, byte: u8) {
+        let sample = {
+            let mut g = self.inner.lock();
+            g.urgent_byte = Some(byte);
+            self.sample(&mut g)
+        };
+        self.publish_sampled(narf_filesystem::POLL_PRI, sample, true);
+    }
+
+    /// Whether an urgent byte waits for `recv(MSG_OOB)`.
+    fn has_urgent(&self) -> bool {
+        self.inner.lock().urgent_byte.is_some()
+    }
+
+    /// Consume (or peek) the urgent byte, clearing POLL_PRI.
+    fn take_urgent(&self, peek: bool) -> Option<u8> {
+        let (byte, sample) = {
+            let mut g = self.inner.lock();
+            let byte = if peek {
+                g.urgent_byte
+            } else {
+                g.urgent_byte.take()
+            };
+            let sample = self.sample(&mut g);
+            (byte, sample)
+        };
+        if byte.is_some() && !peek {
+            self.publish_sampled(0, sample, false);
+        }
+        byte
     }
 
     /// Recompute the durable readiness cell from the current ring state and
@@ -16033,6 +16133,99 @@ kernel_test_in!(
     "userspace/socket",
     smoke_stream_wrnorm_only_interest_is_ready
 );
+
+/// #4124 slice 2: `send(MSG_OOB)` on a loopback TCP pair publishes
+/// EPOLLPRI/POLL_PRI, `recv(MSG_OOB)` consumes the urgent byte and
+/// clears it, and the preceding bytes stay normal stream data.
+fn smoke_msg_oob_publishes_poll_pri() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_IN, POLL_PRI};
+
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let addr = make_sockaddr_in(0x7f00_0001, 41_124);
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oob listener setup failed");
+    }
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    if !matches!(
+        client.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oob connect failed");
+    }
+    let SocketOpResult::Accepted { socket: server, .. } = listener.dispatch_op(SocketOp::Accept)
+    else {
+        return TestResult::Fail("oob accept failed");
+    };
+    if server.poll_readiness() & POLL_PRI != 0 {
+        return TestResult::Fail("POLL_PRI before any urgent data");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if server.arm_readiness_persistent(12, POLL_PRI, &counting_waker(&wakes)) != Some(0) {
+        return TestResult::Fail("PRI-only arm was not pending before MSG_OOB");
+    }
+    if !matches!(
+        client.dispatch_op(SocketOp::Send {
+            buf: b"ab",
+            flags: MSG_OOB,
+            addr: None,
+        }),
+        SocketOpResult::Ok(2)
+    ) {
+        return TestResult::Fail("send(MSG_OOB) failed");
+    }
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("MSG_OOB arrival did not wake the PRI waiter");
+    }
+    if server.poll_readiness() & (POLL_PRI | POLL_IN) != POLL_PRI | POLL_IN {
+        return TestResult::Fail("urgent arrival must poll PRI beside IN");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Received { n: 1, .. }
+    ) || buf[0] != b'b'
+    {
+        return TestResult::Fail("recv(MSG_OOB) did not return the urgent byte");
+    }
+    if server.poll_readiness() & POLL_PRI != 0 {
+        return TestResult::Fail("POLL_PRI not cleared after consuming urgent byte");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::InvalidArg)
+    ) {
+        return TestResult::Fail("second recv(MSG_OOB) must be EINVAL");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 1, .. }
+    ) || buf[0] != b'a'
+    {
+        return TestResult::Fail("normal byte before the urgent mark was lost");
+    }
+    server.disarm_readiness(12);
+    server.unregister();
+    client.unregister();
+    listener.unregister();
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_msg_oob_publishes_poll_pri);
 
 /// #4093: `SO_RCVLOWAT` gates stream readiness (`tcp_poll`): below the
 /// mark there is no POLL_IN and a blocking receive keeps waiting; at the
