@@ -236,6 +236,21 @@ static WAKE_ARMED: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u8)>> =
 static WAKEUP_EVENTS: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u64)>> =
     IrqSafeSpinLock::new(Vec::new());
 
+/// Resume generation, bumped once per device resume (issue
+/// #2805). The PM hooks rebuild a throwaway driver from the
+/// probe snapshot and cannot touch the pump-owned slot tables,
+/// so contact release on resume (Linux `mt_reset_resume` ->
+/// `mt_release_contacts`) is handed to the pump through this
+/// counter: each bind pump records the generation it last saw
+/// and releases its held contacts when it changes.
+static RESUME_GENERATION: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Current resume generation (see [`RESUME_GENERATION`]).
+pub fn resume_generation() -> u64 {
+    RESUME_GENERATION.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether the "i2c-hid" async hook is registered. `register_pm`
 /// is called once from the `i2c-hid-probe` initcalls; the flag
 /// keeps a second call (e.g. a re-run of the initcalls) from
@@ -610,6 +625,10 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
     // latch a stale wakeup. Linux disarms wake IRQs in
     // `dpm_resume_noirq`, before the device resume callbacks run.
     disarm_wake(device);
+    // Contacts held at suspend were dropped by the firmware
+    // across the sleep/reset; tell the pump to release its
+    // slot tables (issue #2805, Linux `mt_reset_resume`).
+    RESUME_GENERATION.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     if crate::hid_goodix::needs_delayed_wakeup_after_resume(
         device.descriptor.w_vendor_id,
         device.descriptor.w_product_id,

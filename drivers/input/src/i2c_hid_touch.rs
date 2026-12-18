@@ -591,6 +591,16 @@ impl TouchPumpState {
         if now_ns.saturating_sub(self.last_frame_ns) < STICKY_FINGERS_TIMEOUT_MS * 1_000_000 {
             return 0;
         }
+        self.release_all(node)
+    }
+
+    /// Release every held slot unconditionally (Linux
+    /// `mt_release_contacts` in `mt_reset_resume`, issue #2805):
+    /// contacts the firmware dropped across suspend/reset must
+    /// not stay allocated. The release rides the evdev frame on
+    /// `node` (`None` releases slot ownership without evdev
+    /// emission). Returns the number of contacts released.
+    pub fn release_all(&mut self, node: Option<&DeviceNode>) -> usize {
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, s) in self.slots.iter().enumerate() {
             if s.contact_id.is_some() {
@@ -1012,6 +1022,15 @@ impl PtpPumpState {
         if now_ns.saturating_sub(self.last_frame_ns) < STICKY_FINGERS_TIMEOUT_MS * 1_000_000 {
             return 0;
         }
+        self.release_all(node)
+    }
+
+    /// Release every held slot unconditionally (Linux
+    /// `mt_release_contacts` in `mt_reset_resume`, issue #2805):
+    /// contacts the firmware dropped across suspend/reset must
+    /// not stay allocated. Returns the number of contacts
+    /// released.
+    pub fn release_all(&mut self, node: &DeviceNode) -> usize {
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, cid) in self.slots.iter().enumerate() {
             if cid.is_some() {
