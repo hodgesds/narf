@@ -1212,3 +1212,33 @@ pub(crate) mod tests {
         smoke_gen12_nonrender_lrc_workarounds_and_video_ring_literals
     );
 }
+
+/// OAC LRC image-slot plan (#3511): RCS carries OACTXCONTROL in
+/// its first LRI group; CCS first group already has 15 registers
+/// and the second group is pinned at dword 0x21, so there is no
+/// slot without a layout change (first-group growth shifts the
+/// second group, PDP/timestamp slots, first/saved LRI headers and
+/// GuC restore zeroing). That layout must be verified against
+/// Linux `xe_lrc` reg_offsets for compute — offsets are not
+/// invented here. Until then OAC programming is live-only and
+/// this verdict names why, per engine class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OacSlotPlan {
+    /// Slot exists in the image; program it via the OA hook.
+    ImageSlot,
+    /// No slot; live-only programming, context switch may
+    /// restore over it. Expansion needs verified layout change.
+    LiveOnlyNoSlot,
+}
+
+pub(crate) fn oac_slot_plan(engine: Engine, platform: GtPlatform) -> OacSlotPlan {
+    if engine == Engine::Rcs0 && platform.is_gen12() {
+        OacSlotPlan::ImageSlot
+    } else if engine == Engine::Rcs0 {
+        // Non-Gen12 render grew the first group for OACTXCONTROL
+        // in #1821 (16 registers, second group at 0x23).
+        OacSlotPlan::ImageSlot
+    } else {
+        OacSlotPlan::LiveOnlyNoSlot
+    }
+}
