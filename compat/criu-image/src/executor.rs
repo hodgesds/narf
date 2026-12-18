@@ -7,8 +7,15 @@
 //! *what* would be mapped and populated. This module is the
 //! sequencing contract between that plan and the OS seams
 //! that do the work (fork a stopped child, install stdio,
-//! map VMAs, populate pages, install signals, restorer blob
-//! + sigreturn). Those seams are the next sub-slice; they
+//! open mapped files, map VMAs, populate pages, create
+//! sockets, install signals, restorer blob
+//! + sigreturn). The mapped-file (#4261) and socket (#4262)
+//! plans are wired into the plan by
+//! [`crate::restore::extend_with_mapped_files_and_sockets`]
+//! and re-validated here, so a hand-built plan cannot open
+//! files after mapping, create a socket on a stdio fd, or
+//! split a shared group across two objects. The production
+//! seams are the next sub-slice; they
 //! plug in behind [`RestoreBackend`] without changing the
 //! contract enforced here:
 //!
@@ -35,7 +42,8 @@
 
 use core::fmt;
 
-use crate::restore::{RestorePlan, RestoreStep};
+use crate::restore::{check_mapped_plan, RestorePlan, RestoreStep};
+use crate::sockets::PlannedSocket;
 use crate::FdType;
 
 /// The OS seams a slice-1 restore needs, in plan order. The
@@ -52,8 +60,20 @@ pub trait RestoreBackend {
 
     fn fork_stopped_child(&mut self, plan: &RestorePlan) -> Result<(), Self::Error>;
     fn install_stdio(&mut self, fd: u32, fd_type: FdType) -> Result<(), Self::Error>;
+    /// Open each distinct file id in `plan.mapped_files` once
+    /// and create each anon-shared object once, holding them
+    /// for `map_vmas`. Temporary fds must not clobber any
+    /// restored fd (stdio or a planned socket fd); they are
+    /// closed after mapping. A file that has been replaced or
+    /// truncated since the dump must fail here, never map the
+    /// wrong inode silently.
+    fn open_mapped_files(&mut self, plan: &RestorePlan) -> Result<(), Self::Error>;
     fn map_vmas(&mut self, plan: &RestorePlan) -> Result<(), Self::Error>;
     fn populate_pages(&mut self, plan: &RestorePlan) -> Result<(), Self::Error>;
+    /// Recreate one planned socket at its exact fd: bind (and
+    /// listen, for listeners) per its kind, then apply the
+    /// recorded shutdown. Connected sockets never reach here.
+    fn create_socket(&mut self, socket: &PlannedSocket) -> Result<(), Self::Error>;
     fn install_signals(&mut self, plan: &RestorePlan) -> Result<(), Self::Error>;
     fn resume_at_saved_rip(&mut self, plan: &RestorePlan) -> Result<(), Self::Error>;
     fn kill_child(&mut self);
@@ -78,6 +98,13 @@ pub enum MalformedPlan {
     /// `InstallStdio` steps do not match the plan's stdio
     /// list exactly (fd, type, and order).
     StdioMismatch,
+    /// `CreateSocket` steps do not match the plan's socket
+    /// list exactly (fd and order).
+    SocketMismatch,
+    /// A socket fd collides with a stdio fd or another socket.
+    FdCollision { fd: u32 },
+    /// The mapped-file plan is internally inconsistent.
+    MappedPlan(&'static str),
 }
 
 impl fmt::Display for MalformedPlan {
@@ -91,6 +118,15 @@ impl fmt::Display for MalformedPlan {
             Self::MiddleSteps(what) => write!(f, "restore plan middle steps: {what}"),
             Self::StdioMismatch => {
                 write!(f, "stdio steps disagree with the plan fd list")
+            }
+            Self::SocketMismatch => {
+                write!(f, "socket steps disagree with the plan socket list")
+            }
+            Self::FdCollision { fd } => {
+                write!(f, "socket fd {fd} collides with another restored fd")
+            }
+            Self::MappedPlan(what) => {
+                write!(f, "mapped-file plan is inconsistent: {what}")
             }
         }
     }
@@ -133,27 +169,51 @@ fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
     {
         return Err(MalformedPlan::ResumeNotLastOnly);
     }
+    check_mapped_plan(&plan.mapped_files).map_err(MalformedPlan::MappedPlan)?;
+    for (i, socket) in plan.sockets.sockets.iter().enumerate() {
+        if plan.stdio.iter().any(|e| e.fd == socket.fd)
+            || plan.sockets.sockets[..i].iter().any(|s| s.fd == socket.fd)
+        {
+            return Err(MalformedPlan::FdCollision { fd: socket.fd });
+        }
+    }
     // Middle: InstallStdio* (exactly the plan's stdio list),
-    // then MapVmas, PopulatePages, InstallSignals, each
-    // once, in that order.
+    // then OpenMappedFiles, MapVmas, PopulatePages, each once,
+    // then CreateSocket* (exactly the plan's socket list),
+    // then InstallSignals. Mapped files open before mapping;
+    // sockets are created after population, as late as
+    // possible before signals/resume.
     let middle = &steps[1..steps.len() - 1];
-    let mut stdio_steps = middle.iter();
+    let mut rest = middle.iter();
     for entry in &plan.stdio {
-        match stdio_steps.next() {
+        match rest.next() {
             Some(RestoreStep::InstallStdio { fd, fd_type })
                 if *fd == entry.fd && *fd_type == entry.fd_type => {}
             _ => return Err(MalformedPlan::StdioMismatch),
         }
     }
-    let rest: &[RestoreStep] = stdio_steps.as_slice();
-    let want = [
+    for want in [
+        RestoreStep::OpenMappedFiles,
         RestoreStep::MapVmas,
         RestoreStep::PopulatePages,
-        RestoreStep::InstallSignals,
-    ];
-    if rest != want {
+    ] {
+        if rest.next() != Some(&want) {
+            return Err(MalformedPlan::MiddleSteps(
+                "want InstallStdio*, OpenMappedFiles, MapVmas, PopulatePages, \
+                 CreateSocket*, InstallSignals",
+            ));
+        }
+    }
+    for socket in &plan.sockets.sockets {
+        match rest.next() {
+            Some(RestoreStep::CreateSocket { fd }) if *fd == socket.fd => {}
+            _ => return Err(MalformedPlan::SocketMismatch),
+        }
+    }
+    if rest.next() != Some(&RestoreStep::InstallSignals) || rest.next().is_some() {
         return Err(MalformedPlan::MiddleSteps(
-            "want InstallStdio*, MapVmas, PopulatePages, InstallSignals",
+            "want InstallStdio*, OpenMappedFiles, MapVmas, PopulatePages, \
+             CreateSocket*, InstallSignals",
         ));
     }
     Ok(())
@@ -171,8 +231,17 @@ pub fn execute<B: RestoreBackend>(
         let result = match step {
             RestoreStep::ForkStoppedChild => backend.fork_stopped_child(plan),
             RestoreStep::InstallStdio { fd, fd_type } => backend.install_stdio(*fd, *fd_type),
+            RestoreStep::OpenMappedFiles => backend.open_mapped_files(plan),
             RestoreStep::MapVmas => backend.map_vmas(plan),
             RestoreStep::PopulatePages => backend.populate_pages(plan),
+            RestoreStep::CreateSocket { fd } => {
+                // `validate` proved a planned socket exists for
+                // every CreateSocket step, in order.
+                match plan.sockets.sockets.iter().find(|s| s.fd == *fd) {
+                    Some(socket) => backend.create_socket(socket),
+                    None => unreachable!("validated socket step has no planned socket"),
+                }
+            }
             RestoreStep::InstallSignals => backend.install_signals(plan),
             RestoreStep::ResumeAtSavedRip => backend.resume_at_saved_rip(plan),
         };
@@ -223,6 +292,13 @@ mod tests {
                     fd: 1,
                 },
             ],
+            mapped_files: crate::mapped_files::MappedFilePlan {
+                vmas: Vec::new(),
+                shared_groups: Vec::new(),
+            },
+            sockets: crate::sockets::SocketPlan {
+                sockets: Vec::new(),
+            },
             steps: vec![
                 RestoreStep::ForkStoppedChild,
                 RestoreStep::InstallStdio {
@@ -233,6 +309,7 @@ mod tests {
                     fd: 1,
                     fd_type: FdType::Reg,
                 },
+                RestoreStep::OpenMappedFiles,
                 RestoreStep::MapVmas,
                 RestoreStep::PopulatePages,
                 RestoreStep::InstallSignals,
@@ -268,8 +345,14 @@ mod tests {
         fn install_stdio(&mut self, _: u32, _: FdType) -> Result<(), Self::Error> {
             self.record("stdio")
         }
+        fn open_mapped_files(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+            self.record("open")
+        }
         fn map_vmas(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
             self.record("map")
+        }
+        fn create_socket(&mut self, _: &PlannedSocket) -> Result<(), Self::Error> {
+            self.record("socket")
         }
         fn populate_pages(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
             self.record("populate")
@@ -291,7 +374,7 @@ mod tests {
         execute(&plan(), &mut fake).unwrap();
         assert_eq!(
             fake.calls,
-            ["fork", "stdio", "stdio", "map", "populate", "signals", "resume"]
+            ["fork", "stdio", "stdio", "open", "map", "populate", "signals", "resume"]
         );
         assert_eq!(fake.kills, 0);
     }
@@ -337,13 +420,13 @@ mod tests {
         p.steps.pop(); // no resume
         cases.push(p);
         let mut p = plan();
-        p.steps.swap(3, 6); // resume in the middle
+        p.steps.swap(3, 7); // resume in the middle
         cases.push(p);
         let mut p = plan();
-        p.steps.insert(4, RestoreStep::MapVmas); // duplicated step
+        p.steps.insert(5, RestoreStep::MapVmas); // duplicated step
         cases.push(p);
         let mut p = plan();
-        p.steps.remove(4); // PopulatePages missing
+        p.steps.remove(5); // PopulatePages missing
         cases.push(p);
         let mut p = plan();
         p.stdio.pop(); // stdio steps disagree with fd list

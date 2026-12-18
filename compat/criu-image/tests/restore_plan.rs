@@ -74,6 +74,7 @@ fn single_static_stdio_plan_is_ordered() {
                 fd: 2,
                 fd_type: FdType::Tty
             },
+            RestoreStep::OpenMappedFiles,
             RestoreStep::MapVmas,
             RestoreStep::PopulatePages,
             RestoreStep::InstallSignals,

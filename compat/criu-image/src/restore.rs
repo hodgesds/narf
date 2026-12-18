@@ -37,6 +37,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::mapped_files::{MappedFilePlan, VmaBacking};
+use crate::sockets::SocketPlan;
 use crate::{classify_fd_table, FdType, FdinfoEntry, InetSkHead, Inventory, PstreeEntry, Refusal};
 
 /// Why a slice-1 restore plan was refused. Wraps the slice-0
@@ -62,6 +64,14 @@ pub enum PlanRefusal {
     DuplicateFd { fd: u32 },
     /// Inventory was dumped under an LSM; no label-restore seam yet.
     LsmLabel { lsm_type: u32 },
+    /// A planned socket fd collides with a stdio fd or another
+    /// planned socket: recreating both would clobber one of them.
+    SocketFdCollision { fd: u32 },
+    /// The mapped-file plan handed to the executor wiring is
+    /// internally inconsistent (hand-built or stale): shared
+    /// groups must partition the shared VMAs by identity, and
+    /// file VMAs must carry the path the executor will open.
+    MappedPlanInconsistent { what: &'static str },
 }
 
 impl fmt::Display for PlanRefusal {
@@ -89,6 +99,13 @@ impl fmt::Display for PlanRefusal {
                 fd_type.name()
             ),
             Self::DuplicateFd { fd } => write!(f, "fd {fd} appears twice in fdinfo"),
+            Self::SocketFdCollision { fd } => write!(
+                f,
+                "socket fd {fd} collides with a stdio or another socket fd"
+            ),
+            Self::MappedPlanInconsistent { what } => {
+                write!(f, "mapped-file plan is inconsistent: {what}")
+            }
             Self::LsmLabel { lsm_type } => write!(
                 f,
                 "image dumped under LSM type {lsm_type}; no label-restore seam, \
@@ -117,11 +134,30 @@ pub enum RestoreStep {
     ForkStoppedChild,
     /// Recreate one stdio fd at its original number.
     InstallStdio { fd: u32, fd_type: FdType },
+    /// Open each distinct mapped file once (and create each
+    /// anon-shared object once) so `MapVmas` maps every VMA of a
+    /// shared group from the same open description / object
+    /// (#4261). Always present, even with no file VMAs, so the
+    /// executor shape is uniform. Temporary fds must not
+    /// clobber any restored fd (stdio or socket).
+    OpenMappedFiles,
     /// Map VMAs from `mm-<pid>.img` at their original addresses
-    /// (anon + file-backed; decoder is the next sub-slice).
+    /// per the plan's mapped-file plan (kernel-provided VMAs
+    /// map nothing).
     MapVmas,
-    /// Populate dirty/private pages from pagemap/pages images.
+    /// Populate pages from pagemap/pages images, by the run
+    /// disposition of each VMA's backing: anon copy, file-private
+    /// COW overlay (never into the file), file-shared
+    /// write-through (never a private copy).
     PopulatePages,
+    /// Recreate one planned socket at its original fd (#4262):
+    /// listening TCP, bound/unbound UDP, bound/listening unix.
+    /// Connected TCP/unix/UDP never reach here — the socket plan
+    /// gate refused them by name. Sockets are created after
+    /// population and before signals/resume, so a bound or
+    /// listening socket becomes visible as late as possible and
+    /// a bind failure still kills the stopped child.
+    CreateSocket { fd: u32 },
     /// Install signal handlers + blocked mask from core/sigact.
     InstallSignals,
     /// Restorer blob installs regs/TLS/FPU and `sigreturn`s into the
@@ -141,6 +177,13 @@ pub struct RestorePlan {
     pub pid_renumbered: bool,
     /// Stdio fds to recreate, sorted by fd number.
     pub stdio: Vec<FdinfoEntry>,
+    /// Mapped-file plan for `OpenMappedFiles`/`MapVmas`/
+    /// `PopulatePages`; empty until
+    /// [`extend_with_mapped_files_and_sockets`] attaches one.
+    pub mapped_files: MappedFilePlan,
+    /// Socket plan for the `CreateSocket` steps; empty until
+    /// [`extend_with_mapped_files_and_sockets`] attaches one.
+    pub sockets: SocketPlan,
     pub steps: Vec<RestoreStep>,
 }
 
@@ -234,6 +277,7 @@ pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
         fd_type: e.fd_type,
     }));
     steps.extend([
+        RestoreStep::OpenMappedFiles,
         RestoreStep::MapVmas,
         RestoreStep::PopulatePages,
         RestoreStep::InstallSignals,
@@ -246,6 +290,147 @@ pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
         image_sid: task.sid,
         pid_renumbered: true,
         stdio,
+        mapped_files: MappedFilePlan {
+            vmas: Vec::new(),
+            shared_groups: Vec::new(),
+        },
+        sockets: SocketPlan {
+            sockets: Vec::new(),
+        },
         steps,
     })
+}
+
+/// Re-check a mapped-file plan's internal consistency before it
+/// is wired into a restore plan (and again in the executor, so
+/// a hand-built plan cannot smuggle a different shape past it).
+/// `plan_mapped_files` output always passes; this guards the
+/// seam between the plan gates (#4261) and execution.
+pub(crate) fn check_mapped_plan(plan: &MappedFilePlan) -> Result<(), &'static str> {
+    let mut prev_end = 0u64;
+    for vma in &plan.vmas {
+        if vma.start >= vma.end {
+            return Err("VMA start is not below its end");
+        }
+        if vma.start < prev_end {
+            return Err("VMAs are not sorted and non-overlapping");
+        }
+        prev_end = vma.end;
+        match vma.backing {
+            VmaBacking::FilePrivate { .. } | VmaBacking::FileShared { .. } => match &vma.path {
+                Some(path) if path.starts_with('/') => {}
+                _ => return Err("file VMA carries no absolute path to open"),
+            },
+            _ => {
+                if vma.path.is_some() {
+                    return Err("anon/kernel-provided VMA carries a file path");
+                }
+            }
+        }
+    }
+    // One file id, one path: the executor opens each distinct
+    // file id once, so two paths for one id would map the wrong
+    // inode for one of the VMAs.
+    for (i, a) in plan.vmas.iter().enumerate() {
+        let a_id = match a.backing {
+            VmaBacking::FilePrivate { file_id } | VmaBacking::FileShared { file_id } => file_id,
+            _ => continue,
+        };
+        for b in &plan.vmas[i + 1..] {
+            let b_id = match b.backing {
+                VmaBacking::FilePrivate { file_id } | VmaBacking::FileShared { file_id } => file_id,
+                _ => continue,
+            };
+            if a_id == b_id && a.path != b.path {
+                return Err("one file id resolves to two different paths");
+            }
+        }
+    }
+    // Shared groups must partition the shared VMAs exactly, by
+    // backing identity: a shared VMA missing from its group (or
+    // in two groups) would be mapped from a second object and
+    // silently stop sharing.
+    for group in &plan.shared_groups {
+        if !matches!(
+            group.backing,
+            VmaBacking::FileShared { .. } | VmaBacking::AnonShared { .. }
+        ) {
+            return Err("shared group backing is not a shared backing");
+        }
+        if group.vma_starts.is_empty() {
+            return Err("shared group names no VMAs");
+        }
+        for start in &group.vma_starts {
+            match plan.vmas.iter().find(|v| v.start == *start) {
+                Some(vma) if vma.backing == group.backing => {}
+                _ => return Err("shared group names a VMA of another backing"),
+            }
+        }
+    }
+    for vma in &plan.vmas {
+        if matches!(
+            vma.backing,
+            VmaBacking::FileShared { .. } | VmaBacking::AnonShared { .. }
+        ) {
+            let memberships = plan
+                .shared_groups
+                .iter()
+                .filter(|g| g.backing == vma.backing && g.vma_starts.contains(&vma.start))
+                .count();
+            if memberships != 1 {
+                return Err("shared VMA is not in exactly one shared group");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Attach the mapped-file plan (#4261) and socket plan (#4262)
+/// to a slice-1 restore plan, rebuilding the step list in the
+/// canonical order: fork, stdio, open mapped files, map,
+/// populate, create sockets, install signals, resume.
+///
+/// The plans arrive already gated (`plan_mapped_files` /
+/// `plan_sockets` refused ghost/external files and connected
+/// TCP/unix/UDP by name); this wiring re-checks what only the
+/// combination can break — a socket fd colliding with stdio or
+/// another socket, and mapped-plan internal consistency — and
+/// refuses before anything is executed. Socket fds are sorted
+/// by fd number so step order is deterministic.
+pub fn extend_with_mapped_files_and_sockets(
+    mut plan: RestorePlan,
+    mapped_files: MappedFilePlan,
+    mut sockets: SocketPlan,
+) -> PlanResult<RestorePlan> {
+    check_mapped_plan(&mapped_files)
+        .map_err(|what| PlanRefusal::MappedPlanInconsistent { what })?;
+    sockets.sockets.sort_by_key(|s| s.fd);
+    for (i, socket) in sockets.sockets.iter().enumerate() {
+        if plan.stdio.iter().any(|e| e.fd == socket.fd)
+            || sockets.sockets[..i].iter().any(|s| s.fd == socket.fd)
+        {
+            return Err(PlanRefusal::SocketFdCollision { fd: socket.fd });
+        }
+    }
+    let mut steps = alloc::vec![RestoreStep::ForkStoppedChild];
+    steps.extend(plan.stdio.iter().map(|e| RestoreStep::InstallStdio {
+        fd: e.fd,
+        fd_type: e.fd_type,
+    }));
+    steps.extend([
+        RestoreStep::OpenMappedFiles,
+        RestoreStep::MapVmas,
+        RestoreStep::PopulatePages,
+    ]);
+    steps.extend(
+        sockets
+            .sockets
+            .iter()
+            .map(|s| RestoreStep::CreateSocket { fd: s.fd }),
+    );
+    steps.extend([RestoreStep::InstallSignals, RestoreStep::ResumeAtSavedRip]);
+    plan.mapped_files = mapped_files;
+    plan.sockets = sockets;
+    plan.steps = steps;
+    Ok(plan)
 }
