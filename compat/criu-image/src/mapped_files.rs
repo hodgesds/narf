@@ -134,12 +134,45 @@ pub fn parse_reg_files(bytes: &[u8]) -> Result<Vec<RegFileEntry>> {
                 8 => size = Some(as_u64("reg_file_entry", field, value)?),
                 9 => ext = as_bool("reg_file_entry", field, value)?,
                 10 => mode = Some(as_u32("reg_file_entry", field, value)?),
-                // 11 build_id (repeated uint32, packed or not) and
-                // 12..14 checksum config: known, wire-validated by
-                // Wire::next, not acted on in this slice. Verifying
-                // build-id/checksum against the reopened file is an
-                // executor remainder, recorded on #4261.
-                11..=14 => {}
+                // 11 build_id (repeated uint32, packed or not):
+                // wire shape validated so a malformed identity
+                // claim refuses here; comparing it against the
+                // reopened file is an executor remainder (#4261).
+                11 => match value {
+                    Value::Varint(v) => {
+                        u32::try_from(v).map_err(|_| Refusal::BadWire {
+                            reason: "reg_file_entry build_id word overflows",
+                        })?;
+                    }
+                    Value::Bytes(packed) => {
+                        let mut inner = Wire::new(packed);
+                        while inner.at < packed.len() {
+                            let v = inner.varint()?;
+                            u32::try_from(v).map_err(|_| Refusal::BadWire {
+                                reason: "reg_file_entry build_id word overflows",
+                            })?;
+                        }
+                    }
+                    _ => {
+                        return Err(Refusal::UnknownField {
+                            message: "reg_file_entry",
+                            field,
+                        })
+                    }
+                },
+                // 12..14 checksum config: the dumper recorded a
+                // content checksum the executor cannot yet
+                // verify against the reopened file. Dropping it
+                // would map a replaced file the image itself
+                // could have caught, so refuse by name until
+                // checksum verification lands (#4261).
+                12..=14 => {
+                    return Err(unsupported(alloc::format!(
+                        "reg-file entry carries checksum field {field}; \
+                         checksum verification against the reopened \
+                         file is not in this slice"
+                    )))
+                }
                 _ => {
                     return Err(Refusal::UnknownField {
                         message: "reg_file_entry",
@@ -268,6 +301,25 @@ pub fn parse_ghost_file(bytes: &[u8]) -> Result<GhostFile> {
         symlnk_target,
         payload_len,
     };
+    // A ghost is the contents of a deleted-but-open regular
+    // file. A symlink target or a non-regular mode is a
+    // different object the materialisation remainder must not
+    // recreate as a regular file (or worse, follow).
+    if ghost.symlnk_target.is_some() {
+        return Err(unsupported(String::from(
+            "ghost file is a symlink (symlnk_target present); \
+             only deleted-but-open regular files are in this slice",
+        )));
+    }
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFREG: u32 = 0o100_000;
+    if ghost.mode & S_IFMT != 0 && ghost.mode & S_IFMT != S_IFREG {
+        return Err(unsupported(alloc::format!(
+            "ghost file mode {:#o} is not a regular file; \
+             only deleted-but-open regular files are in this slice",
+            ghost.mode
+        )));
+    }
     if chunks {
         return Err(unsupported(String::from(
             "chunked ghost file (sparse deleted-but-open file); \
