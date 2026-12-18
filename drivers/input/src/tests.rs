@@ -27760,3 +27760,26 @@ fn smoke_alps_hw_init_plan_gating() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/alps", smoke_alps_hw_init_plan_gating);
+
+fn smoke_hid_mt_orientation() -> TestResult {
+    // Issue #2808: orientation from w/h + ORIENTATION_INVERT.
+    use crate::hid_multitouch::mt_orientation;
+    if mt_orientation(Some(10), Some(4), false) != 1
+        || mt_orientation(Some(4), Some(10), false) != 0
+        || mt_orientation(Some(5), Some(5), false) != 0
+    {
+        return TestResult::Fail("wide=1, tall/square=0");
+    }
+    if mt_orientation(Some(10), Some(4), true) != 0
+        || mt_orientation(Some(4), Some(10), true) != 1
+    {
+        return TestResult::Fail("ORIENTATION_INVERT must flip");
+    }
+    if mt_orientation(None, Some(4), true) != 0
+        || mt_orientation(Some(10), None, false) != 0
+    {
+        return TestResult::Fail("missing geometry must report 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_orientation);
