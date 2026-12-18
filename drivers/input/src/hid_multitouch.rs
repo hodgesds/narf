@@ -475,6 +475,29 @@ pub fn class_table_len() -> usize {
     MT_CLASSES.len()
 }
 
+/// Serial-protocol quirk adjustment (Linux
+/// `mt_post_parse_default_settings`, `hid-multitouch.c:1925`,
+/// issue #2800): a device whose descriptor carries a single
+/// contact usage list reports one contact per report,
+/// time-multiplexed, so validity cannot come from presence,
+/// in-range, confidence or an accurate contact count — Linux
+/// forces `ALWAYS_VALID` and clears `NOT_SEEN_MEANS_UP`,
+/// `VALID_IS_INRANGE`, `VALID_IS_CONFIDENCE` and
+/// `CONTACT_CNT_ACCURATE`. Non-serial devices keep their
+/// class bundle unchanged.
+pub fn apply_serial_detection(quirks: MtQuirks, single_contact_per_report: bool) -> MtQuirks {
+    if !single_contact_per_report {
+        return quirks;
+    }
+    let mut out = quirks;
+    out.insert(MtQuirks::ALWAYS_VALID);
+    out.remove(MtQuirks::NOT_SEEN_MEANS_UP);
+    out.remove(MtQuirks::VALID_IS_INRANGE);
+    out.remove(MtQuirks::VALID_IS_CONFIDENCE);
+    out.remove(MtQuirks::CONTACT_CNT_ACCURATE);
+    out
+}
+
 // ── Slot table ────────────────────────────────────────────────────
 
 /// Per-slot tracking record. Owned by [`MtDevice::state`].
