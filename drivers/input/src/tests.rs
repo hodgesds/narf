@@ -21010,6 +21010,40 @@ mod smbus_rmi_smokes {
         smoke_smbus_rmi_f01_probe_ctrl0_nosleep_mode
     );
 
+    fn smoke_smbus_rmi_f01_suspend_resume_ctrl0() -> TestResult {
+        // Issue #2775: Linux rmi_f01_suspend/resume ctrl0.
+        use narf_input::rmi4::{
+            f01_resume_ctrl0, f01_suspend_ctrl0, F01_CONFIGURED, F01_NOSLEEP,
+            F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP,
+        };
+        // Non-wake suspend: NOSLEEP saved + cleared, sensor sleep.
+        let (ctrl, old) = f01_suspend_ctrl0(F01_CONFIGURED | F01_NOSLEEP, false);
+        if ctrl != F01_CONFIGURED | F01_SLEEP_SENSOR_SLEEP || !old {
+            return TestResult::Fail("suspend must save NOSLEEP and write sensor sleep");
+        }
+        // Wake-capable suspend writes the reserved wake mode.
+        let (ctrl, old) = f01_suspend_ctrl0(F01_CONFIGURED, true);
+        if ctrl != F01_CONFIGURED | F01_SLEEP_RESERVED || old {
+            return TestResult::Fail("wake suspend must write reserved mode");
+        }
+        // Resume restores NORMAL + saved NOSLEEP + CONFIGURED.
+        if f01_resume_ctrl0(F01_SLEEP_SENSOR_SLEEP, true) != F01_CONFIGURED | F01_NOSLEEP
+            || f01_resume_ctrl0(F01_SLEEP_RESERVED | F01_NOSLEEP, false) != F01_CONFIGURED
+        {
+            return TestResult::Fail("resume must restore NORMAL and saved NOSLEEP");
+        }
+        // Charger/report-rate bits survive both transforms.
+        let (ctrl, _) = f01_suspend_ctrl0(0xE4, false);
+        if ctrl != 0xE1 || f01_resume_ctrl0(ctrl, true) != 0xE4 {
+            return TestResult::Fail("suspend/resume must preserve other ctrl0 bits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f01_suspend_resume_ctrl0
+    );
+
     fn smoke_smbus_rmi_f30_control_size() -> TestResult {
         // (query byte 0, gpio/led count) -> expected size.
         let cases: &[(u8, u8, usize)] = &[

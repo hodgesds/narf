@@ -50,7 +50,8 @@ use narf_input::{
 };
 
 pub use narf_input::rmi4::{
-    f01_device_control_byte, f01_probe_ctrl0, f01_probe_ctrl0_with_nosleep, F01DeviceStatus, F11RelReport, Finger, PdtEntry,
+    f01_device_control_byte, f01_probe_ctrl0, f01_probe_ctrl0_with_nosleep, f01_resume_ctrl0,
+    f01_suspend_ctrl0, F01DeviceStatus, F11RelReport, Finger, PdtEntry,
     RelFinger, Rmi4Error, TouchpadReport, F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP,
     F01_REPORT_RATE_HIGH, F01_SLEEP_MODE_MASK, F01_SLEEP_NORMAL, F01_SLEEP_RESERVED,
     F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL, F01_STATUS_CONFIG_CRC_FAILURE,
@@ -1752,6 +1753,47 @@ pub fn apply_f01_config(
         return Err(TransportError::Protocol);
     }
     Ok(stale_sleep)
+}
+
+/// Suspend the F$01 function (Linux `rmi_f01_suspend`,
+/// `rmi_f01.c:631`, issue #2775): read ctrl0, write the
+/// [`f01_suspend_ctrl0`] byte (NOSLEEP cleared, sensor sleep
+/// or the wake-capable reserved mode), and return the saved
+/// NOSLEEP state for [`resume_f01`]. Transport-generic: the
+/// SMBus, I2C-HID and USB PM hooks share this step; IRQ
+/// disable / wake arming stays with each transport.
+pub fn suspend_f01(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+    wake_capable: bool,
+) -> Result<bool, TransportError> {
+    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+        .copied()
+        .ok_or(TransportError::Protocol)?;
+    let mut current = [0u8; 1];
+    transport.read_block(f01.control_addr(), &mut current)?;
+    let (ctrl, old_nosleep) = f01_suspend_ctrl0(current[0], wake_capable);
+    transport.write_block(f01.control_addr(), &[ctrl])?;
+    Ok(old_nosleep)
+}
+
+/// Resume the F$01 function (Linux `rmi_f01_resume`,
+/// `rmi_f01.c:660`, issue #2775): read ctrl0, write the
+/// [`f01_resume_ctrl0`] byte (NORMAL mode, saved NOSLEEP
+/// restored, CONFIGURED set). F$11 rezero and per-function
+/// re-configuration are the caller's following steps.
+pub fn resume_f01(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+    old_nosleep: bool,
+) -> Result<(), TransportError> {
+    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+        .copied()
+        .ok_or(TransportError::Protocol)?;
+    let mut current = [0u8; 1];
+    transport.read_block(f01.control_addr(), &mut current)?;
+    let ctrl = f01_resume_ctrl0(current[0], old_nosleep);
+    transport.write_block(f01.control_addr(), &[ctrl])
 }
 
 /// Program the F$01 IRQ-enable mask at `control_base + 1`

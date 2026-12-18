@@ -232,6 +232,38 @@ pub fn f01_probe_ctrl0_with_nosleep(current: u8, nosleep_mode: Option<u8>) -> (u
     (next, stale)
 }
 
+/// Compute the F$01 control byte for suspend (Linux
+/// `rmi_f01_suspend`, `rmi_f01.c:631`, issue #2775): save the
+/// current NOSLEEP bit, clear it, and write the sleep mode —
+/// `F01_SLEEP_SENSOR_SLEEP`, or `F01_SLEEP_RESERVED` when the
+/// device is wake-capable (Linux's RESERVED1 wake arm). Every
+/// other bit (CONFIGURED, charger, report-rate, reserved) is
+/// preserved. Returns the byte to write and the saved NOSLEEP
+/// state [`f01_resume_ctrl0`] restores.
+pub fn f01_suspend_ctrl0(current: u8, wake_capable: bool) -> (u8, bool) {
+    let old_nosleep = current & F01_NOSLEEP != 0;
+    let sleep = if wake_capable {
+        F01_SLEEP_RESERVED
+    } else {
+        F01_SLEEP_SENSOR_SLEEP
+    };
+    let next = (current & !F01_SLEEP_MODE_MASK & !F01_NOSLEEP) | sleep;
+    (next, old_nosleep)
+}
+
+/// Compute the F$01 control byte for resume (Linux
+/// `rmi_f01_resume`, `rmi_f01.c:660`, issue #2775): sleep mode
+/// back to NORMAL, NOSLEEP restored to the value
+/// [`f01_suspend_ctrl0`] saved, CONFIGURED set. Every other
+/// bit is preserved as read.
+pub fn f01_resume_ctrl0(current: u8, old_nosleep: bool) -> u8 {
+    let mut next = current & !F01_SLEEP_MODE_MASK & !F01_NOSLEEP;
+    if old_nosleep {
+        next |= F01_NOSLEEP;
+    }
+    next | F01_CONFIGURED
+}
+
 /// Decoded F$01 status byte 0 (Device Status, §4.5.5):
 ///
 /// ```text
