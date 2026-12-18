@@ -611,6 +611,26 @@ pub fn aer_isr() {
         };
         if sts & root_sts::ERR_COR_RECEIVED != 0 {
             AER_CORRECTABLE_COUNT.fetch_add(1, Ordering::Relaxed);
+            // Service the correctable event (#1844): Linux
+            // `aer_isr_one_error` clears the source
+            // function's CE status so it does not re-fire
+            // forever; counting alone left the latched CE
+            // bits set on the endpoint. The CE source is
+            // the high half of Error Source ID.
+            // SAFETY: same AER block as the status read.
+            let source_id = unsafe {
+                core::ptr::read_volatile(
+                    (cfg_phys + aer + regs::ERROR_SOURCE_IDENTIFICATION as u64) as *const u32,
+                )
+            };
+            let segment = match d.addr {
+                crate::BusAddr::Pcie(addr) => addr.segment,
+                crate::BusAddr::Mmio(_) => 0,
+            };
+            clear_correctable_status(source_id_to_addr(
+                segment,
+                decode_error_source_ids(source_id).correctable,
+            ));
         }
         if sts & root_sts::ERR_FATAL_NONFATAL_RECEIVED != 0 {
             // Differentiate fatal vs non-fatal via FIRST_UE_FATAL,
@@ -1029,6 +1049,40 @@ pub const fn source_id_to_addr(segment: u16, source_id: u16) -> crate::BusAddr {
     ))
 }
 
+/// Correctable-error statuses cleared on source functions
+/// by `aer_isr` (#1844).
+pub static AER_CE_CLEARED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Clear one function's latched Correctable Error Status
+/// (RW1C) at its AER capability (#1844). No-op when the
+/// source is not enumerated or has no AER cap.
+fn clear_correctable_status(source: crate::BusAddr) {
+    use core::sync::atomic::Ordering;
+    let devices = crate::devices();
+    let Some(dev) = devices.iter().find(|d| d.addr == source) else {
+        return;
+    };
+    let cfg_phys = match dev.kind {
+        crate::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
+        _ => return,
+    };
+    // SAFETY: enumerated ECAM window; bounded cap walk.
+    let Some(aer) = (unsafe { find_aer_cap_offset(cfg_phys) }) else {
+        return;
+    };
+    let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+    // SAFETY: AER cap offset validated by the walker.
+    unsafe {
+        let ptr = (cfg_va + aer as u64 + regs::CORRECTABLE_ERROR_STATUS as u64) as *mut u32;
+        let sts = core::ptr::read_volatile(ptr as *const u32);
+        if sts != 0 {
+            core::ptr::write_volatile(ptr, sts);
+            AER_CE_CLEARED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Drive `pcie_recovery::do_recovery` for one root-port AER event.
 /// The subtree is the source function plus every other
 /// callback-registered function downstream of the root port
@@ -1102,11 +1156,35 @@ fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal:
                 10_000,
             )
         };
-        if ok {
-            ResetResult::Recovered
-        } else {
-            ResetResult::Failed
+        if !ok {
+            return ResetResult::Failed;
         }
+        // Error-triggered downgrade check (#1846): a link
+        // that retrained below capability after an error
+        // gets one steer-to-max + retrain, the same
+        // recovery probe applies — an error must not leave
+        // the link silently downgraded until reboot.
+        if let Some(down) = crate::pci_link::link_downgrade(root) {
+            if down.speed && crate::pci_link::retrain_worthwhile(down, 0) {
+                let _ = crate::pci_link::steer_to_max_speed(root);
+                crate::pci_link::LINK_RETRAIN_COUNT
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                // SAFETY: as above.
+                let up = unsafe {
+                    retrain_link_live(
+                        cfg_phys,
+                        u16::from(off),
+                        &mut || core::hint::spin_loop(),
+                        10_000,
+                    )
+                };
+                if up && crate::pci_link::link_downgrade(root).is_some_and(|d| !d.any()) {
+                    crate::pci_link::LINK_RETRAIN_RECOVERED_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        ResetResult::Recovered
     });
     match outcome {
         RecoveryOutcome::Recovered => {
