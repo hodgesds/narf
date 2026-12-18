@@ -209,3 +209,33 @@ fn lsm_dump_refuses_rather_than_restoring_less_confined() {
         Err(PlanRefusal::LsmLabel { lsm_type: 1 })
     );
 }
+
+#[test]
+fn thread_set_gate_names_corrupt_sets_and_orders_leader_first() {
+    // Slice-3 prep: leader first, then ascending, whatever the
+    // image order was.
+    assert_eq!(
+        validate_thread_set(&task(7, vec![9, 7, 8])).unwrap(),
+        vec![7, 8, 9]
+    );
+    assert_eq!(
+        validate_thread_set(&task(7, vec![7, 8, 8])),
+        Err(PlanRefusal::DuplicateTid { pid: 7, tid: 8 })
+    );
+    assert_eq!(
+        validate_thread_set(&task(7, vec![8, 9])),
+        Err(PlanRefusal::ThreadNotLeader { pid: 7, tid: 8 })
+    );
+    assert_eq!(
+        validate_thread_set(&task(7, vec![])),
+        Err(PlanRefusal::ThreadCount { pid: 7, got: 0 })
+    );
+    // Through the slice-1 gate, a corrupt set is named corrupt
+    // rather than masked as a thread-count refusal.
+    let inv = inventory();
+    let dup = [task(7, vec![7, 7])];
+    assert_eq!(
+        plan(&inv, &dup, &[]),
+        Err(PlanRefusal::DuplicateTid { pid: 7, tid: 7 })
+    );
+}
