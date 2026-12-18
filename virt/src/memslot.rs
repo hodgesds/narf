@@ -686,3 +686,201 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
+
+/// KVM memslot validation (#3436; Linux `kvm_set_memory_region` /
+/// `kvm_userspace_memory_region` checks, virt/kvm/kvm_main.c):
+/// slots are page-aligned, non-overlapping in guest physical space,
+/// flags are a known subset, and deleting a slot is size 0. A slot
+/// that overlaps another or wraps the address space must be refused
+/// `-EINVAL` before any EPT/NPT entry is built from it.
+pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
+pub const KVM_MEM_READONLY: u32 = 1 << 1;
+pub const KVM_MEM_FLAGS_KNOWN: u32 = KVM_MEM_LOG_DIRTY_PAGES | KVM_MEM_READONLY;
+pub const KVM_MAX_MEM_SLOTS: u32 = 509;
+pub const KVM_PAGE_SIZE: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvmMemslotRequest {
+    pub slot: u32,
+    pub guest_phys_addr: u64,
+    pub memory_size: u64,
+    pub userspace_addr: u64,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmMemslotVerdict {
+    Create,
+    /// Size 0 on an existing slot deletes it.
+    Delete,
+    /// Same slot, same range, flags changed (dirty logging toggle).
+    UpdateFlags,
+    RefuseBadSlot,
+    RefuseUnknownFlags(u32),
+    RefuseUnaligned,
+    RefuseOverlap,
+    RefuseWrap,
+    RefuseReadonlyDirtyLog,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvmExistingSlot {
+    pub slot: u32,
+    pub guest_phys_addr: u64,
+    pub memory_size: u64,
+}
+
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    a_len > 0
+        && b_len > 0
+        && a_start < b_start.saturating_add(b_len)
+        && b_start < a_start.saturating_add(a_len)
+}
+
+pub fn kvm_memslot_verdict(
+    req: KvmMemslotRequest,
+    existing: &[KvmExistingSlot],
+) -> KvmMemslotVerdict {
+    if req.slot >= KVM_MAX_MEM_SLOTS {
+        return KvmMemslotVerdict::RefuseBadSlot;
+    }
+    let unknown = req.flags & !KVM_MEM_FLAGS_KNOWN;
+    if unknown != 0 {
+        return KvmMemslotVerdict::RefuseUnknownFlags(unknown);
+    }
+    if req.flags & KVM_MEM_READONLY != 0 && req.flags & KVM_MEM_LOG_DIRTY_PAGES != 0 {
+        return KvmMemslotVerdict::RefuseReadonlyDirtyLog;
+    }
+    let same_slot = existing.iter().find(|s| s.slot == req.slot);
+    if req.memory_size == 0 {
+        return if same_slot.is_some() {
+            KvmMemslotVerdict::Delete
+        } else {
+            KvmMemslotVerdict::RefuseBadSlot
+        };
+    }
+    if req.guest_phys_addr % KVM_PAGE_SIZE != 0
+        || req.memory_size % KVM_PAGE_SIZE != 0
+        || req.userspace_addr % KVM_PAGE_SIZE != 0
+    {
+        return KvmMemslotVerdict::RefuseUnaligned;
+    }
+    if req.guest_phys_addr.checked_add(req.memory_size).is_none()
+        || req.userspace_addr.checked_add(req.memory_size).is_none()
+    {
+        return KvmMemslotVerdict::RefuseWrap;
+    }
+    if let Some(slot) = same_slot {
+        if slot.guest_phys_addr == req.guest_phys_addr && slot.memory_size == req.memory_size {
+            return KvmMemslotVerdict::UpdateFlags;
+        }
+    }
+    for slot in existing.iter().filter(|s| s.slot != req.slot) {
+        if ranges_overlap(
+            req.guest_phys_addr,
+            req.memory_size,
+            slot.guest_phys_addr,
+            slot.memory_size,
+        ) {
+            return KvmMemslotVerdict::RefuseOverlap;
+        }
+    }
+    KvmMemslotVerdict::Create
+}
+
+/// Dirty-bitmap size for a slot: one bit per page, rounded up to
+/// u64 words (KVM_GET_DIRTY_LOG shape).
+pub const fn kvm_dirty_bitmap_bytes(memory_size: u64) -> u64 {
+    let pages = memory_size / KVM_PAGE_SIZE;
+    pages.div_ceil(64) * 8
+}
+
+/// GPA-to-slot lookup decision: the slot containing `gpa`, with the
+/// offset inside it; MMIO space is exactly the gaps between slots.
+pub fn kvm_gpa_lookup(existing: &[KvmExistingSlot], gpa: u64) -> Option<(u32, u64)> {
+    existing.iter().find_map(|slot| {
+        if gpa >= slot.guest_phys_addr
+            && gpa < slot.guest_phys_addr.saturating_add(slot.memory_size)
+        {
+            Some((slot.slot, gpa - slot.guest_phys_addr))
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod wave3_kvm_memslot_tests {
+    use super::*;
+
+    fn req(slot: u32, gpa: u64, size: u64) -> KvmMemslotRequest {
+        KvmMemslotRequest {
+            slot,
+            guest_phys_addr: gpa,
+            memory_size: size,
+            userspace_addr: 0x1000_0000,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn create_delete_update() {
+        let existing = [KvmExistingSlot {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: 0x10_0000,
+        }];
+        assert_eq!(
+            kvm_memslot_verdict(req(1, 0x10_0000, 0x10_0000), &existing),
+            KvmMemslotVerdict::Create
+        );
+        assert_eq!(
+            kvm_memslot_verdict(req(0, 0, 0), &existing),
+            KvmMemslotVerdict::Delete
+        );
+        assert_eq!(
+            kvm_memslot_verdict(req(0, 0, 0x10_0000), &existing),
+            KvmMemslotVerdict::UpdateFlags
+        );
+    }
+
+    #[test]
+    fn refusals() {
+        let existing = [KvmExistingSlot {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: 0x10_0000,
+        }];
+        assert_eq!(
+            kvm_memslot_verdict(req(1, 0x8000, 0x10_0000), &existing),
+            KvmMemslotVerdict::RefuseOverlap
+        );
+        assert_eq!(
+            kvm_memslot_verdict(req(1, 0x10_0001, 0x1000), &existing),
+            KvmMemslotVerdict::RefuseUnaligned
+        );
+        assert_eq!(
+            kvm_memslot_verdict(req(9999, 0, 0x1000), &existing),
+            KvmMemslotVerdict::RefuseBadSlot
+        );
+        let mut bad_flags = req(1, 0x20_0000, 0x1000);
+        bad_flags.flags = KVM_MEM_READONLY | KVM_MEM_LOG_DIRTY_PAGES;
+        assert_eq!(
+            kvm_memslot_verdict(bad_flags, &existing),
+            KvmMemslotVerdict::RefuseReadonlyDirtyLog
+        );
+    }
+
+    #[test]
+    fn bitmap_and_lookup() {
+        assert_eq!(kvm_dirty_bitmap_bytes(64 * 4096), 8);
+        assert_eq!(kvm_dirty_bitmap_bytes(65 * 4096), 16);
+        let existing = [KvmExistingSlot {
+            slot: 3,
+            guest_phys_addr: 0x10_0000,
+            memory_size: 0x10_0000,
+        }];
+        assert_eq!(kvm_gpa_lookup(&existing, 0x10_1000), Some((3, 0x1000)));
+        assert_eq!(kvm_gpa_lookup(&existing, 0x5000), None);
+    }
+}
