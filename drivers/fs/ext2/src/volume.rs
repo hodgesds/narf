@@ -3101,19 +3101,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if inode.is_fast_symlink(self.block_size() as u32) {
             return Ok(());
         }
-        let mut deferred = free_list::FreeList::default();
-        let freed = if self.superblock.uses_extents() && inode.uses_extents() {
-            // `ext4_ext_remove_space` over the whole file.
-            self.extent_free_all(inode, &mut deferred).await?
-        } else {
-            self.blockmap_free_range(inode, 0, u64::MAX, &mut deferred)
-                .await?
-        };
+        // Free through the chunked path (#3587): evicting a huge
+        // unlink-while-open file in one transaction could outgrow
+        // the log and abort the journal exactly as an oversized
+        // truncate could. Each chunk's trimmed inode is written
+        // before its blocks are freed, and the caller's orphan
+        // record (evict/orphan cleanup) finishes the job after a
+        // crash between chunks. `i_blocks` drops per chunk inside
+        // `free_block_range`; what the file owns outside its map
+        // (an external xattr block) stays counted.
+        self.free_block_range(inode_no, inode, 0, u64::MAX).await?;
         inode.size = 0;
-        // What the file still owns outside its map (an external xattr
-        // block) stays counted.
-        inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
-        self.release_deferred(inode_no, inode, deferred).await
+        self.write_inode(inode_no, inode).await
     }
 
     /// `ext4_truncate` for a shrink to a nonzero size: free every block
