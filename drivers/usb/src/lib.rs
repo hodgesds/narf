@@ -27,6 +27,7 @@ pub mod cdc_ncm;
 pub mod class_registry;
 pub mod control;
 pub mod ctap;
+pub mod ctap_fixture;
 pub mod device;
 pub mod dfu;
 pub mod dwc2;
