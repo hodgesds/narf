@@ -19,6 +19,7 @@ narf-capabilities = { path = "../capabilities" }
 narf-bus          = { path = "../bus" }
 narf-io           = { path = "../io" }
 narf-firmware     = { path = "../firmware" }
+narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-efi          = { path = "../efi" }
 narf-console      = { path = "../console" }
 narf-drivers      = { path = "../drivers" }
