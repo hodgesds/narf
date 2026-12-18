@@ -741,8 +741,8 @@ pub struct FatChainWalk {
     pub last: u32,
 }
 
-impl FatChainWalk {
 #[cfg(test)]
+impl FatChainWalk {
     pub const fn new(start_cluster: u32, count_of_clusters: u32) -> Self {
         Self {
             budget: count_of_clusters,
