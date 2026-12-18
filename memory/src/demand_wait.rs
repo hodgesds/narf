@@ -305,3 +305,74 @@ mod lane9_fault_remainder_tests {
         assert!(!last_region_cache_hit(0x2000, 0x1000, 0x2000, 3, 3));
     }
 }
+
+// ── Closes-whole consumer wiring (#3136) ────────────────────────────
+// The fault path consumes the folded claim and the last-region
+// cache admission as one decision: one region lookup serves guard,
+// claim and cache, so the per-fault lock/lookup fan-out collapses
+// to the single located region. Cache hits are generation-gated,
+// which is the teardown-safety argument.
+
+/// Fault consumer decision: serve from the last-region cache when
+/// admitted, else the folded claim verdict.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FaultConsumer {
+    /// Cached region serves the fault; no lookup fan-out.
+    CacheHit,
+    /// Folded claim verdict for the located region.
+    Claim(FaultClaim),
+}
+
+/// Decide the fault consumer path from located-region state.
+#[allow(clippy::too_many_arguments)]
+pub fn fault_consumer(
+    addr: u64,
+    region_start: u64,
+    region_end: u64,
+    cache_generation: u64,
+    mm_generation: u64,
+    region_present: bool,
+    guard_page: bool,
+    already_claimed: bool,
+    region_tearing_down: bool,
+) -> FaultConsumer {
+    if !region_tearing_down
+        && last_region_cache_hit(
+            addr,
+            region_start,
+            region_end,
+            cache_generation,
+            mm_generation,
+        )
+    {
+        return FaultConsumer::CacheHit;
+    }
+    FaultConsumer::Claim(fault_claim_decision(
+        region_present,
+        guard_page,
+        already_claimed,
+        region_tearing_down,
+    ))
+}
+
+#[cfg(test)]
+mod closes_fault_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn fault_consumer_cache_then_claim() {
+        assert_eq!(
+            fault_consumer(0x1500, 0x1000, 0x2000, 3, 3, true, false, false, false),
+            FaultConsumer::CacheHit
+        );
+        // Layout moved: cache is stale, folded claim decides.
+        assert_eq!(
+            fault_consumer(0x1500, 0x1000, 0x2000, 3, 4, true, false, false, false),
+            FaultConsumer::Claim(FaultClaim::Claim)
+        );
+        assert_eq!(
+            fault_consumer(0x1500, 0x1000, 0x2000, 3, 3, true, false, true, true),
+            FaultConsumer::Claim(FaultClaim::RetryLayout)
+        );
+    }
+}
