@@ -474,9 +474,10 @@ pub mod ipv6 {
         AddrGenMode,
         HopLimit,
         Mtu,
+        Forwarding,
     }
 
-    const KEYS: usize = 7;
+    const KEYS: usize = 8;
 
     impl Key {
         /// Every key, in procfs order.
@@ -488,6 +489,7 @@ pub mod ipv6 {
             Key::AddrGenMode,
             Key::HopLimit,
             Key::Mtu,
+            Key::Forwarding,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -500,18 +502,21 @@ pub mod ipv6 {
                 Key::AddrGenMode => "addr_gen_mode",
                 Key::HopLimit => "hop_limit",
                 Key::Mtu => "mtu",
+                Key::Forwarding => "forwarding",
             }
         }
 
         /// The values a write may set (the key's `proc_handler` bounds):
         /// `addrconf_sysctl_addr_gen_mode` takes 0..=3, `hop_limit` is
         /// `proc_dointvec_minmax` 1..=255, `addrconf_sysctl_mtu` starts at
-        /// IPV6_MIN_MTU, and the rest are `proc_dointvec`.
+        /// IPV6_MIN_MTU, `addrconf_sysctl_forwarding` is minmax 0..=1,
+        /// and the rest are `proc_dointvec`.
         pub fn bounds(self) -> (i32, i32) {
             match self {
                 Key::AddrGenMode => (0, 3),
                 Key::HopLimit => (1, 255),
                 Key::Mtu => (1280, 65535),
+                Key::Forwarding => (0, 1),
                 _ => (i32::MIN, i32::MAX),
             }
         }
@@ -524,7 +529,7 @@ pub mod ipv6 {
         const fn linux_default(self) -> i32 {
             match self {
                 Key::AcceptRa | Key::Autoconf => 1,
-                Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode => 0,
+                Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
             }
@@ -540,6 +545,7 @@ pub mod ipv6 {
             AtomicI32::new(Key::AddrGenMode.linux_default()),
             AtomicI32::new(Key::HopLimit.linux_default()),
             AtomicI32::new(Key::Mtu.linux_default()),
+            AtomicI32::new(Key::Forwarding.linux_default()),
         ]
     }
 
@@ -560,10 +566,12 @@ pub mod ipv6 {
     }
 
     /// Write `conf.all.<key>`. `disable_ipv6` reaches every device, as
-    /// `addrconf_disable_ipv6` writes it into each `inet6_dev`.
+    /// `addrconf_disable_ipv6` writes it into each `inet6_dev`;
+    /// `forwarding` likewise (`addrconf_sysctl_forwarding` writes
+    /// every device's `cnf.forwarding` and the default).
     pub fn set_all(key: Key, v: i32) {
         ALL[key.index()].store(v, Ordering::Relaxed);
-        if key == Key::DisableIpv6 {
+        if key == Key::DisableIpv6 || key == Key::Forwarding {
             DEFAULT[key.index()].store(v, Ordering::Relaxed);
             for d in DEV_CONF.lock().iter_mut() {
                 d.values[key.index()] = v;
@@ -631,9 +639,21 @@ pub mod ipv6 {
         DEV_CONF.lock().retain(|d| d.name != iface);
     }
 
+    /// `in6_dev->cnf.forwarding`: whether `iface` forwards IPv6
+    /// transit packets (#2034). The `ip6_forward` decision reads
+    /// this; route lookup + emission are the remaining lane.
+    pub fn device_forwarding(iface: &str) -> bool {
+        device(iface, Key::Forwarding) != 0
+    }
+
+    /// `conf.all.forwarding`: the global forwarding setting.
+    pub fn all_forwarding() -> bool {
+        all(Key::Forwarding) != 0
+    }
+
     /// `ipv6_accept_ra(idev)`: whether `iface` processes router
-    /// advertisements. NARF does not forward IPv6, so forwarding's
-    /// `accept_ra == 2` hybrid mode does not arise.
+    /// advertisements. Forwarding's `accept_ra == 2` hybrid mode
+    /// does not arise until the forwarding datapath lands.
     pub fn accept_ra(iface: &str) -> bool {
         device(iface, Key::AcceptRa) != 0
     }
