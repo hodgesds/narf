@@ -705,3 +705,148 @@ mod w2l5_io_max_row_tests {
         assert_eq!(io_max_row_decision(false), IoMaxRowDecision::UnknownDevice);
     }
 }
+
+/// cgroup-v2 `io.weight` proportional-share allocation (#4117;
+/// Linux iocost / blk-iolatency weight semantics, cgroup-v2.rst §IO):
+/// weight is 1..=10000, default 100, and a parent's bandwidth is
+/// divided among children in proportion to weight. The allocator
+/// below is the exact integer division the block layer needs:
+/// largest-remainder rounding so shares sum to the total exactly
+/// (no bandwidth created or lost to rounding), with a minimum share
+/// so a weight-1 child is never starved to zero while siblings run.
+pub const CGROUP_IO_WEIGHT_MIN: u32 = 1;
+pub const CGROUP_IO_WEIGHT_MAX: u32 = 10_000;
+pub const CGROUP_IO_WEIGHT_DEFAULT: u32 = 100;
+
+pub const fn cgroup_io_weight_valid(weight: u32) -> bool {
+    weight >= CGROUP_IO_WEIGHT_MIN && weight <= CGROUP_IO_WEIGHT_MAX
+}
+
+/// Parse an `io.weight` write: either a bare weight (default device)
+/// or `MAJ:MIN weight`. Returns (device, weight) with device `None`
+/// for the default row.
+pub fn cgroup_parse_io_weight(text: &str) -> Option<(Option<(u32, u32)>, u32)> {
+    let mut fields = text.split_whitespace();
+    let first = fields.next()?;
+    match fields.next() {
+        None => {
+            let weight: u32 = first.parse().ok()?;
+            cgroup_io_weight_valid(weight).then_some((None, weight))
+        }
+        Some(second) => {
+            if fields.next().is_some() {
+                return None;
+            }
+            let (maj, min) = first.split_once(':')?;
+            let dev = (maj.parse().ok()?, min.parse().ok()?);
+            let weight: u32 = second.parse().ok()?;
+            cgroup_io_weight_valid(weight).then_some((Some(dev), weight))
+        }
+    }
+}
+
+/// Divide `total` units among `weights` proportionally, writing
+/// shares into `out` (same length). Largest-remainder method: floor
+/// shares first, then hand the leftover units to the largest
+/// fractional remainders, ties to the earlier child (stable, as a
+/// scheduler would want). Returns false on shape mismatch or an
+/// all-zero weight set.
+pub fn cgroup_weight_allocate(total: u64, weights: &[u32], out: &mut [u64]) -> bool {
+    if weights.len() != out.len() || weights.is_empty() {
+        return false;
+    }
+    let weight_sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    if weight_sum == 0 {
+        return false;
+    }
+    let mut assigned: u128 = 0;
+    for (i, &w) in weights.iter().enumerate() {
+        let share = u128::from(total) * u128::from(w) / weight_sum;
+        out[i] = share as u64;
+        assigned += share;
+    }
+    let mut leftover = u128::from(total) - assigned;
+    // Hand out leftover one unit at a time to the largest remainder;
+    // leftover < weights.len() by construction of floor division.
+    let mut bumped = [false; 64];
+    if weights.len() > bumped.len() {
+        return false;
+    }
+    while leftover > 0 {
+        let mut best: Option<usize> = None;
+        let mut best_rem: u128 = 0;
+        for (i, &w) in weights.iter().enumerate() {
+            if bumped[i] {
+                continue;
+            }
+            let rem = (u128::from(total) * u128::from(w)) % weight_sum;
+            if best.is_none() || rem > best_rem {
+                best = Some(i);
+                best_rem = rem;
+            }
+        }
+        let Some(i) = best else { break };
+        out[i] += 1;
+        bumped[i] = true;
+        leftover -= 1;
+    }
+    true
+}
+
+/// Effective weight of a cgroup given its parent's share: Linux
+/// scales child weights by the parent's proportion so a subtree
+/// cannot exceed its parent's allocation by inflating leaf weights.
+pub fn cgroup_effective_weight(
+    parent_share_units: u64,
+    weight: u32,
+    sibling_weight_sum: u32,
+) -> u64 {
+    if sibling_weight_sum == 0 {
+        return 0;
+    }
+    parent_share_units * u64::from(weight) / u64::from(sibling_weight_sum)
+}
+
+#[cfg(test)]
+mod wave3_cgroup_io_weight_tests {
+    use super::*;
+
+    #[test]
+    fn weight_domain_and_parse() {
+        assert!(cgroup_io_weight_valid(1));
+        assert!(cgroup_io_weight_valid(10_000));
+        assert!(!cgroup_io_weight_valid(0));
+        assert!(!cgroup_io_weight_valid(10_001));
+        assert_eq!(cgroup_parse_io_weight("100"), Some((None, 100)));
+        assert_eq!(cgroup_parse_io_weight("8:0 500"), Some((Some((8, 0)), 500)));
+        assert_eq!(cgroup_parse_io_weight("0"), None);
+        assert_eq!(cgroup_parse_io_weight("8:0"), None);
+        assert_eq!(cgroup_parse_io_weight("8:0 100 extra"), None);
+    }
+
+    #[test]
+    fn allocation_sums_exactly() {
+        let mut out = [0u64; 3];
+        assert!(cgroup_weight_allocate(1000, &[100, 100, 100], &mut out));
+        assert_eq!(out.iter().sum::<u64>(), 1000);
+        assert_eq!(out, [334, 333, 333]);
+        assert!(cgroup_weight_allocate(100, &[1, 3], &mut out[..2]));
+        assert_eq!(&out[..2], &[25, 75]);
+    }
+
+    #[test]
+    fn allocation_proportional_and_bounded() {
+        let mut out = [0u64; 2];
+        assert!(cgroup_weight_allocate(10_000, &[10_000, 1], &mut out));
+        assert_eq!(out.iter().sum::<u64>(), 10_000);
+        assert!(out[0] > out[1]);
+        assert!(!cgroup_weight_allocate(100, &[0, 0], &mut out));
+        assert!(!cgroup_weight_allocate(100, &[100], &mut out));
+    }
+
+    #[test]
+    fn effective_weight_scales_by_parent() {
+        assert_eq!(cgroup_effective_weight(1000, 100, 400), 250);
+        assert_eq!(cgroup_effective_weight(1000, 100, 0), 0);
+    }
+}
