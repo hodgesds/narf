@@ -74,6 +74,7 @@
 #![deny(missing_debug_implementations)]
 
 extern crate alloc;
+pub mod spi_frame;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
