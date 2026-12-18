@@ -4852,3 +4852,71 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut Ixgbe) -> R) -> 
         .filter(|c| !*c.quiesced.lock())
         .map(|a| f(Arc::get_mut(a).expect("Ixgbe static has multiple owners")))
 }
+
+/// ixgbe PTP clock codec (#4076): the SYSTIM block igb/igc
+/// already drive, at the same offsets on 82599/X540/X550.
+/// Pure split/join plus the TIMINCA frequency word; PHC
+/// registration and TX/RX hwtstamp wiring are the remainder.
+/// No hardware claim.
+pub mod ptp {
+    /// `SYSTIML`: nanoseconds; reading it latches `SYSTIMH`.
+    pub const REG_SYSTIML: u64 = 0xb600;
+    /// `SYSTIMH`: seconds.
+    pub const REG_SYSTIMH: u64 = 0xb604;
+    /// `TIMINCA`: increment attributes (rate + sign).
+    pub const REG_TIMINCA: u64 = 0xb608;
+    /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
+    pub const MAX_PPB: i64 = 999_999_999;
+
+    /// Split a nanosecond clock reading into SYSTIML/SYSTIMH.
+    pub fn systim_split(ns: u64) -> Option<(u32, u32)> {
+        let sec = ns / 1_000_000_000;
+        if sec > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(((ns % 1_000_000_000) as u32, sec as u32))
+    }
+
+    /// Join a SYSTIML/SYSTIMH pair; `None` when the
+    /// nanoseconds field is out of range (a torn latch).
+    pub fn systim_join(ns_field: u32, sec_field: u32) -> Option<u64> {
+        if ns_field >= 1_000_000_000 {
+            return None;
+        }
+        Some(u64::from(sec_field) * 1_000_000_000 + u64::from(ns_field))
+    }
+
+    /// TIMINCA word for a frequency adjustment in ppb: the
+    /// increment value in the low bits, sign bit for a
+    /// negative adjustment. `None` beyond the encodable range
+    /// rather than clamping silently.
+    pub fn timinca_word(ppb: i64) -> Option<u32> {
+        if !(-MAX_PPB..=MAX_PPB).contains(&ppb) {
+            return None;
+        }
+        let magnitude = ppb.unsigned_abs() as u32;
+        Some(if ppb < 0 {
+            magnitude | (1 << 31)
+        } else {
+            magnitude
+        })
+    }
+}
+
+#[cfg(test)]
+mod w2l5_ixgbe_ptp_tests {
+    use super::ptp::*;
+
+    #[test]
+    fn systim_round_trip_and_range() {
+        assert_eq!(systim_split(1_500_000_001), Some((500_000_001, 1)));
+        assert_eq!(systim_join(500_000_001, 1), Some(1_500_000_001));
+        assert_eq!(systim_join(1_000_000_000, 1), None);
+        assert_eq!(systim_split(u64::MAX), None);
+        assert_eq!(REG_SYSTIML + 4, REG_SYSTIMH);
+        assert_eq!(REG_SYSTIMH + 4, REG_TIMINCA);
+        assert_eq!(timinca_word(0), Some(0));
+        assert_eq!(timinca_word(-1), Some(1 | (1 << 31)));
+        assert_eq!(timinca_word(MAX_PPB + 1), None);
+    }
+}
