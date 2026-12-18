@@ -44,6 +44,7 @@ pub mod mm_core;
 pub mod pagemap;
 pub mod restore;
 pub mod restore_order;
+pub mod restore_seams;
 pub mod restorer;
 pub mod sockets;
 

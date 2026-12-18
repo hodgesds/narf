@@ -886,6 +886,10 @@ mod w2l5_connected_tcp_tests {
             ns_id: None,
             shutdown: 0,
             uid: None,
+            fown_len: 0,
+            opts_len: 0,
+            ip_opts_len: 0,
+            tcp_opts_len: 0,
         }
     }
 
