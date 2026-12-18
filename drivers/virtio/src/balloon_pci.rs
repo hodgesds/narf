@@ -15,7 +15,7 @@
 //! `le32` array of PFNs (page-frame numbers, page = 4 KiB). Host
 //! ack'd via the used ring; no per-element status.
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -36,6 +36,21 @@ pub const VIRTIO_BALLOON_PCI_DEVICE: u16 = 0x1045;
 /// is a single 4 KiB page; with 4 B per PFN that's 1024 PFNs per call.
 pub const MAX_PFNS_PER_REQ: usize = 1024;
 
+/// `VIRTIO_BALLOON_F_MUST_TELL_HOST` (bit 0): the driver must tell
+/// the host before reusing balloon pages. NARF's inflate/deflate
+/// already round-trips every PFN array, so this is negotiated
+/// when offered.
+pub const VIRTIO_BALLOON_F_MUST_TELL_HOST: u64 = 1 << 0;
+/// `VIRTIO_BALLOON_F_STATS_VQ` (bit 1): queue 2 carries memory
+/// statistics requests (VirtIO 1.2 §5.5.5).
+pub const VIRTIO_BALLOON_F_STATS_VQ: u64 = 1 << 1;
+
+/// Device config (VirtIO 1.2 §5.5.4): `num_pages` (le32 @0, the
+/// target balloon size in 4 KiB pages) and `actual` (le32 @4, the
+/// size the driver has actually reached).
+const CFG_NUM_PAGES: u64 = 0;
+const CFG_ACTUAL: u64 = 4;
+
 pub struct VirtioBalloonPci {
     notify: VirtioRegion,
     notify_off_multiplier: u32,
@@ -49,6 +64,16 @@ pub struct VirtioBalloonPci {
     deflate_buf: DmaBuffer,
     inflate_notify_off: u16,
     deflate_notify_off: u16,
+    /// Device-config region, when the function exposes one.
+    device_cfg: Option<VirtioRegion>,
+    /// Stats queue (2), present only when F_STATS_VQ negotiated
+    /// and the device offers the queue. Held ready for the
+    /// statistics round-trip; no stats are fabricated meanwhile.
+    _stats_q: Option<IrqSafeSpinLock<Option<Virtqueue>>>,
+    _q_buf_stats: Option<DmaBuffer>,
+    /// Pages currently in the balloon (the `actual` config value
+    /// this driver maintains).
+    actual_pages: AtomicU32,
     pub ready: bool,
 }
 
@@ -85,11 +110,22 @@ impl VirtioBalloonPci {
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
-        // FEATURES_OK verified, FAILED on rejection. Balloon class
-        // features (stats/reporting/free-page-hint, #4106) are not
-        // wanted yet, so the class want-mask is empty.
+        // FEATURES_OK verified, FAILED on rejection. Class
+        // want-mask (#4106): MUST_TELL_HOST (already the behaviour)
+        // and STATS_VQ; reporting/free-page-hint/deflate-on-OOM
+        // remain remainder and are not claimed.
         // SAFETY: caller-owned device.
-        let negotiated = unsafe { bring_up(&common, 0) }?;
+        let negotiated = unsafe {
+            bring_up(
+                &common,
+                VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ,
+            )
+        }?;
+        // SAFETY: caller-owned device.
+        let device_cfg = match &caps.device_cfg {
+            Some(cap) => unsafe { map_cap(device, cap) }.ok(),
+            None => None,
+        };
 
         // Queues 0 (inflate) and 1 (deflate).
         let setup_q = |idx: u16| -> Result<(VirtqueueLayout, DmaBuffer, u16), VirtioPciError> {
@@ -110,6 +146,14 @@ impl VirtioBalloonPci {
         };
         let (inf_layout, inf_buf, inflate_notify_off) = setup_q(0)?;
         let (def_layout, def_buf, deflate_notify_off) = setup_q(1)?;
+        // Stats queue 2, only when negotiated; a device that
+        // negotiated F_STATS_VQ but offers no queue 2 is broken,
+        // so that is an error, not a silent downgrade.
+        let stats = if negotiated & VIRTIO_BALLOON_F_STATS_VQ != 0 {
+            Some(setup_q(2)?)
+        } else {
+            None
+        };
 
         // Scratch DMA buffers for the per-call PFN arrays. One page
         // each → 1024 PFNs per submission. Allocated once at probe so
@@ -132,6 +176,21 @@ impl VirtioBalloonPci {
         let event_idx = negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0;
         inflate_q.set_event_idx(event_idx);
         deflate_q.set_event_idx(event_idx);
+        let (stats_q, stats_buf) = match stats {
+            Some((layout, buf, _notify_off)) => {
+                // SAFETY: coherent queue page, exclusively owned.
+                let mut q = unsafe { Virtqueue::new(layout) };
+                q.set_event_idx(event_idx);
+                (Some(IrqSafeSpinLock::new(Some(q))), Some(buf))
+            }
+            None => (None, None),
+        };
+        // Seed `actual` from config: a balloon the host already
+        // inflated before probe is not ours to zero.
+        let actual = device_cfg
+            .as_ref()
+            .map(|cfg| unsafe { cfg.read32(CFG_ACTUAL) })
+            .unwrap_or(0);
         Ok(Self {
             notify,
             notify_off_multiplier,
@@ -143,6 +202,10 @@ impl VirtioBalloonPci {
             deflate_buf,
             inflate_notify_off,
             deflate_notify_off,
+            device_cfg,
+            _stats_q: stats_q,
+            _q_buf_stats: stats_buf,
+            actual_pages: AtomicU32::new(actual),
             ready: true,
         })
     }
@@ -151,13 +214,46 @@ impl VirtioBalloonPci {
     /// 4 KiB page index (phys >> 12). Polled completion. Bounded
     /// to `MAX_PFNS_PER_REQ` (1024) per call by the scratch buffer.
     pub fn inflate(&self, pfns: &[u32]) -> Result<(), VirtioPciError> {
-        self.submit_pfns(/*queue=*/ 0, pfns)
+        self.submit_pfns(/*queue=*/ 0, pfns)?;
+        self.note_actual(pfns.len() as i64);
+        Ok(())
+    }
+
+    /// Target balloon size in pages (`num_pages` config), `None`
+    /// without a config region.
+    pub fn num_pages(&self) -> Option<u32> {
+        // SAFETY: config region mapped at probe, le32 field.
+        self.device_cfg
+            .as_ref()
+            .map(|cfg| unsafe { cfg.read32(CFG_NUM_PAGES) })
+    }
+
+    /// Pages currently in the balloon (maintained `actual`).
+    pub fn actual_pages(&self) -> u32 {
+        self.actual_pages.load(Ordering::Acquire)
+    }
+
+    /// Whether the stats queue was negotiated and set up.
+    pub fn stats_queue(&self) -> bool {
+        self._stats_q.is_some()
+    }
+
+    fn note_actual(&self, delta: i64) {
+        let next = (i64::from(self.actual_pages.load(Ordering::Acquire)) + delta).max(0) as u32;
+        self.actual_pages.store(next, Ordering::Release);
+        if let Some(cfg) = &self.device_cfg {
+            // SAFETY: config region mapped at probe, le32 field;
+            // `actual` is the one config field the driver writes.
+            unsafe { cfg.write32(CFG_ACTUAL, next) };
+        }
     }
 
     /// Submit `pfns` to the deflate queue (return pages to driver).
     /// Same constraints as `inflate`.
     pub fn deflate(&self, pfns: &[u32]) -> Result<(), VirtioPciError> {
-        self.submit_pfns(/*queue=*/ 1, pfns)
+        self.submit_pfns(/*queue=*/ 1, pfns)?;
+        self.note_actual(-(pfns.len() as i64));
+        Ok(())
     }
 
     fn submit_pfns(&self, queue: u8, pfns: &[u32]) -> Result<(), VirtioPciError> {
