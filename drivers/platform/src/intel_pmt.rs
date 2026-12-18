@@ -149,3 +149,147 @@ impl TelemEntry {
         Some((abs, len))
     }
 }
+
+/// PMT telemetry read admission for the Alder Lake census device: without a
+/// discovery GUID the metric layout is unknown and reads are refused, empty
+/// and out-of-region reads are refused with overflow-safe bounds, and
+/// crashlog reads take their separate path.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmtTelemetryReadInput {
+    /// guid present.
+    pub guid_present: bool,
+    /// offset.
+    pub offset: u32,
+    /// length.
+    pub length: u32,
+    /// region len.
+    pub region_len: u32,
+    /// crashlog.
+    pub crashlog: bool,
+}
+
+/// Outcome of the telemetry sample read admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmtTelemetryReadDecision {
+    /// ReadTelemetry.
+    ReadTelemetry,
+    /// ReadCrashlog.
+    ReadCrashlog,
+    /// RefuseNoGuid.
+    RefuseNoGuid,
+    /// RefuseEmpty.
+    RefuseEmpty,
+    /// RefuseRange.
+    RefuseRange,
+}
+
+/// Decide the pmt telemetry read outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_pmt_telemetry_read(input: PmtTelemetryReadInput) -> PmtTelemetryReadDecision {
+    if !input.guid_present {
+        return PmtTelemetryReadDecision::RefuseNoGuid;
+    }
+    if input.length == 0 {
+        return PmtTelemetryReadDecision::RefuseEmpty;
+    }
+    if input.offset > input.region_len || input.length > input.region_len - input.offset {
+        return PmtTelemetryReadDecision::RefuseRange;
+    }
+    if input.crashlog {
+        return PmtTelemetryReadDecision::ReadCrashlog;
+    }
+    PmtTelemetryReadDecision::ReadTelemetry
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn pmt_telemetry_read_decision_code(decision: PmtTelemetryReadDecision) -> u32 {
+    match decision {
+        PmtTelemetryReadDecision::ReadTelemetry => 0,
+        PmtTelemetryReadDecision::ReadCrashlog => 1,
+        PmtTelemetryReadDecision::RefuseNoGuid => 2,
+        PmtTelemetryReadDecision::RefuseEmpty => 3,
+        PmtTelemetryReadDecision::RefuseRange => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn pmt_telemetry_read_is_refusal(decision: PmtTelemetryReadDecision) -> bool {
+    matches!(
+        decision,
+        PmtTelemetryReadDecision::RefuseNoGuid
+            | PmtTelemetryReadDecision::RefuseEmpty
+            | PmtTelemetryReadDecision::RefuseRange
+    )
+}
+
+#[cfg(test)]
+mod pmt_telemetry_read_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn pmt_telemetry_read_decision_table() {
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: false,
+                offset: 0,
+                length: 8,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::RefuseNoGuid
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 0,
+                length: 0,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::RefuseEmpty
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 4090,
+                length: 8,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::RefuseRange
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 0,
+                length: 8,
+                region_len: 4096,
+                crashlog: true
+            }),
+            PmtTelemetryReadDecision::ReadCrashlog
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 16,
+                length: 8,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::ReadTelemetry
+        );
+        assert_eq!(
+            pmt_telemetry_read_decision_code(PmtTelemetryReadDecision::ReadTelemetry),
+            0
+        );
+        assert!(pmt_telemetry_read_is_refusal(
+            PmtTelemetryReadDecision::RefuseNoGuid
+        ));
+    }
+}
