@@ -148,6 +148,7 @@ pub enum GpuError {
 pub mod amdgpu;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_apu_platform;
+pub mod amdgpu_poll_caps;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_displayobj;
 #[cfg(feature = "amdgpu")]
