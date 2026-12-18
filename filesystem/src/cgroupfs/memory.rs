@@ -1368,3 +1368,174 @@ impl ControllerState for MemoryState {
         self
     }
 }
+
+/// cgroup-v2 `memory.min` / `memory.low` reclaim protection
+/// (#4117; Linux memcg `mem_cgroup_protection` / `effective_protection`,
+/// mm/memcontrol.c): min is hard protection (reclaim only if nothing
+/// else can be reclaimed), low is best-effort. A child's effective
+/// protection is bounded by its parent's: protection cannot be
+/// created by nesting. This is the computation reclaim must consult;
+/// storing the values without it is the current gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryProtection {
+    pub min: u64,
+    pub low: u64,
+}
+
+/// Effective protection of a node given its parent's effective
+/// protection and the node's current usage: Linux caps each level at
+/// `min(own, parent_effective)` and never protects more than is in
+/// use. `low` is additionally capped at `min`'s level semantics:
+/// effective low is at least effective min.
+pub fn memory_effective_protection(
+    own: MemoryProtection,
+    parent_effective: MemoryProtection,
+    usage: u64,
+) -> MemoryProtection {
+    let min = own.min.min(parent_effective.min).min(usage);
+    let low = own
+        .low
+        .min(parent_effective.low.max(parent_effective.min))
+        .min(usage)
+        .max(min);
+    MemoryProtection { min, low }
+}
+
+/// Reclaim pressure classification for a cgroup at `usage` bytes:
+/// below min is protected, between min and low is best-effort
+/// protected, above low is fully reclaimable. When the whole system
+/// is under pressure and nothing unprotected remains, Linux reclaims
+/// past low, then past min as a last resort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryReclaimClass {
+    BelowMin,
+    BelowLow,
+    AboveLow,
+}
+
+pub fn memory_reclaim_class(usage: u64, effective: MemoryProtection) -> MemoryReclaimClass {
+    if usage <= effective.min {
+        MemoryReclaimClass::BelowMin
+    } else if usage <= effective.low {
+        MemoryReclaimClass::BelowLow
+    } else {
+        MemoryReclaimClass::AboveLow
+    }
+}
+
+/// Bytes reclaim may take from this cgroup in one pass given the
+/// pressure level: normal reclaim stops at low, forced reclaim
+/// (nothing else left) stops at min, emergency reclaim takes all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPressure {
+    Normal,
+    Forced,
+    Emergency,
+}
+
+pub fn memory_reclaimable(
+    usage: u64,
+    effective: MemoryProtection,
+    pressure: MemoryPressure,
+) -> u64 {
+    let floor = match pressure {
+        MemoryPressure::Normal => effective.low,
+        MemoryPressure::Forced => effective.min,
+        MemoryPressure::Emergency => 0,
+    };
+    usage.saturating_sub(floor)
+}
+
+/// `memory.oom.group` decision: when set, the OOM killer kills the
+/// whole cgroup (all processes) rather than one victim, but only if
+/// the cgroup is not the root and has more than one process;
+/// otherwise single-victim selection stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryOomGroupVerdict {
+    KillWholeGroup,
+    KillSingleVictim,
+}
+
+pub fn memory_oom_group_verdict(
+    oom_group_set: bool,
+    is_root: bool,
+    process_count: u32,
+) -> MemoryOomGroupVerdict {
+    if oom_group_set && !is_root && process_count > 1 {
+        MemoryOomGroupVerdict::KillWholeGroup
+    } else {
+        MemoryOomGroupVerdict::KillSingleVictim
+    }
+}
+
+/// Parse a `memory.min`/`memory.low`/`memory.high`/`memory.max`
+/// write: a byte count, a `K/M/G/T` suffixed count (Linux
+/// `memparse` shape), or `max`. Returns `u64::MAX` for `max`.
+pub fn memory_parse_limit(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text == "max" {
+        return Some(u64::MAX);
+    }
+    let (digits, mult) = match text.as_bytes().last() {
+        Some(b'K' | b'k') => (&text[..text.len() - 1], 1u64 << 10),
+        Some(b'M' | b'm') => (&text[..text.len() - 1], 1u64 << 20),
+        Some(b'G' | b'g') => (&text[..text.len() - 1], 1u64 << 30),
+        Some(b'T' | b't') => (&text[..text.len() - 1], 1u64 << 40),
+        _ => (text, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(mult)
+}
+
+#[cfg(test)]
+mod wave3_cgroup_memory_protection_tests {
+    use super::*;
+
+    #[test]
+    fn effective_protection_capped_by_parent_and_usage() {
+        let own = MemoryProtection { min: 500, low: 800 };
+        let parent = MemoryProtection { min: 300, low: 400 };
+        let eff = memory_effective_protection(own, parent, 1000);
+        assert_eq!(eff.min, 300);
+        assert_eq!(eff.low, 400);
+        let eff = memory_effective_protection(own, parent, 200);
+        assert_eq!(eff, MemoryProtection { min: 200, low: 200 });
+    }
+
+    #[test]
+    fn reclaim_classes_and_amounts() {
+        let eff = MemoryProtection { min: 100, low: 200 };
+        assert_eq!(memory_reclaim_class(50, eff), MemoryReclaimClass::BelowMin);
+        assert_eq!(memory_reclaim_class(150, eff), MemoryReclaimClass::BelowLow);
+        assert_eq!(memory_reclaim_class(250, eff), MemoryReclaimClass::AboveLow);
+        assert_eq!(memory_reclaimable(250, eff, MemoryPressure::Normal), 50);
+        assert_eq!(memory_reclaimable(250, eff, MemoryPressure::Forced), 150);
+        assert_eq!(memory_reclaimable(250, eff, MemoryPressure::Emergency), 250);
+        assert_eq!(memory_reclaimable(50, eff, MemoryPressure::Normal), 0);
+    }
+
+    #[test]
+    fn oom_group_matrix() {
+        assert_eq!(
+            memory_oom_group_verdict(true, false, 4),
+            MemoryOomGroupVerdict::KillWholeGroup
+        );
+        assert_eq!(
+            memory_oom_group_verdict(true, true, 4),
+            MemoryOomGroupVerdict::KillSingleVictim
+        );
+        assert_eq!(
+            memory_oom_group_verdict(false, false, 4),
+            MemoryOomGroupVerdict::KillSingleVictim
+        );
+    }
+
+    #[test]
+    fn limit_parse() {
+        assert_eq!(memory_parse_limit("max"), Some(u64::MAX));
+        assert_eq!(memory_parse_limit("1048576"), Some(1_048_576));
+        assert_eq!(memory_parse_limit("512M"), Some(512 << 20));
+        assert_eq!(memory_parse_limit("2G"), Some(2 << 30));
+        assert_eq!(memory_parse_limit("-1"), None);
+        assert_eq!(memory_parse_limit("lots"), None);
+    }
+}
