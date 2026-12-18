@@ -5,8 +5,10 @@
 # Bluetooth controllers do not bind (host stack stays in).
 # Groups with no selection surface yet (serial, gpio, watchdog,
 # RTC, ...) are always in — see build/cargo-narf/src/dev/configs.rs.
-# Footprint budgets/census from the audit spec are not yet
-# enforced by this file; they stay the #1062 remainder.
+# Footprint budgets/census from the audit spec live in
+# build/cargo-narf/src/dev/configs.rs (FootprintBudget::EMBEDDED
+# + the exact-census test); measuring a built image against
+# them in the build stays the #1062 remainder.
 
 [drivers.net]
 aqc1xx = "n"
