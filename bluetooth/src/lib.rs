@@ -58,6 +58,7 @@ pub mod classic_security;
 pub mod cmd_queue;
 pub mod coex;
 pub mod coex_pta;
+pub mod coex_publish;
 pub mod controller;
 pub mod ertm;
 pub mod event;
