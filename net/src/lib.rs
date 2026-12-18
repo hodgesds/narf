@@ -187,8 +187,8 @@ pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
 pub mod udp_sock;
-pub mod user_timeout;
 pub mod unix_park;
+pub mod user_timeout;
 pub mod veth;
 #[cfg(any(test, feature = "kernel-test"))]
 mod veth_tests;

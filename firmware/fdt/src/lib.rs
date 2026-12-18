@@ -55,17 +55,17 @@ pub struct ReservedRegion {
     pub reusable: bool,
 }
 
-pub mod console;
 pub mod compatible_match;
+pub mod console;
 pub mod cpus;
 pub mod dma;
-pub mod reg_decode;
 #[cfg(test)]
 mod host_test_shims;
-pub mod nvmem;
 pub mod interrupt_decode;
+pub mod nvmem;
 pub mod pci;
 pub mod simplefb;
+pub mod reg_decode;
 mod tests;
 pub mod translate;
 pub mod writer;
