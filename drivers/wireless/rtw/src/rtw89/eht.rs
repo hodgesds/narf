@@ -643,3 +643,36 @@ impl EhtStation {
         super::txrx_be::eht_info_fields(self.nltf_switch, self.nltf, self.ul_eht_usr_pres)
     }
 }
+
+/// Convert an advertised [`EhtCap`] into the core association
+/// profile (`LocalEht`, #4067) verbatim: MAC/PHY capability bytes
+/// and the MCS/NSS maps exactly as `eht_cap` computed them, no
+/// re-derivation. `wide160` adds the 160 MHz set (the caller owns
+/// the HE160 gate, as `LocalPhy::with_eht` checks the set form
+/// against the local HE width). This is the wiring seam only:
+/// nothing advertises EHT until a live BE station profile calls
+/// it, so association still negotiates HE at most — refuse-honest,
+/// no EHT/MLO overclaim. MLO identity stays in #1867.
+pub(super) fn local_eht(
+    cap: &EhtCap,
+    wide160: bool,
+) -> Option<narf_wireless::association::eht::LocalEht> {
+    let le80 = [
+        cap.mcs_nss_80.mcs9,
+        cap.mcs_nss_80.mcs11,
+        cap.mcs_nss_80.mcs13,
+    ];
+    let eht =
+        narf_wireless::association::eht::LocalEht::new(cap.mac_cap_info, cap.phy_cap_info, le80)
+            .ok()?;
+    if wide160 {
+        eht.with_160mhz([
+            cap.mcs_nss_160.mcs9,
+            cap.mcs_nss_160.mcs11,
+            cap.mcs_nss_160.mcs13,
+        ])
+        .ok()
+    } else {
+        Some(eht)
+    }
+}
