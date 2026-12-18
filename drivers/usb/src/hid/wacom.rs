@@ -736,6 +736,9 @@ impl WacomState {
                 pressure: 0,
                 state,
                 distance: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                orientation: 0,
             })) as usize;
         }
         n

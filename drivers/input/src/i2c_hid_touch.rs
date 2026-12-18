@@ -940,6 +940,9 @@ fn push_touch_event(
         pressure,
         state,
         distance,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
 }
 
@@ -957,6 +960,9 @@ fn push_release_touch_event(slot: u8, contact_id: u8) {
         pressure: 0,
         state: TouchState::Up,
         distance: 0,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
 }
 

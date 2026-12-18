@@ -567,6 +567,12 @@ pub struct TouchEvent {
     /// 1 = hovering in range. Always 0 on devices without the
     /// `HOVERING` quirk.
     pub distance: i32,
+    /// Contact geometry (Linux `ABS_MT_TOUCH_MAJOR`/`MINOR`):
+    /// max/min of reported width/height, 0 when unreported.
+    pub touch_major: i32,
+    pub touch_minor: i32,
+    /// Linux `ABS_MT_ORIENTATION`: 1 wider than tall, else 0.
+    pub orientation: i32,
 }
 
 impl TouchEvent {
@@ -875,6 +881,10 @@ pub enum InputEvent {
     Scroll(ScrollEvent),
     Absolute(AbsoluteEvent),
     Touch(TouchEvent),
+    /// Frame boundary (Linux `input_mt_sync_frame` + `SYN_REPORT`,
+    /// #2808): exactly one per completed MT frame, after its
+    /// slot/button events.
+    TouchFrameEnd,
     Button(ButtonEvent),
     Switch(SwitchEvent),
     /// Raw ASCII / control byte from a character-oriented source
@@ -1029,7 +1039,7 @@ fn ring_for(ev: &InputEvent) -> &'static IrqSafeSpinLock<Option<EventRing>> {
         InputEvent::Pointer(_) => &POINTER_RING,
         InputEvent::Scroll(_) => &SCROLL_RING,
         InputEvent::Absolute(_) => &ABSOLUTE_RING,
-        InputEvent::Touch(_) => &TOUCH_RING,
+        InputEvent::Touch(_) | InputEvent::TouchFrameEnd => &TOUCH_RING,
         InputEvent::Button(_) => &BUTTON_RING,
         InputEvent::Switch(_) => &SWITCH_RING,
         InputEvent::AsciiByte(_) => &BYTE_RING,
