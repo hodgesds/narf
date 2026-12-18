@@ -933,6 +933,8 @@ pub enum SockError {
     /// (Linux `sk_setsockopt`, net/core/sock.c: SO_TYPE / SO_PROTOCOL /
     /// SO_DOMAIN / SO_ERROR).
     NoProtoOpt,
+    /// `ETOOMANYREFS` — SCM_RIGHTS inflight cap (`unix_attach_fds`).
+    TooManyRefs,
     /// An errno produced by the kernel TCP stack (`narf_net::tcp::core`'s
     /// `*_errno` calls), which already chose Linux's errno for the condition
     /// (e.g. ECONNRESET, ETIMEDOUT, EHOSTUNREACH). Positive value.
@@ -984,6 +986,7 @@ impl SockError {
             Self::HostUnreach => errno::EHOSTUNREACH as i32,
             Self::Busy => errno::EBUSY as i32,
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
+            Self::TooManyRefs => errno::ETOOMANYREFS as i32,
             Self::Stack(e) => e,
         }
     }
@@ -1802,11 +1805,69 @@ pub fn deliver_wire_datagram(
 /// Descriptor flags such as `FD_CLOEXEC` belong to the sender's fd slot and
 /// are intentionally not carried. File status flags belong to the open file
 /// description and therefore must survive installation in the receiver.
-#[derive(Clone)]
 pub(crate) struct ScmRightsFile {
     pub(crate) ops: Arc<dyn FileOps>,
     pub(crate) status_flags: u32,
     pub(crate) description: Option<crate::fd::Description>,
+    /// Counted in [`SCM_INFLIGHT`] while queued for a receiver.
+    /// Clones (MSG_PEEK duplicates) are not counted: Linux counts
+    /// the queued reference once, the peek installs its own fd.
+    pub(crate) counted: bool,
+}
+
+/// Queued SCM_RIGHTS references system-wide (Linux
+/// `unix_tot_inflight`, per-user there; NARF has no per-user
+/// accounting object yet, so the cap is global — disclosed on
+/// #4095). Incremented when a batch is queued, decremented when
+/// the queued reference is dropped (received and installed,
+/// discarded with its socket, or refused at queue time).
+static SCM_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+
+impl Clone for ScmRightsFile {
+    fn clone(&self) -> Self {
+        Self {
+            ops: self.ops.clone(),
+            status_flags: self.status_flags,
+            description: self.description.clone(),
+            counted: false,
+        }
+    }
+}
+
+impl Drop for ScmRightsFile {
+    fn drop(&mut self) {
+        if self.counted {
+            SCM_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl ScmRightsFile {
+    fn mark_inflight(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            SCM_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Linux `unix_attach_fds`: refuse a batch that would push
+/// inflight SCM_RIGHTS past the sender's RLIMIT_NOFILE with
+/// -ETOOMANYREFS, so a sender cannot pin unbounded open files in
+/// receivers' queues.
+fn scm_inflight_check(fds: &[ScmRightsFile]) -> Result<(), SockError> {
+    if fds.is_empty() {
+        return Ok(());
+    }
+    let limit = crate::handlers::task_nofile_limit(crate::handlers::current_task_id());
+    if SCM_INFLIGHT
+        .load(Ordering::Acquire)
+        .saturating_add(fds.len() as u64)
+        > limit
+    {
+        return Err(SockError::TooManyRefs);
+    }
+    Ok(())
 }
 
 /// One enqueued UDP-style datagram. Owns the payload bytes (UDP
@@ -12285,6 +12346,10 @@ impl SocketFile {
                     (self.passcred() || dest_sock.passcred())
                         .then(crate::handlers::current_scm_ucred)
                 });
+                let mut fds = fds;
+                for fd in &mut fds {
+                    fd.mark_inflight();
+                }
                 let pkt = DgramPacket {
                     peer_unix: local_addr,
                     sender_cred,
@@ -13261,6 +13326,7 @@ impl SocketFile {
         fds: Vec<ScmRightsFile>,
         explicit_cred: Option<Ucred>,
     ) -> Result<usize, SockError> {
+        scm_inflight_check(&fds)?;
         let sndbuf = self.options.lock().sndbuf as usize;
         let state = self.state.lock();
         let tx = match &*state {
@@ -13344,6 +13410,7 @@ impl SocketFile {
         if self.domain != AF_UNIX || self.kind != SOCK_DGRAM {
             return Err(SockError::InvalidArg);
         }
+        scm_inflight_check(&fds)?;
         match self.dispatch_unix_dgram_with_fds(
             SocketOp::Send { buf, flags, addr },
             fds,
@@ -14109,7 +14176,10 @@ impl RingBuf {
             g.buf.extend(src[sent..sent + unit].iter().copied());
             g.stream_write_seq = end;
             if first {
-                if let Some(fds) = fds.take().filter(|f| !f.is_empty()) {
+                if let Some(mut fds) = fds.take().filter(|f| !f.is_empty()) {
+                    for fd in &mut fds {
+                        fd.mark_inflight();
+                    }
                     g.stream_controls.push_back(StreamControl {
                         offset: marker,
                         end,
@@ -14176,6 +14246,10 @@ impl RingBuf {
         data.try_reserve_exact(src.len())
             .map_err(|_| SockError::NoMemory)?;
         data.extend_from_slice(src);
+        let mut fds = fds;
+        for fd in &mut fds {
+            fd.mark_inflight();
+        }
         g.packets.push_back(PacketRecord { data, fds, cred });
         g.packet_bytes += src.len();
         let sample = self.sample(&mut g);
@@ -15169,6 +15243,7 @@ fn smoke_unix_dgram_scm_rights_delivers_per_datagram() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
     match sender.unix_dgram_sendmsg(b"FDSTORE=1", 0, Some(addr), alloc::vec![passed_right], None) {
         Ok(n) if n == b"FDSTORE=1".len() => {}
@@ -15214,6 +15289,7 @@ fn smoke_unix_dgram_peek_duplicates_scm_rights() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
     if sender
         .unix_dgram_sendmsg(b"peek", 0, Some(addr), alloc::vec![right], None)
@@ -15242,6 +15318,84 @@ kernel_test_in!(
     "userspace/socket",
     smoke_unix_dgram_peek_duplicates_scm_rights
 );
+
+/// #4095 item 5: queued SCM_RIGHTS count against the inflight cap
+/// (Linux `unix_tot_inflight` vs RLIMIT_NOFILE, -ETOOMANYREFS);
+/// receiving and dropping the batch releases the count, and a peek
+/// duplicate does not double-count.
+fn smoke_unix_scm_inflight_cap() -> TestResult {
+    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-scm-inflight".to_vec(),
+    };
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to bind scm-inflight receiver");
+    }
+    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let right = ScmRightsFile {
+        ops: passed.clone(),
+        status_flags: 0,
+        description: None,
+        counted: false,
+    };
+    let baseline = SCM_INFLIGHT.load(Ordering::Acquire);
+    let limit = crate::handlers::task_nofile_limit(crate::handlers::current_task_id());
+    let fill = limit.saturating_sub(baseline) as usize;
+    if fill == 0 || fill > 8192 {
+        return TestResult::Skip("inflight baseline already at cap");
+    }
+    let batch: Vec<ScmRightsFile> = (0..fill).map(|_| right.clone()).collect();
+    if sender
+        .unix_dgram_sendmsg(b"fill", 0, Some(addr.clone()), batch, None)
+        .is_err()
+    {
+        return TestResult::Fail("scm-inflight fill send failed");
+    }
+    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline + fill as u64 {
+        return TestResult::Fail("queued SCM_RIGHTS were not counted inflight");
+    }
+    // One more reference exceeds RLIMIT_NOFILE inflight.
+    match sender.unix_dgram_sendmsg(b"over", 0, Some(addr), alloc::vec![right.clone()], None) {
+        Err(SockError::TooManyRefs) => {}
+        _ => return TestResult::Fail("over-cap SCM_RIGHTS send was not ETOOMANYREFS"),
+    }
+    // Peek duplicates do not double-count; consuming receive +
+    // dropping the batch releases the whole count.
+    let mut payload = [0u8; 8];
+    match receiver.dispatch_op(SocketOp::Recv {
+        buf: &mut payload,
+        flags: MSG_PEEK,
+    }) {
+        SocketOpResult::Received { .. } => {}
+        _ => return TestResult::Fail("scm-inflight peek failed"),
+    }
+    drop(receiver.unix_take_recv_fds());
+    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline + fill as u64 {
+        return TestResult::Fail("peek duplicate changed the inflight count");
+    }
+    match receiver.dispatch_op(SocketOp::Recv {
+        buf: &mut payload,
+        flags: 0,
+    }) {
+        SocketOpResult::Received { .. } => {}
+        _ => return TestResult::Fail("scm-inflight receive failed"),
+    }
+    let received = receiver.unix_take_recv_fds();
+    if received.len() != fill {
+        return TestResult::Fail("scm-inflight batch size changed");
+    }
+    drop(received);
+    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline {
+        return TestResult::Fail("inflight count leaked after receive");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_scm_inflight_cap);
 
 /// Without CONFIG_AF_UNIX_OOB, recv(MSG_OOB) is -EOPNOTSUPP on every
 /// AF_UNIX type and must not consume the queued data.
@@ -16593,6 +16747,7 @@ fn smoke_unix_sendmsg_targets_reader_and_preserves_fallback() -> TestResult {
             ops: passed.clone(),
             status_flags: 0,
             description: None,
+            counted: false,
         }];
         if !matches!(sender.unix_sendmsg(b"x", rights, None), Ok(1)) {
             return Err("ancillary send failed");
@@ -17302,6 +17457,7 @@ fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
 
     if ring.write(b"plain") != Ok(5)
@@ -17343,11 +17499,13 @@ fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
         ops: first.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
     let second_right = ScmRightsFile {
         ops: second.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
 
     if ring.write_stream_with_fds(b"a", alloc::vec![first_right], None) != Ok(1)

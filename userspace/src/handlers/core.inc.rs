@@ -1471,7 +1471,7 @@ pub fn bootstrap_init() {
 /// The `end` argument `fs/file.c::alloc_fd` measures descriptor allocation
 /// against: a task's RLIMIT_NOFILE soft limit, or the boot default before the
 /// task has rlimits of its own.
-fn task_nofile_limit(task: u64) -> u64 {
+pub(crate) fn task_nofile_limit(task: u64) -> u64 {
     read_rlimit(task, RLIMIT_NOFILE_RESOURCE)
         .map(|limit| limit.cur)
         .unwrap_or_else(|| default_rlimits()[RLIMIT_NOFILE_RESOURCE].cur)
