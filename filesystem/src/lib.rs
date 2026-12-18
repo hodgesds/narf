@@ -115,8 +115,8 @@ pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
 pub mod ntty;
-pub mod overlayfs;
 pub mod overlay_redirect;
+pub mod overlayfs;
 pub mod page_cache;
 mod pathwalk;
 /// Shared page-buffer storage for Linux anonymous pipes and named FIFOs.
