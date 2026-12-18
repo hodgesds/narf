@@ -529,6 +529,19 @@ pub fn hotplug_isr() {
         }
         if sts & slot_bits::MRL_SENSOR_CHANGED != 0 {
             HOTPLUG_MRL_COUNT.fetch_add(1, Ordering::Relaxed);
+            // MRL-open consumer (#1847): the retention latch is
+            // open, so the card is being extracted — dispatch
+            // Detach and cut slot power (Linux pciehp powers the
+            // slot off on MRL open) instead of leaving a powered
+            // slot under an open latch. Skipped when presence
+            // also changed in this event: the presence path below
+            // owns that transition and a second Detach would
+            // double-report the removal.
+            if mrl_open_removal(sts) {
+                let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, &SlotCaps::decode(scap));
+                // SAFETY: cfg_phys/pcie_off validated above.
+                unsafe { policy.on_remove(d.addr) };
+            }
         }
         if sts & slot_bits::POWER_FAULT_DETECTED != 0 {
             HOTPLUG_POWER_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -574,6 +587,17 @@ pub static HOTPLUG_MRL_COUNT: core::sync::atomic::AtomicU64 =
 /// `pciehp` power-fault handling); the count is the record.
 pub static HOTPLUG_POWER_FAULT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
+/// Whether a Slot Status snapshot demands the MRL-open removal
+/// path (#1847): MRL changed, the latch state reads open
+/// (`SLOT_STATUS_MRL_SENSOR_STATE`, PCIe §7.5.3.11: 1 = open),
+/// and presence did not change in the same event (that path
+/// owns the transition). Pure decision, fixture-tested.
+pub const fn mrl_open_removal(sts: u16) -> bool {
+    sts & slot_bits::MRL_SENSOR_CHANGED != 0
+        && sts & SLOT_STATUS_MRL_SENSOR_STATE != 0
+        && sts & slot_bits::PRESENCE_DETECT_CHANGED == 0
+}
 
 /// Slot Control interrupt enables for a slot with `caps` (#1847):
 /// the master hot-plug interrupt enable plus every per-event
@@ -775,4 +799,25 @@ mod slot_enable_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/hotplug", smoke_slot_control_enable);
+
+    fn smoke_mrl_open_removal() -> TestResult {
+        let open = slot_bits::MRL_SENSOR_CHANGED | SLOT_STATUS_MRL_SENSOR_STATE;
+        if !mrl_open_removal(open) {
+            return TestResult::Fail("MRL open must demand removal");
+        }
+        // Latch closed again: no removal.
+        if mrl_open_removal(slot_bits::MRL_SENSOR_CHANGED) {
+            return TestResult::Fail("MRL close must not remove");
+        }
+        // Presence changed in the same event: presence path owns it.
+        if mrl_open_removal(open | slot_bits::PRESENCE_DETECT_CHANGED) {
+            return TestResult::Fail("presence change must own the transition");
+        }
+        // State bit alone (no change event) is not an extraction.
+        if mrl_open_removal(SLOT_STATUS_MRL_SENSOR_STATE) {
+            return TestResult::Fail("MRL state without change must not remove");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_mrl_open_removal);
 }
