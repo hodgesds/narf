@@ -39,6 +39,7 @@ pub mod disk_policy;
 pub mod dispatch;
 pub mod dm_crypt;
 mod dm_crypt_iv;
+pub mod factor_policy;
 pub mod encrypted;
 pub mod fs_detect;
 pub mod io_scheduler;
