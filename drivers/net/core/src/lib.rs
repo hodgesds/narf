@@ -24,6 +24,7 @@ extern crate alloc;
 pub mod can;
 pub mod can_bittiming;
 pub mod can_mcan;
+pub mod can_mcan_host;
 pub mod can_socket;
 pub mod phy;
 pub mod publish;
