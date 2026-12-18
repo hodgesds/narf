@@ -789,3 +789,13 @@ fn smoke_i801_plan_write_word_data() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_i801_plan_write_word_data);
+
+fn smoke_i801_plan_quick() -> TestResult {
+    use crate::i801::plan_quick;
+    // Quick: address R/W bit is the payload, size field 0.
+    if plan_quick(0x50, false) != (0xa0, 0x00) || plan_quick(0x50, true) != (0xa1, 0x00) {
+        return TestResult::Fail("i801 quick planning drifted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-i2c", smoke_i801_plan_quick);
