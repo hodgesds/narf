@@ -5812,17 +5812,18 @@ impl E1000 {
 }
 
 mod tests {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::pm::RegBank;
     use super::{
         alloc_coherent, channel, mta_bit, mta_word, multicast_hash12, rar_encode, rar_slot_ok,
-        vfta_bit, vfta_word, vlan_reinsert_tag, vlan_tci_parts, DmaBuffer, DmaPool, Frame,
-        IrqSafeSpinLock, MmioRegion, MulticastFilter, RxDesc, TxDesc, TxQueueState, VlanFilter,
-        E1000, RX_RING_LEN, RX_RING_N, TXD_CMD_EOP, TXD_CMD_IFCS, TXD_CMD_RS, TXD_CMD_VLE,
-        TXD_STAT_DD, TX_RING_LEN, TX_RING_N, TX_RING_USABLE, TX_TIMEOUT_NS,
+        vfta_bit, vfta_word, vlan_reinsert_tag, vlan_tci_parts, DmaBuffer, DmaPool, EthtoolPause,
+        Frame, IrqSafeSpinLock, MmioRegion, MulticastFilter, PtpState, RxDesc, TxDesc,
+        TxQueueState, VlanFilter, E1000, RX_RING_LEN, RX_RING_N, TXD_CMD_EOP, TXD_CMD_IFCS,
+        TXD_CMD_RS, TXD_CMD_VLE, TXD_STAT_DD, TX_RING_LEN, TX_RING_N, TX_RING_USABLE,
+        TX_TIMEOUT_NS,
     };
 
     fn smoke_partial_tso_ring_requires_deferred_batch_flush() -> TestResult {

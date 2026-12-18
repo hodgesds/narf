@@ -1209,7 +1209,7 @@ kernel_test_in!("userspace/perf_mmap", smoke_perf_mmap_calc_limits_eperm);
 /// budget decision: wake only at the watermark, drain in bounded
 /// batches, and account lost samples honestly instead of spinning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub struct PerfRingState {
     /// Ring capacity in bytes (power of two, excluding header page).
     pub capacity: u64,
@@ -1222,7 +1222,7 @@ pub struct PerfRingState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum PerfRingWakeup {
     /// Below watermark: producer keeps writing, reader sleeps.
     Sleep,
@@ -1233,7 +1233,7 @@ pub enum PerfRingWakeup {
     WakeLost,
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_ring_wakeup(state: PerfRingState) -> PerfRingWakeup {
     if state.unread >= state.capacity {
         PerfRingWakeup::WakeLost
@@ -1249,7 +1249,7 @@ pub fn perf_ring_wakeup(state: PerfRingState) -> PerfRingWakeup {
 /// and a slow reader cannot hold the ring hostage. Returns bytes to
 /// drain given the next record sizes are unknown — the caller stops
 /// at the first record boundary past the budget.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_ring_drain_budget(state: PerfRingState, max_records: u32, avg_record: u64) -> u64 {
     let by_records = u64::from(max_records).saturating_mul(avg_record.max(1));
     let by_ring = (state.capacity / 2).max(1);
@@ -1263,7 +1263,7 @@ pub fn perf_ring_drain_budget(state: PerfRingState, max_records: u32, avg_record
 /// `wakeup_watermark` attr; a watermark above half the ring causes
 /// loss bursts, below one record causes wakeup storms. Clamp into
 /// [record, capacity/2].
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_ring_watermark(capacity: u64, requested: u64, record_bytes: u64) -> u64 {
     let low = record_bytes.max(8);
     let high = (capacity / 2).max(low);
@@ -1274,14 +1274,14 @@ pub fn perf_ring_watermark(capacity: u64, requested: u64, record_bytes: u64) -> 
 /// sample is lost (counted), never partially written — a torn
 /// record desynchronises the reader permanently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum PerfRingWrite {
     Write,
     LostRingFull,
     LostRecordTooBig,
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_ring_write_verdict(state: PerfRingState, record_bytes: u64) -> PerfRingWrite {
     if record_bytes > state.capacity {
         PerfRingWrite::LostRecordTooBig
@@ -1296,15 +1296,15 @@ pub fn perf_ring_write_verdict(state: PerfRingState, record_bytes: u64) -> PerfR
 /// batches; the pending count resets when reported. Reporting zero
 /// is suppressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub struct PerfLostAccounting {
     pub pending: u64,
     pub total_reported: u64,
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 impl PerfLostAccounting {
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(test)]
     pub fn note_lost(&mut self, count: u64) {
         self.pending += count;
     }
@@ -1391,7 +1391,7 @@ mod wave3_perf_ring_drain_tests {
 
 /// How one `/proc/<pid>/maps` read should be served.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum MapsReadPlan {
     /// Offset 0 with a small mm: snapshot and format in one pass.
     SnapshotInline,
@@ -1409,14 +1409,14 @@ pub enum MapsReadPlan {
 
 /// VMA count above which a maps read must check out instead of
 /// formatting under the lock.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const MAPS_CHECKOUT_VMA_THRESHOLD: usize = 64;
 
 /// Decide the maps read plan. `offset` is the file position,
 /// `vma_count` the mm size, `snapshot_live` whether a checked-out
 /// snapshot exists for this open file, and `mm_generation` /
 /// `snapshot_generation` the mm change counter at checkout vs now.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn maps_read_plan(
     offset: u64,
     vma_count: usize,
@@ -1440,7 +1440,7 @@ pub fn maps_read_plan(
 /// Bounded chunk plan for formatting a checked-out snapshot: how
 /// many VMA lines one fill may format before yielding, so a huge
 /// mm cannot monopolise the reader's timeslice.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn maps_format_chunk(vma_count: usize, user_buffer: usize) -> usize {
     // ~128 bytes per maps line is the Linux seq_file shape; never
     // format more lines than the buffer can hold, and always make
@@ -1452,7 +1452,7 @@ pub fn maps_format_chunk(vma_count: usize, user_buffer: usize) -> usize {
 /// Reader wakeup the perf drain tail should emit after committing
 /// samples.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum PerfReaderWake {
     /// Nothing committed; nobody wakes.
     None,
@@ -1467,7 +1467,7 @@ pub enum PerfReaderWake {
 /// a global notify on every drain pass; the correct shape is
 /// rising-edge: readiness fires only on the 0→watermark crossing,
 /// and a plain targeted wake only when bytes were committed.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_reader_wake(
     committed_bytes: u64,
     unread_before: u64,
@@ -1487,7 +1487,7 @@ pub fn perf_reader_wake(
 /// Whether queueing a drain pass is needed: only the 0→1
 /// transition of pending work queues; a pass already queued or
 /// running absorbs further samples.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_drain_queue_needed(pending_before: u32, new_samples: u32) -> bool {
     pending_before == 0 && new_samples > 0
 }
@@ -1497,7 +1497,7 @@ pub fn perf_drain_queue_needed(pending_before: u32, new_samples: u32) -> bool {
 /// group (more members than counters, a member pinned elsewhere)
 /// must back off instead of re-arming the 1 kHz rotation forever.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum MuxRotation {
     /// Rotate at the normal interval.
     Normal,
@@ -1510,7 +1510,7 @@ pub enum MuxRotation {
 
 /// Decide mux rotation from consecutive failed schedule-in passes.
 /// `base_interval_ms` is the normal mux interval (1 ms at 1 kHz).
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn mux_rotation(failed_passes: u32, base_interval_ms: u32) -> MuxRotation {
     match failed_passes {
         0 => MuxRotation::Normal,
@@ -1523,7 +1523,7 @@ pub fn mux_rotation(failed_passes: u32, base_interval_ms: u32) -> MuxRotation {
 
 /// Whether a parked mux group should resume rotation: only when
 /// the group composition or counter availability changed.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn mux_resume(composition_changed: bool, counter_freed: bool) -> bool {
     composition_changed || counter_freed
 }
@@ -1598,7 +1598,7 @@ mod lane9_perf_top_remainder_tests {
 
 /// One drain-tail/maps consumer decision.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub struct PerfTopConsumerPlan {
     /// Reader wakeup to emit for the committed samples.
     pub reader_wake: PerfReaderWake,
@@ -1614,7 +1614,7 @@ pub struct PerfTopConsumerPlan {
 
 /// Build the consumer plan from drain and maps state.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn perf_top_consumer_plan(
     committed_bytes: u64,
     unread_before: u64,

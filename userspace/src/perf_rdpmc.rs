@@ -497,28 +497,28 @@ kernel_test_in!("userspace/perf_rdpmc", smoke_perf_rdpmc_mode);
 /// to fixed counter 0 whose enable bits (EN0 + PMI0 + ring-level)
 /// were never set, or whose count is never folded. This decision
 /// core computes the CTRL value and the fold rule in one place.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTR_INST_RETIRED: u32 = 0;
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTR_CPU_CLK_CORE: u32 = 1;
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTR_CPU_CLK_REF: u32 = 2;
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTR_COUNT: u32 = 3;
 
 /// Per-counter CTRL nibble: bit0 enable ring>0 (user), bit1 enable
 /// ring0 (kernel), bit2 anythread, bit3 PMI enable.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTRL_USER: u64 = 1 << 0;
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTRL_KERNEL: u64 = 1 << 1;
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTRL_ANYTHREAD: u64 = 1 << 2;
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTRL_PMI: u64 = 1 << 3;
 
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub struct FixedCounterRequest {
     pub counter: u32,
     pub exclude_user: bool,
@@ -529,7 +529,7 @@ pub struct FixedCounterRequest {
 
 /// CTRL nibble for one fixed counter; `None` for a counter index
 /// the CPU does not have (CPUID Fn0A EDX fixed count).
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn fixed_ctr_ctrl_nibble(req: FixedCounterRequest, fixed_present: u32) -> Option<u64> {
     if req.counter >= fixed_present.min(FIXED_CTR_COUNT) {
         return None;
@@ -551,7 +551,7 @@ pub fn fixed_ctr_ctrl_nibble(req: FixedCounterRequest, fixed_present: u32) -> Op
 }
 
 /// Whole IA32_FIXED_CTR_CTRL value from per-counter nibbles.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn fixed_ctr_ctrl_value(nibbles: [u64; 3]) -> u64 {
     nibbles[0] | (nibbles[1] << 4) | (nibbles[2] << 8)
 }
@@ -561,14 +561,14 @@ pub fn fixed_ctr_ctrl_value(nibbles: [u64; 3]) -> u64 {
 /// else must take a general-purpose counter — silently dropping it
 /// is the instructions=0 failure mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum FixedCounterAllocation {
     Fixed(u32),
     GeneralPurpose,
     RefuseNoCounter,
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn fixed_counter_allocation(
     event_select: u32,
     fixed_present: u32,
@@ -592,16 +592,16 @@ pub fn fixed_counter_allocation(
 /// negative jump. A zero delta with the counter enabled and the task
 /// running is the #3357 red flag, named here so diagnostics can
 /// assert on it instead of reporting 0 silently.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const FIXED_CTR_MASK: u64 = (1 << 48) - 1;
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const fn fixed_ctr_delta(previous: u64, current: u64) -> u64 {
     current.wrapping_sub(previous) & FIXED_CTR_MASK
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub enum FixedCtrHealth {
     Counting,
     /// Enabled, task ran, delta zero: enable or fold path broken.
@@ -609,7 +609,7 @@ pub enum FixedCtrHealth {
     Disabled,
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub fn fixed_ctr_health(enabled: bool, task_ran: bool, delta: u64) -> FixedCtrHealth {
     if !enabled {
         FixedCtrHealth::Disabled
@@ -622,12 +622,12 @@ pub fn fixed_ctr_health(enabled: bool, task_ran: bool, delta: u64) -> FixedCtrHe
 
 /// RDPMC index encoding: fixed counters are read with ECX bit30 set
 /// plus the counter index; GP counters use the plain index.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const fn rdpmc_index_fixed(counter: u32) -> u32 {
     (1 << 30) | counter
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 pub const fn rdpmc_index_gp(counter: u32) -> u32 {
     counter
 }
