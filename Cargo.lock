@@ -3176,6 +3176,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-drivers",
+ "narf-drivers-gpio",
  "narf-drivers-i2c",
  "narf-drivers-leds",
  "narf-drivers-net-core",
