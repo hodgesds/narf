@@ -24,7 +24,7 @@
 //! `utf8`/`uni_xlate` (NARF decodes long names as UTF-16 → UTF-8
 //! unconditionally and has no NLS table set), `shortname=` (the 8.3 name is
 //! only ever a lookup fallback, never what readdir reports),
-//! `discard`/`usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
+//! `usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
 //! `errors=`, `check=`, `allow_utime=` (NARF's `utime` path does not consult
 //! it) and `sys_immutable`. Linux accepts each of them, so refusing them
 //! would break a legitimate mount line; applying them needs subsystems NARF
@@ -53,6 +53,11 @@ pub struct FatOpts {
     /// inode's data and metadata on last close so removable media can
     /// be pulled sooner). Acted on in `FatNode::flush`.
     pub flush: bool,
+    /// `discard`: issue a device discard for freed clusters
+    /// (`sbi->options.discard`; Linux `fat_free_clusters` collects
+    /// the freed run and discards it so flash media can reclaim
+    /// the blocks). Acted on in `FatVolume::free_chain`.
+    pub discard: bool,
 }
 
 impl FatOpts {
@@ -64,6 +69,7 @@ impl FatOpts {
             rodir: false,
             tz_offset_secs: 0,
             flush: false,
+            discard: false,
         }
     }
 
@@ -158,6 +164,14 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
             fsopts::flag_only(opt.value)?;
             opts.flush = true;
         }
+        "discard" => {
+            fsopts::flag_only(opt.value)?;
+            opts.discard = true;
+        }
+        "nodiscard" => {
+            fsopts::flag_only(opt.value)?;
+            opts.discard = false;
+        }
         // `tz=UTC` pins the on-disk times to UTC, which is what NARF decodes
         // them as already (it keeps no kernel timezone).
         "tz" => fsopts::enum_value(opt.value, TZ)?,
@@ -182,10 +196,8 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
         "shortname" => fsopts::enum_value(opt.value, SHORTNAME)?,
         "conv" => fsopts::string_value(opt.value)?,
         // `fsparam_flag` / `fsparam_flag_no` / `fsparam_bool` shapes.
-        "usefree" | "nocase" | "quiet" | "debug" | "sys_immutable" | "discard"
-        | "dos1xfloppy" | "uni_xlate" | "nonumtail" | "dots" | "nodots" => {
-            fsopts::flag_only(opt.value)?
-        }
+        "usefree" | "nocase" | "quiet" | "debug" | "sys_immutable" | "dos1xfloppy"
+        | "uni_xlate" | "nonumtail" | "dots" | "nodots" => fsopts::flag_only(opt.value)?,
         "utf8" | "dotsOK" => {
             if let Some(v) = opt.value {
                 if !BOOL.contains(&v) {
@@ -200,9 +212,8 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
                 }
             }
         }
-        // `fsparam_flag_no("discard")` also spells the negative form, and
         // `posix` is Linux's deprecated-but-accepted no-op.
-        "nodiscard" | "posix" => fsopts::flag_only(opt.value)?,
+        "posix" => fsopts::flag_only(opt.value)?,
         // `"%s: Unknown parameter '%s'"` — EINVAL.
         _ => return Err(FsError::InvalidData),
     }
@@ -247,6 +258,19 @@ fn smoke_fat_opts_accept_removable_media_lines() -> TestResult {
     }
     if FatOpts::defaults(0, 0, 0o022).flush {
         return TestResult::Fail("flush must default off");
+    }
+    // `discard` is acted on (freed clusters discarded), and the
+    // negative form clears it again (#3687).
+    match parse("discard", 0, 0, 0o022) {
+        Ok(o) if o.discard => {}
+        _ => return TestResult::Fail("discard did not reach the mount state"),
+    }
+    match parse("discard,nodiscard", 0, 0, 0o022) {
+        Ok(o) if !o.discard => {}
+        _ => return TestResult::Fail("nodiscard must clear discard"),
+    }
+    if FatOpts::defaults(0, 0, 0o022).discard {
+        return TestResult::Fail("discard must default off");
     }
     TestResult::Pass
 }
