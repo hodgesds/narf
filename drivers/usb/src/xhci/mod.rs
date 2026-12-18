@@ -2705,6 +2705,76 @@ impl Xhci {
         true
     }
 
+    /// Suspend root port `port` (PLS=U3, wake enables armed;
+    /// see [`op::port_suspend_write_value`]). Returns false
+    /// when the port has no enabled device in U0/U1/U2.
+    /// Caller arms device remote wakeup first
+    /// (`SET_FEATURE(DEVICE_REMOTE_WAKEUP)`) when the device
+    /// supports it, as Linux `usb_suspend_both` does.
+    pub fn root_port_suspend(&self, port: u8) -> bool {
+        let Some(v) = self.portsc(port) else {
+            return false;
+        };
+        let Some(write) = op::port_suspend_write_value(v) else {
+            return false;
+        };
+        let off = self.op_off + OP_PORTSC_BASE + ((port as u64 - 1) * PORT_REGS_STRIDE);
+        // SAFETY: identity-mapped MMIO; `portsc` checked the range.
+        unsafe { self.mmio.write32(off, write) };
+        true
+    }
+
+    /// Whether root port `port` is suspended (PLS=U3).
+    pub fn root_port_suspended(&self, port: u8) -> bool {
+        self.portsc(port).is_some_and(op::port_is_suspended)
+    }
+
+    /// Resume a suspended root port: USB2 ports take resume
+    /// signalling (PLS=Resume for 20 ms, USB 2.0 §7.1.7.6)
+    /// then U0; USB3 links go straight to U0. Polls for
+    /// PED+U0 within 50 ms. Idempotent: a port not in U3
+    /// reports success without a write.
+    pub async fn root_port_resume(&self, port: u8) -> bool {
+        let Some(v) = self.portsc(port) else {
+            return false;
+        };
+        if !op::port_is_suspended(v) {
+            return true;
+        }
+        let usb3 = self.port_protocols[port as usize] == 3;
+        let off = self.op_off + OP_PORTSC_BASE + ((port as u64 - 1) * PORT_REGS_STRIDE);
+        if !usb3 {
+            if let Some(write) = op::port_resume_write_value(v, false, true) {
+                // SAFETY: identity-mapped MMIO; range checked.
+                unsafe { self.mmio.write32(off, write) };
+            }
+            Self::settle(20).await;
+        }
+        // Re-read: PLS may have moved to Resume/U0 already.
+        if let Some(cur) = self.portsc(port) {
+            if op::port_is_suspended(cur) {
+                if let Some(write) = op::port_resume_write_value(cur, usb3, false) {
+                    // SAFETY: identity-mapped MMIO; range checked.
+                    unsafe { self.mmio.write32(off, write) };
+                }
+            }
+        }
+        let deadline = narf_time::Deadline::after_ms(50);
+        loop {
+            if let Some(cur) = self.portsc(port) {
+                if cur & PORTSC_PED != 0
+                    && op::PortLinkState::from_portsc(cur) == Some(op::PortLinkState::U0)
+                {
+                    return true;
+                }
+            }
+            if deadline.expired() {
+                return false;
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+
     /// `true` if the port currently has a connected device (PORTSC.CCS).
     pub fn port_connected(&self, port: u8) -> bool {
         self.portsc(port).is_some_and(|v| v & PORTSC_CCS != 0)

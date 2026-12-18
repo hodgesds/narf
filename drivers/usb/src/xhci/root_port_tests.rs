@@ -108,3 +108,58 @@ kernel_test_in!(
     "drivers/usb/xhci/root_port",
     smoke_xhci_warm_reset_for_inactive_and_compliance
 );
+
+fn smoke_xhci_root_port_suspend_resume() -> TestResult {
+    use super::op::{
+        port_is_suspended, port_resume_write_value, port_suspend_write_value, PORTSC_LWS,
+        PORTSC_PLS_MASK, PORTSC_WCE, PORTSC_WDE, PORTSC_WOE,
+    };
+    // Enabled U0 port suspends: PLS=U3 + LWS + wake enables,
+    // PED/PR never echoed, PP kept.
+    let u0 = PORTSC_PP | PORTSC_CCS | PORTSC_PED;
+    let Some(w) = port_suspend_write_value(u0) else {
+        return TestResult::Fail("enabled U0 root port refused suspend");
+    };
+    if (w & PORTSC_PLS_MASK) >> 5 != 3
+        || w & PORTSC_LWS == 0
+        || w & (PORTSC_WCE | PORTSC_WDE | PORTSC_WOE) != (PORTSC_WCE | PORTSC_WDE | PORTSC_WOE)
+        || w & (PORTSC_PED | PORTSC_PR) != 0
+        || w & PORTSC_PP == 0
+    {
+        return TestResult::Fail("root suspend write value wrong");
+    }
+    // No device / disabled / RxDetect / already U3: refuse.
+    for v in [
+        PORTSC_PP,
+        PORTSC_PP | PORTSC_CCS,
+        PORTSC_PP | PORTSC_CCS | PORTSC_PED | (5 << 5),
+        PORTSC_PP | PORTSC_CCS | PORTSC_PED | (3 << 5),
+        PORTSC_PP | PORTSC_CCS | PORTSC_PED | (6 << 5),
+    ] {
+        if port_suspend_write_value(v).is_some() {
+            return TestResult::Fail("unsuspendable root port accepted suspend");
+        }
+    }
+    // Resume: USB3 straight to U0, USB2 via Resume signalling;
+    // a non-U3 port refuses.
+    let u3 = PORTSC_PP | PORTSC_CCS | PORTSC_PED | (3 << 5);
+    if !port_is_suspended(u3) || port_is_suspended(u0) {
+        return TestResult::Fail("port_is_suspended wrong");
+    }
+    match port_resume_write_value(u3, true, false) {
+        Some(w) if (w & PORTSC_PLS_MASK) >> 5 == 0 && w & PORTSC_LWS != 0 => {}
+        _ => return TestResult::Fail("USB3 resume does not target U0"),
+    }
+    match port_resume_write_value(u3, false, true) {
+        Some(w) if (w & PORTSC_PLS_MASK) >> 5 == 15 => {}
+        _ => return TestResult::Fail("USB2 resume does not signal Resume first"),
+    }
+    if port_resume_write_value(u0, true, false).is_some() {
+        return TestResult::Fail("resume accepted on a U0 port");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci/root_port",
+    smoke_xhci_root_port_suspend_resume
+);
