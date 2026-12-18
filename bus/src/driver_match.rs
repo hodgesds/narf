@@ -4585,3 +4585,156 @@ fn smoke_module_netif_monitor_token_generation_fence() -> narf_kernel_test::Test
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("bus", smoke_module_netif_monitor_token_generation_fence);
+
+/// Autoload matching for modalias-driven module loading: a device already
+/// bound to a built-in driver never autoloads, an exact id match beats a
+/// class match, a class match only autoloads when a module is actually
+/// available, and no modalias means no match at all.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleAutoloadMatchInput {
+    /// modalias present.
+    pub modalias_present: bool,
+    /// exact id match.
+    pub exact_id_match: bool,
+    /// class match.
+    pub class_match: bool,
+    /// builtin bound.
+    pub builtin_bound: bool,
+    /// module available.
+    pub module_available: bool,
+}
+
+/// Outcome of the module autoload match decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleAutoloadMatchDecision {
+    /// AutoloadExact.
+    AutoloadExact,
+    /// AutoloadClass.
+    AutoloadClass,
+    /// SkipBuiltin.
+    SkipBuiltin,
+    /// NoModule.
+    NoModule,
+    /// NoMatch.
+    NoMatch,
+}
+
+/// Decide the module autoload match outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_module_autoload_match(
+    input: ModuleAutoloadMatchInput,
+) -> ModuleAutoloadMatchDecision {
+    if input.builtin_bound {
+        return ModuleAutoloadMatchDecision::SkipBuiltin;
+    }
+    if !input.modalias_present {
+        return ModuleAutoloadMatchDecision::NoMatch;
+    }
+    if input.exact_id_match && input.module_available {
+        return ModuleAutoloadMatchDecision::AutoloadExact;
+    }
+    if input.class_match && input.module_available {
+        return ModuleAutoloadMatchDecision::AutoloadClass;
+    }
+    if input.exact_id_match || input.class_match {
+        return ModuleAutoloadMatchDecision::NoModule;
+    }
+    ModuleAutoloadMatchDecision::NoMatch
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn module_autoload_match_decision_code(decision: ModuleAutoloadMatchDecision) -> u32 {
+    match decision {
+        ModuleAutoloadMatchDecision::AutoloadExact => 0,
+        ModuleAutoloadMatchDecision::AutoloadClass => 1,
+        ModuleAutoloadMatchDecision::SkipBuiltin => 2,
+        ModuleAutoloadMatchDecision::NoModule => 3,
+        ModuleAutoloadMatchDecision::NoMatch => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn module_autoload_match_is_refusal(decision: ModuleAutoloadMatchDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(feature = "kernel-test")]
+mod module_autoload_match_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_module_autoload_match_wave3700() -> TestResult {
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: true,
+            class_match: true,
+            builtin_bound: true,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::SkipBuiltin
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: false,
+            exact_id_match: true,
+            class_match: false,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::NoMatch
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: true,
+            class_match: true,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::AutoloadExact
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: false,
+            class_match: true,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::AutoloadClass
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: true,
+            class_match: false,
+            builtin_bound: false,
+            module_available: false,
+        }) != ModuleAutoloadMatchDecision::NoModule
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: false,
+            class_match: false,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::NoMatch
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if module_autoload_match_decision_code(ModuleAutoloadMatchDecision::AutoloadExact) != 0 {
+            return TestResult::Fail("module-autoload-match decision code wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/src", smoke_module_autoload_match_wave3700);
+}
