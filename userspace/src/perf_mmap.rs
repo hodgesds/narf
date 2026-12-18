@@ -1201,3 +1201,167 @@ fn smoke_perf_mmap_calc_limits_eperm() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace/perf_mmap", smoke_perf_mmap_calc_limits_eperm);
+
+/// perf ring-buffer drain budget (#3578; Linux `perf_output_begin`
+/// wakeup rules + ring_buffer watermark): the perf-top hang shape is
+/// wakeup amplification — every sample wakes the reader, the reader
+/// drains one record, and the producer immediately refills. The
+/// budget decision: wake only at the watermark, drain in bounded
+/// batches, and account lost samples honestly instead of spinning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfRingState {
+    /// Ring capacity in bytes (power of two, excluding header page).
+    pub capacity: u64,
+    /// Bytes currently unread.
+    pub unread: u64,
+    /// Wakeup watermark in bytes.
+    pub watermark: u64,
+    /// Records dropped because the ring was full.
+    pub lost: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfRingWakeup {
+    /// Below watermark: producer keeps writing, reader sleeps.
+    Sleep,
+    /// At/above watermark: wake the reader once.
+    Wake,
+    /// Ring full: samples are being lost; wake urgently and the
+    /// lost counter must be reported in a PERF_RECORD_LOST.
+    WakeLost,
+}
+
+pub fn perf_ring_wakeup(state: PerfRingState) -> PerfRingWakeup {
+    if state.unread >= state.capacity {
+        PerfRingWakeup::WakeLost
+    } else if state.unread >= state.watermark {
+        PerfRingWakeup::Wake
+    } else {
+        PerfRingWakeup::Sleep
+    }
+}
+
+/// Drain batch: at most `max_records` and at most half the ring per
+/// wakeup, so a fast producer cannot starve the reader's other work
+/// and a slow reader cannot hold the ring hostage. Returns bytes to
+/// drain given the next record sizes are unknown — the caller stops
+/// at the first record boundary past the budget.
+pub fn perf_ring_drain_budget(state: PerfRingState, max_records: u32, avg_record: u64) -> u64 {
+    let by_records = u64::from(max_records).saturating_mul(avg_record.max(1));
+    let by_ring = (state.capacity / 2).max(1);
+    state
+        .unread
+        .min(by_records)
+        .min(by_ring.max(state.watermark))
+}
+
+/// Watermark selection: Linux defaults wakeup to one page or the
+/// `wakeup_watermark` attr; a watermark above half the ring causes
+/// loss bursts, below one record causes wakeup storms. Clamp into
+/// [record, capacity/2].
+pub fn perf_ring_watermark(capacity: u64, requested: u64, record_bytes: u64) -> u64 {
+    let low = record_bytes.max(8);
+    let high = (capacity / 2).max(low);
+    requested.clamp(low, high)
+}
+
+/// Producer admission for one record: if it does not fit, the
+/// sample is lost (counted), never partially written — a torn
+/// record desynchronises the reader permanently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfRingWrite {
+    Write,
+    LostRingFull,
+    LostRecordTooBig,
+}
+
+pub fn perf_ring_write_verdict(state: PerfRingState, record_bytes: u64) -> PerfRingWrite {
+    if record_bytes > state.capacity {
+        PerfRingWrite::LostRecordTooBig
+    } else if state.unread.saturating_add(record_bytes) > state.capacity {
+        PerfRingWrite::LostRingFull
+    } else {
+        PerfRingWrite::Write
+    }
+}
+
+/// PERF_RECORD_LOST accounting: lost samples are reported in
+/// batches; the pending count resets when reported. Reporting zero
+/// is suppressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfLostAccounting {
+    pub pending: u64,
+    pub total_reported: u64,
+}
+
+impl PerfLostAccounting {
+    pub fn note_lost(&mut self, count: u64) {
+        self.pending += count;
+    }
+
+    pub fn take_report(&mut self) -> Option<u64> {
+        if self.pending == 0 {
+            None
+        } else {
+            let pending = self.pending;
+            self.pending = 0;
+            self.total_reported += pending;
+            Some(pending)
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave3_perf_ring_drain_tests {
+    use super::*;
+
+    fn state(unread: u64) -> PerfRingState {
+        PerfRingState {
+            capacity: 64 * 1024,
+            unread,
+            watermark: 4096,
+            lost: 0,
+        }
+    }
+
+    #[test]
+    fn wakeup_thresholds() {
+        assert_eq!(perf_ring_wakeup(state(100)), PerfRingWakeup::Sleep);
+        assert_eq!(perf_ring_wakeup(state(4096)), PerfRingWakeup::Wake);
+        assert_eq!(perf_ring_wakeup(state(64 * 1024)), PerfRingWakeup::WakeLost);
+    }
+
+    #[test]
+    fn drain_budget_bounded() {
+        let budget = perf_ring_drain_budget(state(60_000), 16, 128);
+        assert_eq!(budget, 16 * 128);
+        let budget = perf_ring_drain_budget(state(60_000), 100_000, 128);
+        assert!(budget <= 60_000);
+    }
+
+    #[test]
+    fn watermark_clamped() {
+        assert_eq!(perf_ring_watermark(64 * 1024, 1, 128), 128);
+        assert_eq!(perf_ring_watermark(64 * 1024, 1 << 20, 128), 32 * 1024);
+        assert_eq!(perf_ring_watermark(64 * 1024, 4096, 128), 4096);
+    }
+
+    #[test]
+    fn write_verdicts_and_lost() {
+        assert_eq!(perf_ring_write_verdict(state(0), 128), PerfRingWrite::Write);
+        assert_eq!(
+            perf_ring_write_verdict(state(64 * 1024 - 64), 128),
+            PerfRingWrite::LostRingFull
+        );
+        assert_eq!(
+            perf_ring_write_verdict(state(0), 128 * 1024),
+            PerfRingWrite::LostRecordTooBig
+        );
+        let mut lost = PerfLostAccounting::default();
+        assert_eq!(lost.take_report(), None);
+        lost.note_lost(3);
+        lost.note_lost(2);
+        assert_eq!(lost.take_report(), Some(5));
+        assert_eq!(lost.total_reported, 5);
+    }
+}
