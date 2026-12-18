@@ -1028,9 +1028,8 @@ impl PtpPumpState {
     /// Release every held slot unconditionally (Linux
     /// `mt_release_contacts` in `mt_reset_resume`, issue #2805):
     /// contacts the firmware dropped across suspend/reset must
-    /// not stay allocated, and a button held at suspend must
-    /// not stick — the frame carries the current button state
-    /// released. Returns the number of contacts released.
+    /// not stay allocated. Returns the number of contacts
+    /// released.
     pub fn release_all(&mut self, node: &DeviceNode) -> usize {
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, cid) in self.slots.iter().enumerate() {
