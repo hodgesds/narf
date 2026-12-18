@@ -261,10 +261,35 @@ fn plaintext_eapol(frame: &Native, addresses: Addresses) -> bool {
         return false;
     }
     let pdu = &b[at + 8..];
+    // EAPOL Key (3, RSNA) and EAP-Packet (0, carrying
+    // EAP-WSC for the userspace SME, issue #2986) both pass
+    // the closed controlled port; ordinary data does not.
     pdu.len() >= 4
         && (1..=3).contains(&pdu[0])
-        && pdu[1] == 3
+        && matches!(pdu[1], 0 | 3)
         && usize::from(u16::from_be_bytes([pdu[2], pdu[3]])) + 4 == pdu.len()
+}
+
+/// Ethernet form of an admitted plaintext EAPOL frame for
+/// the userspace supplicant (issue #2986): `ethernet()`
+/// refuses ethertype 0x888e for ordinary data, but on an
+/// open enrollee association there is no in-driver security
+/// owner, so EAP-WSC must be published as-is or it is
+/// dropped. Address/SNAP/length admission already happened
+/// in `plaintext_eapol`; this only re-frames.
+fn eapol_ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
+    let header = if frame.first() == Some(&0x88) { 26 } else { 24 };
+    if frame.len() < header + 8
+        || frame[4..10] != own
+        || frame[16..22] != peer
+        || frame[header..header + 8] != [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e]
+    {
+        return None;
+    }
+    let mut out = frame[4..10].to_vec();
+    out.extend_from_slice(&frame[16..22]);
+    out.extend_from_slice(&frame[header + 6..]);
+    Some(out)
 }
 fn security_error(_: narf_wireless::station_security::Error) -> Error {
     Error::Malformed
@@ -1659,7 +1684,16 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             } else {
                 Some(frame.0)
             };
-            if let Some(frame) = normalized.and_then(|f| ethernet(&f, own, bssid)) {
+            if let Some(frame) = normalized
+                .and_then(|f| {
+                    ethernet(&f, own, bssid).or_else(|| {
+                        data.security
+                            .is_none()
+                            .then(|| eapol_ethernet(&f, own, bssid))
+                            .flatten()
+                    })
+                })
+            {
                 data.last_peer = crate::ath10k::platform::time::Deadline::after_ms(5000);
                 if data.received.len() == RECEIVED_FRAMES {
                     return Err(Error::Exhausted);
