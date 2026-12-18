@@ -37,6 +37,7 @@ pub mod pmem_pci;
 pub mod queue;
 pub(crate) mod req_gate;
 pub mod rng_pci;
+pub mod scsi_config;
 pub mod scsi_pci;
 pub mod snd_pci;
 pub mod vhost_model;
