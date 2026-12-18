@@ -44,13 +44,17 @@
 //!   peripheral/gadget mode: a `dr_mode = "peripheral"` node
 //!   is declined rather than claimed and left dark, and
 //!   `otg` is forced to its host side. Channels can be
-//!   allocated and programmed ([`program_channel`]) but no
-//!   root-port power/reset sequencing, device enumeration,
-//!   or FIFO data movement exists — root-port (`HPRT`)
-//!   power/reset sequencing is decoded below for that slice,
-//!   but nothing calls it in production yet; that is the transfer
-//!   slice, and claiming a working host before it would be
-//!   fabrication.
+//!   allocated and programmed ([`program_channel`]), the
+//!   root port powered/reset (`HPRT` below), and packets
+//!   moved through the data FIFOs in slave/PIO mode
+//!   ([`write_packet`]/[`read_packet`] with the
+//!   `GRXSTSP`/`GNPTXSTS`/`HPTXSTS` decoders), but nothing
+//!   calls those in production yet: enumeration (default-
+//!   address control transfers, descriptors, address
+//!   assignment) is the transfer slice, and claiming a
+//!   working host before it would be fabrication. Internal
+//!   DMA (`HCDMA`) is deliberately not the data path yet —
+//!   PIO first, as Linux slave mode does.
 //! - The interrupt is recorded from the tree, not bound:
 //!   global, host-channel (`HAINTMSK`), and per-channel
 //!   interrupts stay masked, so transfers will poll
@@ -96,10 +100,16 @@ pub mod regs {
     pub const GINTSTS: usize = 0x014;
     /// `GINTMSK`.
     pub const GINTMSK: usize = 0x018;
+    /// `GRXSTSR` (RX status read, no pop).
+    pub const GRXSTSR: usize = 0x01c;
+    /// `GRXSTSP` (RX status read + pop).
+    pub const GRXSTSP: usize = 0x020;
     /// `GRXFSIZ`.
     pub const GRXFSIZ: usize = 0x024;
     /// `GNPTXFSIZ`.
     pub const GNPTXFSIZ: usize = 0x028;
+    /// `GNPTXSTS` (non-periodic TX FIFO/queue space).
+    pub const GNPTXSTS: usize = 0x02c;
     /// `GSNPSID`.
     pub const GSNPSID: usize = 0x040;
     /// `GHWCFG2`.
@@ -114,6 +124,8 @@ pub mod regs {
     pub const HCFG: usize = 0x400;
     /// `HFNUM` (frame number/status).
     pub const HFNUM: usize = 0x408;
+    /// `HPTXSTS` (periodic TX FIFO/queue space).
+    pub const HPTXSTS: usize = 0x410;
     /// `HAINT` (host all-channels interrupt).
     pub const HAINT: usize = 0x414;
     /// `HAINTMSK`.
@@ -143,6 +155,21 @@ pub mod regs {
     /// channel-relative `off`.
     pub const fn hc(ch: u8, off: usize) -> usize {
         HC_BASE + ch as usize * HC_STRIDE + off
+    }
+
+    /// Data-FIFO window base (Linux `DWC2_DATA_FIFO_OFFSET`):
+    /// channel `ch`'s PIO window is `DFIFO + ch * 0x1000`
+    /// (`DWC2_DATA_FIFO_SIZE`). The Pi node maps `0x10000`,
+    /// covering every channel window the silicon reports;
+    /// packet helpers require the caller's mapping to cover
+    /// the window they touch.
+    pub const DFIFO: usize = 0x1000;
+    /// Per-channel data-FIFO window stride.
+    pub const DFIFO_STRIDE: usize = 0x1000;
+
+    /// Absolute offset of channel `ch`'s data-FIFO window.
+    pub const fn dfifo(ch: u8) -> usize {
+        DFIFO + ch as usize * DFIFO_STRIDE
     }
 }
 
@@ -674,6 +701,137 @@ pub fn program_channel<T: Dwc2Io>(
     io.write32(regs::hc(ch, regs::HCINTMSK), 0);
     io.write32(regs::hc(ch, regs::HCTSIZ), hctsiz);
     io.write32(regs::hc(ch, regs::HCCHAR), hcchar | hcchar::CHENA);
+    Ok(())
+}
+
+/// Host RX packet status (`GRXSTS.PKTSTS`, Linux
+/// `DWC2_GRXSTS_PKTSTS_*` host values). Reserved encodings
+/// are reported, not guessed at.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RxPktStatus {
+    /// IN data packet received; `byte_count` bytes sit in
+    /// the channel's data FIFO.
+    InData,
+    /// IN transfer complete (no FIFO data).
+    InXferComplete,
+    /// Data toggle error.
+    DataToggleError,
+    /// Channel halted.
+    ChannelHalted,
+    /// Any other encoding (device-mode values included).
+    Reserved(u8),
+}
+
+/// One decoded `GRXSTSR`/`GRXSTSP` read (Linux
+/// `dwc2_hcd` RX-status handling): CHNUM 0:3, BCNT 4:14,
+/// DPID 15:16, PKTSTS 17:20, FRMNUM 21:24.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RxStatus {
+    pub channel: u8,
+    pub byte_count: u16,
+    pub dpid: u8,
+    pub pkt_status: RxPktStatus,
+    pub frame: u8,
+}
+
+impl RxStatus {
+    pub fn decode(raw: u32) -> Self {
+        Self {
+            channel: (raw & 0xf) as u8,
+            byte_count: ((raw >> 4) & 0x7ff) as u16,
+            dpid: ((raw >> 15) & 0x3) as u8,
+            pkt_status: match ((raw >> 17) & 0xf) as u8 {
+                2 => RxPktStatus::InData,
+                3 => RxPktStatus::InXferComplete,
+                5 => RxPktStatus::DataToggleError,
+                6 => RxPktStatus::ChannelHalted,
+                other => RxPktStatus::Reserved(other),
+            },
+            frame: ((raw >> 21) & 0xf) as u8,
+        }
+    }
+}
+
+/// Peek the RX status queue head (`GRXSTSR`, no pop).
+pub fn rx_status_peek<T: Dwc2Io>(io: &T) -> RxStatus {
+    RxStatus::decode(io.read32(regs::GRXSTSR))
+}
+
+/// Pop the RX status queue head (`GRXSTSP`): the caller
+/// then drains `byte_count` bytes with [`read_packet`] for
+/// an [`RxPktStatus::InData`] entry, in that order (Linux
+/// `dwc2_hcd_handle_rx_packet`).
+pub fn rx_status_pop<T: Dwc2Io>(io: &T) -> RxStatus {
+    RxStatus::decode(io.read32(regs::GRXSTSP))
+}
+
+/// TX FIFO/queue space (`GNPTXSTS`/`HPTXSTS`, same layout):
+/// FIFO space available in words 0:15, queue space
+/// available in entries 16:23, queue top 24:30.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TxFifoStatus {
+    pub fifo_words_free: u16,
+    pub queue_entries_free: u8,
+    pub queue_top: u8,
+}
+
+impl TxFifoStatus {
+    pub fn decode(raw: u32) -> Self {
+        Self {
+            fifo_words_free: (raw & 0xffff) as u16,
+            queue_entries_free: ((raw >> 16) & 0xff) as u8,
+            queue_top: ((raw >> 24) & 0x7f) as u8,
+        }
+    }
+
+    /// Whether a packet of `bytes` plus one queue entry
+    /// fits now (Linux checks both before queueing a
+    /// non-periodic/periodic transfer in slave mode).
+    pub fn fits(&self, bytes: usize) -> bool {
+        self.queue_entries_free > 0 && usize::from(self.fifo_words_free) >= bytes.div_ceil(4)
+    }
+}
+
+/// Non-periodic TX space (`GNPTXSTS`): control/bulk OUT.
+pub fn np_tx_status<T: Dwc2Io>(io: &T) -> TxFifoStatus {
+    TxFifoStatus::decode(io.read32(regs::GNPTXSTS))
+}
+
+/// Periodic TX space (`HPTXSTS`): interrupt/isochronous OUT.
+pub fn periodic_tx_status<T: Dwc2Io>(io: &T) -> TxFifoStatus {
+    TxFifoStatus::decode(io.read32(regs::HPTXSTS))
+}
+
+/// Push one OUT packet into channel `ch`'s data FIFO
+/// (slave/PIO mode, Linux `dwc2_hc_write_packet`): whole
+/// words little-endian, the tail word zero-padded. The
+/// caller checked TX space ([`TxFifoStatus::fits`]) and
+/// programmed the channel first; this only moves data.
+pub fn write_packet<T: Dwc2Io>(io: &T, ch: u8, data: &[u8]) -> Result<(), Dwc2Error> {
+    if ch >= 16 {
+        return Err(Dwc2Error::BadChannel);
+    }
+    for chunk in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        io.write32(regs::dfifo(ch), u32::from_le_bytes(word));
+    }
+    Ok(())
+}
+
+/// Drain `out.len()` bytes of one IN packet from channel
+/// `ch`'s data FIFO (Linux `dwc2_hc_read_packet`): whole
+/// words little-endian, the tail word's excess bytes
+/// discarded. `out` is sized from the popped
+/// [`RxStatus::byte_count`].
+pub fn read_packet<T: Dwc2Io>(io: &T, ch: u8, out: &mut [u8]) -> Result<(), Dwc2Error> {
+    if ch >= 16 {
+        return Err(Dwc2Error::BadChannel);
+    }
+    for chunk in out.chunks_mut(4) {
+        let word = io.read32(regs::dfifo(ch)).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
     Ok(())
 }
 
