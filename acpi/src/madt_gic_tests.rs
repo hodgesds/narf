@@ -118,3 +118,30 @@ fn smoke_gtdt_parse() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("acpi/madt_gic", smoke_gtdt_parse);
+
+fn smoke_madt_gic_enabled_mpidrs() -> TestResult {
+    // Issue #3222 P3: CPU discovery from GICC entries.
+    let mk = |flags: u32, mpidr: u64| Gicc {
+        flags,
+        mpidr,
+        ..Gicc::default()
+    };
+    let gic = MadtGic {
+        cpu_interfaces: alloc::vec![
+            mk(GICC_ENABLED, 0x0),
+            mk(GICC_ONLINE_CAPABLE, 0x100),
+            mk(0, 0x200),
+            mk(GICC_ENABLED, 0x100),
+            mk(GICC_ENABLED, 0x300),
+        ],
+        ..MadtGic::default()
+    };
+    if gic.enabled_mpidrs(64) != alloc::vec![0x0, 0x100, 0x300] {
+        return TestResult::Fail("enabled/online-capable MPIDRs wrong");
+    }
+    if gic.enabled_mpidrs(2) != alloc::vec![0x0, 0x100] {
+        return TestResult::Fail("MPIDR cap not honoured");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/madt_gic", smoke_madt_gic_enabled_mpidrs);
