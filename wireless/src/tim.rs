@@ -100,6 +100,129 @@ pub fn build_tim(dtim_count: u8, dtim_period: u8, multicast: bool, aids: &[u16])
     }
 }
 
+/// AP station/AID table feeding the TIM (#4069 wiring): AID
+/// allocation (lowest free, 1..=MAX_AID), per-station buffered
+/// flags, multicast buffering and DTIM countdown, so an AP
+/// family beacons a correct TIM without re-deriving the
+/// bookkeeping. The driver owns beacon TX and PS-Poll/U-APSD
+/// delivery; this owns who is buffered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApStationTable {
+    stations: Vec<([u8; 6], u16, bool)>,
+    dtim_period: u8,
+    dtim_count: u8,
+    multicast_buffered: bool,
+}
+
+impl ApStationTable {
+    /// Table with a DTIM every `dtim_period` beacons (0 = 1).
+    pub fn new(dtim_period: u8) -> Self {
+        let dtim_period = dtim_period.max(1);
+        Self {
+            stations: Vec::new(),
+            dtim_period,
+            dtim_count: 0,
+            multicast_buffered: false,
+        }
+    }
+
+    /// Associate a station: returns its AID (existing stations
+    /// keep theirs; `None` when the AID space is exhausted).
+    pub fn add_station(&mut self, mac: [u8; 6]) -> Option<u16> {
+        if let Some((_, aid, _)) = self.stations.iter().find(|(m, _, _)| *m == mac) {
+            return Some(*aid);
+        }
+        let aid = (1..=MAX_AID).find(|aid| !self.stations.iter().any(|(_, a, _)| a == aid))?;
+        self.stations.push((mac, aid, false));
+        Some(aid)
+    }
+
+    /// Disassociate: frees the AID and its buffered flag.
+    pub fn remove_station(&mut self, mac: [u8; 6]) -> bool {
+        let before = self.stations.len();
+        self.stations.retain(|(m, _, _)| *m != mac);
+        self.stations.len() != before
+    }
+
+    /// A station's AID, if associated.
+    pub fn aid_of(&self, mac: [u8; 6]) -> Option<u16> {
+        self.stations
+            .iter()
+            .find(|(m, _, _)| *m == mac)
+            .map(|(_, aid, _)| *aid)
+    }
+
+    /// Mark buffered unicast for a station (PS delivery pending).
+    pub fn set_buffered(&mut self, mac: [u8; 6], buffered: bool) -> bool {
+        match self.stations.iter_mut().find(|(m, _, _)| *m == mac) {
+            Some((_, _, flag)) => {
+                *flag = buffered;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Mark buffered multicast/broadcast (delivered at DTIM).
+    pub fn set_multicast_buffered(&mut self, buffered: bool) {
+        self.multicast_buffered = buffered;
+    }
+
+    /// Associated station count.
+    pub fn station_count(&self) -> usize {
+        self.stations.len()
+    }
+
+    /// The TIM for the next beacon, advancing the DTIM
+    /// countdown. Multicast is indicated only on DTIM beacons,
+    /// when it is about to be delivered.
+    pub fn next_tim(&mut self) -> Tim {
+        let aids: Vec<u16> = self
+            .stations
+            .iter()
+            .filter(|(_, _, buffered)| *buffered)
+            .map(|(_, aid, _)| *aid)
+            .collect();
+        let tim = build_tim(
+            self.dtim_count,
+            self.dtim_period,
+            self.multicast_buffered && self.dtim_count == 0,
+            &aids,
+        );
+        self.dtim_count = if self.dtim_count == 0 {
+            self.dtim_period - 1
+        } else {
+            self.dtim_count - 1
+        };
+        tim
+    }
+}
+
+#[cfg(test)]
+mod ap_station_table_tests {
+    use super::*;
+
+    #[test]
+    fn aid_allocation_and_tim() {
+        let mut table = ApStationTable::new(3);
+        assert_eq!(table.add_station([1; 6]), Some(1));
+        assert_eq!(table.add_station([2; 6]), Some(2));
+        assert_eq!(table.add_station([1; 6]), Some(1));
+        assert!(table.set_buffered([2; 6], true));
+        assert!(!table.set_buffered([9; 6], true));
+        table.set_multicast_buffered(true);
+        let tim = table.next_tim();
+        assert!(tim.is_dtim() && tim.multicast_buffered());
+        assert!(tim.aid_indicated(2) && !tim.aid_indicated(1));
+        let tim = table.next_tim();
+        assert_eq!(tim.dtim_count, 2);
+        assert!(!tim.multicast_buffered());
+        assert!(table.remove_station([1; 6]));
+        assert_eq!(table.add_station([3; 6]), Some(1), "AID reused");
+        assert_eq!(table.station_count(), 2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

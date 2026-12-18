@@ -329,6 +329,215 @@ pub fn btm_answer(request: &BtmRequest, current: [u8; 6]) -> (BtmDecision, Vec<u
     (decision, frame)
 }
 
+/// In-kernel SME roaming session (#4068 wiring): owns the
+/// current BSS + mobility domain and turns BTM / Neighbor
+/// Report action frames into driver actions, so a family SME
+/// answers 802.11k/v the same way instead of inventing reject
+/// semantics per driver. The driver owns TX, scan and the
+/// reassociation itself; FT key derivation stays with the RSNA
+/// owner — this session only admits FT when the target MDID
+/// matches and the caller holds PMK-R1 material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoamSession {
+    current_bssid: [u8; 6],
+    mdid: Option<u16>,
+    pending_target: Option<Neighbor>,
+}
+
+/// What the driver must do after a roaming-assistance frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoamAction {
+    /// Transmit this BTM Response, then reassociate to `target`
+    /// before `deadline_ms` (from receipt; `None` = no deadline).
+    AnswerAndRoam {
+        /// BTM Response action frame body.
+        frame: Vec<u8>,
+        /// Candidate to reassociate to.
+        target: Neighbor,
+        /// Roam completion deadline in ms from receipt.
+        deadline_ms: Option<u64>,
+    },
+    /// Transmit this BTM Response and stay; `deadline_ms` set
+    /// means disassociation is imminent with no suitable
+    /// candidate — scan for a roam target before it expires.
+    AnswerAndStay {
+        /// BTM Response action frame body.
+        frame: Vec<u8>,
+        /// Disassociation deadline in ms from receipt, if any.
+        deadline_ms: Option<u64>,
+    },
+    /// Neighbor Report candidates worth scanning/roaming to,
+    /// best first by preference.
+    Candidates(Vec<Neighbor>),
+    /// Frame not understood / not roaming assistance: drop it.
+    Ignore,
+}
+
+impl RoamSession {
+    /// Session on `current_bssid`, optionally inside mobility
+    /// domain `mdid` (from the current AP's MDIE).
+    pub fn new(current_bssid: [u8; 6], mdid: Option<u16>) -> Self {
+        Self {
+            current_bssid,
+            mdid,
+            pending_target: None,
+        }
+    }
+
+    /// Current BSSID.
+    pub fn current_bssid(&self) -> [u8; 6] {
+        self.current_bssid
+    }
+
+    /// Record a completed roam/reassociation.
+    pub fn roamed_to(&mut self, bssid: [u8; 6], mdid: Option<u16>) {
+        self.current_bssid = bssid;
+        self.mdid = mdid;
+        self.pending_target = None;
+    }
+
+    /// Build a Neighbor Report Request (802.11k) for the driver
+    /// to transmit when CQM signals a weakening link.
+    pub fn neighbor_report_request(
+        &self,
+        dialog_token: u8,
+        ssid: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        neighbor_report_request(dialog_token, ssid)
+    }
+
+    /// Consume one action frame body (category + action + ...).
+    pub fn on_action_frame(&mut self, body: &[u8], beacon_interval_ms: u32) -> RoamAction {
+        match body {
+            [CATEGORY_WNM, WNM_BTM_REQUEST, ..] => {
+                let Some(request) = parse_btm_request(body) else {
+                    return RoamAction::Ignore;
+                };
+                let deadline_ms = btm_disassoc_deadline_ms(&request, beacon_interval_ms);
+                let (decision, frame) = btm_answer(&request, self.current_bssid);
+                match decision {
+                    BtmDecision::Accept(target) => {
+                        self.pending_target = Some(target);
+                        RoamAction::AnswerAndRoam {
+                            frame,
+                            target,
+                            deadline_ms,
+                        }
+                    }
+                    BtmDecision::Reject(_) => RoamAction::AnswerAndStay { frame, deadline_ms },
+                }
+            }
+            [CATEGORY_RADIO_MEASUREMENT, RM_NEIGHBOR_REPORT_RESPONSE, ..] => {
+                let Some((_, mut candidates)) = parse_neighbor_report_response(body) else {
+                    return RoamAction::Ignore;
+                };
+                candidates.retain(|c| c.bssid != self.current_bssid && c.channel != 0);
+                candidates.sort_by_key(|c| core::cmp::Reverse(c.preference.unwrap_or(0)));
+                candidates.truncate(MAX_CANDIDATES);
+                RoamAction::Candidates(candidates)
+            }
+            _ => RoamAction::Ignore,
+        }
+    }
+
+    /// Whether an FT reassociation to a BSS advertising `ies`
+    /// may proceed: MDID must match the current domain (or the
+    /// station must be entering one) and the RSNA owner must
+    /// hold PMK-R1 for the target. Without key material this
+    /// refuses — an FT AKM is never advertised on hope.
+    pub fn ft_reassociation_admitted(&self, ies: &[u8], pmk_r1_held: bool) -> bool {
+        pmk_r1_held && ft_admitted(ies, self.mdid)
+    }
+
+    /// The pending BTM target, if a roam was accepted and not
+    /// yet completed via [`RoamSession::roamed_to`].
+    pub fn pending_target(&self) -> Option<Neighbor> {
+        self.pending_target
+    }
+}
+
+#[cfg(test)]
+mod roam_session_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn neighbor(bssid: [u8; 6], preference: u8) -> Neighbor {
+        Neighbor {
+            bssid,
+            bssid_info: 0,
+            operating_class: 81,
+            channel: 36,
+            phy_type: 0,
+            preference: Some(preference),
+        }
+    }
+
+    #[test]
+    fn btm_accept_and_reject_paths() {
+        let current = [1, 2, 3, 4, 5, 6];
+        let mut session = RoamSession::new(current, Some(0x1234));
+        // Hand-build a BTM request with one candidate element.
+        let target = neighbor([9, 9, 9, 9, 9, 9], 200);
+        let mut frame = vec![
+            CATEGORY_WNM,
+            WNM_BTM_REQUEST,
+            7,
+            BTM_CANDIDATE_LIST_INCLUDED | BTM_DISASSOC_IMMINENT,
+            10,
+            0,
+            0,
+            EID_NEIGHBOR_REPORT,
+            16,
+        ];
+        frame.extend_from_slice(&target.bssid);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&[81, 36, 0]);
+        frame.extend_from_slice(&[3, 1, 200]);
+        match session.on_action_frame(&frame, 100) {
+            RoamAction::AnswerAndRoam {
+                target: t,
+                deadline_ms,
+                ..
+            } => {
+                assert_eq!(t.bssid, target.bssid);
+                assert_eq!(deadline_ms, Some(1000));
+            }
+            other => panic!("expected roam, got {other:?}"),
+        }
+        assert_eq!(
+            session.pending_target().map(|n| n.bssid),
+            Some(target.bssid)
+        );
+        // No candidates + imminent: stay answer with deadline.
+        let frame = vec![
+            CATEGORY_WNM,
+            WNM_BTM_REQUEST,
+            8,
+            BTM_DISASSOC_IMMINENT,
+            5,
+            0,
+            0,
+        ];
+        match session.on_action_frame(&frame, 100) {
+            RoamAction::AnswerAndStay { deadline_ms, .. } => {
+                assert_eq!(deadline_ms, Some(500));
+            }
+            other => panic!("expected stay, got {other:?}"),
+        }
+        assert_eq!(session.on_action_frame(&[0, 0], 100), RoamAction::Ignore);
+    }
+
+    #[test]
+    fn ft_admission_needs_mdid_and_key() {
+        let session = RoamSession::new([1; 6], Some(0x1234));
+        let ies = [EID_MOBILITY_DOMAIN, 3, 0x34, 0x12, 0];
+        assert!(session.ft_reassociation_admitted(&ies, true));
+        assert!(!session.ft_reassociation_admitted(&ies, false));
+        let other = [EID_MOBILITY_DOMAIN, 3, 0x99, 0x99, 0];
+        assert!(!session.ft_reassociation_admitted(&other, true));
+    }
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "roam_tests.rs"]
 mod tests;

@@ -125,6 +125,169 @@ pub fn channel_value(country: [u8; 3], operating_class: u8, channel: u8) -> [u8;
     [country[0], country[1], country[2], operating_class, channel]
 }
 
+/// GO negotiation session (#4070 wiring): builds the P2P IE for
+/// GO Negotiation Request/Response/Confirmation and decides the
+/// role from the peer's IE, including the tie-breaker flip on a
+/// failed round. The driver owns remain-on-channel, action-frame
+/// TX/RX and starting the GO (AP vif) or client (station vif)
+/// the outcome names; no P2P mode is advertised by this alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoNegotiation {
+    intent: u8,
+    tie_breaker: bool,
+    listen_channel: u8,
+    operating_channel: u8,
+}
+
+/// Negotiation outcome for this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoOutcome {
+    /// We are Group Owner: start the GO (AP) vif on
+    /// `operating_channel`.
+    BecomeGo {
+        /// Channel the group operates on.
+        operating_channel: u8,
+    },
+    /// Peer is Group Owner: join as P2P client (station vif).
+    BecomeClient {
+        /// Channel the group operates on.
+        operating_channel: u8,
+    },
+    /// Negotiation failed (equal intent/tie-breaker or both
+    /// intent 15): retry with the tie breaker flipped, which
+    /// this session has already done for the next round.
+    Retry,
+    /// Peer IE malformed or missing GO intent: drop it.
+    Ignore,
+}
+
+impl GoNegotiation {
+    /// Session with GO `intent` (0..=15), initial tie breaker,
+    /// listen channel and preferred operating channel.
+    pub fn new(
+        intent: u8,
+        tie_breaker: bool,
+        listen_channel: u8,
+        operating_channel: u8,
+    ) -> Option<Self> {
+        go_intent_value(intent, tie_breaker)?;
+        Some(Self {
+            intent,
+            tie_breaker,
+            listen_channel,
+            operating_channel,
+        })
+    }
+
+    /// P2P IE body for a GO Negotiation frame: status success,
+    /// GO intent, config timeout, listen + operating channel.
+    pub fn ie(&self, country: [u8; 3], operating_class: u8) -> Vec<u8> {
+        encode_ie(&[
+            Attribute {
+                id: attr::STATUS,
+                value: alloc::vec![0],
+            },
+            Attribute {
+                id: attr::GO_INTENT,
+                value: alloc::vec![go_intent_value(self.intent, self.tie_breaker).unwrap_or(0)],
+            },
+            Attribute {
+                id: attr::CONFIG_TIMEOUT,
+                value: alloc::vec![0, 0],
+            },
+            Attribute {
+                id: attr::LISTEN_CHANNEL,
+                value: channel_value(country, operating_class, self.listen_channel).to_vec(),
+            },
+            Attribute {
+                id: attr::OPERATING_CHANNEL,
+                value: channel_value(country, operating_class, self.operating_channel).to_vec(),
+            },
+        ])
+    }
+
+    /// Decide from the peer's P2P IE body. The operating
+    /// channel is the GO's: ours when we win, the peer's
+    /// advertised one (falling back to ours) when they do.
+    pub fn on_peer_ie(&mut self, body: &[u8]) -> GoOutcome {
+        let Some(attrs) = decode_ie(body) else {
+            return GoOutcome::Ignore;
+        };
+        let Some(peer_intent) = attrs
+            .iter()
+            .find(|a| a.id == attr::GO_INTENT)
+            .and_then(|a| a.value.first().copied())
+        else {
+            return GoOutcome::Ignore;
+        };
+        if attrs
+            .iter()
+            .find(|a| a.id == attr::STATUS)
+            .and_then(|a| a.value.first().copied())
+            .is_some_and(|status| status != 0)
+        {
+            return GoOutcome::Retry;
+        }
+        let our = go_intent_value(self.intent, self.tie_breaker).unwrap_or(0);
+        match go_decision(our, peer_intent) {
+            Some(true) => GoOutcome::BecomeGo {
+                operating_channel: self.operating_channel,
+            },
+            Some(false) => {
+                let peer_channel = attrs
+                    .iter()
+                    .find(|a| a.id == attr::OPERATING_CHANNEL)
+                    .and_then(|a| a.value.get(4).copied())
+                    .filter(|c| *c != 0)
+                    .unwrap_or(self.operating_channel);
+                GoOutcome::BecomeClient {
+                    operating_channel: peer_channel,
+                }
+            }
+            None => {
+                self.tie_breaker = !self.tie_breaker;
+                GoOutcome::Retry
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod go_negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn go_client_and_retry_outcomes() {
+        let mut ours = GoNegotiation::new(7, true, 1, 36).unwrap();
+        let peer = GoNegotiation::new(3, false, 1, 44).unwrap();
+        assert_eq!(
+            ours.on_peer_ie(&peer.ie(*b"US ", 81)),
+            GoOutcome::BecomeGo {
+                operating_channel: 36
+            }
+        );
+        let mut ours = GoNegotiation::new(3, false, 1, 36).unwrap();
+        assert_eq!(
+            ours.on_peer_ie(&peer.ie(*b"US ", 81)),
+            GoOutcome::BecomeClient {
+                operating_channel: 44
+            }
+        );
+        // Equal intent + tie breaker: retry with flip, then win.
+        let mut ours = GoNegotiation::new(7, false, 1, 36).unwrap();
+        let peer = GoNegotiation::new(7, false, 1, 36).unwrap();
+        assert_eq!(ours.on_peer_ie(&peer.ie(*b"US ", 81)), GoOutcome::Retry);
+        assert_eq!(
+            ours.on_peer_ie(&peer.ie(*b"US ", 81)),
+            GoOutcome::BecomeGo {
+                operating_channel: 36
+            }
+        );
+        assert_eq!(ours.on_peer_ie(&[0, 1, 2]), GoOutcome::Ignore);
+        assert!(GoNegotiation::new(16, false, 1, 36).is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

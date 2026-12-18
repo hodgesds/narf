@@ -33,6 +33,7 @@ pub mod iface;
 pub mod mfp;
 pub mod mgmt_defrag;
 pub mod mlme;
+pub mod modes;
 #[cfg(feature = "kernel")]
 pub mod module_host;
 pub mod module_wire;
