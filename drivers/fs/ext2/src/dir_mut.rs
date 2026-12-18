@@ -1148,9 +1148,30 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let _ = self.free_block(data_block).await;
             return Err(error);
         }
+        // `bg_used_dirs_count` before the dirent commit (#3586):
+        // bumping it after the parent link left a crash window
+        // where the directory exists but its group count denies
+        // it. Count-first leaves at worst a count one high for a
+        // directory that never landed, and the insert failure path
+        // rolls it back.
+        if let Err(e) = self.note_dir_count_delta(new_ino, 1).await {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
+            let _ = self.free_inode(new_ino).await;
+            let _ = self.free_block(data_block).await;
+            return Err(e);
+        }
         // Splice into the parent: the dirent is the commit. Before it, the
         // inode is cleared first, so nothing maps the block it frees.
-        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
+        let mut parent_inode = match self.authoritative_inode(parent_inode_no).await {
+            Ok(inode) => inode,
+            Err(e) => {
+                let _ = self.note_dir_count_delta(new_ino, -1).await;
+                self.drop_new_crypt_context(new_ino, crypt_ctx).await;
+                let _ = self.free_inode(new_ino).await;
+                let _ = self.free_block(data_block).await;
+                return Err(e);
+            }
+        };
         if let Err(e) = self
             .dir_insert(
                 parent_inode_no,
@@ -1161,6 +1182,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             )
             .await
         {
+            let _ = self.note_dir_count_delta(new_ino, -1).await;
             self.drop_new_crypt_context(new_ino, crypt_ctx).await;
             let _ = self.free_inode(new_ino).await;
             let _ = self.free_block(data_block).await;
@@ -1170,7 +1192,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inc_count(&mut parent_inode);
         parent_inode.touch_ctime_mtime(now);
         self.write_inode(parent_inode_no, &parent_inode).await?;
-        self.note_dir_count_delta(new_ino, 1).await?;
         Ok(new_ino)
     }
 
