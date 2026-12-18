@@ -1111,3 +1111,73 @@ mod slot_header_tests {
         assert_eq!(SlotHeader::decode(&[0u8; SLOT_HEADER_LEN]), None);
     }
 }
+
+// ── Slot open decision (#1005) ───────────────────────────────────
+
+/// Why `open()` cannot proceed with a decoded slot header given
+/// the factors actually present at boot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SlotOpenRefusal {
+    /// The wrapping factor is not present (no token inserted, no
+    /// TPM, no passphrase provider).
+    FactorUnavailable,
+    /// TPM policy digest length is not a digest size this build
+    /// can verify (SHA-256/384/512).
+    BadPolicyDigestLen,
+    /// Sealed blob does not fit the bytes actually read.
+    BlobTruncated,
+}
+
+/// Decide whether a slot header may be handed to the slot service:
+/// factor present, policy digest plausible, blob fully read.
+/// Pure so the refusal paths are fixture-tested before wiring.
+pub fn slot_open_decision(
+    header: SlotHeader,
+    factor_available: bool,
+    bytes_after_header: usize,
+) -> Result<SlotHeader, SlotOpenRefusal> {
+    if !factor_available {
+        return Err(SlotOpenRefusal::FactorUnavailable);
+    }
+    if header.factor == SlotFactor::TpmPcrPolicy
+        && !matches!(header.policy_digest_len, 32 | 48 | 64)
+    {
+        return Err(SlotOpenRefusal::BadPolicyDigestLen);
+    }
+    let need = header.policy_digest_len as usize + header.sealed_blob_len as usize;
+    if bytes_after_header < need {
+        return Err(SlotOpenRefusal::BlobTruncated);
+    }
+    Ok(header)
+}
+
+#[cfg(test)]
+mod slot_open_decision_tests {
+    use super::*;
+
+    #[test]
+    fn slot_open_refusals() {
+        let header = SlotHeader {
+            factor: SlotFactor::TpmPcrPolicy,
+            policy_digest_len: 32,
+            sealed_blob_len: 512,
+        };
+        assert_eq!(slot_open_decision(header, true, 544), Ok(header));
+        assert_eq!(
+            slot_open_decision(header, false, 544),
+            Err(SlotOpenRefusal::FactorUnavailable)
+        );
+        assert_eq!(
+            slot_open_decision(header, true, 100),
+            Err(SlotOpenRefusal::BlobTruncated)
+        );
+        let bad_digest = SlotHeader {
+            policy_digest_len: 20,
+            ..header
+        };
+        assert_eq!(
+            slot_open_decision(bad_digest, true, 4096),
+            Err(SlotOpenRefusal::BadPolicyDigestLen)
+        );
+    }
+}
