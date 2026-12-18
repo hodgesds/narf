@@ -332,3 +332,55 @@ pub fn btm_answer(request: &BtmRequest, current: [u8; 6]) -> (BtmDecision, Vec<u
 #[cfg(feature = "kernel-test")]
 #[path = "roam_tests.rs"]
 mod tests;
+
+/// When a BTM request forces the station off the current BSS
+/// (#4068): the disassociation timer counts beacon intervals
+/// from receipt. Pure decision for the in-kernel SME: only a
+/// disassoc-imminent request with a nonzero timer imposes a
+/// deadline; a timer of 0 is unspecified (802.11: the AP may
+/// disassociate at any time, so the SME must roam now rather
+/// than wait), and a non-imminent request imposes none.
+/// Returns milliseconds from receipt by which roaming must
+/// complete, `Some(0)` for roam-now, `None` for no deadline.
+pub fn btm_disassoc_deadline_ms(request: &BtmRequest, beacon_interval_ms: u32) -> Option<u64> {
+    if !request.disassoc_imminent() && !request.ess_disassoc_imminent() {
+        return None;
+    }
+    if request.disassoc_timer == 0 || beacon_interval_ms == 0 {
+        return Some(0);
+    }
+    Some(u64::from(request.disassoc_timer) * u64::from(beacon_interval_ms))
+}
+
+#[cfg(test)]
+mod w2l5_btm_deadline_tests {
+    use super::*;
+
+    fn request(mode: u8, timer: u16) -> BtmRequest {
+        BtmRequest {
+            dialog_token: 1,
+            request_mode: mode,
+            disassoc_timer: timer,
+            validity_interval: 0,
+            termination: None,
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deadline_only_when_imminent() {
+        assert_eq!(btm_disassoc_deadline_ms(&request(0, 10), 100), None);
+        assert_eq!(
+            btm_disassoc_deadline_ms(&request(BTM_DISASSOC_IMMINENT, 10), 100),
+            Some(1000)
+        );
+        assert_eq!(
+            btm_disassoc_deadline_ms(&request(BTM_DISASSOC_IMMINENT, 0), 100),
+            Some(0)
+        );
+        assert_eq!(
+            btm_disassoc_deadline_ms(&request(BTM_ESS_DISASSOC_IMMINENT, 5), 102),
+            Some(510)
+        );
+    }
+}
