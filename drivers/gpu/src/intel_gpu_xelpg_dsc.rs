@@ -1595,6 +1595,60 @@ fn range_bpg_offset(bpp_low: i32, ofs_low: i32, bpp_high: i32, ofs_high: i32, bp
     ofs_low + div_round_up_i32((ofs_high - ofs_low) * (bpp - bpp_low), bpp_low - bpp_high)
 }
 
+/// Bpp index into the `rc_range_*qp444_*bpc` tables (#3516):
+/// tables start at bpp 6 and step 0.5, so an integer bpp step is
+/// two columns and a fractional part >= 0.5 (8/16 in Q4) adds one.
+/// Clamped to the widest table (12 bpc, 61 columns, bpp <= 36).
+pub(crate) const fn qp_bpp_index(bits_per_pixel_x16: u16) -> usize {
+    let bpp = (bits_per_pixel_x16 >> 4) as i32;
+    let frac = (bits_per_pixel_x16 & 0xf) as i32;
+    let idx = 2 * (bpp - 6) + if frac >= 8 { 1 } else { 0 };
+    if idx < 0 {
+        0
+    } else if idx > 60 {
+        60
+    } else {
+        idx as usize
+    }
+}
+
+/// DSC input-bpc decision (#3516): Linux selects from sink DPCD +
+/// source limits (ICL 10, TGL+ 12), MST stays <= 8 bpc. The pipe
+/// bpp the decision feeds is 3*bpc; deep colour (30/36) is only
+/// admitted when the caller supplies it — the 8-bpc cap in
+/// `pipe_bpp_limits`/`max_pipe_bpp` is the current pipe limit, not
+/// a DSC limit. QP tables for 10/12 bpc are the remaining blocker
+/// (exact `intel_qp_tables.c` contents, blob 6f8e4ec5 in the Linux
+/// tree consulted; not derivable from the 8-bpc table), so
+/// `compute_params` still refuses bpc != 8 by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DscBpcVerdict {
+    Admit(u8),
+    RefuseQpTablesMissing(u8),
+    RefuseMstDeepColour,
+}
+
+pub(crate) const fn dsc_bpc_verdict(
+    sink_max_bpc: u8,
+    source_max_bpc: u8,
+    mst: bool,
+    qp_tables_10_12_present: bool,
+) -> DscBpcVerdict {
+    let bpc = if sink_max_bpc < source_max_bpc {
+        sink_max_bpc
+    } else {
+        source_max_bpc
+    };
+    let bpc = if bpc > 12 { 12 } else { bpc };
+    if mst && bpc > 8 {
+        return DscBpcVerdict::RefuseMstDeepColour;
+    }
+    if bpc > 8 && !qp_tables_10_12_present {
+        return DscBpcVerdict::RefuseQpTablesMissing(bpc);
+    }
+    DscBpcVerdict::Admit(bpc)
+}
+
 /// `calculate_rc_params` for a non-4:2:0 stream.
 fn calculate_rc_params(c: &mut Pps) {
     let bpp = i32::from(c.bits_per_pixel >> 4);
@@ -1633,8 +1687,10 @@ fn calculate_rc_params(c: &mut Pps) {
         2, 0, 0, -2, -4, -6, -8, -8, -8, -10, -10, -10, -12, -12, -12,
     ];
     const OFS_UND15: [i32; 15] = [10, 8, 6, 4, 2, 0, -2, -4, -6, -8, -10, -10, -12, -12, -12];
-    // fxp_q4_to_frac is in 1/16ths, never >= 5000: the index is bpp - 6.
-    let bpp_i = (bpp - 6) as usize;
+    // QP tables step 0.5 bpp: index = 2*(bpp-6) + (frac >= 0.5).
+    // (Linux dropped the factor of 2 in its fractional-bpp refactor
+    // and restored it in the 2026 QP-index fix; #3516.)
+    let bpp_i = qp_bpp_index(c.bits_per_pixel);
     for buf in 0..drm_dsc::NUM_BUF_RANGES {
         let ofs = if bpp <= 6 {
             OFS_UND6[buf]

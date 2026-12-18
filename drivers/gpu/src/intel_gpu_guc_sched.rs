@@ -3244,3 +3244,113 @@ mod identity_tests {
         smoke_breadcrumb_fence_ready_matrix
     );
 }
+
+/// Persistent GuC exec-queue ring accounting (#3507 P1): a queue
+/// registered once appends jobs to a persistent ring instead of
+/// building a fresh context per job. This is the ring-space /
+/// seqno state machine: head is the last breadcrumb-observed
+/// position, tail advances by job length with wrap padding, a job
+/// that does not fit is refused (never overwrites unretired work),
+/// and deregistration happens only on teardown/reset/ban — not
+/// per job. Doorbell dispatch (P3) remains ungrounded in-tree and
+/// is not modelled here; dispatch stays SCHED_CONTEXT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PersistentQueueRing {
+    pub ring_bytes: u32,
+    pub head: u32,
+    pub tail: u32,
+    pub next_seqno: u32,
+    pub registered: bool,
+    pub banned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueAppend {
+    /// Byte offset in ring, seqno stamp for the breadcrumb slot.
+    Appended {
+        offset: u32,
+        seqno: u32,
+        wrapped: bool,
+    },
+    RefuseNotRegistered,
+    RefuseBanned,
+    RefuseRingFull {
+        free: u32,
+    },
+    RefuseBadJob,
+}
+
+impl PersistentQueueRing {
+    pub(crate) const fn new(ring_bytes: u32) -> Self {
+        Self {
+            ring_bytes,
+            head: 0,
+            tail: 0,
+            next_seqno: 1,
+            registered: false,
+            banned: false,
+        }
+    }
+    pub(crate) fn register(&mut self) {
+        self.registered = true;
+    }
+    /// Teardown/reset/ban: the only deregistration paths.
+    pub(crate) fn deregister(&mut self, ban: bool) {
+        self.registered = false;
+        self.banned = ban;
+        self.head = 0;
+        self.tail = 0;
+    }
+    fn free_bytes(&self) -> u32 {
+        if self.tail >= self.head {
+            self.ring_bytes - (self.tail - self.head)
+        } else {
+            self.head - self.tail
+        }
+    }
+    /// Append one job (8-byte aligned length). Keeps one job-slot
+    /// of headroom so head==tail unambiguously means empty.
+    pub(crate) fn append(&mut self, job_bytes: u32) -> QueueAppend {
+        if self.banned {
+            return QueueAppend::RefuseBanned;
+        }
+        if !self.registered {
+            return QueueAppend::RefuseNotRegistered;
+        }
+        if job_bytes == 0 || job_bytes % 8 != 0 || job_bytes >= self.ring_bytes {
+            return QueueAppend::RefuseBadJob;
+        }
+        let free = self.free_bytes();
+        // Contiguous space at tail, else wrap to ring start.
+        let (offset, wrapped, needed) = if self.tail + job_bytes <= self.ring_bytes {
+            (self.tail, false, job_bytes)
+        } else {
+            (0, true, job_bytes + (self.ring_bytes - self.tail))
+        };
+        if needed + 8 > free {
+            return QueueAppend::RefuseRingFull { free };
+        }
+        if wrapped && job_bytes + 8 > self.head && self.head != 0 {
+            return QueueAppend::RefuseRingFull { free };
+        }
+        let seqno = self.next_seqno;
+        self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
+        self.tail = offset + job_bytes;
+        if self.tail == self.ring_bytes {
+            self.tail = 0;
+        }
+        QueueAppend::Appended {
+            offset,
+            seqno,
+            wrapped,
+        }
+    }
+    /// Breadcrumb observed: head advances to the retired tail
+    /// position, freeing ring space. Fence signalling at the
+    /// breadcrumb is the merged P0 path, unchanged.
+    pub(crate) fn retire_to(&mut self, new_head: u32) {
+        if new_head < self.ring_bytes {
+            self.head = new_head;
+        }
+    }
+}

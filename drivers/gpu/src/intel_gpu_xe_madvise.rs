@@ -430,3 +430,44 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool
     }
     Ok(retained)
 }
+
+/// Global-reclaim + advertisement decision (#3510 remainder): the
+/// same-open shrinker is merged; `HAS_PURGING_SUPPORT` may be
+/// advertised only when the xe path shrinks under global reclaim
+/// (not just same-open pressure) and VRAM/WC purge is either
+/// implemented or excluded from the advertised surface. Until
+/// then the flag stays clear and retained reporting stays truthful.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgingSupport {
+    pub same_open_shrinker: bool,
+    pub global_reclaim_hook: bool,
+    pub vram_wc_purge: bool,
+}
+
+pub(crate) const fn has_purging_support(s: PurgingSupport) -> bool {
+    s.same_open_shrinker && s.global_reclaim_hook && s.vram_wc_purge
+}
+
+/// Whether a DONTNEED object is shrinker-eligible under global
+/// reclaim: same eligibility as the same-open shrinker (unbound,
+/// unpinned, sole owner, no CPU alias/import/userptr/VRAM/WC).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgeEligibility {
+    pub dontneed: bool,
+    pub bound: bool,
+    pub pinned: bool,
+    pub sole_owner: bool,
+    pub cpu_alias_or_import: bool,
+    pub userptr: bool,
+    pub vram_or_wc: bool,
+}
+
+pub(crate) const fn purge_eligible(e: PurgeEligibility) -> bool {
+    e.dontneed
+        && !e.bound
+        && !e.pinned
+        && e.sole_owner
+        && !e.cpu_alias_or_import
+        && !e.userptr
+        && !e.vram_or_wc
+}

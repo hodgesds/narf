@@ -557,3 +557,49 @@ impl HpdPoll {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "intel_gpu_display_rpm_tests.rs"]
 mod tests;
+
+/// Remaining PM/sleep admission matrix (#3532 remainders 1,4,5,6):
+/// each unadmitted route is refused by name with the proof it
+/// needs, instead of a generic unsupported. Nothing here admits a
+/// new route; it is the single decision the profile/park paths
+/// consult so a route cannot be half-admitted by one caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PmRoute {
+    LnlPtlRuntime,
+    Gen12PipeDark,
+    Gen9Gen11LegacyRuntime,
+    Dc3co,
+    FanPwm,
+    Gen9SuspendDefaultOn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PmRouteVerdict {
+    Admit,
+    /// Needs parked-epoch resume proof per display route.
+    RefuseNeedsResumeProof,
+    /// Needs a Gen12 crtc-off owner reporting pipe-dark.
+    RefuseNeedsCrtcOffOwner,
+    /// Execlists owner is D0-only.
+    RefuseExeclistsD0Only,
+    /// No DC3CO trigger owner.
+    RefuseNoTriggerOwner,
+    /// Upstream fan-PWM ABI / BMG PCODE tables unsettled.
+    RefuseAbiUnsettled,
+    /// Daniel decision + silicon (S3_VALIDATED gate).
+    RefuseNeedsSiliconDecision,
+}
+
+pub(crate) const fn pm_route_verdict(route: PmRoute, proof_present: bool) -> PmRouteVerdict {
+    if proof_present {
+        return PmRouteVerdict::Admit;
+    }
+    match route {
+        PmRoute::LnlPtlRuntime => PmRouteVerdict::RefuseNeedsResumeProof,
+        PmRoute::Gen12PipeDark => PmRouteVerdict::RefuseNeedsCrtcOffOwner,
+        PmRoute::Gen9Gen11LegacyRuntime => PmRouteVerdict::RefuseExeclistsD0Only,
+        PmRoute::Dc3co => PmRouteVerdict::RefuseNoTriggerOwner,
+        PmRoute::FanPwm => PmRouteVerdict::RefuseAbiUnsettled,
+        PmRoute::Gen9SuspendDefaultOn => PmRouteVerdict::RefuseNeedsSiliconDecision,
+    }
+}
