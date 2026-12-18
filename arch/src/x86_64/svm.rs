@@ -1082,8 +1082,10 @@ pub fn plan_enable(caps: &SvmCaps, hsave_pa: Option<u64>) -> Result<EnablePlan, 
 //   the in-kernel payload fixture is bounded by construction.
 // - Guest SPEC_CTRL is virtualized through the VMCB save-area
 //   field when V_SPEC_CTRL is present (hardware swaps it around
-//   VMRUN); without the feature guest access #GPs. PRED_CMD /
-//   L1D flush policy remain a remainder.
+//   VMRUN); without the feature guest access #GPs. Guest
+//   PRED_CMD (IBPB) / FLUSH_CMD (L1D_FLUSH) writes issue the
+//   host barrier when the host feature exists; CPUID
+//   advertisement of those bits remains a remainder.
 // - Hardware-untested until Daniel runs the payload fixture on
 //   AMD silicon (or nested SVM); the fixture skips with a
 //   reason wherever SVM/NP is unavailable, never fake-passes.
@@ -1702,6 +1704,15 @@ pub struct Vcpu {
     /// V_SPEC_CTRL present: guest SPEC_CTRL lives in the VMCB
     /// save area and hardware swaps it around VMRUN.
     v_spec_ctrl: bool,
+    /// Host IBPB (IA32_PRED_CMD) / L1D_FLUSH (IA32_FLUSH_CMD)
+    /// present at construction; guest writes to those
+    /// write-only MSRs issue the host barrier. Counters make
+    /// the emulation observable to fixtures (the barrier
+    /// itself has no readable state).
+    pred_cmd_ibpb: bool,
+    flush_cmd_l1d: bool,
+    pub ibpb_count: u64,
+    pub l1d_flush_count: u64,
     pending_io: Option<IoExit>,
     xsave: Option<XsaveAreas>,
 }
@@ -1737,6 +1748,10 @@ impl Vcpu {
             nrip_save: caps.nrip_save,
             decode_assists: caps.decode_assists,
             v_spec_ctrl: caps.v_spec_ctrl,
+            pred_cmd_ibpb: crate::x86_64::spec_ctrl::features().ibpb,
+            flush_cmd_l1d: crate::x86_64::spec_ctrl::features().l1d_flush,
+            ibpb_count: 0,
+            l1d_flush_count: 0,
             pending_io: None,
             xsave,
         })
@@ -2333,6 +2348,10 @@ mod guest_msr {
     pub const PAT: u32 = 0x0000_0277;
     /// IA32_SPEC_CTRL (IBRS/STIBP/SSBD).
     pub const SPEC_CTRL: u32 = 0x0000_0048;
+    /// IA32_PRED_CMD (write-only; bit 0 = IBPB).
+    pub const PRED_CMD: u32 = 0x0000_0049;
+    /// IA32_FLUSH_CMD (write-only; bit 0 = L1D_FLUSH).
+    pub const FLUSH_CMD: u32 = 0x0000_010B;
     pub const EFER: u32 = 0xC000_0080;
     pub const STAR: u32 = 0xC000_0081;
     pub const LSTAR: u32 = 0xC000_0082;
@@ -2488,6 +2507,33 @@ fn emulate_msr(
         // state never touches the host MSR.
         guest_msr::SPEC_CTRL if vcpu.v_spec_ctrl && value_in & !0b111 == 0 => {
             vmcb.save.spec_ctrl = value_in;
+            true
+        }
+        // PRED_CMD / FLUSH_CMD are write-only command MSRs:
+        // bit 0 issues IBPB / L1D_FLUSH, every other bit is
+        // reserved (#GP), and reads fall through to the
+        // default-deny #GP. The barrier runs on the host CPU
+        // (Linux KVM does the same for guest IBPB/L1D flush:
+        // the predictor/L1 being flushed is the physical
+        // one the guest just ran on), gated on the host
+        // feature probed at construction; without it the
+        // MSR is absent and #GPs. A zero write is a no-op.
+        guest_msr::PRED_CMD if vcpu.pred_cmd_ibpb && value_in & !1 == 0 => {
+            if value_in & 1 != 0 {
+                // SAFETY: host IBPB present (probed feature);
+                // spec_ctrl::ibpb re-checks on this CPU.
+                unsafe { crate::x86_64::spec_ctrl::ibpb() };
+                vcpu.ibpb_count += 1;
+            }
+            true
+        }
+        guest_msr::FLUSH_CMD if vcpu.flush_cmd_l1d && value_in & !1 == 0 => {
+            if value_in & 1 != 0 {
+                // SAFETY: host L1D_FLUSH present (probed
+                // feature); spec_ctrl::l1d_flush re-checks.
+                unsafe { crate::x86_64::spec_ctrl::l1d_flush() };
+                vcpu.l1d_flush_count += 1;
+            }
             true
         }
         guest_msr::KVM_WALL_CLOCK if pv_registration_ok(value_in, writable_gpa) => {
@@ -4072,5 +4118,53 @@ pub mod tests {
     }
 
     kernel_test_in!("arch/svm", smoke_svm_spec_ctrl_fixture);
+
+    fn smoke_svm_pred_flush_cmd_fixture() -> TestResult {
+        let (mut vmcb, mut vcpu, _slot) = exec_vmcb();
+        // Without the host features both writes #GP.
+        vcpu.pred_cmd_ibpb = false;
+        vcpu.flush_cmd_l1d = false;
+        vcpu.regs.rdx = 0;
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = u64::from(guest_msr::PRED_CMD);
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) {
+            return TestResult::Fail("PRED_CMD accepted without host IBPB");
+        }
+        vcpu.regs.rcx = u64::from(guest_msr::FLUSH_CMD);
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) {
+            return TestResult::Fail("FLUSH_CMD accepted without host L1D_FLUSH");
+        }
+        // With the features: bit 0 counts one barrier each,
+        // a zero write is a no-op, reserved bits and reads
+        // #GP (write-only MSRs).
+        vcpu.pred_cmd_ibpb = true;
+        vcpu.flush_cmd_l1d = true;
+        vcpu.regs.rcx = u64::from(guest_msr::PRED_CMD);
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.ibpb_count != 1 {
+            return TestResult::Fail("PRED_CMD IBPB not issued");
+        }
+        vmcb.save.rax = 0;
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.ibpb_count != 1 {
+            return TestResult::Fail("PRED_CMD zero write not a no-op");
+        }
+        vmcb.save.rax = 1 << 1;
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.ibpb_count != 1 {
+            return TestResult::Fail("PRED_CMD reserved bit accepted");
+        }
+        if !emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false) {
+            return TestResult::Fail("PRED_CMD read accepted (write-only)");
+        }
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = u64::from(guest_msr::FLUSH_CMD);
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.l1d_flush_count != 1 {
+            return TestResult::Fail("FLUSH_CMD L1D_FLUSH not issued");
+        }
+        if !emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false) {
+            return TestResult::Fail("FLUSH_CMD read accepted (write-only)");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("arch/svm", smoke_svm_pred_flush_cmd_fixture);
     kernel_test_in!("arch/svm", smoke_svm_payload_guest_fixture);
 }
