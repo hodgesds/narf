@@ -116,6 +116,7 @@ pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
 pub mod ntty;
+pub mod overlay_redirect;
 pub mod overlayfs;
 pub mod page_cache;
 mod pathwalk;
