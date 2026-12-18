@@ -722,6 +722,84 @@ impl UsbHub {
         matches!(self.speed, PortSpeed::High) && self.interface_protocol == HUB_PROTOCOL_MULTI_TT
     }
 
+    /// The TT port naming the translator serving downstream `port`:
+    /// the port itself on a multiple-TT hub, 1 on a single-TT hub
+    /// (USB 2.0 §11.24.2.2, Linux `hub_clear_tt_buffer`).
+    pub const fn tt_port(&self, port: u8) -> u16 {
+        if self.is_multi_tt() {
+            port as u16
+        } else {
+            1
+        }
+    }
+
+    /// CLEAR_TT_BUFFER for one split-transaction endpoint of the
+    /// device at `device_address` behind downstream `port`
+    /// (Linux `usb_clear_tt_buffer`): a split error leaves the TT
+    /// holding a stale buffer that wedges later splits to the same
+    /// endpoint until cleared. `Err(BadDescriptor)` when the
+    /// request cannot be encoded (unaddressed device, endpoint
+    /// overflow, port 0 on a multi-TT hub).
+    pub async fn clear_tt_buffer(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+        device_address: u8,
+        endpoint: u8,
+        ep_type: TtEndpointType,
+        direction_in: bool,
+    ) -> Result<(), HubError> {
+        let req = clear_tt_buffer_request(
+            device_address,
+            endpoint,
+            ep_type,
+            direction_in,
+            self.tt_port(port),
+        )
+        .ok_or(HubError::BadDescriptor)?;
+        let _ = xhci_dev
+            .control_out(self.slot_id, req.kind, req.code, req.value, req.index, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// RESET_TT for the translator serving downstream `port`
+    /// (USB 2.0 §11.24.2.3): the heavier recovery when clearing
+    /// one buffer is not enough.
+    pub async fn reset_tt(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        self.tt_port_out(xhci_dev, REQ_RESET_TT, port).await
+    }
+
+    /// STOP_TT for the translator serving downstream `port`
+    /// (USB 2.0 §11.24.2.3).
+    pub async fn stop_tt(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        self.tt_port_out(xhci_dev, REQ_STOP_TT, port).await
+    }
+
+    async fn tt_port_out(&self, xhci_dev: &Xhci, code: u8, port: u8) -> Result<(), HubError> {
+        let req = tt_port_request(code, self.tt_port(port)).ok_or(HubError::BadDescriptor)?;
+        let _ = xhci_dev
+            .control_out(self.slot_id, req.kind, req.code, req.value, req.index, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// GET_TT_STATE for the translator serving downstream `port`
+    /// (USB 2.0 §11.24.2.4): reads the TT state block into
+    /// `buf`, returning the byte count the hub answered with.
+    pub async fn get_tt_state(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+        buf: &mut [u8],
+    ) -> Result<usize, HubError> {
+        let req =
+            tt_port_request(REQ_GET_TT_STATE, self.tt_port(port)).ok_or(HubError::BadDescriptor)?;
+        Ok(xhci_dev
+            .control_in(self.slot_id, req.kind, req.code, req.value, req.index, buf)
+            .await?)
+    }
+
     /// Build the xHCI route metadata for a child on this hub. Low- and
     /// full-speed children need the parent slot/port and the hub's MTT;
     /// high-speed and faster children use only the route string.

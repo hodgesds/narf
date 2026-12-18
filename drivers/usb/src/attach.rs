@@ -592,6 +592,43 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
     }
 }
 
+/// CLEAR_TT_BUFFER on the parent hub of a split-transaction
+/// device, resolved by slot id (see [`mark_port_activity`]):
+/// the recovery a split error behind a high-speed hub needs
+/// before the endpoint is retried (Linux `usb_clear_tt_buffer`,
+/// tracker #3747). Returns `false` when the hub is gone or the
+/// request failed, so the caller can escalate to a port reset.
+/// The registry lock is not held across the control transfer.
+pub async fn clear_tt_buffer_for(
+    xhci_dev: &crate::xhci::Xhci,
+    parent_hub_slot: u8,
+    port: u8,
+    device_address: u8,
+    endpoint: u8,
+    ep_type: hub::TtEndpointType,
+    direction_in: bool,
+) -> bool {
+    let hub_copy: Option<crate::hub::UsbHub> = {
+        let g = HUBS.of(xhci_dev.id()).lock();
+        g.iter()
+            .find(|h| h.hub.slot_id == parent_hub_slot)
+            .map(|h| h.hub)
+    };
+    let Some(h) = hub_copy else {
+        return false;
+    };
+    h.clear_tt_buffer(
+        xhci_dev,
+        port,
+        device_address,
+        endpoint,
+        ep_type,
+        direction_in,
+    )
+    .await
+    .is_ok()
+}
+
 /// Decode the remote-wakeup-signaled edge from a full 32-bit
 /// hub port status word (GET_STATUS on a hub port, USB 2.0
 /// §11.24.2.7.2: `wPortStatus` in the low 16 bits, `wPortChange`
