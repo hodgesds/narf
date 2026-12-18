@@ -11,10 +11,11 @@
 //! surface and the generic ucount charging exist; this module is
 //! the namespace-kind accounting core: the kind table with its
 //! sysctl names, per-(uid, kind) counts, and charge/release with
-//! the limit check at charge time. Wiring the charge into each
-//! `CLONE_NEW*` unshare path charges here; clone-path charging,
-//! release on teardown, and the time-namespace call remain the
-//! #4120 remainder.
+//! the limit check at charge time. Both creation paths charge
+//! here: `unshare(2)` and `clone(2)`/`clone3(2)` via
+//! [`charge_for_flags`]. Time namespaces stay the honest
+//! CONFIG_TIME_NS=n `-EINVAL` (Linux parity for a kernel built
+//! without them; docker/podman do not create them by default).
 
 use alloc::vec::Vec;
 
@@ -196,6 +197,38 @@ pub fn charge_global(uid: u32, kind: NsKind, limit: i64) -> bool {
     let counts = global.get_or_insert_with(NsUcounts::new);
     counts.set_limit(kind, limit);
     counts.charge(uid, kind)
+}
+
+/// Charge every namespace kind named by `flags` (`CLONE_NEW*`)
+/// for real `uid` against the live `max_*_namespaces` sysctls,
+/// rolling back on the first refusal. `false` is `-ENOSPC`
+/// (Linux `inc_ucount` in `create_new_namespaces` /
+/// `unshare_nsproxy_namespaces`).
+pub fn charge_for_flags(uid: u32, flags: u64) -> bool {
+    const WANTED: [(u64, NsKind); 7] = [
+        (0x1000_0000, NsKind::User),
+        (0x2000_0000, NsKind::Pid),
+        (0x4000_0000, NsKind::Net),
+        (0x0002_0000, NsKind::Mnt),
+        (0x0800_0000, NsKind::Ipc),
+        (0x0400_0000, NsKind::Uts),
+        (0x0200_0000, NsKind::Cgroup),
+    ];
+    let mut charged: [Option<NsKind>; 7] = [None; 7];
+    for (i, (flag, kind)) in WANTED.into_iter().enumerate() {
+        if flags & flag == 0 {
+            continue;
+        }
+        let limit = narf_filesystem::procfs::stubs::ucount_max(kind.ucount_index());
+        if !charge_global(uid, kind, limit) {
+            for kind in charged.into_iter().flatten() {
+                release_global(uid, kind);
+            }
+            return false;
+        }
+        charged[i] = Some(kind);
+    }
+    true
 }
 
 /// Release a charge made by [`charge_global`] (rollback).

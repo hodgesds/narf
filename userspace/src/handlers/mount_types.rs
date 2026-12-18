@@ -78,6 +78,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let mut upperdir: Option<&str> = None;
     let mut workdir: Option<&str> = None;
     let mut valid_options = true;
+    let mut overlay_opts = narf_filesystem::overlayfs::OverlayOpts::default();
     for kv in opts.split(',') {
         let kv = kv.trim();
         if let Some(v) = kv.strip_prefix("lowerdir+=") {
@@ -160,7 +161,6 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 // on read either way; NARF creates neither form (its
                 // own whiteouts are `.wh.` markers), so accepting the
                 // flag claims no creation behaviour it does not have.
-                | "userxattr"
                 // `volatile` (buildkit's overlay mount): Linux
                 // promises no sync durability for the upper layer.
                 // NARF's overlay performs no syncfs/fsync ordering
@@ -172,12 +172,22 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 | "volatile=off"
         ) {
             // Accepted: the value is the implemented behaviour.
-        } else if narf_filesystem::overlayfs::parse_overlay_remainder_opt(kv)
-            .is_some_and(|opt| !narf_filesystem::overlayfs::overlay_opt_needs_semantics(opt))
-        {
-            // Remainder options at their no-semantics values
-            // (metacopy=off, index=off, redirect_dir=off handled
-            // above; this arm keeps the domain in one place).
+        } else if let Some(opt) = narf_filesystem::overlayfs::parse_overlay_remainder_opt(kv) {
+            // Semantic values (metacopy=on, redirect_dir=on/follow,
+            // index=on, volatile): lookup implements them (#4118),
+            // so accept and thread the option into the mount.
+            overlay_opts.apply(opt);
+        } else if matches!(
+            kv,
+            // `default_permissions`: permission checks run against
+            // the underlying files, which is what the VFS already
+            // does. `xino=auto`/`uuid=auto` permit the off
+            // behaviour Linux itself may choose.
+            "default_permissions" | "xino=auto" | "uuid=auto"
+        ) {
+            // Accepted: the value is the implemented behaviour.
+        } else if kv == "userxattr" {
+            overlay_opts.userxattr = true;
         } else if !kv.is_empty() {
             // Do not silently claim support for overlay features whose
             // persistence/security semantics NARF does not implement
@@ -241,11 +251,14 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
             if !work.enumerate(0, 1).is_empty() {
                 return Err(FsError::InvalidData);
             }
-            alloc::sync::Arc::new(narf_filesystem::OverlayFs::new("overlay", upper, lowers))
+            alloc::sync::Arc::new(
+                narf_filesystem::OverlayFs::new("overlay", upper, lowers)
+                    .with_options(overlay_opts),
+            )
         }
-        (None, None) => {
-            alloc::sync::Arc::new(narf_filesystem::OverlayFs::new_read_only("overlay", lowers))
-        }
+        (None, None) => alloc::sync::Arc::new(
+            narf_filesystem::OverlayFs::new_read_only("overlay", lowers).with_options(overlay_opts),
+        ),
         _ => unreachable!(),
     };
     Ok(fs)
