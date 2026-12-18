@@ -379,6 +379,24 @@ impl Rmi2dSensorPlatformData {
         (res(max_x, self.x_mm), res(max_y, self.y_mm))
     }
 }
+    /// Kernel-tracking match distance in sensor units
+    /// (issue #2780): `None` when kernel tracking is off
+    /// (the consumer must not slot-track at all), the
+    /// explicit platform `dmax` when set, otherwise
+    /// Linux's default of 10 mm worth of sensor units
+    /// (`rmi_2d_sensor_configure_input`) from the X
+    /// resolution. No physical size means no default —
+    /// `None`, never an invented distance.
+    pub fn kernel_tracking_dmax(&self, max_x: i32, max_y: i32) -> Option<i32> {
+        if !self.kernel_tracking {
+            return None;
+        }
+        if self.dmax > 0 {
+            return Some(self.dmax);
+        }
+        self.resolution(max_x, max_y).0.map(|res_x| res_x * 10)
+    }
+}
 
 /// F$01 platform data — the `rmi4-f01@1` child node's
 /// properties (Linux `rmi_f01_of_probe`). The register deltas

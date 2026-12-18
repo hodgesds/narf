@@ -27783,3 +27783,30 @@ fn smoke_hid_mt_orientation() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_orientation);
+
+fn smoke_rmi4_kernel_tracking_dmax() -> TestResult {
+    // Issue #2780: dmax off/explicit/default/unknown-size arms.
+    use crate::rmi4_platform::Rmi2dSensorPlatformData;
+    let mut sensor = Rmi2dSensorPlatformData {
+        x_mm: 100,
+        ..Rmi2dSensorPlatformData::default()
+    };
+    if sensor.kernel_tracking_dmax(1000, 500).is_some() {
+        return TestResult::Fail("tracking off must mean no dmax");
+    }
+    sensor.kernel_tracking = true;
+    if sensor.kernel_tracking_dmax(1000, 500) != Some(100) {
+        return TestResult::Fail("default dmax must be 10mm of sensor units");
+    }
+    sensor.dmax = 42;
+    if sensor.kernel_tracking_dmax(1000, 500) != Some(42) {
+        return TestResult::Fail("explicit dmax must win over default");
+    }
+    sensor.dmax = 0;
+    sensor.x_mm = 0;
+    if sensor.kernel_tracking_dmax(1000, 500).is_some() {
+        return TestResult::Fail("unknown physical size must not invent dmax");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_kernel_tracking_dmax);
