@@ -2045,3 +2045,157 @@ pub(crate) mod tests {
         smoke_epr_entry_sink_sequence_and_aborts
     );
 }
+
+/// Sink request validation against the negotiated contract: zero requests,
+/// over-voltage, and over-current (source or cable rating, whichever is
+/// lower) are refused, and anything above the 20 V SPR ceiling requires EPR
+/// mode to have been entered first. The policy engine consumes this before
+/// programming a PDO/RDO pair.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdPowerRequestInput {
+    /// voltage mv.
+    pub voltage_mv: u32,
+    /// current ma.
+    pub current_ma: u32,
+    /// max voltage mv.
+    pub max_voltage_mv: u32,
+    /// max current ma.
+    pub max_current_ma: u32,
+    /// cable rated ma.
+    pub cable_rated_ma: u32,
+    /// epr mode.
+    pub epr_mode: bool,
+}
+
+/// Outcome of the SPR/EPR power-request validation core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdPowerRequestDecision {
+    /// Accept.
+    Accept,
+    /// RefuseZero.
+    RefuseZero,
+    /// RefuseVoltage.
+    RefuseVoltage,
+    /// RefuseCurrent.
+    RefuseCurrent,
+    /// RefuseNeedsEpr.
+    RefuseNeedsEpr,
+}
+
+/// Decide the usbpd power request outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_pd_power_request(input: PdPowerRequestInput) -> PdPowerRequestDecision {
+    if input.voltage_mv == 0 || input.current_ma == 0 {
+        return PdPowerRequestDecision::RefuseZero;
+    }
+    if input.voltage_mv > input.max_voltage_mv {
+        return PdPowerRequestDecision::RefuseVoltage;
+    }
+    if input.current_ma > input.max_current_ma || input.current_ma > input.cable_rated_ma {
+        return PdPowerRequestDecision::RefuseCurrent;
+    }
+    if input.voltage_mv > 20_000 && !input.epr_mode {
+        return PdPowerRequestDecision::RefuseNeedsEpr;
+    }
+    PdPowerRequestDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn pd_power_request_decision_code(decision: PdPowerRequestDecision) -> u32 {
+    match decision {
+        PdPowerRequestDecision::Accept => 0,
+        PdPowerRequestDecision::RefuseZero => 1,
+        PdPowerRequestDecision::RefuseVoltage => 2,
+        PdPowerRequestDecision::RefuseCurrent => 3,
+        PdPowerRequestDecision::RefuseNeedsEpr => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn pd_power_request_is_refusal(decision: PdPowerRequestDecision) -> bool {
+    matches!(
+        decision,
+        PdPowerRequestDecision::RefuseZero
+            | PdPowerRequestDecision::RefuseVoltage
+            | PdPowerRequestDecision::RefuseCurrent
+            | PdPowerRequestDecision::RefuseNeedsEpr
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod pd_power_request_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_pd_power_request_wave3700() -> TestResult {
+        if decide_pd_power_request(PdPowerRequestInput {
+            voltage_mv: 0,
+            current_ma: 1000,
+            max_voltage_mv: 20000,
+            max_current_ma: 3000,
+            cable_rated_ma: 3000,
+            epr_mode: false,
+        }) != PdPowerRequestDecision::RefuseZero
+        {
+            return TestResult::Fail("usbpd-power-request decision wrong");
+        }
+        if decide_pd_power_request(PdPowerRequestInput {
+            voltage_mv: 20000,
+            current_ma: 1000,
+            max_voltage_mv: 9000,
+            max_current_ma: 3000,
+            cable_rated_ma: 3000,
+            epr_mode: false,
+        }) != PdPowerRequestDecision::RefuseVoltage
+        {
+            return TestResult::Fail("usbpd-power-request decision wrong");
+        }
+        if decide_pd_power_request(PdPowerRequestInput {
+            voltage_mv: 9000,
+            current_ma: 5000,
+            max_voltage_mv: 20000,
+            max_current_ma: 3000,
+            cable_rated_ma: 5000,
+            epr_mode: false,
+        }) != PdPowerRequestDecision::RefuseCurrent
+        {
+            return TestResult::Fail("usbpd-power-request decision wrong");
+        }
+        if decide_pd_power_request(PdPowerRequestInput {
+            voltage_mv: 28000,
+            current_ma: 1000,
+            max_voltage_mv: 48000,
+            max_current_ma: 3000,
+            cable_rated_ma: 3000,
+            epr_mode: false,
+        }) != PdPowerRequestDecision::RefuseNeedsEpr
+        {
+            return TestResult::Fail("usbpd-power-request decision wrong");
+        }
+        if decide_pd_power_request(PdPowerRequestInput {
+            voltage_mv: 28000,
+            current_ma: 1000,
+            max_voltage_mv: 48000,
+            max_current_ma: 3000,
+            cable_rated_ma: 3000,
+            epr_mode: true,
+        }) != PdPowerRequestDecision::Accept
+        {
+            return TestResult::Fail("usbpd-power-request decision wrong");
+        }
+        if pd_power_request_decision_code(PdPowerRequestDecision::Accept) != 0 {
+            return TestResult::Fail("usbpd-power-request decision code wrong");
+        }
+        if !pd_power_request_is_refusal(PdPowerRequestDecision::RefuseZero) {
+            return TestResult::Fail("usbpd-power-request refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usbpd/src", smoke_pd_power_request_wave3700);
+}
