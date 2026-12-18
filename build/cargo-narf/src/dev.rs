@@ -50,6 +50,8 @@ mod composition;
 #[allow(dead_code)]
 mod embedded_census;
 mod configs;
+#[allow(dead_code)]
+mod embedded_budget;
 mod crate_release;
 mod efi_image;
 mod ext4_host;
