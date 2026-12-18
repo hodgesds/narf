@@ -47,3 +47,35 @@ kernel_test_in!(
     "drivers/wireless/ath10k/wmi",
     smoke_ath10k_legacy_wmi_ids_match_linux_main_enum
 );
+
+fn smoke_ath10k_monitor_vdev_lifecycle_encode() -> TestResult {
+    // Issue #2981: monitor vdev create/delete frames.
+    let mac: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let frame = build_monitor_vdev_create(3, mac);
+    if frame.len() != 24 {
+        return TestResult::Fail("monitor vdev_create frame size wrong");
+    }
+    let cmd_id = u32::from_le_bytes(frame[0..4].try_into().unwrap()) & 0x00FF_FFFF;
+    let vdev_id = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+    let vdev_type = u32::from_le_bytes(frame[8..12].try_into().unwrap());
+    if cmd_id != WmiCmdId::VdevCreate as u32 || vdev_id != 3 || vdev_type != 4 {
+        return TestResult::Fail("monitor vdev_create header/type wrong");
+    }
+    if frame[16..22] != mac {
+        return TestResult::Fail("monitor vdev_create mac wrong");
+    }
+    let frame = build_vdev_delete(3);
+    if frame.len() != 8 {
+        return TestResult::Fail("vdev_delete frame size wrong");
+    }
+    let cmd_id = u32::from_le_bytes(frame[0..4].try_into().unwrap()) & 0x00FF_FFFF;
+    let vdev_id = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+    if cmd_id != WmiCmdId::VdevDelete as u32 || vdev_id != 3 {
+        return TestResult::Fail("vdev_delete header/id wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/wmi",
+    smoke_ath10k_monitor_vdev_lifecycle_encode
+);
