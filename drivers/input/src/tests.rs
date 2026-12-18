@@ -20944,7 +20944,7 @@ mod smbus_rmi_smokes {
 
     fn smoke_smbus_rmi_f01_probe_ctrl0_nosleep_mode() -> TestResult {
         // Issue #2780: syna,nosleep-mode drives the NOSLEEP bit.
-        use narf_input::rmi4::f01_probe_ctrl0_with_nosleep;
+        use narf_input::rmi4::{f01_probe_ctrl0_with_nosleep, F01_CONFIGURED, F01_NOSLEEP};
         // Mode 2 (disable sleep) sets NOSLEEP even when clear.
         if f01_probe_ctrl0_with_nosleep(0x00, Some(2)) != (F01_NOSLEEP | F01_CONFIGURED, false) {
             return TestResult::Fail("nosleep-mode 2 must set NOSLEEP");
