@@ -4182,3 +4182,137 @@ mod parallel_kswapd_tests {
     }
     kernel_test_in!("memory/reclaim", smoke_kswapd_goal_claims_exact);
 }
+
+/// Per-node kswapd scoping core: a node outside the online mask has no
+/// worker and is refused (sparse-node phantom guard), free memory at or
+/// above the high watermark sleeps, between low and high is a light wake,
+/// and below low is a full reclaim pass for that node only.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KswapdScopeInput {
+    /// node.
+    pub node: u32,
+    /// online mask.
+    pub online_mask: u32,
+    /// free pct.
+    pub free_pct: u32,
+    /// low pct.
+    pub low_pct: u32,
+    /// high pct.
+    pub high_pct: u32,
+}
+
+/// Outcome of the per-node kswapd wake scope decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KswapdScopeDecision {
+    /// WakeFull.
+    WakeFull,
+    /// WakeLight.
+    WakeLight,
+    /// Sleep.
+    Sleep,
+    /// RefuseOfflineNode.
+    RefuseOfflineNode,
+}
+
+/// Decide the kswapd scope outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_kswapd_scope(input: KswapdScopeInput) -> KswapdScopeDecision {
+    if input.node >= 32 || (input.online_mask >> input.node) & 1 == 0 {
+        return KswapdScopeDecision::RefuseOfflineNode;
+    }
+    if input.free_pct >= input.high_pct {
+        return KswapdScopeDecision::Sleep;
+    }
+    if input.free_pct >= input.low_pct {
+        return KswapdScopeDecision::WakeLight;
+    }
+    KswapdScopeDecision::WakeFull
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn kswapd_scope_decision_code(decision: KswapdScopeDecision) -> u32 {
+    match decision {
+        KswapdScopeDecision::WakeFull => 0,
+        KswapdScopeDecision::WakeLight => 1,
+        KswapdScopeDecision::Sleep => 2,
+        KswapdScopeDecision::RefuseOfflineNode => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn kswapd_scope_is_refusal(decision: KswapdScopeDecision) -> bool {
+    matches!(decision, KswapdScopeDecision::RefuseOfflineNode)
+}
+
+#[cfg(feature = "kernel-test")]
+mod kswapd_scope_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_kswapd_scope_wave3700() -> TestResult {
+        if decide_kswapd_scope(KswapdScopeInput {
+            node: 1,
+            online_mask: 5,
+            free_pct: 1,
+            low_pct: 10,
+            high_pct: 20,
+        }) != KswapdScopeDecision::RefuseOfflineNode
+        {
+            return TestResult::Fail("kswapd-scope decision wrong");
+        }
+        if decide_kswapd_scope(KswapdScopeInput {
+            node: 32,
+            online_mask: 4294967295,
+            free_pct: 1,
+            low_pct: 10,
+            high_pct: 20,
+        }) != KswapdScopeDecision::RefuseOfflineNode
+        {
+            return TestResult::Fail("kswapd-scope decision wrong");
+        }
+        if decide_kswapd_scope(KswapdScopeInput {
+            node: 2,
+            online_mask: 5,
+            free_pct: 25,
+            low_pct: 10,
+            high_pct: 20,
+        }) != KswapdScopeDecision::Sleep
+        {
+            return TestResult::Fail("kswapd-scope decision wrong");
+        }
+        if decide_kswapd_scope(KswapdScopeInput {
+            node: 2,
+            online_mask: 5,
+            free_pct: 15,
+            low_pct: 10,
+            high_pct: 20,
+        }) != KswapdScopeDecision::WakeLight
+        {
+            return TestResult::Fail("kswapd-scope decision wrong");
+        }
+        if decide_kswapd_scope(KswapdScopeInput {
+            node: 0,
+            online_mask: 5,
+            free_pct: 5,
+            low_pct: 10,
+            high_pct: 20,
+        }) != KswapdScopeDecision::WakeFull
+        {
+            return TestResult::Fail("kswapd-scope decision wrong");
+        }
+        if kswapd_scope_decision_code(KswapdScopeDecision::WakeFull) != 0 {
+            return TestResult::Fail("kswapd-scope decision code wrong");
+        }
+        if !kswapd_scope_is_refusal(KswapdScopeDecision::RefuseOfflineNode) {
+            return TestResult::Fail("kswapd-scope refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/src", smoke_kswapd_scope_wave3700);
+}
