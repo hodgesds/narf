@@ -3781,11 +3781,22 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
-    // NARF has no swap. Linux still prints both lines on a swapless kernel,
-    // and systemd-oomd refuses to start without them ("Failed to get
-    // SwapTotal from /proc/meminfo").
-    let _ = writeln!(s, "SwapTotal:    {:>10} kB", 0);
-    let _ = writeln!(s, "SwapFree:     {:>10} kB", 0);
+    // Swap areas are real (tiered, #3697); report the bounded
+    // ones instead of the old hardcoded swapless zeros, matching
+    // /proc/swaps (aggregate.rs): a legacy unbounded area has no
+    // finite size, so it contributes neither total nor free
+    // rather than a fabricated capacity. Linux prints both lines
+    // even swapless, and systemd-oomd requires them.
+    let (mut swap_total_kb, mut swap_used_kb) = (0u64, 0u64);
+    for area in narf_memory::swap_area_descs() {
+        if let Some(capacity) = area.capacity_pages {
+            swap_total_kb += capacity * 4;
+            swap_used_kb += area.resident * 4;
+        }
+    }
+    let swap_free_kb = swap_total_kb.saturating_sub(swap_used_kb);
+    let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total_kb);
+    let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free_kb);
     // The filesystem page cache's dirty and in-flight pages
     // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
     let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
@@ -5044,6 +5055,24 @@ fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs", smoke_meminfo_has_linux_slab_fields);
+
+/// meminfo SwapTotal/SwapFree parse with total >= free (wired to
+/// bounded swap areas, #3697; both zero when none are bounded).
+fn smoke_meminfo_swap_lines_consistent() -> TestResult {
+    let text = gen_meminfo();
+    let value = |name: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|rest| rest.trim().strip_suffix(" kB"))
+                .and_then(|number| number.trim().parse::<u64>().ok())
+        })
+    };
+    match (value("SwapTotal:"), value("SwapFree:")) {
+        (Some(total), Some(free)) if total >= free => TestResult::Pass,
+        _ => TestResult::Fail("meminfo SwapTotal/SwapFree missing or inconsistent"),
+    }
+}
+kernel_test_in!("filesystem/procfs", smoke_meminfo_swap_lines_consistent);
 
 /// Every page a workload takes lands in a named meminfo field: 4 MiB of heap
 /// moves `Slab`, 256 page-table frames move `PageTables`, and neither moves
