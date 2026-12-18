@@ -375,6 +375,129 @@ pub fn parse_hello(resp: &[u8]) -> Result<HelloResp, HelloError> {
     })
 }
 
+/// The role this function takes after HELLO, decided from the
+/// stance it sent and the `INIT` report it got back. Getting
+/// this wrong corrupts other functions, so every combination
+/// has exactly one outcome and the unsafe ones refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionRole {
+    /// Firmware is uninitialized and this function may/must
+    /// initialize it: RESET then INITIALIZE are this function's
+    /// job (MASTER discipline in the spec).
+    Master,
+    /// Firmware is already initialized by another MASTER: this
+    /// function must never RESET/INITIALIZE, it negotiates caps
+    /// and allocates its VI/queues as a SLAVE.
+    Slave,
+    /// HELLO reported an error, or a `MASTER_MUST` function
+    /// found firmware already initialized by someone else:
+    /// refuse probe rather than fight for MASTER.
+    Refuse,
+}
+
+/// Decide the admission role from the HELLO stance/response
+/// pair. `err` refuses unconditionally; `initialized` makes
+/// every stance a SLAVE except `Must`, which refuses; an
+/// uninitialized report with stance `Cant` also refuses — this
+/// function cannot initialize firmware and nobody else has, so
+/// there is no datapath to admit to yet.
+pub fn admission_role(stance: MasterStance, hello: HelloResp) -> AdmissionRole {
+    if hello.err {
+        return AdmissionRole::Refuse;
+    }
+    match (stance, hello.initialized) {
+        (MasterStance::Must, true) => AdmissionRole::Refuse,
+        (_, true) => AdmissionRole::Slave,
+        (MasterStance::Cant, false) => AdmissionRole::Refuse,
+        (_, false) => AdmissionRole::Master,
+    }
+}
+
+/// One step of the admission sequence the spec records. RESET /
+/// INITIALIZE appear only in the MASTER plan; CAPS_CONFIG gates
+/// VI/queue allocation in both plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionStep {
+    Hello,
+    Reset,
+    Initialize,
+    CapsConfig,
+    Params,
+    Pfvf,
+    ViAlloc,
+    QueueAlloc,
+    PortConfig,
+}
+
+impl AdmissionStep {
+    pub const fn opcode(self) -> FwOpcode {
+        match self {
+            Self::Hello => FwOpcode::Hello,
+            Self::Reset => FwOpcode::Reset,
+            Self::Initialize => FwOpcode::Initialize,
+            Self::CapsConfig => FwOpcode::CapsConfig,
+            Self::Params => FwOpcode::Params,
+            Self::Pfvf => FwOpcode::Pfvf,
+            Self::ViAlloc => FwOpcode::Vi,
+            // IQ before EQ_ETH is the allocation order the
+            // transport slice follows; the step names the pair.
+            Self::QueueAlloc => FwOpcode::Iq,
+            Self::PortConfig => FwOpcode::Port,
+        }
+    }
+}
+
+/// The admission order for `role`; `Refuse` yields no plan at
+/// all, so the transport slice cannot start HELLO follow-ups on
+/// a function admission already rejected.
+pub const fn admission_plan(role: AdmissionRole) -> Option<&'static [AdmissionStep]> {
+    Some(match role {
+        AdmissionRole::Master => &[
+            AdmissionStep::Hello,
+            AdmissionStep::Reset,
+            AdmissionStep::Initialize,
+            AdmissionStep::CapsConfig,
+            AdmissionStep::Params,
+            AdmissionStep::Pfvf,
+            AdmissionStep::ViAlloc,
+            AdmissionStep::QueueAlloc,
+            AdmissionStep::PortConfig,
+        ],
+        AdmissionRole::Slave => &[
+            AdmissionStep::Hello,
+            AdmissionStep::CapsConfig,
+            AdmissionStep::Params,
+            AdmissionStep::Pfvf,
+            AdmissionStep::ViAlloc,
+            AdmissionStep::QueueAlloc,
+            AdmissionStep::PortConfig,
+        ],
+        AdmissionRole::Refuse => return None,
+    })
+}
+
+/// Whether the plan may advance past CAPS_CONFIG to VI/queue
+/// allocation: only when the negotiated mask admits a datapath
+/// (PF + DMAQ + PORT). A partial grant refuses; there is no
+/// degraded no-DMAQ datapath.
+pub const fn may_allocate(caps: u8) -> bool {
+    caps_admit_datapath(caps)
+}
+
+/// The unwind for an admission that completed `completed` steps
+/// of `role`'s plan: FW_BYE once HELLO succeeded (it releases
+/// this function's mailbox/MASTER claim), nothing before that.
+/// A SLAVE's BYE never resets firmware other functions use;
+/// RESET is never an unwind step. Returns opcodes in execution
+/// order in a fixed buffer plus their count.
+pub const fn admission_unwind(role: AdmissionRole, completed: usize) -> ([FwOpcode; 1], usize) {
+    if role != AdmissionRole::Refuse && completed > 0 {
+        ([FwOpcode::Bye], 1)
+    } else {
+        ([FwOpcode::Bye], 0)
+    }
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -434,4 +557,57 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/cxgb4", smoke_cxgb4_hello_parse);
+
+    fn smoke_cxgb4_admission_plan() -> TestResult {
+        let hello = |err: bool, initialized: bool| HelloResp {
+            retval: 0,
+            err,
+            initialized,
+            mb_master: 0,
+            fwrev: 0x0102_0304,
+        };
+        // MASTER discipline: every stance/report pair.
+        if admission_role(MasterStance::May, hello(false, false)) != AdmissionRole::Master
+            || admission_role(MasterStance::Must, hello(false, false)) != AdmissionRole::Master
+            || admission_role(MasterStance::May, hello(false, true)) != AdmissionRole::Slave
+            || admission_role(MasterStance::Cant, hello(false, true)) != AdmissionRole::Slave
+            || admission_role(MasterStance::Must, hello(false, true)) != AdmissionRole::Refuse
+            || admission_role(MasterStance::Cant, hello(false, false)) != AdmissionRole::Refuse
+            || admission_role(MasterStance::May, hello(true, false)) != AdmissionRole::Refuse
+        {
+            return TestResult::Fail("cxgb4 MASTER/SLAVE decision wrong");
+        }
+        let master = match admission_plan(AdmissionRole::Master) {
+            Some(p) => p,
+            None => return TestResult::Fail("cxgb4 MASTER plan missing"),
+        };
+        let slave = match admission_plan(AdmissionRole::Slave) {
+            Some(p) => p,
+            None => return TestResult::Fail("cxgb4 SLAVE plan missing"),
+        };
+        if admission_plan(AdmissionRole::Refuse).is_some()
+            || master[1].opcode() != FwOpcode::Reset
+            || master[2].opcode() != FwOpcode::Initialize
+            || slave
+                .iter()
+                .any(|s| matches!(s, AdmissionStep::Reset | AdmissionStep::Initialize))
+            || slave[1].opcode() != FwOpcode::CapsConfig
+        {
+            return TestResult::Fail("cxgb4 admission plans wrong");
+        }
+        if !may_allocate(CAP_PF | CAP_DMAQ | CAP_PORT | CAP_VF) || may_allocate(CAP_PF | CAP_PORT) {
+            return TestResult::Fail("cxgb4 caps gate wrong");
+        }
+        if admission_unwind(AdmissionRole::Slave, 0).1 != 0
+            || admission_unwind(AdmissionRole::Refuse, 3).1 != 0
+        {
+            return TestResult::Fail("cxgb4 unwind before HELLO not empty");
+        }
+        let (steps, n) = admission_unwind(AdmissionRole::Master, 9);
+        if steps[..n] != [FwOpcode::Bye] {
+            return TestResult::Fail("cxgb4 unwind not BYE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/cxgb4", smoke_cxgb4_admission_plan);
 }
