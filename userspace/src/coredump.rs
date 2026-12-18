@@ -1273,7 +1273,13 @@ fn dump_to_file(
     // Resolve address space
     let as_ref = match narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)) {
         Some(a) => a,
-        None => return,
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} no live address space for crashing task; skipping core dump"
+            );
+            return;
+        }
     };
     let regions = as_ref.regions_snapshot();
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
@@ -1284,7 +1290,13 @@ fn dump_to_file(
     // Open/Create core file
     let (parent, leaf) = match resolve_parent_dir_async(&path) {
         Some(x) => x,
-        None => return,
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
+            );
+            return;
+        }
     };
     if dump_interrupted(task) {
         return;
@@ -1296,6 +1308,10 @@ fn dump_to_file(
     // from it.
     if let Some((victim_uid, victim_gid, _)) = crate::handlers::entry_owner(&*parent, &leaf) {
         if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} may not replace existing core file; skipping core dump"
+            );
             return;
         }
         // Clear an old core dump file.
@@ -1305,9 +1321,17 @@ fn dump_to_file(
         }
     }
     if crate::handlers::may_create_in(&*parent, task).is_err() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} may not create core file in target directory; skipping core dump"
+        );
         return;
     }
     let Some(file) = dump_create(&parent, &leaf, identity.fsuid, identity.fsgid) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} core file creation failed; skipping core dump"
+        );
         return;
     };
 
