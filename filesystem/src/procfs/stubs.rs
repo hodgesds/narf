@@ -147,7 +147,8 @@ fn read_zero() -> String {
 
 /// `init_user_ns.ucount_max[]`: `INT_MAX` per type by default.
 #[cfg(feature = "container")]
-static UCOUNT_MAX: [core::sync::atomic::AtomicI32; 7] = [
+static UCOUNT_MAX: [core::sync::atomic::AtomicI32; 8] = [
+    core::sync::atomic::AtomicI32::new(i32::MAX),
     core::sync::atomic::AtomicI32::new(i32::MAX),
     core::sync::atomic::AtomicI32::new(i32::MAX),
     core::sync::atomic::AtomicI32::new(i32::MAX),
@@ -299,6 +300,12 @@ pub fn register_all() {
             write: None,
             perms: 0o444,
         });
+        register_sysctl(SysctlEntry {
+            path: "user/max_time_namespaces",
+            read: read_zero,
+            write: None,
+            perms: 0o444,
+        });
     }
 
     #[cfg(feature = "container")]
@@ -321,6 +328,12 @@ pub fn register_all() {
         ucount_entry!("user/max_ipc_namespaces", 4);
         ucount_entry!("user/max_uts_namespaces", 5);
         ucount_entry!("user/max_cgroup_namespaces", 6);
+        // Linux publishes max_time_namespaces with the rest
+        // (UCOUNT_TIME_NAMESPACES); the time namespace itself
+        // stays honest -EINVAL (#4120 item 1, Daniel call
+        // owed), so this limit is stored surface like the
+        // others, not a claim timens exists.
+        ucount_entry!("user/max_time_namespaces", 7);
     }
 }
 
