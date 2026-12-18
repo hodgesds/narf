@@ -46,6 +46,7 @@ pub(crate) use narf_drivers_wireless_core::firmware_asset;
 /// [`ath10k::platform`], which is the kernel's crates built in and
 /// `narf-module-rt` + the KABI in the `.ko`.
 pub mod ath10k;
+pub mod ath10k_monitor_radiotap;
 
 narf_driver! {
     name: "ath10k",
