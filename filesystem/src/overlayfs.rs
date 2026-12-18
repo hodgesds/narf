@@ -1790,10 +1790,67 @@ mod lanef_overlay_opt_tests {
         );
         assert_eq!(parse_overlay_remainder_opt("index=yes"), None);
         assert_eq!(parse_overlay_remainder_opt("bogus=on"), None);
-        assert!(overlay_opt_needs_semantics(OverlayRemainderOpt::Index(true)));
-        assert!(!overlay_opt_needs_semantics(OverlayRemainderOpt::Volatile(true)));
+        assert!(overlay_opt_needs_semantics(OverlayRemainderOpt::Index(
+            true
+        )));
+        assert!(!overlay_opt_needs_semantics(OverlayRemainderOpt::Volatile(
+            true
+        )));
         assert!(!overlay_opt_needs_semantics(
             OverlayRemainderOpt::RedirectDir(RedirectDirMode::Off)
         ));
+    }
+}
+
+/// `lowerdir+` fsconfig append-form decision (#4118), pure
+/// for the mount-option parser: the new mount API appends
+/// one lower layer per `lowerdir+` key, while the legacy
+/// `lowerdir=` form carries the whole colon-separated stack
+/// and a second occurrence replaces (legacy) or refuses.
+/// Mixing the two forms in one mount is refused rather than
+/// guessed — layer order is visibility order, and guessing
+/// it leaks or hides files.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LowerdirForm {
+    /// No lowerdir seen yet.
+    None,
+    /// Legacy `lowerdir=a:b:c`.
+    Legacy,
+    /// fsconfig `lowerdir+` appends.
+    Append,
+}
+
+/// Decide the form after one more lowerdir key, or `None`
+/// when the forms are mixed.
+pub fn lowerdir_form_next(current: LowerdirForm, append_key: bool) -> Option<LowerdirForm> {
+    match (current, append_key) {
+        (LowerdirForm::None, false) => Some(LowerdirForm::Legacy),
+        (LowerdirForm::None, true) => Some(LowerdirForm::Append),
+        (LowerdirForm::Legacy, false) => Some(LowerdirForm::Legacy),
+        (LowerdirForm::Append, true) => Some(LowerdirForm::Append),
+        (LowerdirForm::Legacy, true) | (LowerdirForm::Append, false) => None,
+    }
+}
+
+#[cfg(test)]
+mod w2l5_lowerdir_form_tests {
+    use super::{lowerdir_form_next, LowerdirForm};
+
+    #[test]
+    fn mixing_forms_refused() {
+        assert_eq!(
+            lowerdir_form_next(LowerdirForm::None, true),
+            Some(LowerdirForm::Append)
+        );
+        assert_eq!(
+            lowerdir_form_next(LowerdirForm::Append, true),
+            Some(LowerdirForm::Append)
+        );
+        assert_eq!(lowerdir_form_next(LowerdirForm::Append, false), None);
+        assert_eq!(lowerdir_form_next(LowerdirForm::Legacy, true), None);
+        assert_eq!(
+            lowerdir_form_next(LowerdirForm::Legacy, false),
+            Some(LowerdirForm::Legacy)
+        );
     }
 }
