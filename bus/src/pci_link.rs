@@ -339,6 +339,52 @@ pub const fn retrain_worthwhile(downgrade: LinkDowngrade, attempts: u32) -> bool
     downgrade.any() && attempts == 0
 }
 
+/// Target Link Speed programming decision (#1846): the Link
+/// Control 2 field (bits[3:0], `PCI_EXP_LNKCTL2_TLS`) a request
+/// for speed field `requested` (1 = 2.5 GT/s .. 6 = 64 GT/s)
+/// programs, and whether a retrain must follow for it to take
+/// effect. Nothing in the tree wrote a target speed before, so
+/// a link could be retrained (#4363) but never steered.
+///
+/// Refuses (`None`) a request outside 1..=6 or a speed the link
+/// does not advertise in its Supported Link Speeds vector
+/// ([`supported_speeds`], already limited to Max Link Speed) —
+/// programming an unsupported target is how a working link
+/// trains to nothing. `retrain` is set only when the negotiated
+/// speed (LNKSTA bits[3:0]) differs from the target: writing
+/// the field alone does not renegotiate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TargetLinkSpeed {
+    /// Link Control 2 Target Link Speed field value.
+    pub field: u8,
+    /// A retrain is required for the target to take effect.
+    pub retrain: bool,
+}
+
+pub const fn target_link_speed(
+    requested: u8,
+    lnkcap: u32,
+    lnkcap2: u32,
+    lnksta: u16,
+) -> Option<TargetLinkSpeed> {
+    if requested == 0 || requested > 6 {
+        return None;
+    }
+    if supported_speeds(lnkcap, lnkcap2) & (1u8 << requested) == 0 {
+        return None;
+    }
+    Some(TargetLinkSpeed {
+        field: requested,
+        retrain: (lnksta & 0xf) as u8 != requested,
+    })
+}
+
+/// Link Control 2 with the Target Link Speed field replaced,
+/// every other bit preserved.
+pub const fn link_control2_with_target(lnkctl2: u16, field: u8) -> u16 {
+    (lnkctl2 & !0x000f) | (field as u16 & 0x000f)
+}
+
 // ── LTR latency values + CLKREQ# (#1848) ────────────────────────────
 //
 // LTR discovery exists in pieces: `ltr_path` above reads the
@@ -510,4 +556,45 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_link", smoke_retrain_worthwhile);
+
+    fn smoke_target_link_speed() -> TestResult {
+        // Gen4-capable link (max speed field 4), SLS vector for
+        // Gen1..Gen4, currently trained Gen1.
+        let lnkcap = 4 | (16 << 4);
+        let lnkcap2 = 0b1_1110;
+        let up = target_link_speed(4, lnkcap, lnkcap2, (16 << 4) | 1);
+        if up
+            != Some(TargetLinkSpeed {
+                field: 4,
+                retrain: true,
+            })
+        {
+            return TestResult::Fail("supported target above current must retrain");
+        }
+        // Already at target: program the field, no retrain.
+        let same = target_link_speed(4, lnkcap, lnkcap2, (16 << 4) | 4);
+        if same
+            != Some(TargetLinkSpeed {
+                field: 4,
+                retrain: false,
+            })
+        {
+            return TestResult::Fail("target at current speed must not retrain");
+        }
+        // Unsupported / out-of-range requests refuse, never clamp
+        // silently onto a speed the caller did not ask for.
+        if target_link_speed(5, lnkcap, lnkcap2, 1).is_some()
+            || target_link_speed(0, lnkcap, lnkcap2, 1).is_some()
+            || target_link_speed(7, lnkcap, lnkcap2, 1).is_some()
+        {
+            return TestResult::Fail("unsupported target speed must refuse");
+        }
+        if link_control2_with_target(0xfff0, 4) != 0xfff4
+            || link_control2_with_target(0x0003, 2) != 0x0002
+        {
+            return TestResult::Fail("LNKCTL2 target field replacement drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_link", smoke_target_link_speed);
 }
