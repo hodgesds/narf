@@ -207,6 +207,63 @@ pub fn decision_for(index: usize) -> CoexDecision {
     arbitrate(bt_activity(index), wifi_activity())
 }
 
+/// Packet-traffic arbitration over the published snapshots
+/// (#4065): translate BT/wifi activity into PTA requests and
+/// grant the antenna. SCO voice is the highest priority tenant,
+/// latency wifi TX outranks bulk BT, and non-contending wifi
+/// (off 2.4 GHz, not scanning) never blocks BT. The arbiter is
+/// shared state so equal-priority fairness accounting persists
+/// across calls; per-vendor firmware coex commands remain gated
+/// on Daniel's combo call + hardware validation — this grants
+/// in software only and invents no vendor bytes.
+pub fn pta_grant(index: usize) -> crate::coex_pta::Grant {
+    use crate::coex_pta::{Priority, PtaArbiter, Request, Requester};
+    use narf_lib::sync::IrqSafeSpinLock;
+    static ARBITER: IrqSafeSpinLock<PtaArbiter> = IrqSafeSpinLock::new(PtaArbiter::new());
+    let bt = bt_activity(index);
+    let wifi = wifi_activity();
+    let bt_req = if bt.contains(BtActivity::SCO) {
+        Some(Request {
+            who: Requester::Bluetooth,
+            priority: Priority::Voice,
+            duration_us: 1_250,
+        })
+    } else if bt.intersects(BtActivity::ACL | BtActivity::LE_CONNECTED) {
+        Some(Request {
+            who: Requester::Bluetooth,
+            priority: Priority::Bulk,
+            duration_us: 1_000,
+        })
+    } else if bt
+        .intersects(BtActivity::LE_ADVERTISING | BtActivity::SCANNING | BtActivity::CONNECTING)
+    {
+        Some(Request {
+            who: Requester::Bluetooth,
+            priority: Priority::Maintenance,
+            duration_us: 500,
+        })
+    } else {
+        None
+    };
+    let wifi_req = if wifi.latency_tx && wifi.contends() {
+        Some(Request {
+            who: Requester::Wifi,
+            priority: Priority::TimeCritical,
+            duration_us: 1_000,
+        })
+    } else if wifi.contends() || wifi.scanning {
+        Some(Request {
+            who: Requester::Wifi,
+            priority: Priority::Bulk,
+            duration_us: 1_000,
+        })
+    } else {
+        None
+    };
+    let overlap = wifi.contends() || wifi.scanning;
+    ARBITER.lock().arbitrate(bt_req, wifi_req, overlap)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};

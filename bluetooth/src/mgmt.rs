@@ -97,6 +97,14 @@ const OP_ADD_DEVICE: u16 = 0x0033;
 const OP_REMOVE_DEVICE: u16 = 0x0034;
 const OP_GET_CONN_INFO: u16 = 0x0031;
 const OP_LOAD_CONN_PARAM: u16 = 0x0035;
+const OP_GET_CLOCK_INFO: u16 = 0x0032;
+const OP_READ_UNCONF_INDEX_LIST: u16 = 0x0036;
+const OP_READ_CONFIG_INFO: u16 = 0x0037;
+const OP_SET_EXTERNAL_CONFIG: u16 = 0x0038;
+const OP_SET_PUBLIC_ADDRESS: u16 = 0x0039;
+const OP_START_SERVICE_DISCOVERY: u16 = 0x003a;
+const OP_READ_LOCAL_OOB_EXT_DATA: u16 = 0x003b;
+const OP_READ_EXT_INDEX_LIST: u16 = 0x003c;
 const OP_READ_ADV_FEATURES: u16 = 0x003d;
 const OP_ADD_ADVERTISING: u16 = 0x003e;
 const OP_REMOVE_ADVERTISING: u16 = 0x003f;
@@ -381,6 +389,13 @@ static APPEARANCE: IrqSafeSpinLock<BTreeMap<u16, u16>> = IrqSafeSpinLock::new(BT
 /// is what a controller comes up with before userspace narrows it.
 static SELECTED_PHY: IrqSafeSpinLock<BTreeMap<u16, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// SET_EXTERNAL_CONFIG (0x0038) toggle per controller: whether
+/// userspace owns controller configuration. Recorded only —
+/// no controller in tree needs external config to come up, so
+/// READ_CONFIG_INFO reports no missing options either way.
+static EXTERNAL_CONFIG: IrqSafeSpinLock<BTreeMap<u16, bool>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
 /// The appearance recorded for controller `index` (0 = Unknown).
 pub(crate) fn appearance(index: u16) -> u16 {
     APPEARANCE.lock().get(&index).copied().unwrap_or(0)
@@ -402,18 +417,44 @@ struct AdvInstance {
     flags: u32,
     adv_data: Vec<u8>,
     scan_rsp: Vec<u8>,
+    /// ADD_ADVERTISING duration/timeout seconds (0 = none);
+    /// expiry is driven by [`tick_advertising`] through the
+    /// shared adv-instance registry accounting (#4064).
+    duration_s: u16,
+    timeout_s: u16,
+    elapsed_s: u32,
 }
-static ADV_INSTANCE: IrqSafeSpinLock<BTreeMap<u16, AdvInstance>> =
+/// Every recorded instance per controller, in add order. The
+/// legacy set carries the first; removing/expiring it rotates
+/// the next onto the set. Capacity is the shared registry's
+/// `MAX_INSTANCES`, reported by READ_ADV_FEATURES.
+static ADV_INSTANCE: IrqSafeSpinLock<BTreeMap<u16, Vec<AdvInstance>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
-/// The advertising instance recorded for controller `index`, if any.
+/// The instance the legacy set currently carries for `index`.
 fn adv_instance(index: u16) -> Option<AdvInstance> {
-    ADV_INSTANCE.lock().get(&index).cloned()
+    ADV_INSTANCE
+        .lock()
+        .get(&index)
+        .and_then(|v| v.first().cloned())
+}
+
+/// All recorded instance IDs for `index`, in add order.
+fn adv_instance_ids(index: u16) -> Vec<u8> {
+    ADV_INSTANCE
+        .lock()
+        .get(&index)
+        .map(|v| v.iter().map(|i| i.id).collect())
+        .unwrap_or_default()
 }
 
 /// Whether anything (global mode or an instance) is advertising.
 fn advertising_active(index: u16) -> bool {
-    advertising_mode(index) != 0 || ADV_INSTANCE.lock().contains_key(&index)
+    advertising_mode(index) != 0
+        || ADV_INSTANCE
+            .lock()
+            .get(&index)
+            .is_some_and(|v| !v.is_empty())
 }
 
 /// Static random address recorded by SET_STATIC_ADDRESS (0x002b),
@@ -499,6 +540,8 @@ pub fn __test_reset() {
     CURRENT_RPA.lock().clear();
     PROGRAMMED_RANDOM_ADDR.lock().clear();
     crate::autoconnect::__test_reset();
+    crate::iso_conn::__test_reset();
+    EXTERNAL_CONFIG.lock().clear();
 }
 
 fn current_settings(index: u16) -> u32 {
@@ -670,12 +713,14 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
         // The instance goes with the global mode (see
         // ADV_INSTANCE): LE off drops recorded advertising, and
         // userspace is told the instance is gone.
-        if let Some(inst) = ADV_INSTANCE.lock().remove(&index) {
-            narf_filesystem::bluetooth::publish_mgmt_event(&frame(
-                EV_ADVERTISING_REMOVED,
-                index,
-                &[inst.id],
-            ));
+        if let Some(instances) = ADV_INSTANCE.lock().remove(&index) {
+            for inst in instances {
+                narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+                    EV_ADVERTISING_REMOVED,
+                    index,
+                    &[inst.id],
+                ));
+            }
         }
     }
     if bit == SETTING_DISCOVERABLE {
@@ -1822,14 +1867,21 @@ const SUPPORTED_SETTINGS: u32 = SETTING_POWERED
     | SETTING_STATIC_ADDRESS
     | SETTING_WIDEBAND_SPEECH;
 
-fn read_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
+/// Supported settings for `index`: the base bitmap plus the LE
+/// Audio bits 18-21 the controller's registered ISO features
+/// earn (#4062). Unregistered controllers advertise none.
+fn supported_settings(index: u16) -> u32 {
+    SUPPORTED_SETTINGS | crate::iso_conn::settings_bits_for(index as usize)
+}
+
+fn read_info_rp(index: u16, info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
     let mut d = Vec::with_capacity(
         6 + 1 + 2 + 4 + 4 + 3 + MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH,
     );
     d.extend_from_slice(&info.bd_addr);
     d.push(info.hci_version);
     d.extend_from_slice(&info.manufacturer.to_le_bytes());
-    d.extend_from_slice(&SUPPORTED_SETTINGS.to_le_bytes());
+    d.extend_from_slice(&supported_settings(index).to_le_bytes());
     d.extend_from_slice(&current.to_le_bytes());
     // Real identity, not zeros: the Class of Device and local name
     // the bring-up read from the controller (or userspace wrote via
@@ -1850,7 +1902,7 @@ fn read_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
 /// type is BDADDR_BREDR while BR/EDR is enabled and BDADDR_LE_PUBLIC
 /// on an LE-only controller (Linux `read_ext_info` reports
 /// `hdev->addr_type` the same way).
-fn read_ext_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
+fn read_ext_info_rp(index: u16, info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
     let mut d = Vec::with_capacity(
         6 + 1 + 1 + 2 + 4 + 4 + 3 + MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH,
     );
@@ -1860,7 +1912,7 @@ fn read_ext_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> 
     } else {
         ADDR_LE_PUBLIC
     });
-    d.extend_from_slice(&read_info_rp(info, current)[6..]);
+    d.extend_from_slice(&read_info_rp(index, info, current)[6..]);
     d
 }
 
@@ -2415,14 +2467,10 @@ fn read_adv_features(index: u16) -> Vec<u8> {
     data.extend_from_slice(&ADV_SUPPORTED_FLAGS.to_le_bytes());
     data.push(ADV_MAX_DATA_LEN as u8); // max_adv_data_len
     data.push(ADV_MAX_DATA_LEN as u8); // max_scan_rsp_len
-    data.push(1); // max_instances: the single legacy set
-    match adv_instance(index) {
-        Some(inst) => {
-            data.push(1); // num_instances
-            data.push(inst.id);
-        }
-        None => data.push(0),
-    }
+    data.push(crate::adv_instances::MAX_INSTANCES as u8);
+    let ids = adv_instance_ids(index);
+    data.push(ids.len() as u8); // num_instances
+    data.extend_from_slice(&ids);
     cmd_complete(index, OP_READ_ADV_FEATURES, STATUS_SUCCESS, &data)
 }
 
@@ -2607,37 +2655,44 @@ fn add_advertising(index: u16, params: &[u8]) -> Vec<u8> {
     {
         return cmd_status(index, OP_ADD_ADVERTISING, STATUS_INVALID_PARAMS);
     }
-    if duration != 0 || timeout != 0 {
-        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_NOT_SUPPORTED);
-    }
-    let previous = adv_instance(index);
-    if let Some(prev) = &previous {
-        if prev.id != id {
-            return cmd_status(index, OP_ADD_ADVERTISING, STATUS_BUSY);
-        }
+    // Duration/timeout are honoured by tick_advertising expiry
+    // (#4064); capacity is the shared registry's MAX_INSTANCES,
+    // beyond which ADD is BUSY as in the kernel.
+    let previous = ADV_INSTANCE.lock().get(&index).cloned().unwrap_or_default();
+    let is_new = !previous.iter().any(|i| i.id == id);
+    if is_new && previous.len() >= crate::adv_instances::MAX_INSTANCES {
+        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_BUSY);
     }
     let inst = AdvInstance {
         id,
         flags,
         adv_data: params[11..11 + adv_len].to_vec(),
         scan_rsp: params[11 + adv_len..11 + adv_len + scan_len].to_vec(),
+        duration_s: duration,
+        timeout_s: timeout,
+        elapsed_s: 0,
     };
-    ADV_INSTANCE.lock().insert(index, inst);
+    {
+        let mut table = ADV_INSTANCE.lock();
+        let list = table.entry(index).or_default();
+        match list.iter_mut().find(|i| i.id == id) {
+            Some(slot) => *slot = inst,
+            None => list.push(inst),
+        }
+    }
     if !adv_record_only(index, settings) {
         if let Err(status) = apply_advertising_with(index, settings) {
-            match previous {
-                Some(prev) => {
-                    ADV_INSTANCE.lock().insert(index, prev);
-                }
-                None => {
-                    ADV_INSTANCE.lock().remove(&index);
-                }
+            let mut table = ADV_INSTANCE.lock();
+            if previous.is_empty() {
+                table.remove(&index);
+            } else {
+                table.insert(index, previous.clone());
             }
             return cmd_status(index, OP_ADD_ADVERTISING, status);
         }
     }
     refresh_advertising_bit(index);
-    if previous.is_none() {
+    if is_new {
         narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_ADVERTISING_ADDED, index, &[id]));
     }
     cmd_complete(index, OP_ADD_ADVERTISING, STATUS_SUCCESS, &[id])
@@ -2657,8 +2712,8 @@ fn remove_advertising(index: u16, params: &[u8]) -> Vec<u8> {
         return cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_PARAMS);
     }
     let id = params[0];
-    let previous = adv_instance(index);
-    let Some(prev) = previous else {
+    let previous = ADV_INSTANCE.lock().get(&index).cloned().unwrap_or_default();
+    if previous.is_empty() {
         // Removing all when there are none is success (kernel
         // clear-all); naming a specific absent instance is not.
         return if id == 0 {
@@ -2666,25 +2721,189 @@ fn remove_advertising(index: u16, params: &[u8]) -> Vec<u8> {
         } else {
             cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_PARAMS)
         };
-    };
-    if id != 0 && id != prev.id {
+    }
+    if id != 0 && !previous.iter().any(|i| i.id == id) {
         return cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_PARAMS);
     }
-    ADV_INSTANCE.lock().remove(&index);
+    let removed: Vec<u8> = if id == 0 {
+        previous.iter().map(|i| i.id).collect()
+    } else {
+        alloc::vec![id]
+    };
+    {
+        let mut table = ADV_INSTANCE.lock();
+        if id == 0 {
+            table.remove(&index);
+        } else if let Some(list) = table.get_mut(&index) {
+            list.retain(|i| i.id != id);
+        }
+    }
     let settings = current_settings(index);
     if !adv_record_only(index, settings) {
         if let Err(status) = apply_advertising_with(index, settings) {
-            ADV_INSTANCE.lock().insert(index, prev);
+            ADV_INSTANCE.lock().insert(index, previous);
             return cmd_status(index, OP_REMOVE_ADVERTISING, status);
         }
     }
     refresh_advertising_bit(index);
-    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
-        EV_ADVERTISING_REMOVED,
-        index,
-        &[prev.id],
-    ));
+    for removed_id in removed {
+        narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+            EV_ADVERTISING_REMOVED,
+            index,
+            &[removed_id],
+        ));
+    }
     cmd_complete(index, OP_REMOVE_ADVERTISING, STATUS_SUCCESS, &[id])
+}
+
+/// Advance advertising-instance clocks by `seconds` (#4064):
+/// instances whose duration/timeout elapsed are removed, each
+/// publishing ADVERTISING_REMOVED, and the legacy set rotates
+/// to the next recorded instance (or the global mode / disable)
+/// when the carried one expires. The pump owns the cadence;
+/// returns the expired instance IDs.
+pub fn tick_advertising(index: u16, seconds: u32) -> Vec<u8> {
+    let expired: Vec<u8> = {
+        let mut table = ADV_INSTANCE.lock();
+        let Some(list) = table.get_mut(&index) else {
+            return Vec::new();
+        };
+        for inst in list.iter_mut() {
+            inst.elapsed_s = inst.elapsed_s.saturating_add(seconds);
+        }
+        let expired: Vec<u8> = list
+            .iter()
+            .filter(|i| {
+                (i.timeout_s > 0 && i.elapsed_s >= u32::from(i.timeout_s))
+                    || (i.duration_s > 0 && i.elapsed_s >= u32::from(i.duration_s))
+            })
+            .map(|i| i.id)
+            .collect();
+        list.retain(|i| !expired.contains(&i.id));
+        if list.is_empty() {
+            table.remove(&index);
+        }
+        expired
+    };
+    if expired.is_empty() {
+        return expired;
+    }
+    let settings = current_settings(index);
+    if !adv_record_only(index, settings) {
+        let _ = apply_advertising_with(index, settings);
+    }
+    refresh_advertising_bit(index);
+    for id in &expired {
+        narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+            EV_ADVERTISING_REMOVED,
+            index,
+            &[*id],
+        ));
+    }
+    expired
+}
+
+/// GET_CLOCK_INFO (0x0032): `addr (6) + addr_type (1)` in, the
+/// same plus `local_clock (4) + piconet_clock (4) + accuracy
+/// (2)` out. Only the local clock is readable without a BR/EDR
+/// connection handle mapping: a zero/BR-EDR address reads it via
+/// HCI Read Clock (which_clock = local); a peer address is
+/// NOT_CONNECTED rather than a fabricated piconet clock.
+fn get_clock_info(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 7 {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_BREDR == 0 {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_NOT_SUPPORTED);
+    }
+    if params[..6].iter().any(|b| *b != 0) {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_NOT_CONNECTED);
+    }
+    if current_settings(index) & SETTING_POWERED == 0 {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_NOT_POWERED);
+    }
+    // HCI_Read_Clock (Core §7.5.6): handle (2) + which_clock (1);
+    // return status + handle + clock (4) + accuracy (2).
+    const HCI_READ_CLOCK: u16 = 0x1407;
+    match issue(index, HCI_READ_CLOCK, &[0, 0, 0]) {
+        Ok(ret) if ret.len() >= 9 => {
+            let mut data = Vec::with_capacity(17);
+            data.extend_from_slice(&params[..7]);
+            data.extend_from_slice(&ret[3..7]); // local clock
+            data.extend_from_slice(&0u32.to_le_bytes()); // no piconet
+            data.extend_from_slice(&ret[7..9]); // accuracy
+            cmd_complete(index, OP_GET_CLOCK_INFO, STATUS_SUCCESS, &data)
+        }
+        Ok(_) => cmd_status(index, OP_GET_CLOCK_INFO, STATUS_FAILED),
+        Err(status) => cmd_status(index, OP_GET_CLOCK_INFO, status),
+    }
+}
+
+/// READ_UNCONF_INDEX_LIST (0x0036): controllers awaiting external
+/// configuration. None in tree ever is: every controller comes
+/// up configured, so the list is honestly empty.
+fn read_unconf_index_list(index: u16) -> Vec<u8> {
+    if index != MGMT_INDEX_NONE {
+        return cmd_status(index, OP_READ_UNCONF_INDEX_LIST, STATUS_INVALID_INDEX);
+    }
+    cmd_complete(
+        index,
+        OP_READ_UNCONF_INDEX_LIST,
+        STATUS_SUCCESS,
+        &0u16.to_le_bytes(),
+    )
+}
+
+/// READ_CONFIG_INFO (0x0037): `manufacturer (2) + supported
+/// options (4) + missing options (4)`. No config options are
+/// supported or missing: identity comes from the controller.
+fn read_config_info(index: u16) -> Vec<u8> {
+    let Some(ctrl) = controller::get_live(index as usize) else {
+        return cmd_status(index, OP_READ_CONFIG_INFO, STATUS_INVALID_INDEX);
+    };
+    let mut data = Vec::with_capacity(10);
+    data.extend_from_slice(&ctrl.info().manufacturer.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    cmd_complete(index, OP_READ_CONFIG_INFO, STATUS_SUCCESS, &data)
+}
+
+/// SET_EXTERNAL_CONFIG (0x0038): `external_config (1)` in, the
+/// recorded toggle out. Only valid while unpowered, as Linux.
+fn set_external_config(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_EXTERNAL_CONFIG, STATUS_INVALID_INDEX);
+    }
+    if params.is_empty() || params[0] > 1 {
+        return cmd_status(index, OP_SET_EXTERNAL_CONFIG, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_POWERED != 0 {
+        return cmd_status(index, OP_SET_EXTERNAL_CONFIG, STATUS_BUSY);
+    }
+    EXTERNAL_CONFIG.lock().insert(index, params[0] != 0);
+    cmd_complete(index, OP_SET_EXTERNAL_CONFIG, STATUS_SUCCESS, &[params[0]])
+}
+
+/// READ_EXT_INDEX_LIST (0x003c): `num_controllers (2)` then per
+/// controller `index (2) + type (1) + bus (1)`. Type 0 is a
+/// primary controller; bus 0 (virtual/unknown) — ControllerInfo
+/// carries no bus fact, so none is invented.
+fn read_ext_index_list(index: u16) -> Vec<u8> {
+    if index != MGMT_INDEX_NONE {
+        return cmd_status(index, OP_READ_EXT_INDEX_LIST, STATUS_INVALID_INDEX);
+    }
+    let live = controller::live_indices();
+    let mut data = Vec::with_capacity(2 + 4 * live.len());
+    data.extend_from_slice(&(live.len() as u16).to_le_bytes());
+    for i in live {
+        data.extend_from_slice(&(i as u16).to_le_bytes());
+        data.push(0); // MGMT_TYPE_PRIMARY
+        data.push(0); // MGMT_BUS_VIRTUAL / unknown
+    }
+    cmd_complete(index, OP_READ_EXT_INDEX_LIST, STATUS_SUCCESS, &data)
 }
 
 /// SET_APPEARANCE (0x0043): `appearance (2, LE)`, no return
@@ -3917,6 +4136,14 @@ fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_GET_PHY_CONFIGURATION,
                 OP_SET_PHY_CONFIGURATION,
                 OP_SET_WIDEBAND_SPEECH,
+                OP_GET_CLOCK_INFO,
+                OP_READ_UNCONF_INDEX_LIST,
+                OP_READ_CONFIG_INFO,
+                OP_SET_EXTERNAL_CONFIG,
+                OP_SET_PUBLIC_ADDRESS,
+                OP_START_SERVICE_DISCOVERY,
+                OP_READ_LOCAL_OOB_EXT_DATA,
+                OP_READ_EXT_INDEX_LIST,
             ];
             let events = [
                 EV_CMD_COMPLETE,
@@ -3967,14 +4194,14 @@ fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
         }
         OP_READ_INFO => match controller::get_live(index as usize) {
             Some(c) => {
-                let data = read_info_rp(&c.info(), current_settings(index));
+                let data = read_info_rp(index, &c.info(), current_settings(index));
                 alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
             }
             None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
         },
         OP_READ_EXT_INFO => match controller::get_live(index as usize) {
             Some(c) => {
-                let data = read_ext_info_rp(&c.info(), current_settings(index));
+                let data = read_ext_info_rp(index, &c.info(), current_settings(index));
                 alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
             }
             None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
@@ -4067,6 +4294,18 @@ fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
         OP_REMOVE_ADVERTISING => alloc::vec![remove_advertising(index, params)],
         OP_GET_ADV_SIZE_INFO => alloc::vec![get_adv_size_info(index, params)],
         OP_SET_APPEARANCE => alloc::vec![set_appearance(index, params)],
+        OP_GET_CLOCK_INFO => alloc::vec![get_clock_info(index, params)],
+        OP_READ_UNCONF_INDEX_LIST => alloc::vec![read_unconf_index_list(index)],
+        OP_READ_CONFIG_INFO => alloc::vec![read_config_info(index)],
+        OP_SET_EXTERNAL_CONFIG => alloc::vec![set_external_config(index, params)],
+        OP_READ_EXT_INDEX_LIST => alloc::vec![read_ext_index_list(index)],
+        // No public-address programming, service-discovery UUID
+        // filter, or extended OOB data in tree: refuse by name
+        // (NOT_SUPPORTED) instead of UNKNOWN_COMMAND so userspace
+        // can tell the op exists but the controller cannot.
+        OP_SET_PUBLIC_ADDRESS | OP_START_SERVICE_DISCOVERY | OP_READ_LOCAL_OOB_EXT_DATA => {
+            alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
+        }
         OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
         OP_SET_PHY_CONFIGURATION => alloc::vec![set_phy_configuration(index, params)],
         OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
@@ -6487,13 +6726,13 @@ mod tests {
         let r = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &size_params));
         let le_off = le_off && is_cmd_status(&r, OP_GET_ADV_SIZE_INFO, STATUS_NOT_SUPPORTED);
         let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[1]));
-        // READ_ADV_FEATURES: flags, 31/31, max 1 instance, none live.
+        // READ_ADV_FEATURES: flags, 31/31, registry capacity, none live.
         let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
         let features = is_cmd_complete(&r, OP_READ_ADV_FEATURES, STATUS_SUCCESS)
             && u32::from_le_bytes([r[0][9], r[0][10], r[0][11], r[0][12]]) == ADV_SUPPORTED_FLAGS
             && r[0][13] == 31
             && r[0][14] == 31
-            && r[0][15] == 1
+            && r[0][15] == crate::adv_instances::MAX_INSTANCES as u8
             && r[0][16] == 0
             && r[0].len() == 17;
         let bad = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, 0x00ff, &[]));
@@ -6803,12 +7042,13 @@ mod tests {
         timed.extend_from_slice(&0u32.to_le_bytes());
         timed.extend_from_slice(&5u16.to_le_bytes());
         timed.extend_from_slice(&[0, 0, 0]);
-        let bad = bad
-            && is_cmd_status(
-                &handle(&mgmt_cmd(OP_ADD_ADVERTISING, index, &timed)),
-                OP_ADD_ADVERTISING,
-                STATUS_NOT_SUPPORTED,
-            );
+        // A nonzero duration records and expires on tick (#4064).
+        let timed_ok = is_cmd_complete(
+            &handle(&mgmt_cmd(OP_ADD_ADVERTISING, index, &timed)),
+            OP_ADD_ADVERTISING,
+            STATUS_SUCCESS,
+        ) && tick_advertising(index, 5) == alloc::vec![1]
+            && adv_instance(index).is_none();
         // Record instance 1 while unpowered: no HCI, features list it.
         let sent_before = lt.sent_commands().len();
         let user_adv = [0x02, 0x01, 0x06];
@@ -6824,12 +7064,21 @@ mod tests {
             && adv_instance(index).is_some_and(|i| i.id == 1);
         let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
         let listed = is_cmd_complete(&r, OP_READ_ADV_FEATURES, STATUS_SUCCESS)
-            && r[0][15] == 1
+            && r[0][15] == crate::adv_instances::MAX_INSTANCES as u8
             && r[0][16] == 1
             && r[0][17] == 1
             && r[0].len() == 18;
-        // A second, different instance is BUSY (single legacy set).
-        let busy = is_cmd_status(&add(2, 0, &[], &[]), OP_ADD_ADVERTISING, STATUS_BUSY);
+        // A second instance records behind the first (legacy set
+        // carries instance 1; rotation on removal/expiry), then
+        // is removed again while unpowered.
+        let busy = is_cmd_complete(&add(2, 0, &[], &[]), OP_ADD_ADVERTISING, STATUS_SUCCESS)
+            && adv_instance_ids(index) == alloc::vec![1, 2]
+            && is_cmd_complete(
+                &handle(&mgmt_cmd(OP_REMOVE_ADVERTISING, index, &[2])),
+                OP_REMOVE_ADVERTISING,
+                STATUS_SUCCESS,
+            )
+            && adv_instance_ids(index) == alloc::vec![1];
         // Power-on carries the instance: Flags record + user data
         // in advertising data, Local Name in the scan response,
         // connectable type.
@@ -6897,11 +7146,11 @@ mod tests {
             STATUS_SUCCESS,
         );
         cleanup_mgmt();
-        if !bad {
+        if !bad || !timed_ok {
             return TestResult::Fail("ADD_ADVERTISING validation mismatch");
         }
         if !recorded || !listed || !busy {
-            return TestResult::Fail("instance record/features/BUSY mismatch");
+            return TestResult::Fail("instance record/features/multi-instance mismatch");
         }
         if !powered || !carried {
             return TestResult::Fail("instance not carried at power-on");
