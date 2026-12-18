@@ -51,6 +51,7 @@ pub mod kasan;
 pub mod kaslr;
 pub mod ksm;
 pub mod kstack;
+pub mod boot_stack_inventory;
 pub mod stack_highwater;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
