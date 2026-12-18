@@ -260,6 +260,19 @@ pub fn validate_kexec_file_load(
     if header.code32_start == 0 || header.init_size == 0 {
         return Err(Error::InvalidBzImage.into());
     }
+    // Header geometry the placement slice will trust:
+    // setup_sects 0 is the legacy "means 4" ambiguity an honest
+    // header avoids (payload offset above would be wrong);
+    // init_size must cover the payload it reserves for;
+    // alignment fields must describe a real grid.
+    if header.setup_sects == 0
+        || u64::from(header.init_size) < payload_len as u64
+        || header.kernel_alignment == 0
+        || !header.kernel_alignment.is_power_of_two()
+        || header.min_alignment > 31
+    {
+        return Err(Error::InvalidBzImage.into());
+    }
     if cmdline_len > header.cmdline_size as usize {
         return Err(Error::InvalidCommandLine.into());
     }
