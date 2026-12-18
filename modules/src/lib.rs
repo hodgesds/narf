@@ -48,6 +48,7 @@ mod device_pm;
 pub mod domain;
 pub mod elf;
 pub mod fault_guard;
+pub mod fault_containment;
 pub mod got;
 pub mod kabi;
 mod kabi_accel;
