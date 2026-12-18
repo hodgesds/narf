@@ -839,7 +839,8 @@ pub struct MmioInsn {
 /// Decode the common MMIO instruction forms from
 /// decode-assist bytes: `MOV r/m,r` / `MOV r,r/m`
 /// (88/89/8A/8B), `MOV r/m,imm` (C6/C7 /0), `MOVZX` /
-/// `MOVSX` (0F B6/B7/BE/BF), and moffs `MOV` (A0..A3).
+/// `MOVSX` (0F B6/B7/BE/BF), `MOVSXD` (63, long mode
+/// only — ARPL in 32-bit mode), and moffs `MOV` (A0..A3).
 /// `reg_value` supplies guest register values by encoding
 /// index for write data. Returns `None` for anything else
 /// — the caller reports an emulation error rather than
@@ -856,8 +857,9 @@ pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<M
 /// there is no REX (0x40..0x4F are INC/DEC, not MMIO
 /// forms, and decode refuses them), moffs addresses are 4
 /// bytes (2 with 0x67), and a 0x67 ModRM form switches to
-/// 16-bit addressing, which is refused rather than
-/// mis-sized. 16-bit code and real mode are not decoded:
+/// 16-bit addressing (no SIB; disp16 for mod=0 r/m=6 and
+/// mod=2, disp8 for mod=1). 16-bit code and real mode are
+/// not decoded:
 /// their default operand size and ModRM addressing differ,
 /// and the caller reports an emulation error.
 pub fn decode_mmio_insn_mode(
@@ -939,6 +941,16 @@ pub fn decode_mmio_insn_mode(
         0x8b => (false, opsize, extend_for(opsize), 0),
         0xc6 => (true, 1, MmioExtend::Preserve, 1),
         0xc7 => (true, opsize, MmioExtend::Preserve, opsize.min(4)),
+        // MOVSXD: source is r/m16 (66) or r/m32, sign-extended
+        // to 64 with REX.W, else 32. Long mode only.
+        0x63 if long_mode => (
+            false,
+            if operand16 { 2 } else { 4 },
+            MmioExtend::Sign {
+                result_bits: if rex_w { 64 } else { 32 },
+            },
+            0,
+        ),
         0x0f => {
             let op2 = *bytes.get(i)?;
             i += 1;
@@ -954,9 +966,6 @@ pub fn decode_mmio_insn_mode(
         _ => return None,
     };
 
-    if addr32 && !long_mode {
-        return None; // 16-bit ModRM addressing
-    }
     let modrm = *bytes.get(i)?;
     i += 1;
     let mode = modrm >> 6;
@@ -970,21 +979,33 @@ pub fn decode_mmio_insn_mode(
     let reg = reg_field | if rex_r { 8 } else { 0 };
     let rm = modrm & 0x7;
     let mut disp_len = 0usize;
-    if rm == 4 {
-        // SIB byte follows.
-        let sib = *bytes.get(i)?;
-        i += 1;
-        if mode == 0 && sib & 0x7 == 5 {
-            disp_len = 4;
+    if addr32 && !long_mode {
+        // 16-bit addressing: no SIB, no RIP-relative.
+        // mod=0 r/m=6 is a bare disp16; mod=1 disp8;
+        // mod=2 disp16.
+        disp_len = match mode {
+            0 if rm == 6 => 2,
+            1 => 1,
+            2 => 2,
+            _ => 0,
+        };
+    } else {
+        if rm == 4 {
+            // SIB byte follows.
+            let sib = *bytes.get(i)?;
+            i += 1;
+            if mode == 0 && sib & 0x7 == 5 {
+                disp_len = 4;
+            }
+        } else if mode == 0 && rm == 5 {
+            disp_len = 4; // RIP-relative
         }
-    } else if mode == 0 && rm == 5 {
-        disp_len = 4; // RIP-relative
+        disp_len += match mode {
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
     }
-    disp_len += match mode {
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
     let len = (i + disp_len + imm_len as usize) as u32;
     if len > 15 || (len as usize) > bytes.len() {
         return None;
@@ -2970,11 +2991,28 @@ mod tests {
         // SIB + disp32: mov [rax+rcx*4+0x1000], edx
         let insn = decode_mmio_insn(&[0x89, 0x94, 0x88, 0x00, 0x10, 0x00, 0x00], &|_| 7).unwrap();
         assert_eq!(insn.len, 7);
-        // Refusals: register operand, LOCK, unknown opcode,
-        // truncated displacement.
+        // movsxd rax, dword [rbx]
+        let insn = decode_mmio_insn(&[0x48, 0x63, 0x03], &|_| 0).unwrap();
+        assert_eq!(
+            (insn.len, insn.access_len, insn.extend),
+            (3, 4, MmioExtend::Sign { result_bits: 64 })
+        );
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert_eq!(mmio_read_writeback(&insn, 0, &data), 0xffff_ffff_8000_0000);
+        // 16-bit addressing in 32-bit mode: mov eax, [bx+si+0x1234]
+        // (67 8b 80 34 12) and bare disp16 (67 8b 06 34 12).
+        let insn = decode_mmio_insn_mode(&[0x67, 0x8b, 0x80, 0x34, 0x12], &|_| 0, false).unwrap();
+        assert_eq!((insn.len, insn.access_len), (5, 4));
+        let insn = decode_mmio_insn_mode(&[0x67, 0x8b, 0x06, 0x34, 0x12], &|_| 0, false).unwrap();
+        assert_eq!(insn.len, 5);
+        let insn = decode_mmio_insn_mode(&[0x67, 0x8b, 0x40, 0x08], &|_| 0, false).unwrap();
+        assert_eq!(insn.len, 4);
+        // Refusals: register operand, LOCK, ARPL (63 in
+        // 32-bit mode), truncated displacement.
         assert!(decode_mmio_insn(&[0x89, 0xc8], &|_| 0).is_none());
         assert!(decode_mmio_insn(&[0xf0, 0x89, 0x08], &|_| 0).is_none());
-        assert!(decode_mmio_insn(&[0x63, 0x03], &|_| 0).is_none());
+        assert!(decode_mmio_insn_mode(&[0x63, 0x03], &|_| 0, false).is_none());
         assert!(decode_mmio_insn(&[0x8b, 0x83, 0x00], &|_| 0).is_none());
     }
 
