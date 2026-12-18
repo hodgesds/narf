@@ -51,6 +51,7 @@ pub(crate) use rtw88::platform::watchdog_work;
 /// `.ko`.
 pub mod rtw88;
 
+pub mod rtw88_monitor_iftype;
 #[cfg(feature = "builtin")]
 pub mod rtw89;
 
