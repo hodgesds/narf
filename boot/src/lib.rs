@@ -19,6 +19,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
+extern crate alloc;
+
 pub mod args;
 pub mod bgrt;
 pub mod bzimage;

@@ -879,8 +879,6 @@ mod tests {
 /// the guest retries if version is odd or changed mid-read. Flags:
 /// PVCLOCK_TSC_STABLE_BIT (bit 0), PVCLOCK_GUEST_STOPPED (bit 1).
 /// Getting the version dance wrong gives the guest torn time.
-pub const PVCLOCK_TSC_STABLE_BIT: u32 = 1 << 0;
-pub const PVCLOCK_GUEST_STOPPED: u32 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PvclockPage {
@@ -971,12 +969,15 @@ pub fn pvclock_mul_shift(tsc_khz: u64) -> Option<(u32, i8)> {
 /// paused/suspended so the guest knows time may jump; cleared on
 /// resume with a fresh page update.
 pub const fn pvclock_flags(stable: bool, guest_stopped: bool) -> u32 {
-    (if stable { PVCLOCK_TSC_STABLE_BIT } else { 0 })
-        | (if guest_stopped {
-            PVCLOCK_GUEST_STOPPED
-        } else {
-            0
-        })
+    (if stable {
+        PVCLOCK_TSC_STABLE_BIT as u32
+    } else {
+        0
+    }) | (if guest_stopped {
+        PVCLOCK_GUEST_STOPPED as u32
+    } else {
+        0
+    })
 }
 
 #[cfg(test)]
