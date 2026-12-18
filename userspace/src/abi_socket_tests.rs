@@ -3518,6 +3518,70 @@ kernel_test_in!(
     smoke_abi_socket_unix_dgram_may_send_and_shutdown
 );
 
+/// #4094: listen backlog bounds the AF_UNIX accept queue
+/// (`unix_recvq_full`: qlen > backlog). backlog 0 admits one
+/// pending connect; the next is -EAGAIN (kernel-test context
+/// cannot park, so the blocking park surfaces as EAGAIN here),
+/// the client stays connectable, and a repeat listen() growing
+/// the backlog admits it.
+fn smoke_abi_socket_unix_listen_backlog_bounds_queue() -> TestResult {
+    const EAGAIN_ERR: i64 = -11;
+    with_setup(|| {
+        let srv = open_unix_stream()?;
+        let (addr, alen) = abstract_sockaddr(b"narf-backlog-4094");
+        if call(
+            Syscall::SocketBind.raw(),
+            a2(srv, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("bind status")?
+            != 0
+        {
+            return Err("bind abstract stream failed");
+        }
+        if call(Syscall::SocketListen.raw(), a1(srv, 0)).ok_or("listen status")? != 0 {
+            return Err("listen(0) failed");
+        }
+        let c1 = open_unix_stream()?;
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c1, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("connect status")?
+            != 0
+        {
+            return Err("first connect within backlog failed");
+        }
+        let c2 = open_unix_stream()?;
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c2, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("connect status")?
+            != EAGAIN_ERR
+        {
+            return Err("connect past backlog was not EAGAIN");
+        }
+        // Repeat listen() grows the backlog; the same client retries.
+        if call(Syscall::SocketListen.raw(), a1(srv, 8)).ok_or("listen status")? != 0 {
+            return Err("repeat listen failed");
+        }
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c2, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("connect status")?
+            != 0
+        {
+            return Err("connect after backlog growth failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_listen_backlog_bounds_queue
+);
+
 /// A bound AF_UNIX datagram socket (the shape of systemd's
 /// `$NOTIFY_SOCKET`) must retain an EPOLLET edge across a drain/refill even
 /// when no epoll scan observes its inbox empty. Connected socketpairs use

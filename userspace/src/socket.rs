@@ -1519,6 +1519,10 @@ enum SocketState {
         /// haven't yet been picked up by `accept()`. The other
         /// half of each pair is given to the connecter.
         pending: VecDeque<Arc<SocketFile>>,
+        /// `sk_max_ack_backlog`: the `listen(2)` backlog clamped to
+        /// `net.core.somaxconn` (#4094). The queue is full when
+        /// `pending.len() > backlog` (Linux `unix_recvq_full`).
+        backlog: u32,
         /// `sk_shutdown` bits (`RCV_SHUTDOWN`/`SEND_SHUTDOWN`) recorded by
         /// `shutdown()` on the listener. Linux keeps the socket in
         /// TCP_LISTEN: a receive shutdown refuses new connects and polls
@@ -3464,6 +3468,10 @@ impl SocketFile {
     /// from `sock_alloc_send_pskb` / `unix_dgram_sendmsg`, which never signal.
     pub fn epipe_raises_sigpipe(&self) -> bool {
         self.kind == SOCK_STREAM
+    }
+
+    pub fn is_unix(&self) -> bool {
+        self.domain == AF_UNIX
     }
 
     pub fn is_nonblock(&self) -> bool {
@@ -10516,7 +10524,7 @@ impl SocketFile {
                 *state = SocketState::UnixBound { addr: uaddr };
                 SocketOpResult::Ok(0)
             }
-            SocketOp::Listen { backlog: _ } => {
+            SocketOp::Listen { backlog } => {
                 // SO_PEERCRED on clients of a listening Unix socket reflects
                 // the credentials in effect when listen() established the
                 // endpoint (important for systemd socket activation).
@@ -10526,15 +10534,19 @@ impl SocketFile {
                 let addr = match &*state {
                     SocketState::UnixBound { addr } => addr.clone(),
                     // `unix_listen` accepts TCP_LISTEN as well as TCP_CLOSE: a
-                    // repeat listen() only updates the backlog (NARF's accept
-                    // queue is unbounded). Socket-activated daemons re-listen
-                    // on inherited fds, so this must not be -EINVAL.
-                    SocketState::UnixListener { .. } => return SocketOpResult::Ok(0),
+                    // repeat listen() only updates the backlog (#4094).
+                    // Socket-activated daemons re-listen on inherited fds,
+                    // so this must not be -EINVAL.
+                    SocketState::UnixListener { backlog: b, .. } => {
+                        *b = narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32;
+                        return SocketOpResult::Ok(0);
+                    }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 *state = SocketState::UnixListener {
                     addr: addr.clone(),
                     pending: VecDeque::new(),
+                    backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
                     shutdown: 0,
                 };
                 // A fresh listener is not ready; drop any level a prior
@@ -10773,11 +10785,21 @@ impl SocketFile {
                     if let SocketState::UnixListener {
                         pending,
                         addr,
+                        backlog,
                         shutdown,
                     } = &mut *lst
                     {
                         if *shutdown & RCV_SHUTDOWN != 0 {
                             return SocketOpResult::Err(SockError::ConnectionRefused);
+                        }
+                        // `unix_recvq_full` (#4094): queue length past
+                        // `sk_max_ack_backlog` refuses the connect
+                        // with EAGAIN; the client stays Fresh/Bound,
+                        // so a blocking caller parks and re-executes
+                        // (handler) and a nonblocking one sees EAGAIN,
+                        // exactly as `unix_stream_connect`.
+                        if pending.len() > *backlog as usize {
+                            return SocketOpResult::Err(SockError::WouldBlock);
                         }
                         if let SocketState::UnixConnected { local_addr, .. } =
                             &mut *server_end.state.lock()
@@ -16657,6 +16679,7 @@ fn smoke_listener_accept_draining_queue_clears_durable_readiness() -> TestResult
     *listener.state.lock() = SocketState::UnixListener {
         addr: UnixAddr::Abstract(b"accept-readiness".to_vec()),
         pending,
+        backlog: 8,
         shutdown: 0,
     };
     listener.set_listener_readiness(true);

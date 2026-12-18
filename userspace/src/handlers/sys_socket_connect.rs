@@ -47,6 +47,21 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
             crate::socket::SocketOpResult::Ok(_) => ctx.set_return(SyscallReturn::ok(0)),
             crate::socket::SocketOpResult::Err(e) => {
                 let errno = e.errno() as i64;
+                // AF_UNIX accept queue full (#4094): a blocking
+                // connect parks on peer_wait in Linux
+                // (`unix_stream_connect`); here it parks and
+                // re-executes (1 ms backstop), the client still
+                // Fresh/Bound, until accept() drains a slot or the
+                // listener closes (then ECONNREFUSED). Nonblocking
+                // callers keep the EAGAIN. SO_SNDTIMEO is not yet
+                // honoured on this wait (remainder on #4094).
+                if errno == EAGAIN
+                    && sock.is_unix()
+                    && !socket_listener_nonblock(task, fd, &sock)
+                    && park_reexecute_on_io(ctx)
+                {
+                    return;
+                }
                 let waitable = (errno == EINPROGRESS || errno == EALREADY)
                     && !socket_listener_nonblock(task, fd, &sock);
                 let waited = if waitable && sock.inet_connect_pending() {
