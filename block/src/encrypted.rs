@@ -450,35 +450,22 @@ impl EncryptedBlockDevice {
             .status(params.iv_offset_sectors, device, params.data_offset_sectors)
     }
 
-    /// Attempts to "mount" an encrypted volume by unsealed its key.
-    /// This is marked `async` because it may involve TPM interaction.
+    /// TPM-sealed volume open — not implemented, and now honestly so
+    /// (#944/#1005).
     ///
-    /// The caller must already be inside `DomainId::KEYS` — opening
-    /// produces a `VkBytes` whose constructor asserts the active
-    /// domain, so a wrong-domain `open()` panics in release builds.
+    /// This used to ignore `tpm` and key the volume from hardcoded
+    /// public byte strings: any production caller would have shipped
+    /// an "encrypted" volume keyed by a constant. Until the suspend
+    /// slot service wraps the volume key (#1005 remainder: generate
+    /// VK, seal against PCR policy, persist the blob, unseal here),
+    /// this refuses. The real unlock paths are
+    /// [`Self::open_luks1`]/[`Self::open_luks2`] (passphrase) and
+    /// [`Self::from_dm_crypt`] (caller-supplied key).
     pub async fn open(
-        inner: Arc<dyn BlockDeviceSync>,
+        _inner: Arc<dyn BlockDeviceSync>,
         _tpm: &dyn TpmDevice,
     ) -> Result<Self, BlockIoError> {
-        // Placeholder: In a real system, we'd read LBA 0 and unseal the VK.
-        let mut raw = [0u8; 64];
-        raw[..32].copy_from_slice(b"NARF_ENCRYPTION_KEY_MATERIAL_001");
-        raw[32..].copy_from_slice(b"NARF_ENCRYPTION_KEY_MATERIAL_002");
-        let vk_bytes = VkBytes::new(raw);
-        let (engine, table) = keyed_engine(XTS_PLAIN64, &vk_bytes, CryptFeatures::luks(512))
-            .map_err(|_| BlockIoError::DriverError)?;
-
-        Ok(Self {
-            inner,
-            data_offset_lbas: DATA_OFFSET_LBAS,
-            data_size_bytes: None,
-            iv_tweak: 0,
-            crypto_sector_size: luks1::SECTOR_BYTES,
-            iv_large_sectors: true,
-            authenticated_luks: false,
-            engine,
-            table,
-        })
+        Err(BlockIoError::DriverError)
     }
 
     /// Open an existing LUKS1 partition with the default bounded-work policy.
@@ -691,16 +678,18 @@ impl EncryptedBlockDevice {
         })
     }
 
-    /// Formats a block device as an encrypted volume.
+    /// TPM-sealed volume format — not implemented (#944/#1005).
+    ///
+    /// This used to return `Ok(())` while writing nothing: a caller
+    /// would believe the device was formatted as an encrypted volume
+    /// when it was untouched. Until the suspend slot service lane
+    /// lands (generate VK, seal against PCR policy, write the
+    /// header), this refuses rather than lie.
     pub async fn format(
         _inner: Arc<dyn BlockDeviceSync>,
         _tpm: &dyn TpmDevice,
     ) -> Result<(), BlockIoError> {
-        // Implementation for Stage 5:
-        // 1. Generate random VK.
-        // 2. Seal VK against PCR policy.
-        // 3. Write EncryptionHeader to LBA 0.
-        Ok(())
+        Err(BlockIoError::DriverError)
     }
 
     fn crypt_buffer(&self, encrypt: bool, lba: u64, data: &mut [u8]) -> Result<(), BlockIoError> {

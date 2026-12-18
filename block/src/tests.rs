@@ -102,7 +102,7 @@ fn smoke_block_deadline_promotes_expired() -> TestResult {
 kernel_test_in!("block", smoke_block_deadline_promotes_expired);
 
 fn smoke_block_encrypted_round_trip() -> TestResult {
-    use crate::encrypted::EncryptedBlockDevice;
+    use crate::encrypted::{DmCryptParams, EncryptedBlockDevice};
     use crate::registry::{BlockDeviceSync, BlockIoError};
     use alloc::boxed::Box;
     use alloc::sync::Arc;
@@ -173,9 +173,34 @@ fn smoke_block_encrypted_round_trip() -> TestResult {
     let s = success.clone();
 
     narf_scheduler::spawn(async move {
-        let enc = EncryptedBlockDevice::open(inner.clone(), &tpm)
-            .await
-            .expect("open");
+        // #944/#1005: the TPM-sealed placeholder must refuse, not key
+        // the volume from hardcoded material or claim a format.
+        assert!(
+            EncryptedBlockDevice::open(inner.clone() as Arc<dyn BlockDeviceSync>, &tpm)
+                .await
+                .is_err(),
+            "placeholder TPM open must refuse"
+        );
+        assert!(
+            EncryptedBlockDevice::format(inner.clone() as Arc<dyn BlockDeviceSync>, &tpm)
+                .await
+                .is_err(),
+            "placeholder TPM format must refuse"
+        );
+        // The round trip itself uses an explicit test key through the
+        // real raw-key constructor, same 8-LBA data offset as before.
+        let enc = EncryptedBlockDevice::from_dm_crypt(
+            inner.clone() as Arc<dyn BlockDeviceSync>,
+            &[0x42; 64],
+            DmCryptParams {
+                data_offset_sectors: 8,
+                length_sectors: 1016,
+                iv_offset_sectors: 0,
+                sector_size: 512,
+                iv_large_sectors: true,
+            },
+        )
+        .expect("from_dm_crypt");
 
         let data = [0xAAu8; 512];
         enc.write(0, 1, &data).expect("write failed");
@@ -3207,7 +3232,7 @@ kernel_test_in!("block/discard", smoke_sync_block_discard_forwarding);
 /// no data, so there is nothing to encrypt.
 fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
     use crate::disk_policy::{self, DiskPolicy, PolicyGuard};
-    use crate::encrypted::EncryptedBlockDevice;
+    use crate::encrypted::{DmCryptParams, EncryptedBlockDevice};
     use crate::partition::PartitionBlockDevice;
     use alloc::boxed::Box;
     use alloc::sync::Arc;
@@ -3357,7 +3382,20 @@ fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
         };
         let (inner, recorded) = probe(true);
         let inner = Arc::new(inner) as Arc<dyn crate::BlockDeviceSync>;
-        let enc = match EncryptedBlockDevice::open(inner, &tpm).await {
+        // Explicit test key via the real raw-key constructor; the
+        // TPM placeholder open refuses since #944/#1005.
+        let _ = &tpm;
+        let enc = match EncryptedBlockDevice::from_dm_crypt(
+            inner,
+            &[0x42; 64],
+            DmCryptParams {
+                data_offset_sectors: 8,
+                length_sectors: 1016,
+                iv_offset_sectors: 0,
+                sector_size: 512,
+                iv_large_sectors: true,
+            },
+        ) {
             Ok(enc) => enc,
             Err(_) => {
                 fail("encrypted open failed");
@@ -3393,7 +3431,20 @@ fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
         // Trim-incapable inner: no advertisement.
         let (inner, _) = probe(false);
         let inner = Arc::new(inner) as Arc<dyn crate::BlockDeviceSync>;
-        let enc = match EncryptedBlockDevice::open(inner, &tpm).await {
+        // Explicit test key via the real raw-key constructor; the
+        // TPM placeholder open refuses since #944/#1005.
+        let _ = &tpm;
+        let enc = match EncryptedBlockDevice::from_dm_crypt(
+            inner,
+            &[0x42; 64],
+            DmCryptParams {
+                data_offset_sectors: 8,
+                length_sectors: 1016,
+                iv_offset_sectors: 0,
+                sector_size: 512,
+                iv_large_sectors: true,
+            },
+        ) {
             Ok(enc) => enc,
             Err(_) => {
                 fail("encrypted open failed");
