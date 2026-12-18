@@ -282,3 +282,214 @@ pub fn lookup_fstype(name: &str) -> Option<FileSystemType> {
 pub fn registered_fstypes() -> Vec<FileSystemType> {
     FSTYPES.lock().get_or_insert_with(builtins::types).clone()
 }
+
+/// Filesystem-type registration admission (#2952/#3978; Linux
+/// `register_filesystem` / `get_fs_type`, fs/filesystems.c): a type
+/// name is a single token, registration of a duplicate name is
+/// `-EBUSY`, and a module-provided type must not shadow a builtin
+/// (the .ko claiming `minix` while the builtin also registers is the
+/// dual-build trap from the #3977 lane). Unregister is refused while
+/// mounts of the type are live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsTypeOwner {
+    Builtin,
+    Module { module_id: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsRegisterVerdict {
+    Admit,
+    /// Name is empty, too long, or contains `/`, whitespace, or NUL.
+    RefuseBadName,
+    /// Same name already registered by the same owner kind.
+    RefuseDuplicate,
+    /// Module trying to shadow a builtin name (or vice versa).
+    RefuseShadow,
+    /// Nodev filesystems (proc/sysfs shape) need no device; a type
+    /// claiming both nodev and block-device requirement is invalid.
+    RefuseContradictoryFlags,
+}
+
+pub const FS_TYPE_NAME_MAX: usize = 32;
+
+pub fn fs_type_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= FS_TYPE_NAME_MAX
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsRegisterFacts {
+    pub existing_owner: Option<FsTypeOwner>,
+    pub nodev: bool,
+    pub requires_block_dev: bool,
+}
+
+pub fn fs_register_verdict(
+    name: &str,
+    owner: FsTypeOwner,
+    facts: FsRegisterFacts,
+) -> FsRegisterVerdict {
+    if !fs_type_name_valid(name) {
+        return FsRegisterVerdict::RefuseBadName;
+    }
+    if facts.nodev && facts.requires_block_dev {
+        return FsRegisterVerdict::RefuseContradictoryFlags;
+    }
+    match facts.existing_owner {
+        None => FsRegisterVerdict::Admit,
+        Some(existing) => {
+            let same_kind = matches!(
+                (existing, owner),
+                (FsTypeOwner::Builtin, FsTypeOwner::Builtin)
+                    | (FsTypeOwner::Module { .. }, FsTypeOwner::Module { .. })
+            );
+            if same_kind {
+                FsRegisterVerdict::RefuseDuplicate
+            } else {
+                FsRegisterVerdict::RefuseShadow
+            }
+        }
+    }
+}
+
+/// Unregister decision: live mounts pin the type; a module type also
+/// needs its module refcount at zero. Builtins never unregister.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsUnregisterVerdict {
+    Admit,
+    RefuseLiveMounts(u32),
+    RefuseModuleInUse,
+    RefuseBuiltin,
+    RefuseUnknown,
+}
+
+pub fn fs_unregister_verdict(
+    owner: Option<FsTypeOwner>,
+    live_mounts: u32,
+    module_refs: u32,
+) -> FsUnregisterVerdict {
+    match owner {
+        None => FsUnregisterVerdict::RefuseUnknown,
+        Some(FsTypeOwner::Builtin) => FsUnregisterVerdict::RefuseBuiltin,
+        Some(FsTypeOwner::Module { .. }) => {
+            if live_mounts > 0 {
+                FsUnregisterVerdict::RefuseLiveMounts(live_mounts)
+            } else if module_refs > 0 {
+                FsUnregisterVerdict::RefuseModuleInUse
+            } else {
+                FsUnregisterVerdict::Admit
+            }
+        }
+    }
+}
+
+/// Mount-source requirement by type shape: nodev types ignore the
+/// source, block types require a device path, and `none`-source
+/// mounts of a block type are `-EINVAL` in Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsMountSource {
+    Ignored,
+    DeviceRequired,
+    RefuseMissingDevice,
+}
+
+pub fn fs_mount_source(nodev: bool, source_present: bool) -> FsMountSource {
+    if nodev {
+        FsMountSource::Ignored
+    } else if source_present {
+        FsMountSource::DeviceRequired
+    } else {
+        FsMountSource::RefuseMissingDevice
+    }
+}
+
+/// `/proc/filesystems` rendering shape: nodev types are prefixed
+/// `nodev\t`, block types a bare tab. The planner returns the prefix
+/// so the proc renderer and tests agree.
+pub const fn fs_proc_filesystems_prefix(nodev: bool) -> &'static str {
+    if nodev {
+        "nodev\t"
+    } else {
+        "\t"
+    }
+}
+
+#[cfg(test)]
+mod wave3_fs_registry_admission_tests {
+    use super::*;
+
+    #[test]
+    fn name_domain() {
+        assert!(fs_type_name_valid("ext4"));
+        assert!(fs_type_name_valid("fuseblk"));
+        assert!(!fs_type_name_valid(""));
+        assert!(!fs_type_name_valid("ext/4"));
+        assert!(!fs_type_name_valid("ext 4"));
+        assert!(!fs_type_name_valid(&"x".repeat(33)));
+    }
+
+    #[test]
+    fn register_matrix() {
+        let none = FsRegisterFacts::default();
+        assert_eq!(
+            fs_register_verdict("minix", FsTypeOwner::Builtin, none),
+            FsRegisterVerdict::Admit
+        );
+        let builtin_there = FsRegisterFacts {
+            existing_owner: Some(FsTypeOwner::Builtin),
+            ..none
+        };
+        assert_eq!(
+            fs_register_verdict("minix", FsTypeOwner::Module { module_id: 7 }, builtin_there),
+            FsRegisterVerdict::RefuseShadow
+        );
+        assert_eq!(
+            fs_register_verdict("minix", FsTypeOwner::Builtin, builtin_there),
+            FsRegisterVerdict::RefuseDuplicate
+        );
+        let contradictory = FsRegisterFacts {
+            nodev: true,
+            requires_block_dev: true,
+            ..none
+        };
+        assert_eq!(
+            fs_register_verdict("weird", FsTypeOwner::Builtin, contradictory),
+            FsRegisterVerdict::RefuseContradictoryFlags
+        );
+    }
+
+    #[test]
+    fn unregister_matrix() {
+        assert_eq!(
+            fs_unregister_verdict(Some(FsTypeOwner::Module { module_id: 1 }), 0, 0),
+            FsUnregisterVerdict::Admit
+        );
+        assert_eq!(
+            fs_unregister_verdict(Some(FsTypeOwner::Module { module_id: 1 }), 2, 0),
+            FsUnregisterVerdict::RefuseLiveMounts(2)
+        );
+        assert_eq!(
+            fs_unregister_verdict(Some(FsTypeOwner::Builtin), 0, 0),
+            FsUnregisterVerdict::RefuseBuiltin
+        );
+        assert_eq!(
+            fs_unregister_verdict(None, 0, 0),
+            FsUnregisterVerdict::RefuseUnknown
+        );
+    }
+
+    #[test]
+    fn mount_source_and_proc_prefix() {
+        assert_eq!(fs_mount_source(true, false), FsMountSource::Ignored);
+        assert_eq!(fs_mount_source(false, true), FsMountSource::DeviceRequired);
+        assert_eq!(
+            fs_mount_source(false, false),
+            FsMountSource::RefuseMissingDevice
+        );
+        assert_eq!(fs_proc_filesystems_prefix(true), "nodev\t");
+        assert_eq!(fs_proc_filesystems_prefix(false), "\t");
+    }
+}
