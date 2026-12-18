@@ -161,6 +161,7 @@ pub mod rtc_pl031;
 pub mod sbs;
 pub mod smbus;
 pub mod thermal;
+pub mod watchdog_dt;
 pub mod thermal_pm;
 pub mod tpm;
 /// Attestation composition (#945): AK provisioning + guarded
