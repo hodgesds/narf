@@ -970,3 +970,81 @@ mod transport_tests {
         smoke_fingerprint_bus_attachment_validation
     );
 }
+
+// ── Non-USB transfer plan (#924) ─────────────────────────────────
+
+/// One bounded bus transaction a future SPI/I2C reader driver
+/// issues: validated attachment, payload length capped so a
+/// corrupt length cannot clock unbounded bytes over a slow bus.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TransferPlan {
+    pub attachment: BusAttachment,
+    pub write_len: usize,
+    pub read_len: usize,
+    /// Effective SPI clock: the attachment ceiling clamped to the
+    /// controller's capability (0 for I2C).
+    pub clock_hz: u32,
+}
+
+/// Largest single fingerprint bus transaction (image chunks are
+/// read in pieces well under this).
+pub const FP_MAX_TRANSFER_BYTES: usize = 4096;
+
+pub fn plan_transfer(
+    attachment: BusAttachment,
+    controller_max_hz: u32,
+    write_len: usize,
+    read_len: usize,
+) -> Option<TransferPlan> {
+    let attachment = attachment.validate().ok()?;
+    if write_len > FP_MAX_TRANSFER_BYTES || read_len > FP_MAX_TRANSFER_BYTES {
+        return None;
+    }
+    if write_len == 0 && read_len == 0 {
+        return None;
+    }
+    let clock_hz = match attachment.kind {
+        TransportKind::Spi => {
+            if controller_max_hz == 0 {
+                return None;
+            }
+            attachment.max_hz.min(controller_max_hz)
+        }
+        _ => 0,
+    };
+    Some(TransferPlan {
+        attachment,
+        write_len,
+        read_len,
+        clock_hz,
+    })
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod fp_transfer_plan_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_fingerprint_transfer_plan() -> TestResult {
+        let spi = BusAttachment {
+            kind: TransportKind::Spi,
+            select: 1,
+            max_hz: 8_000_000,
+        };
+        let Some(plan) = plan_transfer(spi, 4_000_000, 4, 512) else {
+            return TestResult::Fail("fp spi transfer plan refused");
+        };
+        if plan.clock_hz != 4_000_000 || plan.read_len != 512 {
+            return TestResult::Fail("fp spi clock not clamped to controller");
+        }
+        if plan_transfer(spi, 0, 4, 512).is_some()
+            || plan_transfer(spi, 4_000_000, 0, 0).is_some()
+            || plan_transfer(spi, 4_000_000, 0, FP_MAX_TRANSFER_BYTES + 1).is_some()
+        {
+            return TestResult::Fail("fp transfer plan accepted unbounded/empty transfer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/fingerprint", smoke_fingerprint_transfer_plan);
+}
