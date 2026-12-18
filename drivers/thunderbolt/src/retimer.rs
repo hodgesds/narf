@@ -301,6 +301,14 @@ pub struct Retimer {
     pub product_id: u32,
     /// Contents of the SB Firmware Version register.
     pub fw_version: u32,
+    /// NVM firmware version `(major, minor)` from NVM offset 8
+    /// (`NVM_VERSION`, Linux `tb_retimer_nvm_add` /
+    /// `tb_nvm_read_version`), read best-effort at enumeration.
+    /// `None` when the NVM read is refused or reports 0.0:
+    /// sysfs omits `nvm_version` then (Linux hides it when NVM
+    /// upgrade is unsupported). Distinct from `fw_version`,
+    /// which is the sideband register, not the NVM header.
+    pub nvm_version: Option<(u32, u32)>,
     /// True when this retimer reported itself last on the link
     /// (`QUERY_LAST_RETIMER` completion metadata bit 0).
     pub last: bool,
@@ -679,16 +687,31 @@ async fn read_retimer(
     let conf = sb_read(ctl, ch, SB_LINK_CONF, 4).await?[0].to_le_bytes();
     let last = port_op(ctl, ch, OP_QUERY_LAST_RETIMER, OP_TIMEOUT_MS).await? & 1 != 0;
     let cable = port_op(ctl, ch, OP_QUERY_CABLE_RETIMER, OP_TIMEOUT_MS).await? & 1 != 0;
-    Ok(Some(Retimer {
+    let mut record = Retimer {
         index,
         vendor_id,
         product_id,
         fw_version,
+        nvm_version: None,
         last,
         cable,
         auth_status: auth,
         link_conf: [conf[0], conf[1], conf[2]],
-    }))
+    };
+    // Best-effort NVM version for sysfs; a refused read leaves
+    // the attribute omitted, never the enumeration failed.
+    let mut buf = [0u8; 4];
+    if nvm_read(ctl, route, port, &record, 8, &mut buf)
+        .await
+        .is_ok()
+    {
+        let value = u32::from_le_bytes(buf);
+        let version = (value >> 16, (value >> 8) & 0xff);
+        if version != (0, 0) {
+            record.nvm_version = Some(version);
+        }
+    }
+    Ok(Some(record))
 }
 
 /// Probe indices 1..=[`MAX_RETIMERS`] with the authentication
@@ -2223,6 +2246,7 @@ mod tests {
             vendor_id: 0x0451,
             product_id: 0x2222,
             fw_version: 0,
+            nvm_version: None,
             last: true,
             cable: true,
             auth_status: None,
@@ -2485,6 +2509,7 @@ mod tests {
             vendor_id: 0x8087,
             product_id: 0x1111,
             fw_version: 0x0001_0000,
+            nvm_version: None,
             last: true,
             cable: false,
             auth_status: None,
@@ -2716,6 +2741,7 @@ mod tests {
             vendor_id: 0x0451,
             product_id: 0x2222,
             fw_version: 0,
+            nvm_version: None,
             last: true,
             cable: true,
             auth_status: None,

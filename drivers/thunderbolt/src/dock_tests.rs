@@ -1321,6 +1321,7 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
         vendor_id: 0x0451,
         product_id: 0x2222,
         fw_version: 0,
+        nvm_version: None,
         last: true,
         cable: true,
         auth_status: None,
@@ -1467,6 +1468,7 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
                 device: 3,
                 version: 1,
                 identity: None,
+                nvm_version: None,
                 ports: Vec::new(),
             },
             Router {
@@ -1476,6 +1478,7 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
                 device: 1,
                 version: 1,
                 identity: None,
+                nvm_version: None,
                 ports: Vec::new(),
             },
         ],
