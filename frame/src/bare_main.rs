@@ -5874,19 +5874,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // with the right magic and payload).
             #[cfg(target_arch = "x86_64")]
             if raw.magic == narf_boot::x86_64::bzimage::BOOT_MAGIC {
-                let page = raw.payload.kernel_ptr::<u8>();
                 // SAFETY: the shim contract guarantees a readable
-                // zero page at payload; offsets are the boot_params
-                // header fields, all inside that page.
-                let rd16 =
-                    |at: usize| unsafe { u16::from_le_bytes([*page.add(at), *page.add(at + 1)]) };
-                let rd32 = |at: usize| unsafe {
-                    u32::from_le_bytes([
-                        *page.add(at),
-                        *page.add(at + 1),
-                        *page.add(at + 2),
-                        *page.add(at + 3),
-                    ])
+                // zero page at payload; the copy stays inside it.
+                let hdr: [u8; 0x270] =
+                    unsafe { core::ptr::read_unaligned(raw.payload.kernel_ptr::<[u8; 0x270]>()) };
+                let rd16 = |at: usize| u16::from_le_bytes([hdr[at], hdr[at + 1]]);
+                let rd32 = |at: usize| {
+                    u32::from_le_bytes([hdr[at], hdr[at + 1], hdr[at + 2], hdr[at + 3]])
                 };
                 let _ = writeln!(
                     console::Writer,
@@ -5894,18 +5888,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                      magic={:02x}{:02x}{:02x}{:02x} version={:#06x} \
                      xloadflags={:#06x} cmd_line_ptr={:#x} \
                      ramdisk={:#x}+{:#x} e820_entries={}",
-                    unsafe { *page.add(0x1f1) },
+                    hdr[0x1f1],
                     rd16(0x1fe),
-                    unsafe { *page.add(0x202) },
-                    unsafe { *page.add(0x203) },
-                    unsafe { *page.add(0x204) },
-                    unsafe { *page.add(0x205) },
+                    hdr[0x202],
+                    hdr[0x203],
+                    hdr[0x204],
+                    hdr[0x205],
                     rd16(0x206),
                     rd16(0x236),
                     rd32(0x228),
                     rd32(0x218),
                     rd32(0x21c),
-                    unsafe { *page.add(0x1e8) },
+                    hdr[0x1e8],
                 );
             }
         }
