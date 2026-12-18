@@ -355,3 +355,44 @@ pub(crate) mod tests {
         dcn32_frl_decide_dsc_bounds_slices_and_rate
     );
 }
+
+/// FRL phase admission (#3426 phases 2-5): a mode above the TMDS
+/// ceiling may be admitted only when every hardware phase is
+/// grounded — stream encoder register sequence, link encoder +
+/// training wiring, PHY/TxFFE sequence, DSC-over-FRL + audio +
+/// modeset. Phase 1 (this owner) deciding a rate is not enough
+/// to drive it; until all flags are supplied by verifying lanes,
+/// callers keep the TMDS ceiling. No register constants here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrlPhaseFacts {
+    pub stream_encoder_grounded: bool,
+    pub link_encoder_grounded: bool,
+    pub phy_grounded: bool,
+    pub dsc_audio_modeset_wired: bool,
+    pub encoder_caps_read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrlAdmission {
+    AdmitAboveTmds,
+    KeepTmdsCeiling(FrlPhaseFacts),
+}
+
+pub const fn frl_admission(f: FrlPhaseFacts) -> FrlAdmission {
+    if f.stream_encoder_grounded
+        && f.link_encoder_grounded
+        && f.phy_grounded
+        && f.dsc_audio_modeset_wired
+        && f.encoder_caps_read
+    {
+        FrlAdmission::AdmitAboveTmds
+    } else {
+        FrlAdmission::KeepTmdsCeiling(FrlPhaseFacts {
+            stream_encoder_grounded: !f.stream_encoder_grounded,
+            link_encoder_grounded: !f.link_encoder_grounded,
+            phy_grounded: !f.phy_grounded,
+            dsc_audio_modeset_wired: !f.dsc_audio_modeset_wired,
+            encoder_caps_read: !f.encoder_caps_read,
+        })
+    }
+}
