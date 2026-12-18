@@ -289,6 +289,10 @@ pub const BTPROTO_RFCOMM: u32 = 3;
 /// BNEP (PAN): a control-only socket for the `BNEPCONNADD` ioctls
 /// (net/bluetooth/bnep/sock.c).
 pub const BTPROTO_BNEP: u32 = 4;
+/// ISO (LE Audio): CIS/BIG isochronous socket
+/// (net/bluetooth/iso_sock.c). Admitted only once the
+/// pump ISO datapath installs its handler (#4062).
+pub const BTPROTO_ISO: u32 = 8;
 /// `sockaddr_hci.hci_channel` values (include/net/bluetooth/hci_sock.h).
 pub const HCI_CHANNEL_RAW: u16 = 0;
 pub const HCI_CHANNEL_USER: u16 = 1;
