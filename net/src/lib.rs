@@ -192,6 +192,7 @@ pub mod veth;
 #[cfg(any(test, feature = "kernel-test"))]
 mod veth_tests;
 pub mod vlan;
+pub mod vxlan;
 pub mod watchdog;
 pub mod wireguard;
 pub mod ws;
