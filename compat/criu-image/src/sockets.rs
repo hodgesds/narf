@@ -520,6 +520,11 @@ fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
             }
             match e.state {
                 TCP_LISTEN => {
+                    if e.dst_addr.iter().any(|w| *w != 0) {
+                        return Err(invalid(alloc::format!(
+                            "fd {fd}: listening TCP socket with a peer address"
+                        )));
+                    }
                     if e.dst_port != 0 {
                         return Err(invalid(alloc::format!(
                             "fd {fd}: listening TCP socket with peer port {}",
@@ -541,10 +546,29 @@ fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
                         shutdown: e.shutdown,
                     })
                 }
-                TCP_CLOSE if e.dst_port == 0 => Ok(PlannedSocketKind::TcpUnconnected {
-                    family: e.family,
-                    shutdown: e.shutdown,
-                }),
+                TCP_CLOSE if e.dst_port == 0 => {
+                    // Bound-but-not-listening: the recorded bind
+                    // address/port is real state TcpUnconnected
+                    // cannot carry; dropping it would restore a
+                    // different socket. Refuse by name until a
+                    // bound-TCP kind exists.
+                    if e.src_port != 0 || e.src_addr.iter().any(|w| *w != 0) {
+                        return Err(unsupported(alloc::format!(
+                            "fd {fd}: bound-but-not-listening TCP socket \
+                             (src port {}); bound-TCP restore is not in this slice",
+                            e.src_port
+                        )));
+                    }
+                    if e.dst_addr.iter().any(|w| *w != 0) {
+                        return Err(invalid(alloc::format!(
+                            "fd {fd}: unconnected TCP socket with a peer address"
+                        )));
+                    }
+                    Ok(PlannedSocketKind::TcpUnconnected {
+                        family: e.family,
+                        shutdown: e.shutdown,
+                    })
+                }
                 // Connected TCP refuse-by-name v1 stands: no
                 // TCP-repair seam, whatever the ports claim.
                 state => Err(unsupported(alloc::format!(
