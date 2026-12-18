@@ -6816,7 +6816,7 @@ mod tests {
     }
 
     struct TxTimeoutFixture {
-        device: E1000,
+        device: Option<E1000>,
         _mmio_mem: DmaBuffer,
     }
 
@@ -6969,7 +6969,7 @@ mod tests {
             core::mem::drop(rx_prod);
             core::mem::drop(tx_cons);
             Self {
-                device,
+                device: Some(device),
                 _mmio_mem: mem,
             }
         }
@@ -6981,8 +6981,8 @@ mod tests {
     /// is refused, and PHC registration reports a live index.
     fn smoke_e1000_phc_clock() -> TestResult {
         use narf_net::nic::NicControl;
-        let fixture = TxTimeoutFixture::new();
-        let mut device = fixture.device;
+        let mut fixture = TxTimeoutFixture::new();
+        let mut device = fixture.device.take().expect("fixture device");
         if device.clock_read_ns().is_ok() || super::ptp_capable(device.did) {
             return TestResult::Fail("classic 82540 claimed a PTP clock");
         }
@@ -7077,7 +7077,7 @@ mod tests {
 
     fn smoke_tx_timeout_recovery_fixture() -> TestResult {
         let fixture = TxTimeoutFixture::new();
-        let device = &fixture.device;
+        let device = fixture.device.as_ref().expect("fixture device");
         let frame = [0xAAu8; 64];
         // 1. Stall: post one frame directly so its ticket survives,
         // then a second post through the synchronous path times out
@@ -7204,7 +7204,7 @@ mod tests {
 
     fn smoke_rx_non_eop_chain_discarded_fixture() -> TestResult {
         let fixture = TxTimeoutFixture::new();
-        let device = &fixture.device;
+        let device = fixture.device.as_ref().expect("fixture device");
         // A frame that spilled across three buffers (slots 0-2, EOP
         // only on slot 2), then a single-buffer frame in slot 3.
         fixture_rx_writeback(device, 0, 64, 0x01, 0x11);
@@ -7257,7 +7257,7 @@ mod tests {
 
     fn smoke_recover_and_resume_keep_rx_config_fixture() -> TestResult {
         let fixture = TxTimeoutFixture::new();
-        let device = &fixture.device;
+        let device = fixture.device.as_ref().expect("fixture device");
         // Runtime receive configuration: jumbo MTU, one filtered
         // VID (VET + RCTL.VFE + CTRL.VME), promiscuous on.
         if device.set_mtu(9000).is_err() || !device.vlan_filter_add(100) {
@@ -7512,7 +7512,7 @@ mod tests {
     /// buffer-info array for exactly this reason.
     fn smoke_e1000_rx_ignores_device_written_desc_addr() -> TestResult {
         let fixture = TxTimeoutFixture::new();
-        let device = &fixture.device;
+        let device = fixture.device.as_ref().expect("fixture device");
         // Sentinel the forged addr points at: if the driver reads
         // through desc.addr, these bytes are what it delivers.
         let mut sentinel = alloc_coherent(4096, crate::BUILTIN_DOMAIN).unwrap();
