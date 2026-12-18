@@ -667,3 +667,194 @@ mod tests {
         assert_eq!(tsc.offset, -4_000_000);
     }
 }
+
+/// KVM clock get/set decision (#4171 item 5; Linux `kvm_get_clock` /
+/// `kvm_set_clock`, virt/kvm/kvm_main.c + x86.c): KVM_GET_CLOCK
+/// reports guest clock, flags (TSC_STABLE, REALTIME, HOST_TSC), and
+/// optionally realtime/host_tsc when the VMM asked. Claiming
+/// REALTIME/HOST_TSC without supplying the values, or TSC_STABLE
+/// without cross-vCPU monotonicity evidence, is the honesty gap
+/// #4171 names.
+pub const KVM_CLOCK_TSC_STABLE: u32 = 1 << 0;
+pub const KVM_CLOCK_REALTIME: u32 = 1 << 1;
+pub const KVM_CLOCK_HOST_TSC: u32 = 1 << 2;
+pub const KVM_CLOCK_FLAGS_KNOWN: u32 =
+    KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmClockFacts {
+    /// Guest clock (ns since guest epoch).
+    pub clock_ns: u64,
+    /// Host realtime (ns) if the platform supplied it.
+    pub realtime_ns: Option<u64>,
+    /// Host TSC value paired with realtime.
+    pub host_tsc: Option<u64>,
+    /// Cross-vCPU monotonicity evidence for TSC_STABLE.
+    pub tsc_stable_proven: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvmClockReport {
+    pub clock_ns: u64,
+    pub flags: u32,
+    pub realtime_ns: u64,
+    pub host_tsc: u64,
+}
+
+/// Build a KVM_GET_CLOCK report honouring the request flags: only
+/// report REALTIME/HOST_TSC when both requested and available;
+/// TSC_STABLE only with evidence.
+pub fn kvm_get_clock_report(facts: KvmClockFacts, requested_flags: u32) -> KvmClockReport {
+    let mut flags = 0u32;
+    let mut realtime_ns = 0u64;
+    let mut host_tsc = 0u64;
+    if facts.tsc_stable_proven {
+        flags |= KVM_CLOCK_TSC_STABLE;
+    }
+    if requested_flags & KVM_CLOCK_REALTIME != 0 {
+        if let Some(realtime) = facts.realtime_ns {
+            flags |= KVM_CLOCK_REALTIME;
+            realtime_ns = realtime;
+        }
+    }
+    if requested_flags & KVM_CLOCK_HOST_TSC != 0 {
+        if let (Some(_), Some(tsc)) = (facts.realtime_ns, facts.host_tsc) {
+            flags |= KVM_CLOCK_HOST_TSC;
+            host_tsc = tsc;
+        }
+    }
+    KvmClockReport {
+        clock_ns: facts.clock_ns,
+        flags,
+        realtime_ns,
+        host_tsc,
+    }
+}
+
+/// KVM_SET_CLOCK admission: unknown flags refused, realtime requires
+/// the REALTIME flag (a bare realtime value is ignored by Linux and
+/// must not silently re-epoch the guest), and moving the guest clock
+/// backwards is refused unless it is the initial set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmSetClockVerdict {
+    Admit,
+    RefuseUnknownFlags(u32),
+    RefuseBackwards,
+    RefuseRealtimeWithoutFlag,
+}
+
+pub fn kvm_set_clock_verdict(
+    current_clock_ns: u64,
+    new_clock_ns: u64,
+    flags: u32,
+    realtime_supplied: bool,
+    initial_set: bool,
+) -> KvmSetClockVerdict {
+    let unknown = flags & !KVM_CLOCK_FLAGS_KNOWN;
+    if unknown != 0 {
+        return KvmSetClockVerdict::RefuseUnknownFlags(unknown);
+    }
+    if realtime_supplied && flags & KVM_CLOCK_REALTIME == 0 {
+        return KvmSetClockVerdict::RefuseRealtimeWithoutFlag;
+    }
+    if !initial_set && new_clock_ns < current_clock_ns {
+        return KvmSetClockVerdict::RefuseBackwards;
+    }
+    KvmSetClockVerdict::Admit
+}
+
+/// pvclock stable-bit claim decision (#4171 item 3):
+/// KVM_FEATURE_CLOCKSOURCE_STABLE_BIT may be claimed only when the
+/// guest clock is TSC-stable *and* every vCPU's pvclock page is
+/// produced from the same epoch. Otherwise the guest must keep
+/// using the version-checked slow path.
+pub const fn kvm_stable_bit_claimable(tsc_stable_proven: bool, single_epoch: bool) -> bool {
+    tsc_stable_proven && single_epoch
+}
+
+/// Guest TSC frequency wiring (#4171 item 4): platform frequency if
+/// supplied, else calibrated, else unknown (pvclock page not
+/// produced). The source is named so calibration-dependence is
+/// visible, not hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestTscFreqSource {
+    Platform(u64),
+    Calibrated(u64),
+    Unknown,
+}
+
+pub fn guest_tsc_freq(
+    platform_khz: Option<u64>,
+    calibrated_khz: Option<u64>,
+) -> GuestTscFreqSource {
+    match (platform_khz, calibrated_khz) {
+        (Some(khz), _) if khz > 0 => GuestTscFreqSource::Platform(khz),
+        (_, Some(khz)) if khz > 0 => GuestTscFreqSource::Calibrated(khz),
+        _ => GuestTscFreqSource::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod wave3_kvm_clock_tests {
+    use super::*;
+
+    #[test]
+    fn get_clock_honesty() {
+        let facts = KvmClockFacts {
+            clock_ns: 1000,
+            realtime_ns: None,
+            host_tsc: None,
+            tsc_stable_proven: false,
+        };
+        let report = kvm_get_clock_report(facts, KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC);
+        assert_eq!(report.flags, 0);
+        assert_eq!(report.realtime_ns, 0);
+        let facts = KvmClockFacts {
+            realtime_ns: Some(5000),
+            host_tsc: Some(999),
+            tsc_stable_proven: true,
+            ..facts
+        };
+        let report = kvm_get_clock_report(facts, KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC);
+        assert_eq!(
+            report.flags,
+            KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC
+        );
+        assert_eq!(report.host_tsc, 999);
+    }
+
+    #[test]
+    fn set_clock_matrix() {
+        assert_eq!(
+            kvm_set_clock_verdict(1000, 2000, 0, false, false),
+            KvmSetClockVerdict::Admit
+        );
+        assert_eq!(
+            kvm_set_clock_verdict(2000, 1000, 0, false, false),
+            KvmSetClockVerdict::RefuseBackwards
+        );
+        assert_eq!(
+            kvm_set_clock_verdict(2000, 1000, 0, false, true),
+            KvmSetClockVerdict::Admit
+        );
+        assert_eq!(
+            kvm_set_clock_verdict(0, 1000, 0, true, true),
+            KvmSetClockVerdict::RefuseRealtimeWithoutFlag
+        );
+    }
+
+    #[test]
+    fn stable_bit_and_freq_source() {
+        assert!(kvm_stable_bit_claimable(true, true));
+        assert!(!kvm_stable_bit_claimable(true, false));
+        assert_eq!(
+            guest_tsc_freq(Some(2_000_000), Some(1_900_000)),
+            GuestTscFreqSource::Platform(2_000_000)
+        );
+        assert_eq!(
+            guest_tsc_freq(None, Some(1_900_000)),
+            GuestTscFreqSource::Calibrated(1_900_000)
+        );
+        assert_eq!(guest_tsc_freq(None, None), GuestTscFreqSource::Unknown);
+    }
+}
