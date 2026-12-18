@@ -2753,6 +2753,19 @@ fn sdw_link_mask() -> u32 {
 /// NHLT endpoints parsed at boot and the ACPI `SNDW` scan. The
 /// `dsp_driver` override is the `snd_intel_dspcfg.dsp_driver`
 /// parameter.
+/// `DMI_SYS_VENDOR = "Google"`: the Chromebook rows in Linux's
+/// intel-dsp-config table. SMBIOS strings are NUL-padded fixed
+/// arrays; compare the trimmed field exactly.
+fn google_chromebook_dmi() -> bool {
+    let mut systems = [narf_firmware_smbios::SmbiosSystem::ZERO; 1];
+    if narf_firmware_smbios::copy_system(&mut systems) == 0 {
+        return false;
+    }
+    let field = &systems[0].manufacturer;
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    &field[..end] == b"Google"
+}
+
 fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
     let mut eps = [narf_acpi::NhltEndpoint::default(); narf_acpi::MAX_NHLT_ENDPOINTS];
     let n = narf_acpi::copy_nhlt_endpoints(&mut eps);
@@ -2773,12 +2786,13 @@ fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
         crate::sof::LinkSummary::default()
     };
     links.sdw_link_mask = sdw_link_mask();
-    crate::sof::decide(
+    crate::sof::decide_with_dmi(
         device.id.vendor,
         device.id.device,
         device.id.class,
         crate::sof::parse_dsp_driver(dsp_driver()),
         links,
+        google_chromebook_dmi(),
     )
 }
 
