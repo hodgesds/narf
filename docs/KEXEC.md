@@ -292,7 +292,11 @@ runtime-service adoption (carryover is recorded, not adopted),
 and — until the staging + quiesce/jump slice lands — execute
 itself: a well-formed load returns `-ENOSYS` naming the missing
 step rather than staging an image `reboot(LINUX_REBOOT_CMD_KEXEC)`
-cannot run. `KEXEC_FILE_UNLOAD` of the (always empty) slot
+cannot run, and the execute command itself now routes to the
+same named refusal (`-ENOSYS`, logged) for initial-namespace
+callers instead of `-EINVAL` as if unknown — child pid
+namespaces still get `-EINVAL` from `reboot_pid_ns` and can
+never reach the host path. `KEXEC_FILE_UNLOAD` of the (always empty) slot
 succeeds, as on Linux. CRIU-context state that cannot survive a
 kexec is refused by name, not carried: connected TCP already
 refuses in the CRIU socket planner; GPU contexts, io_uring rings

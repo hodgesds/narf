@@ -16,6 +16,8 @@ const CMD_POWER_OFF: u64 = 0x4321_fedc;
 const CMD_RESTART2: u64 = 0xa1b2_c3d4;
 const CMD_CAD_ON: u64 = 0x89ab_cdef;
 const CMD_CAD_OFF: u64 = 0;
+const CMD_KEXEC: u64 = 0x4558_4543; // LINUX_REBOOT_CMD_KEXEC
+const CMD_SW_SUSPEND: u64 = 0xd000_fce2;
 
 /// `kernel/reboot.c::SYSCALL_DEFINE4(reboot, int, magic1, int, magic2,
 /// unsigned int, cmd, void __user *, arg)`.
@@ -54,13 +56,29 @@ const CMD_CAD_OFF: u64 = 0;
 /// unmounted or remounted read-only; the kernel only shuts the devices down
 /// (`kernel_restart` / `kernel_power_off` → `device_shutdown`).
 ///
-/// LINUX-GAP: `LINUX_REBOOT_CMD_KEXEC` and `LINUX_REBOOT_CMD_SW_SUSPEND`
-/// are -EINVAL, as they are on a Linux built without CONFIG_KEXEC_CORE /
-/// CONFIG_HIBERNATION. SW_SUSPEND is hibernation (suspend-to-disk):
-/// NARF has no hibernation image writer, and its sleep states —
-/// suspend-to-RAM (S3) and suspend-to-idle, both in `narf_power` —
-/// are requested via `/sys/power/state`, not via reboot(2). Kexec is
-/// likewise absent.
+/// `LINUX_REBOOT_CMD_KEXEC` (#4274): the execute core
+/// (`narf_boot::kexec_execute`: staging ledger, AP-park and
+/// DMA/MSI/IOMMU quiesce accounting, firmware verdict,
+/// sequencer) is merged, but the seams that park CPUs, write
+/// config space, tear down IOMMUs and jump are not wired, and
+/// no image can be staged yet (`kexec_load` refuses
+/// `ExecuteNotYet` by name). Execute therefore refuses by
+/// the same name here — `-ENOSYS`, logged — rather than
+/// `-EINVAL` as if the command were unknown: `kexec-tools`
+/// and systemd-shutdown can tell "understood, not yet" from
+/// a garbage command. Authority is already settled above:
+/// CAP_SYS_BOOT first, magics second, and `reboot_pid_ns`
+/// has answered child-namespace callers with `-EINVAL`
+/// before this match, so a container can never reach the
+/// host kexec path (initial-namespace authority, #4274.2).
+/// No jump is claimed; QEMU/P14s validation remains owed.
+///
+/// LINUX-GAP: `LINUX_REBOOT_CMD_SW_SUSPEND` is -EINVAL, as on
+/// a Linux built without CONFIG_HIBERNATION: NARF has no
+/// hibernation image writer, and its sleep states —
+/// suspend-to-RAM (S3) and suspend-to-idle, both in
+/// `narf_power` — are requested via `/sys/power/state`, not
+/// via reboot(2).
 pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
 
@@ -131,6 +149,15 @@ pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
             use core::fmt::Write;
             let _ = writeln!(narf_console::Writer, "reboot: Power down");
             narf_power::system::power_off();
+        }
+        CMD_KEXEC => {
+            use core::fmt::Write;
+            let _ = writeln!(
+                narf_console::Writer,
+                "kexec: refused by name: {}",
+                narf_boot::kexec::Refusal::ExecuteNotYet.name()
+            );
+            ctx.set_return(errno_ret(ENOSYS));
         }
         _ => ctx.set_return(errno_ret(EINVAL)),
     }

@@ -37,7 +37,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::mapped_files::{MappedFilePlan, VmaBacking};
+use crate::mapped_files::{GhostFile, MappedFilePlan, VmaBacking};
+use crate::restore_seams::{plan_restore_seams, CallerIds, SeamOp};
 use crate::sockets::SocketPlan;
 use crate::{classify_fd_table, FdType, FdinfoEntry, InetSkHead, Inventory, PstreeEntry, Refusal};
 
@@ -77,6 +78,10 @@ pub enum PlanRefusal {
     /// groups must partition the shared VMAs by identity, and
     /// file VMAs must carry the path the executor will open.
     MappedPlanInconsistent { what: &'static str },
+    /// Seam planning (ghost materialisation / shared opens /
+    /// socket order, #4261/#4262) refused the combined plan;
+    /// carries the seam planner's named refusal verbatim.
+    SeamRefused { what: String },
 }
 
 impl fmt::Display for PlanRefusal {
@@ -119,6 +124,9 @@ impl fmt::Display for PlanRefusal {
             ),
             Self::MappedPlanInconsistent { what } => {
                 write!(f, "mapped-file plan is inconsistent: {what}")
+            }
+            Self::SeamRefused { what } => {
+                write!(f, "restore seam planning refused: {what}")
             }
             Self::LsmLabel { lsm_type } => write!(
                 f,
@@ -198,6 +206,16 @@ pub struct RestorePlan {
     /// Socket plan for the `CreateSocket` steps; empty until
     /// [`extend_with_mapped_files_and_sockets`] attaches one.
     pub sockets: SocketPlan,
+    /// Seam operations planned by
+    /// [`extend_with_mapped_files_sockets_and_seams`]: ghost
+    /// materialisation (never a path reopen), one temp fd per
+    /// shared identity, VMA maps, temp closes, socket
+    /// create/bind/listen/shutdown. Empty until that wiring
+    /// runs; the executor revalidates a non-empty list
+    /// against the mapped/socket plans before any backend
+    /// call, so a hand-edited op list cannot open a ghost by
+    /// path or split a shared group.
+    pub seams: Vec<SeamOp>,
     pub steps: Vec<RestoreStep>,
 }
 
@@ -357,6 +375,7 @@ pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
         sockets: SocketPlan {
             sockets: Vec::new(),
         },
+        seams: Vec::new(),
         steps,
     })
 }
@@ -511,6 +530,35 @@ pub fn extend_with_mapped_files_and_sockets(
     steps.extend([RestoreStep::InstallSignals, RestoreStep::ResumeAtSavedRip]);
     plan.mapped_files = mapped_files;
     plan.sockets = sockets;
+    // Replacing the sub-plans invalidates any seam ops planned
+    // against the old ones; never carry stale ops forward.
+    plan.seams = Vec::new();
     plan.steps = steps;
+    Ok(plan)
+}
+
+/// [`extend_with_mapped_files_and_sockets`] plus seam
+/// planning: ghosts pass through the plan gate here (the
+/// conservative ghost refusal in `plan_mapped_files` is
+/// lifted only for ghost images supplied to this wiring,
+/// validated against `caller` creds — foreign-owned,
+/// setuid/setgid, symlink and size-mismatched ghosts refuse
+/// by name, and the recorded path appears in no operation).
+/// The resulting [`RestorePlan::seams`] is the exact op list
+/// the production backend executes behind
+/// `open_mapped_files`/`map_vmas`/`create_socket`; the
+/// executor revalidates it before forking.
+pub fn extend_with_mapped_files_sockets_and_seams(
+    plan: RestorePlan,
+    mapped_files: MappedFilePlan,
+    sockets: SocketPlan,
+    ghosts: &[(u32, GhostFile)],
+    caller: CallerIds,
+) -> PlanResult<RestorePlan> {
+    let mut plan = extend_with_mapped_files_and_sockets(plan, mapped_files, sockets)?;
+    plan.seams =
+        plan_restore_seams(&plan, ghosts, caller).map_err(|refusal| PlanRefusal::SeamRefused {
+            what: alloc::format!("{refusal}"),
+        })?;
     Ok(plan)
 }
