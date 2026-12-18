@@ -20,6 +20,8 @@ mod amd_vi_tests;
 pub mod coherent_pool;
 mod coherent_pool_tests;
 pub mod iommu;
+pub mod iommu_default_policy;
+pub mod iommu_domain_state;
 mod iommu_e2e_tests;
 #[doc(hidden)]
 pub mod iommu_model;
