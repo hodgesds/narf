@@ -1379,3 +1379,58 @@ mod wave3_fat_bpb_tests {
         }
     }
 }
+
+// ── Rename / unlink power-off windows (#3687 remainder) ─────────────
+// FAT has no journal, so ordering picks the repairable intermediate:
+// rename writes the new dirent (flushed) before removing the old, so
+// a power cut leaves a duplicate name for fsck, never a lost file;
+// unlink-while-open defers cluster freeing until last close (Linux
+// fat keeps the inode alive; the on-disk entry is already gone).
+pub mod rename_window {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum RenameStep {
+        WriteNewDirent,
+        FlushDir,
+        RemoveOldDirent,
+        FlushDirAgain,
+    }
+
+    pub fn rename_order(same_directory: bool) -> [RenameStep; 4] {
+        // Same-directory rename still goes through the duplicate-name
+        // window; only the second flush may be elided by the caller
+        // when both entries share a sector — ordering is unchanged.
+        let _ = same_directory;
+        [
+            RenameStep::WriteNewDirent,
+            RenameStep::FlushDir,
+            RenameStep::RemoveOldDirent,
+            RenameStep::FlushDirAgain,
+        ]
+    }
+
+    /// Clusters of an unlinked-but-open file free only at last close.
+    pub fn orphan_clusters_freeable(open_refs: u32, dirent_removed: bool) -> bool {
+        dirent_removed && open_refs == 0
+    }
+
+    /// FAT copy divergence: copies must agree on allocated clusters;
+    /// disagreement after a power cut is reported, never silently
+    /// trusted (fsck territory, mount stays read-only if asked).
+    pub fn fat_copies_diverged(copy_a_free: u32, copy_b_free: u32) -> bool {
+        copy_a_free != copy_b_free
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn windows_are_repairable_side_first() {
+            assert_eq!(rename_order(true)[0], RenameStep::WriteNewDirent);
+            assert_eq!(rename_order(false)[2], RenameStep::RemoveOldDirent);
+            assert!(!orphan_clusters_freeable(1, true));
+            assert!(orphan_clusters_freeable(0, true));
+            assert!(fat_copies_diverged(10, 11));
+            assert!(!fat_copies_diverged(10, 10));
+        }
+    }
+}
