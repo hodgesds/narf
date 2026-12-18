@@ -434,18 +434,56 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     pub async fn free_chain(&self, start: u32) -> Result<(), FsError> {
         let mut st = self.fat.lock().await;
         let mut cluster = start;
+        let mut freed: Vec<u32> = Vec::new();
         while self.valid_entry(cluster) {
             match self.ent_get(&mut st, cluster, WALK_READAHEAD_BYTES).await? {
                 FatEntry::Next(next) => {
                     self.ent_put(&mut st, cluster, 0).await?;
+                    freed.push(cluster);
                     cluster = next;
                 }
                 FatEntry::EndOfChain => {
                     self.ent_put(&mut st, cluster, 0).await?;
+                    freed.push(cluster);
                     break;
                 }
                 _ => break,
             }
+        }
+        // `discard` mount option: hand the freed clusters back to
+        // the device (Linux `fat_free_clusters` -> discard of the
+        // freed run). Write the FAT back first, so a power cut
+        // cannot leave the on-disk FAT still linking clusters
+        // whose contents were already discarded; then coalesce
+        // consecutive clusters into single discard ranges. The
+        // fat mutex is dropped before the device requests.
+        if self.opts.discard && !freed.is_empty() {
+            self.writeback_locked(&mut st).await?;
+            drop(st);
+            freed.sort_unstable();
+            let sec_per_clus = u64::from(self.bpb.sec_per_clus);
+            let mut run_start = freed[0];
+            let mut prev = freed[0];
+            for &cluster in &freed[1..] {
+                if cluster == prev + 1 {
+                    prev = cluster;
+                    continue;
+                }
+                self.device
+                    .discard(narf_block::LbaRange {
+                        start: u64::from(self.first_sector_of_cluster(run_start)),
+                        blocks: u64::from(prev - run_start + 1) * sec_per_clus,
+                    })
+                    .await;
+                run_start = cluster;
+                prev = cluster;
+            }
+            self.device
+                .discard(narf_block::LbaRange {
+                    start: u64::from(self.first_sector_of_cluster(run_start)),
+                    blocks: u64::from(prev - run_start + 1) * sec_per_clus,
+                })
+                .await;
         }
         Ok(())
     }
