@@ -51,6 +51,7 @@ use narf_driver_macros::narf_driver;
 mod tests;
 
 /// Kernel services under one name in both builds.
+pub mod mt76_wtbl_translation;
 pub mod platform;
 
 /// The driver. One source tree in both builds.
