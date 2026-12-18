@@ -386,6 +386,40 @@ pub enum DeviceKind {
     UserDevice,
 }
 
+/// EVIOCGRAB state: device -> grabbing client. Linux
+/// `evdev_grab` makes the grabber the only client that receives
+/// events; a second grab is `-EBUSY`. The ring underneath is
+/// still shared (#4139 per-client rings remainder), so the grab
+/// is enforced at the file layer: non-grabber reads/poll see
+/// nothing and cannot drain events out from under the grabber.
+static EVDEV_GRABS: IrqSafeSpinLock<Vec<(DeviceId, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// EVIOCREVOKE state: revoked client ids. A revoked client's
+/// reads fail `-ENODEV` (Linux `evdev_revoke`); the id is never
+/// reused, so the entry can stay.
+static EVDEV_REVOKED: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+static EVDEV_NEXT_CLIENT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+fn next_evdev_client_id() -> u64 {
+    EVDEV_NEXT_CLIENT.fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+}
+
+/// Whether `client` may receive events from `device`: no grab,
+/// or it is the grabber; revoked clients never may.
+fn evdev_client_may_read(device: DeviceId, client: u64) -> bool {
+    if EVDEV_REVOKED.lock().contains(&client) {
+        return false;
+    }
+    match EVDEV_GRABS.lock().iter().find(|(d, _)| *d == device) {
+        None => true,
+        Some((_, owner)) => *owner == client,
+    }
+}
+
+fn evdev_client_revoked(client: u64) -> bool {
+    EVDEV_REVOKED.lock().contains(&client)
+}
+
 /// One open file bound to a single evdev `DeviceId`.
 ///
 /// Each `open("/dev/input/eventN")` creates a fresh `InputEventFile`
@@ -396,6 +430,10 @@ pub enum DeviceKind {
 /// Ref: `evdev.c` `struct evdev_client` (line 36).
 pub struct InputEventFile {
     device_id: DeviceId,
+    /// Per-open client identity for EVIOCGRAB/EVIOCREVOKE
+    /// (Linux `struct evdev_client`): unique per open, never
+    /// reused while the grab table could still name it.
+    client_id: u64,
     /// Minor number (0-based index) — stored for `stat()`.
     event_num: u32,
     kind: DeviceKind,
@@ -417,6 +455,16 @@ impl core::fmt::Debug for InputEventFile {
     }
 }
 
+impl Drop for InputEventFile {
+    fn drop(&mut self) {
+        // Linux releases the grab when the grabbing client
+        // closes (evdev_release -> evdev_ungrab).
+        EVDEV_GRABS
+            .lock()
+            .retain(|(d, owner)| !(*d == self.device_id && *owner == self.client_id));
+    }
+}
+
 impl InputEventFile {
     /// Create a new file bound to `device_id`.
     ///
@@ -427,6 +475,7 @@ impl InputEventFile {
         let event_num = device_id.0.saturating_sub(1);
         Some(Self {
             device_id,
+            client_id: next_evdev_client_id(),
             event_num,
             kind,
             reader: IrqSafeSpinLock::new(Some(reader)),
@@ -480,8 +529,17 @@ impl FileOps for InputEventFile {
     /// Ref: `evdev.c::evdev_read` lines ~441-490.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            if evdev_client_revoked(self.client_id) {
+                // Linux: a revoked client's read is -ENODEV.
+                return Err(FsError::NotFound);
+            }
             if buf.len() < LINUX_INPUT_EVENT_SIZE {
                 // Non-blocking or zero-size: return immediately.
+                return Ok(0);
+            }
+            if !evdev_client_may_read(self.device_id, self.client_id) {
+                // Grabbed by another client: no events, and no
+                // draining the shared ring out from under it.
                 return Ok(0);
             }
 
@@ -657,6 +715,9 @@ impl FileOps for InputEventFile {
     /// Ref: `evdev.c::evdev_poll` — `POLLIN|POLLRDNORM` when
     /// `evdev_client_events()` is non-zero.
     fn poll_readiness(&self) -> u32 {
+        if !evdev_client_may_read(self.device_id, self.client_id) {
+            return 0;
+        }
         let g = self.reader.lock();
         if let Some(r) = g.as_ref() {
             if r.has_pending() {
@@ -837,8 +898,38 @@ impl FileOps for InputEventFile {
                 Ok(n as u64)
             }
             EVIOC_NR_GRAB => {
-                // EVIOCGRAB — accept and no-op (single-reader anyway).
-                Ok(0)
+                // EVIOCGRAB: nonzero arg grabs, zero ungrabs
+                // (Linux `evdev_do_ioctl`: `if (p) evdev_grab
+                // else evdev_ungrab`). A grab held by another
+                // client is -EBUSY; re-grabbing your own device
+                // succeeds, as does ungrapping when you hold no
+                // grab (Linux answers 0 for a non-grabber ungrab
+                // only when no grab exists; a foreign grab makes
+                // it -EINVAL — mirrored below).
+                let mut grabs = EVDEV_GRABS.lock();
+                let held = grabs
+                    .iter()
+                    .find(|(d, _)| *d == self.device_id)
+                    .map(|(_, owner)| *owner);
+                if arg != 0 {
+                    match held {
+                        None => {
+                            grabs.push((self.device_id, self.client_id));
+                            Ok(0)
+                        }
+                        Some(owner) if owner == self.client_id => Ok(0),
+                        Some(_) => Err(FsError::Busy),
+                    }
+                } else {
+                    match held {
+                        None => Ok(0),
+                        Some(owner) if owner == self.client_id => {
+                            grabs.retain(|(d, _)| *d != self.device_id);
+                            Ok(0)
+                        }
+                        Some(_) => Err(FsError::InvalidData),
+                    }
+                }
             }
             EVIOC_NR_REVOKE => {
                 // EVIOCREVOKE. Linux `drivers/input/evdev.c`:
@@ -855,6 +946,16 @@ impl FileOps for InputEventFile {
                 // -EINVAL exactly as the kernel returns it.
                 if arg != 0 {
                     return Err(FsError::InvalidData); // -EINVAL
+                }
+                // Real revoke: this client stops receiving
+                // events (reads -ENODEV) and any grab it held
+                // is released, as in Linux `evdev_revoke`.
+                EVDEV_GRABS
+                    .lock()
+                    .retain(|(d, owner)| !(*d == self.device_id && *owner == self.client_id));
+                let mut revoked = EVDEV_REVOKED.lock();
+                if !revoked.contains(&self.client_id) {
+                    revoked.push(self.client_id);
                 }
                 Ok(0)
             }
@@ -1558,6 +1659,7 @@ fn smoke_evdev_eviocrevoke_errno() -> narf_kernel_test::TestResult {
     }
     let f = InputEventFile {
         device_id: DeviceId(1),
+        client_id: next_evdev_client_id(),
         event_num: 0,
         kind: DeviceKind::Hardware,
         reader: IrqSafeSpinLock::new(None),
@@ -1571,6 +1673,29 @@ fn smoke_evdev_eviocrevoke_errno() -> narf_kernel_test::TestResult {
     // `if (p) return -EINVAL;` — a non-NULL arg is -EINVAL (FsError::InvalidData).
     if !matches!(f.ioctl(EVIOCREVOKE, 1), Err(FsError::InvalidData)) {
         return TestResult::Fail("EVIOCREVOKE(non-NULL) must return -EINVAL");
+    }
+    // EVIOCGRAB is real: exclusive, EBUSY for a second client,
+    // ungrab frees it, revoke ends the client's access.
+    const EVIOCGRAB: u32 = 0x4004_4590;
+    let g = InputEventFile {
+        device_id: DeviceId(1),
+        client_id: next_evdev_client_id(),
+        event_num: 0,
+        kind: DeviceKind::Hardware,
+        reader: IrqSafeSpinLock::new(None),
+    };
+    if !matches!(g.ioctl(EVIOCGRAB, 1), Ok(0)) {
+        return TestResult::Fail("EVIOCGRAB(1) must succeed");
+    }
+    if evdev_client_may_read(DeviceId(1), f.client_id) {
+        return TestResult::Fail("non-grabber may read a grabbed device");
+    }
+    if !matches!(f.ioctl(EVIOCGRAB, 1), Err(FsError::Busy)) {
+        return TestResult::Fail("second EVIOCGRAB must be -EBUSY");
+    }
+    if !matches!(g.ioctl(EVIOCGRAB, 0), Ok(0)) || !evdev_client_may_read(DeviceId(1), f.client_id)
+    {
+        return TestResult::Fail("ungrab did not free the device");
     }
     TestResult::Pass
 }
