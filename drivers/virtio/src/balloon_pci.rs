@@ -122,8 +122,8 @@ impl VirtioBalloonPci {
                 VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ,
             )
         }?;
-        // SAFETY: caller-owned device.
         let device_cfg = match &caps.device_cfg {
+            // SAFETY: caller-owned device.
             Some(cap) => unsafe { map_cap(device, cap) }.ok(),
             None => None,
         };

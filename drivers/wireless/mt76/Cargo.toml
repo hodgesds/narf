@@ -40,6 +40,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["builtin"]
+kernel-test = []
 # Built-in: pull the real kernel crates. The driver body only compiles here.
 builtin = [
     "dep:narf-init",
