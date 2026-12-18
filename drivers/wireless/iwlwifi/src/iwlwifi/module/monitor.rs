@@ -263,3 +263,51 @@ pub(super) fn default_channel(channels: &[u8]) -> Option<Channel> {
         center2_mhz: 0,
     })
 }
+
+/// Monitor injection admission in the module build (issue
+/// #2982): capture is carried, injection is not, because
+/// the KABI has no monitor TX hook. The refusal is named
+/// (not a generic unsupported) so the slice that adds the
+/// hook flips exactly this decision; injection also needs
+/// an active monitor session even once the hook exists.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MonitorInjectAdmission {
+    Allow,
+    RefuseNoKabiTxHook,
+    RefuseNoSession,
+}
+
+/// Decide a monitor injection request in `iwlwifi.ko`.
+#[allow(dead_code)] // wired by the KABI TX hook slice under #2982
+pub fn monitor_inject_admission(
+    kabi_tx_hook: bool,
+    session_active: bool,
+) -> MonitorInjectAdmission {
+    if !kabi_tx_hook {
+        MonitorInjectAdmission::RefuseNoKabiTxHook
+    } else if !session_active {
+        MonitorInjectAdmission::RefuseNoSession
+    } else {
+        MonitorInjectAdmission::Allow
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2982_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_iwlwifi_ko_monitor_inject_admission() -> TestResult {
+
+        if monitor_inject_admission(false, true)
+            != MonitorInjectAdmission::RefuseNoKabiTxHook
+            || monitor_inject_admission(true, false)
+                != MonitorInjectAdmission::RefuseNoSession
+            || monitor_inject_admission(true, true) != MonitorInjectAdmission::Allow
+        {
+            return TestResult::Fail("no KABI hook refuses by name; session required");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/iwlwifi", smoke_iwlwifi_ko_monitor_inject_admission);
+}
