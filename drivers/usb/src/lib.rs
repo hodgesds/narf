@@ -48,6 +48,7 @@ pub mod msc;
 pub mod ohci;
 pub mod ohci_ed;
 pub mod r8152;
+pub mod ohci_td;
 pub mod rndis;
 pub mod roles;
 pub mod serial;
