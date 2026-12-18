@@ -133,6 +133,29 @@ pub fn tach_rpm(period: u32, clock_hz: u32, pulses_per_rev: u32) -> Option<u32> 
     u32::try_from(rpm).ok()
 }
 
+/// ThinkPad fan level (HFSP set-level, 0=auto, 1..=7,
+/// 255=full) as hwmon `pwm1` (0..=255): auto publishes 0 with
+/// `pwm1_enable=2` semantics left to the caller, levels scale
+/// linearly, full-speed is 255. This is the set level, not a
+/// tachometer reading — `fan1_input` stays unpublished until
+/// an EC tach source is grounded per model (#4119).
+pub fn thinkpad_level_pwm(level: u32) -> u32 {
+    match level {
+        0 => 0,
+        1..=7 => level * 255 / 7,
+        _ => 255,
+    }
+}
+
+/// Inverse: a `pwm1` store to the nearest HFSP level.
+pub fn thinkpad_pwm_level(pwm: u32) -> u32 {
+    match pwm {
+        0 => 0,
+        255.. => 255,
+        v => ((v * 7 + 127) / 255).clamp(1, 7),
+    }
+}
+
 /// How a reading should be presented to sysfs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presentation {
@@ -185,6 +208,18 @@ mod tests {
         assert_eq!(tach_rpm(0, 32_768, 2), Some(0));
         assert_eq!(tach_rpm(512, 0, 2), None);
         assert_eq!(tach_rpm(512, 32_768, 0), None);
+    }
+
+    #[test]
+    fn thinkpad_pwm_mapping() {
+        assert_eq!(thinkpad_level_pwm(0), 0);
+        assert_eq!(thinkpad_level_pwm(7), 255);
+        assert_eq!(thinkpad_level_pwm(255), 255);
+        for level in 1..=7 {
+            assert_eq!(thinkpad_pwm_level(thinkpad_level_pwm(level)), level);
+        }
+        assert_eq!(thinkpad_pwm_level(0), 0);
+        assert_eq!(thinkpad_pwm_level(255), 255);
     }
 
     #[test]
