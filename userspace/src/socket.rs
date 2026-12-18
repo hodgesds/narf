@@ -3332,6 +3332,14 @@ impl SocketFile {
         self.passcred.load(Ordering::Acquire)
     }
 
+    /// `SO_OOBINLINE` (`SOCK_URGINLINE`): urgent data is delivered
+    /// inline in the normal stream instead of held for
+    /// `recv(MSG_OOB)` (Linux `tcp_recv_urg` refuses MSG_OOB with
+    /// -EINVAL under it, and `tcp_poll` reports no EPOLLPRI).
+    fn oobinline(&self) -> bool {
+        self.options.lock().ext.oobinline
+    }
+
     fn set_passcred(&self, enabled: bool) {
         self.passcred.store(enabled, Ordering::Release);
         if let SocketState::UnixConnected { rx, .. } = &*self.state.lock() {
@@ -5729,7 +5737,13 @@ impl SocketFile {
                     bits |= crate::epoll::EPOLLRDHUP;
                 }
                 if rx.has_urgent() {
-                    bits |= narf_filesystem::POLL_PRI;
+                    if self.oobinline() {
+                        // Inline urgent data is ordinary readable
+                        // data, not EPOLLPRI (`tcp_poll`).
+                        bits |= narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+                    } else {
+                        bits |= narf_filesystem::POLL_PRI;
+                    }
                 }
                 if rx_closed && tx.is_closed() {
                     bits |= narf_filesystem::POLL_HUP;
@@ -11837,6 +11851,12 @@ impl SocketFile {
         if buf.is_empty() {
             return SocketOpResult::Received { n: 0, peer: None };
         }
+        // `tcp_recv_urg`: under SO_OOBINLINE the urgent byte is in
+        // the normal stream, so recv(MSG_OOB) is -EINVAL and does
+        // not consume it.
+        if self.oobinline() {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
         match rx.take_urgent(flags & MSG_PEEK != 0) {
             Some(byte) => {
                 buf[0] = byte;
@@ -13446,11 +13466,24 @@ impl SocketFile {
             // Sockmap: judged bytes waiting for room in this ring first.
             self.psock_pump_rx(&rx);
         }
-        let n = if flags & MSG_PEEK != 0 {
+        let mut n = if flags & MSG_PEEK != 0 {
             rx.peek(buf, preserve_cred_boundary)
         } else {
             rx.read(buf, preserve_cred_boundary)
         };
+        // SO_OOBINLINE: once the normal bytes ahead of the urgent
+        // mark are drained, the urgent byte follows inline in the
+        // same stream (peek leaves it queued). Ordering caveat: a
+        // normal send that lands after the urgent byte but before
+        // this read is read first — the ring holds the urgent byte
+        // out of band, so exact stream position is the #4124
+        // remainder.
+        if inet && self.oobinline() && n < buf.len() {
+            if let Some(byte) = rx.take_urgent(flags & MSG_PEEK != 0) {
+                buf[n] = byte;
+                n += 1;
+            }
+        }
         if inet && n > 0 {
             // The read made room: let what waits for it move.
             self.psock_pump_rx(&rx);
@@ -16613,6 +16646,75 @@ fn smoke_msg_oob_publishes_poll_pri() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace/socket", smoke_msg_oob_publishes_poll_pri);
+
+/// #4124 remainder: SO_OOBINLINE delivers the urgent byte inline
+/// in the normal stream, recv(MSG_OOB) is -EINVAL under it, and
+/// poll reports IN without PRI.
+fn smoke_oobinline_delivers_inline() -> TestResult {
+    use narf_filesystem::{POLL_IN, POLL_PRI};
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let addr = make_sockaddr_in(0x7f00_0001, 41_125);
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oobinline listener setup failed");
+    }
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    if !matches!(
+        client.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oobinline connect failed");
+    }
+    let SocketOpResult::Accepted { socket: server, .. } = listener.dispatch_op(SocketOp::Accept)
+    else {
+        return TestResult::Fail("oobinline accept failed");
+    };
+    server.options.lock().ext.oobinline = true;
+    if !matches!(
+        client.dispatch_op(SocketOp::Send {
+            buf: b"ab",
+            flags: MSG_OOB,
+            addr: None,
+        }),
+        SocketOpResult::Ok(2)
+    ) {
+        return TestResult::Fail("oobinline send(MSG_OOB) failed");
+    }
+    let bits = server.poll_readiness();
+    if bits & POLL_IN == 0 || bits & POLL_PRI != 0 {
+        return TestResult::Fail("oobinline poll must be IN without PRI");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::InvalidArg)
+    ) {
+        return TestResult::Fail("recv(MSG_OOB) under SO_OOBINLINE must be EINVAL");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 2, .. }
+    ) || &buf[..2] != b"ab"
+    {
+        return TestResult::Fail("urgent byte was not delivered inline after normal data");
+    }
+    server.unregister();
+    client.unregister();
+    listener.unregister();
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_oobinline_delivers_inline);
 
 /// #4093: `SO_RCVLOWAT` gates stream readiness (`tcp_poll`): below the
 /// mark there is no POLL_IN and a blocking receive keeps waiting; at the

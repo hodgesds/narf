@@ -174,8 +174,9 @@ impl SocketFile {
                 OK
             }
             SO_OOBINLINE => {
-                // LINUX-GAP: sk_setsockopt SO_OOBINLINE (SOCK_URGINLINE) —
-                // stored and reported; NARF's TCP has no urgent-data path.
+                // SO_OOBINLINE (SOCK_URGINLINE): urgent data is
+                // delivered inline in the normal stream (#4124);
+                // the wired-TCB URG pointer remains the remainder.
                 self.options.lock().ext.oobinline = on;
                 OK
             }
