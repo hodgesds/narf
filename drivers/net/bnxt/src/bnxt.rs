@@ -165,3 +165,132 @@ mod tests {
         smoke_bnxt_probe_refuses_and_falls_through
     );
 }
+
+/// bnxt ring-sizing admission: receive and transmit rings are non-zero
+/// powers of two within the negotiated maximum, and the MTU must fit the
+/// receive buffer geometry supplied by the caller. Probe still refuses;
+/// this gates the future datapath slice.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BnxtRingSizingInput {
+    /// rx ring.
+    pub rx_ring: u32,
+    /// tx ring.
+    pub tx_ring: u32,
+    /// max ring.
+    pub max_ring: u32,
+    /// mtu.
+    pub mtu: u32,
+    /// rx buf len.
+    pub rx_buf_len: u32,
+}
+
+/// Outcome of the ring sizing admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BnxtRingSizingDecision {
+    /// Accept.
+    Accept,
+    /// RefuseRingSize.
+    RefuseRingSize,
+    /// RefuseRingMax.
+    RefuseRingMax,
+    /// RefuseMtu.
+    RefuseMtu,
+}
+
+/// Decide the bnxt ring sizing outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_bnxt_ring_sizing(input: BnxtRingSizingInput) -> BnxtRingSizingDecision {
+    if !input.rx_ring.is_power_of_two() || !input.tx_ring.is_power_of_two() {
+        return BnxtRingSizingDecision::RefuseRingSize;
+    }
+    if input.rx_ring > input.max_ring || input.tx_ring > input.max_ring {
+        return BnxtRingSizingDecision::RefuseRingMax;
+    }
+    if input.mtu == 0 || input.mtu > input.rx_buf_len {
+        return BnxtRingSizingDecision::RefuseMtu;
+    }
+    BnxtRingSizingDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn bnxt_ring_sizing_decision_code(decision: BnxtRingSizingDecision) -> u32 {
+    match decision {
+        BnxtRingSizingDecision::Accept => 0,
+        BnxtRingSizingDecision::RefuseRingSize => 1,
+        BnxtRingSizingDecision::RefuseRingMax => 2,
+        BnxtRingSizingDecision::RefuseMtu => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn bnxt_ring_sizing_is_refusal(decision: BnxtRingSizingDecision) -> bool {
+    matches!(
+        decision,
+        BnxtRingSizingDecision::RefuseRingSize
+            | BnxtRingSizingDecision::RefuseRingMax
+            | BnxtRingSizingDecision::RefuseMtu
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod bnxt_ring_sizing_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_bnxt_ring_sizing_wave3700() -> TestResult {
+        if decide_bnxt_ring_sizing(BnxtRingSizingInput {
+            rx_ring: 1000,
+            tx_ring: 512,
+            max_ring: 4096,
+            mtu: 1500,
+            rx_buf_len: 2048,
+        }) != BnxtRingSizingDecision::RefuseRingSize
+        {
+            return TestResult::Fail("bnxt-ring-sizing decision wrong");
+        }
+        if decide_bnxt_ring_sizing(BnxtRingSizingInput {
+            rx_ring: 8192,
+            tx_ring: 512,
+            max_ring: 4096,
+            mtu: 1500,
+            rx_buf_len: 2048,
+        }) != BnxtRingSizingDecision::RefuseRingMax
+        {
+            return TestResult::Fail("bnxt-ring-sizing decision wrong");
+        }
+        if decide_bnxt_ring_sizing(BnxtRingSizingInput {
+            rx_ring: 1024,
+            tx_ring: 512,
+            max_ring: 4096,
+            mtu: 9000,
+            rx_buf_len: 2048,
+        }) != BnxtRingSizingDecision::RefuseMtu
+        {
+            return TestResult::Fail("bnxt-ring-sizing decision wrong");
+        }
+        if decide_bnxt_ring_sizing(BnxtRingSizingInput {
+            rx_ring: 1024,
+            tx_ring: 512,
+            max_ring: 4096,
+            mtu: 1500,
+            rx_buf_len: 2048,
+        }) != BnxtRingSizingDecision::Accept
+        {
+            return TestResult::Fail("bnxt-ring-sizing decision wrong");
+        }
+        if bnxt_ring_sizing_decision_code(BnxtRingSizingDecision::Accept) != 0 {
+            return TestResult::Fail("bnxt-ring-sizing decision code wrong");
+        }
+        if !bnxt_ring_sizing_is_refusal(BnxtRingSizingDecision::RefuseRingSize) {
+            return TestResult::Fail("bnxt-ring-sizing refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt/src", smoke_bnxt_ring_sizing_wave3700);
+}
