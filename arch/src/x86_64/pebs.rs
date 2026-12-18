@@ -147,3 +147,194 @@ pub unsafe fn current_index(ds_area_phys: u64) -> u64 {
         )
     }
 }
+
+/// PEBS precise-sampling record decode (#4101; Intel SDM Vol.3
+/// §18.10 PEBS + Linux `intel_pmu_pebs_event` / precise_ip rules):
+/// `precise_ip` levels 1..=3 promise increasing skid guarantees;
+/// level 0 is ordinary sampling. A PEBS record's format is selected
+/// by IA32_PEBS_ENABLE / format bits, and the data-source encoding
+/// (mem-loads) must be decoded, not fabricated. Hardware validation
+/// gates any working claim; this is the decode/validation core.
+pub const PEBS_FORMAT_BASIC: u64 = 0;
+pub const PEBS_FORMAT_MEMINFO: u64 = 1;
+pub const PEBS_FORMAT_MEMINFO_TSC: u64 = 2;
+pub const PEBS_FORMAT_FULL: u64 = 3;
+
+/// Record size in quadwords per PEBS format (basic architectural
+/// record through the full architectural-state record).
+pub const fn pebs_record_quadwords(format: u64) -> Option<usize> {
+    match format {
+        PEBS_FORMAT_BASIC => Some(18),
+        PEBS_FORMAT_MEMINFO => Some(22),
+        PEBS_FORMAT_MEMINFO_TSC => Some(23),
+        PEBS_FORMAT_FULL => Some(38),
+        _ => None,
+    }
+}
+
+/// precise_ip admission: levels above the PMU's max_precise are
+/// refused `-EOPNOTSUPP` (Linux `x86_pmu_max_precise`), and precise
+/// sampling requires a PEBS-capable event (mem-loads / cycles with
+/// PEBS support), not any event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreciseIpVerdict {
+    Admit,
+    RefuseAboveMax,
+    RefuseEventNotPreciseCapable,
+    RefuseNoPebsHardware,
+}
+
+pub fn precise_ip_verdict(
+    precise_ip: u8,
+    max_precise: u8,
+    event_precise_capable: bool,
+    pebs_present: bool,
+) -> PreciseIpVerdict {
+    if precise_ip == 0 {
+        return PreciseIpVerdict::Admit;
+    }
+    if !pebs_present {
+        return PreciseIpVerdict::RefuseNoPebsHardware;
+    }
+    if precise_ip > max_precise {
+        return PreciseIpVerdict::RefuseAboveMax;
+    }
+    if !event_precise_capable {
+        return PreciseIpVerdict::RefuseEventNotPreciseCapable;
+    }
+    PreciseIpVerdict::Admit
+}
+
+/// Data-source decode for mem-loads PEBS (PERF_MEM_* encoding,
+/// perf_event.h): level (L1/L2/L3/remote), snoop, lock, TLB.
+pub const PERF_MEM_LVL_NA: u64 = 0x01;
+pub const PERF_MEM_LVL_HIT: u64 = 0x02;
+pub const PERF_MEM_LVL_MISS: u64 = 0x04;
+pub const PERF_MEM_LVL_L1: u64 = 0x08;
+pub const PERF_MEM_LVL_LFB: u64 = 0x10;
+pub const PERF_MEM_LVL_L2: u64 = 0x20;
+pub const PERF_MEM_LVL_L3: u64 = 0x40;
+pub const PERF_MEM_LVL_LOC_RAM: u64 = 0x80;
+pub const PERF_MEM_LVL_REM_RAM1: u64 = 0x100;
+pub const PERF_MEM_LVL_REM_RAM2: u64 = 0x200;
+pub const PERF_MEM_LVL_REM_CCE1: u64 = 0x400;
+pub const PERF_MEM_LVL_REM_CCE2: u64 = 0x800;
+pub const PERF_MEM_LVL_IO: u64 = 0x1000;
+pub const PERF_MEM_LVL_UNC: u64 = 0x2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemLevel {
+    NotAvailable,
+    L1,
+    Lfb,
+    L2,
+    L3,
+    LocalRam,
+    RemoteRam,
+    Io,
+    Uncached,
+    Unknown,
+}
+
+pub fn perf_mem_level(data_src: u64) -> MemLevel {
+    let lvl = data_src & 0x3FFF;
+    if lvl & PERF_MEM_LVL_NA != 0 {
+        MemLevel::NotAvailable
+    } else if lvl & PERF_MEM_LVL_L1 != 0 {
+        MemLevel::L1
+    } else if lvl & PERF_MEM_LVL_LFB != 0 {
+        MemLevel::Lfb
+    } else if lvl & PERF_MEM_LVL_L2 != 0 {
+        MemLevel::L2
+    } else if lvl & PERF_MEM_LVL_L3 != 0 {
+        MemLevel::L3
+    } else if lvl & PERF_MEM_LVL_LOC_RAM != 0 {
+        MemLevel::LocalRam
+    } else if lvl & (PERF_MEM_LVL_REM_RAM1 | PERF_MEM_LVL_REM_RAM2) != 0 {
+        MemLevel::RemoteRam
+    } else if lvl & PERF_MEM_LVL_IO != 0 {
+        MemLevel::Io
+    } else if lvl & PERF_MEM_LVL_UNC != 0 {
+        MemLevel::Uncached
+    } else {
+        MemLevel::Unknown
+    }
+}
+
+pub const fn perf_mem_hit(data_src: u64) -> bool {
+    data_src & PERF_MEM_LVL_HIT != 0
+}
+
+pub const fn perf_mem_miss(data_src: u64) -> bool {
+    data_src & PERF_MEM_LVL_MISS != 0
+}
+
+/// DS buffer sizing: PEBS buffer must hold whole records; a buffer
+/// smaller than one record, or not a multiple of the record size,
+/// would split records across the wrap. Linux sizes the AUX/PEBS
+/// buffer in pages and refuses non-power-of-two page counts.
+pub fn pebs_buffer_records(buffer_bytes: usize, format: u64) -> Option<usize> {
+    let record = pebs_record_quadwords(format)? * 8;
+    if buffer_bytes < record || !buffer_bytes.is_power_of_two() {
+        return None;
+    }
+    Some(buffer_bytes / record)
+}
+
+#[cfg(test)]
+mod wave3_perf_pebs_tests {
+    use super::*;
+
+    #[test]
+    fn record_sizes() {
+        assert_eq!(pebs_record_quadwords(PEBS_FORMAT_BASIC), Some(18));
+        assert_eq!(pebs_record_quadwords(PEBS_FORMAT_FULL), Some(38));
+        assert_eq!(pebs_record_quadwords(9), None);
+    }
+
+    #[test]
+    fn precise_ip_matrix() {
+        assert_eq!(
+            precise_ip_verdict(0, 0, false, false),
+            PreciseIpVerdict::Admit
+        );
+        assert_eq!(
+            precise_ip_verdict(2, 3, true, true),
+            PreciseIpVerdict::Admit
+        );
+        assert_eq!(
+            precise_ip_verdict(3, 2, true, true),
+            PreciseIpVerdict::RefuseAboveMax
+        );
+        assert_eq!(
+            precise_ip_verdict(1, 3, false, true),
+            PreciseIpVerdict::RefuseEventNotPreciseCapable
+        );
+        assert_eq!(
+            precise_ip_verdict(1, 3, true, false),
+            PreciseIpVerdict::RefuseNoPebsHardware
+        );
+    }
+
+    #[test]
+    fn data_source_decode() {
+        assert_eq!(
+            perf_mem_level(PERF_MEM_LVL_L3 | PERF_MEM_LVL_HIT),
+            MemLevel::L3
+        );
+        assert!(perf_mem_hit(PERF_MEM_LVL_HIT));
+        assert!(perf_mem_miss(PERF_MEM_LVL_MISS));
+        assert_eq!(perf_mem_level(PERF_MEM_LVL_NA), MemLevel::NotAvailable);
+        assert_eq!(perf_mem_level(0), MemLevel::Unknown);
+    }
+
+    #[test]
+    fn buffer_sizing() {
+        assert_eq!(
+            pebs_buffer_records(4096, PEBS_FORMAT_BASIC),
+            Some(4096 / 144)
+        );
+        assert_eq!(pebs_buffer_records(100, PEBS_FORMAT_BASIC), None);
+        assert_eq!(pebs_buffer_records(3000, PEBS_FORMAT_BASIC), None);
+    }
+}
