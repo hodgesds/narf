@@ -24,6 +24,7 @@ pub mod fs_pci;
 pub mod gpio_pci;
 pub mod gpu_pci;
 pub mod i2c_pci;
+pub mod indirect_desc;
 pub mod input_pci;
 pub mod iommu_pci;
 pub mod mem_pci;
