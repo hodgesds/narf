@@ -1986,6 +1986,12 @@ pub struct MtFrameTail {
     /// live pointer contact (`num_fingers > 0`); `None` when the
     /// frame has none, so no `ABS_X/Y` is reported for it.
     pub primary: Option<(i32, i32)>,
+    /// Extra integrated buttons (`BTN_SIDE`, `BTN_EXTRA`,
+    /// `BTN_FORWARD`) for this frame — the RMI4 F$30 4th-6th
+    /// mapped buttons (Linux `rmi_f30_attention` reports every
+    /// mapped line in the same sync as the contacts). `None`
+    /// holds the previous extra-button state.
+    pub extra_buttons: Option<[bool; 3]>,
 }
 
 /// Stateful slot-protocol-B emitter shared by every multi-touch
@@ -2044,6 +2050,9 @@ pub struct MtEvdevState {
     btn_left: bool,
     btn_right: bool,
     btn_middle: bool,
+    /// Latched `BTN_SIDE` / `BTN_EXTRA` / `BTN_FORWARD` states
+    /// from the frame tail's `extra_buttons`.
+    btn_extra: [bool; 3],
     /// Next contact-age sequence number to stamp (see `MtSlotState::age`).
     next_age: u64,
     /// Last `ABS_X`/`ABS_Y` actually reported (the tail override
@@ -2065,6 +2074,7 @@ impl MtEvdevState {
             btn_left: false,
             btn_right: false,
             btn_middle: false,
+            btn_extra: [false; 3],
             next_age: 0,
             last_primary: None,
             last_tail_pressure: None,
@@ -2322,6 +2332,20 @@ impl MtEvdevState {
                 key::BTN_MIDDLE,
                 if button_middle { 1 } else { 0 },
             );
+        }
+        // Extra integrated buttons from the tail, edge-only and
+        // only on nodes that declare the key (a node without the
+        // cap never receives a button it did not advertise).
+        if let Some(extra) = tail.and_then(|t| t.extra_buttons) {
+            for (at, code) in [key::BTN_SIDE, key::BTN_EXTRA, key::BTN_FORWARD]
+                .into_iter()
+                .enumerate()
+            {
+                if extra[at] != self.btn_extra[at] && node.caps.has(EventType::Key, code) {
+                    push(EventType::Key, code, i32::from(extra[at]));
+                }
+                self.btn_extra[at] = extra[at];
+            }
         }
 
         if emitted > 0 {

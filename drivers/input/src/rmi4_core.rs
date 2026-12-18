@@ -780,10 +780,16 @@ impl F30ButtonMap {
         out
     }
 
+    /// Whether `code` is one of the mapped buttons — the caps
+    /// builders advertise exactly the mapped keys.
+    pub fn has_key(&self, code: u16) -> bool {
+        code != F30_KEY_RESERVED && self.map.contains(&code)
+    }
+
     /// The 4th-6th mapped buttons (BTN_SIDE, BTN_EXTRA,
     /// BTN_FORWARD) from a decoded pressed-bitmap, in Linux
-    /// `rmi_f30_map_gpios` order. The shared pump does not emit
-    /// these yet (generic key path is the follow-on); reporting
+    /// `rmi_f30_map_gpios` order. The shared pump emits these
+    /// through the frame tail (`set_extra_buttons`); reporting
     /// them here keeps the map the single source of truth.
     pub fn extra_buttons(&self, bitmap: u32) -> [bool; 3] {
         let mut out = [false; 3];
@@ -2741,6 +2747,13 @@ pub struct Rmi4PumpState {
     next_trkid: i32,
     evdev: MtEvdevState,
     last_buttons: (bool, bool, bool),
+    /// F$30 extra-button state staged by the transport for the
+    /// next pumped frame (`set_extra_buttons`); consumed by
+    /// `pump_contacts` / `pump_rel` so the edges ride the same
+    /// SYN frame as the contacts, as Linux `rmi_f30_attention`
+    /// reports them.
+    pending_extra: Option<[bool; 3]>,
+    last_extra: [bool; 3],
 }
 
 /// Flip one raw sensor Y into Linux's `flip_y` frame.
@@ -2780,6 +2793,8 @@ impl Rmi4PumpState {
             next_trkid: 0,
             evdev: MtEvdevState::new(slots),
             last_buttons: (false, false, false),
+            pending_extra: None,
+            last_extra: [false; 3],
         }
     }
 
@@ -2796,6 +2811,13 @@ impl Rmi4PumpState {
     #[doc(hidden)]
     pub fn __set_next_trkid_for_test(&mut self, id: i32) {
         self.next_trkid = id & TRKID_MAX;
+    }
+
+    /// Stage the F$30 extra-button state (`BTN_SIDE`,
+    /// `BTN_EXTRA`, `BTN_FORWARD`) read with this ATTN's
+    /// button bitmap; the next pumped frame emits its edges.
+    pub fn set_extra_buttons(&mut self, extra: [bool; 3]) {
+        self.pending_extra = Some(extra);
     }
 
     /// Number of slots this pump tracks.
@@ -2899,9 +2921,22 @@ impl Rmi4PumpState {
         // relative-pointer feed for RMI4 absolute sensors (Linux
         // parity, issue #2771 — see the module docs).
         let btn = buttons.unwrap_or(self.last_buttons);
+        let extra = self.pending_extra.take();
         if let Some(node) = node {
-            self.evdev
-                .dispatch_frame(node, &updates, btn.0, btn.1, btn.2);
+            self.evdev.dispatch_frame_with_tail(
+                node,
+                &updates,
+                btn.0,
+                btn.1,
+                btn.2,
+                extra.map(|extra_buttons| narf_input::evdev::MtFrameTail {
+                    extra_buttons: Some(extra_buttons),
+                    ..Default::default()
+                }),
+            );
+        }
+        if let Some(extra) = extra {
+            self.last_extra = extra;
         }
         self.last_buttons = btn;
         pushed
@@ -2936,15 +2971,37 @@ impl Rmi4PumpState {
         // only — element 0 of the shared `last_buttons` tuple.
         let btn = btn_left.unwrap_or(self.last_buttons.0);
         let btn_changed = btn != self.last_buttons.0;
+        let extra = self.pending_extra.take();
+        let extra_changed = extra.is_some_and(|e| e != self.last_extra);
         if let Some(node) = node {
+            let mut changes = [
+                (key::BTN_LEFT, btn),
+                (key::BTN_SIDE, false),
+                (key::BTN_EXTRA, false),
+                (key::BTN_FORWARD, false),
+            ];
+            let mut n_changes = usize::from(btn_changed);
             if btn_changed {
-                dispatch_pointer_to_node(node, dx, dy, &[(key::BTN_LEFT, btn)]);
-            } else {
-                dispatch_pointer_to_node(node, dx, dy, &[]);
+                changes[0] = (key::BTN_LEFT, btn);
             }
+            if let Some(e) = extra {
+                for (at, code) in [key::BTN_SIDE, key::BTN_EXTRA, key::BTN_FORWARD]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if e[at] != self.last_extra[at] {
+                        changes[n_changes] = (code, e[at]);
+                        n_changes += 1;
+                    }
+                }
+            }
+            dispatch_pointer_to_node(node, dx, dy, &changes[..n_changes]);
+        }
+        if let Some(extra) = extra {
+            self.last_extra = extra;
         }
         self.last_buttons.0 = btn;
-        if dx == 0 && dy == 0 && !btn_changed {
+        if dx == 0 && dy == 0 && !btn_changed && !extra_changed {
             return 0;
         }
         let mut buttons = PointerButtons::EMPTY;
@@ -2981,6 +3038,7 @@ impl Rmi4PumpState {
         // covers, so `&[]` would leave every active slot
         // tracked (and silent) instead of releasing it.
         let absent = alloc::vec![Rmi4Contact::default(); self.slots.len()];
+        self.set_extra_buttons([false; 3]);
         self.pump_contacts(node, &absent, Some((false, false, false)), bounds)
     }
 }

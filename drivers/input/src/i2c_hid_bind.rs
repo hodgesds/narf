@@ -2583,7 +2583,11 @@ pub(crate) async fn pump_rmi_attn(
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
-    let buttons = read_rmi_buttons(session, probe, sources).await;
+    let read = read_rmi_buttons(session, probe, sources).await;
+    let buttons = read.map(|(buttons, _)| buttons);
+    if let Some((_, extra)) = read {
+        state.set_extra_buttons(extra);
+    }
     // Rel-only F$11 pump takes the left button alone (issue
     // #2788) — same projection as the SMBus pump.
     let btn_left = buttons.map(|(left, _, _)| left);
@@ -2733,6 +2737,17 @@ pub(crate) async fn pump_rmi_attn(
                 state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
             }
         }
+        return;
+    }
+    // Buttons-only ATTN: no 2D source fired, but the F$30
+    // state changed — pump it with no contacts rather than
+    // dropping the button edges (SMBus pump parity).
+    if buttons.is_some() {
+        if probe.f11_report_rel() {
+            state.pump_rel(node, &[], btn_left);
+        } else {
+            state.pump_contacts(node, &[], buttons, probe.sensor_bounds());
+        }
     }
 }
 
@@ -2750,7 +2765,7 @@ async fn read_rmi_buttons(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
     sources: u32,
-) -> Option<(bool, bool, bool)> {
+) -> Option<((bool, bool, bool), [bool; 3])> {
     use crate::rmi4_core::{decode_f30_buttons, F30_GPIO_LED};
     // A disabled F$30 (`HAS_PHYS_BUTTONS`, issue #2781) is never
     // read: the buttons come from the HID layer, and a read here
@@ -2771,7 +2786,10 @@ async fn read_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
+        Ok(bitmap) => Some((
+            probe.f30_buttons.buttons(bitmap),
+            probe.f30_buttons.extra_buttons(bitmap),
+        )),
         Err(_) => None,
     }
 }

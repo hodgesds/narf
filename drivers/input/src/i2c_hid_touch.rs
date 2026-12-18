@@ -397,6 +397,11 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
         caps.add_rel(evrel::REL_Y);
         if !probe.f30_gpio_disabled {
             caps.add_key(evkey::BTN_LEFT);
+            for code in [evkey::BTN_SIDE, evkey::BTN_EXTRA, evkey::BTN_FORWARD] {
+                if probe.f30_buttons.has_key(code) {
+                    caps.add_key(code);
+                }
+            }
         }
         caps.add_prop(prop::POINTER);
         if !probe.f30_gpio_disabled {
@@ -435,6 +440,13 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
     }
     if n_buttons >= 3 {
         caps.add_key(evkey::BTN_MIDDLE);
+    }
+    // 4th-6th mapped lines: advertised exactly when the key
+    // map carries them; the pump emits their edges in-frame.
+    for code in [evkey::BTN_SIDE, evkey::BTN_EXTRA, evkey::BTN_FORWARD] {
+        if probe.f30_buttons.has_key(code) {
+            caps.add_key(code);
+        }
     }
     caps.add_prop(prop::POINTER);
     if n_buttons == 1 {

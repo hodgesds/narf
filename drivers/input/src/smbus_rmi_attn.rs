@@ -290,7 +290,7 @@ fn read_smbus_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
     sources: u32,
-) -> Option<(bool, bool, bool)> {
+) -> Option<((bool, bool, bool), [bool; 3])> {
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
         return None;
@@ -304,7 +304,10 @@ fn read_smbus_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
+        Ok(bitmap) => Some((
+            probe.f30_buttons.buttons(bitmap),
+            probe.f30_buttons.extra_buttons(bitmap),
+        )),
         Err(_) => None,
     }
 }
@@ -401,7 +404,11 @@ pub fn service_attn(
             }
         }
     }
-    let buttons = read_smbus_rmi_buttons(transport, probe, sources);
+    let read = read_smbus_rmi_buttons(transport, probe, sources);
+    let buttons = read.map(|(buttons, _)| buttons);
+    if let Some((_, extra)) = read {
+        state.set_extra_buttons(extra);
+    }
     // `pump_rel` takes the left button only (issue #2788); the
     // absolute pump takes the whole triple.
     let btn_left = buttons.map(|(left, _, _)| left);

@@ -1003,7 +1003,7 @@ fn read_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &RmiProbe,
     sources: u8,
-) -> Option<(bool, bool, bool)> {
+) -> Option<((bool, bool, bool), [bool; 3])> {
     if probe.f30_gpio_disabled {
         return None;
     }
@@ -1017,7 +1017,10 @@ fn read_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
+        Ok(bitmap) => Some((
+            probe.f30_buttons.buttons(bitmap),
+            probe.f30_buttons.extra_buttons(bitmap),
+        )),
         Err(_) => None,
     }
 }
@@ -1075,6 +1078,9 @@ pub struct PumpState {
     evdev: MtEvdevState,
     /// (left, right, middle) button state of the last frame.
     last_buttons: (bool, bool, bool),
+    /// F$30 extra buttons staged for the next frame.
+    pending_extra: Option<[bool; 3]>,
+    last_extra: [bool; 3],
     /// Stashed Elan 0x82 first-finger half, completed by each
     /// 0x83 second-finger half until the next 0x82 overwrites it
     /// (Linux `prev_report`, never cleared — issue #2797).
@@ -1100,6 +1106,8 @@ impl PumpState {
             next_trkid: 0,
             evdev: MtEvdevState::new(slots),
             last_buttons: (false, false, false),
+            pending_extra: None,
+            last_extra: [false; 3],
             elan_prev_first: None,
         }
     }
@@ -1117,6 +1125,11 @@ impl PumpState {
     #[doc(hidden)]
     pub fn __set_next_trkid_for_test(&mut self, id: i32) {
         self.next_trkid = id & TRKID_MAX;
+    }
+
+    /// Stage F$30 extra buttons for the next emitted frame.
+    pub fn set_extra_buttons(&mut self, extra: [bool; 3]) {
+        self.pending_extra = Some(extra);
     }
 
     /// Number of slots this pump tracks.
@@ -1181,6 +1194,7 @@ impl PumpState {
         node: &DeviceNode,
     ) -> usize {
         let absent: Vec<PumpContact> = alloc::vec![PumpContact::absent(); self.slots.len()];
+        self.set_extra_buttons([false; 3]);
         self.emit_frame(&absent, Some((false, false, false)), x_range, y_range, node)
     }
 
@@ -1277,8 +1291,21 @@ impl PumpState {
         // node carry no relative-pointer feed for these absolute
         // sensors (Linux parity, issue #2771).
         let btn = buttons.unwrap_or(self.last_buttons);
-        self.evdev
-            .dispatch_frame(node, &updates, btn.0, btn.1, btn.2);
+        let extra = self.pending_extra.take();
+        self.evdev.dispatch_frame_with_tail(
+            node,
+            &updates,
+            btn.0,
+            btn.1,
+            btn.2,
+            extra.map(|extra_buttons| narf_input::evdev::MtFrameTail {
+                extra_buttons: Some(extra_buttons),
+                ..Default::default()
+            }),
+        );
+        if let Some(extra) = extra {
+            self.last_extra = extra;
+        }
         self.last_buttons = btn;
         pushed
     }
@@ -1402,10 +1429,17 @@ fn pump_rmi_report(
     } else {
         (0, 0x0FFF)
     };
-    binding
-        .pump
-        .lock()
-        .emit_contacts_buttons(&contacts, btn, ranges, ranges, &binding.evdev_node)
+    let mut pump = binding.pump.lock();
+    if let Some((_, extra)) = btn {
+        pump.set_extra_buttons(extra);
+    }
+    pump.emit_contacts_buttons(
+        &contacts,
+        btn.map(|(buttons, _)| buttons),
+        ranges,
+        ranges,
+        &binding.evdev_node,
+    )
 }
 
 // ── Elan USB pump ────────────────────────────────────────────────────
@@ -1794,6 +1828,11 @@ fn rmi_caps_with(
             }
             if n_buttons >= 3 {
                 caps.add_key(evkey::BTN_MIDDLE);
+            }
+            for code in [evkey::BTN_SIDE, evkey::BTN_EXTRA, evkey::BTN_FORWARD] {
+                if f30_buttons.has_key(code) {
+                    caps.add_key(code);
+                }
             }
             if n_buttons == 1 {
                 caps.add_prop(prop::BUTTONPAD);
