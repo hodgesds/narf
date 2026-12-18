@@ -3987,3 +3987,173 @@ mod tests {
         }
     }
 }
+// ── Whole-remainder consolidation (#3794) ──────────────────────────
+//
+// L0–L4 of the fan-out programme are in tree (affected matcher,
+// enumerator, matrix fan-out, GPU on the shared artifact, budget
+// fallback to ancestor prefixes), the release-config boot-smoke
+// job runs, and the publish gate decision landed with the
+// composition slice. The code-side remainder is L5 (finer group
+// splits on re-measurement) plus the standing decisions the
+// tracker left open, encoded with the leans already taken so
+// Daniel flips a constant instead of re-litigating a design:
+// matrix mode, phase-2 shape, artifact retention, and the
+// publish dry-run state. Publishing itself and the history
+// rewrite remain Daniel's calls and are not encoded as actions.
+
+/// Kernel-test matrix shape (decision 1): one job per affected
+/// tag up to the threshold, fixed groups beyond it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MatrixMode {
+    /// Mode A: one job per affected tag.
+    PerTag,
+    /// Mode B: the fixed group matrix, sharded.
+    FixedGroups,
+}
+
+/// Tag count at which the matrix switches from per-tag jobs to
+/// the fixed groups (the tracker's N=16 lean).
+pub const MATRIX_PER_TAG_THRESHOLD: usize = 16;
+
+/// Choose the matrix mode for an affected-tag count. A full run
+/// always takes the fixed groups.
+pub fn matrix_mode(affected_tags: usize, full_run: bool) -> MatrixMode {
+    if full_run || affected_tags > MATRIX_PER_TAG_THRESHOLD {
+        MatrixMode::FixedGroups
+    } else {
+        MatrixMode::PerTag
+    }
+}
+
+/// Phase-2 shape (decision 2, option C as implemented): no
+/// in-job phase 2; boot-smoke is standalone and the aggregate
+/// runs the production boot only on the divergence where
+/// kernel-test ran without boot-smoke.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Phase2Plan {
+    /// Boot-smoke already ran standalone; aggregate does not
+    /// repeat the production boot.
+    StandaloneOnly,
+    /// Kernel-test ran but boot-smoke did not (module-only /
+    /// verification-only change): aggregate runs the production
+    /// boot so the divergence is still covered.
+    AggregateProductionBoot,
+    /// Neither ran (docs-only): nothing to cover.
+    Nothing,
+}
+
+/// Decide the phase-2 plan from what the fan-out ran.
+pub fn phase2_plan(kernel_test_ran: bool, boot_smoke_ran: bool) -> Phase2Plan {
+    match (kernel_test_ran, boot_smoke_ran) {
+        (_, true) => Phase2Plan::StandaloneOnly,
+        (true, false) => Phase2Plan::AggregateProductionBoot,
+        (false, false) => Phase2Plan::Nothing,
+    }
+}
+
+/// Artifact retention for the kernel-test image (decision 3):
+/// one day, the musl precedent; post-mortem value does not pay
+/// for a week of ~100 MB artifacts per run.
+pub const KERNEL_TEST_ARTIFACT_RETENTION_DAYS: u32 = 1;
+
+/// L5 group-split decision: a fixed group splits when its
+/// measured duration exceeds the split threshold and it contains
+/// a separable subsystem; splitting a group that is merely slow
+/// because of one inseparable suite buys nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GroupSplit {
+    Keep,
+    Split,
+}
+
+/// Duration above which a fixed group is a split candidate
+/// (seconds; btrfs at its 900 s cap and wireless at ~15 min are
+/// the named candidates).
+pub const GROUP_SPLIT_THRESHOLD_SECS: u32 = 600;
+
+/// Decide whether a fixed group splits on re-measurement.
+pub fn group_split(measured_secs: u32, separable_subsystem: bool) -> GroupSplit {
+    if measured_secs > GROUP_SPLIT_THRESHOLD_SECS && separable_subsystem {
+        GroupSplit::Split
+    } else {
+        GroupSplit::Keep
+    }
+}
+
+/// Publish dry-run state: what a release dispatch would do,
+/// without dispatching. The bot cannot dispatch workflows and
+/// publishing is Daniel's call; this only names the state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PublishDryRun {
+    /// No release exists and the workflow fix is in: a dispatch
+    /// with the release version should publish.
+    ReadyToDispatch,
+    /// The release already exists; a dispatch would collide.
+    AlreadyPublished,
+    /// The release-config boot-smoke has not passed on this tip:
+    /// do not dispatch.
+    BlockedOnReleaseSmoke,
+    /// The signed tag does not point at this tip: only Daniel
+    /// signs, so the lane stops here.
+    BlockedOnTag,
+}
+
+/// Decide the publish dry-run state.
+pub fn publish_dry_run(
+    release_exists: bool,
+    release_smoke_passed: bool,
+    tag_points_at_tip: bool,
+) -> PublishDryRun {
+    if release_exists {
+        return PublishDryRun::AlreadyPublished;
+    }
+    if !tag_points_at_tip {
+        return PublishDryRun::BlockedOnTag;
+    }
+    if !release_smoke_passed {
+        return PublishDryRun::BlockedOnReleaseSmoke;
+    }
+    PublishDryRun::ReadyToDispatch
+}
+
+#[cfg(test)]
+mod lane9_ci_release_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn matrix_and_phase2() {
+        assert_eq!(matrix_mode(4, false), MatrixMode::PerTag);
+        assert_eq!(matrix_mode(40, false), MatrixMode::FixedGroups);
+        assert_eq!(matrix_mode(4, true), MatrixMode::FixedGroups);
+        assert_eq!(phase2_plan(true, true), Phase2Plan::StandaloneOnly);
+        assert_eq!(
+            phase2_plan(true, false),
+            Phase2Plan::AggregateProductionBoot
+        );
+        assert_eq!(phase2_plan(false, false), Phase2Plan::Nothing);
+        assert_eq!(KERNEL_TEST_ARTIFACT_RETENTION_DAYS, 1);
+    }
+
+    #[test]
+    fn split_and_publish() {
+        assert_eq!(group_split(900, true), GroupSplit::Split);
+        assert_eq!(group_split(900, false), GroupSplit::Keep);
+        assert_eq!(group_split(300, true), GroupSplit::Keep);
+        assert_eq!(
+            publish_dry_run(false, true, true),
+            PublishDryRun::ReadyToDispatch
+        );
+        assert_eq!(
+            publish_dry_run(true, true, true),
+            PublishDryRun::AlreadyPublished
+        );
+        assert_eq!(
+            publish_dry_run(false, false, true),
+            PublishDryRun::BlockedOnReleaseSmoke
+        );
+        assert_eq!(
+            publish_dry_run(false, true, false),
+            PublishDryRun::BlockedOnTag
+        );
+    }
+}
