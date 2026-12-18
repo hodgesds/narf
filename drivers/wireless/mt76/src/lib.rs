@@ -52,6 +52,7 @@ mod tests;
 
 /// Kernel services under one name in both builds.
 pub mod mt76_gro_eligibility;
+pub mod mt76_rx_reassembly;
 pub mod mt76_wtbl_translation;
 pub mod platform;
 
