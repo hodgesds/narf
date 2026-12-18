@@ -552,6 +552,24 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
             mark_port_activity(xhci_dev.id(), *slot, *p);
         }
     }
+    // Root-port devices with explicit power/control=auto
+    // (#3747): arm device remote wakeup where supported, then
+    // suspend the root port itself (PLS=U3 + wake enables).
+    // The root-port default stays "on" (Daniel call owed), so
+    // this only fires on an explicit opt-in.
+    for (root_port, slot, remote_wakeup) in crate::usb_power::root_suspend_candidates(xhci_dev.id())
+    {
+        if remote_wakeup {
+            // SET_FEATURE(DEVICE_REMOTE_WAKEUP=1), recipient
+            // device (USB 2.0 §9.4.9); failure does not block
+            // suspend — wake-on-connect/disconnect still arms.
+            let _ = xhci_dev.control_out(slot, 0x00, 3, 1, 0, &[]).await;
+        }
+        if xhci_dev.root_port_suspend(root_port) {
+            crate::usb_power::note_root_port_suspend(xhci_dev.id(), root_port, true);
+            suspended += 1;
+        }
+    }
     suspended
 }
 
