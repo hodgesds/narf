@@ -322,6 +322,100 @@ pub fn link_downgrade(device: &BusDevice) -> Option<LinkDowngrade> {
 pub static LINK_DOWNGRADE_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+// ── LTR latency values + CLKREQ# (#1848) ────────────────────────────
+//
+// LTR discovery exists in pieces: `ltr_path` above reads the
+// DEVCAP2/DEVCTL2 enable chain, and the VMD quirk in
+// `device_link.rs` programs one endpoint's latency words. What was
+// missing is the value codec itself and the CLKREQ# decision, so no
+// platform code could program a latency or enable clock power
+// management. Linux refs: `pci_configure_ltr` /
+// `pci_ltr_set_max_latency` (drivers/pci/probe.c, pci.c) and
+// `pcie_clkpm_enable` (drivers/pci/pcie/aspm.c).
+
+/// One LTR max-latency word (PCIe Base §7.9.3, LTR capability
+/// +0x04/+0x06): value bits[9:0], scale bits[12:10], requirement
+/// bit 15. The latency is `value * 2^(5*scale)` nanoseconds
+/// (scale 0 = 1 ns units, 1 = 32 ns, 2 = 1024 ns, ...).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LtrLatency {
+    pub value: u16,
+    pub scale: u8,
+    pub requirement: bool,
+}
+
+impl LtrLatency {
+    pub const fn decode(word: u16) -> Self {
+        Self {
+            value: word & 0x03ff,
+            scale: ((word >> 10) & 0x7) as u8,
+            requirement: word & 0x8000 != 0,
+        }
+    }
+
+    pub const fn encode(self) -> u16 {
+        (self.value & 0x03ff)
+            | (((self.scale & 0x7) as u16) << 10)
+            | if self.requirement { 0x8000 } else { 0 }
+    }
+
+    /// The latency in nanoseconds, saturating: the largest word
+    /// (value 1023, scale 7) is ~3.5e13 ns, past u32.
+    pub const fn nanos(self) -> u64 {
+        (self.value as u64) << (5 * self.scale as u32)
+    }
+
+    /// Encode `ns` as the smallest scale whose value fits the
+    /// 10-bit field, rounding up so the programmed tolerance is
+    /// never tighter than requested. `None` past the largest
+    /// representable latency.
+    pub const fn from_nanos(ns: u64, requirement: bool) -> Option<Self> {
+        let mut scale = 0u8;
+        while scale <= 7 {
+            let unit = 1u64 << (5 * scale as u32);
+            let value = ns.div_ceil(unit);
+            if value <= 0x03ff {
+                return Some(Self {
+                    value: value as u16,
+                    scale,
+                    requirement,
+                });
+            }
+            scale += 1;
+        }
+        None
+    }
+}
+
+/// `PCI_EXP_LNKCAP_CLKPM` (Link Capabilities bit 18): the link
+/// supports clock power management (CLKREQ#).
+pub const LNKCAP_CLKPM: u32 = 1 << 18;
+/// `PCI_EXP_LNKCTL_CLKREQ_EN` (Link Control bit 8): enable
+/// CLKREQ# so the reference clock can stop in L1.
+pub const LNKCTL_CLKREQ_EN: u16 = 1 << 8;
+
+/// The CLKREQ# enable decision (Linux `pcie_clkpm_enable`): enable
+/// clock power management only when both link ends advertise
+/// CLKPM and ASPM L1 is in the programmed ASPM control field —
+/// CLKREQ# without L1 buys nothing and some endpoints misbehave
+/// with the clock stopped outside L1. Returns the Link Control
+/// value to write on the downstream-facing port, or `None` to
+/// leave the link untouched.
+pub const fn clkreq_enable(
+    endpoint_lnkcap: u32,
+    bridge_lnkcap: u32,
+    bridge_lnkctl: u16,
+) -> Option<u16> {
+    // ASPM Control bits[1:0]; bit 1 is L1.
+    if bridge_lnkctl & 0x2 == 0 {
+        return None;
+    }
+    if endpoint_lnkcap & LNKCAP_CLKPM == 0 || bridge_lnkcap & LNKCAP_CLKPM == 0 {
+        return None;
+    }
+    Some(bridge_lnkctl | LNKCTL_CLKREQ_EN)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -351,4 +445,37 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_link", smoke_link_downgrade_classifier);
+
+    fn smoke_ltr_latency_and_clkreq() -> TestResult {
+        // VMD quirk word 0x1003: value 3, scale 4, requirement clear.
+        let vmd = LtrLatency::decode(0x1003);
+        if vmd.value != 3 || vmd.scale != 4 || vmd.requirement || vmd.encode() != 0x1003 {
+            return TestResult::Fail("LTR word decode/encode drift");
+        }
+        if vmd.nanos() != 3 << 20 {
+            return TestResult::Fail("LTR nanos must be value << 5*scale");
+        }
+        // Round-up encoding: 1000 ns needs scale 1 (32 ns units),
+        // value ceil(1000/32) = 32, never tighter than requested.
+        let enc = LtrLatency::from_nanos(1000, false);
+        if enc.map(|l| (l.value, l.scale)) != Some((32, 1))
+            || enc.map(|l| l.nanos()).unwrap_or(0) < 1000
+        {
+            return TestResult::Fail("LTR from_nanos must round up at the smallest scale");
+        }
+        if LtrLatency::from_nanos(u64::MAX, false).is_some() {
+            return TestResult::Fail("unrepresentable LTR latency must refuse");
+        }
+        // CLKREQ#: both ends CLKPM + L1 programmed, else untouched.
+        let cap = LNKCAP_CLKPM;
+        if clkreq_enable(cap, cap, 0x2) != Some(0x2 | LNKCTL_CLKREQ_EN)
+            || clkreq_enable(cap, cap, 0x1).is_some()
+            || clkreq_enable(0, cap, 0x2).is_some()
+            || clkreq_enable(cap, 0, 0x2).is_some()
+        {
+            return TestResult::Fail("CLKREQ enable decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_link", smoke_ltr_latency_and_clkreq);
 }
