@@ -64,8 +64,12 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     const MADV_UNMERGEABLE: i32 = 13;
     const MADV_HUGEPAGE: i32 = 14;
     const MADV_NOHUGEPAGE: i32 = 15;
+    const MADV_DONTFORK: i32 = 10;
+    const MADV_DOFORK: i32 = 11;
     const MADV_DONTDUMP: i32 = 16;
     const MADV_DODUMP: i32 = 17;
+    const MADV_WIPEONFORK: i32 = 18;
+    const MADV_KEEPONFORK: i32 = 19;
     const MADV_COLD: i32 = 20;
     const MADV_PAGEOUT: i32 = 21;
     const MADV_POPULATE_READ: i32 = 22;
@@ -87,6 +91,10 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             | MADV_NOHUGEPAGE
             | MADV_DONTDUMP
             | MADV_DODUMP
+            | MADV_WIPEONFORK
+            | MADV_KEEPONFORK
+            | MADV_DONTFORK
+            | MADV_DOFORK
             | MADV_COLD
             | MADV_PAGEOUT
             | MADV_POPULATE_READ
@@ -94,11 +102,12 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             | MADV_GUARD_INSTALL
             | MADV_GUARD_REMOVE
     );
-    // DONTFORK/DOFORK, WIPEONFORK/KEEPONFORK, REMOVE, COLLAPSE,
-    // and unknown values have observable
-    // semantics beyond a hint. Fail explicitly until those state machines
-    // exist. LINUX-GAP: Linux accepts the named ones; only a genuinely
-    // unknown `advice` is EINVAL there.
+    // REMOVE and COLLAPSE, and unknown values, have observable
+    // semantics beyond a hint. Fail explicitly until those state
+    // machines exist. LINUX-GAP: Linux accepts the named ones; only
+    // a genuinely unknown `advice` is EINVAL there. The fork-flag
+    // family (DONTFORK/DOFORK, WIPEONFORK/KEEPONFORK) is wired to
+    // the fork range sets in `mapped_file` (#3812).
     if !accepted {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -333,6 +342,32 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 base.as_u64(),
                 base.as_u64() + len,
                 advice == MADV_DONTDUMP,
+            );
+            if as_ref.range_fully_mapped(base, len) {
+                ctx.set_return(SyscallReturn::ok(0));
+            } else {
+                ctx.set_return(errno_ret(ENOMEM));
+            }
+        }
+        // MADV_DONTFORK/DOFORK and MADV_WIPEONFORK/KEEPONFORK
+        // (`madvise_vma_behavior`): set/clear VM_DONTFORK /
+        // VM_WIPEONFORK over the range. Linux refuses WIPEONFORK on
+        // a shared VMA with EINVAL; NARF's range sets do not track
+        // sharing per range, so that refusal is the disclosed
+        // remainder. A hole is ENOMEM after the mapped parts, as
+        // for DONTDUMP.
+        MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK => {
+            let flag = if matches!(advice, MADV_DONTFORK | MADV_DOFORK) {
+                crate::mapped_file::MadviseFlag::DontFork
+            } else {
+                crate::mapped_file::MadviseFlag::WipeOnFork
+            };
+            crate::mapped_file::madvise_fork_flag(
+                flag,
+                as_ref.identity(),
+                base.as_u64(),
+                base.as_u64() + len,
+                matches!(advice, MADV_DONTFORK | MADV_WIPEONFORK),
             );
             if as_ref.range_fully_mapped(base, len) {
                 ctx.set_return(SyscallReturn::ok(0));
