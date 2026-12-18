@@ -217,6 +217,24 @@ pub enum MtClass {
     Apple = 0x0114,
 }
 
+impl MtClass {
+    /// Win8 PTP classes that dynamically gain
+    /// `MT_QUIRK_CONFIDENCE` when the descriptor carries a
+    /// Confidence usage (Linux `mt_touch_input_mapping`).
+    /// The Goodix NSMU class is excluded: its palm path is
+    /// inactive in Linux (issue #2807).
+    pub fn is_win8_ptp(self) -> bool {
+        matches!(
+            self,
+            MtClass::Win8
+                | MtClass::Win8ForceMultiInput
+                | MtClass::Win8DisableWakeup
+                | MtClass::Win8NoStickyFingers
+                | MtClass::Win8KeepLatencyOnClose
+        )
+    }
+}
+
 /// Per-class quirk bundle. Subset of `mt_classes[]` entries from
 /// `linux/drivers/hid/hid-multitouch.c:267-458`, covering the four
 /// classes the task spec calls out: Elan (Default), Synaptics
@@ -1312,10 +1330,15 @@ impl MtDevice {
                     class_max,
                     features.wire_max_contacts,
                 );
+                let quirks = quirks_with_confidence(
+                    entry.quirks,
+                    class.is_win8_ptp(),
+                    p.contacts.iter().any(|c| c.confidence.is_some()),
+                );
                 Some(Self::new_bound(
                     shape,
                     class,
-                    entry.quirks,
+                    quirks,
                     max_contacts,
                     features.button_type,
                     MtProfile::Pad(p),

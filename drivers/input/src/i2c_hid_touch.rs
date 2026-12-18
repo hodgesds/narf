@@ -55,8 +55,8 @@ use narf_input::{
 
 use crate::hid_elan::{ElanDeviceParams, ELAN_MAX_FINGERS, ELAN_MAX_PRESSURE};
 use crate::hid_multitouch::{
-    compute_slot, has_direct_slot_quirk, is_contact_valid, CompletedFrame, FrameAccumulator,
-    MtQuirks, STICKY_FINGERS_TIMEOUT_MS,
+    compute_slot, contact_tool_type, has_direct_slot_quirk, is_contact_valid, CompletedFrame,
+    FrameAccumulator, MtQuirks, STICKY_FINGERS_TIMEOUT_MS,
 };
 use crate::rmi4_core::Rmi4DeviceProbe;
 
@@ -198,6 +198,9 @@ pub fn build_ptp_caps(
         .unwrap_or_else(|| axis(0, 0x7FFF));
     add_mt_axes(&mut caps, profile.contacts_max.max(1), x, y);
     add_touchpad_tools(&mut caps, profile.contacts_max);
+    // Palm/finger tool type per slot (Linux
+    // `input_mt_report_slot_state` under MT_QUIRK_CONFIDENCE).
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     if let Some(f) = profile.contacts.iter().find_map(|c| c.pressure.as_ref()) {
         let p = axis(f.logical_min, f.logical_max);
         caps.add_abs_info(abs::ABS_PRESSURE, p);
@@ -264,6 +267,7 @@ pub fn build_touchscreen_caps(profile: &TouchscreenProfile, identity: &DeviceCap
     if let Some(f) = profile.contacts.iter().find_map(|c| c.height.as_ref()) {
         caps.add_abs_info(abs::ABS_MT_TOUCH_MINOR, axis(f.logical_min, f.logical_max));
     }
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     caps.add_key(evkey::BTN_TOUCH);
     caps.add_prop(prop::DIRECT);
     caps
@@ -828,7 +832,7 @@ fn pump_touchscreen_core(
                 touch_major: touch_major_minor(c.width, c.height).0,
                 touch_minor: touch_major_minor(c.width, c.height).1,
                 distance,
-                tool_type: None,
+                tool_type: Some(contact_tool_type(state.quirks, c.confidence)),
             });
         } else if let Some(slot) = state.slot_of(cid) {
             // Valid but inactive: tip dropped and not hovering →
@@ -1250,7 +1254,7 @@ fn dispatch_ptp_frame(
                         touch_major: touch_major_minor(c.width, c.height).0,
                         touch_minor: touch_major_minor(c.width, c.height).1,
                         distance,
-                        tool_type: None,
+                        tool_type: Some(contact_tool_type(state.quirks, c.confidence)),
                     }),
                     None => {
                         num_received += 1;
@@ -1655,7 +1659,16 @@ pub fn __new_ptp_state_for_class_for_test(
     max_slots: usize,
     class: crate::hid_multitouch::MtClass,
 ) -> PtpPumpState {
-    PtpPumpState::new(max_slots, crate::hid_multitouch::lookup_class(class).quirks)
+    // Test devices carry a Confidence usage, so Win8 classes
+    // gain MT_QUIRK_CONFIDENCE exactly as at bind.
+    PtpPumpState::new(
+        max_slots,
+        crate::hid_multitouch::quirks_with_confidence(
+            crate::hid_multitouch::lookup_class(class).quirks,
+            class.is_win8_ptp(),
+            true,
+        ),
+    )
 }
 
 #[doc(hidden)]
