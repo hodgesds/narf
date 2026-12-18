@@ -181,6 +181,9 @@ pub mod tls_x509;
 pub mod txq;
 pub mod udp_gso;
 pub mod udp_sock;
+pub mod veth;
+#[cfg(any(test, feature = "kernel-test"))]
+mod veth_tests;
 pub mod vlan;
 pub mod watchdog;
 pub mod wireguard;
