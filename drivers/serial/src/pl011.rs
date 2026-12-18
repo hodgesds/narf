@@ -552,7 +552,7 @@ fn uartclk_hz(node: &narf_firmware_fdt::console::Pl011Node) -> u32 {
 /// Map and register one PL011. `false` when its base is already
 /// registered or the window cannot be mapped.
 #[cfg(target_arch = "aarch64")]
-fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -> bool {
+pub(crate) fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -> bool {
     use crate::registry::UartFamily;
     let base = PhysAddr::new(base_raw);
     if crate::registry::uarts()
