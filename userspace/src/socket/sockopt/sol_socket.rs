@@ -120,9 +120,10 @@ impl SocketFile {
                 OK
             }
             SO_DONTROUTE => {
-                // LINUX-GAP: sk_setsockopt SO_DONTROUTE (SOCK_LOCALROUTE) —
-                // stored and reported; NARF's route lookup does not restrict
-                // the socket to directly connected destinations.
+                // SO_DONTROUTE (SOCK_LOCALROUTE): enforced on the
+                // IPv4 UDP send path (gateway routes refused
+                // ENETUNREACH, #4093); TCP connect / IPv6 remain
+                // remainder.
                 self.options.lock().ext.dontroute = on;
                 OK
             }
