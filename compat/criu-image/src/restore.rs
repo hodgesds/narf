@@ -376,6 +376,9 @@ pub(crate) fn check_mapped_plan(plan: &MappedFilePlan) -> Result<(), &'static st
             return Err("VMAs are not sorted and non-overlapping");
         }
         prev_end = vma.end;
+        if vma.file_offset % 4096 != 0 {
+            return Err("file VMA offset is not page-aligned");
+        }
         match vma.backing {
             VmaBacking::FilePrivate { .. } | VmaBacking::FileShared { .. } => match &vma.path {
                 Some(path) if path.starts_with('/') => {}
@@ -410,6 +413,23 @@ pub(crate) fn check_mapped_plan(plan: &MappedFilePlan) -> Result<(), &'static st
     // backing identity: a shared VMA missing from its group (or
     // in two groups) would be mapped from a second object and
     // silently stop sharing.
+    // Two groups with the same backing identity would open
+    // the shared object twice and silently stop sharing; a
+    // start listed twice in one group is the same corruption
+    // in miniature (membership counting alone misses both).
+    for (i, group) in plan.shared_groups.iter().enumerate() {
+        if plan.shared_groups[..i]
+            .iter()
+            .any(|g| g.backing == group.backing)
+        {
+            return Err("two shared groups carry the same backing identity");
+        }
+        for (j, start) in group.vma_starts.iter().enumerate() {
+            if group.vma_starts[..j].contains(start) {
+                return Err("shared group lists one VMA start twice");
+            }
+        }
+    }
     for group in &plan.shared_groups {
         if !matches!(
             group.backing,
