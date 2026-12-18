@@ -2098,9 +2098,8 @@ pub fn ioapic_eoi_verdict(entries: &[IoapicRte], vector: u8) -> IoapicEoiVerdict
     }
 }
 
-/// IOAPIC register window: IOREGSEL/IOWIN at 0xFEC00000, RTEs start
-/// at register 0x10, two registers per pin.
-pub const IOAPIC_MMIO_BASE: u64 = 0xFEC0_0000;
+/// IOAPIC register window: IOREGSEL/IOWIN at IOAPIC_MMIO_BASE, RTEs
+/// start at register 0x10, two registers per pin.
 pub const IOAPIC_REG_RTE_BASE: u32 = 0x10;
 
 pub const fn ioapic_rte_register(pin: u32, high: bool) -> u32 {

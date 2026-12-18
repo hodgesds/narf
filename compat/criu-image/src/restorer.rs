@@ -96,6 +96,7 @@ const USER_ADDR_MAX: u64 = 1 << 47;
 
 /// Inputs to the frame builder, all already decoded and
 /// cross-validated upstream (mm/core, pagemap, creds).
+#[derive(Debug)]
 pub struct RestorerInput<'a> {
     pub regs: &'a GpRegs,
     /// Blocked-signal mask from core (`blk_sigset`).

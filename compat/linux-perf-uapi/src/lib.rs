@@ -338,32 +338,6 @@ mod tests {
 /// cover them exactly or `perf report` desynchronises. This planner
 /// computes the record size and field offsets from sample_type so
 /// capture and rendering agree.
-pub const PERF_SAMPLE_IP: u64 = 1 << 0;
-pub const PERF_SAMPLE_TID: u64 = 1 << 1;
-pub const PERF_SAMPLE_TIME: u64 = 1 << 2;
-pub const PERF_SAMPLE_ADDR: u64 = 1 << 3;
-pub const PERF_SAMPLE_READ: u64 = 1 << 4;
-pub const PERF_SAMPLE_CALLCHAIN: u64 = 1 << 5;
-pub const PERF_SAMPLE_ID: u64 = 1 << 6;
-pub const PERF_SAMPLE_CPU: u64 = 1 << 7;
-pub const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
-pub const PERF_SAMPLE_STREAM_ID: u64 = 1 << 9;
-pub const PERF_SAMPLE_RAW: u64 = 1 << 10;
-pub const PERF_SAMPLE_BRANCH_STACK: u64 = 1 << 11;
-pub const PERF_SAMPLE_REGS_USER: u64 = 1 << 12;
-pub const PERF_SAMPLE_STACK_USER: u64 = 1 << 13;
-pub const PERF_SAMPLE_WEIGHT: u64 = 1 << 14;
-pub const PERF_SAMPLE_DATA_SRC: u64 = 1 << 15;
-pub const PERF_SAMPLE_IDENTIFIER: u64 = 1 << 16;
-pub const PERF_SAMPLE_TRANSACTION: u64 = 1 << 17;
-pub const PERF_SAMPLE_REGS_INTR: u64 = 1 << 18;
-pub const PERF_SAMPLE_PHYS_ADDR: u64 = 1 << 19;
-pub const PERF_SAMPLE_AUX: u64 = 1 << 20;
-pub const PERF_SAMPLE_CGROUP: u64 = 1 << 21;
-pub const PERF_SAMPLE_DATA_PAGE_SIZE: u64 = 1 << 22;
-pub const PERF_SAMPLE_CODE_PAGE_SIZE: u64 = 1 << 23;
-pub const PERF_SAMPLE_WEIGHT_STRUCT: u64 = 1 << 24;
-
 pub const PERF_SAMPLE_KNOWN_MASK: u64 = (1 << 25) - 1;
 pub const PERF_RECORD_HEADER_BYTES: usize = 8;
 

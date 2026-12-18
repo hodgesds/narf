@@ -139,34 +139,14 @@ pub const KVM_SET_XCRS: u32 = iow(0xa7, KVM_XCRS_SIZE as u32);
 
 // Capability ids for KVM_CHECK_EXTENSION (api.rst §4.4). Only the
 // ids this lane reasons about are named; anything else answers 0.
-pub const KVM_CAP_IRQCHIP: u32 = 0;
-pub const KVM_CAP_HLT: u32 = 1;
-pub const KVM_CAP_USER_MEMORY: u32 = 3;
-pub const KVM_CAP_EXT_CPUID: u32 = 7;
-pub const KVM_CAP_CLOCKSOURCE: u32 = 8;
-pub const KVM_CAP_NR_VCPUS: u32 = 9;
-pub const KVM_CAP_NR_MEMSLOTS: u32 = 10;
-pub const KVM_CAP_PIT: u32 = 11;
-pub const KVM_CAP_MP_STATE: u32 = 14;
 pub const KVM_CAP_COALESCED_MMIO: u32 = 15;
 pub const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: u32 = 21;
 pub const KVM_CAP_USER_NMI: u32 = 22;
-pub const KVM_CAP_IRQ_ROUTING: u32 = 25;
-pub const KVM_CAP_IRQFD: u32 = 32;
-pub const KVM_CAP_IOEVENTFD: u32 = 36;
-pub const KVM_CAP_ADJUST_CLOCK: u32 = 39;
 pub const KVM_CAP_DEBUGREGS: u32 = 50;
-pub const KVM_CAP_XSAVE: u32 = 55;
-pub const KVM_CAP_XCRS: u32 = 56;
-pub const KVM_CAP_TSC_CONTROL: u32 = 60;
-pub const KVM_CAP_GET_TSC_KHZ: u32 = 61;
 pub const KVM_CAP_MAX_VCPUS: u32 = 66;
-pub const KVM_CAP_SIGNAL_MSI: u32 = 77;
 pub const KVM_CAP_READONLY_MEM: u32 = 81;
 pub const KVM_CAP_IRQFD_RESAMPLE: u32 = 82;
 pub const KVM_CAP_IOEVENTFD_NO_LENGTH: u32 = 100;
-pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
-pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
 pub const KVM_CAP_XSAVE2: u32 = 208;
 
 // `kvm_userspace_memory_region.flags` bits.

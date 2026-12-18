@@ -24,7 +24,9 @@ pub mod atomic_pool;
 // BPF memory: the executable-text allocator, the program heap, the recoverable
 // -fault table, and the per-CPU BPF stack. `bpf_text::reserve_kernel_slots` is
 // boot-order critical — see `bpf/specification/spec.md` §4.1.
+pub mod allowlist_ratchet;
 pub mod as_origin;
+pub mod boot_stack_inventory;
 pub mod bpf_arena;
 pub mod bpf_extable;
 pub mod bpf_stack;
@@ -40,7 +42,6 @@ pub mod domain_heap;
 pub mod domain_state;
 pub mod edac;
 pub mod frame;
-pub mod allowlist_ratchet;
 pub mod frame_budget_analysis;
 pub mod heap;
 pub mod heap_backend;
@@ -53,8 +54,6 @@ pub mod kasan;
 pub mod kaslr;
 pub mod ksm;
 pub mod kstack;
-pub mod boot_stack_inventory;
-pub mod stack_highwater;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
 pub mod mempolicy;
@@ -72,6 +71,7 @@ pub mod reclaim;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
+pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses
 // must not self-report. Exempt the whole module (the corruptor we hunt lives

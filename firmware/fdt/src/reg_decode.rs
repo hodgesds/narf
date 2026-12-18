@@ -45,7 +45,7 @@ pub fn decode_reg(
         return Err(RegError::UnsupportedCells);
     }
     let entry_cells = (address_cells + size_cells) as usize;
-    if entry_cells == 0 || !cells.len().is_multiple_of(entry_cells) {
+    if entry_cells == 0 || cells.len() % entry_cells != 0 {
         return Err(RegError::Truncated);
     }
     let count = cells.len() / entry_cells;
