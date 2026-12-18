@@ -500,20 +500,23 @@ pub unsafe fn start_aps() -> u32 {
     let limit = total.min(narf_lib::percpu::MAX_CPUS as u32);
     // The running CPU is not necessarily MADT CPU 0: firmware boot
     // makes it so, kexec does not — purgatory enters the new kernel
-    // on whichever CPU Linux shut down last (#4008 slice 3). Exclude
-    // the *actual* BSP APIC id from INIT-SIPI in addition to MADT
-    // CPU 0's; sending INIT to ourselves resets the boot. The CPU
-    // skipped this way stays offline this boot (logical-id remapping
-    // so it can join as an AP is the named remainder), which is
-    // degraded but bootable, unlike a self-INIT.
+    // on whichever CPU Linux shut down last (#4008 slice 3). The
+    // logical-id remap is already applied when the MADT is parsed
+    // (`narf_acpi::logical_apic_order`): logical CPU 0 *is* the
+    // running BSP and every other enabled CPU, MADT CPU 0 included,
+    // takes a dense logical id from 1, so it joins as an AP here.
+    // The exclusion below is therefore only the self-INIT guard:
+    // sending INIT to ourselves resets the boot. It also covers the
+    // no-MADT identity fallback, where the map cannot prove which
+    // slot is us.
     let running_apic = narf_arch::x86_64::smp::current_apic_id();
     if narf_acpi::apic_id_of_cpu(0) != Some(running_apic) {
         let _ = writeln!(
             Writer,
-            "  smp(x86): boot CPU APIC {} is not MADT CPU 0 ({:?}); \
-             kexec-style handoff, excluding it from AP bringup",
-            running_apic,
-            narf_acpi::apic_id_of_cpu(0)
+            "  smp(x86): logical CPU 0 APIC {:?} is not the running BSP APIC {}; \
+             no remapped MADT map, excluding the BSP from AP bringup by APIC id",
+            narf_acpi::apic_id_of_cpu(0),
+            running_apic
         );
     }
     let mut viable_len: usize = 0;
@@ -522,10 +525,8 @@ pub unsafe fn start_aps() -> u32 {
         // Two CPUs answering to one APIC ID would both find the first's
         // entry in the trampoline and share its stack: start only one.
         // `u32::MAX` is the broadcast ID and the table's empty marker.
-        let boot_apic = narf_acpi::apic_id_of_cpu(0);
         if apic == u32::MAX
             || apic == running_apic
-            || Some(apic) == boot_apic
             || viable_aps(logical).any(|(_, a)| a == apic)
         {
             let _ = writeln!(
