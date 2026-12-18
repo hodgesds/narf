@@ -285,7 +285,6 @@ pub fn validate_thread_set(task: &PstreeEntry) -> PlanResult<Vec<u32>> {
 /// io_uring, BPFMAP, connected TCP) are classified first so they are
 /// never masked by a generic shape refusal, then tree shape, then the
 /// stdio-only fd shape, then the LSM confinement check.
-
 pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
     classify_fd_table(image.fdinfo, image.inet_by_id, image.ext_name_by_id)?;
 

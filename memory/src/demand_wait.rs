@@ -231,6 +231,7 @@ mod tests;
 /// mmap demand-fault admission after folding the pre-check into
 /// the claim (F1): one region lookup serves the guard check, the
 /// claim, and the finish, instead of three `containing` walks.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FaultClaim {
     /// Claim the page in the located region.
@@ -245,6 +246,7 @@ pub enum FaultClaim {
 
 /// Decide the folded fault claim from the single located region's
 /// state.
+#[cfg(test)]
 pub fn fault_claim_decision(
     region_present: bool,
     guard_page: bool,
@@ -268,6 +270,7 @@ pub fn fault_claim_decision(
 /// generation is unchanged since the cache was filled. Any layout
 /// change (munmap, mprotect, teardown) invalidates by generation,
 /// which is the teardown-safety argument the issue asked for.
+#[cfg(test)]
 pub fn last_region_cache_hit(
     addr: u64,
     region_start: u64,
@@ -315,6 +318,7 @@ mod lane9_fault_remainder_tests {
 
 /// Fault consumer decision: serve from the last-region cache when
 /// admitted, else the folded claim verdict.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FaultConsumer {
     /// Cached region serves the fault; no lookup fan-out.
@@ -324,6 +328,7 @@ pub enum FaultConsumer {
 }
 
 /// Decide the fault consumer path from located-region state.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn fault_consumer(
     addr: u64,

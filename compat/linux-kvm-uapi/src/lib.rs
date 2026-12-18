@@ -168,31 +168,6 @@ pub struct KvmSregs {
     pub interrupt_bitmap: [u64; KVM_NR_INTERRUPTS.div_ceil(64)],
 }
 
-// KVM_RUN exit reasons (struct kvm_run.exit_reason). Values are
-// ABI-stable; only the core set a first backend must produce is
-// named individually, the rest are listed for completeness of
-// the numbering space.
-pub const KVM_EXIT_UNKNOWN: u32 = 0;
-pub const KVM_EXIT_EXCEPTION: u32 = 1;
-pub const KVM_EXIT_IO: u32 = 2;
-pub const KVM_EXIT_HYPERCALL: u32 = 3;
-pub const KVM_EXIT_DEBUG: u32 = 4;
-pub const KVM_EXIT_HLT: u32 = 5;
-pub const KVM_EXIT_MMIO: u32 = 6;
-pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
-pub const KVM_EXIT_SHUTDOWN: u32 = 8;
-pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
-pub const KVM_EXIT_INTR: u32 = 10;
-pub const KVM_EXIT_SET_TPR: u32 = 11;
-pub const KVM_EXIT_TPR_ACCESS: u32 = 12;
-pub const KVM_EXIT_NMI: u32 = 16;
-pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
-pub const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
-pub const KVM_EXIT_IOAPIC_EOI: u32 = 26;
-pub const KVM_EXIT_X86_RDMSR: u32 = 29;
-pub const KVM_EXIT_X86_WRMSR: u32 = 30;
-pub const KVM_EXIT_MEMORY_FAULT: u32 = 39;
-
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;
 
