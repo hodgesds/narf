@@ -51,8 +51,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_input::{
     evdev::{
-        dispatch_key_to_node, dispatch_rel_to_node, key, rel, DeviceCaps, DeviceId, DeviceNode,
-        EvdevEvent, EventType, ROUTER,
+        dispatch_key_to_node, dispatch_key_with_scan_to_node, dispatch_rel_to_node, key, msc, rel,
+        DeviceCaps, DeviceId, DeviceNode, EvdevEvent, EventType, ROUTER,
     },
     push_global, push_key, AbsoluteEvent, ButtonEvent, InputEvent, PointerEvent, ScrollEvent,
 };
@@ -208,6 +208,8 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
     // keyboard-page keys — not mice/touchpads/consumer-only nodes.
     if has_keyboard_keys {
         caps.add_rep();
+        // Raw HID usage as MSC_SCAN before each keyboard EV_KEY.
+        caps.add_msc(msc::MSC_SCAN);
     }
     caps
 }
@@ -599,8 +601,13 @@ fn dispatch_usage_value(
             let code = usage_to_keycode(usage as u8);
             // Legacy ring.
             push_key(code, val != 0);
-            // evdev ROUTER.
-            dispatch_key_to_node(node, code as u16, val != 0);
+            // evdev ROUTER, MSC_SCAN ((page << 16) | usage) first.
+            dispatch_key_with_scan_to_node(
+                node,
+                code as u16,
+                val != 0,
+                ((page as u32) << 16) | usage as u32,
+            );
             1
         }
         USAGE_PAGE_GENERIC_DESKTOP => {
@@ -702,8 +709,8 @@ fn dispatch_array_usage(page: u16, usage: u32, pressed: bool, node: &DeviceNode)
             let kc = usage_to_keycode(usage as u8);
             // Legacy ring.
             push_key(kc, pressed);
-            // evdev ROUTER.
-            dispatch_key_to_node(node, kc as u16, pressed);
+            // evdev ROUTER, MSC_SCAN ((page << 16) | usage) first.
+            dispatch_key_with_scan_to_node(node, kc as u16, pressed, ((page as u32) << 16) | usage);
             1
         }
         USAGE_PAGE_CONSUMER => {
