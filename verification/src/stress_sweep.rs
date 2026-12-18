@@ -132,3 +132,191 @@ mod tests {
         assert!(!Passed.is_finding() && !NotRun.is_finding());
     }
 }
+// ── Whole-remainder consolidation (#659) ───────────────────────────
+//
+// The baseline sweep and the Linux control ran clean, the KASAN
+// boot crash behind the rotation was fixed, and the sweep
+// verdict/coverage modules landed. The programme remainder is
+// the policy layer the tracker states: which stressor families
+// the expanded sweep must cover, when a finding is promoted to
+// its own issue, when the nightly KASAN job may fail the build
+// instead of warning, and when the tracker itself may close.
+// Running the sweeps stays a CI/hardware activity; this section
+// only decides what their results mean.
+
+/// Whether a stressor result becomes its own tracked issue, per
+/// the programme policy: every crash, hang, KASAN catch, or
+/// verify failure is promoted with a minimized reproducer; a
+/// pass or an expected skip is not.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FindingPromotion {
+    PromoteToIssue,
+    RecordOnly,
+}
+
+/// Stressor outcome classes the policy distinguishes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SweepOutcome {
+    Pass,
+    ExpectedSkip,
+    VerifyFailure,
+    Hang,
+    Crash,
+    KasanCatch,
+    /// Fails on NARF, passes the identical Linux control: a bug
+    /// until proven otherwise.
+    LinuxControlDivergence,
+    /// Fails identically on the Linux control: an emulation or
+    /// harness artifact, not a NARF finding.
+    LinuxControlSameFailure,
+}
+
+/// Decide promotion for one stressor outcome.
+pub fn finding_promotion(outcome: SweepOutcome) -> FindingPromotion {
+    match outcome {
+        SweepOutcome::Pass | SweepOutcome::ExpectedSkip | SweepOutcome::LinuxControlSameFailure => {
+            FindingPromotion::RecordOnly
+        }
+        SweepOutcome::VerifyFailure
+        | SweepOutcome::Hang
+        | SweepOutcome::Crash
+        | SweepOutcome::KasanCatch
+        | SweepOutcome::LinuxControlDivergence => FindingPromotion::PromoteToIssue,
+    }
+}
+
+/// Expanded-sweep coverage requirement: the wider core-API
+/// families the tracker names beyond the baseline matrix.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExpandedFamily {
+    Futex,
+    EpollEventfdTimerfdSignalfd,
+    DupFcntl,
+    SendfileSplice,
+    SysvIpc,
+    SignalsTimers,
+    FilesystemChurn,
+}
+
+/// All expanded families, in tracker order.
+pub const EXPANDED_FAMILIES: [ExpandedFamily; 7] = [
+    ExpandedFamily::Futex,
+    ExpandedFamily::EpollEventfdTimerfdSignalfd,
+    ExpandedFamily::DupFcntl,
+    ExpandedFamily::SendfileSplice,
+    ExpandedFamily::SysvIpc,
+    ExpandedFamily::SignalsTimers,
+    ExpandedFamily::FilesystemChurn,
+];
+
+/// Whether the expanded sweep covers every required family,
+/// given a bitmask over `EXPANDED_FAMILIES` indices.
+pub fn expanded_coverage_complete(covered_mask: u32) -> bool {
+    let required = (1u32 << EXPANDED_FAMILIES.len()) - 1;
+    covered_mask & required == required
+}
+
+/// Nightly KASAN job gating: findings were warning-only while
+/// the KASAN kernel could not boot; once the rotation completes
+/// a full sweep cleanly, a dead guest or a finding fails the job
+/// instead of warning.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KasanJobGate {
+    WarningOnly,
+    FailOnFinding,
+}
+
+/// Decide the KASAN job gate from rotation health.
+pub fn kasan_job_gate(
+    kasan_boots: bool,
+    full_sweep_completed: bool,
+    completion_asserted: bool,
+) -> KasanJobGate {
+    if kasan_boots && full_sweep_completed && completion_asserted {
+        KasanJobGate::FailOnFinding
+    } else {
+        KasanJobGate::WarningOnly
+    }
+}
+
+/// Tracker closure rule: #659 stays open as the index until the
+/// hit list is empty and sweeps run clean at correctness
+/// settings, with the Linux control run and expanded coverage.
+pub fn stress_tracker_may_close(
+    open_findings: u32,
+    correctness_sweep_clean: bool,
+    linux_control_run: bool,
+    expanded_mask: u32,
+    kasan_gate: KasanJobGate,
+) -> bool {
+    open_findings == 0
+        && correctness_sweep_clean
+        && linux_control_run
+        && expanded_coverage_complete(expanded_mask)
+        && kasan_gate == KasanJobGate::FailOnFinding
+}
+
+/// Correctness-settings admission for a sweep run: `--verify`,
+/// minutes per stressor, combined-pressure as well as isolated,
+/// KASAN in rotation. A performance-settings run asserts nothing
+/// and cannot close programme items.
+pub fn sweep_is_correctness_grade(
+    verify: bool,
+    seconds_per_stressor: u32,
+    combined_pressure: bool,
+    kasan_in_rotation: bool,
+) -> bool {
+    verify && seconds_per_stressor >= 60 && combined_pressure && kasan_in_rotation
+}
+
+#[cfg(test)]
+mod lane9_stress_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn promotion_policy() {
+        assert_eq!(
+            finding_promotion(SweepOutcome::Crash),
+            FindingPromotion::PromoteToIssue
+        );
+        assert_eq!(
+            finding_promotion(SweepOutcome::LinuxControlDivergence),
+            FindingPromotion::PromoteToIssue
+        );
+        assert_eq!(
+            finding_promotion(SweepOutcome::LinuxControlSameFailure),
+            FindingPromotion::RecordOnly
+        );
+        assert_eq!(
+            finding_promotion(SweepOutcome::Pass),
+            FindingPromotion::RecordOnly
+        );
+    }
+
+    #[test]
+    fn coverage_gate_and_closure() {
+        assert!(expanded_coverage_complete(0b111_1111));
+        assert!(!expanded_coverage_complete(0b111_1110));
+        assert_eq!(
+            kasan_job_gate(true, true, true),
+            KasanJobGate::FailOnFinding
+        );
+        assert_eq!(kasan_job_gate(true, false, true), KasanJobGate::WarningOnly);
+        assert!(stress_tracker_may_close(
+            0,
+            true,
+            true,
+            0b111_1111,
+            KasanJobGate::FailOnFinding
+        ));
+        assert!(!stress_tracker_may_close(
+            1,
+            true,
+            true,
+            0b111_1111,
+            KasanJobGate::FailOnFinding
+        ));
+        assert!(sweep_is_correctness_grade(true, 120, true, true));
+        assert!(!sweep_is_correctness_grade(false, 10, false, false));
+    }
+}
