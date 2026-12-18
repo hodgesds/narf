@@ -756,3 +756,141 @@ mod cxgb4_sge_queue_wave3700_tests {
     }
     kernel_test_in!("drivers/net/cxgb4/src", smoke_cxgb4_sge_queue_wave3700);
 }
+
+// ── SGE/CPL datapath ring core (#3950) ──────────────────────────────
+// Software remainder of the cxgb4 programme: the egress credit ring,
+// ingress refill batching and CPL message admission that sit above
+// the FW-mailbox admission already in this file. Geometry and frame
+// limits are caller-supplied (firmware caps / port config); no SGE
+// register offsets or CPL opcode values are invented here, and a
+// SLAVE function never posts datapath work (Linux cxgb4: only the
+// MASTER owns queue programming).
+pub mod datapath_ring {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PostError {
+        /// SLAVE function: datapath belongs to the MASTER.
+        Slave,
+        /// Frame exceeds the negotiated port MTU budget.
+        TooLarge,
+        /// No egress credits left; caller must wait for completions.
+        NoCredits,
+        /// Zero-length frame is never posted.
+        Empty,
+    }
+
+    /// Egress queue state: `depth` descriptors, one credit each.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct EgressRing {
+        depth: u32,
+        credits: u32,
+        producer: u32,
+        master: bool,
+    }
+
+    impl EgressRing {
+        pub fn new(depth: u32, master: bool) -> Option<Self> {
+            if depth == 0 || !depth.is_power_of_two() {
+                return None;
+            }
+            Some(Self {
+                depth,
+                credits: depth,
+                producer: 0,
+                master,
+            })
+        }
+
+        /// Post one frame; returns the descriptor slot used.
+        pub fn post(&mut self, frame_len: u32, max_frame: u32) -> Result<u32, PostError> {
+            if !self.master {
+                return Err(PostError::Slave);
+            }
+            if frame_len == 0 {
+                return Err(PostError::Empty);
+            }
+            if frame_len > max_frame {
+                return Err(PostError::TooLarge);
+            }
+            if self.credits == 0 {
+                return Err(PostError::NoCredits);
+            }
+            let slot = self.producer;
+            self.producer = (self.producer + 1) & (self.depth - 1);
+            self.credits -= 1;
+            Ok(slot)
+        }
+
+        /// Return `n` credits from hardware completions. Over-return
+        /// is clamped at depth: a buggy completion count must not
+        /// manufacture credits and overrun the ring.
+        pub fn complete(&mut self, n: u32) {
+            self.credits = core::cmp::min(self.depth, self.credits.saturating_add(n));
+        }
+
+        pub fn credits(&self) -> u32 {
+            self.credits
+        }
+    }
+
+    /// Ingress refill: refill in batches once free buffers drop to
+    /// the low watermark, never past ring depth.
+    pub fn ingress_refill_count(free: u32, depth: u32, batch: u32) -> u32 {
+        if depth == 0 || batch == 0 || free >= depth {
+            return 0;
+        }
+        if free > depth / 4 {
+            return 0;
+        }
+        core::cmp::min(batch, depth - free)
+    }
+
+    /// CPL RX/TX message admission: the message must fit the posted
+    /// buffer, target an existing queue, and (for TX) come from the
+    /// MASTER. Lengths are checked before any payload is trusted.
+    pub fn cpl_admissible(
+        msg_len: u32,
+        buffer_len: u32,
+        queue: u32,
+        queue_count: u32,
+        master: bool,
+        tx: bool,
+    ) -> bool {
+        msg_len > 0 && msg_len <= buffer_len && queue < queue_count && (!tx || master)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn egress_credits_wrap_and_clamp() {
+            let mut ring = EgressRing::new(4, true).unwrap();
+            assert_eq!(ring.post(64, 1518), Ok(0));
+            assert_eq!(ring.post(0, 1518), Err(PostError::Empty));
+            assert_eq!(ring.post(9000, 1518), Err(PostError::TooLarge));
+            assert_eq!(ring.post(64, 1518), Ok(1));
+            assert_eq!(ring.post(64, 1518), Ok(2));
+            assert_eq!(ring.post(64, 1518), Ok(3));
+            assert_eq!(ring.post(64, 1518), Err(PostError::NoCredits));
+            ring.complete(2);
+            assert_eq!(ring.post(64, 1518), Ok(0));
+            ring.complete(99);
+            assert_eq!(ring.credits(), 4);
+            assert!(EgressRing::new(3, true).is_none());
+            let mut slave = EgressRing::new(4, false).unwrap();
+            assert_eq!(slave.post(64, 1518), Err(PostError::Slave));
+        }
+        #[test]
+        fn refill_and_cpl_rules() {
+            assert_eq!(ingress_refill_count(64, 64, 16), 0);
+            assert_eq!(ingress_refill_count(32, 64, 16), 0);
+            assert_eq!(ingress_refill_count(8, 64, 16), 16);
+            assert_eq!(ingress_refill_count(0, 8, 16), 8);
+            assert!(cpl_admissible(64, 2048, 0, 1, true, true));
+            assert!(!cpl_admissible(64, 2048, 0, 1, false, true));
+            assert!(cpl_admissible(64, 2048, 0, 1, false, false));
+            assert!(!cpl_admissible(4096, 2048, 0, 1, true, false));
+            assert!(!cpl_admissible(64, 2048, 1, 1, true, false));
+            assert!(!cpl_admissible(0, 2048, 0, 1, true, false));
+        }
+    }
+}

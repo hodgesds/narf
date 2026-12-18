@@ -293,3 +293,110 @@ mod pmt_telemetry_read_wave3700_tests {
         ));
     }
 }
+
+// ── Alder Lake census closure (#3828) ───────────────────────────────
+// The census tracker closes when every device class on the machine
+// has a verdict: bound, parity-unbound (Linux leaves it unbound too,
+// e.g. eSPI/LPC decode), Daniel's silicon lane (GT1 GPU), or a named
+// gap slice on its related tracker. This core makes that verdict
+// mechanical so a device cannot silently fall out of the census.
+pub mod adl_census {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum DeviceClass {
+        Host,
+        Gt1Gpu,
+        Thunderbolt4,
+        Gna,
+        Pmt,
+        Xhci,
+        SerialIoI2c,
+        Heci,
+        Ahci,
+        Espi,
+        Hda,
+        Smbus,
+        Spi,
+        Nvme,
+        IgcEthernet,
+        Mt7925Wifi,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Verdict {
+        /// Driver bound with a real datapath/decode path.
+        Bound,
+        /// Linux also leaves it unbound; decode-only is parity.
+        ParityUnbound,
+        /// Silicon validation is Daniel's lane, not the fleet's.
+        DanielSilicon,
+        /// Real gap: needs a slice on the related tracker.
+        GapSlice,
+        /// Not claimed by any driver and not parity: census hole.
+        Unclaimed,
+    }
+
+    pub fn verdict(class: DeviceClass, claimed: bool, bound: bool, linux_binds: bool) -> Verdict {
+        if class == DeviceClass::Gt1Gpu {
+            return Verdict::DanielSilicon;
+        }
+        if bound {
+            return Verdict::Bound;
+        }
+        if !linux_binds {
+            return Verdict::ParityUnbound;
+        }
+        if claimed {
+            return Verdict::GapSlice;
+        }
+        Verdict::Unclaimed
+    }
+
+    /// Census is complete iff no device is Unclaimed; GapSlice
+    /// devices are owned by their related trackers, DanielSilicon
+    /// by Daniel — neither blocks closing the census itself.
+    pub fn census_complete(verdicts: &[Verdict]) -> bool {
+        !verdicts.is_empty() && verdicts.iter().all(|v| *v != Verdict::Unclaimed)
+    }
+
+    pub fn gap_count(verdicts: &[Verdict]) -> usize {
+        verdicts.iter().filter(|v| **v == Verdict::GapSlice).count()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn verdict_table() {
+            assert_eq!(
+                verdict(DeviceClass::Gt1Gpu, true, true, true),
+                Verdict::DanielSilicon
+            );
+            assert_eq!(verdict(DeviceClass::Nvme, true, true, true), Verdict::Bound);
+            assert_eq!(
+                verdict(DeviceClass::Espi, false, false, false),
+                Verdict::ParityUnbound
+            );
+            assert_eq!(
+                verdict(DeviceClass::Mt7925Wifi, true, false, true),
+                Verdict::GapSlice
+            );
+            assert_eq!(
+                verdict(DeviceClass::Gna, false, false, true),
+                Verdict::Unclaimed
+            );
+        }
+        #[test]
+        fn census_closure() {
+            let done = [
+                Verdict::Bound,
+                Verdict::ParityUnbound,
+                Verdict::DanielSilicon,
+                Verdict::GapSlice,
+            ];
+            assert!(census_complete(&done));
+            assert_eq!(gap_count(&done), 1);
+            assert!(!census_complete(&[Verdict::Bound, Verdict::Unclaimed]));
+            assert!(!census_complete(&[]));
+        }
+    }
+}

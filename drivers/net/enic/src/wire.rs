@@ -1365,3 +1365,130 @@ mod enic_queue_enable_wave3700_tests {
     }
     kernel_test_in!("drivers/net/enic/src", smoke_enic_queue_enable_wave3700);
 }
+
+// ── vNIC datapath queue plan (#3948) ────────────────────────────────
+// Software remainder of the enic programme: WQ/RQ/CQ sizing against
+// the resource-table counts the caller parsed, notify coalescing,
+// descriptor wrap, and packet-filter admission. No queue-control
+// register constants are invented; counts and depths are inputs.
+// Linux enic sizes each CQ to hold every WQ+RQ completion it serves
+// and enables queues only after the filter is programmed.
+pub mod datapath_plan {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Resources {
+        pub wq_count: u32,
+        pub rq_count: u32,
+        pub cq_count: u32,
+        pub intr_count: u32,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PlanError {
+        MissingQueue,
+        MissingInterrupt,
+        BadDepth,
+        CqTooSmall,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Plan {
+        pub wq_depth: u32,
+        pub rq_depth: u32,
+        pub cq_depth: u32,
+    }
+
+    pub fn plan(res: Resources, wq_depth: u32, rq_depth: u32) -> Result<Plan, PlanError> {
+        if res.wq_count == 0 || res.rq_count == 0 || res.cq_count == 0 {
+            return Err(PlanError::MissingQueue);
+        }
+        if res.intr_count == 0 {
+            return Err(PlanError::MissingInterrupt);
+        }
+        if !wq_depth.is_power_of_two() || !rq_depth.is_power_of_two() {
+            return Err(PlanError::BadDepth);
+        }
+        // Every WQ and RQ descriptor can complete into the CQ set;
+        // per-CQ depth must cover its share without dropping.
+        let total = wq_depth
+            .saturating_mul(res.wq_count)
+            .saturating_add(rq_depth.saturating_mul(res.rq_count));
+        let per_cq = total.div_ceil(res.cq_count);
+        if per_cq == 0 {
+            return Err(PlanError::CqTooSmall);
+        }
+        Ok(Plan {
+            wq_depth,
+            rq_depth,
+            cq_depth: per_cq.next_power_of_two(),
+        })
+    }
+
+    /// Next descriptor index with power-of-two wrap; depth 0 is a
+    /// programming error and yields 0 rather than wrapping wildly.
+    pub fn next_index(index: u32, depth: u32) -> u32 {
+        if depth == 0 || !depth.is_power_of_two() {
+            return 0;
+        }
+        (index + 1) & (depth - 1)
+    }
+
+    /// Notify coalescing: ring the doorbell when the pending batch
+    /// reaches the threshold or the oldest entry has waited long
+    /// enough; never for an empty batch.
+    pub fn should_notify(pending: u32, threshold: u32, waited_us: u32, max_wait_us: u32) -> bool {
+        pending > 0 && (pending >= threshold.max(1) || waited_us >= max_wait_us)
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Filter {
+        Unicast,
+        Broadcast,
+        Multicast,
+        Promiscuous,
+    }
+
+    /// Promiscuous mode needs privilege; the directed filters are
+    /// always admissible once queues exist.
+    pub fn filter_admissible(filter: Filter, privileged: bool, queues_enabled: bool) -> bool {
+        queues_enabled && (filter != Filter::Promiscuous || privileged)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn res() -> Resources {
+            Resources {
+                wq_count: 1,
+                rq_count: 1,
+                cq_count: 1,
+                intr_count: 1,
+            }
+        }
+        #[test]
+        fn plan_and_wrap() {
+            let p = plan(res(), 512, 512).unwrap();
+            assert_eq!(p.cq_depth, 1024);
+            let mut r = res();
+            r.rq_count = 0;
+            assert_eq!(plan(r, 512, 512), Err(PlanError::MissingQueue));
+            r = res();
+            r.intr_count = 0;
+            assert_eq!(plan(r, 512, 512), Err(PlanError::MissingInterrupt));
+            assert_eq!(plan(res(), 500, 512), Err(PlanError::BadDepth));
+            assert_eq!(next_index(511, 512), 0);
+            assert_eq!(next_index(3, 512), 4);
+            assert_eq!(next_index(3, 0), 0);
+        }
+        #[test]
+        fn notify_and_filter() {
+            assert!(!should_notify(0, 8, 9999, 50));
+            assert!(should_notify(8, 8, 0, 50));
+            assert!(should_notify(1, 8, 50, 50));
+            assert!(!should_notify(1, 8, 10, 50));
+            assert!(filter_admissible(Filter::Unicast, false, true));
+            assert!(!filter_admissible(Filter::Promiscuous, false, true));
+            assert!(filter_admissible(Filter::Promiscuous, true, true));
+            assert!(!filter_admissible(Filter::Unicast, true, false));
+        }
+    }
+}

@@ -861,3 +861,170 @@ mod bnxt_hwrm_timeout_wave3700_tests {
     }
     kernel_test_in!("drivers/net/bnxt/src", smoke_bnxt_hwrm_timeout_wave3700);
 }
+
+// ── HWRM datapath allocation plan (#3949) ───────────────────────────
+// Software remainder of the bnxt programme: vnic/ring/filter
+// allocation admitted against firmware-reported caps (FUNC_QCAPS
+// values supplied by the caller — no HWRM field offsets or doorbell
+// constants invented here), completion-ring sizing, and the unwind
+// order when allocation fails part-way. Linux bnxt frees in exact
+// reverse order of allocation; a partial vnic is never published.
+pub mod datapath_plan {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Caps {
+        pub max_vnics: u32,
+        pub max_tx_rings: u32,
+        pub max_rx_rings: u32,
+        pub max_filters: u32,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Request {
+        pub vnics: u32,
+        pub tx_rings: u32,
+        pub rx_rings: u32,
+        pub filters: u32,
+        pub tx_depth: u32,
+        pub rx_depth: u32,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PlanError {
+        NoVnic,
+        OverCaps,
+        BadDepth,
+        NoFilters,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Plan {
+        pub vnics: u32,
+        pub tx_rings: u32,
+        pub rx_rings: u32,
+        pub filters: u32,
+        /// One completion ring per TX+RX pair must hold every
+        /// in-flight descriptor: depth is the sum, rounded up to a
+        /// power of two for index masking.
+        pub completion_depth: u32,
+    }
+
+    pub fn plan(caps: Caps, req: Request) -> Result<Plan, PlanError> {
+        if req.vnics == 0 || req.tx_rings == 0 || req.rx_rings == 0 {
+            return Err(PlanError::NoVnic);
+        }
+        if req.filters == 0 {
+            return Err(PlanError::NoFilters);
+        }
+        if !req.tx_depth.is_power_of_two() || !req.rx_depth.is_power_of_two() {
+            return Err(PlanError::BadDepth);
+        }
+        if req.vnics > caps.max_vnics
+            || req.tx_rings > caps.max_tx_rings
+            || req.rx_rings > caps.max_rx_rings
+            || req.filters > caps.max_filters
+        {
+            return Err(PlanError::OverCaps);
+        }
+        let want = req.tx_depth.saturating_add(req.rx_depth);
+        let completion_depth = want.next_power_of_two();
+        Ok(Plan {
+            vnics: req.vnics,
+            tx_rings: req.tx_rings,
+            rx_rings: req.rx_rings,
+            filters: req.filters,
+            completion_depth,
+        })
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum AllocStep {
+        Vnic,
+        TxRings,
+        RxRings,
+        CompletionRings,
+        Filters,
+        Publish,
+    }
+
+    /// Allocation order; unwind is its exact reverse, and Publish is
+    /// last so a failed allocation never exposes a half-built vnic.
+    pub fn alloc_order() -> [AllocStep; 6] {
+        [
+            AllocStep::Vnic,
+            AllocStep::TxRings,
+            AllocStep::RxRings,
+            AllocStep::CompletionRings,
+            AllocStep::Filters,
+            AllocStep::Publish,
+        ]
+    }
+
+    pub fn unwind_order(failed_at: AllocStep) -> [Option<AllocStep>; 6] {
+        let order = alloc_order();
+        let mut out = [None; 6];
+        let mut n = 0;
+        // Steps completed before the failure, in reverse order.
+        let mut completed = false;
+        for step in order.iter().rev() {
+            if *step == failed_at {
+                completed = true;
+                continue;
+            }
+            if completed && *step != AllocStep::Publish {
+                out[n] = Some(*step);
+                n += 1;
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn caps() -> Caps {
+            Caps {
+                max_vnics: 4,
+                max_tx_rings: 8,
+                max_rx_rings: 8,
+                max_filters: 64,
+            }
+        }
+        fn req() -> Request {
+            Request {
+                vnics: 1,
+                tx_rings: 1,
+                rx_rings: 1,
+                filters: 2,
+                tx_depth: 512,
+                rx_depth: 512,
+            }
+        }
+        #[test]
+        fn plan_admission() {
+            assert_eq!(plan(caps(), req()).unwrap().completion_depth, 1024);
+            let mut r = req();
+            r.vnics = 0;
+            assert_eq!(plan(caps(), r), Err(PlanError::NoVnic));
+            r = req();
+            r.filters = 0;
+            assert_eq!(plan(caps(), r), Err(PlanError::NoFilters));
+            r = req();
+            r.tx_depth = 500;
+            assert_eq!(plan(caps(), r), Err(PlanError::BadDepth));
+            r = req();
+            r.rx_rings = 9;
+            assert_eq!(plan(caps(), r), Err(PlanError::OverCaps));
+        }
+        #[test]
+        fn unwind_is_reverse_without_publish() {
+            assert_eq!(alloc_order()[5], AllocStep::Publish);
+            let u = unwind_order(AllocStep::Filters);
+            assert_eq!(u[0], Some(AllocStep::CompletionRings));
+            assert_eq!(u[1], Some(AllocStep::RxRings));
+            assert_eq!(u[2], Some(AllocStep::TxRings));
+            assert_eq!(u[3], Some(AllocStep::Vnic));
+            assert_eq!(u[4], None);
+            assert_eq!(unwind_order(AllocStep::Vnic), [None; 6]);
+        }
+    }
+}

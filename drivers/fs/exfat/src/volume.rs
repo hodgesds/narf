@@ -1008,3 +1008,146 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
         })
     }
 }
+
+// ── exFAT write-path remainder (#3687) ──────────────────────────────
+// The write scaffolding may only be wired behind these gates:
+// volume lock held, dirty/TexFAT state honoured, entry-set and
+// upcase checksums verified, barrier before the dirent that
+// publishes new data, and allocated clusters zeroed before they
+// are reachable. Until every gate passes the volume stays
+// read-only — power loss then cannot corrupt through exFAT.
+pub mod write_barrier {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct MountFacts {
+        pub volume_locked: bool,
+        pub volume_dirty: bool,
+        pub texfat: bool,
+        pub entry_checksum_ok: bool,
+        pub upcase_checksum_ok: bool,
+        pub boot_checksum_ok: bool,
+        pub errors_remount_ro: bool,
+        pub had_io_error: bool,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum WriteVerdict {
+        Writable,
+        ReadOnlyDirty,
+        ReadOnlyTexFat,
+        ReadOnlyChecksum,
+        ReadOnlyError,
+        RefuseUnlocked,
+    }
+
+    pub fn write_verdict(facts: MountFacts) -> WriteVerdict {
+        if !facts.volume_locked {
+            return WriteVerdict::RefuseUnlocked;
+        }
+        if facts.texfat {
+            return WriteVerdict::ReadOnlyTexFat;
+        }
+        if facts.volume_dirty {
+            return WriteVerdict::ReadOnlyDirty;
+        }
+        if !facts.entry_checksum_ok || !facts.upcase_checksum_ok || !facts.boot_checksum_ok {
+            return WriteVerdict::ReadOnlyChecksum;
+        }
+        if facts.errors_remount_ro && facts.had_io_error {
+            return WriteVerdict::ReadOnlyError;
+        }
+        WriteVerdict::Writable
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Step {
+        AllocClusters,
+        ZeroClusters,
+        WriteData,
+        FlushData,
+        WriteBitmap,
+        WriteFat,
+        FlushMetadata,
+        WriteDirent,
+        FlushDir,
+    }
+
+    /// Publish order: zeroed data flushed, allocation metadata
+    /// flushed, only then the dirent that makes it reachable.
+    pub fn publish_order() -> [Step; 9] {
+        [
+            Step::AllocClusters,
+            Step::ZeroClusters,
+            Step::WriteData,
+            Step::FlushData,
+            Step::WriteBitmap,
+            Step::WriteFat,
+            Step::FlushMetadata,
+            Step::WriteDirent,
+            Step::FlushDir,
+        ]
+    }
+
+    /// free_chain ordering: dirent removal is flushed before the
+    /// bitmap/FAT release, so a cut leaks clusters, never dangles.
+    pub fn free_order() -> [Step; 4] {
+        [
+            Step::WriteDirent,
+            Step::FlushDir,
+            Step::WriteBitmap,
+            Step::FlushMetadata,
+        ]
+    }
+
+    /// NoFatChain files have no FAT chain to walk: freeing uses the
+    /// contiguous extent only, and a Bad-cluster marker in the
+    /// extent refuses the free instead of clearing it.
+    pub fn free_admissible(no_fat_chain: bool, extent_contiguous: bool, bad_marker: bool) -> bool {
+        !bad_marker && (!no_fat_chain || extent_contiguous)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn ok() -> MountFacts {
+            MountFacts {
+                volume_locked: true,
+                volume_dirty: false,
+                texfat: false,
+                entry_checksum_ok: true,
+                upcase_checksum_ok: true,
+                boot_checksum_ok: true,
+                errors_remount_ro: true,
+                had_io_error: false,
+            }
+        }
+        #[test]
+        fn verdict_gates() {
+            assert_eq!(write_verdict(ok()), WriteVerdict::Writable);
+            let mut f = ok();
+            f.volume_locked = false;
+            assert_eq!(write_verdict(f), WriteVerdict::RefuseUnlocked);
+            f = ok();
+            f.texfat = true;
+            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyTexFat);
+            f = ok();
+            f.volume_dirty = true;
+            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyDirty);
+            f = ok();
+            f.upcase_checksum_ok = false;
+            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyChecksum);
+            f = ok();
+            f.had_io_error = true;
+            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyError);
+        }
+        #[test]
+        fn ordering_and_free_rules() {
+            assert_eq!(publish_order()[1], Step::ZeroClusters);
+            assert_eq!(publish_order()[7], Step::WriteDirent);
+            assert_eq!(free_order()[1], Step::FlushDir);
+            assert!(free_admissible(true, true, false));
+            assert!(!free_admissible(true, false, false));
+            assert!(!free_admissible(false, true, true));
+            assert!(free_admissible(false, false, false));
+        }
+    }
+}

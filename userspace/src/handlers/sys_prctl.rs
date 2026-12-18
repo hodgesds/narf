@@ -691,3 +691,116 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
         }
     }
 }
+
+// ── prctl / sigaltstack remainder (#3812) ───────────────────────────
+// PR_TASK_PERF_EVENTS_DISABLE/ENABLE as real per-task state (never
+// accept-and-ignore), capability shapes for PR_SET_MM /
+// PR_SET_IO_FLUSHER / PR_SCHED_CORE, sigaltstack on-stack EPERM,
+// and aarch64-only arms refusing with EINVAL on x86_64 (Linux
+// shape). Errno values are the Linux ABI.
+pub mod prctl_remainder {
+    pub const EPERM: i32 = 1;
+    pub const EINVAL: i32 = 22;
+    pub const ENODEV: i32 = 19;
+
+    /// Per-task perf-events disable nesting: DISABLE increments,
+    /// ENABLE decrements but never below zero; events are live only
+    /// at depth zero. Returns the new depth.
+    pub fn perf_events_transition(depth: u32, disable: bool) -> u32 {
+        if disable {
+            depth.saturating_add(1)
+        } else {
+            depth.saturating_sub(1)
+        }
+    }
+
+    pub fn perf_events_live(depth: u32) -> bool {
+        depth == 0
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum CapOption {
+        SetMm,
+        IoFlusher,
+        SchedCore,
+    }
+
+    /// Capability-gated options: without the capability the answer
+    /// is EPERM (Linux), with it the operation is admitted; an
+    /// option the build does not support at all is ENODEV, never a
+    /// silent success.
+    pub fn cap_option_admission(
+        option: CapOption,
+        has_capability: bool,
+        supported: bool,
+    ) -> Result<CapOption, i32> {
+        if !supported {
+            return Err(ENODEV);
+        }
+        if !has_capability {
+            return Err(EPERM);
+        }
+        Ok(option)
+    }
+
+    /// sigaltstack: installing a new stack while executing on the
+    /// current altstack is EPERM (Linux); disabling is always
+    /// allowed; SS_ONSTACK in the request is output-only and is
+    /// stripped from stored flags.
+    pub fn sigaltstack_admission(on_altstack: bool, disable: bool) -> Result<(), i32> {
+        if on_altstack && !disable {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    pub fn strip_onstack(flags: u32, ss_onstack: u32) -> u32 {
+        flags & !ss_onstack
+    }
+
+    /// Arch-only prctl arms (UNALIGN/ENDIAN/SVE/PAC/TAGGED_ADDR on
+    /// aarch64): admitted only on their own arch, EINVAL elsewhere.
+    pub fn arch_arm_admission(arm_is_aarch64: bool, running_aarch64: bool) -> Result<(), i32> {
+        if arm_is_aarch64 == running_aarch64 {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn perf_depth_nests() {
+            assert_eq!(perf_events_transition(0, true), 1);
+            assert_eq!(perf_events_transition(1, true), 2);
+            assert_eq!(perf_events_transition(2, false), 1);
+            assert_eq!(perf_events_transition(0, false), 0);
+            assert!(perf_events_live(0));
+            assert!(!perf_events_live(1));
+        }
+        #[test]
+        fn capability_and_altstack_shapes() {
+            assert_eq!(
+                cap_option_admission(CapOption::SetMm, false, true),
+                Err(EPERM)
+            );
+            assert_eq!(
+                cap_option_admission(CapOption::IoFlusher, true, false),
+                Err(ENODEV)
+            );
+            assert_eq!(
+                cap_option_admission(CapOption::SchedCore, true, true),
+                Ok(CapOption::SchedCore)
+            );
+            assert_eq!(sigaltstack_admission(true, false), Err(EPERM));
+            assert_eq!(sigaltstack_admission(true, true), Ok(()));
+            assert_eq!(sigaltstack_admission(false, false), Ok(()));
+            assert_eq!(strip_onstack(0b11, 0b01), 0b10);
+            assert_eq!(arch_arm_admission(true, false), Err(EINVAL));
+            assert_eq!(arch_arm_admission(true, true), Ok(()));
+            assert_eq!(arch_arm_admission(false, false), Ok(()));
+        }
+    }
+}

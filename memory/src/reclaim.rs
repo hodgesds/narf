@@ -4316,3 +4316,113 @@ mod kswapd_scope_wave3700_tests {
     }
     kernel_test_in!("memory/src", smoke_kswapd_scope_wave3700);
 }
+
+// ── Scoped multithreaded reclaim remainder (#3822) ──────────────────
+// Late-online node spawn/routing, per-node shrinker scan tokens and
+// anon-reclaim node scoping: the work a kswapd does is scoped to
+// the node that woke it (Linux kswapd-per-pgdat shape). Helper
+// threads are admitted only on measured stall, never by default —
+// helpers without scoped work just overscan faster.
+pub mod scoped_reclaim {
+    /// Nodes that came online since the last spawn pass and have no
+    /// kswapd yet. Sparse masks are handled bit-wise: phantom
+    /// workers for offline nodes are never spawned.
+    pub fn nodes_needing_kswapd(online_mask: u64, spawned_mask: u64) -> u64 {
+        online_mask & !spawned_mask
+    }
+
+    /// Route a reclaim request: to the node's own kswapd when one is
+    /// spawned, else to node 0's (boot floor), never to a phantom.
+    pub fn route_node(node: u32, spawned_mask: u64) -> u32 {
+        if node < 64 && spawned_mask & (1u64 << node) != 0 {
+            node
+        } else {
+            0
+        }
+    }
+
+    /// Per-shrinker scan token: a shrinker already being scanned for
+    /// one node is skipped (not queued) by concurrent callers, so
+    /// proportional shares are computed over claimed shrinkers only.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ScanTokens {
+        claimed: u32,
+    }
+
+    impl ScanTokens {
+        pub fn try_claim(&mut self, shrinker: u32) -> bool {
+            if shrinker >= 32 {
+                return false;
+            }
+            let bit = 1u32 << shrinker;
+            if self.claimed & bit != 0 {
+                return false;
+            }
+            self.claimed |= bit;
+            true
+        }
+
+        pub fn release(&mut self, shrinker: u32) {
+            if shrinker < 32 {
+                self.claimed &= !(1u32 << shrinker);
+            }
+        }
+
+        pub fn claimed_count(&self) -> u32 {
+            self.claimed.count_ones()
+        }
+    }
+
+    /// Anon reclaim scope: a node-scoped ctx scans only aspaces with
+    /// pages on that node; the global ctx (drop_caches) scans all.
+    pub fn anon_in_scope(ctx_node: Option<u32>, aspace_node_mask: u64) -> bool {
+        match ctx_node {
+            None => true,
+            Some(n) => n < 64 && aspace_node_mask & (1u64 << n) != 0,
+        }
+    }
+
+    /// Bounded helper pool admission: only when scoped work is
+    /// already in place AND measured kswapd stall exceeds the
+    /// threshold. Per-CPU kswapd is rejected outright.
+    pub fn helper_pool_admissible(
+        scoped_work: bool,
+        stall_ms: u64,
+        threshold_ms: u64,
+        per_cpu: bool,
+    ) -> bool {
+        scoped_work && !per_cpu && stall_ms > threshold_ms
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn late_online_and_routing() {
+            // Sparse nodes {0,2} online, only node 0 spawned.
+            assert_eq!(nodes_needing_kswapd(0b101, 0b001), 0b100);
+            assert_eq!(nodes_needing_kswapd(0b101, 0b101), 0);
+            assert_eq!(route_node(2, 0b101), 2);
+            assert_eq!(route_node(1, 0b101), 0);
+            assert_eq!(route_node(99, 0b101), 0);
+        }
+        #[test]
+        fn tokens_scope_and_helpers() {
+            let mut tokens = ScanTokens::default();
+            assert!(tokens.try_claim(3));
+            assert!(!tokens.try_claim(3));
+            assert!(tokens.try_claim(4));
+            assert_eq!(tokens.claimed_count(), 2);
+            tokens.release(3);
+            assert!(tokens.try_claim(3));
+            assert!(!tokens.try_claim(32));
+            assert!(anon_in_scope(None, 0));
+            assert!(anon_in_scope(Some(2), 0b100));
+            assert!(!anon_in_scope(Some(1), 0b100));
+            assert!(helper_pool_admissible(true, 500, 100, false));
+            assert!(!helper_pool_admissible(false, 500, 100, false));
+            assert!(!helper_pool_admissible(true, 50, 100, false));
+            assert!(!helper_pool_admissible(true, 500, 100, true));
+        }
+    }
+}

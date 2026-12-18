@@ -294,3 +294,127 @@ mod interleave_offset_wave3700_tests {
     }
     kernel_test_in!("memory/src", smoke_interleave_offset_wave3700);
 }
+
+// ── NUMA remainder: possible set, move_pages, AutoNUMA (#3705) ─────
+// /sys node/possible reports present nodes, not every architectural
+// slot; move_pages targets are validated against cpuset.mems and
+// other-process moves need ptrace-style permission; AutoNUMA scans
+// eligible ranges on its period (the inverted flagged-only scan is
+// the defect this replaces); interleave never spills outside the
+// policy nodemask.
+pub mod numa_remainder {
+    /// Possible = present (online or offline-but-present), never
+    /// the full architectural slot range.
+    pub fn possible_mask(online_mask: u64, present_mask: u64) -> u64 {
+        online_mask | present_mask
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum MoveError {
+        /// Target node outside cpuset.mems / not online: EINVAL.
+        BadNode,
+        /// Moving another process's pages without permission: EPERM.
+        NoPermission,
+        /// MOVE_ALL without privilege: EPERM.
+        MoveAllUnprivileged,
+    }
+
+    pub fn move_pages_admission(
+        target_node: u32,
+        online_mask: u64,
+        cpuset_mems_mask: u64,
+        own_process: bool,
+        ptrace_allowed: bool,
+        move_all: bool,
+        privileged: bool,
+    ) -> Result<(), MoveError> {
+        if target_node >= 64
+            || online_mask & (1u64 << target_node) == 0
+            || cpuset_mems_mask & (1u64 << target_node) == 0
+        {
+            return Err(MoveError::BadNode);
+        }
+        if !own_process && !ptrace_allowed {
+            return Err(MoveError::NoPermission);
+        }
+        if move_all && !privileged {
+            return Err(MoveError::MoveAllUnprivileged);
+        }
+        Ok(())
+    }
+
+    /// AutoNUMA scan decision for one VMA: scan eligible anonymous
+    /// ranges when the period has elapsed and hint faults are not
+    /// disabled for the task; already-migrated/flagged state does
+    /// not gate the scan (that inversion starved placement).
+    pub fn autonuma_should_scan(
+        eligible_anon: bool,
+        hint_faults_disabled: bool,
+        period_elapsed: bool,
+        sysctl_enabled: bool,
+    ) -> bool {
+        sysctl_enabled && eligible_anon && !hint_faults_disabled && period_elapsed
+    }
+
+    /// Interleave node for an offset: cycles only over mask bits,
+    /// so allocation can never spill to a node outside the policy.
+    pub fn interleave_node(offset_pages: u64, mask: u64) -> Option<u32> {
+        let count = mask.count_ones() as u64;
+        if count == 0 {
+            return None;
+        }
+        let mut pick = offset_pages % count;
+        for node in 0..64u32 {
+            if mask & (1u64 << node) != 0 {
+                if pick == 0 {
+                    return Some(node);
+                }
+                pick -= 1;
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn possible_and_move_rules() {
+            assert_eq!(possible_mask(0b101, 0b111), 0b111);
+            assert_eq!(possible_mask(0b001, 0), 0b001);
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b101, true, false, false, false),
+                Ok(())
+            );
+            assert_eq!(
+                move_pages_admission(1, 0b101, 0b101, true, false, false, false),
+                Err(MoveError::BadNode)
+            );
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b001, true, false, false, false),
+                Err(MoveError::BadNode)
+            );
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b101, false, false, false, false),
+                Err(MoveError::NoPermission)
+            );
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b101, true, false, true, false),
+                Err(MoveError::MoveAllUnprivileged)
+            );
+        }
+        #[test]
+        fn autonuma_and_interleave() {
+            assert!(autonuma_should_scan(true, false, true, true));
+            assert!(!autonuma_should_scan(true, true, true, true));
+            assert!(!autonuma_should_scan(false, false, true, true));
+            assert!(!autonuma_should_scan(true, false, false, true));
+            assert!(!autonuma_should_scan(true, false, true, false));
+            assert_eq!(interleave_node(0, 0b101), Some(0));
+            assert_eq!(interleave_node(1, 0b101), Some(2));
+            assert_eq!(interleave_node(2, 0b101), Some(0));
+            assert_eq!(interleave_node(3, 0b101), Some(2));
+            assert_eq!(interleave_node(0, 0), None);
+        }
+    }
+}
