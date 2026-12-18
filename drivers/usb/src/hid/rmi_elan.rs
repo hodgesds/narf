@@ -2422,10 +2422,7 @@ pub enum RecoveryRebindAction {
 }
 
 /// Decide the recovery action for one binding.
-pub fn recovery_rebind_action(
-    epoch_changed: bool,
-    binding_present: bool,
-) -> RecoveryRebindAction {
+pub fn recovery_rebind_action(epoch_changed: bool, binding_present: bool) -> RecoveryRebindAction {
     match (epoch_changed, binding_present) {
         (false, _) => RecoveryRebindAction::Keep,
         (true, true) => RecoveryRebindAction::ReleaseAndReprobe,
@@ -2435,15 +2432,27 @@ pub fn recovery_rebind_action(
 
 /// Unregister every RMI/Elan touchpad bound on `controller`.
 /// Called on a controller recovery epoch change.
+///
+/// Held contacts are released through the evdev node BEFORE the
+/// binding is dropped (#2795, the ReleaseAndReprobe arm's first
+/// half): recovery used to drop bindings with fingers possibly
+/// down, and since the node is unregistered in the same breath
+/// userspace never saw the releases — a stuck contact survived
+/// the recovery that was supposed to clear it. Same release the
+/// pump-error and mouse-mode paths already perform.
 pub fn unregister_all_rmi_elan(controller: u8) {
-    let slots: Vec<u8> = RMI_ELAN_DEVICES
-        .of(controller)
-        .lock()
-        .iter()
-        .map(|b| b.slot_id)
-        .collect();
-    for slot in slots {
-        unregister_rmi_elan_evdev(controller, slot);
+    let bindings: Vec<Arc<RmiElanBinding>> = {
+        let g = RMI_ELAN_DEVICES.of(controller).lock();
+        g.clone()
+    };
+    for binding in &bindings {
+        if recovery_rebind_action(true, true) == RecoveryRebindAction::ReleaseAndReprobe {
+            binding
+                .pump
+                .lock()
+                .release_all(binding.x_range, binding.y_range, &binding.evdev_node);
+        }
+        unregister_rmi_elan_evdev(controller, binding.slot_id);
     }
 }
 
@@ -5094,9 +5103,7 @@ pub(crate) mod tests {
         {
             return TestResult::Fail("no epoch change must keep bindings");
         }
-        if recovery_rebind_action(true, true)
-            != RecoveryRebindAction::ReleaseAndReprobe
-        {
+        if recovery_rebind_action(true, true) != RecoveryRebindAction::ReleaseAndReprobe {
             return TestResult::Fail("epoch change + binding must re-probe");
         }
         if recovery_rebind_action(true, false) != RecoveryRebindAction::Noop {
