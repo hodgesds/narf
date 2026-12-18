@@ -659,8 +659,30 @@ fn plan_unix(fd: u32, e: &UnixSkEntry, all: &[UnixSkEntry]) -> Result<PlannedSoc
             String::from_utf8_lossy(&e.name)
         )));
     }
+    // sun_path is 108 bytes including the NUL: a longer name
+    // cannot be rebound as recorded. A relative pathname would
+    // rebind under the restorer's cwd, a different socket.
+    if e.name.len() > 108 {
+        return Err(invalid(alloc::format!(
+            "fd {fd}: unix socket name is {} bytes, over the sun_path bound",
+            e.name.len()
+        )));
+    }
+    if !e.name.is_empty() && e.name[0] != 0 && e.name[0] != b'/' {
+        return Err(unsupported(alloc::format!(
+            "fd {fd}: unix pathname socket with relative name {}; \
+             rebinding it would depend on the restorer cwd",
+            String::from_utf8_lossy(&e.name)
+        )));
+    }
     match e.state {
         TCP_LISTEN => {
+            if e.peer != 0 {
+                return Err(invalid(alloc::format!(
+                    "fd {fd}: listening unix socket naming peer ino {}",
+                    e.peer
+                )));
+            }
             if e.name.is_empty() {
                 return Err(invalid(alloc::format!(
                     "fd {fd}: listening unix socket with no name to rebind"
