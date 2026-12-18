@@ -52,6 +52,8 @@ pub mod callback_scope;
 pub mod fault_containment;
 pub mod got;
 pub mod kabi;
+pub mod kabi_export_gate;
+pub mod kabi_relocator;
 mod kabi_accel;
 pub mod kabi_cpufreq;
 pub mod kabi_crypto;
