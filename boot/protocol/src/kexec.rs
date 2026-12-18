@@ -75,6 +75,9 @@ pub enum Refusal {
     /// The execute step — AP parking, DMA/MSI quiesce, purgatory
     /// jump — is the next slice; a validated load is not staged.
     ExecuteNotYet,
+    /// Execute authority is not the initial pid namespace's
+    /// `CAP_SYS_BOOT`: a container owner must not kexec the host.
+    ExecuteAuthority,
 }
 
 impl Refusal {
@@ -85,6 +88,7 @@ impl Refusal {
             Refusal::ArchMismatch => "kexec foreign-arch image",
             Refusal::EfiRuntimeAdoption => "kexec EFI runtime-service adoption",
             Refusal::ExecuteNotYet => "kexec execute (quiesce + purgatory jump)",
+            Refusal::ExecuteAuthority => "kexec execute without initial-namespace CAP_SYS_BOOT",
         }
     }
 }
@@ -495,113 +499,101 @@ pub fn plan_staging(
     })
 }
 
-/// One purgatory copy: `len` bytes from staging `src` to segment
-/// destination `dst`, then `zero_len` zero bytes at `dst + len`
-/// (the `memsz - bufsz` tail `kexec_load` promises zeroed).
+/// One ordered step of the execute sequence (#4274). The
+/// order is the safety argument: APs park first so no other
+/// CPU runs loader code while devices quiesce; DMA/MSI
+/// quiesce and IOMMU teardown precede the staging copy so no
+/// device writes into a destination mid-copy; the purgatory
+/// jump is last and never returns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PurgatoryCopy {
-    pub src: u64,
-    pub dst: u64,
-    pub len: u64,
-    pub zero_len: u64,
+pub enum ExecuteStep {
+    /// INIT every AP and wait for it to park (the BSP need
+    /// not be MADT CPU 0 after a kexec handoff).
+    ParkAps,
+    /// Park every device's bus mastering and MSI/MSI-X
+    /// delivery (the send side of #4204/#4268).
+    QuiesceDmaMsi,
+    /// Tear down IOMMU translation so no stale table walks
+    /// loader memory after the jump.
+    TeardownIommu,
+    /// Purgatory copies each staging buffer to its segment
+    /// destination (destinations may overwrite the loader).
+    CopyStagingToDestinations,
+    /// Jump to the entry point with `%rsi` = zero page
+    /// (`code32_start + 0x200` for a bzImage payload).
+    JumpPurgatory,
 }
 
-/// The ordered work purgatory performs after quiesce (#4008 execute
-/// slice, plan half): copy every staged segment to its destination,
-/// zero each tail, then jump to `entry` with `%rsi = zero_page`
-/// (the bzImage 64-bit entry contract). Pure planning: the AP
-/// parking, DMA/MSI quiesce and the jump itself remain
-/// [`Refusal::ExecuteNotYet`] until the execute slice wires them.
+/// A validated execute request: everything the quiesce-and-
+/// jump slice will consume, decided before anything parks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PurgatoryPlan {
+pub struct ExecutePlan {
     pub entry: u64,
+    pub purgatory: u64,
     pub zero_page: u64,
-    pub copies: [PurgatoryCopy; KEXEC_SEGMENT_MAX],
-    pub copy_count: usize,
-    /// Total bytes copied plus zeroed; equals the load's total memsz.
-    pub total_written: u64,
+    pub steps: [ExecuteStep; 5],
 }
 
-/// Build the purgatory copy list from a staging plan. Refuses a
-/// hand-built or stale staging plan whose copies would clobber the
-/// control block (purgatory/zero page/cmdline), another segment's
-/// staging source, or the entry point's own segment before it is
-/// copied — purgatory runs from the control block, so a destination
-/// overlapping it would overwrite the code performing the copy.
-pub fn plan_purgatory(
-    staging: &StagingPlan,
-    segments: &[Segment],
-) -> Result<PurgatoryPlan, KexecError> {
-    if segments.len() != staging.segment_count
-        || segments.is_empty()
-        || segments.len() > KEXEC_SEGMENT_MAX
+/// Inputs to [`plan_execute`], reduced to what the planner
+/// decides. `staging` is the plan [`plan_staging`] produced
+/// for the loaded image, once staging ownership exists.
+#[derive(Copy, Clone, Debug)]
+pub struct ExecuteRequest {
+    pub staging: Option<StagingPlan>,
+    /// `kexec_load` flags the image was loaded with.
+    pub flags: u64,
+    /// Caller holds `CAP_SYS_BOOT` over the *initial* pid
+    /// namespace's user namespace (not a container's).
+    pub initial_ns_cap_sys_boot: bool,
+    /// The request asks to adopt EFI runtime services.
+    pub efi_runtime_adoption: bool,
+}
+
+/// Plan `reboot(LINUX_REBOOT_CMD_KEXEC)` execution, or refuse
+/// by name. Pure: parks nothing, copies nothing, jumps
+/// nowhere — the execute slice runs [`ExecutePlan::steps`]
+/// in order and any step failure before the copy leaves the
+/// loader running (after the copy starts there is no way
+/// back, which is why every refusal is decidable here).
+///
+/// Authority is checked first, as Linux checks
+/// `CAP_SYS_BOOT` before looking at the request: a container
+/// owner holding the capability over its own namespace gets
+/// the named refusal, never a host kexec.
+pub fn plan_execute(request: &ExecuteRequest) -> Result<ExecutePlan, KexecError> {
+    if !request.initial_ns_cap_sys_boot {
+        return Err(KexecError::Refused(Refusal::ExecuteAuthority));
+    }
+    if request.flags & KEXEC_ON_CRASH != 0 {
+        return Err(KexecError::Refused(Refusal::CrashKernel));
+    }
+    if request.flags & KEXEC_PRESERVE_CONTEXT != 0 {
+        return Err(KexecError::Refused(Refusal::PreserveContext));
+    }
+    if request.efi_runtime_adoption {
+        return Err(KexecError::Refused(Refusal::EfiRuntimeAdoption));
+    }
+    let staging = request
+        .staging
+        .ok_or(KexecError::Refused(Refusal::ExecuteNotYet))?;
+    if staging.segment_count == 0
+        || staging.entry == 0
+        || staging.purgatory == 0
+        || staging.zero_page == 0
     {
         return Err(Error::InvalidSegment.into());
     }
-    let control_len = if staging.cmdline == 0 {
-        2 * crate::PAGE_SIZE
-    } else {
-        3 * crate::PAGE_SIZE
-    };
-    if staging.zero_page != staging.purgatory + crate::PAGE_SIZE
-        || (staging.cmdline != 0 && staging.cmdline != staging.purgatory + 2 * crate::PAGE_SIZE)
-    {
-        return Err(Error::InvalidSegment.into());
-    }
-    let control = PhysRange {
-        start: staging.purgatory,
-        len: control_len,
-    };
-    let mut copies = [PurgatoryCopy {
-        src: 0,
-        dst: 0,
-        len: 0,
-        zero_len: 0,
-    }; KEXEC_SEGMENT_MAX];
-    let mut total_written: u64 = 0;
-    let mut entry_covered = false;
-    for (i, segment) in segments.iter().enumerate() {
-        let dst_end = segment
-            .mem
-            .checked_add(segment.memsz)
-            .ok_or(Error::Overflow)?;
-        if segment.memsz == 0 || segment.bufsz > segment.memsz {
-            return Err(Error::InvalidSegment.into());
-        }
-        if control.overlaps(segment.mem, dst_end) {
-            return Err(Error::Overlap.into());
-        }
-        // No destination may overwrite a staging source that a
-        // later (or this) copy still reads.
-        for (j, other) in segments.iter().enumerate() {
-            let src = PhysRange {
-                start: staging.segment_staging[j],
-                len: other.memsz,
-            };
-            if src.overlaps(segment.mem, dst_end) {
-                return Err(Error::Overlap.into());
-            }
-        }
-        copies[i] = PurgatoryCopy {
-            src: staging.segment_staging[i],
-            dst: segment.mem,
-            len: segment.bufsz,
-            zero_len: segment.memsz - segment.bufsz,
-        };
-        total_written = total_written
-            .checked_add(segment.memsz)
-            .ok_or(Error::Overflow)?;
-        entry_covered |= staging.entry >= segment.mem && staging.entry < dst_end;
-    }
-    if !entry_covered {
-        return Err(Error::InvalidSegment.into());
-    }
-    Ok(PurgatoryPlan {
+    Ok(ExecutePlan {
         entry: staging.entry,
+        purgatory: staging.purgatory,
         zero_page: staging.zero_page,
-        copies,
-        copy_count: segments.len(),
-        total_written,
+        steps: [
+            ExecuteStep::ParkAps,
+            ExecuteStep::QuiesceDmaMsi,
+            ExecuteStep::TeardownIommu,
+            ExecuteStep::CopyStagingToDestinations,
+            ExecuteStep::JumpPurgatory,
+        ],
     })
 }
 
@@ -1153,42 +1145,69 @@ mod tests {
         )
         .is_err());
     }
-    #[test]
-    fn purgatory_copies_stage_to_destination_with_zero_tails() {
-        let e820 = usable_map();
-        let mut segments = [segment(0x1000_0000, 0x20_0000), segment(0x8000, 0x1000)];
-        segments[0].bufsz = 0x1f_0000;
-        let staging = plan_staging(0x1000_0200, &segments, 0, &e820, &[], &[], 64).unwrap();
-        let plan = plan_purgatory(&staging, &segments).unwrap();
-        assert_eq!(plan.entry, 0x1000_0200);
-        assert_eq!(plan.zero_page, staging.zero_page);
-        assert_eq!(plan.copy_count, 2);
-        assert_eq!(plan.copies[0].src, staging.segment_staging[0]);
-        assert_eq!(plan.copies[0].dst, 0x1000_0000);
-        assert_eq!(plan.copies[0].len, 0x1f_0000);
-        assert_eq!(plan.copies[0].zero_len, 0x1_0000);
-        assert_eq!(plan.copies[1].zero_len, 0);
-        assert_eq!(plan.total_written, 0x20_1000);
-    }
 
     #[test]
-    fn purgatory_refuses_clobbering_plans() {
+    fn execute_plan_orders_quiesce_before_copy_and_jump() {
         let e820 = usable_map();
-        let segments = [segment(0x1000_0000, 0x1000)];
-        let staging = plan_staging(0x1000_0000, &segments, 0, &e820, &[], &[], 0).unwrap();
-        // Destination moved onto the control block purgatory runs from.
-        let clobber = [segment(staging.purgatory, 0x1000)];
+        let staging = plan_staging(
+            0x1000_0000,
+            &[segment(0x1000_0000, 0x1000)],
+            0,
+            &e820,
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let request = ExecuteRequest {
+            staging: Some(staging),
+            flags: 0,
+            initial_ns_cap_sys_boot: true,
+            efi_runtime_adoption: false,
+        };
+        let plan = plan_execute(&request).unwrap();
+        assert_eq!(plan.entry, staging.entry);
         assert_eq!(
-            plan_purgatory(&staging, &clobber),
-            Err(KexecError::Invalid(Error::Overlap))
+            plan.steps,
+            [
+                ExecuteStep::ParkAps,
+                ExecuteStep::QuiesceDmaMsi,
+                ExecuteStep::TeardownIommu,
+                ExecuteStep::CopyStagingToDestinations,
+                ExecuteStep::JumpPurgatory,
+            ]
         );
-        // Destination moved onto its own staging source.
-        let self_clobber = [segment(staging.segment_staging[0], 0x1000)];
-        assert!(plan_purgatory(&staging, &self_clobber).is_err());
-        // Stale plan: segment count and entry no longer agree.
-        assert!(plan_purgatory(&staging, &[]).is_err());
-        let mut stale = staging;
-        stale.entry = 0x2000_0000;
-        assert!(plan_purgatory(&stale, &segments).is_err());
+        // Container authority refuses first, even with a
+        // staged image and crash flags also present.
+        let container = ExecuteRequest {
+            initial_ns_cap_sys_boot: false,
+            flags: KEXEC_ON_CRASH,
+            ..request
+        };
+        assert_eq!(
+            plan_execute(&container),
+            Err(KexecError::Refused(Refusal::ExecuteAuthority))
+        );
+        // Named refusals stand; nothing staged is not yet.
+        for (flags, efi, want) in [
+            (KEXEC_ON_CRASH, false, Refusal::CrashKernel),
+            (KEXEC_PRESERVE_CONTEXT, false, Refusal::PreserveContext),
+            (0, true, Refusal::EfiRuntimeAdoption),
+        ] {
+            let refused = ExecuteRequest {
+                flags,
+                efi_runtime_adoption: efi,
+                ..request
+            };
+            assert_eq!(plan_execute(&refused), Err(KexecError::Refused(want)));
+        }
+        let unstaged = ExecuteRequest {
+            staging: None,
+            ..request
+        };
+        assert_eq!(
+            plan_execute(&unstaged),
+            Err(KexecError::Refused(Refusal::ExecuteNotYet))
+        );
     }
 }
