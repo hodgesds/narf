@@ -702,3 +702,43 @@ mod lanef_virtio_indirect_tests {
         assert_eq!(chain_desc_cost(8, false), 8);
     }
 }
+
+/// `VIRTIO_RING_F_EVENT_IDX` notification decision (#4102),
+/// pure for the queue notify path: with EVENT_IDX negotiated
+/// the device asks to be notified only when the avail index
+/// reaches `avail_event`; the driver must notify when the
+/// new avail index crosses that event index in wrapping
+/// u16 arithmetic (the `vring_need_event` test from Linux
+/// `include/linux/virtio_ring.h`). Without EVENT_IDX, the
+/// `NO_NOTIFY` flag alone decides.
+pub fn event_idx_need_notify(
+    event_idx_negotiated: bool,
+    no_notify_flag: bool,
+    avail_event: u16,
+    old_avail_idx: u16,
+    new_avail_idx: u16,
+) -> bool {
+    if !event_idx_negotiated {
+        return !no_notify_flag;
+    }
+    new_avail_idx.wrapping_sub(avail_event).wrapping_sub(1)
+        < new_avail_idx.wrapping_sub(old_avail_idx)
+}
+
+#[cfg(test)]
+mod w2l5_event_idx_tests {
+    use super::event_idx_need_notify;
+
+    #[test]
+    fn event_idx_crossing() {
+        // No EVENT_IDX: flag decides.
+        assert!(event_idx_need_notify(false, false, 0, 0, 1));
+        assert!(!event_idx_need_notify(false, true, 0, 0, 1));
+        // Event at 5: crossing it notifies, stopping short does not.
+        assert!(event_idx_need_notify(true, false, 5, 4, 6));
+        assert!(!event_idx_need_notify(true, false, 5, 0, 4));
+        // Wrapping indices still cross correctly.
+        assert!(event_idx_need_notify(true, false, 0, 0xffff, 1));
+        assert!(!event_idx_need_notify(true, false, 10, 0xffff, 2));
+    }
+}
