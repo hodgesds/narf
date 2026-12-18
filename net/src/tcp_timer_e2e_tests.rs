@@ -71,8 +71,9 @@ use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_S
 use crate::route;
 use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno};
 use crate::tcp::core::{
-    self, __with_tcb, __with_tcb_mut, accept, close, handle_segment, listen, lookup_tcb, send,
-    shutdown, tick_retransmit, KEEPALIVE_IDLE_NS, PERSIST_INITIAL_NS, PERSIST_MAX_NS,
+    self, __with_tcb, __with_tcb_mut, accept, close, connect_start_in, handle_segment, listen,
+    lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions, KEEPALIVE_IDLE_NS,
+    PERSIST_INITIAL_NS, PERSIST_MAX_NS,
 };
 use crate::tcp::retransmit::{RttEstimator, MAX_RETRANSMITS, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
@@ -1292,6 +1293,58 @@ fn smoke_tcp_user_timeout_aborts_unacked() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/timer", smoke_tcp_user_timeout_aborts_unacked);
+
+// Smoke 17d — shutdown(SHUT_WR) in SYN-SENT is recorded (#4083
+// item 5): Linux `inet_shutdown` sets SEND_SHUTDOWN first, so
+// establishment queues the FIN and sends answer EPIPE.
+fn smoke_shutdown_syn_sent_queues_fin() -> TestResult {
+    const IFACE: &str = "tcp-timer-s17d";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 4];
+    const GW: [u8; 4] = [10, 0, 56, 4];
+    const PEER_IP: [u8; 4] = [10, 0, 56, 2];
+    timer_full_reset(IFACE, LOCAL_IP, GW);
+    let id = match connect_start_in(0, PEER_IP, 56_200, ConnectOptions::default()) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("connect_start failed"),
+    };
+    if __with_tcb(id, |t| t.state).unwrap_or(TcpState::Closed) != TcpState::SynSent {
+        return TestResult::Fail("not in SYN-SENT after connect_start");
+    }
+    if shutdown(id, Shutdown::Write).is_err() {
+        return TestResult::Fail("shutdown in SYN-SENT failed");
+    }
+    if send_errno(id, b"x") != Err(narf_lib::errno::EPIPE as i32) {
+        return TestResult::Fail("send after SYN-SENT shutdown is not EPIPE");
+    }
+    let (local_port, iss) = __with_tcb(id, |t| (t.local_port, t.iss)).unwrap_or((0, 0));
+    let _ = timer_drain_captured();
+    let synack = build_tcp_seg(TcpSegSpec {
+        src_ip: PEER_IP,
+        dst_ip: LOCAL_IP,
+        src_port: 56_200,
+        dst_port: local_port,
+        seq: 0x1700_0000,
+        ack: iss.wrapping_add(1),
+        flags: FLAG_SYN | FLAG_ACK,
+        window: 65535,
+        payload: &[],
+    });
+    handle_segment(PEER_IP, LOCAL_IP, &synack[ETH_HDR_LEN + IPV4_HDR_LEN..]);
+    if __with_tcb(id, |t| (t.state, t.fin_sent)).unwrap_or((TcpState::Closed, false))
+        != (TcpState::FinWait1, true)
+    {
+        return TestResult::Fail("recorded shutdown did not queue FIN at establishment");
+    }
+    if !timer_drain_captured()
+        .iter()
+        .any(|f| frame_flags(f) & FLAG_FIN != 0)
+    {
+        return TestResult::Fail("no FIN on the wire after establishment");
+    }
+    let _ = close(id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_shutdown_syn_sent_queues_fin);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 18 — TIME-WAIT 2*MSL expiry removes TCB

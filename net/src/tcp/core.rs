@@ -430,6 +430,11 @@ pub struct Tcb {
     /// Linux `RCV_SHUTDOWN`: the user shut down the read side. Queued data
     /// stays readable; once it is drained, reads return 0.
     pub rcv_shutdown: bool,
+    /// Linux `SEND_SHUTDOWN`: the user shut down the write side.
+    /// Recorded even in SYN-SENT (where no FIN can go out yet) so
+    /// establishment queues the FIN instead of silently dropping
+    /// the shutdown (`inet_shutdown` records the bit first).
+    pub send_shutdown: bool,
 
     /// Output device selected with the IPv4 next hop at active or passive
     /// open. IPv6 fills this on first data send. Data segments reuse the
@@ -1180,6 +1185,7 @@ impl Tcb {
             sk_err: 0,
             sk_err_soft: 0,
             rcv_shutdown: false,
+            send_shutdown: false,
             egress: None,
             tstamp: None,
             tls_tx: None,
@@ -3032,6 +3038,11 @@ pub fn send_errno_sockc(
         match t.state {
             TcpState::Established | TcpState::CloseWait => {}
             TcpState::SynSent | TcpState::SynReceived => {
+                // `SEND_SHUTDOWN` recorded during the handshake:
+                // Linux `sk_stream_error` answers EPIPE, not EAGAIN.
+                if t.send_shutdown {
+                    return Err(take_sk_err(&mut t).unwrap_or(epipe));
+                }
                 return Err(take_sk_err(&mut t).unwrap_or(errno::EAGAIN as i32));
             }
             _ => return Err(take_sk_err(&mut t).unwrap_or(epipe)),
@@ -3267,6 +3278,7 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
             t.recv_buf = RecvBuf::new(t.recv_buf.limit);
         }
         Shutdown::Write | Shutdown::Both => {
+            t.send_shutdown = true;
             if !t.fin_sent
                 && matches!(
                     t.state,
@@ -6128,6 +6140,12 @@ fn handle_in_syn_sent(
         let una = t.snd_una;
         t.send_buf.unacked_head_seq = una;
         t.state = TcpState::Established;
+        // A shutdown(SHUT_WR) recorded in SYN-SENT/SYN-RECEIVED
+        // (`SEND_SHUTDOWN`, #4083 item 5) queues its FIN now that
+        // the connection exists, instead of being lost.
+        if t.send_shutdown && !t.fin_sent {
+            do_shutdown(&mut t, Shutdown::Write);
+        }
         t.tcp_timer_reduce();
         // Take an RTT sample from the SYN's queue entry.
         if let Some(seg) = t.retx_queue.pop_front() {
@@ -6145,6 +6163,9 @@ fn handle_in_syn_sent(
     }
     // Final ACK of the handshake.
     send_ack(arc, 0);
+    if arc.lock().fin_sent {
+        pump_send(arc);
+    }
     let _ = payload; // SYN+ACK shouldn't carry data
                      // `tcp_finish_connect` → `sk_state_change`: wake a connect(2) parked on
                      // this socket (`inet_wait_for_connect`) and pollers waiting for POLLOUT.
@@ -6169,6 +6190,12 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
         t.snd_wl2 = hdr.acknowledgement;
         t.send_buf.unacked_head_seq = t.snd_una;
         t.state = TcpState::Established;
+        // A shutdown(SHUT_WR) recorded in SYN-SENT/SYN-RECEIVED
+        // (`SEND_SHUTDOWN`, #4083 item 5) queues its FIN now that
+        // the connection exists, instead of being lost.
+        if t.send_shutdown && !t.fin_sent {
+            do_shutdown(&mut t, Shutdown::Write);
+        }
         t.tcp_timer_reduce();
         if let Some(seg) = t.retx_queue.pop_front() {
             if !seg.retransmitted {
