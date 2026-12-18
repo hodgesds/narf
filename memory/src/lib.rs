@@ -40,6 +40,8 @@ pub mod domain_heap;
 pub mod domain_state;
 pub mod edac;
 pub mod frame;
+pub mod allowlist_ratchet;
+pub mod frame_budget_analysis;
 pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
