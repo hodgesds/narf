@@ -1098,3 +1098,216 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
         "vfat"
     }
 }
+
+/// FAT BPB geometry validation (#3687; Microsoft FATGEN103 §3 +
+/// Linux `fat_read_super` checks): a torn or crafted boot sector
+/// must be refused at mount, not trusted into arithmetic that reads
+/// outside the volume. Cluster count decides FAT12/16/32 — never
+/// the filesystem-type string.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FatBpb {
+    pub bytes_per_sector: u16,
+    pub sectors_per_cluster: u8,
+    pub reserved_sectors: u16,
+    pub num_fats: u8,
+    pub root_entry_count: u16,
+    pub total_sectors_16: u16,
+    pub fat_size_16: u16,
+    pub total_sectors_32: u32,
+    pub fat_size_32: u32,
+    pub media: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatKind {
+    Fat12,
+    Fat16,
+    Fat32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatGeometry {
+    pub kind: FatKind,
+    pub total_sectors: u64,
+    pub fat_size_sectors: u64,
+    pub root_dir_sectors: u64,
+    pub data_sectors: u64,
+    pub count_of_clusters: u64,
+    pub first_data_sector: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatBpbVerdict {
+    Valid(FatGeometry),
+    RefuseBadSectorSize,
+    RefuseBadClusterSize,
+    RefuseNoFats,
+    RefuseNoReserved,
+    RefuseZeroTotal,
+    RefuseFatSizeMismatch,
+    RefuseRootEntriesMismatch,
+    RefuseTooFewClusters,
+}
+
+pub fn fat_bpb_verdict(bpb: FatBpb) -> FatBpbVerdict {
+    if !matches!(bpb.bytes_per_sector, 512 | 1024 | 2048 | 4096) {
+        return FatBpbVerdict::RefuseBadSectorSize;
+    }
+    if bpb.sectors_per_cluster == 0 || !bpb.sectors_per_cluster.is_power_of_two() {
+        return FatBpbVerdict::RefuseBadClusterSize;
+    }
+    // Cluster size cap: 32 MiB (FATGEN103).
+    if u32::from(bpb.bytes_per_sector) * u32::from(bpb.sectors_per_cluster) > 32 * 1024 * 1024 {
+        return FatBpbVerdict::RefuseBadClusterSize;
+    }
+    if bpb.num_fats == 0 {
+        return FatBpbVerdict::RefuseNoFats;
+    }
+    if bpb.reserved_sectors == 0 {
+        return FatBpbVerdict::RefuseNoReserved;
+    }
+    let total_sectors = if bpb.total_sectors_16 != 0 {
+        u64::from(bpb.total_sectors_16)
+    } else {
+        u64::from(bpb.total_sectors_32)
+    };
+    if total_sectors == 0 {
+        return FatBpbVerdict::RefuseZeroTotal;
+    }
+    let fat_size = if bpb.fat_size_16 != 0 {
+        u64::from(bpb.fat_size_16)
+    } else {
+        u64::from(bpb.fat_size_32)
+    };
+    if fat_size == 0 {
+        return FatBpbVerdict::RefuseFatSizeMismatch;
+    }
+    let root_dir_sectors =
+        (u64::from(bpb.root_entry_count) * 32).div_ceil(u64::from(bpb.bytes_per_sector));
+    let first_data_sector =
+        u64::from(bpb.reserved_sectors) + u64::from(bpb.num_fats) * fat_size + root_dir_sectors;
+    if first_data_sector >= total_sectors {
+        return FatBpbVerdict::RefuseTooFewClusters;
+    }
+    let data_sectors = total_sectors - first_data_sector;
+    let count_of_clusters = data_sectors / u64::from(bpb.sectors_per_cluster);
+    // FATGEN103 cluster-count thresholds.
+    let kind = if count_of_clusters < 4085 {
+        FatKind::Fat12
+    } else if count_of_clusters < 65525 {
+        FatKind::Fat16
+    } else {
+        FatKind::Fat32
+    };
+    // Shape consistency: FAT32 has no root-entry area and uses the
+    // 32-bit fields; FAT12/16 the reverse.
+    match kind {
+        FatKind::Fat32 => {
+            if bpb.root_entry_count != 0 || bpb.fat_size_16 != 0 || bpb.total_sectors_16 != 0 {
+                return FatBpbVerdict::RefuseRootEntriesMismatch;
+            }
+        }
+        FatKind::Fat12 | FatKind::Fat16 => {
+            if bpb.root_entry_count == 0 {
+                return FatBpbVerdict::RefuseRootEntriesMismatch;
+            }
+        }
+    }
+    if count_of_clusters < 10 {
+        return FatBpbVerdict::RefuseTooFewClusters;
+    }
+    FatBpbVerdict::Valid(FatGeometry {
+        kind,
+        total_sectors,
+        fat_size_sectors: fat_size,
+        root_dir_sectors,
+        data_sectors,
+        count_of_clusters,
+        first_data_sector,
+    })
+}
+
+/// Cluster-to-sector: cluster N (N >= 2) starts at
+/// first_data_sector + (N-2) * sectors_per_cluster.
+pub fn fat_cluster_first_sector(
+    geometry: &FatGeometry,
+    sectors_per_cluster: u8,
+    cluster: u32,
+) -> Option<u64> {
+    if cluster < 2 || u64::from(cluster) > geometry.count_of_clusters + 1 {
+        return None;
+    }
+    Some(geometry.first_data_sector + u64::from(cluster - 2) * u64::from(sectors_per_cluster))
+}
+
+#[cfg(test)]
+mod wave3_fat_bpb_tests {
+    use super::*;
+
+    fn fat32_bpb() -> FatBpb {
+        FatBpb {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            reserved_sectors: 32,
+            num_fats: 2,
+            root_entry_count: 0,
+            total_sectors_16: 0,
+            fat_size_16: 0,
+            total_sectors_32: 2_000_000,
+            fat_size_32: 2000,
+            media: 0xF8,
+        }
+    }
+
+    #[test]
+    fn fat32_geometry() {
+        match fat_bpb_verdict(fat32_bpb()) {
+            FatBpbVerdict::Valid(geo) => {
+                assert_eq!(geo.kind, FatKind::Fat32);
+                assert_eq!(geo.first_data_sector, 32 + 4000);
+                assert_eq!(fat_cluster_first_sector(&geo, 8, 2), Some(4032));
+                assert_eq!(fat_cluster_first_sector(&geo, 8, 1), None);
+            }
+            other => panic!("expected valid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crafted_bpbs_refused() {
+        let mut bpb = fat32_bpb();
+        bpb.bytes_per_sector = 1000;
+        assert_eq!(fat_bpb_verdict(bpb), FatBpbVerdict::RefuseBadSectorSize);
+        let mut bpb = fat32_bpb();
+        bpb.sectors_per_cluster = 3;
+        assert_eq!(fat_bpb_verdict(bpb), FatBpbVerdict::RefuseBadClusterSize);
+        let mut bpb = fat32_bpb();
+        bpb.num_fats = 0;
+        assert_eq!(fat_bpb_verdict(bpb), FatBpbVerdict::RefuseNoFats);
+        let mut bpb = fat32_bpb();
+        bpb.root_entry_count = 512;
+        assert_eq!(
+            fat_bpb_verdict(bpb),
+            FatBpbVerdict::RefuseRootEntriesMismatch
+        );
+    }
+
+    #[test]
+    fn fat16_by_cluster_count() {
+        let bpb = FatBpb {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 4,
+            reserved_sectors: 1,
+            num_fats: 2,
+            root_entry_count: 512,
+            total_sectors_16: 0,
+            fat_size_16: 64,
+            total_sectors_32: 100_000,
+            fat_size_32: 0,
+            media: 0xF8,
+        };
+        match fat_bpb_verdict(bpb) {
+            FatBpbVerdict::Valid(geo) => assert_eq!(geo.kind, FatKind::Fat16),
+            other => panic!("expected valid, got {other:?}"),
+        }
+    }
+}
