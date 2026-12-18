@@ -46,6 +46,7 @@ pub mod rmi4_core;
 pub mod rmi4_platform;
 pub mod rmi_f11_query;
 pub mod rmi_f12_query;
+pub mod rmi_gpio_data;
 pub mod smbus_rmi;
 pub mod smbus_rmi_attn;
 pub mod wacom;
