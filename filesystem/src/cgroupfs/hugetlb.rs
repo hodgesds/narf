@@ -388,3 +388,201 @@ fn uncharge_hook(phys: u64) {
 pub fn charged_pages() -> usize {
     CHARGES.lock().len()
 }
+
+/// cgroup-v2 `hugetlb` controller accounting (#4117; Linux
+/// mm/hugetlb_cgroup.c): per page-size `hugetlb.<size>.max`,
+/// `.current`, `.rsvd.current`, `.events`. Reservation accounting is
+/// the subtle part: a reservation charges `rsvd` at mmap time and
+/// converts to `current` at fault, and the limit is checked against
+/// current+rsvd so two mappings cannot over-commit the same pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HugetlbAccount {
+    /// Pages faulted in.
+    pub current: u64,
+    /// Pages reserved but not yet faulted.
+    pub rsvd: u64,
+    /// `hugetlb.<size>.max` in bytes; `None` is `max`.
+    pub max_bytes: Option<u64>,
+    /// `hugetlb.<size>.rsvd.max` in bytes; `None` is `max`.
+    pub rsvd_max_bytes: Option<u64>,
+    /// Events: times the limit refused an allocation.
+    pub max_events: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HugetlbChargeVerdict {
+    Admit,
+    /// Would exceed max (current+rsvd); bump events, `-ENOMEM`.
+    RefuseOverMax,
+    /// Reservation would exceed rsvd.max.
+    RefuseOverRsvdMax,
+    /// Page size is not a supported huge size.
+    RefuseBadPageSize,
+}
+
+pub const HUGETLB_PAGE_SIZES: &[u64] = &[1 << 21, 1 << 30];
+
+pub fn hugetlb_page_size_supported(page_size: u64) -> bool {
+    HUGETLB_PAGE_SIZES.contains(&page_size)
+}
+
+fn bytes_for(pages: u64, page_size: u64) -> u64 {
+    pages.saturating_mul(page_size)
+}
+
+/// Charge a reservation of `pages` at mmap time.
+pub fn hugetlb_reserve_verdict(
+    account: &HugetlbAccount,
+    page_size: u64,
+    pages: u64,
+) -> HugetlbChargeVerdict {
+    if !hugetlb_page_size_supported(page_size) {
+        return HugetlbChargeVerdict::RefuseBadPageSize;
+    }
+    if let Some(rsvd_max) = account.rsvd_max_bytes {
+        if bytes_for(account.rsvd + pages, page_size) > rsvd_max {
+            return HugetlbChargeVerdict::RefuseOverRsvdMax;
+        }
+    }
+    if let Some(max) = account.max_bytes {
+        if bytes_for(account.current + account.rsvd + pages, page_size) > max {
+            return HugetlbChargeVerdict::RefuseOverMax;
+        }
+    }
+    HugetlbChargeVerdict::Admit
+}
+
+/// Fault-in conversion: a reserved page becoming current does not
+/// change current+rsvd, so it is never refused by the limit; an
+/// unreserved fault (shared mapping past reservation) is checked
+/// like a fresh charge.
+pub fn hugetlb_fault_verdict(
+    account: &HugetlbAccount,
+    page_size: u64,
+    reserved_pages_available: u64,
+) -> HugetlbChargeVerdict {
+    if !hugetlb_page_size_supported(page_size) {
+        return HugetlbChargeVerdict::RefuseBadPageSize;
+    }
+    if reserved_pages_available > 0 {
+        return HugetlbChargeVerdict::Admit;
+    }
+    if let Some(max) = account.max_bytes {
+        if bytes_for(account.current + account.rsvd + 1, page_size) > max {
+            return HugetlbChargeVerdict::RefuseOverMax;
+        }
+    }
+    HugetlbChargeVerdict::Admit
+}
+
+impl HugetlbAccount {
+    pub fn apply_reserve(&mut self, pages: u64) {
+        self.rsvd += pages;
+    }
+
+    pub fn apply_fault(&mut self, was_reserved: bool) {
+        if was_reserved {
+            self.rsvd = self.rsvd.saturating_sub(1);
+        }
+        self.current += 1;
+    }
+
+    pub fn apply_free(&mut self, pages: u64) {
+        self.current = self.current.saturating_sub(pages);
+    }
+
+    pub fn apply_unreserve(&mut self, pages: u64) {
+        self.rsvd = self.rsvd.saturating_sub(pages);
+    }
+
+    pub fn note_refusal(&mut self) {
+        self.max_events += 1;
+    }
+}
+
+/// Parse a `hugetlb.<size>.max` write: bytes or `max`. Linux rounds
+/// the limit down to a page-size multiple when enforcing.
+pub fn hugetlb_parse_max(text: &str, page_size: u64) -> Option<Option<u64>> {
+    let text = text.trim();
+    if text == "max" {
+        return Some(None);
+    }
+    let bytes: u64 = text.parse().ok()?;
+    Some(Some(bytes / page_size.max(1) * page_size.max(1)))
+}
+
+#[cfg(test)]
+mod wave3_cgroup_hugetlb_tests {
+    use super::*;
+
+    const PAGE_2M: u64 = 1 << 21;
+
+    #[test]
+    fn reserve_checks_current_plus_rsvd() {
+        let account = HugetlbAccount {
+            current: 4,
+            rsvd: 4,
+            max_bytes: Some(10 * PAGE_2M),
+            ..Default::default()
+        };
+        assert_eq!(
+            hugetlb_reserve_verdict(&account, PAGE_2M, 2),
+            HugetlbChargeVerdict::Admit
+        );
+        assert_eq!(
+            hugetlb_reserve_verdict(&account, PAGE_2M, 3),
+            HugetlbChargeVerdict::RefuseOverMax
+        );
+    }
+
+    #[test]
+    fn rsvd_max_is_separate() {
+        let account = HugetlbAccount {
+            rsvd: 1,
+            rsvd_max_bytes: Some(2 * PAGE_2M),
+            ..Default::default()
+        };
+        assert_eq!(
+            hugetlb_reserve_verdict(&account, PAGE_2M, 2),
+            HugetlbChargeVerdict::RefuseOverRsvdMax
+        );
+    }
+
+    #[test]
+    fn fault_conversion_never_refused_when_reserved() {
+        let account = HugetlbAccount {
+            current: 10,
+            rsvd: 1,
+            max_bytes: Some(10 * PAGE_2M),
+            ..Default::default()
+        };
+        assert_eq!(
+            hugetlb_fault_verdict(&account, PAGE_2M, 1),
+            HugetlbChargeVerdict::Admit
+        );
+        assert_eq!(
+            hugetlb_fault_verdict(&account, PAGE_2M, 0),
+            HugetlbChargeVerdict::RefuseOverMax
+        );
+        assert_eq!(
+            hugetlb_fault_verdict(&account, 4096, 1),
+            HugetlbChargeVerdict::RefuseBadPageSize
+        );
+    }
+
+    #[test]
+    fn accounting_transitions_and_parse() {
+        let mut account = HugetlbAccount::default();
+        account.apply_reserve(4);
+        account.apply_fault(true);
+        assert_eq!((account.current, account.rsvd), (1, 3));
+        account.apply_free(1);
+        account.apply_unreserve(3);
+        assert_eq!((account.current, account.rsvd), (0, 0));
+        assert_eq!(hugetlb_parse_max("max", PAGE_2M), Some(None));
+        assert_eq!(
+            hugetlb_parse_max("4194305", PAGE_2M),
+            Some(Some(2 * PAGE_2M))
+        );
+    }
+}
