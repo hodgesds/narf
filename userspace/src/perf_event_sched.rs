@@ -519,25 +519,36 @@ mod x86 {
 /// `namespaces` asks for namespace ids on switch. Both are refused
 /// honestly today; this is the record-shape and emission decision
 /// the scheduler seam will consume.
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_SWITCH: u32 = 14;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_SWITCH_CPU_WIDE: u32 = 15;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_NAMESPACES: u32 = 16;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_KSYMBOL: u32 = 17;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_BPF_EVENT: u32 = 18;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_CGROUP: u32 = 19;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_TEXT_POKE: u32 = 20;
 
 /// SWITCH record misc flags: PERF_RECORD_MISC_SWITCH_OUT marks the
 /// outgoing direction; the preempt bit marks involuntary switches.
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_MISC_SWITCH_OUT: u16 = 1 << 13;
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_RECORD_MISC_SWITCH_OUT_PREEMPT: u16 = 1 << 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "kernel-test"))]
 pub enum PerfSwitchDirection {
     In,
     Out { preempted: bool },
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
 pub const fn perf_switch_misc(direction: PerfSwitchDirection) -> u16 {
     match direction {
         PerfSwitchDirection::In => 0,
@@ -558,6 +569,7 @@ pub const fn perf_switch_misc(direction: PerfSwitchDirection) -> u16 {
 /// No record when the attr did not ask, however interesting the
 /// switch is.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(any(test, feature = "kernel-test"))]
 pub struct PerfSwitchFacts {
     pub context_switch_attr: bool,
     pub cpu_wide: bool,
@@ -567,6 +579,7 @@ pub struct PerfSwitchFacts {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "kernel-test"))]
 pub enum PerfSwitchEmission {
     None,
     Switch,
@@ -574,6 +587,7 @@ pub enum PerfSwitchEmission {
     SwitchAndNamespaces,
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn perf_switch_emission(facts: PerfSwitchFacts) -> PerfSwitchEmission {
     if !facts.context_switch_attr && !facts.namespaces_attr {
         return PerfSwitchEmission::None;
@@ -594,8 +608,10 @@ pub fn perf_switch_emission(facts: PerfSwitchFacts) -> PerfSwitchEmission {
 /// NAMESPACES record payload: nr_namespaces then {dev, inode} pairs
 /// for the namespace types Linux reports (net, uts, ipc, pid, user,
 /// mnt, cgroup). Size planner for the ring writer.
+#[cfg(any(test, feature = "kernel-test"))]
 pub const PERF_NAMESPACES_REPORTED: usize = 7;
 
+#[cfg(any(test, feature = "kernel-test"))]
 pub const fn perf_namespaces_record_bytes(nr: usize) -> usize {
     8 + 8 + nr * 16
 }
@@ -604,12 +620,14 @@ pub const fn perf_namespaces_record_bytes(nr: usize) -> usize {
 /// parent at exit only if inherit_stat is set; otherwise children
 /// are counted separately and the parent total excludes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "kernel-test"))]
 pub enum PerfInheritStatVerdict {
     FoldChildIntoParent,
     CountSeparately,
     RefuseInheritStatWithoutInherit,
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn perf_inherit_stat_verdict(inherit: bool, inherit_stat: bool) -> PerfInheritStatVerdict {
     match (inherit, inherit_stat) {
         (true, true) => PerfInheritStatVerdict::FoldChildIntoParent,
@@ -623,12 +641,14 @@ pub fn perf_inherit_stat_verdict(inherit: bool, inherit_stat: bool) -> PerfInher
 /// asking exclude_idle on a per-task event is a no-op Linux accepts,
 /// not an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "kernel-test"))]
 pub enum PerfExcludeIdleVerdict {
     DropIdleSamples,
     NoOpPerTask,
     KeepIdleSamples,
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn perf_exclude_idle_verdict(exclude_idle: bool, cpu_wide: bool) -> PerfExcludeIdleVerdict {
     match (exclude_idle, cpu_wide) {
         (true, true) => PerfExcludeIdleVerdict::DropIdleSamples,

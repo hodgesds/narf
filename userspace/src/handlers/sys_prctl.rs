@@ -698,6 +698,7 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
 // PR_SET_IO_FLUSHER / PR_SCHED_CORE, sigaltstack on-stack EPERM,
 // and aarch64-only arms refusing with EINVAL on x86_64 (Linux
 // shape). Errno values are the Linux ABI.
+#[cfg(any(test, feature = "kernel-test"))]
 pub mod prctl_remainder {
     pub const EPERM: i32 = 1;
     pub const EINVAL: i32 = 22;

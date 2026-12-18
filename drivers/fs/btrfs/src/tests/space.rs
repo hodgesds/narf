@@ -94,11 +94,11 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 /// The table the commits advanced is the one the block-group items hold,
 /// and the live superblock's `bytes_used` is their sum.
 fn table_matches_disk(vol: &Vol) -> Result<(), &'static str> {
-    let advanced = poll_once(space_info::groups(&*vol))
+    let advanced = poll_once(space_info::groups(vol))
         .and_then(|r| r.ok())
         .ok_or("reading the block groups failed")?;
     *vol.space_groups().lock() = None;
-    let read = poll_once(space_info::groups(&*vol))
+    let read = poll_once(space_info::groups(vol))
         .and_then(|r| r.ok())
         .ok_or("reading the block groups failed")?;
     if advanced != read {
