@@ -1263,11 +1263,14 @@ pub struct GuestConfig {
 /// shutdown), and let ordinary guest execution (CR0/3/4
 /// writes, RDTSC, PAUSE, INVLPG) run in hardware.
 ///
-/// Word-5 feature intercepts (INVLPGB, INVPCID, bus-lock,
-/// idle-HLT) are deliberately not set: setting an intercept
-/// bit for a feature the CPU does not advertise risks invalid
-/// guest state, and the foundation caps do not decode those
-/// features yet. Remainder: decode + gate them.
+/// Word-5 feature intercepts: INVLPGB/MCOMMIT/TLBSYNC and
+/// INVPCID are set unconditionally (containment; guest CPUID
+/// claims none of them, so dispatch answers #UD/Unhandled).
+/// BUSLOCK and IDLE_HLT are feature intercepts and are only
+/// set by [`default_intercepts_for`] when the CPU advertises
+/// them (CPUID 0x8000000A EDX[29]/[30]): setting a feature
+/// intercept bit the CPU does not advertise risks invalid
+/// guest state (#3542).
 pub fn default_intercepts() -> [u32; 6] {
     let mut w = [0u32; 6];
     // CR8 is the guest TPR; emulate it, never let it reach
@@ -1323,6 +1326,11 @@ pub fn default_intercepts() -> [u32; 6] {
         // handler exists — containment first.
         intercept::INVLPGB,
         intercept::INVLPGB_ILLEGAL,
+        // INVPCID is not in the guest CPUID whitelist
+        // (leaf 7 EBX bit 10 stays clear in filter_cpuid),
+        // so a guest executing it gets the #UD an absent
+        // feature owes, never a host TLB invalidation.
+        intercept::INVPCID,
         intercept::MCOMMIT,
         intercept::TLBSYNC,
     ] {
@@ -1333,6 +1341,24 @@ pub fn default_intercepts() -> [u32; 6] {
     // MSRPM, where dispatch validates them. The trap exit
     // (0x08F) had no handler, so an early-boot EFER write
     // surfaced Unhandled instead of reaching that check.
+    w
+}
+
+/// [`default_intercepts`] plus the caps-gated word-5
+/// feature intercepts (#3542): BUSLOCK when the CPU
+/// advertises the bus-lock threshold intercept and
+/// IDLE_HLT when it advertises the idle-HLT intercept.
+/// Bus-lock exits surface Unhandled until a threshold
+/// policy exists (containment first, as INVLPGB);
+/// idle-HLT exits dispatch through the Hlt path.
+pub fn default_intercepts_for(caps: &SvmCaps) -> [u32; 6] {
+    let mut w = default_intercepts();
+    if caps.bus_lock_threshold {
+        intercept::set(&mut w, intercept::BUSLOCK);
+    }
+    if caps.idle_hlt {
+        intercept::set(&mut w, intercept::IDLE_HLT);
+    }
     w
 }
 
@@ -1422,7 +1448,7 @@ pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<
 
     *vmcb = Vmcb::zeroed();
     let ctl = &mut vmcb.control;
-    ctl.intercepts = default_intercepts();
+    ctl.intercepts = default_intercepts_for(caps);
     ctl.iopm_base_pa = cfg.iopm_pa;
     ctl.msrpm_base_pa = cfg.msrpm_pa;
     ctl.tsc_offset = cfg.tsc_offset;
@@ -2610,7 +2636,7 @@ pub fn dispatch_exit_full(
         }
     }
     match reason {
-        ExitReason::Hlt => {
+        ExitReason::Hlt | ExitReason::IdleHlt => {
             if !advance_rip(vmcb, vcpu, Some(1)) {
                 return Dispatch::Exit(Exit::Unhandled { reason, exit_code });
             }
@@ -2810,6 +2836,7 @@ pub fn dispatch_exit_full(
         | ExitReason::ReadDr(_)
         | ExitReason::WriteDr(_)
         | ExitReason::Invlpg
+        | ExitReason::Invpcid
         | ExitReason::Monitor
         | ExitReason::Mwait
         | ExitReason::MwaitCond
@@ -2969,6 +2996,21 @@ pub mod tests {
         let w = default_intercepts();
         assert!(intercept::is_set(&w, intercept::RDPRU));
         assert!(intercept::is_set(&w, intercept::INVLPGB));
+        assert!(intercept::is_set(&w, intercept::INVPCID));
+        // Feature intercepts stay clear without the caps,
+        // and set with them (#3542 word-5 gate).
+        assert!(!intercept::is_set(&w, intercept::BUSLOCK));
+        assert!(!intercept::is_set(&w, intercept::IDLE_HLT));
+        let gated = default_intercepts_for(&SvmCaps {
+            bus_lock_threshold: true,
+            idle_hlt: true,
+            ..SvmCaps::default()
+        });
+        assert!(intercept::is_set(&gated, intercept::BUSLOCK));
+        assert!(intercept::is_set(&gated, intercept::IDLE_HLT));
+        assert_eq!(decode_exit(0x0A2), ExitReason::Invpcid);
+        assert_eq!(decode_exit(0x0A5), ExitReason::BusLock);
+        assert_eq!(decode_exit(0x0A6), ExitReason::IdleHlt);
         assert!(intercept::is_set(&w, intercept::MSR_PROT));
         assert!(!intercept::is_set(&w, intercept::TRAP_EFER_WRITE));
         assert_eq!(ExitReason::Npf.name(), "npf");
