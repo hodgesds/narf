@@ -220,3 +220,146 @@ mod tests {
     }
     kernel_test_in!("filesystem/cgroupfs/dmem", smoke_cgroup_dmem_limit_parse);
 }
+
+/// cgroup-v2 `dmem` controller charge decision (#4117; Linux
+/// kernel/cgroup/dmem.c): device-memory regions with
+/// `dmem.capacity`, `dmem.min`, `dmem.low`, `dmem.current`,
+/// `dmem.max`, `dmem.events`. min/low are protection (reclaim
+/// preference), max is the hard limit; a charge is refused when it
+/// would exceed any ancestor's max or the region capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmemAccount {
+    pub current: u64,
+    pub min: u64,
+    pub low: u64,
+    pub max: Option<u64>,
+    pub max_events: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmemChargeVerdict {
+    Admit,
+    RefuseOverMax { level: usize },
+    RefuseOverCapacity,
+    RefuseUnknownRegion,
+}
+
+pub fn dmem_charge_verdict(
+    levels_leaf_to_root: &[DmemAccount],
+    amount: u64,
+    region_capacity: u64,
+    region_known: bool,
+) -> DmemChargeVerdict {
+    if !region_known {
+        return DmemChargeVerdict::RefuseUnknownRegion;
+    }
+    let root_current = levels_leaf_to_root.last().map_or(0, |l| l.current);
+    if root_current.saturating_add(amount) > region_capacity {
+        return DmemChargeVerdict::RefuseOverCapacity;
+    }
+    for (index, level) in levels_leaf_to_root.iter().enumerate() {
+        if let Some(max) = level.max {
+            if level.current.saturating_add(amount) > max {
+                return DmemChargeVerdict::RefuseOverMax { level: index };
+            }
+        }
+    }
+    DmemChargeVerdict::Admit
+}
+
+/// Effective protection, same shape as memory.min/low: bounded by
+/// the parent's effective value and by current usage, low at least
+/// min. Device memory cannot be protected beyond what is charged.
+pub fn dmem_effective_protection(own: DmemAccount, parent_min: u64, parent_low: u64) -> (u64, u64) {
+    let min = own.min.min(parent_min).min(own.current);
+    let low = own
+        .low
+        .min(parent_low.max(parent_min))
+        .min(own.current)
+        .max(min);
+    (min, low)
+}
+
+/// Reclaimable device memory at this level under normal pressure:
+/// usage above effective low.
+pub fn dmem_reclaimable(account: DmemAccount, parent_min: u64, parent_low: u64) -> u64 {
+    let (_, low) = dmem_effective_protection(account, parent_min, parent_low);
+    account.current.saturating_sub(low)
+}
+
+impl DmemAccount {
+    pub fn apply_charge(&mut self, amount: u64) {
+        self.current += amount;
+    }
+
+    pub fn apply_uncharge(&mut self, amount: u64) {
+        self.current = self.current.saturating_sub(amount);
+    }
+
+    pub fn note_refusal(&mut self) {
+        self.max_events += 1;
+    }
+}
+
+#[cfg(test)]
+mod wave3_cgroup_dmem_charge_tests {
+    use super::*;
+
+    fn acct(current: u64, max: Option<u64>) -> DmemAccount {
+        DmemAccount {
+            current,
+            max,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn charge_matrix() {
+        let chain = [acct(100, Some(1000)), acct(900, Some(1000))];
+        assert_eq!(
+            dmem_charge_verdict(&chain, 50, 10_000, true),
+            DmemChargeVerdict::Admit
+        );
+        assert_eq!(
+            dmem_charge_verdict(&chain, 200, 10_000, true),
+            DmemChargeVerdict::RefuseOverMax { level: 1 }
+        );
+        assert_eq!(
+            dmem_charge_verdict(&chain, 50, 920, true),
+            DmemChargeVerdict::RefuseOverCapacity
+        );
+        assert_eq!(
+            dmem_charge_verdict(&chain, 1, 10_000, false),
+            DmemChargeVerdict::RefuseUnknownRegion
+        );
+    }
+
+    #[test]
+    fn protection_and_reclaimable() {
+        let account = DmemAccount {
+            current: 500,
+            min: 300,
+            low: 400,
+            ..Default::default()
+        };
+        assert_eq!(dmem_effective_protection(account, 200, 250), (200, 250));
+        assert_eq!(dmem_reclaimable(account, 200, 250), 250);
+        let small = DmemAccount {
+            current: 100,
+            min: 300,
+            low: 400,
+            ..Default::default()
+        };
+        assert_eq!(dmem_effective_protection(small, 1000, 1000), (100, 100));
+    }
+
+    #[test]
+    fn transitions() {
+        let mut account = acct(0, None);
+        account.apply_charge(64);
+        account.apply_uncharge(128);
+        assert_eq!(account.current, 0);
+        account.note_refusal();
+        assert_eq!(account.max_events, 1);
+    }
+}
