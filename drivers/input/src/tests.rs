@@ -3694,6 +3694,25 @@ mod i2c_hid_smokes {
         smoke_i2c_hid_descriptor_rejects_zero_report_desc_length
     );
 
+    fn smoke_mt_touch_major_minor_is_max_min() -> TestResult {
+        // Issue #2808: Linux mt_process_slot reports major/minor as
+        // max/min of width/height, whichever way round they arrive.
+        use crate::i2c_hid_touch::__touch_major_minor_for_test as mm;
+        if mm(Some(30), Some(10)) != (Some(30), Some(10))
+            || mm(Some(10), Some(30)) != (Some(30), Some(10))
+            || mm(Some(12), None) != (Some(12), None)
+            || mm(None, Some(12)) != (Some(12), None)
+            || mm(None, None) != (None, None)
+        {
+            return TestResult::Fail("touch major/minor is not max/min of width/height");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_mt_touch_major_minor_is_max_min
+    );
+
     pub(super) fn run_async<F>(fut: F) -> TestResult
     where
         F: core::future::Future<Output = TestResult> + Send + 'static,
