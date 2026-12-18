@@ -104,3 +104,40 @@ mod tests {
         assert_eq!(device_speed(3), None);
     }
 }
+
+// ── DSTS decode (#1061) ──────────────────────────────────────────
+
+/// Decoded DSTS (device status, 0xC70C): negotiated connect
+/// speed (bits 2:0, same encoding as DCFG DevSpd), SOF frame
+/// number (bits 24:3), and the device-controller halted bit
+/// (bit 29) a gadget driver polls after RUN_STOP.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DeviceStatus {
+    pub speed: Option<DeviceSpeed>,
+    pub sof_frame: u32,
+    pub halted: bool,
+}
+
+pub fn decode_dsts(dsts: u32) -> DeviceStatus {
+    DeviceStatus {
+        speed: device_speed(dsts & 0x7),
+        sof_frame: (dsts >> 3) & 0x3f_ffff,
+        halted: dsts & (1 << 29) != 0,
+    }
+}
+
+#[cfg(test)]
+mod dwc3_dsts_tests {
+    use super::*;
+
+    #[test]
+    fn dsts_fields() {
+        let dsts = (1 << 29) | (0x1234 << 3) | 4;
+        let status = decode_dsts(dsts);
+        assert_eq!(status.speed, Some(DeviceSpeed::Super));
+        assert_eq!(status.sof_frame, 0x1234);
+        assert!(status.halted);
+        assert_eq!(decode_dsts(0).speed, Some(DeviceSpeed::High));
+        assert!(!decode_dsts(0).halted);
+    }
+}
