@@ -102,6 +102,7 @@ pub(crate) mod devfs_vt;
 pub mod device_mapper;
 pub mod dma_buf;
 pub mod dynamic_debug;
+pub mod dynamic_events;
 pub mod efivarfs;
 pub mod fifo;
 pub mod fs_registry;
