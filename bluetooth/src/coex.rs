@@ -35,24 +35,50 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// function each, dongles simply never publish wifi activity).
 pub const MAX_CONTROLLERS: usize = 4;
 
-bitflags::bitflags! {
-    /// What a Bluetooth controller is doing that wifi must know
-    /// about. Priority order is SCO > ACL > LE > inquiry/page.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct BtActivity: u32 {
-        /// SCO/eSCO voice link up: periodic reserved slots, the
-        /// one tenant wifi must not starve.
-        const SCO = 1 << 0;
-        /// ACL data connection(s) up.
-        const ACL = 1 << 1;
-        /// LE connection(s) up.
-        const LE_CONNECTED = 1 << 2;
-        /// LE advertising (any set enabled).
-        const LE_ADVERTISING = 1 << 3;
-        /// LE scanning or BR/EDR inquiry.
-        const SCANNING = 1 << 4;
-        /// Paging / connecting.
-        const CONNECTING = 1 << 5;
+/// What a Bluetooth controller is doing that wifi must know
+/// about. Priority order is SCO > ACL > LE > inquiry/page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BtActivity(u32);
+
+impl BtActivity {
+    /// SCO/eSCO voice link up: periodic reserved slots, the one
+    /// tenant wifi must not starve.
+    pub const SCO: BtActivity = BtActivity(1 << 0);
+    /// ACL data connection(s) up.
+    pub const ACL: BtActivity = BtActivity(1 << 1);
+    /// LE connection(s) up.
+    pub const LE_CONNECTED: BtActivity = BtActivity(1 << 2);
+    /// LE advertising (any set enabled).
+    pub const LE_ADVERTISING: BtActivity = BtActivity(1 << 3);
+    /// LE scanning or BR/EDR inquiry.
+    pub const SCANNING: BtActivity = BtActivity(1 << 4);
+    /// Paging / connecting.
+    pub const CONNECTING: BtActivity = BtActivity(1 << 5);
+
+    pub const fn empty() -> BtActivity {
+        BtActivity(0)
+    }
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+    pub const fn from_bits_truncate(bits: u32) -> BtActivity {
+        BtActivity(bits & 0x3f)
+    }
+    pub const fn contains(self, other: BtActivity) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub const fn intersects(self, other: BtActivity) -> bool {
+        self.0 & other.0 != 0
+    }
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl core::ops::BitOr for BtActivity {
+    type Output = BtActivity;
+    fn bitor(self, rhs: BtActivity) -> BtActivity {
+        BtActivity(self.0 | rhs.0)
     }
 }
 
