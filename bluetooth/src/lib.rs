@@ -68,6 +68,7 @@ pub mod h5;
 pub mod h5_transport;
 pub mod hci;
 pub mod hci_sock;
+pub mod iso;
 pub mod hfp;
 pub mod hid_profile;
 pub mod hogp;

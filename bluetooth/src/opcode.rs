@@ -256,6 +256,23 @@ pub const HCI_LE_SET_PERIODIC_ADVERTISING_SYNC_TRANSFER_PARAMETERS: u16 =
 /// not affect existing connections.
 pub const HCI_LE_SET_DEFAULT_PERIODIC_ADVERTISING_SYNC_TRANSFER_PARAMETERS: u16 =
     opcode(OGF_LE_CONTROLLER, 0x005D);
+// ── LE Isochronous Channels (§7.8.97–§7.8.110, #4062) ─────────────
+/// HCI_LE_Set_CIG_Parameters (§7.8.97). Variable: 15-byte header +
+/// 9 bytes per CIS (see `crate::iso::encode_set_cig_parameters`).
+pub const HCI_LE_SET_CIG_PARAMETERS: u16 = opcode(OGF_LE_CONTROLLER, 0x0062);
+/// HCI_LE_Create_CIS (§7.8.99). CIS_Count + 4 bytes per CIS.
+pub const HCI_LE_CREATE_CIS: u16 = opcode(OGF_LE_CONTROLLER, 0x0064);
+/// HCI_LE_Remove_CIG (§7.8.100). 1-byte CIG_ID.
+pub const HCI_LE_REMOVE_CIG: u16 = opcode(OGF_LE_CONTROLLER, 0x0065);
+/// HCI_LE_Accept_CIS_Request (§7.8.101). 2-byte connection handle.
+pub const HCI_LE_ACCEPT_CIS_REQUEST: u16 = opcode(OGF_LE_CONTROLLER, 0x0066);
+/// HCI_LE_Reject_CIS_Request (§7.8.102). Handle + reason.
+pub const HCI_LE_REJECT_CIS_REQUEST: u16 = opcode(OGF_LE_CONTROLLER, 0x0067);
+/// HCI_LE_Setup_ISO_Data_Path (§7.8.109).
+pub const HCI_LE_SETUP_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006E);
+/// HCI_LE_Remove_ISO_Data_Path (§7.8.110). Handle + data path direction.
+pub const HCI_LE_REMOVE_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006F);
+
 // ── LE Extended Advertising (§7.8.52..7.8.60) ──────────────────────
 //
 // Bluetooth 5 advertising sets (issue #823). OCFs 0x0035..0x003D
