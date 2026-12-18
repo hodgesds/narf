@@ -597,3 +597,129 @@ fn maybe_send_redirect(
         build_redirect(ICMP_REDIR_HOST, nexthop.0, packet),
     );
 }
+
+// ── IPv6 forwarding decision (#2034) ────────────────────────────────
+//
+// There is still no IPv6 route lookup or egress path, so a transit
+// IPv6 packet cannot be forwarded yet — `dispatch_l3` drops
+// non-local unicast. What #2034 owns is the generation point the
+// forwarding lane will call: Linux `ip6_forward`
+// (net/ipv6/ip6_output.c) checks hop limit first
+// (`icmpv6_send(..., ICMPV6_TIME_EXCEED, ICMPV6_EXC_HOPLIMIT, ...)`),
+// then the egress MTU (`ICMPV6_PKT_TOOBIG` with the next-hop MTU —
+// IPv6 routers never fragment), and only then decrements the hop
+// limit and transmits. This is that decision, pure and
+// fixture-tested, so the route/egress lane wires emission without
+// re-deriving the error semantics. `Icmp6ErrorKind::PacketTooBig`
+// and `TimeExceeded(0)` already exist in `ipv6_stack` for the send
+// half.
+
+/// What `ip6_forward` would do with one transit packet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Ip6ForwardDecision {
+    /// Not forwardable at all: malformed header, multicast or
+    /// unspecified source/destination, or forwarding disabled.
+    /// Silent drop, as Linux drops what `ip6_route_input` never
+    /// hands to the forward path.
+    Drop,
+    /// Hop limit exhausted in transit: ICMPv6 Time Exceeded,
+    /// code 0 (hop limit exceeded), to the source.
+    TimeExceeded,
+    /// Packet exceeds the egress MTU: ICMPv6 Packet Too Big
+    /// carrying the next-hop MTU. IPv6 routers do not fragment.
+    PacketTooBig(u32),
+    /// Forward with this decremented hop limit.
+    Forward { hop_limit: u8 },
+}
+
+/// The `ip6_forward` decision for `packet` (IPv6 header onward, no
+/// Ethernet header) leaving by a link of `egress_mtu` bytes.
+/// `forwarding` is the ingress interface's forwarding setting
+/// (`net.ipv6.conf.<dev>.forwarding`); when it is off the packet
+/// is dropped silently, exactly as a non-forwarding host behaves.
+pub fn ip6_forward_decision(
+    forwarding: bool,
+    packet: &[u8],
+    egress_mtu: u32,
+) -> Ip6ForwardDecision {
+    const HDR: usize = 40;
+    if !forwarding || packet.len() < HDR || packet[0] >> 4 != 6 {
+        return Ip6ForwardDecision::Drop;
+    }
+    let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    if HDR + payload_len > packet.len() {
+        return Ip6ForwardDecision::Drop;
+    }
+    let src = &packet[8..24];
+    let dst = &packet[24..40];
+    // A multicast or unspecified source names nobody to answer, and
+    // multicast destinations are never unicast-forwarded.
+    if src[0] == 0xff || src.iter().all(|&b| b == 0) || dst[0] == 0xff {
+        return Ip6ForwardDecision::Drop;
+    }
+    // Hop limit first, as in Linux: a packet that has run out of
+    // hops is reported even if it also exceeds the egress MTU.
+    let hop_limit = packet[7];
+    if hop_limit <= 1 {
+        return Ip6ForwardDecision::TimeExceeded;
+    }
+    if (HDR + payload_len) as u32 > egress_mtu {
+        return Ip6ForwardDecision::PacketTooBig(egress_mtu);
+    }
+    Ip6ForwardDecision::Forward {
+        hop_limit: hop_limit - 1,
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ip6_forward_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn packet(hop_limit: u8, payload_len: u16) -> Vec<u8> {
+        let mut p = alloc::vec![0u8; 40 + payload_len as usize];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        p[7] = hop_limit;
+        p[8] = 0x20; // src 2001:...
+        p[24] = 0x20; // dst 2001:...
+        p
+    }
+
+    fn smoke_ip6_forward_decision() -> TestResult {
+        let ok = packet(64, 100);
+        if ip6_forward_decision(true, &ok, 1500)
+            != (Ip6ForwardDecision::Forward { hop_limit: 63 })
+        {
+            return TestResult::Fail("ordinary transit packet must forward, hop limit -1");
+        }
+        if ip6_forward_decision(false, &ok, 1500) != Ip6ForwardDecision::Drop {
+            return TestResult::Fail("forwarding off must drop silently");
+        }
+        // Hop limit beats MTU, as in ip6_forward.
+        if ip6_forward_decision(true, &packet(1, 2000), 1500)
+            != Ip6ForwardDecision::TimeExceeded
+        {
+            return TestResult::Fail("hop limit 1 must yield Time Exceeded code 0");
+        }
+        if ip6_forward_decision(true, &packet(64, 2000), 1500)
+            != Ip6ForwardDecision::PacketTooBig(1500)
+        {
+            return TestResult::Fail("oversize transit packet must yield Packet Too Big + MTU");
+        }
+        // Malformed / multicast / unspecified never generate errors.
+        let mut mcast_dst = packet(64, 0);
+        mcast_dst[24] = 0xff;
+        let mut unspec_src = packet(64, 0);
+        unspec_src[8] = 0;
+        if ip6_forward_decision(true, &mcast_dst, 1500) != Ip6ForwardDecision::Drop
+            || ip6_forward_decision(true, &unspec_src, 1500) != Ip6ForwardDecision::Drop
+            || ip6_forward_decision(true, &ok[..20], 1500) != Ip6ForwardDecision::Drop
+        {
+            return TestResult::Fail("multicast/unspecified/malformed must drop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ip-forward", smoke_ip6_forward_decision);
+}
