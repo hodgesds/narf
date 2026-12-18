@@ -26,6 +26,8 @@ pub mod goodix_berlin_irq;
 pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_features;
+pub mod hid_mt_transport_recovery;
+pub mod hid_mt_usb_suspend;
 pub mod hid_multitouch;
 pub mod hid_rmi;
 pub mod hid_sensor;
