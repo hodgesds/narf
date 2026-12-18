@@ -1412,6 +1412,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
             tool_finger_count: Some(3),
             touch: Some(true),
             primary: Some((300, 400)),
+            extra_buttons: None,
         }),
     );
     if n == 0 || state.active_contacts() != 2 {
@@ -1450,6 +1451,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
             tool_finger_count: Some(3),
             touch: Some(false),
             primary: Some((300, 400)),
+            extra_buttons: None,
         }),
     );
     if n != 1 {
@@ -1484,6 +1486,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
             tool_finger_count: Some(0),
             touch: Some(false),
             primary: None,
+            extra_buttons: None,
         }),
     );
     let events = drain(&reader);
@@ -1506,6 +1509,62 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_overrides);
+
+// F$30 extra buttons ride the frame tail (issue #4139): edges
+// only, only for declared keys, inside the frame's one SYN.
+fn smoke_evdev_mt_frame_tail_extra_buttons() -> TestResult {
+    use crate::evdev::{key, DeviceCaps, EventType, MtEvdevState, MtFrameTail, ROUTER};
+    let mut caps = DeviceCaps::new();
+    caps.add_key(key::BTN_SIDE);
+    caps.add_key(key::BTN_FORWARD);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut state = MtEvdevState::new(1);
+    let tail = |extra| {
+        Some(MtFrameTail {
+            extra_buttons: Some(extra),
+            ..Default::default()
+        })
+    };
+    let _ =
+        state.dispatch_frame_with_tail(&node, &[], false, false, false, tail([true, true, false]));
+    let mut events = alloc::vec::Vec::new();
+    while let Some(ev) = reader.poll_event() {
+        events.push(ev);
+    }
+    let has = |code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == code && e.value == value)
+    };
+    if !has(key::BTN_SIDE, 1)
+        || has(key::BTN_EXTRA, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("extra buttons must emit declared edges in one SYN");
+    }
+    // Held state is silent; release emits the falling edge.
+    let n =
+        state.dispatch_frame_with_tail(&node, &[], false, false, false, tail([true, true, false]));
+    if n != 0 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("held extra buttons must not re-report");
+    }
+    let _ =
+        state.dispatch_frame_with_tail(&node, &[], false, false, false, tail([false, false, true]));
+    events.clear();
+    while let Some(ev) = reader.poll_event() {
+        events.push(ev);
+    }
+    if !has(key::BTN_SIDE, 0) || !has(key::BTN_FORWARD, 1) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("extra button release/press edges missing");
+    }
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_extra_buttons);
 
 // ── 4f. MT tool type: reported on down / on change, only when declared ────────
 

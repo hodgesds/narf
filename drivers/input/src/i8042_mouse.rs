@@ -3423,6 +3423,7 @@ fn dispatch_synaptics_semi_mt(
             } else {
                 None
             },
+            extra_buttons: None,
         }),
     );
     if extra_changed && emitted == 0 {
@@ -3714,6 +3715,7 @@ fn dispatch_synaptics_image_mt(
             tool_finger_count: Some(num_fingers),
             touch: None,
             primary: None,
+            extra_buttons: None,
         }),
     );
     if extra_changed && emitted == 0 {
