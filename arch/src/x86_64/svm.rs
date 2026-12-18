@@ -1084,8 +1084,9 @@ pub fn plan_enable(caps: &SvmCaps, hsave_pa: Option<u64>) -> Result<EnablePlan, 
 //   field when V_SPEC_CTRL is present (hardware swaps it around
 //   VMRUN); without the feature guest access #GPs. Guest
 //   PRED_CMD (IBPB) / FLUSH_CMD (L1D_FLUSH) writes issue the
-//   host barrier when the host feature exists; CPUID
-//   advertisement of those bits remains a remainder.
+//   host barrier when the host feature exists; guest CPUID
+//   advertises the AMD speculation bits (Fn8000_0008 EBX
+//   IBPB/IBRS/STIBP/SSBD, host-masked) in `filter_cpuid`.
 // - Hardware-untested until Daniel runs the payload fixture on
 //   AMD silicon (or nested SVM); the fixture skips with a
 //   reason wherever SVM/NP is unavailable, never fake-passes.
@@ -2128,9 +2129,19 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
             (0, 0, host.2 & ecx_mask, host.3 & edx_mask)
         }
         (0x8000_0008, _) => {
-            // Physical/virtual address sizes only; core count
-            // reads as one vCPU, feature EBX zeroed.
-            (host.0 & 0xFFFF, 0, 0, 0)
+            // Physical/virtual address sizes; core count
+            // reads as one vCPU. EBX carries only the AMD
+            // speculation bits dispatch honours — IBPB (12),
+            // IBRS (14), STIBP (15), SSBD (24), masked from
+            // the host (#3542; mirrors
+            // virt::vcpu::cpuid_mask::EXT8_EBX_SPEC). CLZERO,
+            // RDPRU and friends stay clear.
+            (
+                host.0 & 0xFFFF,
+                host.1 & ((1 << 12) | (1 << 14) | (1 << 15) | (1 << 24)),
+                0,
+                0,
+            )
         }
         // 0x8000_000A (SVM features) and everything else:
         // absent.
@@ -3373,9 +3384,11 @@ pub mod tests {
         assert_eq!(ecx & (1 << 2), 0, "SVM hidden");
         assert_ne!(edx & (1 << 29), 0, "LM kept");
         assert_ne!(edx & (1 << 20), 0, "NX kept");
-        let (eax, _, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
+        let (eax, ebx, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
         assert_eq!(eax, 0x0F12);
         assert_eq!(ecx, 0, "one vCPU");
+        // Exactly the honoured speculation bits survive.
+        assert_eq!(ebx, (1 << 12) | (1 << 14) | (1 << 15) | (1 << 24));
         // Hypervisor leaves: KVM signature, features leaf
         // claiming kvmclock (both generations) + steal.
         let (eax, ebx, ecx, edx) = filter_cpuid(0x4000_0000, 0, host);

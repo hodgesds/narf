@@ -868,6 +868,17 @@ pub mod cpuid_mask {
     /// Leaf 0x80000001 EDX: SYSCALL, NX, MMXEXT, FFXSR,
     /// RDTSCP, LM.
     pub const EXT1_EDX: u32 = (1 << 11) | (1 << 20) | (1 << 22) | (1 << 25) | (1 << 27) | (1 << 29);
+    /// Leaf 0x80000008 EBX (AMD only): IBPB (12), IBRS (14),
+    /// STIBP (15), SSBD (24) — the speculation controls whose
+    /// MSRs guest dispatch honours (SPEC_CTRL through the
+    /// VMCB field under V_SPEC_CTRL, PRED_CMD issuing the
+    /// host IBPB; #3542). Every other EBX bit (CLZERO,
+    /// RDPRU, WBNOINVD, ...) stays clear: dispatch does not
+    /// honour those instructions. The mask is applied only
+    /// when the host vendor is AuthenticAMD — on Intel the
+    /// same EBX bits are unrelated features and the VMX
+    /// path has no SPEC_CTRL swap yet.
+    pub const EXT8_EBX_SPEC: u32 = (1 << 12) | (1 << 14) | (1 << 15) | (1 << 24);
 }
 
 /// The `KVM_GET_SUPPORTED_CPUID` template: exactly the leaves
@@ -933,9 +944,25 @@ pub fn supported_cpuid_entries(
                 ext1.3 & cpuid_mask::EXT1_EDX,
             ),
         ),
-        // Physical/virtual address sizes only; core count
-        // reads as one vCPU, feature EBX zeroed.
-        entry(0x8000_0008, 0, 0, (ext8.0 & 0xFFFF, 0, 0, 0)),
+        // Physical/virtual address sizes; core count reads
+        // as one vCPU. Feature EBX carries only the AMD
+        // speculation bits dispatch honours, and only on an
+        // AMD host (see cpuid_mask::EXT8_EBX_SPEC).
+        entry(
+            0x8000_0008,
+            0,
+            0,
+            (
+                ext8.0 & 0xFFFF,
+                if (leaf0.1, leaf0.3, leaf0.2) == (0x6874_7541, 0x6974_6E65, 0x444D_4163) {
+                    ext8.1 & cpuid_mask::EXT8_EBX_SPEC
+                } else {
+                    0
+                },
+                0,
+                0,
+            ),
+        ),
     ];
     filter_cpuid(&mut entries);
     entries
@@ -1588,6 +1615,18 @@ mod tests {
         // Leaves dispatch does not answer are not claimed.
         assert_eq!(lookup_cpuid(&entries, 0x8000_000a, 0), None);
         assert_eq!(lookup_cpuid(&entries, 2, 0), None);
+        // Non-AMD vendor (all-ones here): the AMD speculation
+        // EBX bits are not claimed.
+        let ext8 = lookup_cpuid(&entries, 0x8000_0008, 0).unwrap();
+        assert_eq!(ext8.1, 0, "speculation EBX is AMD-gated");
+        // AMD host: exactly IBPB/IBRS/STIBP/SSBD survive.
+        let amd = |leaf: u32, _subleaf: u32| match leaf {
+            0 => (7, 0x6874_7541, 0x444D_4163, 0x6974_6E65),
+            _ => (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        };
+        let entries = supported_cpuid_entries(&amd);
+        let ext8 = lookup_cpuid(&entries, 0x8000_0008, 0).unwrap();
+        assert_eq!(ext8.1, cpuid_mask::EXT8_EBX_SPEC);
     }
 
     #[test]
