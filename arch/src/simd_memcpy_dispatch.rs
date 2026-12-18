@@ -104,9 +104,14 @@ pub fn choose_memcpy(context: CopyContext, shape: CopyShape) -> MemcpyImpl {
         SimdLevel::Sse2 => MemcpyImpl::Sse2,
         SimdLevel::Avx2 => MemcpyImpl::Avx2,
         SimdLevel::Avx512 => {
-            if shape.len >= AVX512_MIN_LEN
-                && (context.fpu_section_held || shape.len >= AVX512_MIN_LEN * 4)
-            {
+            // #3110 decision, guard-first: EVEX runs only inside
+            // the wide XSAVE section. A large copy without the
+            // section takes AVX2 here; the caller enters the
+            // section (`needs_fpu_section`) and re-chooses to get
+            // AVX-512, never EVEX outside a section.
+            let admission =
+                kernel_avx512_admission(true, true, false, true, true, context.fpu_section_held);
+            if shape.len >= AVX512_MIN_LEN && admission == KernelAvx512Admission::AdmitWideSection {
                 MemcpyImpl::Avx512
             } else {
                 MemcpyImpl::Avx2
@@ -186,10 +191,12 @@ mod tests {
             choose_memcpy(context(SimdLevel::Avx512), shape(512)),
             MemcpyImpl::Avx2
         );
-        // Large copy amortises the section.
+        // Large copy without the wide section: guard-first
+        // admission refuses EVEX outside a section (#3110), so
+        // AVX2 runs until the caller enters the section.
         assert_eq!(
             choose_memcpy(context(SimdLevel::Avx512), shape(4096)),
-            MemcpyImpl::Avx512
+            MemcpyImpl::Avx2
         );
         // Section already held: AVX-512 at its threshold.
         let mut ctx = context(SimdLevel::Avx512);
@@ -455,5 +462,127 @@ mod lane9_avx512_remainder_tests {
             mem_gap_verdict(false, 1000),
             MemGapVerdict::SelectionUnproven
         );
+    }
+}
+
+// ── Closes-whole consumer wiring (#3110, #3108, #3106, #3109) ───────
+// `choose_memcpy` now consumes the guard-first admission directly.
+// This consumer ties the remaining verdicts together: AVX-512 is
+// usable in-kernel only when admission admits and the ZMM gate
+// passes; glibc EVEX selection is diagnosed from CPUID/XCR0 probe
+// state; the mem-gap verdict apportions any remainder to clock or
+// datapath. Silicon legs (7600X-host probe, S3 cycle, mem-suite
+// rerun) stay Daniel-side, named not faked; numbers stay in chat.
+
+/// AVX-512 programme consumer verdict.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Avx512Consumer {
+    /// In-kernel EVEX admission for this use.
+    pub admission: KernelAvx512Admission,
+    /// ZMM/opmask preservation gate over all legs.
+    pub zmm_gate: ZmmGate,
+    /// Why glibc does or does not select EVEX.
+    pub glibc: GlibcEvexDiagnosis,
+    /// Memory-gap verdict after exposure.
+    pub mem_gap: MemGapVerdict,
+    /// EVEX may run: admitted inside the wide section and every
+    /// preservation leg passed.
+    pub evex_usable: bool,
+}
+
+/// Build the AVX-512 consumer verdict from probe and leg state.
+#[allow(clippy::too_many_arguments)]
+pub fn avx512_consumer(
+    cpu_avx512: bool,
+    xcr0_zmm_enabled: bool,
+    prefer_ymm: bool,
+    avx2_usable: bool,
+    in_wide_section: bool,
+    preemption: ZmmLegOutcome,
+    migration: ZmmLegOutcome,
+    signal: ZmmLegOutcome,
+    s3: ZmmLegOutcome,
+    cpuid_avx512f: Option<bool>,
+    xcr0_bits_5_7: Option<bool>,
+    gap_permille: u32,
+) -> Avx512Consumer {
+    let admission = kernel_avx512_admission(
+        cpu_avx512,
+        xcr0_zmm_enabled,
+        prefer_ymm,
+        avx2_usable,
+        true,
+        in_wide_section,
+    );
+    let gate = zmm_gate(preemption, migration, signal, s3);
+    let glibc = glibc_evex_diagnosis(cpuid_avx512f, xcr0_bits_5_7);
+    Avx512Consumer {
+        admission,
+        zmm_gate: gate,
+        glibc,
+        mem_gap: mem_gap_verdict(glibc == GlibcEvexDiagnosis::SelectsEvex, gap_permille),
+        evex_usable: admission == KernelAvx512Admission::AdmitWideSection
+            && gate == ZmmGate::Usable,
+    }
+}
+
+#[cfg(test)]
+mod closes_avx512_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_requires_admission_and_gate() {
+        use ZmmLegOutcome::*;
+        let c = avx512_consumer(
+            true,
+            true,
+            false,
+            true,
+            true,
+            Pass,
+            Pass,
+            Pass,
+            Pass,
+            Some(true),
+            Some(true),
+            1050,
+        );
+        assert!(c.evex_usable);
+        assert_eq!(c.mem_gap, MemGapVerdict::GapClosed);
+        // S3 leg owed: gate stays open, EVEX not yet usable.
+        let c = avx512_consumer(
+            true,
+            true,
+            false,
+            true,
+            true,
+            Pass,
+            Pass,
+            Pass,
+            Owed,
+            Some(true),
+            Some(true),
+            1400,
+        );
+        assert!(!c.evex_usable);
+        assert_eq!(c.zmm_gate, ZmmGate::AwaitingLegs);
+        assert_eq!(c.mem_gap, MemGapVerdict::ClockOrDatapath);
+        // Unprobed host: no diagnosis asserted.
+        let c = avx512_consumer(
+            false,
+            false,
+            false,
+            true,
+            false,
+            SkippedNoAvx512,
+            SkippedNoAvx512,
+            SkippedNoAvx512,
+            SkippedNoAvx512,
+            None,
+            None,
+            1000,
+        );
+        assert_eq!(c.glibc, GlibcEvexDiagnosis::Unprobed);
+        assert_eq!(c.mem_gap, MemGapVerdict::SelectionUnproven);
     }
 }
