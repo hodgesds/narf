@@ -6758,7 +6758,7 @@ mod narf_versions_tests {
         // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x8e81_110c
+            0x24d4_c0e9
         );
     }
 

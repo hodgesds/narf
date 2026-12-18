@@ -1416,6 +1416,7 @@ mod tests {
             "btusb-no-builtin".to_string(),
             "thunderbolt-nhi-no-builtin".to_string(),
             "narf-drivers-usb/uvc-module-only".to_string(),
+            "narf-drivers-virtio/virtio-blk-module-only".to_string(),
         ];
         expected.extend(WIRELESS_KEYS.iter().map(|key| {
             format!(

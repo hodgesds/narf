@@ -20,5 +20,8 @@ narf-kallsyms     = { path = "kallsyms" }
 narf-time         = { path = "../time" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
+[features]
+kernel-test = ["narf-tracing/kernel-test"]
+
 [lints]
 workspace = true

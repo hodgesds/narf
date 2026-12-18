@@ -411,10 +411,7 @@ fn run_saved<R>(f: impl FnOnce() -> R) -> R {
 /// Fold a native-endian-word accumulator plus the sub-vector
 /// remainder of `buf` to the RFC 1071 sum (see
 /// [`ones_complement_sum`]).
-#[cfg(any(
-    all(target_arch = "x86_64", any(test, feature = "kernel")),
-    all(target_arch = "aarch64", any(test, feature = "kernel"))
-))]
+#[cfg(any(test, feature = "kernel", target_arch = "aarch64"))]
 pub(crate) fn fold_ones_complement(mut acc: u64, rem: &[u8]) -> u16 {
     let mut rem = rem;
     while rem.len() >= 2 {

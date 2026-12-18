@@ -411,6 +411,18 @@ jobs:
             narf-drivers-platform-bcm2835-pwm \
             narf-drivers-platform-bcm2835-i2s \
             narf-drivers-serial-bcm2835-aux-uart \
+            narf-drivers-platform-acpi-input \
+            narf-drivers-platform-samsung-hotkey \
+            narf-drivers-platform-thinkpad-hkey \
+            narf-drivers-thunderbolt \
+            narf-drivers-usb-ax88179 \
+            narf-drivers-usb-cdc-acm \
+            narf-drivers-usb-cdc-ecm \
+            narf-drivers-usb-cdc-ncm \
+            narf-drivers-usb-r8152 \
+            narf-drivers-usb-rndis \
+            narf-drivers-video-uvcvideo \
+            narf-drivers-virtio-blk \
             narf-drivers-leds-audio-micmute; do
             echo "=== build-module $pkg (aarch64) ==="
             cargo narf build build-module --arch=aarch64 \
