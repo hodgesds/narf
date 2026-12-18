@@ -25,9 +25,12 @@ and prints the last operations and the driver's log tail.
 Scenarios:
 
 - `baseline`: create, write, append, truncate, unlink, mkdir, rmdir, fast
-  and slow symlinks, renames (within and across directories), fsync and
+  and slow symlinks, renames (within and across directories), `user.*`
+  xattr set/remove (inline and external-block values), fallocate
+  (keep-size preallocation, punch-hole, zero-range), fsync and
   syncfs, under `/work` (linear directories). The last unmount must leave
-  the filesystem clean.
+  the filesystem clean. The xattr/fallocate ops ride every workload
+  scenario, so the `crash` cuts cover their ordering too.
 - `lifecycle`: the image mounted the way a `narf.disks=root-rw` boot mounts
   it (registered, designated by `root=UUID=`, named `ext4` constructor).
   While mounted, `dumpe2fs` must say "not clean" with one more mount
