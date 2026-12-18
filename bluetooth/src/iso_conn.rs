@@ -13,7 +13,10 @@
 //! the role). ISO socket type and pump wiring remain the
 //! remainder. No hardware claim.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Mgmt setting bit: CIS central.
 pub const SETTING_CIS_CENTRAL: u32 = 1 << 18;
@@ -169,6 +172,100 @@ impl IsoRegistry {
             })
             .count()
     }
+}
+
+/// Per-controller ISO state the pump/mgmt share (#4062 wiring):
+/// registered feature facts plus the live connection registry.
+/// A controller that never registers features advertises no
+/// settings bits 18-21 — the bits are earned, not assumed.
+static ISO_STATE: IrqSafeSpinLock<BTreeMap<usize, (IsoFeatures, IsoRegistry)>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Record a controller's ISO feature facts (from its LE feature
+/// read, by whichever driver/pump path learned them).
+pub fn register_features(index: usize, features: IsoFeatures) {
+    ISO_STATE
+        .lock()
+        .entry(index)
+        .or_insert_with(|| (IsoFeatures::default(), IsoRegistry::new()))
+        .0 = features;
+}
+
+/// A controller's registered ISO features (none by default).
+pub fn features_for(index: usize) -> IsoFeatures {
+    ISO_STATE
+        .lock()
+        .get(&index)
+        .map_or(IsoFeatures::default(), |(f, _)| *f)
+}
+
+/// Mgmt settings bits 18-21 to advertise for `index`.
+pub fn settings_bits_for(index: usize) -> u32 {
+    settings_bits(&features_for(index))
+}
+
+/// Track a pending CIS/BIS handle on `index` (Create CIS / BIG
+/// sync issued). Duplicate or out-of-range handles refuse.
+pub fn track(index: usize, handle: u16, kind: IsoKind) -> bool {
+    ISO_STATE
+        .lock()
+        .entry(index)
+        .or_insert_with(|| (IsoFeatures::default(), IsoRegistry::new()))
+        .1
+        .add(handle, kind)
+}
+
+/// LE CIS Established / BIG sync established on `index`.
+pub fn established(index: usize, handle: u16) -> bool {
+    ISO_STATE
+        .lock()
+        .get_mut(&index)
+        .is_some_and(|(_, r)| r.established(handle))
+}
+
+/// Disconnect issued for an ISO handle on `index`.
+pub fn disconnecting(index: usize, handle: u16) -> bool {
+    ISO_STATE
+        .lock()
+        .get_mut(&index)
+        .is_some_and(|(_, r)| r.disconnecting(handle))
+}
+
+/// Disconnection complete: drop the ISO entry on `index`.
+pub fn remove(index: usize, handle: u16) -> bool {
+    ISO_STATE
+        .lock()
+        .get_mut(&index)
+        .is_some_and(|(_, r)| r.remove(handle))
+}
+
+/// Look up a tracked ISO connection on `index`.
+pub fn connection(index: usize, handle: u16) -> Option<IsoConnection> {
+    ISO_STATE
+        .lock()
+        .get(&index)
+        .and_then(|(_, r)| r.get(handle).copied())
+}
+
+/// Established CIS count in one CIG on `index`.
+pub fn established_in_cig(index: usize, cig_id: u8) -> usize {
+    ISO_STATE
+        .lock()
+        .get(&index)
+        .map_or(0, |(_, r)| r.established_in_cig(cig_id))
+}
+
+/// Forget a controller's ISO state (detach / power-off): a later
+/// controller reusing the index must not inherit CIS handles or
+/// settings bits from a radio that is gone.
+pub fn clear(index: usize) {
+    ISO_STATE.lock().remove(&index);
+}
+
+/// Test-only: drain every controller's ISO state.
+#[doc(hidden)]
+pub fn __test_reset() {
+    ISO_STATE.lock().clear();
 }
 
 #[cfg(test)]
