@@ -19,7 +19,7 @@ use narf_drivers_leds::{set_led_default_trigger, LedDevice, Trigger};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::defs::{
-    EC_LED_PATH, HKEY_MLCG_PATH, HKEY_MLCS_PATH, HKEY_MMTS_PATH, HKEY_SSMS_PATH,
+    GenericLedState, EC_LED_PATH, HKEY_MLCG_PATH, HKEY_MLCS_PATH, HKEY_MMTS_PATH, HKEY_SSMS_PATH,
     KBDLIGHT_MAX_LEVEL, LED_DEFS, SAFE_GENERIC_LEDS,
 };
 use crate::driver::{self, Backend};
@@ -126,11 +126,13 @@ pub fn set_generic_led(index: u8, state: LedState) -> Result<(), LedError> {
     if SAFE_GENERIC_LEDS & (1u16 << index) == 0 {
         return Err(LedError::RestrictedIndex(index));
     }
+    // Argument shapes from the shared defs decision (#2448).
     let arg1: u64 = match state {
-        LedState::Off => 0x00,
-        LedState::On => 0x80,
-        LedState::Blink => 0xC0,
-    };
+        LedState::Off => GenericLedState::Off,
+        LedState::On => GenericLedState::On,
+        LedState::Blink => GenericLedState::Blink,
+    }
+    .acpi_arg();
     narf_aml::eval::evaluate_method(
         EC_LED_PATH,
         &[
