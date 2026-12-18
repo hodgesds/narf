@@ -1267,3 +1267,139 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_sound_card_through_channel);
+
+/// Module sound-card unregister gate: a stale generation never unregisters
+/// its successor, a retiring card reports that state, open streams defer
+/// unregistration until they close, and a card with no PCM devices was
+/// never a real card to unregister.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SndModuleCardGateInput {
+    /// generation current.
+    pub generation_current: bool,
+    /// retiring.
+    pub retiring: bool,
+    /// pcm devices.
+    pub pcm_devices: u32,
+    /// open streams.
+    pub open_streams: u32,
+}
+
+/// Outcome of the module card unregister gate core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SndModuleCardGateDecision {
+    /// UnregisterReady.
+    UnregisterReady,
+    /// AlreadyRetiring.
+    AlreadyRetiring,
+    /// DeferOpenStreams.
+    DeferOpenStreams,
+    /// RefuseStale.
+    RefuseStale,
+    /// RefuseNoPcm.
+    RefuseNoPcm,
+}
+
+/// Decide the snd module card gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_snd_module_card_gate(input: SndModuleCardGateInput) -> SndModuleCardGateDecision {
+    if !input.generation_current {
+        return SndModuleCardGateDecision::RefuseStale;
+    }
+    if input.retiring {
+        return SndModuleCardGateDecision::AlreadyRetiring;
+    }
+    if input.pcm_devices == 0 {
+        return SndModuleCardGateDecision::RefuseNoPcm;
+    }
+    if input.open_streams > 0 {
+        return SndModuleCardGateDecision::DeferOpenStreams;
+    }
+    SndModuleCardGateDecision::UnregisterReady
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn snd_module_card_gate_decision_code(decision: SndModuleCardGateDecision) -> u32 {
+    match decision {
+        SndModuleCardGateDecision::UnregisterReady => 0,
+        SndModuleCardGateDecision::AlreadyRetiring => 1,
+        SndModuleCardGateDecision::DeferOpenStreams => 2,
+        SndModuleCardGateDecision::RefuseStale => 3,
+        SndModuleCardGateDecision::RefuseNoPcm => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn snd_module_card_gate_is_refusal(decision: SndModuleCardGateDecision) -> bool {
+    matches!(
+        decision,
+        SndModuleCardGateDecision::RefuseStale | SndModuleCardGateDecision::RefuseNoPcm
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod snd_module_card_gate_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_snd_module_card_gate_wave3700() -> TestResult {
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: false,
+            retiring: false,
+            pcm_devices: 1,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::RefuseStale
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: true,
+            pcm_devices: 1,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::AlreadyRetiring
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: false,
+            pcm_devices: 0,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::RefuseNoPcm
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: false,
+            pcm_devices: 2,
+            open_streams: 1,
+        }) != SndModuleCardGateDecision::DeferOpenStreams
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: false,
+            pcm_devices: 2,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::UnregisterReady
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if snd_module_card_gate_decision_code(SndModuleCardGateDecision::UnregisterReady) != 0 {
+            return TestResult::Fail("snd-module-card-gate decision code wrong");
+        }
+        if !snd_module_card_gate_is_refusal(SndModuleCardGateDecision::RefuseStale) {
+            return TestResult::Fail("snd-module-card-gate refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/src", smoke_snd_module_card_gate_wave3700);
+}
