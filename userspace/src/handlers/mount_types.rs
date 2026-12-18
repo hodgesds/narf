@@ -161,13 +161,28 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 // own whiteouts are `.wh.` markers), so accepting the
                 // flag claims no creation behaviour it does not have.
                 | "userxattr"
+                // `volatile` (buildkit's overlay mount): Linux
+                // promises no sync durability for the upper layer.
+                // NARF's overlay performs no syncfs/fsync ordering
+                // on the upper either, so accepting it claims no
+                // guarantee it does not already withhold; the
+                // on-disk layout is unchanged.
+                | "volatile"
+                | "volatile=on"
+                | "volatile=off"
         ) {
             // Accepted: the value is the implemented behaviour.
+        } else if narf_filesystem::overlayfs::parse_overlay_remainder_opt(kv)
+            .is_some_and(|opt| !narf_filesystem::overlayfs::overlay_opt_needs_semantics(opt))
+        {
+            // Remainder options at their no-semantics values
+            // (metacopy=off, index=off, redirect_dir=off handled
+            // above; this arm keeps the domain in one place).
         } else if !kv.is_empty() {
             // Do not silently claim support for overlay features whose
             // persistence/security semantics NARF does not implement
             // (metacopy=on, redirect_dir=on/follow, index=on,
-            // volatile, default_permissions, ...).
+            // default_permissions, ...).
             valid_options = false;
             break;
         }
