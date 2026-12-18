@@ -47,6 +47,8 @@ mod cachyos_gate;
 mod cachyos_root;
 mod ci_clippy;
 mod composition;
+#[allow(dead_code)]
+mod embedded_census;
 mod configs;
 mod crate_release;
 mod efi_image;
