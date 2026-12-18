@@ -110,6 +110,27 @@ pub(super) const ENTRIES: &[Entry] = &[
         visible: || true,
     },
     Entry {
+        name: "vhost-net",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(0))),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "vhost-vsock",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(1))),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "vhost-scsi",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(2))),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
         name: "btrfs-control",
         file_type: FileType::Special,
         file: || Some(Arc::new(crate::devfs_misc::DevBtrfsControl)),

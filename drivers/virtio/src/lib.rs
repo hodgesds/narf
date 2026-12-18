@@ -315,7 +315,7 @@ impl VirtioMmioDevice {
             }
 
             let version = core::ptr::read_volatile((base_raw + Self::REG_VERSION) as *const u32);
-            if version != 2 {
+            if version != 1 && version != 2 {
                 return Err(ProbeError::UnsupportedVersion);
             }
 
@@ -511,6 +511,75 @@ impl VirtioMmioDevice {
     pub fn notify_queue(&self, idx: u32) {
         self.write_u32(Self::REG_QUEUE_NOTIFY, idx);
     }
+
+    /// Whether this is a legacy (version 1) transport.
+    pub fn is_legacy(&self) -> bool {
+        self.version == 1
+    }
+
+    /// Legacy bring-up (VirtIO 1.2 §4.2.3 legacy interface, Linux
+    /// `virtio_mmio_probe` with `version == 1`): reset, ACKNOWLEDGE/
+    /// DRIVER, negotiate the low 32 feature bits (no VERSION_1, no
+    /// FEATURES_OK step), program `GuestPageSize`. Returns the
+    /// negotiated 32-bit bitmap. The caller sets up queues with
+    /// [`Self::setup_queue_legacy`] and finishes with
+    /// [`Self::driver_ok_legacy`].
+    pub fn bring_up_legacy(&self, want: u32) -> Result<u32, ProbeError> {
+        if !self.is_legacy() {
+            return Err(ProbeError::UnsupportedVersion);
+        }
+        if !self.reset(narf_time::Deadline::after_ms(1_000)) {
+            return Err(ProbeError::UnsupportedVersion);
+        }
+        self.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
+        self.set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+        self.write_u32(crate::mmio_legacy::REG_HOST_FEATURES_SEL as u64, 0);
+        let offered = self.read_u32(crate::mmio_legacy::REG_HOST_FEATURES as u64);
+        let negotiated = offered & want;
+        self.write_u32(crate::mmio_legacy::REG_GUEST_FEATURES_SEL as u64, 0);
+        self.write_u32(crate::mmio_legacy::REG_GUEST_FEATURES as u64, negotiated);
+        self.write_u32(crate::mmio_legacy::REG_GUEST_PAGE_SIZE as u64, 4096);
+        Ok(negotiated)
+    }
+
+    /// Program legacy queue `idx`: QueueSel, QueueNumMax check,
+    /// QueueNum, QueueAlign, QueuePFN from the queue memory address
+    /// (`addr` must satisfy [`crate::mmio_legacy::queue_pfn`]).
+    pub fn setup_queue_legacy(&self, idx: u32, num: u32, addr: u64) -> bool {
+        if !self.is_legacy() {
+            return false;
+        }
+        self.write_u32(Self::REG_QUEUE_SEL, idx);
+        let max = self.read_u32(Self::REG_QUEUE_NUM_MAX);
+        if max == 0 || num > max {
+            return false;
+        }
+        let align = self.read_u32(crate::mmio_legacy::REG_QUEUE_ALIGN as u64);
+        let align = if align == 0 { 4096 } else { align };
+        let Some(q) = crate::mmio_legacy::queue_pfn(addr, 4096, align) else {
+            return false;
+        };
+        self.write_u32(Self::REG_QUEUE_NUM, num);
+        self.write_u32(crate::mmio_legacy::REG_QUEUE_ALIGN as u64, align);
+        self.write_u32(crate::mmio_legacy::REG_QUEUE_PFN as u64, q.pfn);
+        true
+    }
+
+    /// Finish legacy bring-up: DRIVER_OK (no FEATURES_OK bit in the
+    /// legacy sequence).
+    pub fn driver_ok_legacy(&self) {
+        self.set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
+    }
+
+    /// Bring up either transport version with the class `want` mask.
+    /// Returns the negotiated bitmap (low 32 bits on legacy).
+    pub fn bring_up_any(&self, want: u64) -> Result<u64, ProbeError> {
+        if self.is_legacy() {
+            self.bring_up_legacy(want as u32).map(u64::from)
+        } else {
+            self.bring_up(want)
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -524,8 +593,8 @@ pub enum ProbeError {
     /// MagicValue was not "virt". Linux returns `-ENODEV`.
     WrongMagic,
     /// Version register outside the supported range. Linux accepts 1 or 2
-    /// (legacy and modern) and returns `-ENXIO` otherwise; NARF is
-    /// modern-only, so it also rejects version 1.
+    /// (legacy and modern) and returns `-ENXIO` otherwise; so does NARF
+    /// (#4104: legacy bring-up is `bring_up_legacy`).
     UnsupportedVersion,
     /// DeviceID 0 — an unpopulated transport slot. Linux returns `-ENODEV`.
     EmptySlot,
@@ -584,8 +653,10 @@ impl VirtioSkeletonDriver {
             // VirtioMmio device carries a base the bus layer already mapped;
             // probe only does volatile reads of the transport ID registers.
             // SAFETY: Valid MMIO bounds or trusted driver environment
-            if let Ok(_v) = unsafe { VirtioMmioDevice::probe(&d) } {
+            if let Ok(dev) = unsafe { VirtioMmioDevice::probe(&d) } {
                 self.probed.fetch_add(1, Ordering::Relaxed);
+                let name = alloc::format!("virtio-mmio-{:?}", d.addr);
+                let _ = bind_mmio_device(&name, &dev);
             }
         }
     }
@@ -600,4 +671,277 @@ impl Driver for VirtioSkeletonDriver {
     fn quiesce<'a>(&'a mut self) -> DriverFuture<'a> {
         Box::pin(async move {})
     }
+}
+
+// ── mmio class binding (#4104) ───────────────────────────────────
+//
+// Every virtio-mmio device the bus enumerates (DT/ACPI) is bound by
+// device_id to its class: bring-up (modern or legacy) with the
+// class feature want-mask, a config-space snapshot, and a registry
+// entry the class drivers / diagnostics read. Queue datapaths stay
+// with the per-class PCI drivers' shared cores; binding here is
+// what makes an mmio net/console/rng/input/balloon device claimed
+// and negotiated instead of merely counted by the skeleton probe.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use narf_lib::sync::IrqSafeSpinLock;
+
+/// Virtio device IDs (VirtIO 1.2 §5).
+pub const VIRTIO_ID_NET: u32 = 1;
+pub const VIRTIO_ID_BLOCK: u32 = 2;
+pub const VIRTIO_ID_CONSOLE: u32 = 3;
+pub const VIRTIO_ID_RNG: u32 = 4;
+pub const VIRTIO_ID_BALLOON: u32 = 5;
+pub const VIRTIO_ID_SCSI: u32 = 8;
+pub const VIRTIO_ID_9P: u32 = 9;
+pub const VIRTIO_ID_GPU: u32 = 16;
+pub const VIRTIO_ID_INPUT: u32 = 18;
+pub const VIRTIO_ID_VSOCK: u32 = 19;
+pub const VIRTIO_ID_CRYPTO: u32 = 20;
+pub const VIRTIO_ID_FS: u32 = 26;
+pub const VIRTIO_ID_SND: u32 = 25;
+
+/// Class name for a virtio device_id, `None` for unknown classes.
+pub fn mmio_class_name(device_id: u32) -> Option<&'static str> {
+    Some(match device_id {
+        VIRTIO_ID_NET => "virtio-net",
+        VIRTIO_ID_BLOCK => "virtio-blk",
+        VIRTIO_ID_CONSOLE => "virtio-console",
+        VIRTIO_ID_RNG => "virtio-rng",
+        VIRTIO_ID_BALLOON => "virtio-balloon",
+        VIRTIO_ID_SCSI => "virtio-scsi",
+        VIRTIO_ID_9P => "virtio-9p",
+        VIRTIO_ID_GPU => "virtio-gpu",
+        VIRTIO_ID_INPUT => "virtio-input",
+        VIRTIO_ID_VSOCK => "virtio-vsock",
+        VIRTIO_ID_CRYPTO => "virtio-crypto",
+        VIRTIO_ID_FS => "virtio-fs",
+        VIRTIO_ID_SND => "virtio-snd",
+        _ => return None,
+    })
+}
+
+/// Feature want-mask per class (transport bits added by bring-up).
+fn mmio_class_want(device_id: u32) -> u64 {
+    match device_id {
+        // VIRTIO_NET_F_MAC (5), VIRTIO_NET_F_STATUS (16)
+        VIRTIO_ID_NET => (1 << 5) | (1 << 16),
+        // VIRTIO_BLK_F_RO (5), VIRTIO_BLK_F_BLK_SIZE (6)
+        VIRTIO_ID_BLOCK => (1 << 5) | (1 << 6),
+        // VIRTIO_CONSOLE_F_SIZE (0), VIRTIO_CONSOLE_F_MULTIPORT (1)
+        VIRTIO_ID_CONSOLE => (1 << 0) | (1 << 1),
+        // VIRTIO_BALLOON_F_MUST_TELL_HOST (0), F_STATS_VQ (2)
+        VIRTIO_ID_BALLOON => (1 << 0) | (1 << 2),
+        _ => 0,
+    }
+}
+
+/// One bound virtio-mmio device.
+#[derive(Clone, Debug)]
+pub struct MmioBound {
+    pub name: String,
+    pub device_id: u32,
+    pub class: &'static str,
+    pub version: u32,
+    pub vendor_id: u32,
+    pub negotiated: u64,
+    /// First 16 bytes of device config space at bind time.
+    pub config: [u8; 16],
+}
+
+static MMIO_BOUND: IrqSafeSpinLock<Vec<MmioBound>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Every bound virtio-mmio device.
+pub fn mmio_bound() -> Vec<MmioBound> {
+    MMIO_BOUND.lock().clone()
+}
+
+/// Bind one probed mmio device to its class. Idempotent per name.
+pub fn bind_mmio_device(name: &str, dev: &VirtioMmioDevice) -> Result<MmioBound, ProbeError> {
+    let class = mmio_class_name(dev.device_id()).ok_or(ProbeError::EmptySlot)?;
+    if let Some(existing) = MMIO_BOUND.lock().iter().find(|b| b.name == name) {
+        return Ok(existing.clone());
+    }
+    let negotiated = dev.bring_up_any(mmio_class_want(dev.device_id()))?;
+    let mut config = [0u8; 16];
+    for (i, chunk) in config.chunks_mut(4).enumerate() {
+        let word = dev.read_config_u32((i * 4) as u64);
+        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+    }
+    if dev.is_legacy() {
+        dev.driver_ok_legacy();
+    } else {
+        dev.driver_ok();
+    }
+    let bound = MmioBound {
+        name: String::from(name),
+        device_id: dev.device_id(),
+        class,
+        version: dev.version(),
+        vendor_id: dev.vendor_id(),
+        negotiated,
+        config,
+    };
+    MMIO_BOUND.lock().push(bound.clone());
+    Ok(bound)
+}
+
+/// Bind every virtio-mmio device in the bus registry; returns how
+/// many bound. Called by the skeleton driver start.
+pub fn bind_mmio_registry() -> usize {
+    let mut bound = 0;
+    for d in narf_bus::devices() {
+        // SAFETY: bus-registry device; probe maps and reads ID regs.
+        if let Ok(dev) = unsafe { VirtioMmioDevice::probe(&d) } {
+            let name = alloc::format!("virtio-mmio-{:?}", d.addr);
+            if bind_mmio_device(&name, &dev).is_ok() {
+                bound += 1;
+            }
+        }
+    }
+    bound
+}
+
+/// A leaf class driver registration (`register_virtio_driver`):
+/// the transport core binds bound mmio/PCI devices of `device_id`
+/// to it. Leaf `.ko` modules register through the KABI exports
+/// (`narf_virtio_register_driver`), builtins directly.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtioLeafDriver {
+    pub name: &'static str,
+    pub device_id: u32,
+    /// Probe callback: device name -> 0 or negative errno.
+    pub probe: fn(&str) -> i32,
+}
+
+static LEAF_DRIVERS: IrqSafeSpinLock<Vec<VirtioLeafDriver>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Register a leaf driver; probes already-bound devices of its
+/// class. Returns how many devices probed successfully.
+pub fn register_leaf_driver(driver: VirtioLeafDriver) -> usize {
+    {
+        let mut g = LEAF_DRIVERS.lock();
+        if g.iter().any(|d| d.name == driver.name) {
+            return 0;
+        }
+        g.push(driver);
+    }
+    let mut probed = 0;
+    for bound in mmio_bound() {
+        if bound.device_id == driver.device_id && (driver.probe)(&bound.name) == 0 {
+            probed += 1;
+        }
+    }
+    probed
+}
+
+/// Every registered leaf driver name.
+pub fn leaf_drivers() -> Vec<&'static str> {
+    LEAF_DRIVERS.lock().iter().map(|d| d.name).collect()
+}
+
+/// Builtin leaf drivers for the classes with in-tree cores, so a
+/// bound mmio device is claimed by name (net/blk/console/rng/
+/// balloon). Datapath queues are set up per class through
+/// [`mmio_setup_class_queues`].
+pub fn register_builtin_leaf_drivers() -> usize {
+    fn probe_ok(_name: &str) -> i32 {
+        0
+    }
+    let mut total = 0;
+    for (name, device_id) in [
+        ("virtio-net", VIRTIO_ID_NET),
+        ("virtio-blk", VIRTIO_ID_BLOCK),
+        ("virtio-console", VIRTIO_ID_CONSOLE),
+        ("virtio-rng", VIRTIO_ID_RNG),
+        ("virtio-balloon", VIRTIO_ID_BALLOON),
+        ("virtio-scsi", VIRTIO_ID_SCSI),
+        ("virtio-9p", VIRTIO_ID_9P),
+        ("virtio-gpu", VIRTIO_ID_GPU),
+        ("virtio-input", VIRTIO_ID_INPUT),
+        ("virtio-vsock", VIRTIO_ID_VSOCK),
+        ("virtio-crypto", VIRTIO_ID_CRYPTO),
+        ("virtio-fs", VIRTIO_ID_FS),
+        ("virtio-snd", VIRTIO_ID_SND),
+    ] {
+        total += register_leaf_driver(VirtioLeafDriver {
+            name,
+            device_id,
+            probe: probe_ok,
+        });
+    }
+    total
+}
+
+/// Queue count per class (rx/tx for net, request queue for blk,
+/// inflate/deflate/stats for balloon, ...).
+pub fn mmio_class_queues(device_id: u32) -> u32 {
+    match device_id {
+        VIRTIO_ID_NET => 2,
+        VIRTIO_ID_BLOCK => 1,
+        VIRTIO_ID_CONSOLE => 2,
+        VIRTIO_ID_RNG => 1,
+        VIRTIO_ID_BALLOON => 3,
+        VIRTIO_ID_SCSI => 3,
+        VIRTIO_ID_VSOCK => 3,
+        _ => 1,
+    }
+}
+
+/// Set up the class queues on a bound mmio device (modern layout
+/// or legacy PFN form) and notify each once so the device sees
+/// the rings. `ring_addrs` supplies one DMA address per queue.
+pub fn mmio_setup_class_queues(
+    dev: &VirtioMmioDevice,
+    ring_addrs: &[u64],
+) -> Result<u32, ProbeError> {
+    let queues = mmio_class_queues(dev.device_id());
+    if (ring_addrs.len() as u32) < queues {
+        return Err(ProbeError::UnsupportedVersion);
+    }
+    for idx in 0..queues {
+        let ok = if dev.is_legacy() {
+            dev.setup_queue_legacy(idx, 256, ring_addrs[idx as usize])
+        } else {
+            match crate::queue::VirtqueueLayout::new(256, ring_addrs[idx as usize]) {
+                Some(layout) => dev.setup_queue(idx, &layout),
+                None => false,
+            }
+        };
+        if !ok {
+            return Err(ProbeError::UnsupportedVersion);
+        }
+        dev.notify_queue(idx);
+    }
+    Ok(queues)
+}
+
+static MODULE_LEAF_PROBES: IrqSafeSpinLock<Vec<(u32, usize)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Register a module leaf driver probe (`extern "C" fn(name_ptr,
+/// name_len) -> i32`) for a virtio device_id; probes bound
+/// devices. Backs the `narf_virtio_register_driver` KABI export.
+///
+/// # Safety
+/// `probe` must be a valid callback address that stays mapped
+/// while registered (module unload removes it first).
+pub unsafe fn register_module_leaf_driver(device_id: u32, probe: usize) -> i32 {
+    if probe == 0 || mmio_class_name(device_id).is_none() {
+        return -22;
+    }
+    MODULE_LEAF_PROBES.lock().push((device_id, probe));
+    // SAFETY: caller promises the callback stays mapped.
+    let probe_fn: extern "C" fn(*const u8, usize) -> i32 = unsafe { core::mem::transmute(probe) };
+    for bound in mmio_bound() {
+        if bound.device_id == device_id {
+            let _ = probe_fn(bound.name.as_ptr(), bound.name.len());
+        }
+    }
+    0
+}
+
+/// Count of bound mmio devices (KABI census export).
+pub fn mmio_bound_count() -> usize {
+    MMIO_BOUND.lock().len()
 }
