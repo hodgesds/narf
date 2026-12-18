@@ -273,6 +273,19 @@ while a destination may still overwrite the running kernel once
 quiesce has run. Owning those pages and copying into them is
 the next slice; until it lands nothing is staged.
 
+The execute accounting is in `boot/protocol/src/kexec_execute.rs`:
+staging ownership is claimed/released exactly once, AP parking is
+accounted by APIC id with the BSP at logical 0 (not assumed MADT
+CPU 0), DMA/MSI/MSI-X/PME quiesce and reset-first adoption refusal
+are audited per function, inherited IOMMU translation must tear
+down before the jump, firmware carryover publishes only what the
+physical `SETUP_EFI` array proved (runtime adoption and efivars
+stay refused, PCR sealing refuses by name), and the sequencer makes
+the staging copy the point of no return. The seams that park CPUs,
+write config space and jump are not wired yet, so execute still
+refuses by name at the syscall surface and no boot claim follows
+from the accounting alone.
+
 Refused by name, never approximated: crash-kernel/kdump images
 (`KEXEC_ON_CRASH`), preserve-context, foreign-arch images, EFI
 runtime-service adoption (carryover is recorded, not adopted),
