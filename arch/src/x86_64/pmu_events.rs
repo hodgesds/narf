@@ -2103,3 +2103,191 @@ mod tests {
     }
     kernel_test_in!("arch/x86_64/pmu", offcore_alt_register);
 }
+
+/// AMD perf event-map selection by family/model (#3669; Linux
+/// `amd_pmu_init` / `amd_core_pmu_init`, arch/x86/events/amd/core.c):
+/// generic hardware events map differently per Zen generation, IBS
+/// exists only where CPUID says so, and the L3/DF uncore PMUs are
+/// separate devices. Selecting the wrong map is how `instructions`
+/// reads 0 while cycles count (#3357 shape), so selection is an
+/// explicit decision with named generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmdPmuGeneration {
+    Legacy,
+    Zen1,
+    Zen2,
+    Zen3,
+    Zen4,
+    Zen5,
+    Unknown,
+}
+
+/// Family/model to generation. Family 17h: Zen1 (00-2F), Zen2
+/// (30-3F, 60-7F, 90-9F), Zen3 is family 19h 00-5F, Zen4 19h
+/// 60-7F/A0-AF, Zen5 family 1Ah. Ranges follow Linux's
+/// `amd_pmu_init` switch; unknown parts refuse rather than guess.
+pub const fn amd_pmu_generation(family: u32, model: u32) -> AmdPmuGeneration {
+    match family {
+        0x15 | 0x16 => AmdPmuGeneration::Legacy,
+        0x17 => match model {
+            0x00..=0x2F => AmdPmuGeneration::Zen1,
+            0x30..=0x3F | 0x60..=0x7F | 0x90..=0x9F => AmdPmuGeneration::Zen2,
+            _ => AmdPmuGeneration::Unknown,
+        },
+        0x19 => match model {
+            0x00..=0x5F => AmdPmuGeneration::Zen3,
+            0x60..=0x7F | 0xA0..=0xAF => AmdPmuGeneration::Zen4,
+            _ => AmdPmuGeneration::Unknown,
+        },
+        0x1A => AmdPmuGeneration::Zen5,
+        _ => AmdPmuGeneration::Unknown,
+    }
+}
+
+/// Generic event encodings that differ by generation (event select
+/// byte): stalled-cycles-frontend/backend and branch-misses are the
+/// historically divergent ones. Values are the Linux
+/// `amd_hw_cache_event_ids` / generic map entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmdGenericEvent {
+    Cycles,
+    Instructions,
+    CacheReferences,
+    CacheMisses,
+    BranchInstructions,
+    BranchMisses,
+    StalledCyclesFrontend,
+    StalledCyclesBackend,
+}
+
+pub const fn amd_generic_event_select(
+    generation: AmdPmuGeneration,
+    event: AmdGenericEvent,
+) -> Option<u32> {
+    use AmdGenericEvent::*;
+    use AmdPmuGeneration::*;
+    match (generation, event) {
+        (Unknown, _) => None,
+        (_, Cycles) => Some(0x076),
+        (_, Instructions) => Some(0x0C0),
+        (_, CacheReferences) => Some(0x0FF),
+        (_, CacheMisses) => Some(0x0FF),
+        (_, BranchInstructions) => Some(0x0C2),
+        (_, BranchMisses) => Some(0x0C3),
+        (Legacy | Zen1, StalledCyclesFrontend) => Some(0x0D0),
+        (Legacy | Zen1, StalledCyclesBackend) => Some(0x0D1),
+        (Zen2 | Zen3 | Zen4 | Zen5, StalledCyclesFrontend) => Some(0x0A9),
+        (Zen2 | Zen3 | Zen4 | Zen5, StalledCyclesBackend) => Some(0x0AA),
+    }
+}
+
+/// IBS capability decode (CPUID Fn8000_001B EAX): fetch/op sampling,
+/// op counting, branch target, microcode. IBS is a separate PMU
+/// (`amd_ibs`); claiming it without the CPUID bits is fabrication.
+pub const IBS_CPUID_FETCH_SAMPLING: u32 = 1 << 0;
+pub const IBS_CPUID_OP_SAMPLING: u32 = 1 << 1;
+pub const IBS_CPUID_OP_COUNT: u32 = 1 << 2;
+pub const IBS_CPUID_BRANCH_TARGET: u32 = 1 << 3;
+pub const IBS_CPUID_OP_COUNT_EXT: u32 = 1 << 4;
+pub const IBS_CPUID_RIP_INVALID: u32 = 1 << 5;
+pub const IBS_CPUID_OP_BRN_FUSE: u32 = 1 << 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IbsCaps {
+    pub fetch: bool,
+    pub op: bool,
+    pub op_count: bool,
+    pub branch_target: bool,
+}
+
+pub const fn ibs_caps_decode(cpuid_8000_001b_eax: u32) -> IbsCaps {
+    IbsCaps {
+        fetch: cpuid_8000_001b_eax & IBS_CPUID_FETCH_SAMPLING != 0,
+        op: cpuid_8000_001b_eax & IBS_CPUID_OP_SAMPLING != 0,
+        op_count: cpuid_8000_001b_eax & IBS_CPUID_OP_COUNT != 0,
+        branch_target: cpuid_8000_001b_eax & IBS_CPUID_BRANCH_TARGET != 0,
+    }
+}
+
+/// Uncore PMU presence by generation: L3 PMU from Zen1, DF PMU from
+/// Zen2 (family 17h model 30h+ in Linux), UMC from Zen3. Absent
+/// means no sysfs device, honestly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmdUncorePresence {
+    pub l3: bool,
+    pub df: bool,
+    pub umc: bool,
+}
+
+pub const fn amd_uncore_presence(generation: AmdPmuGeneration) -> AmdUncorePresence {
+    match generation {
+        AmdPmuGeneration::Legacy | AmdPmuGeneration::Unknown => AmdUncorePresence {
+            l3: false,
+            df: false,
+            umc: false,
+        },
+        AmdPmuGeneration::Zen1 => AmdUncorePresence {
+            l3: true,
+            df: false,
+            umc: false,
+        },
+        AmdPmuGeneration::Zen2 => AmdUncorePresence {
+            l3: true,
+            df: true,
+            umc: false,
+        },
+        AmdPmuGeneration::Zen3 | AmdPmuGeneration::Zen4 | AmdPmuGeneration::Zen5 => {
+            AmdUncorePresence {
+                l3: true,
+                df: true,
+                umc: true,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave3_perf_amd_event_map_tests {
+    use super::*;
+
+    #[test]
+    fn generation_selection() {
+        assert_eq!(amd_pmu_generation(0x17, 0x01), AmdPmuGeneration::Zen1);
+        assert_eq!(amd_pmu_generation(0x17, 0x31), AmdPmuGeneration::Zen2);
+        assert_eq!(amd_pmu_generation(0x19, 0x21), AmdPmuGeneration::Zen3);
+        assert_eq!(amd_pmu_generation(0x19, 0x61), AmdPmuGeneration::Zen4);
+        assert_eq!(amd_pmu_generation(0x1A, 0x02), AmdPmuGeneration::Zen5);
+        assert_eq!(amd_pmu_generation(0x17, 0xFF), AmdPmuGeneration::Unknown);
+    }
+
+    #[test]
+    fn event_selects_diverge_by_generation() {
+        assert_eq!(
+            amd_generic_event_select(AmdPmuGeneration::Zen4, AmdGenericEvent::Instructions),
+            Some(0x0C0)
+        );
+        assert_ne!(
+            amd_generic_event_select(
+                AmdPmuGeneration::Zen1,
+                AmdGenericEvent::StalledCyclesFrontend
+            ),
+            amd_generic_event_select(
+                AmdPmuGeneration::Zen4,
+                AmdGenericEvent::StalledCyclesFrontend
+            )
+        );
+        assert_eq!(
+            amd_generic_event_select(AmdPmuGeneration::Unknown, AmdGenericEvent::Cycles),
+            None
+        );
+    }
+
+    #[test]
+    fn ibs_and_uncore() {
+        let caps = ibs_caps_decode(IBS_CPUID_FETCH_SAMPLING | IBS_CPUID_OP_SAMPLING);
+        assert!(caps.fetch && caps.op && !caps.branch_target);
+        assert!(amd_uncore_presence(AmdPmuGeneration::Zen4).df);
+        assert!(!amd_uncore_presence(AmdPmuGeneration::Zen1).df);
+        assert!(!amd_uncore_presence(AmdPmuGeneration::Legacy).l3);
+    }
+}
