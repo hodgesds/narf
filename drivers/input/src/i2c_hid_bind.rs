@@ -1674,6 +1674,11 @@ async fn pump_task_inner(
     // and a device that cannot RESET gives up boundedly — the
     // pump unregisters its nodes and exits.
     let mut recovery = PumpRecovery::new(RetryPolicy::default());
+    // Resume generation last observed by this pump (issue
+    // #2805): when the PM resume hook bumps it, contacts held
+    // at suspend are released below before the next report is
+    // read, as Linux `mt_reset_resume` releases them.
+    let mut seen_resume_generation = crate::i2c_hid_pm::resume_generation();
     // Set while recovering: the next read must be attempted
     // immediately, not gated on the GPIO wake flag — a wedged
     // device never raises INT.
@@ -1740,6 +1745,37 @@ async fn pump_task_inner(
                 ptp_state.expire_sticky(now, node);
             }
             touch_state.expire_sticky(now, touch_node.as_deref());
+        }
+
+        // Contact release on resume (issue #2805, Linux
+        // `mt_reset_resume` -> `mt_release_contacts`): the PM
+        // hook cannot reach these pump-owned slot tables, so it
+        // bumps a generation and the pump releases everything
+        // it still holds — evdev PTP/touchscreen slots, the MT
+        // class devices, and the RMI pump — before reading the
+        // next report. A finger the firmware dropped across
+        // suspend/reset must not stay down in userspace.
+        {
+            let generation = crate::i2c_hid_pm::resume_generation();
+            if generation != seen_resume_generation {
+                seen_resume_generation = generation;
+                if let Some(node) = &ptp_node {
+                    ptp_state.release_all(node);
+                }
+                touch_state.release_all(touch_node.as_deref());
+                if let Some(mt) = &mt_pad {
+                    mt.release_contacts();
+                }
+                if let Some(mt) = &mt_screen {
+                    mt.release_contacts();
+                }
+                if let (Some(probe), Some(node)) = (&rmi_probe, &rmi_node) {
+                    rmi_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
+                }
+                last_x = None;
+                last_y = None;
+                last_button = 0;
+            }
         }
 
         let n = match driver.read_input_report(&mut buf).await {
