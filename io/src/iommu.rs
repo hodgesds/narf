@@ -290,6 +290,45 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
             }
         }
     }
+    if !per_domain && vendor == IommuVendor::IntelVtd {
+        // Mirror of the AMD-Vi inherited diagnostic above, for the
+        // kexec case (#4268): config/MMIO state survives the
+        // previous kernel, so record whether VT-d translation /
+        // queued invalidation / interrupt remapping were left
+        // enabled before interrupt remapping reprograms its half.
+        // A stale TES means DMA from a re-enabled bus-mastering
+        // device would walk the previous kernel's tables; naming
+        // it in the log is the audit evidence, and per-domain
+        // mode (which reprograms the units) is the fix path.
+        use crate::irq_remap::vtd::{
+            MmioRegs, VtdRegs, DMA_GSTS_IRES, DMA_GSTS_QIES, DMA_GSTS_TES, DMAR_GSTS_REG,
+            DMAR_RTADDR_REG,
+        };
+        use core::fmt::Write;
+        let mut units = [narf_acpi::DmarDrhd::default(); narf_acpi::MAX_DMAR_DRHDS];
+        let count = narf_acpi::copy_dmar_drhds(&mut units);
+        for (index, unit) in units[..count].iter().enumerate() {
+            // SAFETY: DMAR-reported VT-d register window; read-only.
+            let Some(regs) = (unsafe { MmioRegs::map(unit.register_base, 4096) }) else {
+                let _ = writeln!(narf_console::Writer,
+                    "[iommu] VT-d inherited unit{index} base={:#x}: diagnostic mapping unavailable (hardware unchanged)",
+                    unit.register_base);
+                continue;
+            };
+            let gsts = regs.read32(DMAR_GSTS_REG);
+            let rtaddr = regs.read64(DMAR_RTADDR_REG);
+            let _ = writeln!(narf_console::Writer,
+                "[iommu] VT-d inherited unit{index} base={:#x} gsts={gsts:#x} rtaddr={rtaddr:#x} tes={} qies={} ires={}",
+                unit.register_base,
+                gsts & DMA_GSTS_TES != 0,
+                gsts & DMA_GSTS_QIES != 0,
+                gsts & DMA_GSTS_IRES != 0);
+            if gsts & DMA_GSTS_TES != 0 {
+                let _ = writeln!(narf_console::Writer,
+                    "[iommu] WARNING: VT-d unit{index} translation left enabled by previous kernel/firmware; identity DMA is not verified passthrough until per-domain mode reprograms it");
+            }
+        }
+    }
     // Interrupt remapping comes up whatever the DMA mode (Linux
     // `irq_remapping_enable`, from `enable_IR_x2apic`, before any driver
     // probes). On AMD-Vi that enables the units, every DTE passing DMA
