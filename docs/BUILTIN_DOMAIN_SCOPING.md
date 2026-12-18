@@ -53,8 +53,8 @@ Before declaring a domain, its dispatch path must be shown to not:
 | BPF program runs | BPF (14) | scoped (pre-existing) |
 | dm-crypt / LUKS key handling (`block::encrypted`) | KEYS (6) | scoped; migrated to the shared guard |
 | LED trigger engine work (`drivers/leds`) | DRIVER_3 "input" (12) | **scoped in this change** — mailbox drain + trigger tick + `set_brightness` into FRAME device code or a module shim (nests its own scope); no foreign tagged heap, private slot or BPF window on the path |
-| Net TX action / pool-grow / watchdog work (`net::txq`, `net::watchdog`) | DRIVER_0 "net" (9) candidate | unscoped — audit owed: XDP/BPF hooks on the TX path and module netdev callbacks (nest via call gate) must be traced before declaring |
-| ARP cache work (`net::arp_cache`) | DRIVER_0 candidate | unscoped — audit owed with net TX |
+| Net TX action / pool-grow / watchdog work (`net::txq`, `net::watchdog`) | DRIVER_0 "net" (9) | **scoped** (held branch on the mechanism PR, lands after it) — TX audit: `net_tx_action` is qdisc dequeue (FRAME-heap frames) → packet taps → driver `try_xmit_requeue`; no XDP/TC hook runs on this path (XDP is ingress, its TX/redirect egress uses `iface::send_on`, not this work), tap eBPF socket filters nest the BPF domain, classic BPF interprets over frame bytes, module netdev `try_xmit*` nests its module domain via `call_in_module_context`; pool-grow only prefills coherent DMA buffers in each pool's own domain; watchdog recovery is built-in NIC drivers resetting their own hardware (may wait, as LED I2C may) |
+| ARP cache work (`net::arp_cache`) | DRIVER_0 "net" (9) | **scoped** with net TX — GC pass only retains/drops FRAME-heap cache entries and re-arms; no callbacks |
 | Wireless watchdog work (`drivers/wireless/core`) | DRIVER_0 candidate | unscoped — audit owed: module wifi callbacks nest via call gate, firmware/DMA paths untraced |
 | Block / storage driver tasks + IRQ work | DRIVER_1 "block" (10) candidate | unscoped — no single dispatch seam yet; IRQ handlers run in trap context, where entering a domain needs the trap-prologue rights save that does not exist yet |
 | Graphics / GPU work | DRIVER_2 "graphics" (11) candidate | unscoped — audit owed; GPU module host callbacks nest via call gate |
@@ -66,9 +66,12 @@ Before declaring a domain, its dispatch path must be shown to not:
 ## Remainder, honestly
 
 - One built-in dispatch (LED engine) is scoped by this change, plus
-  the mechanism and the KEYS migration. The rest of the table is
-  audit work, in the order net → block → graphics → crypto, each
-  landing as its own main-based PR with its row updated.
+  the mechanism and the KEYS migration. The net family (TX action,
+  pool-grow, watchdog, ARP GC) is audited and declared on a held
+  branch based on this change, to open as its own main-based PR
+  once the mechanism lands. The rest of the table is audit work,
+  in the order block → graphics → crypto, each landing as its own
+  main-based PR with its row updated.
 - The hardcoded `DRIVER_0` DMA-coherent domain across unrelated
   subsystems is a pre-existing inconsistency the census surfaced:
   DMA buffers are not CPU-domain-tagged the way `domain_heap` is,

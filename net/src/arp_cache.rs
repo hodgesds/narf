@@ -527,10 +527,17 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
 /// `tbl->gc_work`: deferrable delayed work (its timer never wakes an idle
 /// CPU) on `system_power_efficient_wq`, re-queued each pass, as Linux's
 /// `neigh_periodic_work`.
+// Built-in domain scoping (#4011 S4, census in
+// `docs/BUILTIN_DOMAIN_SCOPING.md`): neighbour GC runs in DRIVER_0
+// ("net") with the rest of the net family. Audit: the pass only
+// retains/drops entries in the FRAME-heap caches and re-arms
+// itself; no driver, module or BPF callback, no foreign tagged
+// heap or private slot, and it does not sleep.
 static NEIGH_GC_WORK: narf_scheduler::workqueue::DelayedWork =
-    narf_scheduler::workqueue::DelayedWork::new(
+    narf_scheduler::workqueue::DelayedWork::new_in_domain(
         narf_scheduler::workqueue::WorkFn::Sync(neigh_gc_fn),
         true,
+        narf_lib::id::DomainId::DRIVER_0,
     );
 
 fn neigh_gc_fn(_: narf_scheduler::workqueue::WorkRef) {

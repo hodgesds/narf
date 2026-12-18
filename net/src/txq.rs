@@ -1698,7 +1698,24 @@ struct OutputQueue {
 static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
     OutputQueue {
         list: IrqSafeSpinLock::new(Vec::new()),
-        work: WorkStruct::new(WorkFn::Sync(net_tx_action_work)),
+        // Built-in domain scoping (#4011 S4, census in
+        // `docs/BUILTIN_DOMAIN_SCOPING.md`): `net_tx_action` runs in
+        // DRIVER_0 ("net"). Audit: the path is qdisc dequeue (FRAME
+        // heap frames) -> packet taps -> driver `try_xmit_requeue`.
+        // No XDP/TC hook runs on this path (XDP is ingress; its
+        // TX/redirect egress goes through `iface::send_on`, not this
+        // work); the taps' eBPF socket filters nest the BPF domain
+        // (`SkFilterProg::run` -> `bpf::domain::enter`), classic BPF
+        // is a FRAME interpreter over the frame bytes, and a module
+        // netdev's `try_xmit*` nests its module domain through
+        // `call_in_module_context` (`modules::kabi_data`). Built-in
+        // drivers are FRAME code posting to their own rings; nothing
+        // here touches another domain's tagged heap or private slot,
+        // and the softirq stand-in must not sleep.
+        work: WorkStruct::new_in_domain(
+            WorkFn::Sync(net_tx_action_work),
+            narf_lib::id::DomainId::DRIVER_0,
+        ),
     }
 }; MAX_CPUS];
 
@@ -2104,7 +2121,16 @@ pub const TX_POOL_GROW_STEP: usize = 8;
 /// Pools waiting to grow, and the work that grows them.
 static POOL_GROW: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>> =
     IrqSafeSpinLock::new(Vec::new());
-static POOL_GROW_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(tx_pool_grow_work));
+// Built-in domain scoping (#4011 S4): pool growth runs in DRIVER_0
+// ("net") with the TX action it feeds. Audit: `prefill` allocates
+// coherent DMA buffers in each pool's own declared domain and parks
+// them on the pool free-list; it touches no other domain's tagged
+// heap or private slot, runs no BPF/module callback, and the buffers
+// it hands out are DMA memory the stack/driver already share.
+static POOL_GROW_WORK: WorkStruct = WorkStruct::new_in_domain(
+    WorkFn::Sync(tx_pool_grow_work),
+    narf_lib::id::DomainId::DRIVER_0,
+);
 
 /// A zero-copy transmit pool had no buffer for a frame the stack wanted to
 /// build in it: grow it by [`TX_POOL_GROW_STEP`] buffers, up to its cap,
@@ -2165,6 +2191,18 @@ pub fn report_allowed() -> bool {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+
+    /// #4011 S4: the net family's work declares DRIVER_0 ("net");
+    /// the pool enters that domain around each work function.
+    fn txq_work_declares_net_domain() -> TestResult {
+        kt_assert_eq!(
+            OUTPUT_QUEUES[0].work.domain(),
+            narf_lib::id::DomainId::DRIVER_0
+        );
+        kt_assert_eq!(POOL_GROW_WORK.domain(), narf_lib::id::DomainId::DRIVER_0);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/txq", txq_work_declares_net_domain);
 
     fn txq_reports_a_long_stop_once_per_interval() -> TestResult {
         const T: u64 = 1_000_000;
