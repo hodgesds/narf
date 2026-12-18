@@ -186,6 +186,7 @@ pub const TCP_KEEPIDLE: i32 = 4;
 pub const TCP_KEEPINTVL: i32 = 5;
 pub const TCP_KEEPCNT: i32 = 6;
 pub const TCP_USER_TIMEOUT: i32 = 18;
+pub const TCP_LINGER2: i32 = 8;
 pub const TCP_CONGESTION: i32 = 13;
 pub const TCP_QUICKACK: i32 = 12;
 pub const TCP_MAXSEG: i32 = 2;
@@ -364,6 +365,9 @@ pub struct Tcb {
     pub cork_enabled: bool,
     pub quickack_left: u8,
     pub user_timeout_ns: u64,
+    /// `TCP_LINGER2` (`tp->linger2`, seconds): orphan FIN-WAIT-2
+    /// lifetime; negative disables the timeout.
+    pub linger2_secs: i32,
     pub syn_retries: u8,
     pub notsent_lowat: u32,
     pub thin_linear_timeouts: bool,
@@ -1163,6 +1167,7 @@ impl Tcb {
             cork_enabled: false,
             quickack_left: 0,
             user_timeout_ns: 0,
+            linger2_secs: 60,
             syn_retries: 6,
             notsent_lowat: u32::MAX,
             thin_linear_timeouts: false,
@@ -3368,11 +3373,25 @@ pub const FIN_TIMEOUT_NS: u64 = 60_000_000_000;
 /// (`tcp_close` / `tcp_rcv_state_process` → `tcp_time_wait(TCP_FIN_WAIT2,
 /// tmo)`); a socket the application still holds (a half-close) waits as
 /// long as it likes.
+/// Orphan FIN-WAIT-2 lifetime for a `TCP_LINGER2` value (Linux
+/// `tcp_fin_timeout`): negative disables (`None`), otherwise the
+/// value in seconds (default 60 = `FIN_TIMEOUT_NS`).
+pub const fn fin_wait2_timeout_ns(linger2_secs: i32) -> Option<u64> {
+    if linger2_secs < 0 {
+        None
+    } else {
+        Some(linger2_secs as u64 * 1_000_000_000)
+    }
+}
+
 fn arm_orphan_fin_wait2(t: &mut Tcb) {
     if t.orphan && t.state == TcpState::FinWait2 && t.time_wait_deadline_cycles == 0 {
-        t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-            .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(FIN_TIMEOUT_NS));
-        t.tcp_timer_reduce();
+        if let Some(ns) = fin_wait2_timeout_ns(t.linger2_secs) {
+            t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
+                .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(ns))
+                .max(1);
+            t.tcp_timer_reduce();
+        }
     }
 }
 
@@ -3403,6 +3422,11 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
         TCP_USER_TIMEOUT => {
             t.user_timeout_ns = (val as u64).saturating_mul(1_000_000);
             t.tcp_timer_reduce();
+        }
+        TCP_LINGER2 => {
+            // Linux `tcp_sock_set_linger2`: negative disables,
+            // positive clamps to TCP_FIN_TIMEOUT_MAX/HZ (120 s).
+            t.linger2_secs = if val < 0 { -1 } else { val.min(120) };
         }
         TCP_QUICKACK => {
             if val != 0 {
@@ -3499,6 +3523,7 @@ pub fn getsockopt_int(id: u32, opt: i32) -> Result<i32, ()> {
         TCP_KEEPINTVL => (t.keepalive_intvl_ns / 1_000_000_000) as i32,
         TCP_KEEPCNT => t.keepalive_cnt as i32,
         TCP_USER_TIMEOUT => (t.user_timeout_ns / 1_000_000) as i32,
+        TCP_LINGER2 => t.linger2_secs,
         TCP_MAXSEG => t.opts.our_mss as i32,
         TCP_QUICKACK => (t.quickack_left > 0) as i32,
         TCP_CORK => t.cork_enabled as i32,
