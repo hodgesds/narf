@@ -64,6 +64,7 @@ use narf_driver_macros::narf_driver;
 pub(crate) use platform::{firmware_asset, future_heap, watchdog_work};
 
 pub mod rtl8192de_lps_plan;
+pub mod rtl8192de_lps_wake;
 pub mod rtl8xxxu;
 
 pub mod rtlwifi;
