@@ -54,10 +54,13 @@ mod supervisor_wait;
 pub mod uac;
 pub mod uac_card;
 pub mod uas;
+pub mod uas_streams;
 pub mod uhci;
 pub mod usb_authorization;
+pub mod uas_task_mgmt;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
+pub mod uas_queue;
 pub mod usb_devices_debugfs;
 pub mod usb_intf;
 pub mod usb_port;
