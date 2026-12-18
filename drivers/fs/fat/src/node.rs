@@ -1323,6 +1323,29 @@ impl<B: BlockDevice + 'static> FatNode<B> {
 }
 
 impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
+    /// `flush` mount option: Linux syncs the file on close
+    /// (`fat_file_release` under `sbi->options.flush`) so removable
+    /// media can be pulled sooner. The option was accepted and
+    /// ignored (#3687); now a close under `flush` runs the same
+    /// metadata-resubmit + volume sync as fsync. Without the option
+    /// this is the default no-op and `has_flush` keeps close from
+    /// polling it.
+    fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
+        if !self.volume.opts.flush {
+            return Box::pin(async { Ok(()) });
+        }
+        Box::pin(async move {
+            if self.state.lock().metadata_dirty {
+                self.sync_metadata().await?;
+            }
+            self.volume.sync().await
+        })
+    }
+
+    fn has_flush(&self) -> bool {
+        self.volume.opts.flush
+    }
+
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
         // Resubmit the directory entry before the volume flush: an
         // earlier grow/shrink may have published size/head in memory

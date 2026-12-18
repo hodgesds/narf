@@ -24,7 +24,7 @@
 //! `utf8`/`uni_xlate` (NARF decodes long names as UTF-16 → UTF-8
 //! unconditionally and has no NLS table set), `shortname=` (the 8.3 name is
 //! only ever a lookup fallback, never what readdir reports),
-//! `flush`/`discard`/`usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
+//! `discard`/`usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
 //! `errors=`, `check=`, `allow_utime=` (NARF's `utime` path does not consult
 //! it) and `sys_immutable`. Linux accepts each of them, so refusing them
 //! would break a legitimate mount line; applying them needs subsystems NARF
@@ -48,6 +48,11 @@ pub struct FatOpts {
     /// `tz=UTC` / `time_offset=`: seconds to ADD to an on-disk local time to
     /// get UTC (`fat_tz_offset`, negated minutes).
     pub tz_offset_secs: i64,
+    /// `flush`: sync the volume when a file is closed
+    /// (`sbi->options.flush`; Linux `fat_file_release` flushes the
+    /// inode's data and metadata on last close so removable media can
+    /// be pulled sooner). Acted on in `FatNode::flush`.
+    pub flush: bool,
 }
 
 impl FatOpts {
@@ -58,6 +63,7 @@ impl FatOpts {
             showexec: false,
             rodir: false,
             tz_offset_secs: 0,
+            flush: false,
         }
     }
 
@@ -148,6 +154,10 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
             fsopts::flag_only(opt.value)?;
             opts.rodir = true;
         }
+        "flush" => {
+            fsopts::flag_only(opt.value)?;
+            opts.flush = true;
+        }
         // `tz=UTC` pins the on-disk times to UTC, which is what NARF decodes
         // them as already (it keeps no kernel timezone).
         "tz" => fsopts::enum_value(opt.value, TZ)?,
@@ -172,7 +182,7 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
         "shortname" => fsopts::enum_value(opt.value, SHORTNAME)?,
         "conv" => fsopts::string_value(opt.value)?,
         // `fsparam_flag` / `fsparam_flag_no` / `fsparam_bool` shapes.
-        "usefree" | "nocase" | "quiet" | "debug" | "sys_immutable" | "flush" | "discard"
+        "usefree" | "nocase" | "quiet" | "debug" | "sys_immutable" | "discard"
         | "dos1xfloppy" | "uni_xlate" | "nonumtail" | "dots" | "nodots" => {
             fsopts::flag_only(opt.value)?
         }
@@ -229,6 +239,14 @@ fn smoke_fat_opts_accept_removable_media_lines() -> TestResult {
     // umask=077 is octal: 0777 & ~0077 = 0700.
     if opts.make_mode(false, false, false) != 0o700 || opts.make_mode(false, true, false) != 0o700 {
         return TestResult::Fail("umask= did not reach the mode");
+    }
+    // `flush` is acted on (sync on close), not just accepted (#3687).
+    match parse("flush", 0, 0, 0o022) {
+        Ok(o) if o.flush => {}
+        _ => return TestResult::Fail("flush did not reach the mount state"),
+    }
+    if FatOpts::defaults(0, 0, 0o022).flush {
+        return TestResult::Fail("flush must default off");
     }
     TestResult::Pass
 }
