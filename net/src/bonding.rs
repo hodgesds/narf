@@ -1262,37 +1262,130 @@ pub struct BondSysfsAttr {
 /// `bond_attrs` in Linux order, writability narrowed to the
 /// options `bond_changelink` already applies.
 pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
-    BondSysfsAttr { name: "mode", writable: true },
-    BondSysfsAttr { name: "miimon", writable: true },
-    BondSysfsAttr { name: "updelay", writable: false },
-    BondSysfsAttr { name: "downdelay", writable: false },
-    BondSysfsAttr { name: "use_carrier", writable: false },
-    BondSysfsAttr { name: "arp_interval", writable: false },
-    BondSysfsAttr { name: "arp_ip_target", writable: false },
-    BondSysfsAttr { name: "arp_validate", writable: false },
-    BondSysfsAttr { name: "arp_all_targets", writable: false },
-    BondSysfsAttr { name: "primary", writable: true },
-    BondSysfsAttr { name: "primary_reselect", writable: false },
-    BondSysfsAttr { name: "fail_over_mac", writable: false },
-    BondSysfsAttr { name: "xmit_hash_policy", writable: true },
-    BondSysfsAttr { name: "resend_igmp", writable: true },
-    BondSysfsAttr { name: "num_peer_notif", writable: false },
-    BondSysfsAttr { name: "all_slaves_active", writable: false },
-    BondSysfsAttr { name: "min_links", writable: true },
-    BondSysfsAttr { name: "lp_interval", writable: false },
-    BondSysfsAttr { name: "packets_per_slave", writable: false },
-    BondSysfsAttr { name: "ad_lacp_rate", writable: false },
-    BondSysfsAttr { name: "ad_select", writable: false },
-    BondSysfsAttr { name: "ad_actor_sys_prio", writable: false },
-    BondSysfsAttr { name: "ad_user_port_key", writable: false },
-    BondSysfsAttr { name: "ad_actor_system", writable: false },
-    BondSysfsAttr { name: "tlb_dynamic_lb", writable: false },
-    BondSysfsAttr { name: "peer_notif_delay", writable: false },
-    BondSysfsAttr { name: "ad_lacp_active", writable: false },
-    BondSysfsAttr { name: "missed_max", writable: false },
-    BondSysfsAttr { name: "ns_ip6_target", writable: false },
-    BondSysfsAttr { name: "active_slave", writable: true },
-    BondSysfsAttr { name: "slaves", writable: false },
+    BondSysfsAttr {
+        name: "mode",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "miimon",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "updelay",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "downdelay",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "use_carrier",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_interval",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_ip_target",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_validate",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "arp_all_targets",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "primary",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "primary_reselect",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "fail_over_mac",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "xmit_hash_policy",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "resend_igmp",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "num_peer_notif",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "all_slaves_active",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "min_links",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "lp_interval",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "packets_per_slave",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_lacp_rate",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_select",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_actor_sys_prio",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_user_port_key",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_actor_system",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "tlb_dynamic_lb",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "peer_notif_delay",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ad_lacp_active",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "missed_max",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "ns_ip6_target",
+        writable: false,
+    },
+    BondSysfsAttr {
+        name: "active_slave",
+        writable: true,
+    },
+    BondSysfsAttr {
+        name: "slaves",
+        writable: false,
+    },
 ];
 
 /// Look up a `bonding/*` attribute by name.
@@ -1311,7 +1404,10 @@ mod lanef_bonding_sysfs_tests {
             bond_sysfs_attr("arp_interval").map(|a| a.writable),
             Some(false)
         );
-        assert_eq!(bond_sysfs_attr("ad_lacp_rate").map(|a| a.writable), Some(false));
+        assert_eq!(
+            bond_sysfs_attr("ad_lacp_rate").map(|a| a.writable),
+            Some(false)
+        );
         assert!(bond_sysfs_attr("nope").is_none());
         let mut names: Vec<&str> = BOND_SYSFS_ATTRS.iter().map(|a| a.name).collect();
         names.sort_unstable();

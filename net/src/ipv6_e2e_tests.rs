@@ -3034,3 +3034,46 @@ kernel_test_in!(
     "net/ipv6-accept-ra",
     smoke_v6_accept_ra_and_autoconf_gate_ra_processing
 );
+
+fn smoke_v6_mc_hw_addr_registration() -> TestResult {
+    let name = iface::register("v6mc%d", [2, 0, 0, 0, 0x6d, 1], v6_capture);
+    let Some(index) = iface::ifindex_of(&name) else {
+        return TestResult::Fail("fixture iface has no ifindex");
+    };
+    let mk = |addr: [u8; 16]| addrs::Ipv6IfAddr {
+        iface: name.clone(),
+        addr,
+        prefix_len: 64,
+        state: addrs::AddrState::Preferred,
+        scope: addrs::scope_of(&addr),
+        preferred_deadline_ns: u64::MAX,
+        valid_deadline_ns: u64::MAX,
+        temporary: false,
+    };
+    let a = addrs::link_local_from_mac([2, 0, 0, 0, 0x6d, 1]);
+    let mut b = a;
+    b[8] ^= 0xff; // same low 24 bits: shares solicited-node group
+    addrs::add(mk(a));
+    addrs::add(mk(a)); // lifetime refresh must not double-count
+    addrs::add(mk(b));
+    let listed = iface::dev_hw_addrs(0, index);
+    let count = |mac: [u8; 6]| {
+        listed
+            .iter()
+            .find(|h| h.addr == mac && !h.unicast)
+            .map(|h| h.refcount)
+    };
+    let snm = addrs::multicast_mac(&addrs::solicited_node_multicast(&a));
+    if count([0x33, 0x33, 0, 0, 0, 1]) != Some(2) || count(snm) != Some(2) {
+        return TestResult::Fail("all-nodes/solicited-node groups not registered refcounted");
+    }
+    if !addrs::remove(&name, &a) || !addrs::remove(&name, &b) {
+        return TestResult::Fail("address remove failed");
+    }
+    if !iface::dev_hw_addrs(0, index).is_empty() {
+        return TestResult::Fail("multicast groups leaked after remove");
+    }
+    iface::unregister(&name);
+    TestResult::Pass
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_mc_hw_addr_registration);
