@@ -25,6 +25,7 @@ pub mod dma_streaming;
 pub mod iommu;
 pub mod iommu_default_policy;
 pub mod iommu_domain_state;
+pub mod iommu_flip_readiness;
 mod iommu_e2e_tests;
 pub mod iommu_group_domain;
 #[doc(hidden)]
@@ -39,6 +40,7 @@ pub mod pci_cfg;
 pub mod pool;
 pub mod sg;
 pub mod smmuv3;
+pub mod smmuv3_event;
 mod tests;
 
 use core::fmt;
