@@ -122,6 +122,138 @@ pub fn on_wow_resume(state: &RingState) -> RefillAction {
     }
 }
 
+/// Stateful refill tracker for one DP ring (#4096 wiring):
+/// owns the ring state + buffer manager the audit said must be
+/// recorded per ring at setup, and turns replenish outcomes
+/// into policy actions. The DP code executes TopUp/ArmRetry;
+/// the fixture rig drives the allocation-failure branch
+/// through [`RefillTracker::inject_alloc_failures`], the
+/// injection seam item 3 of #4096 asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefillTracker {
+    state: RingState,
+    manager: BufferManager,
+    injected_failures: u32,
+}
+
+impl RefillTracker {
+    /// Tracker for a ring of `capacity` owned by `manager`
+    /// (recorded at setup from the active monitor mode).
+    pub fn new(capacity: u32, manager: BufferManager) -> Self {
+        Self {
+            state: RingState {
+                capacity,
+                posted: 0,
+                short_posts: 0,
+                wow_sleep: false,
+            },
+            manager,
+            injected_failures: 0,
+        }
+    }
+
+    /// The buffer manager recorded for this ring.
+    pub fn manager(&self) -> BufferManager {
+        self.manager
+    }
+
+    /// Current ring state.
+    pub fn state(&self) -> RingState {
+        self.state
+    }
+
+    /// Fixture seam: the next `count` replenish attempts fail
+    /// allocation (short-post) regardless of the real
+    /// allocator, so the retry/backoff branch is testable.
+    pub fn inject_alloc_failures(&mut self, count: u32) {
+        self.injected_failures = self.injected_failures.saturating_add(count);
+    }
+
+    /// One replenish attempt posted `posted` entries total.
+    /// A short post (below the top-up threshold) counts as an
+    /// allocation failure — real or injected — and arms the
+    /// retry; reaching the threshold clears the failure run.
+    pub fn on_replenish(&mut self, posted: u32) -> RefillAction {
+        self.state.posted = posted.min(self.state.capacity);
+        if self.injected_failures > 0 {
+            self.injected_failures -= 1;
+            self.state.short_posts = self.state.short_posts.saturating_add(1);
+            return decide(&self.state);
+        }
+        if needs_top_up(&self.state) {
+            self.state.short_posts = self.state.short_posts.saturating_add(1);
+        } else {
+            self.state.short_posts = 0;
+        }
+        decide(&self.state)
+    }
+
+    /// Reap-path replenish: traffic returned buffers; a ring
+    /// back above threshold clears the retry run.
+    pub fn on_reap(&mut self, posted: u32) -> RefillAction {
+        self.state.posted = posted.min(self.state.capacity);
+        if !needs_top_up(&self.state) {
+            self.state.short_posts = 0;
+        }
+        decide(&self.state)
+    }
+
+    /// WoW (M3) entry: cancel any retry; the ring state is
+    /// remembered for the resume decision.
+    pub fn on_wow_enter(&mut self) -> RefillAction {
+        self.state.wow_sleep = true;
+        RefillAction::Suspended
+    }
+
+    /// WoW resume: re-arm/top-up an underfilled ring even
+    /// without reap traffic. Firmware ring-pointer expectations
+    /// after M3 remain the hardware-gated remainder of #4096;
+    /// this decides, the DP path executes against firmware
+    /// state it owns.
+    pub fn on_wow_resume(&mut self) -> RefillAction {
+        self.state.wow_sleep = false;
+        on_wow_resume(&self.state)
+    }
+}
+
+#[cfg(test)]
+mod refill_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn injection_drives_retry_backoff() {
+        let mut ring = RefillTracker::new(512, BufferManager::FullMonitor);
+        assert_eq!(ring.manager(), BufferManager::FullMonitor);
+        ring.inject_alloc_failures(2);
+        assert!(matches!(
+            ring.on_replenish(100),
+            RefillAction::ArmRetry { delay_ms: 2 }
+        ));
+        assert!(matches!(
+            ring.on_replenish(100),
+            RefillAction::ArmRetry { delay_ms: 4 }
+        ));
+        // Injection exhausted and ring filled: back to reap.
+        assert_eq!(ring.on_replenish(512), RefillAction::LeaveToReap);
+        assert_eq!(ring.state().short_posts, 0);
+    }
+
+    #[test]
+    fn wow_suspend_and_resume_rearm() {
+        let mut ring = RefillTracker::new(512, BufferManager::Refill);
+        let _ = ring.on_replenish(100);
+        assert_eq!(ring.on_wow_enter(), RefillAction::Suspended);
+        assert!(matches!(
+            ring.on_wow_resume(),
+            RefillAction::ArmRetry { .. } | RefillAction::TopUp(_)
+        ));
+        let mut full = RefillTracker::new(512, BufferManager::Refill);
+        let _ = full.on_replenish(512);
+        let _ = full.on_wow_enter();
+        assert_eq!(full.on_wow_resume(), RefillAction::LeaveToReap);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

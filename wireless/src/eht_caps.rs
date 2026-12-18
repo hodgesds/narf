@@ -154,6 +154,83 @@ pub fn encode(caps: &EhtCaps) -> Vec<u8> {
     out
 }
 
+/// Negotiated EHT MCS/NSS at one width: the intersection of
+/// local and peer ranges (lesser NSS per MCS range).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NegotiatedEht {
+    /// Width this negotiation is for, MHz.
+    pub width_mhz: u32,
+    /// Intersected MCS/NSS range.
+    pub range: McsNssRange,
+}
+
+impl NegotiatedEht {
+    /// Highest MCS both sides support at this width.
+    pub fn max_mcs(&self) -> Option<u8> {
+        self.range.max_mcs()
+    }
+}
+
+/// Intersect local and peer EHT caps at `width_mhz` (#4067):
+/// association negotiates the lesser NSS in every MCS range,
+/// and a width either side lacks (all-zero range) refuses
+/// rather than falling back silently.
+pub fn negotiate(local: &EhtCaps, peer: &EhtCaps, width_mhz: u32) -> Option<NegotiatedEht> {
+    let l = local.mcs_nss.for_width(width_mhz)?;
+    let p = peer.mcs_nss.for_width(width_mhz)?;
+    let range = McsNssRange {
+        mcs_0_7: l.mcs_0_7.min(p.mcs_0_7),
+        mcs_8_9: l.mcs_8_9.min(p.mcs_8_9),
+        mcs_10_11: l.mcs_10_11.min(p.mcs_10_11),
+        mcs_12_13: l.mcs_12_13.min(p.mcs_12_13),
+    };
+    range.max_mcs()?;
+    Some(NegotiatedEht { width_mhz, range })
+}
+
+/// Whether a family may advertise EHT at all: only with a live
+/// BE station profile behind the caps (RTL8922A advertisement
+/// stays gated on #1867). Caps without a profile are
+/// refuse-honest, never an overclaim.
+pub fn may_advertise(caps: &EhtCaps, live_be_profile: bool) -> bool {
+    live_be_profile && caps.mcs_nss.bw80.max_mcs().is_some()
+}
+
+#[cfg(test)]
+mod negotiate_tests {
+    use super::*;
+
+    fn caps(nss: u8) -> EhtCaps {
+        let range = McsNssRange {
+            mcs_0_7: nss,
+            mcs_8_9: nss,
+            mcs_10_11: nss,
+            mcs_12_13: 0,
+        };
+        EhtCaps {
+            mac_caps: [0; MAC_CAPS_LEN],
+            phy_caps: [0; PHY_CAPS_LEN],
+            mcs_nss: McsNssSet {
+                bw20: range,
+                bw80: range,
+                bw160: McsNssRange::default(),
+                bw320: McsNssRange::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn intersection_and_advertise_gate() {
+        let n = negotiate(&caps(2), &caps(1), 80).unwrap();
+        assert_eq!(n.range.mcs_0_7, 1);
+        assert_eq!(n.max_mcs(), Some(11));
+        assert!(negotiate(&caps(2), &caps(2), 160).is_none());
+        assert!(negotiate(&caps(2), &caps(2), 30).is_none());
+        assert!(!may_advertise(&caps(2), false));
+        assert!(may_advertise(&caps(2), true));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
