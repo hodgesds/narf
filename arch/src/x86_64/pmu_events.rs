@@ -2291,3 +2291,358 @@ mod wave3_perf_amd_event_map_tests {
         assert!(!amd_uncore_presence(AmdPmuGeneration::Legacy).l3);
     }
 }
+// ── Whole-remainder consolidation (#3669, #3357) ────────────────────
+//
+// The per-CPU event maps copied from Linux in #3667 and the AMD
+// generation/IBS-presence slice that followed left the selection
+// logic around the tables unimplemented: post-Sapphire-Rapids Intel
+// model routing, the dynamic constraint rules, AMD host/guest
+// exclusion, IBS/L3/DF PMU device planning, arm64 MIDR routing, and
+// (for #3357) which fixed counters perf may claim without stealing
+// the scheduler's retired-instruction clock. This section is that
+// selection layer as pure decisions over decoded CPU identity, in
+// the shape of Linux `intel_pmu_init`, `amd_core_hw_config`,
+// `amd_ibs`/`amd_l3`/`amd_df` PMU registration, and
+// `armv8pmu` MIDR matching. Wiring each decision into its PMU
+// device remains the consumer remainder named in the PR; no
+// hardware claim is made here.
+
+/// Intel core family a model routes to for event-map, cache-table,
+/// extra-register and constraint selection. Names follow the Linux
+/// `intel_*` table prefixes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IntelPmuFamily {
+    /// Granite Rapids (`intel_rwc_*` extra regs on the GLC path).
+    GraniteRapids,
+    /// Raptor Cove (Raptor Lake P-core).
+    RaptorCove,
+    /// Enhanced Gracemont (Raptor Lake E-core).
+    EnhancedGracemont,
+    /// Redwood Cove (Meteor Lake P-core).
+    RedwoodCove,
+    /// Crestmont (Meteor Lake E-core, Sierra Forest, Grand Ridge).
+    Crestmont,
+    /// Lion Cove (Arrow/Lunar Lake P-core).
+    LionCove,
+    /// Skymont (Arrow/Lunar Lake E-core).
+    Skymont,
+    /// Cougar Cove (Panther Lake P-core).
+    CougarCove,
+    /// Standalone Gracemont (Alder Lake-N).
+    Gracemont,
+    /// Sapphire/Emerald Rapids and everything the earlier
+    /// `intel_pmu_init` cases already cover.
+    SapphireRapidsOrEarlier,
+    /// No Intel PMU family for this identity.
+    Unknown,
+}
+
+/// Route an Intel family-6 model to its PMU family. Model numbers
+/// are the Linux `INTEL_FAM6_*` constants; hybrid parts route by
+/// the core type the hybrid enumeration reports, so the caller
+/// passes `e_core` for the atom-side die.
+pub fn intel_pmu_family(model: u32, e_core: bool) -> IntelPmuFamily {
+    match (model, e_core) {
+        // Granite Rapids X / D.
+        (0xAD | 0xAE, _) => IntelPmuFamily::GraniteRapids,
+        // Raptor Lake S/HX/U/P: Raptor Cove + enhanced Gracemont.
+        (0xB7 | 0xBA | 0xBF, false) => IntelPmuFamily::RaptorCove,
+        (0xB7 | 0xBA | 0xBF, true) => IntelPmuFamily::EnhancedGracemont,
+        // Meteor Lake: Redwood Cove + Crestmont.
+        (0xAA, false) => IntelPmuFamily::RedwoodCove,
+        (0xAA, true) => IntelPmuFamily::Crestmont,
+        // Arrow Lake / Lunar Lake: Lion Cove + Skymont.
+        (0xC5 | 0xC6 | 0xBD, false) => IntelPmuFamily::LionCove,
+        (0xC5 | 0xC6 | 0xBD, true) => IntelPmuFamily::Skymont,
+        // Panther Lake: Cougar Cove P-core.
+        (0xCC, false) => IntelPmuFamily::CougarCove,
+        // Alder Lake-N: standalone Gracemont.
+        (0xBE, _) => IntelPmuFamily::Gracemont,
+        // Sierra Forest / Grand Ridge: Crestmont server.
+        (0xAF | 0xB5, _) => IntelPmuFamily::Crestmont,
+        // Sapphire/Emerald Rapids and the pre-existing cases.
+        (0x8F | 0xCF, _) => IntelPmuFamily::SapphireRapidsOrEarlier,
+        _ => IntelPmuFamily::Unknown,
+    }
+}
+
+/// Whether a family carries its own extra-register table rather
+/// than reusing the Sapphire Rapids one. Granite Rapids is the
+/// case Linux splits out (`intel_rwc_extra_regs`); the hybrid
+/// Cove/Crestmont families carry per-core cache/constraint tables.
+pub fn intel_family_has_own_tables(family: IntelPmuFamily) -> bool {
+    !matches!(
+        family,
+        IntelPmuFamily::SapphireRapidsOrEarlier | IntelPmuFamily::Unknown
+    )
+}
+
+/// Dynamic constraint outcome for one event request, mirroring the
+/// `get_event_constraints` rules Linux applies after the static
+/// table lookup.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IntelConstraint {
+    /// No dynamic restriction beyond the static table.
+    Unconstrained,
+    /// `precise_ip` forces the event onto a PEBS-capable counter.
+    PebsCounterOnly,
+    /// In-transaction / checkpointed counting restricts the event
+    /// to the counters the family allows for TSX state.
+    TransactionalCountersOnly,
+    /// HT exclusivity (`INTEL_EXCLEVT_CONSTRAINT`): the event may
+    /// not run while the sibling thread counts.
+    HtExclusive,
+    /// The request cannot be satisfied on this family.
+    Refused,
+}
+
+/// Decide the dynamic constraint for an event. `precise_ip` is the
+/// perf attr field, `in_tx`/`in_tx_checkpointed` the TSX bits of
+/// the event config, `ht_bug` whether the family carries the
+/// hyperthreading exclusivity erratum, and `exclusive_event`
+/// whether the event select is one Linux marks exclusive.
+pub fn intel_dynamic_constraint(
+    family: IntelPmuFamily,
+    precise_ip: bool,
+    in_tx: bool,
+    in_tx_checkpointed: bool,
+    ht_bug: bool,
+    exclusive_event: bool,
+) -> IntelConstraint {
+    if family == IntelPmuFamily::Unknown {
+        return IntelConstraint::Refused;
+    }
+    if in_tx && in_tx_checkpointed {
+        // Linux refuses the combination: checkpointed counting is
+        // only defined outside a transaction body.
+        return IntelConstraint::Refused;
+    }
+    if ht_bug && exclusive_event {
+        return IntelConstraint::HtExclusive;
+    }
+    if in_tx || in_tx_checkpointed {
+        return IntelConstraint::TransactionalCountersOnly;
+    }
+    if precise_ip {
+        return IntelConstraint::PebsCounterOnly;
+    }
+    IntelConstraint::Unconstrained
+}
+
+/// AMD host/guest exclusion bits for `PERF_COUNT_HW` config,
+/// mirroring `amd_core_hw_config`: `exclude_host` sets HostOnly
+/// off / GuestOnly on in the event select register encoding the
+/// caller ORs into the config.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmdExcludeConfig {
+    /// Count only in the host (bit 40 of the AMD event select).
+    pub host_only: bool,
+    /// Count only in a guest (bit 41).
+    pub guest_only: bool,
+}
+
+/// Translate perf `exclude_host`/`exclude_guest` into the AMD
+/// encoding. Excluding both counts nowhere and is refused, as
+/// Linux refuses it in `amd_core_hw_config`.
+pub fn amd_exclude_config(exclude_host: bool, exclude_guest: bool) -> Option<AmdExcludeConfig> {
+    match (exclude_host, exclude_guest) {
+        (true, true) => None,
+        (true, false) => Some(AmdExcludeConfig {
+            host_only: false,
+            guest_only: true,
+        }),
+        (false, true) => Some(AmdExcludeConfig {
+            host_only: true,
+            guest_only: false,
+        }),
+        (false, false) => Some(AmdExcludeConfig::default()),
+    }
+}
+
+/// One auxiliary AMD PMU device the registration plan may create.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AmdAuxPmu {
+    /// Instruction Based Sampling fetch/op PMUs.
+    Ibs,
+    /// L3 cache PMU (per CCX).
+    L3,
+    /// Data Fabric PMU (per DF instance).
+    DataFabric,
+}
+
+/// Registration plan for the auxiliary AMD PMUs: which devices to
+/// register given the generation presence table and the IBS CPUID
+/// capability decode. A device with no counters is never planned.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmdAuxPmuPlan {
+    pub ibs: bool,
+    pub l3: bool,
+    pub data_fabric: bool,
+}
+
+/// Plan auxiliary PMU registration. `ibs_fetch`/`ibs_op` come from
+/// the IBS CPUID decode; `l3_present`/`df_present` from the
+/// generation presence table.
+pub fn amd_aux_pmu_plan(
+    ibs_fetch: bool,
+    ibs_op: bool,
+    l3_present: bool,
+    df_present: bool,
+) -> AmdAuxPmuPlan {
+    AmdAuxPmuPlan {
+        ibs: ibs_fetch || ibs_op,
+        l3: l3_present,
+        data_fabric: df_present,
+    }
+}
+
+impl AmdAuxPmuPlan {
+    /// Whether the plan registers `pmu`.
+    pub fn registers(&self, pmu: AmdAuxPmu) -> bool {
+        match pmu {
+            AmdAuxPmu::Ibs => self.ibs,
+            AmdAuxPmu::L3 => self.l3,
+            AmdAuxPmu::DataFabric => self.data_fabric,
+        }
+    }
+
+    /// Number of auxiliary PMU devices in the plan.
+    pub fn device_count(&self) -> u32 {
+        u32::from(self.ibs) + u32::from(self.l3) + u32::from(self.data_fabric)
+    }
+}
+
+/// arm64 PMU map selection by MIDR implementer/part, mirroring the
+/// `armv8pmu` MIDR match table. Parts without a per-core map take
+/// the architectural PMUv3 map.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ArmPmuMap {
+    /// Architectural PMUv3 map (the default).
+    Architectural,
+    /// Cortex-A53 impdef rows.
+    CortexA53,
+    /// Cortex-A57 impdef rows.
+    CortexA57,
+    /// Cavium ThunderX impdef rows.
+    ThunderX,
+    /// Broadcom Vulcan impdef rows.
+    Vulcan,
+}
+
+/// Select the arm64 PMU map from MIDR_EL1 implementer (bits
+/// 31:24) and part number (bits 15:4).
+pub fn arm_pmu_map(implementer: u8, part: u16) -> ArmPmuMap {
+    match (implementer, part) {
+        // ARM Ltd: Cortex-A53 / A57.
+        (0x41, 0xD03) => ArmPmuMap::CortexA53,
+        (0x41, 0xD07) => ArmPmuMap::CortexA57,
+        // Cavium: ThunderX.
+        (0x43, 0x0A1) => ArmPmuMap::ThunderX,
+        // Broadcom: Vulcan.
+        (0x42, 0x516) => ArmPmuMap::Vulcan,
+        _ => ArmPmuMap::Architectural,
+    }
+}
+
+/// Fixed-counter claim decision for perf (#3357): the scheduler
+/// reserves fixed counter 0 as its retired-instruction clock, so
+/// perf must never allocate, zero, or disable it. Given the number
+/// of architectural fixed counters and the mask the scheduler has
+/// reserved, return the mask perf may claim; a request that would
+/// need a reserved counter is refused rather than stealing it.
+pub fn perf_fixed_counter_claim_mask(fixed_counters: u32, scheduler_reserved_mask: u64) -> u64 {
+    if fixed_counters >= 64 {
+        return !scheduler_reserved_mask;
+    }
+    let present = if fixed_counters == 0 {
+        0
+    } else {
+        (1u64 << fixed_counters) - 1
+    };
+    present & !scheduler_reserved_mask
+}
+
+/// Whether perf may enable the fixed-counter CTRL bits for
+/// `claim_mask` without touching a scheduler-reserved counter.
+pub fn perf_fixed_ctrl_enable_ok(claim_mask: u64, scheduler_reserved_mask: u64) -> bool {
+    claim_mask & scheduler_reserved_mask == 0
+}
+
+#[cfg(test)]
+mod lane9_perf_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn intel_post_spr_routing() {
+        assert_eq!(intel_pmu_family(0xAD, false), IntelPmuFamily::GraniteRapids);
+        assert_eq!(intel_pmu_family(0xB7, false), IntelPmuFamily::RaptorCove);
+        assert_eq!(
+            intel_pmu_family(0xB7, true),
+            IntelPmuFamily::EnhancedGracemont
+        );
+        assert_eq!(intel_pmu_family(0xAA, false), IntelPmuFamily::RedwoodCove);
+        assert_eq!(intel_pmu_family(0xBD, true), IntelPmuFamily::Skymont);
+        assert_eq!(intel_pmu_family(0xBE, false), IntelPmuFamily::Gracemont);
+        assert_eq!(intel_pmu_family(0xAF, false), IntelPmuFamily::Crestmont);
+        assert_eq!(
+            intel_pmu_family(0x8F, false),
+            IntelPmuFamily::SapphireRapidsOrEarlier
+        );
+        assert_eq!(intel_pmu_family(0x00, false), IntelPmuFamily::Unknown);
+        assert!(intel_family_has_own_tables(IntelPmuFamily::GraniteRapids));
+        assert!(!intel_family_has_own_tables(IntelPmuFamily::Unknown));
+    }
+
+    #[test]
+    fn intel_dynamic_constraints() {
+        let fam = IntelPmuFamily::GraniteRapids;
+        assert_eq!(
+            intel_dynamic_constraint(fam, false, false, false, false, false),
+            IntelConstraint::Unconstrained
+        );
+        assert_eq!(
+            intel_dynamic_constraint(fam, true, false, false, false, false),
+            IntelConstraint::PebsCounterOnly
+        );
+        assert_eq!(
+            intel_dynamic_constraint(fam, false, true, true, false, false),
+            IntelConstraint::Refused
+        );
+        assert_eq!(
+            intel_dynamic_constraint(fam, false, false, false, true, true),
+            IntelConstraint::HtExclusive
+        );
+        assert_eq!(
+            intel_dynamic_constraint(IntelPmuFamily::Unknown, false, false, false, false, false),
+            IntelConstraint::Refused
+        );
+    }
+
+    #[test]
+    fn amd_exclude_and_aux_plan() {
+        assert_eq!(amd_exclude_config(true, true), None);
+        assert!(amd_exclude_config(true, false).unwrap().guest_only);
+        assert!(amd_exclude_config(false, true).unwrap().host_only);
+        let plan = amd_aux_pmu_plan(true, false, true, false);
+        assert!(plan.registers(AmdAuxPmu::Ibs));
+        assert!(plan.registers(AmdAuxPmu::L3));
+        assert!(!plan.registers(AmdAuxPmu::DataFabric));
+        assert_eq!(plan.device_count(), 2);
+        assert_eq!(
+            amd_aux_pmu_plan(false, false, false, false).device_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn arm_midr_and_fixed_claim() {
+        assert_eq!(arm_pmu_map(0x41, 0xD03), ArmPmuMap::CortexA53);
+        assert_eq!(arm_pmu_map(0x43, 0x0A1), ArmPmuMap::ThunderX);
+        assert_eq!(arm_pmu_map(0x41, 0xD0B), ArmPmuMap::Architectural);
+        // Scheduler reserves fixed 0; perf may claim 1 and 2 of 3.
+        assert_eq!(perf_fixed_counter_claim_mask(3, 0b001), 0b110);
+        assert_eq!(perf_fixed_counter_claim_mask(0, 0), 0);
+        assert!(perf_fixed_ctrl_enable_ok(0b110, 0b001));
+        assert!(!perf_fixed_ctrl_enable_ok(0b111, 0b001));
+    }
+}
