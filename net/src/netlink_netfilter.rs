@@ -792,3 +792,89 @@ mod tests {
     }
     narf_kernel_test::kernel_test_in!("net/netlink_netfilter", missing_point_query_returns_enoent);
 }
+
+/// `enum nft_msg_types` beyond table/chain/gen
+/// (include/uapi/linux/netfilter/nf_tables.h).
+pub const NFT_MSG_NEWRULE: u16 = 6;
+pub const NFT_MSG_GETRULE: u16 = 7;
+pub const NFT_MSG_DELRULE: u16 = 8;
+pub const NFT_MSG_NEWSET: u16 = 9;
+pub const NFT_MSG_GETSET: u16 = 10;
+pub const NFT_MSG_DELSET: u16 = 11;
+pub const NFT_MSG_NEWSETELEM: u16 = 12;
+pub const NFT_MSG_GETSETELEM: u16 = 13;
+pub const NFT_MSG_DELSETELEM: u16 = 14;
+pub const NFT_MSG_NEWOBJ: u16 = 17;
+pub const NFT_MSG_GETOBJ: u16 = 18;
+pub const NFT_MSG_DELOBJ: u16 = 19;
+pub const NFT_MSG_NEWFLOWTABLE: u16 = 21;
+pub const NFT_MSG_GETFLOWTABLE: u16 = 22;
+pub const NFT_MSG_DELFLOWTABLE: u16 = 23;
+
+/// Standard verdicts (`enum nft_verdicts` + `NF_*`): the values
+/// an `immediate` expression's verdict register carries.
+pub const NFT_CONTINUE: i32 = -1;
+pub const NFT_BREAK: i32 = -2;
+pub const NFT_JUMP: i32 = -3;
+pub const NFT_GOTO: i32 = -4;
+pub const NFT_RETURN: i32 = -5;
+pub const NF_DROP: i32 = 0;
+pub const NF_ACCEPT: i32 = 1;
+pub const NF_QUEUE: i32 = 3;
+pub const NF_REPEAT: i32 = 4;
+pub const NF_STOP: i32 = 5;
+
+/// Whether an nftables message type is one this responder
+/// implements today (table/chain/gen); rule/set/object/
+/// flowtable messages are recognised but refused -EOPNOTSUPP
+/// until the expression engine lands (#4097).
+pub fn nft_msg_implemented(kind: u16) -> bool {
+    matches!(
+        kind,
+        NFT_MSG_NEWTABLE
+            | NFT_MSG_GETTABLE
+            | NFT_MSG_DELTABLE
+            | NFT_MSG_NEWCHAIN
+            | NFT_MSG_GETCHAIN
+            | NFT_MSG_DELCHAIN
+            | NFT_MSG_NEWGEN
+            | NFT_MSG_GETGEN
+    )
+}
+
+/// Whether `kind` is a known `nft_msg_types` value at all, so
+/// an unknown type can be refused differently from a known but
+/// unimplemented one.
+pub fn nft_msg_known(kind: u16) -> bool {
+    kind <= NFT_MSG_DELFLOWTABLE && kind != 20
+}
+
+/// Expression names in the first subset the engine will accept
+/// (payload/cmp/meta/immediate/counter over the existing
+/// filter/conntrack/NAT datapath, per the #4097 lean); anything
+/// else stays -EOPNOTSUPP rather than silently no-op.
+pub const NFT_EXPR_SUBSET: &[&str] = &["payload", "cmp", "meta", "immediate", "counter"];
+
+/// Whether an expression name is in the planned first subset.
+pub fn nft_expr_in_subset(name: &str) -> bool {
+    NFT_EXPR_SUBSET.contains(&name)
+}
+
+#[cfg(test)]
+mod lanef_nft_class_tests {
+    use super::*;
+
+    #[test]
+    fn nft_message_classification() {
+        assert!(nft_msg_implemented(NFT_MSG_GETTABLE));
+        assert!(!nft_msg_implemented(NFT_MSG_NEWRULE));
+        assert!(nft_msg_known(NFT_MSG_NEWRULE));
+        assert!(nft_msg_known(NFT_MSG_DELFLOWTABLE));
+        assert!(!nft_msg_known(20));
+        assert!(!nft_msg_known(99));
+        assert!(nft_expr_in_subset("payload"));
+        assert!(!nft_expr_in_subset("lookup"));
+        assert_eq!(NFT_JUMP, -3);
+        assert_eq!(NF_ACCEPT, 1);
+    }
+}
