@@ -5188,6 +5188,84 @@ mod i2c_hid_bind_smokes {
     }
     kernel_test_in!("drivers/input/i2c-hid", smoke_ptp_reports_reach_evdev_node);
 
+    // Palm tool type reaches evdev (issue #2807): a Win8 pad
+    // with a Confidence usage gains MT_QUIRK_CONFIDENCE, so a
+    // non-confident contact reports ABS_MT_TOOL_TYPE=MT_TOOL_PALM
+    // and the same contact turning confident re-reports FINGER.
+    fn smoke_ptp_palm_tool_type_reaches_evdev() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{DeviceCaps, EventType, ROUTER};
+        use narf_input::mt::{MT_TOOL_FINGER, MT_TOOL_PALM};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+        let caps = build_ptp_caps(
+            &profile,
+            &DeviceCaps::new(),
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
+        if caps.abs_info(abs::ABS_MT_TOOL_TYPE).is_none() {
+            return TestResult::Fail("PTP caps must declare ABS_MT_TOOL_TYPE");
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
+        let frame = |confidence: bool| DecodedReport {
+            contacts: alloc::vec![DecodedContact {
+                tip_switch: true,
+                contact_id: 7,
+                x: 100,
+                y: 200,
+                pressure: None,
+                in_range: true,
+                confidence,
+                width: None,
+                height: None,
+            }],
+            contact_count: 1,
+            scan_time: 0,
+            button1: false,
+            button2: false,
+            button3: false,
+        };
+        let drain_tool = |reader: &narf_input::evdev::Reader| {
+            let mut tool = None;
+            while let Some(ev) = reader.poll_event() {
+                if ev.type_ == EventType::Abs && ev.code == abs::ABS_MT_TOOL_TYPE {
+                    tool = Some(ev.value);
+                }
+            }
+            tool
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &frame(false));
+        if drain_tool(&reader) != Some(MT_TOOL_PALM) {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("non-confident Win8 contact must report MT_TOOL_PALM");
+        }
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &frame(true));
+        let tool = drain_tool(&reader);
+        ROUTER.unregister_device(id);
+        if tool != Some(MT_TOOL_FINGER) {
+            return TestResult::Fail("confident contact must re-report MT_TOOL_FINGER");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_palm_tool_type_reaches_evdev
+    );
+
     // Tracking ids are kernel-issued (Linux input_mt_new_trkid), not
     // wire contact ids: the same wire id re-touching after release
     // must arrive under a fresh, larger tracking id.
@@ -27841,14 +27919,11 @@ fn smoke_hid_mt_orientation() -> TestResult {
     {
         return TestResult::Fail("wide=1, tall/square=0");
     }
-    if mt_orientation(Some(10), Some(4), true) != 0
-        || mt_orientation(Some(4), Some(10), true) != 1
+    if mt_orientation(Some(10), Some(4), true) != 0 || mt_orientation(Some(4), Some(10), true) != 1
     {
         return TestResult::Fail("ORIENTATION_INVERT must flip");
     }
-    if mt_orientation(None, Some(4), true) != 0
-        || mt_orientation(Some(10), None, false) != 0
-    {
+    if mt_orientation(None, Some(4), true) != 0 || mt_orientation(Some(10), None, false) != 0 {
         return TestResult::Fail("missing geometry must report 0");
     }
     TestResult::Pass
