@@ -170,6 +170,50 @@ pub(crate) fn register_all() -> Vec<String> {
     drivers::register_all()
 }
 
+/// RFC 1071 one's-complement sum on NEON (#3616), the aarch64
+/// counterpart of the x86 AVX2/AVX-512 paths in
+/// [`crate::simd::ones_complement_sum`]. `uaddlp` pair-sums the
+/// eight native-endian `u16` lanes of a 16-byte load into four
+/// `u32` lanes (max 131070 per iteration); chunks of 64 KiB keep
+/// each lane far from `u32` overflow (4096 iterations *
+/// 131070 < 2^29). No section: exception entry saves `q0`-`q31`
+/// (see `crate::arch`). `None` where NEON is hidden from the
+/// library dispatch (tests), so the caller keeps its scalar path.
+pub(crate) fn ones_complement_sum_neon(buf: &[u8]) -> Option<u16> {
+    if !cpu::lib_has(cpu::NEON) {
+        return None;
+    }
+    let vector_len = buf.len() & !15;
+    let mut acc: u64 = 0;
+    let mut offset = 0;
+    while offset < vector_len {
+        let chunk_len = (vector_len - offset).min(64 * 1024);
+        let chunk = &buf[offset..offset + chunk_len];
+        let mut lanes = [0u32; 4];
+        // SAFETY: NEON is present (checked above); reads
+        // `chunk.len()` bytes (a multiple of 16), writes 16
+        // bytes to `lanes`.
+        unsafe {
+            neon_asm!(
+                "movi v0.4s, #0",
+                "2:",
+                "ld1 {{v1.16b}}, [{p}], #16",
+                "uaddlp v1.4s, v1.8h",
+                "add v0.4s, v0.4s, v1.4s",
+                "sub {n}, {n}, #16",
+                "cbnz {n}, 2b",
+                "st1 {{v0.4s}}, [{o}]",
+                p = inout(reg) chunk.as_ptr() => _,
+                n = inout(reg) chunk.len() => _,
+                o = in(reg) lanes.as_mut_ptr(),
+            );
+        }
+        acc += lanes.iter().map(|&l| u64::from(l)).sum::<u64>();
+        offset += chunk_len;
+    }
+    Some(crate::simd::fold_ones_complement(acc, &buf[vector_len..]))
+}
+
 // ── Library fast paths ─────────────────────────────────────────────
 //
 // Each returns `None` (or `false`) when the CPU lacks the instructions

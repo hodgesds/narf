@@ -520,10 +520,11 @@ fn smoke_crypto_simd_wide_section() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("crypto", smoke_crypto_simd_wide_section);
-#[cfg(target_arch = "x86_64")]
 fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
-    if !crate::simd::caps().avx2 {
-        return TestResult::Skip("no AVX2");
+    // AVX-512BW / AVX2 on x86, NEON on aarch64 (#3616): skip
+    // only where no vector path exists at all.
+    if crate::simd::ones_complement_sum(&[0u8; 256]).is_none() {
+        return TestResult::Skip("no vector checksum path");
     }
     // Scalar oracle: RFC 1071 definition over big-endian words.
     let oracle = |buf: &[u8]| -> u16 {
@@ -546,11 +547,12 @@ fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         *b = (state >> 24) as u8;
     }
-    // Sizes across the vector/remainder boundary, the 16 KiB section
-    // chunk, odd lengths, and unaligned starts; all-ones stresses the
+    // Sizes across every vector/remainder boundary (16 NEON /
+    // 32 AVX2 / 64 AVX-512), the 16 KiB section chunk, odd
+    // lengths, and unaligned starts; all-ones stresses the
     // signed-lane bias correction.
     for len in [
-        0usize, 1, 31, 32, 33, 255, 256, 257, 1500, 16_384, 16_385, 19_999,
+        0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1500, 16_384, 16_385, 19_999,
     ] {
         for start in [0usize, 1, 3] {
             let slice = &buf[start..start + len];
@@ -561,5 +563,4 @@ fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
     kt_assert_eq!(crate::simd::ones_complement_sum(&ones), Some(oracle(&ones)));
     TestResult::Pass
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("crypto", smoke_crypto_simd_ones_complement_sum);
