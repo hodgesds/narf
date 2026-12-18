@@ -1466,10 +1466,22 @@ pub(super) fn regulatory_rule_flags(flags: crate::reg::RegFlags) -> u32 {
 /// Linux world domain when no deployment policy was staged.
 pub(super) fn global_regdom() -> Result<crate::RegDomainInfo, i32> {
     let (d, dfs_region) = crate::reg::db::ensure_with_info().map_err(|_| 5)?;
+    // #4072: the dump facts come from the shared hint decision;
+    // the global entry is never self-managed.
+    let (hint, alpha2) = crate::reg::db::hint();
+    let global = crate::regdom_hint::Hint {
+        alpha2: alpha2.unwrap_or(d.country_code),
+        source: match hint {
+            crate::reg::db::Hint::User => crate::regdom_hint::HintSource::User,
+            crate::reg::db::Hint::CountryIe { .. } => crate::regdom_hint::HintSource::CountryIe,
+            crate::reg::db::Hint::Core => crate::regdom_hint::HintSource::World,
+        },
+    };
+    let entry = crate::regdom_hint::dump_entry(&global, None);
     Ok(crate::RegDomainInfo {
-        alpha2: d.country_code,
+        alpha2: entry.alpha2,
         dfs_region,
-        self_managed: false,
+        self_managed: entry.self_managed,
         rules: d
             .rules
             .iter()
@@ -1533,8 +1545,32 @@ pub(super) fn get_reg(attrs: &[u8], dump: bool, namespace: u64) -> Result<Vec<Ge
             }) {
                 continue;
             }
-            let Some(d) = iface.regulatory_domain() else {
-                continue;
+            // A driver may report its own domain directly, or
+            // register a self-managed one with the shared db
+            // (#4072); either is dumped with WIPHY_SELF_MANAGED_REG.
+            let d = match iface.regulatory_domain() {
+                Some(d) => d,
+                None => match crate::reg::db::self_managed_domain(index as u64) {
+                    Some(domain) => crate::RegDomainInfo {
+                        alpha2: domain.country_code,
+                        dfs_region: 0,
+                        self_managed: true,
+                        rules: domain
+                            .rules
+                            .iter()
+                            .map(|r| crate::RegRuleInfo {
+                                flags: regulatory_rule_flags(r.flags),
+                                start_khz: r.freq_start_mhz * 1000,
+                                end_khz: r.freq_end_mhz * 1000,
+                                max_bw_khz: r.max_bandwidth_mhz * 1000,
+                                max_antenna_gain_mbi: 0,
+                                max_eirp_mbm: (r.max_power_dbm.max(0) as u32) * 100,
+                                dfs_cac_ms: r.dfs_cac_ms,
+                            })
+                            .collect(),
+                    },
+                    None => continue,
+                },
             };
             let mut a = Vec::new();
             put_regdom(&mut a, &d);
