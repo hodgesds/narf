@@ -58,6 +58,7 @@ pub mod usb_authorization;
 pub mod uas_task_mgmt;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
+pub mod uas_queue;
 pub mod usb_devices_debugfs;
 pub mod usb_intf;
 pub mod usb_port;
