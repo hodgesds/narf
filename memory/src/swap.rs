@@ -3198,3 +3198,105 @@ mod tests {
     }
     kernel_test_in!("memory/swap", smoke_swap_remove_area);
 }
+
+// ── swapon(2)/swapoff(2) ABI admission (#3697 remainder) ─────────────
+// Linux mm/swapfile.c: SWAP_FLAG_PREFER 0x8000, PRIO_MASK 0x7fff,
+// DISCARD 0x10000, DISCARD_ONCE 0x20000, DISCARD_PAGES 0x40000; unknown
+// flag bits are -EINVAL, unprivileged callers -EPERM (CAP_SYS_ADMIN),
+// an already-active area -EBUSY, a full table -ENOMEM (MAX_SWAPFILES).
+// This is the admission layer the syscall handler consumes; path
+// resolution and backend construction stay with the handler.
+pub mod swap_abi {
+    pub const SWAP_FLAG_PREFER: i32 = 0x8000;
+    pub const SWAP_FLAG_PRIO_MASK: i32 = 0x7fff;
+    pub const SWAP_FLAG_DISCARD: i32 = 0x1_0000;
+    pub const SWAP_FLAG_DISCARD_ONCE: i32 = 0x2_0000;
+    pub const SWAP_FLAG_DISCARD_PAGES: i32 = 0x4_0000;
+    const KNOWN: i32 = SWAP_FLAG_PREFER
+        | SWAP_FLAG_PRIO_MASK
+        | SWAP_FLAG_DISCARD
+        | SWAP_FLAG_DISCARD_ONCE
+        | SWAP_FLAG_DISCARD_PAGES;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct SwaponPlan {
+        pub priority: i32,
+        pub discard: bool,
+        pub discard_once: bool,
+        pub discard_pages: bool,
+    }
+
+    /// Decode `swapflags` exactly as Linux does: priority is honoured
+    /// only under PREFER, otherwise the kernel assigns the next
+    /// automatic (negative, decreasing) priority.
+    pub fn plan_swapon(
+        flags: i32,
+        privileged: bool,
+        already_active: bool,
+        free_slots: usize,
+        next_auto_priority: i32,
+    ) -> Result<SwaponPlan, i32> {
+        if !privileged {
+            return Err(-1); // EPERM
+        }
+        if flags & !KNOWN != 0 {
+            return Err(-22); // EINVAL
+        }
+        if already_active {
+            return Err(-16); // EBUSY
+        }
+        if free_slots == 0 {
+            return Err(-12); // ENOMEM
+        }
+        let priority = if flags & SWAP_FLAG_PREFER != 0 {
+            flags & SWAP_FLAG_PRIO_MASK
+        } else {
+            next_auto_priority
+        };
+        Ok(SwaponPlan {
+            priority,
+            discard: flags & SWAP_FLAG_DISCARD != 0,
+            discard_once: flags & SWAP_FLAG_DISCARD_ONCE != 0,
+            discard_pages: flags & SWAP_FLAG_DISCARD_PAGES != 0,
+        })
+    }
+
+    /// swapoff admission: privileged, area must be active (-EINVAL
+    /// otherwise, Linux `find_swap_area` miss), resident pages drain
+    /// first — the caller must not remove while `resident != 0`.
+    pub fn plan_swapoff(privileged: bool, active: bool, resident: u64) -> Result<bool, i32> {
+        if !privileged {
+            return Err(-1);
+        }
+        if !active {
+            return Err(-22);
+        }
+        Ok(resident == 0)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn flags_decode_like_linux() {
+            let p = plan_swapon(
+                SWAP_FLAG_PREFER | 10 | SWAP_FLAG_DISCARD,
+                true,
+                false,
+                4,
+                -2,
+            )
+            .unwrap();
+            assert_eq!(p.priority, 10);
+            assert!(p.discard && !p.discard_once);
+            assert_eq!(plan_swapon(0, true, false, 4, -2).unwrap().priority, -2);
+            assert_eq!(plan_swapon(0x8_0000, true, false, 4, -2), Err(-22));
+            assert_eq!(plan_swapon(0, false, false, 4, -2), Err(-1));
+            assert_eq!(plan_swapon(0, true, true, 4, -2), Err(-16));
+            assert_eq!(plan_swapon(0, true, false, 0, -2), Err(-12));
+            assert_eq!(plan_swapoff(true, true, 0), Ok(true));
+            assert_eq!(plan_swapoff(true, true, 7), Ok(false));
+            assert_eq!(plan_swapoff(true, false, 0), Err(-22));
+        }
+    }
+}
