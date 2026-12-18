@@ -2226,3 +2226,66 @@ fn synth_touchscreen_descriptor_blob() -> Vec<u8> {
         0xC0, // End Collection
     ]
 }
+
+/// One VID/PID row of the device-id table (issue #2800):
+/// Linux `mt_devices[]` maps a USB/I2C id to a class via
+/// `driver_data`; NARF `attach` took the class as a bare
+/// parameter with nothing in-tree able to pick it. Rows are
+/// added only with a grounded Linux entry; unknown ids fall
+/// back to the caller's generic class (Linux generic
+/// `MT_CLS_DEFAULT` / `MT_CLS_WIN_8` probe fallback).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MtDeviceId {
+    pub vendor: u16,
+    pub product: u16,
+    pub class: MtClass,
+}
+
+/// Grounded rows: Goodix GT7868Q (27c6:01e8/01e9) is the
+/// Win8 force-multi-input NSMU class (see the class table).
+pub const MT_DEVICE_IDS: &[MtDeviceId] = &[
+    MtDeviceId {
+        vendor: 0x27c6,
+        product: 0x01e8,
+        class: MtClass::Win8ForceMultiInputNsmu,
+    },
+    MtDeviceId {
+        vendor: 0x27c6,
+        product: 0x01e9,
+        class: MtClass::Win8ForceMultiInputNsmu,
+    },
+];
+
+/// Class for one device id, or `fallback` when no row
+/// matches (never an invented vendor class).
+pub fn mt_class_for_device(vendor: u16, product: u16, fallback: MtClass) -> MtClass {
+    MT_DEVICE_IDS
+        .iter()
+        .find(|row| row.vendor == vendor && row.product == product)
+        .map(|row| row.class)
+        .unwrap_or(fallback)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2800_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_hid_mt_device_id_table() -> TestResult {
+
+        if mt_class_for_device(0x27c6, 0x01e8, MtClass::Default)
+            != MtClass::Win8ForceMultiInputNsmu
+            || mt_class_for_device(0x27c6, 0x01e9, MtClass::Win8)
+                != MtClass::Win8ForceMultiInputNsmu
+        {
+            return TestResult::Fail("GT7868Q ids must select their class");
+        }
+        if mt_class_for_device(0x1234, 0x5678, MtClass::Win8) != MtClass::Win8
+            || mt_class_for_device(0x27c6, 0x9999, MtClass::Default) != MtClass::Default
+        {
+            return TestResult::Fail("unknown ids must keep the generic fallback");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_device_id_table);
+}
