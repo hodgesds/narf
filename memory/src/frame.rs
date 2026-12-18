@@ -2127,6 +2127,24 @@ pub fn online_node_count() -> u32 {
     }
 }
 
+/// Node ids present in an online mask, ascending, capped at
+/// `MAX_NUMA_NODES`. Sparse proximity domains (e.g. nodes 0 and 16
+/// after dense remapping gaps, or a mask with holes) yield only the
+/// present ids — iterating `0..online_node_count()` instead spawns
+/// phantom per-node workers for empty nodes (#3822 remainder). An
+/// empty mask yields node 0, matching `online_node_count`'s floor.
+pub fn online_nodes_from_mask(mask: u64) -> Vec<usize> {
+    let mask = if mask == 0 { 1 } else { mask };
+    (0..MAX_NUMA_NODES)
+        .filter(|node| mask & (1u64 << node) != 0)
+        .collect()
+}
+
+/// Currently-online node ids; see [`online_nodes_from_mask`].
+pub fn online_nodes() -> Vec<usize> {
+    online_nodes_from_mask(online_node_mask())
+}
+
 /// Allocate one 4 KiB frame. NUMA-aware: prefers the current CPU's
 /// node, falls back round-robin to other nodes when the local bin
 /// is empty. Dispatches through the installed `FrameAlloc`.
@@ -7678,6 +7696,26 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_order1_frame_cache_spill_and_drain);
+
+/// Sparse online masks yield only present node ids (no phantom
+/// workers for holes); an empty mask floors to node 0 (#3822).
+#[cfg(feature = "kernel-test")]
+fn smoke_online_nodes_from_mask_skips_holes() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if online_nodes_from_mask(0) != [0] {
+        return TestResult::Fail("empty online mask does not floor to node 0");
+    }
+    if online_nodes_from_mask(0b101) != [0, 2] {
+        return TestResult::Fail("sparse online mask includes a hole node");
+    }
+    if online_nodes_from_mask(1u64 << 15) != [15] {
+        return TestResult::Fail("high sparse node id missing from online list");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_online_nodes_from_mask_skips_holes);
 
 /// A higher-order allocation made inside `with_node_cache_bypassed` on a node
 /// whose zone has no block of that order must return — from another node or
