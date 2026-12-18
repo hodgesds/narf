@@ -1297,10 +1297,6 @@ impl<B: BlockDevice> VolCore<B> {
         }
     }
 
-    pub(crate) fn orphan_snapshot(&self) -> Vec<(u64, u64)> {
-        self.orphans.lock().iter().copied().collect()
-    }
-
     /// Up to `max` orphans after `after` (from the first with `None`), in
     /// `(tree, ino)` order: a pass reads the set a bounded piece at a time.
     pub(crate) fn orphans_after(&self, after: Option<(u64, u64)>, max: usize) -> Vec<(u64, u64)> {
@@ -6463,9 +6459,7 @@ pub mod degraded_heal {
     /// (`offset + len <= fits_below`); the old `>=` test skipped
     /// exact-fit mirrors.
     pub fn mirror_fits(offset: u64, len: u64, fits_below: u64) -> bool {
-        offset
-            .checked_add(len)
-            .map_or(false, |end| end <= fits_below)
+        offset.checked_add(len).is_some_and(|end| end <= fits_below)
     }
 
     /// Mirror read errors are counted; reaching the threshold

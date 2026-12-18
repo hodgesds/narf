@@ -94,11 +94,11 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 /// The table the commits advanced is the one the block-group items hold,
 /// and the live superblock's `bytes_used` is their sum.
 fn table_matches_disk(vol: &Vol) -> Result<(), &'static str> {
-    let advanced = poll_once(space_info::groups(&**vol))
+    let advanced = poll_once(space_info::groups(&*vol))
         .and_then(|r| r.ok())
         .ok_or("reading the block groups failed")?;
     *vol.space_groups().lock() = None;
-    let read = poll_once(space_info::groups(&**vol))
+    let read = poll_once(space_info::groups(&*vol))
         .and_then(|r| r.ok())
         .ok_or("reading the block groups failed")?;
     if advanced != read {
@@ -249,7 +249,7 @@ fn mass_unlink_bounded() -> Result<(), &'static str> {
     }
     sync(&vol)?;
     let orphans = poll_once(btree::collect_for(
-        &**vol,
+        &*vol,
         vol.fs_tree_root().0,
         crate::orphans::ORPHAN_OBJECTID,
         crate::orphans::ORPHAN_ITEM_KEY,
@@ -381,7 +381,7 @@ fn info_ioctls() -> Result<(), &'static str> {
     let found = ioctl(&root, BTRFS_IOC_TREE_SEARCH, &search, 4096).map_err(failed)?;
     let items = u32::from_ne_bytes(found[64..68].try_into().unwrap_or([0; 4])) as usize;
     // A chunk item per block group.
-    let groups = poll_once(space_info::groups(&**vol))
+    let groups = poll_once(space_info::groups(&*vol))
         .and_then(|r| r.ok())
         .ok_or("reading the block groups failed")?;
     if items != groups.groups.len() {

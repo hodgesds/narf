@@ -122,7 +122,7 @@ mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_callback_scope() -> TestResult {
-        let mut s = ScopeStack::new();
+        let s = ScopeStack::new();
         if s.callback_may_run(1).is_ok() {
             return TestResult::Fail("unscoped callback admitted");
         }

@@ -597,7 +597,7 @@ pub mod fst_validation {
         let end = start + len;
         existing
             .iter()
-            .all(|&(s, l)| l == 0 || s.checked_add(l).map_or(true, |e| end <= s || start >= e))
+            .all(|&(s, l)| l == 0 || s.checked_add(l).is_none_or(|e| end <= s || start >= e))
     }
 
     /// `mark_free` neighbour filter: a free extent may merge only with
@@ -692,7 +692,7 @@ pub mod crash_harness {
         };
         chunks
             .iter()
-            .all(|&(s, l)| l == 0 || s.checked_add(l).map_or(true, |e| end <= s || start >= e))
+            .all(|&(s, l)| l == 0 || s.checked_add(l).is_none_or(|e| end <= s || start >= e))
     }
 
     /// RAID56 write hole: a degraded parity write that cannot
