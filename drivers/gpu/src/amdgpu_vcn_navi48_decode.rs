@@ -44,6 +44,23 @@ pub fn prove_decode_phase_counts() -> (u64, u64, u64, u64, u64) {
     )
 }
 
+/// Per-call delta between two [`prove_decode_phase_counts`]
+/// snapshots, same field order. Saturating: counters only grow,
+/// so a backwards pair (concurrent call interleaving) reads as
+/// zero rather than wrapping.
+pub fn prove_decode_phase_delta(
+    before: (u64, u64, u64, u64, u64),
+    after: (u64, u64, u64, u64, u64),
+) -> (u64, u64, u64, u64, u64) {
+    (
+        after.0.saturating_sub(before.0),
+        after.1.saturating_sub(before.1),
+        after.2.saturating_sub(before.2),
+        after.3.saturating_sub(before.3),
+        after.4.saturating_sub(before.4),
+    )
+}
+
 impl<I: Io> Engine<I> {
     pub(super) async fn prove_decode(
         &mut self,
@@ -70,10 +87,24 @@ impl<I: Io> Engine<I> {
         self.state = State::DecodeTesting;
         self.decode_result = Some(Err(Error::Busy));
         self.decode_memory.as_mut().unwrap().publish();
+        let counts_before = prove_decode_phase_counts();
         let result = self
             .prove_decode_inner(observer)
             .await
             .and_then(|proof| self.access(|_, _| Ok(proof)));
+        // #1965: the counters' consumer — one log line per call
+        // with this call's per-phase work, so a CI/profile run
+        // log carries the split the issue asked for instead of a
+        // bare ~25 s/decode total.
+        {
+            use core::fmt::Write as _;
+            let d = prove_decode_phase_delta(counts_before, prove_decode_phase_counts());
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: prove_decode phases zero_pages={} write_words={} poll_iters={} checksum_pages={} readback_words={}",
+                d.0, d.1, d.2, d.3, d.4
+            );
+        }
         self.state = match result {
             Ok(_) => State::DecodeVerified,
             Err(e) => State::Failed(e),
@@ -247,4 +278,22 @@ impl<I: Io> Engine<I> {
             output_sum: sum,
         })
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod phase_delta_tests {
+    use super::prove_decode_phase_delta;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_prove_decode_phase_delta() -> TestResult {
+        if prove_decode_phase_delta((1, 2, 3, 4, 5), (11, 22, 33, 44, 55)) != (10, 20, 30, 40, 50) {
+            return TestResult::Fail("phase delta mismatch");
+        }
+        // Backwards pair saturates to zero, never wraps.
+        if prove_decode_phase_delta((10, 0, 0, 0, 0), (3, 0, 0, 0, 0)) != (0, 0, 0, 0, 0) {
+            return TestResult::Fail("phase delta must saturate");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("gpu/vcn-navi48", smoke_prove_decode_phase_delta);
 }
