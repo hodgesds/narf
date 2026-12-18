@@ -61,6 +61,7 @@ pub mod dma;
 #[cfg(test)]
 mod host_test_shims;
 pub mod nvmem;
+pub mod interrupt_decode;
 pub mod pci;
 mod tests;
 pub mod translate;
