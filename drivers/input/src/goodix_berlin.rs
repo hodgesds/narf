@@ -2724,3 +2724,58 @@ pub mod tests {
     }
     kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_bind_clients);
 }
+
+/// Berlin power-on sequence (issue #3001, Linux
+/// `goodix_berlin_power_on`): VDDIO, then AVDD, then reset
+/// deassert, then `dev_confirm`. The regulator framework
+/// is still absent, so this pins the step order the wiring
+/// must follow; a later flag set early never skips an
+/// earlier incomplete step.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BerlinPowerStep {
+    EnableVddio,
+    EnableAvdd,
+    DeassertReset,
+    Confirm,
+    Done,
+}
+
+/// Next power-on step from the completion flags.
+pub fn berlin_power_next(
+    vddio_on: bool,
+    avdd_on: bool,
+    reset_deasserted: bool,
+    confirmed: bool,
+) -> BerlinPowerStep {
+    if !vddio_on {
+        BerlinPowerStep::EnableVddio
+    } else if !avdd_on {
+        BerlinPowerStep::EnableAvdd
+    } else if !reset_deasserted {
+        BerlinPowerStep::DeassertReset
+    } else if !confirmed {
+        BerlinPowerStep::Confirm
+    } else {
+        BerlinPowerStep::Done
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_3001_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_berlin_power_sequence() -> TestResult {
+
+        if berlin_power_next(false, true, true, true) != BerlinPowerStep::EnableVddio
+            || berlin_power_next(true, false, true, true) != BerlinPowerStep::EnableAvdd
+            || berlin_power_next(true, true, false, true) != BerlinPowerStep::DeassertReset
+            || berlin_power_next(true, true, true, false) != BerlinPowerStep::Confirm
+            || berlin_power_next(true, true, true, true) != BerlinPowerStep::Done
+        {
+            return TestResult::Fail("VDDIO -> AVDD -> reset -> confirm, no skipping");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_power_sequence);
+}
