@@ -1892,3 +1892,36 @@ kernel_test_in!(
     "drivers/gpu/dcn401-dml",
     dcn401_dml_replans_bandwidth_raises_within_board_clock_limits
 );
+
+/// #3373: non-dividing blank/sync boundaries do not refuse an ODM
+/// split (Linux ValidateODMMode checks only the active width); a
+/// non-dividing active width still does.
+fn dcn401_odm_timing_non_dividing_boundaries() -> TestResult {
+    let t = Timing {
+        pixel_clock_khz: 594_000,
+        h_active: 3840,
+        // Odd total/sync/porch: blank boundaries do not divide by 2 or 4.
+        h_total: 4401,
+        h_front_porch: 177,
+        h_sync_width: 89,
+        v_active: 2160,
+        v_total: 2250,
+        v_front_porch: 8,
+        v_sync_width: 10,
+        h_sync_positive: true,
+        v_sync_positive: true,
+    };
+    assert!(odm_timing_ok(&t, 2, false));
+    assert!(odm_timing_ok(&t, 4, false));
+    let odd_active = Timing {
+        h_active: 3842,
+        ..t
+    };
+    assert!(odm_timing_ok(&odd_active, 2, false));
+    assert!(!odm_timing_ok(&odd_active, 4, false));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn401-dml",
+    dcn401_odm_timing_non_dividing_boundaries
+);

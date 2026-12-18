@@ -867,11 +867,12 @@ impl Request {
             return Err(Error::Unsupported);
         }
         // Combine: two pixels per OTG clock for 2:1, four for 3:1 and 4:1,
-        // so every horizontal boundary divides by that (Linux checks only
-        // the active width and leaves the rest a TODO; this owner refuses
-        // the others), and each segment fits OPTC_SEGMENT_WIDTH. Distinct
-        // pipes; a 4:2:0 2:1 segment keeps whole pixel pairs
-        // (ValidateODMMode).
+        // so the active width divides by that (ValidateODMMode checks
+        // only the active width; H_TOTAL/H_SYNC/H_BLANK below program
+        // the full undivided values and segment widths derive from
+        // the active width alone, #3373), and each segment fits
+        // OPTC_SEGMENT_WIDTH. Distinct pipes; a 4:2:0 2:1 segment
+        // keeps whole pixel pairs (ValidateODMMode).
         if self.odm.is_some() {
             if !self.odm.valid_with(self.pipe) {
                 return Err(Error::Invalid);
@@ -884,9 +885,7 @@ impl Request {
                 vtg: 0,
             };
             if (self.encoding.is_420() && t.h_active % (2 * div) != 0)
-                || [t.h_active, t.h_total, t.h_sync_width, hs, he]
-                    .iter()
-                    .any(|&v| v % div != 0)
+                || t.h_active % div != 0
                 || plan.segment_width() > 0x1fff
                 || plan.last_segment_width() > 0x1fff
                 // The segments' own ODM memories hold 4096 pixels each.
