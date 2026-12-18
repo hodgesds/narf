@@ -961,11 +961,55 @@ mod lanef_virtio_transitional_tests {
 
     #[test]
     fn pci_id_classes() {
-        assert_eq!(virtio_pci_id_class(0x1000), VirtioPciIdClass::LegacyOrTransitional);
-        assert_eq!(virtio_pci_id_class(0x103f), VirtioPciIdClass::LegacyOrTransitional);
+        assert_eq!(
+            virtio_pci_id_class(0x1000),
+            VirtioPciIdClass::LegacyOrTransitional
+        );
+        assert_eq!(
+            virtio_pci_id_class(0x103f),
+            VirtioPciIdClass::LegacyOrTransitional
+        );
         assert_eq!(virtio_pci_id_class(0x1041), VirtioPciIdClass::Modern);
         assert_eq!(virtio_pci_id_class(0x0fff), VirtioPciIdClass::NotVirtio);
         assert_eq!(virtio_modern_device_type(0x1042), Some(2));
         assert_eq!(virtio_modern_device_type(0x1001), None);
+    }
+}
+
+/// Legacy (transitional) virtio-pci queue addressing
+/// decision (#4104), pure for the legacy transport slice:
+/// the legacy `QUEUE_PFN` register holds the queue ring
+/// physical address shifted right by the page shift the
+/// device reports in `QUEUE_ALIGN`; a ring that is not
+/// aligned to that boundary, or whose PFN overflows the
+/// 32-bit register, cannot be programmed and must refuse
+/// rather than truncate — a truncated PFN points the device
+/// at unrelated memory. Modern-only policy is unchanged:
+/// this only decides what a legacy bind may program.
+pub fn legacy_queue_pfn(ring_phys: u64, queue_align: u32) -> Option<u32> {
+    if queue_align == 0 || !queue_align.is_power_of_two() {
+        return None;
+    }
+    let align = u64::from(queue_align);
+    if ring_phys % align != 0 {
+        return None;
+    }
+    let shift = align.trailing_zeros();
+    let pfn = ring_phys >> shift;
+    u32::try_from(pfn).ok()
+}
+
+#[cfg(test)]
+mod w2l5_legacy_pfn_tests {
+    use super::legacy_queue_pfn;
+
+    #[test]
+    fn legacy_pfn_alignment_and_overflow() {
+        assert_eq!(legacy_queue_pfn(0x10_0000, 4096), Some(0x100));
+        assert_eq!(legacy_queue_pfn(0x10_0800, 4096), None);
+        assert_eq!(legacy_queue_pfn(0x10_0000, 0), None);
+        assert_eq!(legacy_queue_pfn(0x10_0000, 3000), None);
+        assert_eq!(legacy_queue_pfn(1u64 << 44, 4096), None);
+        assert_eq!(legacy_queue_pfn(0, 4096), Some(0));
     }
 }
