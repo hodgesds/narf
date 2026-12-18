@@ -567,3 +567,144 @@ fn smoke_dwc2_enumeration_codec() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_enumeration_codec);
+
+/// A scripted USB device behind the register model: setup
+/// packets written to the DFIFO queue the descriptor bytes the
+/// next IN stage drains; every enabled channel completes.
+struct ScriptDev {
+    inner: IrqSafeSpinLock<ScriptInner>,
+}
+#[derive(Default)]
+struct ScriptInner {
+    hprt: u32,
+    hcint: u32,
+    rx_queue: Vec<u8>,
+    rx_status: u32,
+    setup: Vec<u8>,
+    setups_seen: Vec<[u8; 8]>,
+    address: u8,
+    configured: u8,
+}
+const SCRIPT_DESC: [u8; 18] = [
+    18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x6b, 0x1d, 0x02, 0x00, 0x00, 0x01, 1, 2, 0, 1,
+];
+const SCRIPT_CFG: [u8; 9] = [9, 2, 32, 0, 1, 1, 0, 0x80, 50];
+impl Dwc2Io for ScriptDev {
+    fn read32(&self, off: usize) -> u32 {
+        let mut inner = self.inner.lock();
+        if off == regs::HPRT {
+            inner.hprt
+        } else if off == regs::GNPTXSTS {
+            128 | (4 << 16)
+        } else if off == regs::GRXSTSR || off == regs::GRXSTSP {
+            if off == regs::GRXSTSP {
+                let st = inner.rx_status;
+                inner.rx_status = 0;
+                st
+            } else {
+                inner.rx_status
+            }
+        } else if off == regs::hc(0, regs::HCINT) {
+            inner.hcint
+        } else if off == regs::dfifo(0) {
+            let mut word = [0u8; 4];
+            for b in word.iter_mut() {
+                if !inner.rx_queue.is_empty() {
+                    *b = inner.rx_queue.remove(0);
+                }
+            }
+            u32::from_le_bytes(word)
+        } else {
+            0
+        }
+    }
+    fn write32(&self, off: usize, val: u32) {
+        let mut inner = self.inner.lock();
+        if off == regs::HPRT {
+            // Power/reset writes: device stays connected+enabled,
+            // full-speed, once powered.
+            inner.hprt = hprt::PRTCONNSTS
+                | hprt::PRTENA
+                | (val & (hprt::PRTPWR | hprt::PRTRST))
+                | (1 << hprt::PRTSPD_SHIFT);
+        } else if off == regs::dfifo(0) {
+            inner.setup.extend_from_slice(&val.to_le_bytes());
+            if inner.setup.len() >= 8 {
+                let mut pkt = [0u8; 8];
+                pkt.copy_from_slice(&inner.setup[..8]);
+                inner.setup.clear();
+                inner.setups_seen.push(pkt);
+                match (pkt[1], pkt[3]) {
+                    (6, 1) => {
+                        let len = usize::from(u16::from_le_bytes([pkt[6], pkt[7]]));
+                        inner.rx_queue = SCRIPT_DESC[..len.min(18)].to_vec();
+                    }
+                    (6, 2) => inner.rx_queue = SCRIPT_CFG.to_vec(),
+                    (5, _) => inner.address = pkt[2],
+                    (9, _) => inner.configured = pkt[2],
+                    _ => {}
+                }
+            }
+        } else if off == regs::hc(0, regs::HCCHAR) && val & hcchar::CHENA != 0 {
+            inner.hcint = hcint::XFERCOMPL | hcint::CHHLTD;
+            if val & hcchar::EPDIR_IN != 0 && !inner.rx_queue.is_empty() {
+                // One IN packet: status for the queued bytes
+                // (chunked by the engine at max-packet; the
+                // fixture queues at most one chunk per stage
+                // because descriptor reads fit EP0=64, and the
+                // 8-byte head fits the assumed EP0=8).
+                let n = inner.rx_queue.len();
+                inner.rx_status = (n as u32) << 4 | (2 << 17);
+            }
+        } else if off == regs::hc(0, regs::HCINT) {
+            inner.hcint = 0;
+        }
+    }
+}
+
+fn smoke_dwc2_enumerate_root_device() -> TestResult {
+    let dev = ScriptDev {
+        inner: IrqSafeSpinLock::new(ScriptInner::default()),
+    };
+    let mut host = HostState {
+        channels: ChannelPool::new(8),
+    };
+    let mut ticks = 0u32;
+    let result = enumerate_root_device(&dev, &mut host, 5, 100, &mut || ticks += 1);
+    let enumerated = match result {
+        Ok(e) => e,
+        Err(_) => return TestResult::Fail("enumeration failed against scripted device"),
+    };
+    if enumerated.address != 5
+        || enumerated.speed != PortSpeed::Full
+        || enumerated.descriptor.vendor_id != 0x1d6b
+        || enumerated.descriptor.max_packet_size0 != 64
+        || enumerated.config_total_length != 32
+        || enumerated.configuration != 1
+        || host.channels.in_use() != 0
+    {
+        return TestResult::Fail("enumerated device fields wrong");
+    }
+    let inner = dev.inner.lock();
+    // Setup sequence: desc head, desc full, set-address,
+    // config header, set-configuration.
+    let requests: Vec<u8> = inner.setups_seen.iter().map(|p| p[1]).collect();
+    if requests != alloc::vec![6, 6, 5, 6, 9] || inner.address != 5 || inner.configured != 1 {
+        return TestResult::Fail("setup sequence wrong");
+    }
+    drop(inner);
+    // No device: powered port with nothing connected refuses
+    // as NoDevice inside the budget, channel pool untouched.
+    let empty = Model::new();
+    let io = Shared(empty.clone());
+    let mut host2 = HostState {
+        channels: ChannelPool::new(8),
+    };
+    if enumerate_root_device(&io, &mut host2, 5, 4, &mut || {}) != Err(Dwc2Error::NoDevice)
+        || host2.channels.in_use() != 0
+    {
+        return TestResult::Fail("empty port not NoDevice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_enumerate_root_device);
