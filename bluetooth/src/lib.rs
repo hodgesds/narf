@@ -78,6 +78,7 @@ pub mod iso_conn;
 pub mod l2cap;
 pub mod l2cap_server;
 pub mod mesh;
+pub mod mesh_provisioning;
 pub mod mgmt;
 pub mod opcode;
 /// Per-controller power-management state: park causes (mgmt
