@@ -169,6 +169,28 @@ pub enum GrantError {
     },
     /// Zero-length windows grant nothing and indicate a bug upstream.
     Empty,
+    /// A sub-grant asked for rights the parent window does not hold.
+    /// Rights only ever narrow across a derivation; widening needs a
+    /// fresh grant from the owner, never a derived one.
+    RightsEscalation {
+        /// Rights the parent window holds.
+        held: GrantRights,
+        /// Rights the sub-grant requested.
+        requested: GrantRights,
+    },
+    /// A sub-grant range escapes the parent window (or wraps).
+    OutOfBounds {
+        /// Parent window length in bytes.
+        parent_len: usize,
+        /// Requested sub-grant offset within the parent.
+        offset: usize,
+        /// Requested sub-grant length in bytes.
+        len: usize,
+    },
+    /// Two live grants to the same domain overlap with at least one
+    /// writable side: the domain could alias frame data through the
+    /// second window after the first is revoked.
+    Overlap,
 }
 
 impl GrantWindow {
@@ -218,6 +240,124 @@ impl GrantWindow {
                 issued: self.generation,
                 current: current_generation,
             });
+        }
+        Ok(())
+    }
+}
+
+impl GrantRights {
+    /// True when `self` confers read access.
+    pub const fn can_read(self) -> bool {
+        matches!(self, GrantRights::Read | GrantRights::ReadWrite)
+    }
+
+    /// True when `self` confers write access.
+    pub const fn can_write(self) -> bool {
+        matches!(self, GrantRights::Write | GrantRights::ReadWrite)
+    }
+
+    /// True when every right in `other` is already held by `self`:
+    /// the monotonicity test a sub-grant derivation must pass.
+    pub const fn covers(self, other: GrantRights) -> bool {
+        (!other.can_read() || self.can_read()) && (!other.can_write() || self.can_write())
+    }
+}
+
+impl GrantWindow {
+    /// Revalidate a window that may have been hand-built through the
+    /// public fields instead of [`GrantWindow::issue`]: the same
+    /// refusals `issue` applies (empty, FRAME) plus the presented-by
+    /// and generation fence of [`GrantWindow::validate`]. A struct
+    /// literal must not become a way around the issue gate.
+    pub const fn revalidate(
+        &self,
+        presented_by: DomainId,
+        current_generation: u64,
+    ) -> Result<(), GrantError> {
+        if self.len == 0 {
+            return Err(GrantError::Empty);
+        }
+        if self.domain.raw() == DomainId::FRAME.raw() {
+            return Err(GrantError::WrongDomain {
+                issued: DomainId::FRAME,
+                presented: self.domain,
+            });
+        }
+        self.validate(presented_by, current_generation)
+    }
+
+    /// Derive a sub-grant covering `[offset, offset + len)` of this
+    /// window with `rights`. Derivation only narrows: the range must
+    /// lie inside the parent (checked arithmetic, no wrap), the
+    /// rights must be a subset of the parent's, and the child
+    /// inherits domain and generation so a domain restart fences
+    /// parent and children together. The child records its own
+    /// length; its offset is the caller's mapping record, exactly as
+    /// the parent window's base is.
+    pub const fn subgrant(
+        &self,
+        offset: usize,
+        len: usize,
+        rights: GrantRights,
+    ) -> Result<Self, GrantError> {
+        if len == 0 {
+            return Err(GrantError::Empty);
+        }
+        if self.domain.raw() == DomainId::FRAME.raw() {
+            return Err(GrantError::WrongDomain {
+                issued: DomainId::FRAME,
+                presented: self.domain,
+            });
+        }
+        match offset.checked_add(len) {
+            Some(end) if end <= self.len => {}
+            _ => {
+                return Err(GrantError::OutOfBounds {
+                    parent_len: self.len,
+                    offset,
+                    len,
+                })
+            }
+        }
+        if !self.rights.covers(rights) {
+            return Err(GrantError::RightsEscalation {
+                held: self.rights,
+                requested: rights,
+            });
+        }
+        Ok(Self {
+            domain: self.domain,
+            generation: self.generation,
+            len,
+            rights,
+        })
+    }
+
+    /// Conflict test between two grants whose bases are `self_base`
+    /// and `other_base` (the mapping record owns bases; the window
+    /// owns domain/length/rights). Grants to different domains, or
+    /// under different generations, never conflict here — generation
+    /// fencing is [`GrantWindow::validate`]'s job. Two live grants
+    /// to the *same* domain whose ranges overlap conflict when
+    /// either side is writable: revoking one must not leave the
+    /// domain holding a writable alias of the same frame pages.
+    /// Read/read overlap is shareable and passes.
+    pub const fn conflicts_with(
+        &self,
+        self_base: u64,
+        other: &GrantWindow,
+        other_base: u64,
+    ) -> Result<(), GrantError> {
+        if self.domain.raw() != other.domain.raw() || self.generation != other.generation {
+            return Ok(());
+        }
+        if !self.rights.can_write() && !other.rights.can_write() {
+            return Ok(());
+        }
+        let self_end = self_base.saturating_add(self.len as u64);
+        let other_end = other_base.saturating_add(other.len as u64);
+        if self_base < other_end && other_base < self_end {
+            return Err(GrantError::Overlap);
         }
         Ok(())
     }
@@ -487,6 +627,33 @@ impl NicGrantPool {
         };
         if slot.index >= limit {
             return Err(GrantError::Empty);
+        }
+        Ok(())
+    }
+
+    /// Revalidate a pool that may have been hand-built through the
+    /// public fields: the same refusals [`NicGrantPool::new`]
+    /// applies, plus a total-size overflow check so a forged slot
+    /// count cannot wrap `total_bytes` into a small grant.
+    pub const fn revalidate(&self) -> Result<(), GrantError> {
+        if self.domain.raw() == DomainId::FRAME.raw() {
+            return Err(GrantError::WrongDomain {
+                issued: DomainId::FRAME,
+                presented: self.domain,
+            });
+        }
+        if self.rx_slots == 0 || self.tx_slots == 0 || self.slot_bytes == 0 {
+            return Err(GrantError::Empty);
+        }
+        let slots = self.rx_slots as u64 + self.tx_slots as u64;
+        if slots.checked_mul(self.slot_bytes as u64).is_none()
+            || self.total_bytes() > usize::MAX as u64
+        {
+            return Err(GrantError::OutOfBounds {
+                parent_len: usize::MAX,
+                offset: 0,
+                len: usize::MAX,
+            });
         }
         Ok(())
     }
@@ -786,6 +953,92 @@ mod tests {
             .is_err());
         assert!(NicGrantPool::new(DomainId::FRAME, 0, 1, 1, 2048).is_err());
         assert!(NicGrantPool::new(DomainId::DRIVER_0, 0, 0, 1, 2048).is_err());
+    }
+
+    #[test]
+    fn grant_algebra_only_narrows() {
+        let parent =
+            GrantWindow::issue(DomainId::DRIVER_1, 7, 8192, GrantRights::ReadWrite).unwrap();
+        let child = parent.subgrant(4096, 4096, GrantRights::Read).unwrap();
+        assert_eq!(child.len, 4096);
+        assert_eq!(child.validate(DomainId::DRIVER_1, 7), Ok(()));
+        // Rights escalation from a read-only parent refuses.
+        let ro = parent.subgrant(0, 4096, GrantRights::Read).unwrap();
+        assert_eq!(
+            ro.subgrant(0, 1024, GrantRights::Write),
+            Err(GrantError::RightsEscalation {
+                held: GrantRights::Read,
+                requested: GrantRights::Write,
+            })
+        );
+        // Range escape and wrap refuse; empty refuses.
+        assert!(matches!(
+            parent.subgrant(4096, 4097, GrantRights::Read),
+            Err(GrantError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            parent.subgrant(usize::MAX - 8, 64, GrantRights::Read),
+            Err(GrantError::OutOfBounds { .. })
+        ));
+        assert_eq!(
+            parent.subgrant(0, 0, GrantRights::Read),
+            Err(GrantError::Empty)
+        );
+    }
+
+    #[test]
+    fn hand_built_grants_revalidate() {
+        let forged = GrantWindow {
+            domain: DomainId::FRAME,
+            generation: 1,
+            len: 4096,
+            rights: GrantRights::ReadWrite,
+        };
+        assert!(forged.revalidate(DomainId::FRAME, 1).is_err());
+        let empty = GrantWindow { len: 0, ..forged };
+        let empty = GrantWindow {
+            domain: DomainId::DRIVER_0,
+            ..empty
+        };
+        assert_eq!(
+            empty.revalidate(DomainId::DRIVER_0, 1),
+            Err(GrantError::Empty)
+        );
+        let pool = NicGrantPool {
+            domain: DomainId::DRIVER_0,
+            generation: 1,
+            rx_slots: u32::MAX,
+            tx_slots: u32::MAX,
+            slot_bytes: u32::MAX,
+        };
+        assert!(pool.revalidate().is_err());
+        assert_eq!(
+            NicGrantPool::new(DomainId::DRIVER_0, 1, 64, 64, 2048)
+                .unwrap()
+                .revalidate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn overlapping_writable_grants_conflict() {
+        let a = GrantWindow::issue(DomainId::DRIVER_0, 2, 4096, GrantRights::ReadWrite).unwrap();
+        let b = GrantWindow::issue(DomainId::DRIVER_0, 2, 4096, GrantRights::Read).unwrap();
+        // Writable overlap to the same domain/generation conflicts.
+        assert_eq!(
+            a.conflicts_with(0x1_0000, &b, 0x1_0800),
+            Err(GrantError::Overlap)
+        );
+        // Disjoint, read/read, other-domain and stale-generation pass.
+        assert_eq!(a.conflicts_with(0x1_0000, &b, 0x2_0000), Ok(()));
+        let ro = GrantWindow::issue(DomainId::DRIVER_0, 2, 4096, GrantRights::Read).unwrap();
+        assert_eq!(ro.conflicts_with(0x1_0000, &b, 0x1_0000), Ok(()));
+        let other =
+            GrantWindow::issue(DomainId::DRIVER_1, 2, 4096, GrantRights::ReadWrite).unwrap();
+        assert_eq!(a.conflicts_with(0x1_0000, &other, 0x1_0000), Ok(()));
+        let stale =
+            GrantWindow::issue(DomainId::DRIVER_0, 1, 4096, GrantRights::ReadWrite).unwrap();
+        assert_eq!(a.conflicts_with(0x1_0000, &stale, 0x1_0000), Ok(()));
     }
 
     #[test]
