@@ -50,9 +50,7 @@ mod composition;
 mod configs;
 mod crate_release;
 mod efi_image;
-#[allow(dead_code)]
 mod embedded_budget;
-#[allow(dead_code)]
 mod embedded_census;
 mod ext4_host;
 mod ext4_interop;
@@ -283,6 +281,10 @@ pub(crate) enum CiCmd {
     Affected(affected::AffectedArgs),
     /// Lint changed packages, without linting their dependencies.
     ClippyChanged(ci_clippy::Args),
+    /// Enforce the embedded footprint budgets on one measurement,
+    /// report trend/headroom, and diff the initcall census
+    /// against its pin (issue #1062).
+    EmbeddedBudget(embedded_budget::Args),
     /// Enumerate the kernel-test fan-out groups for CI as JSON
     /// (fan-out scope L1(b), trackers #3794/#3806): one group per
     /// affected subsystem tag for small selections, sharded groups
@@ -376,6 +378,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
         TopCommand::Ci(c) => match c {
             CiCmd::Affected(a) => Cmd::Affected(a),
             CiCmd::ClippyChanged(a) => Cmd::ClippyChanged(a),
+            CiCmd::EmbeddedBudget(a) => Cmd::EmbeddedBudget(a),
             CiCmd::KernelTestGroups(a) => Cmd::KernelTestGroups(a),
             CiCmd::BtrfsPostflight(a) => Cmd::BtrfsPostflight(a),
             CiCmd::CrateRelease(a) => Cmd::CrateRelease(a),
@@ -436,6 +439,8 @@ enum Cmd {
 
     /// Lint changed packages, without linting their dependencies.
     ClippyChanged(ci_clippy::Args),
+    /// Enforce the embedded footprint budgets (issue #1062).
+    EmbeddedBudget(embedded_budget::Args),
     /// Enumerate kernel-test fan-out groups for CI as JSON.
     KernelTestGroups(KernelTestGroupsArgs),
     /// Host-side btrfs write-interop postflight on one image.
@@ -19206,6 +19211,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::ClippyChanged(args) => ci_clippy::run(&args, &workspace_root()?),
+        Cmd::EmbeddedBudget(args) => embedded_budget::run(&args),
         Cmd::CrateRelease(args) => crate_release::run(&args, &workspace_root()?),
         Cmd::Affected(args) => {
             let root = workspace_root()?;
