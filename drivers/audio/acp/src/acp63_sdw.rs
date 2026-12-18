@@ -448,6 +448,9 @@ fn compose_cards(
     let stream = StreamConfig {
         word_length: 16,
         sample_interval: 100,
+        // 4.8 MHz bus clock, double-data-rate: curr_dr_freq is
+        // 9.6 MHz, the RT711 clock-select table entry 0x3.
+        dr_freq_hz: 9_600_000,
     };
     let shared = Arc::new(IrqSafeSpinLock::new(bus));
     let mut cards = Vec::new();
