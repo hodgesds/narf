@@ -672,6 +672,39 @@ pub(crate) fn is_contact_valid(q: MtQuirks, tip: bool, in_range: bool, confidenc
     valid
 }
 
+/// Dynamically gain `MT_QUIRK_CONFIDENCE` (Linux
+/// `mt_touch_input_mapping`, `hid-multitouch.c:814`, issue
+/// #2807): Win8 classes gain the quirk when the descriptor
+/// carries a Confidence usage; every other class keeps its
+/// bundle unchanged.
+pub fn quirks_with_confidence(
+    quirks: MtQuirks,
+    win8_class: bool,
+    has_confidence_usage: bool,
+) -> MtQuirks {
+    if win8_class && has_confidence_usage {
+        quirks | MtQuirks::CONFIDENCE
+    } else {
+        quirks
+    }
+}
+
+/// Tool type for one contact (Linux `mt_process_slot`,
+/// `hid-multitouch.c:1122`, issue #2807): under
+/// `MT_QUIRK_CONFIDENCE` a non-confident contact is a palm
+/// (`MT_TOOL_PALM`, reported via `ABS_MT_TOOL_TYPE` so
+/// libinput can suppress it); otherwise it is a finger.
+/// Classes without the quirk never report palm — for the
+/// Goodix GT7868Q class (0x0018) Linux's palm path is
+/// inactive, and this preserves that.
+pub fn contact_tool_type(quirks: MtQuirks, confidence: bool) -> i32 {
+    if quirks.contains(MtQuirks::CONFIDENCE) && !confidence {
+        narf_input::mt::MT_TOOL_PALM
+    } else {
+        narf_input::mt::MT_TOOL_FINGER
+    }
+}
+
 /// Quirk-driven slot computation, mirroring Linux
 /// `mt_compute_slot` (`drivers/hid/hid-multitouch.c:1026-1045`
 /// at v7.4-rc5). `num_received` is the count of contacts already
