@@ -114,12 +114,16 @@ pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<
 
 /// `__ieee80211_start_rx_ba_session` admission: (status, buffer size).
 /// Only an HT link may run Block Ack; delayed policy is refused because
-/// rtw89 does not advertise `IEEE80211_HT_CAP_DELAY_BA`.
+/// rtw89 does not advertise `IEEE80211_HT_CAP_DELAY_BA`. An oversize
+/// `buf_size` is clamped to `MAX_BUF`, not declined: Linux
+/// `agg-rx.c` clamps to `sta->max_rx_aggregation_subframes` (64 for
+/// rtw89) and replies SUCCESS, so an HE AP requesting 128/256 still
+/// gets an aggregation session (issue #2947 divergence D5).
 pub(super) fn decide(request: &Request, ht: bool) -> (u16, u16) {
     if !ht || request.tid > 7 {
         return (STATUS_REQUEST_DECLINED, 0);
     }
-    if request.policy != 1 || request.buf_size > MAX_BUF {
+    if request.policy != 1 {
         return (STATUS_INVALID_QOS_PARAM, 0);
     }
     let buf = if request.buf_size == 0 {
