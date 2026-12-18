@@ -1708,3 +1708,92 @@ impl FileOps for OverlayFile {
         Some(self)
     }
 }
+
+/// Overlay mount options whose semantics are the #4118
+/// remainder, parsed with their Linux value domains
+/// (Documentation/filesystems/overlayfs.rst): `metacopy`,
+/// `index` and `volatile` are on/off; `redirect_dir` takes
+/// on/off/follow/nofollow. Parsing is exact so an unsupported
+/// value is refused at mount instead of silently ignored when
+/// the semantics land.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverlayRemainderOpt {
+    Metacopy(bool),
+    Index(bool),
+    Volatile(bool),
+    RedirectDir(RedirectDirMode),
+}
+
+/// `redirect_dir=` value domain.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RedirectDirMode {
+    On,
+    Off,
+    Follow,
+    NoFollow,
+}
+
+fn on_off(value: &str) -> Option<bool> {
+    match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse one `key=value` overlay remainder option; `None` for
+/// an unknown key or a value outside its domain.
+pub fn parse_overlay_remainder_opt(field: &str) -> Option<OverlayRemainderOpt> {
+    let (key, value) = field.split_once('=')?;
+    Some(match key {
+        "metacopy" => OverlayRemainderOpt::Metacopy(on_off(value)?),
+        "index" => OverlayRemainderOpt::Index(on_off(value)?),
+        "volatile" => OverlayRemainderOpt::Volatile(on_off(value)?),
+        "redirect_dir" => OverlayRemainderOpt::RedirectDir(match value {
+            "on" => RedirectDirMode::On,
+            "off" => RedirectDirMode::Off,
+            "follow" => RedirectDirMode::Follow,
+            "nofollow" => RedirectDirMode::NoFollow,
+            _ => return None,
+        }),
+        _ => return None,
+    })
+}
+
+/// Whether enabling this option changes on-disk semantics a
+/// later mount without it would misread (index, metacopy and
+/// redirect_dir write xattrs/index entries; volatile only
+/// relaxes sync), so mount must refuse it until implemented
+/// rather than accept-and-ignore.
+pub fn overlay_opt_needs_semantics(opt: OverlayRemainderOpt) -> bool {
+    match opt {
+        OverlayRemainderOpt::Metacopy(on) => on,
+        OverlayRemainderOpt::Index(on) => on,
+        OverlayRemainderOpt::Volatile(_) => false,
+        OverlayRemainderOpt::RedirectDir(mode) => mode != RedirectDirMode::Off,
+    }
+}
+
+#[cfg(test)]
+mod lanef_overlay_opt_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_remainder_option_domains() {
+        assert_eq!(
+            parse_overlay_remainder_opt("metacopy=on"),
+            Some(OverlayRemainderOpt::Metacopy(true))
+        );
+        assert_eq!(
+            parse_overlay_remainder_opt("redirect_dir=follow"),
+            Some(OverlayRemainderOpt::RedirectDir(RedirectDirMode::Follow))
+        );
+        assert_eq!(parse_overlay_remainder_opt("index=yes"), None);
+        assert_eq!(parse_overlay_remainder_opt("bogus=on"), None);
+        assert!(overlay_opt_needs_semantics(OverlayRemainderOpt::Index(true)));
+        assert!(!overlay_opt_needs_semantics(OverlayRemainderOpt::Volatile(true)));
+        assert!(!overlay_opt_needs_semantics(
+            OverlayRemainderOpt::RedirectDir(RedirectDirMode::Off)
+        ));
+    }
+}
