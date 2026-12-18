@@ -122,12 +122,17 @@ pub const VIRTIO_BLK_F_RO: u64 = 5;
 pub const VIRTIO_BLK_F_BLK_SIZE: u64 = 6;
 /// Feature bit number: cache flush (`VIRTIO_BLK_T_FLUSH`) is supported.
 pub const VIRTIO_BLK_F_FLUSH: u64 = 9;
+/// Feature bit number: discard (`VIRTIO_BLK_T_DISCARD`) is supported.
+pub const VIRTIO_BLK_F_DISCARD: u64 = 13;
+/// Feature bit number: write zeroes (`VIRTIO_BLK_T_WRITE_ZEROES`).
+pub const VIRTIO_BLK_F_WRITE_ZEROES: u64 = 14;
 
 /// Request types (`struct virtio_blk_outhdr::type`).
 pub const VIRTIO_BLK_T_IN: u32 = 0;
 pub const VIRTIO_BLK_T_OUT: u32 = 1;
 pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
 pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
+pub const VIRTIO_BLK_T_WRITE_ZEROES: u32 = 13;
 
 /// Completion status byte.
 pub const VIRTIO_BLK_S_OK: u8 = 0;
@@ -145,3 +150,15 @@ pub const VIRTIO_BLK_CFG_CAPACITY: u64 = 0;
 pub const VIRTIO_BLK_CFG_SIZE_MAX: u64 = 8;
 pub const VIRTIO_BLK_CFG_SEG_MAX: u64 = 12;
 pub const VIRTIO_BLK_CFG_BLK_SIZE: u64 = 20;
+/// `max_discard_sectors` (le32), valid under `VIRTIO_BLK_F_DISCARD`.
+pub const VIRTIO_BLK_CFG_MAX_DISCARD_SECTORS: u64 = 36;
+/// `max_discard_seg` (le32).
+pub const VIRTIO_BLK_CFG_MAX_DISCARD_SEG: u64 = 40;
+/// `discard_sector_alignment` (le32, in 512-byte sectors).
+pub const VIRTIO_BLK_CFG_DISCARD_SECTOR_ALIGNMENT: u64 = 44;
+/// `max_write_zeroes_sectors` (le32), valid under F_WRITE_ZEROES.
+pub const VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SECTORS: u64 = 48;
+/// `max_write_zeroes_seg` (le32).
+pub const VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SEG: u64 = 52;
+/// `write_zeroes_may_unmap` (u8).
+pub const VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP: u64 = 56;

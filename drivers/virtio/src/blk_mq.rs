@@ -37,8 +37,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::timer::{self as wheel, TimerList, TimerRef};
 
 use crate::blk_pci::{
-    STALLED_QUEUE_STATE, STALLED_REQUEST, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT,
+    STALLED_QUEUE_STATE, STALLED_REQUEST, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
 };
 use crate::pci::{VirtioPciError, VirtioRegion};
 use crate::queue::{VirtqDesc, Virtqueue, VIRTQ_DESC_F_WRITE};
@@ -71,6 +71,44 @@ pub enum BlkOp {
     Read,
     Write,
     Flush,
+    /// `VIRTIO_BLK_T_DISCARD`; payload is one discard segment
+    /// in the slot (sector = range start, len = num_sectors).
+    Discard,
+    /// `VIRTIO_BLK_T_WRITE_ZEROES`; segment as for Discard,
+    /// `unmap` only when the device config allows it.
+    WriteZeroes {
+        unmap: bool,
+    },
+}
+
+/// Negotiated discard / write-zeroes limits (VirtIO 1.2
+/// §5.2.4 config). A zero max means not negotiated (or the
+/// device reported no usable limit): requests are refused,
+/// never silently dropped.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlkDiscardLimits {
+    pub max_discard_sectors: u32,
+    pub discard_alignment_sectors: u32,
+    pub max_write_zeroes_sectors: u32,
+    pub write_zeroes_may_unmap: bool,
+}
+
+/// Split `[lba, lba+blocks)` into chunks of at most `max`
+/// sectors (pure; `max == 0` yields no chunks = unsupported).
+pub fn discard_chunks(lba: u64, blocks: u64, max: u32) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    if max == 0 {
+        return out;
+    }
+    let mut at = lba;
+    let mut left = blocks;
+    while left > 0 {
+        let n = left.min(max as u64) as u32;
+        out.push((at, n));
+        at += n as u64;
+        left -= n as u64;
+    }
+    out
 }
 
 struct Slot {
@@ -319,9 +357,38 @@ impl BlkQueue {
                 }
                 alloc::vec![(p.dma_addr().raw(), len as u32)]
             }
+            (None, BlkOp::Discard | BlkOp::WriteZeroes { .. }) => {
+                // One segment in the slot's spare bytes (header
+                // 0..16, status 16, segment 32..48 of 64); the
+                // header sector field is 0 for these types and
+                // the range rides in the segment (§5.2.6).
+                if len == 0 || len > u32::MAX as usize {
+                    return Err(VirtioPciError::QueueTooSmall);
+                }
+                let seg = crate::blk::BlkDiscardSegment {
+                    sector,
+                    num_sectors: len as u32,
+                    unmap: matches!(op, BlkOp::WriteZeroes { unmap: true }),
+                }
+                .encode();
+                // SAFETY: slot is allocated to this request; the
+                // pool is live coherent DMA memory.
+                unsafe {
+                    let dst = self
+                        .pool
+                        .cpu_mut_ptr::<u8>()
+                        .add(slot as usize * SLOT_BYTES + 32);
+                    core::ptr::copy_nonoverlapping(seg.as_ptr(), dst, seg.len());
+                }
+                alloc::vec![(self.header_phys(slot) + 32, seg.len() as u32)]
+            }
             _ => Vec::new(),
         };
-        self.post_segments(slot, op, sector, &segs, payload, None)
+        let header_sector = match op {
+            BlkOp::Discard | BlkOp::WriteZeroes { .. } => 0,
+            _ => sector,
+        };
+        self.post_segments(slot, op, header_sector, &segs, payload, None)
     }
 
     /// [`Self::post`] over `segs` (device addresses + lengths, one
@@ -345,6 +412,8 @@ impl BlkQueue {
             BlkOp::Read => VIRTIO_BLK_T_IN,
             BlkOp::Write => VIRTIO_BLK_T_OUT,
             BlkOp::Flush => VIRTIO_BLK_T_FLUSH,
+            BlkOp::Discard => VIRTIO_BLK_T_DISCARD,
+            BlkOp::WriteZeroes { .. } => VIRTIO_BLK_T_WRITE_ZEROES,
         };
         let header_phys = self.header_phys(slot);
         // SAFETY: the pool is a live coherent buffer; the slot's 64 bytes are
@@ -905,6 +974,7 @@ unsafe impl Send for Submit {}
 pub struct VirtioBlkQueue {
     q: Arc<BlkQueue>,
     flush_supported: bool,
+    discard: BlkDiscardLimits,
 }
 
 impl core::fmt::Debug for VirtioBlkQueue {
@@ -914,8 +984,12 @@ impl core::fmt::Debug for VirtioBlkQueue {
 }
 
 impl VirtioBlkQueue {
-    pub fn new(q: Arc<BlkQueue>, flush_supported: bool) -> Self {
-        Self { q, flush_supported }
+    pub fn new(q: Arc<BlkQueue>, flush_supported: bool, discard: BlkDiscardLimits) -> Self {
+        Self {
+            q,
+            flush_supported,
+            discard,
+        }
     }
 }
 
@@ -943,14 +1017,51 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
     fn submit(&self, req: narf_block::BlockRequest) -> narf_block::BoxedCompletion {
         use narf_block::{BlockError, BlockOp};
         let user_tag = req.user_tag;
+        if matches!(req.op, BlockOp::Trim | BlockOp::WriteZeroes) {
+            let (op, max) = if req.op == BlockOp::Trim {
+                (BlkOp::Discard, self.discard.max_discard_sectors)
+            } else {
+                (
+                    BlkOp::WriteZeroes {
+                        unmap: self.discard.write_zeroes_may_unmap,
+                    },
+                    self.discard.max_write_zeroes_sectors,
+                )
+            };
+            if max == 0 {
+                return narf_block::queue::ready_completion(user_tag, Err(BlockError::IOError));
+            }
+            if req.lba.checked_add(req.blocks as u64).is_none() {
+                return narf_block::queue::ready_completion(
+                    user_tag,
+                    Err(BlockError::InvalidRange),
+                );
+            }
+            let chunks = discard_chunks(req.lba, req.blocks as u64, max);
+            let q = Arc::clone(&self.q);
+            let lba = req.lba;
+            return Box::pin(async move {
+                let mut result = Ok(());
+                for (at, n) in chunks {
+                    result = submit_async(Arc::clone(&q), op, at, None, n as usize)
+                        .await
+                        .map_err(|_| BlockError::IOError)
+                        .and_then(map_status);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                narf_block::BlockCompletion {
+                    tag: lba,
+                    user_tag,
+                    result,
+                }
+            });
+        }
         let op = match req.op {
             BlockOp::Read => BlkOp::Read,
             BlockOp::Write { .. } => BlkOp::Write,
-            // Not negotiated (no VIRTIO_BLK_F_DISCARD / WRITE_ZEROES): the
-            // device cannot do them, and `SyncBlock` never advertises them.
-            BlockOp::Trim | BlockOp::WriteZeroes => {
-                return narf_block::queue::ready_completion(user_tag, Err(BlockError::IOError));
-            }
+            BlockOp::Trim | BlockOp::WriteZeroes => unreachable!("handled above"),
         };
         let fua = matches!(req.op, BlockOp::Write { fua: true });
         let Some(buffer) = narf_io::resolve_cap(&req.buffer) else {
@@ -1026,6 +1137,8 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
         let op = match req.op {
             BlockOp::Read => BlkOp::Read,
             BlockOp::Write { .. } => BlkOp::Write,
+            // SG form carries data segments; discard/write-zeroes
+            // go through `submit` (segment payload, no data).
             BlockOp::Trim | BlockOp::WriteZeroes => {
                 return narf_block::queue::ready_completion(user_tag, Err(BlockError::IOError));
             }
@@ -1061,5 +1174,20 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
                 result,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod discard_chunk_tests {
+    use super::discard_chunks;
+
+    #[test]
+    fn chunks_split_and_refuse_zero_max() {
+        assert_eq!(discard_chunks(10, 0, 4), alloc::vec![]);
+        assert_eq!(discard_chunks(10, 9, 0), alloc::vec![]);
+        assert_eq!(
+            discard_chunks(10, 9, 4),
+            alloc::vec![(10, 4), (14, 4), (18, 1)]
+        );
     }
 }

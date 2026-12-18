@@ -38,8 +38,11 @@ use crate::{
 // `VIRTIO_BLK_F_FLUSH` is negotiated, #841) and completion status: shared
 // with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
 pub use narf_drivers_virtio_blk::defs::{
-    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_PCI_DEVICE, VIRTIO_BLK_PCI_VENDOR, VIRTIO_BLK_S_OK,
-    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_CFG_DISCARD_SECTOR_ALIGNMENT, VIRTIO_BLK_CFG_MAX_DISCARD_SECTORS,
+    VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SECTORS, VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_WRITE_ZEROES, VIRTIO_BLK_PCI_DEVICE,
+    VIRTIO_BLK_PCI_VENDOR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
 };
 
 /// Max sectors per virtio-blk read round-trip. 128 × 512 B = 64 KiB, the
@@ -185,6 +188,9 @@ pub struct VirtioBlkPci {
     /// then; otherwise the device has no guest-drainable cache
     /// and the write-through treatment is honest (#841).
     flush_supported: bool,
+    /// Negotiated discard/write-zeroes limits (zero max =
+    /// not negotiated / unusable config).
+    discard: crate::blk_mq::BlkDiscardLimits,
 }
 
 impl core::fmt::Debug for VirtioBlkPci {
@@ -268,11 +274,18 @@ impl VirtioBlkPci {
         // Stage-4 follow-ups can opt into RING_PACKED,
         // VIRTIO_BLK_F_SIZE_MAX, etc. Bit 9 sits in the low word.
         let flush_supported = feats & (1u64 << VIRTIO_BLK_F_FLUSH) != 0;
-        let driver_feats_lo: u32 = if flush_supported {
-            1u32 << (VIRTIO_BLK_F_FLUSH as u32)
-        } else {
-            0
-        };
+        let discard_offered = feats & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;
+        let write_zeroes_offered = feats & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES) != 0;
+        let mut driver_feats_lo: u32 = 0;
+        if flush_supported {
+            driver_feats_lo |= 1u32 << (VIRTIO_BLK_F_FLUSH as u32);
+        }
+        if discard_offered {
+            driver_feats_lo |= 1u32 << (VIRTIO_BLK_F_DISCARD as u32);
+        }
+        if write_zeroes_offered {
+            driver_feats_lo |= 1u32 << (VIRTIO_BLK_F_WRITE_ZEROES as u32);
+        }
         // SAFETY: same.
         unsafe {
             common.write32(CC_DRIVER_FEATURE_SELECT, 0);
@@ -290,6 +303,38 @@ impl VirtioBlkPci {
         if post_feat & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
+        // Discard/write-zeroes limits (§5.2.4), read only when
+        // negotiated and the config region covers the fields;
+        // a short region or zero max leaves the op unsupported.
+        let cfg32 = |off: u64| -> u32 {
+            if device_cfg.length >= off + 4 {
+                // SAFETY: bounds checked against mapped length.
+                unsafe { device_cfg.read32(off) }
+            } else {
+                0
+            }
+        };
+        let discard = crate::blk_mq::BlkDiscardLimits {
+            max_discard_sectors: if discard_offered {
+                cfg32(VIRTIO_BLK_CFG_MAX_DISCARD_SECTORS)
+            } else {
+                0
+            },
+            discard_alignment_sectors: if discard_offered {
+                cfg32(VIRTIO_BLK_CFG_DISCARD_SECTOR_ALIGNMENT)
+            } else {
+                0
+            },
+            max_write_zeroes_sectors: if write_zeroes_offered {
+                cfg32(VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SECTORS)
+            } else {
+                0
+            },
+            write_zeroes_may_unmap: write_zeroes_offered
+                && device_cfg.length > VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP
+                // SAFETY: bounds checked against mapped length.
+                && unsafe { device_cfg.read8(VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP) } != 0,
+        };
 
         // 6. Queue 0 setup.
         // SAFETY: same.
@@ -369,6 +414,7 @@ impl VirtioBlkPci {
             msix: None,
             ready: true,
             flush_supported,
+            discard,
         })
     }
 
@@ -493,6 +539,11 @@ impl VirtioBlkPci {
     /// advertisement always matches what `flush_cache` can do (#841).
     pub fn flush_supported(&self) -> bool {
         self.flush_supported
+    }
+
+    /// Negotiated discard/write-zeroes limits.
+    pub fn discard_limits(&self) -> crate::blk_mq::BlkDiscardLimits {
+        self.discard
     }
 
     /// Drain the device's volatile write cache with a
@@ -632,15 +683,45 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
     fn lba_size(&self) -> u32 {
         512
     }
-    /// No VIRTIO_BLK_F_TOPOLOGY / DISCARD / WRITE_ZEROES is negotiated, so
-    /// the device reports nothing beyond its 512-byte sectors; like Linux
-    /// `virtblk_probe` (`.features = BLK_FEAT_ROTATIONAL`) the disk is
-    /// treated as rotational because the host never says otherwise.
+    /// No VIRTIO_BLK_F_TOPOLOGY is negotiated; like Linux
+    /// `virtblk_probe` (`.features = BLK_FEAT_ROTATIONAL`) the
+    /// disk is treated as rotational. Discard/write-zeroes
+    /// limits report exactly what was negotiated (#4106).
     fn topology(&self) -> narf_block::BlockTopology {
+        let d = probed_device_ref()
+            .map(|dev| dev.discard_limits())
+            .unwrap_or_default();
         narf_block::BlockTopology {
             rotational: true,
+            max_discard_sectors: d.max_discard_sectors,
+            discard_granularity: d.discard_alignment_sectors.saturating_mul(512),
+            max_write_zeroes_sectors: d.max_write_zeroes_sectors,
             ..Default::default()
         }
+    }
+    fn supports_trim(&self) -> bool {
+        probed_device_ref().is_some_and(|dev| dev.discard_limits().max_discard_sectors > 0)
+    }
+    fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
+        let dev = probed_device_ref().ok_or(narf_block::BlockIoError::DeviceRemoved)?;
+        let max = dev.discard_limits().max_discard_sectors;
+        if max == 0 {
+            return Err(narf_block::BlockIoError::DriverError);
+        }
+        for (at, n) in crate::blk_mq::discard_chunks(lba, n_blocks, max) {
+            let status = crate::blk_mq::submit_sync(
+                dev.mq(),
+                crate::blk_mq::BlkOp::Discard,
+                at,
+                None,
+                n as usize,
+            )
+            .map_err(|_| narf_block::BlockIoError::DriverError)?;
+            if status != VIRTIO_BLK_S_OK {
+                return Err(narf_block::BlockIoError::DriverError);
+            }
+        }
+        Ok(())
     }
     fn capacity(&self) -> u64 {
         probed_device()
@@ -684,6 +765,7 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
             alloc::sync::Arc::new(crate::blk_mq::VirtioBlkQueue::new(
                 alloc::sync::Arc::clone(dev.mq()),
                 dev.flush_supported(),
+                dev.discard_limits(),
             )) as alloc::sync::Arc<dyn narf_block::BlockQueue>
         })
     }
@@ -918,12 +1000,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     // What `bring_up` wrote to the driver-feature registers.
-    let negotiated = (1u64 << VIRTIO_F_VERSION_1)
-        | if dev.flush_supported() {
-            1u64 << VIRTIO_BLK_F_FLUSH
-        } else {
-            0
-        };
+    let mut negotiated = 1u64 << VIRTIO_F_VERSION_1;
+    if dev.flush_supported() {
+        negotiated |= 1u64 << VIRTIO_BLK_F_FLUSH;
+    }
+    if dev.discard_limits().max_discard_sectors > 0 {
+        negotiated |= 1u64 << VIRTIO_BLK_F_DISCARD;
+    }
+    if dev.discard_limits().max_write_zeroes_sectors > 0 {
+        negotiated |= 1u64 << VIRTIO_BLK_F_WRITE_ZEROES;
+    }
     STATUS_REG.store(dev.common.addr(CC_DEVICE_STATUS), Ordering::Release);
     // MSI-X-driven completions (Linux `virtblk_probe` → `init_vq` with
     // per-queue vectors); the polled path remains the fallback.

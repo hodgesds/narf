@@ -499,6 +499,12 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn submit(&self, req: BlockRequest) -> impl Future<Output = BlockCompletion> {
+        // The MMIO path negotiates no F_DISCARD / F_WRITE_ZEROES,
+        // so it must refuse rather than send a malformed DISCARD
+        // with a data buffer (the PCI path wires both, #4106).
+        if matches!(req.op, BlockOp::Trim | BlockOp::WriteZeroes) {
+            return BlkRequestFuture::error(req.user_tag, BlockError::IOError);
+        }
         let mut inner_guard = self.inner.lock();
         let inner = if let Some(ref mut i) = *inner_guard {
             i
@@ -525,8 +531,8 @@ impl BlockDevice for VirtioBlkDevice {
         let type_tag = match req.op {
             BlockOp::Read => VIRTIO_BLK_T_IN,
             BlockOp::Write { .. } => VIRTIO_BLK_T_OUT,
-            BlockOp::WriteZeroes => VIRTIO_BLK_T_OUT,
-            BlockOp::Trim => VIRTIO_BLK_T_DISCARD,
+            // Refused above; unreachable, mapped defensively.
+            BlockOp::WriteZeroes | BlockOp::Trim => VIRTIO_BLK_T_OUT,
         };
 
         let pool = self.pool.as_ref().unwrap();
