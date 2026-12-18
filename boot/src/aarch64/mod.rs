@@ -1292,3 +1292,81 @@ mod tests {
     }
     kernel_test_in!("boot/aarch64", smoke_aarch64_console_window);
 }
+
+// ── ARM64 Image header parse (#1049) ─────────────────────────────
+
+/// Linux ARM64 Image header (Documentation/arch/arm64/booting.rst):
+/// `text_offset` at 8, `image_size` at 16, `flags` at 24, magic
+/// `0x644d5241` ("ARM\x64") at 56. Parsing it is what lets a
+/// U-Boot `booti`-style handoff be recognised and validated
+/// instead of jumped into blind.
+pub const ARM64_IMAGE_MAGIC: u32 = 0x644d_5241;
+pub const ARM64_IMAGE_HEADER_LEN: usize = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Arm64ImageHeader {
+    pub text_offset: u64,
+    pub image_size: u64,
+    pub flags: u64,
+}
+
+pub fn parse_arm64_image_header(buf: &[u8]) -> Option<Arm64ImageHeader> {
+    if buf.len() < ARM64_IMAGE_HEADER_LEN {
+        return None;
+    }
+    let word = |off: usize| {
+        u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ])
+    };
+    let magic = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
+    if magic != ARM64_IMAGE_MAGIC {
+        return None;
+    }
+    let header = Arm64ImageHeader {
+        text_offset: word(8),
+        image_size: word(16),
+        flags: word(24),
+    };
+    // image_size 0 means "unknown, assume 2 MiB" in old images;
+    // a nonzero size smaller than the header is corrupt.
+    if header.image_size != 0 && header.image_size < ARM64_IMAGE_HEADER_LEN as u64 {
+        return None;
+    }
+    Some(header)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod arm64_image_header_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_arm64_image_header_parse() -> TestResult {
+        let mut buf = [0u8; ARM64_IMAGE_HEADER_LEN];
+        buf[8..16].copy_from_slice(&0x80000u64.to_le_bytes());
+        buf[16..24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        buf[56..60].copy_from_slice(&ARM64_IMAGE_MAGIC.to_le_bytes());
+        let Some(header) = parse_arm64_image_header(&buf) else {
+            return TestResult::Fail("arm64 image header refused");
+        };
+        if header.text_offset != 0x80000 || header.image_size != 0x10_0000 {
+            return TestResult::Fail("arm64 image header fields drift");
+        }
+        buf[56] = 0;
+        if parse_arm64_image_header(&buf).is_some()
+            || parse_arm64_image_header(&buf[..32]).is_some()
+        {
+            return TestResult::Fail("arm64 bad magic/short header accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_arm64_image_header_parse);
+}
