@@ -532,11 +532,22 @@ pub async fn try_bind_touchpad_already_addressed(
 }
 
 /// Unregister a touchpad's evdev DeviceNode from the ROUTER.
-/// Call when the device is detached / unplugged.
+/// Call when the device is detached / unplugged. Held contacts
+/// are released first (issue #2806, Linux `mt_remove` ->
+/// `mt_release_contacts`): controller recovery and detach must
+/// not leave ghost fingers or a stuck button in userspace, and
+/// the MT class device's slots are freed the same way.
 pub fn unregister_touchpad_evdev(controller: u8, slot_id: u8) {
     let mut g = TOUCHPADS.of(controller).lock();
     if let Some(pos) = g.iter().position(|p| p.slot_id == slot_id) {
         let pad = g.remove(pos);
+        drop(g);
+        pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+        if let Some(mt) = &pad.mt {
+            mt.release_contacts();
+        }
+        *pad.last_xy.lock() = None;
+        *pad.last_button.lock() = 0;
         ROUTER.unregister_device(pad.evdev_id);
     }
 }
@@ -951,6 +962,74 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/touchpad",
         smoke_usb_touchpad_evdev_mt_frame
+    );
+
+    fn smoke_usb_touchpad_release_all_on_unregister() -> TestResult {
+        // Issue #2806: unregistering (detach / controller
+        // recovery) releases held contacts instead of leaving
+        // ghost fingers on the evdev node.
+        use narf_input::abs;
+        use narf_input::evdev::{key, DeviceCaps, EventType, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match descriptor::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let profile = match ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the blob"),
+        };
+        let caps = i2c_hid_touch::build_ptp_caps(
+            &profile,
+            &DeviceCaps::new(),
+            narf_input_driver::hid_mt_features::ButtonType::Unknown,
+        );
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = match ROUTER.open_reader(id) {
+            Some(r) => r,
+            None => {
+                ROUTER.unregister_device(id);
+                return TestResult::Fail("could not open reader on USB PTP node");
+            }
+        };
+        let mut state = PtpPumpState::new(
+            profile.contacts_max,
+            hid_multitouch::lookup_class(MtClass::Win8).quirks,
+        );
+        let down = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 100, 200), (9, true, 300, 400)],
+            true,
+        );
+        let _ = i2c_hid_touch::__pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
+        while reader.poll_event().is_some() {}
+        // The unregister path: release everything still held.
+        if state.release_all(&node) != 2 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("release_all must release both held contacts");
+        }
+        let mut events = Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let releases = events
+            .iter()
+            .filter(|e| {
+                e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
+            })
+            .count();
+        let touch_up = events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_TOUCH && e.value == 0);
+        ROUTER.unregister_device(id);
+        if releases != 2 || !touch_up {
+            return TestResult::Fail("release_all frame missing tracking -1 / BTN_TOUCH 0");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_release_all_on_unregister
     );
 
     // Lock-in: the relative feed is first-contact-only by design
