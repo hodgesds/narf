@@ -15236,3 +15236,22 @@ kernel_test_in!(
     "drivers/fs/btrfs/race",
     smoke_btrfs_dropped_write_path_future_leaves_the_commit_clean
 );
+
+fn smoke_btrfs_nested_write_action() -> TestResult {
+    // Issue #3275: nested-subvolume write decision arms.
+    use crate::node::{nested_write_action, NestedWriteAction};
+    if nested_write_action(None, true, false) != NestedWriteAction::Direct {
+        return TestResult::Fail("mounted subvolume must write directly");
+    }
+    if nested_write_action(Some(256), false, true) != NestedWriteAction::ThroughView {
+        return TestResult::Fail("nested + view + writable must write through view");
+    }
+    if nested_write_action(Some(256), true, true) != NestedWriteAction::ReadOnly {
+        return TestResult::Fail("read-only subvolume flag must be honoured");
+    }
+    if nested_write_action(Some(256), false, false) != NestedWriteAction::ReadOnly {
+        return TestResult::Fail("nested without a view must stay read-only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_nested_write_action);
