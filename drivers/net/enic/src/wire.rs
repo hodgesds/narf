@@ -1259,3 +1259,109 @@ mod tests {
     }
     kernel_test_in!("drivers/net/enic", smoke_enic_bringup_unwind_plan);
 }
+
+/// enic queue-enable admission over the slice-1 devcmd codecs: work,
+/// receive, completion, and interrupt resources must all exist, and
+/// completion queues must cover every work plus receive queue before ENABLE
+/// is issued. Probe still refuses; no datapath is claimed.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnicQueueEnableInput {
+    /// wq count.
+    pub wq_count: u32,
+    /// rq count.
+    pub rq_count: u32,
+    /// cq count.
+    pub cq_count: u32,
+    /// intr count.
+    pub intr_count: u32,
+}
+
+/// Outcome of the queue enable admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnicQueueEnableDecision {
+    /// EnableQueues.
+    EnableQueues,
+    /// RefuseQueues.
+    RefuseQueues,
+    /// RefuseCqCoverage.
+    RefuseCqCoverage,
+}
+
+/// Decide the enic queue enable outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_enic_queue_enable(input: EnicQueueEnableInput) -> EnicQueueEnableDecision {
+    if input.wq_count == 0 || input.rq_count == 0 || input.cq_count == 0 || input.intr_count == 0 {
+        return EnicQueueEnableDecision::RefuseQueues;
+    }
+    if input.cq_count < input.wq_count.saturating_add(input.rq_count) {
+        return EnicQueueEnableDecision::RefuseCqCoverage;
+    }
+    EnicQueueEnableDecision::EnableQueues
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn enic_queue_enable_decision_code(decision: EnicQueueEnableDecision) -> u32 {
+    match decision {
+        EnicQueueEnableDecision::EnableQueues => 0,
+        EnicQueueEnableDecision::RefuseQueues => 1,
+        EnicQueueEnableDecision::RefuseCqCoverage => 2,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn enic_queue_enable_is_refusal(decision: EnicQueueEnableDecision) -> bool {
+    matches!(
+        decision,
+        EnicQueueEnableDecision::RefuseQueues | EnicQueueEnableDecision::RefuseCqCoverage
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod enic_queue_enable_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_enic_queue_enable_wave3700() -> TestResult {
+        if decide_enic_queue_enable(EnicQueueEnableInput {
+            wq_count: 0,
+            rq_count: 1,
+            cq_count: 2,
+            intr_count: 1,
+        }) != EnicQueueEnableDecision::RefuseQueues
+        {
+            return TestResult::Fail("enic-queue-enable decision wrong");
+        }
+        if decide_enic_queue_enable(EnicQueueEnableInput {
+            wq_count: 2,
+            rq_count: 2,
+            cq_count: 3,
+            intr_count: 1,
+        }) != EnicQueueEnableDecision::RefuseCqCoverage
+        {
+            return TestResult::Fail("enic-queue-enable decision wrong");
+        }
+        if decide_enic_queue_enable(EnicQueueEnableInput {
+            wq_count: 2,
+            rq_count: 2,
+            cq_count: 4,
+            intr_count: 1,
+        }) != EnicQueueEnableDecision::EnableQueues
+        {
+            return TestResult::Fail("enic-queue-enable decision wrong");
+        }
+        if enic_queue_enable_decision_code(EnicQueueEnableDecision::EnableQueues) != 0 {
+            return TestResult::Fail("enic-queue-enable decision code wrong");
+        }
+        if !enic_queue_enable_is_refusal(EnicQueueEnableDecision::RefuseQueues) {
+            return TestResult::Fail("enic-queue-enable refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/enic/src", smoke_enic_queue_enable_wave3700);
+}
