@@ -42,8 +42,10 @@
 //!   static init.
 //! - The IV-sense channel select (UDMPU cluster control) keeps its
 //!   reset default (`L,R`); no caller changes it yet.
-//! - SDCA reads are not implemented: every control this module
-//!   touches is write-only in the Linux sequences used.
+//! - SDCA reads (`paged_read` / `amp_power_state` / `mute_state`)
+//!   mirror the write paging exactly; no Linux sequence used here
+//!   reads back, so they are the readback surface for consumers
+//!   that need to verify amp state, not a ported sequence.
 
 use crate::soundwire::{regs, Bus, SdwError, Transport, BROADCAST_DEV_NUM, MAX_DEV_NUM};
 
@@ -132,6 +134,36 @@ pub fn paged_write<T: Transport>(
     bus.write_reg(dev, regs::SCP_ADDRPAGE1, page1)?;
     bus.write_reg(dev, regs::SCP_ADDRPAGE2, page2)?;
     bus.write_reg(dev, (addr & 0x7FFF) | 0x8000, value)
+}
+
+/// Read one byte from a paged address: the exact mirror of
+/// [`paged_write`] — program `SCP_ADDRPAGE1`/`SCP_ADDRPAGE2`,
+/// then read the low 15 bits with bit 15 set (Linux
+/// `sdw_fill_msg` paging is direction-independent). Same
+/// rejections as the write path.
+pub fn paged_read<T: Transport>(bus: &Bus<T>, dev: u8, addr: u32) -> Result<u8, SdwError> {
+    if dev == BROADCAST_DEV_NUM || !(1..=MAX_DEV_NUM).contains(&dev) {
+        return Err(SdwError::InvalidDevice);
+    }
+    if !(REG_NO_PAGE..REG_MAX).contains(&addr) {
+        return Err(SdwError::InvalidAddress);
+    }
+    let page1 = ((addr >> 23) & 0xFF) as u8;
+    let page2 = ((addr >> 15) & 0xFF) as u8;
+    bus.write_reg(dev, regs::SCP_ADDRPAGE1, page1)?;
+    bus.write_reg(dev, regs::SCP_ADDRPAGE2, page2)?;
+    bus.read_reg(dev, (addr & 0x7FFF) | 0x8000)
+}
+
+/// Read one byte from an RT1316 register: plain addresses below
+/// 0x8000 go out directly; at or above, paged — the read mirror
+/// of [`reg_write`].
+pub fn reg_read<T: Transport>(bus: &Bus<T>, dev: u8, addr: u32) -> Result<u8, SdwError> {
+    if addr < REG_NO_PAGE {
+        bus.read_reg(dev, addr)
+    } else {
+        paged_read(bus, dev, addr)
+    }
 }
 
 /// Write one byte to an RT1316 register: plain addresses below
@@ -284,6 +316,42 @@ pub fn set_mute<T: Transport>(bus: &Bus<T>, dev: u8, muted: bool) -> Result<(), 
     fu_mute(bus, dev, CH_R, value)
 }
 
+/// Read back one PDE requested-power-state control (the read
+/// side of `pde_power`): `POWER_PS0`/`POWER_PS3` as programmed
+/// by [`amp_enable`]/[`amp_disable`], per PDE entity index
+/// 0..=3 (PDE23/27/22/24 in enable order).
+pub fn amp_power_state<T: Transport>(
+    bus: &Bus<T>,
+    dev: u8,
+    pde_index: usize,
+) -> Result<u8, SdwError> {
+    let ent = [ENT_PDE23, ENT_PDE27, ENT_PDE22, ENT_PDE24]
+        .get(pde_index)
+        .copied()
+        .ok_or(SdwError::InvalidAddress)?;
+    paged_read(
+        bus,
+        dev,
+        sdca_ctl(FUNC_SMART_AMP, ent, CTL_REQ_POWER_STATE, 0),
+    )
+}
+
+/// Read back the DAC mute state on both channels (the read side
+/// of [`set_mute`]): `(left_muted, right_muted)`.
+pub fn mute_state<T: Transport>(bus: &Bus<T>, dev: u8) -> Result<(bool, bool), SdwError> {
+    let left = paged_read(
+        bus,
+        dev,
+        sdca_ctl(FUNC_SMART_AMP, ENT_FU21, CTL_FU_MUTE, CH_L),
+    )?;
+    let right = paged_read(
+        bus,
+        dev,
+        sdca_ctl(FUNC_SMART_AMP, ENT_FU21, CTL_FU_MUTE, CH_R),
+    )?;
+    Ok((left != MUTE_OFF, right != MUTE_OFF))
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
@@ -416,6 +484,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/soundwire-rt1316", paged_write_framing);
+
+    fn paged_read_framing_and_readback() -> TestResult {
+        let bus = Bus::new(FakeTransport::new());
+        // Program mute on, then read it back through the SDCA
+        // read path: page writes then a read of the low 15 bits
+        // with bit 15 set, mirroring paged_write framing.
+        if set_mute(&bus, 1, true) != Ok(()) {
+            return TestResult::Fail("set_mute failed");
+        }
+        match mute_state(&bus, 1) {
+            Ok((true, true)) => {}
+            _ => return TestResult::Fail("mute readback mismatch"),
+        }
+        if amp_enable(&bus, 1) != Ok(()) {
+            return TestResult::Fail("amp_enable failed");
+        }
+        match (amp_power_state(&bus, 1, 0), mute_state(&bus, 1)) {
+            (Ok(POWER_PS0), Ok((false, false))) => {}
+            _ => return TestResult::Fail("power/mute readback after enable mismatch"),
+        }
+        // Same rejections as the write path.
+        if paged_read(&bus, 1, 0x7fff) != Err(SdwError::InvalidAddress)
+            || paged_read(&bus, 0, 0x4100_1888) != Err(SdwError::InvalidDevice)
+            || amp_power_state(&bus, 1, 4) != Err(SdwError::InvalidAddress)
+        {
+            return TestResult::Fail("paged read must reject like paged write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt1316", paged_read_framing_and_readback);
 
     fn io_init_conversation() -> TestResult {
         let bus = Bus::new(FakeTransport::new());
