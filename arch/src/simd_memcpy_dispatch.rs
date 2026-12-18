@@ -206,3 +206,254 @@ mod tests {
         ));
     }
 }
+// ── Whole-remainder consolidation (#3110, #3108, #3106, #3109) ─────
+//
+// The AVX-512 programme's code side is in tree: XCR0 exposure,
+// cpuinfo flags, the ZMM/opmask preemption smoke, the kernel FPU
+// guard with its wide section, and the memcpy/crypto dispatch
+// decisions. What remains is the verdict layer that ties the four
+// issues together without faking the hardware legs: whether
+// in-kernel AVX-512 may be used for a given copy (the #3110
+// decision as an admission rule), whether the ZMM preservation
+// legs pass as a set (#3108), why glibc would or would not select
+// the EVEX path given the observed CPUID/XCR0 state (#3106), and
+// whether a measurement closes the memory gap or apportions it
+// to clock (#3109). The silicon legs themselves — the 7600X host
+// CPUID probe, the S3 cycle, the mem-suite rerun — stay
+// Daniel-side and are named, not claimed.
+
+/// Admission for one in-kernel AVX-512 use (#3110). The decision
+/// Daniel took was guard-first: EVEX code runs only inside the
+/// wide XSAVE section, only where the OS enabled the ZMM/opmask
+/// state, and never on a core where Linux prefers YMM.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KernelAvx512Admission {
+    /// Run the EVEX path inside the wide section.
+    AdmitWideSection,
+    /// Fall back to the AVX2/YMM path.
+    FallBackAvx2,
+    /// Fall back to the portable path.
+    FallBackPortable,
+    /// Refuse: the request asks for EVEX outside a section, which
+    /// would corrupt the user task's upper register state.
+    RefuseOutsideSection,
+}
+
+/// Decide in-kernel AVX-512 admission from capability and section
+/// state. `requested_evex` is whether the caller selected an EVEX
+/// implementation; `in_wide_section` whether the wide XSAVE
+/// section is held.
+pub fn kernel_avx512_admission(
+    cpu_avx512: bool,
+    xcr0_zmm_enabled: bool,
+    prefer_ymm: bool,
+    avx2_usable: bool,
+    requested_evex: bool,
+    in_wide_section: bool,
+) -> KernelAvx512Admission {
+    if requested_evex && !in_wide_section {
+        return KernelAvx512Admission::RefuseOutsideSection;
+    }
+    if cpu_avx512 && xcr0_zmm_enabled && !prefer_ymm && in_wide_section {
+        return KernelAvx512Admission::AdmitWideSection;
+    }
+    if avx2_usable {
+        KernelAvx512Admission::FallBackAvx2
+    } else {
+        KernelAvx512Admission::FallBackPortable
+    }
+}
+
+/// One ZMM/opmask preservation leg (#3108).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ZmmLeg {
+    Preemption,
+    Migration,
+    Signal,
+    S3Resume,
+}
+
+/// Outcome of one preservation leg.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ZmmLegOutcome {
+    Pass,
+    Fail,
+    /// Not run yet (silicon leg owed).
+    Owed,
+    /// Cannot run here (no AVX-512 exposed); skips cleanly.
+    SkippedNoAvx512,
+}
+
+/// Aggregate verdict over the preservation legs. AVX-512 is
+/// declared usable only when every runnable leg passed; an owed
+/// leg keeps the gate open, and a failure closes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ZmmGate {
+    Usable,
+    Failed(ZmmLeg),
+    AwaitingLegs,
+    NotExposed,
+}
+
+/// Aggregate the four legs in gate order.
+pub fn zmm_gate(
+    preemption: ZmmLegOutcome,
+    migration: ZmmLegOutcome,
+    signal: ZmmLegOutcome,
+    s3: ZmmLegOutcome,
+) -> ZmmGate {
+    let legs = [
+        (ZmmLeg::Preemption, preemption),
+        (ZmmLeg::Migration, migration),
+        (ZmmLeg::Signal, signal),
+        (ZmmLeg::S3Resume, s3),
+    ];
+    if legs
+        .iter()
+        .all(|(_, o)| *o == ZmmLegOutcome::SkippedNoAvx512)
+    {
+        return ZmmGate::NotExposed;
+    }
+    for (leg, outcome) in legs {
+        if outcome == ZmmLegOutcome::Fail {
+            return ZmmGate::Failed(leg);
+        }
+    }
+    if legs.iter().any(|(_, o)| *o == ZmmLegOutcome::Owed) {
+        return ZmmGate::AwaitingLegs;
+    }
+    ZmmGate::Usable
+}
+
+/// Why glibc does or does not select the EVEX memcpy path (#3106),
+/// from the observed CPUID/XCR0 state. Userspace executes CPUID
+/// directly, so exposure is exactly this state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GlibcEvexDiagnosis {
+    /// CPUID leaf 7 AVX512F is clear: the CPU does not expose
+    /// AVX-512 and neither kernel nor glibc can select EVEX.
+    CpuDoesNotExpose,
+    /// CPUID advertises AVX512F but XCR0 bits 5–7 are clear: the
+    /// kernel dropped the state (area-size or boot wiring).
+    KernelDroppedXcr0,
+    /// CPUID and XCR0 both expose AVX-512: glibc selects EVEX and
+    /// any remaining gap is clock/datapath, not selection.
+    SelectsEvex,
+    /// The probe has not run; no diagnosis may be asserted.
+    Unprobed,
+}
+
+/// Diagnose glibc EVEX selection. `cpuid_avx512f` and
+/// `xcr0_bits_5_7` are the probe results, `None` before probing.
+pub fn glibc_evex_diagnosis(
+    cpuid_avx512f: Option<bool>,
+    xcr0_bits_5_7: Option<bool>,
+) -> GlibcEvexDiagnosis {
+    match (cpuid_avx512f, xcr0_bits_5_7) {
+        (None, _) | (_, None) => GlibcEvexDiagnosis::Unprobed,
+        (Some(false), _) => GlibcEvexDiagnosis::CpuDoesNotExpose,
+        (Some(true), Some(false)) => GlibcEvexDiagnosis::KernelDroppedXcr0,
+        (Some(true), Some(true)) => GlibcEvexDiagnosis::SelectsEvex,
+    }
+}
+
+/// Measurement verdict for the memory gap (#3109): after EVEX
+/// exposure, either the gap closes toward the Linux control or
+/// the premise is recorded as clock/double-pump and closed. The
+/// verdict is a ratio decision only; the numbers themselves stay
+/// in chat, never in the tree.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MemGapVerdict {
+    /// EVEX selected and the gap closed within the noise band.
+    GapClosed,
+    /// EVEX selected but the gap stands: clock/datapath, stop
+    /// optimising selection.
+    ClockOrDatapath,
+    /// EVEX not selected: the measurement cannot decide yet.
+    SelectionUnproven,
+}
+
+/// Decide the mem-gap verdict from the selection state and the
+/// post-exposure gap ratio in permille (1000 = parity with the
+/// same-day Linux control).
+pub fn mem_gap_verdict(evex_selected: bool, gap_permille: u32) -> MemGapVerdict {
+    if !evex_selected {
+        return MemGapVerdict::SelectionUnproven;
+    }
+    if gap_permille <= 1100 {
+        MemGapVerdict::GapClosed
+    } else {
+        MemGapVerdict::ClockOrDatapath
+    }
+}
+
+#[cfg(test)]
+mod lane9_avx512_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn admission_guard_first() {
+        assert_eq!(
+            kernel_avx512_admission(true, true, false, true, true, true),
+            KernelAvx512Admission::AdmitWideSection
+        );
+        assert_eq!(
+            kernel_avx512_admission(true, true, false, true, true, false),
+            KernelAvx512Admission::RefuseOutsideSection
+        );
+        assert_eq!(
+            kernel_avx512_admission(true, true, true, true, false, true),
+            KernelAvx512Admission::FallBackAvx2
+        );
+        assert_eq!(
+            kernel_avx512_admission(false, false, false, false, false, false),
+            KernelAvx512Admission::FallBackPortable
+        );
+    }
+
+    #[test]
+    fn zmm_gate_aggregation() {
+        use ZmmLegOutcome::*;
+        assert_eq!(zmm_gate(Pass, Pass, Pass, Pass), ZmmGate::Usable);
+        assert_eq!(zmm_gate(Pass, Pass, Pass, Owed), ZmmGate::AwaitingLegs);
+        assert_eq!(
+            zmm_gate(Pass, Fail, Pass, Owed),
+            ZmmGate::Failed(ZmmLeg::Migration)
+        );
+        assert_eq!(
+            zmm_gate(
+                SkippedNoAvx512,
+                SkippedNoAvx512,
+                SkippedNoAvx512,
+                SkippedNoAvx512
+            ),
+            ZmmGate::NotExposed
+        );
+    }
+
+    #[test]
+    fn diagnosis_and_gap() {
+        assert_eq!(
+            glibc_evex_diagnosis(None, None),
+            GlibcEvexDiagnosis::Unprobed
+        );
+        assert_eq!(
+            glibc_evex_diagnosis(Some(false), Some(false)),
+            GlibcEvexDiagnosis::CpuDoesNotExpose
+        );
+        assert_eq!(
+            glibc_evex_diagnosis(Some(true), Some(false)),
+            GlibcEvexDiagnosis::KernelDroppedXcr0
+        );
+        assert_eq!(
+            glibc_evex_diagnosis(Some(true), Some(true)),
+            GlibcEvexDiagnosis::SelectsEvex
+        );
+        assert_eq!(mem_gap_verdict(true, 1050), MemGapVerdict::GapClosed);
+        assert_eq!(mem_gap_verdict(true, 1400), MemGapVerdict::ClockOrDatapath);
+        assert_eq!(
+            mem_gap_verdict(false, 1000),
+            MemGapVerdict::SelectionUnproven
+        );
+    }
+}
