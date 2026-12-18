@@ -4305,3 +4305,192 @@ pub mod tests {
     kernel_test_in!("arch/svm", smoke_svm_pred_flush_cmd_fixture);
     kernel_test_in!("arch/svm", smoke_svm_payload_guest_fixture);
 }
+
+/// SVM intercept-word decode + entry gate (#3542; AMD APM Vol.2
+/// §15.9 VMCB intercept fields): intercepts are five 32-bit words
+/// (CR, DR, exceptions, misc1, misc2). Decoding an exit's
+/// EXITCODE against the words that were armed decides whether the
+/// exit was expected (host handles) or a hardware inconsistency.
+/// Word-5 feature intercepts (AVIC, x2APIC, etc.) are gated on
+/// CPUID Fn8000_000A EDX feature bits.
+pub const SVM_INTERCEPT_CR_BASE: u32 = 0x000;
+pub const SVM_INTERCEPT_DR_BASE: u32 = 0x020;
+pub const SVM_INTERCEPT_EXCEPTION_BASE: u32 = 0x040;
+pub const SVM_INTERCEPT_MISC1_BASE: u32 = 0x060;
+pub const SVM_INTERCEPT_MISC2_BASE: u32 = 0x080;
+pub const SVM_EXIT_VMEXIT: u32 = 0x400;
+pub const SVM_EXIT_NPF: u32 = 0x400;
+pub const SVM_EXIT_INVALID: u64 = u64::MAX;
+
+/// Misc1 intercept bits (APM Table 15-9).
+pub const SVM_MISC1_INTR: u32 = 1 << 0;
+pub const SVM_MISC1_NMI: u32 = 1 << 1;
+pub const SVM_MISC1_SMI: u32 = 1 << 2;
+pub const SVM_MISC1_INIT: u32 = 1 << 3;
+pub const SVM_MISC1_VINTR: u32 = 1 << 4;
+pub const SVM_MISC1_CR0_SEL_WRITE: u32 = 1 << 5;
+pub const SVM_MISC1_IDTR_READ: u32 = 1 << 6;
+pub const SVM_MISC1_GDTR_READ: u32 = 1 << 7;
+pub const SVM_MISC1_LDTR_READ: u32 = 1 << 8;
+pub const SVM_MISC1_TR_READ: u32 = 1 << 9;
+pub const SVM_MISC1_IDTR_WRITE: u32 = 1 << 10;
+pub const SVM_MISC1_GDTR_WRITE: u32 = 1 << 11;
+pub const SVM_MISC1_LDTR_WRITE: u32 = 1 << 12;
+pub const SVM_MISC1_TR_WRITE: u32 = 1 << 13;
+pub const SVM_MISC1_RDTSC: u32 = 1 << 14;
+pub const SVM_MISC1_RDPMC: u32 = 1 << 15;
+pub const SVM_MISC1_PUSHF: u32 = 1 << 16;
+pub const SVM_MISC1_POPF: u32 = 1 << 17;
+pub const SVM_MISC1_CPUID: u32 = 1 << 18;
+pub const SVM_MISC1_RSM: u32 = 1 << 19;
+pub const SVM_MISC1_IRET: u32 = 1 << 20;
+pub const SVM_MISC1_SWINT: u32 = 1 << 21;
+pub const SVM_MISC1_INVD: u32 = 1 << 22;
+pub const SVM_MISC1_PAUSE: u32 = 1 << 23;
+pub const SVM_MISC1_HLT: u32 = 1 << 24;
+pub const SVM_MISC1_INVLPG: u32 = 1 << 25;
+pub const SVM_MISC1_INVLPGA: u32 = 1 << 26;
+pub const SVM_MISC1_IOIO: u32 = 1 << 27;
+pub const SVM_MISC1_MSR: u32 = 1 << 28;
+pub const SVM_MISC1_TASK_SWITCH: u32 = 1 << 29;
+pub const SVM_MISC1_FERR_FREEZE: u32 = 1 << 30;
+pub const SVM_MISC1_SHUTDOWN: u32 = 1 << 31;
+
+/// Misc2 intercept bits.
+pub const SVM_MISC2_VMRUN: u32 = 1 << 0;
+pub const SVM_MISC2_VMMCALL: u32 = 1 << 1;
+pub const SVM_MISC2_VMLOAD: u32 = 1 << 2;
+pub const SVM_MISC2_VMSAVE: u32 = 1 << 3;
+pub const SVM_MISC2_STGI: u32 = 1 << 4;
+pub const SVM_MISC2_CLGI: u32 = 1 << 5;
+pub const SVM_MISC2_SKINIT: u32 = 1 << 6;
+pub const SVM_MISC2_RDTSCP: u32 = 1 << 7;
+pub const SVM_MISC2_ICEBP: u32 = 1 << 8;
+pub const SVM_MISC2_WBINVD: u32 = 1 << 9;
+pub const SVM_MISC2_MONITOR: u32 = 1 << 10;
+pub const SVM_MISC2_MWAIT: u32 = 1 << 11;
+pub const SVM_MISC2_MWAIT_CONDITIONAL: u32 = 1 << 12;
+pub const SVM_MISC2_XSETBV: u32 = 1 << 13;
+pub const SVM_MISC2_RDPRU: u32 = 1 << 14;
+pub const SVM_MISC2_EFER_WRITE_TRAP: u32 = 1 << 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvmIntercepts {
+    pub cr: u32,
+    pub dr: u32,
+    pub exceptions: u32,
+    pub misc1: u32,
+    pub misc2: u32,
+}
+
+/// EXITCODE for an intercept: base + bit index. CR reads are bits
+/// 0..15, CR writes 16..31 (same for DR).
+pub const fn svm_exitcode_cr(cr: u32, write: bool) -> u32 {
+    SVM_INTERCEPT_CR_BASE + cr + if write { 16 } else { 0 }
+}
+
+pub const fn svm_exitcode_exception(vector: u32) -> u32 {
+    SVM_INTERCEPT_EXCEPTION_BASE + vector
+}
+
+/// Whether an exitcode corresponds to an armed intercept bit.
+/// NPF (0x400) and invalid (-1) are not intercept-word exits.
+pub fn svm_exit_was_armed(intercepts: SvmIntercepts, exitcode: u64) -> bool {
+    if exitcode > u64::from(u32::MAX) {
+        return false;
+    }
+    let code = exitcode as u32;
+    let (word, bit) = match code {
+        0x000..=0x01F => (intercepts.cr, code),
+        0x020..=0x03F => (intercepts.dr, code - 0x020),
+        0x040..=0x05F => (intercepts.exceptions, code - 0x040),
+        0x060..=0x07F => (intercepts.misc1, code - 0x060),
+        0x080..=0x09F => (intercepts.misc2, code - 0x080),
+        _ => return false,
+    };
+    word & (1u32 << bit) != 0
+}
+
+/// Minimum intercept set for a Linux guest: CPUID, MSR, IOIO, HLT,
+/// shutdown, VMMCALL, and CR0/CR3/CR4 writes. Anything less lets
+/// the guest reprogram the host's view of the machine.
+pub fn svm_minimum_intercepts() -> SvmIntercepts {
+    SvmIntercepts {
+        cr: (1 << (16 + 0)) | (1 << (16 + 3)) | (1 << (16 + 4)),
+        dr: 0,
+        exceptions: 0,
+        misc1: SVM_MISC1_CPUID
+            | SVM_MISC1_MSR
+            | SVM_MISC1_IOIO
+            | SVM_MISC1_HLT
+            | SVM_MISC1_SHUTDOWN
+            | SVM_MISC1_INVLPG,
+        misc2: SVM_MISC2_VMMCALL | SVM_MISC2_VMRUN,
+    }
+}
+
+/// Feature-intercept gate (word 5 / Fn8000_000A EDX): AVIC, x2APIC
+/// virtualisation, and guest-mode execute trap may only be armed
+/// when the CPU advertises them.
+pub const SVM_FEATURE_NP: u32 = 1 << 0;
+pub const SVM_FEATURE_LBR_VIRT: u32 = 1 << 1;
+pub const SVM_FEATURE_SVML: u32 = 1 << 2;
+pub const SVM_FEATURE_NRIPS: u32 = 1 << 3;
+pub const SVM_FEATURE_TSC_RATE_MSR: u32 = 1 << 4;
+pub const SVM_FEATURE_VMCB_CLEAN: u32 = 1 << 5;
+pub const SVM_FEATURE_FLUSH_BY_ASID: u32 = 1 << 6;
+pub const SVM_FEATURE_DECODE_ASSISTS: u32 = 1 << 7;
+pub const SVM_FEATURE_PAUSE_FILTER: u32 = 1 << 10;
+pub const SVM_FEATURE_PAUSE_FILTER_THRESHOLD: u32 = 1 << 12;
+pub const SVM_FEATURE_AVIC: u32 = 1 << 13;
+pub const SVM_FEATURE_VMSAVE_VIRT: u32 = 1 << 15;
+pub const SVM_FEATURE_GMET: u32 = 1 << 17;
+pub const SVM_FEATURE_X2APIC_VIRT: u32 = 1 << 18;
+
+pub const fn svm_feature_admissible(cpuid_edx: u32, feature: u32) -> bool {
+    cpuid_edx & feature == feature
+}
+
+#[cfg(test)]
+mod wave3_svm_intercept_tests {
+    use super::*;
+
+    #[test]
+    fn exitcode_layout() {
+        assert_eq!(svm_exitcode_cr(0, false), 0);
+        assert_eq!(svm_exitcode_cr(3, true), 19);
+        assert_eq!(svm_exitcode_exception(14), 0x040 + 14);
+    }
+
+    #[test]
+    fn armed_check() {
+        let intercepts = svm_minimum_intercepts();
+        // CPUID exit = misc1 base + bit 18.
+        assert!(svm_exit_was_armed(
+            intercepts,
+            u64::from(SVM_INTERCEPT_MISC1_BASE + 18)
+        ));
+        // RDTSC not armed in the minimum set.
+        assert!(!svm_exit_was_armed(
+            intercepts,
+            u64::from(SVM_INTERCEPT_MISC1_BASE + 14)
+        ));
+        // NPF is not an intercept-word exit.
+        assert!(!svm_exit_was_armed(intercepts, 0x400));
+    }
+
+    #[test]
+    fn minimum_set_covers_guest_control() {
+        let intercepts = svm_minimum_intercepts();
+        assert_ne!(intercepts.misc1 & SVM_MISC1_MSR, 0);
+        assert_ne!(intercepts.misc1 & SVM_MISC1_IOIO, 0);
+        assert_ne!(intercepts.misc2 & SVM_MISC2_VMMCALL, 0);
+    }
+
+    #[test]
+    fn feature_gate() {
+        let edx = SVM_FEATURE_NP | SVM_FEATURE_AVIC;
+        assert!(svm_feature_admissible(edx, SVM_FEATURE_AVIC));
+        assert!(!svm_feature_admissible(edx, SVM_FEATURE_X2APIC_VIRT));
+    }
+}
