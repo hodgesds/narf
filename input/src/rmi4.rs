@@ -201,15 +201,33 @@ pub fn f01_device_control_byte(sleep_mode: u8, configured: bool, report_rate_hig
 /// holds (Linux `rmi_f01_probe`, `rmi_f01.c:740-810`):
 /// clear a stale sleep mode left over from a crash or a
 /// reboot without a power cycle, preserve every other bit
-/// (NOSLEEP, charger, report-rate, reserved — NARF holds no
-/// platform data, so NOSLEEP stays whatever the device
-/// holds, Linux's `RMI_REG_STATE_DEFAULT` arm), and set
+/// (NOSLEEP, charger, report-rate, reserved — NOSLEEP stays
+/// whatever the device holds here, Linux's
+/// `RMI_REG_STATE_DEFAULT` arm; the platform override is
+/// [`f01_probe_ctrl0_with_nosleep`]), and set
 /// CONFIGURED. Returns the new byte and whether a stale
 /// sleep mode was cleared (the caller logs Linux's
 /// "Non-zero sleep mode found. Clearing..." warning).
 pub fn f01_probe_ctrl0(current: u8) -> (u8, bool) {
+    f01_probe_ctrl0_with_nosleep(current, None)
+}
+
+/// [`f01_probe_ctrl0`] with the platform `syna,nosleep-mode`
+/// override applied (issue #2780, Linux `rmi_f01_probe` NOSLEEP
+/// per platform data): mode 1 (allow sleep) clears
+/// [`F01_NOSLEEP`], mode 2 (disable sleep) sets it, and mode
+/// 0 / absent preserves the bit as read — the
+/// `RMI_REG_STATE_DEFAULT` arm. Values outside the binding
+/// enum never reach here (`RmiF01PlatformData::from_properties`
+/// rejects them); any other value preserves, defensively.
+pub fn f01_probe_ctrl0_with_nosleep(current: u8, nosleep_mode: Option<u8>) -> (u8, bool) {
     let stale = (current & F01_SLEEP_MODE_MASK) != F01_SLEEP_NORMAL;
     let mut next = current & !F01_SLEEP_MODE_MASK;
+    match nosleep_mode {
+        Some(1) => next &= !F01_NOSLEEP,
+        Some(2) => next |= F01_NOSLEEP,
+        _ => {}
+    }
     next |= F01_CONFIGURED;
     (next, stale)
 }

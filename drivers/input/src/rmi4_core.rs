@@ -50,7 +50,7 @@ use narf_input::{
 };
 
 pub use narf_input::rmi4::{
-    f01_device_control_byte, f01_probe_ctrl0, F01DeviceStatus, F11RelReport, Finger, PdtEntry,
+    f01_device_control_byte, f01_probe_ctrl0, f01_probe_ctrl0_with_nosleep, F01DeviceStatus, F11RelReport, Finger, PdtEntry,
     RelFinger, Rmi4Error, TouchpadReport, F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP,
     F01_REPORT_RATE_HIGH, F01_SLEEP_MODE_MASK, F01_SLEEP_NORMAL, F01_SLEEP_RESERVED,
     F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL, F01_STATUS_CONFIG_CRC_FAILURE,
@@ -1732,7 +1732,8 @@ pub fn apply_f01_config(
         .ok_or(TransportError::Protocol)?;
     let mut current = [0u8; 1];
     transport.read_block(f01.control_addr(), &mut current)?;
-    let (ctrl, stale_sleep) = f01_probe_ctrl0(current[0]);
+    let (ctrl, stale_sleep) =
+        f01_probe_ctrl0_with_nosleep(current[0], probe.platform.f01.nosleep_mode);
     transport.write_block(f01.control_addr(), &[ctrl])?;
     // Dummy read in order to clear irqs (Linux `rmi_f01.c:813`).
     let mut irq = [0u8; 1];
