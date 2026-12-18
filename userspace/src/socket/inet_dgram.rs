@@ -1074,7 +1074,7 @@ impl SocketFile {
                 edt_ns,
             );
         }
-        let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
+        let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
             let o = self.options.lock();
             (
                 if cmsg_oif != 0 {
@@ -1088,6 +1088,7 @@ impl SocketFile {
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
                 o.ext.priority,
+                o.ext.dontroute,
             )
         };
         // `ipc.sockc.priority`: this send's `SO_PRIORITY` cmsg, else
@@ -1100,6 +1101,27 @@ impl SocketFile {
             Ok(s) => s,
             Err(e) => return SocketOpResult::Err(e),
         };
+        // SO_DONTROUTE (`SOCK_LOCALROUTE`, #4093): only directly
+        // connected destinations — a route whose next hop is a
+        // gateway is refused ENETUNREACH, as Linux's scope-link
+        // route lookup finds no route. Local/loopback destinations
+        // are direct by construction.
+        if dontroute
+            && dest.0.to_be_bytes()[0] != 127
+            && !narf_net::iface::is_local_addr_in(ns, dest.0.to_be_bytes())
+        {
+            let via_gateway = narf_net::route::route_lookup_in(
+                ns,
+                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
+            )
+            .is_some_and(|r| r.gateway.is_some());
+            // No route at all but an on-link iface covers the
+            // destination (connected subnet without an explicit
+            // route entry): direct, allowed. Gateway route: refuse.
+            if via_gateway {
+                return SocketOpResult::Err(SockError::NetUnreach);
+            }
+        }
         let dest_is_broadcast = narf_net::iface::is_broadcast_in(ns, dest.0.to_be_bytes());
         if dest_is_broadcast && !broadcast {
             return SocketOpResult::Err(SockError::Access);
