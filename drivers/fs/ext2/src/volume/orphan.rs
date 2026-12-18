@@ -719,3 +719,201 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.write_data_range(physical * bs + tail, &zeros).await
     }
 }
+
+/// ext4 orphan-list transaction splitting (Linux `ext4_orphan_add` /
+/// `ext4_truncate` credit estimation, fs/ext4/inode.c + extents.c):
+/// #3587 was an oversized truncate/punch/fallocate aborting the journal
+/// instead of splitting. The planner below is the decision core the
+/// chunked-freeing path consults: given the blocks/extents still to
+/// free and the journal credits one transaction may hold, it yields
+/// the next chunk and whether the orphan record must be written before
+/// the first chunk (linked shrink) or only at evict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ext4FreeWork {
+    /// Data blocks still to free.
+    pub blocks: u64,
+    /// Extent-tree blocks that will be freed along the way.
+    pub extent_blocks: u64,
+    /// Indirect blocks (non-extent files) still to free.
+    pub indirect_blocks: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ext4FreeChunk {
+    /// Blocks to free in this transaction.
+    pub blocks: u64,
+    /// Journal credits the chunk is estimated to consume.
+    pub credits: u64,
+    /// Work remains after this chunk: commit and start a new
+    /// transaction (the orphan record keeps the inode reachable).
+    pub more: bool,
+}
+
+/// Credits one freed block costs: bitmap block + group descriptor +
+/// the inode/extent block itself, the shape of Linux
+/// `ext4_blocks_for_truncate` accounting (worst case, per group).
+pub const EXT4_CREDITS_PER_FREED_BLOCK: u64 = 3;
+/// Fixed credits per transaction: superblock, orphan list head block,
+/// inode block.
+pub const EXT4_CREDITS_FIXED: u64 = 3;
+
+/// Plan the next chunk. `max_credits` is the journal's per-transaction
+/// budget (`j_max_transaction_buffers` scaled); a chunk always frees at
+/// least one block so progress is guaranteed even with a tiny journal,
+/// matching Linux's restart-on-ENOSPC-credits loop.
+pub fn ext4_plan_free_chunk(work: Ext4FreeWork, max_credits: u64) -> Option<Ext4FreeChunk> {
+    let total = work.blocks + work.extent_blocks + work.indirect_blocks;
+    if total == 0 {
+        return None;
+    }
+    let budget = max_credits.saturating_sub(EXT4_CREDITS_FIXED);
+    let by_credits = (budget / EXT4_CREDITS_PER_FREED_BLOCK).max(1);
+    let blocks = total.min(by_credits);
+    Some(Ext4FreeChunk {
+        blocks,
+        credits: EXT4_CREDITS_FIXED + blocks * EXT4_CREDITS_PER_FREED_BLOCK,
+        more: blocks < total,
+    })
+}
+
+/// Orphan-record placement decision: a still-linked inode being shrunk
+/// must be orphan-recorded in the same transaction as the new i_size
+/// (so a crash replays the truncate), an unlinked inode is recorded at
+/// unlink, and a pure fallocate/punch that keeps i_size needs no
+/// orphan record at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ext4OrphanPlacement {
+    WithSizeChange,
+    AtUnlink,
+    NotNeeded,
+}
+
+pub fn ext4_orphan_placement(
+    linked: bool,
+    size_shrinks: bool,
+    unlinking: bool,
+) -> Ext4OrphanPlacement {
+    if unlinking {
+        Ext4OrphanPlacement::AtUnlink
+    } else if linked && size_shrinks {
+        Ext4OrphanPlacement::WithSizeChange
+    } else {
+        Ext4OrphanPlacement::NotNeeded
+    }
+}
+
+/// Number of transactions a free of `work` needs at `max_credits`,
+/// for the caller to decide whether to take the chunked path at all.
+pub fn ext4_free_transactions(work: Ext4FreeWork, max_credits: u64) -> u64 {
+    let mut remaining = work;
+    let mut count = 0;
+    while let Some(chunk) = ext4_plan_free_chunk(remaining, max_credits) {
+        count += 1;
+        let mut left = chunk.blocks;
+        let take = |field: &mut u64, left: &mut u64| {
+            let n = (*field).min(*left);
+            *field -= n;
+            *left -= n;
+        };
+        take(&mut remaining.blocks, &mut left);
+        take(&mut remaining.extent_blocks, &mut left);
+        take(&mut remaining.indirect_blocks, &mut left);
+    }
+    count
+}
+
+/// Fallocate keep-size vs truncate-to-size credit shape: fallocate
+/// that grows the file allocates (bitmap + extent credits per block),
+/// punch-hole frees like truncate but never shrinks i_size, so it
+/// never needs the orphan record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ext4RangeOp {
+    TruncateShrink,
+    PunchHole,
+    FallocateGrow,
+    ZeroRange,
+}
+
+pub const fn ext4_range_op_needs_orphan(op: Ext4RangeOp, linked: bool) -> bool {
+    matches!(op, Ext4RangeOp::TruncateShrink) && linked
+}
+
+#[cfg(test)]
+mod wave3_ext4_orphan_split_tests {
+    use super::*;
+
+    #[test]
+    fn small_free_is_one_transaction() {
+        let work = Ext4FreeWork {
+            blocks: 10,
+            extent_blocks: 1,
+            indirect_blocks: 0,
+        };
+        let chunk = ext4_plan_free_chunk(work, 4096).unwrap();
+        assert_eq!(chunk.blocks, 11);
+        assert!(!chunk.more);
+        assert_eq!(ext4_free_transactions(work, 4096), 1);
+    }
+
+    #[test]
+    fn oversized_free_splits_instead_of_aborting() {
+        let work = Ext4FreeWork {
+            blocks: 1_000_000,
+            extent_blocks: 500,
+            indirect_blocks: 0,
+        };
+        let chunk = ext4_plan_free_chunk(work, 1024).unwrap();
+        assert!(chunk.more);
+        assert!(chunk.credits <= 1024 + EXT4_CREDITS_PER_FREED_BLOCK);
+        let txns = ext4_free_transactions(work, 1024);
+        assert!(txns > 100);
+    }
+
+    #[test]
+    fn tiny_journal_still_progresses() {
+        let work = Ext4FreeWork {
+            blocks: 5,
+            extent_blocks: 0,
+            indirect_blocks: 0,
+        };
+        let chunk = ext4_plan_free_chunk(work, 1).unwrap();
+        assert_eq!(chunk.blocks, 1);
+        assert_eq!(ext4_free_transactions(work, 1), 5);
+        assert_eq!(
+            ext4_plan_free_chunk(
+                Ext4FreeWork {
+                    blocks: 0,
+                    extent_blocks: 0,
+                    indirect_blocks: 0
+                },
+                1024
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn orphan_placement_matrix() {
+        assert_eq!(
+            ext4_orphan_placement(true, true, false),
+            Ext4OrphanPlacement::WithSizeChange
+        );
+        assert_eq!(
+            ext4_orphan_placement(false, true, true),
+            Ext4OrphanPlacement::AtUnlink
+        );
+        assert_eq!(
+            ext4_orphan_placement(true, false, false),
+            Ext4OrphanPlacement::NotNeeded
+        );
+        assert!(ext4_range_op_needs_orphan(
+            Ext4RangeOp::TruncateShrink,
+            true
+        ));
+        assert!(!ext4_range_op_needs_orphan(Ext4RangeOp::PunchHole, true));
+        assert!(!ext4_range_op_needs_orphan(
+            Ext4RangeOp::FallocateGrow,
+            true
+        ));
+    }
+}
