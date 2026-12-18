@@ -23,6 +23,7 @@ pub mod iommu;
 mod iommu_e2e_tests;
 #[doc(hidden)]
 pub mod iommu_model;
+pub mod iommu_group_domain;
 mod iommu_perdomain_tests;
 pub mod iova;
 #[cfg(target_arch = "x86_64")]
