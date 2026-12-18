@@ -56,6 +56,8 @@ pub enum PlanRefusal {
     ThreadNotLeader { pid: u32, tid: u32 },
     /// Same pid twice in the pstree.
     DuplicatePid { pid: u32 },
+    /// Pid/pgid/sid is zero: no such task identity exists.
+    ZeroTaskId { pid: u32, pgid: u32, sid: u32 },
     /// Same tid twice in one task's thread set (corrupt image;
     /// slice 3 would restore the thread twice).
     DuplicateTid { pid: u32, tid: u32 },
@@ -91,6 +93,12 @@ impl fmt::Display for PlanRefusal {
                 write!(f, "pid {pid}: sole thread is {tid}, not the leader")
             }
             Self::DuplicatePid { pid } => write!(f, "pid {pid} appears twice in pstree"),
+            Self::ZeroTaskId { pid, pgid, sid } => {
+                write!(
+                    f,
+                    "pstree task identity pid={pid} pgid={pgid} sid={sid} contains zero"
+                )
+            }
             Self::DuplicateTid { pid, tid } => {
                 write!(f, "pid {pid}: tid {tid} appears twice in the thread set")
             }
@@ -275,6 +283,17 @@ pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
             got: image.pstree.len(),
         });
     };
+    // Pid 0 is the kernel/idle task and pgid/sid 0 name no
+    // process group or session: a pstree entry carrying them is
+    // corrupt, and the plan must not record a renumbering
+    // disclosure against an identity that cannot exist.
+    if task.pid == 0 || task.pgid == 0 || task.sid == 0 {
+        return Err(PlanRefusal::ZeroTaskId {
+            pid: task.pid,
+            pgid: task.pgid,
+            sid: task.sid,
+        });
+    }
     let threads = validate_thread_set(task)?;
     if threads.len() != 1 {
         return Err(PlanRefusal::ThreadCount {
