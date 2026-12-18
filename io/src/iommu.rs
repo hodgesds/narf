@@ -266,7 +266,10 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // program the units. Record firmware's actual translation state so
         // a DMA failure cannot mistake detection for verified passthrough.
         if vendor == IommuVendor::AmdVi {
-            use crate::amd_vi::{AmdViRegs, MmioRegs, MMIO_CONTROL, MMIO_DEV_TABLE};
+            use crate::amd_vi::{
+                AmdViRegs, MmioRegs, CONTROL_IOMMU_EN, CONTROL_PASSPW_EN, MMIO_CONTROL,
+                MMIO_DEV_TABLE,
+            };
             use core::fmt::Write;
             let mut units = [narf_acpi::IvrsIommu::default(); narf_acpi::MAX_IVRS_IOMMUS];
             let count = narf_acpi::copy_ivrs_iommus(&mut units);
@@ -284,9 +287,23 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 };
                 let control = regs.read64(MMIO_CONTROL);
                 let table = regs.read64(MMIO_DEV_TABLE);
+                let iommu_en = control & (1u64 << CONTROL_IOMMU_EN) != 0;
+                let pass_pw = control & (1u64 << CONTROL_PASSPW_EN) != 0;
                 let _ = writeln!(narf_console::Writer,
-                    "[iommu] AMD-Vi inherited unit{index} base={:#x} control={control:#x} dev_table={table:#x}",
+                    "[iommu] AMD-Vi inherited unit{index} base={:#x} control={control:#x} dev_table={table:#x} iommu_en={iommu_en} pass_pw={pass_pw}",
                     unit.base);
+                // Parity with the VT-d TES warning below (#4158):
+                // a unit the previous kernel left translating
+                // walks its device table, so identity DMA is
+                // not verified passthrough until per-domain
+                // mode reprograms it. PassPw alone still
+                // forwards password-protected requests past
+                // translation, which is likewise inherited
+                // policy, not this kernel's choice.
+                if iommu_en {
+                    let _ = writeln!(narf_console::Writer,
+                        "[iommu] WARNING: AMD-Vi unit{index} translation left enabled by previous kernel/firmware; identity DMA is not verified passthrough until per-domain mode reprograms it");
+                }
             }
         }
     }
@@ -301,8 +318,8 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // it in the log is the audit evidence, and per-domain
         // mode (which reprograms the units) is the fix path.
         use crate::irq_remap::vtd::{
-            MmioRegs, VtdRegs, DMA_GSTS_IRES, DMA_GSTS_QIES, DMA_GSTS_TES, DMAR_GSTS_REG,
-            DMAR_RTADDR_REG,
+            MmioRegs, VtdRegs, DMAR_GSTS_REG, DMAR_RTADDR_REG, DMA_GSTS_IRES, DMA_GSTS_QIES,
+            DMA_GSTS_TES,
         };
         use core::fmt::Write;
         let mut units = [narf_acpi::DmarDrhd::default(); narf_acpi::MAX_DMAR_DRHDS];
