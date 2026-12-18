@@ -1380,3 +1380,20 @@ kernel_test_in!(
     "drivers/wireless/ath9k/ar9003",
     smoke_ath9k_ar9300_fast_channel_change_refusals
 );
+
+fn smoke_ath9k_osdac_step() -> TestResult {
+    // In-range offsets finish at the current setting.
+    if osdac_step(0, false) != (0, true) || osdac_step(2, false) != (2, true) {
+        return TestResult::Fail("in-range OSDAC must finish in place");
+    }
+    // Out-of-range bumps by one and re-measures...
+    if osdac_step(0, true) != (1, false) || osdac_step(2, true) != (3, false) {
+        return TestResult::Fail("out-of-range OSDAC must step up");
+    }
+    // ...except at the cap, where the chain is done regardless.
+    if osdac_step(3, true) != (3, true) {
+        return TestResult::Fail("OSDAC cap must finish, not wrap");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath9k/ar9003", smoke_ath9k_osdac_step);
