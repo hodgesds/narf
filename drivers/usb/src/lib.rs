@@ -31,6 +31,7 @@ pub mod device;
 pub mod dfu;
 pub mod dwc2;
 pub mod dwc3;
+pub mod dwc3_glue;
 pub mod ehci;
 mod enumeration_wait;
 pub mod fingerprint;
