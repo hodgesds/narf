@@ -549,6 +549,32 @@ fn smoke_sysfs_power_pm_debug_knobs() -> TestResult {
         {
             return Err("pm_test=devices must select the devices level");
         }
+        // The phase plan (#4086): levels are cumulative in Linux
+        // order, `processors` sits between platform and core in
+        // the plan but is not offered until the CPU-disable
+        // phase exists.
+        {
+            use crate::pm_debug::{PmPhases, PmTestLevel};
+            if PmTestLevel::parse(b"processors").is_some()
+                || PmTestLevel::Processors.offered()
+                || !PmTestLevel::Core.offered()
+            {
+                return Err("processors must be planned but unoffered");
+            }
+            let platform = PmTestLevel::Platform.phases_before_abort();
+            let processors = PmTestLevel::Processors.phases_before_abort();
+            let core = PmTestLevel::Core.phases_before_abort();
+            if platform.contains(PmPhases::PROCESSORS)
+                || !processors.contains(PmPhases::PLATFORM)
+                || !processors.contains(PmPhases::PROCESSORS)
+                || processors.contains(PmPhases::SYSCORE)
+                || !core.contains(PmPhases::PROCESSORS)
+                || !core.contains(PmPhases::SYSCORE)
+                || PmTestLevel::None.phases_before_abort() != PmPhases::NONE
+            {
+                return Err("pm_test phase plan is not cumulative in Linux order");
+            }
+        }
         for bad in [&b"processors"[..], b"bogus", b"devices ", b""] {
             if power.attr_store("pm_test", bad) != Some(Err(FsError::InvalidData)) {
                 return Err("an unoffered pm_test level must be EINVAL");

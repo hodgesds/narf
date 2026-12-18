@@ -43,8 +43,9 @@ pub enum PmTestLevel {
     Freezer = 1,
     Devices = 2,
     Platform = 3,
-    // Linux `TEST_CORE` = 5; 4 is `processors`, not offered
-    // (no nonboot-CPU disable phase yet, #4086).
+    // Linux `TEST_PROCESSORS` = 4: named in the phase plan but
+    // not offered (no nonboot-CPU disable phase yet, #4086).
+    Processors = 4,
     Core = 5,
 }
 
@@ -64,6 +65,7 @@ impl PmTestLevel {
             PmTestLevel::Freezer => "freezer",
             PmTestLevel::Devices => "devices",
             PmTestLevel::Platform => "platform",
+            PmTestLevel::Processors => "processors",
             PmTestLevel::Core => "core",
         }
     }
@@ -72,6 +74,63 @@ impl PmTestLevel {
         PmTestLevel::ALL
             .into_iter()
             .find(|level| level.label().as_bytes() == label)
+    }
+
+    /// Whether sysfs offers this level: every level whose abort
+    /// point a suspend core actually reaches. `processors` joins
+    /// [`Self::ALL`] when the nonboot-CPU disable phase exists
+    /// (#4086); until then selecting it would promise a test
+    /// point that never fires.
+    pub fn offered(self) -> bool {
+        Self::ALL.contains(&self)
+    }
+
+    /// The suspend phases that have run when this level's test
+    /// point aborts the transition, in Linux
+    /// `suspend_devices_and_enter` order: freezer, devices,
+    /// platform prepare, `disable_nonboot_cpus`, syscore. The
+    /// plan is the contract the two suspend cores sequence
+    /// against — `core` includes the processors phase even
+    /// though that level is not yet offered, so adding the
+    /// CPU-disable phase is inserting one step (and its test
+    /// point) between platform and syscore, not reordering.
+    pub fn phases_before_abort(self) -> PmPhases {
+        match self {
+            PmTestLevel::None => PmPhases::NONE,
+            PmTestLevel::Freezer => PmPhases::FREEZER,
+            PmTestLevel::Devices => PmPhases::FREEZER.union(PmPhases::DEVICES),
+            PmTestLevel::Platform => PmTestLevel::Devices
+                .phases_before_abort()
+                .union(PmPhases::PLATFORM),
+            PmTestLevel::Processors => PmTestLevel::Platform
+                .phases_before_abort()
+                .union(PmPhases::PROCESSORS),
+            PmTestLevel::Core => PmTestLevel::Processors
+                .phases_before_abort()
+                .union(PmPhases::SYSCORE),
+        }
+    }
+}
+
+/// One suspend phase in the `pm_test` plan (see
+/// [`PmTestLevel::phases_before_abort`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PmPhases(u8);
+
+impl PmPhases {
+    pub const NONE: PmPhases = PmPhases(0);
+    pub const FREEZER: PmPhases = PmPhases(1 << 0);
+    pub const DEVICES: PmPhases = PmPhases(1 << 1);
+    pub const PLATFORM: PmPhases = PmPhases(1 << 2);
+    pub const PROCESSORS: PmPhases = PmPhases(1 << 3);
+    pub const SYSCORE: PmPhases = PmPhases(1 << 4);
+
+    pub const fn union(self, other: PmPhases) -> PmPhases {
+        PmPhases(self.0 | other.0)
+    }
+
+    pub const fn contains(self, phase: PmPhases) -> bool {
+        self.0 & phase.0 == phase.0
     }
 }
 
@@ -92,6 +151,7 @@ pub fn test_level() -> PmTestLevel {
         1 => PmTestLevel::Freezer,
         2 => PmTestLevel::Devices,
         3 => PmTestLevel::Platform,
+        4 => PmTestLevel::Processors,
         5 => PmTestLevel::Core,
         _ => PmTestLevel::None,
     }
