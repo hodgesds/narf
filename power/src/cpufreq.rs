@@ -3435,3 +3435,59 @@ mod smoke_tests {
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_sysfs_setters);
 }
+
+/// Driver precedence (issue #2932, Linux order): a vendor
+/// driver whose hardware match succeeds registers first;
+/// `_PSS` is the fallback; SCMI serves aarch64 platforms
+/// with neither. The core refuses a second driver
+/// (`cpufreq_register_driver` `-EEXIST`), so an existing
+/// registration wins over every candidate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CpufreqDriverChoice {
+    AlreadyRegistered,
+    Vendor,
+    AcpiPss,
+    Scmi,
+    None,
+}
+
+/// Decide which cpufreq driver may register.
+pub fn cpufreq_driver_choice(
+    already_registered: bool,
+    vendor_match: bool,
+    acpi_pss: bool,
+    scmi: bool,
+) -> CpufreqDriverChoice {
+    if already_registered {
+        CpufreqDriverChoice::AlreadyRegistered
+    } else if vendor_match {
+        CpufreqDriverChoice::Vendor
+    } else if acpi_pss {
+        CpufreqDriverChoice::AcpiPss
+    } else if scmi {
+        CpufreqDriverChoice::Scmi
+    } else {
+        CpufreqDriverChoice::None
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2932_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_cpufreq_driver_precedence() -> TestResult {
+
+        if cpufreq_driver_choice(true, true, true, true)
+            != CpufreqDriverChoice::AlreadyRegistered
+            || cpufreq_driver_choice(false, true, true, true) != CpufreqDriverChoice::Vendor
+            || cpufreq_driver_choice(false, false, true, true) != CpufreqDriverChoice::AcpiPss
+            || cpufreq_driver_choice(false, false, false, true) != CpufreqDriverChoice::Scmi
+            || cpufreq_driver_choice(false, false, false, false) != CpufreqDriverChoice::None
+        {
+            return TestResult::Fail("vendor > _PSS > SCMI, second driver refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_driver_precedence);
+}
