@@ -653,3 +653,204 @@ mod tests {
         assert_eq!(validate_vector(256), Err(Errno::Einval));
     }
 }
+
+/// KVM IRQ routing entry validation (#3436; Linux
+/// `kvm_set_irq_routing` / `kvm_irq_routing_entry`, virt/kvm/
+/// irqchip.c): each GSI routes to an irqchip pin or an MSI; entries
+/// are validated as a table (duplicate GSIs, pin ranges, MSI address
+/// shape) before the routing table is swapped in, so a bad table
+/// never partially replaces a good one.
+pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
+pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
+pub const KVM_IRQ_ROUTING_S390_ADAPTER: u32 = 3;
+pub const KVM_IRQ_ROUTING_HV_SINT: u32 = 4;
+pub const KVM_IRQ_ROUTING_XEN_EVTCHN: u32 = 5;
+pub const KVM_IRQ_ROUTING_GUEST_MSI: u32 = 6;
+
+pub const KVM_IRQCHIP_PIC_MASTER: u32 = 0;
+pub const KVM_IRQCHIP_PIC_SLAVE: u32 = 1;
+pub const KVM_IRQCHIP_IOAPIC: u32 = 2;
+pub const KVM_IOAPIC_NUM_PINS: u32 = 24;
+pub const KVM_PIC_NUM_PINS: u32 = 8;
+pub const KVM_MAX_IRQ_ROUTES: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvmIrqRoutingEntry {
+    pub gsi: u32,
+    pub entry_type: u32,
+    /// irqchip id (IRQCHIP type) or MSI address low bits carrier.
+    pub chip_or_addr_lo: u32,
+    /// pin (IRQCHIP) or MSI data.
+    pub pin_or_data: u32,
+    pub msi_addr_hi: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmIrqRoutingVerdict {
+    Admit,
+    RefuseTooManyRoutes,
+    RefuseDuplicateGsi(u32),
+    RefuseUnknownType(u32),
+    RefuseBadChip(u32),
+    RefuseBadPin(u32),
+    RefuseBadMsiAddress,
+    RefuseUnknownFlags(u32),
+}
+
+pub fn kvm_irq_routing_entry_verdict(entry: KvmIrqRoutingEntry) -> KvmIrqRoutingVerdict {
+    if entry.flags != 0 {
+        return KvmIrqRoutingVerdict::RefuseUnknownFlags(entry.flags);
+    }
+    match entry.entry_type {
+        KVM_IRQ_ROUTING_IRQCHIP => {
+            let pins = match entry.chip_or_addr_lo {
+                KVM_IRQCHIP_PIC_MASTER | KVM_IRQCHIP_PIC_SLAVE => KVM_PIC_NUM_PINS,
+                KVM_IRQCHIP_IOAPIC => KVM_IOAPIC_NUM_PINS,
+                other => return KvmIrqRoutingVerdict::RefuseBadChip(other),
+            };
+            if entry.pin_or_data >= pins {
+                return KvmIrqRoutingVerdict::RefuseBadPin(entry.pin_or_data);
+            }
+            KvmIrqRoutingVerdict::Admit
+        }
+        KVM_IRQ_ROUTING_MSI => {
+            // MSI address must be in the 0xFEE0_0000 window shape.
+            let addr = (u64::from(entry.msi_addr_hi) << 32) | u64::from(entry.chip_or_addr_lo);
+            if addr & 0xFFF0_0000 != 0xFEE0_0000 {
+                return KvmIrqRoutingVerdict::RefuseBadMsiAddress;
+            }
+            KvmIrqRoutingVerdict::Admit
+        }
+        other => KvmIrqRoutingVerdict::RefuseUnknownType(other),
+    }
+}
+
+/// Whole-table validation: every entry valid and GSIs unique.
+/// Linux swaps the table atomically only after full validation.
+pub fn kvm_irq_routing_table_verdict(entries: &[KvmIrqRoutingEntry]) -> KvmIrqRoutingVerdict {
+    if entries.len() > KVM_MAX_IRQ_ROUTES as usize {
+        return KvmIrqRoutingVerdict::RefuseTooManyRoutes;
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        let verdict = kvm_irq_routing_entry_verdict(*entry);
+        if verdict != KvmIrqRoutingVerdict::Admit {
+            return verdict;
+        }
+        if entries[..i].iter().any(|e| e.gsi == entry.gsi) {
+            return KvmIrqRoutingVerdict::RefuseDuplicateGsi(entry.gsi);
+        }
+    }
+    KvmIrqRoutingVerdict::Admit
+}
+
+/// KVM_IRQ_LINE / KVM_IRQ_LINE_STATUS level decision: asserting a
+/// level-triggered line that is already asserted is a no-op;
+/// edge-triggered lines pulse. The status ioctl reports whether
+/// the line is currently asserted at the irqchip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmIrqLineAction {
+    Assert,
+    Deassert,
+    Pulse,
+    NoOpAlreadyAsserted,
+    NoOpAlreadyDeasserted,
+}
+
+pub fn kvm_irq_line_action(
+    level_triggered: bool,
+    currently_asserted: bool,
+    requested_level: u32,
+) -> KvmIrqLineAction {
+    if !level_triggered {
+        return if requested_level > 0 {
+            KvmIrqLineAction::Pulse
+        } else {
+            KvmIrqLineAction::NoOpAlreadyDeasserted
+        };
+    }
+    match (currently_asserted, requested_level > 0) {
+        (false, true) => KvmIrqLineAction::Assert,
+        (true, false) => KvmIrqLineAction::Deassert,
+        (true, true) => KvmIrqLineAction::NoOpAlreadyAsserted,
+        (false, false) => KvmIrqLineAction::NoOpAlreadyDeasserted,
+    }
+}
+
+#[cfg(test)]
+mod wave3_kvm_irq_routing_tests {
+    use super::*;
+
+    fn ioapic_entry(gsi: u32, pin: u32) -> KvmIrqRoutingEntry {
+        KvmIrqRoutingEntry {
+            gsi,
+            entry_type: KVM_IRQ_ROUTING_IRQCHIP,
+            chip_or_addr_lo: KVM_IRQCHIP_IOAPIC,
+            pin_or_data: pin,
+            msi_addr_hi: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn entry_validation() {
+        assert_eq!(
+            kvm_irq_routing_entry_verdict(ioapic_entry(5, 5)),
+            KvmIrqRoutingVerdict::Admit
+        );
+        assert_eq!(
+            kvm_irq_routing_entry_verdict(ioapic_entry(5, 24)),
+            KvmIrqRoutingVerdict::RefuseBadPin(24)
+        );
+        let msi = KvmIrqRoutingEntry {
+            gsi: 64,
+            entry_type: KVM_IRQ_ROUTING_MSI,
+            chip_or_addr_lo: 0xFEE0_0000,
+            pin_or_data: 0x41,
+            msi_addr_hi: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            kvm_irq_routing_entry_verdict(msi),
+            KvmIrqRoutingVerdict::Admit
+        );
+        let bad_msi = KvmIrqRoutingEntry {
+            chip_or_addr_lo: 0x1234_0000,
+            ..msi
+        };
+        assert_eq!(
+            kvm_irq_routing_entry_verdict(bad_msi),
+            KvmIrqRoutingVerdict::RefuseBadMsiAddress
+        );
+    }
+
+    #[test]
+    fn table_atomicity() {
+        let table = [ioapic_entry(1, 1), ioapic_entry(2, 2)];
+        assert_eq!(
+            kvm_irq_routing_table_verdict(&table),
+            KvmIrqRoutingVerdict::Admit
+        );
+        let dup = [ioapic_entry(1, 1), ioapic_entry(1, 2)];
+        assert_eq!(
+            kvm_irq_routing_table_verdict(&dup),
+            KvmIrqRoutingVerdict::RefuseDuplicateGsi(1)
+        );
+    }
+
+    #[test]
+    fn line_actions() {
+        assert_eq!(
+            kvm_irq_line_action(true, false, 1),
+            KvmIrqLineAction::Assert
+        );
+        assert_eq!(
+            kvm_irq_line_action(true, true, 1),
+            KvmIrqLineAction::NoOpAlreadyAsserted
+        );
+        assert_eq!(
+            kvm_irq_line_action(false, false, 1),
+            KvmIrqLineAction::Pulse
+        );
+    }
+}
