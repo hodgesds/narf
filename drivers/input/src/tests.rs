@@ -3672,6 +3672,28 @@ mod i2c_hid_smokes {
         smoke_i2c_hid_descriptor_rejects_wrong_major_version
     );
 
+    fn smoke_i2c_hid_descriptor_rejects_zero_report_desc_length() -> TestResult {
+        // Issue #2812: a 0-length report descriptor must not bind.
+        let mut bytes = make_descriptor_bytes();
+        bytes[4] = 0;
+        bytes[5] = 0; // wReportDescLength = 0
+        match HidDescriptor::parse(&bytes) {
+            Err(I2cHidError::BadDescriptor) => {}
+            _ => return TestResult::Fail("zero report-desc length should have been rejected"),
+        }
+        let mut bytes = make_descriptor_bytes();
+        bytes[10] = 1;
+        bytes[11] = 0; // wMaxInputLength = 1 < 2-byte length prefix
+        match HidDescriptor::parse(&bytes) {
+            Err(I2cHidError::BadDescriptor) => TestResult::Pass,
+            _ => TestResult::Fail("degenerate max-input length should have been rejected"),
+        }
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_descriptor_rejects_zero_report_desc_length
+    );
+
     pub(super) fn run_async<F>(fut: F) -> TestResult
     where
         F: core::future::Future<Output = TestResult> + Send + 'static,
