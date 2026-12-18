@@ -240,3 +240,36 @@ mod lanef_autosleep_reentry_tests {
         assert!(!reentry_allowed(Autosleep::Off, 0, 7, 7, true));
     }
 }
+
+/// Wake-lock expiry decision, pure for the autosleep loop
+/// (#4084): a lock with no expiry (`expires_ns == 0`, Linux
+/// `pm_wake_lock` without timeout) never expires on its own;
+/// a timed lock expires at its deadline, not after it, so
+/// the loop's re-entry check and `active_locks` agree on the
+/// boundary instant.
+pub fn wake_lock_expired(expires_ns: u64, now_ns: u64) -> bool {
+    expires_ns != 0 && now_ns >= expires_ns
+}
+
+/// Earliest deadline among timed locks, for arming the
+/// autosleep retry timer instead of polling: `None` when no
+/// timed lock is held (untimed locks need an explicit
+/// unlock, which is itself an attempt point).
+pub fn next_wake_lock_expiry<'a>(expiries_ns: impl IntoIterator<Item = &'a u64>) -> Option<u64> {
+    expiries_ns.into_iter().copied().filter(|&e| e != 0).min()
+}
+
+#[cfg(test)]
+mod w2l5_wakelock_expiry_tests {
+    use super::{next_wake_lock_expiry, wake_lock_expired};
+
+    #[test]
+    fn expiry_boundary_and_next() {
+        assert!(!wake_lock_expired(0, u64::MAX));
+        assert!(!wake_lock_expired(100, 99));
+        assert!(wake_lock_expired(100, 100));
+        assert_eq!(next_wake_lock_expiry([0, 300, 100].iter()), Some(100));
+        assert_eq!(next_wake_lock_expiry([0, 0].iter()), None);
+        assert_eq!(next_wake_lock_expiry([].iter()), None);
+    }
+}
