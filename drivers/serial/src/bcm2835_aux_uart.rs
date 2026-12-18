@@ -648,3 +648,117 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
 #[cfg(feature = "kernel-test")]
 #[path = "bcm2835_aux_uart_tests.rs"]
 mod tests;
+
+// ── Mini-UART console route (#3565 remainder) ───────────────
+//
+// Pi default `serial0` is the mini-UART when Bluetooth owns
+// the PL011. The early console route is chosen from the
+// DT `chosen/stdout-path` (via `/aliases`): a path naming
+// the AUX UART node selects mini-UART, a PL011 path keeps
+// PL011, and anything unrecognised falls back to PL011
+// (the pre-existing console), never to silence.
+
+/// Which UART the early console drives.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConsoleRoute {
+    Pl011,
+    MiniUart,
+}
+
+/// Resolve `stdout-path` (already alias-expanded, options
+/// after `:` stripped by the caller or here) to a route.
+/// `aux_path` / `pl011_path` are the DT node paths of the
+/// two UARTs when present.
+pub fn console_route(
+    stdout_path: Option<&str>,
+    aux_path: Option<&str>,
+    pl011_path: Option<&str>,
+) -> ConsoleRoute {
+    let Some(path) = stdout_path else {
+        return ConsoleRoute::Pl011;
+    };
+    let path = path.split(':').next().unwrap_or(path);
+    if aux_path == Some(path) {
+        return ConsoleRoute::MiniUart;
+    }
+    if pl011_path == Some(path) {
+        return ConsoleRoute::Pl011;
+    }
+    // Compatible-string forms some firmware writes.
+    if path.contains("aux-uart") || path.contains("mini-uart") {
+        return ConsoleRoute::MiniUart;
+    }
+    ConsoleRoute::Pl011
+}
+
+/// Default baud when `current-speed` is absent: 115200,
+/// the Pi firmware console rate (Daniel call recorded on
+/// #3565; a stated `current-speed` always wins).
+pub fn console_baud(current_speed: Option<u32>) -> u32 {
+    current_speed.filter(|b| *b > 0).unwrap_or(115_200)
+}
+
+/// Early page-table RAM donation plan (#3565 item 2):
+/// donate RAM below the linear-map window only in whole
+/// 2 MiB blocks that do not overlap the kernel image,
+/// DTB, or spin-table release words. Returns the donatable
+/// `(base, len)` runs from `ram` after carving `reserved`.
+pub fn donatable_runs(ram: (u64, u64), reserved: &[(u64, u64)]) -> alloc::vec::Vec<(u64, u64)> {
+    const BLOCK: u64 = 2 * 1024 * 1024;
+    let mut runs = alloc::vec::Vec::new();
+    let start = ram.0.div_ceil(BLOCK) * BLOCK;
+    let end = (ram.0 + ram.1) / BLOCK * BLOCK;
+    let mut cur = start;
+    while cur + BLOCK <= end {
+        let block = (cur, BLOCK);
+        let overlaps = reserved
+            .iter()
+            .any(|r| block.0 < r.0 + r.1 && r.0 < block.0 + block.1);
+        if overlaps {
+            cur += BLOCK;
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, len)) if cur == runs.last().unwrap().0 + *len => *len += BLOCK,
+            _ => runs.push(block),
+        }
+        cur += BLOCK;
+    }
+    runs
+}
+
+#[cfg(test)]
+mod console_route_tests {
+    use super::*;
+
+    #[test]
+    fn route_and_baud() {
+        let aux = "/soc/serial@7e215040";
+        let pl011 = "/soc/serial@7e201000";
+        assert_eq!(
+            console_route(Some(aux), Some(aux), Some(pl011)),
+            ConsoleRoute::MiniUart
+        );
+        assert_eq!(
+            console_route(
+                Some("/soc/serial@7e201000:115200n8"),
+                Some(aux),
+                Some(pl011)
+            ),
+            ConsoleRoute::Pl011
+        );
+        assert_eq!(
+            console_route(None, Some(aux), Some(pl011)),
+            ConsoleRoute::Pl011
+        );
+        assert_eq!(console_baud(None), 115_200);
+        assert_eq!(console_baud(Some(9600)), 9600);
+    }
+
+    #[test]
+    fn donation_carves_reserved() {
+        let runs = donatable_runs((0, 16 * 1024 * 1024), &[(0x80000, 0x100000)]);
+        // First 2 MiB block holds the image: donated from 2 MiB.
+        assert_eq!(runs, alloc::vec![(2 * 1024 * 1024, 14 * 1024 * 1024)]);
+    }
+}

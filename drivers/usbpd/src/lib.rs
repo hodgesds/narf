@@ -46,6 +46,7 @@ pub mod i2c_bridge;
 pub mod policy;
 pub mod tcpm;
 pub mod tps65987;
+pub mod try_role;
 pub mod typec_devices;
 pub mod typec_displayport;
 pub mod typec_dp;

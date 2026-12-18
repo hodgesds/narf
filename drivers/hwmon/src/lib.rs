@@ -28,6 +28,7 @@ extern crate alloc;
 
 pub mod applesmc;
 pub mod bcm_thermal;
+pub mod bme280_tmp102;
 pub mod cooling;
 pub mod coretemp;
 pub mod dell_smm;

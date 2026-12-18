@@ -58,6 +58,7 @@ pub mod board;
 pub mod ce;
 pub mod core;
 pub mod dp;
+pub mod dp_budget;
 pub mod dp_frag;
 pub mod dp_group_pn;
 pub mod dp_mon;
