@@ -330,10 +330,40 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         return Err(ProbeError::BadDevice);
     }
 
-    // Link downgrade detection (#1846): record ports training
-    // below capability; retrain policy is the remainder.
-    if crate::pci_link::link_downgrade(&device).is_some_and(|d| d.any()) {
-        crate::pci_link::LINK_DOWNGRADE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // Link downgrade detection + one retrain (#1846): record
+    // ports training below capability, then give the link a
+    // single retrain before any downstream driver binds — a
+    // marginal first training often recovers, and a second
+    // failure is a property of the link (`retrain_worthwhile`).
+    if let Some(down) = crate::pci_link::link_downgrade(&device) {
+        if down.any() {
+            crate::pci_link::LINK_DOWNGRADE_COUNT
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if crate::pci_link::retrain_worthwhile(down, 0) {
+                if let Some(off) = pcie_off {
+                    crate::pci_link::LINK_RETRAIN_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    // ECAM is not identity-mapped; resolve the
+                    // mapped window as aer_isr does.
+                    let cfg_va = crate::ecam::va_for(narf_memory::PhysAddr::new(cfg_phys))
+                        .unwrap_or(cfg_phys);
+                    // SAFETY: cfg_va is the mapped ECAM window for
+                    // this port; `off` from the validated cap walk.
+                    let up = unsafe {
+                        crate::pcie_aer::retrain_link_live(
+                            cfg_va,
+                            u16::from(off),
+                            &mut || core::hint::spin_loop(),
+                            10_000,
+                        )
+                    };
+                    if up && crate::pci_link::link_downgrade(&device).is_some_and(|d| !d.any()) {
+                        crate::pci_link::LINK_RETRAIN_RECOVERED_COUNT
+                            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
     }
     WIRED.lock().push(WiredPort {
         addr: device.addr,
