@@ -58,7 +58,8 @@
 //! available to this lane, so no cause bit is programmed; wiring
 //! the misc-vector cause to the pump is the follow-up),
 //! `SET_MULTICAST` / `GET_RETA` / `GET_RSS_KEY` / `UPDATE_XCAST_MODE`
-//! / link-state / IPSEC / `FEATURES_NEGOTIATE` (all NACKed),
+//! / `GET_PF_LINK_STATE` / `FEATURES_NEGOTIATE` (all NACKed;
+//! `GET_LINK_STATE` is answered from `VfState::link_enable`),
 //! 32-VF mode (4 queues/pool — `MTQC_32VF` needs its `MRQC` 32-pool
 //! no-RSS pairing grounded before it is programmed), spoof-check
 //! enforcement (only the `VMECM` counting bit is set on RESET;
@@ -397,7 +398,8 @@ pub const VF_UPDATE_XCAST_MODE: u32 = 0x0C;
 pub const VF_IPSEC_ADD: u32 = 0x0D;
 /// VF requests an IPsec SA delete (NACKed: unimplemented).
 pub const VF_IPSEC_DEL: u32 = 0x0E;
-/// VF requests its link state (NACKed: unimplemented).
+/// VF requests its link state (answered: reply word 1 =
+/// `link_enable`, Linux `ixgbe_rcv_msg_from_vf`).
 pub const VF_GET_LINK_STATE: u32 = 0x10;
 /// VF requests the PF link status (NACKed: unimplemented).
 pub const VF_GET_PF_LINK_STATE: u32 = 0x11;
@@ -1237,6 +1239,7 @@ pub fn dispatch_vf_message_ipsec(
         VF_SET_MACVLAN => set_vf_macvlan_msg(bank, st, vf, pool, msg),
         VF_API_NEGOTIATE => negotiate_api_msg(st, msg),
         VF_GET_QUEUES => get_vf_queues_msg(st, &mut reply),
+        VF_GET_LINK_STATE => get_vf_link_state_msg(st, &mut reply),
         VF_IPSEC_ADD => match ipsec {
             Some(c) => c
                 .tables
@@ -1423,6 +1426,15 @@ fn get_vf_queues_msg(st: &VfState, reply: &mut [u32; MBX_WORDS]) -> Result<(), V
     reply[VF_RX_QUEUES] = QUEUES_PER_POOL as u32;
     reply[VF_TRANS_VLAN] = if st.pf_vlan != 0 { 1 } else { 0 };
     reply[VF_DEF_QUEUE] = 0;
+    Ok(())
+}
+
+/// `GET_LINK_STATE` (Linux `ixgbe_rcv_msg_from_vf`): reply
+/// word 1 is the VF's administratively enabled link state.
+/// The PF's physical link is `GET_PF_LINK_STATE`, still NACKed
+/// until the dispatcher carries PF link state.
+fn get_vf_link_state_msg(st: &VfState, reply: &mut [u32; MBX_WORDS]) -> Result<(), VmdqError> {
+    reply[1] = u32::from(st.link_enable);
     Ok(())
 }
 
