@@ -410,3 +410,137 @@ mod tests {
     }
     kernel_test_in!("drivers/thunderbolt/drom", tb_drom_usb4_product_descriptor);
 }
+
+/// DROM identity publication: a zero vendor id or an implausible generation
+/// is never published to sysfs, a missing UUID still publishes ids and
+/// names, and a missing name publishes ids only. Nothing is invented to
+/// fill a gap in the DROM.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TbDromIdentityInput {
+    /// vendor id.
+    pub vendor_id: u32,
+    /// device id.
+    pub device_id: u32,
+    /// generation.
+    pub generation: u32,
+    /// uuid present.
+    pub uuid_present: bool,
+    /// name len.
+    pub name_len: u32,
+}
+
+/// Outcome of the identity publication decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TbDromIdentityDecision {
+    /// PublishFull.
+    PublishFull,
+    /// PublishWithoutUuid.
+    PublishWithoutUuid,
+    /// PublishIdsOnly.
+    PublishIdsOnly,
+    /// RefuseIdentity.
+    RefuseIdentity,
+}
+
+/// Decide the tb drom identity outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_tb_drom_identity(input: TbDromIdentityInput) -> TbDromIdentityDecision {
+    if input.vendor_id == 0 || input.generation == 0 || input.generation > 5 {
+        return TbDromIdentityDecision::RefuseIdentity;
+    }
+    if input.name_len == 0 {
+        return TbDromIdentityDecision::PublishIdsOnly;
+    }
+    if !input.uuid_present {
+        return TbDromIdentityDecision::PublishWithoutUuid;
+    }
+    TbDromIdentityDecision::PublishFull
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn tb_drom_identity_decision_code(decision: TbDromIdentityDecision) -> u32 {
+    match decision {
+        TbDromIdentityDecision::PublishFull => 0,
+        TbDromIdentityDecision::PublishWithoutUuid => 1,
+        TbDromIdentityDecision::PublishIdsOnly => 2,
+        TbDromIdentityDecision::RefuseIdentity => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn tb_drom_identity_is_refusal(decision: TbDromIdentityDecision) -> bool {
+    matches!(decision, TbDromIdentityDecision::RefuseIdentity)
+}
+
+#[cfg(feature = "kernel-test")]
+mod tb_drom_identity_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_tb_drom_identity_wave3700() -> TestResult {
+        if decide_tb_drom_identity(TbDromIdentityInput {
+            vendor_id: 0,
+            device_id: 1,
+            generation: 4,
+            uuid_present: true,
+            name_len: 4,
+        }) != TbDromIdentityDecision::RefuseIdentity
+        {
+            return TestResult::Fail("tb-drom-identity decision wrong");
+        }
+        if decide_tb_drom_identity(TbDromIdentityInput {
+            vendor_id: 32902,
+            device_id: 1,
+            generation: 9,
+            uuid_present: true,
+            name_len: 4,
+        }) != TbDromIdentityDecision::RefuseIdentity
+        {
+            return TestResult::Fail("tb-drom-identity decision wrong");
+        }
+        if decide_tb_drom_identity(TbDromIdentityInput {
+            vendor_id: 32902,
+            device_id: 1,
+            generation: 4,
+            uuid_present: true,
+            name_len: 0,
+        }) != TbDromIdentityDecision::PublishIdsOnly
+        {
+            return TestResult::Fail("tb-drom-identity decision wrong");
+        }
+        if decide_tb_drom_identity(TbDromIdentityInput {
+            vendor_id: 32902,
+            device_id: 1,
+            generation: 4,
+            uuid_present: false,
+            name_len: 4,
+        }) != TbDromIdentityDecision::PublishWithoutUuid
+        {
+            return TestResult::Fail("tb-drom-identity decision wrong");
+        }
+        if decide_tb_drom_identity(TbDromIdentityInput {
+            vendor_id: 32902,
+            device_id: 1,
+            generation: 4,
+            uuid_present: true,
+            name_len: 4,
+        }) != TbDromIdentityDecision::PublishFull
+        {
+            return TestResult::Fail("tb-drom-identity decision wrong");
+        }
+        if tb_drom_identity_decision_code(TbDromIdentityDecision::PublishFull) != 0 {
+            return TestResult::Fail("tb-drom-identity decision code wrong");
+        }
+        if !tb_drom_identity_is_refusal(TbDromIdentityDecision::RefuseIdentity) {
+            return TestResult::Fail("tb-drom-identity refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/thunderbolt/src", smoke_tb_drom_identity_wave3700);
+}
