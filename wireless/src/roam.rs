@@ -278,6 +278,57 @@ pub fn ft_element_mic_control(ies: &[u8]) -> Option<u16> {
     None
 }
 
+/// What an in-kernel SME answers to a BTM Request (#4068): accept
+/// toward a named candidate, or reject with a status code. This is
+/// the decision wpa_supplicant makes for external-SME families
+/// (`wnm_bss_tm_req`); families with an in-kernel SME had the
+/// codecs and candidate ranking but no shared decision, so each
+/// would have invented its own reject semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtmDecision {
+    /// Roam to this candidate; answer Accept with its BSSID.
+    Accept(Neighbor),
+    /// Answer Reject with this BTM status code, no target.
+    Reject(u8),
+}
+
+/// Decide a BTM Request against the current BSS:
+///
+/// - A candidate list that yields a usable candidate (see
+///   [`best_candidate`]) accepts toward the best one.
+/// - No candidate list, or none usable: reject
+///   `BTM_STATUS_REJECT_NO_SUITABLE_CANDIDATE` — unless
+///   disassociation is imminent, where staying is not an option
+///   either; the SME still rejects with no suitable candidate
+///   (never fabricates a target) and the driver treats the
+///   imminent disassociation as a roam-to-scan trigger. The
+///   `disassoc_imminent` fact is carried by the request, not
+///   hidden in the decision.
+/// - ESS disassociation imminent with no candidate is the same
+///   reject: there is no BSS in the ESS to name.
+pub fn btm_decision(request: &BtmRequest, current: [u8; 6]) -> BtmDecision {
+    match best_candidate(&request.candidates, current) {
+        Some(candidate) => BtmDecision::Accept(*candidate),
+        None => BtmDecision::Reject(BTM_STATUS_REJECT_NO_SUITABLE_CANDIDATE),
+    }
+}
+
+/// The BTM Response frame body answering `request` under
+/// [`btm_decision`]: dialog token echoed, Accept carries the
+/// target BSSID, Reject carries the status and no target.
+pub fn btm_answer(request: &BtmRequest, current: [u8; 6]) -> (BtmDecision, Vec<u8>) {
+    let decision = btm_decision(request, current);
+    let frame = match decision {
+        BtmDecision::Accept(candidate) => btm_response(
+            request.dialog_token,
+            BTM_STATUS_ACCEPT,
+            Some(candidate.bssid),
+        ),
+        BtmDecision::Reject(status) => btm_response(request.dialog_token, status, None),
+    };
+    (decision, frame)
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "roam_tests.rs"]
 mod tests;

@@ -121,4 +121,56 @@ fn smoke_ft_mobility_domain_admission() -> TestResult {
 
 kernel_test_in!("wireless/roam", smoke_neighbor_report_round_trip);
 kernel_test_in!("wireless/roam", smoke_btm_request_and_policy);
+/// 802.11v decision: accept toward the best candidate, reject
+/// no-suitable-candidate (never a fabricated target) when the list
+/// is empty/unusable — including disassoc-imminent — and the answer
+/// frame echoes the dialog token with target only on accept.
+fn smoke_btm_decision() -> TestResult {
+    let current = [1; 6];
+    let mut frame = vec![10, 7, 9, 0x01, 0, 0, 100];
+    frame.extend_from_slice(&neighbor_ie([2; 6], 36, Some(10)));
+    frame.extend_from_slice(&neighbor_ie([3; 6], 6, Some(200)));
+    let Some(request) = parse_btm_request(&frame) else {
+        return TestResult::Fail("btm parse");
+    };
+    let (decision, answer) = btm_answer(&request, current);
+    match decision {
+        BtmDecision::Accept(candidate) if candidate.bssid == [3; 6] => {}
+        _ => return TestResult::Fail("btm accept target"),
+    }
+    if answer[2] != 9 || answer[3] != BTM_STATUS_ACCEPT || answer[5..11] != [3; 6] {
+        return TestResult::Fail("btm accept frame");
+    }
+    // Empty list + disassoc imminent: reject, no target invented.
+    let Some(request) = parse_btm_request(&[10, 7, 4, 0x04, 5, 0, 100]) else {
+        return TestResult::Fail("btm imminent parse");
+    };
+    if !request.disassoc_imminent() {
+        return TestResult::Fail("imminent bit");
+    }
+    let (decision, answer) = btm_answer(&request, current);
+    if decision != BtmDecision::Reject(BTM_STATUS_REJECT_NO_SUITABLE_CANDIDATE) {
+        return TestResult::Fail("btm reject decision");
+    }
+    if answer[2] != 4
+        || answer[3] != BTM_STATUS_REJECT_NO_SUITABLE_CANDIDATE
+        || answer[5..11] != [0; 6]
+    {
+        return TestResult::Fail("btm reject frame");
+    }
+    // Only the current BSS listed: not a candidate.
+    let mut frame = vec![10, 7, 5, 0x01, 0, 0, 100];
+    frame.extend_from_slice(&neighbor_ie(current, 36, Some(255)));
+    let Some(request) = parse_btm_request(&frame) else {
+        return TestResult::Fail("btm current-only parse");
+    };
+    if btm_decision(&request, current)
+        != BtmDecision::Reject(BTM_STATUS_REJECT_NO_SUITABLE_CANDIDATE)
+    {
+        return TestResult::Fail("current BSS accepted as candidate");
+    }
+    TestResult::Pass
+}
+
 kernel_test_in!("wireless/roam", smoke_ft_mobility_domain_admission);
+kernel_test_in!("wireless/roam", smoke_btm_decision);
