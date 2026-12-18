@@ -836,6 +836,121 @@ pub fn discovery_bind_baud(compatibles: &[&str], max_speed: Option<u32>) -> Opti
     }
 }
 
+/// One board-described Bluetooth module found by DT discovery
+/// (#1556): the parent serial node's `reg` base and the baud the
+/// child node asks for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredH4 {
+    /// Parent serial register-file base (physical MMIO).
+    pub parent_reg: u64,
+    /// Baud from `max-speed`, or the H4 default.
+    pub baud: u32,
+}
+
+/// Walk a Devicetree blob for Bluetooth child nodes (#1556):
+/// a node whose compatible names a Bluetooth module
+/// ([`discovery_bind_baud`]) under a serial parent. The parent's
+/// `reg` first cell pair is the UART base the registry entry is
+/// matched against — the board description, not a blind probe,
+/// says which UART carries the module. Disabled nodes
+/// (`status = "disabled"`) are skipped, as Linux skips them.
+pub fn discover_dt_h4(blob: &[u8]) -> Vec<DiscoveredH4> {
+    use narf_firmware_fdt::{node_status, prop_u32, walk_with_cells, Status};
+
+    // Parent serial bases by path depth: walk is depth-first, so
+    // the most recent node at depth-1 is the current parent.
+    let mut parents: Vec<(u8, u64)> = Vec::new();
+    let mut found = Vec::new();
+    walk_with_cells(blob, |path, props, cells| {
+        let depth = path.depth();
+        parents.retain(|(d, _)| *d < depth);
+        // This node's own reg (for children to match against).
+        let mut reg_base = None;
+        let mut compatibles: Vec<&str> = Vec::new();
+        let mut max_speed = None;
+        for (name, value) in props {
+            match name {
+                "reg" => {
+                    reg_base = cells.read_one_reg(value, 0).map(|(addr, _)| addr);
+                }
+                "compatible" => {
+                    narf_firmware_fdt::for_each_compatible_string(value, |c| compatibles.push(c));
+                }
+                _ => {}
+            }
+        }
+        if node_status(props) != Status::Disabled {
+            max_speed = prop_u32(props, "max-speed");
+            if let Some(baud) = discovery_bind_baud(&compatibles, max_speed) {
+                if let Some((_, parent_reg)) = parents.iter().rev().find(|(d, _)| *d + 1 == depth) {
+                    found.push(DiscoveredH4 {
+                        parent_reg: *parent_reg,
+                        baud,
+                    });
+                }
+            }
+        }
+        if let Some(base) = reg_base {
+            parents.push((depth, base));
+        }
+    });
+    found
+}
+
+/// The registry UART name a discovered module binds to: the
+/// entry whose MMIO base is the parent serial `reg`. Pure over
+/// `(name, mmio_base)` pairs so the match is fixture-testable
+/// without a registry. No match, no bind — discovery never
+/// guesses a UART.
+pub fn discovered_uart_name<'a>(
+    discovered: &DiscoveredH4,
+    uarts: &[(&'a str, Option<u64>)],
+) -> Option<&'a str> {
+    uarts
+        .iter()
+        .find(|(_, base)| *base == Some(discovered.parent_reg))
+        .map(|(name, _)| *name)
+}
+
+/// Bind every DT-discovered H4 module on the boot Devicetree
+/// (#1556). Returns how many bound. No DTB (x86_64 ACPI boot),
+/// no bluetooth child node, or no registry match binds nothing —
+/// the `bt-h4=` operator opt-in remains the ACPI-side signal.
+pub fn bind_discovered_dt() -> usize {
+    const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
+    let Some(phys) = narf_bus::boot_dtb() else {
+        return 0;
+    };
+    // SAFETY: the boot path reserved the firmware DTB in RAM
+    // covered by the kernel direct map; `discover` validates the
+    // header and bounds the slice by the blob's own totalsize.
+    let Some(blob) = (unsafe { narf_firmware_fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) })
+    else {
+        return 0;
+    };
+    let uarts: Vec<(&'static str, Option<u64>)> = registry::uarts()
+        .iter()
+        .map(|e| {
+            (
+                e.name,
+                match e.base {
+                    UartBase::Mmio(addr) => Some(addr.raw()),
+                    UartBase::Io(_) => None,
+                },
+            )
+        })
+        .collect();
+    let mut bound = 0;
+    for discovered in discover_dt_h4(blob) {
+        if let Some(name) = discovered_uart_name(&discovered, &uarts) {
+            if bind_uart(name, discovered.baud).is_ok() {
+                bound += 1;
+            }
+        }
+    }
+    bound
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod h4_discovery_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -854,4 +969,31 @@ mod h4_discovery_tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/h4-transport", smoke_h4_discovery_decision);
+
+    fn smoke_h4_discovered_uart_match() -> TestResult {
+        let discovered = DiscoveredH4 {
+            parent_reg: 0xfe20_1000,
+            baud: 921_600,
+        };
+        let uarts = [
+            ("COM1", None),
+            ("PL011-0", Some(0xfe20_1000)),
+            ("PL011-1", Some(0xfe20_2000)),
+        ];
+        if discovered_uart_name(&discovered, &uarts) != Some("PL011-0") {
+            return TestResult::Fail("discovered module must bind its parent UART");
+        }
+        // No registry match: no bind, never a guessed UART.
+        let orphan = DiscoveredH4 {
+            parent_reg: 0xdead_0000,
+            baud: DEFAULT_H4_BAUD,
+        };
+        if discovered_uart_name(&orphan, &uarts).is_some()
+            || discovered_uart_name(&discovered, &[]).is_some()
+        {
+            return TestResult::Fail("unmatched discovery must not bind");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/h4-transport", smoke_h4_discovered_uart_match);
 }

@@ -190,7 +190,15 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Late, "bluetooth-h4-boot", || {
         use core::fmt::Write as _;
         let Some(name) = h4_transport::boot_bind_name(narf_boot::args()) else {
-            return InitResult::NotPresent;
+            // No operator opt-in: fall back to board discovery
+            // (#1556) — a Devicetree bluetooth child node under a
+            // serial parent names the UART. ACPI boots have no
+            // DTB and bind nothing here.
+            return if h4_transport::bind_discovered_dt() > 0 {
+                InitResult::Ok
+            } else {
+                InitResult::NotPresent
+            };
         };
         match h4_transport::bind_uart(name, h4_transport::DEFAULT_H4_BAUD) {
             Ok(_) => InitResult::Ok,
