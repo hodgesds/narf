@@ -640,11 +640,29 @@ pub fn plan_sockets(
     unix: &[UnixSkEntry],
 ) -> Result<SocketPlan> {
     let mut sockets = Vec::new();
+    let mut seen_fds: Vec<u32> = Vec::new();
     for entry in fdinfo {
-        if sockets.iter().any(|s: &PlannedSocket| s.fd == entry.fd) {
+        // Duplicate fd numbers refuse across every fd type, not
+        // only socket-vs-socket: a REG entry and a socket entry
+        // at one fd would clobber each other at restore.
+        if seen_fds.contains(&entry.fd) {
             return Err(invalid(alloc::format!(
                 "fd {} appears twice in fdinfo",
                 entry.fd
+            )));
+        }
+        seen_fds.push(entry.fd);
+        // One socket id at two fds is a dup()ed open description;
+        // planning it twice would bind/listen twice. Dup-fd
+        // restore is a later slice, refused by name here.
+        if matches!(entry.fd_type, FdType::InetSk | FdType::UnixSk)
+            && sockets.iter().any(|s: &PlannedSocket| s.id == entry.id)
+        {
+            return Err(unsupported(alloc::format!(
+                "fd {}: socket id {} already planned at another fd \
+                 (dup fd); dup-fd restore is not in this slice",
+                entry.fd,
+                entry.id
             )));
         }
         let kind = match entry.fd_type {
