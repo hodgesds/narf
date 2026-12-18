@@ -425,6 +425,58 @@ pub fn hcca_interrupt_eds(blob: &[u8]) -> Option<Vec<u32>> {
     Some(out)
 }
 
+// ── Operational block decode ─────────────────────────────────────
+
+/// Decoded operational-register snapshot (§7), read from an MMIO
+/// byte window. Pins the offsets/bounds the live driver will
+/// read through MMIO accessors (#749).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OperationalRegs {
+    pub revision: u32,
+    pub control: HcControl,
+    pub command_status: u32,
+    pub interrupt_status: u32,
+    pub rh_descriptor_a: HcRhDescriptorA,
+    pub rh_status: u32,
+}
+
+impl OperationalRegs {
+    /// Decode from the MMIO window. `None` when the window does
+    /// not reach the first port-status register (0x54).
+    pub fn decode(mmio: &[u8]) -> Option<Self> {
+        let op = mmio.get(..regs::HC_RH_PORT_STATUS_BASE)?;
+        let reg = |off: usize| u32::from_le_bytes([op[off], op[off + 1], op[off + 2], op[off + 3]]);
+        Some(Self {
+            revision: reg(regs::HC_REVISION),
+            control: HcControl(reg(regs::HC_CONTROL)),
+            command_status: reg(regs::HC_COMMAND_STATUS),
+            interrupt_status: reg(regs::HC_INTERRUPT_STATUS),
+            rh_descriptor_a: HcRhDescriptorA(reg(regs::HC_RH_DESCRIPTOR_A)),
+            rh_status: reg(regs::HC_RH_STATUS),
+        })
+    }
+
+    /// `HcRevision` low byte: 0x10 for OHCI 1.0 (§7.1.1).
+    pub fn revision_is_1_0(self) -> bool {
+        self.revision & 0xFF == 0x10
+    }
+
+    /// `HcRhPortStatus[port]` from the same window, bounded by
+    /// both the descriptor's downstream-port count and the
+    /// window length.
+    pub fn port_status(mmio: &[u8], port: usize) -> Option<HcRhPortStatus> {
+        let ndp = Self::decode(mmio)?.rh_descriptor_a.ndp() as usize;
+        if port >= ndp {
+            return None;
+        }
+        let off = regs::HC_RH_PORT_STATUS_BASE.checked_add(port.checked_mul(4)?)?;
+        let bytes = mmio.get(off..off.checked_add(4)?)?;
+        Some(HcRhPortStatus(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))
+    }
+}
+
 // ── PCI bind glue ───────────────────────────────────────────────
 //
 // OHCI controllers identify on PCI as base class 0x0C (Serial Bus),
@@ -514,6 +566,39 @@ mod ohci_refusal_tests {
         }
         if !matches!(refusal(), narf_bus::ProbeError::NotForThisDriver) {
             return TestResult::Fail("ohci probe must decline with NotForThisDriver");
+        }
+        // Operational decode (#749): revision/control/descriptor
+        // offsets, port status bounded by NDP and the window.
+        let mut mmio = [0u8; 0x54 + 8];
+        let put = |mmio: &mut [u8], off: usize, v: u32| {
+            mmio[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut mmio, regs::HC_REVISION, 0x10);
+        put(&mut mmio, regs::HC_CONTROL, (Hcfs::Operational as u32) << 6);
+        put(&mut mmio, regs::HC_RH_DESCRIPTOR_A, 2 | (1 << 8));
+        put(
+            &mut mmio,
+            regs::HC_RH_PORT_STATUS_BASE + 4,
+            HcRhPortStatus::CURRENT_CONNECT_STATUS | HcRhPortStatus::LOW_SPEED_DEVICE,
+        );
+        let Some(op) = OperationalRegs::decode(&mmio) else {
+            return TestResult::Fail("ohci operational decode failed");
+        };
+        if !op.revision_is_1_0()
+            || op.control.hcfs() != Hcfs::Operational
+            || op.rh_descriptor_a.ndp() != 2
+            || !op.rh_descriptor_a.power_switching_mode()
+        {
+            return TestResult::Fail("ohci operational fields misdecoded");
+        }
+        match OperationalRegs::port_status(&mmio, 1) {
+            Some(port) if port.connected() && port.low_speed() => {}
+            _ => return TestResult::Fail("ohci port status[1] misdecoded"),
+        }
+        if OperationalRegs::decode(&mmio[..0x40]).is_some()
+            || OperationalRegs::port_status(&mmio, 2).is_some()
+        {
+            return TestResult::Fail("ohci decode must bound-check NDP/window");
         }
         TestResult::Pass
     }

@@ -585,6 +585,54 @@ pub fn dump_completed_qtds(qtd_blob: &[u8]) -> Vec<Qtd> {
     out
 }
 
+// ── Operational block decode ─────────────────────────────────────
+
+/// Decoded operational-register snapshot (§2.3), read from an MMIO
+/// byte window at the capability block's `CAPLENGTH` offset. The
+/// live driver will read these through MMIO accessors; decoding
+/// from a byte slice first pins the offsets and bounds so bring-up
+/// cannot read PORTSC from the capability block by mistake
+/// (#749).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OperationalRegs {
+    pub cmd: UsbCmd,
+    pub sts: UsbSts,
+    pub intr: u32,
+    pub frindex: u32,
+    pub config_flag: u32,
+}
+
+impl OperationalRegs {
+    /// Decode from the whole MMIO window plus the capability
+    /// block's `cap_length`. `None` when the window does not
+    /// reach the end of `CONFIGFLAG` (operational base + 0x44).
+    pub fn decode(mmio: &[u8], cap_length: u8) -> Option<Self> {
+        let base = cap_length as usize;
+        let end = base.checked_add(op_regs::PORTSC_BASE)?;
+        let op = mmio.get(base..end)?;
+        let reg = |off: usize| u32::from_le_bytes([op[off], op[off + 1], op[off + 2], op[off + 3]]);
+        Some(Self {
+            cmd: UsbCmd(reg(op_regs::USBCMD)),
+            sts: UsbSts(reg(op_regs::USBSTS)),
+            intr: reg(op_regs::USBINTR),
+            frindex: reg(op_regs::FRINDEX),
+            config_flag: reg(op_regs::CONFIGFLAG),
+        })
+    }
+
+    /// `PORTSC[port]` from the same window. `None` when the port
+    /// register lies outside the window.
+    pub fn port_sc(mmio: &[u8], cap_length: u8, port: usize) -> Option<PortSc> {
+        let off = (cap_length as usize)
+            .checked_add(op_regs::PORTSC_BASE)?
+            .checked_add(port.checked_mul(4)?)?;
+        let bytes = mmio.get(off..off.checked_add(4)?)?;
+        Some(PortSc(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))
+    }
+}
+
 // ── PCI bind glue ───────────────────────────────────────────────
 //
 // EHCI controllers identify on PCI as base class 0x0C (Serial Bus),
@@ -672,6 +720,35 @@ mod ehci_refusal_tests {
         }
         if !matches!(refusal(), narf_bus::ProbeError::NotForThisDriver) {
             return TestResult::Fail("ehci probe must decline with NotForThisDriver");
+        }
+        // Operational decode (#749): registers land at CAPLENGTH,
+        // PORTSC after CONFIGFLAG; a short window is None.
+        let mut mmio = [0u8; 0x20 + 0x44 + 8];
+        let put = |mmio: &mut [u8], off: usize, v: u32| {
+            mmio[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut mmio, 0x20, UsbCmd::RUN_STOP);
+        put(&mut mmio, 0x24, UsbSts::HC_HALTED);
+        put(&mut mmio, 0x20 + 0x40, 1);
+        put(
+            &mut mmio,
+            0x20 + 0x44 + 4,
+            PortSc::CURRENT_CONNECT_STATUS | PortSc::PORT_POWER,
+        );
+        let Some(op) = OperationalRegs::decode(&mmio, 0x20) else {
+            return TestResult::Fail("ehci operational decode failed");
+        };
+        if !op.cmd.run_stop() || !op.sts.halted() || op.config_flag != 1 {
+            return TestResult::Fail("ehci operational fields misdecoded");
+        }
+        match OperationalRegs::port_sc(&mmio, 0x20, 1) {
+            Some(port) if port.connected() && !port.enabled() => {}
+            _ => return TestResult::Fail("ehci PORTSC[1] misdecoded"),
+        }
+        if OperationalRegs::decode(&mmio[..0x40], 0x20).is_some()
+            || OperationalRegs::port_sc(&mmio, 0x20, 9).is_some()
+        {
+            return TestResult::Fail("ehci decode must bound-check the window");
         }
         TestResult::Pass
     }
