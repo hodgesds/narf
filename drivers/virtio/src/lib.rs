@@ -426,6 +426,84 @@ impl VirtioMmioDevice {
     pub fn config_generation(&self) -> u32 {
         self.read_u32(Self::REG_CONFIG_GENERATION)
     }
+
+    /// The want-mask [`Self::bring_up`] negotiates from: the class's
+    /// own `want` plus the transport features every class takes when
+    /// offered — VERSION_1 (mandatory), ACCESS_PLATFORM and
+    /// EVENT_IDX, mirroring the PCI shared bring-up (#4102). Pure.
+    pub fn bring_up_want(want: u64) -> u64 {
+        want | (1u64 << VIRTIO_F_VERSION_1)
+            | (1u64 << VIRTIO_F_ACCESS_PLATFORM)
+            | (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX)
+    }
+
+    /// Modern virtio-mmio bring-up (VirtIO 1.2 §3.1.1, §4.2.3):
+    /// reset + wait, ACKNOWLEDGE/DRIVER, negotiate `want` plus the
+    /// transport features, FEATURES_OK verified, FAILED set on
+    /// rejection (Linux `virtio_dev_probe` leaves it so). Returns
+    /// the negotiated bitmap; the caller sets up queues
+    /// ([`Self::setup_queue`], `set_event_idx` when EVENT_IDX was
+    /// negotiated) and finishes with [`Self::driver_ok`]. This is
+    /// the transport half every mmio class binding (net/console/
+    /// rng/input, #4104) shares instead of hand-rolling; only blk
+    /// bound over mmio before, with its own sequence.
+    pub fn bring_up(&self, want: u64) -> Result<u64, ProbeError> {
+        if !self.reset(narf_time::Deadline::after_ms(1_000)) {
+            return Err(ProbeError::UnsupportedVersion);
+        }
+        self.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
+        self.set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+        let offered = self.read_device_features();
+        let Some(negotiated) = negotiate_features(offered, Self::bring_up_want(want)) else {
+            self.set_status(self.status() | VIRTIO_STATUS_FAILED);
+            return Err(ProbeError::UnsupportedVersion);
+        };
+        self.write_driver_features(negotiated);
+        self.set_status(
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+        );
+        if self.status() & VIRTIO_STATUS_FEATURES_OK == 0 {
+            self.set_status(self.status() | VIRTIO_STATUS_FAILED);
+            return Err(ProbeError::UnsupportedVersion);
+        }
+        Ok(negotiated)
+    }
+
+    /// Program queue `idx` from `layout` and enable it (§4.2.3
+    /// steps: QueueSel, QueueNumMax check, QueueNum, descriptor/
+    /// driver/device addresses, QueueReady). `false` when the
+    /// queue does not exist or the layout exceeds QueueNumMax.
+    pub fn setup_queue(&self, idx: u32, layout: &crate::queue::VirtqueueLayout) -> bool {
+        self.write_u32(Self::REG_QUEUE_SEL, idx);
+        let max = self.read_u32(Self::REG_QUEUE_NUM_MAX);
+        if max == 0 || u32::from(layout.capacity) > max {
+            return false;
+        }
+        self.write_u32(Self::REG_QUEUE_NUM, u32::from(layout.capacity));
+        self.write_u32(Self::REG_QUEUE_DESC_LOW, layout.desc_table as u32);
+        self.write_u32(Self::REG_QUEUE_DESC_HIGH, (layout.desc_table >> 32) as u32);
+        self.write_u32(Self::REG_QUEUE_DRIVER_LOW, layout.avail_ring as u32);
+        self.write_u32(Self::REG_QUEUE_DRIVER_HIGH, (layout.avail_ring >> 32) as u32);
+        self.write_u32(Self::REG_QUEUE_DEVICE_LOW, layout.used_ring as u32);
+        self.write_u32(Self::REG_QUEUE_DEVICE_HIGH, (layout.used_ring >> 32) as u32);
+        self.write_u32(Self::REG_QUEUE_READY, 1);
+        true
+    }
+
+    /// Finish bring-up: DRIVER_OK once queues are set up.
+    pub fn driver_ok(&self) {
+        self.set_status(
+            VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK,
+        );
+    }
+
+    /// Notify queue `idx` (QueueNotify write, §4.2.2).
+    pub fn notify_queue(&self, idx: u32) {
+        self.write_u32(Self::REG_QUEUE_NOTIFY, idx);
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

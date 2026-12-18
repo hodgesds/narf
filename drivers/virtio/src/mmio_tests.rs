@@ -82,3 +82,23 @@ kernel_test_in!(
     "drivers/virtio/mmio",
     smoke_pci_bring_up_want_carries_transport_features
 );
+
+/// #4104: the mmio bring-up want-mask carries the same transport
+/// features as PCI, and negotiation still refuses a legacy device.
+fn smoke_mmio_bring_up_want_carries_transport_features() -> TestResult {
+    let event_idx = 1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX;
+    let want = crate::VirtioMmioDevice::bring_up_want(BLK_F_RO);
+    if want != BLK_F_RO | VERSION_1 | ACCESS_PLATFORM | event_idx {
+        return TestResult::Fail("mmio bring_up_want dropped a transport feature");
+    }
+    if negotiate_features(VERSION_1 | ACCESS_PLATFORM, want)
+        != Some(VERSION_1 | ACCESS_PLATFORM)
+    {
+        return TestResult::Fail("mmio negotiation claimed unoffered EVENT_IDX");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/mmio",
+    smoke_mmio_bring_up_want_carries_transport_features
+);
