@@ -25,6 +25,7 @@ pub mod goodix_berlin_dt;
 pub mod goodix_berlin_irq;
 pub mod hid_elan;
 pub mod hid_goodix;
+pub mod hid_mt_descriptor_fixup;
 pub mod hid_mt_features;
 pub mod hid_mt_transport_recovery;
 pub mod hid_mt_usb_suspend;
