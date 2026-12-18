@@ -20001,6 +20001,16 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Utimes, "utimes", RawFnHandler(sys_utimes));
     table.install_raw(Syscall::Futimesat, "futimesat", RawFnHandler(sys_futimesat));
     table.install_raw(Syscall::Reboot, "reboot", RawFnHandler(sys_reboot));
+    table.install_raw(
+        Syscall::KexecLoad,
+        "kexec_load",
+        RawFnHandler(sys_kexec_load),
+    );
+    table.install_raw(
+        Syscall::KexecFileLoad,
+        "kexec_file_load",
+        RawFnHandler(sys_kexec_file_load),
+    );
     table.install_raw(Syscall::Utimensat, "utimensat", RawFnHandler(sys_utimensat));
     // Batch 15: credential gaps (real/effective/fs uid+gid).
     table.install_raw(Syscall::Geteuid, "geteuid", RawFnHandler(sys_geteuid));
@@ -21358,6 +21368,8 @@ mod handler_sys_readlink;
 mod handler_sys_readlinkat;
 #[path = "sys_readv.rs"]
 mod handler_sys_readv;
+#[path = "sys_kexec.rs"]
+mod handler_sys_kexec;
 #[path = "sys_reboot.rs"]
 mod handler_sys_reboot;
 #[path = "sys_removexattr.rs"]
@@ -21839,6 +21851,7 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
+    handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::sys_reboot,
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_absolute, sys_rename},

@@ -39,6 +39,7 @@ pub use firmware::{
     efi_config_tables, find_efi_config_table, firmware_handoff, kexec_firmware, EfiConfigTables,
     FirmwareHandoff, KexecFirmware, SmbiosEntryCopy,
 };
+pub use narf_boot_protocol::kexec;
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
 
 /// Bootloader-supplied kernel command-line as a `&'static str`.

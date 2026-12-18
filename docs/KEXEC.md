@@ -207,6 +207,32 @@ no default download location; signing-key ownership
 (slice 5) is still Daniel's call, and the script's hash
 gate is not a substitute for it.
 
+## NARF as the loader (NARF-to-NARF, general-purpose)
+
+Kexec is not only Linux-to-NARF: a running NARF is a kexec loader
+for the next kernel, NARF or Linux. The compat personality carries
+the Linux ABI — `kexec_load` (x86_64 246, aarch64 104) and
+`kexec_file_load` (x86_64 320, aarch64 294), `CAP_SYS_BOOT`
+checked first (`-EPERM` before `-EINVAL`, as Linux), segment
+lists and bzImage setup headers validated by
+`boot/protocol/src/kexec.rs`, and the zero page the next kernel
+parses built by the same module (e820, cmdline, initramfs, RSDP,
+framebuffer, `setup_data`, EFI carryover — the mirror of the
+parser above, round-trip tested).
+
+Refused by name, never approximated: crash-kernel/kdump images
+(`KEXEC_ON_CRASH`), preserve-context, foreign-arch images, EFI
+runtime-service adoption (carryover is recorded, not adopted),
+and — until the staging + quiesce/jump slice lands — execute
+itself: a well-formed load returns `-ENOSYS` naming the missing
+step rather than staging an image `reboot(LINUX_REBOOT_CMD_KEXEC)`
+cannot run. `KEXEC_FILE_UNLOAD` of the (always empty) slot
+succeeds, as on Linux. CRIU-context state that cannot survive a
+kexec is refused by name, not carried: connected TCP already
+refuses in the CRIU socket planner; GPU contexts, io_uring rings
+and BPF programs are remainder-issue items for the same
+treatment before any restore-after-kexec claim.
+
 ## Remainder (#4008)
 
 Remaining device-state tolerance (per-driver reset-first audit,

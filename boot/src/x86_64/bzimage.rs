@@ -949,4 +949,84 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/bzimage", smoke_cmdline_namespace_classification);
+
+    /// NARF-to-NARF: the zero page the loader builds
+    /// (`narf_boot_protocol::kexec::build_zero_page`) parses back
+    /// through this module with every handoff field intact — the
+    /// builder and parser cannot drift apart.
+    fn smoke_kexec_zero_page_round_trip() -> TestResult {
+        use narf_boot_protocol::kexec::{
+            build_zero_page, E820Entry, EfiCarryover, Framebuffer, Handoff,
+        };
+        let e820 = [
+            E820Entry {
+                addr: 0,
+                size: 0x9_fc00,
+                kind: 1,
+            },
+            E820Entry {
+                addr: 0x10_0000,
+                size: 0x7ff0_0000,
+                kind: 1,
+            },
+            E820Entry {
+                addr: 0x8000_0000,
+                size: 0x10_0000,
+                kind: 2,
+            },
+        ];
+        let handoff = Handoff {
+            setup: SetupParams {
+                setup_sects: 4,
+                syssize_paragraphs: 0x50_0000,
+                code32_start: 0x1000_0000,
+                kernel_alignment: 0x20_0000,
+                init_size: 0x600_0000,
+                cmdline_size: 2048,
+                initrd_addr_max: 0x7fff_ffff,
+            },
+            e820: &e820,
+            rsdp: 0x7f000,
+            cmdline_ptr: 0x8000,
+            ramdisk: (0x2000_0000, 0x40_0000),
+            framebuffer: Some(Framebuffer {
+                base: 0x1_8000_0000,
+                width: 1024,
+                height: 768,
+                depth: 32,
+                pitch: 4096,
+            }),
+            setup_data: 0x9000,
+            efi: Some(EfiCarryover {
+                systab: 0x1_0000_1000,
+                memmap: 0x1_0000_2000,
+                memmap_size: 4096,
+                memdesc_size: 48,
+                memdesc_version: 1,
+                secure_boot: 1,
+            }),
+        };
+        let mut page = [0u8; ZERO_PAGE_SIZE];
+        if build_zero_page(&mut page, &handoff).is_err() {
+            return TestResult::Fail("kexec zero-page build failed");
+        }
+        let (mut map, mut types) = blank_map();
+        let Ok((count, parsed)) = parse_zero_page(&page, &mut map, &mut types) else {
+            return TestResult::Fail("kexec zero page did not parse");
+        };
+        if count != 3
+            || parsed.rsdp != Some(0x7f000)
+            || parsed.cmdline_ptr != 0x8000
+            || parsed.initramfs != Some((0x2000_0000, 0x40_0000))
+            || parsed.setup_data != 0x9000
+            || parsed.secure_boot != 1
+            || parsed.framebuffer.is_none()
+            || parsed.efi.map(|efi| efi.systab) != Some(0x1_0000_1000)
+            || parsed.kernel_range != Some((0x1000_0000, 0x7000_0000))
+        {
+            return TestResult::Fail("kexec handoff fields did not round-trip");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/bzimage", smoke_kexec_zero_page_round_trip);
 }

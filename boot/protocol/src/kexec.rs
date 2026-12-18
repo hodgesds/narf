@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! NARF-to-NARF kexec: the loader half of the bzImage handoff
+//! (issue #4008, reverse/general direction).
+//!
+//! Linux-to-NARF already works through the setup header + zero-page
+//! parser ([`crate::bzimage`], `boot/src/x86_64/bzimage.rs`). This
+//! module is what a NARF kernel needs to be the *loader*: validate a
+//! `kexec_load(2)` segment list or a `kexec_file_load(2)` bzImage the
+//! way Linux's compat personality promises, and build the zero page
+//! (`struct boot_params`) the next kernel's parser will read —
+//! e820 map, cmdline pointer, initramfs region, ACPI RSDP,
+//! `screen_info` framebuffer, `setup_data` chain head, and the EFI
+//! carryover block, at exactly the offsets the parser reads.
+//!
+//! Honesty contract, same as the header module: everything this
+//! module cannot yet do is refused *by name* ([`Refusal`]), never
+//! silently approximated. Crash-kernel (kdump) images, preserve-
+//! context, foreign-arch images, and EFI runtime-service adoption
+//! are named refusals; the quiesce-and-jump execute step (AP
+//! parking, DMA/MSI quiesce, purgatory) is the next slice and is
+//! likewise refused by name at the syscall surface until it lands.
+//! Validation here is pure: it authorizes no dereference of the
+//! physical addresses it checks.
+
+use crate::bzimage::{off, read_setup_header, write_setup_header, SetupHeader, SetupParams};
+use crate::Error;
+
+/// `kexec_load` flags (`include/uapi/linux/kexec.h`).
+pub const KEXEC_ON_CRASH: u64 = 0x0000_0001;
+pub const KEXEC_PRESERVE_CONTEXT: u64 = 0x0000_0002;
+pub const KEXEC_ARCH_MASK: u64 = 0xffff_0000;
+/// `KEXEC_ARCH_X86_64` = `EM_X86_64 << 16`.
+pub const KEXEC_ARCH_X86_64: u64 = 62 << 16;
+/// `KEXEC_ARCH_AARCH64` = `EM_AARCH64 << 16`.
+pub const KEXEC_ARCH_AARCH64: u64 = 183 << 16;
+
+/// `kexec_file_load` flags (`include/uapi/linux/kexec.h`).
+pub const KEXEC_FILE_UNLOAD: u64 = 0x0000_0001;
+pub const KEXEC_FILE_ON_CRASH: u64 = 0x0000_0002;
+pub const KEXEC_FILE_NO_INITRAMFS: u64 = 0x0000_0004;
+pub const KEXEC_FILE_DEBUG: u64 = 0x0000_0008;
+pub const KEXEC_FILE_NO_CMA: u64 = 0x0000_0010;
+
+/// `KEXEC_SEGMENT_MAX`: Linux's cap on `kexec_load` segments.
+pub const KEXEC_SEGMENT_MAX: usize = 16;
+
+/// `LINUX_REBOOT_CMD_KEXEC`: `reboot(2)` executes a loaded image.
+pub const REBOOT_CMD_KEXEC: u64 = 0x4558_4543;
+
+/// Size of `struct boot_params`. The zero page is one page by ABI.
+pub const ZERO_PAGE_SIZE: usize = 4096;
+
+/// `e820_table` capacity in the zero page (protocol ABI).
+pub const E820_MAX_ENTRIES: usize = 128;
+
+/// A named refusal: a kexec request this kernel understands and
+/// deliberately does not perform yet. The syscall surface maps
+/// these to Linux errnos; the name is what logs and docs cite, so a
+/// refusal is never mistaken for a malformed request.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// `KEXEC_ON_CRASH` / `KEXEC_FILE_ON_CRASH`: no crash-kernel
+    /// (kdump) reservation or panic-path jump exists yet.
+    CrashKernel,
+    /// `KEXEC_PRESERVE_CONTEXT`: no context save/restore exists.
+    PreserveContext,
+    /// The image names a different architecture than the loader.
+    ArchMismatch,
+    /// EFI runtime services are recorded on carryover, not adopted
+    /// (`SetVirtualAddressMap` already ran under the first kernel).
+    EfiRuntimeAdoption,
+    /// The execute step — AP parking, DMA/MSI quiesce, purgatory
+    /// jump — is the next slice; a validated load is not staged.
+    ExecuteNotYet,
+}
+
+impl Refusal {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Refusal::CrashKernel => "kexec crash-kernel (kdump) image",
+            Refusal::PreserveContext => "kexec preserve-context",
+            Refusal::ArchMismatch => "kexec foreign-arch image",
+            Refusal::EfiRuntimeAdoption => "kexec EFI runtime-service adoption",
+            Refusal::ExecuteNotYet => "kexec execute (quiesce + purgatory jump)",
+        }
+    }
+}
+
+/// Why a kexec request was rejected: malformed (Linux `-EINVAL`
+/// territory) or understood-but-refused ([`Refusal`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KexecError {
+    Invalid(Error),
+    Refused(Refusal),
+}
+
+impl From<Error> for KexecError {
+    fn from(error: Error) -> Self {
+        KexecError::Invalid(error)
+    }
+}
+
+/// One `struct kexec_segment` as copied from userspace: copy
+/// `bufsz` bytes from user buffer `buf` to physical `mem`, zeroing
+/// up to `memsz`. Addresses are integers; nothing here dereferences
+/// them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub buf: u64,
+    pub bufsz: u64,
+    pub mem: u64,
+    pub memsz: u64,
+}
+
+/// A validated `kexec_load` request.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoadPlan {
+    pub entry: u64,
+    pub segment_count: usize,
+    /// Total physical span the segments occupy, bytes.
+    pub total_memsz: u64,
+}
+
+/// Validate a `kexec_load(entry, nr_segments, segments, flags)`
+/// request for an x86_64 loader. Linux order: flags first (unknown
+/// bits and the arch field), then the segment list. A segment must
+/// be page-aligned in `mem`/`memsz`, hold its buffer
+/// (`bufsz <= memsz`), not overlap another segment, and the entry
+/// point must land inside a segment — purgatory jumps there, so an
+/// entry outside the loaded image is a jump into whatever RAM
+/// happens to hold.
+pub fn validate_kexec_load(
+    entry: u64,
+    segments: &[Segment],
+    flags: u64,
+) -> Result<LoadPlan, KexecError> {
+    if flags & KEXEC_ON_CRASH != 0 {
+        return Err(KexecError::Refused(Refusal::CrashKernel));
+    }
+    if flags & KEXEC_PRESERVE_CONTEXT != 0 {
+        return Err(KexecError::Refused(Refusal::PreserveContext));
+    }
+    // Arch field: 0 means "native" to Linux's loader; anything but
+    // native-or-x86_64 is a foreign image, refused by name rather
+    // than loaded and jumped into.
+    match flags & KEXEC_ARCH_MASK {
+        0 | KEXEC_ARCH_X86_64 => {}
+        _ => return Err(KexecError::Refused(Refusal::ArchMismatch)),
+    }
+    if flags & !(KEXEC_ON_CRASH | KEXEC_PRESERVE_CONTEXT | KEXEC_ARCH_MASK) != 0 {
+        return Err(Error::InvalidSegment.into());
+    }
+    if segments.is_empty() || segments.len() > KEXEC_SEGMENT_MAX {
+        return Err(Error::InvalidSegment.into());
+    }
+    let mut total_memsz: u64 = 0;
+    let mut entry_covered = false;
+    for (i, segment) in segments.iter().enumerate() {
+        let end = segment
+            .mem
+            .checked_add(segment.memsz)
+            .ok_or(Error::Overflow)?;
+        if segment.memsz == 0
+            || segment.bufsz > segment.memsz
+            || segment.mem % crate::PAGE_SIZE != 0
+            || segment.memsz % crate::PAGE_SIZE != 0
+            || (segment.bufsz != 0 && segment.buf == 0)
+        {
+            return Err(Error::InvalidSegment.into());
+        }
+        for other in &segments[..i] {
+            let other_end = other.mem + other.memsz;
+            if segment.mem < other_end && other.mem < end {
+                return Err(Error::Overlap.into());
+            }
+        }
+        total_memsz = total_memsz
+            .checked_add(segment.memsz)
+            .ok_or(Error::Overflow)?;
+        entry_covered |= entry >= segment.mem && entry < end;
+    }
+    if !entry_covered {
+        return Err(Error::InvalidSegment.into());
+    }
+    Ok(LoadPlan {
+        entry,
+        segment_count: segments.len(),
+        total_memsz,
+    })
+}
+
+/// A validated `kexec_file_load` request: the image is a bzImage
+/// whose setup header this kernel's own parser accepts, so a
+/// NARF-emitted image (#4056) and a Linux bzImage take the same
+/// path — general-purpose kexec, not a NARF-only format.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FileLoadPlan {
+    pub header: SetupHeader,
+    /// Payload offset in the file: `(setup_sects + 1) * 512`.
+    pub payload_offset: usize,
+    /// Payload bytes to place at `code32_start`: `syssize * 16`.
+    pub payload_len: usize,
+    pub no_initramfs: bool,
+}
+
+/// Validate `kexec_file_load(kernel_fd, initrd_fd, cmdline_len,
+/// cmdline, flags)` given the kernel image bytes. `cmdline_len`
+/// includes the terminating NUL, as Linux counts it; the image's
+/// advertised `cmdline_size` is the bound, so an over-long cmdline
+/// is refused at load instead of truncated at boot.
+pub fn validate_kexec_file_load(
+    image: &[u8],
+    cmdline_len: usize,
+    flags: u64,
+) -> Result<FileLoadPlan, KexecError> {
+    if flags & KEXEC_FILE_ON_CRASH != 0 {
+        return Err(KexecError::Refused(Refusal::CrashKernel));
+    }
+    let known =
+        KEXEC_FILE_UNLOAD | KEXEC_FILE_ON_CRASH | KEXEC_FILE_NO_INITRAMFS | KEXEC_FILE_DEBUG;
+    // KEXEC_FILE_NO_CMA is a placement hint with no meaning without
+    // a CMA allocator; accept-and-ignore would be a silent lie, so
+    // it falls in the unknown-bits refusal below.
+    if flags & !known != 0 {
+        return Err(Error::InvalidSegment.into());
+    }
+    if flags & KEXEC_FILE_UNLOAD != 0 {
+        // Unload names no image; the caller handles it before
+        // reading the fd. Reaching here with an image is malformed.
+        return Err(Error::InvalidSegment.into());
+    }
+    let header = read_setup_header(image)?;
+    let payload_offset = (usize::from(header.setup_sects) + 1) * 512;
+    let payload_len =
+        usize::try_from(u64::from(header.syssize) * 16).map_err(|_| Error::Overflow)?;
+    if header.syssize == 0
+        || payload_offset
+            .checked_add(payload_len)
+            .is_none_or(|end| end > image.len())
+    {
+        return Err(Error::Truncated.into());
+    }
+    if header.code32_start == 0 || header.init_size == 0 {
+        return Err(Error::InvalidBzImage.into());
+    }
+    if cmdline_len > header.cmdline_size as usize {
+        return Err(Error::InvalidCommandLine.into());
+    }
+    Ok(FileLoadPlan {
+        header,
+        payload_offset,
+        payload_len,
+        no_initramfs: flags & KEXEC_FILE_NO_INITRAMFS != 0,
+    })
+}
+
+/// One e820 entry as the zero page carries it. `kind` is the raw
+/// e820 type (1 usable, 2 reserved, 3 ACPI reclaimable, 4 NVS,
+/// 5 unusable) — the next kernel's parser maps it, the loader
+/// copies it verbatim from its own memory map.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct E820Entry {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u32,
+}
+
+/// `screen_info` linear framebuffer to carry over, when the loader
+/// has one. `None` is a legitimate headless/text handoff.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Framebuffer {
+    pub base: u64,
+    pub width: u16,
+    pub height: u16,
+    pub depth: u16,
+    pub pitch: u16,
+}
+
+/// EFI carryover to stamp into `efi_info` + `secure_boot`. Recorded
+/// for the next kernel's DMI/TPM/config-table carryover (#4269);
+/// runtime services are *not* adopted (see
+/// [`Refusal::EfiRuntimeAdoption`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EfiCarryover {
+    pub systab: u64,
+    pub memmap: u64,
+    pub memmap_size: u32,
+    pub memdesc_size: u32,
+    pub memdesc_version: u32,
+    pub secure_boot: u8,
+}
+
+/// Everything the loader stamps into the zero page. Physical
+/// addresses of buffers the loader has already placed (cmdline,
+/// initramfs, `setup_data` chain); 0 means absent.
+#[derive(Copy, Clone, Debug)]
+pub struct Handoff<'a> {
+    pub setup: SetupParams,
+    pub e820: &'a [E820Entry],
+    pub rsdp: u64,
+    pub cmdline_ptr: u64,
+    /// `(start, size)`; size 0 means no initramfs.
+    pub ramdisk: (u64, u64),
+    pub framebuffer: Option<Framebuffer>,
+    pub setup_data: u64,
+    pub efi: Option<EfiCarryover>,
+}
+
+// Zero-page offsets the setup header does not own (Linux
+// `struct boot_params`); the parser in `boot/src/x86_64/bzimage.rs`
+// reads exactly these.
+mod zp {
+    pub const SCREEN_LFB_WIDTH: usize = 0x12;
+    pub const SCREEN_LFB_HEIGHT: usize = 0x14;
+    pub const SCREEN_LFB_DEPTH: usize = 0x16;
+    pub const SCREEN_LFB_BASE: usize = 0x18;
+    pub const SCREEN_LFB_LINELENGTH: usize = 0x24;
+    pub const SCREEN_CAPABILITIES: usize = 0x36;
+    pub const SCREEN_EXT_LFB_BASE: usize = 0x3a;
+    pub const ACPI_RSDP_ADDR: usize = 0x70;
+    pub const EXT_RAMDISK_IMAGE: usize = 0xc0;
+    pub const EXT_RAMDISK_SIZE: usize = 0xc4;
+    pub const EXT_CMD_LINE_PTR: usize = 0xc8;
+    pub const EFI_INFO: usize = 0x1c0;
+    pub const SECURE_BOOT: usize = 0x1ec;
+    pub const E820_ENTRIES: usize = 0x1e8;
+    pub const HDR_SETUP_DATA: usize = 0x250;
+    pub const E820_TABLE: usize = 0x2d0;
+    pub const E820_ENTRY_SIZE: usize = 20;
+    /// `efi_loader_signature` for a 64-bit EFI loader (`EL64`).
+    pub const EFI64_LOADER_SIGNATURE: u32 = 0x3436_4c45;
+    /// `screen_info.capabilities`: 64-bit `lfb_base`.
+    pub const VIDEO_CAPABILITY_64BIT_BASE: u32 = 1 << 1;
+    /// `type_of_loader`: 0xFF = undefined/other, the honest value
+    /// for a loader with no assigned ID.
+    pub const TYPE_OF_LOADER_OTHER: u8 = 0xff;
+}
+
+/// Build the zero page for the next kernel into `page` (zeroed
+/// first; exactly [`ZERO_PAGE_SIZE`] bytes). The setup header is
+/// stamped by the same writer that emits bzImage files, then the
+/// loader-filled fields (`code32_start` already in `setup`,
+/// ramdisk/cmdline pointers with their `ext_*` high halves, e820,
+/// RSDP, framebuffer, EFI carryover) are filled in — the mirror
+/// image of the parser, pinned by round-trip tests on both sides.
+pub fn build_zero_page(page: &mut [u8], handoff: &Handoff<'_>) -> Result<(), KexecError> {
+    if page.len() != ZERO_PAGE_SIZE {
+        return Err(Error::BufferTooSmall.into());
+    }
+    if handoff.e820.is_empty() || handoff.e820.len() > E820_MAX_ENTRIES {
+        return Err(Error::InvalidMemoryMap.into());
+    }
+    for entry in handoff.e820 {
+        if entry.size == 0 || entry.addr.checked_add(entry.size).is_none() {
+            return Err(Error::InvalidMemoryMap.into());
+        }
+    }
+    let (ramdisk_image, ramdisk_size) = handoff.ramdisk;
+    if ramdisk_size != 0 {
+        // The header advertises `initrd_addr_max`; placing the
+        // initrd above the bound the image declared would break
+        // the contract the next kernel parsed. Refuse, don't clip.
+        let end = ramdisk_image
+            .checked_add(ramdisk_size)
+            .ok_or(Error::Overflow)?;
+        if ramdisk_image == 0 || end - 1 > u64::from(handoff.setup.initrd_addr_max) {
+            return Err(Error::InvalidModule.into());
+        }
+    }
+    if handoff.rsdp != 0 && handoff.rsdp % 16 != 0 {
+        return Err(Error::InvalidMemoryMap.into());
+    }
+    if let Some(fb) = handoff.framebuffer {
+        let min_pitch = u32::from(fb.width) * u32::from(fb.depth) / 8;
+        if fb.base == 0
+            || fb.width == 0
+            || fb.height == 0
+            || fb.depth == 0
+            || u32::from(fb.pitch) < min_pitch
+        {
+            return Err(Error::InvalidModule.into());
+        }
+    }
+
+    page.fill(0);
+    write_setup_header(page, &handoff.setup)?;
+    let mut put = |at: usize, bytes: &[u8]| {
+        page[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    put(off::HDR_TYPE_OF_LOADER, &[zp::TYPE_OF_LOADER_OTHER]);
+    put(
+        off::HDR_RAMDISK_IMAGE,
+        &(ramdisk_image as u32).to_le_bytes(),
+    );
+    put(
+        zp::EXT_RAMDISK_IMAGE,
+        &((ramdisk_image >> 32) as u32).to_le_bytes(),
+    );
+    put(off::HDR_RAMDISK_SIZE, &(ramdisk_size as u32).to_le_bytes());
+    put(
+        zp::EXT_RAMDISK_SIZE,
+        &((ramdisk_size >> 32) as u32).to_le_bytes(),
+    );
+    put(
+        off::HDR_CMD_LINE_PTR,
+        &(handoff.cmdline_ptr as u32).to_le_bytes(),
+    );
+    put(
+        zp::EXT_CMD_LINE_PTR,
+        &((handoff.cmdline_ptr >> 32) as u32).to_le_bytes(),
+    );
+    put(zp::ACPI_RSDP_ADDR, &handoff.rsdp.to_le_bytes());
+    put(zp::HDR_SETUP_DATA, &handoff.setup_data.to_le_bytes());
+    put(zp::E820_ENTRIES, &[handoff.e820.len() as u8]);
+    for (i, entry) in handoff.e820.iter().enumerate() {
+        let at = zp::E820_TABLE + i * zp::E820_ENTRY_SIZE;
+        put(at, &entry.addr.to_le_bytes());
+        put(at + 8, &entry.size.to_le_bytes());
+        put(at + 16, &entry.kind.to_le_bytes());
+    }
+    if let Some(fb) = handoff.framebuffer {
+        put(zp::SCREEN_LFB_WIDTH, &fb.width.to_le_bytes());
+        put(zp::SCREEN_LFB_HEIGHT, &fb.height.to_le_bytes());
+        put(zp::SCREEN_LFB_DEPTH, &fb.depth.to_le_bytes());
+        put(zp::SCREEN_LFB_BASE, &(fb.base as u32).to_le_bytes());
+        put(
+            zp::SCREEN_EXT_LFB_BASE,
+            &((fb.base >> 32) as u32).to_le_bytes(),
+        );
+        put(zp::SCREEN_LFB_LINELENGTH, &fb.pitch.to_le_bytes());
+        put(
+            zp::SCREEN_CAPABILITIES,
+            &zp::VIDEO_CAPABILITY_64BIT_BASE.to_le_bytes(),
+        );
+    }
+    if let Some(efi) = handoff.efi {
+        let at = zp::EFI_INFO;
+        put(at, &zp::EFI64_LOADER_SIGNATURE.to_le_bytes());
+        put(at + 4, &(efi.systab as u32).to_le_bytes());
+        put(at + 8, &efi.memdesc_size.to_le_bytes());
+        put(at + 12, &efi.memdesc_version.to_le_bytes());
+        put(at + 16, &(efi.memmap as u32).to_le_bytes());
+        put(at + 20, &efi.memmap_size.to_le_bytes());
+        put(at + 24, &((efi.systab >> 32) as u32).to_le_bytes());
+        put(at + 28, &((efi.memmap >> 32) as u32).to_le_bytes());
+        put(zp::SECURE_BOOT, &[efi.secure_boot]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::bzimage::{KERNEL_ALIGNMENT, SETUP_SECTS};
+    use std::vec;
+
+    fn segment(mem: u64, memsz: u64) -> Segment {
+        Segment {
+            buf: 0x1000,
+            bufsz: memsz,
+            mem,
+            memsz,
+        }
+    }
+
+    #[test]
+    fn load_accepts_native_and_x86_64_arch() {
+        let segments = [segment(0x1000_0000, 0x20_0000), segment(0x8000, 0x1000)];
+        for flags in [0, KEXEC_ARCH_X86_64] {
+            let plan = validate_kexec_load(0x1000_0200, &segments, flags).unwrap();
+            assert_eq!(plan.segment_count, 2);
+            assert_eq!(plan.total_memsz, 0x20_1000);
+        }
+    }
+
+    #[test]
+    fn load_refuses_by_name() {
+        let segments = [segment(0x1000_0000, 0x1000)];
+        assert_eq!(
+            validate_kexec_load(0x1000_0000, &segments, KEXEC_ON_CRASH),
+            Err(KexecError::Refused(Refusal::CrashKernel))
+        );
+        assert_eq!(
+            validate_kexec_load(0x1000_0000, &segments, KEXEC_PRESERVE_CONTEXT),
+            Err(KexecError::Refused(Refusal::PreserveContext))
+        );
+        assert_eq!(
+            validate_kexec_load(0x1000_0000, &segments, KEXEC_ARCH_AARCH64),
+            Err(KexecError::Refused(Refusal::ArchMismatch))
+        );
+    }
+
+    #[test]
+    fn load_rejects_malformed_segments() {
+        let good = segment(0x1000_0000, 0x2000);
+        // Entry outside every segment.
+        assert!(validate_kexec_load(0x2000_0000, &[good], 0).is_err());
+        // Overlap.
+        assert_eq!(
+            validate_kexec_load(0x1000_0000, &[good, segment(0x1000_1000, 0x1000)], 0),
+            Err(KexecError::Invalid(Error::Overlap))
+        );
+        // bufsz > memsz, unaligned mem, empty list, unknown flag.
+        let mut bad = good;
+        bad.bufsz = bad.memsz + 1;
+        assert!(validate_kexec_load(0x1000_0000, &[bad], 0).is_err());
+        assert!(validate_kexec_load(0x1000_0001, &[segment(0x1000_0001, 0x1000)], 0).is_err());
+        assert!(validate_kexec_load(0x1000_0000, &[], 0).is_err());
+        assert!(validate_kexec_load(0x1000_0000, &[good], 0x4).is_err());
+        let many = vec![good; KEXEC_SEGMENT_MAX + 1];
+        assert!(validate_kexec_load(0x1000_0000, &many, 0).is_err());
+    }
+
+    fn bzimage_file() -> std::vec::Vec<u8> {
+        let mut image = vec![0u8; 2560 + 0x10_0000];
+        write_setup_header(
+            &mut image,
+            &SetupParams {
+                setup_sects: SETUP_SECTS,
+                syssize_paragraphs: 0x10_0000 / 16,
+                code32_start: 0x1000_0000,
+                kernel_alignment: KERNEL_ALIGNMENT,
+                init_size: 0x20_0000,
+                cmdline_size: crate::CMDLINE_CAP as u32,
+                initrd_addr_max: crate::bzimage::INITRD_ADDR_MAX,
+            },
+        )
+        .unwrap();
+        image
+    }
+
+    #[test]
+    fn file_load_accepts_bzimage_and_bounds_cmdline() {
+        let image = bzimage_file();
+        let plan = validate_kexec_file_load(&image, 64, 0).unwrap();
+        assert_eq!(plan.payload_offset, 2560);
+        assert_eq!(plan.payload_len, 0x10_0000);
+        assert!(!plan.no_initramfs);
+        assert!(validate_kexec_file_load(&image, crate::CMDLINE_CAP + 1, 0).is_err());
+        assert_eq!(
+            validate_kexec_file_load(&image, 0, KEXEC_FILE_ON_CRASH),
+            Err(KexecError::Refused(Refusal::CrashKernel))
+        );
+        assert!(validate_kexec_file_load(&image, 0, KEXEC_FILE_NO_CMA).is_err());
+        // Truncated payload and non-bzImage are malformed, not refused.
+        assert!(validate_kexec_file_load(&image[..3000], 0, 0).is_err());
+        assert!(validate_kexec_file_load(&vec![0u8; 4096], 0, 0).is_err());
+    }
+
+    fn handoff<'a>(e820: &'a [E820Entry]) -> Handoff<'a> {
+        Handoff {
+            setup: SetupParams {
+                setup_sects: SETUP_SECTS,
+                syssize_paragraphs: 0x50_0000,
+                code32_start: 0x1000_0000,
+                kernel_alignment: KERNEL_ALIGNMENT,
+                init_size: 0x600_0000,
+                cmdline_size: crate::CMDLINE_CAP as u32,
+                initrd_addr_max: crate::bzimage::INITRD_ADDR_MAX,
+            },
+            e820,
+            rsdp: 0x7f000,
+            cmdline_ptr: 0x8000,
+            ramdisk: (0x2000_0000, 0x40_0000),
+            framebuffer: Some(Framebuffer {
+                base: 0x1_8000_0000,
+                width: 1024,
+                height: 768,
+                depth: 32,
+                pitch: 4096,
+            }),
+            setup_data: 0x9000,
+            efi: Some(EfiCarryover {
+                systab: 0x1_0000_1000,
+                memmap: 0x1_0000_2000,
+                memmap_size: 4096,
+                memdesc_size: 48,
+                memdesc_version: 1,
+                secure_boot: 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn zero_page_round_trips_header_and_loader_fields() {
+        let e820 = [
+            E820Entry {
+                addr: 0,
+                size: 0x9fc00,
+                kind: 1,
+            },
+            E820Entry {
+                addr: 0x100000,
+                size: 0x7ff0_0000,
+                kind: 1,
+            },
+        ];
+        let mut page = [0xa5u8; ZERO_PAGE_SIZE];
+        build_zero_page(&mut page, &handoff(&e820)).unwrap();
+        let header = read_setup_header(&page).unwrap();
+        assert_eq!(header.code32_start, 0x1000_0000);
+        assert_eq!(header.ramdisk_image, 0x2000_0000);
+        assert_eq!(header.ramdisk_size, 0x40_0000);
+        assert_eq!(header.cmd_line_ptr, 0x8000);
+        assert_eq!(page[zp::E820_ENTRIES], 2);
+        assert_eq!(
+            u64::from_le_bytes(
+                page[zp::ACPI_RSDP_ADDR..zp::ACPI_RSDP_ADDR + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x7f000
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                page[zp::HDR_SETUP_DATA..zp::HDR_SETUP_DATA + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x9000
+        );
+        assert_eq!(page[zp::SECURE_BOOT], 1);
+    }
+
+    #[test]
+    fn zero_page_refuses_unhonest_handoffs() {
+        let e820 = [E820Entry {
+            addr: 0,
+            size: 0x100000,
+            kind: 1,
+        }];
+        let mut page = [0u8; ZERO_PAGE_SIZE];
+        // Initrd above the advertised initrd_addr_max.
+        let mut bad = handoff(&e820);
+        bad.ramdisk = (0x8000_0000, 0x1000);
+        assert!(build_zero_page(&mut page, &bad).is_err());
+        // Unaligned RSDP, empty map, short page.
+        let mut bad = handoff(&e820);
+        bad.rsdp = 0x7f001;
+        assert!(build_zero_page(&mut page, &bad).is_err());
+        assert!(build_zero_page(&mut page, &handoff(&[])).is_err());
+        assert!(build_zero_page(&mut page[..2048], &handoff(&e820)).is_err());
+    }
+}
