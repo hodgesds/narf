@@ -989,10 +989,29 @@ pub fn bnep_info(dst: [u8; 6]) -> Option<BnepConnInfo> {
     f(dst)
 }
 
+
+// ── ISO socket handler registry (#4062) ─────────────────────────────
+
+/// Whether an ISO socket datapath is installed. The pump installs
+/// this when its CIS/SDU datapath lands; until then
+/// `BTPROTO_ISO` creation is `-EPROTONOSUPPORT`, so no dead
+/// socket is advertised (the BNEP pattern).
+static BT_ISO_AVAILABLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the ISO socket availability marker (narf_bluetooth pump).
+pub fn install_bt_iso_handler(marker: fn() -> bool) {
+    BT_ISO_AVAILABLE.store(marker as usize, Ordering::Release);
+}
+
+/// Whether `BTPROTO_ISO` sockets are admitted.
+pub fn bt_iso_available() -> bool {
+    BT_ISO_AVAILABLE.load(Ordering::Acquire) != 0
+}
+
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 39] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 40] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
@@ -1032,6 +1051,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 39] = [
     &BNEP_DEL,
     &BNEP_LIST,
     &BNEP_INFO,
+    &BT_ISO_AVAILABLE,
 ];
 
 /// The providers installed in this broker, as a test that installs fakes
@@ -1040,7 +1060,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 39] = [
 /// counts).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ProviderSnapshot([usize; 39]);
+pub struct ProviderSnapshot([usize; 40]);
 
 /// Snapshot every provider slot (tests).
 #[doc(hidden)]

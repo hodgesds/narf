@@ -83,7 +83,9 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         // changes need CAP_NET_ADMIN from the opener as well as the sender.
         sock.record_opener_net_admin(task);
     }
-    let new_fd = match fd::install(task, crate::fd::FdEntry {
+    let new_fd = match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops: sock.clone(),
             offset: 0,
             flags: if sock_cloexec {
@@ -97,7 +99,8 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
                 } else {
                     0
                 },
-        }) {
+        },
+    ) {
         Some(n) => n,
         None => {
             // Linux socket() → sock_map_fd → get_unused_fd_flags: a full
@@ -172,9 +175,9 @@ pub(super) fn validate_socket_create(
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
         AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET, AF_UNIX,
-        AF_XDP, PF_KEY_V2,
-        BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, IPPROTO_ICMP,
-        IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+        AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO,
+        BT_MAX_PROTO, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET,
+        SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
     const SOCK_MAX: u32 = 11; // SOCK_PACKET + 1, include/linux/net.h
@@ -290,8 +293,8 @@ pub(super) fn validate_socket_create(
             // an unregistered protocol → -EPROTONOSUPPORT. Then the per-proto
             // `create`: `hci_sock_create` accepts only SOCK_RAW → otherwise
             // -ESOCKTNOSUPPORT. HCI, L2CAP, SCO and RFCOMM are registered;
-            // BNEP is registered once the Bluetooth stack installs it; CMTP,
-            // HIDP, AVDTP and ISO are not.
+            // BNEP and ISO are registered once the Bluetooth stack
+            // installs them; CMTP, HIDP and AVDTP are not.
             if !(0..BT_MAX_PROTO).contains(&protocol) {
                 return Err(EINVAL);
             }
@@ -301,6 +304,7 @@ pub(super) fn validate_socket_create(
             //   RFCOMM → SOCK_STREAM
             //   SCO    → SOCK_SEQPACKET
             //   BNEP   → SOCK_RAW (bnep_sock_create)
+            //   ISO    → SOCK_SEQPACKET (iso_sock_create, #4062)
             match protocol as u32 {
                 BTPROTO_HCI if kind == SOCK_RAW => Ok((domain, kind, BTPROTO_HCI)),
                 BTPROTO_L2CAP
@@ -314,9 +318,12 @@ pub(super) fn validate_socket_create(
                     Err(EPROTONOSUPPORT)
                 }
                 BTPROTO_BNEP if kind == SOCK_RAW => Ok((domain, kind, BTPROTO_BNEP)),
-                BTPROTO_HCI | BTPROTO_L2CAP | BTPROTO_RFCOMM | BTPROTO_SCO | BTPROTO_BNEP => {
-                    Err(ESOCKTNOSUPPORT)
+                BTPROTO_ISO if !narf_filesystem::bluetooth::bt_iso_available() => {
+                    Err(EPROTONOSUPPORT)
                 }
+                BTPROTO_ISO if kind == SOCK_SEQPACKET => Ok((domain, kind, BTPROTO_ISO)),
+                BTPROTO_HCI | BTPROTO_L2CAP | BTPROTO_RFCOMM | BTPROTO_SCO | BTPROTO_BNEP
+                | BTPROTO_ISO => Err(ESOCKTNOSUPPORT),
                 _ => Err(EPROTONOSUPPORT),
             }
         }
