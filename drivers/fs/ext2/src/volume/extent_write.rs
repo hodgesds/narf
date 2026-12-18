@@ -1265,3 +1265,176 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(freed)
     }
 }
+
+/// ext2/ext4 writeback batch planner (#3276; Linux
+/// `ext4_writepages` / mpage allocation clustering): allocating
+/// folios (delayed allocation) need the inode lock and journal
+/// credits; non-allocating folios (already mapped) can write under
+/// no inode lock. Mixing them in one batch under the lock is the
+/// concurrency defect; the planner splits a folio run into
+/// allocating and non-allocating batches with credit estimates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WritebackFolio {
+    pub index: u64,
+    /// Delayed allocation: no block mapped yet.
+    pub allocating: bool,
+    pub dirty: bool,
+    pub writeback: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritebackBatchKind {
+    Allocating,
+    NonAllocating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WritebackBatch {
+    pub kind: WritebackBatchKind,
+    pub first_index: u64,
+    pub folio_count: u32,
+    /// Journal credits the batch needs (allocating only).
+    pub credits: u64,
+    /// Whether the inode lock must be held for this batch.
+    pub needs_inode_lock: bool,
+}
+
+/// Credits per allocating folio: bitmap + group descriptor +
+/// extent/inode block, matching the orphan-split accounting shape.
+pub const WRITEBACK_CREDITS_PER_ALLOC_FOLIO: u64 = 3;
+
+/// Plan the first batch from a folio slice (sorted by index):
+/// consecutive dirty, not-under-writeback folios of the same
+/// allocating class, capped by `max_batch`. Clean or in-flight
+/// folios break the batch.
+pub fn writeback_plan_batch(folios: &[WritebackFolio], max_batch: u32) -> Option<WritebackBatch> {
+    let first = folios.iter().find(|f| f.dirty && !f.writeback)?;
+    let kind = if first.allocating {
+        WritebackBatchKind::Allocating
+    } else {
+        WritebackBatchKind::NonAllocating
+    };
+    let mut count = 0u32;
+    let mut expected = first.index;
+    for folio in folios.iter().skip_while(|f| f.index != first.index) {
+        if !folio.dirty || folio.writeback || folio.index != expected {
+            break;
+        }
+        let folio_kind = if folio.allocating {
+            WritebackBatchKind::Allocating
+        } else {
+            WritebackBatchKind::NonAllocating
+        };
+        if folio_kind != kind || count >= max_batch.max(1) {
+            break;
+        }
+        count += 1;
+        expected += 1;
+    }
+    Some(WritebackBatch {
+        kind,
+        first_index: first.index,
+        folio_count: count,
+        credits: if kind == WritebackBatchKind::Allocating {
+            u64::from(count) * WRITEBACK_CREDITS_PER_ALLOC_FOLIO
+        } else {
+            0
+        },
+        needs_inode_lock: kind == WritebackBatchKind::Allocating,
+    })
+}
+
+/// Whole-run batch count, for the caller to decide whether the
+/// inode lock is needed at all for this writeback pass.
+pub fn writeback_batch_count(folios: &[WritebackFolio], max_batch: u32) -> u32 {
+    let mut remaining: &[WritebackFolio] = folios;
+    let mut batches = 0;
+    while let Some(batch) = writeback_plan_batch(remaining, max_batch) {
+        batches += 1;
+        let end = batch.first_index + u64::from(batch.folio_count);
+        let advance = remaining
+            .iter()
+            .position(|f| f.index >= end)
+            .unwrap_or(remaining.len());
+        remaining = &remaining[advance..];
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    batches
+}
+
+/// Whether any folio in the run needs allocation (and therefore
+/// the inode lock + journal transaction) this pass.
+pub fn writeback_needs_allocation(folios: &[WritebackFolio]) -> bool {
+    folios
+        .iter()
+        .any(|f| f.dirty && !f.writeback && f.allocating)
+}
+
+/// Cluster size decision: allocation clustering groups folios into
+/// one extent allocation; the cluster is bounded by the extent
+/// tree's contiguous run and the journal credit budget.
+pub fn writeback_cluster_folios(contiguous_folios: u32, credit_budget: u64) -> u32 {
+    let by_credits = (credit_budget / WRITEBACK_CREDITS_PER_ALLOC_FOLIO) as u32;
+    contiguous_folios.min(by_credits.max(1))
+}
+
+#[cfg(test)]
+mod wave3_ext2_writeback_batch_tests {
+    use super::*;
+
+    fn folio(index: u64, allocating: bool) -> WritebackFolio {
+        WritebackFolio {
+            index,
+            allocating,
+            dirty: true,
+            writeback: false,
+        }
+    }
+
+    #[test]
+    fn batches_split_on_allocating_class() {
+        let folios = [
+            folio(0, false),
+            folio(1, false),
+            folio(2, true),
+            folio(3, true),
+        ];
+        let batch = writeback_plan_batch(&folios, 16).unwrap();
+        assert_eq!(batch.kind, WritebackBatchKind::NonAllocating);
+        assert_eq!(batch.folio_count, 2);
+        assert!(!batch.needs_inode_lock);
+        assert_eq!(writeback_batch_count(&folios, 16), 2);
+        assert!(writeback_needs_allocation(&folios));
+    }
+
+    #[test]
+    fn allocating_batch_credits_and_lock() {
+        let folios = [folio(5, true), folio(6, true), folio(7, true)];
+        let batch = writeback_plan_batch(&folios, 16).unwrap();
+        assert_eq!(batch.credits, 9);
+        assert!(batch.needs_inode_lock);
+        assert_eq!(batch.first_index, 5);
+    }
+
+    #[test]
+    fn clean_and_inflight_break_batches() {
+        let mut folios = [folio(0, false), folio(1, false), folio(2, false)];
+        folios[1].writeback = true;
+        let batch = writeback_plan_batch(&folios, 16).unwrap();
+        assert_eq!(batch.folio_count, 1);
+        let clean = [WritebackFolio {
+            dirty: false,
+            ..folio(0, false)
+        }];
+        assert_eq!(writeback_plan_batch(&clean, 16), None);
+    }
+
+    #[test]
+    fn cluster_bounded_by_credits() {
+        assert_eq!(writeback_cluster_folios(100, 30), 10);
+        assert_eq!(writeback_cluster_folios(5, 300), 5);
+        assert_eq!(writeback_cluster_folios(5, 0), 1);
+    }
+}
