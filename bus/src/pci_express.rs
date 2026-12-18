@@ -262,6 +262,33 @@ pub const fn aspm_policy_control(
     }
 }
 
+/// Apply a platform ASPM policy to one link (#1849): compute the
+/// ASPM Control field from both ends' Link Capabilities
+/// ([`aspm_policy_control`], #4352) and program it on BOTH the
+/// endpoint and the upstream bridge — Linux `pcie_aspm` programs
+/// both ends, and a state enabled on one end only does not enter.
+/// Returns the programmed field, or `None` when the policy leaves
+/// firmware's programming untouched (`Default`, or a capability
+/// read absent) — safe to offer at probe. The decision existed
+/// with no programmer; ASPM state stayed firmware's choice.
+pub fn apply_aspm_policy(
+    cap: &Cap<BusDeviceCap, Write>,
+    policy: AspmPolicy,
+    endpoint: &BusDevice,
+    bridge: &BusDevice,
+) -> Result<Option<u16>, PcieCapError> {
+    cap.check_live()?;
+    let read_cap: Cap<BusDeviceCap, Read> = cap.derive()?;
+    let endpoint_caps = read_status(&read_cap, endpoint)?.link_caps;
+    let bridge_caps = read_status(&read_cap, bridge)?.link_caps;
+    let Some(field) = aspm_policy_control(policy, endpoint_caps, bridge_caps) else {
+        return Ok(None);
+    };
+    clear_and_set_link_control(cap, endpoint, LNKCTL_ASPMC, field)?;
+    clear_and_set_link_control(cap, bridge, LNKCTL_ASPMC, field)?;
+    Ok(Some(field))
+}
+
 /// Read-modify-write Link Control (PCIe cap + 0x10): clear `clear`,
 /// then set `set`. Returns the value *before* the write so callers
 /// can restore it — Linux `pcie_capability_clear_and_set_word(dev,
