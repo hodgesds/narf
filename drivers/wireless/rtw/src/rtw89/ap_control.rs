@@ -173,6 +173,21 @@ impl Armed {
     }
 }
 
+/// AP-role admission by chip (#1879). Only RTL8852B has an AP
+/// program in tree; every other chip refuses by name so an AP
+/// request on the wrong silicon is diagnosable instead of a
+/// bare `Error::Unsupported`. RTL8852A in particular has no A
+/// AP program — its station path existing does not imply AP.
+pub(super) const fn ap_role_admission(chip: ChipId) -> Result<(), &'static str> {
+    match chip {
+        ChipId::Rtl8852B => Ok(()),
+        ChipId::Rtl8852A => Err("rtl8852a: no AP program (station only)"),
+        ChipId::Rtl8852C => Err("rtl8852c: no AP program"),
+        ChipId::Rtl8851B => Err("rtl8851b: no AP program"),
+        ChipId::Rtl8922A => Err("rtl8922a: no AP program (BE station only)"),
+    }
+}
+
 pub(super) struct ApController {
     own: [u8; 6],
     secure: bool,
@@ -188,9 +203,9 @@ pub(super) struct ApController {
 impl ApController {
     pub(super) fn new(factory: &Factory) -> Result<Self, Error> {
         let identity = factory.identity().ok_or(Error::Terminal)?;
-        if identity.chip() != ChipId::Rtl8852B {
-            return Err(Error::Unsupported);
-        }
+        // Named refusal (#1879); the error surface stays
+        // Error::Unsupported until callers can carry the name.
+        ap_role_admission(identity.chip()).map_err(|_| Error::Unsupported)?;
         Ok(Self::with_identity(
             identity.mac(),
             identity.fuses().enabled(),
