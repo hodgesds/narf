@@ -407,22 +407,92 @@ pub unsafe fn dpc_isr(cfg_phys: u64, dpc_off: u16) -> Option<DpcEvent> {
     })
 }
 
-/// Drive the actual link-reset half of DPC recovery: clear TRIGGERED
-/// (RW1C) so the port leaves DPC, then re-program the control word
-/// to keep DPC armed for future events.
+/// Bounded RP-inactive wait before clearing TRIGGERED, mirroring
+/// Linux `dpc_wait_rp_inactive` (polls RP_BUSY, ~1 s ceiling).
+pub const RP_INACTIVE_WAIT_MS: u64 = 1000;
+
+/// Pure half of `dpc_wait_rp_inactive` (#1845): TRIGGERED may be
+/// cleared once RP_BUSY drops (the root port finished quiescing
+/// its internal state); while busy, wait inside the bounded
+/// window, then clear anyway — a port that never goes inactive
+/// must not stay contained forever. An all-ones status (port
+/// gone) never reads as inactive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RpWait {
+    /// RP_BUSY clear: clear TRIGGERED now.
+    Inactive,
+    /// Still busy inside the bounded window.
+    Wait,
+    /// Window expired while busy: clear anyway.
+    ClearAnyway,
+}
+
+pub const fn rp_wait_decision(status: u16, elapsed_ms: u64) -> RpWait {
+    if status != u16::MAX && status & sts::RP_BUSY == 0 {
+        return RpWait::Inactive;
+    }
+    if elapsed_ms >= RP_INACTIVE_WAIT_MS {
+        return RpWait::ClearAnyway;
+    }
+    RpWait::Wait
+}
+
+/// Drive the actual link-reset half of DPC recovery: wait for the
+/// root port to go inactive, clear TRIGGERED (RW1C) so the port
+/// leaves DPC, then re-program the control word to keep DPC armed
+/// for future events.
 ///
-/// Mirrors Linux's `dpc_reset_link()` body (with `dpc_wait_rp_inactive`
-/// + `pci_bridge_wait_for_secondary_bus` deferred to caller policy).
+/// Mirrors Linux's `dpc_reset_link()` body including
+/// `dpc_wait_rp_inactive` (`pci_bridge_wait_for_secondary_bus`
+/// remains caller policy).
 ///
 /// # Safety
 /// Same as `configure_dpc`.
 pub unsafe fn reset_link(cfg_phys: u64, dpc_off: u16) {
     // SAFETY: caller-asserted.
     unsafe {
+        // dpc_wait_rp_inactive: bounded poll of RP_BUSY before
+        // clearing TRIGGERED — clearing into a still-quiescing
+        // root port can re-trigger containment on stale state.
+        let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+        let start_ns = narf_time::monotonic_ns();
+        let _ = narf_scheduler::responsive_spin_until(
+            || {
+                // SAFETY: caller-asserted live config; status read.
+                let status = unsafe {
+                    core::ptr::read_volatile(
+                        (cfg_va + dpc_off as u64 + regs::STATUS as u64) as *const u16,
+                    )
+                };
+                let elapsed_ms = narf_time::monotonic_ns().saturating_sub(start_ns) / 1_000_000;
+                !matches!(rp_wait_decision(status, elapsed_ms), RpWait::Wait)
+            },
+            narf_time::Deadline::after_ms(RP_INACTIVE_WAIT_MS),
+        );
         clear_triggered(cfg_phys, dpc_off);
         // Re-arm DPC so the next fatal event still fires it. Linux's
         // dpc_enable runs in the resume hook; for narf we keep DPC
         // continuously armed.
         configure_dpc(cfg_phys, dpc_off);
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod rp_wait_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_dpc_rp_wait_decision() -> TestResult {
+        if rp_wait_decision(sts::TRIGGERED, 0) != RpWait::Inactive
+            || rp_wait_decision(sts::TRIGGERED | sts::RP_BUSY, 0) != RpWait::Wait
+            || rp_wait_decision(sts::RP_BUSY, RP_INACTIVE_WAIT_MS - 1) != RpWait::Wait
+            || rp_wait_decision(sts::RP_BUSY, RP_INACTIVE_WAIT_MS) != RpWait::ClearAnyway
+            || rp_wait_decision(u16::MAX, 0) != RpWait::Wait
+        {
+            return TestResult::Fail("DPC RP wait decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_dpc", smoke_dpc_rp_wait_decision);
 }
