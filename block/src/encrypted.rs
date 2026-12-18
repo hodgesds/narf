@@ -1003,3 +1003,111 @@ impl BlockDeviceSync for EncryptedBlockDevice {
             })
     }
 }
+
+// ── Slot-wrapped volume-key header (#1005) ───────────────────────
+
+/// Magic for the slot-wrapped volume-key record that follows the
+/// [`EncryptionHeader`] once the suspend slot service lands.
+pub const SLOT_HEADER_MAGIC: &[u8; 8] = b"NARF_SLK";
+pub const SLOT_HEADER_VERSION: u32 = 1;
+/// Sealed blobs are bounded so a corrupt length cannot make the
+/// open path allocate or read unboundedly.
+pub const SLOT_BLOB_MAX_LEN: u32 = 64 * 1024;
+
+/// Which slot factor wrapped the volume key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SlotFactor {
+    TpmPcrPolicy = 1,
+    Token = 2,
+    Passphrase = 3,
+}
+
+impl SlotFactor {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Self::TpmPcrPolicy,
+            2 => Self::Token,
+            3 => Self::Passphrase,
+            _ => return None,
+        })
+    }
+}
+
+/// On-disk slot record header (little-endian fields after the
+/// magic): version, factor, PCR-policy digest length, sealed
+/// blob length. The digest and blob follow the header.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SlotHeader {
+    pub factor: SlotFactor,
+    pub policy_digest_len: u32,
+    pub sealed_blob_len: u32,
+}
+
+pub const SLOT_HEADER_LEN: usize = 8 + 4 * 4;
+
+impl SlotHeader {
+    pub fn encode(self) -> Option<[u8; SLOT_HEADER_LEN]> {
+        if self.sealed_blob_len == 0 || self.sealed_blob_len > SLOT_BLOB_MAX_LEN {
+            return None;
+        }
+        if self.factor == SlotFactor::TpmPcrPolicy && self.policy_digest_len == 0 {
+            return None;
+        }
+        let mut buf = [0u8; SLOT_HEADER_LEN];
+        buf[..8].copy_from_slice(SLOT_HEADER_MAGIC);
+        buf[8..12].copy_from_slice(&SLOT_HEADER_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&(self.factor as u32).to_le_bytes());
+        buf[16..20].copy_from_slice(&self.policy_digest_len.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.sealed_blob_len.to_le_bytes());
+        Some(buf)
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < SLOT_HEADER_LEN || &buf[..8] != SLOT_HEADER_MAGIC {
+            return None;
+        }
+        let word =
+            |off: usize| u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        if word(8) != SLOT_HEADER_VERSION {
+            return None;
+        }
+        let header = Self {
+            factor: SlotFactor::from_u32(word(12))?,
+            policy_digest_len: word(16),
+            sealed_blob_len: word(20),
+        };
+        // Reuse encode's bounds as the decode validity check.
+        header.encode()?;
+        Some(header)
+    }
+}
+
+#[cfg(test)]
+mod slot_header_tests {
+    use super::*;
+
+    #[test]
+    fn slot_header_round_trip_and_bounds() {
+        let header = SlotHeader {
+            factor: SlotFactor::TpmPcrPolicy,
+            policy_digest_len: 32,
+            sealed_blob_len: 512,
+        };
+        let encoded = header.encode().expect("encode");
+        assert_eq!(SlotHeader::decode(&encoded), Some(header));
+
+        let no_policy = SlotHeader {
+            policy_digest_len: 0,
+            ..header
+        };
+        assert_eq!(no_policy.encode(), None);
+        let oversized = SlotHeader {
+            sealed_blob_len: SLOT_BLOB_MAX_LEN + 1,
+            ..header
+        };
+        assert_eq!(oversized.encode(), None);
+        assert_eq!(SlotHeader::decode(b"NARF_SLK"), None);
+        assert_eq!(SlotHeader::decode(&[0u8; SLOT_HEADER_LEN]), None);
+    }
+}
