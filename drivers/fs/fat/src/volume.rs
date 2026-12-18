@@ -27,7 +27,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
@@ -178,6 +178,11 @@ pub struct FatVolume<B: BlockDevice> {
     /// `msdos_sb_info::options`: the ownership and permission model, which
     /// for FAT lives entirely in the mount options.
     pub opts: crate::mount_opts::FatOpts,
+    /// Poisoned by a critical I/O error under
+    /// `errors=remount-ro` (#3687): later writes are refused
+    /// instead of compounding a possibly torn metadata update.
+    /// Reads and sync still proceed.
+    poisoned: AtomicBool,
     /// Per-file content generations backing
     /// `FileOps::mmap_cache_generation`, keyed by the same value
     /// `FatNode::inode_number` reports (the directory entry's position).
@@ -438,6 +443,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             tz_offset_secs: opts.tz_offset_secs,
             opts,
+            poisoned: AtomicBool::new(false),
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             entry_locators: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -620,7 +626,30 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// The FAT itself is written only through the FAT cache
     /// (`writeback_fat`). A raw write into the primary FAT still
     /// invalidates saved chain positions, but the cache does not see it.
+    /// Apply the `errors=` policy to a critical I/O failure:
+    /// `remount-ro` poisons the volume, `panic` panics as the
+    /// mount requested, `continue` does nothing.
+    fn note_io_error(&self) {
+        match self.opts.errors {
+            crate::mount_opts::ErrorsMode::Continue => {}
+            crate::mount_opts::ErrorsMode::RemountRo => {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            crate::mount_opts::ErrorsMode::Panic => {
+                panic!("fat: critical I/O error (errors=panic)");
+            }
+        }
+    }
+
+    fn check_write_allowed(&self) -> Result<(), FsError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(FsError::Io(BlockError::PermissionDenied));
+        }
+        Ok(())
+    }
+
     pub async fn write_sector(&self, lba: u64, src: &[u8]) -> Result<(), FsError> {
+        self.check_write_allowed()?;
         let io = self.io.lock().await;
         if src.len() != io.lbs {
             return Err(FsError::Io(BlockError::InvalidRange));
@@ -630,7 +659,11 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         if (start..end).contains(&lba) {
             self.invalidate_chain_positions();
         }
-        self.submit_write_locked(&io, lba, src).await
+        let result = self.submit_write_locked(&io, lba, src).await;
+        if result.is_err() {
+            self.note_io_error();
+        }
+        result
     }
 
     pub(crate) fn chain_generation(&self) -> u64 {
@@ -660,6 +693,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// several clusters (Linux merges the buffers of contiguous blocks
     /// into one bio the same way).
     pub(crate) async fn write_file_sectors(&self, lba: u64, src: &[u8]) -> Result<usize, FsError> {
+        self.check_write_allowed()?;
         let mut io = self.io.lock().await;
         let lbs = io.lbs;
         let bytes = src.len().min(io.max_io_bytes);
@@ -890,10 +924,17 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// data and directory write was submitted, and completed, before the
     /// operation that issued it returned, so the flush covers them too.
     pub async fn sync(&self) -> Result<(), FsError> {
-        self.writeback_fat().await?;
-        self.flush_fsinfo().await?;
-        let _io = self.io.lock().await;
-        self.device.flush_result().await.map_err(FsError::Io)
+        let result = async {
+            self.writeback_fat().await?;
+            self.flush_fsinfo().await?;
+            let _io = self.io.lock().await;
+            self.device.flush_result().await.map_err(FsError::Io)
+        }
+        .await;
+        if result.is_err() {
+            self.note_io_error();
+        }
+        result
     }
 }
 
