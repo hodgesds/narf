@@ -23,6 +23,7 @@ pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_btn_tool;
 pub mod hid_mt_features;
+pub mod hid_mt_geometry;
 pub mod hid_multitouch;
 pub mod hid_rmi;
 pub mod hid_sensor;
