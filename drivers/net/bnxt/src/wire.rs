@@ -721,3 +721,143 @@ mod tests {
     }
     kernel_test_in!("drivers/net/bnxt", smoke_bnxt_admission_plan);
 }
+
+/// HWRM reply-wait decision over the slice-1 wire codecs: a not-ready
+/// channel defers, no outstanding command is idle, a sequence mismatch is a
+/// channel error, and exceeding the timeout escalates to channel reset
+/// instead of waiting forever. No mailbox constants are invented.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BnxtHwrmTimeoutInput {
+    /// channel ready.
+    pub channel_ready: bool,
+    /// outstanding.
+    pub outstanding: u32,
+    /// seq matches.
+    pub seq_matches: bool,
+    /// elapsed ms.
+    pub elapsed_ms: u64,
+    /// timeout ms.
+    pub timeout_ms: u64,
+}
+
+/// Outcome of the HWRM reply wait decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BnxtHwrmTimeoutDecision {
+    /// WaitReply.
+    WaitReply,
+    /// Idle.
+    Idle,
+    /// DeferChannel.
+    DeferChannel,
+    /// ResetChannel.
+    ResetChannel,
+    /// RefuseSeqMismatch.
+    RefuseSeqMismatch,
+}
+
+/// Decide the bnxt hwrm timeout outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_bnxt_hwrm_timeout(input: BnxtHwrmTimeoutInput) -> BnxtHwrmTimeoutDecision {
+    if !input.channel_ready {
+        return BnxtHwrmTimeoutDecision::DeferChannel;
+    }
+    if input.outstanding == 0 {
+        return BnxtHwrmTimeoutDecision::Idle;
+    }
+    if !input.seq_matches {
+        return BnxtHwrmTimeoutDecision::RefuseSeqMismatch;
+    }
+    if input.elapsed_ms > input.timeout_ms {
+        return BnxtHwrmTimeoutDecision::ResetChannel;
+    }
+    BnxtHwrmTimeoutDecision::WaitReply
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn bnxt_hwrm_timeout_decision_code(decision: BnxtHwrmTimeoutDecision) -> u32 {
+    match decision {
+        BnxtHwrmTimeoutDecision::WaitReply => 0,
+        BnxtHwrmTimeoutDecision::Idle => 1,
+        BnxtHwrmTimeoutDecision::DeferChannel => 2,
+        BnxtHwrmTimeoutDecision::ResetChannel => 3,
+        BnxtHwrmTimeoutDecision::RefuseSeqMismatch => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn bnxt_hwrm_timeout_is_refusal(decision: BnxtHwrmTimeoutDecision) -> bool {
+    matches!(decision, BnxtHwrmTimeoutDecision::RefuseSeqMismatch)
+}
+
+#[cfg(feature = "kernel-test")]
+mod bnxt_hwrm_timeout_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_bnxt_hwrm_timeout_wave3700() -> TestResult {
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: false,
+            outstanding: 1,
+            seq_matches: true,
+            elapsed_ms: 0,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::DeferChannel
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 0,
+            seq_matches: true,
+            elapsed_ms: 0,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::Idle
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 1,
+            seq_matches: false,
+            elapsed_ms: 0,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::RefuseSeqMismatch
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 1,
+            seq_matches: true,
+            elapsed_ms: 2000,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::ResetChannel
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 1,
+            seq_matches: true,
+            elapsed_ms: 10,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::WaitReply
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if bnxt_hwrm_timeout_decision_code(BnxtHwrmTimeoutDecision::WaitReply) != 0 {
+            return TestResult::Fail("bnxt-hwrm-timeout decision code wrong");
+        }
+        if !bnxt_hwrm_timeout_is_refusal(BnxtHwrmTimeoutDecision::RefuseSeqMismatch) {
+            return TestResult::Fail("bnxt-hwrm-timeout refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt/src", smoke_bnxt_hwrm_timeout_wave3700);
+}
