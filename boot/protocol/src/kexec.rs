@@ -640,6 +640,184 @@ pub fn plan_execute(request: &ExecuteRequest) -> Result<ExecutePlan, KexecError>
     })
 }
 
+/// Lifecycle of the single normal-kexec image slot (#4274
+/// staging ownership): the state `/sys/kernel/kexec_loaded`
+/// reports and the execute path consumes. Linux keeps one
+/// loaded image; a second load replaces it only through an
+/// explicit unload or a fresh load that frees the old staging
+/// first, and execute is one-way. Modelling the transitions
+/// here, pure, means the syscall/sysfs wiring cannot invent a
+/// state (loaded-but-not-staged, executing-but-unloadable)
+/// the planners never validated.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LoadedState {
+    /// Nothing staged: `kexec_loaded` reads 0, execute refuses
+    /// [`Refusal::ExecuteNotYet`], unload is a successful no-op
+    /// (Linux `KEXEC_FILE_UNLOAD` on an empty slot).
+    Empty,
+    /// A validated image owns its staging pages: `kexec_loaded`
+    /// reads 1. The plan is the one [`plan_staging`] produced;
+    /// execute revalidates it through [`plan_execute`].
+    Staged(StagingPlan),
+    /// Execute has begun (APs parking / quiesce running): the
+    /// slot is frozen. Load and unload refuse — freeing staging
+    /// pages under a running quiesce is how purgatory copies
+    /// from reused RAM.
+    Executing(StagingPlan),
+}
+
+/// The loaded-image slot: state plus a generation that bumps on
+/// every transition, so a sysfs reader or a second loader can
+/// tell "same image" from "replaced under me" without comparing
+/// plans.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoadedImage {
+    state: LoadedState,
+    generation: u64,
+}
+
+impl Default for LoadedImage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoadedImage {
+    /// An empty slot at generation 0 (boot state).
+    pub const fn new() -> Self {
+        Self {
+            state: LoadedState::Empty,
+            generation: 0,
+        }
+    }
+
+    /// Current state.
+    pub const fn state(&self) -> LoadedState {
+        self.state
+    }
+
+    /// Transition generation; bumps on load, unload and
+    /// execute-begin, never wraps silently (saturates, and a
+    /// saturated generation still distinguishes every state a
+    /// boot can realistically reach).
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// `/sys/kernel/kexec_loaded` value: 1 only when an image
+    /// is actually staged (or executing), never for a merely
+    /// validated request.
+    pub const fn kexec_loaded(&self) -> u8 {
+        match self.state {
+            LoadedState::Empty => 0,
+            LoadedState::Staged(_) | LoadedState::Executing(_) => 1,
+        }
+    }
+
+    /// `/sys/kernel/kexec_crash_loaded` value: crash images are
+    /// refused by name ([`Refusal::CrashKernel`]) at load, so
+    /// this is honestly always 0 until kdump exists.
+    pub const fn kexec_crash_loaded(&self) -> u8 {
+        0
+    }
+
+    /// Stage `plan`, replacing any staged image. Returns the
+    /// replaced plan so the caller frees its staging pages
+    /// *after* the new image is recorded — never before, or a
+    /// failed replacement leaves the slot claiming an image
+    /// whose pages were freed. Refuses while executing, and
+    /// refuses crash/preserve flags by name exactly as
+    /// [`validate_kexec_load`] does, so the slot cannot be used
+    /// to launder a refused load into a staged one.
+    pub fn load(
+        &mut self,
+        plan: StagingPlan,
+        flags: u64,
+    ) -> Result<Option<StagingPlan>, KexecError> {
+        if flags & KEXEC_ON_CRASH != 0 {
+            return Err(KexecError::Refused(Refusal::CrashKernel));
+        }
+        if flags & KEXEC_PRESERVE_CONTEXT != 0 {
+            return Err(KexecError::Refused(Refusal::PreserveContext));
+        }
+        match self.state {
+            LoadedState::Executing(_) => Err(KexecError::Refused(Refusal::ExecuteNotYet)),
+            LoadedState::Empty => {
+                self.state = LoadedState::Staged(plan);
+                self.generation = self.generation.saturating_add(1);
+                Ok(None)
+            }
+            LoadedState::Staged(old) => {
+                self.state = LoadedState::Staged(plan);
+                self.generation = self.generation.saturating_add(1);
+                Ok(Some(old))
+            }
+        }
+    }
+
+    /// Unload the staged image, returning its plan so the
+    /// caller frees the staging pages. Empty-slot unload is a
+    /// successful no-op (Linux semantics); unload while
+    /// executing refuses.
+    pub fn unload(&mut self) -> Result<Option<StagingPlan>, KexecError> {
+        match self.state {
+            LoadedState::Empty => Ok(None),
+            LoadedState::Staged(plan) => {
+                self.state = LoadedState::Empty;
+                self.generation = self.generation.saturating_add(1);
+                Ok(Some(plan))
+            }
+            LoadedState::Executing(_) => Err(KexecError::Refused(Refusal::ExecuteNotYet)),
+        }
+    }
+
+    /// Begin execute: plan it through [`plan_execute`] (which
+    /// revalidates authority, flags and staging geometry) and,
+    /// only on success, freeze the slot in
+    /// [`LoadedState::Executing`]. A refused execute leaves the
+    /// slot exactly as it was — still staged, still unloadable.
+    pub fn begin_execute(
+        &mut self,
+        flags: u64,
+        initial_ns_cap_sys_boot: bool,
+        efi_runtime_adoption: bool,
+    ) -> Result<ExecutePlan, KexecError> {
+        let staging = match self.state {
+            LoadedState::Staged(plan) => Some(plan),
+            LoadedState::Empty => None,
+            LoadedState::Executing(_) => return Err(KexecError::Refused(Refusal::ExecuteNotYet)),
+        };
+        let plan = plan_execute(&ExecuteRequest {
+            staging,
+            flags,
+            initial_ns_cap_sys_boot,
+            efi_runtime_adoption,
+        })?;
+        if let LoadedState::Staged(staged) = self.state {
+            self.state = LoadedState::Executing(staged);
+            self.generation = self.generation.saturating_add(1);
+        }
+        Ok(plan)
+    }
+
+    /// Abort an execute that failed before the staging copy
+    /// started (the only point of no return is
+    /// [`ExecuteStep::CopyStagingToDestinations`]): the slot
+    /// returns to staged so the operator can unload or retry.
+    /// Aborting a non-executing slot is a no-op refusal-free
+    /// `false`, so error paths can call it unconditionally.
+    pub fn abort_execute(&mut self) -> bool {
+        match self.state {
+            LoadedState::Executing(plan) => {
+                self.state = LoadedState::Staged(plan);
+                self.generation = self.generation.saturating_add(1);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// One e820 entry as the zero page carries it. `kind` is the raw
 /// e820 type (1 usable, 2 reserved, 3 ACPI reclaimable, 4 NVS,
 /// 5 unusable) — the next kernel's parser maps it, the loader
@@ -1445,5 +1623,69 @@ mod w2l5_purgatory_tests {
         assert!(plan_purgatory(&staging(), &[seg]).is_err());
         seg.mem = 0x20_0000;
         assert!(plan_purgatory(&staging(), &[seg]).is_err());
+    }
+    fn staged_plan() -> StagingPlan {
+        StagingPlan {
+            entry: 0x10_0000,
+            segment_staging: {
+                let mut a = [0u64; KEXEC_SEGMENT_MAX];
+                a[0] = 0x80_0000;
+                a
+            },
+            segment_count: 1,
+            purgatory: 0x90_0000,
+            zero_page: 0x90_0000 + crate::PAGE_SIZE,
+            cmdline: 0,
+            total_staged: 0x1_0000,
+        }
+    }
+
+    #[test]
+    fn loaded_image_lifecycle_is_honest() {
+        let mut slot = LoadedImage::new();
+        assert_eq!(slot.kexec_loaded(), 0);
+        assert_eq!(slot.kexec_crash_loaded(), 0);
+        // Empty unload succeeds (Linux); empty execute refuses.
+        assert_eq!(slot.unload(), Ok(None));
+        assert!(slot.begin_execute(0, true, false).is_err());
+        // Crash/preserve loads refuse by name, slot untouched.
+        assert_eq!(
+            slot.load(staged_plan(), KEXEC_ON_CRASH),
+            Err(KexecError::Refused(Refusal::CrashKernel))
+        );
+        assert_eq!(slot.kexec_loaded(), 0);
+        // Load, replace (old plan returned for freeing), unload.
+        assert_eq!(slot.load(staged_plan(), 0), Ok(None));
+        assert_eq!(slot.kexec_loaded(), 1);
+        let gen = slot.generation();
+        let mut newer = staged_plan();
+        newer.entry = 0x20_0000;
+        assert_eq!(slot.load(newer, 0).unwrap().unwrap().entry, 0x10_0000);
+        assert!(slot.generation() > gen);
+        assert_eq!(slot.unload().unwrap().unwrap().entry, 0x20_0000);
+        assert_eq!(slot.kexec_loaded(), 0);
+    }
+
+    #[test]
+    fn executing_slot_is_frozen_and_abort_restores() {
+        let mut slot = LoadedImage::new();
+        slot.load(staged_plan(), 0).unwrap();
+        // Authority refusal leaves the slot staged + unloadable.
+        assert_eq!(
+            slot.begin_execute(0, false, false),
+            Err(KexecError::Refused(Refusal::ExecuteAuthority))
+        );
+        assert!(matches!(slot.state(), LoadedState::Staged(_)));
+        let plan = slot.begin_execute(0, true, false).unwrap();
+        assert_eq!(plan.steps[0], ExecuteStep::ParkAps);
+        assert_eq!(slot.kexec_loaded(), 1);
+        // Frozen: no load, no unload, no second execute.
+        assert!(slot.load(staged_plan(), 0).is_err());
+        assert!(slot.unload().is_err());
+        assert!(slot.begin_execute(0, true, false).is_err());
+        // Abort before the copy restores staged; second abort no-ops.
+        assert!(slot.abort_execute());
+        assert!(!slot.abort_execute());
+        assert!(slot.unload().unwrap().is_some());
     }
 }
