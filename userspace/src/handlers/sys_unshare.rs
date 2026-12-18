@@ -126,6 +126,40 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // ucount enforcement (#4120): charge every requested namespace
+    // kind against its max_*_namespaces sysctl for the caller's
+    // real uid before mutating anything; a refusal (-ENOSPC, Linux
+    // inc_ucount) rolls the earlier charges back.
+    #[cfg(feature = "container")]
+    {
+        use crate::ns_ucount::{charge_global, release_global, NsKind};
+        let uid = read_uidgid(current_task_id()).uid;
+        let wanted = [
+            (CLONE_NEWUSER, NsKind::User),
+            (CLONE_NEWPID, NsKind::Pid),
+            (CLONE_NEWNET, NsKind::Net),
+            (CLONE_NEWNS, NsKind::Mnt),
+            (CLONE_NEWIPC, NsKind::Ipc),
+            (CLONE_NEWUTS, NsKind::Uts),
+            (CLONE_NEWCGROUP, NsKind::Cgroup),
+        ];
+        let mut charged: [Option<NsKind>; 7] = [None; 7];
+        for (i, (flag, kind)) in wanted.into_iter().enumerate() {
+            if flags & flag == 0 {
+                continue;
+            }
+            let limit = narf_filesystem::procfs::stubs::ucount_max(kind.ucount_index());
+            if !charge_global(uid, kind, limit) {
+                for kind in charged.into_iter().flatten() {
+                    release_global(uid, kind);
+                }
+                ctx.set_return(errno_ret(28)); // ENOSPC
+                return;
+            }
+            charged[i] = Some(kind);
+        }
+    }
+
     let mut any = false;
 
     // `ksys_unshare` builds the new credential BEFORE the capability check

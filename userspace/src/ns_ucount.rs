@@ -12,10 +12,13 @@
 //! the namespace-kind accounting core: the kind table with its
 //! sysctl names, per-(uid, kind) counts, and charge/release with
 //! the limit check at charge time. Wiring the charge into each
-//! `CLONE_NEW*` path and the time-namespace call remain the
+//! `CLONE_NEW*` unshare path charges here; clone-path charging,
+//! release on teardown, and the time-namespace call remain the
 //! #4120 remainder.
 
 use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// A namespace kind with a `max_*_namespaces` sysctl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +166,42 @@ impl NsUcounts {
             let c = &mut e.counts[kind.index()];
             *c = (*c - 1).max(0);
         }
+    }
+}
+
+/// Process-global counts charged by the creation paths.
+static GLOBAL: IrqSafeSpinLock<Option<NsUcounts>> = IrqSafeSpinLock::new(None);
+
+impl NsKind {
+    /// Ucount index matching the sysctl table order in
+    /// `narf_filesystem::procfs::stubs::ucount_max`.
+    pub const fn ucount_index(self) -> usize {
+        match self {
+            NsKind::User => 0,
+            NsKind::Pid => 1,
+            NsKind::Net => 2,
+            NsKind::Mnt => 3,
+            NsKind::Ipc => 4,
+            NsKind::Uts => 5,
+            NsKind::Cgroup => 6,
+            NsKind::Time => 7,
+        }
+    }
+}
+
+/// Charge one creation of `kind` by real `uid` against `limit`
+/// (the current sysctl value). `false` is `-ENOSPC`.
+pub fn charge_global(uid: u32, kind: NsKind, limit: i64) -> bool {
+    let mut global = GLOBAL.lock();
+    let counts = global.get_or_insert_with(NsUcounts::new);
+    counts.set_limit(kind, limit);
+    counts.charge(uid, kind)
+}
+
+/// Release a charge made by [`charge_global`] (rollback).
+pub fn release_global(uid: u32, kind: NsKind) {
+    if let Some(counts) = GLOBAL.lock().as_mut() {
+        counts.release(uid, kind);
     }
 }
 
