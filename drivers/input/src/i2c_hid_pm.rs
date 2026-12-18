@@ -311,6 +311,81 @@ pub fn pump_drained() -> bool {
     PUMP_IN_FLIGHT.load(core::sync::atomic::Ordering::Acquire) == 0
 }
 
+/// Pump transfers abandoned by a drain timeout (issue #2817,
+/// [`crate::i2c_hid_quiesce::DrainDecision::ProceedAbandoning`]).
+pub static PUMP_DRAIN_ABANDONED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Generation fence for pump completions (issue #2817,
+/// `i2c_hid_pump_fence`): suspend drains then pauses it,
+/// advancing the generation so a report whose transfer began
+/// before suspend is dropped as stale instead of delivered
+/// against post-resume state; resume reopens it. Global like
+/// [`PUMP_SUSPENDED`]: system suspend quiesces every device.
+static PUMP_FENCE: IrqSafeSpinLock<crate::i2c_hid_pump_fence::PumpFence> =
+    IrqSafeSpinLock::new(crate::i2c_hid_pump_fence::PumpFence::new());
+
+/// Stamp one pump transfer (issue #2817). `None` while the
+/// fence is draining/paused — the pump parks instead of
+/// starting a transfer into a sleeping device. Pairs with
+/// [`pump_read_begin`]/[`pump_read_end`] accounting.
+pub fn pump_stamp() -> Option<u32> {
+    PUMP_FENCE.lock().stamp()
+}
+
+/// Admit one stamped pump completion (issue #2817): only a
+/// current-generation completion while running is delivered.
+pub fn pump_admit(stamp: u32) -> crate::i2c_hid_pump_fence::CompletionAdmission {
+    PUMP_FENCE.lock().admit(stamp)
+}
+
+/// Drain in-flight pump reads before `SET_POWER(SLEEP)`
+/// (issue #2817): execute the merged quiesce plan's drain
+/// step — wait bounded by
+/// [`crate::i2c_hid_quiesce::DRAIN_TIMEOUT_MS`], then proceed
+/// abandoning (counted) rather than wedging suspend on a
+/// transfer that will never complete. The pause gate is
+/// already set, so no new read can join the count.
+async fn drain_pump() {
+    let plan = crate::i2c_hid_quiesce::plan_quiesce(crate::i2c_hid_quiesce::QuiesceInputs {
+        system_suspend: true,
+        wake_armed: false,
+        in_flight: PUMP_IN_FLIGHT.load(core::sync::atomic::Ordering::Acquire),
+        live_contacts: 0,
+        recovery_pending: false,
+    });
+    // MaskIrq/PausePump are the caller's gate store above;
+    // this executor owns the DrainInFlight step in plan order.
+    debug_assert!(
+        plan.position(crate::i2c_hid_quiesce::QuiesceStep::PausePump)
+            < plan.position(crate::i2c_hid_quiesce::QuiesceStep::SetPowerSleep)
+    );
+    let mut elapsed_ms = 0u32;
+    loop {
+        match crate::i2c_hid_quiesce::drain_decision(
+            PUMP_IN_FLIGHT.load(core::sync::atomic::Ordering::Acquire),
+            elapsed_ms,
+        ) {
+            crate::i2c_hid_quiesce::DrainDecision::Drained => break,
+            crate::i2c_hid_quiesce::DrainDecision::Wait => {
+                narf_time::sleep_ms(1).await;
+                elapsed_ms = elapsed_ms.saturating_add(1);
+            }
+            crate::i2c_hid_quiesce::DrainDecision::ProceedAbandoning { abandoned } => {
+                PUMP_DRAIN_ABANDONED.fetch_add(abandoned, core::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    // Pause the fence: generation advances, so every
+    // pre-suspend stamp (including abandoned transfers) is
+    // stale from here on.
+    let mut fence = PUMP_FENCE.lock();
+    if fence.begin_drain() {
+        let _ = fence.finish_pause();
+    }
+}
+
 /// Whether the "i2c-hid" async hook is registered. `register_pm`
 /// is called once from the `i2c-hid-probe` initcalls; the flag
 /// keeps a second call (e.g. a re-run of the initcalls) from
@@ -597,6 +672,11 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
     // a pump read racing the mode-set / SET_POWER(SLEEP)
     // below would hit a device mid-power-down.
     PUMP_SUSPENDED.store(true, core::sync::atomic::Ordering::Release);
+    // Drain reads that began before the gate closed (issue
+    // #2817): Linux waits for in-flight work before SLEEP;
+    // the gate alone left a mid-read pump racing the
+    // mode-set / SET_POWER exchange below.
+    drain_pump().await;
     let driver = I2cHidDriver::from_descriptor(
         device.bus.clone(),
         device.addr,
@@ -780,6 +860,9 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
     }
     // Power and modes are restored: unpause the pumps (issue
     // #2817, Linux re-enables the IRQ only after resume).
+    // Reopen the fence first so the first post-resume stamp
+    // is admitted in the new generation.
+    let _ = PUMP_FENCE.lock().resume();
     PUMP_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
     Ok(())
 }

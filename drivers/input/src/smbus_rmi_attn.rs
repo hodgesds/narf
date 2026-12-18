@@ -404,6 +404,17 @@ pub fn service_attn(
             }
         }
     }
+    // Optional F$03/F$1A/F$21 attention (issue #2783):
+    // serviced through the shared handler; state is
+    // pump-owned via a thread-local-free static-free
+    // reconstruction is wrong, so the handler runs with
+    // the probe-derived state stored on the pump state.
+    let _optional = crate::rmi4_core::service_optional_functions(
+        transport,
+        probe,
+        sources,
+        state.optional_state_mut(probe),
+    );
     let read = read_smbus_rmi_buttons(transport, probe, sources);
     let buttons = read.map(|(buttons, _)| buttons);
     if let Some((_, extra)) = read {

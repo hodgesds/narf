@@ -229,6 +229,18 @@ pub struct PtpTouchpad {
     /// Last PointerButtons bits (LEFT = Button1|Button2,
     /// RIGHT = Button3; issue #2804).
     last_button: IrqSafeSpinLock<u8>,
+    /// Transport-error recovery policy (issue #2806,
+    /// `hid_mt_transport_recovery`): consecutive-error
+    /// streak + fault count driving release/re-arm/unbind.
+    recovery: IrqSafeSpinLock<narf_input_driver::hid_mt_transport_recovery::TransportRecovery>,
+    /// Suspend plan recorded by `suspend_touchpads` (issue
+    /// #2806), consumed by `resume_touchpads` for its
+    /// obligations; `None` while running.
+    suspend_plan: IrqSafeSpinLock<Option<narf_input_driver::hid_mt_usb_suspend::MtSuspendPlan>>,
+    /// Whether the MT mode set at probe is still applied
+    /// (issue #2806): cleared on suspend, re-applied flag
+    /// on resume (`usb_resume_action`).
+    mode_applied: IrqSafeSpinLock<bool>,
     /// evdev ROUTER device id — for unregister on detach.
     pub(crate) evdev_id: DeviceId,
     /// evdev DeviceNode — pointer events dispatched here.
@@ -369,6 +381,15 @@ pub async fn try_bind_touchpad_already_addressed(
         .await
         .map_err(HidError::Xhci)?;
 
+    // Descriptor fixups before parse (issue #2800, Linux
+    // `mt_fix_const_fields` runs for every MT device): the
+    // generic const-Contact-ID fix applies here; the
+    // VID/PID-keyed patches need the device identity, which
+    // this bind resolves later, so they are not forced.
+    let _fixup_report = narf_input_driver::hid_mt_descriptor_fixup::apply_fixups(
+        &mut blob,
+        narf_input_driver::hid_mt_descriptor_fixup::fixups_for(0, 0),
+    );
     let parsed: ReportDescriptor = descriptor::parse(&blob).map_err(|_| HidError::NoInterruptIn)?;
     let profile = ptp::detect(&parsed).ok_or(HidError::NoInterruptIn)?;
 
@@ -526,6 +547,11 @@ pub async fn try_bind_touchpad_already_addressed(
             contacts_max,
             hid_multitouch::lookup_class(MtClass::Win8).quirks,
         )),
+        recovery: IrqSafeSpinLock::new(
+            narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
+        ),
+        suspend_plan: IrqSafeSpinLock::new(None),
+        mode_applied: IrqSafeSpinLock::new(true),
         evdev_id,
         evdev_node,
     });
@@ -596,6 +622,99 @@ pub fn unregister_all_touchpads(controller: u8) {
     }
 }
 
+/// USB power hook, suspend half (issue #2806): execute the
+/// merged `hid_mt_usb_suspend` plan for every pad on
+/// `controller` — release live contacts before sleep, record
+/// the plan for resume obligations, and mark the MT mode
+/// dropped so resume re-applies it. Returns how many pads
+/// the plan allows to autosuspend. Linux `mt_suspend` runs
+/// through the HID core the same way; the xHCI port suspend
+/// itself stays with the hub supervisor.
+pub fn suspend_touchpads(controller: u8, system: bool) -> usize {
+    use narf_input_driver::hid_mt_usb_suspend::{plan_mt_suspend, MtPowerInputs, MtSuspendFlavour};
+    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(controller).lock().clone();
+    let mut allowed = 0;
+    for pad in &pads {
+        let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+        // Translate class quirks into the suspend plan's
+        // bit numbering (the two tables number differently).
+        let class_quirks = hid_multitouch::lookup_class(MtClass::Win8).quirks;
+        let mut quirks = 0u32;
+        if class_quirks.contains(hid_multitouch::MtQuirks::DISABLE_WAKEUP) {
+            quirks |= narf_input_driver::hid_mt_usb_suspend::MT_QUIRK_DISABLE_WAKEUP;
+        }
+        if class_quirks.contains(hid_multitouch::MtQuirks::KEEP_LATENCY_ON_CLOSE) {
+            quirks |= narf_input_driver::hid_mt_usb_suspend::MT_QUIRK_KEEP_LATENCY_ON_CLOSE;
+        }
+        let plan = plan_mt_suspend(MtPowerInputs {
+            quirks,
+            flavour: if system {
+                MtSuspendFlavour::System
+            } else {
+                MtSuspendFlavour::Runtime
+            },
+            wake_requested: system,
+            wake_capable: false,
+            live_contacts: u32::from(held),
+            low_latency: true,
+        });
+        if plan.release_contacts {
+            pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+            if let Some(mt) = &pad.mt {
+                mt.release_contacts();
+            }
+            *pad.last_xy.lock() = None;
+            *pad.last_button.lock() = 0;
+        }
+        if plan.allow_autosuspend {
+            allowed += 1;
+        }
+        *pad.mode_applied.lock() = false;
+        *pad.suspend_plan.lock() = Some(plan);
+    }
+    allowed
+}
+
+/// USB power hook, resume half (issue #2806): derive the
+/// resume obligations from the recorded suspend plan and
+/// the `usb_resume_action` decision — release anything
+/// still held on a reset-resume, re-apply the MT mode flag
+/// (the feature write itself rides the next probe/mode
+/// pass; the flag is what the pump consults), and clear
+/// the recorded plan. Returns pads resumed.
+pub fn resume_touchpads(controller: u8, reset_resume: bool) -> usize {
+    use narf_input_driver::hid_mt_usb_suspend::resume_obligations;
+    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(controller).lock().clone();
+    let mut resumed = 0;
+    for pad in &pads {
+        let Some(plan) = pad.suspend_plan.lock().take() else {
+            continue;
+        };
+        let obligations = resume_obligations(&plan);
+        let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+        match usb_resume_action(reset_resume, *pad.mode_applied.lock(), held) {
+            UsbResumeAction::ReleaseAndReapplyMode => {
+                pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+                if let Some(mt) = &pad.mt {
+                    mt.release_contacts();
+                }
+                *pad.last_xy.lock() = None;
+                *pad.last_button.lock() = 0;
+                *pad.mode_applied.lock() = true;
+            }
+            UsbResumeAction::ReapplyMode => {
+                *pad.mode_applied.lock() = true;
+            }
+            UsbResumeAction::None => {}
+        }
+        if obligations.resync_contacts {
+            pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+        }
+        resumed += 1;
+    }
+    resumed
+}
+
 /// Hub contexts of all live touchpad bindings (root-attached
 /// bindings omitted). Aggregated by `hid::hub_ports` for the
 /// supervisor's HID wake step.
@@ -626,6 +745,7 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
             match xhci_dev.poll_interrupt_in(pad.slot_id, pad.interrupt_in_dci, &mut buf) {
                 Ok(Some(_)) => {
                     reports += 1;
+                    pad.recovery.lock().on_clean_frame();
                     if let Ok(decoded) = ptp::decode_input(&pad.profile, &buf) {
                         // MT class driver (issue #2799): the decoded
                         // report flows through `mt_report` — slot-B
@@ -660,7 +780,45 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(_) => {
+                    // Transport error (issue #2806): the pump
+                    // used to break silently, leaving held
+                    // contacts bound forever. Execute the
+                    // merged recovery plan: release live
+                    // state, re-arm the endpoint for transient
+                    // errors, and release+unregister once the
+                    // consecutive-error budget is spent (the
+                    // local TRANSPORT_ERROR_LIMIT ladder and
+                    // the plan's unbind agree at the cap).
+                    use narf_input_driver::hid_mt_transport_recovery::{LiveState, TransportFault};
+                    let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+                    let plan = pad.recovery.lock().on_fault(
+                        TransportFault::TransferError,
+                        LiveState {
+                            live_slots: if held { 1 } else { 0 },
+                            buttons: *pad.last_button.lock(),
+                            tool_down: held,
+                        },
+                    );
+                    if plan.release_slots != 0 || plan.release_buttons || plan.release_tool {
+                        pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+                        if let Some(mt) = &pad.mt {
+                            mt.release_contacts();
+                        }
+                        *pad.last_xy.lock() = None;
+                        *pad.last_button.lock() = 0;
+                    }
+                    if plan.unbind {
+                        unregister_touchpad_evdev(xhci_dev.id(), pad.slot_id);
+                    } else if plan.restart_pump {
+                        let _ = xhci_dev.arm_interrupt_in(
+                            pad.slot_id,
+                            pad.interrupt_in_dci,
+                            PTP_REPORT_BUF_BYTES as u32,
+                        );
+                    }
+                    break;
+                }
             }
         }
         // Completed interrupt-IN transfers are activity on the
@@ -1094,6 +1252,11 @@ pub(crate) mod tests {
                 contacts_max,
                 hid_multitouch::lookup_class(MtClass::Win8).quirks,
             )),
+            recovery: IrqSafeSpinLock::new(
+                narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
+            ),
+            suspend_plan: IrqSafeSpinLock::new(None),
+            mode_applied: IrqSafeSpinLock::new(true),
             evdev_id,
             evdev_node,
         });

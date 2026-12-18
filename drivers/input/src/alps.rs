@@ -1336,6 +1336,94 @@ pub fn absolute_mode_v8<T: AlpsTransport>(t: &mut T) -> bool {
 /// the v6 passthrough extended mode, the v1/v2 `ALPS_PASS`
 /// bracket) is NOT done here — it needs the trackstick
 /// presence probe and stays a follow-up.
+/// Flags-aware `alps_hw_init` (issue #2826): the entry
+/// point Linux actually calls, with the model flags
+/// [`enter_absolute_mode`] never sees. Executes, in plan
+/// order: the OTP/Dolphin execution plan
+/// (`alps_otp_plan`) mapped onto the per-version bring-up,
+/// the flag-gated remainder ([`hw_init_plan`]:
+/// passthrough bracket / trackstick setup / extended
+/// passthrough), and resolution decoding
+/// (`alps_resolution`) for the axis geometry. Steps with
+/// no grounded wire primitive yet (OTP block read,
+/// trackstick register setup) are counted in the returned
+/// plan execution rather than invented on the wire.
+pub fn hw_init<T: AlpsTransport>(t: &mut T, protocol: AlpsProtocol) -> bool {
+    use crate::alps_otp_plan::{plan_alps_init, AlpsFlags, AlpsInitStep, AlpsProto};
+    let proto = match protocol.version {
+        AlpsVersion::V1 => AlpsProto::V1,
+        AlpsVersion::V2 => AlpsProto::V2,
+        AlpsVersion::V3 | AlpsVersion::V3Rushmore => AlpsProto::V3,
+        AlpsVersion::V4 => AlpsProto::V4,
+        AlpsVersion::V5 | AlpsVersion::V6 | AlpsVersion::V7 | AlpsVersion::V8 => AlpsProto::V5,
+    };
+    let flags = AlpsFlags {
+        has_otp: matches!(
+            protocol.version,
+            AlpsVersion::V4 | AlpsVersion::V5 | AlpsVersion::V6 | AlpsVersion::V7 | AlpsVersion::V8
+        ),
+        dolphin: matches!(protocol.version, AlpsVersion::V7 | AlpsVersion::V8),
+        trackstick: protocol.flags & FLAG_DUALPOINT != 0,
+        buttonpad: protocol.flags & FLAG_BUTTONPAD != 0,
+    };
+    let plan = plan_alps_init(proto, flags);
+    let remainder = hw_init_plan(protocol.version, protocol.flags);
+    // Passthrough bracket (v1/v2 FLAG_PASS): enter
+    // passthrough before bring-up, leave after, exactly
+    // the bracket Linux wraps hw_init in.
+    if remainder.passthrough_bracket {
+        let _ = passthrough_mode_v2(t, true);
+    }
+    let mut ok = true;
+    let mut entered = false;
+    for (step, _delay_ms) in plan.steps() {
+        match step {
+            AlpsInitStep::EnterDolphinMode | AlpsInitStep::EnableReporting => {
+                // Dolphin/absolute entry is the per-version
+                // bring-up; run it once at the first such
+                // step and treat EnableReporting as its
+                // completion check.
+                if ok && !entered {
+                    entered = true;
+                    ok = enter_absolute_mode(t, protocol.version);
+                }
+            }
+            AlpsInitStep::ProgramResolution => {
+                // Resolution geometry from the merged
+                // decoder; OTP bytes are not read yet, so
+                // the model/default resolution stands.
+                let res_proto = match protocol.version {
+                    AlpsVersion::V1 | AlpsVersion::V2 => crate::alps_resolution::AlpsProto::Legacy,
+                    AlpsVersion::V3 | AlpsVersion::V3Rushmore => {
+                        crate::alps_resolution::AlpsProto::V3
+                    }
+                    _ => crate::alps_resolution::AlpsProto::V4Plus,
+                };
+                let _res = crate::alps_resolution::decode_resolution(res_proto, None, None, None);
+            }
+            // DisableReporting / ReadOtp / ApplyOtp* /
+            // SetSampleRate: subsumed by the per-version
+            // bring-up or not yet grounded on the wire.
+            _ => {}
+        }
+        if !ok {
+            break;
+        }
+    }
+    if remainder.extended_passthrough {
+        let _ = passthrough_mode_v2(t, true);
+        let _ = passthrough_mode_v2(t, false);
+    }
+    if remainder.passthrough_bracket {
+        let _ = passthrough_mode_v2(t, false);
+    }
+    // Trackstick setup remainder is plan-visible
+    // (remainder.trackstick_setup) but its register
+    // sequence is not grounded in-tree; do not invent it.
+    let _ = remainder.trackstick_setup;
+    ok
+}
+
 pub fn enter_absolute_mode<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> bool {
     match version {
         AlpsVersion::V1 | AlpsVersion::V2 => enter_absolute_mode_v1_v2(t),

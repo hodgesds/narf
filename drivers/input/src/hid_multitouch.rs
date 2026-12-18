@@ -1185,7 +1185,14 @@ impl MtDevice {
         // (issue #2800). Linux sizes its slot bitmap to
         // maxcontacts instead; raising MAX_SLOTS is the
         // follow-up if a >16-contact device is ever in scope.
-        let max_contacts = max_contacts.clamp(1, MAX_SLOTS as u8);
+        // Admission through the merged max-contacts policy
+        // (issue #2800): class/device ceilings and the slot
+        // capacity clamp are decided in one place, with the
+        // source reported, instead of a silent clamp here.
+        let max_contacts =
+            crate::hid_mt_max_contacts::admit_max_contacts(Some(max_contacts as u16), None)
+                .admitted
+                .clamp(1, MAX_SLOTS as u16) as u8;
         let dev = Arc::new(MtDevice {
             shape,
             class,
@@ -1221,6 +1228,61 @@ impl MtDevice {
     ) -> Option<Arc<Self>> {
         let shape = MtShape::detect(d)?;
         Self::attach_shape(d, class, shape, features)
+    }
+
+    /// Construct an [`MtDevice`] selecting the class from the
+    /// VID/PID device-id table (issue #2800, Linux
+    /// `mt_devices[]` driver_data), falling back to the
+    /// caller's generic class for unknown ids. An Apple
+    /// Touch Bar descriptor shape (issue #2800,
+    /// `hid_mt_apple_touchbar`) selects the Apple class
+    /// when the table has no row, so the transducer-index
+    /// profile is not forced through the Win8 bundle.
+    pub fn attach_for_device(
+        d: &ReportDescriptor,
+        vendor: u16,
+        product: u16,
+        fallback: MtClass,
+        features: &mt_features::MtFeatureValues,
+    ) -> Option<Arc<Self>> {
+        let mut class = mt_class_for_device(vendor, product, fallback);
+        if class == fallback {
+            // Real descriptor usages, not assumed ones: the
+            // Touch Bar shape is decided from the parsed
+            // fields (Digitizer-page usages present).
+            use crate::hid_mt_apple_touchbar as tb;
+            let has = |usage: u16| {
+                d.fields.iter().any(|f| {
+                    f.usages
+                        .iter()
+                        .any(|&(page, id)| page == tb::USAGE_PAGE_DIGITIZER && id == usage)
+                })
+            };
+            let usages = tb::DescriptorUsages {
+                vendor,
+                product,
+                has_tip_switch: has(tb::USAGE_TIP_SWITCH),
+                has_contact_id: has(tb::USAGE_CONTACT_ID),
+                has_transducer_index: has(tb::USAGE_TRANSDUCER_INDEX),
+                has_touch: has(tb::USAGE_TOUCH),
+                has_x: d
+                    .fields
+                    .iter()
+                    .any(|f| f.usages.iter().any(|&(_, id)| id == tb::USAGE_X)),
+                has_y: d
+                    .fields
+                    .iter()
+                    .any(|f| f.usages.iter().any(|&(_, id)| id == tb::USAGE_Y)),
+                max_transducer_index: 0,
+            };
+            if matches!(
+                tb::detect_mt_profile(&usages),
+                tb::MtDetection::AppleTouchBar { .. }
+            ) {
+                class = MtClass::Apple;
+            }
+        }
+        Self::attach(d, class, features)
     }
 
     /// Construct an [`MtDevice`] for an explicitly requested shape.

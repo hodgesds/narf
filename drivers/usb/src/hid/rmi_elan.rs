@@ -1673,6 +1673,14 @@ pub struct RmiElanBinding {
     pub hub_port: Option<(u8, u8)>,
     pub kind: RmiElanKind,
     pub pump: IrqSafeSpinLock<PumpState>,
+    /// Mouse-mode recovery gate (issue #2795,
+    /// `usb_rmi_dispatch`): rate-limits ATTN-mode restores
+    /// so a device streaming mouse reports cannot storm.
+    pub mouse_gate: IrqSafeSpinLock<narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate>,
+    /// Pump-error recovery ladder (issue #2795,
+    /// `usb_rmi_pump_recovery`): re-arm/reset/unregister
+    /// budget across consecutive poll failures.
+    pub pump_recovery: IrqSafeSpinLock<narf_input_driver::usb_rmi_pump_recovery::PumpRecovery>,
     /// Mute-LED drive state (Elan `HAS_LED` bindings only; the
     /// state machine answers `NotPresent` on any other binding).
     /// The led-class drive hook installed at bind time sends
@@ -2199,6 +2207,14 @@ async fn probe_and_register(
                     phys_buttons,
                 },
                 pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
+                mouse_gate: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+                ),
+                pump_recovery: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                        narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                    ),
+                ),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
                 x_range: (0, 0xFFFF),
                 y_range: (0, 0xFFFF),
@@ -2260,6 +2276,14 @@ async fn probe_and_register(
                     quirks,
                 },
                 pump: IrqSafeSpinLock::new(PumpState::new()),
+                mouse_gate: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+                ),
+                pump_recovery: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                        narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                    ),
+                ),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(has_led)),
                 x_range: (0, params.max_x as i32),
                 y_range: (0, params.max_y as i32),
@@ -2338,17 +2362,29 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             // release tracked contacts, mirroring the I2C pump's
             // mouse-report re-arm (#2792). Anything that is not
             // ATTN is consumed and dropped.
-            match report[0] {
-                rmi::RMI_ATTN_REPORT_ID => pump_rmi_report(binding, probe, transport, report),
-                rmi::RMI_MOUSE_REPORT_ID => {
+            // Dispatch through the merged report-ID decision
+            // (issue #2795): stray read-data, unknown ids and
+            // rate-limited mouse reports are consumed without
+            // touching a decoder; only a scheduled restore
+            // re-enters ATTN mode.
+            use narf_input_driver::usb_rmi_dispatch::{dispatch_report, DispatchAction};
+            let now_ms = narf_time::monotonic_ns() / 1_000_000;
+            match dispatch_report(report, false, &mut binding.mouse_gate.lock(), now_ms) {
+                DispatchAction::Attn => pump_rmi_report(binding, probe, transport, report),
+                DispatchAction::ScheduleAttnRestore => {
                     let _ = transport.lock().set_attn_mode();
+                    binding.mouse_gate.lock().restore_finished();
                     binding.pump.lock().release_all(
                         binding.x_range,
                         binding.y_range,
                         &binding.evdev_node,
                     )
                 }
-                _ => 0,
+                DispatchAction::ConsumeMouseReport
+                | DispatchAction::DropStrayReadData
+                | DispatchAction::CompleteRead
+                | DispatchAction::ConsumeUnknown { .. }
+                | DispatchAction::DropEmpty => 0,
             }
         }
         RmiElanKind::Elan { params, .. } => pump_elan_report(binding, params.max_y, report),
@@ -2371,6 +2407,7 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
             match xhci_dev.poll_interrupt_in(binding.slot_id, binding.in_dci, &mut buf) {
                 Ok(Some(n)) => {
                     reports += 1;
+                    binding.pump_recovery.lock().on_success();
                     total += pump_report(binding, &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)]);
                 }
                 Ok(None) => break,
@@ -2407,11 +2444,36 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                         binding.y_range,
                         &binding.evdev_node,
                     );
-                    let _ = xhci_dev.arm_interrupt_in(
-                        binding.slot_id,
-                        binding.in_dci,
-                        RMI_ELAN_IN_BUF_BYTES as u32,
-                    );
+                    // Recovery ladder (issue #2795): re-arm
+                    // transient errors, reset the device
+                    // (ATTN mode re-established) at the
+                    // budget, and unregister — releasing
+                    // first, above — when the budget is
+                    // spent, instead of re-arming forever.
+                    use narf_input_driver::usb_rmi_pump_recovery::{PumpError, RecoveryAction};
+                    let action = binding.pump_recovery.lock().on_error(PumpError::Timeout);
+                    match action {
+                        RecoveryAction::Rearm { .. } | RecoveryAction::ClearHaltAndRearm { .. } => {
+                            let _ = xhci_dev.arm_interrupt_in(
+                                binding.slot_id,
+                                binding.in_dci,
+                                RMI_ELAN_IN_BUF_BYTES as u32,
+                            );
+                        }
+                        RecoveryAction::ResetDevice => {
+                            if let RmiElanKind::Rmi { transport, .. } = &binding.kind {
+                                let _ = transport.lock().set_attn_mode();
+                            }
+                            let _ = xhci_dev.arm_interrupt_in(
+                                binding.slot_id,
+                                binding.in_dci,
+                                RMI_ELAN_IN_BUF_BYTES as u32,
+                            );
+                        }
+                        RecoveryAction::Unregister { .. } => {
+                            unregister_rmi_elan_evdev(xhci_dev.id(), binding.slot_id);
+                        }
+                    }
                     break;
                 }
             }
@@ -2857,6 +2919,14 @@ pub(crate) mod tests {
                 phys_buttons,
             },
             pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
+            mouse_gate: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+            ),
+            pump_recovery: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                    narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                ),
+            ),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
             x_range: (0, 0xFFFF),
             y_range: (0, 0xFFFF),
@@ -2894,6 +2964,14 @@ pub(crate) mod tests {
                 quirks,
             },
             pump: IrqSafeSpinLock::new(PumpState::new()),
+            mouse_gate: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+            ),
+            pump_recovery: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                    narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                ),
+            ),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(has_led)),
             x_range: (0, params.max_x as i32),
             y_range: (0, params.max_y as i32),

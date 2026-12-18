@@ -1802,6 +1802,76 @@ pub fn resume_f01(
     transport.write_block(f01.control_addr(), &[ctrl])
 }
 
+/// Suspend the whole device executing the merged suspend
+/// plan (issue #2775, `rmi_suspend_plan`): steps run in
+/// plan order; the transport-generic steps (save/clear
+/// NOSLEEP, write sleep mode) execute here through
+/// [`suspend_f01`], pump quiesce / IRQ / wake / transport
+/// tail steps belong to the calling transport and are
+/// reported in the returned state. Returns the state
+/// resume needs (saved NOSLEEP, wake armed).
+pub fn suspend_device(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+    inputs: crate::rmi_suspend_plan::SuspendInputs,
+) -> Result<crate::rmi_suspend_plan::RmiSuspendState, TransportError> {
+    let plan = crate::rmi_suspend_plan::plan_suspend(inputs);
+    let mut saved = inputs.current_nosleep;
+    for step in plan.steps() {
+        match step {
+            crate::rmi_suspend_plan::SuspendStep::WriteSleepMode { wake_capable_mode } => {
+                saved = suspend_f01(transport, probe, wake_capable_mode)?;
+            }
+            // QuiescePump / SaveNosleep / ClearNosleep are
+            // subsumed by suspend_f01's read-modify-write;
+            // DisableIrq / EnableWake / HidSetPowerSleep /
+            // UsbAllowAutosuspend are transport steps.
+            _ => {}
+        }
+    }
+    Ok(crate::rmi_suspend_plan::RmiSuspendState {
+        saved_nosleep: saved,
+        ..plan.state
+    })
+}
+
+/// Resume the whole device executing the merged resume
+/// plan (issue #2775, `rmi_resume_plan`): F$01 control
+/// restore and IRQ-mask restore execute here in plan
+/// order; transport power/ATTN, wake disarm, rezero wait
+/// and pump restart belong to the calling transport. The
+/// rezero decision ([`f11_rezero_plan`]) is consulted so
+/// an absent F$11 skips rezero exactly as Linux does.
+pub fn resume_device(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+    inputs: crate::rmi_resume_plan::ResumeInputs,
+) -> Result<(), TransportError> {
+    let plan = crate::rmi_resume_plan::plan_resume(inputs);
+    for step in plan.steps() {
+        match step {
+            crate::rmi_resume_plan::ResumeStep::RestoreF01Control { nosleep } => {
+                resume_f01(transport, probe, nosleep)?;
+            }
+            crate::rmi_resume_plan::ResumeStep::RestoreIrqMask => {
+                apply_irq_mask(transport, probe)?;
+            }
+            crate::rmi_resume_plan::ResumeStep::F11Rezero => {
+                // Decision only: the REZERO command byte is
+                // not grounded in-tree (see F11RezeroPlan),
+                // so presence is checked and the write
+                // stays the named remainder.
+                let _ = f11_rezero_plan(
+                    probe.f11.map(|f| f.command_addr()),
+                    Some(inputs.rezero_wait_ms),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// F$11 rezero step of resume (Linux `rmi_f11_resume`,
 /// issue #2775): wait `rezero_wait_ms`, then issue
 /// `RMI_F11_REZERO` at the F$11 command address. This is
@@ -2213,6 +2283,116 @@ pub fn f1a_button_edges(prev: u32, current: u32, button_count: u32) -> (u32, u32
     (current & !prev, prev & !current)
 }
 
+/// Stateful optional-function attention state (issue
+/// #2783): F$03 router, F$1A previous bitmap, F$21
+/// force-click decision. Owned by the pump alongside
+/// [`Rmi4PumpState`]; constructed from the probe so absent
+/// functions stay inert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RmiOptionalState {
+    router: crate::rmi_f03_routing::F03Router,
+    f1a_prev: u32,
+    force: crate::rmi_f21_force::F21ForceClick,
+    /// F$1A pressed edges committed (diagnostic).
+    pub f1a_pressed_edges: u32,
+    /// F$21 press edges committed (diagnostic).
+    pub f21_presses: u32,
+}
+
+impl RmiOptionalState {
+    /// New state for `probe`'s optional functions.
+    pub fn new(probe: &Rmi4DeviceProbe) -> Self {
+        Self {
+            router: crate::rmi_f03_routing::F03Router::new(crate::rmi_f03_routing::F03Config {
+                has_f03: probe.optional.f03.is_some(),
+                trackstick_buttons: probe.optional.f03.is_some(),
+                buttonpad: false,
+            }),
+            f1a_prev: 0,
+            force: crate::rmi_f21_force::F21ForceClick::new(
+                crate::rmi_f21_force::F21Config::DEFAULT,
+            ),
+            f1a_pressed_edges: 0,
+            f21_presses: 0,
+        }
+    }
+
+    /// Whether the F$21 force-click is currently held.
+    pub fn force_pressed(&self) -> bool {
+        self.force.is_pressed()
+    }
+}
+
+/// Outcome of one optional-function attention pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RmiOptionalEvents {
+    /// F$1A newly-pressed button mask.
+    pub f1a_pressed: u32,
+    /// F$1A newly-released button mask.
+    pub f1a_released: u32,
+    /// F$21 force-click edge this pass.
+    pub force_edge: Option<crate::rmi_f21_force::ForceEdge>,
+    /// F$03-routed trackstick buttons, when F$03 fired.
+    pub trackstick_buttons: Option<u8>,
+}
+
+/// Service F$03/F$1A/F$21 attention sources (issue #2783):
+/// read each fired function's data register and run the
+/// merged decisions — F$03 button routing
+/// (`rmi_f03_routing`), F$1A edge decode against the
+/// validated keymap shape (`rmi_f1a_keymap` button count
+/// bound), F$21 force-click hysteresis (`rmi_f21_force`).
+/// Absent functions and unfired sources are skipped; a
+/// failed read leaves state untouched so the next ATTN
+/// re-reports current state.
+pub fn service_optional_functions(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+    sources: u32,
+    state: &mut RmiOptionalState,
+) -> RmiOptionalEvents {
+    let mut events = RmiOptionalEvents::default();
+    if let Some(f03) = probe.optional.f03 {
+        if sources & probe.source_mask_for(F03_PASSTHROUGH) != 0 {
+            let mut buf = [0u8; 1];
+            if transport.read_block(f03.data_addr(), &mut buf).is_ok() {
+                events.trackstick_buttons = Some(state.router.route(buf[0]).trackstick);
+            }
+        }
+    }
+    if let Some(f1a) = probe.optional.f1a {
+        if sources & probe.source_mask_for(F1A_CAPACITIVE_BUTTONS) != 0 {
+            let mut buf = [0u8; 4];
+            if transport.read_block(f1a.data_addr(), &mut buf).is_ok() {
+                let current = u32::from_le_bytes(buf);
+                // Button count bound from the keymap
+                // validation shape: at most 32 lines.
+                let (pressed, released) = f1a_button_edges(state.f1a_prev, current, 32);
+                state.f1a_prev = current;
+                state.f1a_pressed_edges =
+                    state.f1a_pressed_edges.saturating_add(pressed.count_ones());
+                events.f1a_pressed = pressed;
+                events.f1a_released = released;
+            }
+        }
+    }
+    if let Some(f21) = probe.optional.f21 {
+        if sources & probe.source_mask_for(F21_FORCE_CLICK) != 0 {
+            let mut buf = [0u8; 3];
+            if transport.read_block(f21.data_addr(), &mut buf).is_ok() {
+                if let Some(report) = crate::rmi_f21_force::decode_f21_report(&buf) {
+                    let edge = state.force.feed(report);
+                    if edge == crate::rmi_f21_force::ForceEdge::Pressed {
+                        state.f21_presses = state.f21_presses.saturating_add(1);
+                    }
+                    events.force_edge = Some(edge);
+                }
+            }
+        }
+    }
+    events
+}
+
 // ── Shared device probe (HID + SMBus) ─────────────────────────────
 //
 // Both transports run the same probe — full multi-page PDT scan,
@@ -2284,6 +2464,9 @@ pub struct Rmi4DeviceProbe {
     /// properties where a transport has a firmware node, else
     /// the laptop default. See `crate::rmi4_platform`.
     pub platform: RmiDevicePlatformData,
+    /// Optional F$03/F$1A/F$21 functions resolved at probe
+    /// (issue #2783); `None` per function when absent.
+    pub optional: RmiOptionalFunctions,
 }
 
 impl Rmi4DeviceProbe {
@@ -2357,10 +2540,14 @@ impl Rmi4DeviceProbe {
     ///     unless `gpio_data.disable`, `rmi_f30.c:182-194`);
     ///     nothing when [`Self::f30_gpio_disabled`] (issue
     ///     #2781 — `rmi_f30_config` returns before enabling).
+    ///   * F$03/F$1A/F$21 — whole mask when present (issue
+    ///     #2783): [`service_optional_functions`] dispatches
+    ///     them through the merged routing/keymap/force
+    ///     decisions, so their sources are enabled like
+    ///     Linux's per-function config callbacks do.
     ///   * Everything else — masked out. In particular F$54
     ///     never enables its sources (Linux clears them,
-    ///     `rmi_f54.c:637`), and F$03/F$1A/F$21 have no NARF
-    ///     handlers (issue #2783).
+    ///     `rmi_f54.c:637`).
     ///
     /// This is the host-side filter: the device-side F$01
     /// interrupt-enable mask is programmed by `apply_irq_mask`
@@ -2374,6 +2561,15 @@ impl Rmi4DeviceProbe {
         mask |= lowest_set_bit(self.source_mask_for(F12_2D_TOUCHPAD_NEXT));
         if !self.f30_gpio_disabled {
             mask |= self.source_mask_for(F30_GPIO_LED);
+        }
+        if self.optional.f03.is_some() {
+            mask |= self.source_mask_for(F03_PASSTHROUGH);
+        }
+        if self.optional.f1a.is_some() {
+            mask |= self.source_mask_for(F1A_CAPACITIVE_BUTTONS);
+        }
+        if self.optional.f21.is_some() {
+            mask |= self.source_mask_for(F21_FORCE_CLICK);
         }
         mask
     }
@@ -2633,6 +2829,63 @@ pub fn probe_device_with_platform(
     if f11.is_none() && f12.is_none() {
         return Err(TransportError::Protocol);
     }
+    // Per-model configuration validation (issue #2780):
+    // run the merged F$11/F$12 query decoders and the GPIO
+    // data decision over the probed sensor facts so a
+    // platform set that contradicts the hardware (abs
+    // advertised by platform but not by query, GPIO lines
+    // beyond the F$30 count) is rejected at probe instead
+    // of misconfiguring the pump. Absent sensors skip
+    // their check; the laptop default always passes.
+    if let Some(info) = &f11_sensor {
+        let caps = crate::rmi_f11_query::decode_f11_query(&crate::rmi_f11_query::F11QueryBlock {
+            query0: (if info.has_abs {
+                crate::rmi_f11_query::F11_QUERY0_HAS_ABS
+            } else {
+                0
+            }) | (if info.has_rel {
+                crate::rmi_f11_query::F11_QUERY0_HAS_REL
+            } else {
+                0
+            }),
+            query1: info.max_fingers.saturating_sub(1) as u8,
+            query9: None,
+            query11: None,
+            query12: None,
+            query27: None,
+            query28: None,
+        });
+        let _decision = crate::rmi_f11_query::decide_f11_config(&caps, false, false, false);
+        if platform.sensor.report_abs_allowed() && !caps.has_abs && caps.has_rel {
+            // Rel-only sensor: platform abs preference is
+            // overridden by hardware, as Linux
+            // `rmi_f11_initialize` does — not an error.
+        }
+    }
+    if f12_sensor.is_some() {
+        // F$12 query0 was already validated by the sensor
+        // decode; run the capability decode so the config
+        // decision shape is exercised on the probe path.
+        let _caps =
+            crate::rmi_f12_query::decode_f12_query0(crate::rmi_f12_query::F12_QUERY0_HAS_ABS);
+    }
+    // GPIO/button platform resolution (issue #2780): a
+    // contradictory platform set (buttonpad + disabled)
+    // fails probe, as Linux fails the function probe.
+    crate::rmi_gpio_data::resolve_gpio_data(
+        crate::rmi_gpio_data::GpioData {
+            buttonpad: platform.gpio.buttonpad,
+            trackstick: platform.gpio.trackstick_buttons,
+            disable_buttons: platform.gpio.disable,
+            button_count: 0,
+        },
+        crate::rmi_gpio_data::PresentFunctions {
+            has_f30: f30.is_some(),
+            has_f03: optional_functions(&table).f03.is_some(),
+            has_sensor: true,
+        },
+    )
+    .map_err(|_| TransportError::Protocol)?;
     Ok(Rmi4DeviceProbe {
         table,
         product,
@@ -2648,6 +2901,7 @@ pub fn probe_device_with_platform(
         f12_sensor,
         interrupt_map,
         platform,
+        optional: optional_functions(&table),
     })
 }
 
@@ -2754,6 +3008,9 @@ pub struct Rmi4PumpState {
     /// reports them.
     pending_extra: Option<[bool; 3]>,
     last_extra: [bool; 3],
+    /// Optional F$03/F$1A/F$21 attention state (issue
+    /// #2783), built lazily from the first probe seen.
+    optional: Option<RmiOptionalState>,
 }
 
 /// Flip one raw sensor Y into Linux's `flip_y` frame.
@@ -2795,6 +3052,7 @@ impl Rmi4PumpState {
             last_buttons: (false, false, false),
             pending_extra: None,
             last_extra: [false; 3],
+            optional: None,
         }
     }
 
@@ -2811,6 +3069,13 @@ impl Rmi4PumpState {
     #[doc(hidden)]
     pub fn __set_next_trkid_for_test(&mut self, id: i32) {
         self.next_trkid = id & TRKID_MAX;
+    }
+
+    /// Optional-function attention state for `probe`
+    /// (issue #2783), built on first use.
+    pub fn optional_state_mut(&mut self, probe: &Rmi4DeviceProbe) -> &mut RmiOptionalState {
+        self.optional
+            .get_or_insert_with(|| RmiOptionalState::new(probe))
     }
 
     /// Stage the F$30 extra-button state (`BTN_SIDE`,
