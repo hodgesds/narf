@@ -145,6 +145,7 @@ impl Controller for IoController {
             limits: IrqSafeSpinLock::new(BTreeMap::new()),
             pace: IrqSafeSpinLock::new(BTreeMap::new()),
             latency: IrqSafeSpinLock::new(BTreeMap::new()),
+            dev_weight: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
 }
@@ -163,9 +164,26 @@ pub struct IoState {
     /// `IODeviceLatencyTargetSec=`). Stored + reported, not enforced —
     /// nothing acts on them yet.
     latency: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    /// Per-device `io.weight` overrides (`MAJ:MIN WEIGHT` rows),
+    /// keyed by packed `dev`. Stored + reported like the default
+    /// weight; proportional-share enforcement is the remainder
+    /// (#4117), so nothing acts on these yet either.
+    dev_weight: IrqSafeSpinLock<BTreeMap<u64, u64>>,
 }
 
 impl IoState {
+    /// Effective `io.weight` for `dev`: per-device override if a
+    /// row exists, else the default. The seam proportional-share
+    /// enforcement (#4117 remainder) will consult.
+    #[allow(dead_code)]
+    fn weight_for(&self, dev: u64) -> u64 {
+        self.dev_weight
+            .lock()
+            .get(&dev)
+            .copied()
+            .unwrap_or_else(|| *self.weight.lock())
+    }
+
     /// Charge one accounted block request into this cgroup level.
     /// Called (per level) by the block-layer hook.
     fn charge(&self, dev: u64, dir: IoDir, bytes: u64) {
@@ -247,7 +265,14 @@ impl ControllerState for IoState {
         match file {
             "io.stat" => render_stat(&self.stats.lock()),
             "io.max" => render_max(&self.limits.lock()),
-            "io.weight" => format!("default {}\n", *self.weight.lock()),
+            "io.weight" => {
+                let mut out = format!("default {}\n", *self.weight.lock());
+                for (&dev, &w) in self.dev_weight.lock().iter() {
+                    let (maj, min) = split_dev(dev);
+                    let _ = writeln!(out, "{maj}:{min} {w}");
+                }
+                out
+            }
             "io.latency" => {
                 let mut out = String::new();
                 for (&dev, &target) in self.latency.lock().iter() {
@@ -266,19 +291,30 @@ impl ControllerState for IoState {
             .trim();
         match file {
             "io.weight" => {
-                // NARF implements the default weight, not per-device weight
-                // overrides. Accept the Linux `default N` form and the
-                // single-value shorthand, but reject arbitrary prefixes.
+                // Linux forms: `default N`, the single-value
+                // shorthand, and per-device `MAJ:MIN N` rows
+                // (cgroup-v2.rst §IO; weight in 1..=10000). A
+                // per-device row for an unregistered device is
+                // ENODEV, same blkcg lookup as io.max/io.latency.
                 let fields: alloc::vec::Vec<&str> = text.split_whitespace().collect();
-                let value = match fields.as_slice() {
-                    [value] | ["default", value] => *value,
+                let (dev, value) = match fields.as_slice() {
+                    [value] | ["default", value] => (None, *value),
+                    [dev, value] => (Some(parse_dev(dev)?), *value),
                     _ => return Err(FsError::InvalidData),
                 };
                 let n = value.parse::<u64>().map_err(|_| FsError::InvalidData)?;
                 if !(1..=10000).contains(&n) {
                     return Err(FsError::InvalidData);
                 }
-                *self.weight.lock() = n;
+                match dev {
+                    None => *self.weight.lock() = n,
+                    Some(dev) => {
+                        if !dev_exists(dev) {
+                            return Err(FsError::NoDevice);
+                        }
+                        self.dev_weight.lock().insert(dev, n);
+                    }
+                }
                 Ok(())
             }
             "io.max" => {
