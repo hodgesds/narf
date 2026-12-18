@@ -167,3 +167,140 @@ mod lane8_acp_gate_tests {
         );
     }
 }
+
+/// ACP PDM capture admission: at least one DMIC must be present, channels
+/// may not exceed the DMIC count, the FIFO must be ready before the stream
+/// starts, and only the PDM sample widths are accepted. SoundWire paths
+/// keep their own admission.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpPdmCaptureInput {
+    /// channels.
+    pub channels: u32,
+    /// dmic count.
+    pub dmic_count: u32,
+    /// bits.
+    pub bits: u32,
+    /// fifo ready.
+    pub fifo_ready: bool,
+}
+
+/// Outcome of the PDM capture admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpPdmCaptureDecision {
+    /// StartCapture.
+    StartCapture,
+    /// DeferFifo.
+    DeferFifo,
+    /// RefuseNoDmic.
+    RefuseNoDmic,
+    /// RefuseChannels.
+    RefuseChannels,
+    /// RefuseBits.
+    RefuseBits,
+}
+
+/// Decide the acp pdm capture outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_acp_pdm_capture(input: AcpPdmCaptureInput) -> AcpPdmCaptureDecision {
+    if input.dmic_count == 0 {
+        return AcpPdmCaptureDecision::RefuseNoDmic;
+    }
+    if input.channels == 0 || input.channels > input.dmic_count {
+        return AcpPdmCaptureDecision::RefuseChannels;
+    }
+    if !(input.bits == 16 || input.bits == 24 || input.bits == 32) {
+        return AcpPdmCaptureDecision::RefuseBits;
+    }
+    if !input.fifo_ready {
+        return AcpPdmCaptureDecision::DeferFifo;
+    }
+    AcpPdmCaptureDecision::StartCapture
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn acp_pdm_capture_decision_code(decision: AcpPdmCaptureDecision) -> u32 {
+    match decision {
+        AcpPdmCaptureDecision::StartCapture => 0,
+        AcpPdmCaptureDecision::DeferFifo => 1,
+        AcpPdmCaptureDecision::RefuseNoDmic => 2,
+        AcpPdmCaptureDecision::RefuseChannels => 3,
+        AcpPdmCaptureDecision::RefuseBits => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn acp_pdm_capture_is_refusal(decision: AcpPdmCaptureDecision) -> bool {
+    matches!(
+        decision,
+        AcpPdmCaptureDecision::RefuseNoDmic
+            | AcpPdmCaptureDecision::RefuseChannels
+            | AcpPdmCaptureDecision::RefuseBits
+    )
+}
+
+#[cfg(test)]
+mod acp_pdm_capture_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn acp_pdm_capture_decision_table() {
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 0,
+                bits: 16,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::RefuseNoDmic
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 4,
+                dmic_count: 2,
+                bits: 16,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::RefuseChannels
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 2,
+                bits: 8,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::RefuseBits
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 2,
+                bits: 16,
+                fifo_ready: false
+            }),
+            AcpPdmCaptureDecision::DeferFifo
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 2,
+                bits: 24,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::StartCapture
+        );
+        assert_eq!(
+            acp_pdm_capture_decision_code(AcpPdmCaptureDecision::StartCapture),
+            0
+        );
+        assert!(acp_pdm_capture_is_refusal(
+            AcpPdmCaptureDecision::RefuseNoDmic
+        ));
+    }
+}
