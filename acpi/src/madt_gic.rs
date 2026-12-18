@@ -153,7 +153,7 @@ impl MadtGic {
         }
         out
     }
-}
+
     /// GIC redistributor discovery ranges (issue #3222):
     /// nonzero-length `(base, length)` ranges in MADT
     /// order, deduplicated, capped at `cap`. A zero-length
@@ -290,3 +290,63 @@ pub fn parse_gtdt(table: &[u8]) -> Option<Gtdt> {
 #[cfg(feature = "kernel-test")]
 #[path = "madt_gic_tests.rs"]
 mod tests;
+
+/// GIC distributor discovery decision (issue #3222):
+/// the boot arm maps the distributor only from a MADT
+/// GICD entry with a nonzero base; a missing entry or a
+/// zero base means ACPI does not describe the interrupt
+/// controller and DT fallback decides instead. Returns
+/// `(base, gic_version)` for the usable entry. This also
+/// removes a stray closing brace after `enabled_mpidrs`
+/// that left the redistributor/translator methods outside
+/// the `impl` block.
+impl MadtGic {
+    pub fn distributor(&self) -> Option<(u64, u8)> {
+        let gicd = self.distributor.as_ref()?;
+        if gicd.physical_base_address == 0 {
+            None
+        } else {
+            Some((gicd.physical_base_address, gicd.gic_version))
+        }
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_3222_tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_acpi_gicd_distributor_decision() -> TestResult {
+
+        let mut madt = MadtGic {
+            cpu_interfaces: Vec::new(),
+            distributor: None,
+            redistributors: Vec::new(),
+            translators: Vec::new(),
+        };
+        if madt.distributor().is_some() {
+            return TestResult::Fail("missing GICD must not map");
+        }
+        madt.distributor = Some(Gicd {
+            gic_id: 0,
+            physical_base_address: 0,
+            system_vector_base: 0,
+            gic_version: 3,
+        });
+        if madt.distributor().is_some() {
+            return TestResult::Fail("zero-base GICD must not map");
+        }
+        madt.distributor = Some(Gicd {
+            gic_id: 0,
+            physical_base_address: 0x0800_0000,
+            system_vector_base: 0,
+            gic_version: 3,
+        });
+        if madt.distributor() != Some((0x0800_0000, 3)) {
+            return TestResult::Fail("usable GICD reports base+version");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("acpi/madt-gic", smoke_acpi_gicd_distributor_decision);
+}
