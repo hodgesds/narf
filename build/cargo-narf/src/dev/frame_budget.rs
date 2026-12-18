@@ -728,12 +728,10 @@ mod tests {
 
     #[test]
     fn recursion_ratchet_only_shrinks() {
-        let frames: BTreeMap<String, u64> = [
-            ("a::rec".to_string(), 64),
-            ("b::flat".to_string(), 64),
-        ]
-        .into_iter()
-        .collect();
+        let frames: BTreeMap<String, u64> =
+            [("a::rec".to_string(), 64), ("b::flat".to_string(), 64)]
+                .into_iter()
+                .collect();
         let recursive: BTreeSet<&str> = ["a::rec"].into_iter().collect();
         // Unlisted recursion is a problem.
         let none = BTreeMap::new();
