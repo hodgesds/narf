@@ -1080,10 +1080,10 @@ pub fn plan_enable(caps: &SvmCaps, hsave_pa: Option<u64>) -> Result<EnablePlan, 
 //   the VINTR interrupt window are wired so a scheduler can
 //   bound that later (preemption timer / IPI + exit request);
 //   the in-kernel payload fixture is bounded by construction.
-// - Speculation controls on entry/exit (IBRS/STIBP/SSBD, L1D
-//   flush policy) are a remainder: guest WRMSR to SPEC_CTRL is
-//   default-denied below, but host mitigation state is not yet
-//   saved/restored around VMRUN.
+// - Guest SPEC_CTRL is virtualized through the VMCB save-area
+//   field when V_SPEC_CTRL is present (hardware swaps it around
+//   VMRUN); without the feature guest access #GPs. PRED_CMD /
+//   L1D flush policy remain a remainder.
 // - Hardware-untested until Daniel runs the payload fixture on
 //   AMD silicon (or nested SVM); the fixture skips with a
 //   reason wherever SVM/NP is unavailable, never fake-passes.
@@ -1673,6 +1673,9 @@ pub struct Vcpu {
     pub exit_count: u64,
     nrip_save: bool,
     decode_assists: bool,
+    /// V_SPEC_CTRL present: guest SPEC_CTRL lives in the VMCB
+    /// save area and hardware swaps it around VMRUN.
+    v_spec_ctrl: bool,
     pending_io: Option<IoExit>,
     xsave: Option<XsaveAreas>,
 }
@@ -1707,6 +1710,7 @@ impl Vcpu {
             exit_count: 0,
             nrip_save: caps.nrip_save,
             decode_assists: caps.decode_assists,
+            v_spec_ctrl: caps.v_spec_ctrl,
             pending_io: None,
             xsave,
         })
@@ -1733,8 +1737,9 @@ impl Vcpu {
     /// the CPU from the HSAVE area; XSAVE state is swapped
     /// when areas were supplied; guest XCR0 is loaded and
     /// host XCR0 restored. DR0-DR3/DR5 are protected by the
-    /// DR intercepts, not swapped. SPEC_CTRL-class mitigation
-    /// MSRs are not yet swapped (see section header).
+    /// DR intercepts, not swapped. Guest SPEC_CTRL is swapped
+    /// by hardware through the VMCB field under V_SPEC_CTRL
+    /// (see section header).
     ///
     /// # Safety
     /// CPL 0, SVM enabled on this CPU via
@@ -2300,6 +2305,8 @@ mod guest_msr {
     pub const SYSENTER_ESP: u32 = 0x0000_0175;
     pub const SYSENTER_EIP: u32 = 0x0000_0176;
     pub const PAT: u32 = 0x0000_0277;
+    /// IA32_SPEC_CTRL (IBRS/STIBP/SSBD).
+    pub const SPEC_CTRL: u32 = 0x0000_0048;
     pub const EFER: u32 = 0xC000_0080;
     pub const STAR: u32 = 0xC000_0081;
     pub const LSTAR: u32 = 0xC000_0082;
@@ -2366,6 +2373,9 @@ fn emulate_msr(
             guest_msr::SYSENTER_ESP => Some(vmcb.save.sysenter_esp),
             guest_msr::SYSENTER_EIP => Some(vmcb.save.sysenter_eip),
             guest_msr::PAT => Some(vmcb.save.g_pat),
+            // Without V_SPEC_CTRL there is no guest SPEC_CTRL
+            // state to read; #GP like an absent MSR.
+            guest_msr::SPEC_CTRL if vcpu.v_spec_ctrl => Some(vmcb.save.spec_ctrl),
             guest_msr::KVM_WALL_CLOCK => Some(vcpu.pv_msrs.wall_clock),
             guest_msr::KVM_SYSTEM_TIME => Some(vcpu.pv_msrs.system_time),
             guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.pv_msrs.wall_clock_new),
@@ -2443,6 +2453,15 @@ fn emulate_msr(
         }
         guest_msr::PAT => {
             vmcb.save.g_pat = value_in;
+            true
+        }
+        // IBRS (bit 0), STIBP (bit 1), SSBD (bit 2) are the
+        // defined SPEC_CTRL bits; reserved bits #GP. The
+        // value lands in the VMCB field hardware loads on
+        // VMRUN under V_SPEC_CTRL, so the guest's mitigation
+        // state never touches the host MSR.
+        guest_msr::SPEC_CTRL if vcpu.v_spec_ctrl && value_in & !0b111 == 0 => {
+            vmcb.save.spec_ctrl = value_in;
             true
         }
         guest_msr::KVM_WALL_CLOCK if pv_registration_ok(value_in, writable_gpa) => {
@@ -3980,5 +3999,36 @@ pub mod tests {
     kernel_test_in!("arch/svm", smoke_svm_cpuid_filter_fixture);
     kernel_test_in!("arch/svm", smoke_svm_exit_dispatch_fixture);
     kernel_test_in!("arch/svm", smoke_svm_va_to_phys_fixture);
+
+    fn smoke_svm_spec_ctrl_fixture() -> TestResult {
+        let (mut vmcb, mut vcpu, _slot) = exec_vmcb();
+        // Without V_SPEC_CTRL both directions #GP.
+        vcpu.regs.rcx = u64::from(guest_msr::SPEC_CTRL);
+        vmcb.save.rax = 0b111;
+        vcpu.regs.rdx = 0;
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false)
+            || !emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false)
+        {
+            return TestResult::Fail("SPEC_CTRL accepted without V_SPEC_CTRL");
+        }
+        // With the feature, IBRS|STIBP|SSBD lands in the VMCB
+        // field and reads back; reserved bits #GP.
+        vcpu.v_spec_ctrl = true;
+        vmcb.save.rax = 0b101;
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vmcb.save.spec_ctrl != 0b101 {
+            return TestResult::Fail("SPEC_CTRL write did not land in VMCB field");
+        }
+        vmcb.save.rax = 0;
+        if emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false) || vmcb.save.rax != 0b101 {
+            return TestResult::Fail("SPEC_CTRL readback wrong");
+        }
+        vmcb.save.rax = 1 << 3;
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vmcb.save.spec_ctrl != 0b101 {
+            return TestResult::Fail("SPEC_CTRL reserved bit accepted");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("arch/svm", smoke_svm_spec_ctrl_fixture);
     kernel_test_in!("arch/svm", smoke_svm_payload_guest_fixture);
 }
