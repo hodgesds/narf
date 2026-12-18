@@ -5590,6 +5590,20 @@ impl SocketFile {
                 if !inbox.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
                 }
+                // `unix_poll` on a datagram socket after
+                // shutdown(SHUT_RD): IN|RDNORM|RDHUP, plus HUP once
+                // both directions are shut (#4095/#4193 masks).
+                if self.domain == AF_UNIX {
+                    let shutdown = self.sk_shutdown();
+                    if shutdown & (RCV_SHUTDOWN as u8) != 0 {
+                        bits |= narf_filesystem::POLL_IN
+                            | narf_filesystem::POLL_RDNORM
+                            | crate::epoll::EPOLLRDHUP;
+                    }
+                    if shutdown & (SHUTDOWN_MASK as u8) == (SHUTDOWN_MASK as u8) {
+                        bits |= narf_filesystem::POLL_HUP;
+                    }
+                }
                 // Reconcile the durable datagram cell's POLL_IN against this
                 // level so a recv that drained the inbox stops reporting
                 // readable in the cell (POLL_OUT stays — always sendable). The
@@ -11985,6 +11999,22 @@ impl SocketFile {
         }
     }
 
+    /// Linux `unix_may_send` (net/unix/af_unix.c): a datagram socket
+    /// connected to a peer accepts datagrams (and new connects) only
+    /// from that peer; anyone else gets -EPERM. An unconnected
+    /// (bound) socket accepts from anyone, which is what keeps
+    /// sd_notify/journal-style servers reachable.
+    fn unix_may_send(self: &Arc<Self>, dest: &Arc<Self>) -> bool {
+        let state = dest.state.lock();
+        match &*state {
+            SocketState::UnixDgram {
+                peer: Some((_, peer)),
+                ..
+            } => peer.upgrade().is_none_or(|peer| Arc::ptr_eq(&peer, self)),
+            _ => true,
+        }
+    }
+
     fn dispatch_unix_dgram_with_fds(
         self: &Arc<Self>,
         op: SocketOp<'_>,
@@ -12110,6 +12140,12 @@ impl SocketFile {
                 let Some(target) = target else {
                     return SocketOpResult::Err(SockError::ConnectionRefused);
                 };
+                // `unix_dgram_connect` -> `unix_may_send`: connecting
+                // to a socket already connected to a different peer
+                // is -EPERM.
+                if !self.unix_may_send(&target) {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
                 let mut state = self.state.lock();
                 if matches!(&*state, SocketState::Fresh) {
                     *state = SocketState::UnixDgram {
@@ -12235,6 +12271,16 @@ impl SocketFile {
                         };
                     }
                 };
+                // `unix_dgram_sendmsg` -> `unix_may_send`: -EPERM when
+                // the destination is connected to a different peer.
+                if !self.unix_may_send(&dest_sock) {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
+                // `sock_alloc_send_pskb`: send after shutdown(SHUT_WR)
+                // is -EPIPE.
+                if self.sk_shutdown() & (SEND_SHUTDOWN as u8) != 0 {
+                    return SocketOpResult::Err(SockError::Pipe);
+                }
                 let sender_cred = explicit_cred.or_else(|| {
                     (self.passcred() || dest_sock.passcred())
                         .then(crate::handlers::current_scm_ucred)
@@ -12281,6 +12327,11 @@ impl SocketFile {
                 let mut state = self.state.lock();
                 if let SocketState::UnixDgram { inbox, .. } = &mut *state {
                     let Some(front) = inbox.front() else {
+                        // After shutdown(SHUT_RD) an empty queue is EOF,
+                        // not EAGAIN (`unix_dgram_recvmsg`).
+                        if self.sk_shutdown() & (RCV_SHUTDOWN as u8) != 0 {
+                            return SocketOpResult::Received { n: 0, peer: None };
+                        }
                         return SocketOpResult::Err(SockError::WouldBlock);
                     };
                     let full_len = front.payload.len();
@@ -12386,7 +12437,26 @@ impl SocketFile {
             SocketOp::Shutdown { how } if how > SHUT_RDWR => {
                 SocketOpResult::Err(SockError::InvalidArg)
             }
-            SocketOp::Shutdown { .. } => SocketOpResult::Ok(0),
+            SocketOp::Shutdown { how } => {
+                // Linux `unix_shutdown` records `sk_shutdown` on
+                // datagram sockets too: SHUT_RD purges the receive
+                // queue and later recvs report EOF, SHUT_WR makes
+                // later sends -EPIPE, and poll reports RDHUP (plus
+                // HUP once both directions are shut).
+                let mask = ((how + 1) & SHUTDOWN_MASK) as u8;
+                self.sk_shutdown.fetch_or(mask, Ordering::AcqRel);
+                if mask & (RCV_SHUTDOWN as u8) != 0 {
+                    let mut state = self.state.lock();
+                    if let SocketState::UnixDgram { inbox, .. } = &mut *state {
+                        inbox.clear();
+                    }
+                    drop(state);
+                    self.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
+                    self.dgram_readiness.notify(narf_filesystem::POLL_IN);
+                }
+                narf_net::readiness::notify(0);
+                SocketOpResult::Ok(0)
+            }
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
     }
