@@ -2140,6 +2140,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ) -> Result<(), FsError> {
         self.truncate_inode(inode_no, inode).await?;
         self.orphan_del(inode_no, inode).await?;
+        // `orphan_del` clears `i_dtime` (it held the orphan-list
+        // link). Writing the inode that way left a links=0,
+        // dtime=0 allocated inode on disk until `free_inode`
+        // rewrote the slot: a hard poweroff in between is exactly
+        // the in-use deleted inode e2fsck must repair (#3586).
+        // Stamp the deletion time first, so every on-disk state
+        // after the orphan record goes is a recognisably deleted
+        // inode. (Journaled mounts commit atomically either way;
+        // this orders the non-journaled window.)
+        inode.dtime = Self::now_secs().max(1);
         self.write_inode(inode_no, inode).await?;
         if inode.is_dir() {
             self.note_dir_count_delta(inode_no, -1).await?;
