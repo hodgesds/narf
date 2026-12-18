@@ -413,3 +413,53 @@ pub fn __reset_for_test() {
     PRIMARY_IDX.store(0, Ordering::Release);
     TICK_VECTOR.store(0, Ordering::Release);
 }
+
+// ── NOHZ idle wake deadline (#675) ───────────────────────────────
+
+/// Decide the deadline a tickless idle CPU programs: the earliest
+/// of the next timer event and the idle budget, but never in the
+/// past and never so far out that a dropped tick could strand a
+/// sleeper past `max_sleep_ns`. `None` means do not stop the tick
+/// (no future deadline to wake for, or the deadline already
+/// passed) — the conservative side of the #675 phantom-time
+/// trade: wake early rather than strand work.
+pub fn nohz_wake_deadline(
+    now_ns: u64,
+    next_timer_ns: Option<u64>,
+    budget_deadline_ns: Option<u64>,
+    max_sleep_ns: u64,
+) -> Option<u64> {
+    let earliest = match (next_timer_ns, budget_deadline_ns) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    if earliest <= now_ns || max_sleep_ns == 0 {
+        return None;
+    }
+    Some(earliest.min(now_ns.saturating_add(max_sleep_ns)))
+}
+
+#[cfg(test)]
+mod nohz_wake_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn wake_deadline_decision() {
+        // Earliest of timer/budget wins.
+        assert_eq!(
+            nohz_wake_deadline(100, Some(500), Some(300), 10_000),
+            Some(300)
+        );
+        // Max sleep caps a far-out timer.
+        assert_eq!(
+            nohz_wake_deadline(100, Some(999_999), None, 1_000),
+            Some(1_100)
+        );
+        // Past deadline or no deadline: keep ticking.
+        assert_eq!(nohz_wake_deadline(100, Some(100), None, 1_000), None);
+        assert_eq!(nohz_wake_deadline(100, None, None, 1_000), None);
+        assert_eq!(nohz_wake_deadline(100, Some(500), None, 0), None);
+    }
+}
