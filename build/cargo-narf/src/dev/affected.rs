@@ -4157,3 +4157,67 @@ mod lane9_ci_release_remainder_tests {
         );
     }
 }
+
+// ── Closes-whole consumer wiring (#3794) ────────────────────────────
+// The fan-out consumer: matrix mode, phase-2 plan, L5 group split,
+// artifact retention and publish dry-run state decided together
+// with the standing leans. Publishing and the history rewrite stay
+// Daniel's calls; the dry-run input in release.yml exercises the
+// publish path without publishing.
+
+/// CI/release consumer plan for one fan-out/publish decision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CiReleaseConsumer {
+    /// Matrix shape for the affected tags.
+    pub matrix: MatrixMode,
+    /// Phase-2 coverage plan.
+    pub phase2: Phase2Plan,
+    /// L5 split verdict for the measured group.
+    pub split: GroupSplit,
+    /// Kernel-test artifact retention in days.
+    pub retention_days: u32,
+    /// Publish dry-run state.
+    pub publish: PublishDryRun,
+}
+
+/// Build the CI/release consumer plan.
+#[allow(clippy::too_many_arguments)]
+pub fn ci_release_consumer(
+    affected_tags: usize,
+    full_run: bool,
+    kernel_test_ran: bool,
+    boot_smoke_ran: bool,
+    group_measured_secs: u32,
+    group_separable: bool,
+    release_exists: bool,
+    release_smoke_passed: bool,
+    tag_points_at_tip: bool,
+) -> CiReleaseConsumer {
+    CiReleaseConsumer {
+        matrix: matrix_mode(affected_tags, full_run),
+        phase2: phase2_plan(kernel_test_ran, boot_smoke_ran),
+        split: group_split(group_measured_secs, group_separable),
+        retention_days: KERNEL_TEST_ARTIFACT_RETENTION_DAYS,
+        publish: publish_dry_run(release_exists, release_smoke_passed, tag_points_at_tip),
+    }
+}
+
+#[cfg(test)]
+mod closes_ci_release_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_plan_standing_decisions() {
+        let c = ci_release_consumer(4, false, true, true, 900, true, false, true, true);
+        assert_eq!(c.matrix, MatrixMode::PerTag);
+        assert_eq!(c.phase2, Phase2Plan::StandaloneOnly);
+        assert_eq!(c.split, GroupSplit::Split);
+        assert_eq!(c.retention_days, 1);
+        assert_eq!(c.publish, PublishDryRun::ReadyToDispatch);
+        let c = ci_release_consumer(40, true, true, false, 300, true, false, false, true);
+        assert_eq!(c.matrix, MatrixMode::FixedGroups);
+        assert_eq!(c.phase2, Phase2Plan::AggregateProductionBoot);
+        assert_eq!(c.split, GroupSplit::Keep);
+        assert_eq!(c.publish, PublishDryRun::BlockedOnReleaseSmoke);
+    }
+}
