@@ -307,3 +307,217 @@ fn smoke_fsopts_owner_defaults_and_masks() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/fsopts", smoke_fsopts_owner_defaults_and_masks);
+
+/// overlayfs lowerdir list parsing (#4118; Linux
+/// `ovl_parse_param` / lowerdir handling, fs/overlayfs/super.c):
+/// `lowerdir=` is a colon-separated list with `\:` and `\\` escapes
+/// for literal colons/backslashes in paths; `lowerdir+` (fsconfig)
+/// appends one layer per occurrence. Order is topmost-first: the
+/// first lowerdir shadows later ones. An empty element is `-EINVAL`,
+/// not a skipped layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowerdirParseVerdict {
+    /// Number of layers parsed.
+    Layers(usize),
+    RefuseEmptyElement,
+    RefuseEmptyList,
+    RefuseDanglingEscape,
+    RefuseTooManyLayers,
+}
+
+pub const OVERLAY_MAX_LOWER_LAYERS: usize = 128;
+
+/// Count and validate layers in a `lowerdir=` value without
+/// allocating: escapes are honoured for splitting, so `a\:b:c` is
+/// two layers (`a:b`, `c`).
+pub fn overlay_lowerdir_count(value: &str) -> LowerdirParseVerdict {
+    if value.is_empty() {
+        return LowerdirParseVerdict::RefuseEmptyList;
+    }
+    let bytes = value.as_bytes();
+    let mut layers = 1usize;
+    let mut element_len = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return LowerdirParseVerdict::RefuseDanglingEscape;
+                }
+                element_len += 1;
+                i += 2;
+            }
+            b':' => {
+                if element_len == 0 {
+                    return LowerdirParseVerdict::RefuseEmptyElement;
+                }
+                layers += 1;
+                if layers > OVERLAY_MAX_LOWER_LAYERS {
+                    return LowerdirParseVerdict::RefuseTooManyLayers;
+                }
+                element_len = 0;
+                i += 1;
+            }
+            _ => {
+                element_len += 1;
+                i += 1;
+            }
+        }
+    }
+    if element_len == 0 {
+        return LowerdirParseVerdict::RefuseEmptyElement;
+    }
+    LowerdirParseVerdict::Layers(layers)
+}
+
+/// Unescape one lowerdir element into `out`, returning bytes
+/// written. `\:` becomes `:`, `\\` becomes `\`, any other escaped
+/// char keeps both bytes (Linux only special-cases those two).
+pub fn overlay_lowerdir_unescape(element: &str, out: &mut [u8]) -> Option<usize> {
+    let bytes = element.as_bytes();
+    let mut written = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b':' || next == b'\\' {
+                i += 2;
+                next
+            } else {
+                i += 1;
+                b'\\'
+            }
+        } else {
+            i += 1;
+            bytes[i - 1]
+        };
+        if written >= out.len() {
+            return None;
+        }
+        out[written] = byte;
+        written += 1;
+    }
+    Some(written)
+}
+
+/// Layer precedence decision: upper wins over all lowers; among
+/// lowers, the earlier (topmost) wins; a whiteout in a higher layer
+/// hides everything below; an opaque directory stops the search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayLookupVerdict {
+    Upper,
+    Lower(usize),
+    Whiteout,
+    NotFound,
+}
+
+pub fn overlay_lookup_verdict(
+    upper_present: bool,
+    upper_whiteout: bool,
+    lower_present: &[bool],
+    lower_whiteout: &[bool],
+    opaque_at: Option<usize>,
+) -> OverlayLookupVerdict {
+    if upper_whiteout {
+        return OverlayLookupVerdict::Whiteout;
+    }
+    if upper_present {
+        return OverlayLookupVerdict::Upper;
+    }
+    for (index, present) in lower_present.iter().enumerate() {
+        if lower_whiteout.get(index).copied().unwrap_or(false) {
+            return OverlayLookupVerdict::Whiteout;
+        }
+        if *present {
+            return OverlayLookupVerdict::Lower(index);
+        }
+        if opaque_at == Some(index) {
+            break;
+        }
+    }
+    OverlayLookupVerdict::NotFound
+}
+
+/// `lowerdir+` append admission: appending after the legacy
+/// `lowerdir=` list is allowed (layers go below), appending an
+/// empty path is not, and the total layer cap still applies.
+pub fn overlay_lowerdir_append_verdict(
+    current_layers: usize,
+    append_value: &str,
+) -> LowerdirParseVerdict {
+    if append_value.is_empty() {
+        return LowerdirParseVerdict::RefuseEmptyElement;
+    }
+    if current_layers + 1 > OVERLAY_MAX_LOWER_LAYERS {
+        return LowerdirParseVerdict::RefuseTooManyLayers;
+    }
+    LowerdirParseVerdict::Layers(current_layers + 1)
+}
+
+#[cfg(test)]
+mod wave3_overlay_lowerdir_tests {
+    use super::*;
+
+    #[test]
+    fn lowerdir_counting_with_escapes() {
+        assert_eq!(
+            overlay_lowerdir_count("/a:/b:/c"),
+            LowerdirParseVerdict::Layers(3)
+        );
+        assert_eq!(
+            overlay_lowerdir_count("/a\\:b:/c"),
+            LowerdirParseVerdict::Layers(2)
+        );
+        assert_eq!(
+            overlay_lowerdir_count(""),
+            LowerdirParseVerdict::RefuseEmptyList
+        );
+        assert_eq!(
+            overlay_lowerdir_count("/a::/b"),
+            LowerdirParseVerdict::RefuseEmptyElement
+        );
+        assert_eq!(
+            overlay_lowerdir_count("/a\\"),
+            LowerdirParseVerdict::RefuseDanglingEscape
+        );
+    }
+
+    #[test]
+    fn unescape_rules() {
+        let mut out = [0u8; 16];
+        let n = overlay_lowerdir_unescape("/a\\:b\\\\c", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/a:b\\c");
+    }
+
+    #[test]
+    fn lookup_precedence() {
+        assert_eq!(
+            overlay_lookup_verdict(true, false, &[true], &[false], None),
+            OverlayLookupVerdict::Upper
+        );
+        assert_eq!(
+            overlay_lookup_verdict(false, false, &[false, true], &[false, false], None),
+            OverlayLookupVerdict::Lower(1)
+        );
+        assert_eq!(
+            overlay_lookup_verdict(false, false, &[false, true], &[true, false], None),
+            OverlayLookupVerdict::Whiteout
+        );
+        assert_eq!(
+            overlay_lookup_verdict(false, false, &[false, true], &[false, false], Some(0)),
+            OverlayLookupVerdict::NotFound
+        );
+    }
+
+    #[test]
+    fn append_admission() {
+        assert_eq!(
+            overlay_lowerdir_append_verdict(3, "/d"),
+            LowerdirParseVerdict::Layers(4)
+        );
+        assert_eq!(
+            overlay_lowerdir_append_verdict(3, ""),
+            LowerdirParseVerdict::RefuseEmptyElement
+        );
+    }
+}
