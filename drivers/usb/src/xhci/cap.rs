@@ -174,3 +174,135 @@ pub fn decode_hcsparams1(v: u32) -> HcsParams1 {
 pub fn decode_hccparams1(v: u32) -> HccParams1 {
     HccParams1::decode(v)
 }
+
+/// LPM timeout planning for census gap 2: U1/U2 timeout fields are single
+/// bytes in PORTPMSC, so out-of-range encodings are refused rather than
+/// truncated; a device capable of neither state gets LPM disabled, and
+/// U2-only devices never get a U1 timeout programmed.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XhciLpmTimeoutInput {
+    /// u1 timeout units.
+    pub u1_timeout_units: u32,
+    /// u2 timeout units.
+    pub u2_timeout_units: u32,
+    /// u1 capable.
+    pub u1_capable: bool,
+    /// u2 capable.
+    pub u2_capable: bool,
+}
+
+/// Outcome of the PORTPMSC U1/U2 timeout plan core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XhciLpmTimeoutDecision {
+    /// ProgramU1U2.
+    ProgramU1U2,
+    /// ProgramU2Only.
+    ProgramU2Only,
+    /// ProgramU1Only.
+    ProgramU1Only,
+    /// DisableLpm.
+    DisableLpm,
+    /// RefuseTimeoutRange.
+    RefuseTimeoutRange,
+}
+
+/// Decide the xhci lpm timeout outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_xhci_lpm_timeout(input: XhciLpmTimeoutInput) -> XhciLpmTimeoutDecision {
+    if input.u1_timeout_units > 255 || input.u2_timeout_units > 255 {
+        return XhciLpmTimeoutDecision::RefuseTimeoutRange;
+    }
+    if !input.u1_capable && !input.u2_capable {
+        return XhciLpmTimeoutDecision::DisableLpm;
+    }
+    if input.u1_capable && input.u2_capable {
+        return XhciLpmTimeoutDecision::ProgramU1U2;
+    }
+    if input.u2_capable {
+        return XhciLpmTimeoutDecision::ProgramU2Only;
+    }
+    XhciLpmTimeoutDecision::ProgramU1Only
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn xhci_lpm_timeout_decision_code(decision: XhciLpmTimeoutDecision) -> u32 {
+    match decision {
+        XhciLpmTimeoutDecision::ProgramU1U2 => 0,
+        XhciLpmTimeoutDecision::ProgramU2Only => 1,
+        XhciLpmTimeoutDecision::ProgramU1Only => 2,
+        XhciLpmTimeoutDecision::DisableLpm => 3,
+        XhciLpmTimeoutDecision::RefuseTimeoutRange => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn xhci_lpm_timeout_is_refusal(decision: XhciLpmTimeoutDecision) -> bool {
+    matches!(decision, XhciLpmTimeoutDecision::RefuseTimeoutRange)
+}
+
+#[cfg(test)]
+mod xhci_lpm_timeout_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn xhci_lpm_timeout_decision_table() {
+        assert_eq!(
+            decide_xhci_lpm_timeout(XhciLpmTimeoutInput {
+                u1_timeout_units: 256,
+                u2_timeout_units: 10,
+                u1_capable: true,
+                u2_capable: true
+            }),
+            XhciLpmTimeoutDecision::RefuseTimeoutRange
+        );
+        assert_eq!(
+            decide_xhci_lpm_timeout(XhciLpmTimeoutInput {
+                u1_timeout_units: 10,
+                u2_timeout_units: 10,
+                u1_capable: false,
+                u2_capable: false
+            }),
+            XhciLpmTimeoutDecision::DisableLpm
+        );
+        assert_eq!(
+            decide_xhci_lpm_timeout(XhciLpmTimeoutInput {
+                u1_timeout_units: 10,
+                u2_timeout_units: 10,
+                u1_capable: true,
+                u2_capable: true
+            }),
+            XhciLpmTimeoutDecision::ProgramU1U2
+        );
+        assert_eq!(
+            decide_xhci_lpm_timeout(XhciLpmTimeoutInput {
+                u1_timeout_units: 10,
+                u2_timeout_units: 10,
+                u1_capable: false,
+                u2_capable: true
+            }),
+            XhciLpmTimeoutDecision::ProgramU2Only
+        );
+        assert_eq!(
+            decide_xhci_lpm_timeout(XhciLpmTimeoutInput {
+                u1_timeout_units: 10,
+                u2_timeout_units: 10,
+                u1_capable: true,
+                u2_capable: false
+            }),
+            XhciLpmTimeoutDecision::ProgramU1Only
+        );
+        assert_eq!(
+            xhci_lpm_timeout_decision_code(XhciLpmTimeoutDecision::ProgramU1U2),
+            0
+        );
+        assert!(xhci_lpm_timeout_is_refusal(
+            XhciLpmTimeoutDecision::RefuseTimeoutRange
+        ));
+    }
+}
