@@ -652,3 +652,191 @@ mod tests {
         assert_eq!(m.snapshot(4).unwrap().enables, 2);
     }
 }
+
+/// VMCS field-encoding decode (#3436; Intel SDM Vol.3 §24.2 VMCS
+/// field encoding): a field encoding packs access type (bit 0),
+/// index (bits 1-9), type (bits 10-11: control, read-only, guest,
+/// host), and width (bits 13-14: 16/32/64/natural). VMREAD/VMWRITE
+/// with a reserved encoding faults; the VMM sync code must only ever
+/// touch encodings that decode cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmcsFieldType {
+    Control,
+    ReadOnly,
+    GuestState,
+    HostState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmcsFieldWidth {
+    Bits16,
+    Bits32,
+    Bits64,
+    Natural,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcsField {
+    pub high_access: bool,
+    pub index: u32,
+    pub field_type: VmcsFieldType,
+    pub width: VmcsFieldWidth,
+}
+
+pub fn vmcs_field_decode(encoding: u32) -> Option<VmcsField> {
+    if encoding & !0x7FFF != 0 {
+        return None;
+    }
+    let field_type = match (encoding >> 10) & 0x3 {
+        0 => VmcsFieldType::Control,
+        1 => VmcsFieldType::ReadOnly,
+        2 => VmcsFieldType::GuestState,
+        _ => VmcsFieldType::HostState,
+    };
+    let width = match (encoding >> 13) & 0x3 {
+        0 => VmcsFieldWidth::Bits16,
+        1 => VmcsFieldWidth::Bits64,
+        2 => VmcsFieldWidth::Bits32,
+        _ => VmcsFieldWidth::Natural,
+    };
+    Some(VmcsField {
+        high_access: encoding & 1 != 0,
+        index: (encoding >> 1) & 0x1FF,
+        field_type,
+        width,
+    })
+}
+
+pub fn vmcs_field_encode(field: VmcsField) -> u32 {
+    let type_bits = match field.field_type {
+        VmcsFieldType::Control => 0,
+        VmcsFieldType::ReadOnly => 1,
+        VmcsFieldType::GuestState => 2,
+        VmcsFieldType::HostState => 3,
+    };
+    let width_bits = match field.width {
+        VmcsFieldWidth::Bits16 => 0,
+        VmcsFieldWidth::Bits64 => 1,
+        VmcsFieldWidth::Bits32 => 2,
+        VmcsFieldWidth::Natural => 3,
+    };
+    (field.high_access as u32)
+        | ((field.index & 0x1FF) << 1)
+        | (type_bits << 10)
+        | (width_bits << 13)
+}
+
+/// Well-known encodings the sync path uses (SDM Appendix B):
+/// guest RIP/RSP/RFLAGS, host RIP/RSP, VM-exit reason, entry/exit
+/// controls, EPT pointer.
+pub const VMCS_GUEST_RIP: u32 = 0x681E;
+pub const VMCS_GUEST_RSP: u32 = 0x681C;
+pub const VMCS_GUEST_RFLAGS: u32 = 0x6820;
+pub const VMCS_HOST_RIP: u32 = 0x6C16;
+pub const VMCS_HOST_RSP: u32 = 0x6C14;
+pub const VMCS_EXIT_REASON: u32 = 0x4402;
+pub const VMCS_EXIT_QUALIFICATION: u32 = 0x6400;
+pub const VMCS_GUEST_PHYSICAL_ADDRESS: u32 = 0x2400;
+pub const VMCS_EPT_POINTER: u32 = 0x201A;
+pub const VMCS_VPID: u32 = 0x0000;
+pub const VMCS_PIN_BASED_CONTROLS: u32 = 0x4000;
+pub const VMCS_PRIMARY_CONTROLS: u32 = 0x4002;
+pub const VMCS_SECONDARY_CONTROLS: u32 = 0x401E;
+pub const VMCS_ENTRY_CONTROLS: u32 = 0x4012;
+pub const VMCS_EXIT_CONTROLS: u32 = 0x400C;
+
+/// VMWRITE admission: read-only fields refuse, high-access is only
+/// meaningful for 64-bit fields, and reserved encodings refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmcsWriteVerdict {
+    Admit,
+    RefuseReadOnly,
+    RefuseHighAccessNon64,
+    RefuseReservedEncoding,
+}
+
+pub fn vmcs_write_verdict(encoding: u32) -> VmcsWriteVerdict {
+    match vmcs_field_decode(encoding) {
+        None => VmcsWriteVerdict::RefuseReservedEncoding,
+        Some(field) => {
+            if field.field_type == VmcsFieldType::ReadOnly {
+                VmcsWriteVerdict::RefuseReadOnly
+            } else if field.high_access && field.width != VmcsFieldWidth::Bits64 {
+                VmcsWriteVerdict::RefuseHighAccessNon64
+            } else {
+                VmcsWriteVerdict::Admit
+            }
+        }
+    }
+}
+
+/// VM-exit reason decode: low 16 bits are the reason, bit 31 marks
+/// VM-entry failure. Reasons the run loop must handle by name.
+pub const VMX_EXIT_EXCEPTION_NMI: u32 = 0;
+pub const VMX_EXIT_EXTERNAL_INTERRUPT: u32 = 1;
+pub const VMX_EXIT_TRIPLE_FAULT: u32 = 2;
+pub const VMX_EXIT_CPUID: u32 = 10;
+pub const VMX_EXIT_HLT: u32 = 12;
+pub const VMX_EXIT_INVLPG: u32 = 14;
+pub const VMX_EXIT_RDTSC: u32 = 16;
+pub const VMX_EXIT_VMCALL: u32 = 18;
+pub const VMX_EXIT_CR_ACCESS: u32 = 28;
+pub const VMX_EXIT_IO_INSTRUCTION: u32 = 30;
+pub const VMX_EXIT_MSR_READ: u32 = 31;
+pub const VMX_EXIT_MSR_WRITE: u32 = 32;
+pub const VMX_EXIT_EPT_VIOLATION: u32 = 48;
+pub const VMX_EXIT_EPT_MISCONFIG: u32 = 49;
+pub const VMX_EXIT_PAUSE: u32 = 40;
+pub const VMX_EXIT_ENTRY_FAILURE: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmxExitReason {
+    pub reason: u32,
+    pub entry_failure: bool,
+}
+
+pub const fn vmx_exit_reason_decode(raw: u32) -> VmxExitReason {
+    VmxExitReason {
+        reason: raw & 0xFFFF,
+        entry_failure: raw & VMX_EXIT_ENTRY_FAILURE != 0,
+    }
+}
+
+#[cfg(test)]
+mod wave3_kvm_vmcs_field_tests {
+    use super::*;
+
+    #[test]
+    fn known_encodings_decode() {
+        let rip = vmcs_field_decode(VMCS_GUEST_RIP).unwrap();
+        assert_eq!(rip.field_type, VmcsFieldType::GuestState);
+        assert_eq!(rip.width, VmcsFieldWidth::Natural);
+        let reason = vmcs_field_decode(VMCS_EXIT_REASON).unwrap();
+        assert_eq!(reason.field_type, VmcsFieldType::ReadOnly);
+        assert_eq!(reason.width, VmcsFieldWidth::Bits32);
+        assert_eq!(vmcs_field_encode(rip), VMCS_GUEST_RIP);
+    }
+
+    #[test]
+    fn write_admission() {
+        assert_eq!(vmcs_write_verdict(VMCS_GUEST_RIP), VmcsWriteVerdict::Admit);
+        assert_eq!(
+            vmcs_write_verdict(VMCS_EXIT_REASON),
+            VmcsWriteVerdict::RefuseReadOnly
+        );
+        assert_eq!(
+            vmcs_write_verdict(0xFFFF_FFFF),
+            VmcsWriteVerdict::RefuseReservedEncoding
+        );
+    }
+
+    #[test]
+    fn exit_reason_decode() {
+        let exit = vmx_exit_reason_decode(VMX_EXIT_EPT_VIOLATION);
+        assert_eq!(exit.reason, 48);
+        assert!(!exit.entry_failure);
+        let failed = vmx_exit_reason_decode(VMX_EXIT_ENTRY_FAILURE | 33);
+        assert!(failed.entry_failure);
+        assert_eq!(failed.reason, 33);
+    }
+}

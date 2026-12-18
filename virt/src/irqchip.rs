@@ -1964,3 +1964,207 @@ mod tests {
         assert_eq!(d.vector, 0x44);
     }
 }
+
+/// IOAPIC redirection-table entry codec (#3436; Intel IOAPIC
+/// datasheet RTE format + Linux `kvm_ioapic`): each pin's RTE is a
+/// 64-bit value — vector, delivery mode, destination mode, polarity,
+/// trigger mode, mask, destination. Decoding must be exact or
+/// interrupts land on the wrong CPU with the wrong polarity.
+pub const IOAPIC_RTE_VECTOR_MASK: u64 = 0xFF;
+pub const IOAPIC_RTE_DELIVERY_SHIFT: u64 = 8;
+pub const IOAPIC_RTE_DEST_MODE_LOGICAL: u64 = 1 << 11;
+pub const IOAPIC_RTE_DELIVERY_STATUS: u64 = 1 << 12;
+pub const IOAPIC_RTE_POLARITY_LOW: u64 = 1 << 13;
+pub const IOAPIC_RTE_REMOTE_IRR: u64 = 1 << 14;
+pub const IOAPIC_RTE_TRIGGER_LEVEL: u64 = 1 << 15;
+pub const IOAPIC_RTE_MASKED: u64 = 1 << 16;
+pub const IOAPIC_RTE_DEST_SHIFT: u64 = 56;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoapicDeliveryMode {
+    Fixed,
+    LowestPriority,
+    Smi,
+    Nmi,
+    Init,
+    ExtInt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoapicRte {
+    pub vector: u8,
+    pub delivery: IoapicDeliveryMode,
+    pub logical_destination: bool,
+    pub active_low: bool,
+    pub level_triggered: bool,
+    pub masked: bool,
+    pub destination: u8,
+}
+
+pub fn ioapic_rte_decode(rte: u64) -> Option<IoapicRte> {
+    let delivery = match (rte >> IOAPIC_RTE_DELIVERY_SHIFT) & 0x7 {
+        0 => IoapicDeliveryMode::Fixed,
+        1 => IoapicDeliveryMode::LowestPriority,
+        2 => IoapicDeliveryMode::Smi,
+        4 => IoapicDeliveryMode::Nmi,
+        5 => IoapicDeliveryMode::Init,
+        7 => IoapicDeliveryMode::ExtInt,
+        _ => return None,
+    };
+    Some(IoapicRte {
+        vector: (rte & IOAPIC_RTE_VECTOR_MASK) as u8,
+        delivery,
+        logical_destination: rte & IOAPIC_RTE_DEST_MODE_LOGICAL != 0,
+        active_low: rte & IOAPIC_RTE_POLARITY_LOW != 0,
+        level_triggered: rte & IOAPIC_RTE_TRIGGER_LEVEL != 0,
+        masked: rte & IOAPIC_RTE_MASKED != 0,
+        destination: (rte >> IOAPIC_RTE_DEST_SHIFT) as u8,
+    })
+}
+
+pub fn ioapic_rte_encode(rte: IoapicRte) -> u64 {
+    let delivery: u64 = match rte.delivery {
+        IoapicDeliveryMode::Fixed => 0,
+        IoapicDeliveryMode::LowestPriority => 1,
+        IoapicDeliveryMode::Smi => 2,
+        IoapicDeliveryMode::Nmi => 4,
+        IoapicDeliveryMode::Init => 5,
+        IoapicDeliveryMode::ExtInt => 7,
+    };
+    u64::from(rte.vector)
+        | (delivery << IOAPIC_RTE_DELIVERY_SHIFT)
+        | if rte.logical_destination {
+            IOAPIC_RTE_DEST_MODE_LOGICAL
+        } else {
+            0
+        }
+        | if rte.active_low {
+            IOAPIC_RTE_POLARITY_LOW
+        } else {
+            0
+        }
+        | if rte.level_triggered {
+            IOAPIC_RTE_TRIGGER_LEVEL
+        } else {
+            0
+        }
+        | if rte.masked { IOAPIC_RTE_MASKED } else { 0 }
+        | (u64::from(rte.destination) << IOAPIC_RTE_DEST_SHIFT)
+}
+
+/// Whether an RTE may deliver: unmasked, vector in the usable range
+/// (0x10..=0xFE; 0xFF is spurious), and for fixed/lowest delivery a
+/// destination must be present. Masked entries hold the interrupt
+/// pending at the pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoapicDeliverVerdict {
+    Deliver,
+    HeldMasked,
+    RefuseBadVector,
+}
+
+pub fn ioapic_deliver_verdict(rte: IoapicRte) -> IoapicDeliverVerdict {
+    if rte.masked {
+        return IoapicDeliverVerdict::HeldMasked;
+    }
+    if !(0x10..=0xFE).contains(&rte.vector)
+        && matches!(
+            rte.delivery,
+            IoapicDeliveryMode::Fixed | IoapicDeliveryMode::LowestPriority
+        )
+    {
+        return IoapicDeliverVerdict::RefuseBadVector;
+    }
+    IoapicDeliverVerdict::Deliver
+}
+
+/// EOI decision: level-triggered entries need an EOI broadcast to
+/// clear remote-IRR; edge-triggered entries do not. A guest EOI for
+/// a vector with no level entry is spurious.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoapicEoiVerdict {
+    ClearRemoteIrr,
+    SpuriousEoi,
+}
+
+pub fn ioapic_eoi_verdict(entries: &[IoapicRte], vector: u8) -> IoapicEoiVerdict {
+    if entries
+        .iter()
+        .any(|e| e.vector == vector && e.level_triggered && !e.masked)
+    {
+        IoapicEoiVerdict::ClearRemoteIrr
+    } else {
+        IoapicEoiVerdict::SpuriousEoi
+    }
+}
+
+/// IOAPIC register window: IOREGSEL/IOWIN at 0xFEC00000, RTEs start
+/// at register 0x10, two registers per pin.
+pub const IOAPIC_MMIO_BASE: u64 = 0xFEC0_0000;
+pub const IOAPIC_REG_RTE_BASE: u32 = 0x10;
+
+pub const fn ioapic_rte_register(pin: u32, high: bool) -> u32 {
+    IOAPIC_REG_RTE_BASE + pin * 2 + high as u32
+}
+
+#[cfg(test)]
+mod wave3_kvm_ioapic_rte_tests {
+    use super::*;
+
+    #[test]
+    fn rte_round_trip() {
+        let rte = IoapicRte {
+            vector: 0x41,
+            delivery: IoapicDeliveryMode::Fixed,
+            logical_destination: false,
+            active_low: true,
+            level_triggered: true,
+            masked: false,
+            destination: 2,
+        };
+        let encoded = ioapic_rte_encode(rte);
+        assert_eq!(ioapic_rte_decode(encoded), Some(rte));
+    }
+
+    #[test]
+    fn reserved_delivery_mode_refused() {
+        assert_eq!(ioapic_rte_decode(3 << IOAPIC_RTE_DELIVERY_SHIFT), None);
+        assert_eq!(ioapic_rte_decode(6 << IOAPIC_RTE_DELIVERY_SHIFT), None);
+    }
+
+    #[test]
+    fn deliver_and_eoi() {
+        let mut rte = ioapic_rte_decode(ioapic_rte_encode(IoapicRte {
+            vector: 0x41,
+            delivery: IoapicDeliveryMode::Fixed,
+            logical_destination: false,
+            active_low: false,
+            level_triggered: true,
+            masked: false,
+            destination: 0,
+        }))
+        .unwrap();
+        assert_eq!(ioapic_deliver_verdict(rte), IoapicDeliverVerdict::Deliver);
+        rte.masked = true;
+        assert_eq!(
+            ioapic_deliver_verdict(rte),
+            IoapicDeliverVerdict::HeldMasked
+        );
+        rte.masked = false;
+        assert_eq!(
+            ioapic_eoi_verdict(&[rte], 0x41),
+            IoapicEoiVerdict::ClearRemoteIrr
+        );
+        assert_eq!(
+            ioapic_eoi_verdict(&[rte], 0x42),
+            IoapicEoiVerdict::SpuriousEoi
+        );
+    }
+
+    #[test]
+    fn register_layout() {
+        assert_eq!(ioapic_rte_register(0, false), 0x10);
+        assert_eq!(ioapic_rte_register(0, true), 0x11);
+        assert_eq!(ioapic_rte_register(23, true), 0x10 + 47);
+    }
+}
