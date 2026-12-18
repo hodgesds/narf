@@ -50,6 +50,7 @@ mod threads_user;
 mod timer_strand;
 
 mod frame_canary;
+pub mod stress_sweep;
 
 // Force-link crates that contribute tests via the `narf.tests` link
 // section but whose public surface is not otherwise referenced from
