@@ -635,6 +635,16 @@ pub const MSG_NOSIGNAL: u32 = 0x4000;
 /// track a per-socket SO_SNDBUF, so this uses the Linux default sndbuf
 /// (net.core.wmem_default, 212992) to match the common case.
 const UNIX_DGRAM_SNDBUF: usize = 212992;
+/// `net.unix.max_dgram_qlen` default: a datagram socket's
+/// `sk_max_ack_backlog`. Linux `unix_recvq_full` is
+/// `sk_receive_queue` length > backlog, so 513 datagrams queue and
+/// the next send blocks / answers -EAGAIN (#4095 item 1).
+const UNIX_MAX_DGRAM_QLEN: usize = 512;
+
+/// Linux `unix_recvq_full` for a datagram inbox of `len` packets.
+const fn unix_recvq_full(len: usize) -> bool {
+    len > UNIX_MAX_DGRAM_QLEN
+}
 
 // ── Address shape ───────────────────────────────────────────────
 
@@ -5612,6 +5622,31 @@ impl SocketFile {
         }
     }
 
+    /// Whether this datagram socket's connected peer has a full
+    /// receive queue (`unix_dgram_poll` writability). `try_lock`:
+    /// readiness runs under our own state lock, and two connected
+    /// peers polling each other must not deadlock; a contended peer
+    /// reads as writable and the next poll reconciles.
+    fn unix_dgram_peer_recvq_full(&self, state: &SocketState) -> bool {
+        let SocketState::UnixDgram {
+            peer: Some((_, peer)),
+            ..
+        } = state
+        else {
+            return false;
+        };
+        let Some(peer) = peer.upgrade() else {
+            return false;
+        };
+        match peer.state.try_lock() {
+            Some(peer_state) => match &*peer_state {
+                SocketState::UnixDgram { inbox, .. } => unix_recvq_full(inbox.len()),
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
     /// Per-state readiness bits (with durable-cell reconcile side-effects),
     /// factored out so `poll_readiness` computes the mask under a single `state`
     /// lock.
@@ -5712,9 +5747,14 @@ impl SocketFile {
             SocketState::InetDgram { inbox, .. } | SocketState::UnixDgram { inbox, .. } => {
                 let mut bits = if self.domain == AF_INET {
                     self.inet_dgram_poll_bits(!inbox.is_empty())
+                } else if self.unix_dgram_peer_recvq_full(state) {
+                    // `unix_dgram_poll`: a connected peer whose
+                    // receive queue is full is not writable
+                    // (#4095 item 1).
+                    0
                 } else {
-                    // `unix_dgram_poll`: OUT|WRNORM|WRBAND, always
-                    // sendable (#4193).
+                    // `unix_dgram_poll`: OUT|WRNORM|WRBAND when the
+                    // peer queue has room (#4193).
                     narf_filesystem::POLL_OUT
                         | narf_filesystem::POLL_WRNORM
                         | narf_filesystem::POLL_WRBAND
@@ -12471,6 +12511,19 @@ impl SocketFile {
                     (self.passcred() || dest_sock.passcred())
                         .then(crate::handlers::current_scm_ucred)
                 });
+                let mut ds = dest_sock.state.lock();
+                // `unix_dgram_sendmsg`: a full peer receive queue
+                // (`unix_recvq_full`) parks a blocking sender and
+                // answers -EAGAIN to a nonblocking one — both are
+                // WouldBlock here; the syscall layer parks/re-executes
+                // blocking sends. Checked under the dest lock and
+                // before SCM_RIGHTS are marked inflight, so a refused
+                // send counts nothing.
+                if let SocketState::UnixDgram { inbox, .. } = &*ds {
+                    if unix_recvq_full(inbox.len()) {
+                        return SocketOpResult::Err(SockError::WouldBlock);
+                    }
+                }
                 let mut fds = fds;
                 for fd in &mut fds {
                     fd.mark_inflight();
@@ -12484,7 +12537,6 @@ impl SocketFile {
                     fds,
                     inet4_rx: None,
                 };
-                let mut ds = dest_sock.state.lock();
                 if let SocketState::UnixDgram { inbox, .. } = &mut *ds {
                     inbox.push_back(pkt);
                     // Durable per-fd wake: fire the reader armed on the dest's
@@ -15598,6 +15650,85 @@ fn smoke_unix_scm_inflight_cap() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace/socket", smoke_unix_scm_inflight_cap);
+
+/// #4095 item 1: the datagram receive queue is bounded by
+/// `net.unix.max_dgram_qlen` (512): `unix_recvq_full` is queue
+/// length > backlog, so 513 datagrams queue, the next send is
+/// WouldBlock (blocking parks, nonblocking -EAGAIN), a connected
+/// sender polls not-writable while full, and one receive reopens it.
+fn smoke_unix_dgram_recvq_bound() -> TestResult {
+    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-dgram-recvq".to_vec(),
+    };
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to bind recvq receiver");
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to connect recvq sender");
+    }
+    for i in 0..=UNIX_MAX_DGRAM_QLEN {
+        if !matches!(
+            sender.dispatch_op(SocketOp::Send {
+                buf: b"x",
+                flags: 0,
+                addr: None,
+            }),
+            SocketOpResult::Ok(1)
+        ) {
+            let _ = i;
+            return TestResult::Fail("datagram below the qlen bound was refused");
+        }
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Err(SockError::WouldBlock)
+    ) {
+        return TestResult::Fail("send to a full dgram recvq was not WouldBlock");
+    }
+    if sender.poll_readiness() & narf_filesystem::POLL_OUT != 0 {
+        return TestResult::Fail("sender polled writable with a full peer recvq");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 1, .. }
+    ) {
+        return TestResult::Fail("recvq receiver could not drain one datagram");
+    }
+    // 512 queued is not full (full is > backlog): writable again,
+    // and one more datagram fits.
+    if sender.poll_readiness() & narf_filesystem::POLL_OUT == 0 {
+        return TestResult::Fail("sender did not poll writable after drain");
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("send after one drain was still refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_dgram_recvq_bound);
 
 /// Without CONFIG_AF_UNIX_OOB, recv(MSG_OOB) is -EOPNOTSUPP on every
 /// AF_UNIX type and must not consume the queued data.
