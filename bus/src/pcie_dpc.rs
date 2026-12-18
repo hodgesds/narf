@@ -46,9 +46,9 @@ pub mod regs {
     /// Error Source ID — 16-bit. BDF of the device whose error
     /// caused DPC to fire.
     pub const SOURCE_ID: u16 = 0x0A;
-    // Root-Port-extensions-only registers — RP PIO error tracking.
-    // We define the offsets for completeness; full RP PIO handling
-    // is deferred.
+    // Root-Port-extensions-only registers — RP PIO error
+    // tracking (#1845): serviced in `configure_dpc`/`dpc_isr`
+    // when the RP Extensions capability bit is set.
     pub const RP_PIO_STATUS: u16 = 0x0C;
     pub const RP_PIO_MASK: u16 = 0x10;
     pub const RP_PIO_SEVERITY: u16 = 0x14;
@@ -319,6 +319,55 @@ pub unsafe fn configure_dpc(cfg_phys: u64, dpc_off: u16) {
         ctl &= !ctrl::TRIGGER_MASK;
         ctl |= ctrl::EN_FATAL | ctrl::INT_EN;
         core::ptr::write_volatile(ctl_ptr, ctl);
+        // RP PIO (#1845): when RP Extensions are present,
+        // unmask PIO errors and clear latched status so a
+        // PIO containment is reported, not silently masked.
+        let cap_word = core::ptr::read_volatile(
+            (cfg_phys + dpc_off as u64 + regs::CAPABILITY as u64) as *const u16,
+        );
+        if cap_word & cap::RP_EXTENSIONS != 0 {
+            core::ptr::write_volatile(
+                (cfg_phys + dpc_off as u64 + regs::RP_PIO_MASK as u64) as *mut u32,
+                0,
+            );
+            core::ptr::write_volatile(
+                (cfg_phys + dpc_off as u64 + regs::RP_PIO_STATUS as u64) as *mut u32,
+                u32::MAX,
+            );
+        }
+    }
+}
+
+/// RP PIO events serviced by `dpc_isr` (#1845).
+pub static DPC_RP_PIO_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Service RP PIO status: read + W1C clear, count events.
+/// Returns the latched status word (0 when no RP extensions
+/// or nothing latched).
+///
+/// # Safety
+/// Same as `configure_dpc`.
+pub unsafe fn service_rp_pio(cfg_phys: u64, dpc_off: u16) -> u32 {
+    let cfg_phys = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+    // SAFETY: caller-asserted live config.
+    unsafe {
+        let cap_word = core::ptr::read_volatile(
+            (cfg_phys + dpc_off as u64 + regs::CAPABILITY as u64) as *const u16,
+        );
+        if cap_word & cap::RP_EXTENSIONS == 0 {
+            return 0;
+        }
+        let status = core::ptr::read_volatile(
+            (cfg_phys + dpc_off as u64 + regs::RP_PIO_STATUS as u64) as *const u32,
+        );
+        if status != 0 && status != u32::MAX {
+            DPC_RP_PIO_COUNT.fetch_add(1, Ordering::Relaxed);
+            core::ptr::write_volatile(
+                (cfg_phys + dpc_off as u64 + regs::RP_PIO_STATUS as u64) as *mut u32,
+                status,
+            );
+        }
+        status
     }
 }
 
@@ -394,6 +443,9 @@ pub unsafe fn dpc_isr(cfg_phys: u64, dpc_off: u16) -> Option<DpcEvent> {
         return None;
     }
     DPC_TRIGGER_COUNT.fetch_add(1, Ordering::Relaxed);
+    // RP PIO status is part of the event (#1845).
+    // SAFETY: same.
+    let _ = unsafe { service_rp_pio(cfg_phys, dpc_off) };
     // SAFETY: same.
     let source_id = unsafe { read_source_id(cfg_phys, dpc_off) };
     let run_recovery = !status.is_dl_protocol_error();

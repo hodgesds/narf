@@ -254,9 +254,33 @@ fn drive_dpc_recovery(
     }
 }
 
+static HOTPLUG_WORKER_RUNNING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static HOTPLUG_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     crate::pcie_aer::aer_isr();
-    crate::hotplug::hotplug_isr();
+    // Threaded hot-plug dispatch (#1847, Linux pciehp
+    // threads it): coalesce pending events into one
+    // worker; the ISR only latches.
+    HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    if !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        narf_scheduler::spawn(async move {
+            loop {
+                if !HOTPLUG_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                    HOTPLUG_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::Release);
+                    // Re-check after clearing running flag.
+                    if HOTPLUG_PENDING.load(core::sync::atomic::Ordering::Acquire)
+                        && !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                crate::hotplug::hotplug_isr();
+            }
+        });
+    }
     // DPC service (#1845): the shared vector carries every wired
     // port, so poll each DPC-armed port; `dpc_isr` returns None
     // (and touches nothing beyond the status read) when its port
