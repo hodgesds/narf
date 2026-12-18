@@ -136,6 +136,18 @@ impl CallerAuthority {
         table.install_bootstrap(cap)
     }
 
+    /// Bootstrap census for this task (#2543): reserved-region
+    /// slots populated at creation. Read-only forwarding to the
+    /// table; no authority is granted or checked here.
+    pub fn bootstrap_count(&self) -> usize {
+        self.caps.lock().bootstrap_count()
+    }
+
+    /// Whether this task's bootstrap set was populated (#2543).
+    pub fn bootstrap_populated(&self) -> bool {
+        self.caps.lock().bootstrap_populated()
+    }
+
     pub fn transfer_to(
         &self,
         receiver: &Self,
