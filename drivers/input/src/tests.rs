@@ -21103,6 +21103,31 @@ mod smbus_rmi_smokes {
         smoke_rmi_optional_functions_discovery
     );
 
+    fn smoke_hid_mt_palm_confidence_decision() -> TestResult {
+        // Issue #2807: CONFIDENCE gain + palm tool type.
+        use crate::hid_multitouch::{contact_tool_type, quirks_with_confidence, MtQuirks};
+        use narf_input::mt::{MT_TOOL_FINGER, MT_TOOL_PALM};
+        let win8 = MtQuirks::ALWAYS_VALID;
+        let gained = quirks_with_confidence(win8, true, true);
+        if !gained.contains(MtQuirks::CONFIDENCE)
+            || quirks_with_confidence(win8, true, false).contains(MtQuirks::CONFIDENCE)
+            || quirks_with_confidence(win8, false, true).contains(MtQuirks::CONFIDENCE)
+        {
+            return TestResult::Fail("CONFIDENCE must gain only for Win8 + usage");
+        }
+        if contact_tool_type(gained, false) != MT_TOOL_PALM
+            || contact_tool_type(gained, true) != MT_TOOL_FINGER
+            || contact_tool_type(win8, false) != MT_TOOL_FINGER
+        {
+            return TestResult::Fail("non-confident contact must be palm only under CONFIDENCE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/hid-multitouch",
+        smoke_hid_mt_palm_confidence_decision
+    );
+
     fn smoke_smbus_rmi_f01_config_rmw() -> TestResult {
         // NOSLEEP preserved across bring-up.
         let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
