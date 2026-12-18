@@ -21103,6 +21103,34 @@ mod smbus_rmi_smokes {
         smoke_rmi_optional_functions_discovery
     );
 
+    fn smoke_hid_mt_serial_detection_quirks() -> TestResult {
+        // Issue #2800: serial (single-contact-per-report) quirk set.
+        use crate::hid_multitouch::{apply_serial_detection, MtQuirks};
+        let bundle = MtQuirks::NOT_SEEN_MEANS_UP
+            | MtQuirks::VALID_IS_INRANGE
+            | MtQuirks::VALID_IS_CONFIDENCE
+            | MtQuirks::CONTACT_CNT_ACCURATE
+            | MtQuirks::HOVERING;
+        let serial = apply_serial_detection(bundle, true);
+        if !serial.contains(MtQuirks::ALWAYS_VALID)
+            || serial.contains(MtQuirks::NOT_SEEN_MEANS_UP)
+            || serial.contains(MtQuirks::VALID_IS_INRANGE)
+            || serial.contains(MtQuirks::VALID_IS_CONFIDENCE)
+            || serial.contains(MtQuirks::CONTACT_CNT_ACCURATE)
+            || !serial.contains(MtQuirks::HOVERING)
+        {
+            return TestResult::Fail("serial detection must force/clear the Linux quirk set");
+        }
+        if apply_serial_detection(bundle, false) != bundle {
+            return TestResult::Fail("non-serial bundle must be unchanged");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/hid-multitouch",
+        smoke_hid_mt_serial_detection_quirks
+    );
+
     fn smoke_hid_mt_palm_confidence_decision() -> TestResult {
         // Issue #2807: CONFIDENCE gain + palm tool type.
         use crate::hid_multitouch::{contact_tool_type, quirks_with_confidence, MtQuirks};
