@@ -1778,3 +1778,186 @@ mod tests {
         assert!(!mode.guest_execution);
     }
 }
+
+/// KVM MP-state decision (#3436; Linux `kvm_vcpu_ioctl_get_mpstate`
+/// / set_mpstate + INIT/SIPI handling, arch/x86/kvm/x86.c): vCPU
+/// runnability states (RUNNABLE, UNINITIALIZED, INIT_RECEIVED,
+/// HALTED, SIPI_RECEIVED) gate whether KVM_RUN may enter the guest.
+/// An AP that never received SIPI must not run; a BSP starts
+/// runnable.
+pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
+pub const KVM_MP_STATE_UNINITIALIZED: u32 = 1;
+pub const KVM_MP_STATE_INIT_RECEIVED: u32 = 2;
+pub const KVM_MP_STATE_HALTED: u32 = 3;
+pub const KVM_MP_STATE_SIPI_RECEIVED: u32 = 4;
+pub const KVM_MP_STATE_STOPPED: u32 = 5;
+pub const KVM_MP_STATE_CHECK_STOP: u32 = 6;
+pub const KVM_MP_STATE_OPERATING: u32 = 7;
+pub const KVM_MP_STATE_LOAD: u32 = 8;
+pub const KVM_MP_STATE_AP_RESET_HOLD: u32 = 9;
+pub const KVM_MP_STATE_SUSPENDED: u32 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpState {
+    Runnable,
+    Uninitialized,
+    InitReceived,
+    Halted,
+    SipiReceived,
+    Stopped,
+    Suspended,
+}
+
+pub const fn mp_state_decode(raw: u32) -> Option<MpState> {
+    match raw {
+        KVM_MP_STATE_RUNNABLE => Some(MpState::Runnable),
+        KVM_MP_STATE_UNINITIALIZED => Some(MpState::Uninitialized),
+        KVM_MP_STATE_INIT_RECEIVED => Some(MpState::InitReceived),
+        KVM_MP_STATE_HALTED => Some(MpState::Halted),
+        KVM_MP_STATE_SIPI_RECEIVED => Some(MpState::SipiReceived),
+        KVM_MP_STATE_STOPPED => Some(MpState::Stopped),
+        KVM_MP_STATE_SUSPENDED => Some(MpState::Suspended),
+        _ => None,
+    }
+}
+
+pub const fn mp_state_encode(state: MpState) -> u32 {
+    match state {
+        MpState::Runnable => KVM_MP_STATE_RUNNABLE,
+        MpState::Uninitialized => KVM_MP_STATE_UNINITIALIZED,
+        MpState::InitReceived => KVM_MP_STATE_INIT_RECEIVED,
+        MpState::Halted => KVM_MP_STATE_HALTED,
+        MpState::SipiReceived => KVM_MP_STATE_SIPI_RECEIVED,
+        MpState::Stopped => KVM_MP_STATE_STOPPED,
+        MpState::Suspended => KVM_MP_STATE_SUSPENDED,
+    }
+}
+
+/// Initial state: BSP runnable, APs uninitialized (wait-for-SIPI).
+pub const fn mp_state_initial(is_bsp: bool) -> MpState {
+    if is_bsp {
+        MpState::Runnable
+    } else {
+        MpState::Uninitialized
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpEvent {
+    InitIpi,
+    Sipi { vector: u8 },
+    Hlt,
+    InterruptWake,
+    Reset,
+    Suspend,
+    Resume,
+}
+
+/// State transition decision. SIPI is only meaningful after INIT;
+/// HLT from runnable parks until an interrupt; INIT from any state
+/// resets to INIT_RECEIVED (except a running BSP mid-execution is
+/// still reset — INIT is not maskable).
+pub fn mp_state_transition(state: MpState, event: MpEvent) -> Option<MpState> {
+    match (state, event) {
+        (_, MpEvent::InitIpi) => Some(MpState::InitReceived),
+        (MpState::InitReceived | MpState::Uninitialized, MpEvent::Sipi { .. }) => {
+            Some(MpState::SipiReceived)
+        }
+        (MpState::Runnable, MpEvent::Hlt) => Some(MpState::Halted),
+        (MpState::Halted, MpEvent::InterruptWake) => Some(MpState::Runnable),
+        (_, MpEvent::Reset) => Some(MpState::Uninitialized),
+        (MpState::Runnable | MpState::Halted, MpEvent::Suspend) => Some(MpState::Suspended),
+        (MpState::Suspended, MpEvent::Resume) => Some(MpState::Runnable),
+        _ => None,
+    }
+}
+
+/// KVM_RUN admission by state: only Runnable (and SipiReceived,
+/// which becomes runnable at the SIPI vector) may enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpRunVerdict {
+    Enter,
+    EnterAtSipiVector(u8),
+    BlockWaitForSipi,
+    BlockHalted,
+    RefuseStopped,
+}
+
+pub fn mp_run_verdict(state: MpState, sipi_vector: u8) -> MpRunVerdict {
+    match state {
+        MpState::Runnable => MpRunVerdict::Enter,
+        MpState::SipiReceived => MpRunVerdict::EnterAtSipiVector(sipi_vector),
+        MpState::Uninitialized | MpState::InitReceived => MpRunVerdict::BlockWaitForSipi,
+        MpState::Halted => MpRunVerdict::BlockHalted,
+        MpState::Stopped | MpState::Suspended => MpRunVerdict::RefuseStopped,
+    }
+}
+
+/// SIPI vector to start address: vector << 12 (real-mode CS base).
+pub const fn sipi_start_address(vector: u8) -> u64 {
+    (vector as u64) << 12
+}
+
+/// SET_MP_STATE admission: a VMM may set RUNNABLE/UNINITIALIZED/
+/// INIT_RECEIVED/HALTED/SIPI_RECEIVED for migration; STOPPED and
+/// SUSPENDED are host-internal and refused from userspace on x86.
+pub const fn mp_state_settable_from_userspace(state: MpState) -> bool {
+    matches!(
+        state,
+        MpState::Runnable
+            | MpState::Uninitialized
+            | MpState::InitReceived
+            | MpState::Halted
+            | MpState::SipiReceived
+    )
+}
+
+#[cfg(test)]
+mod wave3_kvm_mp_state_tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_round_trip() {
+        for raw in 0..=4 {
+            assert_eq!(mp_state_encode(mp_state_decode(raw).unwrap()), raw);
+        }
+        assert_eq!(mp_state_decode(999), None);
+    }
+
+    #[test]
+    fn ap_boot_sequence() {
+        let mut state = mp_state_initial(false);
+        assert_eq!(state, MpState::Uninitialized);
+        assert_eq!(mp_run_verdict(state, 0), MpRunVerdict::BlockWaitForSipi);
+        state = mp_state_transition(state, MpEvent::InitIpi).unwrap();
+        state = mp_state_transition(state, MpEvent::Sipi { vector: 0x10 }).unwrap();
+        assert_eq!(
+            mp_run_verdict(state, 0x10),
+            MpRunVerdict::EnterAtSipiVector(0x10)
+        );
+        assert_eq!(sipi_start_address(0x10), 0x1_0000);
+        assert_eq!(mp_state_initial(true), MpState::Runnable);
+    }
+
+    #[test]
+    fn hlt_and_invalid_transitions() {
+        assert_eq!(
+            mp_state_transition(MpState::Runnable, MpEvent::Hlt),
+            Some(MpState::Halted)
+        );
+        assert_eq!(
+            mp_state_transition(MpState::Halted, MpEvent::InterruptWake),
+            Some(MpState::Runnable)
+        );
+        assert_eq!(
+            mp_state_transition(MpState::Runnable, MpEvent::Sipi { vector: 1 }),
+            None
+        );
+    }
+
+    #[test]
+    fn userspace_settable() {
+        assert!(mp_state_settable_from_userspace(MpState::Runnable));
+        assert!(!mp_state_settable_from_userspace(MpState::Stopped));
+    }
+}
