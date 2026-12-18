@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! SCMI (System Control and Management Interface) — message
+//! framing and base-protocol codec (issue #1051, slice 1).
+//!
+//! On firmware-managed boards (Arm SystemReady and most current
+//! SoCs) clocks, power domains, voltage, and sensors sit behind
+//! SCMI: the OS asks the platform firmware instead of owning the
+//! controller. Until now SCMI existed in-tree only as the
+//! `CapKind::Scmi` taxonomy reservation. This module is the wire
+//! layer the clock/regulator provider backends will sit on:
+//! message-header framing, the shared-memory transport (SMT)
+//! channel layout, status codes, and a base-protocol discovery
+//! client over a transport trait. The mailbox doorbell transport
+//! itself and the clock/voltage protocol providers are the
+//! remainder.
+//!
+//! ## References (public)
+//!
+//! - Arm DEN0056, *System Control and Management Interface*:
+//!   message header layout (§4.2.1: message ID bits 7:0, message
+//!   type bits 9:8, protocol ID bits 17:10, token bits 27:18),
+//!   status codes (§4.1), base protocol (§4.2: PROTOCOL_VERSION
+//!   0x0, PROTOCOL_ATTRIBUTES 0x1, PROTOCOL_MESSAGE_ATTRIBUTES
+//!   0x2, BASE_DISCOVER_VENDOR 0x3, BASE_DISCOVER_SUB_VENDOR 0x4,
+//!   BASE_DISCOVER_IMPLEMENTATION_VERSION 0x5,
+//!   BASE_DISCOVER_LIST_PROTOCOLS 0x6), protocol IDs (base 0x10,
+//!   power domain 0x11, system power 0x12, performance 0x13,
+//!   clock 0x14, sensor 0x15, reset domain 0x16, voltage domain
+//!   0x17, powercap 0x18, pin control 0x19), and the SMT channel
+//!   header (channel status, flags, length, message header,
+//!   payload).
+
+/// Protocol IDs (DEN0056 Table: protocol identifiers).
+pub mod protocol {
+    pub const BASE: u8 = 0x10;
+    pub const POWER_DOMAIN: u8 = 0x11;
+    pub const SYSTEM_POWER: u8 = 0x12;
+    pub const PERFORMANCE: u8 = 0x13;
+    pub const CLOCK: u8 = 0x14;
+    pub const SENSOR: u8 = 0x15;
+    pub const RESET_DOMAIN: u8 = 0x16;
+    pub const VOLTAGE_DOMAIN: u8 = 0x17;
+    pub const POWERCAP: u8 = 0x18;
+    pub const PIN_CONTROL: u8 = 0x19;
+}
+
+/// Base-protocol message IDs (DEN0056 §4.2).
+pub mod base_msg {
+    pub const PROTOCOL_VERSION: u8 = 0x0;
+    pub const PROTOCOL_ATTRIBUTES: u8 = 0x1;
+    pub const PROTOCOL_MESSAGE_ATTRIBUTES: u8 = 0x2;
+    pub const DISCOVER_VENDOR: u8 = 0x3;
+    pub const DISCOVER_SUB_VENDOR: u8 = 0x4;
+    pub const DISCOVER_IMPLEMENTATION_VERSION: u8 = 0x5;
+    pub const DISCOVER_LIST_PROTOCOLS: u8 = 0x6;
+    pub const DISCOVER_AGENT: u8 = 0x7;
+    pub const NOTIFY_ERRORS: u8 = 0x8;
+}
+
+/// Message type field (header bits 9:8).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MessageType {
+    Command = 0,
+    DelayedResponse = 1,
+    Notification = 2,
+}
+
+impl MessageType {
+    pub fn from_bits(bits: u32) -> Option<Self> {
+        Some(match bits & 0x3 {
+            0 => Self::Command,
+            1 => Self::DelayedResponse,
+            2 => Self::Notification,
+            _ => return None,
+        })
+    }
+}
+
+/// SCMI message header: the first word of every message.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MessageHeader {
+    pub message_id: u8,
+    pub message_type: MessageType,
+    pub protocol_id: u8,
+    /// Caller-chosen token (10 bits), echoed in the response so
+    /// concurrent commands can be told apart.
+    pub token: u16,
+}
+
+impl MessageHeader {
+    pub fn pack(self) -> u32 {
+        u32::from(self.message_id)
+            | (u32::from(self.message_type as u8) << 8)
+            | (u32::from(self.protocol_id) << 10)
+            | (u32::from(self.token & 0x3ff) << 18)
+    }
+
+    pub fn unpack(word: u32) -> Option<Self> {
+        Some(Self {
+            message_id: word as u8,
+            message_type: MessageType::from_bits(word >> 8)?,
+            protocol_id: (word >> 10) as u8,
+            token: ((word >> 18) & 0x3ff) as u16,
+        })
+    }
+}
+
+/// Status word: first payload word of every response.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Success,
+    NotSupported,
+    InvalidParameters,
+    Denied,
+    NotFound,
+    OutOfRange,
+    Busy,
+    CommsError,
+    GenericError,
+    HardwareError,
+    ProtocolError,
+    InUse,
+    /// A code outside the DEN0056 table: firmware speaking a newer
+    /// spec, or a corrupt channel. Carried, never guessed at.
+    Unknown(i32),
+}
+
+impl Status {
+    pub fn from_word(word: u32) -> Self {
+        match word as i32 {
+            0 => Self::Success,
+            -1 => Self::NotSupported,
+            -2 => Self::InvalidParameters,
+            -3 => Self::Denied,
+            -4 => Self::NotFound,
+            -5 => Self::OutOfRange,
+            -6 => Self::Busy,
+            -7 => Self::CommsError,
+            -8 => Self::GenericError,
+            -9 => Self::HardwareError,
+            -10 => Self::ProtocolError,
+            -11 => Self::InUse,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScmiError {
+    /// Transport failed or timed out (mailbox remainder owns why).
+    Transport,
+    /// Reply shorter than the message requires, or header/token
+    /// does not match the command sent.
+    MalformedReply,
+    /// Firmware answered with a non-success status.
+    Status(Status),
+}
+
+/// One command/response exchange. The mailbox/SMT transport
+/// implements this; the fixture peer in tests scripts it.
+pub trait ScmiTransport {
+    /// Send `msg` (header word + payload, little-endian words) and
+    /// write the reply into `reply`, returning its length.
+    fn exchange(&mut self, msg: &[u8], reply: &mut [u8]) -> Result<usize, ScmiError>;
+}
+
+// ── Shared-memory transport channel layout ───────────────────────
+
+/// SMT channel header size; the message header follows at +24.
+pub const SMT_HEADER_LEN: usize = 24;
+/// Channel-status bit: channel is free for a new message.
+pub const SMT_CHANNEL_FREE: u32 = 1 << 0;
+/// Channel-status bit: an error occurred on the channel.
+pub const SMT_CHANNEL_ERROR: u32 = 1 << 1;
+/// Flags bit: completion interrupt enabled.
+pub const SMT_FLAG_INTERRUPT: u32 = 1 << 0;
+
+/// Frame `msg` into an SMT channel buffer: channel status cleared
+/// (busy), flags, length covering message header + payload, then
+/// the message itself. Returns the total channel bytes used.
+pub fn smt_frame(msg: &[u8], interrupt: bool, channel: &mut [u8]) -> Option<usize> {
+    let total = SMT_HEADER_LEN.checked_add(msg.len())?;
+    let buf = channel.get_mut(..total)?;
+    buf.fill(0);
+    // +4 channel status: 0 = busy (the doorbell is rung by the
+    // transport after framing, not here).
+    let flags = if interrupt { SMT_FLAG_INTERRUPT } else { 0 };
+    buf[16..20].copy_from_slice(&flags.to_le_bytes());
+    buf[20..24].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+    buf[24..].copy_from_slice(msg);
+    Some(total)
+}
+
+/// Extract the reply message from an SMT channel buffer after
+/// completion: checks the error bit and that the length field
+/// covers at least a message header inside the buffer.
+pub fn smt_unframe(channel: &[u8]) -> Result<&[u8], ScmiError> {
+    if channel.len() < SMT_HEADER_LEN + 4 {
+        return Err(ScmiError::MalformedReply);
+    }
+    let status = u32::from_le_bytes([channel[4], channel[5], channel[6], channel[7]]);
+    if status & SMT_CHANNEL_ERROR != 0 {
+        return Err(ScmiError::Transport);
+    }
+    let len = u32::from_le_bytes([channel[20], channel[21], channel[22], channel[23]]) as usize;
+    if len < 4 || SMT_HEADER_LEN + len > channel.len() {
+        return Err(ScmiError::MalformedReply);
+    }
+    Ok(&channel[SMT_HEADER_LEN..SMT_HEADER_LEN + len])
+}
+
+// ── Base-protocol discovery client ───────────────────────────────
+
+/// What base discovery learns about the platform firmware.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseInfo {
+    /// SCMI version: major in the high halfword of the reply word,
+    /// minor in the low halfword.
+    pub version_major: u16,
+    pub version_minor: u16,
+    /// Number of protocols the firmware implements (attributes
+    /// bits 7:0).
+    pub num_protocols: u8,
+    /// Number of agents (attributes bits 15:8).
+    pub num_agents: u8,
+    /// This agent's ID (attributes bits 23:16).
+    pub agent_id: u8,
+    /// Vendor identification string, NUL-trimmed (16-byte field).
+    pub vendor: [u8; 16],
+    pub vendor_len: usize,
+}
+
+impl BaseInfo {
+    pub fn vendor_str(&self) -> &[u8] {
+        &self.vendor[..self.vendor_len]
+    }
+}
+
+/// Discovery client over a transport. Tokens increase per command
+/// (wrapping in the 10-bit field) and every reply's header and
+/// token are checked against the command sent — a reply to some
+/// other agent's command is a malformed reply, not data.
+#[derive(Debug)]
+pub struct ScmiClient<T: ScmiTransport> {
+    transport: T,
+    next_token: u16,
+}
+
+impl<T: ScmiTransport> ScmiClient<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            next_token: 1,
+        }
+    }
+
+    fn command(
+        &mut self,
+        protocol_id: u8,
+        message_id: u8,
+        payload: &[u32],
+        reply: &mut [u8],
+    ) -> Result<usize, ScmiError> {
+        let token = self.next_token;
+        self.next_token = (self.next_token + 1) & 0x3ff;
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        let header = MessageHeader {
+            message_id,
+            message_type: MessageType::Command,
+            protocol_id,
+            token,
+        };
+        let mut msg = [0u8; 64];
+        let msg_len = 4 + payload.len() * 4;
+        if msg_len > msg.len() {
+            return Err(ScmiError::MalformedReply);
+        }
+        msg[0..4].copy_from_slice(&header.pack().to_le_bytes());
+        for (i, word) in payload.iter().enumerate() {
+            msg[4 + i * 4..8 + i * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let len = self.transport.exchange(&msg[..msg_len], reply)?;
+        let reply = reply.get(..len).ok_or(ScmiError::MalformedReply)?;
+        if reply.len() < 8 {
+            return Err(ScmiError::MalformedReply);
+        }
+        let got =
+            MessageHeader::unpack(u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]))
+                .ok_or(ScmiError::MalformedReply)?;
+        if got.protocol_id != protocol_id || got.message_id != message_id || got.token != token {
+            return Err(ScmiError::MalformedReply);
+        }
+        let status =
+            Status::from_word(u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]));
+        if !status.is_success() {
+            return Err(ScmiError::Status(status));
+        }
+        Ok(len)
+    }
+
+    /// PROTOCOL_VERSION + PROTOCOL_ATTRIBUTES + DISCOVER_VENDOR.
+    pub fn discover_base(&mut self) -> Result<BaseInfo, ScmiError> {
+        let mut reply = [0u8; 64];
+        let len = self.command(protocol::BASE, base_msg::PROTOCOL_VERSION, &[], &mut reply)?;
+        if len < 12 {
+            return Err(ScmiError::MalformedReply);
+        }
+        let version = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
+
+        let len = self.command(
+            protocol::BASE,
+            base_msg::PROTOCOL_ATTRIBUTES,
+            &[],
+            &mut reply,
+        )?;
+        if len < 12 {
+            return Err(ScmiError::MalformedReply);
+        }
+        let attrs = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
+
+        let len = self.command(protocol::BASE, base_msg::DISCOVER_VENDOR, &[], &mut reply)?;
+        if len < 8 + 16 {
+            return Err(ScmiError::MalformedReply);
+        }
+        let mut vendor = [0u8; 16];
+        vendor.copy_from_slice(&reply[8..24]);
+        let vendor_len = vendor.iter().position(|&b| b == 0).unwrap_or(16);
+        Ok(BaseInfo {
+            version_major: (version >> 16) as u16,
+            version_minor: version as u16,
+            num_protocols: attrs as u8,
+            num_agents: (attrs >> 8) as u8,
+            agent_id: (attrs >> 16) as u8,
+            vendor,
+            vendor_len,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_round_trips_and_rejects_reserved_type() {
+        let h = MessageHeader {
+            message_id: base_msg::PROTOCOL_VERSION,
+            message_type: MessageType::Command,
+            protocol_id: protocol::BASE,
+            token: 0x2ab,
+        };
+        assert_eq!(MessageHeader::unpack(h.pack()), Some(h));
+        // Message type 3 is reserved.
+        assert_eq!(MessageHeader::unpack(3 << 8), None);
+        assert_eq!(Status::from_word(0), Status::Success);
+        assert_eq!(Status::from_word((-4i32) as u32), Status::NotFound);
+        assert_eq!(Status::from_word(77), Status::Unknown(77));
+    }
+
+    #[test]
+    fn smt_frame_unframe_round_trip() {
+        let msg = [0x10, 0x40, 0x00, 0x00, 1, 2, 3, 4];
+        let mut channel = [0xffu8; 64];
+        let used = smt_frame(&msg, true, &mut channel).expect("frame");
+        assert_eq!(used, SMT_HEADER_LEN + msg.len());
+        assert_eq!(
+            u32::from_le_bytes([channel[16], channel[17], channel[18], channel[19]]),
+            SMT_FLAG_INTERRUPT
+        );
+        channel[4] = SMT_CHANNEL_FREE as u8;
+        assert_eq!(smt_unframe(&channel), Ok(&msg[..]));
+        channel[4] = SMT_CHANNEL_ERROR as u8;
+        assert_eq!(smt_unframe(&channel), Err(ScmiError::Transport));
+    }
+
+    /// Scripted SCP-side peer: answers base discovery with fixed
+    /// firmware facts, echoing header/token like real firmware.
+    struct FakeScp;
+    impl ScmiTransport for FakeScp {
+        fn exchange(&mut self, msg: &[u8], reply: &mut [u8]) -> Result<usize, ScmiError> {
+            let header =
+                MessageHeader::unpack(u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]))
+                    .ok_or(ScmiError::MalformedReply)?;
+            reply[0..4].copy_from_slice(&msg[0..4]);
+            reply[4..8].copy_from_slice(&0u32.to_le_bytes());
+            match header.message_id {
+                base_msg::PROTOCOL_VERSION => {
+                    // SCMI 3.1.
+                    reply[8..12].copy_from_slice(&0x0003_0001u32.to_le_bytes());
+                    Ok(12)
+                }
+                base_msg::PROTOCOL_ATTRIBUTES => {
+                    // 6 protocols, 2 agents, agent id 1.
+                    reply[8..12].copy_from_slice(&0x0001_0206u32.to_le_bytes());
+                    Ok(12)
+                }
+                base_msg::DISCOVER_VENDOR => {
+                    reply[8..24].copy_from_slice(b"Example SCP\0\0\0\0\0");
+                    Ok(24)
+                }
+                _ => Err(ScmiError::Status(Status::NotSupported)),
+            }
+        }
+    }
+
+    #[test]
+    fn base_discovery_against_scripted_peer() {
+        let mut client = ScmiClient::new(FakeScp);
+        let info = client.discover_base().expect("discover");
+        assert_eq!((info.version_major, info.version_minor), (3, 1));
+        assert_eq!(info.num_protocols, 6);
+        assert_eq!(info.num_agents, 2);
+        assert_eq!(info.agent_id, 1);
+        assert_eq!(info.vendor_str(), b"Example SCP");
+    }
+}

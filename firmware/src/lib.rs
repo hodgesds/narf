@@ -53,6 +53,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub mod module_fetch;
 pub mod registry;
 mod request;
+/// SCMI message framing + base-protocol codec (#1051).
+pub mod scmi;
 mod signature;
 
 #[doc(hidden)]
