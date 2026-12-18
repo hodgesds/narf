@@ -372,3 +372,182 @@ pub fn __test_read_dr(n: usize) -> u64 {
     compiler_fence(Ordering::SeqCst);
     v
 }
+
+/// Hardware breakpoint DR7 programming decision (#4101; Intel SDM
+/// Vol.3 §17.2 debug registers + Linux `hw_breakpoint` arch code):
+/// four debug address registers, each with enable (local/global),
+/// type (execute/write/read-write/IO), and length (1/2/4/8) fields
+/// in DR7. Execute breakpoints must have length 1; IO breakpoints
+/// need CR4.DE; the perf breakpoint path and ptrace share this.
+pub const DR7_LOCAL_ENABLE_SHIFT: u32 = 0;
+pub const DR7_GLOBAL_ENABLE_SHIFT: u32 = 1;
+pub const DR7_TYPE_SHIFT_BASE: u32 = 16;
+pub const DR7_LEN_SHIFT_BASE: u32 = 18;
+pub const DR6_B0: u64 = 1 << 0;
+pub const DR6_B1: u64 = 1 << 1;
+pub const DR6_B2: u64 = 1 << 2;
+pub const DR6_B3: u64 = 1 << 3;
+pub const DR6_BD: u64 = 1 << 13;
+pub const DR6_BS: u64 = 1 << 14;
+pub const DR6_BT: u64 = 1 << 15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HwBreakpointType {
+    Execute,
+    Write,
+    Io,
+    ReadWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwBreakpoint {
+    pub slot: u32,
+    pub address: u64,
+    pub bp_type: HwBreakpointType,
+    pub len: u32,
+    pub global: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HwBreakpointVerdict {
+    Admit,
+    RefuseBadSlot,
+    RefuseBadLength,
+    RefuseExecuteLength,
+    RefuseUnaligned,
+    RefuseIoWithoutCr4De,
+}
+
+pub fn hw_breakpoint_verdict(bp: HwBreakpoint, cr4_de: bool) -> HwBreakpointVerdict {
+    if bp.slot >= 4 {
+        return HwBreakpointVerdict::RefuseBadSlot;
+    }
+    if !matches!(bp.len, 1 | 2 | 4 | 8) {
+        return HwBreakpointVerdict::RefuseBadLength;
+    }
+    if bp.bp_type == HwBreakpointType::Execute && bp.len != 1 {
+        return HwBreakpointVerdict::RefuseExecuteLength;
+    }
+    if bp.bp_type == HwBreakpointType::Io && !cr4_de {
+        return HwBreakpointVerdict::RefuseIoWithoutCr4De;
+    }
+    if bp.address % u64::from(bp.len) != 0 {
+        return HwBreakpointVerdict::RefuseUnaligned;
+    }
+    HwBreakpointVerdict::Admit
+}
+
+/// DR7 field encoding for one slot: type bits and len bits at
+/// 16+4*slot, enable bit at 2*slot (local) or 2*slot+1 (global).
+pub fn dr7_encode_slot(bp: HwBreakpoint) -> u64 {
+    let type_bits: u64 = match bp.bp_type {
+        HwBreakpointType::Execute => 0,
+        HwBreakpointType::Write => 1,
+        HwBreakpointType::Io => 2,
+        HwBreakpointType::ReadWrite => 3,
+    };
+    let len_bits: u64 = match bp.len {
+        1 => 0,
+        2 => 1,
+        8 => 2,
+        _ => 3,
+    };
+    let enable_shift = bp.slot * 2 + u32::from(bp.global);
+    (1u64 << enable_shift)
+        | (type_bits << (DR7_TYPE_SHIFT_BASE + bp.slot * 4))
+        | (len_bits << (DR7_LEN_SHIFT_BASE + bp.slot * 4))
+}
+
+/// DR7 reserved bits that must be written as 1 (bit 10) and bits
+/// that must stay 0; a crafted DR7 restore masking these is how
+/// debug state escapes.
+pub const DR7_RESERVED_ONE: u64 = 1 << 10;
+pub const DR7_RESERVED_ZERO_MASK: u64 = 0xFFFF_0000_0000_0000 | (0x3 << 11);
+
+pub const fn dr7_sanitise(dr7: u64) -> u64 {
+    (dr7 & !DR7_RESERVED_ZERO_MASK) | DR7_RESERVED_ONE
+}
+
+/// DR6 decode: which slot fired, single-step, task-switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dr6Status {
+    pub fired_mask: u32,
+    pub debug_register_access: bool,
+    pub single_step: bool,
+    pub task_switch: bool,
+}
+
+pub const fn dr6_decode(dr6: u64) -> Dr6Status {
+    Dr6Status {
+        fired_mask: (dr6 & 0xF) as u32,
+        debug_register_access: dr6 & DR6_BD != 0,
+        single_step: dr6 & DR6_BS != 0,
+        task_switch: dr6 & DR6_BT != 0,
+    }
+}
+
+/// Slot allocation: first free slot wins; all four busy is
+/// `-ENOSPC` for perf (the event fails to open, not silently
+/// unarmed).
+pub fn hw_breakpoint_alloc_slot(used_mask: u32) -> Option<u32> {
+    (0..4).find(|slot| used_mask & (1 << slot) == 0)
+}
+
+#[cfg(test)]
+mod wave3_perf_breakpoint_dr_tests {
+    use super::*;
+
+    fn bp(slot: u32) -> HwBreakpoint {
+        HwBreakpoint {
+            slot,
+            address: 0x1000,
+            bp_type: HwBreakpointType::Write,
+            len: 4,
+            global: false,
+        }
+    }
+
+    #[test]
+    fn verdict_matrix() {
+        assert_eq!(
+            hw_breakpoint_verdict(bp(0), false),
+            HwBreakpointVerdict::Admit
+        );
+        assert_eq!(
+            hw_breakpoint_verdict(bp(4), false),
+            HwBreakpointVerdict::RefuseBadSlot
+        );
+        let mut exec = bp(0);
+        exec.bp_type = HwBreakpointType::Execute;
+        exec.len = 4;
+        assert_eq!(
+            hw_breakpoint_verdict(exec, false),
+            HwBreakpointVerdict::RefuseExecuteLength
+        );
+        let mut unaligned = bp(0);
+        unaligned.address = 0x1002;
+        assert_eq!(
+            hw_breakpoint_verdict(unaligned, false),
+            HwBreakpointVerdict::RefuseUnaligned
+        );
+    }
+
+    #[test]
+    fn dr7_encoding() {
+        let encoded = dr7_encode_slot(bp(1));
+        // Local enable bit 2, type=1 at 20, len=3 (4 bytes) at 22.
+        assert_ne!(encoded & (1 << 2), 0);
+        assert_eq!((encoded >> 20) & 0x3, 1);
+        assert_eq!((encoded >> 22) & 0x3, 3);
+        assert_eq!(dr7_sanitise(0) & DR7_RESERVED_ONE, DR7_RESERVED_ONE);
+    }
+
+    #[test]
+    fn dr6_and_allocation() {
+        let status = dr6_decode(DR6_B2 | DR6_BS);
+        assert_eq!(status.fired_mask, 0b0100);
+        assert!(status.single_step);
+        assert_eq!(hw_breakpoint_alloc_slot(0b0101), Some(1));
+        assert_eq!(hw_breakpoint_alloc_slot(0b1111), None);
+    }
+}
