@@ -45,13 +45,18 @@ pub fn validate_channel(
         if actual != expected || channel::rx_channel(band, number).is_none() {
             return Err(Error::Bounds);
         }
+        // Each constituent must sit inside a rule; bandwidth itself is
+        // judged once over the whole span below (#4073).
         let rule = domain.rule_for(freq).ok_or(Error::Authority)?;
-        if rule.max_bandwidth_mhz < width
-            || freq.saturating_sub(10) < rule.freq_start_mhz
-            || freq + 10 > rule.freq_end_mhz
-        {
+        if freq.saturating_sub(10) < rule.freq_start_mhz || freq + 10 > rule.freq_end_mhz {
             return Err(Error::Authority);
         }
+    }
+    // AUTO_BW span admission (#4073): a wide monitor channel crosses a
+    // rule boundary only through AUTO_BW on both sides.
+    let low = config.center1_mhz.saturating_sub(width / 2);
+    if !domain.allows_bandwidth(low, low + width, width) {
+        return Err(Error::Authority);
     }
     if channel::rx_channel(band, primary).is_none() {
         return Err(Error::Bounds);

@@ -2300,15 +2300,23 @@ impl TxPermission {
         // The whole span must be covered and every overlapping rule must
         // allow the width, so a channel crosses a rule boundary only
         // through AUTO_BW on both sides (KR 5925-6425 / 6425-7125).
-        if !domain.allows_bandwidth(center - half, center + half, mhz) {
-            return None;
-        }
-        let power_dbm = domain
-            .rules
-            .iter()
-            .filter(overlaps)
-            .map(|rule| rule.max_power_dbm)
-            .min()?;
+        // Judged through the shared 6 GHz span admission (#4073):
+        // AUTO_BW/NO_160MHZ span test, NO_6GHZ_AFC/VLP_CLIENT on every
+        // constituent rule, and the binding EIRP cap. Standard power
+        // here is the AP's power type: its AFC authorization is the
+        // AP's (evidenced by the SP BSS/TPE the plan admitted), while
+        // this client admission still refuses NO_6GHZ_AFC_CLIENT spans.
+        // No PSD is passed: regdb carries none, and the AP TPE PSD cap
+        // is applied by the TPE owner, so the flat rule cap binds.
+        let cap_centidbm = domain.admit_6ghz_span(
+            center - half,
+            center + half,
+            mhz,
+            power,
+            power == PowerType6Ghz::Sp,
+            None,
+        )?;
+        let power_dbm = i8::try_from(cap_centidbm.div_euclid(100)).ok()?;
         if !(-64..=63).contains(&power_dbm) {
             return None;
         }
