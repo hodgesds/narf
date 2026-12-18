@@ -556,3 +556,70 @@ fn ranges_overlap(a: &ChunkMapEntry, b: &ChunkMapEntry) -> bool {
     a.logical_start < b.logical_start.saturating_add(b.length)
         && b.logical_start < a.logical_start.saturating_add(a.length)
 }
+
+// ── FST / chunk validation remainder (#3609, #3611) ─────────────────
+// Linux btrfs refuses a free-space tree whose generation does not
+// match the superblock (falls back to v1 cache / rebuild) and rejects
+// chunk items that overlap, are zero-length, or wrap. Admission layer
+// for the mount/load paths; the heal-on-next-commit behaviour for a
+// generation-lagging member already landed for #3609.
+pub mod fst_validation {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum FstDecision {
+        UseTree,
+        /// Generation mismatch: discard FST, rebuild from extent tree.
+        Rebuild,
+        /// No FST present and v1 cache generation matches: use v1.
+        UseV1Cache,
+    }
+
+    pub fn fst_decision(
+        fst_present: bool,
+        fst_generation: u64,
+        super_generation: u64,
+        v1_generation: Option<u64>,
+    ) -> FstDecision {
+        if fst_present && fst_generation == super_generation {
+            FstDecision::UseTree
+        } else if v1_generation == Some(super_generation) {
+            FstDecision::UseV1Cache
+        } else {
+            FstDecision::Rebuild
+        }
+    }
+
+    /// A chunk range is admissible iff non-empty, non-wrapping, and
+    /// disjoint from every existing `[start, start+len)` range.
+    pub fn chunk_admissible(start: u64, len: u64, existing: &[(u64, u64)]) -> bool {
+        if len == 0 || start.checked_add(len).is_none() {
+            return false;
+        }
+        let end = start + len;
+        existing
+            .iter()
+            .all(|&(s, l)| l == 0 || s.checked_add(l).map_or(true, |e| end <= s || start >= e))
+    }
+
+    /// `mark_free` neighbour filter: a free extent may merge only with
+    /// directly adjacent extents, never across an allocated gap.
+    pub fn free_mergeable(a_start: u64, a_len: u64, b_start: u64) -> bool {
+        a_start.checked_add(a_len) == Some(b_start)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn fst_and_chunk_rules() {
+            assert_eq!(fst_decision(true, 9, 9, None), FstDecision::UseTree);
+            assert_eq!(fst_decision(true, 8, 9, Some(9)), FstDecision::UseV1Cache);
+            assert_eq!(fst_decision(true, 8, 9, Some(7)), FstDecision::Rebuild);
+            assert!(chunk_admissible(100, 50, &[(0, 100), (150, 10)]));
+            assert!(!chunk_admissible(90, 50, &[(0, 100)]));
+            assert!(!chunk_admissible(0, 0, &[]));
+            assert!(!chunk_admissible(u64::MAX - 1, 4, &[]));
+            assert!(free_mergeable(0, 10, 10));
+            assert!(!free_mergeable(0, 10, 11));
+        }
+    }
+}
