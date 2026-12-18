@@ -92,6 +92,7 @@ pub mod ec_hotkeys;
 #[cfg(target_arch = "x86_64")]
 pub mod edac;
 pub mod fan;
+pub mod gpio_dt;
 pub mod vendor_hwmon;
 /// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
 /// until a real driver exists (#3828 census slice A).
