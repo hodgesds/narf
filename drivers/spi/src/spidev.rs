@@ -317,3 +317,149 @@ mod tests {
     }
     kernel_test_in!("drivers-spi", smoke_spidev_transfer_decode);
 }
+
+/// spidev transfer validation: word size is 1..=32 bits, the requested
+/// clock may not exceed the device maximum, an empty transfer is refused,
+/// and mode bits outside CPOL/CPHA/CS-high/LSB-first are refused rather
+/// than masked off.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpidevTransferInput {
+    /// speed hz.
+    pub speed_hz: u32,
+    /// max speed hz.
+    pub max_speed_hz: u32,
+    /// bits per word.
+    pub bits_per_word: u32,
+    /// len.
+    pub len: u32,
+    /// mode bits.
+    pub mode_bits: u32,
+}
+
+/// Outcome of the transfer validation decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpidevTransferDecision {
+    /// Accept.
+    Accept,
+    /// RefuseBits.
+    RefuseBits,
+    /// RefuseSpeed.
+    RefuseSpeed,
+    /// RefuseEmpty.
+    RefuseEmpty,
+    /// RefuseMode.
+    RefuseMode,
+}
+
+/// Decide the spidev transfer outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_spidev_transfer(input: SpidevTransferInput) -> SpidevTransferDecision {
+    if input.bits_per_word == 0 || input.bits_per_word > 32 {
+        return SpidevTransferDecision::RefuseBits;
+    }
+    if input.speed_hz > input.max_speed_hz {
+        return SpidevTransferDecision::RefuseSpeed;
+    }
+    if input.len == 0 {
+        return SpidevTransferDecision::RefuseEmpty;
+    }
+    if input.mode_bits > 0x0f {
+        return SpidevTransferDecision::RefuseMode;
+    }
+    SpidevTransferDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn spidev_transfer_decision_code(decision: SpidevTransferDecision) -> u32 {
+    match decision {
+        SpidevTransferDecision::Accept => 0,
+        SpidevTransferDecision::RefuseBits => 1,
+        SpidevTransferDecision::RefuseSpeed => 2,
+        SpidevTransferDecision::RefuseEmpty => 3,
+        SpidevTransferDecision::RefuseMode => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn spidev_transfer_is_refusal(decision: SpidevTransferDecision) -> bool {
+    matches!(
+        decision,
+        SpidevTransferDecision::RefuseBits
+            | SpidevTransferDecision::RefuseSpeed
+            | SpidevTransferDecision::RefuseEmpty
+            | SpidevTransferDecision::RefuseMode
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod spidev_transfer_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_spidev_transfer_wave3700() -> TestResult {
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 0,
+            len: 4,
+            mode_bits: 0,
+        }) != SpidevTransferDecision::RefuseBits
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 20000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 4,
+            mode_bits: 0,
+        }) != SpidevTransferDecision::RefuseSpeed
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 0,
+            mode_bits: 0,
+        }) != SpidevTransferDecision::RefuseEmpty
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 4,
+            mode_bits: 16,
+        }) != SpidevTransferDecision::RefuseMode
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 4,
+            mode_bits: 3,
+        }) != SpidevTransferDecision::Accept
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if spidev_transfer_decision_code(SpidevTransferDecision::Accept) != 0 {
+            return TestResult::Fail("spidev-transfer decision code wrong");
+        }
+        if !spidev_transfer_is_refusal(SpidevTransferDecision::RefuseBits) {
+            return TestResult::Fail("spidev-transfer refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/spi/src", smoke_spidev_transfer_wave3700);
+}
