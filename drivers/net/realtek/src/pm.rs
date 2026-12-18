@@ -292,3 +292,127 @@ mod tests {
         smoke_rtl_pm_resume_restores_and_rearms
     );
 }
+
+/// r8169 runtime-PM admission core (remainder item 1; policy call still
+/// owed, so nothing here enables autosuspend by itself): WoL must be armed
+/// before the PHY powers down, an active link defers until the idle
+/// threshold, and an already-powered-down PHY is a no-op.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R8169RuntimePmInput {
+    /// link up.
+    pub link_up: bool,
+    /// wol armed.
+    pub wol_armed: bool,
+    /// phy powered.
+    pub phy_powered: bool,
+    /// idle ms.
+    pub idle_ms: u64,
+    /// threshold ms.
+    pub threshold_ms: u64,
+}
+
+/// Outcome of the runtime-PM admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum R8169RuntimePmDecision {
+    /// SuspendPhy.
+    SuspendPhy,
+    /// DeferIdle.
+    DeferIdle,
+    /// AlreadySuspended.
+    AlreadySuspended,
+    /// RefuseNoWol.
+    RefuseNoWol,
+}
+
+/// Decide the r8169 runtime pm outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_r8169_runtime_pm(input: R8169RuntimePmInput) -> R8169RuntimePmDecision {
+    if !input.phy_powered {
+        return R8169RuntimePmDecision::AlreadySuspended;
+    }
+    if !input.wol_armed {
+        return R8169RuntimePmDecision::RefuseNoWol;
+    }
+    if input.link_up && input.idle_ms < input.threshold_ms {
+        return R8169RuntimePmDecision::DeferIdle;
+    }
+    R8169RuntimePmDecision::SuspendPhy
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn r8169_runtime_pm_decision_code(decision: R8169RuntimePmDecision) -> u32 {
+    match decision {
+        R8169RuntimePmDecision::SuspendPhy => 0,
+        R8169RuntimePmDecision::DeferIdle => 1,
+        R8169RuntimePmDecision::AlreadySuspended => 2,
+        R8169RuntimePmDecision::RefuseNoWol => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn r8169_runtime_pm_is_refusal(decision: R8169RuntimePmDecision) -> bool {
+    matches!(decision, R8169RuntimePmDecision::RefuseNoWol)
+}
+
+#[cfg(feature = "kernel-test")]
+mod r8169_runtime_pm_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_r8169_runtime_pm_wave3700() -> TestResult {
+        if decide_r8169_runtime_pm(R8169RuntimePmInput {
+            link_up: false,
+            wol_armed: false,
+            phy_powered: false,
+            idle_ms: 0,
+            threshold_ms: 1000,
+        }) != R8169RuntimePmDecision::AlreadySuspended
+        {
+            return TestResult::Fail("r8169-runtime-pm decision wrong");
+        }
+        if decide_r8169_runtime_pm(R8169RuntimePmInput {
+            link_up: true,
+            wol_armed: false,
+            phy_powered: true,
+            idle_ms: 10000,
+            threshold_ms: 1000,
+        }) != R8169RuntimePmDecision::RefuseNoWol
+        {
+            return TestResult::Fail("r8169-runtime-pm decision wrong");
+        }
+        if decide_r8169_runtime_pm(R8169RuntimePmInput {
+            link_up: true,
+            wol_armed: true,
+            phy_powered: true,
+            idle_ms: 10,
+            threshold_ms: 1000,
+        }) != R8169RuntimePmDecision::DeferIdle
+        {
+            return TestResult::Fail("r8169-runtime-pm decision wrong");
+        }
+        if decide_r8169_runtime_pm(R8169RuntimePmInput {
+            link_up: true,
+            wol_armed: true,
+            phy_powered: true,
+            idle_ms: 10000,
+            threshold_ms: 1000,
+        }) != R8169RuntimePmDecision::SuspendPhy
+        {
+            return TestResult::Fail("r8169-runtime-pm decision wrong");
+        }
+        if r8169_runtime_pm_decision_code(R8169RuntimePmDecision::SuspendPhy) != 0 {
+            return TestResult::Fail("r8169-runtime-pm decision code wrong");
+        }
+        if !r8169_runtime_pm_is_refusal(R8169RuntimePmDecision::RefuseNoWol) {
+            return TestResult::Fail("r8169-runtime-pm refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/realtek/src", smoke_r8169_runtime_pm_wave3700);
+}
