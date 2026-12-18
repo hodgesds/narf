@@ -206,6 +206,13 @@ macro_rules! admin_op {
 /// [`crate::txn_gate`]); a data operation takes only its own inode's.
 macro_rules! namespace_locks {
     ($vol:expr, dirs: [$($dir:expr),*], children: [$($child:expr),*]) => {
+        let mut __found: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        namespace_locks!($vol, dirs: [$($dir),*], children: [$($child),*] => __found);
+    };
+    // The same, adding the inode numbers of the children found to `$found`
+    // (a `Vec<u64>` of the caller's): the inodes an unlink, an rmdir or a
+    // rename may leave without links.
+    ($vol:expr, dirs: [$($dir:expr),*], children: [$($child:expr),*] => $found:ident) => {
         let __dirs = crate::node::sorted_anchors(alloc::vec![$(alloc::sync::Arc::clone(&$dir.anchor)),*]);
         let mut __dir_guards = alloc::vec::Vec::with_capacity(__dirs.len());
         for anchor in &__dirs {
@@ -225,6 +232,7 @@ macro_rules! namespace_locks {
         for anchor in &__children {
             __child_guards.push(crate::volume::killable(anchor.content_lock.lock()).await?);
         }
+        $found.extend(__children.iter().map(|anchor| anchor.ino()));
     };
 }
 
@@ -627,6 +635,17 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
         Box::pin(async move {
+            if crate::info_ioctl::handles(cmd) {
+                let vol = self.volume()?;
+                // The tree `BTRFS_IOC_TREE_SEARCH` with `tree_id` 0 searches.
+                let own_id = self.tree_id.unwrap_or_else(|| vol.fs_tree_id());
+                let own_root = match self.tree_root {
+                    Some(root) => root,
+                    None => self.fresh_root(&vol).await?,
+                };
+                return crate::info_ioctl::dispatch(&vol, (own_id, own_root), cmd, input, out_size)
+                    .await;
+            }
             match cmd {
                 BTRFS_IOC_SUBVOL_GETFLAGS if out_size != core::mem::size_of::<u64>() => {
                     return Err(FsError::InvalidData);
@@ -1781,8 +1800,9 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.volume()?;
+            let mut victims = Vec::new();
             let result = async {
-                namespace_locks!(vol, dirs: [self], children: [(self, name)]);
+                namespace_locks!(vol, dirs: [self], children: [(self, name)] => victims);
                 autogrow!(
                     namespace,
                     vol,
@@ -1791,7 +1811,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             .await;
             // The last link gone and no handle held: this is the final iput.
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -1823,8 +1843,9 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.volume()?;
+            let mut victims = Vec::new();
             let result = async {
-                namespace_locks!(vol, dirs: [self], children: [(self, name)]);
+                namespace_locks!(vol, dirs: [self], children: [(self, name)] => victims);
                 autogrow!(
                     namespace,
                     vol,
@@ -1832,7 +1853,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 )
             }
             .await;
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -1844,8 +1865,13 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
             let vol = self.volume()?;
+            let mut victims = Vec::new();
             let result = async {
-                namespace_locks!(vol, dirs: [self], children: [(self, old_name), (self, new_name)]);
+                namespace_locks!(
+                    vol,
+                    dirs: [self],
+                    children: [(self, old_name), (self, new_name)] => victims
+                );
                 autogrow!(
                     namespace,
                     vol,
@@ -1854,7 +1880,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             .await;
             // A replaced target's last link.
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -1898,11 +1924,12 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             } else {
                 Some(crate::volume::killable(vol.rename_lock().lock()).await?)
             };
+            let mut victims = Vec::new();
             let result = async {
                 namespace_locks!(
                     vol,
                     dirs: [self, dest],
-                    children: [(self, old_name), (dest, new_name)]
+                    children: [(self, old_name), (dest, new_name)] => victims
                 );
                 if dest.ino == self.ino {
                     autogrow!(
@@ -1923,7 +1950,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             }
             .await;
             drop(_rename);
-            vol.run_delayed_iputs().await;
+            vol.evict_unlinked(&victims).await;
             result
         })
     }
@@ -2216,19 +2243,24 @@ impl<B: BlockDevice + 'static> FsInstance for BtrfsVolume<B> {
         Some(u64::from(val0) | (u64::from(val1) << 32))
     }
 
+    /// `statfs` (Linux `btrfs_statfs`): the device size over the data
+    /// profile's copies; free, everything the space infos do not hold in
+    /// use less the global reserve; available, what the data block groups
+    /// still hold plus what new data chunks could take of the unallocated
+    /// device space ([`crate::space_info::statfs_blocks`]). Read from the
+    /// block groups of the last commit, so a deletion shows once the commit
+    /// that frees its extents publishes. `f_files` and `f_ffree` are 0, as
+    /// btrfs has no inode table to count.
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move {
             let block_size = self.sectorsize();
-            let bs = u64::from(block_size.max(1));
-            let blocks = self.total_bytes() / bs;
-            // `bytes_used` from the superblock is the allocated (data+metadata)
-            // total — a reasonable df approximation for free space.
-            let used = self.superblock().bytes_used / bs;
-            let free = blocks.saturating_sub(used);
+            let report = crate::space_info::report(self).await?;
+            let (blocks, blocks_free, blocks_available) =
+                crate::space_info::statfs_blocks(&report, block_size.max(1).trailing_zeros());
             Ok(FsStat {
                 blocks,
-                blocks_free: free,
-                blocks_available: free,
+                blocks_free,
+                blocks_available,
                 files: 0,
                 files_free: 0,
                 block_size,

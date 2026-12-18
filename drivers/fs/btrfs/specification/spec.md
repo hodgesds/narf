@@ -262,9 +262,22 @@ Last-link unlink and file replacement remove the name and persist `nlink=0`
 with a Linux `ORPHAN_ITEM` in the owning fs tree. Existing handles and private
 or shared mappings retain the original inode, data and xattrs. They remain
 readable/writable and their inode number cannot be reused. Reclamation runs
-after the final node/mapping reference, during a subsequent operation, explicit
-sync, timer pass, or writable-mount recovery; it removes the inode and orphan
-record together and releases data through the ordinary COW/backref transaction.
+at the final reference: in the unlink, rmdir or rename that dropped the last
+link when no node or mapping holds the inode (`BtrfsVolume::evict_unlinked`,
+Linux's `iput` in `do_unlinkat`), else in the background reaper, which the
+last handle or mapping wakes (Linux's delayed iputs; the final reference is
+dropped where an eviction cannot run), and which the commit timer wakes once
+an interval while orphans wait; also before a `syncfs`, when an operation
+runs out of space, and at writable-mount recovery. It removes the inode and
+orphan record together and releases data through the ordinary COW/backref
+transaction; the commit that follows frees the extents in the block groups,
+and `statfs` shows the space once that commit publishes. With more than
+`orphans::ORPHAN_BACKLOG` (256) orphans waiting, every unlink also evicts up
+to two others nothing holds, so a mass delete cannot outrun reclamation.
+`/sys/fs/btrfs/<fsid>/debug/orphans` reads `pending N`, `evicting N`,
+`evicted N` and `failed N` (`VolCore::orphan_stats`): the orphans whose
+space is not reclaimed yet, those being evicted now, and the evictions done
+and failed since mount.
 Read-only mounts do not recover orphans. Final-view Drop only makes previously
 accepted changes durable, leaving any unreaped orphan record for recovery.
 
@@ -322,6 +335,102 @@ ACL takes the new owner and other bits, its mask (or `group::` without one)
 the group bits, named entries stay, and it is stored as `btrfs_set_acl`
 stores one; an inode without an access ACL gets none. Test:
 `smoke_btrfs_chmod_remasks_the_access_acl` (`drivers/fs/btrfs/acl-chmod`).
+
+Space accounting (`src/space_info.rs`; Linux `btrfs_statfs`,
+`struct btrfs_space_info`, `btrfs_update_block_group`).
+
+```rust
+pub(crate) mod space_info {
+    pub(crate) struct GroupTable { pub gen: u64, pub groups: BTreeMap<u64, Group> }
+    pub(crate) async fn groups(vol: &BtrfsVolume<B>) -> Result<GroupTable, FsError>;
+    pub(crate) fn note_commit(vol: &BtrfsVolume<B>, gen: u64, net: &BTreeMap<u64, i64>,
+                              new_group: Option<(u64, u64, &[u8])>);
+    pub(crate) async fn report(vol: &BtrfsVolume<B>) -> Result<SpaceReport, FsError>;
+    pub(crate) fn statfs_blocks(report: &SpaceReport, bits: u32) -> (u64, u64, u64);
+}
+```
+
+The space infos are built from the block groups (`BLOCK_GROUP_ITEM` `used`
+and `flags`) of the last published commit, kept per generation: each commit
+moves the table by its net change per group and adds the group of a chunk it
+allocated, as `btrfs_update_block_group` moves the in-memory counters, and
+sets the live superblock's `bytes_used` to what it wrote. A commit through
+another path (growth, balance) leaves a generation the table does not
+describe, and the next reader reads the items again. `statfs` follows
+`btrfs_statfs`: `f_blocks` the device size over the data profile's copies,
+`f_bfree` that less every space info's used bytes over the copies and the
+global reserve, `f_bavail` the free bytes of the data block groups plus what
+new data chunks could take of the unallocated device space
+(`btrfs_calc_avail_data_space`) over the copies, 0 when no metadata chunk
+fits and the free metadata space is less than the reserve plus 4 MiB; `f_files`
+and `f_ffree` 0; `f_bsize` the sector size. NARF does not keep Linux's
+per-space-info reservation counters: `bytes_reserved` reads 0,
+`bytes_may_use` the part of the global reserve the metadata space backs,
+`bytes_readonly` 0 (no read-only block groups), and `full` is approximated by
+"no metadata chunk fits in the unallocated space" (Linux sets it when an
+allocation fails). Test group `drivers/fs/btrfs/space`.
+
+Information ioctls (`src/info_ioctl.rs`; Linux `fs/btrfs/ioctl.c`), on a
+file or directory of any subvolume, as `btrfs filesystem df`, `btrfs
+filesystem usage` and `btrfs device usage` issue them:
+
+```rust
+pub(crate) mod info_ioctl {
+    pub(crate) fn handles(cmd: u32) -> bool;
+    pub(crate) async fn dispatch(vol: &BtrfsVolume<B>, own_tree: (u64, u64), cmd: u32,
+                                 input: &[u8], out_size: usize) -> Result<FsIoctlReply, FsError>;
+}
+```
+
+- `BTRFS_IOC_SPACE_INFO`: `space_slots` 0 counts the entries; otherwise up
+  to that many, by type (DATA, SYSTEM, METADATA, mixed) and profile index,
+  then the global reserve (`BTRFS_SPACE_INFO_GLOBAL_RSV`). The reply runs
+  past the 16-byte `_IOC_SIZE` into the caller's slots; the syscall layer
+  copies it out whole.
+- `BTRFS_IOC_FS_INFO`: devices, fsid, sizes, and on request the checksum
+  type and size, the newest generation and the metadata UUID. Its `flags`
+  are input although the ioctl is `_IOR`; the syscall layer copies the
+  argument in for it.
+- `BTRFS_IOC_DEV_INFO`: a member's uuid, size and allocation; `ENODEV` for
+  a devid (and uuid, if given) with no member. `path` names the device the
+  filesystem was opened from, and is empty for the other members.
+- `BTRFS_IOC_TREE_SEARCH` (v1): any tree by id (0 the file's own
+  subvolume), whole-key range, a leaf newer than `max_transid` or older than
+  `min_transid` skipped. `CAP_SYS_ADMIN` is checked by the syscall layer
+  (`EPERM`). `BTRFS_IOC_TREE_SEARCH_V2` is not served (`ENOTTY`).
+
+`/sys/fs/btrfs/<fsid>/` (`src/sysfs.rs`; Linux `fs/btrfs/sysfs.c`),
+registered by the mount that opens the filesystem, through the existing
+`narf_filesystem::sysfs` kobject calls:
+
+```rust
+pub(crate) mod sysfs {
+    pub(crate) fn register(vol: &Arc<BtrfsVolume<B>>, dir: &Arc<Kobject>);
+    pub(crate) fn sync_allocation(vol: &BtrfsVolume<B>); // the chunk map changed
+    pub(crate) fn sync_devinfo(vol: &BtrfsVolume<B>);    // a device was added or removed
+}
+```
+
+- `label`, `nodesize`, `sectorsize`, `clone_alignment`, `metadata_uuid`,
+  `checksum`, `generation`, `temp_fsid`, and `quota_override` (the one
+  writable file).
+- `features/<name>` for each feature bit set, and `extended_iref` always;
+  each reads `0` or `1`.
+- `allocation/global_rsv_size`, `allocation/global_rsv_reserved`, and per
+  space info `allocation/{data,metadata,system}/` (`mixed/` and `system/`
+  on a mixed filesystem) with `flags`, `total_bytes`, `bytes_used`,
+  `bytes_pinned`, `bytes_reserved`, `bytes_may_use`, `bytes_readonly`,
+  `bytes_zone_unusable`, `disk_total`, `disk_used`, and
+  `<profile>/{total_bytes,used_bytes}` for each profile with block groups.
+- `devinfo/<devid>/{in_fs_metadata,missing,replace_target,writeable,fsid,error_stats}`
+  for each member.
+- `debug/orphans` (NARF's; see the orphan paragraph above).
+
+`label` and `extended_iref`, writable in Linux, are read-only. Not provided:
+`exclusive_operation`, `read_policy`, `commit_stats`, `bg_reclaim_threshold`,
+`chunk_size` and the other reclaim knobs, and `devices/` links. The attributes
+read through the mount that registered them (a `Weak` reference, as
+`quota_override`), and read ENOENT once it is gone.
 
 ## 4. Invariants
 
@@ -590,10 +699,13 @@ last reference, as Linux evicts in the final `iput`: by the unlink, rmdir or
 rename that dropped its last link when no handle or mapping holds it, else
 by the background reaper once the last one closes (Linux's delayed iputs),
 and before a `syncfs` (`BtrfsVolume::run_delayed_iputs`). Each eviction goes
-four steps per join of the transaction, one eviction at a time. Writers,
-fsyncs and the commit timer never evict; an operation out of space reaps
-before it retries, as Linux `flush_space` waits for the delayed iputs. A
-mount evicts its recovered orphans whole
+four steps per join of the transaction. Evictions of different inodes run
+side by side, as Linux's unlinking tasks evict theirs; claiming the inode
+(`claim_for_eviction`) makes each the only eviction of its inode, and one
+pass of the delayed iputs runs at a time. Writers, fsyncs and the commit
+timer never evict (the timer wakes the reaper while orphans wait); an
+operation out of space reaps before it retries, as Linux `flush_space` waits
+for the delayed iputs. A mount evicts its recovered orphans whole
 (`smoke_btrfs_rm_rf_beside_writers_truncates_and_fsyncs`).
 
 A wait on a syscall's behalf — for an inode or directory lock, the rename
@@ -716,8 +828,9 @@ transaction: it waits for every joined operation to leave and lets none join
 until it is done, ahead of the joiners that arrived after it. A joined
 operation that needs a commit or a chunk of its own (`with_space_retry`, a
 batch that must commit, growth, a shared tree made private) steps out, closes, does it
-and joins again (`VolCore::exclusive`). One orphan is evicted at a time
-(`reaper`). Tested on four CPUs
+and joins again (`VolCore::exclusive`). No two evictions of one inode run
+at once (`claim_for_eviction`), and one pass of the delayed iputs runs at a
+time (`reaper`). Tested on four CPUs
 (`smoke_btrfs_concurrent_creates_get_distinct_numbers`,
 `smoke_btrfs_cross_dir_renames_do_not_deadlock`,
 `smoke_btrfs_orphan_eviction_beside_lookups`,

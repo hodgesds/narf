@@ -1879,7 +1879,7 @@ pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
             continue;
         }
         let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
-        view.run_delayed_iputs().await;
+        view.run_delayed_iputs_waiting().await;
     }
 }
 
@@ -1922,6 +1922,14 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
                 let mut delay = interval;
                 // Remounted read-only: nothing may commit.
                 if !core.is_core_read_only() {
+                    // `transaction_kthread` wakes the cleaner every time
+                    // round, so the delayed iputs run at least once an
+                    // interval: an orphan whose eviction was given up on, or
+                    // whose last reference went while a pass was past it,
+                    // is not left until something else wakes the reaper.
+                    if core.orphan_count() != 0 {
+                        core.wake_reaper();
+                    }
                     let open = core
                         .fs_batch()
                         .lock()
@@ -7110,6 +7118,14 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
         txn.incompat_flags_add,
     );
     vol.set_superblock_levels(root_root_level, None);
+    vol.set_superblock_bytes_used(bytes_used);
+    // The space accounting follows the block groups' `used` this commit
+    // wrote (`btrfs_update_block_group`).
+    let new_group = txn
+        .chunk_alloc
+        .as_ref()
+        .map(|chunk| (chunk.logical, chunk.length, chunk.bg_item.as_slice()));
+    crate::space_info::note_commit(vol, gen, &bg_net, new_group);
     for (owner, root, level) in published_extra {
         if owner != vol.fs_tree_id() {
             vol.publish_subvol_root(owner, root, level);
@@ -11844,6 +11860,7 @@ async fn grow_or_balance<B: BlockDevice + 'static>(
         incompat_add,
     );
     vol.set_superblock_levels(root_root_level, Some(chunk_root_level));
+    vol.set_superblock_bytes_used(bytes_used);
     vol.commit_sys_chunk_array(sys_array)?;
     for relocation in &relocations {
         vol.replace_chunk_item_mapping(relocation.new.logical, &relocation.new.item)

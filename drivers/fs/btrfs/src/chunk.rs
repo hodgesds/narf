@@ -73,6 +73,9 @@ pub struct Raid56Set {
 pub struct ChunkMapEntry {
     pub logical_start: u64,
     pub length: u64,
+    /// The chunk item's `type`: block-group type and profile bits (0 for a
+    /// mapping registered without an item, [`ChunkMap::add_entry`]).
+    pub chunk_type: u64,
     pub stripe_len: u64,
     pub profile: ChunkProfile,
     /// Number of adjacent mirrors in each RAID10 stripe group.
@@ -101,11 +104,22 @@ impl ChunkMap {
         self.entries.is_empty()
     }
 
+    /// The distinct `type` values (block-group type and profile bits) of
+    /// the chunks mapped from chunk items.
+    pub(crate) fn chunk_types(&self) -> alloc::collections::BTreeSet<u64> {
+        self.entries
+            .iter()
+            .map(|entry| entry.chunk_type)
+            .filter(|&chunk_type| chunk_type != 0)
+            .collect()
+    }
+
     /// Register a freshly-allocated SINGLE chunk mapping.
     pub fn add_entry(&mut self, logical_start: u64, length: u64, devid: u64, physical: u64) {
         self.entries.push(ChunkMapEntry {
             logical_start,
             length,
+            chunk_type: 0,
             stripe_len: length,
             profile: ChunkProfile::Single,
             sub_stripes: 1,
@@ -462,6 +476,7 @@ impl ChunkMap {
         self.entries.push(ChunkMapEntry {
             logical_start,
             length,
+            chunk_type,
             stripe_len,
             profile,
             sub_stripes,

@@ -966,6 +966,21 @@ impl<B: BlockDevice> VolCore<B> {
         ReapWanted(Arc::clone(&self.inode_tables))
     }
 
+    /// Wake the reaper whatever the inodes did, as Linux's
+    /// `transaction_kthread` wakes the cleaner every interval: the commit
+    /// timer does so while orphans wait, so one an eviction gave up on (an
+    /// error, a killed task, a read-only spell) is retried.
+    pub(crate) fn wake_reaper(&self) {
+        let waker = {
+            let mut tables = self.inode_tables.lock();
+            tables.reap_wanted = true;
+            tables.reap_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
     /// The live superblock's generation (the last committed transaction).
     pub(crate) fn committed_generation(&self) -> u64 {
         self.state.lock().superblock.generation
@@ -1286,6 +1301,58 @@ impl<B: BlockDevice> VolCore<B> {
         self.orphans.lock().iter().copied().collect()
     }
 
+    /// Up to `max` orphans after `after` (from the first with `None`), in
+    /// `(tree, ino)` order: a pass reads the set a bounded piece at a time.
+    pub(crate) fn orphans_after(&self, after: Option<(u64, u64)>, max: usize) -> Vec<(u64, u64)> {
+        use core::ops::Bound::{Excluded, Unbounded};
+        let orphans = self.orphans.lock();
+        match after {
+            Some(key) => orphans
+                .range((Excluded(key), Unbounded))
+                .take(max)
+                .copied()
+                .collect(),
+            None => orphans.iter().take(max).copied().collect(),
+        }
+    }
+
+    /// Whether `(tree, ino)` is an orphan not yet evicted.
+    pub(crate) fn is_orphan(&self, tree: u64, ino: u64) -> bool {
+        self.orphans.lock().contains(&(tree, ino))
+    }
+
+    /// Orphans not yet evicted.
+    pub(crate) fn orphan_count(&self) -> usize {
+        self.orphans.lock().len()
+    }
+
+    /// One orphan evicted whole.
+    pub(crate) fn note_orphan_evicted(&self) {
+        self.orphans_evicted
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One eviction failed (its orphan stays for the next pass or mount).
+    pub(crate) fn note_orphan_failed(&self) {
+        self.orphan_evict_failures
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The orphan backlog and what has become of it since mount
+    /// (`/sys/fs/btrfs/<fsid>/debug/orphans`).
+    pub(crate) fn orphan_stats(&self) -> OrphanStats {
+        OrphanStats {
+            pending: self.orphan_count() as u64,
+            evicting: self.evicting.lock().len() as u64,
+            evicted: self
+                .orphans_evicted
+                .load(core::sync::atomic::Ordering::Relaxed),
+            failed: self
+                .orphan_evict_failures
+                .load(core::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn forget_orphan(&self, tree: u64, ino: u64) {
         self.orphans.lock().remove(&(tree, ino));
         self.evicting.lock().remove(&(tree, ino));
@@ -1322,6 +1389,17 @@ impl<B: BlockDevice> VolCore<B> {
     /// Take the cached free-space view out, leaving none behind.
     pub(crate) fn take_free_view(&self) -> Option<Arc<crate::allocator::FreeView>> {
         self.free_view.lock().take()
+    }
+
+    /// The cached block-group table of the space accounting
+    /// ([`crate::space_info::groups`]).
+    pub(crate) fn space_groups(&self) -> &IrqSafeSpinLock<Option<crate::space_info::GroupTable>> {
+        &self.space_groups
+    }
+
+    /// The registered sysfs directory ([`crate::sysfs`]).
+    pub(crate) fn sysfs_handle(&self) -> &IrqSafeSpinLock<Option<crate::sysfs::Handle<B>>> {
+        &self.sysfs
     }
 
     /// Where the last tree block was allocated (its end), for the next
@@ -1474,6 +1552,19 @@ impl Drop for MmapAnchor {
     }
 }
 
+/// The orphan backlog of one filesystem ([`VolCore::orphan_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OrphanStats {
+    /// Unlinked inodes whose items are not evicted yet.
+    pub(crate) pending: u64,
+    /// Of those, the ones an eviction is working on now.
+    pub(crate) evicting: u64,
+    /// Orphans evicted whole since mount.
+    pub(crate) evicted: u64,
+    /// Evictions that failed since mount (each orphan stays pending).
+    pub(crate) failed: u64,
+}
+
 /// The orphan reaper's sleep: ready once an unlinked inode's last reference
 /// has gone since it last woke ([`crate::write::orphan_reaper`]).
 pub(crate) struct ReapWanted(pub(crate) Arc<IrqSafeSpinLock<InodeTables>>);
@@ -1579,6 +1670,9 @@ pub struct VolCore<B: BlockDevice> {
     /// Unlinked inode items are persisted with Linux ORPHAN_ITEM records.
     /// Cleanup waits for every lookup/mapping anchor, then runs under op_lock.
     orphans: IrqSafeSpinLock<BTreeSet<(u64, u64)>>,
+    /// Orphans evicted whole since mount, and evictions that failed.
+    orphans_evicted: core::sync::atomic::AtomicU64,
+    orphan_evict_failures: core::sync::atomic::AtomicU64,
     /// The next `DIR_INDEX` of each directory a name was added to since the
     /// mount, by `(fs tree id, directory inode)` — Linux's in-memory
     /// `btrfs_inode::index_cnt`. Seeded from the directory's last index the
@@ -1643,8 +1737,11 @@ pub struct VolCore<B: BlockDevice> {
     /// waiting for the operations in flight and keeping new ones out (Linux
     /// `num_writers` and `TRANS_STATE_COMMIT_START`).
     txn_gate: crate::txn_gate::TxnGate,
-    /// One orphan reaper at a time: concurrent operations each try to reap
-    /// on their way in, and an eviction must not run twice at once.
+    /// One pass of the delayed iputs at a time (the background reaper, a
+    /// `syncfs`, an out-of-space retry, mount recovery). An unlink evicting
+    /// the inode it unlinked does not take it: the eviction claim
+    /// ([`BtrfsVolume::claim_for_eviction`]) keeps two evictions of one
+    /// inode apart.
     reaper: Mutex<()>,
     /// Whether the background reaper acts: not in kernel-test builds, whose
     /// tests drive every operation of their volume themselves (a fault
@@ -1847,6 +1944,14 @@ pub struct VolCore<B: BlockDevice> {
     /// it ([`crate::allocator::FreeView`]). `None` until then, and again
     /// whenever it may no longer match the tree.
     free_view: IrqSafeSpinLock<Option<Arc<crate::allocator::FreeView>>>,
+    /// The committed block groups with their `used` bytes, once something
+    /// has asked for the space accounting ([`crate::space_info`]): `None`
+    /// until then, and again whenever a commit the table did not follow
+    /// has moved them.
+    space_groups: IrqSafeSpinLock<Option<crate::space_info::GroupTable>>,
+    /// `/sys/fs/btrfs/<fsid>/` and the mount its attributes read through,
+    /// once registered ([`crate::sysfs`]).
+    sysfs: IrqSafeSpinLock<Option<crate::sysfs::Handle<B>>>,
     /// End of the last tree block allocated (0: none yet). A hint only.
     node_cursor: core::sync::atomic::AtomicU64,
     /// A commit of this mount summed the block groups into the superblock's
@@ -2419,6 +2524,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             self.devices.lock().remove(&devid);
             return Err(error);
         }
+        crate::sysfs::sync_devinfo(self);
         Ok(devid)
     }
 
@@ -2657,6 +2763,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             self.select_live_superblock_source()?;
             return Err(error);
         }
+        crate::sysfs::sync_devinfo(self);
         let zero = vec![0u8; format::SUPERBLOCK_SIZE];
         for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
             if offset + format::SUPERBLOCK_SIZE as u64 <= removed.capacity {
@@ -3880,6 +3987,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             })),
             reaper_on: core::sync::atomic::AtomicBool::new(cfg!(not(feature = "kernel-test"))),
             orphans: IrqSafeSpinLock::new(BTreeSet::new()),
+            orphans_evicted: core::sync::atomic::AtomicU64::new(0),
+            orphan_evict_failures: core::sync::atomic::AtomicU64::new(0),
             dir_index_cnt: IrqSafeSpinLock::new(BTreeMap::new()),
             device: source_device,
             magic: superblock.magic,
@@ -3944,6 +4053,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             fs_batch: Mutex::new(None),
             stats: crate::stats::CommitStats::default(),
             free_view: IrqSafeSpinLock::new(None),
+            space_groups: IrqSafeSpinLock::new(None),
+            sysfs: IrqSafeSpinLock::new(None),
             node_cursor: core::sync::atomic::AtomicU64::new(0),
             bytes_used_summed: core::sync::atomic::AtomicBool::new(false),
             last_view_dropped: commit_on_last_drop::<B>,
@@ -4218,6 +4329,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// The orphan reaper's lock, if no other operation is reaping.
     pub(crate) fn try_reaper(&self) -> Option<narf_lib::mutex::MutexGuard<'_, ()>> {
         self.reaper.try_lock()
+    }
+
+    /// The reaper lock, waiting for a pass that holds it.
+    pub(crate) async fn reaper_lock(&self) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
+        killable(self.reaper.lock()).await
     }
 
     /// Generation of the newest superblock written to the device.
@@ -4514,6 +4630,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 Ok(())
             },
         );
+        crate::sysfs::register(self, &dir);
     }
 
     /// Walk the chunk tree to complete the logical→physical map, then read the
@@ -5348,6 +5465,16 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         ranges
     }
 
+    /// The extents freed by commits whose superblocks are not on the device
+    /// yet, and the tree-log's blocks (Linux `bytes_pinned`): `(start, len)`.
+    pub(crate) fn pinned_extents(&self) -> alloc::vec::Vec<(u64, u64)> {
+        self.pinned
+            .lock()
+            .iter()
+            .map(|&(_, start, len)| (start, len))
+            .collect()
+    }
+
     /// Enter the lock-free read side. Call before sampling any root: nothing
     /// freed from that moment on is reallocated until the guard drops.
     pub(crate) fn begin_reader(&self) -> ReaderGuard<B> {
@@ -6010,7 +6137,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Register a complete freshly allocated chunk item, including all member
     /// stripes and its RAID profile.
     pub(crate) fn add_chunk_item_mapping(&self, logical: u64, chunk: &[u8]) -> Result<(), FsError> {
-        self.state.lock().chunk_map.add_chunk_item(logical, chunk)
+        self.state.lock().chunk_map.add_chunk_item(logical, chunk)?;
+        crate::sysfs::sync_allocation(self);
+        Ok(())
+    }
+
+    /// The distinct block-group `type` values (type and profile bits) of
+    /// the mapped chunks: which `allocation/<type>/<profile>` exist.
+    pub(crate) fn block_group_kinds(&self) -> BTreeSet<u64> {
+        self.state.lock().chunk_map.chunk_types()
     }
 
     /// Publish replacement geometry for an existing logical chunk after its
@@ -6029,7 +6164,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.state
             .lock()
             .chunk_map
-            .replace_chunk_item(logical, chunk)
+            .replace_chunk_item(logical, chunk)?;
+        crate::sysfs::sync_allocation(self);
+        Ok(())
     }
 
     /// Publish per-member allocation accounting before the superblock copies
@@ -6070,6 +6207,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let mut g = self.state.lock();
         g.superblock.chunk_root = root;
         g.superblock.chunk_root_level = level;
+    }
+
+    /// Record the `bytes_used` a commit wrote into the superblock, so the
+    /// live superblock does not keep the value the mount read.
+    pub(crate) fn set_superblock_bytes_used(&self, bytes_used: u64) {
+        self.state.lock().superblock.bytes_used = bytes_used;
     }
 
     pub(crate) fn set_superblock_levels(&self, root_level: u8, chunk_root_level: Option<u8>) {
