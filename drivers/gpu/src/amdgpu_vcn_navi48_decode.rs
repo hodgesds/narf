@@ -8,6 +8,42 @@ use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use decode_words as d;
 
+/// Per-phase work counters for `prove_decode_inner` (#1965): the
+/// AVC prove_decode dominates its suite under TCG (~25 s/decode)
+/// and CI logs carried no per-phase split. These count the work
+/// each phase actually does — pages zeroed, message/IB words
+/// written, completion poll iterations, checksum pages read,
+/// guard/IB readback words — so a profile run can attribute the
+/// time instead of guessing between the Fake model, the zeroing
+/// loop, and the checksum scan. Cumulative across calls; read
+/// via [`prove_decode_phase_counts`]. Batched adds only (one per
+/// page/phase), never per word, so the counters do not become
+/// the cost they measure.
+pub static PROVE_DECODE_ZERO_PAGES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static PROVE_DECODE_WRITE_WORDS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static PROVE_DECODE_POLL_ITERS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static PROVE_DECODE_CHECKSUM_PAGES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static PROVE_DECODE_READBACK_WORDS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of the #1965 phase counters, in declaration order:
+/// (zero_pages, write_words, poll_iters, checksum_pages,
+/// readback_words).
+pub fn prove_decode_phase_counts() -> (u64, u64, u64, u64, u64) {
+    use core::sync::atomic::Ordering;
+    (
+        PROVE_DECODE_ZERO_PAGES.load(Ordering::Relaxed),
+        PROVE_DECODE_WRITE_WORDS.load(Ordering::Relaxed),
+        PROVE_DECODE_POLL_ITERS.load(Ordering::Relaxed),
+        PROVE_DECODE_CHECKSUM_PAGES.load(Ordering::Relaxed),
+        PROVE_DECODE_READBACK_WORDS.load(Ordering::Relaxed),
+    )
+}
+
 impl<I: Io> Engine<I> {
     pub(super) async fn prove_decode(
         &mut self,
@@ -46,6 +82,10 @@ impl<I: Io> Engine<I> {
         result
     }
     fn decode_bytes(&mut self, map: MmioRegion, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        PROVE_DECODE_WRITE_WORDS.fetch_add(
+            bytes.len().div_ceil(4) as u64,
+            core::sync::atomic::Ordering::Relaxed,
+        );
         self.access(|io, l| {
             for (i, word) in bytes.chunks(4).enumerate() {
                 let mut value = [0; 4];
@@ -67,6 +107,7 @@ impl<I: Io> Engine<I> {
         // Every output starts at zero. Only hardware can produce the nonzero
         // reference checksum; stale picture data cannot satisfy this run.
         for page in (0..d::BYTES).step_by(4096) {
+            PROVE_DECODE_ZERO_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             self.access(|io, l| {
                 let value = if d::GUARDS.contains(&page) {
                     d::GUARD
@@ -99,6 +140,8 @@ impl<I: Io> Engine<I> {
             (d::DECODE_IB, &decode),
             (d::DESTROY_IB, &destroy),
         ] {
+            PROVE_DECODE_WRITE_WORDS
+                .fetch_add(words.len() as u64, core::sync::atomic::Ordering::Relaxed);
             self.access(|io, l| {
                 for (i, &word) in words.iter().enumerate() {
                     io.memory_write(map, at + i as u64 * 4, word);
@@ -127,6 +170,7 @@ impl<I: Io> Engine<I> {
         let next = self.emit(&frame)?;
         let mut complete = false;
         for _ in 0..20_000 {
+            PROVE_DECODE_POLL_ITERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let pointer = self.reg(RPTR)?;
             proof_pointer(pointer, start, next)?;
             let fence = self.completed_job()? == sequence;
@@ -142,6 +186,7 @@ impl<I: Io> Engine<I> {
         }
         let mut sum = 0u64;
         for page in (0..d::TARGET_BYTES).step_by(4096) {
+            PROVE_DECODE_CHECKSUM_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             sum += self.access(|io, l| {
                 flush(io, l)?;
                 let mut sum = 0u64;
@@ -156,6 +201,7 @@ impl<I: Io> Engine<I> {
         }
         self.fence_guards(next)?;
         for guard in d::GUARDS {
+            PROVE_DECODE_READBACK_WORDS.fetch_add(1024, core::sync::atomic::Ordering::Relaxed);
             self.access(|io, l| {
                 flush(io, l)?;
                 for at in (guard..guard + 4096).step_by(4) {
@@ -171,6 +217,7 @@ impl<I: Io> Engine<I> {
             (d::DECODE_IB, &decode),
             (d::DESTROY_IB, &destroy),
         ] {
+            PROVE_DECODE_READBACK_WORDS.fetch_add(1024, core::sync::atomic::Ordering::Relaxed);
             self.access(|io, l| {
                 flush(io, l)?;
                 for n in 0..1024 {
