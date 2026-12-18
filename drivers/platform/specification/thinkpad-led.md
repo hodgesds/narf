@@ -154,9 +154,9 @@ HawkPoint). Tracker #2448.
   1–6 (mechanism, builtin surface, LED-class registration,
   audio-micmute trigger, KABI extension, dual-build `.ko`) are
   delivered.
-- A `narf_aml_method_exists` export is a follow-up, not a v1 item:
-  it would sharpen the module backend's coarse availability
-  (mute/micmute/generic) into exact per-method probes.
+- `narf_aml_method_exists` is delivered (#2448): the module
+  backend's mute/micmute/generic availability is exact
+  per-method probing, matching the builtin backend.
 - The trigger-read attribute listing available triggers is a
   follow-up, not v1.
 - Extending `quad.rs` past Integers (String/Buffer/Package) is the

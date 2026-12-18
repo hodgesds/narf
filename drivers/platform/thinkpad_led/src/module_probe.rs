@@ -11,16 +11,12 @@
 //! lives in `driver.rs` behind the `Backend` trait; this file is the
 //! KABI-shaped half.
 //!
-//! Availability is necessarily coarser than the builtin backend's:
-//! there is no method-exists export, so `mute`/`micmute`/generic
-//! availability is "the HKEY / EC device exists" (the methods live
-//! on those devices; a missing method surfaces as a failed set,
-//! which the driver tolerates — the LED stays registered but does
-//! not drive hardware). The kbdlight probe is exact: `MLCG(0)` is
-//! a read, so the bit-9 test runs unchanged. If a machine ever
-//! needs per-method probing from a module, that is a new export
-//! (`narf_aml_method_exists`), not a reason to write hardware at
-//! probe time.
+//! Availability is exact per method via `narf_aml_method_exists`
+//! (#2448): `mute`/`micmute`/generic register only when
+//! `SSMS`/`MMTS`/`LED` exist on this machine, matching the
+//! builtin backend instead of registering dead LEDs. The
+//! kbdlight probe is likewise exact: `MLCG(0)` is a read, so
+//! the bit-9 test runs unchanged.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -54,6 +50,7 @@ unsafe extern "C" {
         out_len: usize,
         out_needed: *mut usize,
     ) -> i32;
+    fn narf_aml_method_exists(path: *const u8, path_len: usize) -> i32;
     fn narf_acpi_find_devices_by_hid(
         hid: *const u8,
         hid_len: usize,
@@ -180,6 +177,14 @@ fn any_device_with_hid(hid: &str) -> bool {
     rc == 0 || (rc == -28 && needed > 0)
 }
 
+/// Exact per-method availability (`narf_aml_method_exists`,
+/// Linux `acpi_has_method`): true only when a Method node exists
+/// at `path` on this machine.
+fn method_exists(path: &str) -> bool {
+    // SAFETY: the path bytes are static and live for the call.
+    unsafe { narf_aml_method_exists(path.as_ptr(), path.len()) == 1 }
+}
+
 // ── Backend ──────────────────────────────────────────────────────────
 
 /// The module backend: the same operations as the builtin backend,
@@ -208,9 +213,7 @@ impl Backend for ModuleBackend {
     }
 
     fn generic_available(&self) -> bool {
-        // No method-exists export: the EC device's presence stands
-        // for the LED object's presence (see the module doc).
-        EC_FOUND.load(Ordering::Acquire)
+        EC_FOUND.load(Ordering::Acquire) && method_exists(EC_LED_PATH)
     }
 
     fn set_generic(&self, index: u8, on: bool) -> Result<(), ()> {
@@ -223,9 +226,7 @@ impl Backend for ModuleBackend {
     }
 
     fn mute_available(&self) -> bool {
-        // The HKEY device's presence stands for `SSMS` (see the
-        // module doc). Probe ran, so an HKEY device matched.
-        PROBED.load(Ordering::Acquire)
+        PROBED.load(Ordering::Acquire) && method_exists(HKEY_SSMS_PATH)
     }
 
     fn set_mute(&self, on: bool) -> Result<(), ()> {
@@ -235,7 +236,7 @@ impl Backend for ModuleBackend {
     }
 
     fn micmute_available(&self) -> bool {
-        PROBED.load(Ordering::Acquire)
+        PROBED.load(Ordering::Acquire) && method_exists(HKEY_MMTS_PATH)
     }
 
     fn set_micmute(&self, on: bool) -> Result<(), ()> {

@@ -895,6 +895,18 @@ pub fn find_node(path: &str) -> Option<AmlNode> {
     Some(node)
 }
 
+/// Whether a Method node exists at the exact canonical `path`
+/// (Linux `acpi_has_method`). A Name/Device/etc. at the path is
+/// not a method and returns false — callers probing availability
+/// must not be told a data object is callable.
+pub fn method_exists(path: &str) -> bool {
+    NAMESPACE
+        .lock()
+        .nodes
+        .iter()
+        .any(|n| n.path == path && n.kind == NodeKind::Method)
+}
+
 /// Suffix-match fallback for the AML evaluator's relative-name
 /// lookups. Strips a leading `"\\"` from `path`, then returns the
 /// first node whose canonical path ends with `"." + tail` — so
