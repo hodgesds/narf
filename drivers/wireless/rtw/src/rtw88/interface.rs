@@ -37,6 +37,52 @@ const LPS_WINDOW_MS: u32 = 100;
 fn lps_due(enabled: bool, tx: u32, rx: u32) -> bool {
     enabled && tx <= LPS_THRESHOLD && rx <= LPS_THRESHOLD
 }
+
+/// Monitor capture gate (issue #2979): the capture half the
+/// channel admission already anticipates. Started down-only
+/// on a selected channel under a capture generation;
+/// `capture` radiotap-encodes through the shared
+/// `narf_wireless::monitor::encode_rx` only while active,
+/// on-channel and in-generation, so a frame from a previous
+/// monitor session or another channel can never publish.
+/// Injection is refused: Linux rtw88 has no driver
+/// monitor-TX path (`rtw_ops_add_interface` refuses a
+/// monitor vif; mac80211 adds the mode).
+#[allow(dead_code)] // wired by the set_iftype slice under #2979
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MonitorCapture {
+    generation: u64,
+    channel_mhz: Option<u32>,
+}
+
+#[allow(dead_code)]
+impl MonitorCapture {
+    pub(super) fn start(&mut self, channel_mhz: u32, generation: u64) {
+        self.channel_mhz = Some(channel_mhz);
+        self.generation = generation;
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.channel_mhz = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(super) fn capture(
+        &self,
+        frame: &[u8],
+        status: &narf_wireless::monitor::RxStatus,
+        generation: u64,
+    ) -> Option<Vec<u8>> {
+        if self.channel_mhz != Some(status.frequency_mhz) || generation != self.generation {
+            return None;
+        }
+        narf_wireless::monitor::encode_rx(frame, status).ok()
+    }
+
+    pub(super) fn inject(&self, _frame: &[u8]) -> Option<()> {
+        None
+    }
+}
 const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 struct Rings {
