@@ -35,9 +35,9 @@ use narf_linux_perf_uapi::{
     PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_COMM_EXEC, PERF_ATTR_FLAG_DISABLED,
     PERF_ATTR_FLAG_ENABLE_ON_EXEC, PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL,
     PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER, PERF_ATTR_FLAG_EXCLUDE_GUEST, PERF_ATTR_FLAG_EXCLUDE_HV,
-    PERF_ATTR_FLAG_EXCLUDE_KERNEL, PERF_ATTR_FLAG_EXCLUDE_USER, PERF_ATTR_FLAG_EXCLUSIVE,
-    PERF_ATTR_FLAG_FREQ, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP,
-    PERF_ATTR_FLAG_MMAP2, PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_PINNED,
+    PERF_ATTR_FLAG_EXCLUDE_IDLE, PERF_ATTR_FLAG_EXCLUDE_KERNEL, PERF_ATTR_FLAG_EXCLUDE_USER,
+    PERF_ATTR_FLAG_EXCLUSIVE, PERF_ATTR_FLAG_FREQ, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_KSYMBOL,
+    PERF_ATTR_FLAG_MMAP, PERF_ATTR_FLAG_MMAP2, PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_PINNED,
     PERF_ATTR_FLAG_REMOVE_ON_EXEC, PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_SIGTRAP,
     PERF_ATTR_FLAG_TASK, PERF_ATTR_FLAG_USE_CLOCKID, PERF_ATTR_FLAG_WATERMARK,
     PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_ATTR_SIZE_VER0, PERF_AUX_ACTION_PAUSE,
@@ -2076,6 +2076,10 @@ const PERF_ATTR_IMPLEMENTED: u64 = PERF_ATTR_FLAG_DISABLED
     | PERF_ATTR_FLAG_WRITE_BACKWARD
     | PERF_ATTR_FLAG_EXCLUDE_USER
     | PERF_ATTR_FLAG_EXCLUDE_KERNEL
+    // exclude_idle: software/tracepoint events only (see the open
+    // validation); a hardware counter would keep counting the idle
+    // halt, so those PMUs refuse it rather than ignore it.
+    | PERF_ATTR_FLAG_EXCLUDE_IDLE
     | PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL
     | PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER
     | PERF_ATTR_FLAG_REMOVE_ON_EXEC
@@ -2918,6 +2922,13 @@ impl PerfEventFile {
     }
 
     fn accepts_sample_from(&self, source_cpu: usize, task: u64) -> bool {
+        // exclude_idle: a sample captured with no current task is the
+        // idle executor (Linux's swapper context); it is not counted
+        // or recorded. Task-bound events never see task 0 here (they
+        // match by task), so this only bites CPU-wide events.
+        if task == 0 && self.attr.flags & PERF_ATTR_FLAG_EXCLUDE_IDLE != 0 {
+            return false;
+        }
         if self.is_cgroup_event() {
             return self.target_cpu >= 0
                 && self.target_cpu as usize == source_cpu
@@ -7225,6 +7236,20 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 return;
             }
         }
+    }
+    // exclude_idle is honoured where idle time is separable: the
+    // software clocks (cpu-clock already subtracts halt time,
+    // task-clock only runs on-task), the software occurrence
+    // counters (no occurrence fires inside a halt), and tracepoints
+    // (sample filtering in `accepts_sample_from`). A hardware/raw
+    // counter keeps counting through the halt and NARF has no
+    // idle sched-out for CPU contexts yet, so those PMUs refuse
+    // the flag (EOPNOTSUPP) instead of silently counting idle.
+    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_IDLE != 0
+        && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
+    {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
     }
     if !is_supported_event(&attr) {
         ctx.set_return(errno_ret(EOPNOTSUPP));

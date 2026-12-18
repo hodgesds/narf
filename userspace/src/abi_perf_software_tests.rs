@@ -779,3 +779,95 @@ kernel_test_in!(
     "syscall_abi/perf_software_clock",
     smoke_perf_x86_dwarf_register_record
 );
+
+/// #4100: exclude_idle on a CPU-wide software clock drops samples
+/// captured with no current task (the idle executor), admits on-task
+/// samples, and is refused for hardware events whose counter would
+/// keep counting through the halt.
+fn smoke_perf_exclude_idle_software_clock() -> TestResult {
+    with_setup(|| {
+        use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_IDLE, PERF_TYPE_HARDWARE};
+        let irq = TestIrq::new()?;
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_CPU_CLOCK,
+            sample_period_or_freq: 1_000_000_000,
+            sample_type: PERF_SAMPLE_IP,
+            flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_IDLE,
+            ..PerfEventAttr::default()
+        };
+        let fd = match call(
+            Syscall::PerfEventOpen.raw(),
+            a3(
+                &attr as *const _ as u64,
+                -1i32 as u64,
+                narf_lib::percpu::current_cpu() as u64,
+                -1i32 as u64,
+            ),
+        ) {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("exclude_idle cpu-clock open failed"),
+        };
+        let ops = crate::fd::with_table(FAKE_TASK, |table| {
+            table.get(fd).map(|entry| entry.ops.clone())
+        })
+        .flatten()
+        .ok_or("exclude_idle fd missing")?;
+        let ring = ops
+            .mmap_backing(0, 2 * 4096)
+            .map_err(|_| "exclude_idle mmap failed")?;
+        let frames = ring.frames.clone();
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
+        ) != Some(0)
+        {
+            return Err("exclude_idle enable failed");
+        }
+        // Idle context: no current task.
+        set_task(0);
+        irq.fire(fd, false);
+        crate::perf_event::drain_irq_samples();
+        set_task(FAKE_TASK);
+        if read_word(frames[0], 1024) != 0 {
+            return Err("exclude_idle admitted an idle-context sample");
+        }
+        irq.fire(fd, false);
+        crate::perf_event::drain_irq_samples();
+        if read_word(frames[0], 1024) != 16 || read_word(frames[1], 0) as u32 != PERF_RECORD_SAMPLE
+        {
+            return Err("exclude_idle dropped an on-task sample");
+        }
+        let _ = call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_DISABLE, 0),
+        );
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        // Hardware PMU refuses exclude_idle rather than counting idle.
+        let hw = PerfEventAttr {
+            type_: PERF_TYPE_HARDWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: 0,
+            flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_IDLE,
+            ..PerfEventAttr::default()
+        };
+        if call(
+            Syscall::PerfEventOpen.raw(),
+            a3(
+                &hw as *const _ as u64,
+                -1i32 as u64,
+                narf_lib::percpu::current_cpu() as u64,
+                -1i32 as u64,
+            ),
+        ) != Some(-crate::errno::EOPNOTSUPP)
+        {
+            return Err("hardware exclude_idle was not refused EOPNOTSUPP");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_software_clock",
+    smoke_perf_exclude_idle_software_clock
+);
