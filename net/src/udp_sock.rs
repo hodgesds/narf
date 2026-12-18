@@ -2272,3 +2272,32 @@ fn smoke_udp_ip_src_override() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/udp", smoke_udp_ip_src_override);
+
+/// `SO_RCVLOWAT` readiness decision (#4093), pure for the
+/// poll/recv paths: a socket is readable when queued bytes
+/// reach the low-water mark; a mark of 0 or 1 is Linux's
+/// default (any data readable), and a closed/error socket
+/// is always readable so waiters wake to observe the error
+/// instead of sleeping past it. Enforcing the mark in
+/// poll/epoll/recv is the wiring remainder.
+pub fn rcvlowat_readable(queued_bytes: usize, lowat: usize, closed_or_error: bool) -> bool {
+    if closed_or_error {
+        return true;
+    }
+    queued_bytes >= lowat.max(1)
+}
+
+#[cfg(test)]
+mod w2l5_rcvlowat_tests {
+    use super::rcvlowat_readable;
+
+    #[test]
+    fn lowat_readiness() {
+        assert!(!rcvlowat_readable(0, 0, false));
+        assert!(rcvlowat_readable(1, 0, false));
+        assert!(rcvlowat_readable(1, 1, false));
+        assert!(!rcvlowat_readable(99, 100, false));
+        assert!(rcvlowat_readable(100, 100, false));
+        assert!(rcvlowat_readable(0, 100, true));
+    }
+}
