@@ -478,3 +478,49 @@ fn smoke_dwc2_pio_fifo() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_pio_fifo);
+
+fn smoke_dwc2_hcint_completion() -> TestResult {
+    use ChannelCompletion::*;
+    let cases = [
+        (0, Pending(0)),
+        (hcint::NAK, Pending(hcint::NAK)),
+        (hcint::NYET | hcint::ACK, Pending(hcint::NYET | hcint::ACK)),
+        (hcint::XFERCOMPL | hcint::CHHLTD, Complete),
+        (hcint::STALL | hcint::CHHLTD, Stall),
+        // Error and stall both win over a coincident XFERCOMPL.
+        (
+            hcint::XFERCOMPL | hcint::XACTERR,
+            Error(hcint::XFERCOMPL | hcint::XACTERR),
+        ),
+        (hcint::STALL | hcint::XFERCOMPL, Stall),
+        (hcint::CHHLTD, Halted(hcint::CHHLTD)),
+    ];
+    for (raw, want) in cases {
+        if ChannelCompletion::decode(raw) != want {
+            return TestResult::Fail("HCINT decode wrong");
+        }
+    }
+    // Polled half against the register model: pending leaves
+    // HCINT untouched, terminal clears it (W1C write logged).
+    let model = Model::new();
+    let io = Shared(model.clone());
+    model.preset(regs::hc(2, regs::HCINT), hcint::NAK);
+    if poll_channel_completion(&io, 2) != Ok(Pending(hcint::NAK)) {
+        return TestResult::Fail("pending poll wrong");
+    }
+    if !model.writes().is_empty() {
+        return TestResult::Fail("pending poll cleared HCINT");
+    }
+    model.preset(regs::hc(2, regs::HCINT), hcint::XFERCOMPL | hcint::CHHLTD);
+    if poll_channel_completion(&io, 2) != Ok(Complete) {
+        return TestResult::Fail("complete poll wrong");
+    }
+    if model.writes() != [(regs::hc(2, regs::HCINT), hcint::ALL)] {
+        return TestResult::Fail("terminal poll did not clear HCINT");
+    }
+    if poll_channel_completion(&io, 16) != Err(Dwc2Error::BadChannel) {
+        return TestResult::Fail("bad channel accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_hcint_completion);
