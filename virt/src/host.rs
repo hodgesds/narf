@@ -2448,3 +2448,155 @@ mod wave3_kvm_msr_allowlist_tests {
         assert!(!msr_value_canonical(0x0000_8000_0000_0000, 48));
     }
 }
+
+/// In-kernel irqchip creation admission (#3436 P3b): `KVM_CREATE_IRQCHIP`
+/// may succeed only when LAPIC, IOAPIC and PIC delivery are all wired
+/// into the run loop; the register models in `irqchip.rs` alone do not
+/// deliver. Until then the honest answer stays ENOSYS and
+/// `KVM_CAP_IRQCHIP` stays 0 — this verdict is the single gate both
+/// the cap report and the ioctl consult, so they cannot diverge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqchipWiring {
+    pub lapic_delivery: bool,
+    pub ioapic_delivery: bool,
+    pub pic_delivery: bool,
+    pub pit_delivery: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrqchipVerdict {
+    Admit,
+    RefuseUnwired {
+        lapic: bool,
+        ioapic: bool,
+        pic: bool,
+    },
+}
+
+pub const fn irqchip_create_verdict(w: IrqchipWiring) -> IrqchipVerdict {
+    if w.lapic_delivery && w.ioapic_delivery && w.pic_delivery {
+        IrqchipVerdict::Admit
+    } else {
+        IrqchipVerdict::RefuseUnwired {
+            lapic: !w.lapic_delivery,
+            ioapic: !w.ioapic_delivery,
+            pic: !w.pic_delivery,
+        }
+    }
+}
+
+/// `KVM_CAP_IRQCHIP` / `KVM_CAP_PIT` values from the same wiring:
+/// PIT cap additionally needs PIT delivery, not just the irqchip.
+pub const fn irqchip_cap_value(w: IrqchipWiring) -> u32 {
+    matches!(irqchip_create_verdict(w), IrqchipVerdict::Admit) as u32
+}
+pub const fn pit_cap_value(w: IrqchipWiring) -> u32 {
+    (irqchip_cap_value(w) == 1 && w.pit_delivery) as u32
+}
+
+/// Migration completeness decision (#3436 P5): a VM state snapshot is
+/// migration-complete only when every named state class is captured;
+/// a partial snapshot must be refused by name, never restored as if
+/// whole. Classes mirror the Linux save/restore surface this crate
+/// models (regs/sregs/MSRs/CPUID/clock/irqchip/memslot dirty log).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MigrationState {
+    pub regs: bool,
+    pub sregs: bool,
+    pub msrs: bool,
+    pub cpuid: bool,
+    pub clock: bool,
+    pub irqchip: bool,
+    pub dirty_log: bool,
+    pub vcpus_stopped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationVerdict {
+    Complete,
+    RefuseRunning,
+    RefuseIncomplete(MigrationState),
+}
+
+pub const fn migration_verdict(s: MigrationState) -> MigrationVerdict {
+    if !s.vcpus_stopped {
+        return MigrationVerdict::RefuseRunning;
+    }
+    let missing = MigrationState {
+        regs: !s.regs,
+        sregs: !s.sregs,
+        msrs: !s.msrs,
+        cpuid: !s.cpuid,
+        clock: !s.clock,
+        irqchip: !s.irqchip,
+        dirty_log: !s.dirty_log,
+        vcpus_stopped: false,
+    };
+    if missing.regs
+        || missing.sregs
+        || missing.msrs
+        || missing.cpuid
+        || missing.clock
+        || missing.irqchip
+        || missing.dirty_log
+    {
+        MigrationVerdict::RefuseIncomplete(missing)
+    } else {
+        MigrationVerdict::Complete
+    }
+}
+
+#[cfg(test)]
+mod lane8_host_tests {
+    use super::*;
+    #[test]
+    fn irqchip_gate_and_caps_agree() {
+        let none = IrqchipWiring::default();
+        assert!(matches!(
+            irqchip_create_verdict(none),
+            IrqchipVerdict::RefuseUnwired { .. }
+        ));
+        assert_eq!(irqchip_cap_value(none), 0);
+        assert_eq!(pit_cap_value(none), 0);
+        let full = IrqchipWiring {
+            lapic_delivery: true,
+            ioapic_delivery: true,
+            pic_delivery: true,
+            pit_delivery: false,
+        };
+        assert_eq!(irqchip_create_verdict(full), IrqchipVerdict::Admit);
+        assert_eq!(irqchip_cap_value(full), 1);
+        assert_eq!(pit_cap_value(full), 0);
+    }
+    #[test]
+    fn migration_completeness() {
+        let full = MigrationState {
+            regs: true,
+            sregs: true,
+            msrs: true,
+            cpuid: true,
+            clock: true,
+            irqchip: true,
+            dirty_log: true,
+            vcpus_stopped: true,
+        };
+        assert_eq!(migration_verdict(full), MigrationVerdict::Complete);
+        assert_eq!(
+            migration_verdict(MigrationState {
+                vcpus_stopped: false,
+                ..full
+            }),
+            MigrationVerdict::RefuseRunning
+        );
+        match migration_verdict(MigrationState {
+            clock: false,
+            dirty_log: false,
+            ..full
+        }) {
+            MigrationVerdict::RefuseIncomplete(m) => {
+                assert!(m.clock && m.dirty_log && !m.regs);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
