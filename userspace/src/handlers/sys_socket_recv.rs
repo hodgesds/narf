@@ -234,6 +234,22 @@ pub(super) fn sock_timeo_take(ctx: &dyn TrapContext, sock: &crate::socket::Socke
     (key != 0 && key == sock_timeo_key(ctx, sock) && deadline != 0).then_some(deadline)
 }
 
+/// Persist this call's SO_*TIMEO deadline across its re-executions
+/// (the store half of [`sock_timeo_take`]), for waits that park on
+/// the net-I/O backstop rather than fd readiness — a fresh AF_UNIX
+/// client's poll mask is always OUT|HUP, so arming readiness on it
+/// would busy-re-execute (#4094).
+pub(super) fn sock_timeo_store(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile, deadline: u64) {
+    use core::sync::atomic::Ordering;
+    if let Some(uctx) = crate::user_task::current_user_task() {
+        // SAFETY: as in `sock_timeo_take`.
+        let uc = unsafe { &*uctx };
+        uc.sock_timeo_deadline_ns.store(deadline, Ordering::Release);
+        uc.sock_timeo_key
+            .store(sock_timeo_key(ctx, sock), Ordering::Release);
+    }
+}
+
 /// A blocking socket operation that cannot make progress. `timeo` is the
 /// socket's SO_RCVTIMEO / SO_SNDTIMEO in jiffies (`None` = forever) and
 /// `resumed` the deadline carried over from this call's previous
