@@ -424,3 +424,105 @@ mod tests {
         assert_eq!(info.vendor_str(), b"Example SCP");
     }
 }
+
+// ── Clock protocol (DEN0056 §4.5, protocol 0x14) ─────────────────
+
+/// Clock-protocol message IDs.
+pub mod clock_msg {
+    pub const PROTOCOL_VERSION: u8 = 0x0;
+    pub const PROTOCOL_ATTRIBUTES: u8 = 0x1;
+    pub const PROTOCOL_MESSAGE_ATTRIBUTES: u8 = 0x2;
+    pub const CLOCK_ATTRIBUTES: u8 = 0x3;
+    pub const CLOCK_DESCRIBE_RATES: u8 = 0x4;
+    pub const CLOCK_RATE_SET: u8 = 0x5;
+    pub const CLOCK_RATE_GET: u8 = 0x6;
+    pub const CLOCK_CONFIG_SET: u8 = 0x7;
+    pub const CLOCK_NAME_GET: u8 = 0x8;
+}
+
+/// CLOCK_RATE_SET flags: bit 0 = asynchronous completion.
+pub const CLOCK_RATE_SET_ASYNC: u32 = 1 << 0;
+/// CLOCK_CONFIG_SET attributes: bit 0 = enable, bit 2 = extended
+/// config present (DEN0056 clock config attributes).
+pub const CLOCK_CONFIG_ENABLE: u32 = 1 << 0;
+
+/// Encode a CLOCK_RATE_SET payload: flags, clock id, rate as two
+/// little-endian words (low, high) per DEN0056 §4.5.2.5.
+pub fn encode_clock_rate_set(flags: u32, clock_id: u32, rate_hz: u64) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&flags.to_le_bytes());
+    buf[4..8].copy_from_slice(&clock_id.to_le_bytes());
+    buf[8..12].copy_from_slice(&(rate_hz as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&((rate_hz >> 32) as u32).to_le_bytes());
+    buf
+}
+
+/// Decode a CLOCK_RATE_GET response payload after the status word:
+/// rate low word, rate high word.
+pub fn decode_clock_rate(payload: &[u8]) -> Option<u64> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let lo = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let hi = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    Some(u64::from(lo) | (u64::from(hi) << 32))
+}
+
+/// Encode a CLOCK_CONFIG_SET payload: clock id, attributes.
+pub fn encode_clock_config_set(clock_id: u32, enable: bool) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&clock_id.to_le_bytes());
+    let attrs = if enable { CLOCK_CONFIG_ENABLE } else { 0 };
+    buf[4..8].copy_from_slice(&attrs.to_le_bytes());
+    buf
+}
+
+/// Decoded CLOCK_ATTRIBUTES response (after the status word):
+/// attributes word plus the 16-byte NUL-padded clock name.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ClockAttributes {
+    pub attributes: u32,
+    pub name: [u8; 16],
+}
+
+impl ClockAttributes {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 20 {
+            return None;
+        }
+        let mut name = [0u8; 16];
+        name.copy_from_slice(&payload[4..20]);
+        Some(Self {
+            attributes: u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+            name,
+        })
+    }
+
+    pub fn name_str(&self) -> &[u8] {
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
+        &self.name[..end]
+    }
+}
+
+#[cfg(test)]
+mod clock_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn clock_payloads_round_trip() {
+        let set = encode_clock_rate_set(0, 3, 1_500_000_000);
+        assert_eq!(&set[4..8], &3u32.to_le_bytes());
+        assert_eq!(decode_clock_rate(&set[8..16]), Some(1_500_000_000));
+        assert_eq!(decode_clock_rate(&[0u8; 4]), None);
+
+        let cfg = encode_clock_config_set(3, true);
+        assert_eq!(&cfg[4..8], &CLOCK_CONFIG_ENABLE.to_le_bytes());
+        assert_eq!(&encode_clock_config_set(3, false)[4..8], &[0u8; 4]);
+
+        let mut payload = [0u8; 20];
+        payload[4..8].copy_from_slice(b"uart");
+        let attrs = ClockAttributes::decode(&payload).expect("attrs");
+        assert_eq!(attrs.name_str(), b"uart");
+        assert_eq!(ClockAttributes::decode(&payload[..10]), None);
+    }
+}
