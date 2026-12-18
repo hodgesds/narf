@@ -432,6 +432,127 @@ pub fn parse_func_qcaps(resp: &[u8], expect_seq_id: u16) -> Result<FuncQcaps, Re
     })
 }
 
+/// Which mailbox channel admission may use, decided from the
+/// VER_GET `dev_caps_cfg` bits the spec records. Kong is used
+/// only when firmware advertises it; the Chimp channel is the
+/// default for parts that do not. This names the channel, it
+/// does not transcribe either channel's doorbell layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxChannel {
+    Chimp,
+    Kong,
+}
+
+/// How requests must be framed after VER_GET: parts advertising
+/// `SHORT_CMD_REQUIRED` cannot take the long request format, so
+/// admission must stop and wait for the short-command transport
+/// instead of posting long requests firmware will refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestFraming {
+    Long,
+    ShortRequired,
+}
+
+/// The decision admission makes from one VER_GET response before
+/// any further command is posted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    /// `DEV_NOT_RDY`: retry VER_GET (bounded by the caller) or
+    /// refuse probe; never proceed to FUNC_RESET.
+    RetryVerGet,
+    /// Firmware requires short commands this slice cannot frame;
+    /// refuse honestly until that transport lands.
+    RefuseShortCmdRequired,
+    /// Proceed with FUNC_RESET (RESETME) then FUNC_QCAPS on this
+    /// channel/framing.
+    Proceed {
+        channel: MailboxChannel,
+        framing: RequestFraming,
+    },
+}
+
+/// Decide admission from a parsed VER_GET response. Order
+/// matters: not-ready wins over every capability bit, and a
+/// short-command requirement refuses even when Kong is offered,
+/// because the framing problem is independent of the channel.
+pub fn admission_decision(ver: VerGetResp) -> AdmissionDecision {
+    if ver.dev_not_ready() {
+        return AdmissionDecision::RetryVerGet;
+    }
+    if ver.dev_caps_cfg & VER_GET_CAP_SHORT_CMD_REQUIRED != 0 {
+        return AdmissionDecision::RefuseShortCmdRequired;
+    }
+    AdmissionDecision::Proceed {
+        channel: if ver.dev_caps_cfg & VER_GET_CAP_KONG_MB_CHNL != 0 {
+            MailboxChannel::Kong
+        } else {
+            MailboxChannel::Chimp
+        },
+        framing: RequestFraming::Long,
+    }
+}
+
+/// One step of the admission sequence the spec records:
+/// VER_GET -> FUNC_RESET -> FUNC_QCAPS, then driver/buffer
+/// registration before any VNIC/ring allocation. Allocation
+/// steps are named only as the boundary admission must not
+/// cross until QCAPS admits a datapath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionStep {
+    VerGet,
+    FuncReset,
+    FuncQcaps,
+    FuncDrvRgtr,
+    FuncBufRgtr,
+}
+
+impl AdmissionStep {
+    pub const fn req_type(self) -> ReqType {
+        match self {
+            Self::VerGet => ReqType::VerGet,
+            Self::FuncReset => ReqType::FuncReset,
+            Self::FuncQcaps => ReqType::FuncQcaps,
+            Self::FuncDrvRgtr => ReqType::FuncDrvRgtr,
+            Self::FuncBufRgtr => ReqType::FuncBufRgtr,
+        }
+    }
+}
+
+/// The full admission order. Registration follows QCAPS: a
+/// function firmware will not grant rings/VNICs to must not be
+/// registered as a live driver first.
+pub const ADMISSION_PLAN: &[AdmissionStep] = &[
+    AdmissionStep::VerGet,
+    AdmissionStep::FuncReset,
+    AdmissionStep::FuncQcaps,
+    AdmissionStep::FuncDrvRgtr,
+    AdmissionStep::FuncBufRgtr,
+];
+
+/// Whether the plan may advance past FUNC_QCAPS to registration:
+/// only when QCAPS admits a datapath. A zero in any maximum is a
+/// refusal, not a degraded single-queue fallback.
+pub fn may_register(qcaps: FuncQcaps) -> bool {
+    qcaps.admits_datapath()
+}
+
+/// The unwind for an admission that completed `completed` plan
+/// steps: driver registration is undone with FUNC_DRV_UNRGTR
+/// (which also drops the async-event buffer registration in
+/// Linux's teardown order); before registration there is nothing
+/// firmware-side to undo — VER_GET/FUNC_RESET/FUNC_QCAPS create
+/// no allocation. Returns the request types in execution order
+/// in a fixed buffer plus their count.
+pub const fn admission_unwind(completed: usize) -> ([ReqType; 1], usize) {
+    // Plan indices: VerGet 0, FuncReset 1, FuncQcaps 2,
+    // FuncDrvRgtr 3, FuncBufRgtr 4.
+    if completed > 3 {
+        ([ReqType::FuncDrvUnrgtr], 1)
+    } else {
+        ([ReqType::FuncDrvUnrgtr], 0)
+    }
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -524,4 +645,79 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/bnxt", smoke_bnxt_func_qcaps_parse);
+
+    fn smoke_bnxt_admission_plan() -> TestResult {
+        let ver = |caps: u32, flags: u8| VerGetResp {
+            hwrm_intf: (1, 10, 3),
+            hwrm_fw: (220, 1, 2),
+            dev_caps_cfg: caps,
+            chip_num: 0x5741,
+            max_req_win_len: 128,
+            max_resp_len: 704,
+            def_req_timeout: 0,
+            flags,
+        };
+        // DEV_NOT_RDY wins over every capability bit.
+        if admission_decision(ver(VER_GET_CAP_KONG_MB_CHNL, VER_GET_FLAG_DEV_NOT_RDY))
+            != AdmissionDecision::RetryVerGet
+        {
+            return TestResult::Fail("bnxt DEV_NOT_RDY not retry");
+        }
+        // Short-command-required refuses even with Kong offered.
+        if admission_decision(ver(
+            VER_GET_CAP_SHORT_CMD_REQUIRED | VER_GET_CAP_KONG_MB_CHNL,
+            0,
+        )) != AdmissionDecision::RefuseShortCmdRequired
+        {
+            return TestResult::Fail("bnxt short-cmd-required not refused");
+        }
+        if admission_decision(ver(VER_GET_CAP_KONG_MB_CHNL, 0))
+            != (AdmissionDecision::Proceed {
+                channel: MailboxChannel::Kong,
+                framing: RequestFraming::Long,
+            })
+            || admission_decision(ver(0, 0))
+                != (AdmissionDecision::Proceed {
+                    channel: MailboxChannel::Chimp,
+                    framing: RequestFraming::Long,
+                })
+        {
+            return TestResult::Fail("bnxt channel decision wrong");
+        }
+        if ADMISSION_PLAN.len() != 5
+            || ADMISSION_PLAN[0].req_type() != ReqType::VerGet
+            || ADMISSION_PLAN[2].req_type() != ReqType::FuncQcaps
+            || ADMISSION_PLAN[4].req_type() != ReqType::FuncBufRgtr
+        {
+            return TestResult::Fail("bnxt admission order wrong");
+        }
+        let qcaps = FuncQcaps {
+            fid: 3,
+            port_id: 0,
+            flags: 0,
+            mac_address: [0, 0x0a, 0xf7, 1, 2, 3],
+            max_cmpl_rings: 16,
+            max_tx_rings: 16,
+            max_rx_rings: 16,
+            max_vnics: 4,
+        };
+        if !may_register(qcaps)
+            || may_register(FuncQcaps {
+                max_vnics: 0,
+                ..qcaps
+            })
+        {
+            return TestResult::Fail("bnxt register gate wrong");
+        }
+        // Nothing to undo before registration; UNRGTR after it.
+        if admission_unwind(3).1 != 0 {
+            return TestResult::Fail("bnxt unwind before register not empty");
+        }
+        let (steps, n) = admission_unwind(5);
+        if steps[..n] != [ReqType::FuncDrvUnrgtr] {
+            return TestResult::Fail("bnxt unwind after register wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt", smoke_bnxt_admission_plan);
 }
