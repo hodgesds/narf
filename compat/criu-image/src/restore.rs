@@ -56,6 +56,9 @@ pub enum PlanRefusal {
     ThreadNotLeader { pid: u32, tid: u32 },
     /// Same pid twice in the pstree.
     DuplicatePid { pid: u32 },
+    /// Same tid twice in one task's thread set (corrupt image;
+    /// slice 3 would restore the thread twice).
+    DuplicateTid { pid: u32, tid: u32 },
     /// An fd beyond stdio (slice 4/5), named.
     FdBeyondStdio { fd: u32, fd_type: FdType },
     /// A stdio fd of a type slice 1 cannot recreate, named.
@@ -88,6 +91,9 @@ impl fmt::Display for PlanRefusal {
                 write!(f, "pid {pid}: sole thread is {tid}, not the leader")
             }
             Self::DuplicatePid { pid } => write!(f, "pid {pid} appears twice in pstree"),
+            Self::DuplicateTid { pid, tid } => {
+                write!(f, "pid {pid}: tid {tid} appears twice in the thread set")
+            }
             Self::FdBeyondStdio { fd, fd_type } => write!(
                 f,
                 "fd {fd} ({}) is beyond stdio; slice 1 restores stdio only",
@@ -214,6 +220,46 @@ impl core::fmt::Debug for Slice1Image<'_> {
 /// io_uring, BPFMAP, connected TCP) are classified first so they are
 /// never masked by a generic shape refusal, then tree shape, then the
 /// stdio-only fd shape, then the LSM confinement check.
+
+/// Validate one task's thread set for restore (slice-3 prep for
+/// #4054): non-empty, leader (`tid == pid`) present, no duplicate
+/// tids. Returns the tids in executor order — leader first, then
+/// ascending — so a multi-thread executor never has to re-derive
+/// which thread installs regs/signals first. Slice 1 still refuses
+/// more than one thread in [`plan_single_static`]; this gate runs
+/// first so a corrupt thread set is named corrupt, not merely
+/// "too many threads". Connected-TCP/GPU/io_uring fd refusals are
+/// unaffected (classified before tree shape).
+pub fn validate_thread_set(task: &PstreeEntry) -> PlanResult<Vec<u32>> {
+    if task.threads.is_empty() {
+        return Err(PlanRefusal::ThreadCount {
+            pid: task.pid,
+            got: 0,
+        });
+    }
+    let mut seen: Vec<u32> = Vec::new();
+    for tid in &task.threads {
+        if seen.contains(tid) {
+            return Err(PlanRefusal::DuplicateTid {
+                pid: task.pid,
+                tid: *tid,
+            });
+        }
+        seen.push(*tid);
+    }
+    if !seen.contains(&task.pid) {
+        return Err(PlanRefusal::ThreadNotLeader {
+            pid: task.pid,
+            tid: task.threads[0],
+        });
+    }
+    let mut rest: Vec<u32> = seen.into_iter().filter(|tid| *tid != task.pid).collect();
+    rest.sort_unstable();
+    let mut ordered = alloc::vec![task.pid];
+    ordered.extend(rest);
+    Ok(ordered)
+}
+
 pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
     classify_fd_table(image.fdinfo, image.inet_by_id, image.ext_name_by_id)?;
 
@@ -229,16 +275,11 @@ pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
             got: image.pstree.len(),
         });
     };
-    let [tid] = task.threads.as_slice() else {
+    let threads = validate_thread_set(task)?;
+    if threads.len() != 1 {
         return Err(PlanRefusal::ThreadCount {
             pid: task.pid,
-            got: task.threads.len(),
-        });
-    };
-    if *tid != task.pid {
-        return Err(PlanRefusal::ThreadNotLeader {
-            pid: task.pid,
-            tid: *tid,
+            got: threads.len(),
         });
     }
 
