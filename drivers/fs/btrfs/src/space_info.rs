@@ -515,8 +515,8 @@ pub(crate) fn statfs_blocks(report: &SpaceReport, bits: u32) -> (u64, u64, u64) 
             if info.flags & format::BLOCK_GROUP_DATA != 0 {
                 mixed = true;
             } else {
-                total_free_meta = total_free_meta
-                    .saturating_add(info.disk_total.saturating_sub(info.disk_used));
+                total_free_meta =
+                    total_free_meta.saturating_add(info.disk_total.saturating_sub(info.disk_used));
             }
         }
         total_used = total_used.saturating_add(info.disk_used);
