@@ -46,6 +46,7 @@ pub const DMAR_CAP_REG: u64 = 0x08;
 pub const DMAR_ECAP_REG: u64 = 0x10;
 pub const DMAR_GCMD_REG: u64 = 0x18;
 pub const DMAR_GSTS_REG: u64 = 0x1c;
+pub const DMAR_RTADDR_REG: u64 = 0x20;
 pub const DMAR_FSTS_REG: u64 = 0x34;
 pub const DMAR_FECTL_REG: u64 = 0x38;
 pub const DMAR_FEDATA_REG: u64 = 0x3c;
