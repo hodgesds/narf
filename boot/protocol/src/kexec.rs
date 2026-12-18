@@ -399,6 +399,16 @@ pub fn plan_staging(
             .iter()
             .any(|r| segment.mem >= r.start && end <= r.start + r.len)
             || reserved.iter().any(|r| r.overlaps(segment.mem, end))
+            // A non-usable e820 entry overlapping the destination
+            // is a hole in the map itself (reserved/NVS/unusable
+            // described twice): purgatory must not write it even
+            // if a usable entry also covers the range.
+            || e820.iter().any(|entry| {
+                entry.kind != 1
+                    && entry.size != 0
+                    && segment.mem < entry.addr + entry.size
+                    && entry.addr < end
+            })
         {
             return Err(Error::InvalidMemoryMap.into());
         }
