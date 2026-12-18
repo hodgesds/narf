@@ -5621,7 +5621,7 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     if bank3.read32(pfmbmem(0)) != 0 {
         return TestResult::Fail("ignored message wrote to the mailbox");
     }
-    // Unknown type + SET_MULTICAST: NACK|CTS.
+    // Unknown type: NACK|CTS.
     match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(0x77, 0)) {
         Ok(DispatchOutcome::Replied) => {}
         _ => return TestResult::Fail("unknown message did not reply"),
@@ -5652,8 +5652,9 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
         Ok(DispatchOutcome::Replied) => {}
         _ => return TestResult::Fail("SET_MULTICAST did not reply"),
     }
-    if bank3.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
-        return TestResult::Fail("SET_MULTICAST not NACKed");
+    // Empty SET_MULTICAST ACKs (Linux always ACKs it).
+    if bank3.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0 {
+        return TestResult::Fail("empty SET_MULTICAST not ACKed");
     }
     // Out-of-range VF: error before any bank access.
     if dispatch_vf_message(&mut bank3, &mut table5, 63, &vmdq_msg(VF_RESET, 0)).is_ok() {
@@ -5662,6 +5663,99 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_vmdq_dispatch_messages);
+
+fn smoke_ixgbe_vmdq_mailbox_remainder() -> TestResult {
+    use super::queues::RegBank;
+    use super::regs::{REG_RETA_BASE, REG_RSSRK_BASE};
+    use super::vmdq::{
+        dispatch_vf_message, pfmbmem, vmolr, DispatchOutcome, VfTable, API_12, API_17,
+        PF_SUP_ESX_MBX, PF_SUP_IPSEC, REG_MTA_BASE, VF_FEATURES_NEGOTIATE, VF_GET_RETA,
+        VF_GET_RSS_KEY, VF_SET_MULTICAST, VF_UPDATE_XCAST_MODE, VMOLR_BAM, VMOLR_MPE, VMOLR_ROMPE,
+        VT_MSGTYPE_ACK, VT_MSGTYPE_NACK, XCAST_MODE_ALLMULTI, XCAST_MODE_MULTI,
+    };
+    let mut bank = FakeBank::new();
+    let mut table = VfTable::new();
+    table.vfs[0].api = API_12;
+    // SET_MULTICAST: 2 hashes packed in word 1 -> MTA bits + ROMPE.
+    let mut msg = vmdq_msg(VF_SET_MULTICAST | (2 << 16), 0x2222_1111);
+    match dispatch_vf_message(&mut bank, &mut table, 0, &msg) {
+        Ok(DispatchOutcome::Replied) => {}
+        _ => return TestResult::Fail("SET_MULTICAST did not reply"),
+    }
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0
+        || table.vfs[0].mc_count != 2
+        || table.vfs[0].mc_hashes[0] != 0x1111
+        || table.vfs[0].mc_hashes[1] != 0x2222
+        || bank.read32(REG_MTA_BASE + 4 * ((0x1111u64 >> 5) & 0x7F)) & (1 << (0x1111 & 0x1F)) == 0
+        || bank.read32(vmolr(0)) & (VMOLR_BAM | VMOLR_ROMPE) != (VMOLR_BAM | VMOLR_ROMPE)
+        || bank.read32(vmolr(0)) & VMOLR_MPE != 0
+    {
+        return TestResult::Fail("SET_MULTICAST MTA/VMOLR wrong");
+    }
+    // Overflowing list flips to multicast-promiscuous.
+    msg = vmdq_msg(VF_SET_MULTICAST | (31 << 16), 0);
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &msg);
+    if bank.read32(vmolr(0)) & VMOLR_MPE == 0 || table.vfs[0].mc_count != 31 {
+        return TestResult::Fail("SET_MULTICAST overflow not MPE");
+    }
+    // XCAST: untrusted ALLMULTI clamps to MULTI; trusted gets MPE;
+    // PROMISC (3) NACKs on 82599.
+    let _ = dispatch_vf_message(
+        &mut bank,
+        &mut table,
+        0,
+        &vmdq_msg(VF_UPDATE_XCAST_MODE, XCAST_MODE_ALLMULTI),
+    );
+    if table.vfs[0].xcast_mode != XCAST_MODE_MULTI || bank.read32(vmolr(0)) & VMOLR_MPE != 0 {
+        return TestResult::Fail("untrusted ALLMULTI not clamped");
+    }
+    table.vfs[0].trusted = true;
+    let _ = dispatch_vf_message(
+        &mut bank,
+        &mut table,
+        0,
+        &vmdq_msg(VF_UPDATE_XCAST_MODE, XCAST_MODE_ALLMULTI),
+    );
+    if table.vfs[0].xcast_mode != XCAST_MODE_ALLMULTI || bank.read32(vmolr(0)) & VMOLR_MPE == 0 {
+        return TestResult::Fail("trusted ALLMULTI not MPE");
+    }
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_UPDATE_XCAST_MODE, 3));
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
+        return TestResult::Fail("xcast PROMISC not NACKed on 82599");
+    }
+    // RETA/key queries refuse until the admin enables them, then
+    // answer compressed RETA + raw key words from the registers.
+    bank.write32(REG_RETA_BASE, 0x0302_0100);
+    bank.write32(REG_RSSRK_BASE, 0xDEAD_BEEF);
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_GET_RETA, 0));
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
+        return TestResult::Fail("GET_RETA not refused while query disabled");
+    }
+    table.vfs[0].rss_query_enabled = true;
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_GET_RETA, 0));
+    // Entries 0..4 = queues 0,1,2,3 -> 2-bit fields 0b11100100.
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0 || bank.read32(pfmbmem(0) + 4) != 0b1110_0100 {
+        return TestResult::Fail("GET_RETA compressed word wrong");
+    }
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_GET_RSS_KEY, 0));
+    if bank.read32(pfmbmem(0) + 4) != 0xDEAD_BEEF {
+        return TestResult::Fail("GET_RSS_KEY word wrong");
+    }
+    // FEATURES_NEGOTIATE: API 1.7 only; without an IPsec engine
+    // nothing is advertised, ESX never is.
+    let feat = vmdq_msg(VF_FEATURES_NEGOTIATE, PF_SUP_IPSEC | PF_SUP_ESX_MBX);
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &feat);
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
+        return TestResult::Fail("FEATURES_NEGOTIATE not refused pre-1.7");
+    }
+    table.vfs[0].api = API_17;
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &feat);
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0 || bank.read32(pfmbmem(0) + 4) != 0 {
+        return TestResult::Fail("FEATURES_NEGOTIATE advertised unsupported features");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_vmdq_mailbox_remainder);
 
 // ── Mailbox pump fixtures (issue #1261) ───────────────────────────
 
