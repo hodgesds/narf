@@ -3518,6 +3518,75 @@ kernel_test_in!(
     smoke_abi_socket_unix_dgram_may_send_and_shutdown
 );
 
+/// #4095 item 1: the AF_UNIX datagram receive queue is bounded
+/// (`unix_recvq_full` vs `net.unix.max_dgram_qlen`, default 512):
+/// filling a receiver that never reads eventually refuses with
+/// -EAGAIN instead of growing the inbox without bound, and one
+/// receive re-admits a send.
+fn smoke_abi_socket_unix_dgram_recvq_bound() -> TestResult {
+    const EAGAIN_ERR: i64 = -11;
+    with_setup(|| {
+        let rx = open_unix(SOCK_DGRAM)?;
+        let tx = open_unix(SOCK_DGRAM)?;
+        let (addr, alen) = abstract_sockaddr(b"narf-dgram-qlen");
+        if call(
+            Syscall::SocketBind.raw(),
+            a2(rx, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("bind status")?
+            != 0
+        {
+            return Err("bind abstract dgram receiver failed");
+        }
+        let payload = b"x";
+        let send_args = SyscallArgs {
+            arg0: tx,
+            arg1: payload.as_ptr() as u64,
+            arg2: 1,
+            arg3: 0,
+            arg4: addr.as_ptr() as u64,
+            arg5: alen,
+        };
+        let mut admitted = 0usize;
+        loop {
+            let rc = call(Syscall::SocketSend.raw(), send_args).ok_or("send status")?;
+            if rc == EAGAIN_ERR {
+                break;
+            }
+            if rc != 1 {
+                return Err("dgram fill send returned an unexpected error");
+            }
+            admitted += 1;
+            if admitted > 600 {
+                return Err("dgram receive queue never refused (unbounded)");
+            }
+        }
+        // Linux admits while qlen <= max_dgram_qlen (512), so the
+        // queue holds 513 datagrams when the refusal starts.
+        if admitted != 513 {
+            return Err("dgram queue bound is not max_dgram_qlen + 1");
+        }
+        let mut rbuf = [0u8; 4];
+        if call(
+            Syscall::SocketRecv.raw(),
+            a3(rx, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
+        )
+        .ok_or("recv status")?
+            != 1
+        {
+            return Err("dgram drain recv failed");
+        }
+        if call(Syscall::SocketSend.raw(), send_args).ok_or("send status")? != 1 {
+            return Err("dgram send after one drain was still refused");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_dgram_recvq_bound
+);
+
 /// #4094: listen backlog bounds the AF_UNIX accept queue
 /// (`unix_recvq_full`: qlen > backlog). backlog 0 admits one
 /// pending connect; the next is -EAGAIN (kernel-test context

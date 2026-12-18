@@ -635,6 +635,13 @@ pub const MSG_NOSIGNAL: u32 = 0x4000;
 /// track a per-socket SO_SNDBUF, so this uses the Linux default sndbuf
 /// (net.core.wmem_default, 212992) to match the common case.
 const UNIX_DGRAM_SNDBUF: usize = 212992;
+/// AF_UNIX datagram receive-queue bound. Linux `unix_dgram_sendmsg`
+/// refuses (nonblocking: -EAGAIN) when `unix_recvq_full(other)`,
+/// i.e. the peer queue length exceeds `sk_max_ack_backlog`, which
+/// for datagram sockets is `net.unix.max_dgram_qlen` (default 512).
+/// NARF has no sysctl for it yet, so the Linux default is the bound;
+/// without it a sender could grow a receiver's inbox without limit.
+const UNIX_MAX_DGRAM_QLEN: usize = 512;
 
 // ── Address shape ───────────────────────────────────────────────
 
@@ -12484,6 +12491,16 @@ impl SocketFile {
                 };
                 let mut ds = dest_sock.state.lock();
                 if let SocketState::UnixDgram { inbox, .. } = &mut *ds {
+                    // `unix_recvq_full`: queue length past
+                    // max_dgram_qlen refuses the datagram instead of
+                    // growing the inbox without bound. WouldBlock is
+                    // -EAGAIN for nonblocking senders; the blocking
+                    // park on the peer wait queue is the #4095
+                    // remainder. Dropping `pkt` here releases any
+                    // SCM_RIGHTS inflight accounting it carried.
+                    if inbox.len() > UNIX_MAX_DGRAM_QLEN {
+                        return SocketOpResult::Err(SockError::WouldBlock);
+                    }
                     inbox.push_back(pkt);
                     // Durable per-fd wake: fire the reader armed on the dest's
                     // datagram cell directly (state->cell lock order; the cell
