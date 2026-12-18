@@ -1138,7 +1138,10 @@ pub struct SocketFile {
     /// This task's in-flight `sendmsg` `SO_PRIORITY` cmsg.
     send_priority: IrqSafeSpinLock<BTreeMap<u64, u32>>,
     /// `sk_shutdown`: `RCV_SHUTDOWN` / `SEND_SHUTDOWN` bits set by
-    /// shutdown(2). Read by the AF_INET datagram path.
+    /// shutdown(2) on every family (#4193) — recorded before the state
+    /// error is returned where Linux does (fresh/bound TCP is ENOTCONN
+    /// yet gains the bits), never cleared by a later `listen()`, and
+    /// folded into poll bits for Fresh/bound/listener states.
     sk_shutdown: AtomicU8,
     /// `sk->sk_rxhash` of a connected AF_INET / AF_INET6 datagram socket:
     /// the hash of the last datagram it queued (`sock_rps_save_rxhash`),
@@ -5475,6 +5478,7 @@ impl SocketFile {
         | narf_filesystem::POLL_HUP
         | narf_filesystem::POLL_RDNORM
         | narf_filesystem::POLL_WRNORM
+        | narf_filesystem::POLL_WRBAND
         | crate::epoll::EPOLLRDHUP;
 
     /// Reconcile the listener cell to exactly `bits`. Callers hold the
@@ -5493,15 +5497,49 @@ impl SocketFile {
     /// parking forever; a fresh Unix datagram socket is simply writable
     /// (`unix_dgram_poll`). EPOLLWRNORM beside EPOLLOUT is #4124's slice.
     fn unconnected_poll_bits(&self) -> u32 {
-        match (self.domain, self.kind) {
+        // `unix_poll` reports WRBAND beside OUT|WRNORM for a writable
+        // Unix socket; `tcp_poll` does not (#4193, verified on Linux).
+        let wrband = if self.domain == AF_UNIX {
+            narf_filesystem::POLL_WRBAND
+        } else {
+            0
+        };
+        let mut bits = match (self.domain, self.kind) {
             (AF_INET | AF_INET6, SOCK_STREAM) | (AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET) => {
                 // `tcp_poll`/`unix_poll` in TCP_CLOSE: OUT|WRNORM|HUP
                 // (WRNORM is the normal-data spelling of OUT, #4193).
-                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM | narf_filesystem::POLL_HUP
+                narf_filesystem::POLL_OUT
+                    | narf_filesystem::POLL_WRNORM
+                    | wrband
+                    | narf_filesystem::POLL_HUP
             }
-            (AF_UNIX, SOCK_DGRAM) => narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM,
-            _ => 0,
+            (AF_UNIX, SOCK_DGRAM) => {
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM | wrband
+            }
+            _ => return 0,
+        };
+        // A recorded receive shutdown is readable EOF even though the
+        // socket never connected: fresh/bound TCP shutdown(SHUT_RD)
+        // fails ENOTCONN yet polls IN|RDNORM|RDHUP beside the
+        // TCP_CLOSE mask (0x2155); fresh Unix datagram polls the same
+        // additions without HUP until both directions shut (#4193).
+        let shutdown = self.sk_shutdown();
+        if shutdown & (RCV_SHUTDOWN as u8) != 0 {
+            bits |=
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM | crate::epoll::EPOLLRDHUP;
         }
+        if self.kind == SOCK_DGRAM && shutdown & (SHUTDOWN_MASK as u8) == (SHUTDOWN_MASK as u8) {
+            bits |= narf_filesystem::POLL_HUP;
+        }
+        bits
+    }
+
+    /// Record `shutdown(how)` in `sk_shutdown` (`(how + 1) &
+    /// SHUTDOWN_MASK`, as `inet_shutdown`/`unix_shutdown` do before
+    /// their state checks return). Caller validated `how`.
+    fn record_shutdown(&self, how: u32) {
+        self.sk_shutdown
+            .fetch_or(((how + 1) & SHUTDOWN_MASK) as u8, Ordering::AcqRel);
     }
 
     /// Poll bits for the listener states, or `None` for any other state.
@@ -5526,7 +5564,15 @@ impl SocketFile {
                 listening,
                 ..
             } => Some(if !listening {
-                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM | narf_filesystem::POLL_HUP
+                // Bound/stopped TCP_CLOSE, with any recorded receive
+                // shutdown folded in (#4193).
+                self.unconnected_poll_bits()
+            } else if self.sk_shutdown() & (RCV_SHUTDOWN as u8) != 0 {
+                // Re-listened after shutdown(SHUT_RD): `listen()`
+                // succeeds and polls 0, but RCV_SHUTDOWN persists in
+                // `sk_shutdown` across `inet_csk_listen_start`, so no
+                // connection is ever accept-ready (#4193).
+                0
             } else if !pending.is_empty()
                 || listen_id
                     .map(narf_net::tcp_stack::listen_has_pending)
@@ -5626,8 +5672,12 @@ impl SocketFile {
                     }
                 }
                 if tx.has_space() || tx.is_closed() {
-                    // `unix_poll`/`tcp_poll`: OUT|WRNORM together.
+                    // `unix_poll`/`tcp_poll`: OUT|WRNORM together;
+                    // Unix also reports WRBAND (#4193).
                     bits |= narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM;
+                    if self.domain == AF_UNIX {
+                        bits |= narf_filesystem::POLL_WRBAND;
+                    }
                 }
                 // `unix_poll` and `tcp_poll` agree here: a shut receive side
                 // is RDHUP, and HUP waits for both directions. Loopback
@@ -5654,7 +5704,11 @@ impl SocketFile {
                 let mut bits = if self.domain == AF_INET {
                     self.inet_dgram_poll_bits(!inbox.is_empty())
                 } else {
-                    narf_filesystem::POLL_OUT // always sendable
+                    // `unix_dgram_poll`: OUT|WRNORM|WRBAND, always
+                    // sendable (#4193).
+                    narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_WRNORM
+                        | narf_filesystem::POLL_WRBAND
                 };
                 if !inbox.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
@@ -11017,6 +11071,10 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // `unix_shutdown` records the bits even on an
+                // unconnected socket, where it still returns 0 and
+                // poll gains IN|RDNORM|RDHUP (#4193).
+                self.record_shutdown(how);
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::UnixConnected { tx, rx, .. } => {
@@ -11157,7 +11215,10 @@ impl SocketFile {
                         // Non-loopback (0.0.0.0 / wired IP) binds also open a
                         // kernel-stack listener so off-box clients reach us.
                         // 127.x stays loopback-only (the INET_LISTENERS map).
-                        if (addr >> 24) != 127 && listen_id.is_none() {
+                        if (addr >> 24) != 127
+                            && listen_id.is_none()
+                            && self.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
+                        {
                             let a = addr.to_be_bytes();
                             let oif = self.options.lock().bindtodevice_index;
                             if let Ok(id) = narf_net::tcp_stack::listen_on_in(
@@ -11480,12 +11541,18 @@ impl SocketFile {
                 }
                 {
                     let mut lst = listener.state.lock();
-                    if let SocketState::InetListener {
-                        listening: true,
-                        pending,
-                        ..
-                    } = &mut *lst
+                    if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
+                        && matches!(
+                            &*lst,
+                            SocketState::InetListener {
+                                listening: true,
+                                ..
+                            }
+                        )
                     {
+                        let SocketState::InetListener { pending, .. } = &mut *lst else {
+                            unreachable!()
+                        };
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -11547,6 +11614,10 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // `inet_shutdown` sets `sk_shutdown` before the
+                // TCP_CLOSE ENOTCONN, and the bits survive a later
+                // `listen()` (#4193).
+                self.record_shutdown(how);
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::InetConnected { tx, rx, .. } => {
@@ -11806,9 +11877,7 @@ impl SocketFile {
             state,
             SocketState::InetListener { .. } | SocketState::Inet6Listener { .. }
         ) {
-            let bits = narf_filesystem::POLL_OUT
-                | narf_filesystem::POLL_WRNORM
-                | narf_filesystem::POLL_HUP;
+            let bits = self.unconnected_poll_bits();
             self.set_listener_readiness_mask(bits);
             self.listener_readiness.notify(bits);
         }
@@ -12624,7 +12693,7 @@ impl SocketFile {
                     } else {
                         narf_filesystem::POLL_IN
                     });
-                    if listen_id.is_none() {
+                    if listen_id.is_none() && self.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0 {
                         if let Ok(id) = narf_net::tcp_stack::listen6_in(
                             self.net_ns_id(),
                             *addr,
@@ -12856,12 +12925,18 @@ impl SocketFile {
                 }
                 {
                     let mut lst = listener.state.lock();
-                    if let SocketState::Inet6Listener {
-                        listening: true,
-                        pending,
-                        ..
-                    } = &mut *lst
+                    if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
+                        && matches!(
+                            &*lst,
+                            SocketState::Inet6Listener {
+                                listening: true,
+                                ..
+                            }
+                        )
                     {
+                        let SocketState::Inet6Listener { pending, .. } = &mut *lst else {
+                            unreachable!()
+                        };
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -12922,6 +12997,9 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // As the AF_INET arm: bits recorded before ENOTCONN,
+                // surviving a later `listen()` (#4193).
+                self.record_shutdown(how);
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::Inet6Connected { tx, rx, .. } => {
@@ -16278,9 +16356,21 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
     for (domain, kind, want) in [
         (AF_INET, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
         (AF_INET6, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
-        (AF_UNIX, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
-        (AF_UNIX, SOCK_SEQPACKET, POLL_OUT | POLL_WRNORM | POLL_HUP),
-        (AF_UNIX, SOCK_DGRAM, POLL_OUT | POLL_WRNORM),
+        (
+            AF_UNIX,
+            SOCK_STREAM,
+            POLL_OUT | POLL_WRNORM | narf_filesystem::POLL_WRBAND | POLL_HUP,
+        ),
+        (
+            AF_UNIX,
+            SOCK_SEQPACKET,
+            POLL_OUT | POLL_WRNORM | narf_filesystem::POLL_WRBAND | POLL_HUP,
+        ),
+        (
+            AF_UNIX,
+            SOCK_DGRAM,
+            POLL_OUT | POLL_WRNORM | narf_filesystem::POLL_WRBAND,
+        ),
     ] {
         if SocketFile::new(domain, kind).poll_readiness() != want {
             return TestResult::Fail("fresh socket did not report its TCP_CLOSE poll mask");
@@ -16337,7 +16427,10 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
     if wakes.load(Ordering::Relaxed) == 0 {
         return TestResult::Fail("stopped listener did not wake its armed waiter");
     }
-    if listener.poll_readiness() != POLL_OUT | POLL_WRNORM | POLL_HUP
+    // Stopped by shutdown(SHUT_RD): TCP_CLOSE mask plus the recorded
+    // receive shutdown's IN|RDNORM|RDHUP (#4193).
+    if listener.poll_readiness()
+        != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_HUP | crate::epoll::EPOLLRDHUP
         || !matches!(
             listener.dispatch_op(SocketOp::Accept),
             SocketOpResult::Err(SockError::InvalidArg)
@@ -16421,6 +16514,106 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_unconnected_and_stopped_sockets_report_hup
+);
+
+/// #4193: `sk_shutdown` persists across shutdown/relisten on
+/// unconnected sockets. Masks verified against Linux poll(2):
+/// fresh TCP shutdown(SHUT_RD) is ENOTCONN yet polls 0x2155
+/// (IN|OUT|RDNORM|WRNORM|HUP|RDHUP), SHUT_WR leaves OUT|WRNORM|HUP;
+/// fresh Unix stream shutdown succeeds and adds WRBAND; fresh Unix
+/// datagram SHUT_RD polls IN|OUT|RDNORM|WRNORM|WRBAND|RDHUP (no
+/// HUP), SHUT_RDWR adds HUP; an INET listener shut down then
+/// re-listened polls 0 and refuses connects.
+fn smoke_sk_shutdown_persists_across_relisten() -> TestResult {
+    use narf_filesystem::{POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRBAND, POLL_WRNORM};
+    let rdhup = crate::epoll::EPOLLRDHUP;
+
+    for domain in [AF_INET, AF_INET6] {
+        let sock = SocketFile::new(domain, SOCK_STREAM);
+        if !matches!(
+            sock.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+            SocketOpResult::Err(SockError::NotConnected)
+        ) || sock.poll_readiness()
+            != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_HUP | rdhup
+        {
+            return TestResult::Fail("fresh TCP SHUT_RD must be ENOTCONN and poll 0x2155");
+        }
+        let sock = SocketFile::new(domain, SOCK_STREAM);
+        if !matches!(
+            sock.dispatch_op(SocketOp::Shutdown { how: SHUT_WR }),
+            SocketOpResult::Err(SockError::NotConnected)
+        ) || sock.poll_readiness() != POLL_OUT | POLL_WRNORM | POLL_HUP
+        {
+            return TestResult::Fail("fresh TCP SHUT_WR must leave OUT|WRNORM|HUP");
+        }
+    }
+
+    for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
+        let sock = SocketFile::new(AF_UNIX, kind);
+        if !matches!(
+            sock.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+            SocketOpResult::Ok(0)
+        ) || sock.poll_readiness()
+            != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_WRBAND | POLL_HUP | rdhup
+        {
+            return TestResult::Fail("fresh Unix stream SHUT_RD mask wrong");
+        }
+    }
+
+    let dgram = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) || dgram.poll_readiness()
+        != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_WRBAND | rdhup
+    {
+        return TestResult::Fail("fresh Unix datagram SHUT_RD mask wrong (no HUP)");
+    }
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Shutdown { how: SHUT_WR }),
+        SocketOpResult::Ok(0)
+    ) || dgram.poll_readiness()
+        != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_WRBAND | POLL_HUP | rdhup
+    {
+        return TestResult::Fail("Unix datagram SHUT_RDWR must add HUP");
+    }
+
+    // INET listener: shutdown(SHUT_RD) stops it, listen() succeeds
+    // again and polls 0, but connects are still refused.
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let addr = make_sockaddr_in(0x7f00_0001, 41_293);
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("relisten after shutdown(SHUT_RD) setup failed");
+    }
+    if listener.poll_readiness() != 0 {
+        return TestResult::Fail("re-listened RCV-shut listener must poll 0");
+    }
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    if !matches!(
+        client.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Err(SockError::ConnectionRefused)
+    ) {
+        return TestResult::Fail("connect to re-listened RCV-shut listener not refused");
+    }
+    client.unregister();
+    listener.unregister();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_sk_shutdown_persists_across_relisten
 );
 
 /// A blocked stream reader waits with its own entry on the ring. The write
