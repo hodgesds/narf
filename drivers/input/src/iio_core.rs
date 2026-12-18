@@ -9,7 +9,7 @@
 //! missing is the generic core a non-HID chip driver registers
 //! with: channel descriptors, scan-mask selection, trigger
 //! assignment, and buffered capture rules. This module is that
-//! core as a pure registry, in Linux `drivers/iio/industrialio-*`
+//! core registry with buffered capture, in Linux `drivers/iio/industrialio-*`
 //! terms: a device has channels, the scan mask selects which
 //! channels a buffered capture includes, the mask cannot change
 //! while the buffer is enabled, and enabling the buffer requires
@@ -115,6 +115,9 @@ pub struct IioDevice {
     buffer_enabled: bool,
     sampling_frequency_hz: Option<u32>,
     max_frequency_hz: u32,
+    /// Buffered-capture records awaiting the chardev reader,
+    /// each `record_bytes()` long under the enabling mask.
+    capture: Vec<Vec<u8>>,
 }
 
 impl IioDevice {
@@ -129,6 +132,7 @@ impl IioDevice {
             buffer_enabled: false,
             sampling_frequency_hz: None,
             max_frequency_hz,
+            capture: Vec::new(),
         }
     }
 
@@ -239,6 +243,78 @@ impl IioDevice {
         Ok(())
     }
 
+    /// `scan_elements/` attribute names for every channel:
+    /// `in_<chan>_en`, `_index`, `_type` (Linux IIO sysfs layout).
+    pub fn scan_element_attrs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for c in &self.channels {
+            let base = if c.modifier.is_empty() {
+                alloc::format!("in_{}", c.kind.prefix())
+            } else {
+                alloc::format!("in_{}_{}", c.kind.prefix(), c.modifier)
+            };
+            for suffix in ["en", "index", "type"] {
+                out.push(alloc::format!("{base}_{suffix}"));
+            }
+        }
+        out
+    }
+
+    /// Whether scan index `idx` is enabled in the mask
+    /// (`scan_elements/in_<chan>_en` show).
+    pub const fn scan_enabled(&self, idx: u32) -> bool {
+        idx < 64 && self.scan_mask & (1u64 << idx) != 0
+    }
+
+    /// Push one triggered sample: `values` maps scan index to
+    /// raw value; selected channels encode little-endian at
+    /// their storage width, timestamp 8-aligned last — the
+    /// record layout [`Self::record_bytes`] sizes. Refused
+    /// while the buffer is disabled; bounded queue drops the
+    /// oldest record rather than growing without limit.
+    pub fn push_sample(&mut self, values: &[(u32, u64)]) -> Result<(), IioError> {
+        if !self.buffer_enabled {
+            return Err(IioError::NoTrigger);
+        }
+        let mut record = alloc::vec![0u8; self.record_bytes()];
+        let mut selected: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|c| self.scan_mask & (1u64 << c.scan_index) != 0)
+            .collect();
+        selected.sort_by_key(|c| c.scan_index);
+        let mut off = 0usize;
+        for c in selected {
+            let width = usize::from(c.storage_bits / 8);
+            if c.kind == ChanType::Timestamp {
+                off = off.div_ceil(8) * 8;
+            }
+            let v = values
+                .iter()
+                .find(|(idx, _)| *idx == c.scan_index)
+                .map_or(0, |(_, v)| *v);
+            record[off..off + width].copy_from_slice(&v.to_le_bytes()[..width]);
+            off += width;
+        }
+        const MAX_CAPTURE_RECORDS: usize = 1024;
+        if self.capture.len() >= MAX_CAPTURE_RECORDS {
+            self.capture.remove(0);
+        }
+        self.capture.push(record);
+        Ok(())
+    }
+
+    /// Drain up to `max` buffered records (chardev read side).
+    pub fn drain_capture(&mut self, max: usize) -> Vec<Vec<u8>> {
+        let n = max.min(self.capture.len());
+        self.capture.drain(..n).collect()
+    }
+
+    /// Records awaiting a reader.
+    pub fn capture_len(&self) -> usize {
+        self.capture.len()
+    }
+
     /// Current sampling frequency, once set.
     pub const fn sampling_frequency(&self) -> Option<u32> {
         self.sampling_frequency_hz
@@ -304,6 +380,24 @@ mod tests {
         d.set_buffer_enabled(false).expect("disable");
         assert!(d.set_scan_mask(0b0111).is_ok());
         assert_eq!(d.set_scan_mask(1 << 9), Err(IioError::BadScanMask));
+    }
+
+    #[test]
+    fn capture_records_and_scan_elements() {
+        let mut d = accel();
+        assert_eq!(d.push_sample(&[(0, 1)]), Err(IioError::NoTrigger));
+        d.set_trigger(Some("hrtimer0")).expect("trigger");
+        d.set_scan_mask(0b1111).expect("mask");
+        d.set_buffer_enabled(true).expect("enable");
+        d.push_sample(&[(0, 0x1234), (1, 2), (2, 3), (3, 99)])
+            .expect("push");
+        assert_eq!(d.capture_len(), 1);
+        let recs = d.drain_capture(4);
+        assert_eq!(recs[0].len(), 16);
+        assert_eq!(&recs[0][0..2], &[0x34, 0x12]);
+        assert_eq!(u64::from_le_bytes(recs[0][8..16].try_into().unwrap()), 99);
+        assert!(d.scan_enabled(0) && !d.scan_enabled(9));
+        assert!(d.scan_element_attrs().iter().any(|a| a == "in_accel_x_en"));
     }
 
     #[test]
