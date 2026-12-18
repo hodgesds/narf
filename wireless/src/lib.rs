@@ -33,6 +33,7 @@ pub mod iface;
 pub mod mfp;
 pub mod mgmt_defrag;
 pub mod mlme;
+pub mod modes;
 #[cfg(feature = "kernel")]
 pub mod module_host;
 pub mod module_wire;
@@ -57,10 +58,10 @@ pub mod scan;
 pub mod station_security;
 pub mod tdls;
 pub mod tim;
-pub mod txpower;
 pub mod tpe;
-pub mod txq;
 pub mod twt;
+pub mod txpower;
+pub mod txq;
 pub mod wmm;
 
 #[cfg(feature = "kernel")]
