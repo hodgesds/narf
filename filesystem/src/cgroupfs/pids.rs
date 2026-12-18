@@ -158,3 +158,168 @@ impl ControllerState for PidsState {
         self
     }
 }
+
+/// cgroup-v2 `pids` controller admission (#4117; Linux
+/// kernel/cgroup/pids.c `pids_chain_can_fork`): a fork/clone is charged to
+/// every ancestor; the first ancestor at its `pids.max` refuses with
+/// `-EAGAIN` and bumps its `pids.events` max counter. `pids.max` is
+/// a count or `max`; the root cgroup's limit is not enforced against
+/// kernel threads. This is the decision the fork path must consult.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidsLevel {
+    /// Current task count charged at this level.
+    pub current: u64,
+    /// `pids.max`; `None` is `max` (unlimited).
+    pub max: Option<u64>,
+    pub is_root: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PidsForkVerdict {
+    Admit,
+    /// Index (from leaf) of the ancestor that refused; its events
+    /// counter increments.
+    RefuseEagain {
+        level: usize,
+    },
+}
+
+pub fn pids_chain_can_fork(
+    levels_leaf_to_root: &[PidsLevel],
+    kernel_thread: bool,
+) -> PidsForkVerdict {
+    for (index, level) in levels_leaf_to_root.iter().enumerate() {
+        if kernel_thread && level.is_root {
+            continue;
+        }
+        if let Some(max) = level.max {
+            if level.current >= max {
+                return PidsForkVerdict::RefuseEagain { level: index };
+            }
+        }
+    }
+    PidsForkVerdict::Admit
+}
+
+/// Parse a `pids.max` write: a non-negative count or `max`.
+/// Zero is legal in Linux (no new tasks may fork into the cgroup).
+pub fn pids_parse_max(text: &str) -> Option<Option<u64>> {
+    let text = text.trim();
+    if text == "max" {
+        return Some(None);
+    }
+    text.parse::<u64>().ok().map(Some)
+}
+
+/// `pids.peak` tracking: peak is the high-water mark of current,
+/// reset only by writing to it (Linux 6.x); the planner keeps the
+/// update rule in one place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PidsPeak {
+    pub current: u64,
+    pub peak: u64,
+}
+
+impl PidsPeak {
+    pub fn charge(&mut self) {
+        self.current += 1;
+        self.peak = self.peak.max(self.current);
+    }
+
+    pub fn uncharge(&mut self) {
+        self.current = self.current.saturating_sub(1);
+    }
+
+    /// Writing any value to `pids.peak` resets it to current.
+    pub fn reset(&mut self) {
+        self.peak = self.current;
+    }
+}
+
+/// Migration charge decision: moving a task between cgroups charges
+/// the destination chain and uncharges the source; if the
+/// destination chain is at a limit the migration is refused and the
+/// task stays (Linux charges before moving, rolls back on failure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PidsMigrateVerdict {
+    Admit,
+    RefuseDestinationFull { level: usize },
+}
+
+pub fn pids_can_migrate(destination_leaf_to_root: &[PidsLevel]) -> PidsMigrateVerdict {
+    match pids_chain_can_fork(destination_leaf_to_root, false) {
+        PidsForkVerdict::Admit => PidsMigrateVerdict::Admit,
+        PidsForkVerdict::RefuseEagain { level } => {
+            PidsMigrateVerdict::RefuseDestinationFull { level }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave3_cgroup_pids_tests {
+    use super::*;
+
+    fn level(current: u64, max: Option<u64>) -> PidsLevel {
+        PidsLevel {
+            current,
+            max,
+            is_root: false,
+        }
+    }
+
+    #[test]
+    fn fork_admission_walks_ancestors() {
+        let chain = [level(5, Some(10)), level(100, Some(100)), level(0, None)];
+        assert_eq!(
+            pids_chain_can_fork(&chain, false),
+            PidsForkVerdict::RefuseEagain { level: 1 }
+        );
+        let chain = [level(5, Some(10)), level(99, Some(100))];
+        assert_eq!(pids_chain_can_fork(&chain, false), PidsForkVerdict::Admit);
+    }
+
+    #[test]
+    fn zero_max_blocks_and_root_kernel_thread_exempt() {
+        assert_eq!(
+            pids_chain_can_fork(&[level(0, Some(0))], false),
+            PidsForkVerdict::RefuseEagain { level: 0 }
+        );
+        let root = PidsLevel {
+            current: 10,
+            max: Some(10),
+            is_root: true,
+        };
+        assert_eq!(pids_chain_can_fork(&[root], true), PidsForkVerdict::Admit);
+        assert_eq!(
+            pids_chain_can_fork(&[root], false),
+            PidsForkVerdict::RefuseEagain { level: 0 }
+        );
+    }
+
+    #[test]
+    fn parse_and_peak() {
+        assert_eq!(pids_parse_max("max"), Some(None));
+        assert_eq!(pids_parse_max("0"), Some(Some(0)));
+        assert_eq!(pids_parse_max("42"), Some(Some(42)));
+        assert_eq!(pids_parse_max("-1"), None);
+        let mut peak = PidsPeak::default();
+        peak.charge();
+        peak.charge();
+        peak.uncharge();
+        assert_eq!((peak.current, peak.peak), (1, 2));
+        peak.reset();
+        assert_eq!(peak.peak, 1);
+    }
+
+    #[test]
+    fn migrate_uses_destination_chain() {
+        assert_eq!(
+            pids_can_migrate(&[level(1, Some(1))]),
+            PidsMigrateVerdict::RefuseDestinationFull { level: 0 }
+        );
+        assert_eq!(
+            pids_can_migrate(&[level(0, Some(1))]),
+            PidsMigrateVerdict::Admit
+        );
+    }
+}
