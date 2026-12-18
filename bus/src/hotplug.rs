@@ -526,6 +526,28 @@ pub fn hotplug_isr() {
         // are no longer silently eaten.
         if sts & slot_bits::ATTENTION_BUTTON_PRESSED != 0 {
             HOTPLUG_ATTENTION_COUNT.fetch_add(1, Ordering::Relaxed);
+            // Attention-button consumer (#1847): the press is the
+            // operator's power toggle. Read Slot Control for the
+            // current power state and route through SlotPolicy
+            // like the presence path.
+            let caps = SlotCaps::decode(scap);
+            // SAFETY: cfg_phys/pcie_off validated above; ECAM window
+            // resolution as in read_and_clear_slot_status.
+            let slot_control = unsafe {
+                let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+                core::ptr::read_volatile(
+                    (cfg_va + pcie_off as u64 + pcie_cap::SLOT_CONTROL as u64) as *const u16,
+                )
+            };
+            let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, &caps);
+            // SAFETY: as above.
+            unsafe {
+                match attention_button_action(sts, &caps, slot_control) {
+                    AttentionAction::Insert => policy.on_insert(d.addr, d.id),
+                    AttentionAction::Remove => policy.on_remove(d.addr),
+                    AttentionAction::None => {}
+                }
+            }
         }
         if sts & slot_bits::MRL_SENSOR_CHANGED != 0 {
             HOTPLUG_MRL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -596,6 +618,48 @@ pub const fn mrl_open_removal(sts: u16) -> bool {
     sts & slot_bits::MRL_SENSOR_CHANGED != 0
         && sts & SLOT_STATUS_MRL_SENSOR_STATE != 0
         && sts & slot_bits::PRESENCE_DETECT_CHANGED == 0
+}
+
+/// What an attention-button press asks for (#1847): Linux
+/// `pciehp` treats the button as the operator's power toggle —
+/// press on a powered, occupied slot requests removal, press on
+/// an unpowered, occupied slot requests insertion.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AttentionAction {
+    /// No action: no press, empty slot, no power controller to
+    /// toggle, or presence changed in the same event (that path
+    /// owns the transition).
+    None,
+    /// Power the occupied slot on and dispatch Attach.
+    Insert,
+    /// Dispatch Detach and cut slot power.
+    Remove,
+}
+
+/// Pure attention-button decision over one Slot Status snapshot,
+/// the slot caps, and the current Slot Control word (power state
+/// is `POWER_CONTROLLER_OFF`, bit 10: set = off). The 5 s
+/// cancel window Linux gives a removal press needs a timer the
+/// ISR does not have; the press is acted on immediately and
+/// that narrowing is recorded here rather than hidden.
+pub const fn attention_button_action(
+    sts: u16,
+    caps: &SlotCaps,
+    slot_control: u16,
+) -> AttentionAction {
+    if sts & slot_bits::ATTENTION_BUTTON_PRESSED == 0
+        || sts & slot_bits::PRESENCE_DETECT_CHANGED != 0
+        || sts & SLOT_STATUS_PRESENCE_DETECT_STATE == 0
+        || !caps.attn_button
+        || !caps.power_ctrl
+    {
+        return AttentionAction::None;
+    }
+    if slot_control & slot_ctrl::POWER_CONTROLLER_OFF != 0 {
+        AttentionAction::Insert
+    } else {
+        AttentionAction::Remove
+    }
 }
 
 /// Slot Control interrupt enables for a slot with `caps` (#1847):
@@ -819,4 +883,39 @@ mod slot_enable_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/hotplug", smoke_mrl_open_removal);
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod attention_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_attention_button_action() -> TestResult {
+        let caps = SlotCaps::decode(
+            slot_cap::HOT_PLUG_CAPABLE | slot_cap::ATTENTION_BUTTON | slot_cap::POWER_CONTROLLER,
+        );
+        let occupied = slot_bits::ATTENTION_BUTTON_PRESSED | SLOT_STATUS_PRESENCE_DETECT_STATE;
+        // Powered occupied slot: press requests removal.
+        if attention_button_action(occupied, &caps, 0) != AttentionAction::Remove {
+            return TestResult::Fail("press on powered slot must remove");
+        }
+        // Unpowered occupied slot: press requests insertion.
+        if attention_button_action(occupied, &caps, slot_ctrl::POWER_CONTROLLER_OFF)
+            != AttentionAction::Insert
+        {
+            return TestResult::Fail("press on unpowered slot must insert");
+        }
+        // Empty slot, presence transition, and no-controller slots
+        // never toggle.
+        if attention_button_action(slot_bits::ATTENTION_BUTTON_PRESSED, &caps, 0)
+            != AttentionAction::None
+            || attention_button_action(occupied | slot_bits::PRESENCE_DETECT_CHANGED, &caps, 0)
+                != AttentionAction::None
+        {
+            return TestResult::Fail("empty/transitioning slot must not toggle");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_attention_button_action);
 }
