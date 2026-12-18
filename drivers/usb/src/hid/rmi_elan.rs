@@ -2405,6 +2405,34 @@ pub fn unregister_rmi_elan_evdev(controller: u8, slot_id: u8) {
     }
 }
 
+/// What controller recovery does to one RMI/Elan binding
+/// (issue #2795): Linux `rmi_post_resume` re-establishes
+/// ATTN mode and resumes the same transport, where NARF
+/// dropped every binding on an epoch change with no
+/// re-probe path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryRebindAction {
+    /// No epoch change: the binding is untouched.
+    Keep,
+    /// Epoch changed under a live binding: release held
+    /// contacts, re-establish ATTN mode, re-register.
+    ReleaseAndReprobe,
+    /// Epoch changed with nothing bound: nothing to do.
+    Noop,
+}
+
+/// Decide the recovery action for one binding.
+pub fn recovery_rebind_action(
+    epoch_changed: bool,
+    binding_present: bool,
+) -> RecoveryRebindAction {
+    match (epoch_changed, binding_present) {
+        (false, _) => RecoveryRebindAction::Keep,
+        (true, true) => RecoveryRebindAction::ReleaseAndReprobe,
+        (true, false) => RecoveryRebindAction::Noop,
+    }
+}
+
 /// Unregister every RMI/Elan touchpad bound on `controller`.
 /// Called on a controller recovery epoch change.
 pub fn unregister_all_rmi_elan(controller: u8) {
@@ -5057,5 +5085,27 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_elan_mute_led_userspace_path
+    );
+
+    fn smoke_usb_rmi_recovery_rebind_action() -> TestResult {
+        // Issue #2795: recovery rebind decision arms.
+        if recovery_rebind_action(false, true) != RecoveryRebindAction::Keep
+            || recovery_rebind_action(false, false) != RecoveryRebindAction::Keep
+        {
+            return TestResult::Fail("no epoch change must keep bindings");
+        }
+        if recovery_rebind_action(true, true)
+            != RecoveryRebindAction::ReleaseAndReprobe
+        {
+            return TestResult::Fail("epoch change + binding must re-probe");
+        }
+        if recovery_rebind_action(true, false) != RecoveryRebindAction::Noop {
+            return TestResult::Fail("epoch change, nothing bound, must noop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_usb_rmi_recovery_rebind_action
     );
 }
