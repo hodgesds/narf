@@ -47,6 +47,7 @@ pub mod restore_order;
 pub mod restore_seams;
 pub mod restorer;
 pub mod sockets;
+pub mod tree_restore;
 
 use alloc::string::String;
 use alloc::vec::Vec;
