@@ -8274,3 +8274,186 @@ narf_kernel_test::kernel_test_in!(
     "syscall_abi/perf",
     group_member_enabled_after_leader_needs_sched_in
 );
+
+/// perf `branch_sample_type` validation + filtering (#4100; Linux
+/// `perf_branch_sample_type` / `branch_sample_priv`, kernel/events/
+/// core.c, and PERF_SAMPLE_BRANCH_* in perf_event.h): branch stack
+/// sampling needs a branch type filter, a privilege filter, and
+/// hardware that can capture it (LBR/BRS/BRBE). Invalid combinations
+/// are `-EINVAL` at open, not silently empty branch stacks.
+pub const PERF_SAMPLE_BRANCH_USER: u64 = 1 << 0;
+pub const PERF_SAMPLE_BRANCH_KERNEL: u64 = 1 << 1;
+pub const PERF_SAMPLE_BRANCH_HV: u64 = 1 << 2;
+pub const PERF_SAMPLE_BRANCH_ANY: u64 = 1 << 3;
+pub const PERF_SAMPLE_BRANCH_ANY_CALL: u64 = 1 << 4;
+pub const PERF_SAMPLE_BRANCH_ANY_RETURN: u64 = 1 << 5;
+pub const PERF_SAMPLE_BRANCH_IND_CALL: u64 = 1 << 6;
+pub const PERF_SAMPLE_BRANCH_ABORT_TX: u64 = 1 << 7;
+pub const PERF_SAMPLE_BRANCH_IN_TX: u64 = 1 << 8;
+pub const PERF_SAMPLE_BRANCH_NO_TX: u64 = 1 << 9;
+pub const PERF_SAMPLE_BRANCH_COND: u64 = 1 << 10;
+pub const PERF_SAMPLE_BRANCH_CALL_STACK: u64 = 1 << 11;
+pub const PERF_SAMPLE_BRANCH_IND_JUMP: u64 = 1 << 12;
+pub const PERF_SAMPLE_BRANCH_CALL: u64 = 1 << 13;
+pub const PERF_SAMPLE_BRANCH_NO_FLAGS: u64 = 1 << 14;
+pub const PERF_SAMPLE_BRANCH_NO_CYCLES: u64 = 1 << 15;
+pub const PERF_SAMPLE_BRANCH_TYPE_SAVE: u64 = 1 << 16;
+pub const PERF_SAMPLE_BRANCH_HW_INDEX: u64 = 1 << 17;
+pub const PERF_SAMPLE_BRANCH_PRIV_SAVE: u64 = 1 << 18;
+pub const PERF_SAMPLE_BRANCH_COUNTERS: u64 = 1 << 19;
+
+pub const PERF_SAMPLE_BRANCH_KNOWN: u64 = (1 << 20) - 1;
+pub const PERF_SAMPLE_BRANCH_PRIV_MASK: u64 =
+    PERF_SAMPLE_BRANCH_USER | PERF_SAMPLE_BRANCH_KERNEL | PERF_SAMPLE_BRANCH_HV;
+pub const PERF_SAMPLE_BRANCH_TYPE_MASK: u64 = PERF_SAMPLE_BRANCH_ANY
+    | PERF_SAMPLE_BRANCH_ANY_CALL
+    | PERF_SAMPLE_BRANCH_ANY_RETURN
+    | PERF_SAMPLE_BRANCH_IND_CALL
+    | PERF_SAMPLE_BRANCH_COND
+    | PERF_SAMPLE_BRANCH_IND_JUMP
+    | PERF_SAMPLE_BRANCH_CALL;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchSampleVerdict {
+    Admit,
+    /// Unknown bits set.
+    RefuseUnknownBits(u64),
+    /// No branch type selected (Linux requires a type filter).
+    RefuseNoType,
+    /// ANY combined with a specific type is contradictory.
+    RefuseAnyWithSpecific,
+    /// Privilege filter asks for kernel/hv branches the caller may
+    /// not see (paranoid / exclude_kernel conflict).
+    RefusePrivilege,
+    /// Hardware cannot capture branch stacks: `-EOPNOTSUPP`, and
+    /// sysfs caps/branches must report 0.
+    RefuseNoHardware,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BranchSampleFacts {
+    pub hardware_supports: bool,
+    pub exclude_kernel: bool,
+    pub exclude_hv: bool,
+    pub may_see_kernel: bool,
+}
+
+pub fn perf_branch_sample_verdict(
+    branch_sample_type: u64,
+    facts: BranchSampleFacts,
+) -> BranchSampleVerdict {
+    let unknown = branch_sample_type & !PERF_SAMPLE_BRANCH_KNOWN;
+    if unknown != 0 {
+        return BranchSampleVerdict::RefuseUnknownBits(unknown);
+    }
+    let types = branch_sample_type & PERF_SAMPLE_BRANCH_TYPE_MASK;
+    if types == 0 {
+        return BranchSampleVerdict::RefuseNoType;
+    }
+    if types & PERF_SAMPLE_BRANCH_ANY != 0 && types != PERF_SAMPLE_BRANCH_ANY {
+        return BranchSampleVerdict::RefuseAnyWithSpecific;
+    }
+    let priv_bits = branch_sample_type & PERF_SAMPLE_BRANCH_PRIV_MASK;
+    if priv_bits & PERF_SAMPLE_BRANCH_KERNEL != 0 && (facts.exclude_kernel || !facts.may_see_kernel)
+    {
+        return BranchSampleVerdict::RefusePrivilege;
+    }
+    if priv_bits & PERF_SAMPLE_BRANCH_HV != 0 && facts.exclude_hv {
+        return BranchSampleVerdict::RefusePrivilege;
+    }
+    if !facts.hardware_supports {
+        return BranchSampleVerdict::RefuseNoHardware;
+    }
+    BranchSampleVerdict::Admit
+}
+
+/// Branch entry flag bits in a PERF_SAMPLE_BRANCH_STACK record
+/// (perf_branch_entry.flags): mispredict, predicted, in_tx, abort,
+/// cycles, type, spec, new_type, priv.
+pub const PERF_BRANCH_FLAG_MISPRED: u64 = 1 << 0;
+pub const PERF_BRANCH_FLAG_PREDICTED: u64 = 1 << 1;
+pub const PERF_BRANCH_FLAG_IN_TX: u64 = 1 << 2;
+pub const PERF_BRANCH_FLAG_ABORT: u64 = 1 << 3;
+pub const PERF_BRANCH_FLAG_CYCLES: u64 = 1 << 4;
+pub const PERF_BRANCH_FLAG_TYPE_MASK: u64 = 0xF << 5;
+pub const PERF_BRANCH_FLAG_SPEC_MASK: u64 = 0x3 << 9;
+pub const PERF_BRANCH_FLAG_NEW_TYPE_MASK: u64 = 0xF << 11;
+pub const PERF_BRANCH_FLAG_PRIV_MASK: u64 = 0x3 << 15;
+
+/// Decode the branch type field (PERF_BR_* : unknown, cond, uncond,
+/// ind, call, ind_call, ret, syscall, sysret, cond_call, cond_ret).
+pub const fn perf_branch_entry_type(flags: u64) -> u64 {
+    (flags & PERF_BRANCH_FLAG_NEW_TYPE_MASK) >> 11
+}
+
+pub const fn perf_branch_entry_priv(flags: u64) -> u64 {
+    (flags & PERF_BRANCH_FLAG_PRIV_MASK) >> 15
+}
+
+#[cfg(test)]
+mod wave3_perf_branch_sample_tests {
+    use super::*;
+
+    fn facts() -> BranchSampleFacts {
+        BranchSampleFacts {
+            hardware_supports: true,
+            exclude_kernel: false,
+            exclude_hv: false,
+            may_see_kernel: true,
+        }
+    }
+
+    #[test]
+    fn valid_filters_admitted() {
+        assert_eq!(
+            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY | PERF_SAMPLE_BRANCH_USER, facts()),
+            BranchSampleVerdict::Admit
+        );
+        assert_eq!(
+            perf_branch_sample_verdict(
+                PERF_SAMPLE_BRANCH_ANY_CALL | PERF_SAMPLE_BRANCH_ANY_RETURN,
+                facts()
+            ),
+            BranchSampleVerdict::Admit
+        );
+    }
+
+    #[test]
+    fn invalid_combinations_refused() {
+        assert_eq!(
+            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_USER, facts()),
+            BranchSampleVerdict::RefuseNoType
+        );
+        assert_eq!(
+            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY | PERF_SAMPLE_BRANCH_COND, facts()),
+            BranchSampleVerdict::RefuseAnyWithSpecific
+        );
+        assert!(matches!(
+            perf_branch_sample_verdict(1 << 40, facts()),
+            BranchSampleVerdict::RefuseUnknownBits(_)
+        ));
+    }
+
+    #[test]
+    fn privilege_and_hardware_gates() {
+        let mut f = facts();
+        f.exclude_kernel = true;
+        assert_eq!(
+            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY | PERF_SAMPLE_BRANCH_KERNEL, f),
+            BranchSampleVerdict::RefusePrivilege
+        );
+        let mut f = facts();
+        f.hardware_supports = false;
+        assert_eq!(
+            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY, f),
+            BranchSampleVerdict::RefuseNoHardware
+        );
+    }
+
+    #[test]
+    fn entry_flag_decode() {
+        let flags = PERF_BRANCH_FLAG_MISPRED | (4 << 11) | (1 << 15);
+        assert_eq!(perf_branch_entry_type(flags), 4);
+        assert_eq!(perf_branch_entry_priv(flags), 1);
+    }
+}
