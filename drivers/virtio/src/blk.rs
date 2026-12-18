@@ -709,3 +709,60 @@ const _: () = assert!(
     core::mem::size_of::<VirtioBlkHeader>()
         == narf_drivers_virtio_blk::defs::VIRTIO_BLK_OUTHDR_LEN as usize
 );
+
+/// `struct virtio_blk_discard_write_zeroes` segment (VirtIO 1.2
+/// \u{00a7}5.2.6): one range in a DISCARD / WRITE_ZEROES request.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlkDiscardSegment {
+    pub sector: u64,
+    pub num_sectors: u32,
+    /// `VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP` (bit 0, write-zeroes
+    /// only): the range may be unmapped after zeroing.
+    pub unmap: bool,
+}
+
+/// Serialised segment length: u64 + u32 + u32, little-endian.
+pub const BLK_DISCARD_SEGMENT_LEN: usize = 16;
+
+impl BlkDiscardSegment {
+    pub fn encode(self) -> [u8; BLK_DISCARD_SEGMENT_LEN] {
+        let mut out = [0u8; BLK_DISCARD_SEGMENT_LEN];
+        out[0..8].copy_from_slice(&self.sector.to_le_bytes());
+        out[8..12].copy_from_slice(&self.num_sectors.to_le_bytes());
+        out[12..16].copy_from_slice(&(self.unmap as u32).to_le_bytes());
+        out
+    }
+
+    /// Decode one segment; reserved flag bits set is refused
+    /// rather than ignored, so a future flag cannot be silently
+    /// dropped on the floor.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < BLK_DISCARD_SEGMENT_LEN {
+            return None;
+        }
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        if flags & !1 != 0 {
+            return None;
+        }
+        Some(Self {
+            sector: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            num_sectors: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            unmap: flags & 1 != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod lanef_blk_discard_seg_tests {
+    use super::*;
+
+    #[test]
+    fn discard_segment_round_trip() {
+        let seg = BlkDiscardSegment { sector: 4096, num_sectors: 128, unmap: true };
+        assert_eq!(BlkDiscardSegment::decode(&seg.encode()), Some(seg));
+        let mut bad = seg.encode();
+        bad[12] = 0x02;
+        assert_eq!(BlkDiscardSegment::decode(&bad), None);
+        assert_eq!(BlkDiscardSegment::decode(&bad[..8]), None);
+    }
+}
