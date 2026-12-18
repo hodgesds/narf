@@ -2744,6 +2744,7 @@ impl Ixgbe {
         let env = self.ipsec_env();
         let mut bank = queues::MmioBank::new(&self.mmio);
         let mut table = self.vf_table.lock();
+        table.pf_link_up = *self.link_up.lock();
         let mut ipsec = self.ipsec.lock();
         let mut vf_ipsec = ipsec.as_mut().map(|tables| ipsec::VfIpsec { tables, env });
         vmdq::mailbox_pump_step_ipsec(&mut bank, &mut table, vmdq::MAX_VFS, vf_ipsec.as_mut())
