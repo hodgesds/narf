@@ -53,6 +53,7 @@ pub mod uac;
 pub mod uac_card;
 pub mod uas;
 pub mod uhci;
+pub mod uhci_td;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
