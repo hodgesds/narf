@@ -81,9 +81,9 @@ impl Bme280Trim {
 
     /// Fine temperature intermediate (datasheet `t_fine`).
     fn t_fine(&self, adc_t: i32) -> i32 {
-        let var1 = ((adc_t >> 3) - (i32::from(self.t1) << 1)) * i32::from(self.t2) >> 11;
+        let var1 = (((adc_t >> 3) - (i32::from(self.t1) << 1)) * i32::from(self.t2)) >> 11;
         let x = (adc_t >> 4) - i32::from(self.t1);
-        let var2 = ((x * x >> 12) * i32::from(self.t3)) >> 14;
+        let var2 = (((x * x) >> 12) * i32::from(self.t3)) >> 14;
         var1 + var2
     }
 
