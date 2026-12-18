@@ -1209,3 +1209,82 @@ mod tests {
         assert_eq!(tags.alloc(), Some(4));
     }
 }
+
+// ── SCSI sense-data parsing (Sense IU payload) ───────────────────
+
+/// Decoded SCSI sense data: the fields the block layer needs to
+/// classify a CHECK CONDITION completion (SPC sense formats).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SenseInfo {
+    pub sense_key: u8,
+    pub asc: u8,
+    pub ascq: u8,
+    /// Fixed-format information field (valid when the VALID bit
+    /// was set); `None` for descriptor format / invalid field.
+    pub information: Option<u32>,
+    /// Deferred error (0x71/0x73) rather than current (0x70/0x72).
+    pub deferred: bool,
+}
+
+/// Parse sense data from a Sense IU payload. Returns `None` on a
+/// truncated buffer or an unknown response code — never guesses.
+pub fn parse_sense_data(buf: &[u8]) -> Option<SenseInfo> {
+    match *buf.first()? & 0x7f {
+        // Fixed format: key at byte 2 low nibble, information at
+        // 3..7 (VALID = byte 0 bit 7), ASC/ASCQ at 12/13.
+        code @ (0x70 | 0x71) => {
+            if buf.len() < 14 {
+                return None;
+            }
+            Some(SenseInfo {
+                sense_key: buf[2] & 0x0f,
+                asc: buf[12],
+                ascq: buf[13],
+                information: (buf[0] & 0x80 != 0)
+                    .then(|| u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]])),
+                deferred: code == 0x71,
+            })
+        }
+        // Descriptor format: key at byte 1, ASC/ASCQ at 2/3.
+        code @ (0x72 | 0x73) => {
+            if buf.len() < 4 {
+                return None;
+            }
+            Some(SenseInfo {
+                sense_key: buf[1] & 0x0f,
+                asc: buf[2],
+                ascq: buf[3],
+                information: None,
+                deferred: code == 0x73,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod sense_parse_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_and_descriptor_sense_parse() {
+        let mut fixed = [0u8; 18];
+        fixed[0] = 0xf0; // VALID + current fixed format
+        fixed[2] = 0x05; // ILLEGAL REQUEST
+        fixed[3..7].copy_from_slice(&0x1234u32.to_be_bytes());
+        fixed[12] = 0x20; // INVALID COMMAND OPERATION CODE
+        let info = parse_sense_data(&fixed).expect("fixed sense");
+        assert_eq!((info.sense_key, info.asc, info.ascq), (0x05, 0x20, 0x00));
+        assert_eq!(info.information, Some(0x1234));
+        assert!(!info.deferred);
+
+        let desc = [0x73u8, 0x02, 0x3a, 0x00, 0x00];
+        let info = parse_sense_data(&desc).expect("descriptor sense");
+        assert_eq!((info.sense_key, info.asc), (0x02, 0x3a));
+        assert!(info.deferred && info.information.is_none());
+
+        assert_eq!(parse_sense_data(&[0x70, 0x00]), None);
+        assert_eq!(parse_sense_data(&[0x7f; 18]), None);
+        assert_eq!(parse_sense_data(&[]), None);
+    }
+}
