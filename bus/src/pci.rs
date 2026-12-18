@@ -484,8 +484,16 @@ pub fn park_inherited_interrupts(
     let mut parked = false;
     // SAFETY: `device` is a live PCIe function (Command read back
     // above); the walker only does bounded aligned cfg reads.
-    let msi = unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI) };
-    if let Ok(Some(off)) = msi {
+    // A cap-walk error other than "no cap list" must not read
+    // as "parked": NotPcie means this function was never
+    // inspected, and reporting success would leave inherited
+    // MSI delivery armed under a parked claim.
+    let msi = match unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI) } {
+        Ok(found) => found,
+        Err(crate::pci_cap::CapError::NoCapList) => None,
+        Err(crate::pci_cap::CapError::NotPcie) => return Err(PciError::NotPcie),
+    };
+    if let Some(off) = msi {
         // SAFETY: cap offset + 2 is Message Control, inside the
         // 256-byte standard config window at `cfg`.
         let control = unsafe { cfg_read16(cfg, off + 2) };
@@ -504,8 +512,12 @@ pub fn park_inherited_interrupts(
         }
     }
     // SAFETY: as above.
-    let msix = unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI_X) };
-    if let Ok(Some(off)) = msix {
+    let msix = match unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI_X) } {
+        Ok(found) => found,
+        Err(crate::pci_cap::CapError::NoCapList) => None,
+        Err(crate::pci_cap::CapError::NotPcie) => return Err(PciError::NotPcie),
+    };
+    if let Some(off) = msix {
         // SAFETY: cap offset + 2 is Message Control, as above.
         let control = unsafe { cfg_read16(cfg, off + 2) };
         if control == u16::MAX {
@@ -527,8 +539,12 @@ pub fn park_inherited_interrupts(
     // park it with the MSI enables above. No PM cap is not an
     // error here — parking is best-effort over what exists.
     // SAFETY: as above, bounded cfg reads on a live function.
-    let pm = unsafe { crate::pci_cap::find_cap(device, PM_CAP_ID) };
-    if let Ok(Some(off)) = pm {
+    let pm = match unsafe { crate::pci_cap::find_cap(device, PM_CAP_ID) } {
+        Ok(found) => found,
+        Err(crate::pci_cap::CapError::NoCapList) => None,
+        Err(crate::pci_cap::CapError::NotPcie) => return Err(PciError::NotPcie),
+    };
+    if let Some(off) = pm {
         let pmcsr_off = off + PM_PMCSR_OFFSET;
         // SAFETY: PMCSR is a 2-byte aligned register inside
         // the PM capability.
