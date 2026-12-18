@@ -226,3 +226,48 @@ pub fn sleep_delay_ms(sleep_intv: u8, beacon_int_ms: u16) -> u32 {
         .saturating_mul(u32::from(beacon_int_ms))
         .saturating_sub(40)
 }
+
+/// RF state accounting (issue #2988, Linux
+/// `rtl_ps_set_rf_state`): each change source owns a bit in
+/// the mask. Returning to RF-on clears the caller's bit
+/// and acts only when the mask empties (another source
+/// still wants the radio down); sleep/off set the bit and
+/// always act. This is the accounting half only — no RF
+/// execution is authorized until the Null-PM ACK receipt
+/// protocol of #2989 exists.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RfStateTarget {
+    On,
+    Sleep,
+    Off,
+}
+
+/// Apply one source's request: returns `(new_mask, act)`.
+pub fn rf_state_account(mask: u32, source_bit: u32, target: RfStateTarget) -> (u32, bool) {
+    match target {
+        RfStateTarget::On => {
+            let next = mask & !source_bit;
+            (next, next == 0)
+        }
+        RfStateTarget::Sleep | RfStateTarget::Off => (mask | source_bit, true),
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2988_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_rtl8192de_rf_state_accounting() -> TestResult {
+
+        if rf_state_account(0, 1 << 29, RfStateTarget::Sleep) != (1 << 29, true)
+            || rf_state_account(1 << 29, 1 << 28, RfStateTarget::On) != (1 << 29, false)
+            || rf_state_account(1 << 29, 1 << 29, RfStateTarget::On) != (0, true)
+            || rf_state_account(0, 1 << 31, RfStateTarget::Off) != (1 << 31, true)
+        {
+            return TestResult::Fail("on acts only when the mask empties");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/rtl8192de", smoke_rtl8192de_rf_state_accounting);
+}
