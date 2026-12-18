@@ -419,12 +419,19 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     // policy) touches nothing. Only functions on the secondary
     // bus are this port's links; deeper functions belong to the
     // switch ports above them, whose own probes program them.
+    // Link power (#1848): then offer CLKREQ# + L1 substates to
+    // every link below this port. Both decisions gate on ASPM L1
+    // being programmed, so this touches nothing until the
+    // platform ASPM policy enables L1; the programmers existed
+    // with no probe-time caller, so clock power management and
+    // the L1 substates could never turn on.
     if let Some((secondary, _)) = crate::pci::bridge_bus_range(&device) {
         let endpoints: Vec<BusDevice> = crate::pci_cfg::subordinates(&device)
             .into_iter()
             .filter(|d| matches!(d.addr, crate::BusAddr::Pcie(a) if a.bus == secondary))
             .collect();
         crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
+        crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
     }
     WIRED.lock().push(WiredPort {
         addr: device.addr,

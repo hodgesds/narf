@@ -538,6 +538,58 @@ pub const fn clkreq_enable(
     Some(bridge_lnkctl | LNKCTL_CLKREQ_EN)
 }
 
+// ── L1 substates (#1848) ────────────────────────────────────────────
+//
+// L1 PM Substates extended capability (PCIe Base §7.8.2, ID
+// 0x001E; Linux `PCI_L1SS_*` in include/uapi/linux/pci_regs.h):
+// Capabilities at +0x04, Control 1 at +0x08, Control 2 at +0x0C.
+// The ASPM L1.1 / L1.2 support bits share positions in the
+// capability and control registers, so the policy intersection
+// is a plain AND, as with ASPM itself.
+
+/// `PCI_L1SS_CAP_ASPM_L1_2` / `PCI_L1SS_CTL1_ASPM_L1_2` (bit 2).
+pub const L1SS_ASPM_L1_2: u32 = 1 << 2;
+/// `PCI_L1SS_CAP_ASPM_L1_1` / `PCI_L1SS_CTL1_ASPM_L1_1` (bit 3).
+pub const L1SS_ASPM_L1_1: u32 = 1 << 3;
+/// Both ASPM L1 substate bits.
+pub const L1SS_ASPM_MASK: u32 = L1SS_ASPM_L1_2 | L1SS_ASPM_L1_1;
+
+/// The L1-substate enable decision (#1848): which ASPM L1
+/// substates to enable in Control 1 on both link ends, from both
+/// ends' L1SS Capabilities and the bridge's programmed Link
+/// Control. A substate is enabled only when BOTH ends advertise
+/// it (Linux `aspm_l1ss_init` intersects the same way) and ASPM
+/// L1 is programmed — substates without L1 never enter, and
+/// enabling them anyway is how endpoints wedge on clock stop.
+/// `None` leaves Control 1 untouched (no L1, or no common
+/// substate); PCIPM substates and the timing fields (T_PwrOn,
+/// Common_Mode_Restore_Time, LTR threshold) stay firmware's —
+/// Linux derives them from platform data NARF does not have yet.
+pub const fn l1ss_aspm_enable(
+    endpoint_l1ss_cap: u32,
+    bridge_l1ss_cap: u32,
+    bridge_lnkctl: u16,
+) -> Option<u32> {
+    // ASPM Control bits[1:0]; bit 1 is L1.
+    if bridge_lnkctl & 0x2 == 0 {
+        return None;
+    }
+    if endpoint_l1ss_cap == u32::MAX || bridge_l1ss_cap == u32::MAX {
+        return None;
+    }
+    let common = endpoint_l1ss_cap & bridge_l1ss_cap & L1SS_ASPM_MASK;
+    if common == 0 {
+        return None;
+    }
+    Some(common)
+}
+
+/// Control 1 with the ASPM L1 substate bits replaced by `enable`,
+/// every other bit (PCIPM substates, LTR threshold) preserved.
+pub const fn l1ss_ctl1_with_aspm(ctl1: u32, enable: u32) -> u32 {
+    (ctl1 & !L1SS_ASPM_MASK) | (enable & L1SS_ASPM_MASK)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -600,6 +652,33 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_link", smoke_ltr_latency_and_clkreq);
+
+    fn smoke_l1ss_aspm_enable() -> TestResult {
+        // Both substates plus the PCIPM bits (not ours to enable).
+        let both = L1SS_ASPM_MASK | 0x3;
+        // Both ends advertise both substates, L1 programmed.
+        if l1ss_aspm_enable(both, both, 0x2) != Some(L1SS_ASPM_MASK) {
+            return TestResult::Fail("L1SS common substates must enable");
+        }
+        // Intersection: endpoint L1.1-only enables L1.1 only.
+        if l1ss_aspm_enable(L1SS_ASPM_L1_1, both, 0x2) != Some(L1SS_ASPM_L1_1) {
+            return TestResult::Fail("L1SS must intersect both ends");
+        }
+        // No ASPM L1 programmed: substates stay off. Absent cap
+        // reads and empty intersections likewise.
+        if l1ss_aspm_enable(both, both, 0x1).is_some()
+            || l1ss_aspm_enable(u32::MAX, both, 0x2).is_some()
+            || l1ss_aspm_enable(0, both, 0x2).is_some()
+        {
+            return TestResult::Fail("L1SS without L1/common support must refuse");
+        }
+        // Control 1 RMW preserves PCIPM + threshold bits.
+        if l1ss_ctl1_with_aspm(0xffff_ffff, L1SS_ASPM_L1_1) != (0xffff_ffff & !L1SS_ASPM_L1_2) {
+            return TestResult::Fail("L1SS ctl1 replacement drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_link", smoke_l1ss_aspm_enable);
 
     fn smoke_retrain_worthwhile() -> TestResult {
         let down = LinkDowngrade {
