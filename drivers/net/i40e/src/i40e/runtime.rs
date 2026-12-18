@@ -135,6 +135,19 @@ impl I40eNic {
         let (hw, _) = self.lease().ok_or(5i32)?; // EIO
         hw.set_mtu(mtu)
     }
+    /// Firmware PHY abilities via the leased hardware generation.
+    pub fn aq_get_phy_abilities(
+        &self,
+        report_qualified_modules: bool,
+    ) -> Result<PhyAbilities, I40eError> {
+        let (hw, _) = self.lease().ok_or(I40eError::DeviceFailed)?;
+        hw.aq_get_phy_abilities(report_qualified_modules)
+    }
+    /// Program PHY config via the leased hardware generation.
+    pub fn aq_set_phy_config(&self, config: &PhyConfig) -> Result<(), I40eError> {
+        let (hw, _) = self.lease().ok_or(I40eError::DeviceFailed)?;
+        hw.aq_set_phy_config(config)
+    }
     /// Submit using a stable Toeplitz flow hash. Recovery returns DeviceFailed
     /// until every queue and interrupt route has been restored.
     pub fn transmit_with_meta(
