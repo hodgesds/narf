@@ -67,6 +67,7 @@ pub mod uas;
 pub mod uas_queue;
 pub mod uas_streams;
 pub mod uas_task_mgmt;
+pub mod uas_transport;
 pub mod uhci;
 pub mod uhci_schedule;
 pub mod uhci_td;
