@@ -41,6 +41,7 @@ pub mod dm_crypt;
 mod dm_crypt_iv;
 pub mod encrypted;
 pub mod fs_detect;
+pub mod sealed_blob;
 pub mod io_scheduler;
 pub mod knobs;
 pub mod luks1;
