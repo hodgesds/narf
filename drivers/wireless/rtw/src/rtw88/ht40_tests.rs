@@ -748,7 +748,8 @@ fn smoke_rtw88_vht80_station_profile_descriptor_rx_and_readback() -> TestResult 
     if w(20) != (1 << 4 | 2 << 5) || (w(4) >> 16) & 31 != 9 || w(16) & 127 != 0x3f {
         return TestResult::Fail("descriptor BW/SGI/rate not at VHT80");
     }
-    // RX admission of the advertised VHT set and the 3895-byte VHT MPDU.
+    // RX admission of the advertised VHT set up to the Linux
+    // 11454-byte VHT RX bound (#2947 rtw88 D5).
     let rx = |rate: u8, length: u32, vht: u32| {
         let mut d = [0u8; packet_format::RX_DESC];
         d[..4].copy_from_slice(&(length | 4 << 16 | 1 << 26).to_le_bytes());
@@ -759,7 +760,8 @@ fn smoke_rtw88_vht80_station_profile_descriptor_rx_and_readback() -> TestResult 
         || rx(0x36, 100, 0x3ff)
         || rx(0x2c, 100, 0)
         || !rx(0x2c, 3895, 0x3ff)
-        || rx(0x2c, 3896, 0x3ff)
+        || !rx(0x2c, 11454, 0x3ff)
+        || rx(0x2c, 11455, 0x3ff)
         || rx(0x0c, 3890, 0)
         || rx(0x1c, 100, 0xfffff)
     {
