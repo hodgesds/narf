@@ -436,3 +436,60 @@ mod filter_tests {
         assert!(inverted.matches_frame(&other));
     }
 }
+
+// ── CAN error frames (Linux can.h CAN_ERR_*) ─────────────────────
+
+/// Error-frame classes, carried in the low bits of `can_id`
+/// alongside [`CAN_ERR_FLAG`].
+pub mod can_err {
+    pub const TX_TIMEOUT: u32 = 0x0000_0001;
+    pub const LOSTARB: u32 = 0x0000_0002;
+    pub const CTRL: u32 = 0x0000_0004;
+    pub const PROT: u32 = 0x0000_0008;
+    pub const TRX: u32 = 0x0000_0010;
+    pub const ACK: u32 = 0x0000_0020;
+    pub const BUSOFF: u32 = 0x0000_0040;
+    pub const BUSERROR: u32 = 0x0000_0080;
+    pub const RESTARTED: u32 = 0x0000_0100;
+    /// Mask of every defined class bit.
+    pub const CLASS_MASK: u32 = 0x0000_01ff;
+}
+
+impl CanFrame {
+    /// Build an error frame for `class` (one or more `can_err`
+    /// bits); detail bytes follow the Linux layout (data[1] =
+    /// lost-arbitration bit, data[2] = controller status,
+    /// data[3] = protocol error type, data[4] = location,
+    /// data[5] = transceiver status). Unknown class bits refuse.
+    pub fn error(class: u32, detail: [u8; CAN_MAX_DLEN]) -> Option<Self> {
+        if class == 0 || class & !can_err::CLASS_MASK != 0 {
+            return None;
+        }
+        Some(Self {
+            can_id: CAN_ERR_FLAG | class,
+            len: CAN_MAX_DLEN as u8,
+            data: detail,
+        })
+    }
+
+    /// Error class bits when this is an error frame.
+    pub fn error_class(&self) -> Option<u32> {
+        (self.can_id & CAN_ERR_FLAG != 0).then_some(self.can_id & can_err::CLASS_MASK)
+    }
+}
+
+#[cfg(test)]
+mod can_error_frame_tests {
+    use super::*;
+
+    #[test]
+    fn error_frame_round_trip() {
+        let frame = CanFrame::error(can_err::BUSOFF | can_err::CTRL, [0; CAN_MAX_DLEN])
+            .expect("error frame");
+        assert_eq!(frame.error_class(), Some(can_err::BUSOFF | can_err::CTRL));
+        let data = CanFrame::new(0x123, false, false, &[1]).expect("frame");
+        assert_eq!(data.error_class(), None);
+        assert_eq!(CanFrame::error(0, [0; CAN_MAX_DLEN]), None);
+        assert_eq!(CanFrame::error(1 << 20, [0; CAN_MAX_DLEN]), None);
+    }
+}
