@@ -206,6 +206,82 @@ pub fn set_device_control(
 /// Linux `PCI_EXP_LNKCTL_ASPMC`.
 pub const LNKCTL_ASPMC: u16 = 0x0003;
 
+/// ASPM Support field of Link Capabilities (bits[11:10]) —
+/// Linux `PCI_EXP_LNKCAP_ASPMS`: 0 = none, 1 = L0s, 2 = L1,
+/// 3 = L0s+L1. Note this is an enumeration, not a bitmask:
+/// L1-only (2) does not imply L0s.
+pub const LNKCAP_ASPMS_SHIFT: u32 = 10;
+/// ASPM L0s enable bit in Link Control ASPMC.
+pub const ASPMC_L0S: u16 = 0x1;
+/// ASPM L1 enable bit in Link Control ASPMC.
+pub const ASPMC_L1: u16 = 0x2;
+
+/// Platform ASPM policy — Linux `pcie_aspm_policy` shape
+/// (`drivers/pci/pcie/aspm.c`): what the platform asks for,
+/// before per-link capability reconciliation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AspmPolicy {
+    /// Leave firmware's ASPMC untouched (Linux default when no
+    /// policy is configured and firmware enabled ASPM).
+    FirmwareDefault,
+    /// Disable ASPM on every link (Linux `performance` /
+    /// `pcie_aspm=off`).
+    Performance,
+    /// Enable every state both ends support (Linux
+    /// `powersave`).
+    Powersave,
+    /// Enable L1 only where supported, never L0s — the
+    /// conservative middle some platforms pick because L0s
+    /// exit latency hurts bursty devices.
+    L1Only,
+}
+
+/// Decode the ASPM Support enumeration from a Link Capabilities
+/// dword into (l0s, l1) support.
+pub const fn aspm_support(link_caps: u32) -> (bool, bool) {
+    match (link_caps >> LNKCAP_ASPMS_SHIFT) & 0x3 {
+        1 => (true, false),
+        2 => (false, true),
+        3 => (true, true),
+        _ => (false, false),
+    }
+}
+
+/// Reconcile a platform policy against both ends of a link:
+/// the ASPMC value to program, or `None` to leave firmware's
+/// setting untouched. A state is enabled only when the policy
+/// asks for it AND both the endpoint and the upstream bridge
+/// support it (Linux `pcie_aspm_cap_init` intersects the two
+/// ends the same way); enabling a state one end lacks is how
+/// links wedge in L1 with no exit path. `bridge_link_caps` is
+/// `None` for a root-complex-integrated endpoint, where the
+/// endpoint's own support is the whole story.
+pub const fn aspm_policy_aspmc(
+    policy: AspmPolicy,
+    endpoint_link_caps: u32,
+    bridge_link_caps: Option<u32>,
+) -> Option<u16> {
+    let (ep_l0s, ep_l1) = aspm_support(endpoint_link_caps);
+    let (br_l0s, br_l1) = match bridge_link_caps {
+        Some(caps) => aspm_support(caps),
+        None => (true, true),
+    };
+    let (want_l0s, want_l1) = match policy {
+        AspmPolicy::FirmwareDefault => return None,
+        AspmPolicy::Performance => (false, false),
+        AspmPolicy::Powersave => (true, true),
+        AspmPolicy::L1Only => (false, true),
+    };
+    let mut aspmc = 0u16;
+    if want_l0s && ep_l0s && br_l0s {
+        aspmc |= ASPMC_L0S;
+    }
+    if want_l1 && ep_l1 && br_l1 {
+        aspmc |= ASPMC_L1;
+    }
+    Some(aspmc)
+}
+
 /// Read-modify-write Link Control (PCIe cap + 0x10): clear `clear`,
 /// then set `set`. Returns the value *before* the write so callers
 /// can restore it — Linux `pcie_capability_clear_and_set_word(dev,
@@ -490,4 +566,41 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_express", smoke_flr_supported_bit);
+
+    fn smoke_aspm_policy_reconciliation() -> TestResult {
+        // Link Caps ASPM Support enumeration at bits[11:10].
+        let caps = |v: u32| v << LNKCAP_ASPMS_SHIFT;
+        if aspm_support(caps(0)) != (false, false)
+            || aspm_support(caps(1)) != (true, false)
+            || aspm_support(caps(2)) != (false, true)
+            || aspm_support(caps(3)) != (true, true)
+        {
+            return TestResult::Fail("ASPM Support enumeration decode drift");
+        }
+        // Firmware default never touches ASPMC.
+        if aspm_policy_aspmc(AspmPolicy::FirmwareDefault, caps(3), Some(caps(3))).is_some() {
+            return TestResult::Fail("firmware-default policy must leave ASPMC alone");
+        }
+        // Performance disables even where both ends support all.
+        if aspm_policy_aspmc(AspmPolicy::Performance, caps(3), Some(caps(3))) != Some(0) {
+            return TestResult::Fail("performance policy must clear ASPMC");
+        }
+        // Powersave intersects both ends: bridge L1-only drops L0s.
+        if aspm_policy_aspmc(AspmPolicy::Powersave, caps(3), Some(caps(2))) != Some(ASPMC_L1) {
+            return TestResult::Fail("powersave must intersect endpoint and bridge support");
+        }
+        // Endpoint L0s-only behind an L1-only bridge: nothing common.
+        if aspm_policy_aspmc(AspmPolicy::Powersave, caps(1), Some(caps(2))) != Some(0) {
+            return TestResult::Fail("disjoint ASPM support must enable nothing");
+        }
+        // L1Only never enables L0s; RC-integrated endpoint needs
+        // no bridge.
+        if aspm_policy_aspmc(AspmPolicy::L1Only, caps(3), None) != Some(ASPMC_L1)
+            || aspm_policy_aspmc(AspmPolicy::Powersave, caps(3), None) != Some(ASPMC_L0S | ASPMC_L1)
+        {
+            return TestResult::Fail("L1Only / RC-integrated reconciliation drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_aspm_policy_reconciliation);
 }
