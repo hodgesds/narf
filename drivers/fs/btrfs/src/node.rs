@@ -318,6 +318,38 @@ macro_rules! with_root_retry {
     }};
 }
 
+/// What a mutation on a node may do (issue #3275): Linux
+/// writes `/mnt/home/file` where `home` is a nested
+/// subvolume in the same mount; NARF refuses every nested
+/// mutation with `ReadOnly`. The fix operates through a
+/// view for the node's tree — this is the decision half,
+/// so no mutation path changes until the view exists.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NestedWriteAction {
+    /// Mounted subvolume: write directly, as today.
+    Direct,
+    /// Nested subvolume with a live view and no read-only
+    /// flag: write through the view for its tree.
+    ThroughView,
+    /// Nested subvolume flagged read-only, or no view for
+    /// its tree yet: refuse `ReadOnly`, as today.
+    ReadOnly,
+}
+
+/// Decide a mutation on a node in tree `tree_root`
+/// (`None` = mounted subvolume).
+pub fn nested_write_action(
+    tree_root: Option<u64>,
+    subvolume_readonly: bool,
+    view_available: bool,
+) -> NestedWriteAction {
+    match tree_root {
+        None => NestedWriteAction::Direct,
+        Some(_) if subvolume_readonly || !view_available => NestedWriteAction::ReadOnly,
+        Some(_) => NestedWriteAction::ThroughView,
+    }
+}
+
 /// One btrfs inode presented to the VFS. A node records the fs tree it lives in:
 /// `None` is the mounted subvolume (resolved dynamically from the live volume,
 /// so a COW write's new root is observed), `Some(root)` pins a nested
