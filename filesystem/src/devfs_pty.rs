@@ -3977,3 +3977,153 @@ pub fn __reset_for_test() {
     ALL_PTYS.lock().clear();
     PTY_COUNT.store(0, Ordering::Relaxed);
 }
+
+/// TCXONC flow-control decision matching Linux: 0 stops output, 1 restarts
+/// output, 2 stops input, 3 restarts input, and any other argument is
+/// EINVAL. Restarting an already-running direction is a successful no-op
+/// rather than a state toggle.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyTcxoncArgInput {
+    /// arg.
+    pub arg: u32,
+    /// output stopped.
+    pub output_stopped: bool,
+    /// input stopped.
+    pub input_stopped: bool,
+}
+
+/// Outcome of the TCXONC argument decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyTcxoncArgDecision {
+    /// StopOutput.
+    StopOutput,
+    /// StartOutput.
+    StartOutput,
+    /// StopInput.
+    StopInput,
+    /// StartInput.
+    StartInput,
+    /// NoOp.
+    NoOp,
+    /// RefuseEinval.
+    RefuseEinval,
+}
+
+/// Decide the pty tcxonc arg outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_pty_tcxonc_arg(input: PtyTcxoncArgInput) -> PtyTcxoncArgDecision {
+    if input.arg > 3 {
+        return PtyTcxoncArgDecision::RefuseEinval;
+    }
+    if input.arg == 0 && input.output_stopped {
+        return PtyTcxoncArgDecision::NoOp;
+    }
+    if input.arg == 1 && !input.output_stopped {
+        return PtyTcxoncArgDecision::NoOp;
+    }
+    if input.arg == 0 {
+        return PtyTcxoncArgDecision::StopOutput;
+    }
+    if input.arg == 1 {
+        return PtyTcxoncArgDecision::StartOutput;
+    }
+    if input.arg == 2 {
+        return PtyTcxoncArgDecision::StopInput;
+    }
+    PtyTcxoncArgDecision::StartInput
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn pty_tcxonc_arg_decision_code(decision: PtyTcxoncArgDecision) -> u32 {
+    match decision {
+        PtyTcxoncArgDecision::StopOutput => 0,
+        PtyTcxoncArgDecision::StartOutput => 1,
+        PtyTcxoncArgDecision::StopInput => 2,
+        PtyTcxoncArgDecision::StartInput => 3,
+        PtyTcxoncArgDecision::NoOp => 4,
+        PtyTcxoncArgDecision::RefuseEinval => 5,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn pty_tcxonc_arg_is_refusal(decision: PtyTcxoncArgDecision) -> bool {
+    matches!(decision, PtyTcxoncArgDecision::RefuseEinval)
+}
+
+#[cfg(test)]
+mod pty_tcxonc_arg_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn pty_tcxonc_arg_decision_table() {
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 4,
+                output_stopped: false,
+                input_stopped: false
+            }),
+            PtyTcxoncArgDecision::RefuseEinval
+        );
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 0,
+                output_stopped: true,
+                input_stopped: false
+            }),
+            PtyTcxoncArgDecision::NoOp
+        );
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 1,
+                output_stopped: false,
+                input_stopped: false
+            }),
+            PtyTcxoncArgDecision::NoOp
+        );
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 0,
+                output_stopped: false,
+                input_stopped: false
+            }),
+            PtyTcxoncArgDecision::StopOutput
+        );
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 1,
+                output_stopped: true,
+                input_stopped: false
+            }),
+            PtyTcxoncArgDecision::StartOutput
+        );
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 2,
+                output_stopped: false,
+                input_stopped: false
+            }),
+            PtyTcxoncArgDecision::StopInput
+        );
+        assert_eq!(
+            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
+                arg: 3,
+                output_stopped: false,
+                input_stopped: true
+            }),
+            PtyTcxoncArgDecision::StartInput
+        );
+        assert_eq!(
+            pty_tcxonc_arg_decision_code(PtyTcxoncArgDecision::StopOutput),
+            0
+        );
+        assert!(pty_tcxonc_arg_is_refusal(
+            PtyTcxoncArgDecision::RefuseEinval
+        ));
+    }
+}
