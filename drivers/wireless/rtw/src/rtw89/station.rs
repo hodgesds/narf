@@ -26,6 +26,12 @@ pub(super) mod six;
 #[path = "station_tx_amsdu.rs"]
 mod tx_amsdu;
 
+/// RX poll budget per progress call: the Linux NAPI budget (64), shared
+/// across the RXQ/RPQ backlog (audit #2947 D1). One whole mandatory
+/// A-MSDU must fit after a bounded ordinary-frame batch.
+pub(super) const RX_POLL_BUDGET: usize = 64;
+const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
+
 /// Same retained cold/firmware/radio owner. Implementations must invoke
 /// current device and exact ordinary RF/response authority at publication;
 /// calibration-only qualification cannot satisfy this interface.
@@ -2106,7 +2112,12 @@ impl State {
         let now = self.now()?;
         let mut idle = false;
         self.rx_idle = false;
-        for _ in 0..32 {
+        for _ in 0..RX_POLL_BUDGET {
+            // Backpressure instead of the incoming bound erroring the
+            // station when a full budget arrives behind queued work.
+            if self.incoming.len() >= 64 {
+                break;
+            }
             let step = io.packet_poll()?;
             if self.phase == Phase::Open {
                 if let Some(allowed) = step.c2h.as_deref().and_then(super::he_htc::rate_allows) {
@@ -2269,7 +2280,62 @@ impl State {
                     }
                 }
                 Phase::FourWay | Phase::Open => {
-                    if let Some(security) = &mut self.security {
+                    // RX A-MSDU de-aggregation (audit #2947 D4, mac80211
+                    // ieee80211_rx_h_amsdu): a QoS DATA MPDU with the
+                    // A-MSDU-present bit is authenticated as one whole
+                    // original (Security PN/replay, P1) or decoded
+                    // plaintext on an open link, never delivered as a
+                    // single MSDU. BlockAck-policy aggregates are only
+                    // admitted after BA reorder released them in SN
+                    // order on a live session for the TID.
+                    let aggregate = frame.bytes().first() == Some(&0x88)
+                        && frame.bytes().get(24).is_some_and(|qos| qos & 0x80 != 0);
+                    if aggregate {
+                        let b = frame.bytes();
+                        let peer = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+                        let live_ba = b.get(24).is_some_and(|qos| {
+                            qos & 0xf < 8 && self.ba[usize::from(qos & 7)].is_some()
+                        });
+                        if (self.ht || self.he)
+                            && self.established
+                            && b.len() >= 26
+                            && b[1] & 0x87 == 2
+                            && b[22] & 15 == 0
+                            && b[10..16] == peer
+                            && b[16..22] != [0; 6]
+                            && b[16] & 1 == 0
+                            && b[24] & 0x10 == 0
+                            && b[25] == 0
+                        {
+                            let decoded = if let Some(s) = &mut self.security {
+                                if !s.port_open() {
+                                    None
+                                } else if live_ba && b[24] & 0x60 == 0x60 {
+                                    s.receive_amsdu_block_ack(&frame)?
+                                } else {
+                                    s.receive_amsdu(&frame)?
+                                }
+                            } else if b[1] & 0x40 == 0 {
+                                narf_wireless::amsdu::decode(
+                                    &b[26..],
+                                    self.own,
+                                    b[4..10].try_into().unwrap(),
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            if let Some(frames) = decoded {
+                                if self.received.len().saturating_add(frames.len())
+                                    > RECEIVE_OUTPUTS
+                                {
+                                    return Err(Error::State);
+                                }
+                                self.received.extend(frames);
+                                self.last_peer = now;
+                            }
+                        }
+                    } else if let Some(security) = &mut self.security {
                         let handshake_active = security.handshake_active();
                         let environment = &self.environment;
                         let initial = &mut self.initial_nonce;
@@ -2287,7 +2353,7 @@ impl State {
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                 ) {
                                     self.last_peer = now;
-                                    if self.received.len() == 64 {
+                                    if self.received.len() >= RECEIVE_OUTPUTS {
                                         return Err(Error::State);
                                     }
                                     self.received.push_back(bytes);
@@ -2314,7 +2380,7 @@ impl State {
                                 .or_else(|| ethernet(b, self.own, peer))
                         }) {
                             self.last_peer = now;
-                            if self.received.len() == 64 {
+                            if self.received.len() >= RECEIVE_OUTPUTS {
                                 return Err(Error::State);
                             }
                             self.received.push_back(bytes);

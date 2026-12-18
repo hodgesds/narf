@@ -562,7 +562,9 @@ impl Native {
         // SAFETY: retained exact cold/MAC owner above; every RX allocation is
         // stored in self before publication and survives the outer attempt.
         // C uses its own HAXI/V1 RX geometry (rx_dma::Rx::prepare_for).
-        unsafe { self.receive.prepare_for(&mut access, self.chip, 64).await }
+        // 256 BDs per ring, Linux RTW89_PCI_RXBD_NUM_MAX (audit #2947
+        // D2): a 64-entry ring overruns under burst at the poll budget.
+        unsafe { self.receive.prepare_for(&mut access, self.chip, 256).await }
     }
     pub(super) fn poll_receive(
         &mut self,

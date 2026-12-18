@@ -182,11 +182,24 @@ fn smoke_rtw89_rx_malformed_extent_and_profile_never_publish_frames() -> TestRes
     ) {
         return TestResult::Fail("A-MPDU subframe not surfaced with its flag");
     }
-    for flag in [4, 1 << 5, 1 << 6, 1 << 9, 1 << 10] {
+    for flag in [4, 1 << 9, 1 << 10] {
         let mut bytes = base.clone();
         bytes[16..20].copy_from_slice(&(flag as u32).to_le_bytes());
         if Assembler::default().segment(&bytes, false) != Ok(Some(Event::Dropped)) {
-            return TestResult::Fail("bad FCS/ICV/aggregate/hardware crypto became station RX");
+            return TestResult::Fail("bad FCS/ICV/hardware crypto became station RX");
+        }
+    }
+    // AX_RXD_AMSDU / AMSDU_CUT (audit #2947 D4): Linux ignores these
+    // descriptor bits and delivers the MPDU for mac80211 de-aggregation,
+    // so the assembler surfaces it with the aggregate flag set.
+    for flag in [1u32 << 5, 1 << 6] {
+        let mut bytes = base.clone();
+        bytes[16..20].copy_from_slice(&flag.to_le_bytes());
+        if !matches!(
+            Assembler::default().segment(&bytes, false),
+            Ok(Some(Event::Wifi(meta, _))) if meta.aggregate
+        ) {
+            return TestResult::Fail("A-MSDU MPDU not surfaced for de-aggregation");
         }
     }
     let mut bytes = base.clone();

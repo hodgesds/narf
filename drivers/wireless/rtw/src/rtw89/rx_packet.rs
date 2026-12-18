@@ -298,8 +298,9 @@ pub(super) enum Event {
     Releases(Vec<Report>),
     /// `RTW89_CORE_RX_TYPE_PPDU_STAT` addressed to this station.
     PhyStatus(PhyStatus),
-    /// Bad FCS/ICV, unsupported aggregation/decryption/profile, PPDU or an
+    /// Bad FCS/ICV, unsupported decryption/profile, PPDU or an
     /// unhandled bounded report does not become an ordinary station frame.
+    /// A-MSDU aggregates are surfaced as Wifi for station de-aggregation.
     Dropped,
 }
 struct Partial {
@@ -411,15 +412,21 @@ impl Assembler {
         }
         Ok(Some(match descriptor.kind {
             0 => {
+                // Linux rtw89_core_query_rxdesc does not read the
+                // AX_RXD_AMSDU/AMSDU_CUT bits: an A-MSDU MPDU is
+                // delivered and de-aggregated by the station
+                // (mac80211 ieee80211_rx_h_amsdu; audit #2947 D4).
                 if descriptor.crc_error
                     || descriptor.icv_error
                     || descriptor.hardware_decrypted
-                    || descriptor.aggregate
                     // Up to RTW89_CHANNEL_WIDTH_80 (B `support_bandwidths`)
                     // or, on the v1 (RTL8852C) descriptor, _160 (C
                     // `support_bandwidths`); the packet owner bounds it by
                     // the programmed width.
                     || descriptor.bandwidth > if self.bw_v1 { 3 } else { 2 }
+                    // No EHT rates: this station does not negotiate EHT
+                    // (audit #2947 P4), so an EHT PPDU cannot be addressed
+                    // to it and is dropped here like any unnegotiated rate.
                     // Legacy CCK1..OFDM54, HT MCS0..15 (RTW89_HW_RATE_MCS0),
                     // VHT NSS1/NSS2 MCS0..9 (RTW89_HW_RATE_VHT_NSS1_MCS0)
                     // or HE NSS1/NSS2 MCS0..11 with a defined GI/LTF
