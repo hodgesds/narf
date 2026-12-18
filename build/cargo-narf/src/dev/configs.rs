@@ -1291,6 +1291,44 @@ mod tests {
     }
 
     #[test]
+    fn embedded_preset_is_dt_board_only() {
+        // Issue #1062: the embedded profile builds in only the
+        // DT-board drivers with a selection surface (genet MAC,
+        // SDHCI storage); every PCI/desktop family is out.
+        let root = workspace_root();
+        let resolved = resolve("embedded", &root).expect("configs/embedded.toml resolves");
+        assert!(resolved.no_default_features);
+        assert!(resolved.modules.is_empty(), "embedded has no \"m\" keys");
+        assert_eq!(resolved.source, root.join("configs/embedded.toml"));
+        assert!(
+            resolved
+                .features
+                .iter()
+                .any(|feature| feature.contains("genet")),
+            "genet built in: {:?}",
+            resolved.features
+        );
+        assert!(
+            resolved
+                .features
+                .iter()
+                .any(|feature| feature.contains("sdhci")),
+            "sdhci built in: {:?}",
+            resolved.features
+        );
+        for excluded in ["e1000", "nvme", "realtek", "ixgbe"] {
+            assert!(
+                !resolved
+                    .features
+                    .iter()
+                    .any(|feature| feature.contains(excluded)),
+                "{excluded} must be out of embedded: {:?}",
+                resolved.features
+            );
+        }
+    }
+
+    #[test]
     fn wireless_selection_unclaims_and_stages() {
         // "m": module set + unclaim feature. "n": unclaim only.
         // "y" (and unspecified): neither.
