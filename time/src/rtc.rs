@@ -581,12 +581,123 @@ mod lanef_rtc_alarm2_tests {
     #[test]
     fn alarm2_decode_masks_and_bcd() {
         let a = decode_alarm2([0x30, 0x12, 0x15]).unwrap();
-        assert_eq!((a.second, a.minute, a.hour, a.day), (None, Some(30), Some(12), Some(15)));
+        assert_eq!(
+            (a.second, a.minute, a.hour, a.day),
+            (None, Some(30), Some(12), Some(15))
+        );
         assert!(!a.day_is_weekday);
         let masked = decode_alarm2([0x80, 0x12, 0x40 | 0x02]).unwrap();
         assert_eq!(masked.minute, None);
         assert_eq!(masked.day, Some(2));
         assert!(masked.day_is_weekday);
         assert_eq!(decode_alarm2([0x3a, 0x12, 0x15]), None);
+    }
+}
+
+/// PCF8523 I2C RTC time codec (Linux `rtc-pcf8523.c`,
+/// #4115): registers 0x03..0x09 are seconds (bit 7 = OS,
+/// oscillator stopped / clock integrity not guaranteed),
+/// minutes, hours, day, weekday, month, year, all BCD.
+/// Pure decode/encode; the I2C-client bind and multi-RTC
+/// class remain the remainder. An OS-set reading refuses
+/// rather than returning a time the chip itself distrusts.
+pub mod pcf8523 {
+    use super::cmos::{bcd_to_bin, bin_to_bcd};
+    use super::RtcDateTime;
+
+    /// Seconds register index; the 7-byte block starts here.
+    pub const REG_SECONDS: u8 = 0x03;
+    /// Oscillator-stop flag in the seconds register.
+    pub const SEC_OS: u8 = 1 << 7;
+
+    fn bcd_valid(b: u8) -> bool {
+        b & 0x0f <= 9 && b >> 4 <= 9
+    }
+
+    /// Decode the 7-byte register block starting at
+    /// `REG_SECONDS`. `None` on OS set, invalid BCD, or an
+    /// out-of-range field (a floating bus reads 0xff).
+    pub fn decode_time(regs: [u8; 7]) -> Option<RtcDateTime> {
+        if regs[0] & SEC_OS != 0 {
+            return None;
+        }
+        let fields = [
+            regs[0] & 0x7f,
+            regs[1] & 0x7f,
+            regs[2] & 0x3f,
+            regs[3] & 0x3f,
+            regs[5] & 0x1f,
+            regs[6],
+        ];
+        if !fields.iter().all(|&b| bcd_valid(b)) {
+            return None;
+        }
+        let dt = RtcDateTime {
+            year: 2000 + u16::from(bcd_to_bin(fields[5])),
+            month: bcd_to_bin(fields[4]),
+            day: bcd_to_bin(fields[3]),
+            hour: bcd_to_bin(fields[2]),
+            minute: bcd_to_bin(fields[1]),
+            second: bcd_to_bin(fields[0]),
+        };
+        if !(1..=12).contains(&dt.month)
+            || !(1..=31).contains(&dt.day)
+            || dt.hour > 23
+            || dt.minute > 59
+            || dt.second > 59
+        {
+            return None;
+        }
+        Some(dt)
+    }
+
+    /// Encode the 7-byte block (weekday written as 0; Linux
+    /// does not trust it either). `None` outside 2000..=2099
+    /// or an invalid field.
+    pub fn encode_time(dt: RtcDateTime) -> Option<[u8; 7]> {
+        if !(2000..=2099).contains(&dt.year)
+            || !(1..=12).contains(&dt.month)
+            || !(1..=31).contains(&dt.day)
+            || dt.hour > 23
+            || dt.minute > 59
+            || dt.second > 59
+        {
+            return None;
+        }
+        Some([
+            bin_to_bcd(dt.second),
+            bin_to_bcd(dt.minute),
+            bin_to_bcd(dt.hour),
+            bin_to_bcd(dt.day),
+            0,
+            bin_to_bcd(dt.month),
+            bin_to_bcd((dt.year - 2000) as u8),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod w2l5_pcf8523_tests {
+    use super::pcf8523::{decode_time, encode_time, SEC_OS};
+    use super::RtcDateTime;
+
+    #[test]
+    fn pcf8523_round_trip_and_refusals() {
+        let dt = RtcDateTime {
+            year: 2026,
+            month: 12,
+            day: 17,
+            hour: 22,
+            minute: 30,
+            second: 5,
+        };
+        let regs = encode_time(dt).expect("valid");
+        assert_eq!(regs, [0x05, 0x30, 0x22, 0x17, 0, 0x12, 0x26]);
+        assert_eq!(decode_time(regs), Some(dt));
+        let mut os = regs;
+        os[0] |= SEC_OS;
+        assert_eq!(decode_time(os), None);
+        assert_eq!(decode_time([0xff; 7]), None);
+        assert!(encode_time(RtcDateTime { year: 1999, ..dt }).is_none());
     }
 }
