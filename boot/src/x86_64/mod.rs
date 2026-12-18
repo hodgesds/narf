@@ -662,13 +662,15 @@ fn kexec_firmware_carryover(
             setup_data_malformed: summary.malformed,
         })
     };
-    // ESRT/BGRT from the recorded tables + parsed memmap, the
-    // same reservations the firmware path makes; both optional
-    // and never boot-failing. Memattr stays absent: its table
-    // walk keys on the systab, whose ConfigurationTable field is
-    // a converted runtime VA on this path.
+    // ESRT/BGRT/memattr from the recorded tables + parsed
+    // memmap, the same reservations the firmware path makes;
+    // all optional and never boot-failing. Reserving the
+    // memattr table does not adopt runtime services: the
+    // recorded outcome is evidence for the adoption slice,
+    // and efivars keep refusing until it lands (#4269).
     let regions = reserve_esrt_kexec(regions);
     let regions = reserve_bgrt_kexec(regions);
+    let regions = reserve_memattr_kexec(regions);
     reserve_tpm_eventlog(regions)
 }
 
@@ -724,6 +726,51 @@ fn reserve_bgrt_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
         return regions;
     }
     crate::bgrt::record_accepted(bgrt);
+    carved
+}
+
+/// `regions` with the Memory Attributes Table carved out,
+/// resolved through the recorded configuration tables (kexec
+/// path, #4269). The descriptor stride comes from the
+/// loader's EFI memmap copy recorded above; without it the
+/// header checks have no bound and the table is not used.
+fn reserve_memattr_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let Some(phys) = crate::firmware::efi_config_tables().and_then(|t| t.memattr) else {
+        return regions;
+    };
+    if crate::firmware::efi_memory_map().is_none() {
+        return regions;
+    }
+    let stride = crate::firmware::efi_memory_map_descriptor_size();
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let table = match crate::memattr::find_at(phys, stride, &read) {
+        Ok(table) => table,
+        Err(refused) => {
+            crate::memattr::record(Err(refused));
+            return regions;
+        }
+    };
+    let not_kept = |regions| {
+        crate::memattr::record(Err(crate::memattr::Refused::NotKept(table)));
+        regions
+    };
+    let Some((lo, hi)) = table.reservation() else {
+        return not_kept(regions);
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_MEMATTR is
+    // written only here on this path (the firmware path's
+    // reserve_memattr never runs on a bzImage handoff),
+    // before the returned slice is handed out.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_MEMATTR) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return not_kept(regions);
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return not_kept(regions);
+    }
+    crate::memattr::record(Ok(table));
     carved
 }
 

@@ -89,11 +89,25 @@ pub fn find(
         &memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID,
         read,
     )?;
+    Some(find_at(phys, stride, read))
+}
+
+/// [`find`] from an already-resolved Memory Attributes Table
+/// physical address: the kexec path, where the address comes
+/// from the recorded configuration tables and the systab
+/// field was converted to the previous kernel's runtime VA
+/// (#4269). Same `efi_memattr_init` header checks; reserving
+/// the table does not adopt runtime services.
+pub fn find_at(
+    phys: u64,
+    stride: usize,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Result<MemAttr, Refused> {
     let mut head = [0u8; memattr::HEADER_SIZE];
     if !read(phys, &mut head) {
-        return Some(Err(Refused::Unreadable { phys }));
+        return Err(Refused::Unreadable { phys });
     }
-    Some(match memattr::table_len(&head, stride) {
+    match memattr::table_len(&head, stride) {
         Ok(len) => Ok(MemAttr {
             phys,
             size: len as u64,
@@ -109,7 +123,7 @@ pub fn find(
                 error,
             })
         }
-    })
+    }
 }
 
 static HANDOFF: IrqSafeSpinLock<Option<Result<MemAttr, Refused>>> = IrqSafeSpinLock::new(None);

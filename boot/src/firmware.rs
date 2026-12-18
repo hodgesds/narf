@@ -402,6 +402,12 @@ pub struct EfiConfigTables {
     /// physical array `SETUP_EFI` named, never by walking the
     /// systab field `SetVirtualAddressMap` converted (#4269).
     pub esrt: Option<u64>,
+    /// `efi.memattr`: the `EFI_MEMORY_ATTRIBUTES_TABLE_GUID`
+    /// entry. Recorded so the kexec path can reserve the
+    /// table from the physical array `SETUP_EFI` named,
+    /// exactly as for the ESRT (#4269); recording it does
+    /// not adopt runtime services.
+    pub memattr: Option<u64>,
 }
 
 impl EfiConfigTables {
@@ -477,6 +483,8 @@ fn parse_config_table_array(
             &mut out.acpi
         } else if guid == crate::esrt::EFI_SYSTEM_RESOURCE_TABLE_GUID {
             &mut out.esrt
+        } else if guid == narf_efi::memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID {
+            &mut out.memattr
         } else {
             continue;
         };
