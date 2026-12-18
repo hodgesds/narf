@@ -16,6 +16,7 @@ extern crate alloc;
 pub mod emmc;
 pub mod req_gate;
 pub mod rpmb;
+pub mod ufs_lun;
 pub mod sd_proto;
 pub mod ufs_doorbell;
 pub mod ufs;
