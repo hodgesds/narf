@@ -59,6 +59,7 @@ pub mod console;
 pub mod compatible_match;
 pub mod cpus;
 pub mod dma;
+pub mod reg_decode;
 #[cfg(test)]
 mod host_test_shims;
 pub mod nvmem;
