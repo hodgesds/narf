@@ -231,6 +231,33 @@ pub fn device_attrs(input: &DeviceAttrs) -> Vec<Attr> {
     attrs
 }
 
+/// Link attributes for a device router from its upstream
+/// lane adapter's trained generation/width (the scan's
+/// `link_generation`/`link_width`, LANE_ADP_CS_1): the
+/// per-lane speed string Linux renders in `rx_speed`/
+/// `tx_speed` ("20.0 Gb/s") and the `rx_lanes`/`tx_lanes`
+/// counts. Width is `enum tb_link_width` (SINGLE=1, DUAL=2,
+/// ASYM_TX=4, ASYM_RX=8); asymmetric widths train three
+/// lanes in the favoured direction and one in the other.
+/// `None` when generation or width is unknown — the attrs
+/// are omitted, never fabricated.
+pub fn link_attrs(generation: u32, width: u32) -> Option<(&'static str, u32, u32)> {
+    let speed = match generation {
+        2 => "10.0 Gb/s",
+        3 => "20.0 Gb/s",
+        4 => "40.0 Gb/s",
+        _ => return None,
+    };
+    let (rx_lanes, tx_lanes) = match width {
+        1 => (1, 1),
+        2 => (2, 2),
+        4 => (1, 3),
+        8 => (3, 1),
+        _ => return None,
+    };
+    Some((speed, rx_lanes, tx_lanes))
+}
+
 /// Retimer attributes: `vendor`, `device`, `nvm_version`,
 /// `nvm_authenticate`. Vendor/product ids are the sideband
 /// register contents enumeration already publishes.
@@ -350,6 +377,22 @@ pub fn publish_domain(domain: &Domain) {
         const_attr(&node, "device", format!("0x{:x}\n", router.device));
         if let Some(generation) = router.generation() {
             const_attr(&node, "generation", format!("{generation}\n"));
+        }
+        // Link speed/lanes from the upstream lane adapter's
+        // trained state; host router and unknown link state
+        // publish nothing.
+        if router.route != 0 {
+            if let Some((speed, rx_lanes, tx_lanes)) = router
+                .ports
+                .iter()
+                .find(|port| port.number == router.upstream)
+                .and_then(|port| link_attrs(port.link_generation, port.link_width))
+            {
+                const_attr(&node, "rx_speed", format!("{speed}\n"));
+                const_attr(&node, "rx_lanes", format!("{rx_lanes}\n"));
+                const_attr(&node, "tx_speed", format!("{speed}\n"));
+                const_attr(&node, "tx_lanes", format!("{tx_lanes}\n"));
+            }
         }
         // DROM identity attrs, published only when a DROM has
         // actually been parsed for this router (drom::parse);
@@ -563,6 +606,26 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/sysfs",
         tb_sysfs_device_attrs_visibility_and_formats
+    );
+
+    fn tb_sysfs_link_attrs_from_generation_width() -> TestResult {
+        if link_attrs(3, 2) != Some(("20.0 Gb/s", 2, 2))
+            || link_attrs(2, 1) != Some(("10.0 Gb/s", 1, 1))
+            || link_attrs(4, 1) != Some(("40.0 Gb/s", 1, 1))
+            || link_attrs(3, 4) != Some(("20.0 Gb/s", 1, 3))
+            || link_attrs(3, 8) != Some(("20.0 Gb/s", 3, 1))
+            || link_attrs(0, 2).is_some()
+            || link_attrs(3, 0).is_some()
+            || link_attrs(5, 2).is_some()
+            || link_attrs(3, 3).is_some()
+        {
+            return TestResult::Fail("tb: link attrs mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/sysfs",
+        tb_sysfs_link_attrs_from_generation_width
     );
 
     fn tb_sysfs_retimer_attrs_render() -> TestResult {
