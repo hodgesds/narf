@@ -14,6 +14,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod mitigations;
+pub mod irq_entry_plan;
 pub mod irq_stack_model;
 pub mod dr7_codec;
 pub mod mmio;
