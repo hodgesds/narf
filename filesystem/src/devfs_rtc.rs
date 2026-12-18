@@ -286,6 +286,55 @@ impl FileOps for DevRtc {
     }
 }
 
+/// `/dev/rtc<N>` for a registered secondary RTC (#4115): RD/SET_TIME
+/// against that hardware, rdev 254:<N>. Alarm/IRQ ioctls are ENOTTY
+/// until per-device state exists; reads have no event queue yet.
+#[derive(Debug)]
+pub struct DevRtcSecondary {
+    /// Allocated RTC id (>= 1).
+    pub id: u32,
+}
+
+impl FileOps for DevRtcSecondary {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms: 0o644,
+            },
+            mtime_cycles: 0,
+        }
+    }
+    fn rdev(&self) -> u64 {
+        crate::devfs::linux_makedev(RTC_MAJOR, self.id)
+    }
+    fn ino(&self) -> u64 {
+        0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        ctx: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        crate::rtc_class::secondary_node_ioctl(self.id, cmd, arg, ctx)
+    }
+}
+
+/// Parse a `rtc<N>` devfs name to a registered secondary id.
+pub fn secondary_rtc_id(name: &str) -> Option<u32> {
+    let id: u32 = name.strip_prefix("rtc")?.parse().ok()?;
+    (id >= 1 && crate::rtc_class::secondary_rtc_ids().contains(&id)).then_some(id)
+}
+
 /// Format the current wall-clock as `YYYY-MM-DD` for the sysfs `date`
 /// attr. Public so `sysfs::populate_rtc_class` can render it.
 /// Linux ref: `drivers/rtc/sysfs.c::date_show`.

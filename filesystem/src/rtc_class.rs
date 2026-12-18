@@ -693,6 +693,32 @@ pub fn set_secondary_time(id: u32, at: i64) -> Result<(), i32> {
     secondary_hardware(id).ok_or(EINVAL)?.set_time(at)
 }
 
+/// `rtc_dev_ioctl` for secondary RTC `id` (#4115): RD/SET_TIME
+/// against that hardware only — never rtc0 by fallback — other
+/// commands ENOTTY until per-device alarm/IRQ state exists.
+pub fn secondary_ioctl(id: u32, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    match cmd {
+        RTC_RD_TIME => {
+            let at = read_secondary_time(id)?;
+            ctx.write(arg, &tm_to_bytes(&rtc_time_from_unix(at)))
+                .map_err(|_| EFAULT)?;
+            Ok(0)
+        }
+        RTC_SET_TIME => {
+            if !ctx.capable(CAP_SYS_TIME) {
+                return Err(EACCES);
+            }
+            let mut b = [0u8; RTC_TIME_LEN];
+            ctx.read(arg, &mut b).map_err(|_| EFAULT)?;
+            let tm = tm_from_bytes(&b);
+            valid_tm(&tm)?;
+            set_secondary_time(id, tm_to_time64(&tm))?;
+            Ok(0)
+        }
+        _ => Err(ENOTTY),
+    }
+}
+
 /// Whether an alarm-capable RTC is registered (`RTC_FEATURE_ALARM`).
 pub fn has_alarm() -> bool {
     CORE.lock().hw.is_some()
@@ -1184,6 +1210,16 @@ impl FileOps for RtcFile {
 /// file): the same handler.
 pub fn node_ioctl<'a>(cmd: u32, arg: u64, ctx: &'a dyn IoctlContext) -> FsFuture<'a, u64> {
     Box::pin(async move { Ok(ioctl(cmd, arg, ctx).unwrap_or_else(neg)) })
+}
+
+/// [`secondary_ioctl`] for the `/dev/rtc<N>` node (#4115).
+pub fn secondary_node_ioctl<'a>(
+    id: u32,
+    cmd: u32,
+    arg: u64,
+    ctx: &'a dyn IoctlContext,
+) -> FsFuture<'a, u64> {
+    Box::pin(async move { Ok(secondary_ioctl(id, cmd, arg, ctx).unwrap_or_else(neg)) })
 }
 
 // ── sysfs (drivers/rtc/sysfs.c) ────────────────────────────────────────
