@@ -309,3 +309,172 @@ mod tests {
         assert_eq!(alloc.alloc_hsave(0), None);
     }
 }
+
+/// Steal-time accounting decision (#4171 items 2/6; Linux
+/// `kvm_steal_time` + steal_time struct, arch/x86/kvm/x86.c): the
+/// steal page carries cumulative stolen ns, a version, flags, and
+/// the preempted byte. Accounting brackets schedule-out/in; a second
+/// schedule-out without schedule-in must not move the timestamp and
+/// lose stolen time (the merged idempotence slice), and host
+/// preemption mid-run is charged only with a preempt notifier.
+pub const KVM_STEAL_VALID: u32 = 1 << 0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StealAccount {
+    pub steal_ns: u64,
+    pub version: u32,
+    /// Host timestamp of schedule-out; `None` while running.
+    pub scheduled_out_at: Option<u64>,
+    pub preempted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StealTransition {
+    ScheduledOut,
+    AlreadyOut,
+    ScheduledIn { charged_ns: u64 },
+    AlreadyIn,
+}
+
+impl StealAccount {
+    pub fn schedule_out(&mut self, now_ns: u64) -> StealTransition {
+        if self.scheduled_out_at.is_some() {
+            return StealTransition::AlreadyOut;
+        }
+        self.scheduled_out_at = Some(now_ns);
+        self.preempted = true;
+        StealTransition::ScheduledOut
+    }
+
+    pub fn schedule_in(&mut self, now_ns: u64) -> StealTransition {
+        let Some(out_at) = self.scheduled_out_at.take() else {
+            return StealTransition::AlreadyIn;
+        };
+        let charged = now_ns.saturating_sub(out_at);
+        self.steal_ns = self.steal_ns.saturating_add(charged);
+        self.preempted = false;
+        self.version = self.version.wrapping_add(2);
+        StealTransition::ScheduledIn {
+            charged_ns: charged,
+        }
+    }
+}
+
+/// Page publication plan: version odd while writing, even when
+/// stable — same dance as pvclock, because the guest reads the
+/// steal page locklessly.
+pub fn steal_publish_versions(current: u32) -> (u32, u32) {
+    let odd = current.wrapping_add(1) | 1;
+    (odd, odd.wrapping_add(1))
+}
+
+/// PV feature-bit claim decision (#4171 item 6): a feature bit is
+/// claimed only when dispatch honours it. PV_EOI needs LAPIC EOI
+/// handling, PV_UNHALT needs the halt-poll path, PV_SEND_IPI needs
+/// the hypercall, PV_TLB_FLUSH needs the guest CAS honoured.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PvFeatureFacts {
+    pub pv_eoi_dispatch: bool,
+    pub pv_unhalt_dispatch: bool,
+    pub pv_send_ipi_dispatch: bool,
+    pub pv_tlb_flush_cas: bool,
+    pub poll_control_dispatch: bool,
+}
+
+pub const KVM_FEATURE_PV_UNHALT: u32 = 7;
+pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 9;
+pub const KVM_FEATURE_PV_SEND_IPI: u32 = 11;
+pub const KVM_FEATURE_POLL_CONTROL: u32 = 12;
+pub const KVM_FEATURE_PV_EOI: u32 = 6;
+
+pub fn pv_feature_mask(facts: PvFeatureFacts) -> u32 {
+    let mut mask = 0u32;
+    if facts.pv_eoi_dispatch {
+        mask |= 1 << KVM_FEATURE_PV_EOI;
+    }
+    if facts.pv_unhalt_dispatch {
+        mask |= 1 << KVM_FEATURE_PV_UNHALT;
+    }
+    if facts.pv_tlb_flush_cas {
+        mask |= 1 << KVM_FEATURE_PV_TLB_FLUSH;
+    }
+    if facts.pv_send_ipi_dispatch {
+        mask |= 1 << KVM_FEATURE_PV_SEND_IPI;
+    }
+    if facts.poll_control_dispatch {
+        mask |= 1 << KVM_FEATURE_POLL_CONTROL;
+    }
+    mask
+}
+
+/// Hypercall number table (KVM hypercalls, linux/kvm_para.h):
+/// unknown numbers return -KVM_ENOSYS to the guest, never trap.
+pub const KVM_HC_VAPIC_POLL_IRQ: u64 = 1;
+pub const KVM_HC_MMU_OP: u64 = 2;
+pub const KVM_HC_FEATURES: u64 = 3;
+pub const KVM_HC_PPC_MAP_MAGIC_PAGE: u64 = 4;
+pub const KVM_HC_KICK_CPU: u64 = 5;
+pub const KVM_HC_CLOCK_PAIRING: u64 = 9;
+pub const KVM_HC_SEND_IPI: u64 = 10;
+pub const KVM_HC_SCHED_YIELD: u64 = 11;
+pub const KVM_HC_MAP_GPA_RANGE: u64 = 12;
+pub const KVM_ENOSYS: u64 = 1000;
+
+pub const fn kvm_hypercall_known(number: u64) -> bool {
+    matches!(
+        number,
+        KVM_HC_VAPIC_POLL_IRQ
+            | KVM_HC_MMU_OP
+            | KVM_HC_FEATURES
+            | KVM_HC_KICK_CPU
+            | KVM_HC_CLOCK_PAIRING
+            | KVM_HC_SEND_IPI
+            | KVM_HC_SCHED_YIELD
+            | KVM_HC_MAP_GPA_RANGE
+    )
+}
+
+#[cfg(test)]
+mod wave3_kvm_steal_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_out_in_charges_once() {
+        let mut account = StealAccount::default();
+        assert_eq!(account.schedule_out(1000), StealTransition::ScheduledOut);
+        assert!(account.preempted);
+        // Idempotent: second out does not move the timestamp.
+        assert_eq!(account.schedule_out(2000), StealTransition::AlreadyOut);
+        assert_eq!(
+            account.schedule_in(6000),
+            StealTransition::ScheduledIn { charged_ns: 5000 }
+        );
+        assert_eq!(account.steal_ns, 5000);
+        assert!(!account.preempted);
+        assert_eq!(account.schedule_in(7000), StealTransition::AlreadyIn);
+    }
+
+    #[test]
+    fn publish_versions_odd_even() {
+        assert_eq!(steal_publish_versions(2), (3, 4));
+    }
+
+    #[test]
+    fn feature_mask_only_claims_honoured() {
+        let facts = PvFeatureFacts {
+            pv_tlb_flush_cas: true,
+            poll_control_dispatch: true,
+            ..Default::default()
+        };
+        let mask = pv_feature_mask(facts);
+        assert_ne!(mask & (1 << KVM_FEATURE_PV_TLB_FLUSH), 0);
+        assert_ne!(mask & (1 << KVM_FEATURE_POLL_CONTROL), 0);
+        assert_eq!(mask & (1 << KVM_FEATURE_PV_EOI), 0);
+    }
+
+    #[test]
+    fn hypercall_table() {
+        assert!(kvm_hypercall_known(KVM_HC_SEND_IPI));
+        assert!(!kvm_hypercall_known(999));
+    }
+}
