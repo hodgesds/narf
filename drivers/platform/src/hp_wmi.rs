@@ -259,6 +259,18 @@ fn perform_query_raw(
     Ok(n)
 }
 
+/// HDD temperature in millidegrees C (`hp_wmi_hwmon`
+/// `temp1_input`, #4119): the HddTemp query returns whole
+/// degrees, published x1000. Implausible values fault rather
+/// than publish.
+pub fn hdd_temp_millidegree() -> Result<i32, HpWmiError> {
+    let deg = read_int(HpWmiCommand::HddTemp)?;
+    if deg > 120 {
+        return Err(HpWmiError::BadReply);
+    }
+    Ok(deg as i32 * 1000)
+}
+
 /// Read one u32 through a query (`hp_wmi_read_int`).
 pub fn read_int(query: HpWmiCommand) -> Result<u32, HpWmiError> {
     let mut out = [0u8; 4];
