@@ -171,6 +171,23 @@ pub enum SourceStepOutcome {
     EprModeEntered,
 }
 
+/// Unsolicited partner reports recorded in SRC_READY: the most
+/// recent Alert Data Object (§6.4.5) and Battery Status Data
+/// Object (§6.4.4) words, verbatim, with reception counts. The
+/// words are kept raw — bit-level decoding belongs to the
+/// Type-C class / power-supply surface that consumes them
+/// (#3719 remainder), and recording must not invent a decoding
+/// that surface has not agreed. Cleared on detach/reset so a
+/// replacement partner never inherits the previous one's
+/// battery/alert state.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartnerReports {
+    pub last_alert: Option<u32>,
+    pub alert_count: u32,
+    pub last_battery_status: Option<u32>,
+    pub battery_status_count: u32,
+}
+
 /// Source-role policy engine running on top of a TCPC.
 #[derive(Debug)]
 pub struct SourcePort {
@@ -220,6 +237,8 @@ pub struct SourcePort {
     /// says otherwise. Stored as the `SpecRev` discriminant
     /// (header encoding).
     negotiated_rev: AtomicU8,
+    /// Alert/Battery_Status reports from the current partner.
+    partner_reports: IrqSafeSpinLock<PartnerReports>,
 }
 
 impl SourcePort {
@@ -244,6 +263,7 @@ impl SourcePort {
             epr_entry: IrqSafeSpinLock::new(SourceEprEntry::new()),
             pending_epr_contract: IrqSafeSpinLock::new(None),
             negotiated_rev: AtomicU8::new(SpecRev::R3_0 as u8),
+            partner_reports: IrqSafeSpinLock::new(PartnerReports::default()),
         }
     }
 
@@ -256,6 +276,12 @@ impl SourcePort {
 
     pub fn contract(&self) -> Option<Contract> {
         *self.contract.lock()
+    }
+
+    /// Alert/Battery_Status reports recorded from the current
+    /// partner (see [`PartnerReports`]).
+    pub fn partner_reports(&self) -> PartnerReports {
+        *self.partner_reports.lock()
     }
 
     /// The Rp current presented on CC (see
@@ -300,6 +326,7 @@ impl SourcePort {
         *self.epr_entry.lock() = SourceEprEntry::new();
         self.negotiated_rev
             .store(SpecRev::R3_0 as u8, Ordering::Release);
+        *self.partner_reports.lock() = PartnerReports::default();
         self.set_state(SourceState::Startup);
     }
 
@@ -744,12 +771,25 @@ impl SourcePort {
                 Some(DataMsg::EprRequest) => return self.handle_epr_request(&objs),
                 // Alert (§6.4.5) and Battery_Status (§6.4.4) are
                 // legal unsolicited sink-to-source reports in
-                // Ready and take no reply. Accept-and-drop for
-                // now: recording them for the Type-C class /
-                // power-supply surface is a remainder (#3719),
-                // but Hard Resetting a compliant sink for
-                // sending one is wrong.
-                Some(DataMsg::Alert) | Some(DataMsg::BatteryStatus) => {
+                // Ready and take no reply. Record the data
+                // object verbatim for the Type-C class /
+                // power-supply surface (#3719); Hard Resetting a
+                // compliant sink for sending one is wrong. A
+                // report with no data object records nothing.
+                Some(DataMsg::Alert) => {
+                    if let Some(&ado) = objs.first() {
+                        let mut reports = self.partner_reports.lock();
+                        reports.last_alert = Some(ado);
+                        reports.alert_count = reports.alert_count.wrapping_add(1);
+                    }
+                    return Ok(SourceStepOutcome::Idle(SourceState::Ready));
+                }
+                Some(DataMsg::BatteryStatus) => {
+                    if let Some(&bsdo) = objs.first() {
+                        let mut reports = self.partner_reports.lock();
+                        reports.last_battery_status = Some(bsdo);
+                        reports.battery_status_count = reports.battery_status_count.wrapping_add(1);
+                    }
                     return Ok(SourceStepOutcome::Idle(SourceState::Ready));
                 }
                 Some(DataMsg::Bist) if !objs.is_empty() => {
@@ -3392,6 +3432,52 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usbpd/tcpm",
         smoke_source_negotiated_rev_r2_ready_replies
+    );
+
+    fn smoke_source_records_alert_and_battery_status() -> TestResult {
+        let (chip, port) = fresh_source_port();
+        let cap = narf_usbpd::bootstrap_usbpd_authority();
+        for _ in 0..3 {
+            let _ = port.step(&cap).unwrap();
+        }
+        chip.enqueue_rx(request_frame(1, 1500, 0));
+        let _ = port.step(&cap).unwrap();
+        let _ = port.step(&cap).unwrap();
+        if port.state() != SourceState::Ready || port.partner_reports() != PartnerReports::default()
+        {
+            return TestResult::Fail("not Ready with empty partner reports");
+        }
+        let tx_before = chip.sent().len();
+        for (kind, word) in [
+            (DataMsg::Alert, 0x1000_0000u32),
+            (DataMsg::BatteryStatus, 0x1234_0001),
+            (DataMsg::Alert, 0x2000_0000),
+        ] {
+            let h = Header::data(kind, DataRole::Ufp, PowerRole::Sink, SpecRev::R3_0, 1, 1);
+            chip.enqueue_rx(encode_message(h, &[word]));
+            let _ = port.step(&cap).unwrap();
+        }
+        let reports = port.partner_reports();
+        if reports.last_alert != Some(0x2000_0000)
+            || reports.alert_count != 2
+            || reports.last_battery_status != Some(0x1234_0001)
+            || reports.battery_status_count != 1
+            || chip.sent().len() != tx_before
+            || port.state() != SourceState::Ready
+        {
+            return TestResult::Fail("Alert/Battery_Status not recorded verbatim");
+        }
+        // Detach/reset clears them: a replacement partner does
+        // not inherit the previous one's reports.
+        port.reset();
+        if port.partner_reports() != PartnerReports::default() {
+            return TestResult::Fail("partner reports survived reset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usbpd/tcpm",
+        smoke_source_records_alert_and_battery_status
     );
 
     fn smoke_source_refuses_rev1_request() -> TestResult {
