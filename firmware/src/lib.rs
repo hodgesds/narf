@@ -56,6 +56,7 @@ mod request;
 /// SCMI message framing + base-protocol codec (#1051).
 pub mod scmi;
 mod signature;
+pub mod scmi_sensor;
 
 #[doc(hidden)]
 pub mod __test_support;
