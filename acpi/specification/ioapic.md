@@ -18,6 +18,14 @@ It does not allocate a vector or grant ownership of an existing route.
 
 `route_gsi_to_vector(gsi, vector, dest_apic: u32, flags)` programs a route.
 `program_entry` and `mask` operate on an explicitly probed `IoApicHandle`.
+`unsafe park_inherited() -> u32` masks every redirection entry of every
+MADT IOAPIC that the previous kernel (Linux, an earlier NARF, or firmware)
+left unmasked, returning how many were newly masked; already-masked
+entries are never rewritten and every other field is preserved. It runs
+once, right after the MADT parse and before any route is programmed
+(#4268), so an inherited INTx route naming the source kernel's vector
+cannot deliver into this kernel; routes are reprogrammed whole before
+unmasking.
 Without remapping a destination above 255 fails the route: a
 compatibility-format entry has an 8-bit destination field.
 

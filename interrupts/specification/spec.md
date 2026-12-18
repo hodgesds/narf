@@ -36,7 +36,13 @@ re-arm never cancels an imminent interrupt. `apic::start_timer(vector,
 initial_count)` starts the TMICT one-shot with a software tick every
 `initial_count` divide-16 ticks; only a timer that failed calibration falls back
 to the hardware periodic InitialCount mode. `apic::local_timer_mode(cpu)`
-reports `Stopped | Periodic | TscDeadline | Oneshot`.
+reports `Stopped | Periodic | TscDeadline | Oneshot`. LAPIC bring-up
+(`init_bsp`/`init_ap`, x2APIC and xAPIC alike) parks inherited state
+before anything unmasks: every LVT entry not routed at bring-up
+(CMCI/Thermal/PMC/LINT0/LINT1, timer until armed) is masked and TPR is
+cleared, so a kexec source kernel's (Linux's or an earlier NARF's) LVT
+vectors cannot deliver into this kernel (#4268); owners reprogram their
+entry whole when they route it.
 
 Both one-shot modes implement local tickless idle through
 `ClockEvent::set_idle_tick`. Periodic, hrtimer and scheduler budget deadlines

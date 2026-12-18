@@ -2774,6 +2774,28 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                     "  acpi: MADT parsed, {} entries, {} CPU(s), LAPIC base {:#x}",
                                     n, narf_acpi::cpu_count_from_madt(),
                                     narf_acpi::lapic_base().unwrap_or(0));
+                                // Park inherited IOAPIC redirection
+                                // entries before any route is
+                                // programmed (#4268): entries survive
+                                // a kexec handoff naming the source
+                                // kernel's (Linux's or an earlier
+                                // NARF's) vectors, and an asserted INTx
+                                // line would deliver into them. Every
+                                // route this kernel wants is
+                                // reprogrammed whole before unmasking.
+                                // SAFETY: MADT just published the IOAPIC
+                                // list; no route is live yet.
+                                #[cfg(target_arch = "x86_64")]
+                                let parked = unsafe { narf_acpi::ioapic::park_inherited() };
+                                #[cfg(not(target_arch = "x86_64"))]
+                                let parked = 0;
+                                if parked != 0 {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: parked {} inherited IOAPIC redirection entries",
+                                        parked
+                                    );
+                                }
                             }
                             Err(e) => {
                                 let _ = writeln!(
