@@ -473,6 +473,7 @@ static PROGRAMMED_RANDOM_ADDR: IrqSafeSpinLock<BTreeMap<u16, [u8; 6]>> =
 /// advertising / static-address / privacy / loaded-key state).
 #[doc(hidden)]
 pub fn __test_reset() {
+    crate::coex::__test_reset();
     SETTINGS.lock().clear();
     DISCOVERING.lock().clear();
     LIMITED_DISCOVERY.lock().clear();
@@ -3771,11 +3772,68 @@ fn load_conn_param(index: u16, params: &[u8]) -> Vec<u8> {
     cmd_complete(index, OP_LOAD_CONN_PARAM, STATUS_SUCCESS, &[])
 }
 
+/// Publish controller `index`'s Bluetooth activity to the
+/// Wi-Fi/BT coexistence contract (#4065): the contract existed
+/// with no publisher, so `coex::decision_for` always saw an idle
+/// radio. Derived from live state after every mgmt command —
+/// pump connections (BR/EDR = ACL, LE = LE_CONNECTED),
+/// advertising, discovery, and a central connect in flight.
+/// Unpowered controllers publish empty: a recorded advertisement
+/// is not on the air. SCO/eSCO voice is not published yet: the
+/// pump exposes no synchronous-link accessor, so `SCO` stays a
+/// named remainder rather than a guessed bit.
+pub(crate) fn publish_coex_activity(index: u16) {
+    use crate::coex::BtActivity;
+    let settings = current_settings(index);
+    if settings & SETTING_POWERED == 0 {
+        crate::coex::clear_bt_activity(index as usize);
+        return;
+    }
+    let mut activity = BtActivity::empty();
+    if let Some(conns) = crate::pump::connections(index as usize) {
+        for conn in &conns {
+            activity = activity
+                | if conn.le {
+                    BtActivity::LE_CONNECTED
+                } else {
+                    BtActivity::ACL
+                };
+        }
+    }
+    if advertising_active(index) {
+        activity = activity | BtActivity::LE_ADVERTISING;
+    }
+    if DISCOVERING.lock().contains_key(&index) {
+        activity = activity | BtActivity::SCANNING;
+    }
+    if matches!(
+        crate::pump::central_phase(index as usize),
+        Some(crate::gap::CentralPhase::Connecting)
+    ) {
+        activity = activity | BtActivity::CONNECTING;
+    }
+    crate::coex::publish_bt_activity(index as usize, activity);
+}
+
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
 /// socket) and return the reply frame(s) to queue back to userspace. A
 /// malformed (too-short) frame yields no reply — the socket layer rejects
 /// that with -EINVAL before calling here.
 pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
+    let reply = handle_inner(command);
+    // Every command can move the coex inputs (power, advertising,
+    // discovery, connections); republish from live state so wifi
+    // never arbitrates against a stale snapshot (#4065).
+    if command.len() >= MGMT_HDR_SIZE {
+        let index = u16::from_le_bytes([command[2], command[3]]);
+        if index != MGMT_INDEX_NONE && (index as usize) < crate::coex::MAX_CONTROLLERS {
+            publish_coex_activity(index);
+        }
+    }
+    reply
+}
+
+fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
     if command.len() < MGMT_HDR_SIZE {
         return Vec::new();
     }
@@ -4072,6 +4130,7 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 /// of inheriting the detached controller's POWERED / discoverable
 /// state. Called by [`controller::unregister_controller`].
 pub fn forget_settings(index: u16) {
+    crate::coex::clear_bt_activity(index as usize);
     SETTINGS.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
     APPEARANCE.lock().remove(&index);
@@ -6542,6 +6601,54 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_adv_features_and_appearance);
+
+    /// #4065: mgmt publishes BT activity to the coex contract —
+    /// empty while unpowered (a recorded advertisement is not on
+    /// the air), LE_ADVERTISING once powered with advertising on,
+    /// and empty again after power-off, so wifi arbitration sees
+    /// the live radio instead of a permanently idle snapshot.
+    fn smoke_mgmt_coex_publish() -> TestResult {
+        use crate::coex::{bt_activity, BtActivity};
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let _ = handle(&mgmt_cmd(OP_SET_ADVERTISING, index, &[0x02]));
+        let unpowered = bt_activity(index as usize).is_empty();
+        enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let advertising = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS)
+            && bt_activity(index as usize).contains(BtActivity::LE_ADVERTISING);
+        // Wifi on the shared band + a scan request defers to the
+        // advertising radio; 5 GHz wifi proceeds.
+        crate::coex::publish_wifi_activity(crate::coex::WifiActivity {
+            channel_mhz: 2437,
+            scanning: true,
+            latency_tx: false,
+        });
+        let defer =
+            crate::coex::decision_for(index as usize) == crate::coex::CoexDecision::DeferScan;
+        lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        let off = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS)
+            && bt_activity(index as usize).is_empty();
+        cleanup_mgmt();
+        if !unpowered {
+            return TestResult::Fail("unpowered controller published coex activity");
+        }
+        if !advertising {
+            return TestResult::Fail("powered advertising not published to coex");
+        }
+        if !defer {
+            return TestResult::Fail("coex decision did not defer wifi scan");
+        }
+        if !off {
+            return TestResult::Fail("power-off did not clear coex activity");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_coex_publish);
 
     /// #4064 PHY slice: GET_PHY_CONFIGURATION derives supported
     /// PHYs from the LE feature bitmap (2M + Coded here), the

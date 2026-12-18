@@ -186,6 +186,22 @@ pub fn wifi_activity() -> WifiActivity {
     }
 }
 
+/// Forget one controller's published activity (detach): a later
+/// controller reusing the index must not inherit a stale SCO/ACL
+/// claim that makes wifi yield to a radio that is gone.
+pub fn clear_bt_activity(index: usize) {
+    publish_bt_activity(index, BtActivity::empty());
+}
+
+/// Test-only: drain every published snapshot.
+#[doc(hidden)]
+pub fn __test_reset() {
+    for slot in &BT_ACTIVITY {
+        slot.store(0, Ordering::Release);
+    }
+    publish_wifi_activity(WifiActivity::IDLE);
+}
+
 /// The decision wifi should act on right now for `index`'s combo.
 pub fn decision_for(index: usize) -> CoexDecision {
     arbitrate(bt_activity(index), wifi_activity())
@@ -237,8 +253,10 @@ mod tests {
         {
             return TestResult::Fail("coex registry round-trip wrong");
         }
-        publish_bt_activity(0, BtActivity::empty());
-        publish_wifi_activity(WifiActivity::IDLE);
+        __test_reset();
+        if !bt_activity(0).is_empty() || wifi_activity() != WifiActivity::IDLE {
+            return TestResult::Fail("coex test reset left stale activity");
+        }
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/coex", smoke_coex_contract);
