@@ -658,3 +658,47 @@ impl Virtqueue {
         used_idx != self.last_used_idx
     }
 }
+
+/// Whether a descriptor chain should go through an indirect
+/// table (`VIRTIO_RING_F_INDIRECT_DESC`): only when the feature
+/// was negotiated, the chain does not fit the free descriptors
+/// directly, and it fits one indirect table. Linux
+/// `virtqueue_add` makes the same three checks before falling
+/// back to direct descriptors (or -ENOSPC when neither fits).
+pub fn indirect_worthwhile(
+    indirect_negotiated: bool,
+    chain_len: usize,
+    free_descs: usize,
+    indirect_table_capacity: usize,
+) -> bool {
+    indirect_negotiated
+        && chain_len > free_descs
+        && free_descs >= 1
+        && chain_len <= indirect_table_capacity
+}
+
+/// Free descriptors a chain consumes: itself directly, or the
+/// single indirect-table descriptor when indirect is used.
+pub fn chain_desc_cost(chain_len: usize, use_indirect: bool) -> usize {
+    if use_indirect {
+        1
+    } else {
+        chain_len
+    }
+}
+
+#[cfg(test)]
+mod lanef_virtio_indirect_tests {
+    use super::*;
+
+    #[test]
+    fn indirect_only_when_needed_and_possible() {
+        assert!(indirect_worthwhile(true, 8, 4, 16));
+        assert!(!indirect_worthwhile(false, 8, 4, 16));
+        assert!(!indirect_worthwhile(true, 4, 4, 16));
+        assert!(!indirect_worthwhile(true, 32, 4, 16));
+        assert!(!indirect_worthwhile(true, 8, 0, 16));
+        assert_eq!(chain_desc_cost(8, true), 1);
+        assert_eq!(chain_desc_cost(8, false), 8);
+    }
+}
