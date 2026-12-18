@@ -842,23 +842,36 @@ impl DeviceState {
     }
 }
 
-/// Internal mutable state of a device node's reader set + ring.
-struct DeviceNodeInner {
+/// One client's ring + waker (Linux `struct evdev_client`):
+/// every open fd gets its own queue, so readers fan out instead
+/// of stealing each other's events (#4139).
+struct ClientRing {
     ring: alloc::collections::VecDeque<EvdevEvent>,
+    waker: Option<Waker>,
+    alive: bool,
+}
+
+/// Internal mutable state of a device node's reader set + rings.
+struct DeviceNodeInner {
+    /// Events dispatched with no client open, inherited by the
+    /// first client to open (boot-time key/lid priming).
+    backlog: alloc::collections::VecDeque<EvdevEvent>,
+    clients: Vec<ClientRing>,
     /// Input-core device state for the `EVIOCG*` state ioctls.
     state: DeviceState,
-    /// One waker slot per reader. The waker is filled when the reader
-    /// polls and the ring is empty; cleared once an event arrives.
-    wakers: Vec<Option<Waker>>,
 }
 
 impl DeviceNodeInner {
     fn new() -> Self {
         Self {
-            ring: alloc::collections::VecDeque::with_capacity(RING_CAP),
+            backlog: alloc::collections::VecDeque::with_capacity(RING_CAP),
+            clients: Vec::new(),
             state: DeviceState::default(),
-            wakers: Vec::new(),
         }
+    }
+
+    fn any_pending(&self) -> bool {
+        !self.backlog.is_empty() || self.clients.iter().any(|c| c.alive && !c.ring.is_empty())
     }
 
     /// Push one event, dropping the oldest and synthesising SYN_DROPPED
@@ -872,33 +885,33 @@ impl DeviceNodeInner {
     /// Overflow path: we need room for both SYN_DROPPED and `ev`
     /// (two pushes). When the ring is full we pop two oldest events
     /// first, keeping the ring at exactly `RING_CAP` after both pushes.
-    fn push(&mut self, ev: EvdevEvent) {
-        if self.ring.len() >= RING_CAP {
-            // Need two free slots: one for syn_dropped, one for ev.
-            // Pop the two oldest events so the ring ends at RING_CAP
-            // after both pushes below — no VecDeque reallocation.
-            self.ring.pop_front();
-            self.ring.pop_front();
-            // Synthesise SYN_DROPPED per Linux evdev.c:152.
-            let dropped = EvdevEvent::syn_dropped(ev.time);
-            self.ring.push_back(dropped);
+    fn push_ring(ring: &mut alloc::collections::VecDeque<EvdevEvent>, ev: EvdevEvent) {
+        if ring.len() >= RING_CAP {
+            ring.pop_front();
+            ring.pop_front();
+            ring.push_back(EvdevEvent::syn_dropped(ev.time));
         }
-        // At this point len <= RING_CAP - 1, so push_back stays within
-        // the pre-allocated capacity and never reallocates.
-        debug_assert!(
-            self.ring.len() < RING_CAP,
-            "evdev ring overflow: len={} cap={RING_CAP} — push_back would alloc from IRQ",
-            self.ring.len()
-        );
-        self.ring.push_back(ev);
+        debug_assert!(ring.len() < RING_CAP, "evdev ring overflow");
+        ring.push_back(ev);
+    }
+
+    /// Fan one event out to every live client's ring (or the
+    /// backlog when nobody has the device open).
+    fn push(&mut self, ev: EvdevEvent) {
+        let mut delivered = false;
+        for client in self.clients.iter_mut().filter(|c| c.alive) {
+            Self::push_ring(&mut client.ring, ev);
+            delivered = true;
+        }
+        if !delivered {
+            Self::push_ring(&mut self.backlog, ev);
+        }
     }
 
     /// Wake all parked reader wakers.
     fn wake_readers(&mut self) {
-        for slot in self.wakers.iter_mut() {
-            if let Some(w) = slot.take() {
-                // IRQ-safe: use deferred wake so we don't drop Arc
-                // in IRQ context. Ref: `narf_lib::deferred_wake`.
+        for client in self.clients.iter_mut() {
+            if let Some(w) = client.waker.take() {
                 narf_lib::deferred_wake::push_pending(core::iter::once(Some(w)));
             }
         }
@@ -1149,12 +1162,13 @@ impl DeviceNode {
         {
             let mut g = self.inner.lock();
             g.state.note(ev);
-            let before = g.ring.len();
+            let full = g
+                .clients
+                .iter()
+                .any(|c| c.alive && c.ring.len() >= RING_CAP)
+                || (g.clients.iter().all(|c| !c.alive) && g.backlog.len() >= RING_CAP);
             g.push(ev);
-            let after = g.ring.len();
-            // Detect if we synthesised a SYN_DROPPED (ring len grew by 2 or 1
-            // with a SYN_DROPPED at front, i.e. we dropped something).
-            if after <= before {
+            if full {
                 self.drop_count.fetch_add(1, Ordering::Relaxed);
             }
             self.push_count.fetch_add(1, Ordering::Relaxed);
@@ -1200,29 +1214,61 @@ impl DeviceNode {
         self.readers.load(Ordering::Acquire)
     }
 
-    /// Allocate a waker slot for a new Reader and return its index.
+    /// Allocate a client ring for a new Reader and return its
+    /// index. The first live client inherits the backlog.
     fn alloc_waker_slot(&self) -> usize {
         let mut g = self.inner.lock();
-        let idx = g.wakers.len();
-        g.wakers.push(None);
+        let backlog = if g.clients.iter().all(|c| !c.alive) {
+            core::mem::replace(
+                &mut g.backlog,
+                alloc::collections::VecDeque::with_capacity(RING_CAP),
+            )
+        } else {
+            alloc::collections::VecDeque::with_capacity(RING_CAP)
+        };
+        // Reuse a dead slot so the table stays bounded by opens.
+        if let Some(idx) = g.clients.iter().position(|c| !c.alive) {
+            g.clients[idx] = ClientRing {
+                ring: backlog,
+                waker: None,
+                alive: true,
+            };
+            return idx;
+        }
+        let idx = g.clients.len();
+        g.clients.push(ClientRing {
+            ring: backlog,
+            waker: None,
+            alive: true,
+        });
         idx
     }
 
-    /// Pop the oldest event for reader at waker slot `slot_idx`, or
+    fn release_client(&self, slot_idx: usize) {
+        let mut g = self.inner.lock();
+        if let Some(client) = g.clients.get_mut(slot_idx) {
+            client.alive = false;
+            client.ring.clear();
+            client.waker = None;
+        }
+        if !g.any_pending() {
+            self.readiness.set(0, POLL_IN);
+        }
+    }
+
+    /// Pop the oldest event for the client at `slot_idx`, or
     /// return `Poll::Pending` + register `cx.waker()`.
     fn poll_for_reader(&self, slot_idx: usize, cx: &mut Context<'_>) -> Poll<Option<EvdevEvent>> {
         let mut g = self.inner.lock();
-        if let Some(ev) = g.ring.pop_front() {
-            if g.ring.is_empty() {
-                self.readiness.set(0, POLL_IN);
+        if let Some(client) = g.clients.get_mut(slot_idx) {
+            if let Some(ev) = client.ring.pop_front() {
+                if !g.any_pending() {
+                    self.readiness.set(0, POLL_IN);
+                }
+                return Poll::Ready(Some(ev));
             }
-            return Poll::Ready(Some(ev));
+            client.waker = Some(cx.waker().clone());
         }
-        // Ring empty — register waker for this slot.
-        if slot_idx < g.wakers.len() {
-            g.wakers[slot_idx] = Some(cx.waker().clone());
-        }
-        // If device is gone and ring is empty, signal end-of-stream.
         if !self.alive.load(Ordering::Acquire) {
             return Poll::Ready(None);
         }
@@ -1234,11 +1280,11 @@ impl DeviceNode {
 
 /// An evdev reader handle attached to one `DeviceNode`.
 ///
-/// Multiple readers can be attached to the same device; each sees a
-/// fan-out of all dispatched events (many-to-one delivery, same ring
-/// shared — for simplicity we share a single per-device ring and each
-/// reader drains from it; full fan-out with per-reader rings is left
-/// as a TODO for when session isolation is needed).
+/// Multiple readers can be attached to the same device; each has
+/// its own ring and sees a fan-out of all dispatched events
+/// (Linux per-client rings, #4139) — readers never steal each
+/// other's events, and overflow drops per client with
+/// SYN_DROPPED.
 ///
 /// Analogous to Linux `struct evdev_client` (`evdev.c:36`).
 pub struct Reader {
@@ -1267,10 +1313,11 @@ impl Reader {
     /// and the ring is drained.
     pub fn poll_event(&self) -> Option<EvdevEvent> {
         let mut g = self.node.inner.lock();
-        let event = g.ring.pop_front();
-        if g.ring.is_empty() {
-            // Holding the same device lock as dispatch prevents a producer
-            // from setting POLLIN between this drain and the clear.
+        let event = g
+            .clients
+            .get_mut(self.waker_slot)
+            .and_then(|c| c.ring.pop_front());
+        if !g.any_pending() {
             self.node.readiness.set(0, POLL_IN);
         }
         event
@@ -1280,7 +1327,10 @@ impl Reader {
     /// event pending. Used by `poll_readiness()` to avoid draining the
     /// ring as a side-effect of checking.
     pub fn has_pending(&self) -> bool {
-        self.node.readiness.mask() & POLL_IN != 0
+        let g = self.node.inner.lock();
+        g.clients
+            .get(self.waker_slot)
+            .is_some_and(|c| c.alive && !c.ring.is_empty())
     }
 
     /// Is the underlying device still alive?
@@ -1321,6 +1371,7 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        self.node.release_client(self.waker_slot);
         self.node.readers.fetch_sub(1, Ordering::AcqRel);
     }
 }

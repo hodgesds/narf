@@ -75,7 +75,6 @@ pub mod smbus_rmi;
 pub mod smbus_rmi_attn;
 pub mod usb_rmi_dispatch;
 pub mod usb_rmi_pump_recovery;
-pub mod wacom;
 pub mod wbdi;
 
 /// Stage::Device initcalls for this driver crate.
@@ -155,7 +154,7 @@ pub fn register_initcalls() {
     // probes and the transport probe have both run.
     smbus_rmi_attn::register_initcalls();
 
-    wacom::register_usb_driver();
+    // Wacom tablets bind in the USB HID cascade (hid::wacom).
     goodix::register_initcalls();
 
     // Intel ISH sensor-hub transport — registers its PCI

@@ -433,6 +433,7 @@ fn pump_bound_devices(controller: &xhci::Xhci) {
     hid::pump_all(controller);
     hid::mouse::pump_all(controller);
     hid::touchpad::pump_all(controller);
+    hid::wacom::pump_all(controller);
     hid::rmi_elan::pump_all(controller);
     hid::consumer::pump_all(controller);
     // Generic HID was bound but never pumped until #1681 wired it
@@ -768,6 +769,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     | AttachOutcome::RawHid
                     | AttachOutcome::Unbound
                     | AttachOutcome::UsbClassDriver
+                    | AttachOutcome::WacomTablet
                     | AttachOutcome::Hub => {
                         claimed_root |= bit;
                         root_fail_count[pi] = 0;
@@ -952,6 +954,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         | AttachOutcome::RawHid
                         | AttachOutcome::Unbound
                         | AttachOutcome::UsbClassDriver
+                        | AttachOutcome::WacomTablet
                         | AttachOutcome::Hub => {
                             new_bound_bits |= dpb;
                             hub_fail_count.remove(&(*hub_slot, dp));
