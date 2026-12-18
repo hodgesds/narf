@@ -326,6 +326,23 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, off) };
         }
     }
+    // Boot slot scan (#1847): an occupied slot firmware left
+    // unpowered gets power + Attach (rescan binds it) now that
+    // the slot interrupt is armed.
+    if services.hotplug {
+        if let (Some(off), Some(caps)) = (pcie_off, slot_caps) {
+            // SAFETY: PCIe cap offset validated above; ECAM window.
+            unsafe {
+                crate::hotplug::boot_scan_slot(
+                    cfg_phys,
+                    off,
+                    &crate::hotplug::SlotCaps::decode(caps),
+                    device.addr,
+                    device.id,
+                );
+            }
+        }
+    }
     // SAFETY: sources enabled, handler installed, message programmed.
     if unsafe { crate::msi::enable(&msi) }.is_err() {
         let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
