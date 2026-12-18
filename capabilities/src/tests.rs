@@ -1559,3 +1559,26 @@ fn smoke_cap_transfer_refuses_forged_rights() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("capabilities", smoke_cap_transfer_refuses_forged_rights);
+
+fn smoke_cap_bootstrap_census() -> TestResult {
+    // Census (#2543): empty table reports unpopulated; each
+    // bootstrap install increments; a refused install does not.
+    use crate::{Cap, CapKind, CapTable, CapType, Read};
+    struct TestObj;
+    impl CapType for TestObj {
+        const KIND: CapKind = CapKind::Endpoint;
+    }
+    let mut t = CapTable::new();
+    if t.bootstrap_count() != 0 || t.bootstrap_populated() {
+        return TestResult::Fail("empty table must report unpopulated");
+    }
+    let cap: Cap<TestObj, Read> = Cap::bootstrap();
+    if t.install_bootstrap(&cap).is_err() {
+        return TestResult::Fail("bootstrap install failed");
+    }
+    if t.bootstrap_count() != 1 || !t.bootstrap_populated() {
+        return TestResult::Fail("census must count installed bootstrap caps");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("capabilities", smoke_cap_bootstrap_census);

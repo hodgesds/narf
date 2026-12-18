@@ -744,6 +744,23 @@ impl CapTable {
         self.slots.len()
     }
 
+    /// Bootstrap census (#2543): how many reserved-region slots
+    /// task creation has populated. Read-only; the install cursor
+    /// is monotonic and slots are never freed, so this is also
+    /// the total ever installed. Lets a caller (or a fixture)
+    /// distinguish "bootstrap set installed" from the current
+    /// production state — tables created empty, nothing
+    /// populated — without probing slot 0 and guessing whether
+    /// `Revoked` means sentinel or revoked bootstrap cap.
+    pub fn bootstrap_count(&self) -> usize {
+        self.next_bootstrap
+    }
+
+    /// Whether any bootstrap cap has been installed (#2543).
+    pub fn bootstrap_populated(&self) -> bool {
+        self.next_bootstrap > 0
+    }
+
     /// Install a bootstrap cap into the reserved region (task
     /// creation path, spec §2: the creator supplies the initial cap
     /// set). Returns the task-local slot number. The cap must be
