@@ -137,3 +137,245 @@ pub(crate) fn find(name: &str) -> Option<Arc<dyn Controller>> {
 pub fn __test_reset_controllers() {
     CONTROLLERS.lock().clear();
 }
+
+/// cgroup-v2 `cgroup.subtree_control` enable/disable decision
+/// (#4117; Linux kernel/cgroup/cgroup.c `cgroup_subtree_control_write`):
+/// a controller may be enabled for children only if it is available
+/// in the parent, and disabling is refused while children still
+/// have it enabled or processes sit in a non-root cgroup with
+/// domain controllers enabled (no internal processes rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CgroupControllerKind {
+    Cpu,
+    Memory,
+    Io,
+    Pids,
+    Cpuset,
+    Hugetlb,
+    Misc,
+    Rdma,
+    Dmem,
+}
+
+pub const CGROUP_CONTROLLERS: &[(&str, CgroupControllerKind)] = &[
+    ("cpu", CgroupControllerKind::Cpu),
+    ("memory", CgroupControllerKind::Memory),
+    ("io", CgroupControllerKind::Io),
+    ("pids", CgroupControllerKind::Pids),
+    ("cpuset", CgroupControllerKind::Cpuset),
+    ("hugetlb", CgroupControllerKind::Hugetlb),
+    ("misc", CgroupControllerKind::Misc),
+    ("rdma", CgroupControllerKind::Rdma),
+    ("dmem", CgroupControllerKind::Dmem),
+];
+
+pub fn cgroup_controller_by_name(name: &str) -> Option<CgroupControllerKind> {
+    CGROUP_CONTROLLERS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, kind)| *kind)
+}
+
+/// Domain controllers (cpu/memory/io) trigger the no-internal-
+/// processes rule; threaded controllers (pids, misc, rdma, dmem,
+/// hugetlb, cpuset in threaded mode) do not.
+pub const fn cgroup_controller_is_domain(kind: CgroupControllerKind) -> bool {
+    matches!(
+        kind,
+        CgroupControllerKind::Cpu | CgroupControllerKind::Memory | CgroupControllerKind::Io
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubtreeControlFacts {
+    pub available_in_parent: bool,
+    pub currently_enabled: bool,
+    pub children_have_enabled: bool,
+    pub has_internal_processes: bool,
+    pub is_root: bool,
+    pub is_threaded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtreeControlVerdict {
+    Enable,
+    Disable,
+    AlreadyEnabled,
+    AlreadyDisabled,
+    RefuseNotAvailable,
+    RefuseChildrenEnabled,
+    RefuseInternalProcesses,
+}
+
+pub fn cgroup_subtree_control_verdict(
+    kind: CgroupControllerKind,
+    enable: bool,
+    facts: SubtreeControlFacts,
+) -> SubtreeControlVerdict {
+    if enable {
+        if facts.currently_enabled {
+            return SubtreeControlVerdict::AlreadyEnabled;
+        }
+        if !facts.available_in_parent && !facts.is_root {
+            return SubtreeControlVerdict::RefuseNotAvailable;
+        }
+        if cgroup_controller_is_domain(kind)
+            && facts.has_internal_processes
+            && !facts.is_root
+            && !facts.is_threaded
+        {
+            return SubtreeControlVerdict::RefuseInternalProcesses;
+        }
+        SubtreeControlVerdict::Enable
+    } else {
+        if !facts.currently_enabled {
+            return SubtreeControlVerdict::AlreadyDisabled;
+        }
+        if facts.children_have_enabled {
+            return SubtreeControlVerdict::RefuseChildrenEnabled;
+        }
+        SubtreeControlVerdict::Disable
+    }
+}
+
+/// Parse a subtree_control write: space-separated `+cpu -memory`
+/// tokens. A bare name without +/- is invalid in cgroup-v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubtreeControlToken {
+    pub kind: CgroupControllerKind,
+    pub enable: bool,
+}
+
+pub fn cgroup_parse_subtree_token(token: &str) -> Option<SubtreeControlToken> {
+    let (enable, name) = match token.as_bytes().first() {
+        Some(b'+') => (true, &token[1..]),
+        Some(b'-') => (false, &token[1..]),
+        _ => return None,
+    };
+    Some(SubtreeControlToken {
+        kind: cgroup_controller_by_name(name)?,
+        enable,
+    })
+}
+
+/// `cgroup.type` decision: domain, threaded, domain invalid.
+/// A cgroup becomes threaded only via explicit write and only if
+/// no domain controller is enabled in its subtree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CgroupType {
+    Domain,
+    Threaded,
+    DomainInvalid,
+}
+
+pub fn cgroup_type_verdict(
+    parent: CgroupType,
+    requested_threaded: bool,
+    domain_controllers_enabled: bool,
+) -> CgroupType {
+    if requested_threaded && !domain_controllers_enabled {
+        CgroupType::Threaded
+    } else if parent == CgroupType::Threaded && domain_controllers_enabled {
+        CgroupType::DomainInvalid
+    } else {
+        CgroupType::Domain
+    }
+}
+
+#[cfg(test)]
+mod wave3_cgroup_subtree_control_tests {
+    use super::*;
+
+    fn facts() -> SubtreeControlFacts {
+        SubtreeControlFacts {
+            available_in_parent: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enable_disable_matrix() {
+        assert_eq!(
+            cgroup_subtree_control_verdict(CgroupControllerKind::Cpu, true, facts()),
+            SubtreeControlVerdict::Enable
+        );
+        assert_eq!(
+            cgroup_subtree_control_verdict(
+                CgroupControllerKind::Cpu,
+                true,
+                SubtreeControlFacts {
+                    available_in_parent: false,
+                    ..facts()
+                }
+            ),
+            SubtreeControlVerdict::RefuseNotAvailable
+        );
+        assert_eq!(
+            cgroup_subtree_control_verdict(
+                CgroupControllerKind::Memory,
+                true,
+                SubtreeControlFacts {
+                    has_internal_processes: true,
+                    ..facts()
+                }
+            ),
+            SubtreeControlVerdict::RefuseInternalProcesses
+        );
+        // Threaded controllers are exempt from the internal-process rule.
+        assert_eq!(
+            cgroup_subtree_control_verdict(
+                CgroupControllerKind::Pids,
+                true,
+                SubtreeControlFacts {
+                    has_internal_processes: true,
+                    ..facts()
+                }
+            ),
+            SubtreeControlVerdict::Enable
+        );
+        assert_eq!(
+            cgroup_subtree_control_verdict(
+                CgroupControllerKind::Cpu,
+                false,
+                SubtreeControlFacts {
+                    currently_enabled: true,
+                    children_have_enabled: true,
+                    ..facts()
+                }
+            ),
+            SubtreeControlVerdict::RefuseChildrenEnabled
+        );
+    }
+
+    #[test]
+    fn token_parse() {
+        assert_eq!(
+            cgroup_parse_subtree_token("+cpu"),
+            Some(SubtreeControlToken {
+                kind: CgroupControllerKind::Cpu,
+                enable: true
+            })
+        );
+        assert_eq!(
+            cgroup_parse_subtree_token("-memory"),
+            Some(SubtreeControlToken {
+                kind: CgroupControllerKind::Memory,
+                enable: false
+            })
+        );
+        assert_eq!(cgroup_parse_subtree_token("cpu"), None);
+        assert_eq!(cgroup_parse_subtree_token("+bogus"), None);
+    }
+
+    #[test]
+    fn type_decision() {
+        assert_eq!(
+            cgroup_type_verdict(CgroupType::Domain, true, false),
+            CgroupType::Threaded
+        );
+        assert_eq!(
+            cgroup_type_verdict(CgroupType::Threaded, false, true),
+            CgroupType::DomainInvalid
+        );
+    }
+}
