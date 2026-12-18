@@ -65,3 +65,145 @@ pub fn clear_task_mems_allowed(task: u64) {
         m.remove(&task);
     }
 }
+
+/// Periodic-balancer placement core for the NUMA audit remainder: a task
+/// only migrates when its home node is below the free-memory threshold, the
+/// target node has headroom, and the SLIT distance is not more than twice
+/// the local distance. Pinned tasks never move. This is the decision the
+/// EEVDF balancer consumes; it does not itself migrate anything.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumaPlacementInput {
+    /// local distance.
+    pub local_distance: u32,
+    /// remote distance.
+    pub remote_distance: u32,
+    /// local free pct.
+    pub local_free_pct: u32,
+    /// remote free pct.
+    pub remote_free_pct: u32,
+    /// threshold pct.
+    pub threshold_pct: u32,
+    /// pinned local.
+    pub pinned_local: bool,
+}
+
+/// Outcome of the distance-and-headroom placement decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumaPlacementDecision {
+    /// StayLocal.
+    StayLocal,
+    /// MigrateRemote.
+    MigrateRemote,
+    /// DeferNoHeadroom.
+    DeferNoHeadroom,
+    /// DeferDistance.
+    DeferDistance,
+}
+
+/// Decide the numa placement outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_numa_placement(input: NumaPlacementInput) -> NumaPlacementDecision {
+    if input.pinned_local {
+        return NumaPlacementDecision::StayLocal;
+    }
+    if input.local_free_pct >= input.threshold_pct {
+        return NumaPlacementDecision::StayLocal;
+    }
+    if input.remote_free_pct < input.threshold_pct {
+        return NumaPlacementDecision::DeferNoHeadroom;
+    }
+    if input.remote_distance > input.local_distance.saturating_mul(2) {
+        return NumaPlacementDecision::DeferDistance;
+    }
+    NumaPlacementDecision::MigrateRemote
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn numa_placement_decision_code(decision: NumaPlacementDecision) -> u32 {
+    match decision {
+        NumaPlacementDecision::StayLocal => 0,
+        NumaPlacementDecision::MigrateRemote => 1,
+        NumaPlacementDecision::DeferNoHeadroom => 2,
+        NumaPlacementDecision::DeferDistance => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn numa_placement_is_refusal(decision: NumaPlacementDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(test)]
+mod numa_placement_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn numa_placement_decision_table() {
+        assert_eq!(
+            decide_numa_placement(NumaPlacementInput {
+                local_distance: 10,
+                remote_distance: 20,
+                local_free_pct: 5,
+                remote_free_pct: 50,
+                threshold_pct: 20,
+                pinned_local: true
+            }),
+            NumaPlacementDecision::StayLocal
+        );
+        assert_eq!(
+            decide_numa_placement(NumaPlacementInput {
+                local_distance: 10,
+                remote_distance: 20,
+                local_free_pct: 50,
+                remote_free_pct: 50,
+                threshold_pct: 20,
+                pinned_local: false
+            }),
+            NumaPlacementDecision::StayLocal
+        );
+        assert_eq!(
+            decide_numa_placement(NumaPlacementInput {
+                local_distance: 10,
+                remote_distance: 20,
+                local_free_pct: 5,
+                remote_free_pct: 10,
+                threshold_pct: 20,
+                pinned_local: false
+            }),
+            NumaPlacementDecision::DeferNoHeadroom
+        );
+        assert_eq!(
+            decide_numa_placement(NumaPlacementInput {
+                local_distance: 10,
+                remote_distance: 30,
+                local_free_pct: 5,
+                remote_free_pct: 50,
+                threshold_pct: 20,
+                pinned_local: false
+            }),
+            NumaPlacementDecision::DeferDistance
+        );
+        assert_eq!(
+            decide_numa_placement(NumaPlacementInput {
+                local_distance: 10,
+                remote_distance: 20,
+                local_free_pct: 5,
+                remote_free_pct: 50,
+                threshold_pct: 20,
+                pinned_local: false
+            }),
+            NumaPlacementDecision::MigrateRemote
+        );
+        assert_eq!(
+            numa_placement_decision_code(NumaPlacementDecision::StayLocal),
+            0
+        );
+    }
+}
