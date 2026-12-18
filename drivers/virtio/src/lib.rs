@@ -27,6 +27,7 @@ pub mod i2c_pci;
 pub mod input_pci;
 pub mod iommu_pci;
 pub mod mem_pci;
+pub mod mmio_legacy;
 pub mod net_pci;
 pub mod p9_pci;
 pub mod packed;
