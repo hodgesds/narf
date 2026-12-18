@@ -29,8 +29,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::defs::{
-    GenericLed, HIDS, HID_TABLE, KBD_IDX, LED_DEFS, MICMUTE_IDX, MICMUTE_NOTIFY, MUTE_IDX,
-    SAFE_GENERIC_LEDS,
+    GenericLed, GenericLedState, HIDS, HID_TABLE, KBD_IDX, LED_DEFS, MICMUTE_IDX, MICMUTE_NOTIFY,
+    MUTE_IDX, SAFE_GENERIC_LEDS,
 };
 use crate::driver::{self, Backend};
 use crate::quad;
@@ -932,4 +932,27 @@ fn smoke_thinkpad_led_methods_absent() -> TestResult {
 kernel_test_in!(
     "drivers/platform/thinkpad-led",
     smoke_thinkpad_led_methods_absent
+);
+
+fn smoke_generic_led_state_args() -> TestResult {
+    // Linux led_set_status NEW-mode shapes: 0x00/0x80/0xC0.
+    if GenericLedState::Off.acpi_arg() != 0x00
+        || GenericLedState::On.acpi_arg() != 0x80
+        || GenericLedState::Blink.acpi_arg() != 0xC0
+    {
+        return TestResult::Fail("generic LED ACPI arg shapes drift");
+    }
+    if GenericLedState::from_level(0) != Some(GenericLedState::Off)
+        || GenericLedState::from_level(1) != Some(GenericLedState::On)
+        || GenericLedState::from_level(2) != Some(GenericLedState::Blink)
+        || GenericLedState::from_level(3).is_some()
+    {
+        return TestResult::Fail("generic LED level validation drift");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "drivers/platform/thinkpad-led",
+    smoke_generic_led_state_args
 );

@@ -21,8 +21,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::defs::{
-    EC_HID, EC_LED_PATH, HIDS, HKEY_MLCG_PATH, HKEY_MLCS_PATH, HKEY_MMTS_PATH, HKEY_SSMS_PATH,
-    LED_DEFS,
+    GenericLedState, EC_HID, EC_LED_PATH, HIDS, HKEY_MLCG_PATH, HKEY_MLCS_PATH, HKEY_MMTS_PATH,
+    HKEY_SSMS_PATH, LED_DEFS,
 };
 use crate::driver::{self, Backend};
 use crate::quad;
@@ -219,7 +219,7 @@ impl Backend for ModuleBackend {
     fn set_generic(&self, index: u8, on: bool) -> Result<(), ()> {
         eval_int_method(
             EC_LED_PATH,
-            &[u64::from(index), if on { 0x80 } else { 0x00 }],
+            &[u64::from(index), GenericLedState::from_on(on).acpi_arg()],
         )
         .map(|_| ())
         .map_err(|_| ())
