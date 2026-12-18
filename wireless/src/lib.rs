@@ -54,6 +54,7 @@ pub mod station_security;
 pub mod tdls;
 pub mod txpower;
 pub mod txq;
+pub mod twt;
 pub mod wmm;
 
 #[cfg(feature = "kernel")]
