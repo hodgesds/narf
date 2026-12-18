@@ -27734,3 +27734,29 @@ kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_platform_laptop_default_matches_old_flip
 );
+
+fn smoke_alps_hw_init_plan_gating() -> TestResult {
+    // Issue #2826: flag-gated hw_init remainder decision.
+    use crate::alps::{hw_init_plan, AlpsVersion, FLAG_DUALPOINT, FLAG_PASS};
+    let v2 = hw_init_plan(AlpsVersion::V2, FLAG_PASS | FLAG_DUALPOINT);
+    if !v2.passthrough_bracket || v2.trackstick_setup || v2.extended_passthrough {
+        return TestResult::Fail("v2 PASS model must bracket only");
+    }
+    if hw_init_plan(AlpsVersion::V2, 0).passthrough_bracket {
+        return TestResult::Fail("v2 without FLAG_PASS must not bracket");
+    }
+    let v3 = hw_init_plan(AlpsVersion::V3, FLAG_DUALPOINT);
+    if !v3.trackstick_setup || v3.passthrough_bracket {
+        return TestResult::Fail("v3 DualPoint must set up trackstick only");
+    }
+    if hw_init_plan(AlpsVersion::V3Rushmore, 0).trackstick_setup {
+        return TestResult::Fail("Rushmore without DualPoint must not set up trackstick");
+    }
+    if !hw_init_plan(AlpsVersion::V6, FLAG_PASS).extended_passthrough
+        || hw_init_plan(AlpsVersion::V7, FLAG_PASS).extended_passthrough
+    {
+        return TestResult::Fail("extended passthrough is v6+FLAG_PASS only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/alps", smoke_alps_hw_init_plan_gating);

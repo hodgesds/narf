@@ -805,6 +805,37 @@ fn poll_cmd<T: AlpsTransport>(t: &mut T, buf: &mut [u8]) -> bool {
     t.send(CMD_POLL) && t.recv_exact(buf)
 }
 
+/// Remainder of Linux `alps_hw_init` that
+/// [`enter_absolute_mode`] does not perform (issue #2826):
+/// it gets the version, not the model flags, so the
+/// flag-gated setup steps cannot run there. This plan is
+/// the decision half — which steps a given model needs —
+/// so the flags-aware entry point wires exactly these and
+/// no others: the v1/v2 `ALPS_PASS` passthrough bracket
+/// only on `FLAG_PASS` models, v3/Rushmore trackstick
+/// setup (`alps_setup_trackstick_v3`) only on
+/// `FLAG_DUALPOINT` models, and the v6 passthrough
+/// extended mode only on `FLAG_PASS` models.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlpsHwInitPlan {
+    pub passthrough_bracket: bool,
+    pub trackstick_setup: bool,
+    pub extended_passthrough: bool,
+}
+
+/// Decide the flag-gated `hw_init` remainder for one model
+/// (see [`AlpsHwInitPlan`]).
+pub const fn hw_init_plan(version: AlpsVersion, flags: u16) -> AlpsHwInitPlan {
+    let pass = flags & FLAG_PASS != 0;
+    let dualpoint = flags & FLAG_DUALPOINT != 0;
+    AlpsHwInitPlan {
+        passthrough_bracket: matches!(version, AlpsVersion::V1 | AlpsVersion::V2) && pass,
+        trackstick_setup: matches!(version, AlpsVersion::V3 | AlpsVersion::V3Rushmore)
+            && dualpoint,
+        extended_passthrough: matches!(version, AlpsVersion::V6) && pass,
+    }
+}
+
 /// Poll the pad for its current motion packet (Linux
 /// `alps_poll`, used by the resync path): on an `ALPS_PASS`
 /// model, wrap the poll in pass-through mode; `POLL` for one
