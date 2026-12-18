@@ -86,6 +86,13 @@ pub(crate) struct Jbd {
     aborted: AtomicBool,
     /// The running transaction: filesystem block → its latest contents.
     running: IrqSafeSpinLock<BTreeMap<u64, Arc<[u8]>>>,
+    /// Serializes `journal_write`'s read-modify-write per
+    /// metadata block (issue #3276): without it two concurrent
+    /// writers to the same block clone the same running copy
+    /// and one update is lost. Not held across commit I/O —
+    /// a write landing during a commit is retained by the
+    /// commit's snapshot-identity removal below.
+    write_lock: Mutex<()>,
     /// Blocks freed in the running transaction: start → end (exclusive).
     held: IrqSafeSpinLock<BTreeMap<u64, u64>>,
     /// Blocks the running transaction may hold before a commit is due.
@@ -125,6 +132,7 @@ impl Jbd {
             active: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             running: IrqSafeSpinLock::new(BTreeMap::new()),
+            write_lock: Mutex::new(()),
             held: IrqSafeSpinLock::new(BTreeMap::new()),
             limit: AtomicUsize::new(limit),
             started_ns: AtomicU64::new(0),
@@ -240,6 +248,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let Some(jbd) = self.jbd.as_ref() else {
             return Err(FsError::Io(narf_block::BlockError::IOError));
         };
+        // Serialize the clone-patch-insert read-modify-write
+        // (issue #3276); see `Jbd::write_lock`.
+        let _write = jbd.write_lock.lock().await;
         let bs = self.block_size() as u64;
         let mut cursor = 0usize;
         while cursor < src.len() {
@@ -443,9 +454,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let result = self.commit_blocks(jbd, &mut journal, &blocks).await;
         match result {
             Ok(()) => {
-                jbd.running.lock().clear();
-                jbd.held.lock().clear();
-                jbd.started_ns.store(0, Ordering::Relaxed);
+                // Remove only the snapshot this commit
+                // checkpointed (issue #3276): a newer copy a
+                // writer landed during the commit I/O starts
+                // the next transaction and must not be cleared
+                // with the old one.
+                let mut running = jbd.running.lock();
+                running.retain(|block, data| {
+                    !blocks
+                        .iter()
+                        .any(|(b, d)| b == block && Arc::ptr_eq(d, data))
+                });
+                if running.is_empty() {
+                    jbd.held.lock().clear();
+                    jbd.started_ns.store(0, Ordering::Relaxed);
+                }
                 Ok(())
             }
             Err(error) => {
