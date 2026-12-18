@@ -153,6 +153,7 @@ pub mod proc_thermal;
 pub mod regulator;
 pub mod regulator_supply;
 pub mod rtc_cmos;
+pub mod regulator_pmic;
 /// The ARM PL031 RTC's alarm, `rtc0`'s hardware on aarch64 (rtc-pl031).
 pub mod rtc_pl031;
 /// ACPI Smart Battery Subsystem (ACPI0002): SBS battery /
