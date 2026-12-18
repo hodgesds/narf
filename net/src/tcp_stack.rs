@@ -693,20 +693,28 @@ fn dispatch_l3_proto(
             // The IPv6 stack resolves its namespace from the iface name
             // (`iface::lookup`, as in `handle_tcp6`/`handle_udp6`), so the
             // arm passes the same `iface_name.unwrap_or("")` the IPv4 arm
-            // uses. There is no IPv6 route/egress forwarding path yet
-            // (#2034), so a unicast packet whose destination is not
-            // assigned to this node is not delivered locally, mirroring
-            // the IPv4 `deliver_locally_in` gate in `handle_ipv4` —
-            // without it the host would answer Echo Requests addressed
-            // to other nodes. Multicast (ff00::/8: NDP/RA/MLD) and
-            // loopback (::1) always pass. NOTE: this calls `rx_frame`,
-            // not `rx_frame_l2` — the `L2Dst` threading lives on open
-            // draft #2038 and does not exist on main yet; switching the
-            // arm once #2038 lands is a one-line follow-up.
+            // uses. A unicast packet whose destination is not assigned
+            // to this node is transit, mirroring the IPv4
+            // `deliver_locally_in` gate in `handle_ipv4` — without it
+            // the host would answer Echo Requests addressed to other
+            // nodes. Transit goes to `ip6_forward` (#2034): route
+            // lookup, hop-limit Time Exceeded, egress-MTU Packet Too
+            // Big, or emission with the hop limit decremented, all
+            // gated on the ingress interface's forwarding sysctl
+            // (default off: silent drop, as a non-forwarding host).
+            // Multicast (ff00::/8: NDP/RA/MLD) and loopback (::1)
+            // always pass to local delivery. NOTE: this calls
+            // `rx_frame`, not `rx_frame_l2` — the `L2Dst` threading
+            // lives on open draft #2038 and does not exist on main
+            // yet; switching the arm once #2038 lands is a one-line
+            // follow-up.
             if ipv6_deliver_locally(net_ns_id, body) {
                 let _ = crate::ipv6_stack::rx_frame_csum(iface_name.unwrap_or(""), body, csum.l4);
-            } else {
-                ipv6_transit_time_exceeded(net_ns_id, iface_name.unwrap_or(""), &eth, body);
+            } else if eth.dst[0] & 1 == 0 {
+                // RFC 4443 §2.4(e.3) companion at L2: never forward
+                // or answer a frame that arrived by link-layer
+                // multicast/broadcast.
+                let _ = crate::ip_forward::try_forward6(net_ns_id, iface_name.unwrap_or(""), body);
             }
         }
         _ => {}
@@ -726,46 +734,6 @@ fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
     dst[0] == 0xff
         || dst == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
         || crate::ipv6::addrs::is_local_in(net_ns_id, &dst)
-}
-
-/// Transit Time Exceeded generation for non-local IPv6 unicast
-/// (#2034). Route lookup and egress forwarding do not exist yet,
-/// so a forwardable packet is still dropped — but the hop-limit
-/// error needs neither: Linux `ip6_forward` reports a packet whose
-/// hop limit is exhausted before it ever picks an egress. When
-/// this interface forwards (`net.ipv6.conf.<dev>.forwarding`), the
-/// frame arrived by unicast L2, and the pure `ip6_forward_decision`
-/// says TimeExceeded, originate ICMPv6 Time Exceeded code 0 from a
-/// source address on the ingress interface. Packet Too Big stays
-/// unwired: it needs the egress MTU only route lookup knows.
-/// A missing source address drops silently, as does every other
-/// decision arm.
-fn ipv6_transit_time_exceeded(net_ns_id: u64, iface: &str, eth: &pkt::EthHeader, body: &[u8]) {
-    use crate::ip_forward::{ip6_forward_decision, Ip6ForwardDecision};
-    // RFC 4443 §2.4(e.3) companion at L2: never answer a frame
-    // that arrived by link-layer multicast/broadcast.
-    if eth.dst[0] & 1 != 0 {
-        return;
-    }
-    let forwarding = narf_lib::sysctl::ipv6::device_forwarding(iface);
-    // u32::MAX egress MTU: hop-limit is checked before MTU in the
-    // decision, and no real MTU is known without a route, so only
-    // the TimeExceeded arm can fire here.
-    if ip6_forward_decision(forwarding, body, u32::MAX) != Ip6ForwardDecision::TimeExceeded {
-        return;
-    }
-    let mut dst = [0u8; 16];
-    dst.copy_from_slice(&body[24..40]);
-    let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, iface, &dst) else {
-        return;
-    };
-    let _ = crate::ipv6_stack::send_icmp6_error_in(
-        net_ns_id,
-        iface,
-        src,
-        crate::ipv6_stack::Icmp6ErrorKind::TimeExceeded(0),
-        body,
-    );
 }
 
 /// Flush this CPU's held GRO flows. Drivers call this at NAPI-complete / when
