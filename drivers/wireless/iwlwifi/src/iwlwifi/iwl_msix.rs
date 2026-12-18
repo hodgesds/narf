@@ -743,9 +743,7 @@ pub fn per_queue_servicing_ready(
     pump_tasks: u8,
     handlers_installed: u8,
 ) -> bool {
-    plan.is_per_queue()
-        && pump_tasks >= plan.queues()
-        && handlers_installed >= plan.queues()
+    plan.is_per_queue() && pump_tasks >= plan.queues() && handlers_installed >= plan.queues()
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -754,7 +752,6 @@ mod flood2_2998_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_iwlwifi_per_queue_servicing_ready() -> TestResult {
-
         let per_queue = match QueueVectorPlan::per_queue(4, 8) {
             Some(plan) => plan,
             None => return TestResult::Fail("per-queue plan must construct"),
@@ -772,5 +769,8 @@ mod flood2_2998_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/wireless/iwlwifi", smoke_iwlwifi_per_queue_servicing_ready);
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi",
+        smoke_iwlwifi_per_queue_servicing_ready
+    );
 }

@@ -4642,7 +4642,6 @@ mod flood2_2937_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_mt76_rx_checksum_state() -> TestResult {
-
         if rx_checksum_state(true, true) != RxChecksum::Verified
             || rx_checksum_state(true, false) != RxChecksum::Bad
             || rx_checksum_state(false, true) != RxChecksum::Unverified

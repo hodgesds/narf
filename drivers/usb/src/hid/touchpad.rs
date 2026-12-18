@@ -1225,7 +1225,6 @@ mod flood2_2806_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_usb_touchpad_resume_action() -> TestResult {
-
         if usb_resume_action(true, false, true) != UsbResumeAction::ReleaseAndReapplyMode
             || usb_resume_action(true, true, false) != UsbResumeAction::ReapplyMode
             || usb_resume_action(false, false, true) != UsbResumeAction::ReapplyMode

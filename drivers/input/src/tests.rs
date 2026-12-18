@@ -27841,14 +27841,11 @@ fn smoke_hid_mt_orientation() -> TestResult {
     {
         return TestResult::Fail("wide=1, tall/square=0");
     }
-    if mt_orientation(Some(10), Some(4), true) != 0
-        || mt_orientation(Some(4), Some(10), true) != 1
+    if mt_orientation(Some(10), Some(4), true) != 0 || mt_orientation(Some(4), Some(10), true) != 1
     {
         return TestResult::Fail("ORIENTATION_INVERT must flip");
     }
-    if mt_orientation(None, Some(4), true) != 0
-        || mt_orientation(Some(10), None, false) != 0
-    {
+    if mt_orientation(None, Some(4), true) != 0 || mt_orientation(Some(10), None, false) != 0 {
         return TestResult::Fail("missing geometry must report 0");
     }
     TestResult::Pass

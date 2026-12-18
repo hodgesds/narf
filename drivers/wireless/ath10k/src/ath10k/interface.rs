@@ -2217,7 +2217,6 @@ mod flood2_2981_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_ath10k_monitor_admission() -> TestResult {
-
         if ath10k_monitor_admission(false, false, 0) != Ath10kMonitorAdmission::Unsupported
             || ath10k_monitor_admission(true, true, 0) != Ath10kMonitorAdmission::BusyUp
             || ath10k_monitor_admission(true, false, 1) != Ath10kMonitorAdmission::BusyUp

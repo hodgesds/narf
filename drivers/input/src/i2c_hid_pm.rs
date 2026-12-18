@@ -274,8 +274,7 @@ pub fn pump_suspended() -> bool {
 /// drain half — a read that began before suspend is
 /// counted until it ends, and suspend may only sleep the
 /// device once [`pump_drained`] holds.
-static PUMP_IN_FLIGHT: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+static PUMP_IN_FLIGHT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Begin one pump read: `false` when suspended (the pump
 /// parks instead), otherwise the read is counted in flight
@@ -311,7 +310,6 @@ pub fn pump_read_end() {
 pub fn pump_drained() -> bool {
     PUMP_IN_FLIGHT.load(core::sync::atomic::Ordering::Acquire) == 0
 }
-
 
 /// Whether the "i2c-hid" async hook is registered. `register_pm`
 /// is called once from the `i2c-hid-probe` initcalls; the flag
@@ -1787,7 +1785,6 @@ mod flood2_2817_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_i2c_hid_resume_order() -> TestResult {
-
         if i2c_hid_resume_next(false, true, true, true) != I2cHidResumeStep::RestorePower
             || i2c_hid_resume_next(true, false, true, true) != I2cHidResumeStep::ReapplyMode
             || i2c_hid_resume_next(true, true, false, true) != I2cHidResumeStep::EnableIrq

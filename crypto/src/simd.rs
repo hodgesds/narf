@@ -535,15 +535,10 @@ mod flood2_3110_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_crypto_simd_level_selection() -> TestResult {
-
-        if crypto_simd_level(true, false, true, true, true, true)
-            != CryptoSimdLevel::Avx512
-            || crypto_simd_level(true, true, true, true, true, true)
-                != CryptoSimdLevel::Avx2
-            || crypto_simd_level(true, false, false, true, true, false)
-                != CryptoSimdLevel::Sse
-            || crypto_simd_level(true, false, true, true, false, false)
-                != CryptoSimdLevel::Portable
+        if crypto_simd_level(true, false, true, true, true, true) != CryptoSimdLevel::Avx512
+            || crypto_simd_level(true, true, true, true, true, true) != CryptoSimdLevel::Avx2
+            || crypto_simd_level(true, false, false, true, true, false) != CryptoSimdLevel::Sse
+            || crypto_simd_level(true, false, true, true, false, false) != CryptoSimdLevel::Portable
         {
             return TestResult::Fail("widest level the section can save wins");
         }

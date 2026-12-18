@@ -2481,5 +2481,8 @@ mod monitor_capture_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/wireless/rtlwifi", smoke_rtlwifi_monitor_capture_gate);
+    kernel_test_in!(
+        "drivers/wireless/rtlwifi",
+        smoke_rtlwifi_monitor_capture_gate
+    );
 }

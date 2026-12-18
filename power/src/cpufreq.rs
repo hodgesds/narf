@@ -3477,9 +3477,7 @@ mod flood2_2932_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_cpufreq_driver_precedence() -> TestResult {
-
-        if cpufreq_driver_choice(true, true, true, true)
-            != CpufreqDriverChoice::AlreadyRegistered
+        if cpufreq_driver_choice(true, true, true, true) != CpufreqDriverChoice::AlreadyRegistered
             || cpufreq_driver_choice(false, true, true, true) != CpufreqDriverChoice::Vendor
             || cpufreq_driver_choice(false, false, true, true) != CpufreqDriverChoice::AcpiPss
             || cpufreq_driver_choice(false, false, false, true) != CpufreqDriverChoice::Scmi

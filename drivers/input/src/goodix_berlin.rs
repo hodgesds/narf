@@ -2766,7 +2766,6 @@ mod flood2_3001_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_berlin_power_sequence() -> TestResult {
-
         if berlin_power_next(false, true, true, true) != BerlinPowerStep::EnableVddio
             || berlin_power_next(true, false, true, true) != BerlinPowerStep::EnableAvdd
             || berlin_power_next(true, true, false, true) != BerlinPowerStep::DeassertReset

@@ -830,8 +830,7 @@ pub const fn hw_init_plan(version: AlpsVersion, flags: u16) -> AlpsHwInitPlan {
     let dualpoint = flags & FLAG_DUALPOINT != 0;
     AlpsHwInitPlan {
         passthrough_bracket: matches!(version, AlpsVersion::V1 | AlpsVersion::V2) && pass,
-        trackstick_setup: matches!(version, AlpsVersion::V3 | AlpsVersion::V3Rushmore)
-            && dualpoint,
+        trackstick_setup: matches!(version, AlpsVersion::V3 | AlpsVersion::V3Rushmore) && dualpoint,
         extended_passthrough: matches!(version, AlpsVersion::V6) && pass,
     }
 }
@@ -3434,7 +3433,6 @@ mod flood2_2826_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_alps_hw_init_tap_plan() -> TestResult {
-
         let v5 = hw_init_tap_plan(AlpsVersion::V5, FLAG_BUTTONPAD | FLAG_STICK_BITS);
         if !v5.tap_mode || !v5.buttonpad || !v5.stick_bits {
             return TestResult::Fail("v5 flagged model gets all three steps");

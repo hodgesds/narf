@@ -259,7 +259,6 @@ mod flood2_2988_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_rtl8192de_rf_state_accounting() -> TestResult {
-
         if rf_state_account(0, 1 << 29, RfStateTarget::Sleep) != (1 << 29, true)
             || rf_state_account(1 << 29, 1 << 28, RfStateTarget::On) != (1 << 29, false)
             || rf_state_account(1 << 29, 1 << 29, RfStateTarget::On) != (0, true)
@@ -269,5 +268,8 @@ mod flood2_2988_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/wireless/rtl8192de", smoke_rtl8192de_rf_state_accounting);
+    kernel_test_in!(
+        "drivers/wireless/rtl8192de",
+        smoke_rtl8192de_rf_state_accounting
+    );
 }
