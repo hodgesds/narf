@@ -439,3 +439,148 @@ mod tests {
     }
     kernel_test_in!("drivers/sound", snd_dummy_timer_pointer);
 }
+
+/// snd-dummy reference-consumer PCM start core: the stream must be open,
+/// the rate must be a standard audio rate, the period must be non-zero, and
+/// starting an already-running timer is idempotent. This is the consumer
+/// the .ko reference slice drives through SND_OP ops.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SndDummyPcmInput {
+    /// open.
+    pub open: bool,
+    /// rate hz.
+    pub rate_hz: u32,
+    /// period frames.
+    pub period_frames: u32,
+    /// timer running.
+    pub timer_running: bool,
+}
+
+/// Outcome of the timer-paced PCM start decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SndDummyPcmDecision {
+    /// StartTimer.
+    StartTimer,
+    /// AlreadyRunning.
+    AlreadyRunning,
+    /// RefuseClosed.
+    RefuseClosed,
+    /// RefuseRate.
+    RefuseRate,
+    /// RefusePeriod.
+    RefusePeriod,
+}
+
+/// Decide the snd dummy pcm outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_snd_dummy_pcm(input: SndDummyPcmInput) -> SndDummyPcmDecision {
+    if !input.open {
+        return SndDummyPcmDecision::RefuseClosed;
+    }
+    if !(input.rate_hz == 8000
+        || input.rate_hz == 16000
+        || input.rate_hz == 32000
+        || input.rate_hz == 44100
+        || input.rate_hz == 48000
+        || input.rate_hz == 96000
+        || input.rate_hz == 192000)
+    {
+        return SndDummyPcmDecision::RefuseRate;
+    }
+    if input.period_frames == 0 {
+        return SndDummyPcmDecision::RefusePeriod;
+    }
+    if input.timer_running {
+        return SndDummyPcmDecision::AlreadyRunning;
+    }
+    SndDummyPcmDecision::StartTimer
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn snd_dummy_pcm_decision_code(decision: SndDummyPcmDecision) -> u32 {
+    match decision {
+        SndDummyPcmDecision::StartTimer => 0,
+        SndDummyPcmDecision::AlreadyRunning => 1,
+        SndDummyPcmDecision::RefuseClosed => 2,
+        SndDummyPcmDecision::RefuseRate => 3,
+        SndDummyPcmDecision::RefusePeriod => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn snd_dummy_pcm_is_refusal(decision: SndDummyPcmDecision) -> bool {
+    matches!(
+        decision,
+        SndDummyPcmDecision::RefuseClosed
+            | SndDummyPcmDecision::RefuseRate
+            | SndDummyPcmDecision::RefusePeriod
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod snd_dummy_pcm_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_snd_dummy_pcm_wave3700() -> TestResult {
+        if decide_snd_dummy_pcm(SndDummyPcmInput {
+            open: false,
+            rate_hz: 48000,
+            period_frames: 1024,
+            timer_running: false,
+        }) != SndDummyPcmDecision::RefuseClosed
+        {
+            return TestResult::Fail("snd-dummy-pcm decision wrong");
+        }
+        if decide_snd_dummy_pcm(SndDummyPcmInput {
+            open: true,
+            rate_hz: 12345,
+            period_frames: 1024,
+            timer_running: false,
+        }) != SndDummyPcmDecision::RefuseRate
+        {
+            return TestResult::Fail("snd-dummy-pcm decision wrong");
+        }
+        if decide_snd_dummy_pcm(SndDummyPcmInput {
+            open: true,
+            rate_hz: 48000,
+            period_frames: 0,
+            timer_running: false,
+        }) != SndDummyPcmDecision::RefusePeriod
+        {
+            return TestResult::Fail("snd-dummy-pcm decision wrong");
+        }
+        if decide_snd_dummy_pcm(SndDummyPcmInput {
+            open: true,
+            rate_hz: 48000,
+            period_frames: 1024,
+            timer_running: true,
+        }) != SndDummyPcmDecision::AlreadyRunning
+        {
+            return TestResult::Fail("snd-dummy-pcm decision wrong");
+        }
+        if decide_snd_dummy_pcm(SndDummyPcmInput {
+            open: true,
+            rate_hz: 48000,
+            period_frames: 1024,
+            timer_running: false,
+        }) != SndDummyPcmDecision::StartTimer
+        {
+            return TestResult::Fail("snd-dummy-pcm decision wrong");
+        }
+        if snd_dummy_pcm_decision_code(SndDummyPcmDecision::StartTimer) != 0 {
+            return TestResult::Fail("snd-dummy-pcm decision code wrong");
+        }
+        if !snd_dummy_pcm_is_refusal(SndDummyPcmDecision::RefuseClosed) {
+            return TestResult::Fail("snd-dummy-pcm refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/sound/src", smoke_snd_dummy_pcm_wave3700);
+}
