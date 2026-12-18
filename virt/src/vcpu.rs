@@ -649,10 +649,14 @@ impl DebugregsState {
 /// before the first refusal; dispatch preserves that). The list
 /// is the set a first Linux guest needs: paravirt clock/steal,
 /// syscall/segment bases, APIC base, PAT, sysenter, TSC, EFER.
-/// Host MSRs (power, thermal, speculation control, topology)
-/// are never guest-visible.
+/// Host MSRs (power, thermal, topology) are never
+/// guest-visible. IA32_SPEC_CTRL is the exception: the guest's
+/// own IBRS/STIBP/SSBD state lives in the VMCB field under
+/// V_SPEC_CTRL (#4424), so the VMM must be able to save and
+/// restore it like Linux `msr_based_features` allows.
 pub const MSR_ALLOWLIST: &[u32] = &[
     0x0000_0010, // IA32_TSC
+    0x0000_0048, // IA32_SPEC_CTRL (guest IBRS/STIBP/SSBD)
     0x0000_001b, // IA32_APIC_BASE
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
@@ -726,6 +730,13 @@ impl MsrState {
         // vendor dispatch that would #GP the guest's own
         // read-back of it (#4171).
         if index == MSR_KVM_POLL_CONTROL && data & !1 != 0 {
+            return Err(Errno::Einval);
+        }
+        // SPEC_CTRL defines IBRS/STIBP/SSBD (bits 0..2); a
+        // reserved bit would #GP the guest's own read-back in
+        // SVM dispatch, so refuse it at SET_MSRS like
+        // POLL_CONTROL above.
+        if index == 0x0000_0048 && data & !0b111 != 0 {
             return Err(Errno::Einval);
         }
         match index {
@@ -1474,6 +1485,12 @@ mod tests {
         // Disabling via enable-bit clear unregisters the page.
         msrs.set(MSR_KVM_SYSTEM_TIME_NEW, 0x1000).unwrap();
         assert_eq!(msrs.pv_pages.system_time_gpa, None);
+        // SPEC_CTRL round-trips for VMM save/restore; reserved
+        // bits are refused.
+        msrs.set(0x48, 0b101).unwrap();
+        assert_eq!(msrs.get(0x48), Ok(0b101));
+        assert_eq!(msrs.set(0x48, 1 << 3), Err(Errno::Einval));
+        assert_eq!(msrs.get(0x48), Ok(0b101));
     }
 
     #[test]

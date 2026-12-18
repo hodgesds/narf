@@ -1323,6 +1323,7 @@ pub(crate) const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 pub(crate) const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
 pub(crate) const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
 pub(crate) const MSR_PAT: u32 = 0x0000_0277;
+pub(crate) const MSR_SPEC_CTRL: u32 = 0x0000_0048;
 pub(crate) const MSR_STAR: u32 = 0xc000_0081;
 pub(crate) const MSR_LSTAR: u32 = 0xc000_0082;
 pub(crate) const MSR_CSTAR: u32 = 0xc000_0083;
@@ -1347,6 +1348,9 @@ pub fn msrs_to_svm(vcpu: &Vcpu, vmcb: &mut Vmcb) {
             MSR_SYSENTER_ESP => vmcb.save.sysenter_esp = value,
             MSR_SYSENTER_EIP => vmcb.save.sysenter_eip = value,
             MSR_PAT => vmcb.save.g_pat = value,
+            // Guest SPEC_CTRL: hardware swaps the VMCB field
+            // around VMRUN under V_SPEC_CTRL (#4424).
+            MSR_SPEC_CTRL => vmcb.save.spec_ctrl = value,
             _ => {}
         }
     }
@@ -1367,6 +1371,7 @@ pub fn msrs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
         (MSR_SYSENTER_ESP, vmcb.save.sysenter_esp),
         (MSR_SYSENTER_EIP, vmcb.save.sysenter_eip),
         (MSR_PAT, vmcb.save.g_pat),
+        (MSR_SPEC_CTRL, vmcb.save.spec_ctrl),
     ];
     for (index, value) in pairs {
         let _ = vcpu.msrs.set(index, value);
