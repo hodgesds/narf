@@ -22,6 +22,7 @@
 pub mod args;
 pub mod bgrt;
 pub mod dtb_crc;
+pub mod psci_conduit;
 pub mod esrt;
 pub mod firmware;
 pub mod info;
