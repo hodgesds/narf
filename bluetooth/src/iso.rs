@@ -250,3 +250,116 @@ mod tests {
     }
     kernel_test_in!("bluetooth/iso", smoke_iso_cig_cis_builders);
 }
+
+/// `HCI_LE_Create_BIG` parameters (Bluetooth Core Vol 4 Part E
+/// §7.8.103, #4062 BIG remainder): a broadcast isochronous
+/// group on an advertising handle. Encoders are pure with
+/// range validation, like the CIG builders above; issuing
+/// them and tracking LE BIG Complete remain the remainder.
+/// No hardware claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BigParams {
+    pub big_handle: u8,
+    pub adv_handle: u8,
+    /// 1..=31 broadcast isochronous streams.
+    pub num_bis: u8,
+    /// SDU interval in µs, 255..=0x0F_FFFF (24-bit).
+    pub sdu_interval: u32,
+    /// Max SDU, 1..=4095.
+    pub max_sdu: u16,
+    /// Max transport latency in ms, 5..=4000.
+    pub max_transport_latency: u16,
+    /// Retransmission number, 0..=30.
+    pub rtn: u8,
+    /// PHY: exactly one of 1M (1), 2M (2), Coded (4).
+    pub phy: u8,
+    /// 0 = sequential, 1 = interleaved.
+    pub packing: u8,
+    /// 0 = unframed, 1 = framed.
+    pub framing: u8,
+    /// Broadcast code; all-zero when unencrypted.
+    pub broadcast_code: [u8; 16],
+    pub encrypted: bool,
+}
+
+/// Encode `HCI_LE_Create_BIG` (31 bytes). `None` on any
+/// out-of-range field, including an encryption flag whose
+/// broadcast code is all zero (the controller would accept a
+/// guessable code; refusing locally is the honest failure).
+pub fn encode_create_big(p: &BigParams) -> Option<[u8; 31]> {
+    if !(1..=31).contains(&p.num_bis)
+        || !(255..=0x0f_ffff).contains(&p.sdu_interval)
+        || !(1..=4095).contains(&p.max_sdu)
+        || !(5..=4000).contains(&p.max_transport_latency)
+        || p.rtn > 30
+        || !matches!(p.phy, 1 | 2 | 4)
+        || p.packing > 1
+        || p.framing > 1
+        || (p.encrypted && p.broadcast_code == [0; 16])
+        || (!p.encrypted && p.broadcast_code != [0; 16])
+    {
+        return None;
+    }
+    let mut out = [0u8; 31];
+    out[0] = p.big_handle;
+    out[1] = p.adv_handle;
+    out[2] = p.num_bis;
+    out[3..6].copy_from_slice(&p.sdu_interval.to_le_bytes()[..3]);
+    out[6..8].copy_from_slice(&p.max_sdu.to_le_bytes());
+    out[8..10].copy_from_slice(&p.max_transport_latency.to_le_bytes());
+    out[10] = p.rtn;
+    out[11] = p.phy;
+    out[12] = p.packing;
+    out[13] = p.framing;
+    out[14] = u8::from(p.encrypted);
+    out[15..31].copy_from_slice(&p.broadcast_code);
+    Some(out)
+}
+
+/// Encode `HCI_LE_Terminate_BIG` (§7.8.104): handle + reason
+/// (an HCI error code, e.g. 0x16 Connection Terminated by
+/// Local Host).
+pub fn encode_terminate_big(big_handle: u8, reason: u8) -> [u8; 2] {
+    [big_handle, reason]
+}
+
+#[cfg(test)]
+mod w2l5_big_tests {
+    use super::*;
+
+    fn params() -> BigParams {
+        BigParams {
+            big_handle: 1,
+            adv_handle: 2,
+            num_bis: 2,
+            sdu_interval: 10_000,
+            max_sdu: 100,
+            max_transport_latency: 50,
+            rtn: 2,
+            phy: 2,
+            packing: 0,
+            framing: 0,
+            broadcast_code: [0; 16],
+            encrypted: false,
+        }
+    }
+
+    #[test]
+    fn create_big_layout_and_ranges() {
+        let out = encode_create_big(&params()).expect("valid BIG");
+        assert_eq!(out[0], 1);
+        assert_eq!(out[2], 2);
+        assert_eq!(&out[3..6], &[0x10, 0x27, 0x00]);
+        assert_eq!(out[11], 2);
+        let mut bad = params();
+        bad.num_bis = 0;
+        assert!(encode_create_big(&bad).is_none());
+        bad = params();
+        bad.phy = 3;
+        assert!(encode_create_big(&bad).is_none());
+        bad = params();
+        bad.encrypted = true;
+        assert!(encode_create_big(&bad).is_none());
+        assert_eq!(encode_terminate_big(1, 0x16), [1, 0x16]);
+    }
+}
