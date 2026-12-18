@@ -160,6 +160,7 @@ pub mod rtc_pl031;
 /// service it feeds is x86_64-gated too.
 #[cfg(target_arch = "x86_64")]
 pub mod sbs;
+pub mod regulator_sequence;
 pub mod smbus;
 pub mod thermal;
 pub mod thermal_pm;
