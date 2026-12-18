@@ -244,13 +244,18 @@ const AMD_ZEN4_PERFMON_EVENT_MAP: [u64; PERF_COUNT_HW_MAX as usize] = [
 /// Linux `amd_pmu_event_map`: Zen 4 (family 19h models 60h-7fh, or
 /// family 1ah+) gets the Zen 4 map, family 19h the Zen 2 map, family
 /// 17h/18h the Zen 1 map, older parts the legacy map. Linux keys Zen 2
-/// (family 17h models 31h+) off `X86_FEATURE_ZEN2`; NARF has no such
-/// feature bit, so Zen 2 parts take the Zen 1 stalled-cycles entries
-/// until one exists.
+/// off `X86_FEATURE_ZEN2`, which `bsp_init_amd` sets for exactly the
+/// family 17h model ranges 30h-4fh, 60h-7fh, 90h-91h and a0h-afh
+/// (Zen 1 is 00h-2fh and 50h-5fh); NARF has no such feature bit, so
+/// the same ranges are spelled out here (#3669). Without this, Zen 2
+/// parts took the Zen 1 stalled-cycles entries (PMCx087, which Linux
+/// removed on Zen 2+ for sampling zero) instead of PMCx0A9.
 fn amd_event_map(model: PmuModel) -> [u64; PERF_COUNT_HW_MAX as usize] {
+    let zen2 = model.family == 0x17
+        && matches!(model.model, 0x30..=0x4f | 0x60..=0x7f | 0x90..=0x91 | 0xa0..=0xaf);
     if model.family >= 0x1a || (model.family == 0x19 && model.model >= 0x60) {
         AMD_ZEN4_PERFMON_EVENT_MAP
-    } else if model.family >= 0x19 {
+    } else if model.family >= 0x19 || zen2 {
         AMD_ZEN2_PERFMON_EVENT_MAP
     } else if model.family >= 0x17 {
         AMD_ZEN1_PERFMON_EVENT_MAP
@@ -356,6 +361,18 @@ pub fn hardware_event_map(model: PmuModel, pmu: CorePmu) -> [u64; PERF_COUNT_HW_
         if model.events_maskl & (1 << bit) != 0 {
             map[id] = 0;
         }
+    }
+    // intel_nehalem_quirk (erratum AAJ80): when CPUID.0AH:EBX reports
+    // the architectural branch-misses-retired event absent on Nehalem,
+    // Linux substitutes BR_MISP_EXEC.ANY (0x7f89) and clears the mask
+    // bit so the arch-events quirk does not zero it. It over-counts,
+    // but the architectural event is, in Linux's words, often
+    // completely bogus on the affected parts (#3669).
+    if pmu == CorePmu::Cpu
+        && intel_uarch(model) == IntelUarch::Nehalem
+        && model.events_maskl & (1 << 6) != 0
+    {
+        map[5] = 0x7f89; // PERF_COUNT_HW_BRANCH_MISSES
     }
     map
 }
@@ -1790,6 +1807,45 @@ mod tests {
             || resolve_hardware_on(zen1, CorePmu::Cpu, 8).map(|e| e.evtsel) != Ok(0x0187)
         {
             return TestResult::Fail("AMD Zen 1 generic map");
+        }
+        // Zen 2 (family 17h models 30h-4fh/60h-7fh/90h-91h/a0h-afh,
+        // Linux's X86_FEATURE_ZEN2 ranges): Zen 2 map — stalled-frontend
+        // PMCx0A9, no stalled-backend. The Zen 1 ranges either side
+        // (2fh, 50h-5fh) keep the Zen 1 pair.
+        for m in [0x31u8, 0x71, 0x90, 0xa0] {
+            let zen2 = PmuModel { model: m, ..zen1 };
+            if resolve_hardware_on(zen2, CorePmu::Cpu, 7).map(|e| e.evtsel) != Ok(0x00a9)
+                || resolve_hardware_on(zen2, CorePmu::Cpu, 8) != Err(ResolveError::NoEnt)
+            {
+                return TestResult::Fail("AMD Zen 2 generic map (family 17h)");
+            }
+        }
+        for m in [0x2fu8, 0x50] {
+            let zen1_edge = PmuModel { model: m, ..zen1 };
+            if resolve_hardware_on(zen1_edge, CorePmu::Cpu, 7).map(|e| e.evtsel) != Ok(0x0287) {
+                return TestResult::Fail("AMD Zen 1 generic map (range edge)");
+            }
+        }
+        // Nehalem erratum AAJ80: EBX bit 6 (branch-misses-retired
+        // absent) substitutes BR_MISP_EXEC.ANY 0x7f89 instead of
+        // zeroing branch-misses; a non-Nehalem part with the same mask
+        // still gets ENOENT.
+        let nehalem = PmuModel {
+            amd: false,
+            family: 6,
+            model: 0x1e,
+            version: 3,
+            events_maskl: 1 << 6,
+        };
+        if resolve_hardware_on(nehalem, CorePmu::Cpu, 5).map(|e| e.evtsel) != Ok(0x7f89) {
+            return TestResult::Fail("intel_nehalem_quirk AAJ80");
+        }
+        let sandy = PmuModel {
+            model: 0x2a,
+            ..nehalem
+        };
+        if resolve_hardware_on(sandy, CorePmu::Cpu, 5) != Err(ResolveError::NoEnt) {
+            return TestResult::Fail("intel_arch_events_quirk branch-misses");
         }
         TestResult::Pass
     }
