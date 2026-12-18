@@ -4959,7 +4959,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // not a zero-window condition — ACKs for the data in flight
                 // re-open it, and the RTO covers their loss. Arming here
                 // sent probes in the middle of fast recovery.
-                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && !t.send_buf.is_empty() {
+                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq)) {
                     t.persist_backoff_ns = PERSIST_INITIAL_NS;
                     t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
@@ -5146,7 +5146,7 @@ fn pump_send_queued_once(
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
-                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && !t.send_buf.is_empty() {
+                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq)) {
                     t.persist_backoff_ns = PERSIST_INITIAL_NS;
                     t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
