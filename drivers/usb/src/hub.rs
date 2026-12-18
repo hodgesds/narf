@@ -1174,3 +1174,124 @@ impl UsbHub {
         }
     }
 }
+
+/// Hub transaction-translator recovery for split-transaction errors (census
+/// gap 5): no TT or no error is a no-op, the first failures clear the TT
+/// buffer while the port stays enabled, a disabled port resets the TT, and
+/// exhausting retries escalates to a port reset instead of looping forever.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubTtRecoveryInput {
+    /// tt present.
+    pub tt_present: bool,
+    /// split error.
+    pub split_error: bool,
+    /// port enabled.
+    pub port_enabled: bool,
+    /// retries.
+    pub retries: u32,
+    /// max retries.
+    pub max_retries: u32,
+}
+
+/// Outcome of the TT error-recovery decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubTtRecoveryDecision {
+    /// ClearTtBuffer.
+    ClearTtBuffer,
+    /// ResetTt.
+    ResetTt,
+    /// ResetPort.
+    ResetPort,
+    /// NoAction.
+    NoAction,
+}
+
+/// Decide the hub tt recovery outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_hub_tt_recovery(input: HubTtRecoveryInput) -> HubTtRecoveryDecision {
+    if !input.tt_present || !input.split_error {
+        return HubTtRecoveryDecision::NoAction;
+    }
+    if input.retries >= input.max_retries {
+        return HubTtRecoveryDecision::ResetPort;
+    }
+    if !input.port_enabled {
+        return HubTtRecoveryDecision::ResetTt;
+    }
+    HubTtRecoveryDecision::ClearTtBuffer
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn hub_tt_recovery_decision_code(decision: HubTtRecoveryDecision) -> u32 {
+    match decision {
+        HubTtRecoveryDecision::ClearTtBuffer => 0,
+        HubTtRecoveryDecision::ResetTt => 1,
+        HubTtRecoveryDecision::ResetPort => 2,
+        HubTtRecoveryDecision::NoAction => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn hub_tt_recovery_is_refusal(decision: HubTtRecoveryDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(test)]
+mod hub_tt_recovery_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn hub_tt_recovery_decision_table() {
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: false,
+                split_error: true,
+                port_enabled: true,
+                retries: 0,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::NoAction
+        );
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: true,
+                split_error: true,
+                port_enabled: true,
+                retries: 3,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::ResetPort
+        );
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: true,
+                split_error: true,
+                port_enabled: false,
+                retries: 0,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::ResetTt
+        );
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: true,
+                split_error: true,
+                port_enabled: true,
+                retries: 1,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::ClearTtBuffer
+        );
+        assert_eq!(
+            hub_tt_recovery_decision_code(HubTtRecoveryDecision::ClearTtBuffer),
+            0
+        );
+    }
+}
