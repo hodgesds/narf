@@ -111,6 +111,7 @@ pub mod fuse;
 pub mod fuse_conn;
 pub mod hidraw;
 pub mod inode_id;
+pub mod io_cost_model;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
