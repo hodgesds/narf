@@ -151,9 +151,10 @@ pub mod proc_thermal;
 #[cfg(target_arch = "x86_64")]
 /// Regulator framework core (#1053).
 pub mod regulator;
+pub mod regulator_pmic;
+pub mod regulator_sequence;
 pub mod regulator_supply;
 pub mod rtc_cmos;
-pub mod regulator_pmic;
 /// The ARM PL031 RTC's alarm, `rtc0`'s hardware on aarch64 (rtc-pl031).
 pub mod rtc_pl031;
 /// ACPI Smart Battery Subsystem (ACPI0002): SBS battery /
@@ -162,7 +163,6 @@ pub mod rtc_pl031;
 /// service it feeds is x86_64-gated too.
 #[cfg(target_arch = "x86_64")]
 pub mod sbs;
-pub mod regulator_sequence;
 pub mod smbus;
 pub mod thermal;
 pub mod thermal_pm;
