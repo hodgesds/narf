@@ -773,12 +773,27 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "nr_kernel_misc_reclaimable 0");
     let _ = writeln!(s, "nr_foll_pin_acquired 0");
     let _ = writeln!(s, "nr_foll_pin_released 0");
-    let _ = writeln!(s, "numa_hit 0");
-    let _ = writeln!(s, "numa_miss 0");
-    let _ = writeln!(s, "numa_foreign 0");
-    let _ = writeln!(s, "numa_interleave 0");
-    let _ = writeln!(s, "numa_local 0");
-    let _ = writeln!(s, "numa_other 0");
+    // Linux `vmstat` NUMA counters are the global sums of the per-node
+    // counters zoneinfo/numastat publish (`global_node_page_state` over
+    // `numa_hit` &c). NARF tracks them per node in narf-memory; sum
+    // them rather than reporting a hardcoded 0 that contradicts
+    // /proc/zoneinfo on any machine that has allocated.
+    let mut numa = narf_memory::NumaNodeStats::default();
+    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES {
+        let nv = narf_memory::numa_node_stats(node);
+        numa.numa_hit = numa.numa_hit.saturating_add(nv.numa_hit);
+        numa.numa_miss = numa.numa_miss.saturating_add(nv.numa_miss);
+        numa.numa_foreign = numa.numa_foreign.saturating_add(nv.numa_foreign);
+        numa.interleave_hit = numa.interleave_hit.saturating_add(nv.interleave_hit);
+        numa.local_node = numa.local_node.saturating_add(nv.local_node);
+        numa.other_node = numa.other_node.saturating_add(nv.other_node);
+    }
+    let _ = writeln!(s, "numa_hit {}", numa.numa_hit);
+    let _ = writeln!(s, "numa_miss {}", numa.numa_miss);
+    let _ = writeln!(s, "numa_foreign {}", numa.numa_foreign);
+    let _ = writeln!(s, "numa_interleave {}", numa.interleave_hit);
+    let _ = writeln!(s, "numa_local {}", numa.local_node);
+    let _ = writeln!(s, "numa_other {}", numa.other_node);
     let (background_thresh, dirty_thresh) = crate::writeback::dirty_throttle::global_dirty_limits();
     let _ = writeln!(s, "nr_dirty_threshold {dirty_thresh}");
     let _ = writeln!(s, "nr_dirty_background_threshold {background_thresh}");
@@ -1916,6 +1931,36 @@ fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_vmstat_slab_unreclaimable_uses_page_units
+);
+
+/// /proc/vmstat `numa_*` are the sums of the per-node counters, not a
+/// hardcoded 0 (#3705 defect 19). Counters are monotonic, so bracket
+/// the render with before/after sums.
+fn smoke_vmstat_numa_counters_sum_per_node() -> TestResult {
+    fn total_hit() -> u64 {
+        (0..narf_memory::FRAME_MAX_NUMA_NODES)
+            .map(|node| narf_memory::numa_node_stats(node).numa_hit)
+            .sum()
+    }
+    let before = total_hit();
+    let bytes = gen_vmstat();
+    let after = total_hit();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let reported = text.lines().find_map(|line| {
+        line.strip_prefix("numa_hit ")
+            .and_then(|value| value.parse::<u64>().ok())
+    });
+    if reported.is_some_and(|hit| (before..=after).contains(&hit)) {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("vmstat numa_hit is not the per-node sum")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_vmstat_numa_counters_sum_per_node
 );
 
 /// /proc/devices: contains both Character devices + Block devices sections.
