@@ -56,6 +56,7 @@ mod request;
 /// SCMI message framing + base-protocol codec (#1051).
 pub mod scmi;
 pub mod scmi_perf;
+pub mod scmi_provider;
 pub mod scmi_sensor;
 pub mod scmi_voltage;
 mod signature;
