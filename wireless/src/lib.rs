@@ -43,6 +43,7 @@ pub mod rate;
 #[cfg(feature = "kernel")]
 pub mod reconnect;
 pub mod reg;
+pub mod regdom_hint;
 pub mod reorder;
 #[cfg(feature = "kernel")]
 pub mod rfkill;
