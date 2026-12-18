@@ -623,3 +623,118 @@ pub mod fst_validation {
         }
     }
 }
+
+// ── Crash-harness / validation remainder (#3611) ────────────────────
+// CI runs the reduced root-scenario set; the full matrix (RAID,
+// qgroup, balance, replace) is required before a release claim.
+// FST root mismatch falls back like generation mismatch, v1 cache
+// is trusted only at the superblock generation, block groups must
+// not overlap chunks, and RAID56 degraded writes refuse rather
+// than open the write hole.
+pub mod crash_harness {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Scenario {
+        Root,
+        Raid,
+        Qgroup,
+        Balance,
+        Replace,
+    }
+
+    /// Reduced CI set: root scenario only, bounded runtime.
+    pub fn in_ci_set(scenario: Scenario) -> bool {
+        scenario == Scenario::Root
+    }
+
+    /// Release claim requires every scenario executed green.
+    pub fn release_matrix_complete(executed_mask: u32, passed_mask: u32) -> bool {
+        let all = 0b1_1111u32;
+        executed_mask & all == all && passed_mask & all == all
+    }
+
+    pub fn scenario_bit(scenario: Scenario) -> u32 {
+        1u32 << (scenario as u32)
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum FstVerdict {
+        UseTree,
+        UseV1Cache,
+        Rebuild,
+    }
+
+    /// FST is used only when generation AND root match the
+    /// superblock; otherwise v1 cache at the right generation, or
+    /// a rebuild from the extent tree.
+    pub fn fst_verdict(
+        fst_generation: Option<u64>,
+        fst_root_matches: bool,
+        super_generation: u64,
+        v1_generation: Option<u64>,
+    ) -> FstVerdict {
+        if fst_generation == Some(super_generation) && fst_root_matches {
+            FstVerdict::UseTree
+        } else if v1_generation == Some(super_generation) {
+            FstVerdict::UseV1Cache
+        } else {
+            FstVerdict::Rebuild
+        }
+    }
+
+    /// Block-group range must be non-empty, non-wrapping and
+    /// disjoint from every chunk range.
+    pub fn block_group_admissible(start: u64, len: u64, chunks: &[(u64, u64)]) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        chunks
+            .iter()
+            .all(|&(s, l)| l == 0 || s.checked_add(l).map_or(true, |e| end <= s || start >= e))
+    }
+
+    /// RAID56 write hole: a degraded parity write that cannot
+    /// update every stripe member refuses instead of tearing.
+    pub fn raid56_write_admissible(degraded: bool, all_members_writable: bool) -> bool {
+        !degraded || all_members_writable
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn harness_matrix() {
+            assert!(in_ci_set(Scenario::Root));
+            assert!(!in_ci_set(Scenario::Raid));
+            let all = scenario_bit(Scenario::Root)
+                | scenario_bit(Scenario::Raid)
+                | scenario_bit(Scenario::Qgroup)
+                | scenario_bit(Scenario::Balance)
+                | scenario_bit(Scenario::Replace);
+            assert!(release_matrix_complete(all, all));
+            assert!(!release_matrix_complete(
+                all,
+                all & !scenario_bit(Scenario::Replace)
+            ));
+            assert!(!release_matrix_complete(scenario_bit(Scenario::Root), all));
+        }
+        #[test]
+        fn fst_bg_raid56_rules() {
+            assert_eq!(fst_verdict(Some(9), true, 9, None), FstVerdict::UseTree);
+            assert_eq!(
+                fst_verdict(Some(9), false, 9, Some(9)),
+                FstVerdict::UseV1Cache
+            );
+            assert_eq!(fst_verdict(Some(8), true, 9, Some(7)), FstVerdict::Rebuild);
+            assert!(block_group_admissible(100, 50, &[(0, 100), (150, 10)]));
+            assert!(!block_group_admissible(90, 50, &[(0, 100)]));
+            assert!(!block_group_admissible(0, 0, &[]));
+            assert!(!block_group_admissible(u64::MAX - 1, 4, &[]));
+            assert!(raid56_write_admissible(false, false));
+            assert!(!raid56_write_admissible(true, false));
+            assert!(raid56_write_admissible(true, true));
+        }
+    }
+}

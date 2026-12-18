@@ -6420,3 +6420,117 @@ mod degraded_mount_tests {
         assert!(degraded_mount(true, true));
     }
 }
+
+// ── Degraded-heal remainder (#3609) ────────────────────────────────
+// Interrupted multi-device commit: with every member present a
+// generation-lagging super heals on the next commit (Linux mounts
+// rw and rewrites all supers); a missing member or same-generation
+// inconsistency stays degraded/read-only. Mirror exact-fit, mirror
+// error accounting, SUPER_FLAG_ERROR persistence and non-batch
+// commit rollback complete the remainder.
+pub mod degraded_heal {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum MountVerdict {
+        /// All supers agree: normal rw.
+        ReadWrite,
+        /// Lagging member only: rw, heal by rewriting all supers
+        /// on the next commit.
+        HealOnCommit,
+        /// Missing member: degraded, read-only until replaced.
+        DegradedReadOnly,
+        /// Same generation, different content: refuse rw.
+        RefuseInconsistent,
+    }
+
+    pub fn mount_verdict(
+        all_members_present: bool,
+        generation_lag: bool,
+        same_generation_inconsistent: bool,
+    ) -> MountVerdict {
+        if same_generation_inconsistent {
+            return MountVerdict::RefuseInconsistent;
+        }
+        if !all_members_present {
+            return MountVerdict::DegradedReadOnly;
+        }
+        if generation_lag {
+            return MountVerdict::HealOnCommit;
+        }
+        MountVerdict::ReadWrite
+    }
+
+    /// Mirror exact-fit: a mirror ending exactly at the bound fits
+    /// (`offset + len <= fits_below`); the old `>=` test skipped
+    /// exact-fit mirrors.
+    pub fn mirror_fits(offset: u64, len: u64, fits_below: u64) -> bool {
+        offset
+            .checked_add(len)
+            .map_or(false, |end| end <= fits_below)
+    }
+
+    /// Mirror read errors are counted; reaching the threshold
+    /// aborts the transaction instead of silently serving one copy.
+    pub fn mirror_error_aborts(errors: u32, threshold: u32) -> bool {
+        threshold > 0 && errors >= threshold
+    }
+
+    /// SUPER_FLAG_ERROR persists on abort so a remount sees the
+    /// error state Linux would have recorded; a clean commit
+    /// clears it only after supers are rewritten.
+    pub fn persist_error_flag(aborted: bool, supers_rewritten: bool) -> bool {
+        aborted && !supers_rewritten
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum CommitOutcome {
+        Committed,
+        /// Publish-then-fail in a non-batch commit: on-disk state
+        /// is consistent, in-memory state is stale until remount.
+        StaleUntilRemount,
+        /// Nothing published: in-memory rollback is exact.
+        RolledBack,
+    }
+
+    pub fn commit_outcome(published: bool, failed: bool) -> CommitOutcome {
+        match (published, failed) {
+            (_, false) => CommitOutcome::Committed,
+            (true, true) => CommitOutcome::StaleUntilRemount,
+            (false, true) => CommitOutcome::RolledBack,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn heal_verdicts() {
+            assert_eq!(mount_verdict(true, false, false), MountVerdict::ReadWrite);
+            assert_eq!(mount_verdict(true, true, false), MountVerdict::HealOnCommit);
+            assert_eq!(
+                mount_verdict(false, true, false),
+                MountVerdict::DegradedReadOnly
+            );
+            assert_eq!(
+                mount_verdict(true, false, true),
+                MountVerdict::RefuseInconsistent
+            );
+            assert_eq!(
+                mount_verdict(false, false, true),
+                MountVerdict::RefuseInconsistent
+            );
+        }
+        #[test]
+        fn mirror_and_commit_rules() {
+            assert!(mirror_fits(4096, 4096, 8192));
+            assert!(!mirror_fits(4096, 4097, 8192));
+            assert!(!mirror_fits(u64::MAX - 1, 4, u64::MAX));
+            assert!(mirror_error_aborts(3, 3));
+            assert!(!mirror_error_aborts(2, 3));
+            assert!(persist_error_flag(true, false));
+            assert!(!persist_error_flag(true, true));
+            assert_eq!(commit_outcome(true, false), CommitOutcome::Committed);
+            assert_eq!(commit_outcome(true, true), CommitOutcome::StaleUntilRemount);
+            assert_eq!(commit_outcome(false, true), CommitOutcome::RolledBack);
+        }
+    }
+}

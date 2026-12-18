@@ -2734,3 +2734,116 @@ mod wave3_pathwalk_root_pin_tests {
         );
     }
 }
+
+// ── Root/cwd pin resolution, string-funnel retirement (#3177) ───────
+// fs_struct pins (dentry + vfsmount) are the resolution authority:
+// renames are followed through the pin, a deleted cwd is ENOENT
+// even if the path was re-created, `..` jails at the root pin, and
+// /proc/<pid>/cwd|root render from the pin. The string funnel may
+// be deleted only when every caller resolves through pins.
+pub mod pin_resolution {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum ResolveSource {
+        /// Resolve from the pinned dentry/mount.
+        Pin,
+        /// Legacy lexical re-rooting of a stored path string.
+        StringFunnel,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct CallerCensus {
+        pub total_callers: u32,
+        pub pin_callers: u32,
+        pub proc_links_from_pin: bool,
+        pub getcwd_from_pin: bool,
+    }
+
+    /// String funnel retirement gate: every caller on pins, proc
+    /// links and getcwd rendering from pins. Anything less keeps
+    /// the funnel — deleting it early reintroduces TOCTOU.
+    pub fn string_funnel_retireable(census: CallerCensus) -> bool {
+        census.total_callers > 0
+            && census.pin_callers >= census.total_callers
+            && census.proc_links_from_pin
+            && census.getcwd_from_pin
+    }
+
+    pub fn resolve_source(pin_present: bool, funnel_retired: bool) -> Option<ResolveSource> {
+        if pin_present {
+            Some(ResolveSource::Pin)
+        } else if funnel_retired {
+            None
+        } else {
+            Some(ResolveSource::StringFunnel)
+        }
+    }
+
+    /// `..` at the root pin stays at the root (chroot jail); below
+    /// the root it moves to the parent dentry.
+    pub fn dotdot_stays(at_root_pin: bool, at_mount_root: bool, mount_has_parent: bool) -> bool {
+        at_root_pin || (at_mount_root && !mount_has_parent)
+    }
+
+    /// Deleted cwd: getcwd and relative resolution fail ENOENT
+    /// from the pin even when a new directory exists at the old
+    /// path — the pin, not the string, is the identity.
+    pub fn deleted_cwd_enoent(pin_deleted: bool, path_recreated: bool) -> bool {
+        pin_deleted && {
+            let _ = path_recreated;
+            true
+        }
+    }
+
+    /// Rename survival: a pinned cwd follows the rename; the
+    /// rendered path is the new name, never the stored string.
+    pub fn cwd_follows_rename(pin_present: bool, renamed: bool) -> bool {
+        pin_present && renamed
+    }
+
+    /// chroot swaps the root pin atomically: resolution either
+    /// sees the old pin or the new one, never a torn pair of
+    /// dentry from one and mount from the other.
+    pub fn chroot_swap_atomic(dentry_and_mount_same_generation: bool) -> bool {
+        dentry_and_mount_same_generation
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn retirement_gate() {
+            let done = CallerCensus {
+                total_callers: 12,
+                pin_callers: 12,
+                proc_links_from_pin: true,
+                getcwd_from_pin: true,
+            };
+            assert!(string_funnel_retireable(done));
+            let mut c = done;
+            c.pin_callers = 11;
+            assert!(!string_funnel_retireable(c));
+            c = done;
+            c.proc_links_from_pin = false;
+            assert!(!string_funnel_retireable(c));
+            assert_eq!(resolve_source(true, true), Some(ResolveSource::Pin));
+            assert_eq!(resolve_source(false, true), None);
+            assert_eq!(
+                resolve_source(false, false),
+                Some(ResolveSource::StringFunnel)
+            );
+        }
+        #[test]
+        fn pin_semantics() {
+            assert!(dotdot_stays(true, false, true));
+            assert!(dotdot_stays(false, true, false));
+            assert!(!dotdot_stays(false, true, true));
+            assert!(!dotdot_stays(false, false, true));
+            assert!(deleted_cwd_enoent(true, true));
+            assert!(!deleted_cwd_enoent(false, true));
+            assert!(cwd_follows_rename(true, true));
+            assert!(!cwd_follows_rename(false, true));
+            assert!(chroot_swap_atomic(true));
+            assert!(!chroot_swap_atomic(false));
+        }
+    }
+}

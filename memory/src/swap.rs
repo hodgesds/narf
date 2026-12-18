@@ -3300,3 +3300,135 @@ pub mod swap_abi {
         }
     }
 }
+
+// ── Swap ABI / aarch64 / hibernate remainder (#3697) ────────────────
+// swapon/swapoff syscall admission above the tiered folio-extent
+// core, aarch64 swap-PTE field admission (widths supplied by the
+// arch layer; no PTE bit positions invented here), and hibernate
+// image admission on a swap area. Bulk tier movement stays the
+// default; fault-in remains single-page.
+pub mod swap_abi_remainder {
+    pub const EPERM: i32 = 1;
+    pub const EINVAL: i32 = 22;
+    pub const ENOMEM: i32 = 12;
+    pub const EBUSY: i32 = 16;
+
+    /// Linux swapon flags: SWAP_FLAG_PREFER (0x8000) with priority
+    /// in the low 15 bits, SWAP_FLAG_DISCARD (0x10000) and its
+    /// once/every sub-bits; anything else is EINVAL.
+    pub const SWAP_FLAG_PREFER: u32 = 0x8000;
+    pub const SWAP_FLAG_DISCARD: u32 = 0x1_0000;
+    pub const SWAP_FLAG_DISCARD_ONCE: u32 = 0x2_0000;
+    pub const SWAP_FLAG_DISCARD_PAGES: u32 = 0x4_0000;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct SwaponPlan {
+        pub priority: i32,
+        pub discard: bool,
+        pub discard_once: bool,
+    }
+
+    pub fn swapon_admission(
+        flags: u32,
+        privileged: bool,
+        already_active: bool,
+        area_pages: u64,
+    ) -> Result<SwaponPlan, i32> {
+        if !privileged {
+            return Err(EPERM);
+        }
+        let known = SWAP_FLAG_PREFER
+            | SWAP_FLAG_DISCARD
+            | SWAP_FLAG_DISCARD_ONCE
+            | SWAP_FLAG_DISCARD_PAGES
+            | 0x7fff;
+        if flags & !known != 0 {
+            return Err(EINVAL);
+        }
+        if already_active {
+            return Err(EBUSY);
+        }
+        if area_pages == 0 {
+            return Err(EINVAL);
+        }
+        let priority = if flags & SWAP_FLAG_PREFER != 0 {
+            (flags & 0x7fff) as i32
+        } else {
+            -1
+        };
+        Ok(SwaponPlan {
+            priority,
+            discard: flags & SWAP_FLAG_DISCARD != 0,
+            discard_once: flags & SWAP_FLAG_DISCARD_ONCE != 0,
+        })
+    }
+
+    /// swapoff drains: admissible when the area is active and free
+    /// memory can absorb its used pages; otherwise ENOMEM and the
+    /// area stays on (Linux refuses rather than OOM-killing).
+    pub fn swapoff_admission(active: bool, used_pages: u64, free_pages: u64) -> Result<(), i32> {
+        if !active {
+            return Err(EINVAL);
+        }
+        if used_pages > free_pages {
+            return Err(ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// aarch64 swap PTE admission: present bit must be clear and
+    /// type/offset must fit the arch-supplied field widths.
+    pub fn swap_pte_admissible(
+        present: bool,
+        swap_type: u64,
+        type_bits: u32,
+        offset: u64,
+        offset_bits: u32,
+    ) -> bool {
+        !present
+            && type_bits < 64
+            && offset_bits < 64
+            && swap_type < (1u64 << type_bits)
+            && offset < (1u64 << offset_bits)
+    }
+
+    /// Hibernate image on swap: the resume area must be the one
+    /// recorded, inactive as swap, and large enough for the image.
+    pub fn hibernate_admission(
+        area_pages: u64,
+        image_pages: u64,
+        area_active_as_swap: bool,
+        resume_matches: bool,
+    ) -> bool {
+        resume_matches && !area_active_as_swap && image_pages > 0 && image_pages <= area_pages
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn swapon_swapoff_rules() {
+            let p = swapon_admission(SWAP_FLAG_PREFER | 5, true, false, 1024).unwrap();
+            assert_eq!(p.priority, 5);
+            assert_eq!(swapon_admission(0, true, false, 1024).unwrap().priority, -1);
+            assert_eq!(swapon_admission(0, false, false, 1024), Err(EPERM));
+            assert_eq!(swapon_admission(0x8_0000, true, false, 1024), Err(EINVAL));
+            assert_eq!(swapon_admission(0, true, true, 1024), Err(EBUSY));
+            assert_eq!(swapon_admission(0, true, false, 0), Err(EINVAL));
+            assert_eq!(swapoff_admission(true, 10, 100), Ok(()));
+            assert_eq!(swapoff_admission(true, 200, 100), Err(ENOMEM));
+            assert_eq!(swapoff_admission(false, 0, 100), Err(EINVAL));
+        }
+        #[test]
+        fn pte_and_hibernate_rules() {
+            assert!(swap_pte_admissible(false, 3, 5, 1000, 20));
+            assert!(!swap_pte_admissible(true, 3, 5, 1000, 20));
+            assert!(!swap_pte_admissible(false, 32, 5, 1000, 20));
+            assert!(!swap_pte_admissible(false, 3, 5, 1 << 20, 20));
+            assert!(hibernate_admission(4096, 2048, false, true));
+            assert!(!hibernate_admission(1024, 2048, false, true));
+            assert!(!hibernate_admission(4096, 2048, true, true));
+            assert!(!hibernate_admission(4096, 2048, false, false));
+        }
+    }
+}

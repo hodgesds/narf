@@ -770,3 +770,112 @@ pub mod journal_overlap {
         }
     }
 }
+
+// ── Per-inode lock + journal overlap (#3276) ────────────────────────
+// Allocating writeback drops the volume lock only when three
+// conditions hold together: the per-inode lock (i_rwsem analogue)
+// excludes same-inode mutators, journal writes are serialized per
+// block, and a committing transaction can overlap a running one
+// with revoke records for metadata freed under the commit. Lock
+// order is volume -> inode -> journal, never the reverse.
+pub mod journal_overlap_remainder {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum LockClass {
+        Volume,
+        Inode,
+        Journal,
+    }
+
+    /// Acquisition is admissible only in strictly increasing class
+    /// order; same-class re-entry needs the per-object rules below.
+    pub fn lock_order_admissible(held: LockClass, acquiring: LockClass) -> bool {
+        (acquiring as u8) > (held as u8)
+    }
+
+    /// Two mutators of the same inode exclude each other; distinct
+    /// inodes proceed concurrently once the volume lock is dropped.
+    pub fn inode_mutators_conflict(a_inode: u64, b_inode: u64) -> bool {
+        a_inode == b_inode
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum WriteRoute {
+        /// Lands in the running transaction.
+        Running,
+        /// Block is in the committing transaction: write goes to
+        /// the running transaction and a revoke record protects
+        /// the committing copy from replay.
+        RunningWithRevoke,
+        /// No running transaction yet: wait for checkpoint.
+        WaitForCheckpoint,
+    }
+
+    pub fn route_metadata_write(
+        block_in_committing: bool,
+        running_open: bool,
+        block_freed_in_committing: bool,
+    ) -> WriteRoute {
+        if !running_open {
+            return WriteRoute::WaitForCheckpoint;
+        }
+        if block_in_committing || block_freed_in_committing {
+            return WriteRoute::RunningWithRevoke;
+        }
+        WriteRoute::Running
+    }
+
+    /// The whole point of #3276: allocating folio writeback runs
+    /// without the volume lock iff per-inode exclusion, per-block
+    /// journal serialization and overlap-with-revoke are all live,
+    /// and the freeing path is not waiting on this folio under the
+    /// volume lock.
+    pub fn allocating_writeback_unlocked(
+        per_inode_lock_held: bool,
+        journal_serialized: bool,
+        overlap_with_revoke: bool,
+        freeing_waits_under_volume_lock: bool,
+    ) -> bool {
+        per_inode_lock_held
+            && journal_serialized
+            && overlap_with_revoke
+            && !freeing_waits_under_volume_lock
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn lock_order_and_conflicts() {
+            assert!(lock_order_admissible(LockClass::Volume, LockClass::Inode));
+            assert!(lock_order_admissible(LockClass::Inode, LockClass::Journal));
+            assert!(!lock_order_admissible(LockClass::Journal, LockClass::Inode));
+            assert!(!lock_order_admissible(LockClass::Inode, LockClass::Inode));
+            assert!(inode_mutators_conflict(7, 7));
+            assert!(!inode_mutators_conflict(7, 8));
+        }
+        #[test]
+        fn routing_and_unlock_gate() {
+            assert_eq!(
+                route_metadata_write(false, true, false),
+                WriteRoute::Running
+            );
+            assert_eq!(
+                route_metadata_write(true, true, false),
+                WriteRoute::RunningWithRevoke
+            );
+            assert_eq!(
+                route_metadata_write(false, true, true),
+                WriteRoute::RunningWithRevoke
+            );
+            assert_eq!(
+                route_metadata_write(true, false, false),
+                WriteRoute::WaitForCheckpoint
+            );
+            assert!(allocating_writeback_unlocked(true, true, true, false));
+            assert!(!allocating_writeback_unlocked(false, true, true, false));
+            assert!(!allocating_writeback_unlocked(true, false, true, false));
+            assert!(!allocating_writeback_unlocked(true, true, false, false));
+            assert!(!allocating_writeback_unlocked(true, true, true, true));
+        }
+    }
+}

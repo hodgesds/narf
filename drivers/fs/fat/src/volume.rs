@@ -1434,3 +1434,109 @@ pub mod rename_window {
         }
     }
 }
+
+// ── FAT power-off remainder (#3687) ─────────────────────────────────
+// Barrier ordering for the non-fsync windows, flush mount option,
+// discard admission, active-FAT selection and volume poisoning on
+// metadata I/O error. FAT has no journal: ordering picks the
+// repairable intermediate and a metadata error poisons the volume
+// read-only instead of compounding corruption (Linux fat
+// errors=remount-ro shape).
+pub mod poweroff_remainder {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Step {
+        AllocClusters,
+        WriteData,
+        FlushData,
+        WriteFat,
+        FlushFat,
+        WriteDirent,
+        FlushDir,
+        FreeClusters,
+    }
+
+    /// Grow: data flushed before the FAT chain that exposes it, FAT
+    /// flushed before the dirent size that makes it reachable.
+    pub fn grow_order() -> [Step; 6] {
+        [
+            Step::AllocClusters,
+            Step::WriteData,
+            Step::FlushData,
+            Step::WriteFat,
+            Step::FlushFat,
+            Step::WriteDirent,
+        ]
+    }
+
+    /// Unlink: dirent removed and flushed before clusters are
+    /// freed, so a cut leaks clusters (fsck) instead of leaving a
+    /// dirent pointing at reallocated data.
+    pub fn unlink_order() -> [Step; 4] {
+        [
+            Step::WriteDirent,
+            Step::FlushDir,
+            Step::FreeClusters,
+            Step::FlushFat,
+        ]
+    }
+
+    /// flush mount option: directory metadata is synced after
+    /// create/rename/unlink; without it only fsync syncs.
+    pub fn sync_dir_after(flush_option: bool, synchronous_mount: bool) -> bool {
+        flush_option || synchronous_mount
+    }
+
+    /// Discard is issued only for freed runs at least one erase
+    /// block and only when the mount asked for it.
+    pub fn discard_admissible(
+        discard_option: bool,
+        freed_clusters: u32,
+        erase_block_clusters: u32,
+    ) -> bool {
+        discard_option && erase_block_clusters > 0 && freed_clusters >= erase_block_clusters
+    }
+
+    /// Active FAT from ext_flags: mirroring disabled means only the
+    /// selected copy is authoritative; out-of-range selection
+    /// falls back to copy 0 rather than trusting garbage.
+    pub fn active_fat(mirroring_disabled: bool, selected: u32, fat_count: u32) -> u32 {
+        if !mirroring_disabled || fat_count == 0 || selected >= fat_count {
+            0
+        } else {
+            selected
+        }
+    }
+
+    /// Metadata I/O error poisons the volume: later writes refuse
+    /// until remount; data-only errors do not poison.
+    pub fn poison_on_error(metadata_error: bool, already_poisoned: bool) -> bool {
+        already_poisoned || metadata_error
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn ordering_and_options() {
+            assert_eq!(grow_order()[2], Step::FlushData);
+            assert_eq!(grow_order()[5], Step::WriteDirent);
+            assert_eq!(unlink_order()[1], Step::FlushDir);
+            assert_eq!(unlink_order()[2], Step::FreeClusters);
+            assert!(sync_dir_after(true, false));
+            assert!(sync_dir_after(false, true));
+            assert!(!sync_dir_after(false, false));
+            assert!(discard_admissible(true, 64, 64));
+            assert!(!discard_admissible(true, 8, 64));
+            assert!(!discard_admissible(false, 64, 64));
+        }
+        #[test]
+        fn active_fat_and_poison() {
+            assert_eq!(active_fat(false, 1, 2), 0);
+            assert_eq!(active_fat(true, 1, 2), 1);
+            assert_eq!(active_fat(true, 5, 2), 0);
+            assert!(poison_on_error(true, false));
+            assert!(!poison_on_error(false, false));
+            assert!(poison_on_error(false, true));
+        }
+    }
+}

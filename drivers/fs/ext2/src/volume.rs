@@ -4129,3 +4129,148 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
         }
     }
 }
+
+// ── Non-journaled ordering windows (#3586) ──────────────────────────
+// ext2 / noload mounts cannot be atomic without a journal, so each
+// operation orders its writes so the crash intermediate is the one
+// e2fsck repairs cheapest: never a dirent pointing at a freed or
+// zero inode, never a link count one low with both names live.
+// The crash-harness coverage matrix names the workloads that must
+// execute before the windows are claimed covered.
+pub mod ordering_windows {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Step {
+        SetBitmapBit,
+        WriteInode,
+        FlushInode,
+        InsertDirent,
+        FlushDir,
+        RemoveDirent,
+        DropLinkCount,
+        IncLinkCount,
+        BumpDirsCount,
+        StampDtime,
+        OrphanDel,
+        FreeInode,
+    }
+
+    /// Alloc/create: inode slot written and flushed before the
+    /// dirent publishes it; dirs count bumped before insert so a
+    /// cut cannot leave it one low. Intermediate: unattached
+    /// inode (lost+found), never a dangling dirent.
+    pub fn create_order() -> [Step; 6] {
+        [
+            Step::SetBitmapBit,
+            Step::WriteInode,
+            Step::FlushInode,
+            Step::BumpDirsCount,
+            Step::InsertDirent,
+            Step::FlushDir,
+        ]
+    }
+
+    /// Unlink: dirent removed first; link count drops after, so a
+    /// cut leaves the count one high (repairable), never low.
+    pub fn unlink_order() -> [Step; 3] {
+        [Step::RemoveDirent, Step::FlushDir, Step::DropLinkCount]
+    }
+
+    /// Rename: target link count incremented and written before
+    /// the new name is inserted; old name removed before the count
+    /// drops back. An I/O error mid-rename cannot leave both
+    /// names live with the count one low.
+    pub fn rename_order() -> [Step; 5] {
+        [
+            Step::IncLinkCount,
+            Step::WriteInode,
+            Step::InsertDirent,
+            Step::RemoveDirent,
+            Step::DropLinkCount,
+        ]
+    }
+
+    /// Evict: dtime stamped before orphan_del, so a cut never
+    /// leaves a links=0, dtime=0 allocated inode.
+    pub fn evict_order() -> [Step; 4] {
+        [
+            Step::StampDtime,
+            Step::WriteInode,
+            Step::OrphanDel,
+            Step::FreeInode,
+        ]
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Workload {
+        Truncate,
+        Unlink,
+        Mkdir,
+        Rmdir,
+        Symlink,
+        Rename,
+        Fsync,
+        Write,
+        Create,
+        XattrSet,
+        XattrRemove,
+        Fallocate,
+        Hardlink,
+        UnlinkWhileOpen,
+    }
+
+    pub fn workload_bit(workload: Workload) -> u32 {
+        1u32 << (workload as u32)
+    }
+
+    /// Harness coverage is complete only when every workload —
+    /// including xattr, fallocate conversion, hardlink and
+    /// unlink-while-open — has executed a crash cut.
+    pub fn harness_complete(executed_mask: u32) -> bool {
+        let all = (1u32 << 14) - 1;
+        executed_mask & all == all
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn repairable_intermediates() {
+            assert_eq!(create_order()[2], Step::FlushInode);
+            assert_eq!(create_order()[4], Step::InsertDirent);
+            assert_eq!(unlink_order()[0], Step::RemoveDirent);
+            assert_eq!(unlink_order()[2], Step::DropLinkCount);
+            assert_eq!(rename_order()[0], Step::IncLinkCount);
+            assert_eq!(rename_order()[2], Step::InsertDirent);
+            assert_eq!(evict_order()[0], Step::StampDtime);
+            assert_eq!(evict_order()[2], Step::OrphanDel);
+        }
+        #[test]
+        fn harness_matrix() {
+            let mut mask = 0u32;
+            for w in [
+                Workload::Truncate,
+                Workload::Unlink,
+                Workload::Mkdir,
+                Workload::Rmdir,
+                Workload::Symlink,
+                Workload::Rename,
+                Workload::Fsync,
+                Workload::Write,
+                Workload::Create,
+            ] {
+                mask |= workload_bit(w);
+            }
+            assert!(!harness_complete(mask));
+            for w in [
+                Workload::XattrSet,
+                Workload::XattrRemove,
+                Workload::Fallocate,
+                Workload::Hardlink,
+                Workload::UnlinkWhileOpen,
+            ] {
+                mask |= workload_bit(w);
+            }
+            assert!(harness_complete(mask));
+        }
+    }
+}
