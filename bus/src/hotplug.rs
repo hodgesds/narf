@@ -157,13 +157,22 @@ impl HotplugListener for DefaultDispatcher {
     fn on_event(&self, ev: HotplugEvent) {
         match ev {
             HotplugEvent::Attach { .. } => {
-                // Try to bind the new device. probe_all_pci is
-                // cap-gated, but the dispatcher uses the bootstrap
-                // authority — same trust boundary as the original
-                // boot-time probe.
+                // Enumerate first (#1847): a newly inserted
+                // function is not in the registry, so re-probing
+                // the stale registry alone never binds it. Rescan
+                // the host windows (Linux `pci_rescan_bus` on
+                // pciehp insert), which registers and probes the
+                // new functions, then probe_all for anything the
+                // rescan registered without binding. The
+                // dispatcher uses the bootstrap authority — same
+                // trust boundary as the original boot-time probe.
                 // device_initial_probe: not while drivers_autoprobe is off.
                 if crate::pci_driver_core::drivers_autoprobe() {
                     let auth = crate::registry::bootstrap_registry_authority();
+                    if let Ok(added) = crate::pci_remove::rescan_all(&auth) {
+                        HOTPLUG_RESCAN_ADDED_COUNT
+                            .fetch_add(added as u64, core::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = crate::driver_match::probe_all(&auth);
                 }
             }
@@ -598,6 +607,63 @@ pub fn hotplug_isr() {
 /// it observes a presence-detect change. Diagnostic.
 pub static HOTPLUG_EVENT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Functions registered by the Attach-path bus rescan (#1847).
+pub static HOTPLUG_RESCAN_ADDED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// Occupied slots powered on by the boot slot scan (#1847).
+pub static HOTPLUG_BOOT_POWERED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Boot slot-scan decision (#1847): an occupied slot whose power
+/// controller firmware left off must be powered and attached at
+/// probe — Linux `pciehp` powers occupied slots during
+/// `pciehp_probe`. An occupied powered slot was already
+/// enumerated at boot; an empty slot stays off. Pure over the
+/// Slot Status / Slot Control snapshots + decoded caps.
+pub const fn boot_slot_needs_power(sts: u16, slot_control: u16, caps: &SlotCaps) -> bool {
+    caps.power_ctrl
+        && sts & SLOT_STATUS_PRESENCE_DETECT_STATE != 0
+        && slot_control & slot_ctrl::POWER_CONTROLLER_OFF != 0
+}
+
+/// Boot slot scan for one hot-plug port (#1847): if the slot is
+/// occupied but firmware left it unpowered, power it and run
+/// the insert policy (Attach dispatch rescans + binds). Returns
+/// whether it powered the slot. Called from `pcieport` probe
+/// after the slot interrupt is armed, so the presence transition
+/// the power-on causes is also observed.
+///
+/// # Safety
+/// Caller-asserted live config space + valid PCIe cap offset.
+pub unsafe fn boot_scan_slot(
+    cfg_phys: u64,
+    pcie_off: u8,
+    caps: &SlotCaps,
+    addr: crate::addr::BusAddr,
+    device_id: crate::device::DeviceId,
+) -> bool {
+    // SAFETY: caller assertion; mapped ECAM window resolution as
+    // in read_and_clear_slot_status.
+    let (sts, slot_control) = unsafe {
+        let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+        (
+            core::ptr::read_volatile(
+                (cfg_va + pcie_off as u64 + pcie_cap::SLOT_STATUS as u64) as *const u16,
+            ),
+            core::ptr::read_volatile(
+                (cfg_va + pcie_off as u64 + pcie_cap::SLOT_CONTROL as u64) as *const u16,
+            ),
+        )
+    };
+    if !boot_slot_needs_power(sts, slot_control, caps) {
+        return false;
+    }
+    HOTPLUG_BOOT_POWERED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, caps);
+    // SAFETY: caller assertion.
+    unsafe { policy.on_insert(addr, device_id) };
+    true
+}
 /// Attention-button presses observed by `hotplug_isr` (#1847).
 pub static HOTPLUG_ATTENTION_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
@@ -918,4 +984,22 @@ mod attention_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/hotplug", smoke_attention_button_action);
+
+    fn smoke_boot_slot_needs_power() -> TestResult {
+        let caps = SlotCaps::decode(slot_cap::HOT_PLUG_CAPABLE | slot_cap::POWER_CONTROLLER);
+        let occupied = SLOT_STATUS_PRESENCE_DETECT_STATE;
+        if !boot_slot_needs_power(occupied, slot_ctrl::POWER_CONTROLLER_OFF, &caps) {
+            return TestResult::Fail("occupied unpowered slot must power at boot scan");
+        }
+        // Already powered, empty, and no-controller slots: no-op.
+        let no_ctrl = SlotCaps::decode(slot_cap::HOT_PLUG_CAPABLE);
+        if boot_slot_needs_power(occupied, 0, &caps)
+            || boot_slot_needs_power(0, slot_ctrl::POWER_CONTROLLER_OFF, &caps)
+            || boot_slot_needs_power(occupied, slot_ctrl::POWER_CONTROLLER_OFF, &no_ctrl)
+        {
+            return TestResult::Fail("boot scan must only power occupied controlled slots");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_boot_slot_needs_power);
 }
