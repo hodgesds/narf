@@ -1960,6 +1960,39 @@ pub enum FlowControl {
     Full,
 }
 
+/// Pause parameters in Linux `e1000e_get_pauseparam` shape: the
+/// configured policy. Default is autoneg with symmetric pause —
+/// what bring-up advertises (ANAR PAUSE set, ASM clear) and
+/// `configure_flow_control` negotiates after link-up.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EthtoolPause {
+    pub autoneg: bool,
+    pub rx_pause: bool,
+    pub tx_pause: bool,
+}
+
+impl Default for EthtoolPause {
+    fn default() -> Self {
+        Self {
+            autoneg: true,
+            rx_pause: true,
+            tx_pause: true,
+        }
+    }
+}
+
+/// ANAR pause bits advertising a configured policy (IEEE 802.3
+/// Annex 28B, Linux `e1000e_set_pauseparam`): symmetric for
+/// rx+tx, PAUSE|ASM for rx-only, ASM for tx-only, none for off.
+pub fn pause_anar_bits(pause: EthtoolPause) -> u16 {
+    match (pause.rx_pause, pause.tx_pause) {
+        (true, true) => ANAR_PAUSE,
+        (true, false) => ANAR_PAUSE | ANAR_PAUSE_ASYM,
+        (false, true) => ANAR_PAUSE_ASYM,
+        (false, false) => 0,
+    }
+}
+
 /// Resolve flow control from our ANAR word and the link partner's
 /// LPA word. Half duplex forces Disabled per IEEE 802.3 (pause is
 /// a full-duplex-only mechanism). With this driver's advertisement
@@ -2194,6 +2227,8 @@ pub struct E1000 {
     /// sole post-bring-up writer is `set_mtu` via the `DeviceControl`
     /// hook. `Interface::mtu` / `HwNic::mtu` read it.
     mtu: IrqSafeSpinLock<u32>,
+    /// Configured pause policy (`e1000e_get/set_pauseparam`, #4075).
+    pause: IrqSafeSpinLock<EthtoolPause>,
     /// MAC address read from RAL/RAH at bring-up.
     pub mac: [u8; 6],
     /// True after CTRL_SLU has been set + STATUS reports link up.
@@ -2698,6 +2733,7 @@ impl E1000 {
             multicast_filter: IrqSafeSpinLock::new(MulticastFilter::new()),
             did: device.id.device,
             mtu: IrqSafeSpinLock::new(crate::mtu::STD_MTU),
+            pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             mac,
             link_up,
             _msix: msix,
@@ -4313,6 +4349,32 @@ impl narf_net::iface::DeviceControl for E1000MtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         self.controller.set_mtu(config.mtu)
     }
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
+}
+
+impl narf_net::nic::NicControl for E1000MtuControl {
+    /// Linux `e1000e_get_pauseparam`: the configured policy.
+    fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
+        let p = self.controller.pause();
+        Ok(narf_net::nic::Pause {
+            autoneg: p.autoneg,
+            rx: p.rx_pause,
+            tx: p.tx_pause,
+        })
+    }
+
+    /// Linux `e1000e_set_pauseparam`.
+    fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> narf_net::nic::Result<()> {
+        self.controller
+            .set_pause(EthtoolPause {
+                autoneg: pause.autoneg,
+                rx_pause: pause.rx,
+                tx_pause: pause.tx,
+            })
+            .map_err(|_| 5)
+    }
 }
 
 /// Detach the bound e1000 device at `index`, if any: device half
@@ -5447,7 +5509,14 @@ impl E1000 {
         let full = partner
             .negotiated_mode(our_anar, our_gbcr)
             .is_some_and(|m| m.is_full_duplex());
-        let mut mode = resolve_flow_control(our_anar, partner.anar, full);
+        let mode = resolve_flow_control(our_anar, partner.anar, full);
+        Ok(self.program_flow_control(mode))
+    }
+
+    /// Program FCRTL/FCRTH/FCTTV + CTRL RFCE/TFCE for a resolved
+    /// mode; returns the effective mode (a degenerate PBA
+    /// degrades TxPause/Full to Disabled, fail-closed).
+    fn program_flow_control(&self, mut mode: FlowControl) -> FlowControl {
         let mut fcrtl = 0u32;
         let mut fcrth = 0u32;
         let mut fcttv = 0u32;
@@ -5455,18 +5524,12 @@ impl E1000 {
             // SAFETY: mapped MMIO; PBA is a valid 32-bit register
             // offset within BAR0.
             let pba = unsafe { self.mmio.read32(REG_PBA) } & PBA_RXA_MASK;
-            // The high watermark leaves room for one full-size
-            // frame below it; the size follows the programmed MTU
-            // (issue #802), not the old 1518 literal — Linux fixed
-            // the same drift in 2009 ("flow control thresholds not
-            // correct when changing mtu").
             match flow_control_watermarks(pba, crate::mtu::rx_frame_size(*self.mtu.lock())) {
                 Some((low, high)) => {
                     fcrtl = low | FCRTL_XONE;
                     fcrth = high;
                     fcttv = FC_PAUSE_TIME;
                 }
-                // Degenerate PBA: fail closed to Disabled.
                 None => mode = FlowControl::Disabled,
             }
         }
@@ -5483,7 +5546,36 @@ impl E1000 {
                 (ctrl & !CTRL_FC_MASK) | flow_control_ctrl_bits(mode),
             );
         }
-        Ok(mode)
+        mode
+    }
+
+    /// The configured pause policy (`e1000e_get_pauseparam`).
+    pub fn pause(&self) -> EthtoolPause {
+        *self.pause.lock()
+    }
+
+    /// `e1000e_set_pauseparam` (#4075): store the policy; with
+    /// autoneg, rewrite the PHY ANAR pause advertisement and
+    /// re-resolve against the partner (takes full effect on the
+    /// next autoneg, MAC bits follow the current partner now);
+    /// without autoneg, force the MAC mode directly (Linux
+    /// `e1000e_force_mac_fc`).
+    pub fn set_pause(&self, pause: EthtoolPause) -> Result<(), E1000Error> {
+        *self.pause.lock() = pause;
+        if pause.autoneg {
+            let anar = self.phy_read(PHY_ANAR)?;
+            self.phy_write(PHY_ANAR, (anar & !ANAR_PAUSE_MASK) | pause_anar_bits(pause))?;
+            let _ = self.configure_flow_control()?;
+        } else {
+            let mode = match (pause.rx_pause, pause.tx_pause) {
+                (true, true) => FlowControl::Full,
+                (true, false) => FlowControl::RxPause,
+                (false, true) => FlowControl::TxPause,
+                (false, false) => FlowControl::Disabled,
+            };
+            let _ = self.program_flow_control(mode);
+        }
+        Ok(())
     }
 }
 
@@ -6261,6 +6353,31 @@ mod tests {
     }
     kernel_test_in!("drivers/net/e1000", smoke_flow_control_ctrl_bits);
 
+    fn smoke_pauseparam_anar_bits() -> TestResult {
+        // #4075: Annex 28B advertisement for each configured
+        // policy; default is autoneg symmetric (bring-up shape).
+        let d = super::EthtoolPause::default();
+        if !d.autoneg || !d.rx_pause || !d.tx_pause {
+            return TestResult::Fail("e1000 pause default is not autoneg symmetric");
+        }
+        let bits = |rx, tx| {
+            super::pause_anar_bits(super::EthtoolPause {
+                autoneg: true,
+                rx_pause: rx,
+                tx_pause: tx,
+            })
+        };
+        if bits(true, true) != super::ANAR_PAUSE
+            || bits(true, false) != super::ANAR_PAUSE | super::ANAR_PAUSE_ASYM
+            || bits(false, true) != super::ANAR_PAUSE_ASYM
+            || bits(false, false) != 0
+        {
+            return TestResult::Fail("e1000 pause ANAR bits mapping wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_pauseparam_anar_bits);
+
     fn smoke_shared_phy_resolve_matches_e1000() -> TestResult {
         // The shared trait's Clause-22 resolution
         // (`crate::phy::resolve_aneg`, issue #790) must agree with
@@ -6526,6 +6643,7 @@ mod tests {
                 // so the classic 82540EM id (jumbo ceiling 16110).
                 did: super::E1000_DEV_82540EM,
                 mtu: IrqSafeSpinLock::new(crate::mtu::STD_MTU),
+                pause: IrqSafeSpinLock::new(EthtoolPause::default()),
                 mac,
                 link_up: true,
                 _msix: None,
