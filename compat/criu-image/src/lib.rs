@@ -44,6 +44,7 @@ pub mod restore;
 pub mod checkpoint_plan;
 pub mod criu_refusals;
 pub mod restore_order;
+pub mod restore_seams;
 pub mod restorer;
 pub mod sockets;
 
