@@ -15,6 +15,13 @@ pub(super) struct Entry {
 
 pub(super) const ENTRIES: &[Entry] = &[
     Entry {
+        name: "net",
+        file_type: FileType::Dir,
+        file: || None,
+        directory: || Some(Arc::new(crate::devfs_misc::DevNetDir)),
+        visible: || true,
+    },
+    Entry {
         name: "mapper",
         file_type: FileType::Dir,
         file: || None,

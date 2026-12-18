@@ -128,6 +128,8 @@ pub const NETLINK_GENERIC: u32 = 16;
 /// `btmgmt`) opens `socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)` and selects a
 /// channel via `bind(sockaddr_hci)`; the mgmt API is `HCI_CHANNEL_CONTROL`.
 pub const AF_BLUETOOTH: u16 = 31;
+/// Linux `AF_VSOCK`.
+pub const AF_VSOCK: u16 = 40;
 /// `BT_MAX_PROTO` = `BTPROTO_LAST(ISO=8) + 1` (net/bluetooth/af_bluetooth.c).
 pub const BT_MAX_PROTO: i32 = 9;
 /// Bluetooth protocols (include/net/bluetooth/bluetooth.h). BTPROTO_HCI is the
@@ -521,6 +523,10 @@ pub const IPPROTO_UDP: u32 = 17;
 pub const IPPROTO_IPV6: u32 = 41;
 pub const IPPROTO_ICMPV6: u32 = 58;
 pub const IPPROTO_RAW: u32 = 255;
+/// `IPPROTO_DCCP` / `IPPROTO_SCTP` / `IPPROTO_MPTCP` (#4092).
+pub const IPPROTO_DCCP: u32 = 33;
+pub const IPPROTO_SCTP: u32 = 132;
+pub const IPPROTO_MPTCP: u32 = 262;
 
 pub const SO_REUSEADDR: u32 = 2;
 pub const SO_TYPE: u32 = 3;
@@ -1534,6 +1540,9 @@ impl Default for SockOptions {
 enum SocketState {
     /// Freshly-created, no bind/connect yet.
     Fresh,
+    /// AF_VSOCK / SCTP / DCCP / MPTCP endpoint (#4092), backed by
+    /// `narf_net::alt_proto`.
+    AltProto { id: u32 },
     /// AF_UNIX socket with a local address but not listening or connected.
     UnixBound { addr: UnixAddr },
     /// AF_UNIX listening socket at the named address (pathname or abstract).
@@ -2219,7 +2228,27 @@ impl SocketFile {
         } else {
             protocol
         };
-        let state = if domain == AF_INET && kind == SOCK_RAW {
+        let state = if domain == AF_VSOCK
+            || (matches!(domain, AF_INET | AF_INET6)
+                && matches!(protocol, IPPROTO_SCTP | IPPROTO_DCCP | IPPROTO_MPTCP))
+        {
+            let alt_kind = if domain == AF_VSOCK {
+                if kind == SOCK_DGRAM {
+                    narf_net::alt_proto::AltKind::VsockDgram
+                } else {
+                    narf_net::alt_proto::AltKind::VsockStream
+                }
+            } else if protocol == IPPROTO_SCTP {
+                narf_net::alt_proto::AltKind::Sctp
+            } else if protocol == IPPROTO_DCCP {
+                narf_net::alt_proto::AltKind::Dccp
+            } else {
+                narf_net::alt_proto::AltKind::Mptcp
+            };
+            SocketState::AltProto {
+                id: narf_net::alt_proto::alt_create(alt_kind),
+            }
+        } else if domain == AF_INET && kind == SOCK_RAW {
             if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
                 transport.install_rx_hook(inet_raw::deliver);
             }

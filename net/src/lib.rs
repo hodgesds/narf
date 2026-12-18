@@ -80,6 +80,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     iface::release_namespace(net_ns_id);
 }
 
+pub mod alt_proto;
 pub mod arp;
 pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -88,6 +89,7 @@ pub mod bonding;
 pub mod bonding_sysfs;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bonding_tests;
+pub mod bridge;
 pub mod bypass;
 pub mod cbpf;
 pub mod dhcp;

@@ -1141,6 +1141,9 @@ pub fn deliver_in(
     ) {
         return;
     }
+    if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex) {
+        return;
+    }
     let payload = &datagram[UDP_HDR_LEN..udp_len];
 
     let src_addr = SocketAddrV4::new(src_ip, src_port);

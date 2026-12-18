@@ -505,6 +505,20 @@ fn install_procfs_net_hooks() {
             _ => narf_filesystem::FsError::InvalidData,
         })
     });
+    narf_filesystem::sysfs::install_bonding_attrs(narf_filesystem::sysfs::BondingAttrHooks {
+        is_bond: narf_net::bonding::is_bond_master,
+        show: narf_net::bonding::bonding_sysfs_show,
+        store: narf_net::bonding::bonding_sysfs_store,
+    });
+    // /dev/net/tun (#4092): chardev hooks into the tun device core.
+    narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
+        set_iff: |name, flags| narf_net::tun_pi::tun_set_iff(name, flags, 0),
+        read: narf_net::tun_pi::tun_read,
+        write: narf_net::tun_pi::tun_write,
+        set_persist: narf_net::tun_pi::tun_set_persist,
+        set_owner_group: narf_net::tun_pi::tun_set_owner_group,
+        readable: narf_net::tun_pi::tun_readable,
+    });
 
     pn::install_hooks(
         tcp_adapter,
