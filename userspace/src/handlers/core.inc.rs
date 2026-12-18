@@ -20880,6 +20880,13 @@ struct PrctlState {
     /// unimplemented GET returned -1, forcing a doomed SET on every
     /// service start (exit 213/EXIT_SECUREBITS).
     securebits: u64,
+    /// `PR_SET_PTRACER` (Yama): the pid this task declared may ptrace
+    /// it, 0 = none declared, -1 = `PR_SET_PTRACER_ANY`. Recorded so
+    /// the declaration is not lost; NARF runs Yama scope 0 (no
+    /// descendant restriction to exempt from), so this does not gate
+    /// `ptrace_may_access` yet. Not inherited by fork children —
+    /// Linux's `ptracer_cred` starts NULL in a new task.
+    ptracer: i64,
 }
 
 impl Default for PrctlState {
@@ -20889,7 +20896,8 @@ impl Default for PrctlState {
             no_new_privs: false,
             pdeathsig: 0,
             child_subreaper: false,
-            securebits: 0,   // SECBIT_* all clear, per Linux default
+            securebits: 0, // SECBIT_* all clear, per Linux default
+            ptracer: 0,
         }
     }
 }
@@ -20905,6 +20913,12 @@ pub fn prctl_init() {
 pub(crate) fn __test_prctl_subreaper_and_pdeathsig(task: u64) -> Option<(bool, u32)> {
     let g = PRCTL_TABLE.lock();
     g.as_ref()?.get(&task).map(|s| (s.child_subreaper, s.pdeathsig))
+}
+
+#[doc(hidden)]
+pub(crate) fn __test_prctl_ptracer(task: u64) -> Option<i64> {
+    let g = PRCTL_TABLE.lock();
+    g.as_ref()?.get(&task).map(|s| s.ptracer)
 }
 
 #[doc(hidden)]
