@@ -26,6 +26,7 @@ pub mod goodix_berlin_irq;
 pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_apple_touchbar;
+pub mod hid_mt_btn_tool;
 pub mod hid_mt_descriptor_fixup;
 pub mod hid_mt_features;
 pub mod hid_mt_max_contacts;
