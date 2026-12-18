@@ -461,7 +461,13 @@ pub const fn parked_msix_control(control: u16) -> u16 {
 /// Config-space only: no BAR or MSI-X table mapping is needed, so
 /// this runs before any driver maps the function. INTx state is
 /// deliberately untouched here \u2014 enumeration leaves it as handed
-/// off and [`prepare_memory_probe`] sets `INTX_DISABLE`.
+/// off and [`prepare_memory_probe`] sets `INTX_DISABLE`. The
+/// inherited PCI PME enable parks with MSI/MSI-X: a function
+/// left with PME_Enable set can assert PME# for a wake event
+/// the previous owner armed, on a line this kernel has not
+/// routed; drivers re-enable it only through their own PM
+/// policy. PME_Status is preserved (written back as 0, the
+/// RW1C no-op), so parking does not erase the evidence.
 ///
 /// Returns whether anything was actually parked. An absent function
 /// (all-ones Command) is `NotReady` and is never written; a function
@@ -517,7 +523,38 @@ pub fn park_inherited_interrupts(
             parked = true;
         }
     }
+    // Inherited PME enable (PMCSR bit 8, PCI PM 1.2 §3.2.4):
+    // park it with the MSI enables above. No PM cap is not an
+    // error here — parking is best-effort over what exists.
+    // SAFETY: as above, bounded cfg reads on a live function.
+    let pm = unsafe { crate::pci_cap::find_cap(device, PM_CAP_ID) };
+    if let Ok(Some(off)) = pm {
+        let pmcsr_off = off + PM_PMCSR_OFFSET;
+        // SAFETY: PMCSR is a 2-byte aligned register inside
+        // the PM capability.
+        let pmcsr = unsafe { cfg_read16(cfg, pmcsr_off) };
+        if pmcsr == u16::MAX {
+            return Err(PciError::NotReady);
+        }
+        let want = parked_pmcsr(pmcsr);
+        if want != pmcsr {
+            // SAFETY: same register; caller owns the function.
+            unsafe { cfg_write16(cfg, pmcsr_off, want) };
+            // SAFETY: readback of the same register.
+            if unsafe { cfg_read16(cfg, pmcsr_off) } & PM_PMCSR_PME_ENABLE != 0 {
+                return Err(PciError::NotReady);
+            }
+            parked = true;
+        }
+    }
     Ok(parked)
+}
+
+/// PMCSR with inherited PME delivery parked: PME_Enable
+/// (bit 8) clears, PME_Status (bit 15, RW1C) is written as 0
+/// so parking preserves it, every other field untouched.
+pub const fn parked_pmcsr(pmcsr: u16) -> u16 {
+    pmcsr & !PM_PMCSR_PME_ENABLE & !PM_PMCSR_PME_STATUS
 }
 
 /// PCI capability ID for Power Management (PCI Bus PM Interface
@@ -528,6 +565,10 @@ const PM_CAP_ID: u8 = 0x01;
 /// PowerState field (00=D0, 01=D1, 10=D2, 11=D3hot).
 const PM_PMCSR_OFFSET: u64 = 0x04;
 const PM_PMCSR_STATE_MASK: u16 = 0x3;
+/// PMCSR PME_Enable (bit 8).
+const PM_PMCSR_PME_ENABLE: u16 = 1 << 8;
+/// PMCSR PME_Status (bit 15, RW1C).
+const PM_PMCSR_PME_STATUS: u16 = 1 << 15;
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const PM_STATE_D0: u16 = 0;
 const PM_STATE_D3HOT: u16 = 3;
