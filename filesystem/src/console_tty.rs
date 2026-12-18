@@ -1428,3 +1428,118 @@ fn smoke_serial_port_is_its_own_tty() -> narf_kernel_test::TestResult {
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/console", smoke_serial_port_is_its_own_tty);
+
+/// Console TCFLSH validation matching the pty path and Linux: the argument
+/// selects input, output, or both queues (0, 1, 2) and anything else is
+/// EINVAL, an already-empty selected queue is a successful no-op, and a
+/// non-console node never reaches the flush path.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TtyTcflshArgInput {
+    /// arg.
+    pub arg: u32,
+    /// is console.
+    pub is_console: bool,
+    /// queue empty.
+    pub queue_empty: bool,
+}
+
+/// Outcome of the TCFLSH argument validation decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtyTcflshArgDecision {
+    /// Flush.
+    Flush,
+    /// NoOpEmpty.
+    NoOpEmpty,
+    /// RefuseEinval.
+    RefuseEinval,
+    /// RefuseNotConsole.
+    RefuseNotConsole,
+}
+
+/// Decide the tty tcflsh arg outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_tty_tcflsh_arg(input: TtyTcflshArgInput) -> TtyTcflshArgDecision {
+    if !input.is_console {
+        return TtyTcflshArgDecision::RefuseNotConsole;
+    }
+    if input.arg > 2 {
+        return TtyTcflshArgDecision::RefuseEinval;
+    }
+    if input.queue_empty {
+        return TtyTcflshArgDecision::NoOpEmpty;
+    }
+    TtyTcflshArgDecision::Flush
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn tty_tcflsh_arg_decision_code(decision: TtyTcflshArgDecision) -> u32 {
+    match decision {
+        TtyTcflshArgDecision::Flush => 0,
+        TtyTcflshArgDecision::NoOpEmpty => 1,
+        TtyTcflshArgDecision::RefuseEinval => 2,
+        TtyTcflshArgDecision::RefuseNotConsole => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn tty_tcflsh_arg_is_refusal(decision: TtyTcflshArgDecision) -> bool {
+    matches!(
+        decision,
+        TtyTcflshArgDecision::RefuseEinval | TtyTcflshArgDecision::RefuseNotConsole
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod tty_tcflsh_arg_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_tty_tcflsh_arg_wave3700() -> TestResult {
+        if decide_tty_tcflsh_arg(TtyTcflshArgInput {
+            arg: 0,
+            is_console: false,
+            queue_empty: false,
+        }) != TtyTcflshArgDecision::RefuseNotConsole
+        {
+            return TestResult::Fail("tty-tcflsh-arg decision wrong");
+        }
+        if decide_tty_tcflsh_arg(TtyTcflshArgInput {
+            arg: 3,
+            is_console: true,
+            queue_empty: false,
+        }) != TtyTcflshArgDecision::RefuseEinval
+        {
+            return TestResult::Fail("tty-tcflsh-arg decision wrong");
+        }
+        if decide_tty_tcflsh_arg(TtyTcflshArgInput {
+            arg: 2,
+            is_console: true,
+            queue_empty: true,
+        }) != TtyTcflshArgDecision::NoOpEmpty
+        {
+            return TestResult::Fail("tty-tcflsh-arg decision wrong");
+        }
+        if decide_tty_tcflsh_arg(TtyTcflshArgInput {
+            arg: 1,
+            is_console: true,
+            queue_empty: false,
+        }) != TtyTcflshArgDecision::Flush
+        {
+            return TestResult::Fail("tty-tcflsh-arg decision wrong");
+        }
+        if tty_tcflsh_arg_decision_code(TtyTcflshArgDecision::Flush) != 0 {
+            return TestResult::Fail("tty-tcflsh-arg decision code wrong");
+        }
+        if !tty_tcflsh_arg_is_refusal(TtyTcflshArgDecision::RefuseEinval) {
+            return TestResult::Fail("tty-tcflsh-arg refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/src", smoke_tty_tcflsh_arg_wave3700);
+}
