@@ -2213,3 +2213,189 @@ mod tests {
         );
     }
 }
+
+/// /dev/kvm ioctl-number decode (#3436; Linux KVM ioctls,
+/// include/uapi/linux/kvm.h): KVM ioctls are _IO/_IOR/_IOW/_IOWR
+/// with type 0xAE. Decoding the number (direction, size, nr) before
+/// dispatch catches a VMM passing a struct of the wrong size, which
+/// otherwise corrupts the run page silently.
+pub const KVM_IOCTL_TYPE: u32 = 0xAE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoctlDirection {
+    None,
+    Write,
+    Read,
+    ReadWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoctlNumber {
+    pub direction: IoctlDirection,
+    pub size: u32,
+    pub ty: u32,
+    pub nr: u32,
+}
+
+/// Generic _IOC decode (asm-generic/ioctl.h): dir bits 30-31,
+/// size bits 16-29, type bits 8-15, nr bits 0-7.
+pub const fn ioctl_decode(number: u32) -> IoctlNumber {
+    let direction = match number >> 30 {
+        0 => IoctlDirection::None,
+        1 => IoctlDirection::Write,
+        2 => IoctlDirection::Read,
+        _ => IoctlDirection::ReadWrite,
+    };
+    IoctlNumber {
+        direction,
+        size: (number >> 16) & 0x3FFF,
+        ty: (number >> 8) & 0xFF,
+        nr: number & 0xFF,
+    }
+}
+
+pub const fn ioctl_encode(direction: IoctlDirection, size: u32, ty: u32, nr: u32) -> u32 {
+    let dir: u32 = match direction {
+        IoctlDirection::None => 0,
+        IoctlDirection::Write => 1,
+        IoctlDirection::Read => 2,
+        IoctlDirection::ReadWrite => 3,
+    };
+    (dir << 30) | ((size & 0x3FFF) << 16) | ((ty & 0xFF) << 8) | (nr & 0xFF)
+}
+
+/// KVM ioctl numbers (nr field) by scope.
+pub const KVM_GET_API_VERSION: u32 = 0x00;
+pub const KVM_CREATE_VM: u32 = 0x01;
+pub const KVM_CHECK_EXTENSION: u32 = 0x03;
+pub const KVM_GET_VCPU_MMAP_SIZE: u32 = 0x04;
+pub const KVM_GET_SUPPORTED_CPUID: u32 = 0x05;
+pub const KVM_CREATE_VCPU: u32 = 0x41;
+pub const KVM_SET_USER_MEMORY_REGION: u32 = 0x46;
+pub const KVM_SET_TSS_ADDR: u32 = 0x47;
+pub const KVM_SET_IDENTITY_MAP_ADDR: u32 = 0x48;
+pub const KVM_CREATE_IRQCHIP: u32 = 0x60;
+pub const KVM_IRQ_LINE: u32 = 0x61;
+pub const KVM_GET_IRQCHIP: u32 = 0x62;
+pub const KVM_SET_IRQCHIP: u32 = 0x63;
+pub const KVM_CREATE_PIT: u32 = 0x64;
+pub const KVM_SET_CLOCK: u32 = 0x7b;
+pub const KVM_GET_CLOCK: u32 = 0x7c;
+pub const KVM_SET_SIGNAL_MASK: u32 = 0x8b;
+pub const KVM_RUN: u32 = 0x80;
+pub const KVM_GET_REGS: u32 = 0x81;
+pub const KVM_SET_REGS: u32 = 0x82;
+pub const KVM_GET_SREGS: u32 = 0x83;
+pub const KVM_SET_SREGS: u32 = 0x84;
+pub const KVM_GET_MSRS: u32 = 0x88;
+pub const KVM_SET_MSRS: u32 = 0x89;
+pub const KVM_SET_CPUID2: u32 = 0x90;
+pub const KVM_GET_CPUID2: u32 = 0x91;
+pub const KVM_GET_LAPIC: u32 = 0x8e;
+pub const KVM_SET_LAPIC: u32 = 0x8f;
+pub const KVM_INTERRUPT: u32 = 0x86;
+pub const KVM_GET_MP_STATE: u32 = 0x98;
+pub const KVM_SET_MP_STATE: u32 = 0x99;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmIoctlScope {
+    System,
+    Vm,
+    Vcpu,
+    Unknown,
+}
+
+pub const fn kvm_ioctl_scope(nr: u32) -> KvmIoctlScope {
+    match nr {
+        KVM_GET_API_VERSION
+        | KVM_CREATE_VM
+        | KVM_CHECK_EXTENSION
+        | KVM_GET_VCPU_MMAP_SIZE
+        | KVM_GET_SUPPORTED_CPUID => KvmIoctlScope::System,
+        KVM_CREATE_VCPU
+        | KVM_SET_USER_MEMORY_REGION
+        | KVM_SET_TSS_ADDR
+        | KVM_SET_IDENTITY_MAP_ADDR
+        | KVM_CREATE_IRQCHIP
+        | KVM_IRQ_LINE
+        | KVM_GET_IRQCHIP
+        | KVM_SET_IRQCHIP
+        | KVM_CREATE_PIT
+        | KVM_SET_CLOCK
+        | KVM_GET_CLOCK => KvmIoctlScope::Vm,
+        KVM_RUN | KVM_GET_REGS | KVM_SET_REGS | KVM_GET_SREGS | KVM_SET_SREGS | KVM_GET_MSRS
+        | KVM_SET_MSRS | KVM_SET_CPUID2 | KVM_GET_CPUID2 | KVM_GET_LAPIC | KVM_SET_LAPIC
+        | KVM_INTERRUPT | KVM_GET_MP_STATE | KVM_SET_MP_STATE | KVM_SET_SIGNAL_MASK => {
+            KvmIoctlScope::Vcpu
+        }
+        _ => KvmIoctlScope::Unknown,
+    }
+}
+
+/// Dispatch admission: type must be 0xAE, nr must be known, and the
+/// fd scope must match the ioctl scope (a vCPU ioctl on the VM fd
+/// is `-EINVAL`/`-ENOTTY` in Linux, never a guess).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmIoctlVerdict {
+    Admit { nr: u32 },
+    RefuseBadType(u32),
+    RefuseUnknownNr(u32),
+    RefuseScopeMismatch,
+}
+
+pub fn kvm_ioctl_verdict(number: u32, fd_scope: KvmIoctlScope) -> KvmIoctlVerdict {
+    let decoded = ioctl_decode(number);
+    if decoded.ty != KVM_IOCTL_TYPE {
+        return KvmIoctlVerdict::RefuseBadType(decoded.ty);
+    }
+    let scope = kvm_ioctl_scope(decoded.nr);
+    if scope == KvmIoctlScope::Unknown {
+        return KvmIoctlVerdict::RefuseUnknownNr(decoded.nr);
+    }
+    // CHECK_EXTENSION is valid at system and VM scope in Linux.
+    if scope != fd_scope && !(decoded.nr == KVM_CHECK_EXTENSION && fd_scope == KvmIoctlScope::Vm) {
+        return KvmIoctlVerdict::RefuseScopeMismatch;
+    }
+    KvmIoctlVerdict::Admit { nr: decoded.nr }
+}
+
+/// KVM API version: VMMs refuse to run against anything but 12.
+pub const KVM_API_VERSION: u32 = 12;
+
+#[cfg(test)]
+mod wave3_kvm_ioctl_decode_tests {
+    use super::*;
+
+    #[test]
+    fn ioc_round_trip() {
+        let number = ioctl_encode(IoctlDirection::ReadWrite, 32, KVM_IOCTL_TYPE, KVM_RUN);
+        let decoded = ioctl_decode(number);
+        assert_eq!(decoded.direction, IoctlDirection::ReadWrite);
+        assert_eq!(decoded.size, 32);
+        assert_eq!(decoded.ty, KVM_IOCTL_TYPE);
+        assert_eq!(decoded.nr, KVM_RUN);
+    }
+
+    #[test]
+    fn dispatch_matrix() {
+        let run = ioctl_encode(IoctlDirection::None, 0, KVM_IOCTL_TYPE, KVM_RUN);
+        assert_eq!(
+            kvm_ioctl_verdict(run, KvmIoctlScope::Vcpu),
+            KvmIoctlVerdict::Admit { nr: KVM_RUN }
+        );
+        assert_eq!(
+            kvm_ioctl_verdict(run, KvmIoctlScope::Vm),
+            KvmIoctlVerdict::RefuseScopeMismatch
+        );
+        let wrong_type = ioctl_encode(IoctlDirection::None, 0, 0x42, KVM_RUN);
+        assert!(matches!(
+            kvm_ioctl_verdict(wrong_type, KvmIoctlScope::Vcpu),
+            KvmIoctlVerdict::RefuseBadType(_)
+        ));
+        let check = ioctl_encode(IoctlDirection::None, 0, KVM_IOCTL_TYPE, KVM_CHECK_EXTENSION);
+        assert!(matches!(
+            kvm_ioctl_verdict(check, KvmIoctlScope::Vm),
+            KvmIoctlVerdict::Admit { .. }
+        ));
+    }
+}
