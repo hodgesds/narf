@@ -672,6 +672,7 @@ pub const MSR_ALLOWLIST: &[u32] = &[
     0xc000_0100, // IA32_FS_BASE
     0xc000_0101, // IA32_GS_BASE
     0xc000_0102, // IA32_KERNEL_GS_BASE
+    0xc000_0103, // IA32_TSC_AUX (RDTSCP is guest-advertised)
     MSR_KVM_WALL_CLOCK_NEW,
     MSR_KVM_SYSTEM_TIME_NEW,
     MSR_KVM_STEAL_TIME,
@@ -737,6 +738,11 @@ impl MsrState {
         // SVM dispatch, so refuse it at SET_MSRS like
         // POLL_CONTROL above.
         if index == 0x0000_0048 && data & !0b111 != 0 {
+            return Err(Errno::Einval);
+        }
+        // TSC_AUX is 32-bit; high bits would #GP the guest's
+        // own WRMSR read-back in dispatch.
+        if index == 0xc000_0103 && data >> 32 != 0 {
             return Err(Errno::Einval);
         }
         match index {
@@ -1491,6 +1497,11 @@ mod tests {
         assert_eq!(msrs.get(0x48), Ok(0b101));
         assert_eq!(msrs.set(0x48, 1 << 3), Err(Errno::Einval));
         assert_eq!(msrs.get(0x48), Ok(0b101));
+        // TSC_AUX round-trips; high bits are refused.
+        msrs.set(0xc000_0103, 7).unwrap();
+        assert_eq!(msrs.get(0xc000_0103), Ok(7));
+        assert_eq!(msrs.set(0xc000_0103, 1 << 32), Err(Errno::Einval));
+        assert_eq!(msrs.get(0xc000_0103), Ok(7));
     }
 
     #[test]
