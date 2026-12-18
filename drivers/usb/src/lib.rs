@@ -29,6 +29,7 @@ pub mod control;
 pub mod ctap;
 pub mod device;
 pub mod dfu;
+pub mod dwc2_host;
 pub mod dwc2;
 pub mod dwc3_gadget;
 pub mod dwc3;
