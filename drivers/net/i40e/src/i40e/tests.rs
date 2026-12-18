@@ -19,7 +19,7 @@ use super::{
     AQ_BUF_BYTES, AQ_FLAG_BUF, AQ_FLAG_DD, AQ_FLAG_ERR, AQ_FLAG_LB, AQ_FLAG_RD, AQ_RING_BYTES,
     AQ_RING_LEN, GLGEN_RSTCTL_GRSTDEL_MASK, GLNVM_ULD_READY, I40E_DEV_SFP_XL710, I40E_VENDOR,
     LINK_INFO_LINK_UP, LINK_INFO_MEDIA_AVAILABLE, MAC_ADDR_LAN_VALID, PFGEN_CTRL_PFSWR,
-    PHY_ABILITIES_RESP_LEN, PHY_ENABLE_AN, PHY_ENABLE_LINK, PHY_FEC_AUTO, REG_GLGEN_RSTAT,
+    PHY_ABILITIES_RESP_LEN, PHY_ENABLE_AN, PHY_ENABLE_LINK, PHY_PAUSE_RX, PHY_PAUSE_TX, PHY_FEC_AUTO, REG_GLGEN_RSTAT,
     REG_GLNVM_ULD, REG_PFGEN_CTRL, REG_PF_ARQBAL, REG_PF_ARQT, REG_PF_ATQBAH, REG_PF_ATQBAL,
     REG_PF_ATQH, REG_PF_ATQLEN, REG_PF_ATQT, SUPPORTED_DEVICE_IDS,
 };
@@ -442,6 +442,36 @@ fn smoke_i40e_phy_config_encode() -> TestResult {
     }
     if params[12] != 0 || params[13] != 0x04 || params[14] != PHY_FEC_AUTO || params[15] != 0 {
         return TestResult::Fail("set_phy_config ext/FEC/reserved encoded wrong");
+    }
+    // Pause policy (#4075): rx-only preserves every other PHY field
+    // and sets ENABLE_LINK|ENABLE_AN|PAUSE_RX, clearing PAUSE_TX.
+    let abilities = PhyAbilities {
+        phy_type_bitmap: want_bitmap,
+        link_speed: 1 << 3,
+        abilities: PHY_PAUSE_TX | PHY_PAUSE_RX,
+        eee_capability: 0x0006,
+        eer: 0x1234_5678,
+        phy_type_ext: 0x04,
+        phy_id: [0; 4],
+        module_type: [0; 3],
+        qualified_module_count: 0,
+    };
+    if abilities.pause() != (true, true) {
+        return TestResult::Fail("phy abilities pause bits decoded wrong");
+    }
+    let cfg = abilities.pause_phy_config(true, false);
+    if cfg.abilities != (PHY_ENABLE_LINK | PHY_ENABLE_AN | PHY_PAUSE_RX)
+        || cfg.phy_type != want_bitmap
+        || cfg.link_speed != (1 << 3)
+        || cfg.eee_capability != 0x0006
+        || cfg.eer != 0x1234_5678
+        || cfg.phy_type_ext != 0x04
+    {
+        return TestResult::Fail("pause set_phy_config did not preserve PHY fields");
+    }
+    let off = abilities.pause_phy_config(false, false);
+    if off.abilities & (PHY_PAUSE_TX | PHY_PAUSE_RX) != 0 {
+        return TestResult::Fail("pause-off kept a pause bit");
     }
     TestResult::Pass
 }

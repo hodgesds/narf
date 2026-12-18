@@ -1050,6 +1050,10 @@ impl PhyAbilities {
     }
 }
 
+/// `I40E_AQ_PHY_FLAG_PAUSE_TX` — generate pause frames.
+pub const PHY_PAUSE_TX: u8 = 0x01;
+/// `I40E_AQ_PHY_FLAG_PAUSE_RX` — honor received pause frames.
+pub const PHY_PAUSE_RX: u8 = 0x02;
 /// `I40E_AQ_PHY_ENABLE_LINK` — set in `SetPhyConfig.abilities`.
 pub const PHY_ENABLE_LINK: u8 = 0x08;
 /// `I40E_AQ_PHY_ENABLE_AN` — enable auto-negotiation.
@@ -1066,6 +1070,45 @@ pub const PHY_FEC_REQUEST_KR: u8 = 0x04;
 pub const PHY_FEC_REQUEST_RS: u8 = 0x08;
 /// `I40E_AQ_SET_FEC_AUTO`.
 pub const PHY_FEC_AUTO: u8 = 0x10;
+
+impl PhyAbilities {
+    /// Configured pause from the abilities byte (`I40E_AQ_PHY_FLAG_*`):
+    /// `(rx, tx)` in ethtool pauseparam order.
+    pub const fn pause(self) -> (bool, bool) {
+        (
+            self.abilities & PHY_PAUSE_RX != 0,
+            self.abilities & PHY_PAUSE_TX != 0,
+        )
+    }
+
+    /// `set_phy_config` parameters carrying a new pause policy
+    /// (Linux `i40e_ethtool_set_pauseparam`): every other PHY field
+    /// is preserved from the reported abilities, link + AN stay
+    /// enabled, and only the pause bits change. Forced
+    /// (non-autoneg) pause has no AQ encoding and is refused by
+    /// the caller, never silently approximated.
+    pub const fn pause_phy_config(self, rx: bool, tx: bool) -> PhyConfig {
+        let mut abilities = (self.abilities & !(PHY_PAUSE_TX | PHY_PAUSE_RX))
+            | PHY_ENABLE_LINK
+            | PHY_ENABLE_AN;
+        if rx {
+            abilities |= PHY_PAUSE_RX;
+        }
+        if tx {
+            abilities |= PHY_PAUSE_TX;
+        }
+        PhyConfig {
+            phy_type: self.phy_type_bitmap,
+            link_speed: self.link_speed,
+            abilities,
+            eee_capability: self.eee_capability,
+            eer: self.eer,
+            low_power_ctrl: 0,
+            phy_type_ext: self.phy_type_ext,
+            fec_config: PHY_FEC_AUTO,
+        }
+    }
+}
 
 /// Parameters for `set_phy_config` (0x0601) — `struct
 /// i40e_aq_set_phy_config` (same Linux header, lines 1531–1558).
@@ -2586,6 +2629,35 @@ pub struct I40eMtuControl {
 impl narf_net::iface::DeviceControl for I40eMtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         self.nic.set_mtu(config.mtu)
+    }
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
+}
+
+impl narf_net::nic::NicControl for I40eMtuControl {
+    /// Linux `i40e_ethtool_get_pauseparam`: pause bits and AN state
+    /// from the firmware-reported PHY abilities.
+    fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
+        let abilities = self.nic.aq_get_phy_abilities(false).map_err(|_| 5)?;
+        let (rx, tx) = abilities.pause();
+        Ok(narf_net::nic::Pause {
+            autoneg: abilities.abilities & PHY_ENABLE_AN != 0,
+            rx,
+            tx,
+        })
+    }
+
+    /// Linux `i40e_ethtool_set_pauseparam` over AQ `set_phy_config`.
+    /// Forced pause (autoneg off) has no AQ encoding: -EOPNOTSUPP.
+    fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> narf_net::nic::Result<()> {
+        if !pause.autoneg {
+            return Err(95);
+        }
+        let abilities = self.nic.aq_get_phy_abilities(false).map_err(|_| 5)?;
+        self.nic
+            .aq_set_phy_config(&abilities.pause_phy_config(pause.rx, pause.tx))
+            .map_err(|_| 5)
     }
 }
 
