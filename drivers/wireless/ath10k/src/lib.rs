@@ -47,6 +47,7 @@ pub(crate) use narf_drivers_wireless_core::firmware_asset;
 /// `narf-module-rt` + the KABI in the `.ko`.
 pub mod ath10k;
 pub mod ath10k_monitor_radiotap;
+pub mod ath10k_monitor_vdev;
 
 narf_driver! {
     name: "ath10k",
