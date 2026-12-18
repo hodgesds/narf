@@ -56,6 +56,7 @@ pub mod uhci;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
+pub mod uas_queue;
 pub mod usb_devices_debugfs;
 pub mod usb_intf;
 pub mod usb_port;
