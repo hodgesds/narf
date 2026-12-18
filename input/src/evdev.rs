@@ -117,6 +117,20 @@ pub mod rep {
     pub const REP_DEFAULT_PERIOD_MS: u32 = 33;
 }
 
+/// `EV_MSC` codes (Linux `MSC_*`).
+/// Ref: `include/uapi/linux/input-event-codes.h`.
+pub mod msc {
+    pub const MSC_SERIAL: u16 = 0x00;
+    pub const MSC_PULSELED: u16 = 0x01;
+    pub const MSC_GESTURE: u16 = 0x02;
+    pub const MSC_RAW: u16 = 0x03;
+    /// Raw scancode accompanying an `EV_KEY` (Linux keyboards
+    /// report it in the same frame, before the key event).
+    pub const MSC_SCAN: u16 = 0x04;
+    pub const MSC_TIMESTAMP: u16 = 0x05;
+    pub const MSC_MAX: u16 = 0x07;
+}
+
 /// `EV_SYN` sub-codes.
 /// Ref: `include/uapi/linux/input-event-codes.h` lines 58-61.
 pub mod syn {
@@ -519,6 +533,10 @@ pub struct DeviceCaps {
     /// Supported `EV_REP` codes (`repbit`); keyboards set both
     /// `REP_DELAY` and `REP_PERIOD` via [`DeviceCaps::add_rep`].
     pub repbit: CapBitmap,
+    /// Supported `EV_MSC` codes (`mscbit` in Linux
+    /// `struct input_dev`); keyboards set `MSC_SCAN` via
+    /// [`DeviceCaps::add_msc`].
+    pub mscbit: CapBitmap,
     /// Per-axis absolute-range info (`min`/`max`/…), keyed by ABS code.
     /// Reported to userspace via `EVIOCGABS` — libinput needs a non-zero
     /// range to map an absolute pointer's position onto the output.
@@ -545,6 +563,7 @@ impl Default for DeviceCaps {
             swbit: CapBitmap::new(),
             sndbit: CapBitmap::new(),
             repbit: CapBitmap::new(),
+            mscbit: CapBitmap::new(),
             abs_info: Vec::new(),
             evbit: 0,
         }
@@ -616,6 +635,14 @@ impl DeviceCaps {
         self.evbit |= 1 << (EventType::Syn as u16);
     }
 
+    /// Declare support for `EV_MSC` code `c` (e.g. `MSC_SCAN`
+    /// on a keyboard that reports raw scancodes).
+    pub fn add_msc(&mut self, c: u16) {
+        self.mscbit.set(c);
+        self.evbit |= 1 << (EventType::Msc as u16);
+        self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
     /// Declare an `EV_ABS` axis `c` together with its range `info`. The range
     /// is what makes an absolute pointer usable: libinput maps the reported
     /// position onto the output using `min`/`max` from `EVIOCGABS`, and drops
@@ -644,6 +671,7 @@ impl DeviceCaps {
             EventType::Sw => self.swbit.get(code),
             EventType::Snd => self.sndbit.get(code),
             EventType::Rep => self.repbit.get(code),
+            EventType::Msc => self.mscbit.get(code),
             EventType::Syn => true, // every device supports EV_SYN
             _ => false,
         }
@@ -1537,6 +1565,28 @@ pub fn dispatch_key_to_node(node: &DeviceNode, code: u16, pressed: bool) {
     // every dt ~3.3x too large, velocity ~3.3x too small, so the pointer-accel
     // curve maps real motion to ~0 px and the compositor's pointer never moves.
     let now = narf_time::monotonic_ns();
+    node.dispatch(EvdevEvent {
+        time: now,
+        type_: EventType::Key,
+        code,
+        value: if pressed { 1 } else { 0 },
+    });
+    node.dispatch(EvdevEvent::syn_report(now));
+}
+
+/// Keyboard helper with raw scancode: dispatch `EV_MSC MSC_SCAN`
+/// (value = the raw make code) immediately before the `EV_KEY`
+/// in the same frame, as Linux atkbd/hid do, then SYN_REPORT.
+/// Keymap-from-scancode tools read the MSC_SCAN; consumers that
+/// do not know it ignore it within the frame.
+pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: bool, scan: u32) {
+    let now = narf_time::monotonic_ns();
+    node.dispatch(EvdevEvent {
+        time: now,
+        type_: EventType::Msc,
+        code: msc::MSC_SCAN,
+        value: scan as i32,
+    });
     node.dispatch(EvdevEvent {
         time: now,
         type_: EventType::Key,

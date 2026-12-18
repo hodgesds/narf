@@ -963,6 +963,7 @@ impl FileOps for InputEventFile {
                         Some(EventType::Sw) => caps.swbit.as_bytes(),
                         Some(EventType::Snd) => caps.sndbit.as_bytes(),
                         Some(EventType::Rep) => caps.repbit.as_bytes(),
+                        Some(EventType::Msc) => caps.mscbit.as_bytes(),
                         // No bitmap tracked for other types — report none.
                         _ => &[],
                     };
