@@ -67,7 +67,19 @@ are the pure segment-placement core for a kexec source kernel
 `pref_address` below 4 GiB, setup/purgatory below 640 KiB, initrd
 top-down under `initrd_addr_max`), fixture-tested against the guest
 memmap from #4158; wiring them to a `kexec_load` handler is the
-NARF-as-source slice, not claimed here.
+NARF-as-source slice, not claimed here. `kexec::plan_staging`
+(#4274) is the staging half of that source slice: given a
+validated `kexec_load` segment list, the e820 map, reserved
+ranges (neither destination nor staging may touch), and
+staging-excluded ranges (the running kernel, which a destination
+may overwrite after quiesce but staging may not sit in), it
+places one staging buffer per segment plus a purgatory /
+zero-page / cmdline control block top-down in usable RAM,
+outside every destination so the purgatory copy cannot
+overwrite its own source. Destinations must lie wholly inside
+one usable e820 range. Pure and fixture-tested; owning the
+pages, copying into them, and the quiesce/jump execute step are
+the remainder, not claimed here.
 
 ## 4. Invariants
 
