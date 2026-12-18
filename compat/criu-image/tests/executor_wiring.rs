@@ -319,3 +319,93 @@ fn executor_revalidates_hand_built_plans_and_touches_nothing() {
         assert_eq!(fake.kills, 0, "{case:?}");
     }
 }
+
+#[test]
+fn seam_wiring_plans_ghost_unlinked_and_executor_revalidates() {
+    use narf_criu_image::restore_seams::{CallerIds, SeamOp};
+    // File 7 is deleted-but-open: its ghost image passes the
+    // plan gate here and is materialised unlinked; the
+    // recorded path is opened by no seam operation.
+    let ghost = GhostFile {
+        uid: 1000,
+        gid: 1000,
+        mode: 0o100600,
+        ino: Some(42),
+        size: Some(8192),
+        symlnk_target: None,
+        payload_len: 8192,
+    };
+    let caller = CallerIds {
+        uid: 1000,
+        gid: 1000,
+    };
+    let plan = extend_with_mapped_files_sockets_and_seams(
+        base_plan(),
+        mapped(),
+        sockets(),
+        &[(7, ghost.clone())],
+        caller,
+    )
+    .expect("ghost seams wire in");
+    assert!(plan
+        .seams
+        .iter()
+        .any(|op| matches!(op, SeamOp::CreateUnlinkedGhost { file_id: 7, .. })));
+    assert!(!plan.seams.iter().any(|op| matches!(
+        op,
+        SeamOp::OpenMappedFile { path, .. } if path == "/srv/data.bin"
+    )));
+    // Shared identity: both file-7 VMAs map from one temp fd.
+    let ghost_fd = plan.seams.iter().find_map(|op| match op {
+        SeamOp::CreateUnlinkedGhost { temp_fd, .. } => Some(*temp_fd),
+        _ => None,
+    });
+    assert_eq!(
+        plan.seams
+            .iter()
+            .filter(|op| matches!(op, SeamOp::MapVma { temp_fd, .. } if *temp_fd == ghost_fd))
+            .count(),
+        2
+    );
+    let (journal, result) = dry_run(&plan);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(journal.seam_ops, plan.seams.len());
+    assert!(journal.invariants_hold());
+
+    // Foreign-owned ghost refuses at the gate, by name.
+    let mut foreign = ghost;
+    foreign.uid = 0;
+    assert!(matches!(
+        extend_with_mapped_files_sockets_and_seams(
+            base_plan(),
+            mapped(),
+            sockets(),
+            &[(7, foreign)],
+            caller,
+        ),
+        Err(PlanRefusal::SeamRefused { .. })
+    ));
+
+    // Hand-edited seam list (ghost reopened by path) is
+    // refused by the executor before any backend call.
+    let mut tampered = plan.clone();
+    for op in &mut tampered.seams {
+        if let SeamOp::CreateUnlinkedGhost {
+            file_id, temp_fd, ..
+        } = op
+        {
+            *op = SeamOp::OpenMappedFile {
+                file_id: *file_id,
+                temp_fd: *temp_fd,
+                path: "/srv/data.bin".into(),
+                shared: true,
+            };
+        }
+    }
+    let (journal, result) = dry_run(&tampered);
+    assert!(matches!(
+        result,
+        Err(ExecError::Malformed(MalformedPlan::SeamMismatch(_)))
+    ));
+    assert_eq!(journal, ExecJournal::untouched());
+}

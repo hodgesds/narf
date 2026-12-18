@@ -669,6 +669,7 @@ mod tests {
                     },
                 ],
             },
+            seams: Vec::new(),
             steps: vec![RestoreStep::ForkStoppedChild],
         }
     }

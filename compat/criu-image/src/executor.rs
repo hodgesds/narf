@@ -44,7 +44,9 @@ extern crate alloc;
 
 use core::fmt;
 
+use crate::mapped_files::VmaBacking;
 use crate::restore::{check_mapped_plan, RestorePlan, RestoreStep};
+use crate::restore_seams::SeamOp;
 use crate::sockets::PlannedSocket;
 use crate::FdType;
 
@@ -111,6 +113,11 @@ pub enum MalformedPlan {
     /// no image pid at all: slice 1 renumbers, and the plan
     /// must disclose that rather than promise the image pid.
     PidClaim(&'static str),
+    /// The seam op list disagrees with the mapped-file /
+    /// socket plans it claims to execute (ghost opened by
+    /// path, shared identity opened twice, temp fd clobbering
+    /// a restored fd, map/socket order drift).
+    SeamMismatch(&'static str),
 }
 
 impl fmt::Display for MalformedPlan {
@@ -139,6 +146,9 @@ impl fmt::Display for MalformedPlan {
             }
             Self::PidClaim(what) => {
                 write!(f, "restore plan pid claim: {what}")
+            }
+            Self::SeamMismatch(what) => {
+                write!(f, "restore seam plan mismatch: {what}")
             }
         }
     }
@@ -208,6 +218,7 @@ fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
         }
     }
     check_mapped_plan(&plan.mapped_files).map_err(MalformedPlan::MappedPlan)?;
+    validate_seams(plan)?;
     for (i, socket) in plan.sockets.sockets.iter().enumerate() {
         if plan.stdio.iter().any(|e| e.fd == socket.fd)
             || plan.sockets.sockets[..i].iter().any(|s| s.fd == socket.fd)
@@ -257,6 +268,194 @@ fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
     Ok(())
 }
 
+/// Revalidate a non-empty seam op list against the plans it
+/// executes. Empty means the legacy wiring ran (no seam plan
+/// attached) and is accepted for compatibility; a present
+/// list must be exact: one temp fd per file/anon identity,
+/// disjoint from every restored fd, ghost files created
+/// unlinked (never opened by their recorded path) with the
+/// payload write immediately following, every VMA mapped
+/// exactly once in plan order from its identity's temp fd,
+/// temp closes in reverse allocation order after the maps,
+/// then socket creates in fd order naming exactly the
+/// planned sockets.
+fn validate_seams(plan: &RestorePlan) -> Result<(), MalformedPlan> {
+    if plan.seams.is_empty() {
+        return Ok(());
+    }
+    let bad = MalformedPlan::SeamMismatch;
+    let restored: alloc::vec::Vec<u32> = plan
+        .stdio
+        .iter()
+        .map(|e| e.fd)
+        .chain(plan.sockets.sockets.iter().map(|s| s.fd))
+        .collect();
+    let mut allocated: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let mut file_temps: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
+    let mut anon_temps: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+    let mut ghost_ids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let mut maps = 0usize;
+    let mut closes: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let mut socket_creates: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let mut phase = 0u8; // 0 opens, 1 maps, 2 closes, 3 sockets
+    for (i, op) in plan.seams.iter().enumerate() {
+        match op {
+            SeamOp::CreateUnlinkedGhost {
+                file_id,
+                temp_fd,
+                mode,
+                size,
+            } => {
+                if phase != 0 || mode & 0o6000 != 0 {
+                    return Err(bad("ghost creation out of order or setid"));
+                }
+                if file_temps.iter().any(|(id, _)| id == file_id)
+                    || restored.contains(temp_fd)
+                    || allocated.contains(temp_fd)
+                {
+                    return Err(bad("ghost identity or temp fd reused"));
+                }
+                match plan.seams.get(i + 1) {
+                    Some(SeamOp::WriteGhostPayload {
+                        file_id: wid,
+                        temp_fd: wfd,
+                        bytes,
+                    }) if wid == file_id && wfd == temp_fd && bytes == size => {}
+                    _ => return Err(bad("ghost payload write does not follow creation")),
+                }
+                allocated.push(*temp_fd);
+                file_temps.push((*file_id, *temp_fd));
+                ghost_ids.push(*file_id);
+            }
+            SeamOp::WriteGhostPayload {
+                file_id, temp_fd, ..
+            } => {
+                let follows_create = i > 0
+                    && matches!(
+                        &plan.seams[i - 1],
+                        SeamOp::CreateUnlinkedGhost {
+                            file_id: cid,
+                            temp_fd: cfd,
+                            ..
+                        } if cid == file_id && cfd == temp_fd
+                    );
+                if phase != 0 || !follows_create {
+                    return Err(bad("ghost payload write without its creation"));
+                }
+            }
+            SeamOp::OpenMappedFile {
+                file_id,
+                temp_fd,
+                path,
+                ..
+            } => {
+                if phase != 0 || ghost_ids.contains(file_id) {
+                    return Err(bad("mapped file opened out of order or ghost by path"));
+                }
+                if file_temps.iter().any(|(id, _)| id == file_id)
+                    || restored.contains(temp_fd)
+                    || allocated.contains(temp_fd)
+                {
+                    return Err(bad("file identity opened twice or temp fd reused"));
+                }
+                let named = plan.mapped_files.vmas.iter().any(|v| {
+                    matches!(v.backing, VmaBacking::FilePrivate { file_id: id } | VmaBacking::FileShared { file_id: id } if id == *file_id)
+                        && v.path.as_deref() == Some(path.as_str())
+                });
+                if !named {
+                    return Err(bad("open names no VMA path for its file id"));
+                }
+                allocated.push(*temp_fd);
+                file_temps.push((*file_id, *temp_fd));
+            }
+            SeamOp::CreateAnonShared { shmid, temp_fd, .. } => {
+                if phase != 0
+                    || anon_temps.iter().any(|(id, _)| id == shmid)
+                    || restored.contains(temp_fd)
+                    || allocated.contains(temp_fd)
+                {
+                    return Err(bad("anon-shared identity or temp fd reused"));
+                }
+                allocated.push(*temp_fd);
+                anon_temps.push((*shmid, *temp_fd));
+            }
+            SeamOp::MapVma {
+                start,
+                end,
+                backing,
+                temp_fd,
+                file_offset,
+            } => {
+                if phase > 1 {
+                    return Err(bad("VMA map after temp close or socket create"));
+                }
+                phase = 1;
+                let vma = plan
+                    .mapped_files
+                    .vmas
+                    .get(maps)
+                    .ok_or(bad("more seam maps than planned VMAs"))?;
+                if vma.start != *start
+                    || vma.end != *end
+                    || vma.backing != *backing
+                    || vma.file_offset != *file_offset
+                {
+                    return Err(bad("seam map disagrees with planned VMA"));
+                }
+                let want = match backing {
+                    VmaBacking::FilePrivate { file_id } | VmaBacking::FileShared { file_id } => {
+                        file_temps
+                            .iter()
+                            .find(|(id, _)| id == file_id)
+                            .map(|(_, fd)| *fd)
+                    }
+                    VmaBacking::AnonShared { shmid } => anon_temps
+                        .iter()
+                        .find(|(id, _)| id == shmid)
+                        .map(|(_, fd)| *fd),
+                    VmaBacking::AnonPrivate | VmaBacking::KernelProvided => None,
+                };
+                if *temp_fd != want {
+                    return Err(bad("seam map temp fd is not its identity's fd"));
+                }
+                maps += 1;
+            }
+            SeamOp::CloseTemp { temp_fd } => {
+                if phase > 2 {
+                    return Err(bad("temp close after socket create"));
+                }
+                phase = 2;
+                closes.push(*temp_fd);
+            }
+            SeamOp::SocketCreate { fd, .. } => {
+                phase = 3;
+                socket_creates.push(*fd);
+            }
+            SeamOp::SocketBind { fd }
+            | SeamOp::SocketListen { fd, .. }
+            | SeamOp::SocketShutdown { fd, .. } => {
+                if phase != 3 || socket_creates.last() != Some(fd) {
+                    return Err(bad("socket op without its create"));
+                }
+            }
+        }
+    }
+    if maps != plan.mapped_files.vmas.len() {
+        return Err(bad("seam maps do not cover every planned VMA"));
+    }
+    let want_closes: alloc::vec::Vec<u32> = allocated.iter().rev().copied().collect();
+    if closes != want_closes {
+        return Err(bad("temp closes are not reverse allocation order"));
+    }
+    let mut want_sockets: alloc::vec::Vec<u32> =
+        plan.sockets.sockets.iter().map(|s| s.fd).collect();
+    want_sockets.sort_unstable();
+    if socket_creates != want_sockets {
+        return Err(bad("socket creates do not name the planned sockets"));
+    }
+    Ok(())
+}
+
 /// Audit record of one execution: which steps completed, in
 /// order, and how the child ended. The all-or-nothing contract
 /// is only as good as its evidence — a caller (or a fixture)
@@ -276,6 +475,11 @@ pub struct ExecJournal {
     /// Resume completed: the child is runnable. Never true
     /// together with `killed` or a failed step.
     pub resumed: bool,
+    /// Seam operations the validated plan carries (ghost
+    /// materialisation, shared opens, maps, socket order).
+    /// Zero on a malformed plan: nothing was validated, so
+    /// no seam count is claimed.
+    pub seam_ops: usize,
 }
 
 impl ExecJournal {
@@ -287,6 +491,7 @@ impl ExecJournal {
             failed_step: None,
             killed: false,
             resumed: false,
+            seam_ops: 0,
         }
     }
 
@@ -329,6 +534,7 @@ pub fn execute_journaled<B: RestoreBackend>(
         );
     }
     let mut journal = ExecJournal::untouched();
+    journal.seam_ops = plan.seams.len();
     let mut forked = false;
     for step in &plan.steps {
         let result = match step {
@@ -493,6 +699,7 @@ mod tests {
             sockets: crate::sockets::SocketPlan {
                 sockets: Vec::new(),
             },
+            seams: Vec::new(),
             steps: vec![
                 RestoreStep::ForkStoppedChild,
                 RestoreStep::InstallStdio {
