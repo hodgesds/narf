@@ -58,6 +58,7 @@ pub struct ReservedRegion {
 pub mod console;
 pub mod cpus;
 pub mod dma;
+pub mod reg_decode;
 #[cfg(test)]
 mod host_test_shims;
 pub mod nvmem;
