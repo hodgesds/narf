@@ -904,6 +904,11 @@ impl<'a> RootStore<'a> {
         Ok(())
     }
 
+    /// Number of roots currently pinned.
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
     /// Verify a certificate chain ending at a trusted root.
     ///
     /// `chain[0]` is the leaf; the remaining entries are intermediates
@@ -974,4 +979,135 @@ impl<'a> RootStore<'a> {
         }
         Err(X509Error::ChainTooLong)
     }
+}
+
+/// Decode a PEM certificate bundle (the Mozilla `certdata`-style
+/// store-file format, RFC 7468) into owned DER certificates (#1802).
+///
+/// Every `-----BEGIN CERTIFICATE-----` block must decode cleanly:
+/// a malformed base64 body, a missing END line, or a bundle with no
+/// certificate blocks at all fails closed with
+/// [`X509Error::Malformed`] rather than silently provisioning a
+/// partial trust store. Text outside blocks (comments, bag
+/// attributes) is ignored, as in OpenSSL's bundle reader.
+///
+/// The caller owns the returned DER bytes and must keep them alive
+/// for the store's lifetime, pinning each with
+/// [`RootStore::add_root_der`] — the same ownership contract as a
+/// single provisioned root.
+pub fn decode_pem_bundle(pem: &[u8]) -> Result<Vec<Vec<u8>>, X509Error> {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = find_subslice(rest, BEGIN) {
+        let body = &rest[start + BEGIN.len()..];
+        let Some(end) = find_subslice(body, END) else {
+            return Err(X509Error::Malformed);
+        };
+        out.push(decode_base64(&body[..end])?);
+        rest = &body[end + END.len()..];
+    }
+    if out.is_empty() {
+        return Err(X509Error::Malformed);
+    }
+    Ok(out)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Strict RFC 4648 base64: whitespace ignored, padding only as the
+/// final one or two characters, anything else is malformed.
+fn decode_base64(input: &[u8]) -> Result<Vec<u8>, X509Error> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut acc_bits: u32 = 0;
+    let mut padding = 0usize;
+    for &byte in input {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return Err(X509Error::Malformed);
+            }
+            continue;
+        }
+        if padding != 0 {
+            return Err(X509Error::Malformed);
+        }
+        let Some(v) = value(byte) else {
+            return Err(X509Error::Malformed);
+        };
+        acc = (acc << 6) | v;
+        acc_bits += 6;
+        if acc_bits >= 8 {
+            acc_bits -= 8;
+            out.push((acc >> acc_bits) as u8);
+            acc &= (1u32 << acc_bits) - 1;
+        }
+    }
+    // Leftover bits must be the zero bits padding implies: with no
+    // padding the input length was a multiple of 4 (acc_bits == 0);
+    // one '=' leaves 2 bits, two leave 4, and they must be zero.
+    let expected = match padding {
+        0 => 0,
+        1 => 2,
+        _ => 4,
+    };
+    if acc_bits != expected || (acc & ((1u32 << acc_bits) - 1)) != 0 {
+        return Err(X509Error::Malformed);
+    }
+    if out.is_empty() {
+        return Err(X509Error::Malformed);
+    }
+    Ok(out)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod pem_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_pem_bundle_decode() -> TestResult {
+        // Two blocks, comment text between, wrapped base64.
+        // "MAMCAQU=" is DER 30 03 02 01 05; "AQID" is 01 02 03.
+        let pem = b"# comment\n-----BEGIN CERTIFICATE-----\nMAMC\nAQU=\n-----END CERTIFICATE-----\ntext\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+        let Ok(ders) = decode_pem_bundle(pem) else {
+            return TestResult::Fail("valid bundle must decode");
+        };
+        if ders.len() != 2 || ders[0] != [0x30, 0x03, 0x02, 0x01, 0x05] || ders[1] != [1, 2, 3] {
+            return TestResult::Fail("decoded DER mismatch");
+        }
+        // Fail closed: no blocks, missing END, bad base64, bad padding.
+        for bad in [
+            &b"no certs here"[..],
+            b"-----BEGIN CERTIFICATE-----\nAQID\n",
+            b"-----BEGIN CERTIFICATE-----\nAQ!D\n-----END CERTIFICATE-----",
+            b"-----BEGIN CERTIFICATE-----\nA===\n-----END CERTIFICATE-----",
+            b"-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----",
+        ] {
+            if decode_pem_bundle(bad).is_ok() {
+                return TestResult::Fail("malformed bundle must fail closed");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tls-x509", smoke_pem_bundle_decode);
 }
