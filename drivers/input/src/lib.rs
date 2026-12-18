@@ -29,6 +29,7 @@ pub mod hid_mt_apple_touchbar;
 pub mod hid_mt_btn_tool;
 pub mod hid_mt_descriptor_fixup;
 pub mod hid_mt_features;
+pub mod hid_mt_geometry;
 pub mod hid_mt_max_contacts;
 pub mod hid_mt_transport_recovery;
 pub mod hid_mt_usb_suspend;
