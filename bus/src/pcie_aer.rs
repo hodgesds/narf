@@ -631,8 +631,13 @@ pub fn aer_isr() {
                 core::ptr::read_volatile(
                     (cfg_phys + aer + regs::ERROR_SOURCE_IDENTIFICATION as u64) as *const u32,
                 )
-            } & 0xffff;
-            drive_recovery(d, cfg_phys, source_id as u16, fatal);
+            };
+            drive_recovery(
+                d,
+                cfg_phys,
+                decode_error_source_ids(source_id).uncorrectable,
+                fatal,
+            );
         }
         crate::pcie_aer_stats::record_rootport(d.addr, sts);
         // Clear the consumed status bits (W1C).
@@ -805,7 +810,7 @@ pub unsafe fn collect_events() -> alloc::vec::Vec<AerEvent> {
         }
         events.push(AerEvent {
             severity,
-            source_id: (source_id & 0xFFFF) as u16,
+            source_id: error_source_for(&root_sts, source_id),
             ue_status: 0,
             ce_status: 0,
         });
@@ -953,6 +958,39 @@ pub static AER_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
 pub static AER_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// Decoded Error Source Identification register (AER +0x34,
+/// PCIe Base §7.8.4.10): the low half names the first
+/// uncorrectable-error source, the high half the first
+/// correctable-error source. They are different functions in
+/// general — reading only the low half for a correctable event
+/// attributes it to a stale UE source.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ErrorSourceIds {
+    /// ERR_UNCOR Source ID, bits[15:0].
+    pub uncorrectable: u16,
+    /// ERR_COR Source ID, bits[31:16].
+    pub correctable: u16,
+}
+
+pub const fn decode_error_source_ids(raw: u32) -> ErrorSourceIds {
+    ErrorSourceIds {
+        uncorrectable: (raw & 0xffff) as u16,
+        correctable: (raw >> 16) as u16,
+    }
+}
+
+/// The source ID for the event a Root Error Status snapshot
+/// describes: the UE field when a fatal/non-fatal message was
+/// received, else the CE field for a correctable-only event.
+pub const fn error_source_for(status: &RootErrorStatus, raw: u32) -> u16 {
+    let ids = decode_error_source_ids(raw);
+    if status.fatal_nonfatal_received {
+        ids.uncorrectable
+    } else {
+        ids.correctable
+    }
+}
+
 /// Error Source ID (Requester ID: bus[15:8], device[7:3],
 /// function[2:0]) to a registry address in the root port's segment.
 pub const fn source_id_to_addr(segment: u16, source_id: u16) -> crate::BusAddr {
@@ -1050,4 +1088,20 @@ mod recovery_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_aer", smoke_aer_source_id_to_addr);
+
+    fn smoke_aer_error_source_ids() -> TestResult {
+        // UE source 01:00.0, CE source 02:1f.3 in one register.
+        let raw = (0x02ff_u32 << 16) | 0x0100;
+        let ids = decode_error_source_ids(raw);
+        if ids.uncorrectable != 0x0100 || ids.correctable != 0x02ff {
+            return TestResult::Fail("error source ID halves drift");
+        }
+        let ue = RootErrorStatus::decode(root_sts::ERR_FATAL_NONFATAL_RECEIVED);
+        let ce = RootErrorStatus::decode(root_sts::ERR_COR_RECEIVED);
+        if error_source_for(&ue, raw) != 0x0100 || error_source_for(&ce, raw) != 0x02ff {
+            return TestResult::Fail("correctable event must name the CE source");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_aer", smoke_aer_error_source_ids);
 }
