@@ -428,3 +428,143 @@ mod tests {
     }
     kernel_test_in!("drivers/hwmon/lm75", smoke_lm75_temp_codec);
 }
+
+/// LM75-family alarm core: the fault queue only takes the hardware values
+/// 1/2/4/6, hysteresis must sit below the high threshold, crossing high
+/// asserts the alarm, falling to hysteresis clears it, and between the two
+/// the previous state holds.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lm75AlarmInput {
+    /// temp mc.
+    pub temp_mc: i32,
+    /// high mc.
+    pub high_mc: i32,
+    /// hyst mc.
+    pub hyst_mc: i32,
+    /// fault queue.
+    pub fault_queue: u32,
+}
+
+/// Outcome of the alarm threshold decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lm75AlarmDecision {
+    /// AlarmAssert.
+    AlarmAssert,
+    /// AlarmClear.
+    AlarmClear,
+    /// HoldState.
+    HoldState,
+    /// RefuseThresholds.
+    RefuseThresholds,
+    /// RefuseFaultQueue.
+    RefuseFaultQueue,
+}
+
+/// Decide the lm75 alarm outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_lm75_alarm(input: Lm75AlarmInput) -> Lm75AlarmDecision {
+    if !(input.fault_queue == 1
+        || input.fault_queue == 2
+        || input.fault_queue == 4
+        || input.fault_queue == 6)
+    {
+        return Lm75AlarmDecision::RefuseFaultQueue;
+    }
+    if input.hyst_mc >= input.high_mc {
+        return Lm75AlarmDecision::RefuseThresholds;
+    }
+    if input.temp_mc >= input.high_mc {
+        return Lm75AlarmDecision::AlarmAssert;
+    }
+    if input.temp_mc <= input.hyst_mc {
+        return Lm75AlarmDecision::AlarmClear;
+    }
+    Lm75AlarmDecision::HoldState
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn lm75_alarm_decision_code(decision: Lm75AlarmDecision) -> u32 {
+    match decision {
+        Lm75AlarmDecision::AlarmAssert => 0,
+        Lm75AlarmDecision::AlarmClear => 1,
+        Lm75AlarmDecision::HoldState => 2,
+        Lm75AlarmDecision::RefuseThresholds => 3,
+        Lm75AlarmDecision::RefuseFaultQueue => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn lm75_alarm_is_refusal(decision: Lm75AlarmDecision) -> bool {
+    matches!(
+        decision,
+        Lm75AlarmDecision::RefuseThresholds | Lm75AlarmDecision::RefuseFaultQueue
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod lm75_alarm_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_lm75_alarm_wave3700() -> TestResult {
+        if decide_lm75_alarm(Lm75AlarmInput {
+            temp_mc: 50000,
+            high_mc: 80000,
+            hyst_mc: 75000,
+            fault_queue: 3,
+        }) != Lm75AlarmDecision::RefuseFaultQueue
+        {
+            return TestResult::Fail("lm75-alarm decision wrong");
+        }
+        if decide_lm75_alarm(Lm75AlarmInput {
+            temp_mc: 50000,
+            high_mc: 75000,
+            hyst_mc: 80000,
+            fault_queue: 1,
+        }) != Lm75AlarmDecision::RefuseThresholds
+        {
+            return TestResult::Fail("lm75-alarm decision wrong");
+        }
+        if decide_lm75_alarm(Lm75AlarmInput {
+            temp_mc: 81000,
+            high_mc: 80000,
+            hyst_mc: 75000,
+            fault_queue: 2,
+        }) != Lm75AlarmDecision::AlarmAssert
+        {
+            return TestResult::Fail("lm75-alarm decision wrong");
+        }
+        if decide_lm75_alarm(Lm75AlarmInput {
+            temp_mc: 74000,
+            high_mc: 80000,
+            hyst_mc: 75000,
+            fault_queue: 2,
+        }) != Lm75AlarmDecision::AlarmClear
+        {
+            return TestResult::Fail("lm75-alarm decision wrong");
+        }
+        if decide_lm75_alarm(Lm75AlarmInput {
+            temp_mc: 77000,
+            high_mc: 80000,
+            hyst_mc: 75000,
+            fault_queue: 4,
+        }) != Lm75AlarmDecision::HoldState
+        {
+            return TestResult::Fail("lm75-alarm decision wrong");
+        }
+        if lm75_alarm_decision_code(Lm75AlarmDecision::AlarmAssert) != 0 {
+            return TestResult::Fail("lm75-alarm decision code wrong");
+        }
+        if !lm75_alarm_is_refusal(Lm75AlarmDecision::RefuseThresholds) {
+            return TestResult::Fail("lm75-alarm refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/hwmon/src", smoke_lm75_alarm_wave3700);
+}
