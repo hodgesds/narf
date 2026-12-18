@@ -151,6 +151,7 @@ pub mod amdgpu_apu_platform;
 pub mod amdgpu_poll_caps;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_displayobj;
+pub mod fixture_deadline;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_encoder_caps;
 #[cfg(feature = "amdgpu")]
