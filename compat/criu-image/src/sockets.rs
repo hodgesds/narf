@@ -427,6 +427,32 @@ fn check_addr(fd: u32, family: u32, addr: &[u32], which: &str) -> Result<()> {
 
 fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
     check_shutdown(fd, e.shutdown)?;
+    // Recorded placement the planner cannot recreate must
+    // refuse by name, never drop: a socket bound to a device
+    // (ifname, SO_BINDTODEVICE) or living in another network
+    // namespace (ns_id) restored in the caller's namespace on
+    // every interface is a different socket than the image
+    // recorded (#4262).
+    if let Some(ifname) = &e.ifname {
+        if !ifname.is_empty() {
+            return Err(unsupported(alloc::format!(
+                "fd {fd}: inet socket bound to device {ifname:?}; \
+                 device-bound restore is not in this slice"
+            )));
+        }
+    }
+    if let Some(ns_id) = e.ns_id {
+        return Err(unsupported(alloc::format!(
+            "fd {fd}: inet socket in network namespace id {ns_id}; \
+             namespace restore is not in this slice"
+        )));
+    }
+    if e.v6only.is_some() && e.family != AF_INET6 {
+        return Err(invalid(alloc::format!(
+            "fd {fd}: v6only recorded on a non-AF_INET6 socket (family {})",
+            e.family
+        )));
+    }
     check_addr(fd, e.family, &e.src_addr, "src")?;
     check_addr(fd, e.family, &e.dst_addr, "dst")?;
     if e.src_port > 65_535 || e.dst_port > 65_535 {
@@ -518,6 +544,23 @@ fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
 
 fn plan_unix(fd: u32, e: &UnixSkEntry, all: &[UnixSkEntry]) -> Result<PlannedSocketKind> {
     check_shutdown(fd, e.shutdown)?;
+    // Same rule as inet: a recorded namespace or name
+    // directory the planner cannot recreate refuses by name
+    // instead of rebinding the path in the wrong place.
+    if let Some(ns_id) = e.ns_id {
+        return Err(unsupported(alloc::format!(
+            "fd {fd}: unix socket in network namespace id {ns_id}; \
+             namespace restore is not in this slice"
+        )));
+    }
+    if let Some(name_dir) = &e.name_dir {
+        if !name_dir.is_empty() {
+            return Err(unsupported(alloc::format!(
+                "fd {fd}: unix socket name under directory {name_dir:?}; \
+                 name-directory restore is not in this slice"
+            )));
+        }
+    }
     let base = base_type(fd, e.sock_type)?;
     if !matches!(base, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET) {
         return Err(unsupported(alloc::format!(
