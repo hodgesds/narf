@@ -28,6 +28,7 @@ pub mod class_registry;
 pub mod control;
 pub mod ctap;
 pub mod device;
+pub mod ctap_hmac_secret;
 pub mod dfu;
 pub mod dwc2;
 pub mod dwc3;
