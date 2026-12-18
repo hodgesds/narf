@@ -61,6 +61,35 @@ pub fn prove_decode_phase_delta(
     )
 }
 
+/// The dominant work phase of one `prove_decode` call (#1965):
+/// which phase's counter is largest, and its share of the total
+/// in permille. The per-call delta log already prints raw counts;
+/// naming the dominant phase is the attribution the profile run
+/// actually reads ("zeroing dominates" vs "polling dominates"
+/// point at different fixes). Ties resolve to the earliest phase
+/// in declaration order; an all-zero delta has no dominant phase.
+pub fn prove_decode_dominant_phase(
+    delta: (u64, u64, u64, u64, u64),
+) -> Option<(&'static str, u32)> {
+    let phases = [
+        ("zero_pages", delta.0),
+        ("write_words", delta.1),
+        ("poll_iters", delta.2),
+        ("checksum_pages", delta.3),
+        ("readback_words", delta.4),
+    ];
+    let total: u64 = phases.iter().map(|(_, n)| *n).sum();
+    if total == 0 {
+        return None;
+    }
+    let (name, count) = phases
+        .iter()
+        .copied()
+        .reduce(|best, phase| if phase.1 > best.1 { phase } else { best })
+        .unwrap();
+    Some((name, (count.saturating_mul(1000) / total) as u32))
+}
+
 impl<I: Io> Engine<I> {
     pub(super) async fn prove_decode(
         &mut self,
@@ -101,8 +130,14 @@ impl<I: Io> Engine<I> {
             let d = prove_decode_phase_delta(counts_before, prove_decode_phase_counts());
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: prove_decode phases zero_pages={} write_words={} poll_iters={} checksum_pages={} readback_words={}",
-                d.0, d.1, d.2, d.3, d.4
+                "amdgpu: prove_decode phases zero_pages={} write_words={} poll_iters={} checksum_pages={} readback_words={} dominant={} ({} permille)",
+                d.0,
+                d.1,
+                d.2,
+                d.3,
+                d.4,
+                prove_decode_dominant_phase(d).map_or("none", |(name, _)| name),
+                prove_decode_dominant_phase(d).map_or(0, |(_, share)| share)
             );
         }
         self.state = match result {
@@ -282,7 +317,7 @@ impl<I: Io> Engine<I> {
 
 #[cfg(feature = "kernel-test")]
 mod phase_delta_tests {
-    use super::prove_decode_phase_delta;
+    use super::{prove_decode_dominant_phase, prove_decode_phase_delta};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_prove_decode_phase_delta() -> TestResult {
@@ -292,6 +327,12 @@ mod phase_delta_tests {
         // Backwards pair saturates to zero, never wraps.
         if prove_decode_phase_delta((10, 0, 0, 0, 0), (3, 0, 0, 0, 0)) != (0, 0, 0, 0, 0) {
             return TestResult::Fail("phase delta must saturate");
+        }
+        if prove_decode_dominant_phase((0, 0, 0, 0, 0)).is_some()
+            || prove_decode_dominant_phase((10, 30, 60, 0, 0)) != Some(("poll_iters", 600))
+            || prove_decode_dominant_phase((50, 50, 0, 0, 0)) != Some(("zero_pages", 500))
+        {
+            return TestResult::Fail("dominant phase attribution drift");
         }
         TestResult::Pass
     }
