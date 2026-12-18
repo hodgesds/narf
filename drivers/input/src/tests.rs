@@ -20942,6 +20942,33 @@ mod smbus_rmi_smokes {
     }
     kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f01_probe_ctrl0);
 
+    fn smoke_smbus_rmi_f01_probe_ctrl0_nosleep_mode() -> TestResult {
+        // Issue #2780: syna,nosleep-mode drives the NOSLEEP bit.
+        use narf_input::rmi4::f01_probe_ctrl0_with_nosleep;
+        // Mode 2 (disable sleep) sets NOSLEEP even when clear.
+        if f01_probe_ctrl0_with_nosleep(0x00, Some(2)) != (F01_NOSLEEP | F01_CONFIGURED, false) {
+            return TestResult::Fail("nosleep-mode 2 must set NOSLEEP");
+        }
+        // Mode 1 (allow sleep) clears NOSLEEP even when set.
+        if f01_probe_ctrl0_with_nosleep(F01_NOSLEEP, Some(1)) != (F01_CONFIGURED, false) {
+            return TestResult::Fail("nosleep-mode 1 must clear NOSLEEP");
+        }
+        // Mode 0 / absent preserve the bit as read (DEFAULT arm).
+        if f01_probe_ctrl0_with_nosleep(F01_NOSLEEP, Some(0))
+            != (F01_NOSLEEP | F01_CONFIGURED, false)
+            || f01_probe_ctrl0_with_nosleep(F01_NOSLEEP, None)
+                != (F01_NOSLEEP | F01_CONFIGURED, false)
+            || f01_probe_ctrl0_with_nosleep(0x00, None) != (F01_CONFIGURED, false)
+        {
+            return TestResult::Fail("nosleep-mode default must preserve NOSLEEP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f01_probe_ctrl0_nosleep_mode
+    );
+
     fn smoke_smbus_rmi_f30_control_size() -> TestResult {
         // (query byte 0, gpio/led count) -> expected size.
         let cases: &[(u8, u8, usize)] = &[

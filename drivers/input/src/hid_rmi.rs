@@ -65,7 +65,7 @@ use narf_hid::descriptor::{FieldKind, ReportDescriptor};
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, f01_probe_ctrl0, f12_sensor_from_descriptors, f30_build_key_map,
+    build_interrupt_map, f01_probe_ctrl0_with_nosleep, f12_sensor_from_descriptors, f30_build_key_map,
     f30_control_offsets, f30_control_size, find_function, parse_register_descriptor,
     register_descriptor_header, F01DeviceStatus, F01ExtendedQuery, F01ProductInfo, F11SensorInfo,
     F12SensorInfo, F30ButtonMap, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
@@ -1499,7 +1499,8 @@ impl<'d> HidRmiSession<'d> {
             .ok_or(TransportError::Protocol)?;
         let mut current = [0u8; 1];
         self.read_block(f01.control_addr(), &mut current).await?;
-        let (ctrl, stale_sleep) = f01_probe_ctrl0(current[0]);
+        let (ctrl, stale_sleep) =
+            f01_probe_ctrl0_with_nosleep(current[0], probe.platform.f01.nosleep_mode);
         self.write_block(f01.control_addr(), &[ctrl]).await?;
         let mut irq = [0u8; 1];
         self.read_block(f01.data_addr() + 1, &mut irq).await?;
