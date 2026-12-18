@@ -38,6 +38,7 @@ pub mod ehci;
 mod enumeration_wait;
 pub mod fingerprint;
 pub mod firmware;
+pub mod gadget_cdc_acm;
 pub mod hid;
 pub mod hub;
 pub mod intr;
