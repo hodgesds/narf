@@ -678,3 +678,113 @@ pub fn plan_sockets(
     }
     Ok(SocketPlan { sockets })
 }
+
+/// Why an inet socket image cannot be recreated, named so the
+/// restore log says exactly which peer state would be lost
+/// (#4054). Connected TCP is the standing v1 refusal: without
+/// a TCP-repair seam (sequence numbers, windows, queues from
+/// `tcp-stream.img`) a recreated socket would corrupt the
+/// peer's view, so it refuses by name whatever the ports say.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InetRefusal {
+    /// TCP in a state other than LISTEN/CLOSE, or with a peer
+    /// destination recorded: a live connection.
+    ConnectedTcp,
+    /// UDP with a peer destination recorded: connected UDP,
+    /// whose queued datagrams are not in the pinned subset.
+    ConnectedUdp,
+    /// A protocol/family pair outside the pinned subset.
+    UnsupportedProto,
+}
+
+impl InetRefusal {
+    pub const fn name(self) -> &'static str {
+        match self {
+            InetRefusal::ConnectedTcp => {
+                "connected TCP socket (no TCP-repair seam; tcp-stream.img not restored)"
+            }
+            InetRefusal::ConnectedUdp => "connected UDP socket (peer queue not restored)",
+            InetRefusal::UnsupportedProto => "inet socket protocol outside the pinned subset",
+        }
+    }
+}
+
+/// Classify one decoded `inet_sk_entry` before planning:
+/// `None` means plannable (listening TCP, unconnected UDP),
+/// `Some(refusal)` names why it must not be recreated. A peer
+/// destination (`dst_port != 0`) on TCP refuses even if the
+/// recorded state claims LISTEN/CLOSE — the image is then
+/// inconsistent, and approximating it would drop peer state.
+pub fn inet_socket_refusal(entry: &InetSkEntry) -> Option<InetRefusal> {
+    if entry.family != AF_INET && entry.family != AF_INET6 {
+        return Some(InetRefusal::UnsupportedProto);
+    }
+    match entry.proto {
+        IPPROTO_TCP => {
+            if entry.state != TCP_LISTEN && entry.state != TCP_CLOSE {
+                return Some(InetRefusal::ConnectedTcp);
+            }
+            if entry.dst_port != 0 {
+                return Some(InetRefusal::ConnectedTcp);
+            }
+            None
+        }
+        IPPROTO_UDP => {
+            if entry.dst_port != 0 {
+                return Some(InetRefusal::ConnectedUdp);
+            }
+            None
+        }
+        _ => Some(InetRefusal::UnsupportedProto),
+    }
+}
+
+#[cfg(test)]
+mod w2l5_connected_tcp_tests {
+    use super::*;
+
+    fn entry(proto: u32, state: u32, dst_port: u32) -> InetSkEntry {
+        InetSkEntry {
+            id: 1,
+            ino: 2,
+            family: AF_INET,
+            sock_type: SOCK_STREAM,
+            proto,
+            state,
+            src_port: 8080,
+            dst_port,
+            flags: 0,
+            backlog: 128,
+            src_addr: Vec::new(),
+            dst_addr: Vec::new(),
+            v6only: None,
+            ifname: None,
+            ns_id: None,
+            shutdown: 0,
+            uid: None,
+        }
+    }
+
+    #[test]
+    fn connected_tcp_refuses_by_name() {
+        let e = entry(IPPROTO_TCP, TCP_ESTABLISHED, 443);
+        assert_eq!(inet_socket_refusal(&e), Some(InetRefusal::ConnectedTcp));
+        assert!(InetRefusal::ConnectedTcp.name().contains("connected TCP"));
+        // Peer recorded under a LISTEN claim still refuses.
+        let e = entry(IPPROTO_TCP, TCP_LISTEN, 443);
+        assert_eq!(inet_socket_refusal(&e), Some(InetRefusal::ConnectedTcp));
+    }
+
+    #[test]
+    fn listener_and_unconnected_udp_are_plannable() {
+        assert_eq!(
+            inet_socket_refusal(&entry(IPPROTO_TCP, TCP_LISTEN, 0)),
+            None
+        );
+        assert_eq!(inet_socket_refusal(&entry(IPPROTO_UDP, TCP_CLOSE, 0)), None);
+        assert_eq!(
+            inet_socket_refusal(&entry(IPPROTO_UDP, TCP_CLOSE, 53)),
+            Some(InetRefusal::ConnectedUdp)
+        );
+    }
+}
