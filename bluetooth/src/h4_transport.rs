@@ -34,12 +34,15 @@
 //! the requested baud, and registers the transport, so the existing
 //! Stage::Late `bluetooth-bringup` initcall picks it up through
 //! `controller::bring_up_all` — no new initcall, no pump change.
-//! There is deliberately **no auto-bind**: nothing in the tree says
-//! which UART (if any) has a Bluetooth module attached, and a blind
-//! bind would emit HCI Reset bytes on an arbitrary COM port and
-//! stall bring-up on the 5.5 s command-complete timeout. Discovery
-//! (device-tree `bluetooth` child node / ACPI _DSD) is a follow-up.
-//! Binding the console port (`COM1`, the early console) is refused.
+//! Auto-discovery (#1556): with no `bt-h4=` opt-in, a Devicetree
+//! `bluetooth` child node under a serial parent names the UART
+//! ([`bind_discovered_dt`]); there is never a blind bind, which
+//! would emit HCI Reset bytes on an arbitrary COM port and stall
+//! bring-up on the 5.5 s command-complete timeout. The bind
+//! dispatches on the registry entry's UART family ([`bind_port_for`]):
+//! PL011 entries get a PL011 byte port programmed to the
+//! discovered baud, never an 8250 rebuild. Binding the console
+//! port (`COM1`, the early console) is refused.
 //!
 //! ## Receive path
 //!
@@ -73,7 +76,8 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_drivers_serial::registry;
+use narf_drivers_serial::pl011::Pl011;
+use narf_drivers_serial::registry::{self, UartFamily, UartInfo};
 use narf_drivers_serial::uart_8250::{Uart8250, UartBase};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -109,6 +113,16 @@ pub trait H4BytePort: Send + Sync + core::fmt::Debug {
     /// Read one received byte if available, else `None` (polled;
     /// never blocks).
     fn read_byte(&self) -> Option<u8>;
+}
+
+impl H4BytePort for Pl011 {
+    fn write_byte(&self, b: u8) {
+        Pl011::write_byte(self, b);
+    }
+
+    fn read_byte(&self) -> Option<u8> {
+        Pl011::read_byte(self)
+    }
 }
 
 impl H4BytePort for Uart8250 {
@@ -299,10 +313,9 @@ impl HciTransport for H4Transport {
 }
 
 /// Opt-in boot bind name from `bt-h4=<uart-name>` (#1556), mirroring
-/// `bt-h5=` (#1580). There is still no DT/ACPI discovery signal for
-/// which UART carries a Bluetooth module, so the operator naming the
-/// UART is the discovery signal — never a blind bind, and `bind_uart`
-/// still refuses the COM1 console. Empty/absent value means no bind.
+/// `bt-h5=` (#1580). Absent/empty means the caller falls back to
+/// Devicetree discovery ([`bind_discovered_dt`]) — never a blind
+/// bind, and `bind_uart` still refuses the COM1 console.
 pub fn boot_bind_name<'a>(args: narf_boot::args::KernelCmdline<'a>) -> Option<&'a str> {
     let name = args.value("bt-h4")?;
     if name.is_empty() {
@@ -329,6 +342,32 @@ pub enum BindError {
     /// transports sharing one UART would split its byte stream
     /// between two decoders.
     AlreadyBound,
+    /// The registry entry's UART family has no H4 byte port
+    /// (BCM2835 mini-UART: its divisor/line control are not the
+    /// 8250's, so rebuilding it as one would misprogram it).
+    UnsupportedFamily,
+}
+
+/// Which byte port [`bind_uart`] builds for a registry entry.
+/// Pure over the entry so the dispatch is fixture-testable:
+/// a PL011 entry must never be rebuilt as an 8250 (LSR at +5
+/// vs FR at +0x18), and a PL011 entry without a mapped VA or
+/// with an I/O base is corrupt and binds nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BindPort {
+    Uart8250,
+    Pl011,
+}
+
+pub fn bind_port_for(entry: &UartInfo) -> Result<BindPort, BindError> {
+    match entry.kind {
+        UartFamily::Uart8250 => Ok(BindPort::Uart8250),
+        UartFamily::Pl011 => match (entry.base, entry.virt) {
+            (UartBase::Mmio(_), Some(_)) => Ok(BindPort::Pl011),
+            _ => Err(BindError::InitFailed),
+        },
+        UartFamily::Bcm2835Aux => Err(BindError::UnsupportedFamily),
+    }
 }
 
 /// Bind a registered UART to a new H4 transport.
@@ -357,18 +396,37 @@ pub fn bind_uart(name: &str, baud: u32) -> Result<Arc<H4Transport>, BindError> {
         .into_iter()
         .find(|e| e.name == name)
         .ok_or(BindError::NotFound)?;
-    let mut uart = match entry.base {
-        UartBase::Io(port) => Uart8250::new(port, entry.irq),
-        UartBase::Mmio(addr) => {
-            Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
+    let port: &'static dyn H4BytePort = match bind_port_for(&entry)? {
+        BindPort::Uart8250 => {
+            let mut uart = match entry.base {
+                UartBase::Io(port) => Uart8250::new(port, entry.irq),
+                UartBase::Mmio(addr) => {
+                    Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
+                }
+            };
+            uart.clock_hz = entry.clock_hz;
+            let uart: &'static mut Uart8250 = alloc::boxed::Box::leak(alloc::boxed::Box::new(uart));
+            if !uart.init(baud) {
+                return Err(BindError::InitFailed);
+            }
+            uart
+        }
+        BindPort::Pl011 => {
+            // SAFETY: `bind_port_for` checked the entry carries a
+            // mapped VA; it is the probe-installed ioremap for this
+            // PL011 (see `UartInfo::virt`), which persists.
+            let uart = unsafe { Pl011::from_va(entry.virt.unwrap_or(0), entry.irq) };
+            // The probe programs baud only for the console PL011;
+            // a discovered module's `max-speed` (or the bt-h4
+            // default) must be programmed from the entry clock.
+            // An unknown clock refuses instead of garbling.
+            if entry.baud != baud && !uart.program_baud_8n1(entry.clock_hz, baud) {
+                return Err(BindError::InitFailed);
+            }
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(uart))
         }
     };
-    uart.clock_hz = entry.clock_hz;
-    let uart: &'static mut Uart8250 = alloc::boxed::Box::leak(alloc::boxed::Box::new(uart));
-    if !uart.init(baud) {
-        return Err(BindError::InitFailed);
-    }
-    let transport = Arc::new(H4Transport::new(uart, entry.name));
+    let transport = Arc::new(H4Transport::new(port, entry.name));
     crate::transport::register(transport.clone() as Arc<dyn HciTransport>);
     let _ = writeln!(
         narf_console::Writer,
@@ -996,4 +1054,47 @@ mod h4_discovery_tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/h4-transport", smoke_h4_discovered_uart_match);
+
+    fn smoke_h4_bind_port_dispatches_on_family() -> TestResult {
+        use narf_memory::PhysAddr;
+        let base = registry::UartInfo {
+            base: UartBase::Mmio(PhysAddr::new(0xfe20_1000)),
+            reg_shift: 0,
+            clock_hz: 48_000_000,
+            irq: None,
+            name: "PL011-0",
+            baud: 0,
+            kind: UartFamily::Pl011,
+            virt: Some(0xffff_0000),
+        };
+        if bind_port_for(&base) != Ok(BindPort::Pl011) {
+            return TestResult::Fail("PL011 entry must bind a PL011 port");
+        }
+        let no_virt = registry::UartInfo {
+            virt: None,
+            ..base.clone()
+        };
+        if bind_port_for(&no_virt) != Err(BindError::InitFailed) {
+            return TestResult::Fail("PL011 without VA must refuse");
+        }
+        let aux = registry::UartInfo {
+            kind: UartFamily::Bcm2835Aux,
+            ..base.clone()
+        };
+        if bind_port_for(&aux) != Err(BindError::UnsupportedFamily) {
+            return TestResult::Fail("mini-UART must refuse, not rebuild as 8250");
+        }
+        let legacy = registry::UartInfo {
+            kind: UartFamily::Uart8250,
+            ..base
+        };
+        if bind_port_for(&legacy) != Ok(BindPort::Uart8250) {
+            return TestResult::Fail("8250 entry must bind an 8250 port");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/h4-transport",
+        smoke_h4_bind_port_dispatches_on_family
+    );
 }
