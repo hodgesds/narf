@@ -234,15 +234,17 @@ pub async fn serve_ih_hpd(mut subscription: Subscription) {
     loop {
         let mut batch = [Iv::default(); DRAIN_BATCH];
         let mut count = 0;
-        loop {
+        // Stop at a full batch BEFORE pulling the next IV: pulling
+        // first and breaking on overflow consumed and discarded
+        // the 33rd cookie (#1855) — a plug event in that slot was
+        // lost until the next tick's poll, or forever for a sink
+        // IRQ. Anything past the batch stays queued for the next
+        // pass.
+        while count < DRAIN_BATCH {
             match subscription.try_next() {
                 Ok(Some(iv)) => {
-                    if count < DRAIN_BATCH {
-                        batch[count] = iv;
-                        count += 1;
-                    } else {
-                        break;
-                    }
+                    batch[count] = iv;
+                    count += 1;
                 }
                 Ok(None) => break,
                 Err(_) => {
