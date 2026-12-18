@@ -24,16 +24,10 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_FEATURE,
-    CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT,
-    CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF,
-    CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    bring_up, discover, driver_ok, map_cap, queue_max, setup_queue, VirtioCaps, VirtioPciError,
+    VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout};
-use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
-};
 
 pub const VIRTIO_BALLOON_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_BALLOON_PCI_DEVICE: u16 = 0x1045;
@@ -89,57 +83,18 @@ impl VirtioBalloonPci {
         let notify = unsafe { map_cap(device, &caps.notify) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset + ACK + DRIVER.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: only VERSION_1.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, 0);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
+        // FEATURES_OK verified, FAILED on rejection. Balloon class
+        // features (stats/reporting/free-page-hint, #4106) are not
+        // wanted yet, so the class want-mask is empty.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe { bring_up(&common, 0) }?;
 
         // Queues 0 (inflate) and 1 (deflate).
         let setup_q = |idx: u16| -> Result<(VirtqueueLayout, DmaBuffer, u16), VirtioPciError> {
-            // SAFETY: identity-mapped MMIO.
-            let qmax = unsafe {
-                common.write16(CC_QUEUE_SELECT, idx);
-                common.read16(CC_QUEUE_SIZE)
-            };
+            // SAFETY: caller-owned device.
+            let qmax = unsafe { queue_max(&common, idx) };
             if qmax == 0 {
                 return Err(VirtioPciError::QueueTooSmall);
             }
@@ -148,17 +103,9 @@ impl VirtioBalloonPci {
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
-            // SAFETY: same.
-            unsafe {
-                common.write16(CC_QUEUE_SIZE, qsize);
-                common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
-                common.write16(crate::pci::CC_QUEUE_MSIX_VECTOR, 0xFFFF);
-                common.write16(CC_QUEUE_ENABLE, 1);
-            }
-            // SAFETY: same.
-            let nof = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
+            // VIRTIO_MSI_NO_VECTOR: polled completion, as before.
+            // SAFETY: caller-owned device; layout is coherent DMA.
+            let nof = unsafe { setup_queue(&common, idx, &layout, 0xFFFF) }?;
             Ok((layout, buf, nof))
         };
         let (inf_layout, inf_buf, inflate_notify_off) = setup_q(0)?;
@@ -173,23 +120,18 @@ impl VirtioBalloonPci {
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.
-        // SAFETY: same.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
+        // SAFETY: caller-owned device.
+        unsafe { driver_ok(&common) };
 
         // SAFETY: Virtqueue::new wipes the layout regions; the
         // backing pages may be recycled (alloc_frame doesn't zero).
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let inflate_q = unsafe { Virtqueue::new(inf_layout) };
+        let mut inflate_q = unsafe { Virtqueue::new(inf_layout) };
         // SAFETY: same.
-        let deflate_q = unsafe { Virtqueue::new(def_layout) };
+        let mut deflate_q = unsafe { Virtqueue::new(def_layout) };
+        let event_idx = negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0;
+        inflate_q.set_event_idx(event_idx);
+        deflate_q.set_event_idx(event_idx);
         Ok(Self {
             notify,
             notify_off_multiplier,
