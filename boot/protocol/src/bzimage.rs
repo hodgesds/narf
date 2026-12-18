@@ -687,17 +687,23 @@ pub fn plan_bzimage_load(
     if !header.relocatable
         || header.kernel_alignment == 0
         || !header.kernel_alignment.is_power_of_two()
+        || header.min_alignment > 31
         || header.init_size == 0
         || setup_len == 0
         || purgatory_len == 0
     {
         return Err(Error::InvalidBzImage);
     }
+    // Effective placement grid: the protocol's min_alignment
+    // (log2) can demand a coarser grid than kernel_alignment
+    // names; placing on the finer grid would break the stub's
+    // delta arithmetic the header advertised.
+    let align = u64::from(header.kernel_alignment).max(1u64 << header.min_alignment);
     let kernel = locate_hole(
         ranges,
         &[],
         u64::from(header.init_size),
-        u64::from(header.kernel_alignment),
+        align,
         header.pref_address,
         0x1_0000_0000,
         false,
