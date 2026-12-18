@@ -453,3 +453,163 @@ pub(crate) async fn read_extent<B: BlockDevice + 'static>(
     }
     Ok(out)
 }
+
+/// ISO9660 module-mount admission: a primary volume descriptor must be
+/// present, the logical block size is 2048, an empty volume is refused, and
+/// Rock Ridge wins over Joliet for name publication when both are present,
+/// matching Linux mount precedence.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Iso9660ModuleMountInput {
+    /// primary descriptor.
+    pub primary_descriptor: bool,
+    /// block size.
+    pub block_size: u32,
+    /// volume blocks.
+    pub volume_blocks: u32,
+    /// joliet.
+    pub joliet: bool,
+    /// rock ridge.
+    pub rock_ridge: bool,
+}
+
+/// Outcome of the module mount admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Iso9660ModuleMountDecision {
+    /// MountPlain.
+    MountPlain,
+    /// MountJoliet.
+    MountJoliet,
+    /// MountRockRidge.
+    MountRockRidge,
+    /// RefuseDescriptor.
+    RefuseDescriptor,
+    /// RefuseBlockSize.
+    RefuseBlockSize,
+    /// RefuseEmpty.
+    RefuseEmpty,
+}
+
+/// Decide the iso9660 module mount outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_iso9660_module_mount(input: Iso9660ModuleMountInput) -> Iso9660ModuleMountDecision {
+    if !input.primary_descriptor {
+        return Iso9660ModuleMountDecision::RefuseDescriptor;
+    }
+    if input.block_size != 2048 {
+        return Iso9660ModuleMountDecision::RefuseBlockSize;
+    }
+    if input.volume_blocks == 0 {
+        return Iso9660ModuleMountDecision::RefuseEmpty;
+    }
+    if input.rock_ridge {
+        return Iso9660ModuleMountDecision::MountRockRidge;
+    }
+    if input.joliet {
+        return Iso9660ModuleMountDecision::MountJoliet;
+    }
+    Iso9660ModuleMountDecision::MountPlain
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn iso9660_module_mount_decision_code(decision: Iso9660ModuleMountDecision) -> u32 {
+    match decision {
+        Iso9660ModuleMountDecision::MountPlain => 0,
+        Iso9660ModuleMountDecision::MountJoliet => 1,
+        Iso9660ModuleMountDecision::MountRockRidge => 2,
+        Iso9660ModuleMountDecision::RefuseDescriptor => 3,
+        Iso9660ModuleMountDecision::RefuseBlockSize => 4,
+        Iso9660ModuleMountDecision::RefuseEmpty => 5,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn iso9660_module_mount_is_refusal(decision: Iso9660ModuleMountDecision) -> bool {
+    matches!(
+        decision,
+        Iso9660ModuleMountDecision::RefuseDescriptor
+            | Iso9660ModuleMountDecision::RefuseBlockSize
+            | Iso9660ModuleMountDecision::RefuseEmpty
+    )
+}
+
+#[cfg(test)]
+mod iso9660_module_mount_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn iso9660_module_mount_decision_table() {
+        assert_eq!(
+            decide_iso9660_module_mount(Iso9660ModuleMountInput {
+                primary_descriptor: false,
+                block_size: 2048,
+                volume_blocks: 100,
+                joliet: true,
+                rock_ridge: true
+            }),
+            Iso9660ModuleMountDecision::RefuseDescriptor
+        );
+        assert_eq!(
+            decide_iso9660_module_mount(Iso9660ModuleMountInput {
+                primary_descriptor: true,
+                block_size: 512,
+                volume_blocks: 100,
+                joliet: false,
+                rock_ridge: false
+            }),
+            Iso9660ModuleMountDecision::RefuseBlockSize
+        );
+        assert_eq!(
+            decide_iso9660_module_mount(Iso9660ModuleMountInput {
+                primary_descriptor: true,
+                block_size: 2048,
+                volume_blocks: 0,
+                joliet: false,
+                rock_ridge: false
+            }),
+            Iso9660ModuleMountDecision::RefuseEmpty
+        );
+        assert_eq!(
+            decide_iso9660_module_mount(Iso9660ModuleMountInput {
+                primary_descriptor: true,
+                block_size: 2048,
+                volume_blocks: 100,
+                joliet: true,
+                rock_ridge: true
+            }),
+            Iso9660ModuleMountDecision::MountRockRidge
+        );
+        assert_eq!(
+            decide_iso9660_module_mount(Iso9660ModuleMountInput {
+                primary_descriptor: true,
+                block_size: 2048,
+                volume_blocks: 100,
+                joliet: true,
+                rock_ridge: false
+            }),
+            Iso9660ModuleMountDecision::MountJoliet
+        );
+        assert_eq!(
+            decide_iso9660_module_mount(Iso9660ModuleMountInput {
+                primary_descriptor: true,
+                block_size: 2048,
+                volume_blocks: 100,
+                joliet: false,
+                rock_ridge: false
+            }),
+            Iso9660ModuleMountDecision::MountPlain
+        );
+        assert_eq!(
+            iso9660_module_mount_decision_code(Iso9660ModuleMountDecision::MountPlain),
+            0
+        );
+        assert!(iso9660_module_mount_is_refusal(
+            Iso9660ModuleMountDecision::RefuseDescriptor
+        ));
+    }
+}
