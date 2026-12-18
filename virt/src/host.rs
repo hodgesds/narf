@@ -2206,3 +2206,245 @@ mod tests {
         assert_eq!(get_u64(&vm.vcpus[0].run_area, 32), 999);
     }
 }
+
+/// KVM GET/SET_MSRS allowlist decision (#3436; Linux
+/// `kvm_get_msr` / msr-based feature reporting, arch/x86/kvm/x86.c):
+/// a VMM may save/restore only MSRs on the allowlist; unknown MSRs
+/// fail the whole ioctl with the index of the first bad entry
+/// (nmsrs returns entries processed). Reserved-bit validation per
+/// MSR keeps a crafted restore from programming impossible state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvmMsrRule {
+    pub index: u32,
+    /// Bits that must be zero on SET.
+    pub reserved_mask: u64,
+    /// Read-only MSRs refuse SET.
+    pub read_only: bool,
+}
+
+pub const MSR_IA32_TSC: u32 = 0x10;
+pub const MSR_IA32_APICBASE: u32 = 0x1B;
+pub const MSR_IA32_FEATURE_CONTROL: u32 = 0x3A;
+pub const MSR_IA32_SPEC_CTRL: u32 = 0x48;
+pub const MSR_IA32_PRED_CMD: u32 = 0x49;
+pub const MSR_IA32_TSC_AUX: u32 = 0xC000_0103;
+pub const MSR_EFER: u32 = 0xC000_0080;
+pub const MSR_STAR: u32 = 0xC000_0081;
+pub const MSR_LSTAR: u32 = 0xC000_0082;
+pub const MSR_CSTAR: u32 = 0xC000_0083;
+pub const MSR_SYSCALL_MASK: u32 = 0xC000_0084;
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const MSR_IA32_SYSENTER_CS: u32 = 0x174;
+pub const MSR_IA32_SYSENTER_ESP: u32 = 0x175;
+pub const MSR_IA32_SYSENTER_EIP: u32 = 0x176;
+pub const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
+pub const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
+pub const MSR_KVM_ASYNC_PF_EN: u32 = 0x4B56_4D02;
+pub const MSR_KVM_STEAL_TIME: u32 = 0x4B56_4D03;
+pub const MSR_KVM_PV_EOI_EN: u32 = 0x4B56_4D04;
+pub const MSR_KVM_POLL_CONTROL: u32 = 0x4B56_4D05;
+
+pub const KVM_MSR_ALLOWLIST: &[KvmMsrRule] = &[
+    KvmMsrRule {
+        index: MSR_IA32_TSC,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_APICBASE,
+        reserved_mask: !0xFFFF_F000,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_FEATURE_CONTROL,
+        reserved_mask: !0xFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SPEC_CTRL,
+        reserved_mask: !0x3,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_PRED_CMD,
+        reserved_mask: !0x1,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_TSC_AUX,
+        reserved_mask: !0xFFFF_FFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_EFER,
+        reserved_mask: !0xD01,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_STAR,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_LSTAR,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_CSTAR,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_SYSCALL_MASK,
+        reserved_mask: !0xFFFF_FFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_FS_BASE,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_GS_BASE,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KERNEL_GS_BASE,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SYSENTER_CS,
+        reserved_mask: !0xFFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SYSENTER_ESP,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SYSENTER_EIP,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_WALL_CLOCK_NEW,
+        reserved_mask: !0xFFFF_FFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_SYSTEM_TIME_NEW,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_STEAL_TIME,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_POLL_CONTROL,
+        reserved_mask: !0x1,
+        read_only: false,
+    },
+];
+
+pub fn kvm_msr_rule(index: u32) -> Option<&'static KvmMsrRule> {
+    KVM_MSR_ALLOWLIST.iter().find(|rule| rule.index == index)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmMsrVerdict {
+    Admit,
+    RefuseUnknownMsr,
+    RefuseReadOnly,
+    RefuseReservedBits(u64),
+}
+
+pub fn kvm_msr_set_verdict(index: u32, value: u64) -> KvmMsrVerdict {
+    match kvm_msr_rule(index) {
+        None => KvmMsrVerdict::RefuseUnknownMsr,
+        Some(rule) => {
+            if rule.read_only {
+                KvmMsrVerdict::RefuseReadOnly
+            } else if value & rule.reserved_mask != 0 {
+                KvmMsrVerdict::RefuseReservedBits(value & rule.reserved_mask)
+            } else {
+                KvmMsrVerdict::Admit
+            }
+        }
+    }
+}
+
+pub fn kvm_msr_get_verdict(index: u32) -> KvmMsrVerdict {
+    if kvm_msr_rule(index).is_some() {
+        KvmMsrVerdict::Admit
+    } else {
+        KvmMsrVerdict::RefuseUnknownMsr
+    }
+}
+
+/// Batch semantics: entries are processed in order; the return
+/// value is the count processed before the first failure, so a VMM
+/// can tell exactly which entry was refused.
+pub fn kvm_msrs_batch_processed(entries: &[(u32, u64)]) -> usize {
+    let mut processed = 0;
+    for (index, value) in entries {
+        if kvm_msr_set_verdict(*index, *value) != KvmMsrVerdict::Admit {
+            break;
+        }
+        processed += 1;
+    }
+    processed
+}
+
+/// Canonical-address check for base MSRs (FS/GS/LSTAR): a
+/// non-canonical value #GPs on WRMSR in the guest and must be
+/// refused on restore.
+pub const fn msr_value_canonical(value: u64, linear_bits: u32) -> bool {
+    let shift = 64 - linear_bits;
+    let sign_extended = ((value << shift) as i64) >> shift;
+    sign_extended as u64 == value
+}
+
+#[cfg(test)]
+mod wave3_kvm_msr_allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_and_reserved_bits() {
+        assert_eq!(
+            kvm_msr_set_verdict(MSR_IA32_TSC, 12345),
+            KvmMsrVerdict::Admit
+        );
+        assert_eq!(
+            kvm_msr_set_verdict(MSR_IA32_SPEC_CTRL, 0x4),
+            KvmMsrVerdict::RefuseReservedBits(0x4)
+        );
+        assert_eq!(
+            kvm_msr_set_verdict(0xDEAD, 0),
+            KvmMsrVerdict::RefuseUnknownMsr
+        );
+        assert_eq!(kvm_msr_get_verdict(MSR_EFER), KvmMsrVerdict::Admit);
+    }
+
+    #[test]
+    fn batch_stops_at_first_failure() {
+        let entries = [(MSR_IA32_TSC, 1), (0xDEAD, 2), (MSR_EFER, 0x500)];
+        assert_eq!(kvm_msrs_batch_processed(&entries), 1);
+        let entries = [(MSR_IA32_TSC, 1), (MSR_EFER, 0x500)];
+        assert_eq!(kvm_msrs_batch_processed(&entries), 2);
+    }
+
+    #[test]
+    fn canonical_check() {
+        assert!(msr_value_canonical(0xFFFF_8000_0000_0000, 48));
+        assert!(msr_value_canonical(0x0000_7FFF_FFFF_FFFF, 48));
+        assert!(!msr_value_canonical(0x0000_8000_0000_0000, 48));
+    }
+}
