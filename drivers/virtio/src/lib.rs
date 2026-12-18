@@ -38,8 +38,8 @@ pub(crate) mod req_gate;
 pub mod rng_pci;
 pub mod scsi_pci;
 pub mod snd_pci;
-pub mod video_pci;
 pub mod vhost_model;
+pub mod video_pci;
 pub mod vsock_pci;
 
 mod blk_mq_tests;

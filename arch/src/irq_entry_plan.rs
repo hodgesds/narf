@@ -11,8 +11,6 @@
 //! for IRQ vs sync exceptions, and the invariant that the
 //! interrupted stack pointer is restored exactly once.
 
-use alloc::vec::Vec;
-
 /// One entry/exit step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryStep {
@@ -29,11 +27,11 @@ pub enum EntryStep {
 }
 
 /// The entry plan for an IRQ taken from task context.
-pub fn irq_entry_plan(already_on_irq_stack: bool) -> Vec<EntryStep> {
+pub fn irq_entry_plan(already_on_irq_stack: bool) -> &'static [EntryStep] {
     if already_on_irq_stack {
-        alloc::vec![EntryStep::RunHandler, EntryStep::Eret]
+        &[EntryStep::RunHandler, EntryStep::Eret]
     } else {
-        alloc::vec![
+        &[
             EntryStep::SaveInterruptedSp,
             EntryStep::LoadIrqStackTop,
             EntryStep::RunHandler,
@@ -46,8 +44,8 @@ pub fn irq_entry_plan(already_on_irq_stack: bool) -> Vec<EntryStep> {
 /// The entry plan for a synchronous exception: no switch, the
 /// handler runs on the interrupted stack where the fault state
 /// lives.
-pub fn sync_entry_plan() -> Vec<EntryStep> {
-    alloc::vec![EntryStep::RunHandler, EntryStep::Eret]
+pub fn sync_entry_plan() -> &'static [EntryStep] {
+    &[EntryStep::RunHandler, EntryStep::Eret]
 }
 
 /// Validate a plan: save/restore pairing, handler exactly once,
@@ -77,9 +75,9 @@ mod tests {
 
     #[test]
     fn plans_are_valid() {
-        assert!(valid_plan(&irq_entry_plan(false)));
-        assert!(valid_plan(&irq_entry_plan(true)));
-        assert!(valid_plan(&sync_entry_plan()));
+        assert!(valid_plan(irq_entry_plan(false)));
+        assert!(valid_plan(irq_entry_plan(true)));
+        assert!(valid_plan(sync_entry_plan()));
         assert!(!valid_plan(&[
             EntryStep::SaveInterruptedSp,
             EntryStep::RunHandler,
@@ -102,7 +100,7 @@ mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_irq_entry_plan() -> TestResult {
-        if !valid_plan(&irq_entry_plan(false)) {
+        if !valid_plan(irq_entry_plan(false)) {
             return TestResult::Fail("irq entry plan invalid");
         }
         TestResult::Pass

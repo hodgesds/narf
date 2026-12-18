@@ -222,13 +222,6 @@ impl core::fmt::Debug for Slice1Image<'_> {
     }
 }
 
-/// Decide the slice-1 restore plan, or refuse naming why not.
-///
-/// Refusal order is deliberate: the named fd refusals (EXT/GPU/
-/// io_uring, BPFMAP, connected TCP) are classified first so they are
-/// never masked by a generic shape refusal, then tree shape, then the
-/// stdio-only fd shape, then the LSM confinement check.
-
 /// Validate one task's thread set for restore (slice-3 prep for
 /// #4054): non-empty, leader (`tid == pid`) present, no duplicate
 /// tids. Returns the tids in executor order — leader first, then
@@ -267,6 +260,13 @@ pub fn validate_thread_set(task: &PstreeEntry) -> PlanResult<Vec<u32>> {
     ordered.extend(rest);
     Ok(ordered)
 }
+
+/// Decide the slice-1 restore plan, or refuse naming why not.
+///
+/// Refusal order is deliberate: the named fd refusals (EXT/GPU/
+/// io_uring, BPFMAP, connected TCP) are classified first so they are
+/// never masked by a generic shape refusal, then tree shape, then the
+/// stdio-only fd shape, then the LSM confinement check.
 
 pub fn plan_single_static(image: &Slice1Image<'_>) -> PlanResult<RestorePlan> {
     classify_fd_table(image.fdinfo, image.inet_by_id, image.ext_name_by_id)?;

@@ -693,8 +693,6 @@ mod tests {
 /// flags are a known subset, and deleting a slot is size 0. A slot
 /// that overlaps another or wraps the address space must be refused
 /// `-EINVAL` before any EPT/NPT entry is built from it.
-pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
-pub const KVM_MEM_READONLY: u32 = 1 << 1;
 pub const KVM_MEM_FLAGS_KNOWN: u32 = KVM_MEM_LOG_DIRTY_PAGES | KVM_MEM_READONLY;
 pub const KVM_MAX_MEM_SLOTS: u32 = 509;
 pub const KVM_PAGE_SIZE: u64 = 4096;

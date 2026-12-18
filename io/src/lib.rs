@@ -15,18 +15,20 @@
 
 extern crate alloc;
 
+pub mod acs_grouping;
 pub mod amd_vi;
 mod amd_vi_tests;
 pub mod coherent_pool;
 mod coherent_pool_tests;
+pub mod dma_device_scope;
+pub mod dma_streaming;
 pub mod iommu;
 pub mod iommu_default_policy;
 pub mod iommu_domain_state;
 mod iommu_e2e_tests;
+pub mod iommu_group_domain;
 #[doc(hidden)]
 pub mod iommu_model;
-pub mod acs_grouping;
-pub mod iommu_group_domain;
 mod iommu_perdomain_tests;
 pub mod iova;
 #[cfg(target_arch = "x86_64")]
@@ -36,8 +38,6 @@ pub mod p2pdma;
 pub mod pci_cfg;
 pub mod pool;
 pub mod sg;
-pub mod dma_device_scope;
-pub mod dma_streaming;
 pub mod smmuv3;
 mod tests;
 

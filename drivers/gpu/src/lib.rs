@@ -146,13 +146,10 @@ pub enum GpuError {
 
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu;
-pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_apu_platform;
-pub mod amdgpu_poll_caps;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_displayobj;
-pub mod fixture_deadline;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_encoder_caps;
 #[cfg(feature = "amdgpu")]
@@ -179,9 +176,12 @@ pub mod amdgpu_compute;
 pub mod amdgpu_cp_fw;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_panel_backlight;
+pub mod amdgpu_poll_caps;
 #[path = "amdgpu_cp_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_cp;
+pub mod fixture_deadline;
+pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod out_of_line;
 /// Compatibility alias for the original Navi22 API.

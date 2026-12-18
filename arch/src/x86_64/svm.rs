@@ -1524,7 +1524,9 @@ pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<
     ctl.tlb_ctl = tlb_ctl::FLUSH_ALL_ASID;
     ctl.int_ctl = int_ctl::V_GIF;
     if cfg.pause_filter_thresh != 0 {
-        intercept::set(&mut ctl.intercepts, intercept::PAUSE);
+        let mut intercepts = ctl.intercepts;
+        intercept::set(&mut intercepts, intercept::PAUSE);
+        ctl.intercepts = intercepts;
         ctl.pause_filter_thresh = cfg.pause_filter_thresh;
         ctl.pause_filter_count = 0;
     }
@@ -3441,9 +3443,12 @@ pub mod tests {
             ..caps
         };
         build_vmcb(&mut v, &pf_caps, &bad).unwrap();
-        assert!(intercept::is_set(&v.control.intercepts, intercept::PAUSE));
-        assert_eq!(v.control.pause_filter_thresh, 128);
-        assert_eq!(v.control.pause_filter_count, 0);
+        let intercepts = v.control.intercepts;
+        assert!(intercept::is_set(&intercepts, intercept::PAUSE));
+        let pause_filter_thresh = v.control.pause_filter_thresh;
+        assert_eq!(pause_filter_thresh, 128);
+        let pause_filter_count = v.control.pause_filter_count;
+        assert_eq!(pause_filter_count, 0);
         TestResult::Pass
     }
 

@@ -660,8 +660,6 @@ mod tests {
 /// are validated as a table (duplicate GSIs, pin ranges, MSI address
 /// shape) before the routing table is swapped in, so a bad table
 /// never partially replaces a good one.
-pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
-pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
 pub const KVM_IRQ_ROUTING_S390_ADAPTER: u32 = 3;
 pub const KVM_IRQ_ROUTING_HV_SINT: u32 = 4;
 pub const KVM_IRQ_ROUTING_XEN_EVTCHN: u32 = 5;
@@ -675,7 +673,7 @@ pub const KVM_PIC_NUM_PINS: u32 = 8;
 pub const KVM_MAX_IRQ_ROUTES: u32 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KvmIrqRoutingEntry {
+pub struct KvmIrqRoutingEntryModel {
     pub gsi: u32,
     pub entry_type: u32,
     /// irqchip id (IRQCHIP type) or MSI address low bits carrier.
@@ -698,7 +696,7 @@ pub enum KvmIrqRoutingVerdict {
     RefuseUnknownFlags(u32),
 }
 
-pub fn kvm_irq_routing_entry_verdict(entry: KvmIrqRoutingEntry) -> KvmIrqRoutingVerdict {
+pub fn kvm_irq_routing_entry_verdict(entry: KvmIrqRoutingEntryModel) -> KvmIrqRoutingVerdict {
     if entry.flags != 0 {
         return KvmIrqRoutingVerdict::RefuseUnknownFlags(entry.flags);
     }
@@ -728,7 +726,7 @@ pub fn kvm_irq_routing_entry_verdict(entry: KvmIrqRoutingEntry) -> KvmIrqRouting
 
 /// Whole-table validation: every entry valid and GSIs unique.
 /// Linux swaps the table atomically only after full validation.
-pub fn kvm_irq_routing_table_verdict(entries: &[KvmIrqRoutingEntry]) -> KvmIrqRoutingVerdict {
+pub fn kvm_irq_routing_table_verdict(entries: &[KvmIrqRoutingEntryModel]) -> KvmIrqRoutingVerdict {
     if entries.len() > KVM_MAX_IRQ_ROUTES as usize {
         return KvmIrqRoutingVerdict::RefuseTooManyRoutes;
     }
@@ -781,8 +779,8 @@ pub fn kvm_irq_line_action(
 mod wave3_kvm_irq_routing_tests {
     use super::*;
 
-    fn ioapic_entry(gsi: u32, pin: u32) -> KvmIrqRoutingEntry {
-        KvmIrqRoutingEntry {
+    fn ioapic_entry(gsi: u32, pin: u32) -> KvmIrqRoutingEntryModel {
+        KvmIrqRoutingEntryModel {
             gsi,
             entry_type: KVM_IRQ_ROUTING_IRQCHIP,
             chip_or_addr_lo: KVM_IRQCHIP_IOAPIC,
@@ -802,7 +800,7 @@ mod wave3_kvm_irq_routing_tests {
             kvm_irq_routing_entry_verdict(ioapic_entry(5, 24)),
             KvmIrqRoutingVerdict::RefuseBadPin(24)
         );
-        let msi = KvmIrqRoutingEntry {
+        let msi = KvmIrqRoutingEntryModel {
             gsi: 64,
             entry_type: KVM_IRQ_ROUTING_MSI,
             chip_or_addr_lo: 0xFEE0_0000,
@@ -814,7 +812,7 @@ mod wave3_kvm_irq_routing_tests {
             kvm_irq_routing_entry_verdict(msi),
             KvmIrqRoutingVerdict::Admit
         );
-        let bad_msi = KvmIrqRoutingEntry {
+        let bad_msi = KvmIrqRoutingEntryModel {
             chip_or_addr_lo: 0x1234_0000,
             ..msi
         };

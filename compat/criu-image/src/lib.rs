@@ -36,13 +36,13 @@
 
 extern crate alloc;
 
+pub mod checkpoint_plan;
+pub mod criu_refusals;
 pub mod executor;
 pub mod mapped_files;
 pub mod mm_core;
 pub mod pagemap;
 pub mod restore;
-pub mod checkpoint_plan;
-pub mod criu_refusals;
 pub mod restore_order;
 pub mod restorer;
 pub mod sockets;
