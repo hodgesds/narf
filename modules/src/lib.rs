@@ -51,6 +51,7 @@ pub mod elf;
 pub mod fault_guard;
 pub mod callback_scope;
 pub mod fault_containment;
+pub mod fs_cabi_file_ops;
 pub mod fs_cabi_mount;
 pub mod fs_module_unload;
 pub mod got;
