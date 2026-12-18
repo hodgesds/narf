@@ -488,3 +488,182 @@ fn smoke_perf_rdpmc_mode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace/perf_rdpmc", smoke_perf_rdpmc_mode);
+
+/// perf fixed-function counter enable decision (#3357; Intel SDM
+/// IA32_FIXED_CTR_CTRL + Linux `intel_pmu_enable_fixed`): fixed
+/// counter 0 is INST_RETIRED.ANY, 1 is CPU_CLK_UNHALTED.CORE, 2 is
+/// CPU_CLK_UNHALTED.REF_TSC. The #3357 symptom — instructions
+/// exactly 0 while cycles count — is the shape of an event allocated
+/// to fixed counter 0 whose enable bits (EN0 + PMI0 + ring-level)
+/// were never set, or whose count is never folded. This decision
+/// core computes the CTRL value and the fold rule in one place.
+pub const FIXED_CTR_INST_RETIRED: u32 = 0;
+pub const FIXED_CTR_CPU_CLK_CORE: u32 = 1;
+pub const FIXED_CTR_CPU_CLK_REF: u32 = 2;
+pub const FIXED_CTR_COUNT: u32 = 3;
+
+/// Per-counter CTRL nibble: bit0 enable ring>0 (user), bit1 enable
+/// ring0 (kernel), bit2 anythread, bit3 PMI enable.
+pub const FIXED_CTRL_USER: u64 = 1 << 0;
+pub const FIXED_CTRL_KERNEL: u64 = 1 << 1;
+pub const FIXED_CTRL_ANYTHREAD: u64 = 1 << 2;
+pub const FIXED_CTRL_PMI: u64 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FixedCounterRequest {
+    pub counter: u32,
+    pub exclude_user: bool,
+    pub exclude_kernel: bool,
+    pub sampling: bool,
+    pub anythread: bool,
+}
+
+/// CTRL nibble for one fixed counter; `None` for a counter index
+/// the CPU does not have (CPUID Fn0A EDX fixed count).
+pub fn fixed_ctr_ctrl_nibble(req: FixedCounterRequest, fixed_present: u32) -> Option<u64> {
+    if req.counter >= fixed_present.min(FIXED_CTR_COUNT) {
+        return None;
+    }
+    let mut nibble = 0u64;
+    if !req.exclude_user {
+        nibble |= FIXED_CTRL_USER;
+    }
+    if !req.exclude_kernel {
+        nibble |= FIXED_CTRL_KERNEL;
+    }
+    if req.anythread {
+        nibble |= FIXED_CTRL_ANYTHREAD;
+    }
+    if req.sampling {
+        nibble |= FIXED_CTRL_PMI;
+    }
+    Some(nibble)
+}
+
+/// Whole IA32_FIXED_CTR_CTRL value from per-counter nibbles.
+pub fn fixed_ctr_ctrl_value(nibbles: [u64; 3]) -> u64 {
+    nibbles[0] | (nibbles[1] << 4) | (nibbles[2] << 8)
+}
+
+/// Whether an event may use a fixed counter: only the three
+/// architectural events, and only when the counter exists. Anything
+/// else must take a general-purpose counter — silently dropping it
+/// is the instructions=0 failure mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedCounterAllocation {
+    Fixed(u32),
+    GeneralPurpose,
+    RefuseNoCounter,
+}
+
+pub fn fixed_counter_allocation(
+    event_select: u32,
+    fixed_present: u32,
+    gp_available: bool,
+) -> FixedCounterAllocation {
+    let fixed = match event_select {
+        0x00C0 => Some(FIXED_CTR_INST_RETIRED),
+        0x003C => Some(FIXED_CTR_CPU_CLK_CORE),
+        0x013C => Some(FIXED_CTR_CPU_CLK_REF),
+        _ => None,
+    };
+    match fixed {
+        Some(counter) if counter < fixed_present => FixedCounterAllocation::Fixed(counter),
+        _ if gp_available => FixedCounterAllocation::GeneralPurpose,
+        _ => FixedCounterAllocation::RefuseNoCounter,
+    }
+}
+
+/// Count folding: fixed counters are 48-bit; the delta between reads
+/// must be masked before accumulating, or a wrap reads as a huge
+/// negative jump. A zero delta with the counter enabled and the task
+/// running is the #3357 red flag, named here so diagnostics can
+/// assert on it instead of reporting 0 silently.
+pub const FIXED_CTR_MASK: u64 = (1 << 48) - 1;
+
+pub const fn fixed_ctr_delta(previous: u64, current: u64) -> u64 {
+    current.wrapping_sub(previous) & FIXED_CTR_MASK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedCtrHealth {
+    Counting,
+    /// Enabled, task ran, delta zero: enable or fold path broken.
+    EnabledButZero,
+    Disabled,
+}
+
+pub fn fixed_ctr_health(enabled: bool, task_ran: bool, delta: u64) -> FixedCtrHealth {
+    if !enabled {
+        FixedCtrHealth::Disabled
+    } else if task_ran && delta == 0 {
+        FixedCtrHealth::EnabledButZero
+    } else {
+        FixedCtrHealth::Counting
+    }
+}
+
+/// RDPMC index encoding: fixed counters are read with ECX bit30 set
+/// plus the counter index; GP counters use the plain index.
+pub const fn rdpmc_index_fixed(counter: u32) -> u32 {
+    (1 << 30) | counter
+}
+
+pub const fn rdpmc_index_gp(counter: u32) -> u32 {
+    counter
+}
+
+#[cfg(test)]
+mod wave3_perf_fixed_counter_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_nibble_and_value() {
+        let req = FixedCounterRequest {
+            counter: 0,
+            exclude_user: false,
+            exclude_kernel: false,
+            sampling: true,
+            anythread: false,
+        };
+        let nibble = fixed_ctr_ctrl_nibble(req, 3).unwrap();
+        assert_eq!(nibble, FIXED_CTRL_USER | FIXED_CTRL_KERNEL | FIXED_CTRL_PMI);
+        assert_eq!(fixed_ctr_ctrl_value([nibble, 0, 0]), nibble);
+        assert_eq!(fixed_ctr_ctrl_nibble(req, 0), None);
+    }
+
+    #[test]
+    fn allocation_never_drops_instructions() {
+        assert_eq!(
+            fixed_counter_allocation(0x00C0, 3, false),
+            FixedCounterAllocation::Fixed(0)
+        );
+        // No fixed counters: fall back to GP, never drop.
+        assert_eq!(
+            fixed_counter_allocation(0x00C0, 0, true),
+            FixedCounterAllocation::GeneralPurpose
+        );
+        assert_eq!(
+            fixed_counter_allocation(0x00C0, 0, false),
+            FixedCounterAllocation::RefuseNoCounter
+        );
+    }
+
+    #[test]
+    fn delta_masking_and_health() {
+        assert_eq!(fixed_ctr_delta(100, 250), 150);
+        assert_eq!(fixed_ctr_delta(FIXED_CTR_MASK - 9, 10), 20);
+        assert_eq!(
+            fixed_ctr_health(true, true, 0),
+            FixedCtrHealth::EnabledButZero
+        );
+        assert_eq!(fixed_ctr_health(true, true, 5), FixedCtrHealth::Counting);
+        assert_eq!(fixed_ctr_health(false, true, 0), FixedCtrHealth::Disabled);
+    }
+
+    #[test]
+    fn rdpmc_indices() {
+        assert_eq!(rdpmc_index_fixed(0), 1 << 30);
+        assert_eq!(rdpmc_index_gp(2), 2);
+    }
+}
