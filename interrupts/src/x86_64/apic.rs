@@ -53,6 +53,18 @@ const APIC_TIMER_INIT_MSR: u32 = 0x0000_0838;
 const APIC_TIMER_DIV_MSR: u32 = 0x0000_083E;
 /// LVT Error register (Intel SDM Vol 3 §10.5.1).
 const APIC_LVT_ERROR_MSR: u32 = 0x0000_0837;
+/// The remaining LVT entries (SDM Vol 3 §10.5.1): CMCI, Thermal,
+/// Performance Counter, LINT0, LINT1. None is routed at bring-up;
+/// each is parked masked by [`park_inherited_lvt_x2apic`].
+const APIC_LVT_CMCI_MSR: u32 = 0x0000_082F;
+const APIC_LVT_THERMAL_MSR: u32 = 0x0000_0833;
+const APIC_LVT_PERF_MSR: u32 = 0x0000_0834;
+const APIC_LVT_LINT0_MSR: u32 = 0x0000_0835;
+const APIC_LVT_LINT1_MSR: u32 = 0x0000_0836;
+/// Task Priority register (SDM Vol 3 §10.8.3.1): an inherited nonzero
+/// TPR would silently block every vector at or below its priority
+/// class, so bring-up parks it at 0 (accept all).
+const APIC_TPR_MSR: u32 = 0x0000_0808;
 /// IA32_X2APIC_ESR — Error Status Register. Read after writing
 /// 0 to itself per Intel SDM §11.5.3.
 const APIC_ESR_MSR: u32 = 0x0000_0828;
@@ -325,6 +337,43 @@ pub fn x2apic_active() -> bool {
     X2APIC_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Park every LVT entry this kernel does not route at bring-up —
+/// CMCI, Thermal, Performance Counter, LINT0, LINT1 — plus the timer
+/// (until `start_timer` arms it), and clear TPR (#4268).
+///
+/// LVT programming survives a kexec handoff: the source kernel (Linux,
+/// an earlier NARF, or firmware) may leave LINT0 as ExtINT, LINT1 as
+/// NMI, or Thermal/PMC/CMCI naming its own vectors, and re-enabling
+/// x2APIC on an already-x2APIC CPU does not clear them. The xAPIC path
+/// has always masked every LVT ([`init_lapic_xapic`]); the x2APIC path
+/// masked only the timer, on the assumption that enabling x2APIC
+/// zeroes the rest — true of QEMU's emulation, not of a handoff where
+/// x2APIC was already live. Masking is source-agnostic: it assumes
+/// nothing about how well the source kernel quiesced, which is what
+/// makes it correct for Linux→NARF and NARF→NARF alike. Owners
+/// reprogram their entry whole when they route it (PMI via
+/// `program_current_lvt_pc*`).
+///
+/// Writes go through `wrmsr_or_gp`: an LVT entry the CPU does not
+/// implement (CMCI without CPUID CMCI) faults instead of parking.
+///
+/// # Safety
+/// x2APIC must be live on this CPU; interrupts disabled.
+unsafe fn park_inherited_lvt_x2apic() {
+    use narf_arch::x86_64::msr::wrmsr_or_gp;
+    for msr in [
+        APIC_LVT_TIMER_MSR,
+        APIC_LVT_CMCI_MSR,
+        APIC_LVT_THERMAL_MSR,
+        APIC_LVT_PERF_MSR,
+        APIC_LVT_LINT0_MSR,
+        APIC_LVT_LINT1_MSR,
+    ] {
+        let _ = wrmsr_or_gp(msr, LVT_MASKED);
+    }
+    let _ = wrmsr_or_gp(APIC_TPR_MSR, 0);
+}
+
 /// Initialise the BSP's LAPIC in x2APIC mode (no timer yet).
 ///
 /// Also masks both legacy 8259 PICs so their IRQs can't land on our
@@ -424,8 +473,10 @@ pub unsafe fn init_bsp() {
             APIC_SIVR_MSR,
             SIVR_ENABLE | (super::super::VECTOR_SPURIOUS as u64),
         );
-        // Mask the timer explicitly until `start_timer` is called.
-        wrmsr(APIC_LVT_TIMER_MSR, LVT_MASKED);
+        // Park every inherited LVT entry (timer included, until
+        // `start_timer` arms it) and clear TPR: a kexec source
+        // kernel's LVT vectors must not deliver into this kernel.
+        park_inherited_lvt_x2apic();
         // LVT Error: program vector + unmask. The handler reads
         // ESR for diagnostics. Spec: Intel SDM Vol 3 §10.5.1.
         wrmsr(APIC_LVT_ERROR_MSR, super::super::VECTOR_APIC_ERROR as u64);
@@ -461,9 +512,10 @@ fn calibrate_boot_lapic_timer(feats: &narf_arch::x86_64::Features) {
 /// installed handlers for. The first `sti` after this routine
 /// would then deliver those stale-vector IRQs and trigger a
 /// cascading #DF when the trap path tries to dispatch them. The
-/// x2APIC path doesn't trip because QEMU's x2APIC emulation
-/// implicitly zeroes the LVTs on x2APIC-enable; xAPIC + TCG does
-/// not, so the masks have to be programmed explicitly.
+/// x2APIC path parks the same entries explicitly
+/// ([`park_inherited_lvt_x2apic`]): enabling x2APIC zeroes the LVTs
+/// only in QEMU's emulation, not on a kexec handoff where the source
+/// kernel already had x2APIC live with its own vectors programmed.
 ///
 /// LVT register offsets (Intel SDM Vol 3 §10.5.1, AMD APM Vol 2
 /// §16.4.6 — layout identical):
@@ -480,6 +532,8 @@ fn calibrate_boot_lapic_timer(feats: &narf_arch::x86_64::Features) {
 /// - APIC_BASE.EN must already be set.
 unsafe fn init_lapic_xapic() {
     let sivr = lapic_reg(0x0F0);
+    let tpr = lapic_reg(0x080);
+    let lvt_cmci = lapic_reg(0x2F0);
     let lvt_timer = lapic_reg(0x320);
     let lvt_thermal = lapic_reg(0x330);
     let lvt_perf = lapic_reg(0x340);
@@ -499,6 +553,9 @@ unsafe fn init_lapic_xapic() {
         // `start_timer` arms it; the others stay masked for the
         // lifetime of the boot (NARF doesn't route LINT / PMC /
         // thermal yet).
+        // An inherited nonzero TPR would block low-priority vectors.
+        core::ptr::write_volatile(tpr, 0);
+        core::ptr::write_volatile(lvt_cmci, LVT_MASKED as u32);
         core::ptr::write_volatile(lvt_timer, LVT_MASKED as u32);
         core::ptr::write_volatile(lvt_thermal, LVT_MASKED as u32);
         core::ptr::write_volatile(lvt_perf, LVT_MASKED as u32);
@@ -1581,7 +1638,9 @@ pub unsafe fn init_ap() {
             APIC_SIVR_MSR,
             SIVR_ENABLE | (super::super::VECTOR_SPURIOUS as u64),
         );
-        wrmsr(APIC_LVT_TIMER_MSR, LVT_MASKED);
+        // Park this AP's inherited LVT entries + TPR, as on the BSP:
+        // the source kernel ran its own vectors on this CPU too.
+        park_inherited_lvt_x2apic();
         // LVT Error: per-CPU; APs need this independently of
         // BSP since LVT MSRs are not shared.
         wrmsr(APIC_LVT_ERROR_MSR, super::super::VECTOR_APIC_ERROR as u64);

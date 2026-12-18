@@ -346,6 +346,69 @@ pub unsafe fn mask(h: &IoApicHandle, gsi: u32) {
     }
 }
 
+/// Mask the inherited redirection entries `read`/`write` expose, pin by
+/// pin, returning how many were newly masked. Already-masked entries are
+/// never rewritten; every other field (vector, destination, polarity,
+/// trigger) is preserved exactly, so a later [`program_entry`] starts
+/// from the handed-off routing rather than a half-cleared entry.
+fn park_entries(
+    entries: u32,
+    mut read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+) -> u32 {
+    let mut parked = 0;
+    for pin in 0..entries {
+        let low = read(pin);
+        if low & MASKED == 0 {
+            write(pin, low | MASKED);
+            parked += 1;
+        }
+    }
+    parked
+}
+
+/// Park every inherited redirection entry of every MADT IOAPIC: mask
+/// each entry the previous kernel (Linux, an earlier NARF, or firmware)
+/// left unmasked, returning how many were newly masked (#4268).
+///
+/// Redirection entries survive a kexec handoff exactly as config space
+/// does. An entry the source kernel left unmasked names its vector and
+/// destination APIC; a level line asserted before this kernel routes
+/// the pin — or an edge arriving in the window before probe — delivers
+/// to that inherited vector, colliding with whatever this kernel later
+/// allocates there. Parking bus mastering and MSI/MSI-X (#4243, #4271)
+/// does not stop INTx lines through the IOAPIC. Masking here is
+/// source-agnostic by design: it must not assume the source kernel
+/// quiesced anything, which is what makes the same sweep correct for
+/// Linux→NARF and NARF→NARF. Every route this kernel wants is
+/// reprogrammed whole by [`program_entry`] / [`route_gsi_to_vector`]
+/// before it is unmasked, so nothing legitimate is lost.
+///
+/// Call once, right after the MADT parse publishes the IOAPIC list and
+/// before any route is programmed; a later call would mask live routes.
+///
+/// # Safety
+/// MADT IOAPIC mappings must be initialized and live, and no route this
+/// kernel programmed may be live yet.
+pub unsafe fn park_inherited() -> u32 {
+    let mut ioapics = [crate::IoApic::default(); crate::MAX_IOAPICS];
+    let n = crate::copy_ioapics(&mut ioapics);
+    let mut parked = 0;
+    for io in &ioapics[..n] {
+        // SAFETY: IOAPIC base comes from the validated MADT.
+        let h = unsafe { probe(io.address as u64, io.gsi_base) };
+        let _g = IOAPIC_LOCK.lock();
+        parked += park_entries(
+            h.gsi_end - h.gsi_base + 1,
+            // SAFETY: in-range entry of a live IOAPIC; locked.
+            |pin| unsafe { read_reg_locked(h.base_phys, IDX_IOREDTBL_BASE + 2 * pin) },
+            // SAFETY: as above.
+            |pin, low| unsafe { write_reg_locked(h.base_phys, IDX_IOREDTBL_BASE + 2 * pin, low) },
+        );
+    }
+    parked
+}
+
 /// Convert every redirection entry programmed before remapping came up to
 /// the remappable format, through the [`RteRemap`] hook (Linux sets up
 /// remapping before the IOAPICs, so it never needs this; NARF routes the
@@ -735,3 +798,42 @@ pub unsafe fn gsi_route(gsi: u32) -> Option<(u8, u8, u32)> {
     }
     None
 }
+
+/// Fixture for [`park_entries`]: an inherited table mixing unmasked
+/// level/low and edge/high entries with an already-masked one parks
+/// exactly the unmasked entries, preserves every other field, and a
+/// second sweep writes nothing (#4268).
+fn smoke_ioapic_park_inherited_entries() -> narf_kernel_test::TestResult {
+    // Pin 0: unmasked, level/low, vector 0x41. Pin 1: already masked.
+    // Pin 2: unmasked, edge/high, vector 0x42.
+    let lows = core::cell::RefCell::new([0x41 | POLARITY_LOW | TRIGGER_LEVEL, 0x40 | MASKED, 0x42]);
+    let mut writes = 0u32;
+    let parked = park_entries(
+        3,
+        |pin| lows.borrow()[pin as usize],
+        |pin, low| {
+            writes += 1;
+            lows.borrow_mut()[pin as usize] = low;
+        },
+    );
+    if parked != 2 || writes != 2 {
+        return narf_kernel_test::TestResult::Fail(
+            "park did not mask exactly the unmasked entries",
+        );
+    }
+    if *lows.borrow()
+        != [
+            0x41 | POLARITY_LOW | TRIGGER_LEVEL | MASKED,
+            0x40 | MASKED,
+            0x42 | MASKED,
+        ]
+    {
+        return narf_kernel_test::TestResult::Fail("park changed fields other than the mask");
+    }
+    let again = park_entries(3, |pin| lows.borrow()[pin as usize], |_, _| writes += 1);
+    if again != 0 || writes != 2 {
+        return narf_kernel_test::TestResult::Fail("second park sweep rewrote masked entries");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("acpi/ioapic", smoke_ioapic_park_inherited_entries);

@@ -176,8 +176,50 @@ behind (#4158). The same sweeps park inherited MSI/MSI-X
 delivery (`pci::park_inherited_interrupts`, #4268): MSI
 Enable clears, MSI-X Function Mask sets and Enable clears,
 so re-enabling mastering for DMA cannot re-arm a message
-naming the source kernel's APIC/vector; probe (`prepare_memory_probe`)
-parks both again.
+naming the source kernel's APIC/vector; probe
+(`prepare_memory_probe`) parks both again. Interrupt
+controller state parks the same way: every IOAPIC
+redirection entry the source kernel left unmasked is
+masked right after the MADT parse, before any route is
+programmed (`ioapic::park_inherited`), and each CPU's
+LAPIC bring-up masks every LVT entry it does not route
+(CMCI/Thermal/PMC/LINT0/LINT1, timer until armed) and
+clears TPR, in x2APIC mode as well as xAPIC — enabling
+x2APIC does not clear LVTs a source kernel programmed
+when x2APIC was already live. Routes are reprogrammed
+whole before unmasking, so nothing legitimate is lost;
+an inherited pending IRR bit can still deliver once into
+the dispatch layer, which counts and masks it.
+
+## NARF → NARF
+
+Kexec is general-purpose, not a Linux-only on-ramp: a
+running NARF is a source kernel too, and its drivers,
+interrupt routing, and firmware state are exactly what
+the target inherits. The parking above is therefore
+source-agnostic by design — it assumes nothing about how
+well the source kernel quiesced, so the same sweeps cover
+Linux→NARF and NARF→NARF. Firmware carryover is likewise
+symmetric: a NARF source that adopted EFI runtime
+services hands over the same `efi_info`/`SETUP_EFI` state
+a Linux source does, and the target records the config
+tables (DMI, TPM event log) while keeping runtime
+services absent and efivars refusing until adoption is
+real (#4269).
+
+The source side is landing separately (loader core +
+`kexec_load`/`kexec_file_load` ABI, #4275; staging +
+quiesce/jump is its remainder). That quiesce must run like
+Linux's `machine_kexec` does, through the seams that already
+exist for reboot/power-off: the shutdown hooks and bound
+PCI drivers' `shutdown` callbacks
+(`power::before_transition`, `pci_device_shutdown`), then
+mask every IOAPIC entry and disable the LAPICs, park APs,
+and only then jump — and it must not re-run
+`ExitBootServices`/`SetVirtualAddressMap` on firmware
+state the source kernel already converted. Target-side
+parking stays regardless: it is the guarantee, source
+quiesce is only politeness.
 
 Before a load attempt on real hardware,
 `packaging/kexec-preflight.sh --init-size <bytes>` reports
