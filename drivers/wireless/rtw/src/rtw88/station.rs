@@ -1893,13 +1893,20 @@ impl State {
                             }
                             station_security::Rx::Ignored => {}
                         }
-                    } else if let Some(bytes) = ethernet_profile(
+                    } else if let Some(bytes) = eapol_ethernet(
                         frame.bytes(),
                         self.own,
                         self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
-                        self.data_profile.qos,
-                        self.ht.is_some() || self.data_profile.acs != 0,
-                    ) {
+                    )
+                    .or_else(|| {
+                        ethernet_profile(
+                            frame.bytes(),
+                            self.own,
+                            self.peer.as_ref().map(|p| p.bss.bssid).unwrap_or([0; 6]),
+                            self.data_profile.qos,
+                            self.ht.is_some() || self.data_profile.acs != 0,
+                        )
+                    }) {
                         self.last_peer = now;
                         if self.received.len() == RECEIVE_OUTPUTS {
                             return Err(Error::State);
@@ -3230,6 +3237,23 @@ fn ethernet_profile(
     bytes.extend_from_slice(&frame[header + 6..]);
     Some(bytes)
 }
+/// Ethernet form of an admitted plaintext EAPOL frame for the
+/// userspace supplicant (#2986, ath10k pattern): `ethernet_profile`
+/// refuses ethertype 0x888e for ordinary data, but on an open
+/// enrollee association there is no in-driver security owner, so
+/// EAP-WSC is published as-is. Admission already happened in
+/// `plaintext_eapol`; this only re-frames.
+fn eapol_ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
+    if !plaintext_eapol(frame, own, peer) {
+        return None;
+    }
+    let header = if frame.first() == Some(&0x88) { 26 } else { 24 };
+    let mut bytes = Vec::with_capacity(frame.len() - 18);
+    bytes.extend_from_slice(&frame[4..10]);
+    bytes.extend_from_slice(&frame[16..22]);
+    bytes.extend_from_slice(&frame[header + 6..]);
+    Some(bytes)
+}
 fn plaintext_eapol(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
     let at = if b.first() == Some(&0x88) { 26 } else { 24 };
     b.len() >= at + 12
@@ -3242,6 +3266,8 @@ fn plaintext_eapol(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
         && (at != 26 || b[24] & 0xf0 == 0 && b[25] == 0)
         && b[at..at + 8] == [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e]
         && (1..=3).contains(&b[at + 8])
-        && b[at + 9] == 3
+        // EAPOL-Key (3, RSNA) and EAP-Packet (0, EAP-WSC for
+        // the userspace SME, #2986) both pass the closed port.
+        && matches!(b[at + 9], 0 | 3)
         && usize::from(u16::from_be_bytes([b[at + 10], b[at + 11]])) + at + 12 == b.len()
 }

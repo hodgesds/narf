@@ -664,7 +664,7 @@ fn extract_native_eapol(frame: &[u8], decrypted: bool) -> Option<&[u8]> {
     let body = station_msdu_body(frame, fc)?;
     let pdu = body.strip_prefix(&[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e])?;
     let eapol = pdu.get(..4)?;
-    if !(1..=3).contains(&eapol[0]) || eapol[1] != 3 {
+    if !(1..=3).contains(&eapol[0]) || !matches!(eapol[1], 0 | 3) {
         return None;
     }
     pdu.get(..4 + usize::from(u16::from_be_bytes([eapol[2], eapol[3]])))
@@ -2051,8 +2051,16 @@ impl<B: Backend> Session<B> {
                     }
                 }
                 if eapol {
+                    // Open enrollee (#2986): publish EAP-WSC
+                    // ethernet to the userspace supplicant.
+                    if ethernet[..6] == own
+                        && ethernet[6..12] == peer
+                        && extract_eapol(frame).is_some()
+                    {
+                        return Ok(Some(ethernet));
+                    }
                     continue;
-                } // The retained driver owns the controlled port.
+                }
                 return Ok(Some(ethernet));
             }
         }

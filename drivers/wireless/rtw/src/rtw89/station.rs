@@ -2309,9 +2309,10 @@ impl State {
                         } else {
                             Some(frame.bytes().to_vec())
                         };
-                        if let Some(bytes) =
-                            bytes.as_deref().and_then(|b| ethernet(b, self.own, peer))
-                        {
+                        if let Some(bytes) = bytes.as_deref().and_then(|b| {
+                            eapol_ethernet(b, self.own, peer)
+                                .or_else(|| ethernet(b, self.own, peer))
+                        }) {
                             self.last_peer = now;
                             if self.received.len() == 64 {
                                 return Err(Error::State);
@@ -3375,6 +3376,33 @@ pub(super) fn admitted(frame: &[u8], own: [u8; 6]) -> bool {
             u16::from_be_bytes([frame[12], frame[13]]),
             0x888e | 0x80f3 | 0x8137
         )
+}
+/// Ethernet form of admitted plaintext EAPOL (Key or EAP-Packet
+/// EAP-WSC, #2986) on an open enrollee association.
+fn eapol_ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
+    if !matches!(frame.first(), Some(8 | 0x88))
+        || frame.len() < 36
+        || frame[1] & 0x40 != 0
+        || frame[4..10] != own
+        || frame[10..16] != peer
+        || frame[16..22] != peer
+    {
+        return None;
+    }
+    let offset = if frame[0] == 0x88 { 26 } else { 24 };
+    let pdu = frame.get(offset + 8..)?;
+    if frame[offset..offset + 8] != [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e]
+        || pdu.len() < 4
+        || !(1..=3).contains(&pdu[0])
+        || !matches!(pdu[1], 0 | 3)
+        || usize::from(u16::from_be_bytes([pdu[2], pdu[3]])) + 4 != pdu.len()
+    {
+        return None;
+    }
+    let mut bytes = frame[4..10].to_vec();
+    bytes.extend_from_slice(&frame[16..22]);
+    bytes.extend_from_slice(&frame[offset + 6..]);
+    Some(bytes)
 }
 fn ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
     if !(32..=1538).contains(&frame.len())
