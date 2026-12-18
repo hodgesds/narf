@@ -969,6 +969,84 @@ kernel_test_in!(
     smoke_fat_rename_open_node_stamps_own_entry
 );
 
+fn smoke_fat_rename_replaces_destination() -> TestResult {
+    // #3687: rename onto an existing destination refused with Busy,
+    // so `mv` onto an existing FAT file always failed. Linux
+    // rename(2) replaces: file onto file, directory onto empty
+    // directory; file onto directory is EISDIR, directory onto file
+    // ENOTDIR, and renaming a name onto itself succeeds untouched.
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    let img = build_fat12_image(256, &[]);
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(FatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+
+    let node_a = match poll_once(root.create("A.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create A.TXT failed"),
+    };
+    if !matches!(poll_once(node_a.write(0, b"new content")), Some(Ok(11))) {
+        return TestResult::Fail("seed write through A failed");
+    }
+    let node_b = match poll_once(root.create("B.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create B.TXT failed"),
+    };
+    if !matches!(poll_once(node_b.write(0, b"old")), Some(Ok(3))) {
+        return TestResult::Fail("seed write through B failed");
+    }
+
+    // File onto file replaces; the old name is gone.
+    if !matches!(poll_once(root.rename("A.TXT", "B.TXT")), Some(Ok(()))) {
+        return TestResult::Fail("rename A.TXT onto existing B.TXT failed");
+    }
+    if poll_once(root.lookup_async("A.TXT")).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("A.TXT still resolves after rename-replace");
+    }
+    let fresh_b = match poll_once(root.lookup_async("B.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup B.TXT after replace failed"),
+    };
+    let mut buf = [0u8; 11];
+    match poll_once(fresh_b.read(0, &mut buf)) {
+        Some(Ok(11)) if &buf == b"new content" => {}
+        _ => return TestResult::Fail("B.TXT does not carry the replacing file's content"),
+    }
+
+    // Renaming a name onto itself succeeds and changes nothing.
+    if !matches!(poll_once(root.rename("B.TXT", "b.txt")), Some(Ok(()))) {
+        return TestResult::Fail("rename onto itself failed");
+    }
+
+    // File onto directory is refused; directory onto empty directory
+    // replaces.
+    if poll_once(root.mkdir("DIR1")).is_none_or(|r| r.is_err()) {
+        return TestResult::Fail("mkdir DIR1 failed");
+    }
+    if poll_once(root.mkdir("DIR2")).is_none_or(|r| r.is_err()) {
+        return TestResult::Fail("mkdir DIR2 failed");
+    }
+    if !matches!(
+        poll_once(root.rename("B.TXT", "DIR1")),
+        Some(Err(narf_filesystem::FsError::IsADirectory))
+    ) {
+        return TestResult::Fail("rename file onto directory was not EISDIR");
+    }
+    if !matches!(poll_once(root.rename("DIR1", "DIR2")), Some(Ok(()))) {
+        return TestResult::Fail("rename directory onto empty directory failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_rename_replaces_destination);
+
 // ── Timestamps ──────────────────────────────────────────────────────
 //
 // Linux `fat_fill_inode` (vfat): mtime = ctime = `fat_time_fat2unix`

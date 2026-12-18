@@ -1964,14 +1964,49 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             }
             let (mut entry, old_lba, old_offset, old_lfn_run) = src.ok_or(FsError::NotFound)?;
 
-            // Verify destination doesn't already exist.
+            // Locate the destination, if any. Linux rename(2) replaces
+            // it: a file replaces a file, a directory replaces an empty
+            // directory, and the type mismatches are refused
+            // (EISDIR/ENOTDIR, ENOTEMPTY for a non-empty directory).
+            // This used to refuse every existing destination with
+            // Busy, so `mv` onto an existing FAT file always failed
+            // (#3687).
             let mut check = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
             });
-            while let Some((n, _, _, _)) = check.next().await? {
+            let mut dst = None;
+            while let Some((n, dst_entry, dst_lba, dst_offset)) = check.next().await? {
                 if n.eq_ignore_ascii_case(new_name) {
-                    return Err(FsError::Busy);
+                    dst = Some((
+                        dst_entry,
+                        dst_lba,
+                        dst_offset,
+                        check.last_lfn_run().to_vec(),
+                    ));
+                    break;
+                }
+            }
+            if let Some((dst_entry, dst_lba, dst_offset, _)) = &dst {
+                if *dst_lba == old_lba && *dst_offset == old_offset {
+                    // Renaming a name onto itself (possibly a case-only
+                    // change, which FAT cannot represent distinctly):
+                    // Linux succeeds without touching anything.
+                    return Ok(());
+                }
+                match (entry.is_directory(), dst_entry.is_directory()) {
+                    (false, true) => return Err(FsError::IsADirectory),
+                    (true, false) => return Err(FsError::InvalidPath),
+                    (true, true) => {
+                        let mut sub =
+                            DirectoryScanner::new(self.volume.clone(), dst_entry.first_cluster());
+                        while let Some((n, _, _, _)) = sub.next().await? {
+                            if n != "." && n != ".." {
+                                return Err(FsError::Busy);
+                            }
+                        }
+                    }
+                    (false, false) => {}
                 }
             }
 
@@ -1998,6 +2033,20 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             self.write_dir_slots(new_lba, new_offset, &slots).await?;
             self.tombstone_entry(old_lba, old_offset, &old_lfn_run)
                 .await?;
+            // The replaced destination goes only after the new entry
+            // is written, so a failure above loses neither name. The
+            // brief duplicate-name window is the rename duplicate
+            // window FAT already has without a journal (#3687).
+            if let Some((dst_entry, dst_lba, dst_offset, dst_lfn_run)) = dst {
+                self.tombstone_entry(dst_lba, dst_offset, &dst_lfn_run)
+                    .await?;
+                self.volume.bump_cache_generation(dst_lba, dst_offset);
+                self.volume.detach_entry_locator((dst_lba, dst_offset));
+                let first = dst_entry.first_cluster();
+                if first >= 2 {
+                    self.free_chain(first).await?;
+                }
+            }
             // Occupant changes on both slots. The source slot is now
             // vacant: pages the moved file retained under it must not
             // validate against a later tenant, nor against the moved
