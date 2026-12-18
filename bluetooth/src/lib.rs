@@ -74,6 +74,7 @@ pub mod hid_profile;
 pub mod hogp;
 pub mod hogp_client;
 pub mod iso;
+pub mod iso_conn;
 pub mod l2cap;
 pub mod l2cap_server;
 pub mod mesh;
