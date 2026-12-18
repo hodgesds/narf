@@ -44,6 +44,7 @@
 extern crate alloc;
 
 pub mod compression;
+pub mod config_resolve;
 mod device_pm;
 pub mod domain;
 pub mod elf;
