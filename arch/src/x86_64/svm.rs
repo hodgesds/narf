@@ -1649,6 +1649,13 @@ pub struct PvMsrs {
     pub wall_clock_new: u64,
     pub system_time_new: u64,
     pub steal_time: u64,
+    /// `MSR_KVM_POLL_CONTROL` (#4171): 1 = guest disabled
+    /// host halt polling, 0 = polling allowed. The host
+    /// never halt-polls (HLT blocks immediately), so the
+    /// disabled state is already the behaviour; the value
+    /// is stored so the guest's write is honoured and
+    /// reads back instead of #GPing.
+    pub poll_control: u64,
 }
 
 #[derive(Debug)]
@@ -2041,10 +2048,10 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
         // guest path honours end to end (#4155, #4171):
         // kvmclock both generations + steal time +
         // PV_TLB_FLUSH (steal-byte CAS) + the
-        // SEND_IPI/KICK_CPU hypercalls, matching
+        // SEND_IPI/KICK_CPU hypercalls + POLL_CONTROL
+        // (MSR honoured; host never halt-polls), matching
         // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
-        // PV_EOI/POLL_CONTROL stay clear — no dispatch
-        // honours them.
+        // PV_EOI stays clear — no dispatch honours it.
         (0x4000_0000, _) => (
             0x4000_0001,
             u32::from_le_bytes(*b"KVMK"),
@@ -2052,7 +2059,7 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
             u32::from_le_bytes(*b"M\0\0\0"),
         ),
         (0x4000_0001, _) => (
-            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11),
+            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 12),
             0,
             0,
             0,
@@ -2307,6 +2314,7 @@ mod guest_msr {
     pub const KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
     pub const KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
     pub const KVM_STEAL_TIME: u32 = 0x4B56_4D03;
+    pub const KVM_POLL_CONTROL: u32 = 0x4B56_4D05;
 }
 
 /// A paravirt page registration is acceptable when it
@@ -2363,6 +2371,7 @@ fn emulate_msr(
             guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.pv_msrs.wall_clock_new),
             guest_msr::KVM_SYSTEM_TIME_NEW => Some(vcpu.pv_msrs.system_time_new),
             guest_msr::KVM_STEAL_TIME => Some(vcpu.pv_msrs.steal_time),
+            guest_msr::KVM_POLL_CONTROL => Some(vcpu.pv_msrs.poll_control),
             _ => None,
         };
         match read_value {
@@ -2454,6 +2463,14 @@ fn emulate_msr(
         }
         guest_msr::KVM_STEAL_TIME if pv_registration_ok(value_in, writable_gpa) => {
             vcpu.pv_msrs.steal_time = value_in;
+            true
+        }
+        // POLL_CONTROL is a flag, not a page registration:
+        // only bit 0 is defined (1 = disable halt polling),
+        // reserved bits #GP rather than being silently
+        // dropped.
+        guest_msr::KVM_POLL_CONTROL if value_in & !1 == 0 => {
+            vcpu.pv_msrs.poll_control = value_in;
             true
         }
         // Default-deny: denied writes (including TSC) and
@@ -3246,7 +3263,7 @@ pub mod tests {
         assert_eq!(ebx, u32::from_le_bytes(*b"KVMK"));
         assert_eq!(ecx, u32::from_le_bytes(*b"VMKV"));
         assert_eq!(edx, u32::from_le_bytes(*b"M\0\0\0"));
-        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0xaa9, 0, 0, 0));
+        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0x1aa9, 0, 0, 0));
         assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
         TestResult::Pass
     }
@@ -3418,6 +3435,43 @@ pub mod tests {
             vmcb.control.event_inj = 0;
             assert_eq!(vcpu.pv_msrs.system_time_new, 0x8001);
         }
+        // POLL_CONTROL (#4171): 1 disables halt polling
+        // (already the host behaviour), reads back, 0
+        // re-allows it, reserved bits #GP and store
+        // nothing.
+        vcpu.regs.rcx = u64::from(guest_msr::KVM_POLL_CONTROL);
+        vmcb.save.rax = 1;
+        vcpu.regs.rdx = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.poll_control, 1);
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 0);
+        vmcb.control.exit_info_1 = 0; // read back
+        vmcb.save.rax = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vmcb.save.rax & 0xFFFF_FFFF, 1);
+        vmcb.control.exit_info_1 = 1;
+        vmcb.save.rax = 2; // reserved bit
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vmcb.control.event_inj & 0xFF, 13);
+        vmcb.control.event_inj = 0;
+        assert_eq!(vcpu.pv_msrs.poll_control, 1);
+        vmcb.save.rax = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.poll_control, 0);
+
         vcpu.regs.rcx = u64::from(guest_msr::KVM_STEAL_TIME);
         vmcb.save.rax = 0x9001;
         assert_eq!(

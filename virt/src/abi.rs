@@ -255,13 +255,18 @@ pub const KVM_HC_SEND_IPI: u64 = 10;
 
 /// Features a guest may be told about (#4155, #4171):
 /// kvmclock both generations, steal time, PV_TLB_FLUSH,
-/// and the two PV hypercalls above. Both vendor dispatches
-/// accept and validate the PV MSR registrations, the
-/// backends produce the pvclock/wall-clock/steal pages
-/// into the registered guest pages on entry (steal
-/// preempted on exit), and the host run loop services
-/// SEND_IPI/KICK_CPU without exiting to the VMM, so a
-/// Linux guest taking these paths finds them honoured.
+/// the two PV hypercalls above, and POLL_CONTROL. Both
+/// vendor dispatches accept and validate the PV MSR
+/// registrations, the backends produce the
+/// pvclock/wall-clock/steal pages into the registered
+/// guest pages on entry (steal preempted on exit), the
+/// host run loop services SEND_IPI/KICK_CPU without
+/// exiting to the VMM, and `MSR_KVM_POLL_CONTROL` is
+/// accepted/stored/read back on both vendors — the host
+/// never halt-polls (HLT blocks immediately), so a guest
+/// disabling polling gets exactly that behaviour, and
+/// re-allowing it is a hint the host may ignore. A Linux
+/// guest taking these paths finds them honoured.
 /// PV_TLB_FLUSH rides the steal page: schedule-out sets
 /// `KVM_VCPU_PREEMPTED`, the guest CASes `KVM_VCPU_FLUSH_TLB`
 /// into that byte instead of IPI-ing a descheduled vCPU,
@@ -269,18 +274,19 @@ pub const KVM_HC_SEND_IPI: u64 = 10;
 /// flush (SVM `FLUSH_ALL_ASID`, VMX `request_tlb_flush`)
 /// before resuming — x86 PV_TLB_FLUSH has no hypercall
 /// component in Linux, the CAS byte is the whole protocol.
-/// Everything else (PV_EOI/POLL_CONTROL) stays masked out
-/// of any guest CPUID a VMM tries to install — no dispatch
-/// honours it (PV_EOI additionally needs the in-kernel
-/// LAPIC wired into the run path; the userspace irqchip
-/// owns EOI today). This mask is the single place that
-/// decides; the arch CPUID filters mirror it.
+/// Everything else (PV_EOI) stays masked out of any guest
+/// CPUID a VMM tries to install — no dispatch honours it
+/// (PV_EOI needs the in-kernel LAPIC wired into the run
+/// path; the userspace irqchip owns EOI today). This mask
+/// is the single place that decides; the arch CPUID
+/// filters mirror it.
 pub const KVM_FEATURES_IMPLEMENTED: u32 = KVM_FEATURE_CLOCKSOURCE
     | KVM_FEATURE_CLOCKSOURCE2
     | KVM_FEATURE_STEAL_TIME
     | KVM_FEATURE_PV_UNHALT
     | KVM_FEATURE_PV_TLB_FLUSH
-    | KVM_FEATURE_PV_SEND_IPI;
+    | KVM_FEATURE_PV_SEND_IPI
+    | KVM_FEATURE_POLL_CONTROL;
 
 /// `struct kvm_interrupt` (4 bytes): vector to inject.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -630,8 +636,9 @@ mod tests {
         // Exactly the guest-honoured set (#4155, #4171):
         // kvmclock both generations + steal time +
         // PV_TLB_FLUSH (steal-byte CAS honoured on entry) +
-        // the SEND_IPI/KICK_CPU hypercalls. The rest need
-        // dispatch/LAPIC stories that do not exist yet.
+        // the SEND_IPI/KICK_CPU hypercalls + POLL_CONTROL.
+        // PV_EOI needs a dispatch/LAPIC story that does
+        // not exist yet.
         assert_eq!(
             KVM_FEATURES_IMPLEMENTED,
             KVM_FEATURE_CLOCKSOURCE
@@ -640,8 +647,9 @@ mod tests {
                 | KVM_FEATURE_PV_UNHALT
                 | KVM_FEATURE_PV_TLB_FLUSH
                 | KVM_FEATURE_PV_SEND_IPI
+                | KVM_FEATURE_POLL_CONTROL
         );
-        assert_eq!(KVM_FEATURES_IMPLEMENTED, 0xaa9);
+        assert_eq!(KVM_FEATURES_IMPLEMENTED, 0x1aa9);
         assert_eq!(KVM_HC_KICK_CPU, 5);
         assert_eq!(KVM_HC_SEND_IPI, 10);
     }

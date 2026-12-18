@@ -214,6 +214,7 @@ pub mod guest_msr {
     pub const KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
     pub const KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
     pub const KVM_STEAL_TIME: u32 = 0x4B56_4D03;
+    pub const KVM_POLL_CONTROL: u32 = 0x4B56_4D05;
 }
 
 /// CR0 bits the guest owns: writes to them do not exit and
@@ -1263,6 +1264,10 @@ pub struct SoftMsrs {
     pub pv_wall_clock_new: u64,
     pub pv_system_time_new: u64,
     pub pv_steal_time: u64,
+    /// `MSR_KVM_POLL_CONTROL` (#4171), SVM parity: 1 =
+    /// guest disabled host halt polling (already the host
+    /// behaviour — HLT blocks immediately), 0 = allowed.
+    pub pv_poll_control: u64,
 }
 
 /// A decoded I/O exit.
@@ -2321,6 +2326,7 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.msrs.pv_wall_clock_new),
             guest_msr::KVM_SYSTEM_TIME_NEW => Some(vcpu.msrs.pv_system_time_new),
             guest_msr::KVM_STEAL_TIME => Some(vcpu.msrs.pv_steal_time),
+            guest_msr::KVM_POLL_CONTROL => Some(vcpu.msrs.pv_poll_control),
             _ => None,
         };
         match v {
@@ -2408,6 +2414,13 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             vcpu.msrs.pv_steal_time = value;
             true
         }
+        // POLL_CONTROL is a flag, not a page registration:
+        // only bit 0 is defined (1 = disable halt polling),
+        // reserved bits #GP (SVM parity).
+        guest_msr::KVM_POLL_CONTROL if value & !1 == 0 => {
+            vcpu.msrs.pv_poll_control = value;
+            true
+        }
         _ => false,
     };
     if ok {
@@ -2436,7 +2449,8 @@ pub fn guest_cpuid(
     // (SVM `filter_cpuid` parity): KVM signature, and the
     // PV features the guest path honours (#4155, #4171) —
     // kvmclock both generations + steal time + PV_TLB_FLUSH
-    // (steal-byte CAS) + the SEND_IPI/KICK_CPU hypercalls,
+    // (steal-byte CAS) + the SEND_IPI/KICK_CPU hypercalls +
+    // POLL_CONTROL (MSR honoured; host never halt-polls),
     // matching `KVM_FEATURES_IMPLEMENTED` in the virt layer.
     match leaf {
         0x4000_0000 => {
@@ -2449,7 +2463,7 @@ pub fn guest_cpuid(
         }
         0x4000_0001 => {
             return (
-                (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11),
+                (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 12),
                 0,
                 0,
                 0,
@@ -3574,7 +3588,7 @@ mod tests {
         }
         // Hypervisor leaves forced with no table installed.
         let c = controls();
-        assert_eq!(guest_cpuid(&env, c, 0x4000_0001, 0, 0), (0xaa9, 0, 0, 0));
+        assert_eq!(guest_cpuid(&env, c, 0x4000_0001, 0, 0), (0x1aa9, 0, 0, 0));
     }
 
     #[test]
