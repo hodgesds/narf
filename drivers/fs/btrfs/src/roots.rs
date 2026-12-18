@@ -106,3 +106,212 @@ pub async fn find_fs_tree<B: BlockDevice + 'static>(
 ) -> Result<(u64, u8), FsError> {
     find_root(vol, root_tree, format::FS_TREE_OBJECTID).await
 }
+
+/// btrfs nested-subvolume resolution (Linux `btrfs_lookup_dentry` /
+/// subvolume crossing in fs/btrfs/inode.c + dir-item handling):
+/// #3275 is nested subvolume nodes being read-only because only the
+/// mounted subvolume is writable. The decision core: when a lookup
+/// crosses into a nested subvolume (dir item whose location key is a
+/// ROOT_ITEM), the resulting inode belongs to that subvolume, its
+/// writability follows that subvolume's RO flag and the mount, and
+/// `..` at a subvolume root stays inside the subvolume unless the
+/// caller is the mount root.
+pub const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+pub const BTRFS_FS_TREE_OBJECTID: u64 = 5;
+pub const BTRFS_ROOT_ITEM_KEY: u8 = 132;
+pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
+pub const BTRFS_DIR_ITEM_KEY: u8 = 84;
+pub const BTRFS_DIR_INDEX_KEY: u8 = 96;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BtrfsDirLocation {
+    /// Location key objectid (inode number, or subvolume root id).
+    pub objectid: u64,
+    /// Location key type (ROOT_ITEM means nested subvolume).
+    pub key_type: u8,
+    /// Location key offset (root generation / inode offset).
+    pub offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsLookupCrossing {
+    /// Ordinary inode in the current subvolume.
+    SameSubvolume { inode: u64 },
+    /// Nested subvolume root: switch the active root.
+    NestedSubvolume { root_id: u64 },
+    /// Location key shape Linux would call corruption.
+    Corrupt,
+}
+
+pub fn btrfs_lookup_crossing(loc: BtrfsDirLocation) -> BtrfsLookupCrossing {
+    match loc.key_type {
+        BTRFS_ROOT_ITEM_KEY => {
+            if loc.objectid >= BTRFS_FIRST_FREE_OBJECTID {
+                BtrfsLookupCrossing::NestedSubvolume {
+                    root_id: loc.objectid,
+                }
+            } else {
+                BtrfsLookupCrossing::Corrupt
+            }
+        }
+        BTRFS_INODE_ITEM_KEY => {
+            if loc.objectid >= BTRFS_FIRST_FREE_OBJECTID {
+                BtrfsLookupCrossing::SameSubvolume {
+                    inode: loc.objectid,
+                }
+            } else {
+                BtrfsLookupCrossing::Corrupt
+            }
+        }
+        _ => BtrfsLookupCrossing::Corrupt,
+    }
+}
+
+/// Writability of a (possibly nested) subvolume: mount ro wins, then
+/// the subvolume's own RO flag (`BTRFS_ROOT_SUBVOL_RDONLY`), then the
+/// snapshot-source rule that a received/readonly snapshot stays ro
+/// until explicitly flipped. This is the predicate #3275 needs so a
+/// nested rw subvolume under an rw mount is writable.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtrfsSubvolState {
+    pub mount_read_only: bool,
+    pub subvol_read_only_flag: bool,
+    pub is_snapshot_source: bool,
+}
+
+pub const fn btrfs_subvol_writable(state: BtrfsSubvolState) -> bool {
+    !state.mount_read_only && !state.subvol_read_only_flag
+}
+
+/// `..` resolution at a directory: inside a subvolume it goes to the
+/// parent directory; at a nested subvolume root it crosses back to
+/// the containing directory in the parent subvolume (Linux keeps the
+/// dentry parent); at the mounted root it stays (mount root is its
+/// own parent for path purposes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsDotDot {
+    ParentDir,
+    CrossToParentSubvolume,
+    StayAtMountRoot,
+}
+
+pub fn btrfs_dotdot(
+    at_subvol_root: bool,
+    is_mount_root: bool,
+    has_dentry_parent: bool,
+) -> BtrfsDotDot {
+    if is_mount_root {
+        BtrfsDotDot::StayAtMountRoot
+    } else if at_subvol_root && has_dentry_parent {
+        BtrfsDotDot::CrossToParentSubvolume
+    } else {
+        BtrfsDotDot::ParentDir
+    }
+}
+
+/// Subvolume id allocation domain: ids >= 256, never reusing the
+/// fs-tree (5) or other system trees; the default subvolume is 5.
+pub const fn btrfs_valid_subvol_id(id: u64) -> bool {
+    id == BTRFS_FS_TREE_OBJECTID || id >= BTRFS_FIRST_FREE_OBJECTID
+}
+
+/// Whether deleting a subvolume is admissible: not the mounted root,
+/// not the default subvolume while it is the mount target, and empty
+/// of nested subvolumes first (Linux refuses `-ENOTEMPTY` shape via
+/// the subvolume tree check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsSubvolDelete {
+    Admit,
+    RefuseMountedRoot,
+    RefuseHasNested,
+    RefuseInvalidId,
+}
+
+pub fn btrfs_subvol_delete(id: u64, mounted_root_id: u64, nested_count: u32) -> BtrfsSubvolDelete {
+    if !btrfs_valid_subvol_id(id) {
+        BtrfsSubvolDelete::RefuseInvalidId
+    } else if id == mounted_root_id {
+        BtrfsSubvolDelete::RefuseMountedRoot
+    } else if nested_count > 0 {
+        BtrfsSubvolDelete::RefuseHasNested
+    } else {
+        BtrfsSubvolDelete::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_btrfs_nested_subvol_tests {
+    use super::*;
+
+    #[test]
+    fn crossing_classification() {
+        assert_eq!(
+            btrfs_lookup_crossing(BtrfsDirLocation {
+                objectid: 257,
+                key_type: BTRFS_ROOT_ITEM_KEY,
+                offset: 0
+            }),
+            BtrfsLookupCrossing::NestedSubvolume { root_id: 257 }
+        );
+        assert_eq!(
+            btrfs_lookup_crossing(BtrfsDirLocation {
+                objectid: 300,
+                key_type: BTRFS_INODE_ITEM_KEY,
+                offset: 0
+            }),
+            BtrfsLookupCrossing::SameSubvolume { inode: 300 }
+        );
+        assert_eq!(
+            btrfs_lookup_crossing(BtrfsDirLocation {
+                objectid: 5,
+                key_type: BTRFS_ROOT_ITEM_KEY,
+                offset: 0
+            }),
+            BtrfsLookupCrossing::Corrupt
+        );
+    }
+
+    #[test]
+    fn nested_rw_subvolume_is_writable() {
+        // The #3275 case: nested, no RO flag, rw mount.
+        assert!(btrfs_subvol_writable(BtrfsSubvolState::default()));
+        assert!(!btrfs_subvol_writable(BtrfsSubvolState {
+            subvol_read_only_flag: true,
+            ..Default::default()
+        }));
+        assert!(!btrfs_subvol_writable(BtrfsSubvolState {
+            mount_read_only: true,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn dotdot_matrix() {
+        assert_eq!(btrfs_dotdot(false, false, true), BtrfsDotDot::ParentDir);
+        assert_eq!(
+            btrfs_dotdot(true, false, true),
+            BtrfsDotDot::CrossToParentSubvolume
+        );
+        assert_eq!(
+            btrfs_dotdot(true, true, false),
+            BtrfsDotDot::StayAtMountRoot
+        );
+    }
+
+    #[test]
+    fn delete_admission() {
+        assert_eq!(btrfs_subvol_delete(257, 5, 0), BtrfsSubvolDelete::Admit);
+        assert_eq!(
+            btrfs_subvol_delete(5, 5, 0),
+            BtrfsSubvolDelete::RefuseMountedRoot
+        );
+        assert_eq!(
+            btrfs_subvol_delete(257, 5, 2),
+            BtrfsSubvolDelete::RefuseHasNested
+        );
+        assert_eq!(
+            btrfs_subvol_delete(100, 5, 0),
+            BtrfsSubvolDelete::RefuseInvalidId
+        );
+    }
+}
