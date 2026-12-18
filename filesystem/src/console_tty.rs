@@ -699,6 +699,34 @@ impl ConsoleName {
 pub struct ConsoleConfig {
     pub registered: Vec<ConsoleName>,
     pub preferred: ConsoleName,
+    /// Operator-declared serial window size (`console=ttyS0,50x132`,
+    /// rows x cols; #2136). A serial line has no window-size channel:
+    /// QEMU/tmux cannot tell the guest the pane size, and nothing in
+    /// the system issued the `TIOCSWINSZ` that would update the
+    /// hardcoded 24x80, so full-screen programs laid out for 80x24
+    /// inside a much larger pane. The operator naming the size on
+    /// the command line is the discovery signal, applied to the
+    /// serial port when the config is first read. `None` keeps the
+    /// 24x80 default a local `TIOCSWINSZ` can still replace.
+    pub serial_winsize: Option<WinSize>,
+}
+
+/// Parse one `console=` option as a `ROWSxCOLS` window size. Both
+/// dimensions must be present and non-zero; anything else (a baud
+/// option like `115200n8`, a bare number) is not a size.
+fn parse_winsize_option(option: &str) -> Option<WinSize> {
+    let (rows, cols) = option.split_once('x')?;
+    let rows: u16 = rows.parse().ok()?;
+    let cols: u16 = cols.parse().ok()?;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some(WinSize {
+        rows,
+        cols,
+        xpixel: 0,
+        ypixel: 0,
+    })
 }
 
 /// Parse the `console=` options of a kernel command line.
@@ -720,11 +748,13 @@ pub struct ConsoleConfig {
 pub fn parse_console_config(cmdline: &str) -> ConsoleConfig {
     let mut registered: Vec<ConsoleName> = Vec::new();
     let mut preferred = None;
+    let mut serial_winsize = None;
     for arg in cmdline.split_ascii_whitespace() {
         let Some(value) = arg.strip_prefix("console=") else {
             continue;
         };
-        let device = value.split(',').next().unwrap_or("");
+        let mut options = value.split(',');
+        let device = options.next().unwrap_or("");
         let name = if let Some(n) = device.strip_prefix("ttyS") {
             match n.parse::<u32>() {
                 Ok(0) => ConsoleName::Serial(0),
@@ -742,15 +772,28 @@ pub fn parse_console_config(cmdline: &str) -> ConsoleConfig {
             registered.push(name);
         }
         preferred = Some(name);
+        // A `ROWSxCOLS` option on the serial console declares its
+        // window size (#2136); the last one wins, as the last
+        // `console=` wins the preference. Baud/parity options do
+        // not parse as a size and are ignored here as before.
+        if name == ConsoleName::Serial(0) {
+            for option in options {
+                if let Some(ws) = parse_winsize_option(option) {
+                    serial_winsize = Some(ws);
+                }
+            }
+        }
     }
     match preferred {
         Some(preferred) => ConsoleConfig {
             registered,
             preferred,
+            serial_winsize,
         },
         None => ConsoleConfig {
             registered: alloc::vec![ConsoleName::Vt(0), ConsoleName::Serial(0)],
             preferred: ConsoleName::Serial(0),
+            serial_winsize,
         },
     }
 }
@@ -758,10 +801,18 @@ pub fn parse_console_config(cmdline: &str) -> ConsoleConfig {
 static CONFIG: IrqSafeSpinLock<Option<ConsoleConfig>> = IrqSafeSpinLock::new(None);
 
 fn config() -> ConsoleConfig {
-    CONFIG
-        .lock()
-        .get_or_insert_with(|| parse_console_config(narf_boot::cmdline()))
-        .clone()
+    let mut slot = CONFIG.lock();
+    if slot.is_none() {
+        let parsed = parse_console_config(narf_boot::cmdline());
+        // Apply the operator-declared serial size (#2136) once, at
+        // first read: `resize` stores it and signals the foreground
+        // group (unset this early) exactly as a `TIOCSWINSZ` would.
+        if let Some(ws) = parsed.serial_winsize {
+            SERIAL.resize(ws);
+        }
+        *slot = Some(parsed);
+    }
+    slot.as_ref().expect("config just inserted").clone()
 }
 
 /// Test-only: replace the console configuration (`None` re-reads the kernel
@@ -1193,6 +1244,26 @@ fn smoke_console_cmdline_selects_dev_console() -> narf_kernel_test::TestResult {
     let default = c("root=UUID=x");
     if default.preferred != ConsoleName::Serial(0) || default.registered.len() != 2 {
         return TestResult::Fail("no console= must register tty0 + ttyS0, preferring ttyS0");
+    }
+    // #2136: a ROWSxCOLS option on the serial console declares its
+    // window size; baud options and sizes on other consoles do not.
+    let sized = c("console=ttyS0,115200n8,50x132");
+    if sized.serial_winsize
+        != Some(WinSize {
+            rows: 50,
+            cols: 132,
+            xpixel: 0,
+            ypixel: 0,
+        })
+    {
+        return TestResult::Fail("console=ttyS0,50x132 must declare a 50x132 serial size");
+    }
+    if c("console=ttyS0,115200n8").serial_winsize.is_some()
+        || c("console=tty0,50x132").serial_winsize.is_some()
+        || c("console=ttyS0,0x132").serial_winsize.is_some()
+        || c("console=ttyS0,50x").serial_winsize.is_some()
+    {
+        return TestResult::Fail("only a nonzero ROWSxCOLS on ttyS0 declares a serial size");
     }
 
     let saved = __test_swap_config(Some(vt.clone()));
