@@ -40,8 +40,11 @@
 //! identified core is recorded for the host-channel slice.
 //!
 //! What this slice does not do, by design:
-//! - No host enumeration or transfers yet, and no
-//!   peripheral/gadget mode: a `dr_mode = "peripheral"` node
+//! - Host enumeration and polled control transfers are
+//!   implemented ([`enumerate_root_device`],
+//!   [`control_transfer`]) but not yet called from probe:
+//!   production wiring waits on Pi hardware validation, and
+//!   no peripheral/gadget mode: a `dr_mode = "peripheral"` node
 //!   is declined rather than claimed and left dark, and
 //!   `otg` is forced to its host side. Channels can be
 //!   allocated and programmed ([`program_channel`]), the
@@ -288,6 +291,18 @@ pub enum Dwc2Error {
     BadChannel,
     /// A descriptor failed enumeration validation.
     InvalidDescriptor,
+    /// Endpoint stalled a control stage (`HCINT.STALL`).
+    TransferStall,
+    /// Terminal HCINT error/halt, raw bits preserved; also
+    /// used for root-port overcurrent (`HPRT.PRTOVRCURRACT`).
+    TransferError(u32),
+    /// Poll budget exhausted (device wedged or TX FIFO full).
+    TransferTimeout,
+    /// No device connected on the root port.
+    NoDevice,
+    /// IN data stage ended before the descriptor was whole,
+    /// or a packet exceeded the caller's sink.
+    ShortTransfer,
 }
 
 /// A DWC2 core as `GSNPSID` + `GHWCFG2` + `GHWCFG3` describe
@@ -1464,6 +1479,442 @@ pub fn enumeration_plan(address: u8) -> Option<[EnumStep; 6]> {
         EnumStep::GetConfigurationHeader,
         EnumStep::SetConfiguration(1),
     ])
+}
+
+// ── Polled enumeration engine (#4176 items 1-3) ─────────────────
+//
+// The transfer engine the codec/FIFO/HPRT slices above were
+// built for: default-address control transfers over slave/PIO
+// with polled HCINT completion, and the root-port enumeration
+// sequence (Linux `hub_port_init` shape) executed end to end.
+// Interrupts stay masked until the ARMCTRL cascade is bound;
+// the caller owns every delay through `tick` (reset duration,
+// poll cadence) so no timing is invented here and fixtures can
+// model a device deterministically. Hardware validation on a
+// Pi 4 USB-C port remains owed (#4176 item 5).
+
+/// One control endpoint the engine addresses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ControlTarget {
+    /// Device address (0 = enumeration default address).
+    pub dev_addr: u8,
+    /// EP0 max packet size (8/16/32/64 for control).
+    pub max_packet: u16,
+    /// Low-speed device (`HCCHAR.LSPDDEV`).
+    pub low_speed: bool,
+    /// Split binding for FS/LS behind a HS hub; `None` on the
+    /// root port. Written to `HCSPLT` before every stage so a
+    /// stale split binding never leaks between transfers.
+    pub split: Option<SplitConfig>,
+}
+
+fn stage_config(target: &ControlTarget, ep_in: bool) -> ChannelConfig {
+    ChannelConfig {
+        dev_addr: target.dev_addr,
+        ep_num: 0,
+        ep_in,
+        ep_type: EpType::Control,
+        max_packet: target.max_packet,
+        multi_count: 1,
+        low_speed: target.low_speed,
+        odd_frame: false,
+    }
+}
+
+/// Wait for one programmed stage to reach a terminal HCINT,
+/// draining RX-FIFO packets for an IN stage into `sink`
+/// (returning bytes drained). `tick` runs between polls; the
+/// budget bounds total polls so a wedged device cannot spin
+/// the caller forever.
+fn wait_stage<T: Dwc2Io>(
+    io: &T,
+    ch: u8,
+    sink: Option<&mut [u8]>,
+    poll_budget: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<usize, Dwc2Error> {
+    let mut drained = 0usize;
+    let mut sink = sink;
+    for _ in 0..poll_budget.max(1) {
+        if let Some(buf) = sink.as_deref_mut() {
+            // Drain every queued IN packet for this channel
+            // before judging completion: XFERCOMPL can be
+            // visible while the last packet still sits in the
+            // RX FIFO (Linux `dwc2_hcd_handle_rx_packet` runs
+            // ahead of channel-halt handling).
+            loop {
+                let peek = rx_status_peek(io);
+                if peek.channel != ch || peek.pkt_status != RxPktStatus::InData {
+                    break;
+                }
+                let status = rx_status_pop(io);
+                let want = usize::from(status.byte_count);
+                if drained + want > buf.len() {
+                    return Err(Dwc2Error::ShortTransfer);
+                }
+                read_packet(io, ch, &mut buf[drained..drained + want])?;
+                drained += want;
+                if want == 0 {
+                    break;
+                }
+            }
+        }
+        match poll_channel_completion(io, ch)? {
+            ChannelCompletion::Complete => return Ok(drained),
+            ChannelCompletion::Stall => return Err(Dwc2Error::TransferStall),
+            ChannelCompletion::Error(raw) | ChannelCompletion::Halted(raw) => {
+                return Err(Dwc2Error::TransferError(raw))
+            }
+            ChannelCompletion::Pending(_) => tick(),
+        }
+    }
+    Err(Dwc2Error::TransferTimeout)
+}
+
+/// Program and run one stage. OUT stages check non-periodic
+/// TX space before enabling the channel and push the packet
+/// only after `CHENA` (Linux slave-mode order); IN stages
+/// drain through [`wait_stage`].
+fn run_stage<T: Dwc2Io>(
+    io: &T,
+    ch: u8,
+    target: &ControlTarget,
+    ep_in: bool,
+    pid: Pid,
+    out: &[u8],
+    sink: Option<&mut [u8]>,
+    poll_budget: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<usize, Dwc2Error> {
+    let size = if ep_in {
+        sink.as_ref().map_or(0, |b| b.len())
+    } else {
+        out.len()
+    };
+    if !ep_in && !out.is_empty() {
+        // TX space is a precondition, not a completion: wait
+        // for it inside the same budget rather than queueing
+        // a packet the FIFO cannot hold.
+        let mut waited = 0u32;
+        while !np_tx_status(io).fits(out.len()) {
+            waited += 1;
+            if waited >= poll_budget.max(1) {
+                return Err(Dwc2Error::TransferTimeout);
+            }
+            tick();
+        }
+    }
+    let hcsplt = match target.split {
+        Some(split) => split.hcsplt()?,
+        None => 0,
+    };
+    io.write32(regs::hc(ch, regs::HCSPLT), hcsplt);
+    program_channel(
+        io,
+        ch,
+        &stage_config(target, ep_in),
+        &TransferSize {
+            size: size as u32,
+            packets: 1,
+            pid,
+        },
+    )?;
+    if !ep_in && !out.is_empty() {
+        write_packet(io, ch, out)?;
+    }
+    wait_stage(io, ch, sink, poll_budget, tick)
+}
+
+/// One full control transfer: SETUP, optional data stage
+/// chunked at EP0 max-packet with DATA1-first toggle, and the
+/// opposite-direction zero-length status stage (USB 2.0
+/// §8.5.3). Returns data-stage bytes moved; a short IN packet
+/// ends the data stage early, as USB allows. `data` is the
+/// IN sink or OUT source per `data_in`; its length must cover
+/// `setup.length` for IN and equal it for OUT.
+pub fn control_transfer<T: Dwc2Io>(
+    io: &T,
+    ch: u8,
+    target: &ControlTarget,
+    setup: SetupPacket,
+    data: &mut [u8],
+    data_in: bool,
+    poll_budget: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<usize, Dwc2Error> {
+    if ch >= 16 || target.max_packet == 0 || target.max_packet > 64 {
+        return Err(Dwc2Error::BadChannel);
+    }
+    let want = usize::from(setup.length);
+    if want > data.len() {
+        return Err(Dwc2Error::BadChannel);
+    }
+    run_stage(
+        io,
+        ch,
+        target,
+        false,
+        Pid::Setup,
+        &setup.to_bytes(),
+        None,
+        poll_budget,
+        tick,
+    )?;
+    let mut moved = 0usize;
+    let mut pid = Pid::Data1;
+    while moved < want {
+        let chunk = (want - moved).min(usize::from(target.max_packet));
+        if data_in {
+            let got = run_stage(
+                io,
+                ch,
+                target,
+                true,
+                pid,
+                &[],
+                Some(&mut data[moved..moved + chunk]),
+                poll_budget,
+                tick,
+            )?;
+            moved += got;
+            if got < chunk {
+                break; // short packet: data stage over
+            }
+        } else {
+            // Copy out of the caller's buffer stage by stage
+            // without holding a borrow across the IN/OUT arms.
+            let mut packet = [0u8; 64];
+            packet[..chunk].copy_from_slice(&data[moved..moved + chunk]);
+            run_stage(
+                io,
+                ch,
+                target,
+                false,
+                pid,
+                &packet[..chunk],
+                None,
+                poll_budget,
+                tick,
+            )?;
+            moved += chunk;
+        }
+        pid = if pid == Pid::Data1 {
+            Pid::Data0
+        } else {
+            Pid::Data1
+        };
+    }
+    // Status stage: IN when there was no data or OUT data,
+    // OUT after IN data; always DATA1, zero length.
+    let status_in = want == 0 || !data_in;
+    run_stage(
+        io,
+        ch,
+        target,
+        status_in,
+        Pid::Data1,
+        &[],
+        if status_in { Some(&mut []) } else { None },
+        poll_budget,
+        tick,
+    )?;
+    Ok(moved)
+}
+
+/// A device enumeration produced: everything the next layer
+/// (configuration walk, class binding) needs, nothing guessed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EnumeratedDevice {
+    /// Assigned device address.
+    pub address: u8,
+    /// Root-port speed after reset.
+    pub speed: PortSpeed,
+    /// Validated device descriptor.
+    pub descriptor: DeviceDescriptor,
+    /// `wTotalLength` of the first configuration.
+    pub config_total_length: u16,
+    /// `bConfigurationValue` that was set.
+    pub configuration: u8,
+}
+
+fn reset_root_port<T: Dwc2Io>(
+    io: &T,
+    poll_budget: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<RootPort, Dwc2Error> {
+    root_port_reset_begin(io);
+    // Caller-owned reset duration: tick until it ends the
+    // signalling by budget exhaustion of a dedicated count is
+    // wrong; instead the caller passes a tick that models the
+    // delay and we hold reset for a fixed number of ticks the
+    // caller sized (see `enumerate_root_device`).
+    tick();
+    root_port_reset_end(io);
+    for _ in 0..poll_budget.max(1) {
+        let port = root_port(io);
+        if !port.connected {
+            return Err(Dwc2Error::NoDevice);
+        }
+        if port.overcurrent {
+            return Err(Dwc2Error::TransferError(hprt::PRTOVRCURRACT));
+        }
+        if port.enabled && !port.resetting {
+            return Ok(port);
+        }
+        tick();
+    }
+    Err(Dwc2Error::TransferTimeout)
+}
+
+/// Enumerate the root-port device end to end: power, reset,
+/// descriptor head at the default address (EP0 assumed 8
+/// until `bMaxPacketSize0` is read, Linux `hub_port_init`),
+/// reset again, full descriptor, `SET_ADDRESS`, configuration
+/// header, `SET_CONFIGURATION`. `tick` is called between
+/// polls and once while reset signalling is held — the caller
+/// sizes its real delay (USB `tDRST` >= 10 ms; Linux 50 ms).
+/// The channel is freed on every exit path.
+pub fn enumerate_root_device<T: Dwc2Io>(
+    io: &T,
+    host: &mut HostState,
+    address: u8,
+    poll_budget: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<EnumeratedDevice, Dwc2Error> {
+    SetupPacket::set_address(address).ok_or(Dwc2Error::BadChannel)?;
+    root_port_power(io, true);
+    let mut connected = false;
+    for _ in 0..poll_budget.max(1) {
+        let port = root_port(io);
+        if port.overcurrent {
+            return Err(Dwc2Error::TransferError(hprt::PRTOVRCURRACT));
+        }
+        if port.connected {
+            connected = true;
+            break;
+        }
+        tick();
+    }
+    if !connected {
+        return Err(Dwc2Error::NoDevice);
+    }
+    let port = reset_root_port(io, poll_budget, tick)?;
+    let low_speed = port.speed == PortSpeed::Low;
+    if port.speed == PortSpeed::Reserved {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    let ch = host.channels.alloc().ok_or(Dwc2Error::BadChannel)?;
+    let result = enumerate_on_channel(io, ch, address, low_speed, port.speed, poll_budget, tick);
+    host.channels.free(ch);
+    result
+}
+
+fn enumerate_on_channel<T: Dwc2Io>(
+    io: &T,
+    ch: u8,
+    address: u8,
+    low_speed: bool,
+    speed: PortSpeed,
+    poll_budget: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<EnumeratedDevice, Dwc2Error> {
+    let mut target = ControlTarget {
+        dev_addr: 0,
+        max_packet: 8,
+        low_speed,
+        split: None,
+    };
+    // Head: 8 bytes learn bMaxPacketSize0 (byte 7).
+    let mut head = [0u8; 8];
+    let got = control_transfer(
+        io,
+        ch,
+        &target,
+        SetupPacket::get_descriptor(DESC_DEVICE, 0, 8),
+        &mut head,
+        true,
+        poll_budget,
+        tick,
+    )?;
+    if got < 8 || head[0] != 18 || head[1] != DESC_DEVICE {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    if !matches!(head[7], 8 | 16 | 32 | 64) {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    target.max_packet = u16::from(head[7]);
+    // Second reset, as Linux does after the head read, then
+    // the full descriptor at the real EP0 size.
+    reset_root_port(io, poll_budget, tick)?;
+    let mut full = [0u8; 18];
+    let got = control_transfer(
+        io,
+        ch,
+        &target,
+        SetupPacket::get_descriptor(DESC_DEVICE, 0, 18),
+        &mut full,
+        true,
+        poll_budget,
+        tick,
+    )?;
+    if got < 18 {
+        return Err(Dwc2Error::ShortTransfer);
+    }
+    let descriptor = decode_device_descriptor(&full)?;
+    if u16::from(descriptor.max_packet_size0) != target.max_packet {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    // Assign the address; from here the device answers there.
+    let mut none: [u8; 0] = [];
+    control_transfer(
+        io,
+        ch,
+        &target,
+        SetupPacket::set_address(address).ok_or(Dwc2Error::BadChannel)?,
+        &mut none,
+        false,
+        poll_budget,
+        tick,
+    )?;
+    target.dev_addr = address;
+    // Configuration header: wTotalLength + bConfigurationValue.
+    let mut cfg = [0u8; 9];
+    let got = control_transfer(
+        io,
+        ch,
+        &target,
+        SetupPacket::get_descriptor(DESC_CONFIGURATION, 0, 9),
+        &mut cfg,
+        true,
+        poll_budget,
+        tick,
+    )?;
+    if got < 9 || cfg[0] != 9 || cfg[1] != DESC_CONFIGURATION {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    let config_total_length = u16::from_le_bytes([cfg[2], cfg[3]]);
+    let configuration = cfg[5];
+    if config_total_length < 9 || configuration == 0 {
+        return Err(Dwc2Error::InvalidDescriptor);
+    }
+    control_transfer(
+        io,
+        ch,
+        &target,
+        SetupPacket::set_configuration(configuration),
+        &mut none,
+        false,
+        poll_budget,
+        tick,
+    )?;
+    root_port_clear_changes(io, hprt::W1C);
+    Ok(EnumeratedDevice {
+        address,
+        speed,
+        descriptor,
+        config_total_length,
+        configuration,
+    })
 }
 
 /// `HFNUM` decode (Linux `hw.h` `HFNUM_FRNUM_*` /
