@@ -1246,3 +1246,76 @@ pub fn __reset_for_test() {
         let _ = bond_dellink(&name);
     }
 }
+
+/// One per-bond sysfs attribute under `bonding/` (Linux
+/// `bond_sysfs.c` `bond_attrs`): name and whether a store exists.
+/// The descriptor table is the contract the sysfs projection
+/// installs from; attributes whose datapath is still remainder
+/// (LACP, ARP monitoring, tlb/alb) are listed read-only here so
+/// the projection cannot offer a store the bond cannot honour.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BondSysfsAttr {
+    pub name: &'static str,
+    pub writable: bool,
+}
+
+/// `bond_attrs` in Linux order, writability narrowed to the
+/// options `bond_changelink` already applies.
+pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
+    BondSysfsAttr { name: "mode", writable: true },
+    BondSysfsAttr { name: "miimon", writable: true },
+    BondSysfsAttr { name: "updelay", writable: false },
+    BondSysfsAttr { name: "downdelay", writable: false },
+    BondSysfsAttr { name: "use_carrier", writable: false },
+    BondSysfsAttr { name: "arp_interval", writable: false },
+    BondSysfsAttr { name: "arp_ip_target", writable: false },
+    BondSysfsAttr { name: "arp_validate", writable: false },
+    BondSysfsAttr { name: "arp_all_targets", writable: false },
+    BondSysfsAttr { name: "primary", writable: true },
+    BondSysfsAttr { name: "primary_reselect", writable: false },
+    BondSysfsAttr { name: "fail_over_mac", writable: false },
+    BondSysfsAttr { name: "xmit_hash_policy", writable: true },
+    BondSysfsAttr { name: "resend_igmp", writable: true },
+    BondSysfsAttr { name: "num_peer_notif", writable: false },
+    BondSysfsAttr { name: "all_slaves_active", writable: false },
+    BondSysfsAttr { name: "min_links", writable: true },
+    BondSysfsAttr { name: "lp_interval", writable: false },
+    BondSysfsAttr { name: "packets_per_slave", writable: false },
+    BondSysfsAttr { name: "ad_lacp_rate", writable: false },
+    BondSysfsAttr { name: "ad_select", writable: false },
+    BondSysfsAttr { name: "ad_actor_sys_prio", writable: false },
+    BondSysfsAttr { name: "ad_user_port_key", writable: false },
+    BondSysfsAttr { name: "ad_actor_system", writable: false },
+    BondSysfsAttr { name: "tlb_dynamic_lb", writable: false },
+    BondSysfsAttr { name: "peer_notif_delay", writable: false },
+    BondSysfsAttr { name: "ad_lacp_active", writable: false },
+    BondSysfsAttr { name: "missed_max", writable: false },
+    BondSysfsAttr { name: "ns_ip6_target", writable: false },
+    BondSysfsAttr { name: "active_slave", writable: true },
+    BondSysfsAttr { name: "slaves", writable: false },
+];
+
+/// Look up a `bonding/*` attribute by name.
+pub fn bond_sysfs_attr(name: &str) -> Option<&'static BondSysfsAttr> {
+    BOND_SYSFS_ATTRS.iter().find(|a| a.name == name)
+}
+
+#[cfg(test)]
+mod lanef_bonding_sysfs_tests {
+    use super::*;
+
+    #[test]
+    fn attr_table_lookup_and_writability() {
+        assert_eq!(bond_sysfs_attr("mode").map(|a| a.writable), Some(true));
+        assert_eq!(
+            bond_sysfs_attr("arp_interval").map(|a| a.writable),
+            Some(false)
+        );
+        assert_eq!(bond_sysfs_attr("ad_lacp_rate").map(|a| a.writable), Some(false));
+        assert!(bond_sysfs_attr("nope").is_none());
+        let mut names: Vec<&str> = BOND_SYSFS_ATTRS.iter().map(|a| a.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), BOND_SYSFS_ATTRS.len());
+    }
+}
