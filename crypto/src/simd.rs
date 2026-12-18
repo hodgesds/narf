@@ -546,14 +546,16 @@ fn ones_complement_sum_avx512(buf: &[u8]) -> Option<u16> {
             let mut out = [0i32; 16];
             // SAFETY: inside an AVX-512 wide section on an
             // AVX-512BW CPU (checked by the caller); reads
+            // (all-ones via vpternlogd: EVEX vpcmpeqw writes a
+            // mask register, there is no zmm-destination form)
             // `chunk.len()` bytes (a multiple of 64), writes
             // 64 bytes to `out`.
             unsafe {
                 core::arch::asm!(
                     "vpxord zmm0, zmm0, zmm0",
-                    "vpcmpeqw zmm1, zmm1, zmm1",
+                    "vpternlogd zmm1, zmm1, zmm1, 0xff",
                     "vpsrlw zmm1, zmm1, 15",
-                    "vpcmpeqw zmm3, zmm3, zmm3",
+                    "vpternlogd zmm3, zmm3, zmm3, 0xff",
                     "vpsllw zmm3, zmm3, 15",
                     "2:",
                     "vmovdqu64 zmm2, [{p}]",

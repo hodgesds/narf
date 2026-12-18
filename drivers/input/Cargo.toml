@@ -39,5 +39,9 @@ narf-power          = { path = "../../power" }
 narf-memory         = { path = "../../memory" }
 async-trait         = "0.1"
 
+[features]
+# Kernel-test registry smokes in the touchpad/HID modules.
+kernel-test = []
+
 [lints]
 workspace = true
