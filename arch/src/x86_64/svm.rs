@@ -1694,6 +1694,10 @@ pub struct Vcpu {
     pub state: VcpuState,
     /// Guest CR8 (TPR), emulated; never reaches the host APIC.
     pub cr8: u64,
+    /// Guest IA32_TSC_AUX (32-bit): returned by intercepted
+    /// RDTSCP and RDMSR, set by WRMSR / `KVM_SET_MSRS`. The
+    /// host value (per-CPU id) never leaks to the guest.
+    pub tsc_aux: u32,
     /// Guest XCR0, validated on XSETBV against the host mask.
     pub guest_xcr0: u64,
     /// Registered KVM paravirt pages (see [`PvMsrs`]).
@@ -1742,6 +1746,7 @@ impl Vcpu {
             regs: GuestRegs::default(),
             state: VcpuState::Ready,
             cr8: 0,
+            tsc_aux: 0,
             guest_xcr0: 0b11, // x87 + SSE, the architectural minimum
             pv_msrs: PvMsrs::default(),
             exit_count: 0,
@@ -2360,6 +2365,7 @@ mod guest_msr {
     pub const FS_BASE: u32 = 0xC000_0100;
     pub const GS_BASE: u32 = 0xC000_0101;
     pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
+    pub const TSC_AUX: u32 = 0xC000_0103;
     // KVM paravirt MSRs (asm/kvm_para.h).
     pub const KVM_WALL_CLOCK: u32 = 0x0000_0011;
     pub const KVM_SYSTEM_TIME: u32 = 0x0000_0012;
@@ -2414,6 +2420,7 @@ fn emulate_msr(
             guest_msr::FS_BASE => Some(vmcb.save.fs.base),
             guest_msr::GS_BASE => Some(vmcb.save.gs.base),
             guest_msr::KERNEL_GS_BASE => Some(vmcb.save.kernel_gs_base),
+            guest_msr::TSC_AUX => Some(u64::from(vcpu.tsc_aux)),
             guest_msr::SYSENTER_CS => Some(vmcb.save.sysenter_cs),
             guest_msr::SYSENTER_ESP => Some(vmcb.save.sysenter_esp),
             guest_msr::SYSENTER_EIP => Some(vmcb.save.sysenter_eip),
@@ -2482,6 +2489,12 @@ fn emulate_msr(
         }
         guest_msr::KERNEL_GS_BASE if canonical_address(value_in) => {
             vmcb.save.kernel_gs_base = value_in;
+            true
+        }
+        // TSC_AUX is 32-bit; a value with high bits set #GPs
+        // (Linux vmx guest MSR handling does the same).
+        guest_msr::TSC_AUX if value_in >> 32 == 0 => {
+            vcpu.tsc_aux = value_in as u32;
             true
         }
         guest_msr::SYSENTER_CS => {
@@ -2853,7 +2866,7 @@ pub fn dispatch_exit_full(
             let tsc = crate::x86_64::tsc::rdtsc();
             vmcb.save.rax = tsc & 0xFFFF_FFFF;
             vcpu.regs.rdx = tsc >> 32;
-            vcpu.regs.rcx = 0; // TSC_AUX: vCPU 0
+            vcpu.regs.rcx = u64::from(vcpu.tsc_aux);
             if advance_rip(vmcb, vcpu, Some(3)) {
                 Dispatch::Reenter
             } else {

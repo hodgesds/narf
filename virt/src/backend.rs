@@ -1352,6 +1352,7 @@ pub(crate) const MSR_SFMASK: u32 = 0xc000_0084;
 pub(crate) const MSR_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+pub(crate) const MSR_TSC_AUX: u32 = 0xc000_0103;
 
 /// VMM-set MSRs into the VMCB (only explicitly set values;
 /// see [`crate::vcpu::MsrState::iter`]).
@@ -1899,6 +1900,12 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
         regs_to_svm(&vcpu.regs, vmcb, &mut guest.regs);
         sregs_to_svm(&vcpu.sregs, vmcb, &mut guest.cr8);
         msrs_to_svm(vcpu, vmcb);
+        // TSC_AUX has no VMCB home; it lives in the SVM
+        // vCPU (RDTSCP/MSR dispatch). Only an explicitly
+        // VMM-set value syncs in, so guest writes survive.
+        if let Some((_, value)) = vcpu.msrs.iter().find(|(i, _)| *i == MSR_TSC_AUX) {
+            guest.tsc_aux = value as u32;
+        }
         debugregs_to_svm(vcpu, vmcb);
         pv_msrs_to_svm(vcpu, &mut guest.pv_msrs);
         vmcb.control.nested_cr3 = npt.pa();
@@ -2049,6 +2056,7 @@ fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<Xsave
     vcpu.regs = regs_from_svm(vmcb, &guest.regs);
     vcpu.sregs = sregs_from_svm(vmcb, guest.cr8, &vcpu.sregs);
     msrs_from_svm(vmcb, vcpu);
+    let _ = vcpu.msrs.set(MSR_TSC_AUX, u64::from(guest.tsc_aux));
     debugregs_from_svm(vmcb, vcpu);
     pv_msrs_from_svm(&guest.pv_msrs, vcpu);
     if let Some(areas) = xsave {

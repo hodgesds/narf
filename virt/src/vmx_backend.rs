@@ -97,10 +97,10 @@ use crate::backend::{
     BridgePageSource, BridgePages, BridgeSlatPool, HostPhysAccess, PendingCompletion, PvState,
     VmxSlat, BRIDGE_SLAT_PAGES, KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, MAX_INTERNAL_EXITS,
     MSR_CSTAR, MSR_FS_BASE, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_PAT, MSR_SFMASK,
-    MSR_STAR, MSR_SYSENTER_CS, MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, NO_PHYS_ACCESS, R_RAX, R_RBP,
-    R_RBX, R_RCX, R_RDI, R_RDX, R_RSI, R_RSP, SREG_CR0, SREG_CR2, SREG_CR3, SREG_CR4, SREG_CR8,
-    SREG_CS, SREG_DS, SREG_EFER, SREG_ES, SREG_FS, SREG_GDT, SREG_GS, SREG_IDT, SREG_LDT, SREG_SS,
-    SREG_TR,
+    MSR_STAR, MSR_SYSENTER_CS, MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, MSR_TSC_AUX, NO_PHYS_ACCESS,
+    R_RAX, R_RBP, R_RBX, R_RCX, R_RDI, R_RDX, R_RSI, R_RSP, SREG_CR0, SREG_CR2, SREG_CR3, SREG_CR4,
+    SREG_CR8, SREG_CS, SREG_DS, SREG_EFER, SREG_ES, SREG_FS, SREG_GDT, SREG_GS, SREG_IDT, SREG_LDT,
+    SREG_SS, SREG_TR,
 };
 use crate::clock::VmClock;
 use crate::irq::PendingIrq;
@@ -383,6 +383,7 @@ fn sync_in(
             MSR_SYSENTER_ESP => s.sysenter_esp = value,
             MSR_SYSENTER_EIP => s.sysenter_eip = value,
             MSR_PAT => s.pat = value,
+            MSR_TSC_AUX => msrs.tsc_aux = value,
             MSR_KVM_WALL_CLOCK => msrs.pv_wall_clock = value,
             MSR_KVM_SYSTEM_TIME => msrs.pv_system_time = value,
             MSR_KVM_WALL_CLOCK_NEW => msrs.pv_wall_clock_new = value,
@@ -491,6 +492,7 @@ fn sync_out(guest: &GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> Synced
         (MSR_SYSENTER_ESP, s.sysenter_esp),
         (MSR_SYSENTER_EIP, s.sysenter_eip),
         (MSR_PAT, s.pat),
+        (MSR_TSC_AUX, m.tsc_aux),
         (MSR_KVM_WALL_CLOCK, m.pv_wall_clock),
         (MSR_KVM_SYSTEM_TIME, m.pv_system_time),
         (MSR_KVM_WALL_CLOCK_NEW, m.pv_wall_clock_new),
