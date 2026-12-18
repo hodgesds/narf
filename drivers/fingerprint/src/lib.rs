@@ -879,3 +879,94 @@ mod tests {
     }
     kernel_test_in!("drivers/fingerprint", smoke_probe_short_cfg_still_matches);
 }
+
+// ── Non-USB transports (#924) ────────────────────────────────────
+
+/// Bus a fingerprint reader hangs off. USB readers are matched by
+/// VID/PID above; SPI/I2C readers (ultrabook / phone-class parts)
+/// have no descriptors to enumerate, so the board description
+/// (DT/ACPI) names the transport and the driver binds from that.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    Usb,
+    Spi,
+    I2c,
+}
+
+/// Board-described non-USB reader attachment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BusAttachment {
+    pub kind: TransportKind,
+    /// SPI chip-select index, or I2C 7-bit slave address.
+    pub select: u8,
+    /// SPI clock ceiling in Hz (0 for I2C, whose rate is a bus
+    /// property, not a device property).
+    pub max_hz: u32,
+}
+
+/// Why a board-described attachment cannot bind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentError {
+    /// USB attachments bind through VID/PID matching, not here.
+    UsbBindsByVidPid,
+    /// I2C address outside the usable 7-bit range (0x08..=0x77;
+    /// the reserved blocks at both ends are not slave addresses).
+    InvalidI2cAddress,
+    /// SPI attachment with no clock ceiling named.
+    MissingSpiClock,
+}
+
+impl BusAttachment {
+    pub fn validate(self) -> Result<Self, AttachmentError> {
+        match self.kind {
+            TransportKind::Usb => Err(AttachmentError::UsbBindsByVidPid),
+            TransportKind::I2c if !(0x08..=0x77).contains(&self.select) => {
+                Err(AttachmentError::InvalidI2cAddress)
+            }
+            TransportKind::Spi if self.max_hz == 0 => Err(AttachmentError::MissingSpiClock),
+            _ => Ok(self),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod transport_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_fingerprint_bus_attachment_validation() -> TestResult {
+        let spi = BusAttachment {
+            kind: TransportKind::Spi,
+            select: 0,
+            max_hz: 8_000_000,
+        };
+        if spi.validate() != Ok(spi) {
+            return TestResult::Fail("valid SPI attachment refused");
+        }
+        let i2c = BusAttachment {
+            kind: TransportKind::I2c,
+            select: 0x2e,
+            max_hz: 0,
+        };
+        if i2c.validate() != Ok(i2c) {
+            return TestResult::Fail("valid I2C attachment refused");
+        }
+        let bad_addr = BusAttachment {
+            select: 0x02,
+            ..i2c
+        };
+        if bad_addr.validate() != Err(AttachmentError::InvalidI2cAddress) {
+            return TestResult::Fail("reserved I2C address accepted");
+        }
+        let no_clock = BusAttachment { max_hz: 0, ..spi };
+        if no_clock.validate() != Err(AttachmentError::MissingSpiClock) {
+            return TestResult::Fail("SPI attachment without clock accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/fingerprint",
+        smoke_fingerprint_bus_attachment_validation
+    );
+}
