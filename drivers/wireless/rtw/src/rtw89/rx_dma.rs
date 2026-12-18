@@ -100,7 +100,12 @@ impl Ring {
         reports: bool,
     ) -> Result<(Vec<Event>, usize), Error> {
         let index = read(io, self.regs.idx as u32)?;
-        let count = available(self.buffers.len() as u16, self.wp, index)?;
+        // A torn/out-of-range index word is no work this poll, not
+        // a terminal RX failure (Linux `dma_recalc` never fails;
+        // #2947 rtw89 D3). The next poll re-reads the index.
+        let Some(count) = available(self.buffers.len() as u16, self.wp, index) else {
+            return Ok((Vec::new(), 0));
+        };
         let count = usize::from(count).min(budget);
         let mut events = Vec::new();
         for _ in 0..count {
@@ -178,7 +183,7 @@ impl Rx {
         let rings = self.rings.as_ref().ok_or(Error::Terminal)?;
         for ring in rings {
             let index = read(io, ring.regs.idx as u32)?;
-            if available(ring.buffers.len() as u16, ring.wp, index)? != 0 {
+            if available(ring.buffers.len() as u16, ring.wp, index).is_some_and(|n| n != 0) {
                 return Ok(true);
             }
         }
@@ -467,12 +472,19 @@ fn descriptor(address: u64, length: usize) -> Result<[u8; 8], Error> {
     bytes[4..].copy_from_slice(&(address as u32).to_le_bytes());
     Ok(bytes)
 }
-fn available(depth: u16, wp: u16, index: u32) -> Result<u16, Error> {
+/// Pending RX count from the hardware index word, or `None` when
+/// the word cannot be trusted this poll (all-ones, producer index
+/// out of range, or the host half disagreeing with our wp). Linux
+/// never fails RX on the index word (`rtw89_pci_dma_recalc` /
+/// tag validation retry): a torn read yields no work and the next
+/// poll re-reads it, instead of terminalizing the receiver
+/// (#2947 rtw89 D3, mirroring the rtw88 D2 fix).
+fn available(depth: u16, wp: u16, index: u32) -> Option<u16> {
     let rp = ((index >> 16) & 0xfff) as u16;
     if index == u32::MAX || depth < 2 || wp >= depth || rp >= depth || index & 0xfff != wp as u32 {
-        return Err(Error::Index);
+        return None;
     }
-    Ok((rp + depth - wp) % depth)
+    Some((rp + depth - wp) % depth)
 }
 pub(super) fn barrier() {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
