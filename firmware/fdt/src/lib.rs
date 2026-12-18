@@ -62,6 +62,7 @@ pub mod dma;
 mod host_test_shims;
 pub mod nvmem;
 pub mod pci;
+pub mod simplefb;
 mod tests;
 pub mod translate;
 pub mod writer;

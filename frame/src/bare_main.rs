@@ -4153,29 +4153,85 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 if narf_fb::generic_phys().is_some() {
                     return narf_init::InitResult::Ok;
                 }
-                let fb = match narf_drivers_platform::bcm2835_mbox::allocate_firmware_framebuffer()
-                {
-                    Ok(fb) => fb,
-                    Err(narf_drivers_platform::bcm2835_mbox::Error::NotBound) => {
-                        return narf_init::InitResult::NotPresent;
-                    }
-                    Err(error) => {
-                        let _ = writeln!(
-                            console::Writer,
-                            "  pi-firmware-fb: allocation failed: {error:?}"
-                        );
-                        return narf_init::InitResult::Error("pi firmware fb");
+                // Mailbox allocation as a tuple matching the DT
+                // node's shape, so both sources share the
+                // map/register/console path below.
+                let mailbox_fb = || -> Result<
+                    (u64, u32, u32, u32, u8, u64, &'static str),
+                    narf_init::InitResult,
+                > {
+                    match narf_drivers_platform::bcm2835_mbox::allocate_firmware_framebuffer() {
+                        Ok(fb) => Ok((
+                            fb.phys,
+                            fb.width,
+                            fb.height,
+                            fb.pitch,
+                            fb.bpp as u8,
+                            u64::from(fb.size),
+                            "firmware mailbox",
+                        )),
+                        Err(narf_drivers_platform::bcm2835_mbox::Error::NotBound) => {
+                            Err(narf_init::InitResult::NotPresent)
+                        }
+                        Err(error) => {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  pi-firmware-fb: allocation failed: {error:?}"
+                            );
+                            Err(narf_init::InitResult::Error("pi firmware fb"))
+                        }
                     }
                 };
-                let len = (u64::from(fb.size) + 0xfff) & !0xfff;
-                // SAFETY: `fb.phys`/`fb.size` are the firmware's
-                // allocation, geometry-checked against pitch and
-                // the dma-ranges alias in the mailbox driver, and
-                // firmware-owned for the boot (never released);
-                // the mapping is kept for good.
+                // A firmware-described simple-framebuffer node
+                // (#3681) wins over allocating a second display
+                // over the mailbox: firmware already owns that
+                // scanout. Only presentable formats with valid
+                // geometry register; anything else is named and
+                // the mailbox path decides.
+                let dt_fb = narf_bus::boot_dtb().and_then(|phys| {
+                    // SAFETY: boot DTB reserved in direct-mapped
+                    // RAM; `discover` bounds by totalsize.
+                    let blob = unsafe {
+                        narf_firmware_fdt::discover(phys.raw() as usize, 4 * 1024 * 1024)
+                    }?;
+                    narf_firmware_fdt::simplefb::simple_framebuffer_node(blob)
+                });
+                let (fb_phys, fb_width, fb_height, fb_pitch, fb_bpp, fb_size, fb_source) =
+                    match dt_fb {
+                        Some(node) if node.format.presentable() && node.geometry_valid() => (
+                            node.base,
+                            node.width,
+                            node.height,
+                            node.stride,
+                            node.format.bpp(),
+                            node.size,
+                            "simple-framebuffer DT node",
+                        ),
+                        Some(node) => {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  pi-firmware-fb: simplefb {:?} {}x{} stride {} size {:#x} not presentable; mailbox decides",
+                                node.format, node.width, node.height, node.stride, node.size
+                            );
+                            match mailbox_fb() {
+                                Ok(fb) => fb,
+                                Err(result) => return result,
+                            }
+                        }
+                        None => match mailbox_fb() {
+                            Ok(fb) => fb,
+                            Err(result) => return result,
+                        },
+                    };
+                let len = (fb_size + 0xfff) & !0xfff;
+                // SAFETY: the framebuffer memory is firmware-owned
+                // for the boot (mailbox allocation geometry-checked
+                // in its driver, or the DT node's validated reg
+                // window) and never released; the mapping is kept
+                // for good.
                 let mapped = match unsafe {
                     narf_memory::ioremap::ioremap(
-                        fb.phys,
+                        fb_phys,
                         len,
                         narf_memory::ioremap::MmioAttrs::WriteCombining,
                     )
@@ -4185,17 +4241,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(
                             console::Writer,
                             "  pi-firmware-fb: could not map {:#x}",
-                            fb.phys
+                            fb_phys
                         );
                         return narf_init::InitResult::Error("pi firmware fb map");
                     }
                 };
                 narf_fb::register_generic(narf_graphics_driver::generic::GenericFb::new(
-                    fb.phys,
-                    fb.width,
-                    fb.height,
-                    fb.pitch,
-                    fb.bpp as u8,
+                    fb_phys, fb_width, fb_height, fb_pitch, fb_bpp,
                 ));
                 narf_fb::rebase_generic(mapped);
                 if !narf_graphics::console::is_installed() {
@@ -4215,11 +4267,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
                 let _ = writeln!(
                     console::Writer,
-                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} (firmware mailbox)",
-                    fb.width,
-                    fb.height,
-                    fb.pitch,
-                    fb.phys
+                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} ({})",
+                    fb_width,
+                    fb_height,
+                    fb_pitch,
+                    fb_phys,
+                    fb_source
                 );
                 narf_init::InitResult::Ok
             });
