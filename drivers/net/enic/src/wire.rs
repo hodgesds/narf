@@ -913,6 +913,132 @@ pub fn decode_rq_cq_desc(desc: &[u8; DESC_LEN]) -> Option<RqCqDesc> {
     })
 }
 
+/// One step of the firmware bring-up sequence the spec records
+/// (`drivers/net/specification/enic.md`): OPEN -> INIT -> NOTIFY ->
+/// GET_MAC_ADDR -> queue alloc/enable -> ENABLE -> PACKET_FILTER.
+/// Queue alloc/enable is host-side (ring DMA + queue control
+/// registers, not transcribed yet), so it carries no devcmd; every
+/// other step names its command and, for NOWAIT commands, the
+/// `*_STATUS` command completion is polled through. This is the
+/// ordering contract the transport slice executes; it issues
+/// nothing itself and probe still refuses until that slice can run
+/// the whole sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BringupStep {
+    Open,
+    Init,
+    Notify,
+    GetMacAddr,
+    QueueAllocEnable,
+    Enable,
+    PacketFilter,
+}
+
+impl BringupStep {
+    /// The devcmd this step posts, `None` for the host-side queue
+    /// step.
+    pub const fn cmd(self) -> Option<DevCmd> {
+        Some(match self {
+            Self::Open => DevCmd::OPEN,
+            Self::Init => DevCmd::INIT,
+            Self::Notify => DevCmd::NOTIFY,
+            Self::GetMacAddr => DevCmd::GET_MAC_ADDR,
+            Self::QueueAllocEnable => return None,
+            Self::Enable => DevCmd::ENABLE,
+            Self::PacketFilter => DevCmd::PACKET_FILTER,
+        })
+    }
+
+    /// The `*_STATUS` command a NOWAIT step's completion is polled
+    /// through; `None` when the step completes synchronously (or
+    /// has no devcmd). ENABLE/PACKET_FILTER are NOWAIT with no
+    /// status command in the transcribed subset: firmware applies
+    /// them asynchronously and the notify/link path reports the
+    /// result, so the planner must not invent a poll for them.
+    pub const fn status_cmd(self) -> Option<DevCmd> {
+        match self {
+            Self::Open => Some(DevCmd::OPEN_STATUS),
+            Self::Init => Some(DevCmd::INIT_STATUS),
+            _ => None,
+        }
+    }
+}
+
+/// The full bring-up order, gated on resource admission: a table
+/// that does not admit a datapath yields no plan at all, so the
+/// transport slice cannot start OPEN on a function that cannot
+/// finish bring-up (a half-open vNIC is worse than a refusal).
+pub const fn bringup_plan(table: ResTable) -> Option<&'static [BringupStep]> {
+    if !table.admits_datapath() {
+        return None;
+    }
+    Some(&[
+        BringupStep::Open,
+        BringupStep::Init,
+        BringupStep::Notify,
+        BringupStep::GetMacAddr,
+        BringupStep::QueueAllocEnable,
+        BringupStep::Enable,
+        BringupStep::PacketFilter,
+    ])
+}
+
+/// One unwind step, in the spec's DISABLE -> DEINIT -> CLOSE
+/// order, with the notify registration cleared before DEINIT so
+/// firmware stops writing link state into host memory the driver
+/// is about to release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnwindStep {
+    Disable,
+    ClearNotify,
+    Deinit,
+    Close,
+}
+
+impl UnwindStep {
+    pub const fn cmd(self) -> DevCmd {
+        match self {
+            Self::Disable => DevCmd::DISABLE,
+            // CMD_NOTIFY with a0 = 0 unsets the registration.
+            Self::ClearNotify => DevCmd::NOTIFY,
+            Self::Deinit => DevCmd::DEINIT,
+            Self::Close => DevCmd::CLOSE,
+        }
+    }
+}
+
+/// The unwind for a bring-up that completed `completed` steps:
+/// only state actually created is torn down. ENABLE reached (or
+/// passed) needs DISABLE first; INIT reached needs the notify
+/// cleared (when NOTIFY ran) and DEINIT; OPEN alone needs only
+/// CLOSE. `completed` past the plan length clamps to the full
+/// unwind. Returns the steps in execution order in a fixed
+/// buffer plus their count.
+pub const fn unwind_plan(completed: usize) -> ([UnwindStep; 4], usize) {
+    // Plan indices: Open 0, Init 1, Notify 2, GetMacAddr 3,
+    // QueueAllocEnable 4, Enable 5, PacketFilter 6. A step counts
+    // as created once `completed` passes its index.
+    let mut steps = [UnwindStep::Close; 4];
+    let mut n = 0;
+    if completed > 5 {
+        steps[n] = UnwindStep::Disable;
+        n += 1;
+    }
+    if completed > 2 {
+        steps[n] = UnwindStep::ClearNotify;
+        n += 1;
+    }
+    if completed > 1 {
+        steps[n] = UnwindStep::Deinit;
+        n += 1;
+    }
+    if completed > 0 {
+        steps[n] = UnwindStep::Close;
+        n += 1;
+    }
+    (steps, n)
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1062,4 +1188,74 @@ mod tests {
         )
     }
     kernel_test_in!("drivers/net/enic", smoke_enic_descriptor_codecs);
+
+    fn smoke_enic_bringup_unwind_plan() -> TestResult {
+        // No admission, no plan: OPEN must not start on a function
+        // that cannot finish bring-up.
+        if bringup_plan(ResTable::default()).is_some() {
+            return TestResult::Fail("enic bringup plan without admission");
+        }
+        let res = |count| {
+            Some(Resource {
+                kind: ResType::Wq,
+                bar: 0,
+                bar_offset: 0,
+                count,
+            })
+        };
+        let table = ResTable {
+            wq: res(1),
+            rq: res(1),
+            cq: res(1),
+            devcmd: res(128),
+            ..ResTable::default()
+        };
+        let plan = match bringup_plan(table) {
+            Some(p) => p,
+            None => return TestResult::Fail("enic bringup plan refused admitted table"),
+        };
+        if plan.len() != 7
+            || plan[0].cmd() != Some(DevCmd::OPEN)
+            || plan[0].status_cmd() != Some(DevCmd::OPEN_STATUS)
+            || plan[1].status_cmd() != Some(DevCmd::INIT_STATUS)
+            || plan[4].cmd().is_some()
+            || plan[6].cmd() != Some(DevCmd::PACKET_FILTER)
+            || plan[6].status_cmd().is_some()
+        {
+            return TestResult::Fail("enic bringup plan order/polling wrong");
+        }
+        // Unwind tears down only what was created, in order.
+        let (steps, n) = unwind_plan(0);
+        if n != 0 {
+            return TestResult::Fail("enic unwind of nothing not empty");
+        }
+        let (steps, n) = unwind_plan(1);
+        if steps[..n] != [UnwindStep::Close] {
+            return TestResult::Fail("enic unwind after OPEN wrong");
+        }
+        let (steps, n) = unwind_plan(3);
+        if steps[..n]
+            != [
+                UnwindStep::ClearNotify,
+                UnwindStep::Deinit,
+                UnwindStep::Close,
+            ]
+        {
+            return TestResult::Fail("enic unwind after NOTIFY wrong");
+        }
+        let (steps, n) = unwind_plan(99);
+        if steps[..n]
+            != [
+                UnwindStep::Disable,
+                UnwindStep::ClearNotify,
+                UnwindStep::Deinit,
+                UnwindStep::Close,
+            ]
+            || steps[0].cmd() != DevCmd::DISABLE
+        {
+            return TestResult::Fail("enic full unwind wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/enic", smoke_enic_bringup_unwind_plan);
 }
