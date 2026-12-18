@@ -461,6 +461,8 @@ pub fn find_bot_endpoints(cfg: &[u8]) -> Result<(EndpointConfig, EndpointConfig,
                         max_packet: mps,
                         kind,
                         interval: 0,
+
+                        companion: None,
                     };
                     if is_in {
                         bulk_in = Some(cfg_ep);

@@ -338,6 +338,8 @@ pub fn find_uas_endpoints(cfg: &[u8]) -> Result<UasEndpointSet, UasError> {
                             max_packet: mps,
                             kind,
                             interval: 0,
+
+                            companion: None,
                         },
                         max_streams: 0,
                         pipe_usage_seen: false,

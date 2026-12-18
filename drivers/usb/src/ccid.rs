@@ -943,6 +943,8 @@ pub fn find_ccid_endpoints(cfg: &[u8], iface_offset: usize) -> Result<CcidEndpoi
                         max_packet,
                         kind,
                         interval: 0,
+
+                        companion: None,
                     };
                     if dir_in && bulk_in.is_none() {
                         bulk_in = Some(ec);
@@ -957,6 +959,8 @@ pub fn find_ccid_endpoints(cfg: &[u8], iface_offset: usize) -> Result<CcidEndpoi
                             max_packet,
                             kind: EndpointKind::InterruptIn,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     }
                 }

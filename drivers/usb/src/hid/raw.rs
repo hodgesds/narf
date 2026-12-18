@@ -105,6 +105,8 @@ pub fn parse_interface(cfg: &[u8], offset: usize) -> Option<HidInterface> {
                         EndpointKind::InterruptOut
                     },
                     interval: cfg[at + 6],
+
+                    companion: None,
                 };
                 if addr & 0x80 != 0 {
                     in_ep.get_or_insert(ep);

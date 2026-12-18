@@ -595,6 +595,8 @@ pub fn find_serial_endpoints(cfg: &[u8]) -> Option<SerialEndpoints> {
                                 max_packet,
                                 kind: EndpointKind::BulkIn,
                                 interval,
+
+                                companion: None,
                             });
                         }
                     }
@@ -605,6 +607,8 @@ pub fn find_serial_endpoints(cfg: &[u8]) -> Option<SerialEndpoints> {
                                 max_packet,
                                 kind: EndpointKind::BulkOut,
                                 interval,
+
+                                companion: None,
                             });
                         }
                     }
@@ -615,6 +619,8 @@ pub fn find_serial_endpoints(cfg: &[u8]) -> Option<SerialEndpoints> {
                                 max_packet,
                                 kind: EndpointKind::InterruptIn,
                                 interval,
+
+                                companion: None,
                             });
                         }
                     }

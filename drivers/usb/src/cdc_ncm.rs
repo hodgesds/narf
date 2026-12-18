@@ -2609,6 +2609,8 @@ pub fn find_ncm_bulk_endpoints(
                     max_packet,
                     kind,
                     interval: 0,
+
+                    companion: None,
                 };
                 if is_in {
                     bulk_in = Some(cfg_ep);

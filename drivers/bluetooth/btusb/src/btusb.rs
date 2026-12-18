@@ -350,6 +350,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind: EndpointKind::InterruptIn,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     }
                     // Bulk-IN — ACL data.
@@ -359,6 +361,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind: EndpointKind::BulkIn,
                             interval: 0,
+
+                            companion: None,
                         });
                     }
                     // Bulk-OUT — ACL data.
@@ -368,6 +372,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind: EndpointKind::BulkOut,
                             interval: 0,
+
+                            companion: None,
                         });
                     }
                     // Isochronous — SCO data. Recorded per
@@ -385,6 +391,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         };
                         // Find the slot for this alternate, or
                         // the first free slot. A full table drops
@@ -702,6 +710,8 @@ pub fn __test_transport_with_sco(controller: u8, slot_id: u8) -> UsbHciTransport
         max_packet: 49,
         kind,
         interval: 1,
+
+        companion: None,
     };
     let mut alts = [None; MAX_SCO_ALT_SETTINGS];
     alts[0] = Some(ScoAltSetting {
@@ -2141,18 +2151,24 @@ mod tests {
                 max_packet: 16,
                 kind: EndpointKind::InterruptIn,
                 interval: 1,
+
+                companion: None,
             },
             acl_in: EndpointConfig {
                 ep_addr: 0x82,
                 max_packet: 64,
                 kind: EndpointKind::BulkIn,
                 interval: 0,
+
+                companion: None,
             },
             acl_out: EndpointConfig {
                 ep_addr: 0x02,
                 max_packet: 64,
                 kind: EndpointKind::BulkOut,
                 interval: 0,
+
+                companion: None,
             },
             sco_alts: [None; MAX_SCO_ALT_SETTINGS],
         }
@@ -2309,18 +2325,24 @@ mod tests {
                     max_packet: 64,
                     kind: EndpointKind::InterruptIn,
                     interval: 1,
+
+                    companion: None,
                 },
                 acl_in: EndpointConfig {
                     ep_addr: 0x82,
                     max_packet: 64,
                     kind: EndpointKind::BulkIn,
                     interval: 0,
+
+                    companion: None,
                 },
                 acl_out: EndpointConfig {
                     ep_addr: 0x02,
                     max_packet: 64,
                     kind: EndpointKind::BulkOut,
                     interval: 0,
+
+                    companion: None,
                 },
                 sco_alts: [None; MAX_SCO_ALT_SETTINGS],
             },

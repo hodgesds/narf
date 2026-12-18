@@ -791,6 +791,8 @@ pub fn find_smsc_endpoints(cfg: &[u8]) -> Option<(EndpointConfig, EndpointConfig
                         EndpointKind::BulkOut
                     },
                     interval: 0,
+
+                    companion: None,
                 };
                 if is_in {
                     bulk_in = Some(ep);
@@ -834,6 +836,8 @@ pub fn find_smsc_interrupt_endpoint(cfg: &[u8]) -> Option<EndpointConfig> {
                     max_packet,
                     kind: EndpointKind::InterruptIn,
                     interval: cfg[i + 6],
+
+                    companion: None,
                 });
             }
         }

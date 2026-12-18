@@ -2123,6 +2123,8 @@ pub fn find_xpad_interface(cfg: &[u8]) -> Option<(u8, u8, EndpointConfig, Option
                             EndpointKind::InterruptOut
                         },
                         interval: cfg[i + 6],
+
+                        companion: None,
                     };
                     if is_in && ep_in.is_none() {
                         ep_in = Some(ep);

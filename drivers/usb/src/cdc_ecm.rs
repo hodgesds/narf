@@ -333,6 +333,8 @@ pub fn find_ecm_bulk_endpoints(
                         max_packet,
                         kind,
                         interval: 0,
+
+                        companion: None,
                     };
                     if is_in {
                         datas[di].bulk_in = Some(cfg_ep);
@@ -420,6 +422,8 @@ pub fn find_ecm_notification_endpoint(cfg: &[u8], comm_iface: u8) -> Option<Endp
                     max_packet: u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x07FF,
                     kind: EndpointKind::InterruptIn,
                     interval: cfg[i + 6],
+
+                    companion: None,
                 });
             }
         }

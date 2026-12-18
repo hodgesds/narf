@@ -1602,6 +1602,8 @@ pub fn find_rndis_bulk_endpoints(
                             EndpointKind::BulkOut
                         },
                         interval: 0,
+
+                        companion: None,
                     };
                     if is_in && datas[di].bulk_in.is_none() {
                         datas[di].bulk_in = Some(ep_cfg);
@@ -1725,6 +1727,8 @@ pub fn find_rndis_notif_endpoint(
                     max_packet,
                     kind: EndpointKind::InterruptIn,
                     interval: cfg[i + 6],
+
+                    companion: None,
                 });
             }
         }
