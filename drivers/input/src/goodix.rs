@@ -53,11 +53,9 @@
 //! - P4: regulators, RST/INT reset sequencing with address select,
 //!   retry-with-reset, suspend/resume. Probe here assumes the device
 //!   is already powered and out of reset (the fixed-supply case).
-//! - P5: touch-key emission (the key byte is surfaced in
-//!   [`IrqOutcome`] but not reported), the active-pen input device
-//!   (a pen contact, id byte bit 0x80, currently reports as a finger
-//!   with the bit masked off), the 9-byte report variant and the DMI
-//!   quirks (Yoga Book, Cube I15-TC inverted X).
+//! - P5: the 9-byte report variant and the DMI quirks (Yoga Book,
+//!   Cube I15-TC inverted X). Touch keys and pen tool type are
+//!   emitted.
 //!
 //! Datasheet-vs-Linux disagreements (Daniel, 2026-12-11: follow
 //! Linux, note the disagreement):
@@ -82,8 +80,8 @@ use core::fmt::Write as _;
 use async_trait::async_trait;
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 use narf_input::evdev::{
-    abs, bus, key, prop, DeviceCaps, DeviceId, DeviceNode, InputId, MtContactUpdate, MtEvdevState,
-    ROUTER,
+    abs, bus, dispatch_key_to_node, key, prop, DeviceCaps, DeviceId, DeviceNode, InputId,
+    MtContactUpdate, MtEvdevState, ROUTER,
 };
 use narf_input::goodix::{CoordReport, STATUS_BUFFER_READY, STATUS_HAVE_KEY};
 use narf_input::AxisInfo;
@@ -110,6 +108,19 @@ pub fn is_goodix_touchscreen(acpi_hid: &str) -> bool {
 
 /// Maximum simultaneous contacts (Linux `GOODIX_MAX_CONTACTS`).
 pub const GOODIX_MAX_CONTACTS: usize = 10;
+/// Touch-key count (Linux `GOODIX_MAX_KEYS`).
+pub const GOODIX_MAX_KEYS: usize = 7;
+/// Touch-key keymap (Linux `goodix_keymap`): key byte bit `i`
+/// reports `GOODIX_KEYMAP[i]`.
+pub const GOODIX_KEYMAP: [u16; GOODIX_MAX_KEYS] = [
+    key::KEY_LEFTMETA,
+    key::KEY_F1,
+    key::KEY_F2,
+    key::KEY_F3,
+    key::KEY_F4,
+    key::KEY_F5,
+    key::KEY_F6,
+];
 /// One contact record, bytes (Linux `GOODIX_CONTACT_SIZE`).
 pub const GOODIX_CONTACT_SIZE: usize = 8;
 /// Default panel extent (Linux `GOODIX_MAX_WIDTH` / `GOODIX_MAX_HEIGHT`).
@@ -511,6 +522,11 @@ pub trait GoodixSink: Send {
     /// it releases every contact the previous frame held (Linux
     /// `INPUT_MT_DROP_UNUSED` semantics).
     fn report_contacts(&mut self, contacts: &[GoodixContact]);
+
+    /// Report the touch-key byte (`None` when the report
+    /// carried no key byte — Linux `goodix_ts_release_keys`
+    /// then releases every held key).
+    fn report_touch_keys(&mut self, key_value: Option<u8>);
 }
 
 fn axis(min: i32, max: i32) -> AxisInfo {
@@ -529,8 +545,8 @@ fn axis(min: i32, max: i32) -> AxisInfo {
 /// `ABS_MT_TOUCH_MAJOR` / `ABS_MT_WIDTH_MAJOR` 0..255, `BTN_TOUCH`,
 /// `INPUT_PROP_DIRECT`. Product id is the numeric chip id, or
 /// [`GOODIX_PRODUCT_ID_FALLBACK`] when the id is not numeric (Linux
-/// `kstrtou16` fallback). Touch-key capabilities are P5 — the keys
-/// are not emitted yet, so they are not advertised either.
+/// `kstrtou16` fallback). Touch keys (`GOODIX_KEYMAP`) are
+/// advertised and emitted from the report key byte.
 pub fn goodix_evdev_caps(id: &str, version: u16, config: &PanelConfig) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     let product = id.parse::<u16>().unwrap_or(GOODIX_PRODUCT_ID_FALLBACK);
@@ -556,6 +572,9 @@ pub fn goodix_evdev_caps(id: &str, version: u16, config: &PanelConfig) -> Device
     caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, narf_input::mt::MT_TOOL_MAX));
     caps.add_key(key::BTN_TOUCH);
     caps.add_key(key::BTN_TOOL_PEN);
+    for code in GOODIX_KEYMAP {
+        caps.add_key(code);
+    }
     caps.add_prop(prop::DIRECT);
     caps
 }
@@ -571,6 +590,8 @@ pub struct GoodixEvdevSink {
     mt: MtEvdevState,
     max_touch_num: usize,
     prev: [bool; GOODIX_MAX_CONTACTS],
+    /// Last touch-key byte reported (level bitmap).
+    prev_keys: u8,
 }
 
 impl core::fmt::Debug for GoodixEvdevSink {
@@ -591,6 +612,7 @@ impl GoodixEvdevSink {
             mt: MtEvdevState::new(max_touch_num),
             max_touch_num,
             prev: [false; GOODIX_MAX_CONTACTS],
+            prev_keys: 0,
         }
     }
 
@@ -647,6 +669,23 @@ impl GoodixSink for GoodixEvdevSink {
         self.mt
             .dispatch_frame(&self.node, &updates, false, false, false);
     }
+
+    fn report_touch_keys(&mut self, key_value: Option<u8>) {
+        // Linux `goodix_ts_report_key`: bits beyond the keymap
+        // are ignored; a report without HAVE_KEY releases all
+        // (`goodix_ts_release_keys`). Edges only, via the
+        // shared edge decode.
+        let current = key_value.unwrap_or(0) & ((1u8 << GOODIX_MAX_KEYS) - 1);
+        let (pressed, released) = goodix_touch_key_edges(self.prev_keys, current);
+        self.prev_keys = current;
+        for (at, code) in GOODIX_KEYMAP.into_iter().enumerate() {
+            if pressed & (1 << at) != 0 {
+                dispatch_key_to_node(&self.node, code, true);
+            } else if released & (1 << at) != 0 {
+                dispatch_key_to_node(&self.node, code, false);
+            }
+        }
+    }
 }
 
 // ── IRQ outcome ─────────────────────────────────────────────────────
@@ -662,8 +701,8 @@ pub enum IrqOutcome {
         /// Contacts reported in this IRQ.
         contacts_reported: usize,
         /// Touch-key byte when [`GOODIX_HAVE_KEY`] was set (Linux
-        /// `data[1 + contact_size * touch_num]`). Surfaced for P5;
-        /// not emitted as keys yet.
+        /// `data[1 + contact_size * touch_num]`); also emitted
+        /// as key edges through the sink.
         key_value: Option<u8>,
     },
     /// Buffer-status bit never set within 20 ms: the spurious
@@ -831,6 +870,7 @@ impl<B: GoodixBus> GoodixCore<B> {
         let n = contacts.len();
         if let Some(sink) = self.sink.as_mut() {
             sink.report_contacts(&contacts);
+            sink.report_touch_keys(key_value);
         }
         Ok(IrqOutcome::Handled {
             contacts_reported: n,
@@ -1605,7 +1645,6 @@ mod flood2_2810_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_goodix_touch_key_edges() -> TestResult {
-
         if goodix_touch_key_edges(0, 0b101) != (0b101, 0)
             || goodix_touch_key_edges(0b101, 0b101) != (0, 0)
             || goodix_touch_key_edges(0b101, 0b010) != (0b010, 0b101)
@@ -1616,4 +1655,45 @@ mod flood2_2810_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/goodix", smoke_goodix_touch_key_edges);
+
+    fn smoke_goodix_touch_keys_reach_evdev() -> TestResult {
+        // Issue #2810 P5: key byte edges emit through the sink;
+        // a report without HAVE_KEY releases every held key.
+        let caps = goodix_evdev_caps(&CHIPS[0], 9110);
+        for code in GOODIX_KEYMAP {
+            if !caps.has(EventType::Key, code) {
+                return TestResult::Fail("goodix caps must advertise touch keys");
+            }
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut sink = GoodixEvdevSink::new(node, 10);
+        let drain = |reader: &narf_input::evdev::Reader| {
+            let mut keys = Vec::new();
+            while let Some(ev) = reader.poll_event() {
+                if ev.type_ == EventType::Key {
+                    keys.push((ev.code, ev.value));
+                }
+            }
+            keys
+        };
+        sink.report_touch_keys(Some(0b101));
+        if drain(&reader) != alloc::vec![(key::KEY_LEFTMETA, 1), (key::KEY_F2, 1)] {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("touch-key press edges missing/wrong");
+        }
+        sink.report_touch_keys(Some(0b101));
+        if !drain(&reader).is_empty() {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("held touch keys must not re-fire");
+        }
+        sink.report_touch_keys(None);
+        let keys = drain(&reader);
+        ROUTER.unregister_device(id);
+        if keys != alloc::vec![(key::KEY_LEFTMETA, 0), (key::KEY_F2, 0)] {
+            return TestResult::Fail("no-HAVE_KEY report must release held keys");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix", smoke_goodix_touch_keys_reach_evdev);
 }
