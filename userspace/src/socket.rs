@@ -501,6 +501,10 @@ pub const SIOCINQ: u32 = 0x541B;
 /// recognised even though the answer is trivially 0.
 pub const SIOCOUTQ: u32 = 0x5411;
 
+/// `ioctl(fd, SIOCATMARK, &int)` — 1 when the read position is at
+/// the TCP urgent mark (`tcp_at_mark`, #4124), else 0.
+pub const SIOCATMARK: u32 = 0x8905;
+
 // ── Socket-option levels and names ──────────────────────────────
 // Numbers match Linux `<linux/socket.h>` / `<netinet/tcp.h>` /
 // `<linux/in.h>`. Used by both handlers.rs and the dispatcher.
@@ -4899,6 +4903,11 @@ impl FileOps for SocketFile {
             }
             (SIOCINQ, None) => self.inq_bytes() as i32,
             (SIOCOUTQ, None) => 0,
+            // SIOCATMARK: at the urgent mark when an urgent byte is
+            // held and no normal bytes precede it. Wired TCBs carry
+            // no urgent pointer yet, so they answer 0 honestly.
+            (SIOCATMARK, None) => i32::from(self.at_urgent_mark()),
+            (SIOCATMARK, Some(_)) => 0,
             _ => return Err(FsError::Unsupported),
         };
         let bytes = value.to_le_bytes();
@@ -6087,6 +6096,18 @@ impl SocketFile {
                 Some(*tcb_id)
             }
             _ => None,
+        }
+    }
+
+    /// `tcp_at_mark` for the loopback ring: urgent byte held and
+    /// the normal stream ahead of it fully drained.
+    pub(crate) fn at_urgent_mark(&self) -> bool {
+        let state = self.state.lock();
+        match &*state {
+            SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
+                rx.has_urgent() && rx.len() == 0
+            }
+            _ => false,
         }
     }
 
