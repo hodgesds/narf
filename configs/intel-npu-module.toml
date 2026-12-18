@@ -25,3 +25,6 @@ nhi = "y"
 
 [drivers.video]
 uvcvideo = "y"
+
+[drivers.virtio]
+blk = "y"

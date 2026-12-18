@@ -67,3 +67,6 @@ nhi = "n"
 
 [drivers.video]
 uvcvideo = "n"
+
+[drivers.virtio]
+blk = "n"
