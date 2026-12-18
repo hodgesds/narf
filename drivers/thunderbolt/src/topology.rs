@@ -95,12 +95,20 @@ pub struct Router {
     /// 2 for USB4 v2. Read during scan (a version-0 legacy router
     /// is refused there); previously discarded.
     pub version: u32,
-    /// DROM identity (vendor/device names, UID), when a DROM has
-    /// been read and parsed (`drom::parse`). `None` until the DROM
-    /// read transport lands (#3749 remainder): sysfs then omits
+    /// DROM identity (vendor/device names, UID), read during scan
+    /// over the USB4 DROM-read router operation and parsed by
+    /// `drom::parse` (#3749); UID-only when the DROM read is
+    /// refused (host routers may answer -EOPNOTSUPP, as Linux
+    /// notes). `None` when neither answered: sysfs then omits
     /// `vendor_name`/`device_name`/`unique_id` rather than
     /// fabricating them.
     pub identity: Option<super::drom::Identity>,
+    /// NVM firmware version `(major, minor)` from NVM offset 8
+    /// (`NVM_VERSION`, Linux `tb_nvm_read_version`), read during
+    /// scan over the USB4 NVM-read router operation. `None` when
+    /// the read is refused or reports 0.0 (safe mode / no
+    /// upgradeable NVM): sysfs omits `nvm_version` then.
+    pub nvm_version: Option<(u32, u32)>,
     pub ports: Vec<Port>,
 }
 impl Router {
@@ -194,6 +202,22 @@ pub(crate) async fn router_operation(
     opcode: u16,
     metadata: u32,
 ) -> Result<(u8, u32), Error> {
+    let (status, metadata, _) = router_operation_data(ctl, route, opcode, metadata, 0).await?;
+    Ok((status, metadata))
+}
+
+/// One USB4 router operation with a data read-back: metadata to
+/// ROUTER_CS_25, opcode + OV to ROUTER_CS_26, wait for OV to
+/// clear, then `rx_dwords` of result data from ROUTER_CS_9 —
+/// Linux `usb4_native_switch_op` (usb4.c). Status is ROUTER_CS_26
+/// bits 29:24; bit 30 is the operation-error flag.
+pub(crate) async fn router_operation_data(
+    ctl: &mut impl Config,
+    route: u64,
+    opcode: u16,
+    metadata: u32,
+    rx_dwords: u8,
+) -> Result<(u8, u32, Vec<u32>), Error> {
     ctl.write(route, 0, CfgSpace::Switch, 25, &[metadata])
         .await?;
     ctl.write(route, 0, CfgSpace::Switch, 26, &[opcode as u32 | (1 << 31)])
@@ -203,7 +227,135 @@ pub(crate) async fn router_operation(
         return Err(Error::Remote(0xff));
     }
     let metadata = ctl.read(route, 0, CfgSpace::Switch, 25, 1).await?[0];
-    Ok((((value >> 24) & 63) as u8, metadata))
+    let data = if rx_dwords == 0 {
+        Vec::new()
+    } else {
+        ctl.read(route, 0, CfgSpace::Switch, 9, rx_dwords).await?
+    };
+    Ok((((value >> 24) & 63) as u8, metadata, data))
+}
+
+/// `USB4_SWITCH_OP_DROM_READ` (Linux usb4.c): metadata carries
+/// the dword count in bits 19:15 and the dword address in
+/// bits 14:2; up to 16 dwords (64 bytes) per operation.
+pub(crate) const OP_DROM_READ: u16 = 0x24;
+/// `USB4_SWITCH_OP_NVM_READ`: metadata carries the dword count
+/// in bits 27:24 and the dword address in bits 23:2.
+pub(crate) const OP_NVM_READ: u16 = 0x22;
+/// Dwords per router-operation data transfer (`USB4_DATA_DWORDS`).
+const OP_DATA_DWORDS: usize = 16;
+/// Retries per DROM/NVM block (`USB4_DATA_RETRIES`).
+const OP_DATA_RETRIES: usize = 3;
+
+/// Read `dwords` dwords of router DROM at dword address
+/// `dwaddress` (Linux `usb4_switch_drom_read_block`).
+async fn drom_read_block(
+    ctl: &mut impl Config,
+    route: u64,
+    dwaddress: u32,
+    dwords: usize,
+) -> Result<Vec<u32>, Error> {
+    let metadata = (((dwords as u32) << 15) & (0x1f << 15)) | ((dwaddress << 2) & 0x7ffc);
+    let (status, _, data) =
+        router_operation_data(ctl, route, OP_DROM_READ, metadata, dwords as u8).await?;
+    if status != 0 {
+        return Err(Error::Remote(status));
+    }
+    Ok(data)
+}
+
+/// Best-effort router identity for sysfs: UID from ROUTER_CS_7
+/// (Linux `usb4_switch_read_uid`) plus the DROM image read over
+/// `OP_DROM_READ` and parsed by `drom::parse` (Linux
+/// `tb_drom_read` / `usb4_switch_drom_read`). A refused DROM
+/// read (host routers may not support it) leaves a UID-only
+/// identity; a zero UID and no DROM leaves `None` — identity
+/// attributes are omitted, never fabricated. DROM failure never
+/// fails the scan (Linux made DROM reads non-compulsory).
+async fn read_identity(ctl: &mut impl Config, route: u64) -> Option<super::drom::Identity> {
+    let uid = ctl
+        .read(route, 0, CfgSpace::Switch, 7, 2)
+        .await
+        .ok()
+        .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
+        .filter(|uid| *uid != 0);
+    // First block carries the header: data_len at bytes 14..16
+    // (12 bits), total image size data_len + 13 (drom module).
+    let mut image: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    while total == 0 || image.len() < total {
+        let dwaddress = (image.len() / 4) as u32;
+        let want = if total == 0 {
+            OP_DATA_DWORDS
+        } else {
+            (total - image.len()).div_ceil(4).min(OP_DATA_DWORDS)
+        };
+        let mut block = None;
+        for _ in 0..OP_DATA_RETRIES {
+            if let Ok(data) = drom_read_block(ctl, route, dwaddress, want).await {
+                block = Some(data);
+                break;
+            }
+        }
+        let Some(data) = block else { break };
+        for word in data {
+            image.extend_from_slice(&word.to_le_bytes());
+        }
+        if total == 0 {
+            if image.len() < 16 {
+                break;
+            }
+            let data_len = (u16::from_le_bytes([image[14], image[15]]) & 0x0fff) as usize;
+            total = data_len + super::drom::DROM_DATA_START;
+            // A header claiming less than itself or more than
+            // the 12-bit length can hold is not a DROM.
+            if !(16..=0x0fff + super::drom::DROM_DATA_START).contains(&total) {
+                break;
+            }
+        }
+    }
+    if total != 0 && image.len() >= total {
+        image.truncate(total);
+        if let Ok(mut identity) = super::drom::parse(&image) {
+            // USB4 DROMs carry no header UID; Linux reads it
+            // from ROUTER_CS_7 instead.
+            if identity.uid.is_none() {
+                identity.uid = uid;
+            }
+            return Some(identity);
+        }
+    }
+    uid.map(|uid| super::drom::Identity {
+        revision: 0,
+        uid: Some(uid),
+        vendor: None,
+        device: None,
+        vendor_name: None,
+        device_name: None,
+        model_rev: None,
+        eeprom_rev: None,
+        product: None,
+        ports: Vec::new(),
+        data_crc_ok: false,
+    })
+}
+
+/// Best-effort NVM version `(major, minor)` from NVM offset 8
+/// (`NVM_VERSION`) over `OP_NVM_READ` — Linux
+/// `tb_nvm_read_version`: major is bits 31:16, minor bits 15:8.
+/// `None` on refusal or a 0.0 report (safe mode).
+async fn read_nvm_version(ctl: &mut impl Config, route: u64) -> Option<(u32, u32)> {
+    // Dword address 2 (byte offset 8), one dword.
+    let metadata = (1u32 << 24) | (2u32 << 2);
+    let (status, _, data) = router_operation_data(ctl, route, OP_NVM_READ, metadata, 1)
+        .await
+        .ok()?;
+    if status != 0 {
+        return None;
+    }
+    let value = *data.first()?;
+    let version = (value >> 16, (value >> 8) & 0xff);
+    (version != (0, 0)).then_some(version)
 }
 async fn port(ctl: &mut impl Config, route: u64, number: u8) -> Result<Port, Error> {
     let hdr = match ctl.read(route, number, CfgSpace::Port, 0, 8).await {
@@ -357,13 +509,18 @@ async fn router(
         }
         ports.push(p);
     }
+    // Identity and NVM version are best-effort sysfs source
+    // data; neither read may fail the scan.
+    let identity = read_identity(ctl, route).await;
+    let nvm_version = read_nvm_version(ctl, route).await;
     Ok(Router {
         route,
         upstream,
         vendor: h[0] as u16,
         device: (h[0] >> 16) as u16,
         version,
-        identity: None,
+        identity,
+        nvm_version,
         ports,
     })
 }

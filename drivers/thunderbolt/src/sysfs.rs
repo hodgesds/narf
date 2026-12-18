@@ -22,9 +22,12 @@
 //! to the security model's authorize/deauthorize paths, so a PCIe
 //! tunnel held by the software-CM `user` level (#3849) can be
 //! approved from userspace (bolt/udev) instead of waiting forever.
-//! Attributes with no source data yet (`iommu_dma_protection`,
-//! `nvm_version`, link speeds, `tb_nvm`) are omitted, never
-//! fabricated; they are the ranked remainder on tracker #3749.
+//! `iommu_dma_protection` publishes the honest current state
+//! (0: no IOMMU enforcement is wired for Thunderbolt PCIe
+//! tunnels yet); `nvm_version` publishes from the scan's NVM
+//! reads when they answered. Attributes with no source data
+//! (`tb_nvm` writes) are omitted, never fabricated; they are
+//! the ranked remainder on tracker #3749.
 //! `boot_acl` and `key` staging are published against the live
 //! security-model state; the secure-connect challenge itself is
 //! still unimplemented and `authorized=1/2` with a staged key
@@ -352,6 +355,11 @@ pub fn publish_domain(domain: &Domain) {
     // `authorized=0` tears the PCIe tunnel down on the next
     // reconcile pass (security::deauthorize_device).
     const_attr(&dnode, "deauthorization", String::from("1\n"));
+    // No IOMMU DMA protection is enforced for Thunderbolt PCIe
+    // tunnels yet; publish 0 rather than claiming protection
+    // the CM does not provide (Linux derives this from
+    // firmware/IOMMU state at domain add).
+    const_attr(&dnode, "iommu_dma_protection", String::from("0\n"));
     // `boot_acl`: full-list read/write against live state.
     kobject_add_writable_attr(
         &dnode,
@@ -393,6 +401,9 @@ pub fn publish_domain(domain: &Domain) {
                 const_attr(&node, "tx_speed", format!("{speed}\n"));
                 const_attr(&node, "tx_lanes", format!("{tx_lanes}\n"));
             }
+        }
+        if let Some((major, minor)) = router.nvm_version {
+            const_attr(&node, "nvm_version", format!("{major:x}.{minor:x}\n"));
         }
         // DROM identity attrs, published only when a DROM has
         // actually been parsed for this router (drom::parse);
@@ -476,6 +487,9 @@ pub fn publish_domain(domain: &Domain) {
                 names.push(rname);
                 const_attr(&rnode, "vendor", format!("0x{:x}\n", retimer.vendor_id));
                 const_attr(&rnode, "device", format!("0x{:x}\n", retimer.product_id));
+                if let Some((major, minor)) = retimer.nvm_version {
+                    const_attr(&rnode, "nvm_version", format!("{major:x}.{minor:x}\n"));
+                }
                 if let Some(status) = retimer.auth_status {
                     const_attr(&rnode, "nvm_authenticate", format!("{status}\n"));
                 }
@@ -662,6 +676,7 @@ mod tests {
             device: 0x15ee,
             version: 1,
             identity: None,
+            nvm_version: None,
             ports: Vec::new(),
         };
         publish_domain(&Domain {
@@ -679,6 +694,8 @@ mod tests {
         };
         let ok = domain.attr_show("security").as_deref() == Some("user\n")
             && domain.attr_show("deauthorization").as_deref() == Some("1\n")
+            && domain.attr_show("iommu_dma_protection").as_deref() == Some("0\n")
+            && dev.attr_show("nvm_version").is_none()
             && host.attr_show("authorized").is_none()
             && dev.attr_show("authorized").as_deref() == Some("0\n")
             && dev.attr_show("vendor").as_deref() == Some("0x8086\n")

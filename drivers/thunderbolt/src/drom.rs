@@ -37,12 +37,13 @@
 //! 0xffffffff]` (the ICM-compatible fill), printed as the
 //! big-endian UUID text of those words' little-endian bytes.
 //!
-//! This module is the parser + identity record only. Reading a
-//! DROM off hardware (USB4 DROM config reads, EEPROM bit-bang,
-//! EFI `ThunderboltDROM` property) has no transport in this crate
-//! yet and is the ranked remainder on tracker #3749; until it
-//! lands, scan leaves `Router::identity` as `None` and sysfs
-//! omits the identity attributes rather than fabricating them.
+//! This module is the parser + identity record. The USB4
+//! DROM-read router operation transport lives in
+//! `topology::read_identity` (#3749), which fills
+//! `Router::identity` during scan; EEPROM bit-bang (legacy
+//! TBT) and the EFI `ThunderboltDROM` property remain
+//! unimplemented, and a refused read leaves sysfs omitting
+//! the identity attributes rather than fabricating them.
 
 use alloc::format;
 use alloc::string::String;

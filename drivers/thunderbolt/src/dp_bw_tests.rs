@@ -143,6 +143,7 @@ fn router(route: u64, upstream: u8, ports: Vec<Port>) -> Router {
         device: 2,
         version: 1,
         identity: None,
+        nvm_version: None,
         ports,
     }
 }
