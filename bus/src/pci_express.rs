@@ -794,6 +794,103 @@ pub fn apply_clkreq(
     Ok(true)
 }
 
+/// `PCI_EXT_CAP_ID_L1SS` — L1 PM Substates extended capability
+/// (PCIe Base §7.8.2).
+pub const EXT_CAP_ID_L1SS: u16 = 0x001e;
+/// `PCI_L1SS_CAP` offset within the L1SS capability.
+pub const L1SS_CAP: u64 = 0x04;
+/// `PCI_L1SS_CTL1` offset within the L1SS capability.
+pub const L1SS_CTL1: u64 = 0x08;
+
+/// Links whose L1 substates probe-time programming enabled
+/// (#1848).
+pub static L1SS_ENABLED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Apply the L1-substate decision
+/// ([`crate::pci_link::l1ss_aspm_enable`], #1848) to one link:
+/// read both ends' L1SS Capabilities and the bridge's Link
+/// Control, and program the common ASPM L1.1/L1.2 enables into
+/// Control 1 on BOTH ends — a substate enabled on one end only
+/// does not enter. Timing fields stay firmware's. Returns
+/// `Ok(true)` when substates were enabled, `Ok(false)` when the
+/// decision leaves the link untouched (no L1SS cap on either
+/// end, no ASPM L1 programmed, no common substate) — safe to
+/// offer unconditionally at probe, like [`apply_clkreq`].
+pub fn apply_l1ss(
+    cap: &Cap<BusDeviceCap, Write>,
+    endpoint: &BusDevice,
+    bridge: &BusDevice,
+) -> Result<bool, PcieCapError> {
+    cap.check_live()?;
+    let read_cap: Cap<BusDeviceCap, Read> = cap.derive()?;
+    let endpoint_hdr = crate::pci_cap_ext::find_cap(&read_cap, endpoint, EXT_CAP_ID_L1SS)
+        .map_err(|_| PcieCapError::NotPcie)?;
+    let bridge_hdr = crate::pci_cap_ext::find_cap(&read_cap, bridge, EXT_CAP_ID_L1SS)
+        .map_err(|_| PcieCapError::NotPcie)?;
+    let (Some(endpoint_hdr), Some(bridge_hdr)) = (endpoint_hdr, bridge_hdr) else {
+        return Ok(false);
+    };
+    if endpoint_hdr.offset + L1SS_CTL1 + 4 > 0x1000 || bridge_hdr.offset + L1SS_CTL1 + 4 > 0x1000 {
+        return Ok(false);
+    }
+    let endpoint_cfg = pcie_cfg_phys(endpoint)?;
+    let bridge_cfg = pcie_cfg_phys(bridge)?;
+    // SAFETY: cap-list walker bounded.
+    let bridge_off = unsafe { pci_cap::find_cap(bridge, PCIE_CAP_ID) }
+        .map_err(|_| PcieCapError::NotPcie)?
+        .ok_or(PcieCapError::NotExpress)?;
+    // SAFETY: bounded L1SS capability registers the walker just
+    // validated; aligned accesses inside the ECAM window.
+    let (endpoint_cap, bridge_cap, bridge_ctl) = unsafe {
+        (
+            cfg_read32(endpoint_cfg, endpoint_hdr.offset + L1SS_CAP),
+            cfg_read32(bridge_cfg, bridge_hdr.offset + L1SS_CAP),
+            cfg_read16(bridge_cfg, bridge_off + 0x10),
+        )
+    };
+    let Some(enable) = crate::pci_link::l1ss_aspm_enable(endpoint_cap, bridge_cap, bridge_ctl)
+    else {
+        return Ok(false);
+    };
+    // SAFETY: as above; Control 1 RMW preserves PCIPM/threshold.
+    unsafe {
+        for (cfg, hdr) in [(endpoint_cfg, endpoint_hdr), (bridge_cfg, bridge_hdr)] {
+            let ctl1 = cfg_read32(cfg, hdr.offset + L1SS_CTL1);
+            cfg_write32(
+                cfg,
+                hdr.offset + L1SS_CTL1,
+                crate::pci_link::l1ss_ctl1_with_aspm(ctl1, enable),
+            );
+        }
+    }
+    L1SS_ENABLED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Offer the link-power programmers to every link below `bridge`
+/// (#1848): CLKREQ# ([`apply_clkreq`]) and L1 substates
+/// ([`apply_l1ss`]) for each endpoint on the secondary bus.
+/// Both decisions gate on ASPM L1 being programmed, so this is
+/// a no-op until the platform ASPM policy (#1849) enables L1 —
+/// the probe-time caller both programmers lacked. Returns how
+/// many links got CLKREQ# or substates enabled.
+pub fn apply_link_power_downstream(
+    cap: &Cap<BusDeviceCap, Write>,
+    bridge: &BusDevice,
+    endpoints: &[BusDevice],
+) -> usize {
+    let mut applied = 0;
+    for endpoint in endpoints {
+        let clkreq = matches!(apply_clkreq(cap, endpoint, bridge), Ok(true));
+        let l1ss = matches!(apply_l1ss(cap, endpoint, bridge), Ok(true));
+        if clkreq || l1ss {
+            applied += 1;
+        }
+    }
+    applied
+}
+
 #[inline]
 fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PcieCapError> {
     match device.kind {
@@ -830,6 +927,18 @@ unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
     };
     compiler_fence(Ordering::SeqCst);
     v
+}
+
+#[inline]
+unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: caller asserts the slot is writable + aligned.
+    unsafe {
+        if let Some(p) = crate::ecam::ptr_for(cfg, off) {
+            core::ptr::write_volatile(p as *mut u32, value);
+        };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 #[inline]
