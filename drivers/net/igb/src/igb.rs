@@ -7762,3 +7762,73 @@ mod tests {
         smoke_igb_softirq_pump_runs_like_napi
     );
 }
+
+/// igb PTP clock registers (Linux `igb_ptp.c`, I210/I350 family):
+/// the same SYSTIM block the igc driver already drives at
+/// `0xb600..0xb60c`. This is the pure codec half of registering
+/// an igb PHC (#4076): register offsets, the latched
+/// seconds/nanoseconds split, and the TIMINCA frequency word.
+/// Wiring it to `narf_time::phc::register` plus TX/RX hwtstamp
+/// remains the remainder; nothing here touches hardware.
+pub mod ptp_codec {
+    /// `SYSTIML`: nanoseconds, reading it latches `SYSTIMH`.
+    pub const REG_SYSTIML: u64 = 0xb600;
+    /// `SYSTIMH`: seconds.
+    pub const REG_SYSTIMH: u64 = 0xb604;
+    /// `TIMINCA`: increment attributes (rate + sign).
+    pub const REG_TIMINCA: u64 = 0xb608;
+    /// `TSYNCRXCTL`/`TSYNCTXCTL` base used by igc at `0xb60c`.
+    pub const REG_TSYNCRXCTL: u64 = 0xb620;
+    /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
+    pub const MAX_PPB: u32 = 62_499_999;
+
+    /// Split a nanosecond clock reading into the SYSTIML/SYSTIMH
+    /// pair; `None` past the 32-bit seconds field.
+    pub fn systim_split(ns: u64) -> Option<(u32, u32)> {
+        let sec = ns / 1_000_000_000;
+        if sec > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(((ns % 1_000_000_000) as u32, sec as u32))
+    }
+
+    /// Join a SYSTIML/SYSTIMH pair; `None` when the nanoseconds
+    /// field is out of range (clock unavailable / floating bus).
+    pub fn systim_join(ns_field: u32, sec_field: u32) -> Option<u64> {
+        if ns_field >= 1_000_000_000 {
+            return None;
+        }
+        Some(u64::from(sec_field) * 1_000_000_000 + u64::from(ns_field))
+    }
+
+    /// TIMINCA word for a frequency adjustment in ppb, sign in
+    /// bit 31 (the igc `frequency` encoding); `None` out of range.
+    pub fn timinca_word(ppb: i32) -> Option<u32> {
+        if ppb.unsigned_abs() > MAX_PPB {
+            return None;
+        }
+        let rate = (u64::from(ppb.unsigned_abs()) * 1_073_741_824 / 78_125_000) as u32;
+        Some(rate | if ppb < 0 { 0x8000_0000 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod lanef_igb_ptp_tests {
+    use super::ptp_codec::*;
+
+    #[test]
+    fn systim_round_trip_and_range() {
+        assert_eq!(systim_split(1_500_000_001), Some((500_000_001, 1)));
+        assert_eq!(systim_join(500_000_001, 1), Some(1_500_000_001));
+        assert_eq!(systim_join(1_000_000_000, 1), None);
+        assert_eq!(systim_split(u64::MAX), None);
+    }
+
+    #[test]
+    fn timinca_sign_and_range() {
+        assert_eq!(timinca_word(0), Some(0));
+        assert!(timinca_word(-1).is_some_and(|w| w & 0x8000_0000 != 0));
+        assert_eq!(timinca_word(62_500_000), None);
+        assert_eq!(REG_SYSTIML + 4, REG_SYSTIMH);
+    }
+}
