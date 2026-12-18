@@ -3962,11 +3962,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
         let mut devices = BTreeMap::new();
         let mut selected: Option<(u64, u64, Superblock, u64)> = None;
-        let mut min_generation = u64::MAX;
         let mut common_superblock: Option<Superblock> = None;
         for (devid, (member, offset, candidate, flags)) in members {
             devices.insert(devid, member);
-            min_generation = min_generation.min(candidate.generation);
             if let Some(common) = &common_superblock {
                 // Members a generation apart legitimately differ; only a
                 // same-generation disagreement is inconsistency (the
@@ -3986,11 +3984,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
         let (source_devid, source_offset, superblock, super_flags) =
             selected.ok_or(FsError::InvalidData)?;
-        // A member left behind by an interrupted prior commit is readable from
-        // the newest mirrors, but must not participate in a new transaction.
-        let degraded = devices.len() < superblock.num_devices as usize
-            || min_generation != max_generation
-            || inconsistent_members;
+        // A member left behind by an interrupted multi-device commit
+        // (#3609): its superblock is a generation behind, but every
+        // data/metadata write of the newest commit reached it before
+        // the superblock phase was cut — only the super copy lags.
+        // Linux mounts such a filesystem read-write and the next
+        // commit's `write_all_supers` rewrites every member's
+        // superblock, healing the lag. Treating the lag itself as
+        // degraded made the filesystem permanently read-only with
+        // no heal path, since super writes are refused while
+        // degraded. Degraded is therefore only a missing member or
+        // a same-generation disagreement (real inconsistency, where
+        // no member's superblock can be trusted as newest).
+        let degraded = degraded_mount(
+            devices.len() < superblock.num_devices as usize,
+            inconsistent_members,
+        );
         let csum_type = superblock.csum_type;
         let read_only =
             read_only_requested || devices.values().any(|member| member.device.is_read_only());
@@ -6387,4 +6396,27 @@ pub(crate) fn same_common_superblock(left: &Superblock, right: &Superblock) -> b
         && left.root_level == right.root_level
         && left.chunk_root_level == right.chunk_root_level
         && left.sys_chunk_array == right.sys_chunk_array
+}
+
+/// Whether a mount is degraded (read-only, super writes refused):
+/// a missing member, or members disagreeing at the same generation.
+/// A merely generation-lagging member with every device present is
+/// NOT degraded — it heals on the next commit (#3609, see the mount
+/// site).
+pub(crate) fn degraded_mount(missing_member: bool, inconsistent_members: bool) -> bool {
+    missing_member || inconsistent_members
+}
+
+#[cfg(test)]
+mod degraded_mount_tests {
+    use super::degraded_mount;
+
+    #[test]
+    fn lagging_member_heals_missing_or_inconsistent_degrades() {
+        // Complete set, lagging super only: writable, heals on commit.
+        assert!(!degraded_mount(false, false));
+        assert!(degraded_mount(true, false));
+        assert!(degraded_mount(false, true));
+        assert!(degraded_mount(true, true));
+    }
 }
