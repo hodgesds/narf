@@ -19,3 +19,4 @@ pub mod rpmb;
 pub mod sd_proto;
 pub mod ufs_doorbell;
 pub mod ufs;
+pub mod ufs_command_upiu;
