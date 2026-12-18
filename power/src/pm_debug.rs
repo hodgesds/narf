@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! PM debug knobs: Linux `kernel/power/main.c` under `CONFIG_PM_DEBUG`
-//! (`pm_test`, `pm_print_times`, `pm_debug_messages`), exposed by
+//! (`pm_test`, `pm_print_times`, `pm_debug_messages`, `pm_trace`,
+//! `pm_trace_dev_match`), exposed by
 //! [`crate::sysfs_power`].
 //!
 //! `pm_test` makes the suspend core run up to a named point, wait
@@ -77,6 +78,10 @@ impl PmTestLevel {
 static TEST_LEVEL: AtomicU8 = AtomicU8::new(PmTestLevel::None as u8);
 static PRINT_TIMES: AtomicBool = AtomicBool::new(false);
 static DEBUG_MESSAGES: AtomicBool = AtomicBool::new(false);
+static TRACE: AtomicBool = AtomicBool::new(false);
+static TRACE_DEV_MATCH: AtomicBool = AtomicBool::new(false);
+/// Device callbacks traced while `pm_trace` was on.
+static TRACED: AtomicU64 = AtomicU64::new(0);
 /// `suspend.pm_test_delay` in milliseconds (Linux default 5000).
 static TEST_DELAY_MS: AtomicU64 = AtomicU64::new(5000);
 /// Device callbacks timed while `pm_print_times` was on.
@@ -110,6 +115,39 @@ pub fn debug_messages() -> bool {
 
 pub fn set_debug_messages(on: bool) {
     DEBUG_MESSAGES.store(on, Ordering::Release);
+}
+
+pub fn trace() -> bool {
+    TRACE.load(Ordering::Acquire)
+}
+
+pub fn set_trace(on: bool) {
+    TRACE.store(on, Ordering::Release);
+}
+
+pub fn trace_dev_match() -> bool {
+    TRACE_DEV_MATCH.load(Ordering::Acquire)
+}
+
+pub fn set_trace_dev_match(on: bool) {
+    TRACE_DEV_MATCH.store(on, Ordering::Release);
+}
+
+/// Linux `pm_trace` (`kernel/power/main.c::pm_trace_store`,
+/// `drivers/base/power/trace.c`): mark each device-PM callback so
+/// a hang during suspend/resume names the last device touched.
+/// Linux hashes the device name into RTC CMOS bytes that survive
+/// the reset; NARF has no RTC-hash consumer yet, so the mark is a
+/// console line (LINUX-GAP, #4086) — the state, validation and
+/// per-callback marking are real, the persistence is not.
+/// `pm_trace_dev_match` is stored likewise; without a stored hash
+/// there is nothing to match against yet.
+pub fn trace_device(name: &str, phase: &str) {
+    if !trace() {
+        return;
+    }
+    TRACED.fetch_add(1, Ordering::Relaxed);
+    narf_console::write_str(&alloc::format!("PM: trace: {phase} {name}\n"));
 }
 
 /// A `pm_debug_messages`-gated console line.
@@ -166,6 +204,9 @@ pub fn __reset_for_test() {
     set_test_level(PmTestLevel::None);
     set_print_times(false);
     set_debug_messages(false);
+    set_trace(false);
+    set_trace_dev_match(false);
+    TRACED.store(0, Ordering::Release);
     TEST_DELAY_MS.store(5000, Ordering::Release);
     TIMES_PRINTED.store(0, Ordering::Release);
 }
@@ -175,6 +216,12 @@ pub fn __reset_for_test() {
 #[doc(hidden)]
 pub fn __test_set_delay_ms(ms: u64) {
     TEST_DELAY_MS.store(ms, Ordering::Release);
+}
+
+/// Device callbacks traced under `pm_trace` since the reset.
+#[doc(hidden)]
+pub fn __test_traced() -> u64 {
+    TRACED.load(Ordering::Acquire)
 }
 
 /// Device callbacks timed under `pm_print_times` since the reset.
