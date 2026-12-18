@@ -524,3 +524,48 @@ fn smoke_dwc2_hcint_completion() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_hcint_completion);
+
+fn smoke_dwc2_enumeration_codec() -> TestResult {
+    // Setup packets on the wire (USB 2.0 §9.3/§9.4).
+    if SetupPacket::get_descriptor(DESC_DEVICE, 0, 18).to_bytes()
+        != [0x80, 6, 0x00, 0x01, 0, 0, 18, 0]
+    {
+        return TestResult::Fail("GET_DESCRIPTOR setup packet wrong");
+    }
+    if SetupPacket::set_address(0).is_some() || SetupPacket::set_address(128).is_some() {
+        return TestResult::Fail("SET_ADDRESS accepted an illegal address");
+    }
+    if SetupPacket::set_address(5).map(|p| p.to_bytes()) != Some([0x00, 5, 5, 0, 0, 0, 0, 0]) {
+        return TestResult::Fail("SET_ADDRESS setup packet wrong");
+    }
+    // A Pi-shaped device descriptor decodes; corrupt ones refuse.
+    let desc: [u8; 18] = [
+        18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x6b, 0x1d, 0x02, 0x00, 0x00, 0x01, 1, 2, 0, 1,
+    ];
+    match decode_device_descriptor(&desc) {
+        Ok(d)
+            if d.max_packet_size0 == 64
+                && d.vendor_id == 0x1d6b
+                && d.num_configurations == 1 => {}
+        _ => return TestResult::Fail("device descriptor decode wrong"),
+    }
+    let mut bad = desc;
+    bad[7] = 7;
+    if decode_device_descriptor(&bad).is_ok() {
+        return TestResult::Fail("illegal bMaxPacketSize0 accepted");
+    }
+    bad = desc;
+    bad[17] = 0;
+    if decode_device_descriptor(&bad).is_ok() {
+        return TestResult::Fail("zero-configuration device accepted");
+    }
+    if decode_device_descriptor(&desc[..8]).is_ok() {
+        return TestResult::Fail("short descriptor accepted as full");
+    }
+    let plan = enumeration_plan(5);
+    if plan.map(|p| p[3]) != Some(EnumStep::SetAddress(5)) || enumeration_plan(0).is_some() {
+        return TestResult::Fail("enumeration plan wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_enumeration_codec);
