@@ -21,6 +21,8 @@ pub mod alps_resolution;
 pub mod amd_sfh;
 pub mod goodix;
 pub mod goodix_berlin;
+pub mod goodix_berlin_dt;
+pub mod goodix_berlin_irq;
 pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_features;
