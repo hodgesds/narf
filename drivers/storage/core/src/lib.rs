@@ -17,4 +17,5 @@ pub mod emmc;
 pub mod req_gate;
 pub mod rpmb;
 pub mod sd_proto;
+pub mod ufs_doorbell;
 pub mod ufs;
