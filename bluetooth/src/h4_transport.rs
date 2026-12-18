@@ -298,6 +298,20 @@ impl HciTransport for H4Transport {
     }
 }
 
+/// Opt-in boot bind name from `bt-h4=<uart-name>` (#1556), mirroring
+/// `bt-h5=` (#1580). There is still no DT/ACPI discovery signal for
+/// which UART carries a Bluetooth module, so the operator naming the
+/// UART is the discovery signal — never a blind bind, and `bind_uart`
+/// still refuses the COM1 console. Empty/absent value means no bind.
+pub fn boot_bind_name<'a>(args: narf_boot::args::KernelCmdline<'a>) -> Option<&'a str> {
+    let name = args.value("bt-h4")?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 // ── Binding ─────────────────────────────────────────────────────────
 
 /// Why [`bind_uart`] refused to bind a UART.
@@ -767,4 +781,22 @@ pub mod tests {
         "bluetooth/h4-transport",
         smoke_bind_uart_unknown_name_is_not_found
     );
+
+    fn smoke_h4_boot_bind_name_parses() -> TestResult {
+        use narf_boot::args::KernelCmdline;
+        kt_assert_eq!(
+            boot_bind_name(KernelCmdline::new("bt-h4=COM2")),
+            Some("COM2")
+        );
+        kt_assert_eq!(
+            boot_bind_name(KernelCmdline::new("quiet bt-h4=PL011-0 debug")),
+            Some("PL011-0")
+        );
+        kt_assert!(boot_bind_name(KernelCmdline::new("")).is_none());
+        kt_assert!(boot_bind_name(KernelCmdline::new("bt-h4")).is_none());
+        kt_assert!(boot_bind_name(KernelCmdline::new("bt-h4=")).is_none());
+        kt_assert!(boot_bind_name(KernelCmdline::new("bt-h5=COM2")).is_none());
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/h4-transport", smoke_h4_boot_bind_name_parses);
 }

@@ -176,6 +176,29 @@ pub fn register_initcalls() {
         },
         6000,
     );
+    // Stage: opt-in H4 boot bind (`bt-h4=<uart-name>`, #1556),
+    // mirroring bt-h5 above. No cmdline key means no bind — a UART
+    // is never stolen without the operator naming it, and COM1 is
+    // refused inside bind_uart. Runs before bluetooth-bringup so
+    // the transport is registered when bring-up runs.
+    narf_init::register(Stage::Late, "bluetooth-h4-boot", || {
+        use core::fmt::Write as _;
+        let Some(name) = h4_transport::boot_bind_name(narf_boot::args()) else {
+            return InitResult::NotPresent;
+        };
+        match h4_transport::bind_uart(name, h4_transport::DEFAULT_H4_BAUD) {
+            Ok(_) => InitResult::Ok,
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  bluetooth: bt-h4={} did not bind ({:?})",
+                    name,
+                    e
+                );
+                InitResult::NotPresent
+            }
+        }
+    });
     narf_init::register(Stage::Late, "bluetooth-stage0", || {
         // Stage 0: no work beyond registering the subsystem. A real
         // controller probed by the USB supervisor will print its own
