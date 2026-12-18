@@ -1185,6 +1185,13 @@ pub fn write_coredump(
     // cprm.mm_flags)) return;` — a process that is not dumpable (a set-uid
     // image, `PR_SET_DUMPABLE(0)`) leaves no core anywhere.
     if !identity.dumpable {
+        // #2402: this bail-out was silent, so a missing core with
+        // RLIMIT_CORE=unlimited was indistinguishable from a
+        // dumper bug. Name it (fatal path only, once per crash).
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} not dumpable (PR_SET_DUMPABLE/set-uid); skipping core dump"
+        );
         return;
     }
     // `kernel.core_pattern` decides where the dump goes. This used to write
@@ -1264,9 +1271,23 @@ fn dump_to_file(
     // `coredump_file`: `if (cprm->limit < binfmt->min_coredump) return false;`
     // An empty name has nothing to create.
     if limit < ELF_MIN_COREDUMP || name.is_empty() {
+        // #2402: log the nonzero-but-too-small limit (the case an
+        // operator set deliberately and then wonders about);
+        // limit 0 is the stock default and stays silent, as on
+        // Linux. An empty pattern name is always worth naming.
+        if limit != 0 || name.is_empty() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} RLIMIT_CORE={limit} below minimum {ELF_MIN_COREDUMP} or empty core name; skipping core dump"
+            );
+        }
         return;
     }
     if dump_interrupted(task) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} dump interrupted before file creation; skipping core dump"
+        );
         return;
     }
 
@@ -1341,13 +1362,18 @@ fn dump_to_file(
     ) {
         Ok(()) => {}
         Err(failure) => {
-            if failure.metadata {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "coredump: pid={pid} metadata write failed: {:?}",
-                    failure.error
-                );
-            }
+            // #2402: a non-metadata emit failure truncated the
+            // core silently; name it too.
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} {} write failed: {:?}; core truncated",
+                if failure.metadata {
+                    "metadata"
+                } else {
+                    "core data"
+                },
+                failure.error
+            );
         }
     }
 }
