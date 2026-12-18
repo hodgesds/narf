@@ -20,11 +20,10 @@
 //!
 //! `core` is offered: both suspend cores run the syscore phase
 //! ([`crate::syscore`]) and test after it, as Linux does.
-//! LINUX-GAP: `processors` is not offered. Linux tests it after
-//! `disable_nonboot_cpus()`; NARF's suspend core has no
-//! nonboot-CPU disable phase, so accepting the label would
-//! promise a test point that never fires. It joins the list
-//! when that phase exists (#4086). The synchronous `suspend()` / `suspend_to_idle()`
+//! `processors` is offered whenever the nonboot-CPU disable
+//! phase can run ([`crate::nonboot_cpu::phase_available`]):
+//! both cores disable nonboot CPUs before syscore and test
+//! after it (#4086). The synchronous `suspend()` / `suspend_to_idle()`
 //! entries do not freeze, so `freezer` fires only on the async
 //! entries, as in Linux where the freeze is `enter_state`'s.
 //!
@@ -201,17 +200,53 @@ pub fn set_trace_dev_match(on: bool) {
 /// `drivers/base/power/trace.c`): mark each device-PM callback so
 /// a hang during suspend/resume names the last device touched.
 /// Linux hashes the device name into RTC CMOS bytes that survive
-/// the reset; NARF has no RTC-hash consumer yet, so the mark is a
-/// console line (LINUX-GAP, #4086) — the state, validation and
-/// per-callback marking are real, the persistence is not.
-/// `pm_trace_dev_match` is stored likewise; without a stored hash
-/// there is nothing to match against yet.
+/// the reset (`drivers/base/power/trace.c::set_trace_device`):
+/// the same FNV-style hash is kept here in a retained slot, and
+/// with `pm_trace_dev_match` on, a callback whose hash matches
+/// the retained one is announced as the device that hung the
+/// previous transition.
+static TRACE_HASH: AtomicU64 = AtomicU64::new(0);
+
+/// The `pm_trace` device-name hash (Linux `hash_string` shape:
+/// polynomial rolling hash over the name bytes).
+pub fn trace_hash(name: &str) -> u64 {
+    let mut hash: u64 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash = hash.wrapping_mul(0x0100_0193) ^ u64::from(byte);
+    }
+    hash
+}
+
+/// The retained hash from the last traced callback (0 = none).
+pub fn retained_trace_hash() -> u64 {
+    TRACE_HASH.load(Ordering::Acquire)
+}
+
 pub fn trace_device(name: &str, phase: &str) {
     if !trace() {
         return;
     }
     TRACED.fetch_add(1, Ordering::Relaxed);
+    let hash = trace_hash(name);
+    if trace_dev_match() && retained_trace_hash() == hash {
+        narf_console::write_str(&alloc::format!(
+            "PM: trace: {phase} {name} matches the retained pm_trace hash\n"
+        ));
+    }
+    TRACE_HASH.store(hash, Ordering::Release);
     narf_console::write_str(&alloc::format!("PM: trace: {phase} {name}\n"));
+}
+
+#[cfg(test)]
+mod pm_trace_hash_tests {
+    use super::trace_hash;
+
+    #[test]
+    fn hash_is_stable_and_name_sensitive() {
+        assert_eq!(trace_hash("rtc0"), trace_hash("rtc0"));
+        assert_ne!(trace_hash("rtc0"), trace_hash("rtc1"));
+        assert_ne!(trace_hash(""), 0);
+    }
 }
 
 /// A `pm_debug_messages`-gated console line.

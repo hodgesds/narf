@@ -21,10 +21,8 @@
 //! successful transition; it re-requests only when the wakeup
 //! count is unchanged and settled (Linux `try_to_suspend`), so a
 //! real wakeup event stops the loop. Interaction with the
-//! lid/button policy (#750) and whether
-//! opportunistic suspend is wanted at all on a laptop-first OS is
-//! the Daniel call recorded on #4084 — default-off keeps it inert
-//! until then.
+//! lid/button policy (#750): default-off keeps it inert until
+//! userspace opts in, exactly as Linux ships it (#4084).
 
 extern crate alloc;
 
@@ -268,6 +266,34 @@ mod lanef_autosleep_reentry_tests {
         assert!(!reentry_allowed(Autosleep::Mem, 1, 7, 7, true));
         assert!(!reentry_allowed(Autosleep::Off, 0, 7, 7, true));
     }
+}
+
+/// Expiry attempt point: purge timed wake locks whose deadline
+/// passed and, if that cleared the last blocker, attempt an
+/// opportunistic suspend. Called by the sleep-pump / timer path
+/// and from every other attempt point, so a timed lock expiring
+/// re-enters the loop without needing an unlock write (Linux
+/// `pm_wake_lock` timeout expiry wakes the autosleep thread).
+/// Returns whether any lock expired.
+pub fn poll_wake_lock_expiry() -> bool {
+    let now = narf_time::monotonic_ns();
+    let expired = {
+        let mut locks = LOCKS.lock();
+        let before = locks.len();
+        purge_expired(&mut locks, now);
+        locks.len() != before
+    };
+    if expired {
+        attempt();
+    }
+    expired
+}
+
+/// Earliest pending timed-lock deadline, for arming a retry
+/// timer instead of polling.
+pub fn next_expiry_deadline() -> Option<u64> {
+    let locks = LOCKS.lock();
+    next_wake_lock_expiry(locks.iter().map(|l| &l.expires_ns))
 }
 
 /// Wake-lock expiry decision, pure for the autosleep loop

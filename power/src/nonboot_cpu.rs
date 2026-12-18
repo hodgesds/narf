@@ -11,9 +11,13 @@
 //! is the sequencing core: which CPUs disable in which order,
 //! rollback when one refuses, re-enable in reverse, and where
 //! the `pm_test` abort points sit relative to the phase. The
-//! Execution runs through hooks the composition root installs
-//! (CPU hotplug); without hooks the phase is a no-op and the
-//! `processors` pm_test level stays unoffered.
+//! Execution runs through hooks the composition root may install
+//! (CPU hotplug); with none installed the phase executes through
+//! the scheduler CPU lifecycle directly (park between polls,
+//! migrate IRQs off, stop; restart and unpark on the way back —
+//! the hibernation `freeze_secondary_cpus` sequence), so the
+//! `processors` pm_test level is offered whenever more than the
+//! boot CPU is online (#4086).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -140,7 +144,37 @@ pub fn set_hotplug_hooks(disable: CpuHotplugHook, enable: CpuHotplugHook) {
 /// and more than the boot CPU online) — gates offering the
 /// `processors` pm_test level.
 pub fn phase_available() -> bool {
-    DISABLE_HOOK.load(Ordering::Acquire) != 0 && narf_lib::smp::cpu_count() > 1
+    narf_lib::smp::cpu_count() > 1
+}
+
+/// Default disable hook: park `cpu` between polls, migrate its
+/// device IRQs to the CPUs that stay, then stop it (INIT on
+/// x86_64). A machine with no physical stop leaves the CPU
+/// parked, which still satisfies the phase: it runs no task
+/// until [`default_enable`] lets it go.
+fn default_disable(cpu: u32) -> Result<(), i32> {
+    use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
+    let cap: narf_capabilities::Cap<CpuLifecycle, narf_capabilities::Invoke> =
+        narf_capabilities::Cap::bootstrap();
+    cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &cap).map_err(|_| -16)?;
+    let _ = narf_interrupts::affinity::irq_migrate_all_off_cpu(cpu as usize);
+    // SAFETY: parked above, between polls, holding no lock.
+    let _ = unsafe { cpu_lifecycle::stop_parked(narf_scheduler::CpuId(cpu)) };
+    Ok(())
+}
+
+/// Default enable hook: restart a stopped CPU (or unpark a
+/// merely parked one) and restore its managed IRQs.
+fn default_enable(cpu: u32) -> Result<(), i32> {
+    use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
+    let cap: narf_capabilities::Cap<CpuLifecycle, narf_capabilities::Invoke> =
+        narf_capabilities::Cap::bootstrap();
+    // SAFETY: `cpu` was stopped by `default_disable` after parking.
+    if !unsafe { cpu_lifecycle::restart_parked(narf_scheduler::CpuId(cpu)) } {
+        let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(cpu), &cap);
+    }
+    let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
+    Ok(())
 }
 
 fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
@@ -151,21 +185,19 @@ fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
 
 /// `disable_nonboot_cpus()`: disable every nonboot CPU in plan
 /// order; a refusal rolls back the CPUs already disabled.
-/// No hooks installed is a no-op success (phase unavailable).
+/// With no hooks installed the default scheduler-lifecycle
+/// executor above runs the phase.
 pub fn disable_nonboot_cpus() -> Result<(), i32> {
-    let Some(disable) = hook(&DISABLE_HOOK) else {
-        return Ok(());
-    };
+    let disable = hook(&DISABLE_HOOK).unwrap_or(default_disable);
     let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
     let boot = narf_arch::current_cpu_id().raw() as u32;
     let plan = plan(&online, boot);
     let mut done = Vec::new();
     for cpu in &plan.disable_order {
         if let Err(e) = disable(*cpu) {
-            if let Some(enable) = hook(&ENABLE_HOOK) {
-                for cpu in plan.rollback(*cpu) {
-                    let _ = enable(cpu);
-                }
+            let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
+            for cpu in plan.rollback(*cpu) {
+                let _ = enable(cpu);
             }
             return Err(e);
         }
@@ -183,10 +215,9 @@ pub fn enable_nonboot_cpus() {
         return;
     }
     let disabled = core::mem::take(&mut *DISABLED.lock());
-    if let Some(enable) = hook(&ENABLE_HOOK) {
-        for cpu in disabled.iter().rev() {
-            let _ = enable(*cpu);
-        }
+    let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
+    for cpu in disabled.iter().rev() {
+        let _ = enable(*cpu);
     }
 }
 
