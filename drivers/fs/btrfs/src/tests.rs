@@ -4108,7 +4108,7 @@ kernel_test_in!(
     smoke_btrfs_mmap_cache_generation_preserves_replaced_open_inode
 );
 
-fn smoke_btrfs_write_rejections() -> TestResult {
+fn smoke_btrfs_nested_subvolume_writable() -> TestResult {
     use narf_filesystem::{FsError, FsInstance};
     let vol = match mount_fixture() {
         Ok(v) => v,
@@ -4116,8 +4116,9 @@ fn smoke_btrfs_write_rejections() -> TestResult {
     };
     let root = vol.root();
 
-    // A write into a nested subvolume is ReadOnly (only the default subvol is
-    // writable).
+    // #3275: `snap` is a nested subvolume of the mounted tree;
+    // Linux writes `/mnt/snap/file` in the same mount, so the
+    // write goes through a view of snap's tree.
     let snap = match poll_once(root.lookup_dir_async("snap")) {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup snap failed"),
@@ -4127,15 +4128,49 @@ fn smoke_btrfs_write_rejections() -> TestResult {
         _ => return TestResult::Fail("lookup snap/inside.txt failed"),
     };
     if !matches!(
-        poll_once(inside.write(0, b"xxxxxxxxxxxxxx")),
-        Some(Err(FsError::ReadOnly))
+        poll_once(inside.write(0, b"inside subvol!\n")),
+        Some(Ok(15))
     ) {
-        return TestResult::Fail("subvolume write should be ReadOnly");
+        return TestResult::Fail("nested-subvolume write failed");
+    }
+    // A file created in the nested tree is created *there*:
+    // visible through a fresh descent, writable through the
+    // returned handle, and removable from the nested dir.
+    let created = match poll_once(snap.create("nested-new.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("nested-subvolume create failed"),
+    };
+    if !matches!(poll_once(created.write(0, b"nested\n")), Some(Ok(7))) {
+        return TestResult::Fail("write to nested-created file failed");
+    }
+    let snap2 = match poll_once(root.lookup_dir_async("snap")) {
+        Some(Ok(d)) => d,
+        _ => return TestResult::Fail("re-lookup snap failed"),
+    };
+    let found = match poll_once(snap2.lookup_async("nested-new.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("nested-created file not in nested tree"),
+    };
+    if read_all(&found, 64).as_deref() != Some(b"nested\n") {
+        return TestResult::Fail("nested-created file content wrong");
+    }
+    if poll_once(root.lookup_async("nested-new.txt")).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("nested-created file leaked into mounted tree");
+    }
+    // Rename across subvolume trees is EXDEV, as in Linux.
+    if !matches!(
+        poll_once(snap.rename_to("inside.txt", &*root, "escaped.txt")),
+        Some(Err(FsError::CrossDevice))
+    ) {
+        return TestResult::Fail("cross-subvolume rename was not EXDEV");
+    }
+    if !matches!(poll_once(snap.unlink("nested-new.txt")), Some(Ok(()))) {
+        return TestResult::Fail("nested-subvolume unlink failed");
     }
     TestResult::Pass
 }
 
-kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_write_rejections);
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_nested_subvolume_writable);
 
 fn smoke_btrfs_partial_and_append_write() -> TestResult {
     use narf_block::ram::RamBlockDevice;

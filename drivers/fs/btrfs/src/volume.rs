@@ -4155,6 +4155,52 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         volume
     }
 
+    /// Track subvolume `id` as live (#3275): a nested subvolume
+    /// reached by descending a `ROOT_ITEM` entry is not mounted,
+    /// so nothing recorded its root/level/flags and every node in
+    /// it pinned a stale root and refused writes. Recording it
+    /// (mounts = 0) makes its live root follow commits exactly
+    /// as a mounted subvolume's does. An already-tracked tree
+    /// keeps its live root — it may be newer than the root tree
+    /// the descent sampled — but its flags refresh, so a
+    /// `SUBVOL_SETFLAGS` through another mount is honoured.
+    pub(crate) fn track_subvol(&self, id: u64, root: u64, level: u8, flags: u64) {
+        let mut g = self.state.lock();
+        match g.subvols.get_mut(&id) {
+            Some(live) => live.flags = flags,
+            None => {
+                g.subvols.insert(
+                    id,
+                    LiveSubvol {
+                        root,
+                        level,
+                        flags,
+                        mounts: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    /// On-disk root-item flags of tracked subvolume `id`.
+    pub(crate) fn subvol_flags(&self, id: u64) -> Option<u64> {
+        self.state.lock().subvols.get(&id).map(|live| live.flags)
+    }
+
+    /// A write view of this mount's core rooted at nested
+    /// subvolume `id` (#3275), inheriting this mount's
+    /// read-only request and mount options: writing
+    /// `/mnt/home/file` is the same mount, so its options
+    /// (compression, discard) and its `ro` bind apply.
+    pub(crate) fn view_for_nested(&self, id: u64) -> Arc<Self> {
+        let volume = Self::view_for_tree(&self.core, id);
+        volume
+            .view_read_only
+            .store(self.view_read_only(), core::sync::atomic::Ordering::Release);
+        *volume.mount_options.lock() = self.mount_options.lock().clone();
+        volume
+    }
+
     /// The filesystem-wide state this mount is a view of.
     pub fn core(&self) -> &Arc<VolCore<B>> {
         &self.core
