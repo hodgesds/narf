@@ -965,8 +965,9 @@ pub const fn source_id_to_addr(segment: u16, source_id: u16) -> crate::BusAddr {
 }
 
 /// Drive `pcie_recovery::do_recovery` for one root-port AER event.
-/// The subtree is the single source function the hardware named;
-/// widening to the full downstream subtree is the remainder.
+/// The subtree is the source function plus every other
+/// callback-registered function downstream of the root port
+/// (#1844, `pcie_recovery::recovery_subtree`).
 fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal: bool) {
     use crate::pcie_recovery::{
         do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
@@ -976,7 +977,20 @@ fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal:
         crate::BusAddr::Pcie(addr) => addr.segment,
         crate::BusAddr::Mmio(_) => 0,
     };
-    let subtree = [source_id_to_addr(segment, source_id)];
+    let enumerated: alloc::vec::Vec<crate::BusAddr> =
+        crate::devices().iter().map(|d| d.addr).collect();
+    let bus_range = crate::pci_cfg::read8(root, 0x19).and_then(|secondary| {
+        crate::pci_cfg::read8(root, 0x1a)
+            .filter(|subordinate| secondary != 0 && secondary <= *subordinate)
+            .map(|subordinate| (secondary, subordinate))
+    });
+    let subtree = crate::pcie_recovery::recovery_subtree(
+        source_id_to_addr(segment, source_id),
+        segment,
+        bus_range,
+        &enumerated,
+        &crate::pcie_recovery::registered_callback_addrs(),
+    );
     let (severity, state) = if fatal {
         (PciErrSeverity::Fatal, PciChannelState::Frozen)
     } else {

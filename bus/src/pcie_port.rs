@@ -147,9 +147,10 @@ pub static DPC_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
 /// Route one DPC event through `pcie_recovery::do_recovery` with
 /// the link-reset callback at `pcie_dpc::reset_link` (Linux
 /// `dpc_process_error` → `pcie_do_recovery` with `dpc_reset_link`).
-/// The subtree is the single source function the hardware named;
-/// widening to the full downstream subtree is the remainder, as
-/// on the AER path. A DL-protocol event (`run_recovery == false`)
+/// The subtree is the source function plus every other
+/// callback-registered function downstream of the port (#1845,
+/// `pcie_recovery::recovery_subtree`), as on the AER path. A
+/// DL-protocol event (`run_recovery == false`)
 /// leaves the link down: the device is gone, not contained.
 fn drive_dpc_recovery(port: &WiredPort, cfg_phys: u64, dpc_off: u16, event: crate::pcie_dpc::DpcEvent) {
     use crate::pcie_recovery::{
@@ -163,7 +164,25 @@ fn drive_dpc_recovery(port: &WiredPort, cfg_phys: u64, dpc_off: u16, event: crat
         crate::BusAddr::Pcie(addr) => addr.segment,
         crate::BusAddr::Mmio(_) => 0,
     };
-    let subtree = [crate::pcie_aer::source_id_to_addr(segment, event.source_id)];
+    let devices = crate::devices();
+    let enumerated: Vec<crate::BusAddr> = devices.iter().map(|d| d.addr).collect();
+    let bus_range = devices
+        .iter()
+        .find(|d| d.addr == port.addr)
+        .and_then(|port_dev| {
+            crate::pci_cfg::read8(port_dev, 0x19).and_then(|secondary| {
+                crate::pci_cfg::read8(port_dev, 0x1a)
+                    .filter(|subordinate| secondary != 0 && secondary <= *subordinate)
+                    .map(|subordinate| (secondary, subordinate))
+            })
+        });
+    let subtree = crate::pcie_recovery::recovery_subtree(
+        crate::pcie_aer::source_id_to_addr(segment, event.source_id),
+        segment,
+        bus_range,
+        &enumerated,
+        &crate::pcie_recovery::registered_callback_addrs(),
+    );
     let mut reset_done = false;
     let outcome = do_recovery(
         &subtree,
