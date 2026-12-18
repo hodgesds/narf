@@ -14,6 +14,7 @@
 
 pub mod bzimage;
 pub mod kexec;
+pub mod kexec_admission;
 pub mod kexec_execute;
 
 pub const PAGE_SIZE: u64 = 4096;
