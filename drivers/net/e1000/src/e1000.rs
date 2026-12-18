@@ -65,7 +65,7 @@
 //! | 0x5400  | RAL  | Receive Address Low (MAC[0..4])   |
 //! | 0x5404  | RAH  | Receive Address High (MAC[4..6] + valid bit) |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
@@ -2176,6 +2176,81 @@ fn disable_eee_pchlan(mmio: &MmioRegion) {
 }
 
 /// Live e1000 controller. Holds the MMIO mapping and descriptor/buffer rings.
+/// `true` for parts with the SYSTIM PTP clock block (Linux
+/// `e1000e_ptp_init`): 82574 and the PCH I217/I218/I219 family.
+/// Classic 8254x parts have no such block — registering a PHC
+/// for them would report a clock that reads a floating bus.
+pub fn ptp_capable(did: u16) -> bool {
+    did == E1000E_DEV_82574L || is_pch_part(did)
+}
+
+/// e1000e PTP clock codec (#4076): SYSTIML/SYSTIMH/TIMINCA at
+/// the same offsets igb/igc drive. Pure split/join plus the
+/// TIMINCA frequency word (igc encoding).
+pub mod ptp_codec {
+    /// `SYSTIML`: nanoseconds; reading it latches `SYSTIMH`.
+    pub const REG_SYSTIML: u64 = 0xb600;
+    /// `SYSTIMH`: seconds.
+    pub const REG_SYSTIMH: u64 = 0xb604;
+    /// `TIMINCA`: increment attributes (rate + sign).
+    pub const REG_TIMINCA: u64 = 0xb608;
+    /// `TSYNCTXCTL`: TX timestamp control.
+    pub const REG_TSYNCTXCTL: u64 = 0xb614;
+    /// `TSYNCRXCTL`: RX timestamp control.
+    pub const REG_TSYNCRXCTL: u64 = 0xb620;
+    /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
+    pub const MAX_PPB: u32 = 62_499_999;
+
+    /// Split a nanosecond clock reading into SYSTIML/SYSTIMH.
+    pub fn systim_split(ns: u64) -> Option<(u32, u32)> {
+        let sec = ns / 1_000_000_000;
+        if sec > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(((ns % 1_000_000_000) as u32, sec as u32))
+    }
+
+    /// Join a SYSTIML/SYSTIMH pair; `None` when the nanoseconds
+    /// field is out of range (clock unavailable / floating bus).
+    pub fn systim_join(ns_field: u32, sec_field: u32) -> Option<u64> {
+        if ns_field >= 1_000_000_000 {
+            return None;
+        }
+        Some(u64::from(sec_field) * 1_000_000_000 + u64::from(ns_field))
+    }
+
+    /// TIMINCA word for a frequency adjustment in ppb, sign in
+    /// bit 31 (the igc `frequency` encoding); `None` out of range.
+    pub fn timinca_word(ppb: i32) -> Option<u32> {
+        if ppb.unsigned_abs() > MAX_PPB {
+            return None;
+        }
+        let rate = (u64::from(ppb.unsigned_abs()) * 1_073_741_824 / 78_125_000) as u32;
+        Some(rate | if ppb < 0 { 0x8000_0000 } else { 0 })
+    }
+}
+
+/// e1000e PTP clock state (Linux `e1000e_ptp.c`): registered as
+/// a PHC at probe on PTP-capable parts so `/dev/ptpN` and
+/// ethtool `ts_info` report a real clock index. TX/RX
+/// packet-timestamp capture delivery is the named remainder.
+#[derive(Debug)]
+struct PtpState {
+    config: narf_net::nic::TimestampConfig,
+    ppb: i32,
+}
+impl PtpState {
+    const fn new() -> Self {
+        Self {
+            config: narf_net::nic::TimestampConfig {
+                tx: false,
+                rx: false,
+            },
+            ppb: 0,
+        }
+    }
+}
+
 pub struct E1000 {
     mmio: MmioRegion,
     /// TX descriptor-ring DMA buffer.
@@ -2288,6 +2363,11 @@ pub struct E1000 {
     /// LSC. Per-instance: the old module-level `LSC_PENDING` could
     /// only flag one NIC's transition (issue #791).
     lsc_pending: AtomicBool,
+    /// PTP clock state (#4076): hwtstamp config + dialed frequency.
+    ptp: IrqSafeSpinLock<PtpState>,
+    /// Registered PHC index (`/dev/ptpN`), -1 on parts without a
+    /// PTP block, before probe registers it, or after detach.
+    phc_index: AtomicI32,
 }
 
 // SAFETY: `E1000` only auto-fails `Send` because `MmioRegion`/`DmaBuffer`
@@ -2752,6 +2832,8 @@ impl E1000 {
             addr: device.addr,
             ifname: crate::publish::IfName::new(),
             lsc_pending: AtomicBool::new(false),
+            ptp: IrqSafeSpinLock::new(PtpState::new()),
+            phc_index: AtomicI32::new(-1),
         };
 
         // Pump tasks are spawned by the caller (probe) once it has
@@ -4366,6 +4448,35 @@ impl narf_net::nic::NicControl for E1000MtuControl {
     }
 
     /// Linux `e1000e_set_pauseparam`.
+    /// ethtool `ts_info` (#4076): on PTP-capable parts, software
+    /// timestamping plus RAW_HARDWARE for the registered PHC;
+    /// classic parts keep the software-only default. TX/RX
+    /// hardware capture is not claimed until delivery lands.
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        if ptp_capable(self.controller.did) {
+            ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
+        } else {
+            ((1 << 1) | (1 << 3) | (1 << 4), 1, 1)
+        }
+    }
+    fn clock_index(&self) -> i32 {
+        self.controller.phc_index.load(Ordering::Acquire)
+    }
+    fn clock_get(&self) -> narf_net::nic::Result<u64> {
+        self.controller.clock_read_ns()
+    }
+    fn clock_set(&self, ns: u64) -> narf_net::nic::Result<()> {
+        self.controller.clock_set_ns(ns)
+    }
+    fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> narf_net::nic::Result<()> {
+        self.controller.clock_adjust(delta_ns, ppb)
+    }
+    fn timestamp_config(&self) -> narf_net::nic::Result<narf_net::nic::TimestampConfig> {
+        Ok(self.controller.ptp_config())
+    }
+    fn timestamps(&self, config: narf_net::nic::TimestampConfig) -> narf_net::nic::Result<()> {
+        self.controller.set_ptp_config(config)
+    }
     fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> narf_net::nic::Result<()> {
         self.controller
             .set_pause(EthtoolPause {
@@ -4396,11 +4507,37 @@ pub fn e1000_detach(index: usize) {
         return;
     }
     device.detach_device();
+    let phc = device.phc_index.swap(-1, Ordering::AcqRel);
+    if phc >= 0 {
+        narf_time::phc::unregister(phc as u32);
+    }
     let name = device.ifname();
     crate::publish::publish_link(name, crate::publish::LinkSample::DOWN);
     crate::publish::clear_rx_mirror_attached(name);
     let _ = narf_net::iface::unregister(name);
     narf_power::device_pm::unregister_device_pm(name);
+}
+
+/// PHC registry handle for one e1000e port (#4076): weak, so an
+/// open `/dev/ptpN` never keeps a detached controller alive.
+#[derive(Debug)]
+struct E1000PhcDevice(alloc::sync::Weak<E1000>);
+impl narf_time::phc::HardwareClock for E1000PhcDevice {
+    fn read_ns(&self) -> Result<u64, i32> {
+        self.0.upgrade().ok_or(19)?.clock_read_ns()
+    }
+    fn set_ns(&self, ns: u64) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_set_ns(ns)
+    }
+    fn adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_adjust(delta_ns, ppb)
+    }
+    fn max_adjust_ppb(&self) -> u32 {
+        ptp_codec::MAX_PPB
+    }
+    fn frequency_ppb(&self) -> i32 {
+        self.0.upgrade().map_or(0, |c| c.ptp.lock().ppb)
+    }
 }
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -4494,6 +4631,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         },
     );
     dev.ifname.set(name.clone());
+    // PTP hardware clock (#4076), capable parts only: register
+    // so ethtool ts_info reports a clock index /dev/ptpN can
+    // open. Classic 8254x parts register nothing. Detach
+    // unregisters.
+    if ptp_capable(dev.did) {
+        let phc = narf_time::phc::register(Arc::new(E1000PhcDevice(Arc::downgrade(&dev))));
+        dev.phc_index.store(phc as i32, Ordering::Release);
+        narf_filesystem::devfs_ptp::register();
+    }
     // Device-PM registration (#793): system suspend fans out
     // through `E1000::suspend` / `E1000::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
@@ -5550,6 +5696,92 @@ impl E1000 {
     }
 
     /// The configured pause policy (`e1000e_get_pauseparam`).
+    /// Read the PTP clock (SYSTIML latch + SYSTIMH, #4076).
+    /// `Err(EOPNOTSUPP)` on parts without the clock block,
+    /// `Err(ENODEV)` while detached or on an out-of-range
+    /// nanoseconds field.
+    pub fn clock_read_ns(&self) -> Result<u64, i32> {
+        if !ptp_capable(self.did) {
+            return Err(95);
+        }
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ns = unsafe { self.mmio.read32(ptp_codec::REG_SYSTIML) };
+        // SAFETY: same mapping; low read latches high.
+        let sec = unsafe { self.mmio.read32(ptp_codec::REG_SYSTIMH) };
+        ptp_codec::systim_join(ns, sec).ok_or(19)
+    }
+
+    /// Set the PTP clock (see [`E1000::clock_read_ns`] for the
+    /// capability/detach refusals; `Err(EINVAL)` past the 32-bit
+    /// seconds field).
+    pub fn clock_set_ns(&self, ns: u64) -> Result<(), i32> {
+        if !ptp_capable(self.did) {
+            return Err(95);
+        }
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let (ns_field, sec_field) = ptp_codec::systim_split(ns).ok_or(22)?;
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp_codec::REG_SYSTIML, ns_field);
+            self.mmio.write32(ptp_codec::REG_SYSTIMH, sec_field);
+        }
+        Ok(())
+    }
+
+    /// Adjust the PTP clock: `delta_ns` steps SYSTIM, `ppb`
+    /// programs TIMINCA. `Err(ERANGE)` past the TIMINCA bound,
+    /// with nothing programmed.
+    pub fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        if !ptp_capable(self.did) {
+            return Err(95);
+        }
+        let word = ptp_codec::timinca_word(ppb).ok_or(34)?;
+        if delta_ns != 0 {
+            let now = self.clock_read_ns()?;
+            let next = u64::try_from(i128::from(now) + i128::from(delta_ns)).map_err(|_| 22)?;
+            self.clock_set_ns(next)?;
+        }
+        let mut ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp_codec::REG_TIMINCA, word);
+        }
+        ptp.ppb = ppb;
+        Ok(())
+    }
+
+    /// Current hwtstamp config (always off until capture lands).
+    pub fn ptp_config(&self) -> narf_net::nic::TimestampConfig {
+        self.ptp.lock().config
+    }
+
+    /// Apply an hwtstamp config. Disabling clears the TSYNC
+    /// block on capable parts; enabling TX/RX capture is
+    /// `Err(EOPNOTSUPP)` until descriptor-timestamp delivery.
+    pub fn set_ptp_config(&self, config: narf_net::nic::TimestampConfig) -> Result<(), i32> {
+        if config.tx || config.rx || !ptp_capable(self.did) {
+            return Err(95);
+        }
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let mut ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp_codec::REG_TSYNCTXCTL, 0);
+            self.mmio.write32(ptp_codec::REG_TSYNCRXCTL, 0);
+        }
+        ptp.config = config;
+        Ok(())
+    }
+
     pub fn pause(&self) -> EthtoolPause {
         *self.pause.lock()
     }
@@ -6665,6 +6897,8 @@ mod tests {
                 addr: narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(0, 0, 0, 0)),
                 ifname: crate::publish::IfName::new(),
                 lsc_pending: AtomicBool::new(false),
+                ptp: IrqSafeSpinLock::new(PtpState::new()),
+                phc_index: AtomicI32::new(-1),
             };
             // Bring-up register program (steps 4–6), minus the IRQ
             // install: rings, filters, link up.
@@ -6739,6 +6973,69 @@ mod tests {
             }
         }
     }
+
+    /// #4076: e1000e PHC clock over fake MMIO — classic 82540
+    /// refuses (no clock block), 82574 set/read round-trips
+    /// through SYSTIM, adjust programs TIMINCA, hwtstamp enable
+    /// is refused, and PHC registration reports a live index.
+    fn smoke_e1000_phc_clock() -> TestResult {
+        use narf_net::nic::NicControl;
+        let fixture = TxTimeoutFixture::new();
+        let mut device = fixture.device;
+        if device.clock_read_ns().is_ok() || super::ptp_capable(device.did) {
+            return TestResult::Fail("classic 82540 claimed a PTP clock");
+        }
+        device.did = super::E1000E_DEV_82574L;
+        let device = alloc::sync::Arc::new(device);
+        if device.clock_set_ns(1_500_000_001).is_err()
+            || device.clock_read_ns() != Ok(1_500_000_001)
+        {
+            return TestResult::Fail("e1000e SYSTIM set/read round-trip wrong");
+        }
+        if device.clock_adjust(500_000_000, -1_000).is_err()
+            || device.clock_read_ns() != Ok(2_000_000_001)
+            || device.ptp.lock().ppb != -1_000
+        {
+            return TestResult::Fail("e1000e clock adjust step/frequency wrong");
+        }
+        if device.clock_adjust(0, 62_500_000).is_ok() {
+            return TestResult::Fail("e1000e clock accepted out-of-range ppb");
+        }
+        let control = super::E1000MtuControl {
+            controller: device.clone(),
+        };
+        if control.clock_index() != -1
+            || control.timestamp_info() != ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
+        {
+            return TestResult::Fail("e1000e ts_info/clock_index wrong before registration");
+        }
+        if control
+            .timestamps(narf_net::nic::TimestampConfig {
+                tx: true,
+                rx: false,
+            })
+            .is_ok()
+        {
+            return TestResult::Fail("e1000e claimed TX hwtstamp capture it does not deliver");
+        }
+        let index = narf_time::phc::register(alloc::sync::Arc::new(super::E1000PhcDevice(
+            alloc::sync::Arc::downgrade(&device),
+        )));
+        device
+            .phc_index
+            .store(index as i32, core::sync::atomic::Ordering::Release);
+        let registered = control.clock_index() == index as i32
+            && narf_time::phc::get(index).is_some_and(|c| c.read_ns() == Ok(2_000_000_001));
+        narf_time::phc::unregister(index);
+        device
+            .phc_index
+            .store(-1, core::sync::atomic::Ordering::Release);
+        if !registered || narf_time::phc::get(index).is_some() {
+            return TestResult::Fail("e1000e PHC registration/unregistration wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_phc_clock);
 
     /// In-memory register bank for the PM fixtures: 16 KiB of BAR0
     /// window, covering every register the suspend/resume plans

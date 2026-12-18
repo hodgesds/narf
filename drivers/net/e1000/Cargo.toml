@@ -54,6 +54,7 @@ builtin = [
     "dep:narf-aml",
     "dep:narf-time",
     "dep:narf-power",
+    "dep:narf-filesystem",
 ]
 # Module: NO kernel crates. The only undefined symbols in the `.ko` are the
 # C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u` gate enforces that.
@@ -82,6 +83,7 @@ narf-arch         = { path = "../../../arch", optional = true }
 narf-acpi         = { path = "../../../acpi", optional = true }
 narf-aml          = { path = "../../../aml", optional = true }
 narf-time         = { path = "../../../time", optional = true }
+narf-filesystem   = { path = "../../../filesystem", optional = true }
 
 [lints]
 workspace = true
