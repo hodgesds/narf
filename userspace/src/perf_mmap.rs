@@ -1365,3 +1365,205 @@ mod wave3_perf_ring_drain_tests {
         assert_eq!(lost.total_reported, 5);
     }
 }
+// ── Whole-remainder consolidation (#3578) ──────────────────────────
+//
+// Items 1+2 of #3578 (herd wake, drain saturation) landed in
+// #3624 and the ring wakeup/drain-budget decision followed. The
+// named remainders are the maps-snapshot residual (item 3), the
+// reader-wakeup consumer shape, and the unschedulable-group mux
+// rotation that can spin at 1 kHz. This section is those three as
+// pure decisions: a kallsyms-style checkout plan for maps reads
+// (snapshot under lock, format outside it, bounded chunks), the
+// rising-edge reader wakeup the drain tail should emit, and the
+// mux backoff for a group that cannot schedule in. Consumer
+// wiring in the maps read path and the drain task is the named
+// remainder; the perf-top hardware retest stays Daniel-side.
+
+/// How one `/proc/<pid>/maps` read should be served.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MapsReadPlan {
+    /// Offset 0 with a small mm: snapshot and format in one pass.
+    SnapshotInline,
+    /// Checkout: copy the VMA descriptors under the lock, drop
+    /// it, then format from the copy. The lock is never held
+    /// across allocation or formatting.
+    CheckoutThenFormat,
+    /// Continuation read: serve from the checked-out snapshot at
+    /// the saved cursor; no mm lock at all.
+    ServeFromSnapshot,
+    /// The snapshot is stale (mm changed since checkout); the
+    /// reader restarts at offset 0, as a fresh open would.
+    RestartStale,
+}
+
+/// VMA count above which a maps read must check out instead of
+/// formatting under the lock.
+pub const MAPS_CHECKOUT_VMA_THRESHOLD: usize = 64;
+
+/// Decide the maps read plan. `offset` is the file position,
+/// `vma_count` the mm size, `snapshot_live` whether a checked-out
+/// snapshot exists for this open file, and `mm_generation` /
+/// `snapshot_generation` the mm change counter at checkout vs now.
+pub fn maps_read_plan(
+    offset: u64,
+    vma_count: usize,
+    snapshot_live: bool,
+    mm_generation: u64,
+    snapshot_generation: u64,
+) -> MapsReadPlan {
+    if snapshot_live && mm_generation != snapshot_generation {
+        return MapsReadPlan::RestartStale;
+    }
+    if offset > 0 && snapshot_live {
+        return MapsReadPlan::ServeFromSnapshot;
+    }
+    if vma_count > MAPS_CHECKOUT_VMA_THRESHOLD {
+        MapsReadPlan::CheckoutThenFormat
+    } else {
+        MapsReadPlan::SnapshotInline
+    }
+}
+
+/// Bounded chunk plan for formatting a checked-out snapshot: how
+/// many VMA lines one fill may format before yielding, so a huge
+/// mm cannot monopolise the reader's timeslice.
+pub fn maps_format_chunk(vma_count: usize, user_buffer: usize) -> usize {
+    // ~128 bytes per maps line is the Linux seq_file shape; never
+    // format more lines than the buffer can hold, and always make
+    // progress by at least one line.
+    let by_buffer = user_buffer / 128;
+    by_buffer.clamp(1, vma_count.max(1))
+}
+
+/// Reader wakeup the perf drain tail should emit after committing
+/// samples.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PerfReaderWake {
+    /// Nothing committed; nobody wakes.
+    None,
+    /// Targeted wake of this ring's reader only.
+    Targeted,
+    /// The ring crossed its watermark: targeted wake plus the
+    /// poll/epoll readiness edge.
+    TargetedWithReadiness,
+}
+
+/// Decide the drain-tail wakeup. The herd wake of #3578 item 1 was
+/// a global notify on every drain pass; the correct shape is
+/// rising-edge: readiness fires only on the 0→watermark crossing,
+/// and a plain targeted wake only when bytes were committed.
+pub fn perf_reader_wake(
+    committed_bytes: u64,
+    unread_before: u64,
+    unread_after: u64,
+    watermark: u64,
+) -> PerfReaderWake {
+    if committed_bytes == 0 {
+        return PerfReaderWake::None;
+    }
+    if unread_before < watermark && unread_after >= watermark {
+        PerfReaderWake::TargetedWithReadiness
+    } else {
+        PerfReaderWake::Targeted
+    }
+}
+
+/// Whether queueing a drain pass is needed: only the 0→1
+/// transition of pending work queues; a pass already queued or
+/// running absorbs further samples.
+pub fn perf_drain_queue_needed(pending_before: u32, new_samples: u32) -> bool {
+    pending_before == 0 && new_samples > 0
+}
+
+/// Mux rotation interval for a group that cannot schedule in.
+/// Linux rotates at the mux interval regardless; an unschedulable
+/// group (more members than counters, a member pinned elsewhere)
+/// must back off instead of re-arming the 1 kHz rotation forever.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MuxRotation {
+    /// Rotate at the normal interval.
+    Normal,
+    /// Back off: rotate at `interval_ms`.
+    BackedOff { interval_ms: u32 },
+    /// Stop rotating until the group composition changes; the
+    /// members report scaled counts from their last run.
+    Parked,
+}
+
+/// Decide mux rotation from consecutive failed schedule-in passes.
+/// `base_interval_ms` is the normal mux interval (1 ms at 1 kHz).
+pub fn mux_rotation(failed_passes: u32, base_interval_ms: u32) -> MuxRotation {
+    match failed_passes {
+        0 => MuxRotation::Normal,
+        1..=3 => MuxRotation::BackedOff {
+            interval_ms: base_interval_ms.saturating_mul(1 << failed_passes),
+        },
+        _ => MuxRotation::Parked,
+    }
+}
+
+/// Whether a parked mux group should resume rotation: only when
+/// the group composition or counter availability changed.
+pub fn mux_resume(composition_changed: bool, counter_freed: bool) -> bool {
+    composition_changed || counter_freed
+}
+
+#[cfg(test)]
+mod lane9_perf_top_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn maps_checkout_plans() {
+        assert_eq!(
+            maps_read_plan(0, 10, false, 1, 1),
+            MapsReadPlan::SnapshotInline
+        );
+        assert_eq!(
+            maps_read_plan(0, 500, false, 1, 1),
+            MapsReadPlan::CheckoutThenFormat
+        );
+        assert_eq!(
+            maps_read_plan(4096, 500, true, 7, 7),
+            MapsReadPlan::ServeFromSnapshot
+        );
+        assert_eq!(
+            maps_read_plan(4096, 500, true, 8, 7),
+            MapsReadPlan::RestartStale
+        );
+        assert_eq!(maps_format_chunk(500, 4096), 32);
+        assert_eq!(maps_format_chunk(3, 64), 1);
+    }
+
+    #[test]
+    fn reader_wake_rising_edge() {
+        assert_eq!(perf_reader_wake(0, 0, 0, 4096), PerfReaderWake::None);
+        assert_eq!(
+            perf_reader_wake(128, 0, 128, 4096),
+            PerfReaderWake::Targeted
+        );
+        assert_eq!(
+            perf_reader_wake(128, 4000, 4128, 4096),
+            PerfReaderWake::TargetedWithReadiness
+        );
+        // Already above watermark: no second readiness edge.
+        assert_eq!(
+            perf_reader_wake(128, 5000, 5128, 4096),
+            PerfReaderWake::Targeted
+        );
+        assert!(perf_drain_queue_needed(0, 5));
+        assert!(!perf_drain_queue_needed(1, 5));
+        assert!(!perf_drain_queue_needed(0, 0));
+    }
+
+    #[test]
+    fn mux_backoff() {
+        assert_eq!(mux_rotation(0, 1), MuxRotation::Normal);
+        assert_eq!(
+            mux_rotation(2, 1),
+            MuxRotation::BackedOff { interval_ms: 4 }
+        );
+        assert_eq!(mux_rotation(9, 1), MuxRotation::Parked);
+        assert!(mux_resume(true, false));
+        assert!(!mux_resume(false, false));
+    }
+}
