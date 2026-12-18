@@ -147,6 +147,30 @@ fn numa_node_count() -> u32 {
     n.max(1)
 }
 
+/// Nodes with at least one CPU in their proximity domain
+/// (Linux `node_states[N_CPU]`, `/sys/devices/system/node/has_cpu`).
+fn numa_has_cpu_mask() -> u64 {
+    let mut mask = 0u64;
+    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES as u32 {
+        if node_cpulist_string(node) != "\n" {
+            mask |= 1u64 << node;
+        }
+    }
+    mask
+}
+
+/// Nodes with memory online (Linux `node_states[N_MEMORY]`,
+/// `has_memory`): the online set, plus node 0 on a firmware-less
+/// single-node machine whose allocator reports no online mask yet.
+fn numa_has_memory_mask() -> u64 {
+    let mask = narf_memory::online_node_mask();
+    if mask == 0 {
+        1
+    } else {
+        mask
+    }
+}
+
 fn numa_online_list() -> String {
     let mask = narf_memory::online_node_mask();
     let mut out = String::new();
@@ -3912,13 +3936,24 @@ pub fn populate_numa_nodes() {
         format!("{:x}\n", narf_memory::MEMORY_BLOCK_SIZE)
     });
 
-    // Online membership is live: allocator hotplug updates are immediately
-    // visible without rebuilding sysfs. All architectural slots are possible.
+    // Online membership is live: allocator hotplug updates are
+    // immediately visible without rebuilding sysfs. `possible`
+    // (Linux `node_states[N_POSSIBLE]`) is the set firmware made
+    // present — online memory nodes plus CPU-only domains — not
+    // every architectural slot: reporting `0-{MAX-1}` made
+    // numactl/libnuma probe dozens of nodes that do not exist
+    // (#3705 defect 19). NARF has no separate possible set from
+    // SRAT hotplug flags yet, so present is the honest bound.
     kobject_add_attr(&node_dir, "online", numa_online_list);
     kobject_add_attr(&node_dir, "possible", || {
-        format!("0-{}\n", narf_memory::FRAME_MAX_NUMA_NODES - 1)
+        node_mask_list(numa_has_memory_mask() | numa_has_cpu_mask())
+    });
+    kobject_add_attr(&node_dir, "has_cpu", || node_mask_list(numa_has_cpu_mask()));
+    kobject_add_attr(&node_dir, "has_memory", || {
+        node_mask_list(numa_has_memory_mask())
     });
     kobject_add_attr(&node_dir, "has_normal_memory", numa_online_list);
+    kobject_add_attr(&node_dir, "has_high_memory", || "\n".to_string());
 
     let present = narf_memory::online_node_mask();
     for node in 0..narf_memory::FRAME_MAX_NUMA_NODES as u32 {
