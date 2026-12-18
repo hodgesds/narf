@@ -48,6 +48,8 @@ pub mod misc;
 pub mod pids;
 #[cfg(feature = "cgroup-psi")]
 pub mod psi;
+#[cfg(feature = "cgroup-rdma")]
+pub mod rdma;
 pub mod root_flags;
 
 use alloc::boxed::Box;
@@ -84,6 +86,8 @@ pub fn register_builtin_controllers() {
     register_controller(Arc::new(io::IoController));
     #[cfg(feature = "cgroup-hugetlb")]
     register_controller(Arc::new(hugetlb::HugetlbController));
+    #[cfg(feature = "cgroup-rdma")]
+    register_controller(Arc::new(rdma::RdmaController));
 }
 
 // ── Cgroup type (v2 §"Threads") ─────────────────────────────────────
