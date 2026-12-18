@@ -186,6 +186,14 @@ pub struct PartnerReports {
     pub alert_count: u32,
     pub last_battery_status: Option<u32>,
     pub battery_status_count: u32,
+    /// Most recent Vendor_Defined header word received in
+    /// Ready (structured VDM header or unstructured VID
+    /// word), verbatim, and how many arrived. The source
+    /// engine owns no altmode, so each is answered
+    /// Not_Supported/Reject; recording the header lets the
+    /// Type-C surface see which SVID the partner probed.
+    pub last_vdm_header: Option<u32>,
+    pub vdm_count: u32,
 }
 
 /// Source-role policy engine running on top of a TCPC.
@@ -790,6 +798,25 @@ impl SourcePort {
                         reports.last_battery_status = Some(bsdo);
                         reports.battery_status_count = reports.battery_status_count.wrapping_add(1);
                     }
+                    return Ok(SourceStepOutcome::Idle(SourceState::Ready));
+                }
+                // Vendor_Defined (§6.4.4): altmode discovery
+                // probes (Discover Identity/SVIDs/Modes) are
+                // legal in Ready. This engine owns no altmode
+                // to answer them, so reply Not_Supported at
+                // Rev 3.0 / Reject below it (the same
+                // unsupported reply as unhandled control
+                // messages) and stay in Ready — Hard Resetting
+                // a partner for probing altmodes would tear
+                // down a good contract. The header word is
+                // recorded verbatim for the Type-C surface.
+                Some(DataMsg::VendorDefined) => {
+                    if let Some(&vdm_header) = objs.first() {
+                        let mut reports = self.partner_reports.lock();
+                        reports.last_vdm_header = Some(vdm_header);
+                        reports.vdm_count = reports.vdm_count.wrapping_add(1);
+                    }
+                    self.send_control(self.negotiated_rev().unsupported_reply())?;
                     return Ok(SourceStepOutcome::Idle(SourceState::Ready));
                 }
                 Some(DataMsg::Bist) if !objs.is_empty() => {
@@ -3466,6 +3493,29 @@ pub(crate) mod tests {
             || port.state() != SourceState::Ready
         {
             return TestResult::Fail("Alert/Battery_Status not recorded verbatim");
+        }
+        // A Vendor_Defined probe in Ready is answered
+        // Not_Supported (Rev 3.0), recorded, and does not
+        // Hard Reset the contract.
+        let h = Header::data(
+            DataMsg::VendorDefined,
+            DataRole::Ufp,
+            PowerRole::Sink,
+            SpecRev::R3_0,
+            2,
+            1,
+        );
+        // Structured VDM header: SVID 0xFF00, Discover Identity.
+        chip.enqueue_rx(encode_message(h, &[0xFF00_8001]));
+        let _ = port.step(&cap).unwrap();
+        let reports = port.partner_reports();
+        let (reply, _) = decode_message(chip.sent().last().unwrap()).expect("decode");
+        if reports.last_vdm_header != Some(0xFF00_8001)
+            || reports.vdm_count != 1
+            || port.state() != SourceState::Ready
+            || CtrlMsg::from_u8(reply.msg_type) != Some(CtrlMsg::NotSupported)
+        {
+            return TestResult::Fail("VDM probe not Not_Supported/recorded in Ready");
         }
         // Detach/reset clears them: a replacement partner does
         // not inherit the previous one's reports.
