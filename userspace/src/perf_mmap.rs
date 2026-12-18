@@ -1567,3 +1567,85 @@ mod lane9_perf_top_remainder_tests {
         assert!(!mux_resume(false, false));
     }
 }
+
+// ── Closes-whole consumer wiring (#3578) ────────────────────────────
+// The drain tail and maps reader consume the decisions above as one
+// plan: rising-edge targeted reader wake (never the global herd
+// notify), drain queueing only on the 0->1 transition, mux backoff
+// for unschedulable groups, and the maps checkout/restart plan with
+// its bounded format chunk. Perf-top hardware retest stays
+// Daniel-side.
+
+/// One drain-tail/maps consumer decision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PerfTopConsumerPlan {
+    /// Reader wakeup to emit for the committed samples.
+    pub reader_wake: PerfReaderWake,
+    /// Whether a drain pass must be queued (0->1 only).
+    pub queue_drain: bool,
+    /// Mux rotation state for an unschedulable group.
+    pub mux: MuxRotation,
+    /// Maps read plan for the symbolization reader.
+    pub maps: MapsReadPlan,
+    /// Bounded VMA lines one maps fill may format.
+    pub maps_chunk: usize,
+}
+
+/// Build the consumer plan from drain and maps state.
+#[allow(clippy::too_many_arguments)]
+pub fn perf_top_consumer_plan(
+    committed_bytes: u64,
+    unread_before: u64,
+    unread_after: u64,
+    watermark: u64,
+    pending_before: u32,
+    new_samples: u32,
+    mux_failed_passes: u32,
+    maps_offset: u64,
+    vma_count: usize,
+    snapshot_live: bool,
+    mm_generation: u64,
+    snapshot_generation: u64,
+    user_buffer: usize,
+) -> PerfTopConsumerPlan {
+    PerfTopConsumerPlan {
+        reader_wake: perf_reader_wake(committed_bytes, unread_before, unread_after, watermark),
+        queue_drain: perf_drain_queue_needed(pending_before, new_samples),
+        mux: mux_rotation(mux_failed_passes, 1),
+        maps: maps_read_plan(
+            maps_offset,
+            vma_count,
+            snapshot_live,
+            mm_generation,
+            snapshot_generation,
+        ),
+        maps_chunk: maps_format_chunk(vma_count, user_buffer),
+    }
+}
+
+#[cfg(test)]
+mod closes_perf_top_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_plan_is_rising_edge_and_bounded() {
+        // Watermark crossing wakes targeted+readiness, queues the
+        // drain on 0->1, backs mux off, checks maps out bounded.
+        let plan =
+            perf_top_consumer_plan(128, 4000, 4128, 4096, 0, 5, 2, 0, 500, false, 7, 7, 4096);
+        assert_eq!(plan.reader_wake, PerfReaderWake::TargetedWithReadiness);
+        assert!(plan.queue_drain);
+        assert_eq!(plan.mux, MuxRotation::BackedOff { interval_ms: 4 });
+        assert_eq!(plan.maps, MapsReadPlan::CheckoutThenFormat);
+        assert_eq!(plan.maps_chunk, 32);
+        // Steady state: no second readiness edge, no re-queue, a
+        // stale maps snapshot restarts instead of serving torn data.
+        let plan =
+            perf_top_consumer_plan(128, 5000, 5128, 4096, 1, 5, 9, 4096, 500, true, 8, 7, 4096);
+        assert_eq!(plan.reader_wake, PerfReaderWake::Targeted);
+        assert!(!plan.queue_drain);
+        assert_eq!(plan.mux, MuxRotation::Parked);
+        assert_eq!(plan.maps, MapsReadPlan::RestartStale);
+        assert!(mux_resume(true, false));
+    }
+}
