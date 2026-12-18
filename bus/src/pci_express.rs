@@ -289,6 +289,142 @@ pub fn apply_aspm_policy(
     Ok(Some(field))
 }
 
+/// The platform ASPM policy in force (#1849), as an
+/// [`AspmPolicy`] discriminant. `Default` at boot: firmware's
+/// programming stands until platform code (boot parameter or the
+/// sysfs policy write side, Linux
+/// `/sys/module/pcie_aspm/parameters/policy`) selects otherwise —
+/// the same default Linux ships when the OS is not handed ASPM
+/// control. Probe-time programming reads this, so a policy set
+/// before enumeration reaches every link `pcieport` probes.
+static ASPM_POLICY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+impl AspmPolicy {
+    const fn discriminant(self) -> u8 {
+        match self {
+            AspmPolicy::Default => 0,
+            AspmPolicy::Powersave => 1,
+            AspmPolicy::L1Only => 2,
+            AspmPolicy::Performance => 3,
+        }
+    }
+
+    const fn from_discriminant(value: u8) -> Self {
+        match value {
+            1 => AspmPolicy::Powersave,
+            2 => AspmPolicy::L1Only,
+            3 => AspmPolicy::Performance,
+            _ => AspmPolicy::Default,
+        }
+    }
+
+    /// The Linux policy name (`aspm_policy` strings in
+    /// drivers/pci/pcie/aspm.c): `default`, `performance`,
+    /// `powersave`, `powersupersave` (the L1-only policy).
+    pub const fn name(self) -> &'static str {
+        match self {
+            AspmPolicy::Default => "default",
+            AspmPolicy::Powersave => "powersave",
+            AspmPolicy::L1Only => "powersupersave",
+            AspmPolicy::Performance => "performance",
+        }
+    }
+
+    /// Parse a Linux policy name, as written to the sysfs policy
+    /// file or `pcie_aspm.policy=`; trailing newline tolerated.
+    /// Unknown names refuse (`None`) rather than silently
+    /// selecting a policy the writer did not ask for.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "default" => Some(AspmPolicy::Default),
+            "powersave" => Some(AspmPolicy::Powersave),
+            "powersupersave" => Some(AspmPolicy::L1Only),
+            "performance" => Some(AspmPolicy::Performance),
+            _ => None,
+        }
+    }
+}
+
+/// The platform ASPM policy currently in force.
+pub fn aspm_policy() -> AspmPolicy {
+    AspmPolicy::from_discriminant(ASPM_POLICY.load(core::sync::atomic::Ordering::Acquire))
+}
+
+/// Select the platform ASPM policy. Links probed afterwards are
+/// programmed at probe; already-probed links keep their state
+/// until the sysfs write side re-applies (Linux re-applies to
+/// every link on a policy write — that walk is the remainder).
+pub fn set_aspm_policy(policy: AspmPolicy) {
+    ASPM_POLICY.store(policy.discriminant(), core::sync::atomic::Ordering::Release);
+}
+
+/// Links whose ASPM Control field probe-time policy programming
+/// wrote (#1849).
+pub static ASPM_POLICY_APPLIED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Apply the platform ASPM policy to every link below `bridge`
+/// (#1849): each endpoint function on the bridge's secondary bus
+/// gets [`apply_aspm_policy`] against the bridge. This is the
+/// probe-time caller the decision + programmer lacked — without
+/// it ASPM state stayed firmware's choice on every link and each
+/// driver saved/restored around a state nobody owned. Returns
+/// how many links were programmed; `Default` programs none and
+/// touches nothing. A function without a PCIe capability is
+/// skipped, not fatal: one legacy function below a port must not
+/// block policy for its siblings.
+pub fn apply_aspm_policy_downstream(
+    cap: &Cap<BusDeviceCap, Write>,
+    bridge: &BusDevice,
+    endpoints: &[BusDevice],
+) -> usize {
+    let policy = aspm_policy();
+    if policy == AspmPolicy::Default {
+        return 0;
+    }
+    let mut applied = 0;
+    for endpoint in endpoints {
+        if matches!(
+            apply_aspm_policy(cap, policy, endpoint, bridge),
+            Ok(Some(_))
+        ) {
+            applied += 1;
+            ASPM_POLICY_APPLIED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    applied
+}
+
+/// Re-apply the platform ASPM policy to every enumerated link
+/// (#1849): the sysfs policy write side (Linux
+/// `pcie_aspm_set_policy` walks every link on a policy change).
+/// Each bridge's links are programmed through a cap claimed for
+/// that bridge via the registry authority — no new ungated mint.
+/// Returns how many links were programmed.
+pub fn reapply_aspm_policy_all() -> usize {
+    if aspm_policy() == AspmPolicy::Default {
+        return 0;
+    }
+    let authority = crate::registry::bootstrap_registry_authority();
+    let mut applied = 0;
+    for bridge in crate::registry::devices() {
+        let Some((secondary, _)) = crate::pci::bridge_bus_range(&bridge) else {
+            continue;
+        };
+        let endpoints: alloc::vec::Vec<BusDevice> = crate::pci_cfg::subordinates(&bridge)
+            .into_iter()
+            .filter(|d| matches!(d.addr, crate::BusAddr::Pcie(a) if a.bus == secondary))
+            .collect();
+        if endpoints.is_empty() {
+            continue;
+        }
+        if let Ok((_, cap)) = crate::registry::claim_device_cap(&authority, bridge.addr) {
+            applied += apply_aspm_policy_downstream(&cap, &bridge, &endpoints);
+        }
+    }
+    applied
+}
+
 /// Read-modify-write Link Control (PCIe cap + 0x10): clear `clear`,
 /// then set `set`. Returns the value *before* the write so callers
 /// can restore it — Linux `pcie_capability_clear_and_set_word(dev,
@@ -799,6 +935,38 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_express", smoke_aspm_policy_control);
+
+    fn smoke_aspm_policy_names() -> TestResult {
+        // Linux policy names round-trip; unknown names refuse.
+        for policy in [
+            AspmPolicy::Default,
+            AspmPolicy::Powersave,
+            AspmPolicy::L1Only,
+            AspmPolicy::Performance,
+        ] {
+            if AspmPolicy::parse(policy.name()) != Some(policy) {
+                return TestResult::Fail("ASPM policy name must round-trip");
+            }
+        }
+        if AspmPolicy::parse("powersupersave\n") != Some(AspmPolicy::L1Only)
+            || AspmPolicy::parse("aggressive").is_some()
+            || AspmPolicy::parse("").is_some()
+        {
+            return TestResult::Fail("ASPM policy parse drift");
+        }
+        // The platform policy defaults to Default (firmware's
+        // choice stands) and the setter is observable. Restore
+        // the prior value: other fixtures share this static.
+        let prior = aspm_policy();
+        set_aspm_policy(AspmPolicy::Powersave);
+        let observed = aspm_policy();
+        set_aspm_policy(prior);
+        if observed != AspmPolicy::Powersave || aspm_policy() != prior {
+            return TestResult::Fail("ASPM platform policy state drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_aspm_policy_names);
 
     fn smoke_ltr_word_saturates_at_defined_scale() -> TestResult {
         // 0 = no tolerance; VMD quirk word 0x1003 = 3145728 ns

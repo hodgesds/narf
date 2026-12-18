@@ -385,6 +385,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             }
         }
     }
+    // Platform ASPM policy (#1849): program every link below this
+    // port from the policy in force, before downstream drivers
+    // bind — Linux `pcie_aspm_init_link_state` runs at device
+    // configuration for the same reason. `Default` (the boot
+    // policy) touches nothing. Only functions on the secondary
+    // bus are this port's links; deeper functions belong to the
+    // switch ports above them, whose own probes program them.
+    if let Some((secondary, _)) = crate::pci::bridge_bus_range(&device) {
+        let endpoints: Vec<BusDevice> = crate::pci_cfg::subordinates(&device)
+            .into_iter()
+            .filter(|d| matches!(d.addr, crate::BusAddr::Pcie(a) if a.bus == secondary))
+            .collect();
+        crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
+    }
     WIRED.lock().push(WiredPort {
         addr: device.addr,
         vector,
