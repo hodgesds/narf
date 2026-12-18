@@ -33,6 +33,7 @@ extern crate alloc;
 use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pcm};
 
 pub mod codec;
+pub mod dyn_pcm;
 pub mod ids;
 pub mod sof;
 pub mod sof_dsp_param;
