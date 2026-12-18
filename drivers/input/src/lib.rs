@@ -30,6 +30,7 @@ pub mod i2c_hid;
 pub mod i2c_hid_bind;
 pub mod i2c_hid_keyboard;
 pub mod i2c_hid_pm;
+pub mod i2c_hid_quiesce;
 pub mod i2c_hid_quirks;
 pub mod i2c_hid_touch;
 pub mod i2c_hid_transport;
