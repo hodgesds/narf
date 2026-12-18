@@ -57,9 +57,9 @@
 //! verifiable against Linux ixgbe @ cbbddb6 from the sources
 //! available to this lane, so no cause bit is programmed; wiring
 //! the misc-vector cause to the pump is the follow-up),
-//! `SET_MULTICAST` / `GET_RETA` / `GET_RSS_KEY` / `UPDATE_XCAST_MODE`
-//! / `GET_PF_LINK_STATE` / `FEATURES_NEGOTIATE` (all NACKed;
-//! `GET_LINK_STATE` / `GET_PF_LINK_STATE` are answered),
+//! (the VF mailbox remainder — `SET_MULTICAST`, `GET_RETA`,
+//! `GET_RSS_KEY`, `UPDATE_XCAST_MODE`, `FEATURES_NEGOTIATE` —
+//! is answered in the dispatcher below, #3751),
 //! 32-VF mode (4 queues/pool — `MTQC_32VF` needs its `MRQC` 32-pool
 //! no-RSS pairing grounded before it is programmed), spoof-check
 //! enforcement (only the `VMECM` counting bit is set on RESET;
@@ -376,7 +376,7 @@ pub const MBVFICR_VFACK_VF1: u32 = 0x1_0000;
 pub const VF_RESET: u32 = 0x01;
 /// VF requests PF to set its MAC address.
 pub const VF_SET_MAC_ADDR: u32 = 0x02;
-/// VF requests PF to set a multicast address (NACKed: unimplemented).
+/// VF requests PF to set multicast hash filters.
 pub const VF_SET_MULTICAST: u32 = 0x03;
 /// VF requests PF to set a VLAN.
 pub const VF_SET_VLAN: u32 = 0x04;
@@ -388,11 +388,11 @@ pub const VF_SET_MACVLAN: u32 = 0x06;
 pub const VF_API_NEGOTIATE: u32 = 0x08;
 /// Get the VF's queue configuration.
 pub const VF_GET_QUEUES: u32 = 0x09;
-/// VF requests RETA (NACKed: unimplemented).
+/// VF requests RETA (compressed 2 bits/entry, API 1.2+).
 pub const VF_GET_RETA: u32 = 0x0A;
-/// VF requests the RSS key (NACKed: unimplemented).
+/// VF requests the RSS key (10 words, API 1.2+).
 pub const VF_GET_RSS_KEY: u32 = 0x0B;
-/// VF requests a multicast-mode update (NACKed: unimplemented).
+/// VF requests a multicast-mode (xcast) update.
 pub const VF_UPDATE_XCAST_MODE: u32 = 0x0C;
 /// VF requests an IPsec SA add (NACKed: unimplemented).
 pub const VF_IPSEC_ADD: u32 = 0x0D;
@@ -403,8 +403,28 @@ pub const VF_IPSEC_DEL: u32 = 0x0E;
 pub const VF_GET_LINK_STATE: u32 = 0x10;
 /// VF requests the PF link status (answered from `VfTable::pf_link_up`).
 pub const VF_GET_PF_LINK_STATE: u32 = 0x11;
-/// VF negotiates PF features (NACKed: unimplemented).
+/// VF negotiates PF features (API 1.7).
 pub const VF_FEATURES_NEGOTIATE: u32 = 0x12;
+/// Xcast modes (Linux `enum ixgbevf_xcast_modes`): exact-match
+/// only, MTA multicast, multicast-promiscuous (trusted only).
+/// Mode 3 (PROMISC) is X550-and-later in Linux and NACKs here.
+pub const XCAST_MODE_NONE: u32 = 0;
+/// Xcast: broadcast + MTA multicast (`BAM|ROMPE`).
+pub const XCAST_MODE_MULTI: u32 = 1;
+/// Xcast: all multicast (`BAM|ROMPE|MPE`, trusted VF only).
+pub const XCAST_MODE_ALLMULTI: u32 = 2;
+/// Negotiated feature: PF supports VF IPsec offload
+/// (Linux `IXGBEVF_PF_SUP_IPSEC`).
+pub const PF_SUP_IPSEC: u32 = 1 << 0;
+/// Negotiated feature: PF supports the ESX mailbox dialect
+/// (Linux `IXGBEVF_PF_SUP_ESX_MBX`); never advertised here.
+pub const PF_SUP_ESX_MBX: u32 = 1 << 1;
+/// Multicast hashes one VF message can carry (30 u16 values in
+/// words 1..16); more than this flips the VF to MPE.
+pub const MAX_VF_MC_HASHES: usize = 30;
+/// Multicast Table Array base (128 words, 4096 hash bits;
+/// Linux `IXGBE_MTA`, same address the igb/e1000 drivers use).
+pub const REG_MTA_BASE: u64 = 0x05200;
 /// Reply mark: message acknowledged.
 pub const VT_MSGTYPE_ACK: u32 = 0x8000_0000;
 /// Reply mark: message not acknowledged.
@@ -1090,6 +1110,19 @@ pub struct VfState {
     /// Set true by RESET; the dispatch gate that would read it is
     /// commented out in Linux (see module docs).
     pub clear_to_send: bool,
+    /// Multicast hashes from the last `SET_MULTICAST`
+    /// (first [`MAX_VF_MC_HASHES`] stored).
+    pub mc_hashes: [u16; MAX_VF_MC_HASHES],
+    /// Hash count the VF last asked for (may exceed stored).
+    pub mc_count: u16,
+    /// Current xcast mode (`XCAST_MODE_*`).
+    pub xcast_mode: u32,
+    /// PF admin allowed RSS RETA/key queries (Linux
+    /// `rss_query_enabled`, default off: the 82599 table/key
+    /// are shared with the PF).
+    pub rss_query_enabled: bool,
+    /// Features negotiated via `FEATURES_NEGOTIATE`.
+    pub features: u32,
 }
 
 impl VfState {
@@ -1104,6 +1137,11 @@ impl VfState {
             pf_vlan: 0,
             link_enable: true,
             clear_to_send: false,
+            mc_hashes: [0; MAX_VF_MC_HASHES],
+            mc_count: 0,
+            xcast_mode: XCAST_MODE_NONE,
+            rss_query_enabled: false,
+            features: 0,
         }
     }
 }
@@ -1237,9 +1275,15 @@ pub fn dispatch_vf_message_ipsec(
     }
     let mut reply = *msg;
     let pf_link_up = table.pf_link_up;
+    let ipsec_supported = ipsec.is_some();
     let st = &mut table.vfs[vf];
     let result = match word0 & 0xFFFF {
         VF_SET_MAC_ADDR => set_vf_mac_msg(bank, st, vf, pool, msg),
+        VF_SET_MULTICAST => set_vf_multicast_msg(bank, st, vf, msg),
+        VF_GET_RETA => get_vf_reta_msg(bank, st, &mut reply),
+        VF_GET_RSS_KEY => get_vf_rss_key_msg(bank, st, &mut reply),
+        VF_UPDATE_XCAST_MODE => update_vf_xcast_msg(bank, st, vf, msg),
+        VF_FEATURES_NEGOTIATE => negotiate_vf_features_msg(st, ipsec_supported, &mut reply),
         VF_SET_VLAN => set_vf_vlan_msg(bank, st, pool, msg),
         VF_SET_LPE => set_vf_lpe_msg(bank, msg),
         VF_SET_MACVLAN => set_vf_macvlan_msg(bank, st, vf, pool, msg),
@@ -1311,6 +1355,13 @@ fn reset_vf(
     reset_vf_tx_addrs(bank, pool)?;
     st.api = API_10;
     st.clear_to_send = true;
+    st.mc_hashes = [0; MAX_VF_MC_HASHES];
+    st.mc_count = 0;
+    st.xcast_mode = XCAST_MODE_NONE;
+    st.features = 0;
+    // Multicast reception does not survive a VF reset.
+    let reg = vmolr(vf);
+    bank.write32(reg, bank.read32(reg) & !(VMOLR_ROMPE | VMOLR_MPE));
     let mut reply = [0u32; PERMADDR_MSG_LEN];
     if st.mac_set && st.pf_set_mac {
         let (lo, hi) = pack_mac(&st.mac);
@@ -1436,6 +1487,148 @@ fn get_vf_queues_msg(st: &VfState, reply: &mut [u32; MBX_WORDS]) -> Result<(), V
     reply[VF_RX_QUEUES] = QUEUES_PER_POOL as u32;
     reply[VF_TRANS_VLAN] = if st.pf_vlan != 0 { 1 } else { 0 };
     reply[VF_DEF_QUEUE] = 0;
+    Ok(())
+}
+
+/// API versions the 1.2-era query/xcast commands accept
+/// (Linux switch in `ixgbe_get_vf_reta` / `_rss_key` /
+/// `ixgbe_update_vf_xcast_mode`, incl. 1.7).
+fn api_12_era_accepted(api: u8) -> bool {
+    matches!(api, API_12 | API_13 | API_14 | API_16 | API_17)
+}
+
+/// `SET_MULTICAST` (Linux `ixgbe_set_vf_multicast_msg`):
+/// msginfo is the hash count, hashes are u16 values packed
+/// two per word from word 1. Stored hashes set their MTA bit;
+/// VMOLR gets ROMPE for a representable list, MPE when the VF
+/// asked for more than the message can carry, neither for an
+/// empty list. Always ACKs, as Linux does.
+fn set_vf_multicast_msg(
+    bank: &mut impl RegBank,
+    st: &mut VfState,
+    vf: usize,
+    msg: &[u32; MBX_WORDS],
+) -> Result<(), VmdqError> {
+    let count = ((msg[0] & VT_MSGINFO_MASK) >> VT_MSGINFO_SHIFT) as usize;
+    st.mc_count = count as u16;
+    st.mc_hashes = [0; MAX_VF_MC_HASHES];
+    for (j, slot) in st
+        .mc_hashes
+        .iter_mut()
+        .take(count.min(MAX_VF_MC_HASHES))
+        .enumerate()
+    {
+        let word = msg[1 + j / 2];
+        let hash = if j % 2 == 0 {
+            (word & 0xFFFF) as u16
+        } else {
+            (word >> 16) as u16
+        };
+        *slot = hash;
+        // 4096-bit MTA: word = hash[11:5], bit = hash[4:0]
+        // (the igb `mta_set` mapping for the same table).
+        let reg = REG_MTA_BASE + 4 * u64::from((hash >> 5) & 0x7F);
+        bank.write32(reg, bank.read32(reg) | (1u32 << (hash & 0x1F)));
+    }
+    let reg = vmolr(vf);
+    let mut w = bank.read32(reg) & !(VMOLR_ROMPE | VMOLR_MPE);
+    if count > MAX_VF_MC_HASHES {
+        w |= VMOLR_BAM | VMOLR_ROMPE | VMOLR_MPE;
+    } else if count > 0 {
+        w |= VMOLR_BAM | VMOLR_ROMPE;
+    }
+    bank.write32(reg, w);
+    Ok(())
+}
+
+/// `GET_RETA` (Linux `ixgbe_get_vf_reta`): the shared 82599
+/// RETA, compressed to 2 bits per entry in reply words 1..9.
+/// Read from the RETA registers the RSS programming wrote, so
+/// an unprogrammed table honestly reads back as all-queue-0.
+/// Refused unless the PF admin enabled RSS queries.
+fn get_vf_reta_msg(
+    bank: &mut impl RegBank,
+    st: &VfState,
+    reply: &mut [u32; MBX_WORDS],
+) -> Result<(), VmdqError> {
+    if !st.rss_query_enabled || !api_12_era_accepted(st.api) {
+        return Err(VmdqError::BadApi);
+    }
+    for i in 0..8 {
+        let mut word = 0u32;
+        for j in 0..16 {
+            let entry = 16 * i + j;
+            let reg_word = bank.read32(REG_RETA_BASE + 4 * (entry / 4) as u64);
+            let queue = (reg_word >> (8 * (entry % 4))) & 0xFF;
+            word |= (queue & 0x3) << (2 * j);
+        }
+        reply[1 + i] = word;
+    }
+    Ok(())
+}
+
+/// `GET_RSS_KEY` (Linux `ixgbe_get_vf_rss_key`): the shared
+/// 40-byte key in reply words 1..11, read from RSSRK.
+fn get_vf_rss_key_msg(
+    bank: &mut impl RegBank,
+    st: &VfState,
+    reply: &mut [u32; MBX_WORDS],
+) -> Result<(), VmdqError> {
+    if !st.rss_query_enabled || !api_12_era_accepted(st.api) {
+        return Err(VmdqError::BadApi);
+    }
+    for i in 0..10 {
+        reply[1 + i] = bank.read32(REG_RSSRK_BASE + 4 * i as u64);
+    }
+    Ok(())
+}
+
+/// `UPDATE_XCAST_MODE` (Linux `ixgbe_update_vf_xcast_mode`):
+/// word 1 is the mode; an untrusted VF asking past MULTI is
+/// clamped to MULTI, PROMISC (3) and above NACK on 82599.
+fn update_vf_xcast_msg(
+    bank: &mut impl RegBank,
+    st: &mut VfState,
+    vf: usize,
+    msg: &[u32; MBX_WORDS],
+) -> Result<(), VmdqError> {
+    if !api_12_era_accepted(st.api) {
+        return Err(VmdqError::BadApi);
+    }
+    let mut mode = msg[1];
+    if mode > XCAST_MODE_MULTI && !st.trusted {
+        mode = XCAST_MODE_MULTI;
+    }
+    let (disable, enable) = match mode {
+        XCAST_MODE_NONE => (VMOLR_BAM | VMOLR_ROMPE | VMOLR_MPE, 0),
+        XCAST_MODE_MULTI => (VMOLR_MPE, VMOLR_BAM | VMOLR_ROMPE),
+        XCAST_MODE_ALLMULTI => (VMOLR_UPE | VMOLR_VPE, VMOLR_BAM | VMOLR_ROMPE | VMOLR_MPE),
+        _ => return Err(VmdqError::BadApi),
+    };
+    if st.xcast_mode != mode {
+        let reg = vmolr(vf);
+        bank.write32(reg, (bank.read32(reg) & !disable) | enable);
+        st.xcast_mode = mode;
+    }
+    Ok(())
+}
+
+/// `FEATURES_NEGOTIATE` (Linux `ixgbe_negotiate_vf_features`,
+/// API 1.7 only): reply word 1 is the requested feature mask
+/// intersected with what this PF actually supports — IPsec
+/// only when the PF IPsec engine is present, ESX mailbox
+/// never.
+fn negotiate_vf_features_msg(
+    st: &mut VfState,
+    ipsec_supported: bool,
+    reply: &mut [u32; MBX_WORDS],
+) -> Result<(), VmdqError> {
+    if st.api != API_17 {
+        return Err(VmdqError::BadApi);
+    }
+    let supported = if ipsec_supported { PF_SUP_IPSEC } else { 0 };
+    st.features = reply[1] & supported;
+    reply[1] = st.features;
     Ok(())
 }
 
