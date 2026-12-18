@@ -321,3 +321,27 @@ kernel_test_in!(
     "wireless/association",
     smoke_shared_join_spp_amsdu_opt_in_patches_request_rsne_before_tx
 );
+
+fn smoke_wps_ie_builder_and_classifier() -> TestResult {
+    // Issue #2987: WPS element wire form + classification.
+    let ie = match wps_ie(&[0x10, 0x4a, 0x00, 0x01, 0x10]) {
+        Some(ie) => ie,
+        None => return TestResult::Fail("small WPS body must build"),
+    };
+    if ie != [221, 9, 0x00, 0x50, 0xf2, 4, 0x10, 0x4a, 0x00, 0x01, 0x10] {
+        return TestResult::Fail("WPS IE wire form wrong");
+    }
+    if !is_wps_ie(&ie) {
+        return TestResult::Fail("built WPS IE must classify as WPS");
+    }
+    if wps_ie(&[0u8; 252]).is_some() {
+        return TestResult::Fail("oversize WPS body must refuse, not truncate");
+    }
+    let mut p2p = ie.clone();
+    p2p[5] = 9;
+    if is_wps_ie(&p2p) || is_wps_ie(&ie[..5]) || is_wps_ie(&[]) {
+        return TestResult::Fail("non-WPS/short elements must not classify");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/association", smoke_wps_ie_builder_and_classifier);
