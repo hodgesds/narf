@@ -4217,9 +4217,27 @@ fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
         {
             return Err("the subdir pin does not render as /sub from the mount root");
         }
-        // The strings are untouched by the dual-write: still authoritative.
+        // The strings are untouched by the dual-write.
         if crate::handlers::cwd_of(FAKE_TASK) != "/abi-pin/sub" {
             return Err("the dual-write changed the string cwd");
+        }
+        // /proc/<pid>/cwd renders from the pwd pin (Refs #3177):
+        // renaming the cwd moves the link target while the string
+        // still spells the old name.
+        if call(
+            Syscall::Renameat.raw(),
+            a3(
+                AT_FDCWD,
+                c"/abi-pin/sub".as_ptr() as u64,
+                AT_FDCWD,
+                c"/abi-pin/renamed".as_ptr() as u64,
+            ),
+        ) != Some(0)
+        {
+            return Err("renaming the cwd failed");
+        }
+        if crate::handlers::proc_cwd_path(FAKE_TASK).as_deref() != Some("/abi-pin/renamed") {
+            return Err("/proc cwd did not follow the renamed pwd pin");
         }
         // chroot onto the mount root: the root pin names the same mount
         // root dentry the first chdir pinned.
@@ -4239,6 +4257,14 @@ fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
         }
         if crate::handlers::root_dir_of(FAKE_TASK).as_deref() != Some("/abi-pin") {
             return Err("the dual-write changed the string root");
+        }
+        // In the reader's (here the same task's) root frame, the
+        // root pin renders as `/` and the cwd pin below it.
+        if crate::handlers::proc_root_path(FAKE_TASK).as_deref() != Some("/") {
+            return Err("/proc root did not render the root pin as /");
+        }
+        if crate::handlers::proc_cwd_path(FAKE_TASK).as_deref() != Some("/renamed") {
+            return Err("/proc cwd did not render the pwd pin in the root frame");
         }
         // An fs_struct copy carries both pins: the child names the same
         // directory objects, then drops them on exit.

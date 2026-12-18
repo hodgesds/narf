@@ -108,9 +108,10 @@ static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() };
 /// past a detached root; `active` is the superblock pin, the existing
 /// [`FsMounts`] half, unchanged.
 ///
-/// L2 dual-writes these alongside the string tables; the strings stay
-/// authoritative and the pins are written but not read until L3 cuts
-/// resolution over to them. Refs #3177.
+/// L2 dual-writes these alongside the string tables. `getcwd` and
+/// `/proc/<pid>/{cwd,root}` now render from the pins when they can
+/// answer, with the strings as fallback until L6 deletes them.
+/// Refs #3177.
 #[derive(Clone, Debug)]
 pub struct FsPath {
     /// The directory itself.
@@ -529,9 +530,9 @@ pub(crate) fn set_fs_pwd_mount(
 
 // ── fs_struct pins (Refs #3177) ─────────────────────────────────────
 //
-// L2 dual-writes the pins alongside the string tables; nothing reads
-// them yet. L3 cuts resolution over to `resolve_from_pin`, L6 deletes
-// the string tables outright.
+// L2 dual-writes the pins alongside the string tables; `getcwd` and
+// the proc magic links read them, resolution cuts over in L3, and L6
+// deletes the string tables outright.
 
 /// The pinned cwd of `task`'s fs_struct, if one was installed — the
 /// `pwd` half of Linux's `fs_struct`.
@@ -543,6 +544,76 @@ pub fn pwd_pin(task: u64) -> Option<FsPath> {
 /// initial root (no root pin installed) or has no pin entry at all.
 pub fn root_pin(task: u64) -> Option<FsPath> {
     task_map_get(&FS_PATH_TABLE, fs_key(task)).and_then(|paths| paths.root)
+}
+
+/// Rendering one fs pin to a host-absolute path. `Deleted` is the
+/// pin naming a directory (or an ancestor below its mount root) that
+/// has been unlinked — Linux `d_unlinked`; `Unavailable` is the pin
+/// not being renderable at all (its mount is gone from the task's
+/// namespace), which leaves callers on the string fallback.
+pub(crate) enum PinRender {
+    Path(alloc::string::String),
+    Deleted,
+    Unavailable,
+}
+
+fn mount_link_for_task(
+    task: u64,
+    mount_id: u64,
+) -> Option<narf_filesystem::MountLink> {
+    match mount_namespace_of(task) {
+        Some(ns) => ns.mount_by_id(mount_id),
+        None => narf_filesystem::registry().mount_by_id(mount_id),
+    }
+}
+
+pub(crate) fn render_pin_host(task: u64, pin: &FsPath) -> PinRender {
+    if pin.dentry.is_dropped() {
+        return PinRender::Deleted;
+    }
+    let Some(link) = mount_link_for_task(task, pin.mount_id) else {
+        return PinRender::Unavailable;
+    };
+    match render_dentry_dir(&pin.dentry, &link) {
+        Some(host) => PinRender::Path(host),
+        None => PinRender::Deleted,
+    }
+}
+
+/// The reader's root as a host-absolute path, from its root pin when
+/// that renders and from the string table otherwise — the frame
+/// Linux `d_path()` renders proc magic links in.
+fn reader_root_host() -> alloc::string::String {
+    let reader = current_task_id();
+    if let Some(pin) = root_pin(reader) {
+        if let PinRender::Path(host) = render_pin_host(reader, &pin) {
+            return host;
+        }
+    }
+    root_dir_prefix(reader).unwrap_or_else(|| alloc::string::String::from("/"))
+}
+
+/// Compose the host-absolute spelling of a target-root-relative cwd
+/// string under its host-view root string (the string fallback for
+/// the proc links when no pin renders).
+fn compose_host_path(root: &str, cwd: &str) -> alloc::string::String {
+    if cwd == "/" {
+        alloc::string::String::from(root)
+    } else if root == "/" {
+        alloc::string::String::from(cwd)
+    } else {
+        alloc::format!("{}{}", root.trim_end_matches('/'), cwd)
+    }
+}
+
+/// Render a host-absolute target in the reader's root frame, with
+/// Linux's ` (deleted)` suffix for an unlinked directory.
+fn render_proc_link(host: &str, deleted: bool) -> alloc::string::String {
+    let mut rendered = d_path_from_root(host, &reader_root_host());
+    if deleted {
+        rendered.push_str(" (deleted)");
+    }
+    rendered
 }
 
 /// `getcwd` rendered from the pins (Linux `prepend_path(&pwd, &root)`):
@@ -564,10 +635,7 @@ pub(crate) fn cwd_from_pin(task: u64) -> PinnedCwd {
     if pwd.dentry.is_dropped() {
         return PinnedCwd::Deleted;
     }
-    let mount_link = |mount_id: u64| match current_mount_namespace() {
-        Some(ns) => ns.mount_by_id(mount_id),
-        None => narf_filesystem::registry().mount_by_id(mount_id),
-    };
+    let mount_link = |mount_id: u64| mount_link_for_task(task, mount_id);
     let Some(pwd_link) = mount_link(pwd.mount_id) else {
         return PinnedCwd::Unavailable;
     };
@@ -10307,10 +10375,24 @@ pub fn proc_exe_path(pid: u64) -> Option<alloc::string::String> {
         .map(|exe| exe.as_ref().clone())
 }
 
-/// `/proc/[pid]/cwd` hook — `cwd_of` defaults to `/` for a task that
-/// never chdir'd, which is also the Linux boot-task answer.
+/// `/proc/[pid]/cwd` hook — rendered from the target's pwd pin
+/// (Refs #3177), so a renamed cwd reports its current name and an
+/// unlinked one carries ` (deleted)`, neither of which the cwd
+/// string can express. The host path is rendered in the READER's
+/// root frame, as Linux `proc_pid_readlink`/`d_path` does. When no
+/// pin renders, the string tables compose the same host spelling.
 pub fn proc_cwd_path(pid: u64) -> Option<alloc::string::String> {
-    Some(cwd_of(proc_pid_to_tid(pid)))
+    let tid = proc_pid_to_tid(pid);
+    let root = root_dir_prefix(tid).unwrap_or_else(|| alloc::string::String::from("/"));
+    let string_host = compose_host_path(&root, &cwd_of(tid));
+    Some(match pwd_pin(tid) {
+        Some(pin) => match render_pin_host(tid, &pin) {
+            PinRender::Path(host) => render_proc_link(&host, false),
+            PinRender::Deleted => render_proc_link(&string_host, true),
+            PinRender::Unavailable => render_proc_link(&string_host, false),
+        },
+        None => render_proc_link(&string_host, false),
+    })
 }
 
 /// Render `target` (a host-view absolute path) the way Linux's `d_path()`
@@ -10356,11 +10438,21 @@ fn d_path_from_root(target: &str, reader_root: &str) -> alloc::string::String {
 /// PipeWire client in the container hangs at connect.
 pub fn proc_root_path(pid: u64) -> Option<alloc::string::String> {
     let tid = proc_pid_to_tid(pid);
+    // From the target's root pin when it renders (Refs #3177): a
+    // renamed root directory reports its current name, an unlinked
+    // one ` (deleted)`. No root pin is the initial root, whose
+    // string spelling is `/` unless the dual-write missed a chroot,
+    // so the string table stays the fallback either way.
     let target = task_map_get(&ROOT_DIR_TABLE, fs_key(tid))
         .unwrap_or_else(|| alloc::string::String::from("/"));
-    let reader =
-        root_dir_prefix(current_task_id()).unwrap_or_else(|| alloc::string::String::from("/"));
-    Some(d_path_from_root(&target, &reader))
+    Some(match root_pin(tid) {
+        Some(pin) => match render_pin_host(tid, &pin) {
+            PinRender::Path(host) => render_proc_link(&host, false),
+            PinRender::Deleted => render_proc_link(&target, true),
+            PinRender::Unavailable => render_proc_link(&target, false),
+        },
+        None => render_proc_link(&target, false),
+    })
 }
 
 /// Store NUL-separated argv bytes for a task. /proc/[pid]/cmdline
