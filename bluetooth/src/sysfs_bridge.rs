@@ -330,6 +330,7 @@ pub mod tests {
             dev_class: [0; 3],
             local_name: [0; 248],
             short_name: [0; 10],
+            le_features: [0; 8],
         }
     }
 

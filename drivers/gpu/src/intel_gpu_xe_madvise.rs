@@ -437,6 +437,7 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool
 /// (not just same-open pressure) and VRAM/WC purge is either
 /// implemented or excluded from the advertised surface. Until
 /// then the flag stays clear and retained reporting stays truthful.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PurgingSupport {
     pub same_open_shrinker: bool,
@@ -444,6 +445,7 @@ pub(crate) struct PurgingSupport {
     pub vram_wc_purge: bool,
 }
 
+#[cfg(test)]
 pub(crate) const fn has_purging_support(s: PurgingSupport) -> bool {
     s.same_open_shrinker && s.global_reclaim_hook && s.vram_wc_purge
 }
@@ -451,6 +453,7 @@ pub(crate) const fn has_purging_support(s: PurgingSupport) -> bool {
 /// Whether a DONTNEED object is shrinker-eligible under global
 /// reclaim: same eligibility as the same-open shrinker (unbound,
 /// unpinned, sole owner, no CPU alias/import/userptr/VRAM/WC).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PurgeEligibility {
     pub dontneed: bool,
@@ -462,6 +465,7 @@ pub(crate) struct PurgeEligibility {
     pub vram_or_wc: bool,
 }
 
+#[cfg(test)]
 pub(crate) const fn purge_eligible(e: PurgeEligibility) -> bool {
     e.dontneed
         && !e.bound
@@ -481,6 +485,7 @@ pub(crate) const fn purge_eligible(e: PurgeEligibility) -> bool {
 /// would destroy retained state for nothing. The caller frees
 /// exactly the planned indices and reports retained=0 for them
 /// on a later WILLNEED.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PurgeCandidate {
     pub bytes: u64,
@@ -489,6 +494,7 @@ pub(crate) struct PurgeCandidate {
 
 /// Plan indices into `candidates` (at most `out.len()`), returns
 /// (count, bytes covered). Allocation-free.
+#[cfg(test)]
 pub(crate) fn purge_plan(
     candidates: &[PurgeCandidate],
     target_bytes: u64,

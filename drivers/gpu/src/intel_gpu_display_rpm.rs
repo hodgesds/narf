@@ -563,6 +563,7 @@ mod tests;
 /// needs, instead of a generic unsupported. Nothing here admits a
 /// new route; it is the single decision the profile/park paths
 /// consult so a route cannot be half-admitted by one caller.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PmRoute {
     LnlPtlRuntime,
@@ -573,6 +574,7 @@ pub(crate) enum PmRoute {
     Gen9SuspendDefaultOn,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PmRouteVerdict {
     Admit,
@@ -590,6 +592,7 @@ pub(crate) enum PmRouteVerdict {
     RefuseNeedsSiliconDecision,
 }
 
+#[cfg(test)]
 pub(crate) const fn pm_route_verdict(route: PmRoute, proof_present: bool) -> PmRouteVerdict {
     if proof_present {
         return PmRouteVerdict::Admit;
@@ -609,6 +612,7 @@ pub(crate) const fn pm_route_verdict(route: PmRoute, proof_present: bool) -> PmR
 /// `pm_route_verdict(route, proof)` remains the single-route
 /// decision; this is the whole-matrix form the profile/park
 /// paths consult so one route's proof cannot admit another.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PmRouteFacts {
     pub lnl_ptl_resume_proof: bool,
@@ -619,6 +623,7 @@ pub(crate) struct PmRouteFacts {
     pub gen9_suspend_silicon_decision: bool,
 }
 
+#[cfg(test)]
 pub(crate) const fn pm_route_admission(route: PmRoute, f: PmRouteFacts) -> PmRouteVerdict {
     let proof = match route {
         PmRoute::LnlPtlRuntime => f.lnl_ptl_resume_proof,
@@ -632,6 +637,7 @@ pub(crate) const fn pm_route_admission(route: PmRoute, f: PmRouteFacts) -> PmRou
 }
 
 /// Routes admitted by `f`, as a bitmask in `PmRoute` order.
+#[cfg(test)]
 pub(crate) const fn pm_routes_admitted(f: PmRouteFacts) -> u32 {
     let routes = [
         PmRoute::LnlPtlRuntime,
