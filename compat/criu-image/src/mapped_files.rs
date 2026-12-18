@@ -626,8 +626,32 @@ pub fn classify_population_runs(
     plan: &MappedFilePlan,
     population: &PopulationPlan,
 ) -> Result<Vec<RunDisposition>> {
+    // Revalidate the population plan's own invariants so a
+    // hand-built plan cannot classify a zero-stride, zero-page,
+    // or overlapping run set into dispositions the executor
+    // would copy twice (or at the wrong stride).
+    if !population.page_size.is_power_of_two() || population.page_size < PAGE_SIZE {
+        return Err(invalid(alloc::format!(
+            "population plan page size {} is not a base page size",
+            population.page_size
+        )));
+    }
     let mut out = Vec::with_capacity(population.runs.len());
+    let mut prev_end = 0u64;
     for run in &population.runs {
+        if run.nr_pages == 0 {
+            return Err(invalid(alloc::format!(
+                "population run at {:#x} covers zero pages",
+                run.vaddr
+            )));
+        }
+        if run.vaddr < prev_end {
+            return Err(invalid(alloc::format!(
+                "population run at {:#x} overlaps or precedes the previous run \
+                 ending at {prev_end:#x}",
+                run.vaddr
+            )));
+        }
         let end = run
             .nr_pages
             .checked_mul(population.page_size)
@@ -644,6 +668,7 @@ pub fn classify_population_runs(
                     run.vaddr
                 ))
             })?;
+        prev_end = end;
         let kind = match owner.backing {
             VmaBacking::KernelProvided => {
                 return Err(invalid(alloc::format!(
