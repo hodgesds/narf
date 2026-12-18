@@ -2153,6 +2153,24 @@ fn send_dispatch(entry: &NetIfaceEntry) -> SendDispatch {
     }
 }
 
+/// Install an owned-frame send hook with a device cookie, without
+/// zero-copy pools: the hook receives the owned [`crate::Frame`]
+/// (and with it `tx_timing()`'s hardware-timestamp cookie), which
+/// the slice hooks cannot carry. Drivers whose TX path copies from
+/// the frame payload use this so timed frames are not refused at
+/// `xmit_owned`. Re-registration clears it.
+pub fn set_owned_send_context(name: &str, cookie: u64, send: SendFrameCtxFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(e) = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+    else {
+        return false;
+    };
+    e.send_frame_context = Some((cookie, send));
+    true
+}
+
 /// Install a send hook that receives the skb fields ([`SendInfoCtxFn`])
 /// on the registered interface `name`; from then on every lent frame
 /// reaches it with the sender's `skb->priority` and recorded RX queue.

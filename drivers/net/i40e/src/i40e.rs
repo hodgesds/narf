@@ -126,6 +126,7 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::AtomicBool;
 pub mod offload;
 pub mod pm;
+pub mod ptp;
 pub mod ring;
 mod rss;
 mod runtime;
@@ -2452,6 +2453,59 @@ fn i40e_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<
     nic.transmit_with_meta(frame, meta).map_err(|_| ())
 }
 
+/// Owned-frame send hook: carries `tx_timing()`'s timestamp
+/// cookie. Reserves the TXTIME register before the frame
+/// leaves; success marks the request in-progress until
+/// `take_timestamp` delivers (or times out) the stamp.
+fn i40e_send_frame_owned(
+    cookie: u64,
+    frame: narf_net::Frame,
+    meta: narf_net::TxMeta,
+) -> Result<(), ()> {
+    let nic = CONTROLLERS.lock().get(cookie as usize).cloned().ok_or(())?;
+    let stamp_cookie = frame.tx_timing().timestamp_cookie;
+    let tstamp = frame.tx_tstamp().cloned();
+    let reserved = stamp_cookie.is_some_and(|c| nic.ptp_reserve_tx(c));
+    let result = nic
+        .transmit_with_meta(frame.payload(), meta)
+        .map_err(|_| ());
+    match (&result, stamp_cookie) {
+        (Ok(()), Some(_)) if reserved => {
+            if let Some(tstamp) = tstamp {
+                tstamp.set_in_progress();
+                tstamp.keep();
+                tstamp.skb_tx_timestamp();
+            }
+        }
+        (Err(()), Some(c)) if reserved => nic.ptp_unreserve_tx(c),
+        _ => {}
+    }
+    result
+}
+
+/// PHC registration adapter (#4076): weak, so the registry
+/// never keeps a PF alive.
+#[derive(Debug)]
+struct I40ePhcDevice(alloc::sync::Weak<I40eNic>);
+
+impl narf_time::phc::HardwareClock for I40ePhcDevice {
+    fn read_ns(&self) -> Result<u64, i32> {
+        self.0.upgrade().ok_or(19)?.clock_read_ns()
+    }
+    fn set_ns(&self, ns: u64) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_set_ns(ns)
+    }
+    fn adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_adjust(delta_ns, ppb)
+    }
+    fn max_adjust_ppb(&self) -> u32 {
+        ptp::MAX_PPB
+    }
+    fn frequency_ppb(&self) -> i32 {
+        self.0.upgrade().map_or(0, |c| c.ptp_ppb())
+    }
+}
+
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if device.id.vendor != I40E_VENDOR || !is_supported_device(device.id.device) {
@@ -2564,6 +2618,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     nic.set_ifname(eth_name.clone());
     // MTU hook (issue #802): installed once the netdev name exists.
     narf_net::iface::set_device_control(&eth_name, Arc::new(I40eMtuControl { nic: nic.clone() }));
+    narf_net::iface::set_owned_send_context(&eth_name, index as u64, i40e_send_frame_owned);
+    // PTP hardware clock (#4076): start the PRTTSYN counter and
+    // register the PHC so /dev/ptpN + ethtool ts_info report it.
+    nic.ptp_init();
+    let phc = narf_time::phc::register(Arc::new(I40ePhcDevice(Arc::downgrade(&nic))));
+    nic.set_phc_index(phc as i32);
+    narf_filesystem::devfs_ptp::register();
 
     // Device-PM registration (#793): system suspend fans out
     // through `I40eNic::suspend` / `I40eNic::resume` via the
@@ -2649,6 +2710,30 @@ impl narf_net::nic::NicControl for I40eMtuControl {
 
     /// Linux `i40e_ethtool_set_pauseparam` over AQ `set_phy_config`.
     /// Forced pause (autoneg off) has no AQ encoding: -EOPNOTSUPP.
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        (0x47, 3, 3)
+    }
+    fn clock_index(&self) -> i32 {
+        self.nic.phc_index()
+    }
+    fn clock_get(&self) -> narf_net::nic::Result<u64> {
+        self.nic.clock_read_ns()
+    }
+    fn clock_set(&self, ns: u64) -> narf_net::nic::Result<()> {
+        self.nic.clock_set_ns(ns)
+    }
+    fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> narf_net::nic::Result<()> {
+        self.nic.clock_adjust(delta_ns, ppb)
+    }
+    fn timestamp_config(&self) -> narf_net::nic::Result<narf_net::nic::TimestampConfig> {
+        Ok(self.nic.ptp_config())
+    }
+    fn timestamps(&self, config: narf_net::nic::TimestampConfig) -> narf_net::nic::Result<()> {
+        self.nic.set_ptp_config(config)
+    }
+    fn take_timestamp(&self) -> narf_net::nic::Result<Option<narf_net::nic::Timestamp>> {
+        Ok(self.nic.ptp_take_timestamp())
+    }
     fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> narf_net::nic::Result<()> {
         if !pause.autoneg {
             return Err(95);

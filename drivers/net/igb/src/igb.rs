@@ -1880,13 +1880,26 @@ pub struct Igb {
 /// igb PTP clock state (Linux `igb_ptp.c`): the SYSTIM block at
 /// `0xb600` driven through [`ptp_codec`], registered as a PHC at
 /// probe so `/dev/ptpN` and ethtool `ts_info` report a real clock
-/// index. TX/RX packet-timestamp capture delivery is the named
-/// remainder: `timestamps()` refuses to enable it rather than
-/// claiming capture the datapath does not deliver.
+/// index. TX/RX packet-timestamp capture delivers through the
+/// TSYNC register pair (`ptp_reserve_tx`/`ptp_take_timestamp`/
+/// `ptp_rx_timestamp_ns`, #4076).
 #[derive(Debug)]
 struct PtpState {
     config: narf_net::nic::TimestampConfig,
     ppb: i32,
+    /// Outstanding TX timestamp request (cookie, monotonic start):
+    /// the TSYNC block has one TXSTMP register pair, so one request
+    /// at a time (Linux `ptp_tx_skb`).
+    pending_tx: Option<(u64, u64)>,
+    /// Completed/cancelled TX timestamp events awaiting
+    /// `take_timestamp` (Linux `skb_complete_tx_timestamp` queue).
+    events: alloc::collections::VecDeque<narf_net::nic::Timestamp>,
+    /// Requests dropped because the register was busy
+    /// (Linux `tx_hwtstamp_skipped`).
+    skipped: u64,
+    /// Requests that timed out waiting for TXSTMP valid
+    /// (Linux `tx_hwtstamp_timeouts`).
+    timeouts: u64,
 }
 impl PtpState {
     const fn new() -> Self {
@@ -1896,6 +1909,20 @@ impl PtpState {
                 rx: false,
             },
             ppb: 0,
+            pending_tx: None,
+            events: alloc::collections::VecDeque::new(),
+            skipped: 0,
+            timeouts: 0,
+        }
+    }
+    fn cancel_pending(&mut self, error: i32) {
+        if let Some((cookie, _)) = self.pending_tx.take() {
+            self.events.push_back(narf_net::nic::Timestamp {
+                cookie,
+                nanoseconds: 0,
+                transmit: true,
+                error: Some(error),
+            });
         }
     }
 }
@@ -2451,32 +2478,129 @@ impl Igb {
         Ok(())
     }
 
-    /// Current hwtstamp config (always off until capture lands).
+    /// Current hwtstamp config.
     pub fn ptp_config(&self) -> narf_net::nic::TimestampConfig {
         self.ptp.lock().config
     }
 
-    /// Apply an hwtstamp config. Disabling is programmed into the
-    /// TSYNC block (TSYNCTXCTL/TSYNCRXCTL cleared, the igc
-    /// `configure` values for the same block); enabling TX or RX
-    /// capture is `Err(EOPNOTSUPP)` until the descriptor-timestamp
-    /// delivery path lands — accepting it would claim timestamps
-    /// the datapath never delivers.
+    /// Apply an hwtstamp config (Linux `igb_ptp_set_timestamp_mode`):
+    /// TX enables TSYNCTXCTL, RX enables TSYNCRXCTL with TYPE_ALL
+    /// (every frame, reported as `HWTSTAMP_FILTER_ALL`). Disabling
+    /// TX cancels an outstanding request with ECANCELED.
     pub fn set_ptp_config(&self, config: narf_net::nic::TimestampConfig) -> Result<(), i32> {
-        if config.tx || config.rx {
-            return Err(95);
-        }
         if self.detached.load(Ordering::Acquire) {
             return Err(19);
         }
         let mut ptp = self.ptp.lock();
+        if !config.tx && ptp.config.tx {
+            ptp.cancel_pending(125);
+        }
         // SAFETY: mapped BAR0, owned by this controller.
         unsafe {
-            self.mmio.write32(ptp_codec::REG_TSYNCTXCTL, 0);
-            self.mmio.write32(ptp_codec::REG_TSYNCRXCTL, 0);
+            self.mmio.write32(
+                ptp_codec::REG_TSYNCTXCTL,
+                if config.tx {
+                    ptp_codec::TSYNC_ENABLED
+                } else {
+                    0
+                },
+            );
+            self.mmio.write32(
+                ptp_codec::REG_TSYNCRXCTL,
+                if config.rx {
+                    ptp_codec::TSYNC_ENABLED | ptp_codec::TSYNCRXCTL_TYPE_ALL
+                } else {
+                    0
+                },
+            );
         }
         ptp.config = config;
         Ok(())
+    }
+    /// Claim the single TXSTMP register for `cookie` (Linux
+    /// `igb_ptp_tx_hwtstamp` request side). False when TX
+    /// timestamping is off or a request is already outstanding;
+    /// the frame still leaves, unstamped.
+    pub fn ptp_reserve_tx(&self, cookie: u64) -> bool {
+        let mut ptp = self.ptp.lock();
+        if !ptp.config.tx {
+            return false;
+        }
+        if ptp.pending_tx.is_some() || ptp.events.len() >= 252 {
+            ptp.skipped += 1;
+            return false;
+        }
+        ptp.pending_tx = Some((cookie, narf_time::monotonic_ns()));
+        true
+    }
+
+    /// Drop a reservation whose frame never reached the wire.
+    pub fn ptp_unreserve_tx(&self, cookie: u64) {
+        let mut ptp = self.ptp.lock();
+        if ptp.pending_tx.is_some_and(|(c, _)| c == cookie) {
+            ptp.pending_tx = None;
+        }
+    }
+
+    /// Collect a completed TX timestamp into the event queue and
+    /// pop the oldest event (`take_timestamp`). A request older
+    /// than a second with no TXSTMP valid bit completes with
+    /// ETIMEDOUT and the register lock is cleared by reading
+    /// TXSTMPH (Linux `igb_ptp_tx_work` timeout path).
+    pub fn ptp_take_timestamp(&self) -> Option<narf_net::nic::Timestamp> {
+        let mut ptp = self.ptp.lock();
+        if let Some((cookie, start)) = ptp.pending_tx {
+            // SAFETY: mapped BAR0, owned by this controller.
+            let ctl = unsafe { self.mmio.read32(ptp_codec::REG_TSYNCTXCTL) };
+            if ctl & ptp_codec::TSYNC_VALID != 0 {
+                // SAFETY: same mapping; TXSTMPH read clears valid.
+                let (lo, hi) = unsafe {
+                    (
+                        self.mmio.read32(ptp_codec::REG_TXSTMPL),
+                        self.mmio.read32(ptp_codec::REG_TXSTMPH),
+                    )
+                };
+                ptp.pending_tx = None;
+                let ns = ptp_codec::systim_join(lo, hi);
+                ptp.events.push_back(narf_net::nic::Timestamp {
+                    cookie,
+                    nanoseconds: ns.unwrap_or(0),
+                    transmit: true,
+                    error: ns.is_none().then_some(5),
+                });
+            } else if narf_time::monotonic_ns().saturating_sub(start) > 1_000_000_000 {
+                // SAFETY: same mapping; clears a late lock.
+                let _ = unsafe { self.mmio.read32(ptp_codec::REG_TXSTMPH) };
+                ptp.timeouts += 1;
+                ptp.cancel_pending(110);
+            }
+        }
+        ptp.events.pop_front()
+    }
+
+    /// The captured RX timestamp for the frame just drained, when
+    /// RX timestamping is on and RXSTMP holds a valid stamp
+    /// (reading RXSTMPH clears the lock). One register pair, so
+    /// at most one frame per drain batch carries it — the same
+    /// limit Linux's 82576 register path has.
+    pub fn ptp_rx_timestamp_ns(&self) -> Option<u64> {
+        let ptp = self.ptp.lock();
+        if !ptp.config.rx {
+            return None;
+        }
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ctl = unsafe { self.mmio.read32(ptp_codec::REG_TSYNCRXCTL) };
+        if ctl & ptp_codec::TSYNC_VALID == 0 {
+            return None;
+        }
+        // SAFETY: same mapping; RXSTMPH read clears valid.
+        let (lo, hi) = unsafe {
+            (
+                self.mmio.read32(ptp_codec::REG_RXSTMPL),
+                self.mmio.read32(ptp_codec::REG_RXSTMPH),
+            )
+        };
+        ptp_codec::systim_join(lo, hi)
     }
 
     /// Opt a VID into the hardware VLAN filter: update the shadow and
@@ -4411,10 +4535,14 @@ impl narf_net::nic::NicControl for IgbMtuControl {
 
     /// ethtool `ts_info` (#4076): software timestamping plus
     /// `SOF_TIMESTAMPING_RAW_HARDWARE` for the registered PHC;
-    /// TX/RX hardware capture is not claimed until its delivery
-    /// path lands, so tx_types/rx_filters stay OFF/NONE only.
+    /// TX_ON + FILTER_ALL capture claimed (delivery below).
     fn timestamp_info(&self) -> (u32, u32, u32) {
-        ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
+        // igc's tuple for the same TSYNC block: TX_OFF|TX_ON,
+        // FILTER_NONE|FILTER_ALL, RAW_HARDWARE PHC.
+        (0x47, 3, 3)
+    }
+    fn take_timestamp(&self) -> narf_net::nic::Result<Option<narf_net::nic::Timestamp>> {
+        Ok(self.controller.ptp_take_timestamp())
     }
     fn clock_index(&self) -> i32 {
         self.controller.phc_index.load(Ordering::Acquire)
@@ -4926,6 +5054,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     narf_net::iface::set_driver_info(&name, "igb", None, bus_info);
     narf_net::iface::set_device_control(&name, mtu_control);
+    narf_net::iface::set_owned_send_context(&name, index as u64, igb_send_frame_owned);
     crate::publish::publish_link(&name, link_sample);
     narf_net::iface::set_offloads(
         &name,
@@ -4973,6 +5102,34 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 fn igb_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let ctrl = live_controller(cookie as usize).ok_or(())?;
     ctrl.tx(frame, &meta).map_err(|_| ())
+}
+/// Owned-frame send hook: carries `tx_timing()`'s timestamp
+/// cookie, which the slice hook cannot. Reserves the TXSTMP
+/// register before the frame leaves; on success the request is
+/// marked in-progress so the stack keeps it alive until
+/// `take_timestamp` delivers (or times out) the stamp.
+fn igb_send_frame_owned(
+    cookie: u64,
+    frame: narf_net::Frame,
+    meta: narf_net::TxMeta,
+) -> Result<(), ()> {
+    let ctrl = live_controller(cookie as usize).ok_or(())?;
+    let stamp_cookie = frame.tx_timing().timestamp_cookie;
+    let tstamp = frame.tx_tstamp().cloned();
+    let reserved = stamp_cookie.is_some_and(|c| ctrl.ptp_reserve_tx(c));
+    let result = ctrl.tx(frame.payload(), &meta).map_err(|_| ());
+    match (&result, stamp_cookie) {
+        (Ok(()), Some(_)) if reserved => {
+            if let Some(tstamp) = tstamp {
+                tstamp.set_in_progress();
+                tstamp.keep();
+                tstamp.skb_tx_timestamp();
+            }
+        }
+        (Err(()), Some(c)) if reserved => ctrl.ptp_unreserve_tx(c),
+        _ => {}
+    }
+    result
 }
 
 /// Detach the bound igb device at `index`, if any: device half (mask,
@@ -5026,7 +5183,8 @@ pub fn igb_rx_pump_step() -> bool {
     let mut any = false;
     for c in controllers {
         if c.rx_recv_in_place(|frame| {
-            narf_net::iface::on_rx_frame_from(c.ifname(), frame);
+            let ts = c.ptp_rx_timestamp_ns();
+            narf_net::iface::on_native_rx_timestamped(c.ifname(), frame, ts);
         }) {
             any = true;
         }
@@ -5168,7 +5326,8 @@ const RX_DRAIN_BUDGET: usize = narf_net::napi::DEFAULT_BUDGET as usize;
 /// whole budget (work may be left).
 fn igb_napi_poll(device: &Igb) -> (u32, bool) {
     let drained = device.rx_drain_in_place(RX_DRAIN_BUDGET, |frame| {
-        narf_net::iface::on_rx_frame_from(device.ifname(), frame);
+        let ts = device.ptp_rx_timestamp_ns();
+        narf_net::iface::on_native_rx_timestamped(device.ifname(), frame, ts);
     });
     (drained as u32, drained == RX_DRAIN_BUDGET)
 }
@@ -5492,19 +5651,43 @@ mod tests {
         let control = super::IgbMtuControl {
             controller: igb.clone(),
         };
-        if control.clock_index() != -1
-            || control.timestamp_info() != ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
-        {
+        if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
             return TestResult::Fail("igb ts_info/clock_index wrong before registration");
         }
+        // Capture delivery: enable TX+RX, reserve a cookie, plant a
+        // valid TXSTMP, and collect it through take_timestamp; RX
+        // stamp reads back through ptp_rx_timestamp_ns.
         if control
-            .timestamps(narf_net::nic::TimestampConfig {
-                tx: true,
-                rx: false,
-            })
-            .is_ok()
+            .timestamps(narf_net::nic::TimestampConfig { tx: true, rx: true })
+            .is_err()
+            || !igb.ptp_reserve_tx(77)
+            || igb.ptp_reserve_tx(78)
         {
-            return TestResult::Fail("igb claimed TX hwtstamp capture it does not deliver");
+            return TestResult::Fail("igb hwtstamp enable/reserve wrong");
+        }
+        // SAFETY: fixture-owned MMIO backing.
+        unsafe {
+            igb.mmio.write32(super::ptp_codec::REG_TXSTMPL, 500_000_001);
+            igb.mmio.write32(super::ptp_codec::REG_TXSTMPH, 2);
+            igb.mmio.write32(
+                super::ptp_codec::REG_TSYNCTXCTL,
+                super::ptp_codec::TSYNC_ENABLED | super::ptp_codec::TSYNC_VALID,
+            );
+            igb.mmio.write32(super::ptp_codec::REG_RXSTMPL, 250);
+            igb.mmio.write32(super::ptp_codec::REG_RXSTMPH, 3);
+            igb.mmio.write32(
+                super::ptp_codec::REG_TSYNCRXCTL,
+                super::ptp_codec::TSYNC_ENABLED
+                    | super::ptp_codec::TSYNCRXCTL_TYPE_ALL
+                    | super::ptp_codec::TSYNC_VALID,
+            );
+        }
+        let event = control.take_timestamp();
+        if !matches!(event, Ok(Some(e)) if e.cookie == 77
+            && e.nanoseconds == 2_500_000_001 && e.error.is_none())
+            || igb.ptp_rx_timestamp_ns() != Some(3_000_000_250)
+        {
+            return TestResult::Fail("igb TX/RX timestamp capture delivery wrong");
         }
         if control
             .timestamps(narf_net::nic::TimestampConfig::default())
@@ -8011,7 +8194,7 @@ mod tests {
 /// an igb PHC (#4076): register offsets, the latched
 /// seconds/nanoseconds split, and the TIMINCA frequency word.
 /// Wired to `narf_time::phc::register` at probe (#4076); TX/RX
-/// packet-timestamp capture delivery remains the remainder.
+/// TX/RX capture delivers through the TSYNC register pair.
 pub mod ptp_codec {
     /// `SYSTIML`: nanoseconds, reading it latches `SYSTIMH`.
     pub const REG_SYSTIML: u64 = 0xb600;
@@ -8023,6 +8206,21 @@ pub mod ptp_codec {
     pub const REG_TSYNCTXCTL: u64 = 0xb614;
     /// `TSYNCRXCTL`: RX timestamp control (igc programs 0xb620).
     pub const REG_TSYNCRXCTL: u64 = 0xb620;
+    /// `TXSTMPL`: captured TX timestamp, nanoseconds.
+    pub const REG_TXSTMPL: u64 = 0xb618;
+    /// `TXSTMPH`: captured TX timestamp, seconds; reading clears valid.
+    pub const REG_TXSTMPH: u64 = 0xb61c;
+    /// `RXSTMPL`: captured RX timestamp, nanoseconds.
+    pub const REG_RXSTMPL: u64 = 0xb624;
+    /// `RXSTMPH`: captured RX timestamp, seconds; reading clears valid.
+    pub const REG_RXSTMPH: u64 = 0xb628;
+    /// `TSYNCTXCTL.VALID` / `TSYNCRXCTL.VALID`: stamp captured.
+    pub const TSYNC_VALID: u32 = 1 << 0;
+    /// `TSYNCTXCTL.ENABLED` / `TSYNCRXCTL.ENABLED`.
+    pub const TSYNC_ENABLED: u32 = 1 << 4;
+    /// `TSYNCRXCTL.TYPE_ALL`: timestamp every RX frame.
+    pub const TSYNCRXCTL_TYPE_ALL: u32 = 0x08;
+
     /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
     pub const MAX_PPB: u32 = 62_499_999;
 

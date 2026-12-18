@@ -2092,6 +2092,7 @@ dependencies = [
  "narf-driver-macros",
  "narf-drivers",
  "narf-drivers-net-core",
+ "narf-filesystem",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",
@@ -2187,6 +2188,7 @@ dependencies = [
  "narf-driver-runtime",
  "narf-drivers",
  "narf-drivers-net-core",
+ "narf-filesystem",
  "narf-firmware",
  "narf-interrupts",
  "narf-io",
@@ -2213,6 +2215,7 @@ dependencies = [
  "narf-driver-runtime",
  "narf-drivers",
  "narf-drivers-net-core",
+ "narf-filesystem",
  "narf-firmware",
  "narf-interrupts",
  "narf-io",
@@ -2595,6 +2598,7 @@ name = "narf-drivers-platform-thinkpad-led"
 version = "7.0.0"
 dependencies = [
  "narf-aml",
+ "narf-console",
  "narf-driver-macros",
  "narf-drivers-leds",
  "narf-kernel-test",
