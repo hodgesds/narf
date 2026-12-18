@@ -45,6 +45,7 @@ impl AuxRegs for Model {
     fn read32(&self, off: u64) -> u32 {
         let mut inner = self.inner.lock();
         match off {
+            REG_CNTL1 => inner.cntl1_writes.last().copied().unwrap_or(0),
             REG_STAT => (inner.fifo.len() as u32) << 16,
             REG_IO => {
                 let chunk = inner.fifo.pop_front().unwrap_or_default();
@@ -227,3 +228,45 @@ fn smoke_bcm_aux_spi_freq_needs_core_clock() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-spi", smoke_bcm_aux_spi_freq_needs_core_clock);
+
+fn smoke_bcm_aux_spi_irq_helper() -> TestResult {
+    // No transfer installed: helper refuses (IRQ_NONE shape).
+    let bus = AuxSpi::new(String::from("spi-irq-test"), Model::default());
+    if bus.irq_helper() {
+        return TestResult::Fail("irq helper without transfer");
+    }
+    // Arm a 5-byte transfer; the loopback model returns TX
+    // as RX. Drive the helper as deliveries would until done.
+    bus.begin_irq_transfer(&[1, 2, 3, 4, 5], 5);
+    for _ in 0..8 {
+        if bus.xfer.lock().as_ref().is_some_and(|x| x.done) {
+            break;
+        }
+        if !bus.irq_helper() {
+            return TestResult::Fail("irq helper refused mid-transfer");
+        }
+    }
+    let done_rx = bus
+        .xfer
+        .lock()
+        .as_ref()
+        .filter(|x| x.done)
+        .map(|x| x.rx.clone());
+    if done_rx.as_deref() != Some(&[1, 2, 3, 4, 5][..]) {
+        return TestResult::Fail("irq transfer rx mismatch");
+    }
+    // Completion dropped both CNTL1 enables; a stale
+    // delivery now refuses instead of touching the FIFO.
+    if bus.irq_helper() {
+        return TestResult::Fail("irq helper after completion");
+    }
+    // CNTL1 arming order: TXEMPTY|IDLE armed at begin.
+    let cntl1 = bus.regs.inner.lock().cntl1_writes.clone();
+    if !cntl1.contains(&(CNTL1_MSBF_IN | CNTL1_TXEMPTY | CNTL1_IDLE))
+        || cntl1.last() != Some(&CNTL1_MSBF_IN)
+    {
+        return TestResult::Fail("cntl1 irq arming mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-spi", smoke_bcm_aux_spi_irq_helper);
