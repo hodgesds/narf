@@ -25,6 +25,7 @@ pub mod hctosys;
 pub mod hpet;
 pub mod hrtimer;
 pub mod ntp;
+pub mod nohz_housekeeping;
 pub mod phc;
 pub mod rtc;
 pub mod steer;
