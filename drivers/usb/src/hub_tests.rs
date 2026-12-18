@@ -691,3 +691,39 @@ fn smoke_hub_tt_request_encodings() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_hub_tt_request_encodings);
+fn smoke_hub_tt_port_selection() -> TestResult {
+    let hub = |speed, interface_protocol| UsbHub {
+        slot_id: 7,
+        iface_num: 0,
+        descriptor: HubDescriptor {
+            num_ports: 4,
+            characteristics: 0,
+            poweron_time_2ms: 50,
+            controller_current: 0,
+            device_removable: 0,
+        },
+        speed,
+        device_protocol: interface_protocol,
+        interface_alt: 0,
+        interface_protocol,
+        status: None,
+    };
+    // Multiple-TT high-speed hub: TT port is the downstream port.
+    let multi = hub(PortSpeed::High, HUB_PROTOCOL_MULTI_TT);
+    if !multi.is_multi_tt() || multi.tt_port(3) != 3 || multi.tt_port(1) != 1 {
+        return TestResult::Fail("multi-TT tt_port wrong");
+    }
+    // Single-TT hub: every port names translator 1.
+    let single = hub(PortSpeed::High, 1);
+    if single.is_multi_tt() || single.tt_port(3) != 1 || single.tt_port(4) != 1 {
+        return TestResult::Fail("single-TT tt_port wrong");
+    }
+    // A SuperSpeed hub has no TT at all; tt_port stays 1 and the
+    // request encoders still refuse port 0 on multi-TT.
+    let ss = hub(PortSpeed::Super, HUB_PROTOCOL_MULTI_TT);
+    if ss.is_multi_tt() || ss.tt_port(2) != 1 {
+        return TestResult::Fail("SuperSpeed tt_port wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub", smoke_hub_tt_port_selection);
