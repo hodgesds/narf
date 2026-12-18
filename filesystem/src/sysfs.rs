@@ -7142,3 +7142,44 @@ mod wave3_tracefs_registry_tests {
         assert_eq!(trace_enable_write_verdict(""), TraceEnableWrite::Invalid);
     }
 }
+
+// ── NUMA remainder admission (#3705) ────────────────────────────────
+// Linux: `possible` is the hotplug-capable set from SRAT, `present`
+// the populated subset; move_pages(2) needs CAP_SYS_NICE for another
+// process and reports per-page status; AutoNUMA migrates only on
+// sustained fault locality, never on a single hint fault.
+pub mod numa_remainder {
+    /// Present must be a subset of possible; render the honest bound
+    /// (present) until SRAT hotplug flags give a wider possible set.
+    pub fn possible_mask(present: u64, srat_hotplug: u64) -> u64 {
+        present | (srat_hotplug & present)
+    }
+
+    pub fn move_pages_admissible(same_process: bool, privileged: bool) -> Result<(), i32> {
+        if same_process || privileged {
+            Ok(())
+        } else {
+            Err(-1) // EPERM
+        }
+    }
+
+    /// AutoNUMA migration gate: migrate only when remote faults
+    /// dominate local ones by the given factor over a full scan.
+    pub fn autonuma_migrate(remote_faults: u64, local_faults: u64) -> bool {
+        remote_faults > local_faults.saturating_mul(2) && remote_faults >= 16
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn numa_rules() {
+            assert_eq!(possible_mask(0b101, 0b111), 0b101);
+            assert!(move_pages_admissible(true, false).is_ok());
+            assert_eq!(move_pages_admissible(false, false), Err(-1));
+            assert!(autonuma_migrate(100, 10));
+            assert!(!autonuma_migrate(20, 15));
+            assert!(!autonuma_migrate(3, 0));
+        }
+    }
+}
