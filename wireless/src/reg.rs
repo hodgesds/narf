@@ -96,6 +96,41 @@ impl RegulatoryDomain {
         }
         true
     }
+    /// cfg80211 `regdom_intersect` (#4072): the domain that obeys
+    /// both `self` (the global/user/country domain) and `other`
+    /// (a driver's factory EEPROM/NVM domain). Every overlapping
+    /// rule pair contributes their intersection — frequency range
+    /// narrowed to the overlap, bandwidth and power the lesser,
+    /// restriction flags the union, DFS CAC the longer — so a
+    /// factory domain narrower than the country domain can only
+    /// ever restrict, never widen. Non-overlapping spectrum drops
+    /// out. The result keeps `self`'s country code: it is the
+    /// global domain as this device may use it.
+    pub fn intersect(&self, other: &RegulatoryDomain) -> RegulatoryDomain {
+        let mut rules = Vec::new();
+        for a in &self.rules {
+            for b in &other.rules {
+                let start = a.freq_start_mhz.max(b.freq_start_mhz);
+                let end = a.freq_end_mhz.min(b.freq_end_mhz);
+                if start >= end {
+                    continue;
+                }
+                rules.push(RegRule {
+                    freq_start_mhz: start,
+                    freq_end_mhz: end,
+                    max_bandwidth_mhz: a.max_bandwidth_mhz.min(b.max_bandwidth_mhz),
+                    max_power_dbm: a.max_power_dbm.min(b.max_power_dbm),
+                    flags: a.flags | b.flags,
+                    dfs_cac_ms: a.dfs_cac_ms.max(b.dfs_cac_ms),
+                });
+            }
+        }
+        rules.sort_by_key(|r| (r.freq_start_mhz, r.freq_end_mhz));
+        RegulatoryDomain {
+            country_code: self.country_code,
+            rules,
+        }
+    }
     /// cfg80211 `cfg80211_chandef_usable` bandwidth test for a block of
     /// `width` MHz occupying `low..high`: the span must be covered
     /// (`covers_span`) and every rule overlapping the block must allow
@@ -733,6 +768,67 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("wireless/regulatory", smoke_nrgd_v2_cac);
+
+    /// #4072: regdom intersection only ever restricts — overlap
+    /// narrowing, lesser bandwidth/power, unioned flags, longer
+    /// CAC, non-overlap dropped.
+    fn smoke_regdom_intersect() -> TestResult {
+        let rule = |start, end, bw, power, flags, cac| RegRule {
+            freq_start_mhz: start,
+            freq_end_mhz: end,
+            max_bandwidth_mhz: bw,
+            max_power_dbm: power,
+            flags,
+            dfs_cac_ms: cac,
+        };
+        let global = RegulatoryDomain {
+            country_code: *b"US",
+            rules: alloc::vec![
+                rule(2402, 2472, 40, 30, RegFlags::empty(), 0),
+                rule(5170, 5330, 160, 23, RegFlags::DFS, 60_000),
+                rule(5725, 5850, 80, 30, RegFlags::empty(), 0),
+            ],
+        };
+        // Factory domain: 2.4 GHz capped at 20 dBm/20 MHz NO_IR,
+        // 5 GHz only 5250-5330 at 17 dBm with 600 s CAC, no UNII-3.
+        let factory = RegulatoryDomain {
+            country_code: *b"00",
+            rules: alloc::vec![
+                rule(2402, 2472, 20, 20, RegFlags::NO_IR, 0),
+                rule(5250, 5330, 80, 17, RegFlags::DFS, 600_000),
+            ],
+        };
+        let both = global.intersect(&factory);
+        if both.country_code != *b"US" || both.rules.len() != 2 {
+            return TestResult::Fail("intersect kept wrong country or rule count");
+        }
+        let r24 = &both.rules[0];
+        if (r24.freq_start_mhz, r24.freq_end_mhz) != (2402, 2472)
+            || r24.max_bandwidth_mhz != 20
+            || r24.max_power_dbm != 20
+            || r24.flags != RegFlags::NO_IR
+        {
+            return TestResult::Fail("2.4 GHz intersect did not restrict");
+        }
+        let r5 = &both.rules[1];
+        if (r5.freq_start_mhz, r5.freq_end_mhz) != (5250, 5330)
+            || r5.max_bandwidth_mhz != 80
+            || r5.max_power_dbm != 17
+            || !r5.flags.contains(RegFlags::DFS)
+            || r5.dfs_cac_ms != 600_000
+        {
+            return TestResult::Fail("5 GHz intersect wrong");
+        }
+        if both.rule_for(5800).is_some() {
+            return TestResult::Fail("non-overlapping spectrum survived intersect");
+        }
+        // Intersection is commutative in rules (country aside).
+        if factory.intersect(&global).rules != both.rules {
+            return TestResult::Fail("intersect not commutative in rules");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("wireless/regulatory", smoke_regdom_intersect);
 
     /// cfg80211 `regulatory_hint_country_ie` / `regulatory_hint_disconnect`:
     /// the AP's country replaces a core (world) domain while connected and
