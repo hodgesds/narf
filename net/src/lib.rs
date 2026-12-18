@@ -136,6 +136,7 @@ pub mod netlink_diag;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
 pub mod netlink_route;
+pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
