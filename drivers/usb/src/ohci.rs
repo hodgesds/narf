@@ -607,3 +607,54 @@ mod ohci_refusal_tests {
         smoke_ohci_probe_declines_without_binding
     );
 }
+
+// ── Periodic schedule slot plan (#749) ───────────────────────────
+
+/// Fill `out` with the HCCA interrupt-table slots an ED with poll
+/// interval `interval_ms` (1, 2, 4, 8, 16 or 32 ms — the OHCI
+/// periodic tree depths) must be linked into, starting at `phase`.
+/// Returns the slot count, or `None` for an interval the 32-entry
+/// table cannot express. The live driver links the ED into each
+/// returned slot's chain; refusing here keeps a bad interval from
+/// silently polling at the wrong rate.
+pub fn periodic_ed_slots(
+    interval_ms: u32,
+    phase: u32,
+    out: &mut [u32; HCCA_INTERRUPT_TABLE_ENTRIES],
+) -> Option<usize> {
+    if !matches!(interval_ms, 1 | 2 | 4 | 8 | 16 | 32) {
+        return None;
+    }
+    let start = phase % interval_ms;
+    let mut n = 0;
+    let mut slot = start;
+    while (slot as usize) < HCCA_INTERRUPT_TABLE_ENTRIES {
+        out[n] = slot;
+        n += 1;
+        slot += interval_ms;
+    }
+    Some(n)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ohci_periodic_slot_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ohci_periodic_ed_slots() -> TestResult {
+        let mut out = [0u32; HCCA_INTERRUPT_TABLE_ENTRIES];
+        if periodic_ed_slots(8, 3, &mut out) != Some(4)
+            || out[..4] != [3, 11, 19, 27]
+            || periodic_ed_slots(32, 0, &mut out) != Some(1)
+            || periodic_ed_slots(1, 5, &mut out) != Some(32)
+            || periodic_ed_slots(3, 0, &mut out).is_some()
+            || periodic_ed_slots(64, 0, &mut out).is_some()
+            || periodic_ed_slots(0, 0, &mut out).is_some()
+        {
+            return TestResult::Fail("ohci periodic slot plan drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ohci", smoke_ohci_periodic_ed_slots);
+}
