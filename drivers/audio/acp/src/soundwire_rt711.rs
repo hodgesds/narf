@@ -1617,3 +1617,52 @@ mod tests {
     }
     kernel_test_in!("audio/soundwire-rt711", clock_config_mapping);
 }
+
+// ── Headset button press classification (#1606) ──────────────────
+
+/// What a headset button press means to the jack consumer that
+/// `rt711_button_detect` feeds: contact bounce is dropped, a
+/// short press is the play/pause key, a long press is the
+/// voice-assistant / next-track key (Linux headset-button
+/// reporting splits on press duration the same way).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ButtonPress {
+    /// Under the debounce floor: not a press.
+    Bounce,
+    Short,
+    Long,
+}
+
+/// Debounce floor and long-press threshold, milliseconds.
+pub const BUTTON_DEBOUNCE_MS: u64 = 50;
+pub const BUTTON_LONG_PRESS_MS: u64 = 500;
+
+pub fn classify_button_press(duration_ms: u64) -> ButtonPress {
+    if duration_ms < BUTTON_DEBOUNCE_MS {
+        ButtonPress::Bounce
+    } else if duration_ms < BUTTON_LONG_PRESS_MS {
+        ButtonPress::Short
+    } else {
+        ButtonPress::Long
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod rt711_button_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_rt711_button_classification() -> TestResult {
+        if classify_button_press(10) != ButtonPress::Bounce
+            || classify_button_press(50) != ButtonPress::Short
+            || classify_button_press(499) != ButtonPress::Short
+            || classify_button_press(500) != ButtonPress::Long
+            || classify_button_press(5_000) != ButtonPress::Long
+        {
+            return TestResult::Fail("rt711 button classification drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt711", smoke_rt711_button_classification);
+}
