@@ -437,6 +437,40 @@ pub fn evaluate_object(path: &str, args: &[PublicValue]) -> Result<PublicValue, 
     }
 }
 
+/// [`evaluate_object`] for reference-bearing packages (`_DSD`
+/// device properties / hierarchical data): named-object
+/// references inside the returned package render as
+/// `Value::String(absolute_path)` instead of being
+/// dereferenced, so a `remote-endpoint` reference to a Device
+/// survives evaluation. Linux's ACPICA returns such elements
+/// as `ACPI_TYPE_LOCAL_REFERENCE` handles; this is the owned
+/// snapshot equivalent for property/graph parsers.
+pub fn evaluate_object_with_references(
+    path: &str,
+    args: &[PublicValue],
+) -> Result<PublicValue, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    let node = crate::find_node(path).ok_or(AmlError::MethodNotFound)?;
+    match node.kind {
+        crate::NodeKind::Method => {
+            let args = args
+                .iter()
+                .cloned()
+                .map(Object::from_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            match evaluate_method_completion_with_depth(path, &args, 0)? {
+                MethodCompletion::Value(value) => value.snapshot_with_named_references(),
+                MethodCompletion::Void => Err(AmlError::NoReturnValue),
+            }
+        }
+        crate::NodeKind::Name => match node.value {
+            Some(_) => named_object(path)?.snapshot_with_named_references(),
+            None => Err(AmlError::MethodNotFound),
+        },
+        _ => Err(AmlError::MethodNotFound),
+    }
+}
+
 /// Resolve a NameString against the current eval scope per ACPI
 /// §5.3: try `scope.name`, then walk parents up to root, finally
 /// the bare name. Returns the first matching node.
