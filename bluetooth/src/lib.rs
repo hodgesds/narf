@@ -53,6 +53,7 @@ pub mod bnep;
 pub mod bond_store;
 pub mod btusb_quirks;
 pub mod classic;
+pub mod coex;
 pub mod classic_security;
 pub mod cmd_queue;
 pub mod controller;
