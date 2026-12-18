@@ -497,6 +497,17 @@ fn install_procfs_net_hooks() {
         narf_filesystem::procfs::net::unregister_named_table(&path);
     }
     narf_net::bonding::install_proc_hooks(bond_proc_add, bond_proc_remove);
+    // /sys/class/net/bonding_masters (#4074): same ownership split.
+    narf_filesystem::sysfs::install_bonding_masters(
+        narf_net::bonding::masters_show,
+        |buf| {
+            narf_net::bonding::masters_store(buf).map_err(|errno| match errno {
+                17 => narf_filesystem::FsError::AlreadyExists,
+                19 => narf_filesystem::FsError::NoDevice,
+                _ => narf_filesystem::FsError::InvalidData,
+            })
+        },
+    );
 
     pn::install_hooks(
         tcp_adapter,

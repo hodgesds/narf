@@ -2587,6 +2587,21 @@ pub fn populate_net_class() {
     }
 }
 
+/// Install `/sys/class/net/bonding_masters` (Linux `bond_sysfs.c`):
+/// show lists bond devices, store takes `+name`/`-name`. The bond
+/// state lives in `narf-net`; frame wires the callbacks here so
+/// filesystem keeps no net dependency.
+pub fn install_bonding_masters<F, G>(show: F, store: G)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+    G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
+{
+    let root = get_root();
+    let class_dir = get_or_create_child(&root, "class");
+    let class_net = get_or_create_child(&class_dir, "net");
+    kobject_add_writable_attr(&class_net, "bonding_masters", show, store);
+}
+
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
 /// kobject for an interface registered or updated after boot (for example
 /// async-firmware wireless radios), optionally emitting `ADD`/`CHANGE` (or
