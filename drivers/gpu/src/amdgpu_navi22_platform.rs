@@ -408,6 +408,33 @@ async fn start_services(boot: &mut boot::ColdBoot) {
 fn start_hotplug(boot: &mut boot::ColdBoot) {
     use core::fmt::Write;
     if !display_engines_requested() {
+        // Legacy KMS ownership (#1855/#1712): the native display
+        // path is not armed on this boot, so the IH HPD drainer
+        // task owns `source::DCN_HPD` and feeds the legacy
+        // controller. `start_ih_hpd` fails closed — no live
+        // legacy controller, or the source already owned — and
+        // polling detection keeps working either way, so a
+        // refusal is logged, never fatal. This is the spawn the
+        // drainer module doc called the wiring remainder: native
+        // owns HPD when display engines are requested, legacy
+        // otherwise, never both (the exclusive subscription
+        // enforces it).
+        if let Some(ih) = boot.interrupts() {
+            match crate::amdgpu_ih_drainer::start_ih_hpd(&ih) {
+                Ok(()) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: IH HPD drainer started (legacy KMS ownership)"
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: IH HPD drainer not started ({error:?}); polling"
+                    );
+                }
+            }
+        }
         return;
     }
     match boot.arm_display_hpd() {
