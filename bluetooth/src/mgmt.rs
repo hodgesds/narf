@@ -101,6 +101,7 @@ const OP_READ_ADV_FEATURES: u16 = 0x003d;
 const OP_ADD_ADVERTISING: u16 = 0x003e;
 const OP_REMOVE_ADVERTISING: u16 = 0x003f;
 const OP_GET_ADV_SIZE_INFO: u16 = 0x0040;
+const OP_START_LIMITED_DISCOVERY: u16 = 0x0041;
 const OP_SET_APPEARANCE: u16 = 0x0043;
 const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
@@ -189,6 +190,13 @@ const DEFAULT_SETTINGS: u32 = SETTING_BREDR | SETTING_LE;
 /// mechanism; this map is the mgmt-level record (it gates
 /// DEVICE_FOUND publication and validates STOP_DISCOVERY).
 static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Controllers whose active discovery is START_LIMITED_DISCOVERY
+/// (0x0041): DEVICE_FOUND is published only for reports whose
+/// Flags AD carries LE Limited Discoverable (Linux
+/// `hci_discovery_filter` / `mgmt_start_limited_discovery`).
+static LIMITED_DISCOVERY: IrqSafeSpinLock<BTreeMap<u16, ()>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Blocked peers per controller (BLOCK_DEVICE 0x0026 /
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
@@ -458,6 +466,7 @@ static PROGRAMMED_RANDOM_ADDR: IrqSafeSpinLock<BTreeMap<u16, [u8; 6]>> =
 pub fn __test_reset() {
     SETTINGS.lock().clear();
     DISCOVERING.lock().clear();
+    LIMITED_DISCOVERY.lock().clear();
     BLOCKED.lock().clear();
     DEVICE_ID.lock().clear();
     SCAN_PARAMS.lock().clear();
@@ -771,6 +780,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
 /// gone); the mgmt state is cleared either way.
 fn stop_discovery_quiet(index: u16) {
     if let Some(disc_type) = DISCOVERING.lock().remove(&index) {
+        LIMITED_DISCOVERY.lock().remove(&index);
         let _ = crate::pump::central_stop_scan(index as usize);
         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, false));
     }
@@ -940,25 +950,25 @@ fn set_scan_params(index: u16, params: &[u8]) -> Vec<u8> {
 /// #1315; there is no random-address backend). LE public goes to
 /// the GAP central initiator (#1312) with the stored scan
 /// parameters; a second start while discovering is BUSY.
-fn start_discovery(index: u16, params: &[u8]) -> Vec<u8> {
+fn start_discovery(index: u16, params: &[u8], opcode: u16, limited: bool) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_INDEX);
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
     if params.is_empty() {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS);
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     let disc_type = params[0];
     if disc_type == 0 || disc_type > 0x07 {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS);
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     if disc_type & DISC_BREDR != 0 || disc_type & DISC_LE_RANDOM != 0 {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_NOT_SUPPORTED);
+        return cmd_status(index, opcode, STATUS_NOT_SUPPORTED);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_NOT_POWERED);
+        return cmd_status(index, opcode, STATUS_NOT_POWERED);
     }
     if DISCOVERING.lock().contains_key(&index) {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_BUSY);
+        return cmd_status(index, opcode, STATUS_BUSY);
     }
     let mut scan_params = crate::gap::ScanParameters::default();
     if let Some((interval, window)) = SCAN_PARAMS.lock().get(&index).copied() {
@@ -968,24 +978,23 @@ fn start_discovery(index: u16, params: &[u8]) -> Vec<u8> {
     match crate::pump::central_start_scan(index as usize, scan_params) {
         Ok(()) => {
             DISCOVERING.lock().insert(index, disc_type);
+            if limited {
+                LIMITED_DISCOVERY.lock().insert(index, ());
+            }
             narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, true));
-            cmd_complete(index, OP_START_DISCOVERY, STATUS_SUCCESS, &[disc_type])
+            cmd_complete(index, opcode, STATUS_SUCCESS, &[disc_type])
         }
         Err(crate::pump::CentralError::NoPump) | Err(crate::pump::CentralError::Transport) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_FAILED)
+            cmd_status(index, opcode, STATUS_FAILED)
         }
-        Err(crate::pump::CentralError::WrongPhase) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_BUSY)
-        }
-        Err(crate::pump::CentralError::Busy) => cmd_status(index, OP_START_DISCOVERY, STATUS_BUSY),
+        Err(crate::pump::CentralError::WrongPhase) => cmd_status(index, opcode, STATUS_BUSY),
+        Err(crate::pump::CentralError::Busy) => cmd_status(index, opcode, STATUS_BUSY),
         // BadParams is only produced by `central_connect_ext` — unreachable here.
         Err(crate::pump::CentralError::BadParams) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS)
+            cmd_status(index, opcode, STATUS_INVALID_PARAMS)
         }
         // BadData is only produced by `ext_adv_start` — unreachable here.
-        Err(crate::pump::CentralError::BadData) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS)
-        }
+        Err(crate::pump::CentralError::BadData) => cmd_status(index, opcode, STATUS_INVALID_PARAMS),
     }
 }
 
@@ -1024,6 +1033,7 @@ fn stop_discovery(index: u16, params: &[u8]) -> Vec<u8> {
             match crate::pump::central_stop_scan(index as usize) {
                 Ok(()) | Err(crate::pump::CentralError::NoPump) => {
                     DISCOVERING.lock().remove(&index);
+                    LIMITED_DISCOVERY.lock().remove(&index);
                     narf_filesystem::bluetooth::publish_mgmt_event(&discovering(
                         index, active, false,
                     ));
@@ -1050,6 +1060,7 @@ fn stop_discovery(index: u16, params: &[u8]) -> Vec<u8> {
                         cmd_status(index, OP_STOP_DISCOVERY, STATUS_BUSY)
                     } else {
                         DISCOVERING.lock().remove(&index);
+                        LIMITED_DISCOVERY.lock().remove(&index);
                         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(
                             index, active, false,
                         ));
@@ -3063,6 +3074,24 @@ pub fn discovery_active(index: usize) -> Option<u8> {
     DISCOVERING.lock().get(&(index as u16)).copied()
 }
 
+/// Whether an EIR/AD payload carries a Flags record (type 0x01)
+/// with LE Limited Discoverable set — the limited-discovery
+/// filter. Malformed/truncated records end the walk (no match).
+fn eir_has_limited_discoverable(eir: &[u8]) -> bool {
+    let mut rest = eir;
+    while rest.len() >= 2 {
+        let len = usize::from(rest[0]);
+        if len == 0 || rest.len() < 1 + len {
+            return false;
+        }
+        if rest[1] == 0x01 && len >= 2 {
+            return rest[2] & crate::gap::FLAGS_LE_LIMITED_DISCOVERABLE != 0;
+        }
+        rest = &rest[1 + len..];
+    }
+    false
+}
+
 /// Publish a `MGMT_EV_DEVICE_FOUND` for one LE advertising report,
 /// when (and only when) an mgmt discovery is active on this
 /// controller. `address_type` / `event_type` are the HCI LE report
@@ -3077,6 +3106,10 @@ pub fn publish_device_found(
     eir: &[u8],
 ) {
     if DISCOVERING.lock().get(&(index as u16)).is_none() {
+        return;
+    }
+    if LIMITED_DISCOVERY.lock().contains_key(&(index as u16)) && !eir_has_limited_discoverable(eir)
+    {
         return;
     }
     // HCI LE report address type (0 public / 1 random) → mgmt.
@@ -3648,6 +3681,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_ADD_REMOTE_OOB_DATA,
                 OP_REMOVE_REMOTE_OOB_DATA,
                 OP_START_DISCOVERY,
+                OP_START_LIMITED_DISCOVERY,
                 OP_STOP_DISCOVERY,
                 OP_BLOCK_DEVICE,
                 OP_UNBLOCK_DEVICE,
@@ -3781,7 +3815,15 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_LOAD_LONG_TERM_KEYS => alloc::vec![load_long_term_keys(index, params)],
         OP_LOAD_IRKS => alloc::vec![load_irks(index, params)],
         OP_SET_SCAN_PARAMS => alloc::vec![set_scan_params(index, params)],
-        OP_START_DISCOVERY => alloc::vec![start_discovery(index, params)],
+        OP_START_DISCOVERY => {
+            alloc::vec![start_discovery(index, params, OP_START_DISCOVERY, false)]
+        }
+        OP_START_LIMITED_DISCOVERY => alloc::vec![start_discovery(
+            index,
+            params,
+            OP_START_LIMITED_DISCOVERY,
+            true,
+        )],
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
         OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
         OP_SET_DEVICE_ID => alloc::vec![set_device_id(index, params)],
@@ -4970,6 +5012,53 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_discovery_start_stop);
+
+    /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
+    /// scan, but DEVICE_FOUND only for limited-discoverable
+    /// reports; STOP_DISCOVERY ends it and clears the filter.
+    fn smoke_mgmt_limited_discovery_filters_found() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let start = handle(&mgmt_cmd(OP_START_LIMITED_DISCOVERY, index, &[0x02]));
+        let start_ok = is_cmd_complete(&start, OP_START_LIMITED_DISCOVERY, STATUS_SUCCESS)
+            && start[0][9] == 0x02;
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        let _ = crate::pump::pump_once(index as usize);
+        let peer = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        CAPTURED.lock().clear();
+        // General-discoverable Flags (0x06): filtered out.
+        lt.enqueue_event(le_advertising_report_event(peer, &[0x02, 0x01, 0x06], -50));
+        let _ = crate::pump::pump_once(index as usize);
+        let general_dropped = !CAPTURED
+            .lock()
+            .iter()
+            .any(|e| e.len() >= 2 && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND);
+        // Limited-discoverable Flags (0x05): published.
+        lt.enqueue_event(le_advertising_report_event(peer, &[0x02, 0x01, 0x05], -50));
+        let _ = crate::pump::pump_once(index as usize);
+        let limited_found = CAPTURED
+            .lock()
+            .iter()
+            .any(|e| e.len() >= 2 && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND);
+        let stop = handle(&mgmt_cmd(OP_STOP_DISCOVERY, index, &[0x02]));
+        let stop_ok = is_cmd_complete(&stop, OP_STOP_DISCOVERY, STATUS_SUCCESS);
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !powered || !start_ok {
+            return TestResult::Fail("START_LIMITED_DISCOVERY did not start");
+        }
+        if !general_dropped || !limited_found {
+            return TestResult::Fail("limited discovery DEVICE_FOUND filter wrong");
+        }
+        if !stop_ok {
+            return TestResult::Fail("STOP_DISCOVERY after limited start failed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_limited_discovery_filters_found);
 
     /// LE (Enhanced-less) Connection Complete with an explicit
     /// status (§7.7.65.1): status 0x02 is what a cancelled create
