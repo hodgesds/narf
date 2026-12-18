@@ -467,3 +467,52 @@ mod uhci_refusal_tests {
         smoke_uhci_probe_declines_without_binding
     );
 }
+
+// ── Checked frame-list pointer (#749) ────────────────────────────
+
+impl FrameListPtr {
+    /// Depth-first (Vf, bit 2): the HC descends into this QH's
+    /// element list before advancing along the frame list, instead
+    /// of breadth-first one TD per frame.
+    pub fn depth_first(self) -> bool {
+        self.0 & (1 << 2) != 0
+    }
+
+    /// Checked constructor: refuses a descriptor address that is
+    /// not 16-byte aligned instead of truncating it onto a
+    /// neighbouring descriptor (the unchecked `make` masks).
+    pub fn make_checked(ptr: u32, is_qh: bool, depth_first: bool) -> Option<Self> {
+        if ptr & 0xf != 0 {
+            return None;
+        }
+        let mut v = ptr;
+        if is_qh {
+            v |= 1 << 1;
+        }
+        if depth_first {
+            v |= 1 << 2;
+        }
+        Some(Self(v))
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod uhci_flp_checked_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_uhci_flp_checked() -> TestResult {
+        let Some(qh) = FrameListPtr::make_checked(0x1000, true, true) else {
+            return TestResult::Fail("uhci checked flp refused aligned QH");
+        };
+        if qh.0 != 0x1006 || !qh.is_qh() || !qh.depth_first() || qh.ptr() != 0x1000 {
+            return TestResult::Fail("uhci checked flp bits drift");
+        }
+        if FrameListPtr::make_checked(0x1004, false, false).is_some() {
+            return TestResult::Fail("uhci misaligned flp must be refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uhci", smoke_uhci_flp_checked);
+}
