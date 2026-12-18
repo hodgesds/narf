@@ -2802,6 +2802,48 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                 );
                             }
                         }
+                        // aarch64 ACPI interrupt/timer discovery
+                        // (#3222): MADT GIC subtables + GTDT + SPCR,
+                        // ACPI-preferred with DT fallback. The GIC
+                        // probe above already ran from DT (early
+                        // interrupts cannot wait for this walk);
+                        // publication here is what later consumers
+                        // (SMP CPU discovery from GICC, ITS,
+                        // redistributor ranges, SPCR console UART)
+                        // read, and a refused publication leaves
+                        // the DT description authoritative.
+                        #[cfg(target_arch = "aarch64")]
+                        match unsafe { narf_acpi::parse_madt_gic_tables(p) } {
+                            Ok(d) => {
+                                let gicd =
+                                    narf_acpi::madt_gic::discovered().and_then(|m| m.distributor());
+                                let _ = writeln!(
+                                    console::Writer,
+                                    "  acpi: MADT GIC discovered ({} CPU(s), {} redistributor range(s), {} ITS, GTDT {}, GICD {:?})",
+                                    d.cpus,
+                                    d.redistributor_ranges,
+                                    d.translators,
+                                    d.gtdt,
+                                    gicd
+                                );
+                                if let Some(spcr) = narf_acpi::spcr_info() {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: SPCR console UART iface={} base={:#x} gsi={}",
+                                        spcr.iface,
+                                        spcr.base,
+                                        spcr.gsi
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let _ = writeln!(
+                                    console::Writer,
+                                    "  acpi: MADT GIC discovery skipped: {:?} (DT GIC description stands)",
+                                    e
+                                );
+                            }
+                        }
                         // SAFETY: same.
                         match unsafe { narf_acpi::parse_mcfg(p) } {
                             Ok(base) => {
