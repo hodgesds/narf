@@ -4610,3 +4610,47 @@ pub(super) fn station_channel_domain(
     }
     domain
 }
+
+/// RX checksum-offload propagation (issue #2937 divergence
+/// 5): Linux mt76 marks `CHECKSUM_UNNECESSARY` only when
+/// the hardware verified the checksum; an unchecked frame
+/// stays unverified for the stack, and a hardware-reported
+/// bad checksum is never upgraded by a later software pass
+/// claim. This is the decision the RX path propagates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RxChecksum {
+    Verified,
+    Unverified,
+    Bad,
+}
+
+/// Decide the propagated checksum state for one RX frame.
+#[allow(dead_code)] // wired by the RX status slice under #2937
+pub fn rx_checksum_state(hw_checked: bool, hw_ok: bool) -> RxChecksum {
+    if !hw_checked {
+        RxChecksum::Unverified
+    } else if hw_ok {
+        RxChecksum::Verified
+    } else {
+        RxChecksum::Bad
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2937_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_mt76_rx_checksum_state() -> TestResult {
+
+        if rx_checksum_state(true, true) != RxChecksum::Verified
+            || rx_checksum_state(true, false) != RxChecksum::Bad
+            || rx_checksum_state(false, true) != RxChecksum::Unverified
+            || rx_checksum_state(false, false) != RxChecksum::Unverified
+        {
+            return TestResult::Fail("verified only on a hardware-checked good frame");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/mt76", smoke_mt76_rx_checksum_state);
+}
