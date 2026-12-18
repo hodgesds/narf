@@ -22,10 +22,13 @@
 //! to the security model's authorize/deauthorize paths, so a PCIe
 //! tunnel held by the software-CM `user` level (#3849) can be
 //! approved from userspace (bolt/udev) instead of waiting forever.
-//! Attributes with no source data yet (`boot_acl`,
-//! `iommu_dma_protection`, DROM names, `unique_id`, `key`,
+//! Attributes with no source data yet (`iommu_dma_protection`,
 //! `nvm_version`, link speeds, `tb_nvm`) are omitted, never
 //! fabricated; they are the ranked remainder on tracker #3749.
+//! `boot_acl` and `key` staging are published against the live
+//! security-model state; the secure-connect challenge itself is
+//! still unimplemented and `authorized=1/2` with a staged key
+//! refuses honestly.
 //!
 //! Value formats are rendered only where the ABI documents them
 //! (hex vendor/device, `%x.%x` nvm_version, 0/1 flags, the security
@@ -266,8 +269,8 @@ pub fn retimer_attrs(
 // `<domain>-<route>/authorized` (bolt, udev rules). NARF publishes
 // the directories directly under `/sys/bus/thunderbolt/devices/`
 // (the path bolt matches on); parenting them under the NHI PCI
-// function with bus symlinks, uevents, `boot_acl`/`key`/`tb_nvm`
-// writes are the remainder (#3749); DROM identity attrs publish
+// function with bus symlinks, uevents and `tb_nvm` writes are
+// the remainder (#3749); DROM identity attrs publish
 // when `Router::identity` is present (`drom::parse`), and the DROM
 // read transport that fills it is the remaining piece.
 //
@@ -322,6 +325,21 @@ pub fn publish_domain(domain: &Domain) {
     // `authorized=0` tears the PCIe tunnel down on the next
     // reconcile pass (security::deauthorize_device).
     const_attr(&dnode, "deauthorization", String::from("1\n"));
+    // `boot_acl`: full-list read/write against live state.
+    kobject_add_writable_attr(
+        &dnode,
+        "boot_acl",
+        move || format!("{}\n", security::boot_acl(id).render()),
+        move |data: &[u8]| {
+            let text =
+                core::str::from_utf8(data).map_err(|_| narf_filesystem::FsError::InvalidData)?;
+            if security::write_boot_acl(id, text) {
+                Ok(())
+            } else {
+                Err(narf_filesystem::FsError::InvalidData)
+            }
+        },
+    );
 
     let level = security::security_level(id);
     for router in &domain.routers {
@@ -351,6 +369,26 @@ pub fn publish_domain(domain: &Domain) {
         kobject_add_attr(&node, "boot", move || {
             format!("{}\n", security::device_auth(id, route).boot_str())
         });
+        // A DROM-identified router listed in boot_acl is
+        // authorized automatically (boot=1) on publication.
+        if let Some(unique_id) = router.identity.as_ref().and_then(|i| i.unique_id()) {
+            security::apply_boot_acl(id, route, &unique_id);
+        }
+        // `key`: write-only staging (never read back), device
+        // routers only. Staging never authorizes by itself.
+        if route != 0 {
+            kobject_add_writable_attr(
+                &node,
+                "key",
+                || String::from("\n"),
+                move |data: &[u8]| {
+                    let text = core::str::from_utf8(data)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)?;
+                    security::stage_key(id, route, text)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+        }
         // `authorized` exists on device routers only (never the
         // host router) and is hidden when the level never admits
         // PCIe, as Linux hides it under dponly/nopcie.
@@ -375,10 +413,11 @@ pub fn publish_domain(domain: &Domain) {
                             security::deauthorize_device(id, route);
                             Ok(())
                         }
-                        // Key staging (`key` attr) and the
-                        // secure-connect challenge are not
+                        // The secure-connect challenge is not
                         // implemented yet; refuse honestly instead
                         // of authorizing without the challenge.
+                        // Clearing the staged key (`key` = empty)
+                        // restores plain authorization.
                         Ok(AuthorizeWrite::AuthorizeWithKey | AuthorizeWrite::Challenge) => {
                             Err(narf_filesystem::FsError::OperationNotSupported)
                         }

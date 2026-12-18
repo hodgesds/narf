@@ -319,11 +319,19 @@ impl BootAcl {
 // unique_id identity lands, entries can key on the device instead;
 // the invalidation paths stay correct either way.)
 
+/// Software-CM `boot_acl` slot count. Linux renders the full
+/// list with unused slots empty so userspace can tell how many
+/// entries the controller supports; for the software CM the
+/// capacity is policy, not a hardware register, and is fixed
+/// here so the sysfs rendering is stable across writes.
+pub const BOOT_ACL_CAPACITY: usize = 16;
+
 #[derive(Debug)]
 struct DomainSecurity {
     domain: u32,
     level: SecurityLevel,
     devices: Vec<(u64, DeviceAuth)>,
+    boot_acl: BootAcl,
 }
 
 static DOMAINS: IrqSafeSpinLock<Vec<DomainSecurity>> = IrqSafeSpinLock::new(Vec::new());
@@ -336,6 +344,7 @@ fn domain_mut(domains: &mut Vec<DomainSecurity>, domain: u32) -> &mut DomainSecu
                 domain,
                 level: SOFTWARE_CM_LEVEL,
                 devices: Vec::new(),
+                boot_acl: BootAcl::empty(BOOT_ACL_CAPACITY),
             });
             domains.len() - 1
         }
@@ -416,6 +425,68 @@ pub fn deauthorize_device(domain: u32, route: u64) {
     if let Some((_, auth)) = state.devices.iter_mut().find(|(r, _)| *r == route) {
         auth.authorized = false;
     }
+}
+
+/// The domain's live `boot_acl` — what `domainX/boot_acl`
+/// renders (full list, unused slots empty).
+pub fn boot_acl(domain: u32) -> BootAcl {
+    DOMAINS
+        .lock()
+        .iter()
+        .find(|d| d.domain == domain)
+        .map_or_else(|| BootAcl::empty(BOOT_ACL_CAPACITY), |d| d.boot_acl.clone())
+}
+
+/// Replace the domain's `boot_acl` from a sysfs write. Full-list
+/// semantics: a short/long list is refused and the previous ACL
+/// is kept, exactly as [`BootAcl::parse`] specifies.
+pub fn write_boot_acl(domain: u32, text: &str) -> bool {
+    let Some(acl) = BootAcl::parse(text, BOOT_ACL_CAPACITY) else {
+        return false;
+    };
+    domain_mut(&mut DOMAINS.lock(), domain).boot_acl = acl;
+    true
+}
+
+/// Apply the boot ACL to a router whose DROM `unique_id` is
+/// known: a listed device is authorized automatically and its
+/// `boot` attribute reads 1, as Linux pre-boot ACL devices do.
+/// Refused (state unchanged) when the level never admits PCIe
+/// or the id is not listed; an empty id never matches.
+pub fn apply_boot_acl(domain: u32, route: u64, unique_id: &str) -> bool {
+    let mut domains = DOMAINS.lock();
+    let state = domain_mut(&mut domains, domain);
+    if !state.level.pcie_ever() || !state.boot_acl.contains(unique_id) {
+        return false;
+    }
+    let auth = match state.devices.iter_mut().find(|(r, _)| *r == route) {
+        Some((_, auth)) => auth,
+        None => {
+            state.devices.push((route, DeviceAuth::default()));
+            &mut state.devices.last_mut().unwrap().1
+        }
+    };
+    auth.authorized = true;
+    auth.boot = true;
+    true
+}
+
+/// Stage (or clear, with an empty write) the secure-connect
+/// `key` for the router at `route` — the sysfs `key` write.
+/// The key is never read back; `authorized=1/2` with a staged
+/// key still refuses in sysfs until the challenge protocol
+/// lands, so staging alone never authorizes anything.
+pub fn stage_key(domain: u32, route: u64, text: &str) -> Result<(), AuthorizeError> {
+    let mut domains = DOMAINS.lock();
+    let state = domain_mut(&mut domains, domain);
+    let auth = match state.devices.iter_mut().find(|(r, _)| *r == route) {
+        Some((_, auth)) => auth,
+        None => {
+            state.devices.push((route, DeviceAuth::default()));
+            &mut state.devices.last_mut().unwrap().1
+        }
+    };
+    auth.write_key(text)
 }
 
 /// Whether the CM may program a tunnel of `protocol` to the
@@ -705,5 +776,54 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/security",
         tb_authorization_enforcement_state
+    );
+
+    fn tb_live_boot_acl_and_key_staging() -> TestResult {
+        __reset_security_for_test();
+        let domain = 0x5ec1;
+        // Fresh domain renders the full empty list.
+        if boot_acl(domain).capacity() != BOOT_ACL_CAPACITY || boot_acl(domain).contains("uuid-a") {
+            return TestResult::Fail("tb: fresh boot_acl not empty full list");
+        }
+        // Partial write refused, previous ACL kept.
+        if write_boot_acl(domain, "uuid-a") || boot_acl(domain).contains("uuid-a") {
+            return TestResult::Fail("tb: partial boot_acl write accepted live");
+        }
+        let mut full = String::from("uuid-a");
+        for _ in 1..BOOT_ACL_CAPACITY {
+            full.push(',');
+        }
+        if !write_boot_acl(domain, &full) || !boot_acl(domain).contains("uuid-a") {
+            return TestResult::Fail("tb: full boot_acl write refused live");
+        }
+        // Listed device auto-authorizes with boot=1; unlisted and
+        // empty ids do not.
+        if !apply_boot_acl(domain, 1, "uuid-a")
+            || !device_auth(domain, 1).authorized
+            || !device_auth(domain, 1).boot
+            || apply_boot_acl(domain, 2, "uuid-b")
+            || apply_boot_acl(domain, 3, "")
+            || device_auth(domain, 2).authorized
+        {
+            return TestResult::Fail("tb: boot_acl application wrong");
+        }
+        // Key staging never authorizes by itself; clearing works.
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        if stage_key(domain, 2, key_hex).is_err()
+            || device_auth(domain, 2).authorized
+            || device_auth(domain, 2).key.is_none()
+            || stage_key(domain, 2, "abcd").is_ok()
+            || stage_key(domain, 2, "").is_err()
+            || device_auth(domain, 2).key.is_some()
+        {
+            return TestResult::Fail("tb: live key staging wrong");
+        }
+        forget_domain(domain);
+        __reset_security_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/security",
+        tb_live_boot_acl_and_key_staging
     );
 }
