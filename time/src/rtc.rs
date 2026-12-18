@@ -557,4 +557,36 @@ pub mod ds1307 {
             day_is_weekday: regs[3] & (1 << 6) != 0,
         })
     }
+
+    /// Decode alarm 2 registers `0x0b..=0x0d` (DS1337/DS3231):
+    /// minute/hour/day, no seconds register, so `second` is
+    /// always `None` (Linux `ds1307_read_alarm` writes minute
+    /// first for alarm 2). `None` on invalid BCD in an
+    /// unmasked field.
+    pub fn decode_alarm2(regs: [u8; 3]) -> Option<Alarm> {
+        Some(Alarm {
+            second: None,
+            minute: alarm_field(regs[0], 0x7f)?,
+            hour: alarm_field(regs[1], 0x3f)?,
+            day: alarm_field(regs[2], 0x3f)?,
+            day_is_weekday: regs[2] & (1 << 6) != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod lanef_rtc_alarm2_tests {
+    use super::ds1307::*;
+
+    #[test]
+    fn alarm2_decode_masks_and_bcd() {
+        let a = decode_alarm2([0x30, 0x12, 0x15]).unwrap();
+        assert_eq!((a.second, a.minute, a.hour, a.day), (None, Some(30), Some(12), Some(15)));
+        assert!(!a.day_is_weekday);
+        let masked = decode_alarm2([0x80, 0x12, 0x40 | 0x02]).unwrap();
+        assert_eq!(masked.minute, None);
+        assert_eq!(masked.day, Some(2));
+        assert!(masked.day_is_weekday);
+        assert_eq!(decode_alarm2([0x3a, 0x12, 0x15]), None);
+    }
 }
