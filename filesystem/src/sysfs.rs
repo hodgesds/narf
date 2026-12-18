@@ -3521,11 +3521,43 @@ pub fn populate_kernel_dir() {
     kobject_add_bin_attr(&kernel, "notes", Arc::new(kernel_notes_read));
     ksysfs::populate(&kernel);
 
+    populate_tracing_dir(&kernel);
+
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);
     hugetlb::populate(&mm);
     ksm::populate(&mm);
     domain_slab::populate(&mm);
+}
+
+/// `/sys/kernel/tracing` (tracefs projection, #4099): the
+/// discovery surface `perf list` / `perf trace` read first.
+/// NARF trace events are numeric consumer-defined ids behind the
+/// `narf_trace` PMU (see `populate_perf_event_sources`); there is
+/// no named tracepoint registry, so `available_events` is honestly
+/// empty and `events/` has no systems — inventing
+/// `sched:sched_switch` would advertise events that never fire.
+/// The only tracer is `nop`. `set_event` accepts only the empty
+/// (clear) write; naming an event is EINVAL until a registry
+/// exists. kprobe/uprobe PMUs and `perf trace` remain #4099.
+fn populate_tracing_dir(kernel: &Arc<Kobject>) {
+    let tracing = get_or_create_child(kernel, "tracing");
+    kobject_add_attr(&tracing, "available_events", || String::new());
+    kobject_add_attr(&tracing, "available_tracers", || "nop\n".to_string());
+    kobject_add_attr(&tracing, "current_tracer", || "nop\n".to_string());
+    kobject_add_writable_attr(
+        &tracing,
+        "set_event",
+        || String::new(),
+        |data: &[u8]| {
+            if data.iter().all(|b| b.is_ascii_whitespace()) {
+                Ok(())
+            } else {
+                Err(crate::FsError::InvalidData)
+            }
+        },
+    );
+    get_or_create_child(&tracing, "events");
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -6757,6 +6789,35 @@ fn smoke_sysfs_kernel_sections_root_only() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_kernel_sections_root_only);
+
+/// #4099: /sys/kernel/tracing discovery surface is present and
+/// honest (no named events, nop tracer, set_event refuses names).
+fn smoke_sysfs_tracing_projection() -> TestResult {
+    populate_kernel_dir();
+    let Some(tracing) = get_root()
+        .get_child("kernel")
+        .and_then(|k| k.get_child("tracing"))
+    else {
+        return TestResult::Fail("/sys/kernel/tracing missing");
+    };
+    if tracing.attr_show("available_events").as_deref() != Some("")
+        || tracing.attr_show("available_tracers").as_deref() != Some("nop\n")
+        || tracing.attr_show("current_tracer").as_deref() != Some("nop\n")
+        || tracing.get_child("events").is_none()
+    {
+        return TestResult::Fail("tracing discovery attrs wrong");
+    }
+    if tracing.attr_store("set_event", b"\n") != Some(Ok(()))
+        || !matches!(
+            tracing.attr_store("set_event", b"sched:sched_switch\n"),
+            Some(Err(FsError::InvalidData))
+        )
+    {
+        return TestResult::Fail("set_event must clear on empty and refuse names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_tracing_projection);
 
 // ── Reset helper for tests ────────────────────────────────────────────
 
