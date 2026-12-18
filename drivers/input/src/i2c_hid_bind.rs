@@ -1460,7 +1460,14 @@ async fn pump_task_inner(
         )
     });
     let ptp_quirks = ptp_class
-        .map(|c| crate::hid_multitouch::lookup_class(c).quirks)
+        .map(|c| {
+            crate::hid_multitouch::quirks_with_confidence(
+                crate::hid_multitouch::lookup_class(c).quirks,
+                c.is_win8_ptp(),
+                ptp.as_ref()
+                    .is_some_and(|p| p.contacts.iter().any(|ct| ct.confidence.is_some())),
+            )
+        })
         .unwrap_or(crate::hid_multitouch::MtQuirks::EMPTY);
 
     // MT feature get/set at probe (issue #2801): Linux `mt_probe`

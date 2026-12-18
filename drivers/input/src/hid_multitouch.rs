@@ -217,6 +217,24 @@ pub enum MtClass {
     Apple = 0x0114,
 }
 
+impl MtClass {
+    /// Win8 PTP classes that dynamically gain
+    /// `MT_QUIRK_CONFIDENCE` when the descriptor carries a
+    /// Confidence usage (Linux `mt_touch_input_mapping`).
+    /// The Goodix NSMU class is excluded: its palm path is
+    /// inactive in Linux (issue #2807).
+    pub fn is_win8_ptp(self) -> bool {
+        matches!(
+            self,
+            MtClass::Win8
+                | MtClass::Win8ForceMultiInput
+                | MtClass::Win8DisableWakeup
+                | MtClass::Win8NoStickyFingers
+                | MtClass::Win8KeepLatencyOnClose
+        )
+    }
+}
+
 /// Per-class quirk bundle. Subset of `mt_classes[]` entries from
 /// `linux/drivers/hid/hid-multitouch.c:267-458`, covering the four
 /// classes the task spec calls out: Elan (Default), Synaptics
@@ -1312,10 +1330,15 @@ impl MtDevice {
                     class_max,
                     features.wire_max_contacts,
                 );
+                let quirks = quirks_with_confidence(
+                    entry.quirks,
+                    class.is_win8_ptp(),
+                    p.contacts.iter().any(|c| c.confidence.is_some()),
+                );
                 Some(Self::new_bound(
                     shape,
                     class,
-                    entry.quirks,
+                    quirks,
                     max_contacts,
                     features.button_type,
                     MtProfile::Pad(p),
@@ -2377,4 +2400,54 @@ mod flood2_2808_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_frame_sync_due);
+}
+
+/// Pending-palm slot mask transition (issue #2807): Linux
+/// `mt_process_slot` splits a previously-valid contact that
+/// goes non-confident and inactive into an active-palm event
+/// plus a deferred liftoff in `pending_palm_slots`, released
+/// after the frame sync (`mt_release_pending_palms`). This
+/// is the mask half: such a slot joins the pending set, a
+/// slot that is confident again leaves it, and slots at or
+/// beyond the table width never enter it.
+pub fn pending_palm_next(
+    mask: u32,
+    slot: u8,
+    was_valid: bool,
+    confident: bool,
+    active: bool,
+) -> u32 {
+    if slot >= 32 {
+        return mask;
+    }
+    let bit = 1u32 << slot;
+    if was_valid && !confident && !active {
+        mask | bit
+    } else if confident {
+        mask & !bit
+    } else {
+        mask
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2807_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_hid_mt_pending_palm_mask() -> TestResult {
+        if pending_palm_next(0, 3, true, false, false) != 0b1000
+            || pending_palm_next(0, 3, false, false, false) != 0
+            || pending_palm_next(0, 3, true, false, true) != 0
+        {
+            return TestResult::Fail("only valid->non-confident+inactive defers");
+        }
+        if pending_palm_next(0b1000, 3, true, true, true) != 0
+            || pending_palm_next(0b1000, 40, true, false, false) != 0b1000
+        {
+            return TestResult::Fail("confident clears; out-of-range slot is ignored");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_pending_palm_mask);
 }
