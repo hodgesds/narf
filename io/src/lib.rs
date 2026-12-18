@@ -25,6 +25,7 @@ pub mod dma_streaming;
 pub mod iommu;
 pub mod iommu_default_policy;
 pub mod iommu_domain_state;
+pub mod iommu_flip_readiness;
 mod iommu_e2e_tests;
 pub mod iommu_group_domain;
 #[doc(hidden)]
