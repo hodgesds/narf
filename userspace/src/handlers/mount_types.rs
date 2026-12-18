@@ -80,8 +80,39 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let mut valid_options = true;
     for kv in opts.split(',') {
         let kv = kv.trim();
-        if let Some(v) = kv.strip_prefix("lowerdir=") {
+        if let Some(v) = kv.strip_prefix("lowerdir+=") {
+            // Linux fsconfig append form (`ovl_fs_params` lowerdir+):
+            // one additional lower layer per occurrence, appended
+            // after the layers already named (lower priority than
+            // every `lowerdir=` layer). The value is a single path:
+            // colons are pathname bytes here, not separators, and
+            // the `\:`/`\\` escapes of the legacy form still apply.
+            if v.is_empty() {
+                valid_options = false;
+                break;
+            }
+            let mut layer = alloc::string::String::new();
+            let mut escaped = false;
+            for ch in v.chars() {
+                if escaped {
+                    layer.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else {
+                    layer.push(ch);
+                }
+            }
+            if escaped || layer.is_empty() {
+                valid_options = false;
+                break;
+            }
+            lowerdirs.get_or_insert_with(alloc::vec::Vec::new).push(layer);
+        } else if let Some(v) = kv.strip_prefix("lowerdir=") {
             // Colon-separated, highest-priority first (Linux order).
+            // A `lowerdir=` after `lowerdir+=` appends would silently
+            // reorder layer priority; Linux takes the parameters in
+            // order, so refuse the mix rather than guess.
             if lowerdirs.is_some() {
                 valid_options = false;
                 break;
