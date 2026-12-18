@@ -4850,6 +4850,8 @@ fn smoke_xhci_translates_usb2_periodic_endpoint_schedule() -> TestResult {
         max_packet: 0x1400,
         kind: EndpointKind::IsochIn,
         interval: 1,
+
+        companion: None,
     };
     let Some(params) = endpoint_context_params(PortSpeed::High, high_bandwidth) else {
         return TestResult::Fail("valid HS isoch endpoint was rejected");
@@ -4868,6 +4870,8 @@ fn smoke_xhci_translates_usb2_periodic_endpoint_schedule() -> TestResult {
         max_packet: 8,
         kind: EndpointKind::InterruptIn,
         interval: 10,
+
+        companion: None,
     };
     let Some(params) = endpoint_context_params(PortSpeed::Full, full_speed_interrupt) else {
         return TestResult::Fail("valid FS interrupt endpoint was rejected");
@@ -4903,6 +4907,8 @@ fn smoke_xhci_ss_companion_burst_mult_esit() -> TestResult {
         max_packet: 1024,
         kind: EndpointKind::IsochIn,
         interval: 1,
+
+        companion: None,
     };
     let Some(companion) = SsCompanion::parse(&[6, 0x30, 3, 2, 0x00, 0x30]) else {
         return TestResult::Fail("valid SS companion refused");
@@ -4954,6 +4960,38 @@ fn smoke_xhci_ss_companion_burst_mult_esit() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/xhci", smoke_xhci_ss_companion_burst_mult_esit);
+
+fn smoke_xhci_companion_after_descriptor_walk() -> TestResult {
+    use crate::xhci::companion_after;
+    // Endpoint descriptor (7 B) followed by its SS companion.
+    let cfg = [
+        7u8, 0x05, 0x81, 0x01, 0x00, 0x04, 1, 6, 0x30, 3, 2, 0x00, 0x30,
+    ];
+    let Some(companion) = companion_after(&cfg, 0) else {
+        return TestResult::Fail("companion after endpoint not found");
+    };
+    if companion.max_burst != 3 || companion.mult != 2 || companion.bytes_per_interval != 12288 {
+        return TestResult::Fail("companion_after fields wrong");
+    }
+    // Next descriptor is another endpoint / nothing / truncated
+    // companion / bogus endpoint length: no companion.
+    let two_eps = [
+        7u8, 0x05, 0x81, 0x01, 0x00, 0x04, 1, 7, 0x05, 0x02, 0x02, 0, 0x04, 0,
+    ];
+    if companion_after(&two_eps, 0).is_some()
+        || companion_after(&cfg[..7], 0).is_some()
+        || companion_after(&cfg[..10], 0).is_some()
+        || companion_after(&[3u8, 0x05, 0x81], 0).is_some()
+        || companion_after(&cfg, 99).is_some()
+    {
+        return TestResult::Fail("phantom companion accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci",
+    smoke_xhci_companion_after_descriptor_walk
+);
 
 // ── Bring-up replication: input chain failure modes ───────────────
 //

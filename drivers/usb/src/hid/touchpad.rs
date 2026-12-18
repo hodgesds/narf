@@ -286,6 +286,8 @@ pub fn find_hid_interface(cfg: &[u8]) -> Option<(u8, usize, EndpointConfig)> {
                                 max_packet: mps,
                                 kind: EndpointKind::InterruptIn,
                                 interval: cfg[i + 6],
+
+                                companion: None,
                             },
                         ));
                     }
@@ -1169,8 +1171,7 @@ pub(crate) mod tests {
     fn smoke_usb_touchpad_transport_error_action() -> TestResult {
         // Issue #2806: re-arm transient errors, give up at cap.
         if transport_error_action(1) != TransportErrorAction::Rearm
-            || transport_error_action(TRANSPORT_ERROR_LIMIT - 1)
-                != TransportErrorAction::Rearm
+            || transport_error_action(TRANSPORT_ERROR_LIMIT - 1) != TransportErrorAction::Rearm
         {
             return TestResult::Fail("transient errors must re-arm");
         }

@@ -470,6 +470,8 @@ pub fn status_endpoint(config: &[u8], iface: u8, alt: u8) -> Option<EndpointConf
                     max_packet: u16::from_le_bytes([d[4], d[5]]),
                     kind: EndpointKind::InterruptIn,
                     interval: d[6],
+
+                    companion: None,
                 });
             }
             _ => {}

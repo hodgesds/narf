@@ -6557,6 +6557,8 @@ fn walk_rtl_endpoints(
                             EndpointKind::BulkOut
                         },
                         interval: 0,
+
+                        companion: None,
                     };
                     if is_in {
                         bulk_in = Some(ep);
@@ -6572,6 +6574,8 @@ fn walk_rtl_endpoints(
                         max_packet,
                         kind: EndpointKind::InterruptIn,
                         interval: cfg[i + 6],
+
+                        companion: None,
                     });
                 }
                 _ => {}

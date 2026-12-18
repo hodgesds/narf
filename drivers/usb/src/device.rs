@@ -550,6 +550,7 @@ pub fn bulk_in_ep(ep_num: u8, max_packet: u16) -> EndpointConfig {
         max_packet,
         kind: EndpointKind::BulkIn,
         interval: 0,
+        companion: None,
     }
 }
 
@@ -559,6 +560,7 @@ pub fn bulk_out_ep(ep_num: u8, max_packet: u16) -> EndpointConfig {
         max_packet,
         kind: EndpointKind::BulkOut,
         interval: 0,
+        companion: None,
     }
 }
 
@@ -568,6 +570,7 @@ pub fn interrupt_in_ep(ep_num: u8, max_packet: u16) -> EndpointConfig {
         max_packet,
         kind: EndpointKind::InterruptIn,
         interval: 1,
+        companion: None,
     }
 }
 
@@ -577,6 +580,7 @@ pub fn interrupt_out_ep(ep_num: u8, max_packet: u16) -> EndpointConfig {
         max_packet,
         kind: EndpointKind::InterruptOut,
         interval: 1,
+        companion: None,
     }
 }
 

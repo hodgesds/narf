@@ -347,6 +347,8 @@ pub fn find_acm_interfaces(cfg: &[u8]) -> Option<AcmInterfaces> {
                                 EndpointKind::BulkOut
                             },
                             interval: 0,
+
+                            companion: None,
                         };
                         if let Some((_, bi, bo)) = &mut cur_data {
                             if is_in && bi.is_none() {
@@ -368,6 +370,8 @@ pub fn find_acm_interfaces(cfg: &[u8]) -> Option<AcmInterfaces> {
                         max_packet: mps,
                         kind: EndpointKind::InterruptIn,
                         interval,
+
+                        companion: None,
                     });
                 }
             }

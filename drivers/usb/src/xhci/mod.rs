@@ -841,6 +841,13 @@ pub struct EndpointConfig {
     pub max_packet: u16,
     pub kind: EndpointKind,
     pub interval: u8,
+    /// SuperSpeed Endpoint Companion descriptor following this
+    /// endpoint in the configuration blob, when the descriptor
+    /// walk found one. `configure_endpoints` uses it for the
+    /// Endpoint Context MaxBurst/Mult/MaxESITPayload fields on
+    /// SS/SSP slots (#3747); `None` keeps the USB 2.0
+    /// translation.
+    pub companion: Option<SsCompanion>,
 }
 
 impl EndpointConfig {
@@ -900,6 +907,21 @@ impl SsCompanion {
             bytes_per_interval: u16::from_le_bytes([desc[4], desc[5]]),
         })
     }
+}
+
+/// The SuperSpeed companion descriptor immediately following
+/// the endpoint descriptor at `cfg[ep_offset..]`, if the next
+/// descriptor in the configuration blob is one (type 0x30).
+/// Descriptor walks call this so the companion reaches
+/// [`EndpointConfig::companion`] instead of being skipped as
+/// an unknown descriptor. `None` when the endpoint is last,
+/// the next descriptor is anything else, or it is malformed.
+pub fn companion_after(cfg: &[u8], ep_offset: usize) -> Option<SsCompanion> {
+    let ep_len = usize::from(*cfg.get(ep_offset)?);
+    if ep_len < 7 {
+        return None;
+    }
+    SsCompanion::parse(cfg.get(ep_offset + ep_len..)?)
 }
 
 /// Endpoint Context dword 0 bits for `MaxPStreams` (xHCI 1.2 §6.2.3
@@ -997,7 +1019,6 @@ pub(crate) fn endpoint_context_params(
 /// non-SS speed, a periodic endpoint with no
 /// wBytesPerInterval, or one claiming more bytes per interval
 /// than packet*(burst+1)*(mult+1) can carry.
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path (threading the companion from the descriptor walk into configure_endpoints, #3747)
 pub(crate) fn endpoint_context_params_ss(
     speed: PortSpeed,
     ep: EndpointConfig,
@@ -5597,7 +5618,15 @@ impl Xhci {
             if !(2..=31).contains(&dci) {
                 return Err(XhciError::CmdFailed(0xFB));
             }
-            let params = endpoint_context_params(speed, ep).ok_or(XhciError::CmdFailed(0xFB))?;
+            let params = match ep.companion {
+                // SS slot with a companion: burst/mult/ESIT from
+                // the companion, not the USB 2.0 product. A
+                // companion on a non-SS slot is a descriptor-walk
+                // bug and refuses rather than being ignored.
+                Some(companion) => endpoint_context_params_ss(speed, ep, companion),
+                None => endpoint_context_params(speed, ep),
+            }
+            .ok_or(XhciError::CmdFailed(0xFB))?;
             max_dci = max_dci.max(dci as u32);
             add_mask |= 1 << dci;
 

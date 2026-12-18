@@ -330,6 +330,8 @@ pub(crate) fn endpoint_from_config(config: &[u8], address: u8) -> Result<Endpoin
                     EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
                     _ => d[6],
                 },
+
+                companion: None,
             });
         }
         offset += len;
@@ -436,6 +438,8 @@ pub(crate) fn endpoints_for_alt(
                         EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
                         _ => d[6],
                     },
+
+                    companion: None,
                 });
             }
             _ => {}

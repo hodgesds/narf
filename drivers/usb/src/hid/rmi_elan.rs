@@ -408,6 +408,8 @@ pub fn find_rmi_elan_interface(cfg: &[u8], prefer_interface: Option<u8>) -> Opti
                             max_packet: mps,
                             kind: EndpointKind::InterruptIn,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     } else if ep_addr & 0x80 == 0 && out_ep.is_none() {
                         out_ep = Some(EndpointConfig {
@@ -415,6 +417,8 @@ pub fn find_rmi_elan_interface(cfg: &[u8], prefer_interface: Option<u8>) -> Opti
                             max_packet: mps,
                             kind: EndpointKind::InterruptOut,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     }
                 }
@@ -2422,10 +2426,7 @@ pub enum RecoveryRebindAction {
 }
 
 /// Decide the recovery action for one binding.
-pub fn recovery_rebind_action(
-    epoch_changed: bool,
-    binding_present: bool,
-) -> RecoveryRebindAction {
+pub fn recovery_rebind_action(epoch_changed: bool, binding_present: bool) -> RecoveryRebindAction {
     match (epoch_changed, binding_present) {
         (false, _) => RecoveryRebindAction::Keep,
         (true, true) => RecoveryRebindAction::ReleaseAndReprobe,
@@ -3337,12 +3338,16 @@ pub(crate) mod tests {
             max_packet: 64,
             kind: EndpointKind::InterruptIn,
             interval: 10,
+
+            companion: None,
         };
         let out_ep = EndpointConfig {
             ep_addr: 0x02,
             max_packet: 64,
             kind: EndpointKind::InterruptOut,
             interval: 10,
+
+            companion: None,
         };
         if output_report_size(&parsed, Some(&out_ep), &in_ep) != 20 {
             return TestResult::Fail("Output-item size must be 19 body + 1 ID byte");
@@ -5094,9 +5099,7 @@ pub(crate) mod tests {
         {
             return TestResult::Fail("no epoch change must keep bindings");
         }
-        if recovery_rebind_action(true, true)
-            != RecoveryRebindAction::ReleaseAndReprobe
-        {
+        if recovery_rebind_action(true, true) != RecoveryRebindAction::ReleaseAndReprobe {
             return TestResult::Fail("epoch change + binding must re-probe");
         }
         if recovery_rebind_action(true, false) != RecoveryRebindAction::Noop {

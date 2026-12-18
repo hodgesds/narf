@@ -1731,6 +1731,8 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
             UvcStreamingTransport::Bulk => crate::xhci::EndpointKind::BulkIn,
         },
         interval: endpoint.interval,
+
+        companion: None,
     };
     transport
         .configure_endpoints(slot_id, &[endpoint_config])

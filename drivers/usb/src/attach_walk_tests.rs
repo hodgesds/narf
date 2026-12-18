@@ -18,6 +18,8 @@ fn binding(slot_id: u8, status: bool, walk_pending: bool) -> HubBinding {
         max_packet: 1,
         kind: EndpointKind::InterruptIn,
         interval: 12,
+
+        companion: None,
     };
     HubBinding {
         hub: UsbHub {

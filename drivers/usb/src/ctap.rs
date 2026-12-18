@@ -194,6 +194,8 @@ pub fn find_fido_endpoints(
                         max_packet,
                         kind: EndpointKind::InterruptIn,
                         interval,
+
+                        companion: None,
                     });
                 } else if addr & 0x80 == 0 && out_ep.is_none() {
                     out_ep = Some(EndpointConfig {
@@ -201,6 +203,8 @@ pub fn find_fido_endpoints(
                         max_packet,
                         kind: EndpointKind::InterruptOut,
                         interval,
+
+                        companion: None,
                     });
                 }
             }
