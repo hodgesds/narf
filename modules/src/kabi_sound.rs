@@ -320,6 +320,9 @@ struct ModuleCard {
     capture_default: HwParams,
     noninterleaved: bool,
     controls: Vec<ControlId>,
+    /// Per-PCM-device static halves from the registration's
+    /// trailing section: (capture, device, caps, name).
+    pcm_devices: Vec<(bool, u32, PcmCapabilities, Option<String>)>,
     long_name: Option<String>,
     mixer_name: Option<String>,
     components: Option<String>,
@@ -370,6 +373,33 @@ impl PcmDevice for ModuleCard {
         } else {
             self.playback_caps.clone()
         }
+    }
+
+    fn device_capabilities(&self, capture: bool, device: u32) -> PcmCapabilities {
+        self.pcm_devices
+            .iter()
+            .find(|(c, d, _, _)| *c == capture && *d == device)
+            .map_or_else(
+                || self.capabilities(capture),
+                |(_, _, caps, _)| caps.clone(),
+            )
+    }
+
+    fn pcm_devices(&self, capture: bool) -> Option<Vec<u32>> {
+        let devices: Vec<u32> = self
+            .pcm_devices
+            .iter()
+            .filter(|(c, _, _, _)| *c == capture)
+            .map(|(_, d, _, _)| *d)
+            .collect();
+        (!devices.is_empty()).then_some(devices)
+    }
+
+    fn pcm_name(&self, capture: bool, device: u32) -> Option<String> {
+        self.pcm_devices
+            .iter()
+            .find(|(c, d, _, _)| *c == capture && *d == device)
+            .and_then(|(_, _, _, name)| name.clone())
     }
 
     fn controls(&self) -> Vec<ControlId> {
@@ -471,6 +501,7 @@ impl ModuleCard {
                     capture_default: self.capture_default,
                     noninterleaved: self.noninterleaved,
                     controls: Vec::new(),
+                    pcm_devices: Vec::new(),
                     long_name: None,
                     mixer_name: None,
                     components: None,
@@ -709,6 +740,36 @@ pub(crate) fn card_register(
         }
         controls.push(id);
     }
+    let mut pcm_devices = Vec::new();
+    for device in &info.pcm_devices {
+        if device.capture > 1 {
+            return Err(EINVAL);
+        }
+        let capture = device.capture != 0;
+        // ALSA PCM numbering bounds the facade enforces at
+        // registration (playback < 16, capture < 14).
+        if device.device >= if capture { 14 } else { 16 } {
+            return Err(EINVAL);
+        }
+        if pcm_devices
+            .iter()
+            .any(|(c, d, _, _)| *c == capture && *d == device.device)
+        {
+            return Err(EINVAL);
+        }
+        let name_len = device
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(device.name.len());
+        let name = core::str::from_utf8(&device.name[..name_len]).map_err(|_| EINVAL)?;
+        pcm_devices.push((
+            capture,
+            device.device,
+            caps_of(&device.caps).ok_or(EINVAL)?,
+            (!name.is_empty()).then(|| String::from(name)),
+        ));
+    }
     // `dev == 0` is a virtual card with no bus function (Linux's
     // platform device: snd-dummy), owned by the module execution
     // context itself. It needs no device context, and the owner's
@@ -732,6 +793,7 @@ pub(crate) fn card_register(
         capture_default,
         noninterleaved: info.noninterleaved,
         controls,
+        pcm_devices,
         long_name: (!info.long_name.is_empty()).then_some(info.long_name),
         mixer_name: (!info.mixer_name.is_empty()).then_some(info.mixer_name),
         components: (!info.components.is_empty()).then_some(info.components),
@@ -986,6 +1048,12 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         capture_default: default,
         noninterleaved: false,
         controls: alloc::vec![snd_abi::CSndControl { index: 0, kind: 0 }],
+        pcm_devices: alloc::vec![snd_abi::CSndPcmDevice {
+            capture: 0,
+            device: 3,
+            caps,
+            name: *b"HDMI 0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        }],
     };
     let encoded = snd_abi::encode_card(&info);
     let Ok((card, generation)) =
@@ -998,7 +1066,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         index: 0,
         kind: ControlKind::MasterVolume,
     };
-    let mut stream = narf_drivers_sound::open_playback(card, 0).ok();
+    let mut stream = narf_drivers_sound::open_playback(card, 3).ok();
     let stream_ok = stream.as_mut().is_some_and(|s| {
         s.hw_params(HwParams {
             format: SampleFormat::S16LE,
@@ -1039,6 +1107,17 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         }),
         stream_ok,
         mixer_ok,
+        // Per-PCM wire: playback numbering is the module's [3],
+        // capture keeps 0..count, device caps resolve.
+        narf_drivers_sound::list_cards()
+            .iter()
+            .find(|c| c.index == card)
+            .is_some_and(|c| {
+                narf_drivers_sound::pcm_devices(c, false) == alloc::vec![3]
+                    && narf_drivers_sound::pcm_devices(c, true) == alloc::vec![0]
+            }),
+        narf_drivers_sound::pcm_device_capabilities(card, 3, false)
+            .is_ok_and(|c| c.formats == alloc::vec![SampleFormat::S16LE]),
         control_changed(
             OWNER,
             TOKEN,
