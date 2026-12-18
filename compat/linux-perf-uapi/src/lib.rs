@@ -24,6 +24,72 @@ pub const PERF_TYPE_HW_CACHE: u32 = 3;
 pub const PERF_TYPE_RAW: u32 = 4;
 pub const PERF_TYPE_BREAKPOINT: u32 = 5;
 
+/// `HW_BREAKPOINT_*` (`include/uapi/linux/hw_breakpoint.h`):
+/// `perf_event_attr::bp_type` values for PERF_TYPE_BREAKPOINT.
+pub const HW_BREAKPOINT_EMPTY: u32 = 0;
+pub const HW_BREAKPOINT_R: u32 = 1;
+pub const HW_BREAKPOINT_W: u32 = 2;
+pub const HW_BREAKPOINT_RW: u32 = HW_BREAKPOINT_R | HW_BREAKPOINT_W;
+pub const HW_BREAKPOINT_X: u32 = 4;
+/// `HW_BREAKPOINT_LEN_*`: `bp_len` values (bytes).
+pub const HW_BREAKPOINT_LEN_1: u64 = 1;
+pub const HW_BREAKPOINT_LEN_2: u64 = 2;
+pub const HW_BREAKPOINT_LEN_4: u64 = 4;
+pub const HW_BREAKPOINT_LEN_8: u64 = 8;
+
+/// Why a PERF_TYPE_BREAKPOINT attr is refused before any PMU
+/// is consulted, in Linux's errno terms: malformed
+/// bp_type/bp_len/alignment is EINVAL, a kernel breakpoint
+/// without CAP_SYS_ADMIN is EACCES. A well-formed, permitted
+/// breakpoint is `Ok` here and still EOPNOTSUPP at open until
+/// the DR/DBGBVR data path lands (#4101) — validation is not
+/// a claim the hardware path works.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BreakpointRefusal {
+    /// EINVAL: unknown bp_type, bad bp_len, or bp_addr not
+    /// aligned to bp_len (x86 DR7 LEN encoding requires it).
+    Invalid,
+    /// EACCES: kernel-address breakpoint without CAP_SYS_ADMIN.
+    Permission,
+}
+
+/// Validate `bp_type`/`bp_addr`/`bp_len` (Linux
+/// `arch_validate_hwbkpt_settings` + the perf breakpoint
+/// CAP_SYS_ADMIN rule). `kernel_addr` is the caller's
+/// arch judgement that `bp_addr` names kernel space;
+/// `cap_sys_admin` is the caller's capability check. Pure.
+pub fn validate_breakpoint(
+    bp_type: u32,
+    bp_addr: u64,
+    bp_len: u64,
+    kernel_addr: bool,
+    cap_sys_admin: bool,
+) -> Result<(), BreakpointRefusal> {
+    if !matches!(
+        bp_type,
+        HW_BREAKPOINT_R | HW_BREAKPOINT_W | HW_BREAKPOINT_RW | HW_BREAKPOINT_X
+    ) {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    if !matches!(
+        bp_len,
+        HW_BREAKPOINT_LEN_1 | HW_BREAKPOINT_LEN_2 | HW_BREAKPOINT_LEN_4 | HW_BREAKPOINT_LEN_8
+    ) {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    // An execute breakpoint is instruction-length only.
+    if bp_type == HW_BREAKPOINT_X && bp_len != HW_BREAKPOINT_LEN_1 {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    if bp_addr % bp_len != 0 {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    if kernel_addr && !cap_sys_admin {
+        return Err(BreakpointRefusal::Permission);
+    }
+    Ok(())
+}
+
 pub const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
 pub const PERF_COUNT_HW_CACHE_REFERENCES: u64 = 2;
@@ -238,5 +304,29 @@ mod tests {
         assert_eq!(PERF_SAMPLE_IDENTIFIER, 1 << 16);
         assert_eq!(PERF_RECORD_SAMPLE, 9);
         assert_eq!(PERF_RECORD_MMAP2, 10);
+        assert_eq!(HW_BREAKPOINT_RW, 3);
+        assert!(validate_breakpoint(HW_BREAKPOINT_W, 0x1000, 8, false, false).is_ok());
+        assert!(validate_breakpoint(HW_BREAKPOINT_X, 0x1000, 1, false, false).is_ok());
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_EMPTY, 0x1000, 8, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_R, 0x1000, 3, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_X, 0x1000, 4, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_W, 0x1004, 8, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, false),
+            Err(BreakpointRefusal::Permission)
+        );
+        assert!(validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, true).is_ok());
     }
 }

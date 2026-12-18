@@ -57,7 +57,8 @@ use narf_linux_perf_uapi::{
     PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE,
     PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID,
     PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT,
-    PERF_TYPE_HARDWARE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
+    PERF_TYPE_BREAKPOINT, PERF_TYPE_HARDWARE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE,
+    PERF_TYPE_TRACEPOINT,
 };
 use narf_linux_perf_uapi::{PERF_ATTR_FLAG_INHERIT_THREAD, PERF_SAMPLE_CGROUP, PERF_SAMPLE_MAX};
 #[cfg(target_arch = "aarch64")]
@@ -7195,6 +7196,35 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     {
         ctx.set_return(errno_ret(EINVAL));
         return;
+    }
+    // PERF_TYPE_BREAKPOINT (#4101): validate bp_type/bp_addr/bp_len
+    // and the kernel-breakpoint CAP_SYS_ADMIN rule first, so a
+    // malformed or unprivileged request gets Linux's EINVAL/EACCES
+    // instead of a blanket EOPNOTSUPP. A well-formed, permitted
+    // breakpoint still falls through to EOPNOTSUPP below: the
+    // DR0-DR3/DBGBVR data path is not wired to perf yet, and
+    // validation must not claim it is.
+    if attr.type_ == PERF_TYPE_BREAKPOINT {
+        // Kernel space: top-half address on both arches (x86_64
+        // canonical kernel half, aarch64 TTBR1 half).
+        let kernel_addr = attr.bp_addr_or_config1 >> 63 != 0;
+        match narf_linux_perf_uapi::validate_breakpoint(
+            attr.bp_type,
+            attr.bp_addr_or_config1,
+            attr.bp_len_or_config2,
+            kernel_addr,
+            crate::handlers::capable(CAP_SYS_ADMIN),
+        ) {
+            Ok(()) => {}
+            Err(narf_linux_perf_uapi::BreakpointRefusal::Invalid) => {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            Err(narf_linux_perf_uapi::BreakpointRefusal::Permission) => {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
+        }
     }
     if !is_supported_event(&attr) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
