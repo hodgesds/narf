@@ -231,9 +231,19 @@ fn smoke_rtw89_rx_rings_reference_geometry_and_real_dma() -> TestResult {
         }
     }
     for &(depth, wp, index, expected) in INDEX {
-        if available(depth, wp, index) != Ok(expected) {
+        if available(depth, wp, index) != Some(expected) {
             return TestResult::Fail("RX ring count differs from the frozen reference");
         }
+    }
+    // #2947 rtw89 D3: an untrusted index word is no work, not a
+    // terminal error — all-ones, producer past depth, and a host
+    // half disagreeing with wp all yield None.
+    if available(64, 0, u32::MAX).is_some()
+        || available(64, 0, 64 << 16).is_some()
+        || available(64, 3, 5 << 16).is_some()
+        || available(64, 3, (5 << 16) | 3) != Some(2)
+    {
+        return TestResult::Fail("RX index mismatch must yield no work, not terminalize");
     }
     let mut f = Fixture::new();
     if f.prepare() != Some(Ok(()))
