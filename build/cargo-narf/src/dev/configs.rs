@@ -295,6 +295,15 @@ pub const THUNDERBOLT_KEYS: &[&str] = &["nhi"];
 /// through `narf_video_*`, allocating only when probed.
 pub const VIDEO_KEYS: &[&str] = &["uvcvideo"];
 
+/// Per-driver keys of `[drivers.virtio]`: the dual-build
+/// virtio-blk leaf (`drivers/virtio/blk`, #4080 remainder). The
+/// virtio facade's existing `virtio-blk-module-only` feature
+/// already suppresses the built-in `virtio-blk-pci` initcall, so
+/// `"m"`/`"n"` emit that facade feature directly (the video
+/// shape); the transport/console/net built-ins are not
+/// selectable and stay in for the `.ko` to bind through.
+pub const VIRTIO_KEYS: &[&str] = &["blk"];
+
 /// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
 /// crates under `drivers/usb/` (#4080 remainder item 1). Every
 /// leaf's `.ko` is real and CI build-module covers all eleven;
@@ -336,9 +345,9 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (52 of 59: 15 net + 4 storage + `intel_npu`
+/// Valid `"m"` keys (53 of 60: 15 net + 4 storage + `intel_npu`
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
-/// + 1 thunderbolt + 1 video):
+/// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -434,6 +443,9 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   `uvc-module-only` suppression leaves the whole camera,
 ///   microphone included, to the `.ko` under `"m"`/`"n"`
 ///   (#4080).
+/// * virtio `blk` — virtio-blk over the PCI/DMA/block KABI; the
+///   facade's `virtio-blk-module-only` suppression leaves the
+///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
 /// NOT valid `"m"` (7 keys): every other net key (`bnxt`, `cxgb4`,
 /// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
@@ -545,6 +557,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("usb", "storage", "narf-drivers-usb-storage"),
     ("thunderbolt", "nhi", "narf-drivers-thunderbolt"),
     ("video", "uvcvideo", "narf-drivers-video-uvcvideo"),
+    ("virtio", "blk", "narf-drivers-virtio-blk"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -630,6 +643,8 @@ pub struct DriverConfig {
     pub thunderbolt: BTreeMap<&'static str, Selection>,
     /// `[drivers.video]`, one entry per key in [`VIDEO_KEYS`].
     pub video: BTreeMap<&'static str, Selection>,
+    /// `[drivers.virtio]`, one entry per key in [`VIRTIO_KEYS`].
+    pub virtio: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -654,6 +669,7 @@ impl DriverConfig {
                 .map(|k| (*k, Selection::Yes))
                 .collect(),
             video: VIDEO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            virtio: VIRTIO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -756,6 +772,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "usb" => (USB_KEYS, &mut config.usb),
                 "thunderbolt" => (THUNDERBOLT_KEYS, &mut config.thunderbolt),
                 "video" => (VIDEO_KEYS, &mut config.video),
+                "virtio" => (VIRTIO_KEYS, &mut config.virtio),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -897,6 +914,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("usb", &config.usb),
         ("thunderbolt", &config.thunderbolt),
         ("video", &config.video),
+        ("virtio", &config.virtio),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -1030,6 +1048,12 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // feature, "m" additionally staging the .ko.
     if config.video["uvcvideo"] != Selection::Yes {
         features.push("narf-drivers-usb/uvc-module-only".to_string());
+    }
+    // Virtio-blk: the video shape — "m"/"n" suppress the
+    // built-in PCI initcall via the facade feature, "m" also
+    // staging the .ko.
+    if config.virtio["blk"] != Selection::Yes {
+        features.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1196,7 +1220,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 10] = [
+        let groups: [(&str, &[&str]); 11] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1207,6 +1231,7 @@ mod tests {
             ("usb", USB_KEYS),
             ("thunderbolt", THUNDERBOLT_KEYS),
             ("video", VIDEO_KEYS),
+            ("virtio", VIRTIO_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1224,8 +1249,8 @@ mod tests {
         }
         // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
-        // 1 video.
-        assert_eq!(expressed, 59);
+        // 1 video + 1 virtio.
+        assert_eq!(expressed, 60);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1285,6 +1310,7 @@ mod tests {
         }));
         expected.push("thunderbolt-nhi-no-builtin".to_string());
         expected.push("narf-drivers-usb/uvc-module-only".to_string());
+        expected.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -1476,6 +1502,11 @@ mod tests {
                 VIDEO_KEYS,
                 "preset {name} is missing video keys"
             );
+            assert_eq!(
+                config.virtio.keys().copied().collect::<Vec<_>>(),
+                VIRTIO_KEYS,
+                "preset {name} is missing virtio keys"
+            );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
         assert!(available_presets(&root).contains(&"minimal".to_string()));
@@ -1574,13 +1605,17 @@ mod tests {
                 ("bluetooth", "btusb") => "btusb-no-builtin".to_string(),
                 ("thunderbolt", "nhi") => "thunderbolt-nhi-no-builtin".to_string(),
                 ("video", "uvcvideo") => "narf-drivers-usb/uvc-module-only".to_string(),
+                ("virtio", "blk") => "narf-drivers-virtio/virtio-blk-module-only".to_string(),
                 _ => format!("narf-drivers-{group}/{key}"),
             };
-            // Accel/bluetooth/thunderbolt/video "m" keys DO emit their no-builtin
+            // Accel/bluetooth/thunderbolt/video/virtio "m" keys DO emit their no-builtin
             // suppression feature (that is what keeps the linked
             // built-in from binding); every other "m" key must
             // emit no built-in feature at all.
-            if matches!(group, "accel" | "bluetooth" | "thunderbolt" | "video") {
+            if matches!(
+                group,
+                "accel" | "bluetooth" | "thunderbolt" | "video" | "virtio"
+            ) {
                 assert!(
                     resolved.features.contains(&builtin),
                     "valid \"m\" key {key:?} must emit suppression feature {builtin:?}"
@@ -2090,6 +2125,7 @@ mod tests {
             ("usb", key) => format!("drivers/usb/{key}"),
             ("thunderbolt", "nhi") => "drivers/thunderbolt".to_string(),
             ("video", "uvcvideo") => "drivers/video/uvcvideo".to_string(),
+            ("virtio", "blk") => "drivers/virtio/blk".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
