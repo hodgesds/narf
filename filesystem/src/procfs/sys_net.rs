@@ -55,8 +55,9 @@
 //! - `ip_local_port_range` / `ephemeral_port_range()` — no caller outside
 //!   tests. `tcp::core::fresh_local_port` is a bare incrementing counter and
 //!   `udp_sock` has its own `UDP_EPHEMERAL_MIN/MAX` constants.
-//! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — no caller outside
-//!   tests.
+//! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — stored in
+//!   `narf_lib::sysctl::ipv6` with the per-device keys (#2034); the
+//!   forwarding datapath that reads it is the remaining lane.
 //! - everything else registered below.
 //!
 //! ## Write validation
@@ -173,7 +174,6 @@ static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
-pub static IPV6_FORWARDING: AtomicU32 = AtomicU32::new(0);
 static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
 // `conf.{all,default,<dev>}.{accept_ra, autoconf, use_tempaddr,
 // disable_ipv6, addr_gen_mode, hop_limit, mtu}` live in
@@ -318,7 +318,7 @@ pub fn ip_forward() -> bool {
 /// True iff IPv6 forwarding is globally enabled.
 #[inline]
 pub fn ipv6_forwarding() -> bool {
-    IPV6_FORWARDING.load(Ordering::Relaxed) != 0
+    narf_lib::sysctl::ipv6::all_forwarding()
 }
 
 /// Current default congestion control algorithm name.
@@ -729,12 +729,6 @@ pub fn register_all() {
 
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/conf/all/forwarding",
-        read: || read_atomic(&IPV6_FORWARDING),
-        write: Some(|s| write_bool_atomic(&IPV6_FORWARDING, s)),
-        perms: 0o644,
-    });
     // conf/all/* and conf/default/*: one entry per key and table.
     macro_rules! ipv6_conf {
         ($all:literal, $default:literal, $key:expr) => {
@@ -793,6 +787,11 @@ pub fn register_all() {
         "net/ipv6/conf/all/mtu",
         "net/ipv6/conf/default/mtu",
         V6::Mtu
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/forwarding",
+        "net/ipv6/conf/default/forwarding",
+        V6::Forwarding
     );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
@@ -1106,7 +1105,7 @@ kernel_test_in!("filesystem/procfs/sys_net", smoke_icmp_echo_ignore_all_0_1);
 
 fn smoke_ipv6_conf_all_forwarding_0_1() -> TestResult {
     register_all();
-    IPV6_FORWARDING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv6::__reset_for_test();
     let snap = lookup_registry(&["sys", "net", "ipv6", "conf", "all", "forwarding"]);
     let ok = match snap {
         Some(ProcNodeSnapshot::File(f)) => {
@@ -1122,7 +1121,7 @@ fn smoke_ipv6_conf_all_forwarding_0_1() -> TestResult {
         }
         _ => return TestResult::Fail("ipv6/conf/all/forwarding not found"),
     };
-    IPV6_FORWARDING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv6::__reset_for_test();
     if ok {
         TestResult::Pass
     } else {
