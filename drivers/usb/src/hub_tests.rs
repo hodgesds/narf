@@ -727,3 +727,16 @@ fn smoke_hub_tt_port_selection() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_hub_tt_port_selection);
+
+fn smoke_hub_port_test_encoding() -> TestResult {
+    if PORT_TEST != 21
+        || port_test_index(1, PortTestMode::J) != Some(0x0101)
+        || port_test_index(4, PortTestMode::Packet) != Some(0x0404)
+        || port_test_index(2, PortTestMode::ForceEnable) != Some(0x0502)
+        || port_test_index(0, PortTestMode::K).is_some()
+    {
+        return TestResult::Fail("PORT_TEST wIndex encoding wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub", smoke_hub_port_test_encoding);
