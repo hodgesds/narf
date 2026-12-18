@@ -1537,6 +1537,27 @@ pub fn plan_with_modules(
         }
         let collapsed = compact_tags(tags, &universe);
         let filter_bytes = collapsed.iter().map(|t| t.len() + 1).sum::<usize>();
+        // L4 budget fallback (#3794): before dropping to the full
+        // suite, broaden the filter to ancestor prefixes until it
+        // fits. Running a superset of the affected tags is still
+        // far cheaper than the whole suite, and broadening only
+        // ever adds tests — coverage cannot shrink.
+        let collapsed = if filter_bytes > MAX_SUBSYSTEM_FILTER_BYTES {
+            match fit_filter_budget(&collapsed, &universe, MAX_SUBSYSTEM_FILTER_BYTES) {
+                Some(fitted) => {
+                    p.reasons.push(format!(
+                        "subsystem filter {filter_bytes} bytes > budget {} — broadened to ancestor prefixes ({} bytes) instead of the full suite",
+                        MAX_SUBSYSTEM_FILTER_BYTES,
+                        fitted.iter().map(|t| t.len() + 1).sum::<usize>()
+                    ));
+                    fitted
+                }
+                None => collapsed,
+            }
+        } else {
+            collapsed
+        };
+        let filter_bytes = collapsed.iter().map(|t| t.len() + 1).sum::<usize>();
         if filter_bytes > MAX_SUBSYSTEM_FILTER_BYTES {
             p.reasons.push(format!(
                 "subsystem filter needs {} bytes > budget {} — running the full kernel-test suite",
@@ -1584,6 +1605,71 @@ fn compact_tags(tags: BTreeSet<String>, universe: &BTreeSet<String>) -> BTreeSet
         compacted.insert(chosen.to_string());
     }
     collapse_tags(compacted)
+}
+
+/// Broaden `collapsed` to ancestor prefixes until its rendered
+/// size fits `budget`, or `None` when even top-level prefixes do
+/// not fit (caller falls back to the full suite). Each step
+/// merges the sibling group whose parent saves the most bytes,
+/// breaking ties toward the parent that admits the fewest extra
+/// universe tags, so broadening stays as narrow as the budget
+/// allows. The result is always a superset of the input's
+/// selected tests.
+fn fit_filter_budget(
+    collapsed: &BTreeSet<String>,
+    universe: &BTreeSet<String>,
+    budget: usize,
+) -> Option<BTreeSet<String>> {
+    let bytes = |tags: &BTreeSet<String>| tags.iter().map(|t| t.len() + 1).sum::<usize>();
+    let mut tags = collapsed.clone();
+    while bytes(&tags) > budget {
+        let parents: BTreeSet<&str> = tags
+            .iter()
+            .filter_map(|t| t.rfind('/').map(|i| &t[..i]))
+            .collect();
+        let mut best: Option<(&str, usize, usize)> = None; // (parent, saving, extra)
+        for parent in parents {
+            let group: Vec<&String> = tags
+                .iter()
+                .filter(|t| t.as_str() == parent || t.starts_with(&format!("{parent}/")))
+                .collect();
+            if group.len() < 2 && group.first().is_some_and(|t| t.as_str() == parent) {
+                continue;
+            }
+            let saving = group
+                .iter()
+                .map(|t| t.len() + 1)
+                .sum::<usize>()
+                .saturating_sub(parent.len() + 1);
+            if saving == 0 {
+                continue;
+            }
+            let extra = universe
+                .iter()
+                .filter(|t| {
+                    (t.as_str() == parent || t.starts_with(&format!("{parent}/")))
+                        && !tags
+                            .iter()
+                            .any(|s| t.as_str() == s || t.starts_with(&format!("{s}/")))
+                })
+                .count();
+            let better = match best {
+                None => true,
+                Some((_, best_saving, best_extra)) => {
+                    saving > best_saving || (saving == best_saving && extra < best_extra)
+                }
+            };
+            if better {
+                best = Some((parent, saving, extra));
+            }
+        }
+        let (parent, _, _) = best?;
+        let parent = parent.to_string();
+        tags.retain(|t| !(t == &parent || t.starts_with(&format!("{parent}/"))));
+        tags.insert(parent);
+        tags = collapse_tags(tags);
+    }
+    Some(tags)
 }
 
 fn embedded_input(path: &str) -> bool {
@@ -2811,6 +2897,38 @@ mod tests {
             p.subsystems.is_empty(),
             "oversized filter dropped ⇒ run the whole suite"
         );
+    }
+
+    #[test]
+    fn oversized_filter_broadens_to_prefixes_before_full_suite() {
+        // Many sibling tags under one parent: exact collapse cannot
+        // shrink them (universe has unselected siblings), but the
+        // budget fallback broadens to the parent instead of
+        // dropping to the full suite.
+        let mut universe = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        for i in 0..80 {
+            universe.insert(format!("drivers/usb/class{i}"));
+            if i % 2 == 0 {
+                selected.insert(format!("drivers/usb/class{i}"));
+            }
+        }
+        universe.insert("memory".to_string());
+        let collapsed = compact_tags(selected, &universe);
+        assert!(
+            collapsed.iter().map(|t| t.len() + 1).sum::<usize>() > 64,
+            "fixture must start over the small budget"
+        );
+        let fitted =
+            fit_filter_budget(&collapsed, &universe, 64).expect("broadening to drivers/usb fits");
+        assert!(
+            fitted.contains("drivers/usb"),
+            "broadened to parent: {fitted:?}"
+        );
+        assert!(!fitted.contains("memory"), "unrelated tag not admitted");
+        // Top-level tags with no parent cannot broaden: no fit.
+        let flat: BTreeSet<String> = (0..80).map(|i| format!("subsystem{i}")).collect();
+        assert!(fit_filter_budget(&flat, &flat, 64).is_none());
     }
 
     #[test]
