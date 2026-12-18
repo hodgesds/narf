@@ -7566,3 +7566,35 @@ mod tests {
         smoke_mgmt_bredr_connection_request_refusals
     );
 }
+
+/// mgmt SET_PHY selection validation (#4064 remainder; the
+/// advertising-instance and appearance halves are already in
+/// tree): Linux `mgmt_set_phy` takes a selected-PHYs bitmask
+/// (bit 0 = LE 1M, bit 1 = LE 2M, bit 2 = LE Coded) and
+/// refuses an empty selection, unknown bits, or a PHY the
+/// controller does not support — silently narrowing the
+/// selection would advertise a PHY set userspace did not ask
+/// for. Pure decision; handler/HCI wiring is the remainder.
+pub const MGMT_PHY_LE_1M: u32 = 1 << 0;
+pub const MGMT_PHY_LE_2M: u32 = 1 << 1;
+pub const MGMT_PHY_LE_CODED: u32 = 1 << 2;
+pub const MGMT_PHY_KNOWN: u32 = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M | MGMT_PHY_LE_CODED;
+
+pub fn phy_selection_valid(selected: u32, supported: u32) -> bool {
+    selected != 0 && selected & !MGMT_PHY_KNOWN == 0 && selected & !supported == 0
+}
+
+#[cfg(test)]
+mod w2l5_set_phy_tests {
+    use super::{phy_selection_valid, MGMT_PHY_LE_1M, MGMT_PHY_LE_2M, MGMT_PHY_LE_CODED};
+
+    #[test]
+    fn phy_selection_validation() {
+        let supported = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M;
+        assert!(phy_selection_valid(MGMT_PHY_LE_1M, supported));
+        assert!(phy_selection_valid(supported, supported));
+        assert!(!phy_selection_valid(0, supported));
+        assert!(!phy_selection_valid(MGMT_PHY_LE_CODED, supported));
+        assert!(!phy_selection_valid(1 << 9, u32::MAX));
+    }
+}
