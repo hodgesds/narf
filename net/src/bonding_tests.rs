@@ -422,3 +422,39 @@ fn smoke_bond_rtnetlink_master() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_rtnetlink_master);
+
+/// #4074: `/sys/class/net/bonding_masters` — show lists bonds,
+/// `+name` creates with defaults, `-name` destroys, other verbs
+/// and bad names are -EINVAL, duplicate create is -EEXIST.
+fn smoke_bond_masters_sysfs() -> TestResult {
+    (|| -> Result<(), &'static str> {
+        bonding::__reset_for_test();
+        iface::unregister("bondm0");
+        if bonding::masters_show() != "\n" {
+            return Err("empty masters_show is not a bare newline");
+        }
+        bonding::masters_store(b"+bondm0\n").map_err(|_| "masters +create")?;
+        if !bonding::is_bond_master("bondm0") || bonding::masters_show() != "bondm0 \n" {
+            return Err("created bond not listed in masters_show");
+        }
+        if bonding::masters_store(b"+bondm0") != Err(17) {
+            return Err("duplicate masters create not -EEXIST");
+        }
+        if bonding::masters_store(b"bondm0") != Err(22)
+            || bonding::masters_store(b"+") != Err(22)
+            || bonding::masters_store(b"+bad/name") != Err(22)
+        {
+            return Err("malformed masters store not -EINVAL");
+        }
+        bonding::masters_store(b"-bondm0\n").map_err(|_| "masters -destroy")?;
+        if bonding::is_bond_master("bondm0") || bonding::masters_show() != "\n" {
+            return Err("destroyed bond still listed");
+        }
+        if bonding::masters_store(b"-bondm0") != Err(19) {
+            return Err("destroy of absent bond not -ENODEV");
+        }
+        Ok(())
+    })()
+    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/bonding", smoke_bond_masters_sysfs);

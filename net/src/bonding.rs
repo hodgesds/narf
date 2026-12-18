@@ -54,8 +54,11 @@
 //! `/proc/net/bonding/<dev>` (`bond_procfs.c`) renders through
 //! [`proc_dev_show`] + the proc hooks frame installs.
 //!
-//! Not here (remainder): sysfs `bonding/*` and
-//! `/sys/class/net/bonding_masters`, ARP
+//! `/sys/class/net/bonding_masters` renders through
+//! [`masters_show`] / [`masters_store`] (frame installs the sysfs
+//! attr).
+//!
+//! Not here (remainder): per-bond sysfs `bonding/*`, ARP
 //! monitoring (`arp_interval`/`arp_ip_target` are refused), MII
 //! monitoring beyond the stored `miimon` value (carrier events drive
 //! failover directly), `fail_over_mac`, peer notifiers, and the
@@ -1197,6 +1200,42 @@ pub fn proc_dev_show(name: &str) -> String {
         let _ = writeln!(out, "Slave queue ID: 0");
     }
     out
+}
+
+/// `bond_masters_show` (`bond_sysfs.c`): every bond name followed
+/// by a space, then a newline — `/sys/class/net/bonding_masters`.
+pub fn masters_show() -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    for bond in BONDS.lock().iter() {
+        let _ = write!(out, "{} ", bond.name);
+    }
+    out.push('\n');
+    out
+}
+
+/// `bonding_masters_store`: `+name` creates a bond with default
+/// options (`bond_create`), `-name` destroys it (`bond_destroy`);
+/// anything else is -EINVAL. The name is the rest of the write,
+/// trimmed of trailing whitespace/newline as sysfs stores receive it.
+pub fn masters_store(buf: &[u8]) -> Result<(), i32> {
+    let text = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
+    let text = text.trim_end();
+    let (verb, name) = text.split_at(1.min(text.len()));
+    if name.is_empty() || !dev_valid_name(name) {
+        return Err(EINVAL);
+    }
+    match verb {
+        "+" => {
+            let req = LinkReq {
+                ifname: Some(name),
+                ..LinkReq::default()
+            };
+            bond_newlink(&req, None).map(|_| ())
+        }
+        "-" => bond_dellink(name),
+        _ => Err(EINVAL),
+    }
 }
 
 /// Every bond, for tests.
