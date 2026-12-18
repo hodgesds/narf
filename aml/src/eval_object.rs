@@ -79,6 +79,39 @@ impl Object {
     pub(super) fn snapshot(&self) -> Result<Value, AmlError> {
         self.snapshot_at(0)
     }
+    /// Snapshot that keeps named-object references as
+    /// `Value::String(absolute_path)` instead of dereferencing
+    /// them. `_DSD` graph references (`remote-endpoint` =
+    /// `Package() { \_SB.PCI0.ISP, "port@4", "endpoint@0" }`)
+    /// name a Device, which has no value to dereference to —
+    /// the ordinary snapshot fails on it. Callers that parse
+    /// reference-bearing packages (ACPI property/graph data)
+    /// use this form; every other reference kind dereferences
+    /// exactly as [`Self::snapshot`] does.
+    pub(super) fn snapshot_with_named_references(&self) -> Result<Value, AmlError> {
+        self.snapshot_with_named_references_at(0)
+    }
+    fn snapshot_with_named_references_at(&self, depth: u32) -> Result<Value, AmlError> {
+        if depth >= crate::MAX_EVAL_NESTING {
+            return Err(AmlError::RecursionDepthExceeded);
+        }
+        Ok(match self {
+            Self::Reference(Reference::Named(path)) => Value::String(path.clone()),
+            Self::Package(elements) => {
+                let elements = elements.lock().clone();
+                Value::Package(
+                    elements
+                        .iter()
+                        .map(|v| v.snapshot_with_named_references_at(depth + 1))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            Self::Reference(reference) => reference
+                .read()?
+                .snapshot_with_named_references_at(depth + 1)?,
+            _ => self.snapshot_at(depth)?,
+        })
+    }
     fn snapshot_at(&self, depth: u32) -> Result<Value, AmlError> {
         if depth >= crate::MAX_EVAL_NESTING {
             return Err(AmlError::RecursionDepthExceeded);
