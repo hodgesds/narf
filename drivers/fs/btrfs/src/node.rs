@@ -767,14 +767,19 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             let vol = self.volume()?;
             match cmd {
                 BTRFS_IOC_SUBVOL_GETFLAGS => {
-                    // Flags operate only on an explicitly mounted subvolume root.
-                    if self.tree_root.is_some()
-                        || self.ino != format::FIRST_FREE_OBJECTID
+                    // Flags operate on a subvolume root, mounted or
+                    // nested (#3275): a nested root's flags are its
+                    // tracked live flags.
+                    if self.ino != format::FIRST_FREE_OBJECTID
                         || self.inode().file_type() != FileType::Dir
                     {
                         return Err(FsError::InvalidData);
                     }
-                    let flags = if vol.fs_tree_flags() & format::ROOT_SUBVOL_RDONLY != 0 {
+                    let disk_flags = match self.tree_id {
+                        Some(id) => vol.subvol_flags(id).unwrap_or(0),
+                        None => vol.fs_tree_flags(),
+                    };
+                    let flags = if disk_flags & format::ROOT_SUBVOL_RDONLY != 0 {
                         BTRFS_SUBVOL_RDONLY
                     } else {
                         0
@@ -785,12 +790,18 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                     })
                 }
                 BTRFS_IOC_SUBVOL_SETFLAGS => {
-                    if self.tree_root.is_some()
-                        || self.ino != format::FIRST_FREE_OBJECTID
+                    if self.ino != format::FIRST_FREE_OBJECTID
                         || self.inode().file_type() != FileType::Dir
                     {
                         return Err(FsError::InvalidData);
                     }
+                    // Operate through a view of this node's tree
+                    // (#3275); not `write_volume`, whose RDONLY
+                    // refusal would block clearing RDONLY.
+                    let vol = match self.tree_id {
+                        Some(id) => vol.view_for_nested(id),
+                        None => vol.clone(),
+                    };
                     let flags =
                         u64::from_ne_bytes(input.try_into().map_err(|_| FsError::InvalidData)?);
                     if flags & !BTRFS_SUBVOL_RDONLY != 0 {
@@ -812,11 +823,12 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                     })
                 }
                 BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
-                    // Creation is relative to the directory fd, but only a
-                    // directory in the explicitly mounted live tree is mutable.
-                    if self.tree_root.is_some() || self.inode().file_type() != FileType::Dir {
+                    // Creation is relative to the directory fd, in
+                    // whichever tree that directory lives (#3275).
+                    if self.inode().file_type() != FileType::Dir {
                         return Err(FsError::ReadOnly);
                     }
+                    let vol = self.write_volume()?;
                     let (name_offset, readonly, inherit) = if cmd == BTRFS_IOC_SUBVOL_CREATE_V2 {
                         let flags = u64::from_ne_bytes(
                             input[16..24].try_into().map_err(|_| FsError::InvalidData)?,
@@ -858,9 +870,10 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                     })
                 }
                 BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
-                    if self.tree_root.is_some() || self.inode().file_type() != FileType::Dir {
+                    if self.inode().file_type() != FileType::Dir {
                         return Err(FsError::ReadOnly);
                     }
+                    let vol = self.write_volume()?;
                     let (name, subvolid) = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 {
                         let flags = u64::from_ne_bytes(
                             input[16..24].try_into().map_err(|_| FsError::InvalidData)?,
@@ -895,7 +908,9 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                     })
                 }
                 BTRFS_IOC_QUOTA_CTL => {
-                    if self.tree_root.is_some() || self.inode().file_type() != FileType::Dir {
+                    // Quota state is filesystem-global; the fd's
+                    // tree does not matter (#3275).
+                    if self.inode().file_type() != FileType::Dir {
                         return Err(FsError::ReadOnly);
                     }
                     let command = u64::from_ne_bytes(input[0..8].try_into().unwrap());
@@ -1010,7 +1025,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         inherit: Option<crate::write::QgroupInherit>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() || self.inode().file_type() != FileType::Dir {
+            if self.inode().file_type() != FileType::Dir {
                 return Err(FsError::ReadOnly);
             }
             // NARF's O(1) snapshot shares the source's ROOT block between two
@@ -1035,11 +1050,16 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             {
                 return Err(FsError::InvalidData);
             }
-            let vol = self.volume()?;
+            // Destination may be a nested directory (#3275):
+            // create through a view of its tree. The source's
+            // mounted-tree identity comes from its own mount,
+            // not the destination view.
+            let vol = self.write_volume()?;
             let source_vol = source.volume()?;
-            if !Arc::ptr_eq(&vol, &source_vol) {
+            if !Arc::ptr_eq(vol.core(), source_vol.core()) {
                 return Err(FsError::CrossDevice);
             }
+            let source_mounted = (source_vol.fs_tree_root().0, source_vol.fs_tree_id());
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let source_tree = (source.tree_root, source.tree_id);
             // The live root is sampled inside the administrative span, not
@@ -1052,7 +1072,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                 async {
                     let (source_root, source_id) = match source_tree {
                         (Some(root), Some(id)) => (root, id),
-                        (None, None) => (vol.fs_tree_root().0, vol.fs_tree_id()),
+                        (None, None) => source_mounted,
                         _ => return Err(FsError::InvalidData),
                     };
                     crate::write::create_snapshot_with_qgroup(
