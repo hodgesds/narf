@@ -31,6 +31,7 @@ pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate;
 pub mod autosleep;
+pub mod wakeup_count;
 pub mod battery;
 pub mod battery_quirks;
 pub mod button;
