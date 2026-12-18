@@ -102,6 +102,7 @@ const OP_ADD_ADVERTISING: u16 = 0x003e;
 const OP_REMOVE_ADVERTISING: u16 = 0x003f;
 const OP_GET_ADV_SIZE_INFO: u16 = 0x0040;
 const OP_START_LIMITED_DISCOVERY: u16 = 0x0041;
+const OP_READ_EXT_INFO: u16 = 0x0042;
 const OP_SET_APPEARANCE: u16 = 0x0043;
 const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
@@ -1816,6 +1817,27 @@ fn read_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
     d.push(0); // NUL-terminate the 248-byte name into 249 bytes.
     d.extend_from_slice(&info.short_name);
     d.push(0); // NUL-terminate the 10-byte short name into 11 bytes.
+    d
+}
+
+/// `mgmt_rp_read_ext_info` (0x0042): `mgmt_addr_info` (bdaddr(6) +
+/// addr type(1)) then the READ_INFO tail (version, manufacturer,
+/// supported/current settings, dev_class, name, short_name). The
+/// identity address from Read_BD_ADDR is the public address, so the
+/// type is BDADDR_BREDR while BR/EDR is enabled and BDADDR_LE_PUBLIC
+/// on an LE-only controller (Linux `read_ext_info` reports
+/// `hdev->addr_type` the same way).
+fn read_ext_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
+    let mut d = Vec::with_capacity(
+        6 + 1 + 1 + 2 + 4 + 4 + 3 + MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH,
+    );
+    d.extend_from_slice(&info.bd_addr);
+    d.push(if current & SETTING_BREDR != 0 {
+        ADDR_BREDR
+    } else {
+        ADDR_LE_PUBLIC
+    });
+    d.extend_from_slice(&read_info_rp(info, current)[6..]);
     d
 }
 
@@ -3682,6 +3704,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_REMOVE_REMOTE_OOB_DATA,
                 OP_START_DISCOVERY,
                 OP_START_LIMITED_DISCOVERY,
+                OP_READ_EXT_INFO,
                 OP_STOP_DISCOVERY,
                 OP_BLOCK_DEVICE,
                 OP_UNBLOCK_DEVICE,
@@ -3754,6 +3777,13 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_READ_INFO => match controller::get_live(index as usize) {
             Some(c) => {
                 let data = read_info_rp(&c.info(), current_settings(index));
+                alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
+            }
+            None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
+        },
+        OP_READ_EXT_INFO => match controller::get_live(index as usize) {
+            Some(c) => {
+                let data = read_ext_info_rp(&c.info(), current_settings(index));
                 alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
             }
             None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
@@ -4624,6 +4654,25 @@ mod tests {
             && f[26..29] == [0x04, 0x0C, 0x02][..]
             && f[29..38] == b"narf-mgmt"[..]
             && f[278..282] == b"narf"[..];
+        // READ_EXT_INFO (0x0042, #4064): addr_info (bdaddr + type)
+        // then the READ_INFO tail shifted by one byte.
+        let rx = handle(&mgmt_cmd(OP_READ_EXT_INFO, index, &[]));
+        let x = &rx[0];
+        let ext_ok = is_cmd_complete(&rx, OP_READ_EXT_INFO, STATUS_SUCCESS)
+            && x[9..15] == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66][..]
+            && x[15] == ADDR_BREDR
+            && x[27..30] == [0x04, 0x0C, 0x02][..]
+            && x[30..39] == b"narf-mgmt"[..]
+            && x[279..283] == b"narf"[..];
+        if !ext_ok {
+            cleanup_mgmt();
+            return TestResult::Fail("READ_EXT_INFO did not report addr_info + identity");
+        }
+        let bad = handle(&mgmt_cmd(OP_READ_EXT_INFO, 0x00ff, &[]));
+        if !is_cmd_status(&bad, OP_READ_EXT_INFO, STATUS_INVALID_INDEX) {
+            cleanup_mgmt();
+            return TestResult::Fail("READ_EXT_INFO bad index was not INVALID_INDEX");
+        }
         let (_lt2, index2) = setup_controller(controller::ControllerInfo::default());
         let r2 = handle(&mgmt_cmd(OP_READ_INFO, index2, &[]));
         let g = &r2[0];
