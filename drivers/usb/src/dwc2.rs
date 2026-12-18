@@ -1466,6 +1466,180 @@ pub fn enumeration_plan(address: u8) -> Option<[EnumStep; 6]> {
     ])
 }
 
+/// `HFNUM` decode (Linux `hw.h` `HFNUM_FRNUM_*` /
+/// `HFNUM_FRREM_*`): frame number in bits 0:15, time remaining
+/// in the current (micro)frame in bits 16:31. The periodic
+/// planner below schedules against frame parity; this is the
+/// read that tells it which parity is current.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FrameNumber {
+    /// Frame number, wrapping at 16 bits as hardware does.
+    pub frame: u16,
+    /// Time remaining in the current frame (hardware units,
+    /// not converted — no clock rate is invented here).
+    pub remaining: u16,
+}
+
+impl FrameNumber {
+    /// Decode a raw `HFNUM` read.
+    pub const fn decode(raw: u32) -> Self {
+        Self {
+            frame: (raw & 0xffff) as u16,
+            remaining: (raw >> 16) as u16,
+        }
+    }
+
+    /// True when the current frame is odd — the parity
+    /// `HCCHAR.ODDFRM` scheduling keys on.
+    pub const fn odd(self) -> bool {
+        self.frame & 1 != 0
+    }
+}
+
+/// Read and decode `HFNUM`.
+pub fn frame_number<T: Dwc2Io>(io: &T) -> FrameNumber {
+    FrameNumber::decode(io.read32(regs::HFNUM))
+}
+
+/// One periodic (interrupt/isochronous) endpoint asking for a
+/// schedule slot (#4176 item 3). Interval is in microframes
+/// and must be a power of two, as USB periodic intervals are;
+/// `transactions` is the `HCCHAR` multi-count (1..=3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PeriodicRequest {
+    /// Host channel the endpoint is bound to.
+    pub channel: u8,
+    /// Polling interval in microframes (power of two,
+    /// 1..=64 — the planner's hyperperiod).
+    pub interval_microframes: u16,
+    /// Transactions per scheduled microframe (1..=3).
+    pub transactions: u8,
+    /// Max packet size in bytes (1..=1024).
+    pub max_packet: u16,
+}
+
+/// Where one periodic endpoint landed in the schedule.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PeriodicAssignment {
+    /// Host channel (echoed from the request).
+    pub channel: u8,
+    /// Phase within the hyperperiod: the endpoint is due in
+    /// microframes `phase, phase + interval, …`.
+    pub phase: u16,
+    /// `HCCHAR.ODDFRM` value for this phase.
+    pub odd_frame: bool,
+    /// Bytes charged to each due microframe
+    /// (`transactions * max_packet`).
+    pub bytes_per_due: u32,
+}
+
+/// A balanced periodic schedule over one hyperperiod.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PeriodicPlan {
+    /// Assignments in request order; entries past `count`
+    /// are zeroed placeholders.
+    pub assignments: [PeriodicAssignment; 16],
+    /// Number of valid assignments.
+    pub count: usize,
+    /// Charged periodic bytes per microframe of the
+    /// hyperperiod — the load the budget was checked against.
+    pub load: [u32; PERIODIC_HYPERPERIOD],
+    /// Peak per-microframe load in the plan.
+    pub peak_load: u32,
+}
+
+/// Planner hyperperiod in microframes. Intervals longer than
+/// this are refused rather than aliased into it: a 128-
+/// microframe endpoint planned on a 64 hyperperiod would be
+/// polled twice as often as it asked.
+pub const PERIODIC_HYPERPERIOD: usize = 64;
+
+/// Plan a periodic schedule: assign each request a phase that
+/// minimises the resulting peak microframe load (greedy, in
+/// request order — callers pass highest-bandwidth first for
+/// the classic result), refusing any assignment that would
+/// push a microframe over `budget_bytes_per_microframe`
+/// (the periodic share of the bus, caller's policy: USB
+/// reserves at most 80% of a high-speed microframe for
+/// periodic traffic, but the byte budget depends on speed
+/// and this driver invents neither).
+///
+/// Pure and fixture-only: nothing here programs a channel.
+/// The enumeration/transfer slice consumes the assignments
+/// (`odd_frame` into `HCCHAR`, phase against [`frame_number`])
+/// when it arms periodic channels; IRQ bind and hardware
+/// validation remain the #4176 remainder.
+pub fn plan_periodic(
+    requests: &[PeriodicRequest],
+    budget_bytes_per_microframe: u32,
+) -> Result<PeriodicPlan, Dwc2Error> {
+    if requests.len() > 16 || budget_bytes_per_microframe == 0 {
+        return Err(Dwc2Error::BadChannel);
+    }
+    let mut plan = PeriodicPlan {
+        assignments: [PeriodicAssignment {
+            channel: 0,
+            phase: 0,
+            odd_frame: false,
+            bytes_per_due: 0,
+        }; 16],
+        count: 0,
+        load: [0; PERIODIC_HYPERPERIOD],
+        peak_load: 0,
+    };
+    for (i, req) in requests.iter().enumerate() {
+        let interval = usize::from(req.interval_microframes);
+        if interval == 0
+            || interval > PERIODIC_HYPERPERIOD
+            || !interval.is_power_of_two()
+            || !(1..=3).contains(&req.transactions)
+            || req.max_packet == 0
+            || req.max_packet > 1024
+            || requests[..i].iter().any(|r| r.channel == req.channel)
+        {
+            return Err(Dwc2Error::BadChannel);
+        }
+        let bytes = u32::from(req.transactions) * u32::from(req.max_packet);
+        if bytes > budget_bytes_per_microframe {
+            return Err(Dwc2Error::BadChannel);
+        }
+        // Try every phase; keep the one with the lowest peak
+        // load over its due microframes (ties: lowest phase,
+        // so plans are deterministic for fixtures).
+        let mut best: Option<(u16, u32)> = None;
+        for phase in 0..interval {
+            let mut peak = 0u32;
+            let mut due = phase;
+            while due < PERIODIC_HYPERPERIOD {
+                peak = peak.max(plan.load[due] + bytes);
+                due += interval;
+            }
+            if peak <= budget_bytes_per_microframe
+                && best.is_none_or(|(_, best_peak)| peak < best_peak)
+            {
+                best = Some((phase as u16, peak));
+            }
+        }
+        let Some((phase, _)) = best else {
+            return Err(Dwc2Error::BadChannel);
+        };
+        let mut due = usize::from(phase);
+        while due < PERIODIC_HYPERPERIOD {
+            plan.load[due] += bytes;
+            plan.peak_load = plan.peak_load.max(plan.load[due]);
+            due += interval;
+        }
+        plan.assignments[i] = PeriodicAssignment {
+            channel: req.channel,
+            phase,
+            odd_frame: phase & 1 != 0,
+            bytes_per_due: bytes,
+        };
+        plan.count += 1;
+    }
+    Ok(plan)
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "dwc2_tests.rs"]
 mod tests;
@@ -1552,5 +1726,68 @@ mod dwc2_ep_desc_tests {
             ..ep
         };
         assert_eq!(oversized.encode(), None);
+    }
+}
+
+#[cfg(test)]
+mod dwc2_periodic_tests {
+    use super::*;
+
+    fn req(channel: u8, interval: u16, transactions: u8, max_packet: u16) -> PeriodicRequest {
+        PeriodicRequest {
+            channel,
+            interval_microframes: interval,
+            transactions,
+            max_packet,
+        }
+    }
+
+    #[test]
+    fn hfnum_decodes_frame_and_parity() {
+        let f = FrameNumber::decode((0x1234 << 16) | 0x0007);
+        assert_eq!(f.frame, 7);
+        assert_eq!(f.remaining, 0x1234);
+        assert!(f.odd());
+        assert!(!FrameNumber::decode(8).odd());
+    }
+
+    #[test]
+    fn periodic_plan_balances_phases() {
+        // Four identical 8-microframe endpoints spread over
+        // four distinct phases instead of stacking on phase 0.
+        let requests = [
+            req(0, 8, 1, 64),
+            req(1, 8, 1, 64),
+            req(2, 8, 1, 64),
+            req(3, 8, 1, 64),
+        ];
+        let plan = plan_periodic(&requests, 512).unwrap();
+        assert_eq!(plan.count, 4);
+        assert_eq!(plan.peak_load, 64);
+        let mut phases: [u16; 4] = core::array::from_fn(|i| plan.assignments[i].phase);
+        phases.sort_unstable();
+        assert_eq!(phases, [0, 1, 2, 3]);
+        assert_eq!(
+            plan.assignments[1].odd_frame,
+            plan.assignments[1].phase & 1 != 0
+        );
+    }
+
+    #[test]
+    fn periodic_plan_refuses_over_budget_and_bad_shapes() {
+        // Two every-microframe 400-byte endpoints cannot share
+        // a 512-byte budget: no phase escapes the collision.
+        assert!(plan_periodic(&[req(0, 1, 1, 400), req(1, 1, 1, 400)], 512).is_err());
+        // Non-power-of-two interval, over-hyperperiod interval,
+        // bad multi-count, duplicate channel, zero budget.
+        assert!(plan_periodic(&[req(0, 3, 1, 64)], 512).is_err());
+        assert!(plan_periodic(&[req(0, 128, 1, 64)], 512).is_err());
+        assert!(plan_periodic(&[req(0, 8, 4, 64)], 512).is_err());
+        assert!(plan_periodic(&[req(0, 8, 1, 64), req(0, 8, 1, 64)], 512).is_err());
+        assert!(plan_periodic(&[req(0, 8, 1, 64)], 0).is_err());
+        // Multi-count charges transactions * max_packet.
+        let plan = plan_periodic(&[req(0, 4, 3, 100)], 512).unwrap();
+        assert_eq!(plan.assignments[0].bytes_per_due, 300);
+        assert_eq!(plan.peak_load, 300);
     }
 }
