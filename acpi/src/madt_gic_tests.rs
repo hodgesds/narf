@@ -145,3 +145,49 @@ fn smoke_madt_gic_enabled_mpidrs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("acpi/madt_gic", smoke_madt_gic_enabled_mpidrs);
+
+fn smoke_madt_gic_redistributor_and_translator_lists() -> TestResult {
+    // Issue #3222: GICR ranges + ITS ids for boot discovery.
+    let gic = MadtGic {
+        redistributors: alloc::vec![
+            Gicr {
+                discovery_range_base_address: 0x8000_0000,
+                discovery_range_length: 0x20_0000,
+            },
+            Gicr {
+                discovery_range_base_address: 0x9000_0000,
+                discovery_range_length: 0,
+            },
+            Gicr {
+                discovery_range_base_address: 0x8000_0000,
+                discovery_range_length: 0x20_0000,
+            },
+        ],
+        translators: alloc::vec![
+            GicIts {
+                translation_id: 0,
+                physical_base_address: 0xa000_0000,
+            },
+            GicIts {
+                translation_id: 0,
+                physical_base_address: 0xa000_0000,
+            },
+            GicIts {
+                translation_id: 1,
+                physical_base_address: 0xa100_0000,
+            },
+        ],
+        ..MadtGic::default()
+    };
+    if gic.redistributor_ranges(64) != alloc::vec![(0x8000_0000, 0x20_0000)] {
+        return TestResult::Fail("zero-length/duplicate GICR ranges must drop");
+    }
+    if gic.translator_ids(64) != alloc::vec![0, 1] || gic.translator_ids(1) != alloc::vec![0] {
+        return TestResult::Fail("ITS ids must dedupe and cap");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "acpi/madt_gic",
+    smoke_madt_gic_redistributor_and_translator_lists
+);
