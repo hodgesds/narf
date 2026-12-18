@@ -1209,9 +1209,7 @@ pub enum ControlPortAdmission {
 pub fn control_port_admission(packet_type: u8, associated: bool) -> ControlPortAdmission {
     match packet_type {
         x if x == EapolType::EapolKey as u8 => ControlPortAdmission::SupplicantKey,
-        x if x == EapolType::EapPacket as u8 && associated => {
-            ControlPortAdmission::WpsPacket
-        }
+        x if x == EapolType::EapPacket as u8 && associated => ControlPortAdmission::WpsPacket,
         _ => ControlPortAdmission::Drop,
     }
 }
@@ -1222,7 +1220,6 @@ mod flood2_2986_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_eapol_control_port_admission() -> TestResult {
-
         if control_port_admission(EapolType::EapolKey as u8, false)
             != ControlPortAdmission::SupplicantKey
             || control_port_admission(EapolType::EapPacket as u8, true)

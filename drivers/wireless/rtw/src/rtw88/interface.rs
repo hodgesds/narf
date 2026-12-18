@@ -1514,7 +1514,6 @@ mod flood2_2979_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_rtw88_monitor_advertise() -> TestResult {
-
         if rtw88_monitor_advertise(true) == rtw88_monitor_advertise(false)
             || !rtw88_monitor_advertise(true)
         {

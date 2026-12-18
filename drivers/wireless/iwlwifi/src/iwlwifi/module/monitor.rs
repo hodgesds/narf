@@ -298,16 +298,16 @@ mod flood2_2982_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_iwlwifi_ko_monitor_inject_admission() -> TestResult {
-
-        if monitor_inject_admission(false, true)
-            != MonitorInjectAdmission::RefuseNoKabiTxHook
-            || monitor_inject_admission(true, false)
-                != MonitorInjectAdmission::RefuseNoSession
+        if monitor_inject_admission(false, true) != MonitorInjectAdmission::RefuseNoKabiTxHook
+            || monitor_inject_admission(true, false) != MonitorInjectAdmission::RefuseNoSession
             || monitor_inject_admission(true, true) != MonitorInjectAdmission::Allow
         {
             return TestResult::Fail("no KABI hook refuses by name; session required");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/wireless/iwlwifi", smoke_iwlwifi_ko_monitor_inject_admission);
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi",
+        smoke_iwlwifi_ko_monitor_inject_admission
+    );
 }

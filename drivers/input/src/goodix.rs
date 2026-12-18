@@ -1605,7 +1605,6 @@ mod flood2_2810_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_goodix_touch_key_edges() -> TestResult {
-
         if goodix_touch_key_edges(0, 0b101) != (0b101, 0)
             || goodix_touch_key_edges(0b101, 0b101) != (0, 0)
             || goodix_touch_key_edges(0b101, 0b010) != (0b010, 0b101)

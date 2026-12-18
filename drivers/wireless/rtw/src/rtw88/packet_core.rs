@@ -790,7 +790,6 @@ mod flood2_2947_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_rtw88_rx_poll_budget() -> TestResult {
-
         if rtw88_rx_poll_budget(0) != 0
             || rtw88_rx_poll_budget(1) != 1
             || rtw88_rx_poll_budget(64) != 64

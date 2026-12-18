@@ -2272,9 +2272,7 @@ mod flood2_2800_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_hid_mt_device_id_table() -> TestResult {
-
-        if mt_class_for_device(0x27c6, 0x01e8, MtClass::Default)
-            != MtClass::Win8ForceMultiInputNsmu
+        if mt_class_for_device(0x27c6, 0x01e8, MtClass::Default) != MtClass::Win8ForceMultiInputNsmu
             || mt_class_for_device(0x27c6, 0x01e9, MtClass::Win8)
                 != MtClass::Win8ForceMultiInputNsmu
         {
