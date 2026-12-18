@@ -46,6 +46,7 @@ pub mod module_datapath;
 pub mod module_video;
 pub mod msc;
 pub mod ohci;
+pub mod ohci_ed;
 pub mod r8152;
 pub mod rndis;
 pub mod roles;
