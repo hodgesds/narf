@@ -704,6 +704,75 @@ pub fn program_channel<T: Dwc2Io>(
     Ok(())
 }
 
+/// One channel's transfer outcome decoded from `HCINT`
+/// (Linux `dwc2_hc_chhltd_interrupt` classification): the
+/// polled-completion half `program_channel` leaves to the
+/// transfer slice. `NAK`/`NYET`/`ACK` alone are not terminal
+/// for a bulk/control transfer (the channel retries or the
+/// caller re-arms), so they decode as `Pending` with the raw
+/// bits preserved for the caller's policy.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChannelCompletion {
+    /// No terminal bit yet; raw `HCINT` for NAK/NYET/ACK policy.
+    Pending(u32),
+    /// `XFERCOMPL`: transfer finished successfully.
+    Complete,
+    /// `STALL`: endpoint stalled; caller clears the halt.
+    Stall,
+    /// A terminal error bit; raw `HCINT` names which
+    /// (AHBERR/XACTERR/BBLERR/FRMOVRUN/DATATGLERR).
+    Error(u32),
+    /// `CHHLTD` without XFERCOMPL/STALL/error: halted for a
+    /// reason the bits do not name; never read as success.
+    Halted(u32),
+}
+
+impl ChannelCompletion {
+    /// Classify one raw `HCINT` read. Error bits win over
+    /// XFERCOMPL (a babble/transaction error during the final
+    /// packet is not a successful transfer), STALL wins over
+    /// XFERCOMPL, and CHHLTD alone is `Halted`, not `Complete`.
+    /// Pure, for fixture tests.
+    pub fn decode(raw: u32) -> Self {
+        const ERRORS: u32 =
+            hcint::AHBERR | hcint::XACTERR | hcint::BBLERR | hcint::FRMOVRUN | hcint::DATATGLERR;
+        if raw & ERRORS != 0 {
+            Self::Error(raw)
+        } else if raw & hcint::STALL != 0 {
+            Self::Stall
+        } else if raw & hcint::XFERCOMPL != 0 {
+            Self::Complete
+        } else if raw & hcint::CHHLTD != 0 {
+            Self::Halted(raw)
+        } else {
+            Self::Pending(raw)
+        }
+    }
+
+    /// Whether the transfer is over (success, stall, error,
+    /// or unexplained halt) and the channel may be reused.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Pending(_))
+    }
+}
+
+/// Poll one channel's completion once: read `HCINT`, decode
+/// it, and on a terminal outcome clear the pending bits
+/// (W1C) so the channel is clean for reuse. A `Pending`
+/// outcome leaves `HCINT` untouched (NAK/NYET state is the
+/// caller's to act on). Enumeration and the ARMCTRL IRQ
+/// bind remain the #4176 remainder; this is the polled half.
+pub fn poll_channel_completion<T: Dwc2Io>(io: &T, ch: u8) -> Result<ChannelCompletion, Dwc2Error> {
+    if ch >= 16 {
+        return Err(Dwc2Error::BadChannel);
+    }
+    let outcome = ChannelCompletion::decode(io.read32(regs::hc(ch, regs::HCINT)));
+    if outcome.is_terminal() {
+        io.write32(regs::hc(ch, regs::HCINT), hcint::ALL);
+    }
+    Ok(outcome)
+}
+
 /// Host RX packet status (`GRXSTS.PKTSTS`, Linux
 /// `DWC2_GRXSTS_PKTSTS_*` host values). Reserved encodings
 /// are reported, not guessed at.
