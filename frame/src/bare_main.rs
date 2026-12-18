@@ -4199,10 +4199,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // Mailbox allocation as a tuple matching the DT
                 // node's shape, so both sources share the
                 // map/register/console path below.
-                let mailbox_fb = || -> Result<
-                    (u64, u32, u32, u32, u8, u64, &'static str),
-                    narf_init::InitResult,
-                > {
+                type FbTuple = (u64, u32, u32, u32, u8, u64, &'static str);
+                let mailbox_fb = || -> Result<FbTuple, narf_init::InitResult> {
                     match narf_drivers_platform::bcm2835_mbox::allocate_firmware_framebuffer() {
                         Ok(fb) => Ok((
                             fb.phys,
