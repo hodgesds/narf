@@ -321,6 +321,23 @@ pub fn link_downgrade(device: &BusDevice) -> Option<LinkDowngrade> {
 /// Ports observed training below capability at probe (#1846).
 pub static LINK_DOWNGRADE_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Retrain attempts driven at probe for a downgraded link (#1846).
+pub static LINK_RETRAIN_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// Retrains after which the link trained at full capability.
+pub static LINK_RETRAIN_RECOVERED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Whether a downgraded link is worth one retrain (#1846). A
+/// speed or width downgrade at probe is often a marginal first
+/// training (firmware trained before clocks/power settled); one
+/// retrain before any downstream driver binds is cheap and safe.
+/// A second failure is a property of the link, not bad luck —
+/// retraining in a loop would flap a working-if-slow link, so
+/// `attempts` caps this at one, ever, per port probe.
+pub const fn retrain_worthwhile(downgrade: LinkDowngrade, attempts: u32) -> bool {
+    downgrade.any() && attempts == 0
+}
 
 // ── LTR latency values + CLKREQ# (#1848) ────────────────────────────
 //
@@ -478,4 +495,19 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_link", smoke_ltr_latency_and_clkreq);
+
+    fn smoke_retrain_worthwhile() -> TestResult {
+        let down = LinkDowngrade {
+            speed: true,
+            width: false,
+        };
+        if !retrain_worthwhile(down, 0) || retrain_worthwhile(down, 1) {
+            return TestResult::Fail("downgraded link gets exactly one retrain");
+        }
+        if retrain_worthwhile(LinkDowngrade::default(), 0) {
+            return TestResult::Fail("full-rate link must not retrain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_link", smoke_retrain_worthwhile);
 }
