@@ -33,6 +33,7 @@ pub mod hid_mt_features;
 pub mod hid_mt_frame_commit;
 pub mod hid_mt_geometry;
 pub mod hid_mt_max_contacts;
+pub mod hid_mt_pending_palm;
 pub mod hid_mt_transport_recovery;
 pub mod hid_mt_usb_suspend;
 pub mod hid_multitouch;
