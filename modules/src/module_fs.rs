@@ -1300,3 +1300,49 @@ pub fn blk_close(owner: u64, id: u64) -> i32 {
     handles.remove(pos);
     0
 }
+
+/// Unregister decision for one module filesystem type
+/// (issue #2952, Linux `unregister_filesystem`): only the
+/// owning module may unregister its type, and a type with
+/// live mounts is busy (`-EBUSY` at `invoke_exit`, the
+/// module stays loaded) rather than yanked from under its
+/// instances.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FsUnregister {
+    Remove,
+    BusyMounts,
+    NotOwner,
+    NotFound,
+}
+
+/// Decide an unregister request from lookup state.
+pub fn fs_unregister_decision(found: bool, owner_match: bool, mounts: usize) -> FsUnregister {
+    if !found {
+        FsUnregister::NotFound
+    } else if !owner_match {
+        FsUnregister::NotOwner
+    } else if mounts != 0 {
+        FsUnregister::BusyMounts
+    } else {
+        FsUnregister::Remove
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2952_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_module_fs_unregister_decision() -> TestResult {
+
+        if fs_unregister_decision(false, true, 0) != FsUnregister::NotFound
+            || fs_unregister_decision(true, false, 0) != FsUnregister::NotOwner
+            || fs_unregister_decision(true, true, 2) != FsUnregister::BusyMounts
+            || fs_unregister_decision(true, true, 0) != FsUnregister::Remove
+        {
+            return TestResult::Fail("owner-only, mounts make it busy");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/fs", smoke_module_fs_unregister_decision);
+}
