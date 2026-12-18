@@ -75,9 +75,11 @@ fn invalid(what: String) -> Refusal {
     Refusal::InvalidImage { what }
 }
 
-fn submessage(message: &'static str, field: u32, value: Value<'_>) -> Result<()> {
+/// Wire-validate a submessage field, returning its byte length
+/// (0 = empty/default options).
+fn submessage(message: &'static str, field: u32, value: Value<'_>) -> Result<usize> {
     match value {
-        Value::Bytes(_) => Ok(()),
+        Value::Bytes(b) => Ok(b.len()),
         _ => Err(Refusal::UnknownField { message, field }),
     }
 }
@@ -131,6 +133,15 @@ pub struct InetSkEntry {
     /// `sk_shutdown` mask (0 none, 1 read, 2 write, 3 both).
     pub shutdown: u32,
     pub uid: Option<u32>,
+    /// Byte lengths of the `fown`/`opts`/`ip_opts`/`tcp_opts`
+    /// submessages (0 = absent or empty/default). Non-empty means
+    /// recorded socket options the executor cannot yet restore;
+    /// the planner refuses those by name instead of silently
+    /// dropping them (#4262).
+    pub fown_len: usize,
+    pub opts_len: usize,
+    pub ip_opts_len: usize,
+    pub tcp_opts_len: usize,
 }
 
 /// Decode `inetsk.img`.
@@ -160,6 +171,10 @@ pub fn parse_inet_sk(bytes: &[u8]) -> Result<Vec<InetSkEntry>> {
             ns_id: None,
             shutdown: 0,
             uid: None,
+            fown_len: 0,
+            opts_len: 0,
+            ip_opts_len: 0,
+            tcp_opts_len: 0,
         };
         let mut seen = [false; 22];
         while let Some((field, value)) = wire.next()? {
@@ -180,12 +195,14 @@ pub fn parse_inet_sk(bytes: &[u8]) -> Result<Vec<InetSkEntry>> {
                 11 => repeated_u32("inet_sk_entry", field, value, &mut e.src_addr)?,
                 12 => repeated_u32("inet_sk_entry", field, value, &mut e.dst_addr)?,
                 // 13 fown, 14 opts, 16 ip_opts, 20 tcp_opts:
-                // submessages, wire-validated. Socket options
-                // restore is an executor remainder (#4262); a
-                // tcp_opts on a listener is carried by refusal
-                // policy below only insofar as connected TCP
-                // already refuses.
-                13 | 14 | 16 | 20 => submessage("inet_sk_entry", field, value)?,
+                // submessages, wire-validated, lengths recorded.
+                // Socket-options restore is an executor remainder
+                // (#4262); the planner refuses a plannable socket
+                // carrying non-empty options by name.
+                13 => e.fown_len = submessage("inet_sk_entry", field, value)?,
+                14 => e.opts_len = submessage("inet_sk_entry", field, value)?,
+                16 => e.ip_opts_len = submessage("inet_sk_entry", field, value)?,
+                20 => e.tcp_opts_len = submessage("inet_sk_entry", field, value)?,
                 15 => e.v6only = Some(as_bool("inet_sk_entry", field, value)?),
                 17 => e.ifname = Some(String::from(as_str("inet_sk_entry", field, value)?)),
                 18 => e.ns_id = Some(as_u32("inet_sk_entry", field, value)?),
@@ -243,6 +260,12 @@ pub struct UnixSkEntry {
     /// Pathname unlinked after bind.
     pub deleted: bool,
     pub ns_id: Option<u32>,
+    /// Byte lengths of the `fown`/`opts`/`file_perms`
+    /// submessages; non-empty options/perms the executor cannot
+    /// yet restore refuse by name in the planner (#4262).
+    pub fown_len: usize,
+    pub opts_len: usize,
+    pub file_perms_len: usize,
 }
 
 /// Decode `unixsk.img`.
@@ -268,6 +291,9 @@ pub fn parse_unix_sk(bytes: &[u8]) -> Result<Vec<UnixSkEntry>> {
             name_dir: None,
             deleted: false,
             ns_id: None,
+            fown_len: 0,
+            opts_len: 0,
+            file_perms_len: 0,
         };
         let mut seen = [false; 18];
         while let Some((field, value)) = wire.next()? {
@@ -284,9 +310,12 @@ pub fn parse_unix_sk(bytes: &[u8]) -> Result<Vec<UnixSkEntry>> {
                 7 => e.backlog = as_u32("unix_sk_entry", field, value)?,
                 8 => e.peer = as_u32("unix_sk_entry", field, value)?,
                 // 9 fown, 10 opts, 13 file_perms: submessages,
-                // wire-validated; perms/opts restore is an
-                // executor remainder (#4262).
-                9 | 10 | 13 => submessage("unix_sk_entry", field, value)?,
+                // wire-validated, lengths recorded; perms/opts
+                // restore is an executor remainder (#4262) and
+                // non-empty ones refuse by name in the planner.
+                9 => e.fown_len = submessage("unix_sk_entry", field, value)?,
+                10 => e.opts_len = submessage("unix_sk_entry", field, value)?,
+                13 => e.file_perms_len = submessage("unix_sk_entry", field, value)?,
                 11 => match value {
                     Value::Bytes(b) => e.name = b.to_vec(),
                     _ => {
@@ -427,6 +456,25 @@ fn check_addr(fd: u32, family: u32, addr: &[u32], which: &str) -> Result<()> {
 
 fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
     check_shutdown(fd, e.shutdown)?;
+    // Recorded socket options the executor cannot yet restore
+    // refuse by name; recreating the socket without them would
+    // silently change its semantics (reuseaddr, buffers, owner
+    // signalling, IP/TCP options). Empty submessages are the
+    // defaults and plan normally. Connected TCP still refuses
+    // below on its own name either way.
+    for (what, len) in [
+        ("fown", e.fown_len),
+        ("sk_opts", e.opts_len),
+        ("ip_opts", e.ip_opts_len),
+        ("tcp_opts", e.tcp_opts_len),
+    ] {
+        if len != 0 {
+            return Err(unsupported(alloc::format!(
+                "fd {fd}: inet socket carries {what} ({len} bytes); \
+                 socket-options restore is not in this slice"
+            )));
+        }
+    }
     // Recorded placement the planner cannot recreate must
     // refuse by name, never drop: a socket bound to a device
     // (ifname, SO_BINDTODEVICE) or living in another network
@@ -544,6 +592,18 @@ fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
 
 fn plan_unix(fd: u32, e: &UnixSkEntry, all: &[UnixSkEntry]) -> Result<PlannedSocketKind> {
     check_shutdown(fd, e.shutdown)?;
+    for (what, len) in [
+        ("fown", e.fown_len),
+        ("sk_opts", e.opts_len),
+        ("file_perms", e.file_perms_len),
+    ] {
+        if len != 0 {
+            return Err(unsupported(alloc::format!(
+                "fd {fd}: unix socket carries {what} ({len} bytes); \
+                 socket-options/perms restore is not in this slice"
+            )));
+        }
+    }
     // Same rule as inet: a recorded namespace or name
     // directory the planner cannot recreate refuses by name
     // instead of rebinding the path in the wrong place.
