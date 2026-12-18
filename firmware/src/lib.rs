@@ -57,6 +57,7 @@ mod request;
 pub mod scmi;
 pub mod scmi_perf;
 mod signature;
+pub mod scmi_sensor;
 
 #[doc(hidden)]
 pub mod __test_support;
