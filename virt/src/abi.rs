@@ -654,3 +654,196 @@ mod tests {
         assert_eq!(KVM_HC_SEND_IPI, 10);
     }
 }
+
+/// KVM capability check decision (#3436; Linux `KVM_CHECK_EXTENSION`
+/// / `kvm_vm_ioctl_check_extension`, virt/kvm/kvm_main.c + x86.c):
+/// caps are answered per scope (system, VM, vCPU) and a cap that is
+/// not implemented answers 0 — never a guess. Some caps return a
+/// value (max vCPUs, max memslots, run-page size), not just boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmCapScope {
+    System,
+    Vm,
+    Vcpu,
+}
+
+pub const KVM_CAP_IRQCHIP: u32 = 0;
+pub const KVM_CAP_HLT: u32 = 1;
+pub const KVM_CAP_MMU_SHADOW_CACHE_CONTROL: u32 = 2;
+pub const KVM_CAP_USER_MEMORY: u32 = 3;
+pub const KVM_CAP_SET_TSS_ADDR: u32 = 4;
+pub const KVM_CAP_VAPIC: u32 = 6;
+pub const KVM_CAP_EXT_CPUID: u32 = 7;
+pub const KVM_CAP_CLOCKSOURCE: u32 = 8;
+pub const KVM_CAP_NR_VCPUS: u32 = 9;
+pub const KVM_CAP_NR_MEMSLOTS: u32 = 10;
+pub const KVM_CAP_PIT: u32 = 11;
+pub const KVM_CAP_PIT2: u32 = 51;
+pub const KVM_CAP_ADJUST_CLOCK: u32 = 12;
+pub const KVM_CAP_MP_STATE: u32 = 14;
+pub const KVM_CAP_VCPU_EVENTS: u32 = 18;
+pub const KVM_CAP_SIGNAL_MSI: u32 = 47;
+pub const KVM_CAP_XSAVE: u32 = 52;
+pub const KVM_CAP_XCRS: u32 = 53;
+pub const KVM_CAP_GET_TSC_KHZ: u32 = 61;
+pub const KVM_CAP_TSC_CONTROL: u32 = 63;
+pub const KVM_CAP_GET_CLOCK2: u32 = 124;
+pub const KVM_CAP_STEAL_TIME: u32 = 71;
+pub const KVM_CAP_IRQ_ROUTING: u32 = 33;
+pub const KVM_CAP_IRQFD: u32 = 36;
+pub const KVM_CAP_IOEVENTFD: u32 = 37;
+pub const KVM_CAP_DIRTY_LOG: u32 = 60;
+pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
+pub const KVM_CAP_ENABLE_CAP: u32 = 100;
+pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
+
+/// Which scope a cap is answered at. Checking a VM cap at system
+/// scope answers 0 in Linux, which VMMs read as unsupported — the
+/// scope table keeps that honest instead of accidental.
+pub const fn kvm_cap_scope(cap: u32) -> Option<KvmCapScope> {
+    match cap {
+        KVM_CAP_NR_VCPUS
+        | KVM_CAP_NR_MEMSLOTS
+        | KVM_CAP_EXT_CPUID
+        | KVM_CAP_USER_MEMORY
+        | KVM_CAP_CHECK_EXTENSION_VM => Some(KvmCapScope::System),
+        KVM_CAP_IRQCHIP | KVM_CAP_PIT | KVM_CAP_PIT2 | KVM_CAP_IRQ_ROUTING | KVM_CAP_IRQFD
+        | KVM_CAP_IOEVENTFD | KVM_CAP_CLOCKSOURCE | KVM_CAP_ADJUST_CLOCK | KVM_CAP_GET_CLOCK2
+        | KVM_CAP_SIGNAL_MSI | KVM_CAP_DIRTY_LOG | KVM_CAP_SET_TSS_ADDR => Some(KvmCapScope::Vm),
+        KVM_CAP_HLT
+        | KVM_CAP_MP_STATE
+        | KVM_CAP_VCPU_EVENTS
+        | KVM_CAP_XSAVE
+        | KVM_CAP_XCRS
+        | KVM_CAP_GET_TSC_KHZ
+        | KVM_CAP_TSC_CONTROL
+        | KVM_CAP_STEAL_TIME
+        | KVM_CAP_IMMEDIATE_EXIT
+        | KVM_CAP_ENABLE_CAP => Some(KvmCapScope::Vcpu),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmCapFacts {
+    pub max_vcpus: u32,
+    pub max_memslots: u32,
+    pub irqchip_available: bool,
+    pub pit_available: bool,
+    pub clock_available: bool,
+    pub steal_time_available: bool,
+    pub dirty_log_available: bool,
+}
+
+/// Answer a KVM_CHECK_EXTENSION: 0 for unknown caps, wrong scope,
+/// or unimplemented features; the value for value-caps.
+pub fn kvm_check_extension(cap: u32, scope: KvmCapScope, facts: KvmCapFacts) -> u32 {
+    if kvm_cap_scope(cap) != Some(scope) {
+        return 0;
+    }
+    match cap {
+        KVM_CAP_NR_VCPUS => facts.max_vcpus,
+        KVM_CAP_NR_MEMSLOTS => facts.max_memslots,
+        KVM_CAP_IRQCHIP => facts.irqchip_available as u32,
+        KVM_CAP_PIT | KVM_CAP_PIT2 => facts.pit_available as u32,
+        KVM_CAP_CLOCKSOURCE | KVM_CAP_GET_CLOCK2 | KVM_CAP_ADJUST_CLOCK => {
+            facts.clock_available as u32
+        }
+        KVM_CAP_STEAL_TIME => facts.steal_time_available as u32,
+        KVM_CAP_DIRTY_LOG => facts.dirty_log_available as u32,
+        // Implemented unconditionally by the ABI layer.
+        KVM_CAP_EXT_CPUID
+        | KVM_CAP_USER_MEMORY
+        | KVM_CAP_CHECK_EXTENSION_VM
+        | KVM_CAP_IRQ_ROUTING
+        | KVM_CAP_HLT
+        | KVM_CAP_MP_STATE
+        | KVM_CAP_VCPU_EVENTS
+        | KVM_CAP_IMMEDIATE_EXIT => 1,
+        _ => 0,
+    }
+}
+
+/// KVM_ENABLE_CAP admission: enabling a cap the check answered 0
+/// for is `-EINVAL`; enabling an already-enabled cap is idempotent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmEnableCapVerdict {
+    Admit,
+    AlreadyEnabled,
+    RefuseUnsupported,
+}
+
+pub fn kvm_enable_cap_verdict(
+    cap: u32,
+    scope: KvmCapScope,
+    facts: KvmCapFacts,
+    already_enabled: bool,
+) -> KvmEnableCapVerdict {
+    if kvm_check_extension(cap, scope, facts) == 0 {
+        KvmEnableCapVerdict::RefuseUnsupported
+    } else if already_enabled {
+        KvmEnableCapVerdict::AlreadyEnabled
+    } else {
+        KvmEnableCapVerdict::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_kvm_cap_table_tests {
+    use super::*;
+
+    fn facts() -> KvmCapFacts {
+        KvmCapFacts {
+            max_vcpus: 64,
+            max_memslots: 509,
+            irqchip_available: false,
+            pit_available: false,
+            clock_available: true,
+            steal_time_available: true,
+            dirty_log_available: true,
+        }
+    }
+
+    #[test]
+    fn value_caps_and_scope() {
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_NR_VCPUS, KvmCapScope::System, facts()),
+            64
+        );
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_NR_MEMSLOTS, KvmCapScope::System, facts()),
+            509
+        );
+        // VM cap at system scope answers 0.
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_IRQCHIP, KvmCapScope::System, facts()),
+            0
+        );
+        // Unimplemented irqchip answers 0 at VM scope too (honest).
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_IRQCHIP, KvmCapScope::Vm, facts()),
+            0
+        );
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_CLOCKSOURCE, KvmCapScope::Vm, facts()),
+            1
+        );
+        assert_eq!(kvm_check_extension(9999, KvmCapScope::System, facts()), 0);
+    }
+
+    #[test]
+    fn enable_cap_matrix() {
+        assert_eq!(
+            kvm_enable_cap_verdict(KVM_CAP_STEAL_TIME, KvmCapScope::Vcpu, facts(), false),
+            KvmEnableCapVerdict::Admit
+        );
+        assert_eq!(
+            kvm_enable_cap_verdict(KVM_CAP_STEAL_TIME, KvmCapScope::Vcpu, facts(), true),
+            KvmEnableCapVerdict::AlreadyEnabled
+        );
+        assert_eq!(
+            kvm_enable_cap_verdict(KVM_CAP_IRQCHIP, KvmCapScope::Vm, facts(), false),
+            KvmEnableCapVerdict::RefuseUnsupported
+        );
+    }
+}
