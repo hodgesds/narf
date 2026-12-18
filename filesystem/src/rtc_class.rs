@@ -63,7 +63,10 @@ use narf_time::hrtimer::{self, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::devfs_rtc::{rtc_time_from_unix, RtcTime, RTC_TIME_LEN};
 pub use crate::devfs_rtc::{RTC_RD_TIME, RTC_SET_TIME, RTC_UIE_OFF, RTC_UIE_ON};
-use crate::sysfs::{kobject_add_writable_attr, kobject_remove_attr, Kobject};
+use crate::sysfs::{
+    class_device_register, class_device_unregister, class_register, kobject_add_attr,
+    kobject_add_writable_attr, kobject_remove_attr, Kobject,
+};
 use crate::{FileOps, FsError, FsFuture, IoctlContext, Stat, POLL_IN, POLL_RDNORM};
 
 // ── uapi/linux/rtc.h ───────────────────────────────────────────────────
@@ -596,10 +599,10 @@ pub fn unregister_hardware() {
 // the wall-clock/hctosys RTC exactly as before; secondary devices
 // allocate the lowest free id from 1 (Linux rtc_device_register
 // ida allocation, reused after unregister), and their time is
-// reachable by id. Publishing /dev/rtc<N> + /sys/class/rtc/rtc<N>
-// per secondary and the I2C-client bind are the next slices; until
-// then a registered secondary is recorded and time-addressable,
-// never silently folded into rtc0.
+// reachable by id and published at /sys/class/rtc/rtc<N> (slice
+// 2b). The /dev/rtc<N> node and the I2C-client bind are the next
+// slices; a registered secondary is never silently folded into
+// rtc0, and hctosys stays rtc0's alone.
 
 /// Registered secondary RTCs by allocated id (>= 1).
 static SECONDARY: IrqSafeSpinLock<Vec<(u32, Arc<dyn RtcHardware>)>> =
@@ -613,23 +616,56 @@ pub fn rtc_name(id: u32) -> String {
 /// Register a secondary RTC, allocating the lowest free id
 /// from 1. Returns the id.
 pub fn register_secondary_hardware(hw: Arc<dyn RtcHardware>) -> u32 {
-    let mut secondary = SECONDARY.lock();
-    let mut id = 1u32;
-    while secondary.iter().any(|(existing, _)| *existing == id) {
-        id += 1;
-    }
-    secondary.push((id, hw));
-    secondary.sort_by_key(|(existing, _)| *existing);
+    let id = {
+        let mut secondary = SECONDARY.lock();
+        let mut id = 1u32;
+        while secondary.iter().any(|(existing, _)| *existing == id) {
+            id += 1;
+        }
+        secondary.push((id, Arc::clone(&hw)));
+        secondary.sort_by_key(|(existing, _)| *existing);
+        id
+    };
+    publish_secondary_sysfs(id, &hw);
     id
+}
+
+/// Publish `/sys/class/rtc/rtc<id>` for a secondary RTC: `name`
+/// (`<driver> <device>`), `dev` (254:<id>, Linux RTC major with
+/// the class id as minor), `hctosys` (always 0 — only rtc0 sets
+/// the system clock) and `since_epoch` from the hardware clock
+/// (empty when the driver has no read_time op, never rtc0's time
+/// by fallback).
+fn publish_secondary_sysfs(id: u32, hw: &Arc<dyn RtcHardware>) {
+    let class = class_register("rtc");
+    let node = class_device_register(class, &rtc_name(id));
+    let name = format!("{} {}\n", hw.driver_name(), hw.device_name());
+    kobject_add_attr(&node, "name", move || name.clone());
+    let dev = format!("254:{id}\n");
+    kobject_add_attr(&node, "dev", move || dev.clone());
+    kobject_add_attr(&node, "hctosys", || String::from("0\n"));
+    let hw = Arc::clone(hw);
+    kobject_add_attr(&node, "since_epoch", move || match hw.read_time() {
+        Ok(at) => format!("{at}\n"),
+        Err(_) => String::new(),
+    });
+    node.add_symlink("subsystem", "../../class/rtc");
 }
 
 /// Unregister secondary RTC `id` (driver remove); its id is
 /// reused by the next registration. `false` if no such id.
 pub fn unregister_secondary_hardware(id: u32) -> bool {
-    let mut secondary = SECONDARY.lock();
-    let before = secondary.len();
-    secondary.retain(|(existing, _)| *existing != id);
-    secondary.len() != before
+    let removed = {
+        let mut secondary = SECONDARY.lock();
+        let before = secondary.len();
+        secondary.retain(|(existing, _)| *existing != id);
+        secondary.len() != before
+    };
+    if removed {
+        let class = class_register("rtc");
+        class_device_unregister(&class, &rtc_name(id));
+    }
+    removed
 }
 
 /// Ids of the registered secondary RTCs, ascending.
