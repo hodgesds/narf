@@ -880,17 +880,51 @@ impl ExitReason {
 // ASIDs, so a fixed bitmap sized by the caller is enough and
 // keeps this allocator allocation-free in the kernel.
 //
-// Deferred to the VMRUN slice: ASID generation counters and
-// flush-on-wrap policy (when the space wraps, stale TLB
-// entries under a recycled ASID must be flushed before
-// reuse — the allocator alone cannot guarantee that).
+// A recycled ASID may still tag stale TLB entries from its
+// previous guest, so allocation reports recycling explicitly
+// ([`AsidGrant`]) and [`AsidGrant::tlb_ctl`] names the flush
+// the first VMRUN under the grant must carry. Per-ASID
+// generation counters (Linux `svm` ASID generation) remain
+// deferred: flush-on-recycle is the conservative policy and
+// needs no counter to be correct.
 
 /// Bitmap ASID allocator over `WORDS * 64` ASID slots,
 /// capped at the hardware `n_asids` it was built with.
 #[derive(Copy, Clone, Debug)]
 pub struct AsidAllocator<const WORDS: usize> {
     bits: [u64; WORDS],
+    /// ASIDs handed out at least once since construction.
+    /// A grant from this set is recycled: stale TLB entries
+    /// from the previous owner may survive under it.
+    used_once: [u64; WORDS],
     n_asids: u32,
+}
+
+/// One ASID allocation plus whether it is recycled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AsidGrant {
+    pub asid: u32,
+    /// True when this ASID belonged to a previous guest
+    /// since the allocator was built. The first VMRUN under
+    /// a recycled grant must flush (see [`Self::tlb_ctl`]);
+    /// a fresh ASID has never tagged a TLB entry.
+    pub recycled: bool,
+}
+
+impl AsidGrant {
+    /// `tlb_ctl` for the first VMRUN under this grant:
+    /// nothing for a fresh ASID, flush-by-ASID for a
+    /// recycled one when the CPU supports FlushByAsid, and
+    /// flush-all otherwise (APM Table B-1 values).
+    pub fn tlb_ctl(&self, flush_by_asid: bool) -> u8 {
+        if !self.recycled {
+            tlb_ctl::DO_NOTHING
+        } else if flush_by_asid {
+            tlb_ctl::FLUSH_ASID
+        } else {
+            tlb_ctl::FLUSH_ALL_ASID
+        }
+    }
 }
 
 impl<const WORDS: usize> AsidAllocator<WORDS> {
@@ -902,6 +936,7 @@ impl<const WORDS: usize> AsidAllocator<WORDS> {
     pub fn new(n_asids: u32) -> Self {
         let mut alloc = Self {
             bits: [0; WORDS],
+            used_once: [0; WORDS],
             n_asids,
         };
         if WORDS > 0 {
@@ -919,8 +954,16 @@ impl<const WORDS: usize> AsidAllocator<WORDS> {
     }
 
     /// Allocate the lowest free guest ASID, or `None` when
-    /// the space is exhausted.
+    /// the space is exhausted. Prefer [`Self::alloc_grant`]
+    /// at VMRUN sites: it reports recycling, which decides
+    /// the TLB flush the entry must carry.
     pub fn alloc(&mut self) -> Option<u32> {
+        self.alloc_grant().map(|grant| grant.asid)
+    }
+
+    /// Allocate the lowest free guest ASID as a grant,
+    /// reporting whether the ASID is recycled.
+    pub fn alloc_grant(&mut self) -> Option<AsidGrant> {
         let limit = (WORDS as u32).saturating_mul(64).min(self.n_asids);
         for (i, word) in self.bits.iter_mut().enumerate() {
             // Mask off bits at/above the hardware limit in
@@ -938,7 +981,12 @@ impl<const WORDS: usize> AsidAllocator<WORDS> {
             if free != 0 {
                 let bit = free.trailing_zeros();
                 *word |= 1u64 << bit;
-                return Some(base + bit);
+                let recycled = self.used_once[i] & (1u64 << bit) != 0;
+                self.used_once[i] |= 1u64 << bit;
+                return Some(AsidGrant {
+                    asid: base + bit,
+                    recycled,
+                });
             }
         }
         None
@@ -3121,6 +3169,26 @@ pub mod tests {
         assert!(!a.free(130)); // at hardware limit
         assert_eq!(a.alloc(), Some(1)); // lowest-first reuse
         assert_eq!(a.allocated_count(), 2);
+
+        // Recycling is reported and decides the entry flush:
+        // fresh ASID needs none, recycled flushes by ASID
+        // when supported and flush-all otherwise.
+        let mut r = AsidAllocator::<1>::new(4);
+        let first = r.alloc_grant().unwrap();
+        assert_eq!(first.asid, 1);
+        assert!(!first.recycled);
+        assert_eq!(first.tlb_ctl(true), tlb_ctl::DO_NOTHING);
+        assert_eq!(first.tlb_ctl(false), tlb_ctl::DO_NOTHING);
+        assert!(r.free(first.asid));
+        let recycled = r.alloc_grant().unwrap();
+        assert_eq!(recycled.asid, 1);
+        assert!(recycled.recycled);
+        assert_eq!(recycled.tlb_ctl(true), tlb_ctl::FLUSH_ASID);
+        assert_eq!(recycled.tlb_ctl(false), tlb_ctl::FLUSH_ALL_ASID);
+        // A never-used neighbour is still fresh.
+        let neighbour = r.alloc_grant().unwrap();
+        assert_eq!(neighbour.asid, 2);
+        assert!(!neighbour.recycled);
 
         // Exhaustion respects the partial final word.
         let mut b = AsidAllocator::<2>::new(65);
