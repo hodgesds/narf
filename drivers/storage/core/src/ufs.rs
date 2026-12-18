@@ -777,3 +777,108 @@ mod bringup_tests {
         assert_eq!(plan.doorbell_mask(8), None);
     }
 }
+
+// ── Query-request UPIU (JESD220 §10.8) ───────────────────────────
+
+/// Query opcodes (byte 12 of a Query Request UPIU).
+pub mod query_opcode {
+    pub const NOP: u8 = 0x00;
+    pub const READ_DESCRIPTOR: u8 = 0x01;
+    pub const WRITE_DESCRIPTOR: u8 = 0x02;
+    pub const READ_ATTRIBUTE: u8 = 0x03;
+    pub const WRITE_ATTRIBUTE: u8 = 0x04;
+    pub const READ_FLAG: u8 = 0x05;
+    pub const SET_FLAG: u8 = 0x06;
+    pub const CLEAR_FLAG: u8 = 0x07;
+    pub const TOGGLE_FLAG: u8 = 0x08;
+}
+
+/// Descriptor IDs for READ_DESCRIPTOR (JESD220 descriptor table).
+pub mod descriptor_id {
+    pub const DEVICE: u8 = 0x00;
+    pub const CONFIGURATION: u8 = 0x01;
+    pub const UNIT: u8 = 0x02;
+    pub const INTERCONNECT: u8 = 0x04;
+    pub const STRING: u8 = 0x05;
+    pub const GEOMETRY: u8 = 0x07;
+    pub const POWER: u8 = 0x08;
+    pub const DEVICE_HEALTH: u8 = 0x09;
+}
+
+/// Query function byte: standard read (0x01) vs write (0x81).
+pub const QUERY_FUNCTION_READ: u8 = 0x01;
+pub const QUERY_FUNCTION_WRITE: u8 = 0x81;
+
+/// Build a 32-byte Query Request UPIU: header (kind QueryRequest,
+/// query function from the opcode's direction), then opcode /
+/// descriptor-or-attribute id / index / selector, reserved bytes,
+/// and the big-endian length-or-value field at bytes 18..20 for
+/// descriptor reads (value at 16..20 for attribute writes).
+pub fn build_query_upiu(
+    task_tag: u8,
+    opcode: u8,
+    id: u8,
+    index: u8,
+    selector: u8,
+    length_or_value: u32,
+) -> [u8; 32] {
+    let write = matches!(
+        opcode,
+        query_opcode::WRITE_DESCRIPTOR
+            | query_opcode::WRITE_ATTRIBUTE
+            | query_opcode::SET_FLAG
+            | query_opcode::CLEAR_FLAG
+            | query_opcode::TOGGLE_FLAG
+    );
+    let hdr = UpiuHeader {
+        kind: UpiuType::QueryRequest,
+        flags: 0,
+        lun: 0,
+        task_tag,
+        iid_cmd_set_type: 0,
+        query_function: if write {
+            QUERY_FUNCTION_WRITE
+        } else {
+            QUERY_FUNCTION_READ
+        },
+        response: 0,
+        status: 0,
+        total_ehs_length: 0,
+        device_information: 0,
+        data_segment_length: 0,
+    };
+    let mut buf = [0u8; 32];
+    buf[..12].copy_from_slice(&hdr.pack());
+    buf[12] = opcode;
+    buf[13] = id;
+    buf[14] = index;
+    buf[15] = selector;
+    buf[16..20].copy_from_slice(&length_or_value.to_be_bytes());
+    buf
+}
+
+#[cfg(test)]
+mod query_upiu_tests {
+    use super::*;
+
+    #[test]
+    fn query_upiu_layout_and_direction() {
+        let read = build_query_upiu(
+            7,
+            query_opcode::READ_DESCRIPTOR,
+            descriptor_id::UNIT,
+            2,
+            0,
+            0x23,
+        );
+        assert_eq!(read[0], UpiuType::QueryRequest as u8);
+        assert_eq!(read[3], 7);
+        assert_eq!(read[5], QUERY_FUNCTION_READ);
+        assert_eq!(&read[12..16], &[0x01, 0x02, 0x02, 0x00]);
+        assert_eq!(&read[16..20], &0x23u32.to_be_bytes());
+
+        let set = build_query_upiu(8, query_opcode::SET_FLAG, 0x02, 0, 0, 0);
+        assert_eq!(set[5], QUERY_FUNCTION_WRITE);
+        assert_eq!(set[12], query_opcode::SET_FLAG);
+    }
+}
