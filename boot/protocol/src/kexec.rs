@@ -257,6 +257,234 @@ pub fn validate_kexec_file_load(
     })
 }
 
+/// A physical range `[start, start + len)` the staging planner
+/// must keep clear of. Addresses are integers; planning authorizes
+/// no dereference.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PhysRange {
+    pub start: u64,
+    pub len: u64,
+}
+
+impl PhysRange {
+    fn end(self) -> Result<u64, KexecError> {
+        self.start
+            .checked_add(self.len)
+            .ok_or(Error::Overflow.into())
+    }
+
+    fn overlaps(self, start: u64, end: u64) -> bool {
+        self.len != 0 && start < self.start + self.len && self.start < end
+    }
+}
+
+/// Where a validated load will be staged before execute (#4274
+/// slice 1): one staging buffer per segment, plus a contiguous
+/// control block holding the purgatory page, the zero page, and
+/// the cmdline. Staging is the copy purgatory reads from after
+/// quiesce, so no staging range may overlap a segment
+/// *destination* — the copy would overwrite its own source — nor
+/// a reserved range, nor memory the running kernel still owns.
+/// Destinations, by contrast, may overwrite the running kernel:
+/// that is the point of kexec, and it happens only after AP
+/// parking and DMA/MSI quiesce on the execute slice.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StagingPlan {
+    pub entry: u64,
+    /// Staging base per segment, in segment order; entries past
+    /// `segment_count` are 0.
+    pub segment_staging: [u64; KEXEC_SEGMENT_MAX],
+    pub segment_count: usize,
+    /// Purgatory page (control block base).
+    pub purgatory: u64,
+    /// Zero page (`struct boot_params`), one page past purgatory.
+    pub zero_page: u64,
+    /// Cmdline buffer past the zero page; 0 when `cmdline_len`
+    /// is 0 (no cmdline staged).
+    pub cmdline: u64,
+    /// Total staged bytes: segments plus the control block.
+    pub total_staged: u64,
+}
+
+/// Plan staging for a `kexec_load` request against the loader's
+/// e820 map. Pure: allocates nothing, copies nothing.
+///
+/// - `reserved`: ranges neither a destination nor staging may
+///   touch (firmware, ACPI NVS/reclaim the next kernel still
+///   needs, device BAR windows described as RAM, …).
+/// - `staging_excluded`: ranges staging may not touch but a
+///   destination may overwrite after quiesce (the running
+///   kernel image, its allocator arenas).
+/// - `cmdline_len` includes the terminating NUL, as Linux
+///   counts it; 0 stages no cmdline.
+///
+/// Every destination must lie wholly inside one usable (kind 1)
+/// e820 range — a destination spanning a reserved hole would
+/// have purgatory write the hole. Staging is placed top-down
+/// (highest usable RAM first) so low memory stays free for the
+/// next kernel's early allocations, page-aligned, outside every
+/// destination, reserved, and excluded range. No fit is
+/// [`Error::InvalidMemoryMap`], never a partial plan.
+pub fn plan_staging(
+    entry: u64,
+    segments: &[Segment],
+    flags: u64,
+    e820: &[E820Entry],
+    reserved: &[PhysRange],
+    staging_excluded: &[PhysRange],
+    cmdline_len: usize,
+) -> Result<StagingPlan, KexecError> {
+    let load = validate_kexec_load(entry, segments, flags)?;
+    if e820.is_empty() || e820.len() > E820_MAX_ENTRIES {
+        return Err(Error::InvalidMemoryMap.into());
+    }
+    if cmdline_len > crate::CMDLINE_CAP {
+        return Err(Error::InvalidCommandLine.into());
+    }
+    for range in reserved.iter().chain(staging_excluded) {
+        range.end()?;
+    }
+    // Usable ranges, validated once.
+    let mut usable = [PhysRange { start: 0, len: 0 }; E820_MAX_ENTRIES];
+    let mut usable_count = 0;
+    for entry in e820 {
+        let range = PhysRange {
+            start: entry.addr,
+            len: entry.size,
+        };
+        range.end()?;
+        if entry.kind == 1 && entry.size != 0 {
+            usable[usable_count] = range;
+            usable_count += 1;
+        }
+    }
+    if usable_count == 0 {
+        return Err(Error::InvalidMemoryMap.into());
+    }
+    let usable = &usable[..usable_count];
+
+    // Destinations: wholly inside one usable range, clear of
+    // reserved. Overwriting the running kernel (staging_excluded)
+    // is allowed here and only here.
+    for segment in segments {
+        let end = segment.mem + segment.memsz;
+        if !usable
+            .iter()
+            .any(|r| segment.mem >= r.start && end <= r.start + r.len)
+            || reserved.iter().any(|r| r.overlaps(segment.mem, end))
+        {
+            return Err(Error::InvalidMemoryMap.into());
+        }
+    }
+
+    let cmdline_pages = (cmdline_len as u64).div_ceil(crate::PAGE_SIZE);
+    let control_len = (2 + cmdline_pages) * crate::PAGE_SIZE;
+    let mut allocated = [PhysRange { start: 0, len: 0 }; KEXEC_SEGMENT_MAX + 1];
+    let mut allocated_count = 0;
+    let mut total_staged: u64 = 0;
+
+    // Top-down first fit for one page-aligned block, outside
+    // destinations, reserved, excluded, and prior allocations.
+    let place = |size: u64, allocated: &[PhysRange]| -> Result<u64, KexecError> {
+        // Candidate ranges in descending end order without
+        // sorting the caller's map: repeatedly take the highest
+        // usable end not yet tried.
+        let mut tried_above = u64::MAX;
+        loop {
+            let mut best: Option<PhysRange> = None;
+            for range in usable {
+                let end = range.start + range.len;
+                if end < tried_above && best.is_none_or(|b: PhysRange| end > b.start + b.len) {
+                    best = Some(*range);
+                }
+            }
+            let Some(range) = best else {
+                return Err(Error::InvalidMemoryMap.into());
+            };
+            tried_above = range.start + range.len;
+            if range.len < size {
+                continue;
+            }
+            let mut candidate = (range.start + range.len - size) & !(crate::PAGE_SIZE - 1);
+            loop {
+                if candidate < range.start {
+                    break;
+                }
+                let end = candidate + size;
+                if end > range.start + range.len {
+                    // Alignment pushed the block past the range
+                    // end only when the range itself is unaligned;
+                    // step down one page and retry.
+                    if candidate == 0 {
+                        break;
+                    }
+                    candidate -= crate::PAGE_SIZE;
+                    continue;
+                }
+                let blocker = segments
+                    .iter()
+                    .map(|s| PhysRange {
+                        start: s.mem,
+                        len: s.memsz,
+                    })
+                    .chain(reserved.iter().copied())
+                    .chain(staging_excluded.iter().copied())
+                    .chain(allocated.iter().copied())
+                    .find(|r| r.overlaps(candidate, end));
+                match blocker {
+                    None => return Ok(candidate),
+                    Some(blocker) => {
+                        // Slide below the blocker; strictly
+                        // decreasing, so this terminates.
+                        if blocker.start < size {
+                            break;
+                        }
+                        candidate = (blocker.start - size) & !(crate::PAGE_SIZE - 1);
+                    }
+                }
+            }
+        }
+    };
+
+    let control = place(control_len, &allocated[..allocated_count])?;
+    allocated[allocated_count] = PhysRange {
+        start: control,
+        len: control_len,
+    };
+    allocated_count += 1;
+    total_staged = total_staged
+        .checked_add(control_len)
+        .ok_or(Error::Overflow)?;
+
+    let mut segment_staging = [0u64; KEXEC_SEGMENT_MAX];
+    for (i, segment) in segments.iter().enumerate() {
+        let base = place(segment.memsz, &allocated[..allocated_count])?;
+        segment_staging[i] = base;
+        allocated[allocated_count] = PhysRange {
+            start: base,
+            len: segment.memsz,
+        };
+        allocated_count += 1;
+        total_staged = total_staged
+            .checked_add(segment.memsz)
+            .ok_or(Error::Overflow)?;
+    }
+
+    Ok(StagingPlan {
+        entry: load.entry,
+        segment_staging,
+        segment_count: load.segment_count,
+        purgatory: control,
+        zero_page: control + crate::PAGE_SIZE,
+        cmdline: if cmdline_len == 0 {
+            0
+        } else {
+            control + 2 * crate::PAGE_SIZE
+        },
+        total_staged,
+    })
+}
+
 /// One e820 entry as the zero page carries it. `kind` is the raw
 /// e820 type (1 usable, 2 reserved, 3 ACPI reclaimable, 4 NVS,
 /// 5 unusable) — the next kernel's parser maps it, the loader
@@ -644,5 +872,148 @@ mod tests {
         assert!(build_zero_page(&mut page, &bad).is_err());
         assert!(build_zero_page(&mut page, &handoff(&[])).is_err());
         assert!(build_zero_page(&mut page[..2048], &handoff(&e820)).is_err());
+    }
+
+    fn usable_map() -> [E820Entry; 3] {
+        [
+            E820Entry {
+                addr: 0,
+                size: 0x9fc00,
+                kind: 1,
+            },
+            E820Entry {
+                addr: 0x9fc00,
+                size: 0x60400,
+                kind: 2,
+            },
+            E820Entry {
+                addr: 0x10_0000,
+                size: 0x3f00_0000,
+                kind: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn staging_places_outside_destinations_and_excluded() {
+        let e820 = usable_map();
+        // Destination at the pref address; the running kernel
+        // occupies the top 16 MiB staging would otherwise take.
+        let segments = [segment(0x1000_0000, 0x20_0000), segment(0x8000, 0x1000)];
+        let excluded = [PhysRange {
+            start: 0x3f00_0000,
+            len: 0x100_0000,
+        }];
+        let plan = plan_staging(0x1000_0200, &segments, 0, &e820, &[], &excluded, 64).unwrap();
+        assert_eq!(plan.segment_count, 2);
+        assert_eq!(plan.zero_page, plan.purgatory + 0x1000);
+        assert_eq!(plan.cmdline, plan.purgatory + 0x2000);
+        assert_eq!(plan.total_staged, 0x3000 + 0x20_0000 + 0x1000);
+        let staged = [
+            (plan.purgatory, 0x3000),
+            (plan.segment_staging[0], 0x20_0000),
+            (plan.segment_staging[1], 0x1000),
+        ];
+        for (base, len) in staged {
+            assert_eq!(base % 0x1000, 0);
+            // Inside usable RAM above 1 MiB, below the excluded
+            // running kernel, clear of both destinations.
+            assert!(base >= 0x10_0000 && base + len <= 0x3f00_0000);
+            for segment in &segments {
+                assert!(base + len <= segment.mem || base >= segment.mem + segment.memsz);
+            }
+        }
+        // Staged blocks do not overlap each other.
+        for (i, (base, len)) in staged.iter().enumerate() {
+            for (other, other_len) in &staged[..i] {
+                assert!(base + len <= *other || *base >= other + other_len);
+            }
+        }
+        // No cmdline: control block is purgatory + zero page only.
+        let plan = plan_staging(0x1000_0200, &segments, 0, &e820, &[], &[], 0).unwrap();
+        assert_eq!(plan.cmdline, 0);
+        assert_eq!(plan.total_staged, 0x2000 + 0x20_0000 + 0x1000);
+    }
+
+    #[test]
+    fn staging_refuses_unusable_destinations_and_no_fit() {
+        let e820 = usable_map();
+        // Destination spanning the reserved hole below 1 MiB.
+        assert_eq!(
+            plan_staging(0x9f000, &[segment(0x9f000, 0x2000)], 0, &e820, &[], &[], 0),
+            Err(KexecError::Invalid(Error::InvalidMemoryMap))
+        );
+        // Destination inside a caller-reserved range.
+        let reserved = [PhysRange {
+            start: 0x1000_0000,
+            len: 0x20_0000,
+        }];
+        assert!(plan_staging(
+            0x1000_0000,
+            &[segment(0x1000_0000, 0x1000)],
+            0,
+            &e820,
+            &reserved,
+            &[],
+            0
+        )
+        .is_err());
+        // Destination may overwrite the running kernel
+        // (staging_excluded), but staging may not sit in it:
+        // exclude everything except the destination itself and
+        // there is nowhere to stage.
+        let excluded = [
+            PhysRange {
+                start: 0,
+                len: 0x1000_0000,
+            },
+            PhysRange {
+                start: 0x1000_1000,
+                len: 0x2fff_f000,
+            },
+        ];
+        assert!(plan_staging(
+            0x1000_0000,
+            &[segment(0x1000_0000, 0x1000)],
+            0,
+            &e820,
+            &[],
+            &excluded,
+            0
+        )
+        .is_err());
+        // Refusals and malformed loads pass through by name.
+        assert_eq!(
+            plan_staging(
+                0x1000_0000,
+                &[segment(0x1000_0000, 0x1000)],
+                KEXEC_ON_CRASH,
+                &e820,
+                &[],
+                &[],
+                0
+            ),
+            Err(KexecError::Refused(Refusal::CrashKernel))
+        );
+        assert!(plan_staging(
+            0x1000_0000,
+            &[segment(0x1000_0000, 0x1000)],
+            0,
+            &e820,
+            &[],
+            &[],
+            crate::CMDLINE_CAP + 1
+        )
+        .is_err());
+        assert!(plan_staging(
+            0x1000_0000,
+            &[segment(0x1000_0000, 0x1000)],
+            0,
+            &[],
+            &[],
+            &[],
+            0
+        )
+        .is_err());
     }
 }

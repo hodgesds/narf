@@ -262,6 +262,17 @@ parses built by the same module (e820, cmdline, initramfs, RSDP,
 framebuffer, `setup_data`, EFI carryover — the mirror of the
 parser above, round-trip tested).
 
+Staging placement is planned by the same module
+(`kexec::plan_staging`, #4274): every segment destination must
+lie wholly inside one usable e820 range and clear of reserved
+ranges, and the staging buffers plus the purgatory / zero-page /
+cmdline control block are placed top-down in usable RAM outside
+every destination, reserved range, and the running kernel's own
+memory — so the purgatory copy can never overwrite its source,
+while a destination may still overwrite the running kernel once
+quiesce has run. Owning those pages and copying into them is
+the next slice; until it lands nothing is staged.
+
 Refused by name, never approximated: crash-kernel/kdump images
 (`KEXEC_ON_CRASH`), preserve-context, foreign-arch images, EFI
 runtime-service adoption (carryover is recorded, not adopted),
