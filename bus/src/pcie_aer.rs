@@ -957,6 +957,33 @@ pub static AER_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 pub static AER_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Fatal AER recoveries whose reset arm was an FLR of the source
+/// function (#1850).
+pub static AER_FLR_RESET_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Which reset primitive the AER recovery arm tries first
+/// (#1850). A fatal error freezes the function, not just the
+/// link: Linux `pcie_do_recovery`'s slot-reset phase resets the
+/// device, and FLR is the per-function form. Non-fatal events
+/// keep the link retrain — resetting a live function for a
+/// correctable-class event destroys driver state for nothing.
+/// FLR-unsupported sources fall back to the retrain.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AerResetArm {
+    /// Function-Level Reset of the error source.
+    Flr,
+    /// Link retrain at the root port.
+    Retrain,
+}
+
+pub const fn aer_reset_arm(fatal: bool, source_flr_supported: bool) -> AerResetArm {
+    if fatal && source_flr_supported {
+        AerResetArm::Flr
+    } else {
+        AerResetArm::Retrain
+    }
+}
 
 /// Decoded Error Source Identification register (AER +0x34,
 /// PCIe Base §7.8.4.10): the low half names the first
@@ -1036,7 +1063,33 @@ fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal:
     };
     // SAFETY: cfg_phys is the mapped ECAM window aer_isr validated.
     let pcie_off = unsafe { crate::hotplug::find_pcie_cap_offset(cfg_phys) };
+    let source_addr = source_id_to_addr(segment, source_id);
     let outcome = do_recovery(&subtree, severity, state, &mut || {
+        // Fatal: FLR the source function first (#1850) — the
+        // reset arm `do_recovery_with_flr` modelled but no
+        // production path drove. The cap is claimed for the
+        // source through the registry authority, no new ungated
+        // mint. FLR unsupported/failed falls through to the
+        // link retrain below.
+        if fatal {
+            let devices = crate::devices();
+            if let Some(source) = devices.iter().find(|d| d.addr == source_addr) {
+                let authority = crate::registry::bootstrap_registry_authority();
+                if let Ok((_, cap)) = crate::registry::claim_device_cap(&authority, source_addr) {
+                    let read_cap = cap.derive::<narf_capabilities::Read>();
+                    let flr_supported = read_cap
+                        .ok()
+                        .and_then(|rc| crate::pci_express::read_status(&rc, source).ok())
+                        .is_some_and(|s| s.flr_supported());
+                    if aer_reset_arm(fatal, flr_supported) == AerResetArm::Flr
+                        && crate::pci_express::function_level_reset(&cap, source).is_ok()
+                    {
+                        AER_FLR_RESET_COUNT.fetch_add(1, Ordering::Relaxed);
+                        return ResetResult::Recovered;
+                    }
+                }
+            }
+        }
         let Some(off) = pcie_off else {
             return ResetResult::Failed;
         };
@@ -1088,6 +1141,18 @@ mod recovery_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_aer", smoke_aer_source_id_to_addr);
+
+    fn smoke_aer_reset_arm() -> TestResult {
+        if aer_reset_arm(true, true) != AerResetArm::Flr
+            || aer_reset_arm(true, false) != AerResetArm::Retrain
+            || aer_reset_arm(false, true) != AerResetArm::Retrain
+            || aer_reset_arm(false, false) != AerResetArm::Retrain
+        {
+            return TestResult::Fail("AER reset arm: FLR only for fatal + supported");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_aer", smoke_aer_reset_arm);
 
     fn smoke_aer_error_source_ids() -> TestResult {
         // UE source 01:00.0, CE source 02:1f.3 in one register.
