@@ -48,8 +48,8 @@ pub mod container;
 pub mod linux_compat;
 
 pub mod anon_reclaim;
-pub mod branch_filter;
 pub(crate) mod bpf_iter;
+pub mod branch_filter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
