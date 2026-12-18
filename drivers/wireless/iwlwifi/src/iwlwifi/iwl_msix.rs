@@ -731,3 +731,46 @@ mod tests {
         smoke_msix_queue_vector_plan_ivar_fixture
     );
 }
+
+/// Per-queue servicing readiness (issue #2998): the
+/// per-queue MSI-X layout may be selected only together
+/// with per-queue servicing — one pump task and one
+/// installed handler per RX queue. Selecting it under the
+/// single serial pump would add IRQ surface for no
+/// parallelism, so readiness requires all three.
+pub fn per_queue_servicing_ready(
+    plan: QueueVectorPlan,
+    pump_tasks: u8,
+    handlers_installed: u8,
+) -> bool {
+    plan.is_per_queue()
+        && pump_tasks >= plan.queues()
+        && handlers_installed >= plan.queues()
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2998_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_iwlwifi_per_queue_servicing_ready() -> TestResult {
+
+        let per_queue = match QueueVectorPlan::per_queue(4, 8) {
+            Some(plan) => plan,
+            None => return TestResult::Fail("per-queue plan must construct"),
+        };
+        let single = match QueueVectorPlan::single(4) {
+            Some(plan) => plan,
+            None => return TestResult::Fail("single plan must construct"),
+        };
+        if !per_queue_servicing_ready(per_queue, 4, 4)
+            || per_queue_servicing_ready(per_queue, 1, 4)
+            || per_queue_servicing_ready(per_queue, 4, 1)
+            || per_queue_servicing_ready(single, 4, 4)
+        {
+            return TestResult::Fail("per-queue layout needs per-queue pumps+handlers");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/iwlwifi", smoke_iwlwifi_per_queue_servicing_ready);
+}
