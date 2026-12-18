@@ -5659,7 +5659,8 @@ impl SocketFile {
         let Some(peer) = peer.upgrade() else {
             return false;
         };
-        match peer.state.try_lock() {
+        let peer_state = peer.state.try_lock();
+        match peer_state {
             Some(peer_state) => match &*peer_state {
                 SocketState::UnixDgram { inbox, .. } => unix_recvq_full(inbox.len()),
                 _ => false,
@@ -10735,7 +10736,7 @@ impl SocketFile {
                 self.set_local_cred(crate::handlers::current_ucred());
                 self.set_local_groups(crate::handlers::current_groups());
                 let mut state = self.state.lock();
-                let addr = match &*state {
+                let addr = match &mut *state {
                     SocketState::UnixBound { addr } => addr.clone(),
                     // `unix_listen` accepts TCP_LISTEN as well as TCP_CLOSE: a
                     // repeat listen() only updates the backlog (#4094).

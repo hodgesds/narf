@@ -1297,6 +1297,13 @@ impl<B: BlockDevice> VolCore<B> {
         }
     }
 
+    /// All orphans not yet evicted (test assertions; the
+    /// production pass reads bounded pieces via `orphans_after`).
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(crate) fn orphan_snapshot(&self) -> Vec<(u64, u64)> {
+        self.orphans.lock().iter().copied().collect()
+    }
+
     /// Up to `max` orphans after `after` (from the first with `None`), in
     /// `(tree, ino)` order: a pass reads the set a bounded piece at a time.
     pub(crate) fn orphans_after(&self, after: Option<(u64, u64)>, max: usize) -> Vec<(u64, u64)> {

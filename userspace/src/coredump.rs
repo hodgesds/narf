@@ -1334,7 +1334,7 @@ fn dump_to_file(
     let (parent, leaf) = match resolve_parent_dir_async(&path) {
         Some(x) => x,
         None => {
-            let leaf_name = path.rsplit('/').next().unwrap_or(name).to_string();
+            let leaf_name = String::from(path.rsplit('/').next().unwrap_or(name));
             let mut fallback = String::from("/");
             fallback.push_str(&leaf_name);
             match resolve_parent_dir_async(&fallback) {
