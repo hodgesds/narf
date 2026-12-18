@@ -495,6 +495,116 @@ pub fn plan_staging(
     })
 }
 
+/// One purgatory copy: `len` bytes from staging `src` to segment
+/// destination `dst`, then `zero_len` zero bytes at `dst + len`
+/// (the `memsz - bufsz` tail `kexec_load` promises zeroed).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PurgatoryCopy {
+    pub src: u64,
+    pub dst: u64,
+    pub len: u64,
+    pub zero_len: u64,
+}
+
+/// The ordered work purgatory performs after quiesce (#4008 execute
+/// slice, plan half): copy every staged segment to its destination,
+/// zero each tail, then jump to `entry` with `%rsi = zero_page`
+/// (the bzImage 64-bit entry contract). Pure planning: the AP
+/// parking, DMA/MSI quiesce and the jump itself remain
+/// [`Refusal::ExecuteNotYet`] until the execute slice wires them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PurgatoryPlan {
+    pub entry: u64,
+    pub zero_page: u64,
+    pub copies: [PurgatoryCopy; KEXEC_SEGMENT_MAX],
+    pub copy_count: usize,
+    /// Total bytes copied plus zeroed; equals the load's total memsz.
+    pub total_written: u64,
+}
+
+/// Build the purgatory copy list from a staging plan. Refuses a
+/// hand-built or stale staging plan whose copies would clobber the
+/// control block (purgatory/zero page/cmdline), another segment's
+/// staging source, or the entry point's own segment before it is
+/// copied — purgatory runs from the control block, so a destination
+/// overlapping it would overwrite the code performing the copy.
+pub fn plan_purgatory(
+    staging: &StagingPlan,
+    segments: &[Segment],
+) -> Result<PurgatoryPlan, KexecError> {
+    if segments.len() != staging.segment_count
+        || segments.is_empty()
+        || segments.len() > KEXEC_SEGMENT_MAX
+    {
+        return Err(Error::InvalidSegment.into());
+    }
+    let control_len = if staging.cmdline == 0 {
+        2 * crate::PAGE_SIZE
+    } else {
+        3 * crate::PAGE_SIZE
+    };
+    if staging.zero_page != staging.purgatory + crate::PAGE_SIZE
+        || (staging.cmdline != 0 && staging.cmdline != staging.purgatory + 2 * crate::PAGE_SIZE)
+    {
+        return Err(Error::InvalidSegment.into());
+    }
+    let control = PhysRange {
+        start: staging.purgatory,
+        len: control_len,
+    };
+    let mut copies = [PurgatoryCopy {
+        src: 0,
+        dst: 0,
+        len: 0,
+        zero_len: 0,
+    }; KEXEC_SEGMENT_MAX];
+    let mut total_written: u64 = 0;
+    let mut entry_covered = false;
+    for (i, segment) in segments.iter().enumerate() {
+        let dst_end = segment
+            .mem
+            .checked_add(segment.memsz)
+            .ok_or(Error::Overflow)?;
+        if segment.memsz == 0 || segment.bufsz > segment.memsz {
+            return Err(Error::InvalidSegment.into());
+        }
+        if control.overlaps(segment.mem, dst_end) {
+            return Err(Error::Overlap.into());
+        }
+        // No destination may overwrite a staging source that a
+        // later (or this) copy still reads.
+        for (j, other) in segments.iter().enumerate() {
+            let src = PhysRange {
+                start: staging.segment_staging[j],
+                len: other.memsz,
+            };
+            if src.overlaps(segment.mem, dst_end) {
+                return Err(Error::Overlap.into());
+            }
+        }
+        copies[i] = PurgatoryCopy {
+            src: staging.segment_staging[i],
+            dst: segment.mem,
+            len: segment.bufsz,
+            zero_len: segment.memsz - segment.bufsz,
+        };
+        total_written = total_written
+            .checked_add(segment.memsz)
+            .ok_or(Error::Overflow)?;
+        entry_covered |= staging.entry >= segment.mem && staging.entry < dst_end;
+    }
+    if !entry_covered {
+        return Err(Error::InvalidSegment.into());
+    }
+    Ok(PurgatoryPlan {
+        entry: staging.entry,
+        zero_page: staging.zero_page,
+        copies,
+        copy_count: segments.len(),
+        total_written,
+    })
+}
+
 /// One e820 entry as the zero page carries it. `kind` is the raw
 /// e820 type (1 usable, 2 reserved, 3 ACPI reclaimable, 4 NVS,
 /// 5 unusable) — the next kernel's parser maps it, the loader
@@ -1042,5 +1152,43 @@ mod tests {
             0
         )
         .is_err());
+    }
+    #[test]
+    fn purgatory_copies_stage_to_destination_with_zero_tails() {
+        let e820 = usable_map();
+        let mut segments = [segment(0x1000_0000, 0x20_0000), segment(0x8000, 0x1000)];
+        segments[0].bufsz = 0x1f_0000;
+        let staging = plan_staging(0x1000_0200, &segments, 0, &e820, &[], &[], 64).unwrap();
+        let plan = plan_purgatory(&staging, &segments).unwrap();
+        assert_eq!(plan.entry, 0x1000_0200);
+        assert_eq!(plan.zero_page, staging.zero_page);
+        assert_eq!(plan.copy_count, 2);
+        assert_eq!(plan.copies[0].src, staging.segment_staging[0]);
+        assert_eq!(plan.copies[0].dst, 0x1000_0000);
+        assert_eq!(plan.copies[0].len, 0x1f_0000);
+        assert_eq!(plan.copies[0].zero_len, 0x1_0000);
+        assert_eq!(plan.copies[1].zero_len, 0);
+        assert_eq!(plan.total_written, 0x20_1000);
+    }
+
+    #[test]
+    fn purgatory_refuses_clobbering_plans() {
+        let e820 = usable_map();
+        let segments = [segment(0x1000_0000, 0x1000)];
+        let staging = plan_staging(0x1000_0000, &segments, 0, &e820, &[], &[], 0).unwrap();
+        // Destination moved onto the control block purgatory runs from.
+        let clobber = [segment(staging.purgatory, 0x1000)];
+        assert_eq!(
+            plan_purgatory(&staging, &clobber),
+            Err(KexecError::Invalid(Error::Overlap))
+        );
+        // Destination moved onto its own staging source.
+        let self_clobber = [segment(staging.segment_staging[0], 0x1000)];
+        assert!(plan_purgatory(&staging, &self_clobber).is_err());
+        // Stale plan: segment count and entry no longer agree.
+        assert!(plan_purgatory(&staging, &[]).is_err());
+        let mut stale = staging;
+        stale.entry = 0x2000_0000;
+        assert!(plan_purgatory(&stale, &segments).is_err());
     }
 }
