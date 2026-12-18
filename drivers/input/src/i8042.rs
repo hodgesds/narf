@@ -38,7 +38,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_arch::x86_64::io_port::{inb, outb};
 use narf_input::{
-    evdev::{dispatch_key_to_node, key, led, DeviceCaps, DeviceId, DeviceNode, ROUTER},
+    evdev::{
+        dispatch_key_with_scan_to_node, key, led, msc, DeviceCaps, DeviceId, DeviceNode, ROUTER,
+    },
     push_key, KeyCode,
 };
 
@@ -443,6 +445,8 @@ pub unsafe fn init() -> Result<(), InitError> {
     caps.add_led(led::LED_SCROLLL);
     // Autorepeat (EV_REP): PS/2 keyboard, Linux defaults 250/33ms.
     caps.add_rep();
+    // Raw scancodes (EV_MSC MSC_SCAN) precede each EV_KEY.
+    caps.add_msc(msc::MSC_SCAN);
     let _ = key::KEY_A; // ensure import is used
     let (dev_id, node_arc) = ROUTER.register_device(caps);
     node_arc.set_led_sink(on_led_state);
@@ -898,7 +902,7 @@ fn decode(byte: u8, extended: bool) -> KeyCode {
 /// Emit one decoded key event: the legacy global ring (for the FB
 /// status panel / console consumer) and the evdev node, if
 /// registered.
-fn emit_key(code: KeyCode, pressed: bool) {
+fn emit_key(code: KeyCode, pressed: bool, scan: u32) {
     let _ = push_key(code, pressed);
 
     let raw = KBD_NODE_PTR.load(Ordering::Acquire);
@@ -909,7 +913,7 @@ fn emit_key(code: KeyCode, pressed: bool) {
         // device's lifetime — so the borrow is valid and aligned.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let node_ref: &DeviceNode = unsafe { &*raw };
-        dispatch_key_to_node(node_ref, code as u16, pressed);
+        dispatch_key_with_scan_to_node(node_ref, code as u16, pressed, scan);
     }
 }
 
@@ -934,14 +938,14 @@ fn e1_step(byte: u8) -> bool {
         _ => {
             STATE.e1_stage.store(E1_IDLE, Ordering::Release);
             if matches!(stage, E1_GOT_PRESS | E1_GOT_PREFIX2 | E1_GOT_REL_9D) {
-                emit_key(KeyCode::Pause, false);
+                emit_key(KeyCode::Pause, false, 0x45);
             }
             return false;
         }
     };
     STATE.e1_stage.store(next, Ordering::Release);
     if let Some(pressed) = emit {
-        emit_key(KeyCode::Pause, pressed);
+        emit_key(KeyCode::Pause, pressed, 0x45);
     }
     true
 }
@@ -979,7 +983,7 @@ fn process_byte(byte: u8) {
     if extended && make == 0x2A {
         return;
     }
-    emit_key(decode(make, extended), pressed);
+    emit_key(decode(make, extended), pressed, u32::from(make));
 }
 
 /// IRQ-1 handler. Under [`PORT_LOCK`], takes the controller's byte if
