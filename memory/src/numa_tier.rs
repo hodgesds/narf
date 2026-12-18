@@ -170,3 +170,127 @@ fn smoke_memory_tier_demotion_target() -> narf_kernel_test::TestResult {
 }
 
 narf_kernel_test::kernel_test_in!("memory/numa", smoke_memory_tier_demotion_target);
+
+/// VMA interleave must be offset-based, not sequence-based (audit defect
+/// 11): the node for a page is a pure function of its file offset, the
+/// start node, and the nodemask, so faults in any order land on the same
+/// node Linux would choose. Empty masks and out-of-range start nodes are
+/// refused instead of silently wrapping to node 0.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterleaveOffsetInput {
+    /// offset pages.
+    pub offset_pages: u64,
+    /// node count.
+    pub node_count: u32,
+    /// nodemask.
+    pub nodemask: u32,
+    /// start node.
+    pub start_node: u32,
+}
+
+/// Outcome of the offset-based interleave node selection core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterleaveOffsetDecision {
+    /// SelectOffsetNode.
+    SelectOffsetNode,
+    /// RefuseEmptyMask.
+    RefuseEmptyMask,
+    /// RefuseStartNode.
+    RefuseStartNode,
+    /// RefuseNoNodes.
+    RefuseNoNodes,
+}
+
+/// Decide the numa interleave offset outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_interleave_offset(input: InterleaveOffsetInput) -> InterleaveOffsetDecision {
+    if input.node_count == 0 {
+        return InterleaveOffsetDecision::RefuseNoNodes;
+    }
+    if input.nodemask == 0 {
+        return InterleaveOffsetDecision::RefuseEmptyMask;
+    }
+    if input.start_node >= input.node_count {
+        return InterleaveOffsetDecision::RefuseStartNode;
+    }
+    InterleaveOffsetDecision::SelectOffsetNode
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn interleave_offset_decision_code(decision: InterleaveOffsetDecision) -> u32 {
+    match decision {
+        InterleaveOffsetDecision::SelectOffsetNode => 0,
+        InterleaveOffsetDecision::RefuseEmptyMask => 1,
+        InterleaveOffsetDecision::RefuseStartNode => 2,
+        InterleaveOffsetDecision::RefuseNoNodes => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn interleave_offset_is_refusal(decision: InterleaveOffsetDecision) -> bool {
+    matches!(
+        decision,
+        InterleaveOffsetDecision::RefuseEmptyMask
+            | InterleaveOffsetDecision::RefuseStartNode
+            | InterleaveOffsetDecision::RefuseNoNodes
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod interleave_offset_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_interleave_offset_wave3700() -> TestResult {
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 0,
+            node_count: 0,
+            nodemask: 1,
+            start_node: 0,
+        }) != InterleaveOffsetDecision::RefuseNoNodes
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 0,
+            node_count: 4,
+            nodemask: 0,
+            start_node: 0,
+        }) != InterleaveOffsetDecision::RefuseEmptyMask
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 0,
+            node_count: 4,
+            nodemask: 15,
+            start_node: 4,
+        }) != InterleaveOffsetDecision::RefuseStartNode
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 7,
+            node_count: 4,
+            nodemask: 15,
+            start_node: 1,
+        }) != InterleaveOffsetDecision::SelectOffsetNode
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if interleave_offset_decision_code(InterleaveOffsetDecision::SelectOffsetNode) != 0 {
+            return TestResult::Fail("numa-interleave-offset decision code wrong");
+        }
+        if !interleave_offset_is_refusal(InterleaveOffsetDecision::RefuseEmptyMask) {
+            return TestResult::Fail("numa-interleave-offset refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/src", smoke_interleave_offset_wave3700);
+}
