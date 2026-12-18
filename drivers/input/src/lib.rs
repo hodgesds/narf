@@ -45,6 +45,7 @@ pub mod i2c_hid_transport;
 pub mod i8042;
 #[cfg(target_arch = "x86_64")]
 pub mod i8042_mouse;
+pub mod iio_core;
 pub mod intel_ish;
 #[cfg(target_arch = "x86_64")]
 pub mod psmouse;
