@@ -127,7 +127,10 @@ impl fmt::Display for MalformedPlan {
                 write!(f, "socket steps disagree with the plan socket list")
             }
             Self::FdCollision { fd } => {
-                write!(f, "socket fd {fd} collides with another restored fd")
+                write!(
+                    f,
+                    "fd {fd} collides with another restored fd or is not restorable stdio"
+                )
             }
             Self::MappedPlan(what) => {
                 write!(f, "mapped-file plan is inconsistent: {what}")
@@ -187,6 +190,20 @@ fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
             != 1
     {
         return Err(MalformedPlan::ResumeNotLastOnly);
+    }
+    // Stdio is slice-1 shape, revalidated like the socket list:
+    // a hand-built plan must not install a duplicate fd, an fd
+    // beyond stdio, or a type the plan gate would have refused
+    // (pipe/socket/epoll stdio is a later slice) — the backend
+    // would otherwise recreate a different fd table than the
+    // image recorded.
+    for (i, entry) in plan.stdio.iter().enumerate() {
+        if entry.fd > 2
+            || !matches!(entry.fd_type, FdType::Reg | FdType::Tty)
+            || plan.stdio[..i].iter().any(|e| e.fd == entry.fd)
+        {
+            return Err(MalformedPlan::FdCollision { fd: entry.fd });
+        }
     }
     check_mapped_plan(&plan.mapped_files).map_err(MalformedPlan::MappedPlan)?;
     for (i, socket) in plan.sockets.sockets.iter().enumerate() {
@@ -455,6 +472,27 @@ mod tests {
         cases.push(p);
         let mut p = plan();
         p.image_pid = 0; // no image pid to disclose
+        cases.push(p);
+        let mut p = plan();
+        p.stdio[1].fd = 0; // duplicate stdio fd
+        p.steps[2] = RestoreStep::InstallStdio {
+            fd: 0,
+            fd_type: FdType::Reg,
+        };
+        cases.push(p);
+        let mut p = plan();
+        p.stdio[1].fd = 7; // beyond stdio
+        p.steps[2] = RestoreStep::InstallStdio {
+            fd: 7,
+            fd_type: FdType::Reg,
+        };
+        cases.push(p);
+        let mut p = plan();
+        p.stdio[1].fd_type = FdType::Pipe; // type slice 1 refuses
+        p.steps[2] = RestoreStep::InstallStdio {
+            fd: 1,
+            fd_type: FdType::Pipe,
+        };
         cases.push(p);
         for case in &cases {
             let mut fake = Fake::default();
