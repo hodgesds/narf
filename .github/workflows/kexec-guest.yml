@@ -1,7 +1,7 @@
 name: kexec-guest
 
 # #4008 slice 6 execution route: boot a Linux guest under QEMU, have
-# the guest `kexec -l`/`-e` into a freshly emitted NARF bzImage
+# the guest `kexec -c -l`/`-e` into a freshly emitted NARF bzImage
 # (#4056), and require the NARF banner after the guest exec marker
 # (packaging/test-kexec-guest.sh owns the verdict). This is the CI
 # execution the harness was waiting on; local QEMU stays on HOLD, so
@@ -22,6 +22,8 @@ on:
       - "boot/**"
       - "build/cargo-narf/src/dev/bzimage_image.rs"
       - "configs/kexec-demo.toml"
+      - "frame/src/x86_64/boot.S"
+      - "build/linker/x86_64.ld"
       - "frame/src/x86_64/smp.rs"
       - "arch/src/x86_64/smp.rs"
 

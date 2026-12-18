@@ -144,7 +144,7 @@ pub(crate) enum BuildCmd {
     EfiImage(efi_image::Args),
     /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF:
     /// setup header + flattened payload, initrd/cmdline supplied by
-    /// the host loader at `kexec -l` time, never embedded.
+    /// the host loader at `kexec -c -l` time, never embedded.
     #[command(name = "bzimage")]
     BzImage(bzimage_image::Args),
     /// Produce a bootable image.

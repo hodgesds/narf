@@ -6,7 +6,7 @@
 //! (issue #4008, slice 1b).
 //!
 //! Post-processes the linked kernel ELF into the Linux bzImage file
-//! format a host Linux can `kexec -l`: setup area with the protocol
+//! format a source kernel (Linux today, NARF once it has a kexec source, #4275/#4274) can `kexec -c -l`: setup area with the protocol
 //! 2.12 setup header at 0x1f1, then the protected-mode payload (the
 //! ELF's PT_LOAD span flattened at its physical load addresses, gaps
 //! and `.bss` tail zero-filled). The byte layout, header honesty
@@ -58,7 +58,7 @@ pub struct Args {
     output: Option<PathBuf>,
     /// Initrd the printed kexec recipe will pass with `--initrd=`.
     /// Validated (uncompressed CPIO newc) and hashed, never
-    /// embedded: the loader supplies it at `kexec -l` time.
+    /// embedded: the loader supplies it at `kexec -c -l` time.
     #[arg(long, value_name = "CPIO", conflicts_with = "verify")]
     initrd: Option<PathBuf>,
     /// Cmdline the printed kexec recipe will pass with `--append=`.
@@ -158,19 +158,34 @@ fn validate_initrd(path: &Path) -> Result<u64> {
 fn emit_file(kernel_bytes: &[u8], output: &Path) -> Result<BzImageInfo> {
     let elf = ElfImage::parse(kernel_bytes)
         .map_err(|error| anyhow!("kernel ELF rejected for bzImage emission: {error:?}"))?;
-    // The protocol enters payload + 0x200. The linker script asserts
-    // the shim sits there; verify it in this ELF anyway — a
-    // --prebuilt image from another layout must fail here, not as a
-    // jump into padding on the host.
-    let shim = kallsyms::symbol_value(kernel_bytes, "bzimage_entry64")?.context(
-        "kernel ELF has no bzimage_entry64 symbol — was it stripped, or built before slice 1?",
-    )?;
-    let want = elf.load_start + narf_boot_protocol::bzimage::ENTRY64_OFFSET as u64;
-    if shim != want {
-        bail!(
-            "bzimage_entry64 at {shim:#x}, but the bzImage protocol enters \
-             load base + 0x200 = {want:#x}; refusing to emit"
-        );
+    // The protocol enters the payload base (32-bit entry) or
+    // payload + 0x200 (64-bit entry), and loader choice decides
+    // which: without XLF_CAN_BE_LOADED_ABOVE_4G the bzImage64
+    // loaders probe-reject the image and the 32-bit-entry userspace
+    // loader is the path that runs (#4158). The linker script
+    // asserts both stubs sit at their offsets; verify them in this
+    // ELF anyway — a --prebuilt image from another layout must fail
+    // here, not as a jump into padding on the host.
+    for (symbol, offset) in [
+        (
+            "bzimage_entry32",
+            narf_boot_protocol::bzimage::ENTRY32_OFFSET,
+        ),
+        (
+            "bzimage_entry64",
+            narf_boot_protocol::bzimage::ENTRY64_OFFSET,
+        ),
+    ] {
+        let at = kallsyms::symbol_value(kernel_bytes, symbol)?.with_context(|| {
+            format!("kernel ELF has no {symbol} symbol — was it stripped, or built before the kexec entry slices?")
+        })?;
+        let want = elf.load_start + offset as u64;
+        if at != want {
+            bail!(
+                "{symbol} at {at:#x}, but the bzImage protocol enters \
+                 load base + {offset:#x} = {want:#x}; refusing to emit"
+            );
+        }
     }
     let len = bzimage_len(&elf)
         .map_err(|error| anyhow!("kernel ELF cannot be described as a bzImage: {error:?}"))?;
@@ -208,7 +223,7 @@ fn print_info(path: &Path, info: &BzImageInfo) {
     );
     println!(
         "  code32_start/pref_address {:#x}, init_size {:#x}, kernel_alignment {:#x}, \
-         relocatable {} (honest: fixed placement), xloadflags {:#x} (64-bit entry only)",
+         relocatable {} (pref-bounded placement), xloadflags {:#x} (64-bit entry, no above-4G claim)",
         hdr.code32_start, hdr.init_size, hdr.kernel_alignment, hdr.relocatable, hdr.xloadflags
     );
     println!(
@@ -221,7 +236,13 @@ fn print_info(path: &Path, info: &BzImageInfo) {
 /// never executed: `kexec -e` replaces the running host kernel and
 /// is the operator's explicit step (docs/KEXEC.md).
 fn kexec_recipe(output: &Path, initrd: Option<&Path>, append: &str) -> String {
-    let mut recipe = format!("sudo kexec -l {}", output.display());
+    // -c forces the kexec_load syscall path: default auto mode
+    // (kexec-tools >= 2.0.27) tries kexec_file_load, whose bzImage64
+    // probe rejects this image (no XLF_CAN_BE_LOADED_ABOVE_4G), then
+    // falls back to the userspace loader with an empty memory-range
+    // list and dies in locate_hole (#4158). -c populates the ranges
+    // and uses the 32-bit-entry loader the image supports.
+    let mut recipe = format!("sudo kexec -c -l {}", output.display());
     if let Some(initrd) = initrd {
         recipe.push_str(&format!(" --initrd={}", initrd.display()));
     }
@@ -299,7 +320,7 @@ mod tests {
     /// 256 MiB base, shim bytes at image offset 0x200, `_start` entry
     /// after it, `.bss` tail (memsz > filesz), and symbols pinning
     /// `bzimage_entry64` / `_start`.
-    fn kernel_elf(shim_at: u64) -> Vec<u8> {
+    fn kernel_elf(shim_at: u64, entry32_at: u64) -> Vec<u8> {
         let mut image = vec![0u8; 0x6000];
         image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         image[16..18].copy_from_slice(&2u16.to_le_bytes());
@@ -324,9 +345,10 @@ mod tests {
         image[ph + 32..ph + 40].copy_from_slice(&0x2000u64.to_le_bytes());
         image[ph + 40..ph + 48].copy_from_slice(&0x4000u64.to_le_bytes());
         image[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        image[0x1000..0x1010].copy_from_slice(b"BZIMAGE-ENTRY32!");
         image[0x1200..0x1210].copy_from_slice(b"BZIMAGE-SHIM-64!");
         // .strtab at 0x5000, .symtab at 0x5100, .shstrtab at 0x5300.
-        let strtab = b"\0bzimage_entry64\0_start\0";
+        let strtab = b"\0bzimage_entry64\0_start\0bzimage_entry32\0";
         image[0x5000..0x5000 + strtab.len()].copy_from_slice(strtab);
         let sym = |image: &mut [u8], i: usize, name_off: u32, value: u64| {
             let at = 0x5100 + i * 24;
@@ -337,6 +359,7 @@ mod tests {
         };
         sym(&mut image, 1, 1, shim_at);
         sym(&mut image, 2, 17, 0x1000_0280);
+        sym(&mut image, 3, 24, entry32_at);
         let shstrtab = b"\0.symtab\0.strtab\0.shstrtab\0";
         image[0x5300..0x5300 + shstrtab.len()].copy_from_slice(shstrtab);
         // Section headers at 0x4000: null, .symtab, .strtab, .shstrtab.
@@ -356,7 +379,7 @@ mod tests {
             image[at + 40..at + 44].copy_from_slice(&link.to_le_bytes());
             image[at + 56..at + 64].copy_from_slice(&entsize.to_le_bytes());
         };
-        sh(&mut image, 1, 1, 2, 0x5100, 72, 2, 24); // SHT_SYMTAB, link .strtab
+        sh(&mut image, 1, 1, 2, 0x5100, 96, 2, 24); // SHT_SYMTAB, link .strtab
         sh(&mut image, 2, 9, 3, 0x5000, strtab.len() as u64, 0, 0);
         sh(&mut image, 3, 17, 3, 0x5300, shstrtab.len() as u64, 0, 0);
         image
@@ -369,15 +392,16 @@ mod tests {
     #[test]
     fn emit_file_round_trips_and_places_the_shim() {
         let output = temp_output("ok");
-        let info = emit_file(&kernel_elf(0x1000_0200), &output).unwrap();
+        let info = emit_file(&kernel_elf(0x1000_0200, 0x1000_0000), &output).unwrap();
         assert_eq!(info.header.code32_start, 0x1000_0000);
         assert_eq!(info.header.pref_address, 0x1000_0000);
-        assert!(!info.header.relocatable);
+        assert!(info.header.relocatable);
         assert_eq!(info.payload_len, 0x4000, "payload includes .bss tail");
         assert_eq!(info.header.init_size, 0x4000);
         let bytes = std::fs::read(&output).unwrap();
         assert_eq!(&bytes[0x202..0x206], b"HdrS");
         let payload = &bytes[info.payload_offset..];
+        assert_eq!(&payload[0..0x10], b"BZIMAGE-ENTRY32!");
         assert_eq!(&payload[0x200..0x210], b"BZIMAGE-SHIM-64!");
         assert!(
             payload[0x2000..0x4000].iter().all(|&b| b == 0),
@@ -390,8 +414,16 @@ mod tests {
     #[test]
     fn emit_file_rejects_a_misplaced_shim() {
         let output = temp_output("bad-shim");
-        let err = emit_file(&kernel_elf(0x1000_0400), &output).unwrap_err();
+        let err = emit_file(&kernel_elf(0x1000_0400, 0x1000_0000), &output).unwrap_err();
         assert!(err.to_string().contains("bzimage_entry64"), "{err}");
+        assert!(!output.exists(), "nothing emitted on refusal");
+    }
+
+    #[test]
+    fn emit_file_rejects_a_misplaced_entry32() {
+        let output = temp_output("bad-entry32");
+        let err = emit_file(&kernel_elf(0x1000_0200, 0x1000_0400), &output).unwrap_err();
+        assert!(err.to_string().contains("bzimage_entry32"), "{err}");
         assert!(!output.exists(), "nothing emitted on refusal");
     }
 
@@ -419,7 +451,7 @@ mod tests {
         );
         assert_eq!(
             recipe,
-            "sudo kexec -l target/narf-bzImage --initrd=target/initrd.cpio \
+            "sudo kexec -c -l target/narf-bzImage --initrd=target/initrd.cpio \
              --append='init=/usr/lib/systemd/systemd'\nsync && sudo kexec -e"
         );
     }

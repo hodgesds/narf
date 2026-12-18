@@ -5,11 +5,13 @@
 //! Linux bzImage / `boot_params` (zero page) handoff — the kexec path
 //! (issue #4008, slices 1+2).
 //!
-//! A Linux host loads NARF with `kexec -l` (or `kexec_file_load`);
-//! purgatory enters the 64-bit entry at `code32_start + 0x200` in long
-//! mode, identity-mapped, with `%rsi` = physical address of the zero
-//! page. The entry shim in `frame/src/x86_64/boot.S`
-//! (`bzimage_entry64`) drops back to the 32-bit `_start` with
+//! A source kernel (Linux today; NARF itself once it grows a kexec
+//! source, #4274) loads NARF with `kexec -c -l`; purgatory enters
+//! either the 32-bit entry at `code32_start` (`%esi` = zero page,
+//! the userspace-loader path) or the 64-bit entry at
+//! `code32_start + 0x200` in long mode (`%rsi` = zero page). The
+//! entry stubs in `frame/src/x86_64/boot.S` (`bzimage_entry32` /
+//! `bzimage_entry64`) both reach the 32-bit `_start` with
 //! `eax = BOOT_MAGIC`, `ebx = boot_params`, so the slide / relocation /
 //! paging bring-up is the one the PVH and multiboot2 paths already
 //! exercise, and `parse_raw` discriminates on the magic. This module is
@@ -73,7 +75,7 @@ pub const ZERO_PAGE_SIZE: usize = 4096;
 
 /// The setup-header layout, builder and reader are shared with the
 /// host image post-processor; see `narf_boot_protocol::bzimage` for
-/// the honesty contract on the fixed fields (`relocatable = 0`,
+/// the honesty contract on the fixed fields (`relocatable = 1` pref-bounded,
 /// `xloadflags = XLF_KERNEL_64` only, loader-filled initrd/cmdline).
 pub use narf_boot_protocol::bzimage::{
     SetupHeader, SetupParams, LOADED_HIGH, PROTOCOL_MIN, PROTOCOL_VERSION, SETUP_HEADER_END,
@@ -680,8 +682,8 @@ mod tests {
         if rd_u32(&page, 0x230) != Ok(0x20_0000) {
             return TestResult::Fail("kernel_alignment not 2 MiB at 0x230");
         }
-        if page[0x234] != 0 {
-            return TestResult::Fail("relocatable must be honestly 0");
+        if page[0x234] != 1 {
+            return TestResult::Fail("relocatable must be 1 (pref-bounded)");
         }
         if page[0x235] != 21 {
             return TestResult::Fail("min_alignment not 21 at 0x235");
@@ -699,7 +701,7 @@ mod tests {
         let Ok(hdr) = read_setup_header(&page) else {
             return TestResult::Fail("builder output rejected by reader");
         };
-        if hdr.code32_start != 0x1000_0000 || hdr.relocatable || hdr.setup_sects != 4 {
+        if hdr.code32_start != 0x1000_0000 || !hdr.relocatable || hdr.setup_sects != 4 {
             return TestResult::Fail("header round-trip mismatch");
         }
         TestResult::Pass
