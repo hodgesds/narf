@@ -77,9 +77,12 @@
 //! transports refuse rather than claim an unprogrammed rate, and
 //! the show side is empty until userspace sets a rate.
 //!
-//! Deliberately not exposed: IIO buffered capture / triggers (no
-//! consumer yet; the generic IIO core is issue #4114's remainder),
-//! and the proximity `present` flag (IIO proximity channels carry
+//! Buffered capture: `scan_elements/in_<chan>_en` + `_index`/`_type`,
+//! `buffer/enable`, `buffer/length` and `trigger/current_trigger`
+//! are published per device (#4114), backed by the generic IIO
+//! core registry (`crate::iio_core`); enabling requires a trigger
+//! and a non-empty scan mask, as Linux requires. The proximity
+//! `present` flag stays unpublished (IIO proximity channels carry
 //! distance only).
 //!
 //! ## Consumption split
@@ -567,6 +570,104 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
         );
     }
     kobject_add_attr(&kobj, iio_offset_attr(sensor.kind), || String::from("0\n"));
+
+    // Buffered capture projection (#4114): scan_elements + buffer
+    // + trigger attrs over the generic IIO core state for this
+    // device. State lives in a per-device core registry entry
+    // created here; stores go through its rules (no mask/trigger
+    // change while enabled, enable needs trigger + mask).
+    {
+        let core = alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+            crate::iio_core::IioDevice::for_kind(sensor.kind),
+        ));
+        let scan = get_or_create_child(&kobj, "scan_elements");
+        for (index, attr) in iio_channel_attrs(sensor.kind).iter().enumerate() {
+            let base = attr.strip_suffix("_raw").unwrap_or(attr);
+            let en = format!("{base}_en");
+            let show_core = core.clone();
+            let store_core = core.clone();
+            kobject_add_writable_attr(
+                &scan,
+                &en,
+                move || {
+                    let dev = show_core.lock();
+                    format!("{}\n", u8::from(dev.scan_enabled(index as u32)))
+                },
+                move |data| {
+                    let on = match core::str::from_utf8(data).map(str::trim) {
+                        Ok("1") => true,
+                        Ok("0") => false,
+                        _ => return Err(narf_filesystem::FsError::InvalidData),
+                    };
+                    store_core
+                        .lock()
+                        .set_scan_enabled(index as u32, on)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+            let idx_attr = format!("{base}_index");
+            kobject_add_attr(&scan, &idx_attr, move || format!("{index}\n"));
+            let type_attr = format!("{base}_type");
+            kobject_add_attr(&scan, &type_attr, || String::from("le:s32/32>>0\n"));
+        }
+        let buffer = get_or_create_child(&kobj, "buffer");
+        {
+            let show_core = core.clone();
+            let store_core = core.clone();
+            kobject_add_writable_attr(
+                &buffer,
+                "enable",
+                move || format!("{}\n", u8::from(show_core.lock().buffer_enabled())),
+                move |data| {
+                    let on = match core::str::from_utf8(data).map(str::trim) {
+                        Ok("1") => true,
+                        Ok("0") => false,
+                        _ => return Err(narf_filesystem::FsError::InvalidData),
+                    };
+                    store_core
+                        .lock()
+                        .set_buffer_enabled(on)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+            let len_core = core.clone();
+            kobject_add_writable_attr(
+                &buffer,
+                "length",
+                move || format!("{}\n", len_core.lock().buffer_length()),
+                move |data| {
+                    let n: usize = core::str::from_utf8(data)
+                        .map(str::trim)
+                        .ok()
+                        .and_then(|t| t.parse().ok())
+                        .ok_or(narf_filesystem::FsError::InvalidData)?;
+                    core.lock()
+                        .set_buffer_length(n)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+        }
+        let trigger = get_or_create_child(&kobj, "trigger");
+        let show_core = core.clone();
+        let store_core = core.clone();
+        kobject_add_writable_attr(
+            &trigger,
+            "current_trigger",
+            move || match show_core.lock().trigger() {
+                Some(name) => format!("{name}\n"),
+                None => String::new(),
+            },
+            move |data| {
+                let name = core::str::from_utf8(data)
+                    .map(str::trim)
+                    .map_err(|_| narf_filesystem::FsError::InvalidData)?;
+                store_core
+                    .lock()
+                    .set_trigger(if name.is_empty() { None } else { Some(name) })
+                    .map_err(|_| narf_filesystem::FsError::InvalidData)
+            },
+        );
+    }
 
     // Linux path: /sys/bus/iio/devices/iio:device<N> is where
     // iio-sensor-proxy-style consumers look. The device itself

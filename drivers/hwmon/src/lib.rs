@@ -45,6 +45,7 @@ pub mod sht3x;
 pub mod spd5118;
 pub mod sysfs_bridge;
 pub mod thermal_of;
+pub mod vendor_laptop;
 
 mod tests;
 
@@ -317,6 +318,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-sht3x", || {
         sht3x::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-vendor-laptop", || {
+        vendor_laptop::register_vendor_laptop_hwmon();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "hwmon-bcm-thermal", || {

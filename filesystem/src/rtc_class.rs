@@ -668,6 +668,63 @@ pub fn unregister_secondary_hardware(id: u32) -> bool {
     removed
 }
 
+/// I2C RTC chip kinds that bind as secondary RTCs (#4115),
+/// with their Linux I2C addresses: ds1307 family and pcf8523
+/// at 0x68, rv8803 at 0x32. The bind is by firmware/client kind
+/// name (as hwmon lm75/ina226 bind), never by blind probing —
+/// 0x68 is shared, so address alone cannot pick the codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cRtcKind {
+    Ds1307,
+    Ds1337,
+    Ds3231,
+    Pcf8523,
+    Rv8803,
+}
+
+impl I2cRtcKind {
+    /// Client kind name (`new_device` / firmware compatible).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ds1307 => "ds1307",
+            Self::Ds1337 => "ds1337",
+            Self::Ds3231 => "ds3231",
+            Self::Pcf8523 => "pcf8523",
+            Self::Rv8803 => "rv8803",
+        }
+    }
+
+    /// I2C address.
+    pub const fn i2c_addr(self) -> u8 {
+        match self {
+            Self::Rv8803 => 0x32,
+            _ => 0x68,
+        }
+    }
+
+    /// Resolve a client kind name to a chip kind.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Ds1307,
+            Self::Ds1337,
+            Self::Ds3231,
+            Self::Pcf8523,
+            Self::Rv8803,
+        ]
+        .into_iter()
+        .find(|k| k.name() == name)
+    }
+}
+
+/// Bind an I2C RTC client by kind name: registers `hw` as a
+/// secondary RTC (`rtc1+`, `/sys/class/rtc/rtc<N>` and
+/// `/dev/rtc<N>` published by the registry) and returns its id.
+/// Unknown kinds refuse rather than guessing a codec.
+pub fn bind_i2c_rtc(kind_name: &str, hw: Arc<dyn RtcHardware>) -> Option<u32> {
+    I2cRtcKind::from_name(kind_name)?;
+    Some(register_secondary_hardware(hw))
+}
+
 /// Ids of the registered secondary RTCs, ascending.
 pub fn secondary_rtc_ids() -> Vec<u32> {
     SECONDARY.lock().iter().map(|(id, _)| *id).collect()

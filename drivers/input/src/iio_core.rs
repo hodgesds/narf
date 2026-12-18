@@ -13,9 +13,10 @@
 //! terms: a device has channels, the scan mask selects which
 //! channels a buffered capture includes, the mask cannot change
 //! while the buffer is enabled, and enabling the buffer requires
-//! a trigger and a non-empty mask. The chardev, sysfs projection
-//! of this registry, and the first I2C chip driver remain the
-//! #4114 remainder.
+//! a trigger and a non-empty mask. The sysfs projection
+//! (`scan_elements/`, `buffer/`, `trigger/`) is published by
+//! `hid_sensor_pub`; the first I2C chip codec (LIS3DH) is below
+//! (#4114).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -118,6 +119,7 @@ pub struct IioDevice {
     /// Buffered-capture records awaiting the chardev reader,
     /// each `record_bytes()` long under the enabling mask.
     capture: Vec<Vec<u8>>,
+    capture_capacity: usize,
 }
 
 impl IioDevice {
@@ -133,6 +135,7 @@ impl IioDevice {
             sampling_frequency_hz: None,
             max_frequency_hz,
             capture: Vec::new(),
+            capture_capacity: 1024,
         }
     }
 
@@ -296,8 +299,7 @@ impl IioDevice {
             record[off..off + width].copy_from_slice(&v.to_le_bytes()[..width]);
             off += width;
         }
-        const MAX_CAPTURE_RECORDS: usize = 1024;
-        if self.capture.len() >= MAX_CAPTURE_RECORDS {
+        if self.capture.len() >= self.capture_capacity {
             self.capture.remove(0);
         }
         self.capture.push(record);
@@ -318,6 +320,121 @@ impl IioDevice {
     /// Current sampling frequency, once set.
     pub const fn sampling_frequency(&self) -> Option<u32> {
         self.sampling_frequency_hz
+    }
+
+    /// A core device for a published HID sensor kind: channels in
+    /// publication order, 32-bit storage, plus a timestamp
+    /// channel last (Linux scan layout).
+    pub fn for_kind(kind: crate::hid_sensor::HidSensorKind) -> Self {
+        use crate::hid_sensor::HidSensorKind as K;
+        let (name, chan, axes): (&str, ChanType, &[&str]) = match kind {
+            K::Accelerometer3D => ("accel_3d", ChanType::Accel, &["x", "y", "z"]),
+            K::Gyrometer3D => ("gyro_3d", ChanType::Anglvel, &["x", "y", "z"]),
+            K::Magnetometer3D => ("magn_3d", ChanType::Magn, &["x", "y", "z"]),
+            K::AmbientLight => ("als", ChanType::Intensity, &[""]),
+            K::Proximity => ("prox", ChanType::Proximity, &[""]),
+            K::Inclinometer => ("incli_3d", ChanType::Accel, &["x", "y", "z"]),
+        };
+        let mut dev = Self::new(name, 1000);
+        for (i, axis) in axes.iter().enumerate() {
+            let _ = dev.add_channel(Channel {
+                kind: chan,
+                modifier: String::from(*axis),
+                scan_index: i as u32,
+                real_bits: 32,
+                storage_bits: 32,
+            });
+        }
+        let _ = dev.add_channel(Channel {
+            kind: ChanType::Timestamp,
+            modifier: String::new(),
+            scan_index: axes.len() as u32,
+            real_bits: 64,
+            storage_bits: 64,
+        });
+        dev
+    }
+
+    /// Toggle one scan channel (`scan_elements/in_<chan>_en`
+    /// store), through the mask rules.
+    pub fn set_scan_enabled(&mut self, idx: u32, on: bool) -> Result<(), IioError> {
+        if idx >= 64 {
+            return Err(IioError::BadScanMask);
+        }
+        let mask = if on {
+            self.scan_mask | (1u64 << idx)
+        } else {
+            self.scan_mask & !(1u64 << idx)
+        };
+        self.set_scan_mask(mask)
+    }
+
+    /// Assigned trigger name, if any.
+    pub fn trigger(&self) -> Option<&str> {
+        self.trigger.as_deref()
+    }
+
+    /// `buffer/length`: capture queue capacity in records.
+    pub fn buffer_length(&self) -> usize {
+        self.capture_capacity
+    }
+
+    /// Set `buffer/length` (refused while enabled, as Linux).
+    pub fn set_buffer_length(&mut self, n: usize) -> Result<(), IioError> {
+        if self.buffer_enabled {
+            return Err(IioError::BufferEnabled);
+        }
+        if n == 0 || n > 65536 {
+            return Err(IioError::BadScanMask);
+        }
+        self.capture_capacity = n;
+        Ok(())
+    }
+}
+
+/// LIS3DH accelerometer codec (Linux `drivers/iio/accel/st_accel`
+/// LIS3DH): WHO_AM_I 0x0f reads 0x33, output registers
+/// 0x28..0x2d little-endian signed 16-bit per axis, normal mode
+/// 10-bit left-justified. First non-HID I2C chip over the core
+/// (#4114); the I2C transfer itself is the bus driver's.
+pub mod lis3dh {
+    /// I2C addresses (SA0 low/high).
+    pub const I2C_ADDRS: [u8; 2] = [0x18, 0x19];
+    pub const REG_WHO_AM_I: u8 = 0x0f;
+    pub const WHO_AM_I: u8 = 0x33;
+    pub const REG_OUT_X_L: u8 = 0x28;
+    /// CTRL_REG1: ODR + axis enables; 0x57 = 100 Hz, all axes.
+    pub const REG_CTRL1: u8 = 0x20;
+    pub const CTRL1_100HZ_XYZ: u8 = 0x57;
+
+    /// Whether a WHO_AM_I read identifies a LIS3DH.
+    pub const fn identified(who_am_i: u8) -> bool {
+        who_am_i == WHO_AM_I
+    }
+
+    /// Decode OUT_X_L..OUT_Z_H into milli-g at +-2g full scale
+    /// (1 mg/digit in normal mode, Linux st_accel scale).
+    pub fn decode_milli_g(regs: [u8; 6]) -> [i32; 3] {
+        let mut out = [0i32; 3];
+        for axis in 0..3 {
+            let raw = i16::from_le_bytes([regs[axis * 2], regs[axis * 2 + 1]]);
+            out[axis] = i32::from(raw >> 6);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod lis3dh_tests {
+    use super::lis3dh::{decode_milli_g, identified};
+
+    #[test]
+    fn lis3dh_decode() {
+        assert!(identified(0x33));
+        assert!(!identified(0xff));
+        // 1g on Z: 1000 digits << 6.
+        let z = (1000i16 << 6).to_le_bytes();
+        assert_eq!(decode_milli_g([0, 0, 0, 0, z[0], z[1]]), [0, 0, 1000]);
     }
 }
 

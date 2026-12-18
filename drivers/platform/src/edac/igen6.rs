@@ -14,7 +14,10 @@
 //! error raises a machine check (`adl_cfg.machine_check`); the decoder reads
 //! and clears every controller's `ECC_ERROR_LOG`, translates the error
 //! address down to channel and sub-channel (`igen6_decode`) and counts it.
-//! Other `res_config`s (EHL, ICL, TGL, MTL, ARL, PTL, ...) are not ported.
+//! MTL-P/PS, ARL-UH and PTL-H share the ADL register layout with a
+//! different IBECC error-log offset (0x170) and are probed through
+//! the same path via [`ResConfig`] (#4119); EHL/ICL/TGL use a
+//! different IMC base and remain unported.
 
 use alloc::format;
 use alloc::string::String;
@@ -36,6 +39,65 @@ const ADL_DIDS: [u16; 25] = [
     0x464a, 0x4646, 0x4652, // ASL
     0xa706, 0xa707, 0xa708, 0xa716, 0xa718, // RPL-P
 ];
+
+/// Per-family resource config (Linux `struct res_config` subset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResConfig {
+    pub name: &'static str,
+    pub num_imc: usize,
+    pub imc_base: u64,
+    pub ibecc_base: u64,
+    pub ibecc_error_log_offset: u64,
+}
+
+/// ADL/RPL-P (`adl_cfg`/`rpl_p_cfg`).
+pub const ADL_CFG: ResConfig = ResConfig {
+    name: "adl",
+    num_imc: 2,
+    imc_base: 0xd800,
+    ibecc_base: 0xd400,
+    ibecc_error_log_offset: 0x68,
+};
+/// MTL-P / ARL-UH / PTL-H (`mtl_p_cfg`): same bases, error log at
+/// +0x170.
+pub const MTL_P_CFG: ResConfig = ResConfig {
+    name: "mtl_p",
+    num_imc: 2,
+    imc_base: 0xd800,
+    ibecc_base: 0xd400,
+    ibecc_error_log_offset: 0x170,
+};
+/// MTL-PS (`mtl_ps_cfg`): as MTL-P; IBECC presence is the MMIO
+/// MEMSS disable bit rather than CAPID_E (checked in `init`).
+pub const MTL_PS_CFG: ResConfig = ResConfig {
+    name: "mtl_ps",
+    ..MTL_P_CFG
+};
+
+/// Host-bridge DIDs per config (Linux `igen6_pci_tbl`): MTL-P
+/// 0x7d02/0x7d14, ARL-UH 0x7d06/0x7d20/0x7d30, PTL-H
+/// 0xb000..0xb005/0xb008/0xb011/0xb014/0xb015/0xb028..0xb02a,
+/// MTL-PS 0x7d21..0x7d24.
+pub fn res_config_for(did: u16) -> Option<ResConfig> {
+    if ADL_DIDS.contains(&did) {
+        return Some(ADL_CFG);
+    }
+    match did {
+        0x7d02
+        | 0x7d14
+        | 0x7d06
+        | 0x7d20
+        | 0x7d30
+        | 0xb000..=0xb005
+        | 0xb008
+        | 0xb011
+        | 0xb014
+        | 0xb015
+        | 0xb028..=0xb02a => Some(MTL_P_CFG),
+        0x7d21..=0x7d24 => Some(MTL_PS_CFG),
+        _ => None,
+    }
+}
 
 const NUM_CHANNELS: usize = 2;
 const NUM_DIMMS: usize = 2;
@@ -124,6 +186,7 @@ pub struct Pvt {
     pub ms_s_size: u64,
     pub imcs: Vec<Imc>,
     cfg: Option<narf_memory::PhysAddr>,
+    pub res: ResConfig,
 }
 
 impl Imc {
@@ -242,12 +305,13 @@ impl Imc {
     }
 
     /// `ecclog_read_and_clear`.
-    fn ecclog_read_and_clear(&self) -> u64 {
-        let log = self.window.rd64(ECC_ERROR_LOG);
+    fn ecclog_read_and_clear(&self, res: ResConfig) -> u64 {
+        let off = res.ibecc_base + res.ibecc_error_log_offset;
+        let log = self.window.rd64(off);
         if log == u64::MAX || log & (ECC_ERROR_LOG_CE | ECC_ERROR_LOG_UE) == 0 {
             return 0;
         }
-        self.window.wr64(ECC_ERROR_LOG, log);
+        self.window.wr64(off, log);
         log
     }
 }
@@ -319,7 +383,7 @@ impl Pvt {
     pub fn handle_ecclogs(&self) -> usize {
         let mut n = 0;
         for imc in &self.imcs {
-            let log = imc.ecclog_read_and_clear();
+            let log = imc.ecclog_read_and_clear(self.res);
             if log == 0 {
                 continue;
             }
@@ -391,14 +455,14 @@ fn cfg64(cfg: narf_memory::PhysAddr, off: u64) -> Option<u64> {
     Some(u64::from(lo) | (u64::from(hi) << 32))
 }
 
-/// `igen6_probe` for `adl_cfg`.
+/// `igen6_probe`, config selected by host-bridge DID.
 pub fn init() {
     let Some((dev, cfg)) = super::pci_function(0x8086, 0, 0, 0) else {
         return;
     };
-    if !ADL_DIDS.contains(&dev.id.device) {
+    let Some(res) = res_config_for(dev.id.device) else {
         return;
-    }
+    };
     // `igen6_pci_setup`: `tgl_ibecc_available`, TOLUD, TOM, MCHBAR.
     let Some(capid_e) = super::cfg_read(cfg, CAPID_E_OFFSET, 4) else {
         return;
@@ -424,6 +488,7 @@ pub fn init() {
         ms_s_size: 0,
         imcs: Vec::new(),
         cfg: Some(cfg),
+        res,
     };
     // `igen6_register_mcis`.
     let dev_name = "0000:00:00.0";
@@ -456,7 +521,7 @@ pub fn init() {
             imc.mc, imc.mc
         ));
         pvt.imcs.push(imc);
-        if pvt.imcs.len() >= NUM_IMC {
+        if pvt.imcs.len() >= res.num_imc {
             break;
         }
     }
@@ -509,6 +574,7 @@ fn smoke_igen6_ibecc_decode() -> narf_kernel_test::TestResult {
         ms_s_size: 0,
         imcs: alloc::vec![imc],
         cfg: None,
+        res: ADL_CFG,
     };
     // A CE at memory address 0x1_0000_0040 (above 4 GiB: the system
     // address is the same). Address bit 6 picks channel 1.
@@ -536,3 +602,19 @@ fn smoke_igen6_ibecc_decode() -> narf_kernel_test::TestResult {
     }
 }
 narf_kernel_test::kernel_test_in!("drivers/platform/edac", smoke_igen6_ibecc_decode);
+
+#[cfg(test)]
+mod res_config_tests {
+    use super::{res_config_for, ADL_CFG, MTL_PS_CFG, MTL_P_CFG};
+
+    #[test]
+    fn did_to_config() {
+        assert_eq!(res_config_for(0x4601), Some(ADL_CFG));
+        assert_eq!(res_config_for(0x7d02), Some(MTL_P_CFG));
+        assert_eq!(res_config_for(0x7d06), Some(MTL_P_CFG));
+        assert_eq!(res_config_for(0xb000), Some(MTL_P_CFG));
+        assert_eq!(res_config_for(0x7d21), Some(MTL_PS_CFG));
+        assert_eq!(res_config_for(0xffff), None);
+        assert_eq!(MTL_P_CFG.ibecc_error_log_offset, 0x170);
+    }
+}

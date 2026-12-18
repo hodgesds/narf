@@ -598,8 +598,7 @@ mod lanef_rtc_alarm2_tests {
 /// #4115): registers 0x03..0x09 are seconds (bit 7 = OS,
 /// oscillator stopped / clock integrity not guaranteed),
 /// minutes, hours, day, weekday, month, year, all BCD.
-/// Pure decode/encode; the I2C-client bind and multi-RTC
-/// class remain the remainder. An OS-set reading refuses
+/// An OS-set reading refuses
 /// rather than returning a time the chip itself distrusts.
 pub mod pcf8523 {
     use super::cmos::{bcd_to_bin, bin_to_bcd};
@@ -699,5 +698,105 @@ mod w2l5_pcf8523_tests {
         assert_eq!(decode_time(os), None);
         assert_eq!(decode_time([0xff; 7]), None);
         assert!(encode_time(RtcDateTime { year: 1999, ..dt }).is_none());
+    }
+}
+
+/// RV8803 I2C RTC time codec (Linux `rtc-rv8803.c`, #4115):
+/// registers 0x00..0x07 are 1/100 s, seconds, minutes, hours,
+/// weekday, date, month, year, all BCD (24-hour). The VLF bit
+/// (FLAG register 0x0e bit 1) marks voltage-low / unreliable
+/// time and refuses, like PCF8523's OS bit.
+pub mod rv8803 {
+    use super::cmos::{bcd_to_bin, bin_to_bcd};
+    use super::RtcDateTime;
+
+    /// I2C address (Linux `rv8803` id table).
+    pub const I2C_ADDR: u8 = 0x32;
+    /// FLAG register; bit 1 is VLF.
+    pub const REG_FLAG: u8 = 0x0e;
+    pub const FLAG_VLF: u8 = 1 << 1;
+
+    fn bcd_valid(b: u8) -> bool {
+        b & 0x0f <= 9 && b >> 4 <= 9
+    }
+
+    /// Decode the 8-byte block from register 0x00 plus FLAG.
+    pub fn decode_time(regs: [u8; 8], flag: u8) -> Option<RtcDateTime> {
+        if flag & FLAG_VLF != 0 {
+            return None;
+        }
+        let fields = [
+            regs[1] & 0x7f,
+            regs[2] & 0x7f,
+            regs[3] & 0x3f,
+            regs[5] & 0x3f,
+            regs[6] & 0x1f,
+            regs[7],
+        ];
+        if !fields.iter().all(|&b| bcd_valid(b)) {
+            return None;
+        }
+        let dt = RtcDateTime {
+            year: 2000 + u16::from(bcd_to_bin(fields[5])),
+            month: bcd_to_bin(fields[4]),
+            day: bcd_to_bin(fields[3]),
+            hour: bcd_to_bin(fields[2]),
+            minute: bcd_to_bin(fields[1]),
+            second: bcd_to_bin(fields[0]),
+        };
+        if !(1..=12).contains(&dt.month)
+            || !(1..=31).contains(&dt.day)
+            || dt.hour > 23
+            || dt.minute > 59
+            || dt.second > 59
+        {
+            return None;
+        }
+        Some(dt)
+    }
+
+    /// Encode the 8-byte block (1/100 s and weekday zeroed).
+    pub fn encode_time(dt: RtcDateTime) -> Option<[u8; 8]> {
+        if !(2000..=2099).contains(&dt.year)
+            || !(1..=12).contains(&dt.month)
+            || !(1..=31).contains(&dt.day)
+            || dt.hour > 23
+            || dt.minute > 59
+            || dt.second > 59
+        {
+            return None;
+        }
+        Some([
+            0,
+            bin_to_bcd(dt.second),
+            bin_to_bcd(dt.minute),
+            bin_to_bcd(dt.hour),
+            0,
+            bin_to_bcd(dt.day),
+            bin_to_bcd(dt.month),
+            bin_to_bcd((dt.year - 2000) as u8),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod rv8803_tests {
+    use super::rv8803::{decode_time, encode_time, FLAG_VLF};
+    use super::RtcDateTime;
+
+    #[test]
+    fn rv8803_round_trip_and_refusals() {
+        let dt = RtcDateTime {
+            year: 2026,
+            month: 12,
+            day: 18,
+            hour: 9,
+            minute: 5,
+            second: 7,
+        };
+        let regs = encode_time(dt).expect("valid");
+        assert_eq!(decode_time(regs, 0), Some(dt));
+        assert_eq!(decode_time(regs, FLAG_VLF), None);
+        assert_eq!(decode_time([0xff; 8], 0), None);
     }
 }
