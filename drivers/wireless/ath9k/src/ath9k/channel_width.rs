@@ -152,14 +152,21 @@ impl Permission {
             return Err(BringUpError::Policy);
         }
         let (lower, upper) = geometry.span();
-        let mut covered = false;
+        // Bandwidth admission is the shared cfg80211 span test
+        // (#4073): a wide channel may cross a rule boundary only
+        // through AUTO_BW on both sides (KR/GT/VN regdb shape),
+        // instead of the old per-rule `max_bandwidth_mhz < width`
+        // single-fit check that refused every such domain.
+        let width = if geometry.is_wide() { 40 } else { 20 };
+        if !domain.allows_bandwidth(lower, upper, width) {
+            return Err(BringUpError::Policy);
+        }
         let mut ceiling = 20;
         for rule in &domain.rules {
             if rule.freq_start_mhz >= upper || rule.freq_end_mhz <= lower {
                 continue;
             }
-            if rule.max_bandwidth_mhz < if geometry.is_wide() { 40 } else { 20 }
-                || rule.max_power_dbm < 0
+            if rule.max_power_dbm < 0
                 || rule
                     .flags
                     .intersects(RegFlags::DFS | RegFlags::INDOOR_ONLY | RegFlags::NO_IR)
@@ -167,10 +174,6 @@ impl Permission {
                 return Err(BringUpError::Policy);
             }
             ceiling = ceiling.min(rule.max_power_dbm);
-            covered |= rule.freq_start_mhz <= lower && rule.freq_end_mhz >= upper;
-        }
-        if !covered {
-            return Err(BringUpError::Policy);
         }
         Ok(Self {
             country: domain.country_code,
@@ -182,4 +185,57 @@ impl Permission {
         Self::from_domain(domain, self.geometry)
             .is_ok_and(|p| p.country == self.country && p.ceiling >= self.ceiling)
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod autobw_tests {
+    use super::*;
+    use alloc::vec;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_wireless::reg::RegRule;
+
+    fn rule(start: u32, end: u32, flags: RegFlags) -> RegRule {
+        RegRule {
+            freq_start_mhz: start,
+            freq_end_mhz: end,
+            max_bandwidth_mhz: 20,
+            max_power_dbm: 20,
+            flags,
+            dfs_cac_ms: 0,
+        }
+    }
+
+    /// #4073: HT40 crossing a rule boundary is admitted only when
+    /// both rules carry AUTO_BW (the KR/GT/VN regdb shape); without
+    /// it the 20 MHz per-rule cap still refuses, and a single
+    /// covering rule keeps working.
+    fn smoke_ath9k_autobw_span() -> TestResult {
+        // Channel 6 HT40+: center 2437, span 2417..2457.
+        let geometry = match Geometry::new(6, Width::FortyAbove) {
+            Ok(g) => g,
+            Err(_) => return TestResult::Fail("geometry"),
+        };
+        let split = |flags: RegFlags| RegulatoryDomain {
+            country_code: *b"KR",
+            rules: vec![rule(2400, 2437, flags), rule(2437, 2480, flags)],
+        };
+        if Permission::from_domain(&split(RegFlags::AUTO_BW), geometry).is_err() {
+            return TestResult::Fail("AUTO_BW span refused");
+        }
+        if Permission::from_domain(&split(RegFlags::empty()), geometry).is_ok() {
+            return TestResult::Fail("non-AUTO_BW boundary crossing admitted");
+        }
+        let single = RegulatoryDomain {
+            country_code: *b"US",
+            rules: vec![RegRule {
+                max_bandwidth_mhz: 40,
+                ..rule(2400, 2480, RegFlags::empty())
+            }],
+        };
+        if Permission::from_domain(&single, geometry).is_err() {
+            return TestResult::Fail("single covering rule refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/ath9k", smoke_ath9k_autobw_span);
 }
