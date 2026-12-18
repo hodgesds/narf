@@ -1744,3 +1744,59 @@ pub mod tests {
         smoke_i2c_hid_pm_pump_drain_counter
     );
 }
+
+/// Resume step ordering (issue #2817): Linux
+/// `i2c_hid_resume` restores power, re-applies the vendor
+/// mode, and only then re-enables the IRQ; the pump
+/// unpauses last so it never reads a device whose mode is
+/// not yet restored. This names the next step from the
+/// four completion flags, in that order and no other.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum I2cHidResumeStep {
+    RestorePower,
+    ReapplyMode,
+    EnableIrq,
+    UnpausePump,
+    Done,
+}
+
+/// Next resume step; a later flag set early never skips an
+/// earlier incomplete step.
+pub fn i2c_hid_resume_next(
+    power_restored: bool,
+    mode_reapplied: bool,
+    irq_enabled: bool,
+    pump_unpaused: bool,
+) -> I2cHidResumeStep {
+    if !power_restored {
+        I2cHidResumeStep::RestorePower
+    } else if !mode_reapplied {
+        I2cHidResumeStep::ReapplyMode
+    } else if !irq_enabled {
+        I2cHidResumeStep::EnableIrq
+    } else if !pump_unpaused {
+        I2cHidResumeStep::UnpausePump
+    } else {
+        I2cHidResumeStep::Done
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2817_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_i2c_hid_resume_order() -> TestResult {
+
+        if i2c_hid_resume_next(false, true, true, true) != I2cHidResumeStep::RestorePower
+            || i2c_hid_resume_next(true, false, true, true) != I2cHidResumeStep::ReapplyMode
+            || i2c_hid_resume_next(true, true, false, true) != I2cHidResumeStep::EnableIrq
+            || i2c_hid_resume_next(true, true, true, false) != I2cHidResumeStep::UnpausePump
+            || i2c_hid_resume_next(true, true, true, true) != I2cHidResumeStep::Done
+        {
+            return TestResult::Fail("power -> mode -> IRQ -> pump, no skipping");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/i2c-hid", smoke_i2c_hid_resume_order);
+}
