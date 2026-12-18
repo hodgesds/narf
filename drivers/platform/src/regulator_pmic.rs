@@ -37,7 +37,7 @@ pub fn validate_rail(rail: PmicRail) -> Result<(), RailError> {
     if rail.min_uv == 0 || rail.min_uv > rail.max_uv {
         return Err(RailError::InvertedRange);
     }
-    if rail.step_uv > 0 && !(rail.max_uv - rail.min_uv).is_multiple_of(rail.step_uv) {
+    if rail.step_uv > 0 && (rail.max_uv - rail.min_uv) % rail.step_uv != 0 {
         return Err(RailError::StepDoesNotDivide);
     }
     if rail.enable_bit >= 8 {
