@@ -3075,10 +3075,14 @@ pub const POLL_RDNORM: u32 = 0x0040;
 /// `POLLWRNORM` — normal data writable without blocking. Linux reports
 /// it alongside `POLLOUT` wherever a stream socket's send buffer has
 /// room (`tcp_poll`, `unix_poll`); the value is the uapi one, so it
-/// passes straight to `revents`. The band bits (`POLLRDBAND` 0x0080,
-/// `POLLWRBAND` 0x0200) are deliberately absent: Linux TCP/unix do not
-/// report them for ordinary data (#4124).
+/// passes straight to `revents`.
 pub const POLL_WRNORM: u32 = 0x0100;
+/// `POLLWRBAND` — priority-band data writable. `unix_poll` reports it
+/// beside `POLLOUT|POLLWRNORM` for a writable AF_UNIX socket (stream,
+/// seqpacket and datagram; verified against Linux in #4193, contrary
+/// to #4124's band-bit note); `tcp_poll` does not. `POLLRDBAND`
+/// (0x0080) stays absent: neither reports it for ordinary data.
+pub const POLL_WRBAND: u32 = 0x0200;
 
 /// Per-directory async op surface. `lookup` is synchronous because
 /// the only Stage-3 directory implementation (initramfs) is a flat

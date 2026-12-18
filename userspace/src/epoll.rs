@@ -36,6 +36,9 @@ pub const EPOLLOUT: u32 = 0x00000004;
 pub const EPOLLRDNORM: u32 = 0x00000040;
 /// Normal data writable (`POLLWRNORM`).
 pub const EPOLLWRNORM: u32 = 0x00000100;
+/// Priority-band data writable (`POLLWRBAND`); `unix_poll` reports it
+/// beside EPOLLOUT|EPOLLWRNORM (#4193).
+pub const EPOLLWRBAND: u32 = 0x00000200;
 /// Stream peer half-closed (read half).
 pub const EPOLLRDHUP: u32 = 0x00002000;
 /// Error condition.
