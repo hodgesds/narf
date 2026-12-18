@@ -57,7 +57,8 @@ pub use narf_input::rmi4::{
     F01_STATUS_DEVICE_FAILURE, F01_STATUS_FIRMWARE_CRC_FAILURE,
     F01_STATUS_FIRMWARE_INTEGRITY_FAILURE, F01_STATUS_INVALID_CONFIG, F01_STATUS_OK,
     F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD, F11_QUERY_HAS_ABS, F11_QUERY_HAS_REL,
-    F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED, F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE,
+    F03_PASSTHROUGH, F12_2D_TOUCHPAD_NEXT, F1A_CAPACITIVE_BUTTONS, F21_FORCE_CLICK, F30_GPIO_LED,
+    F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE,
     F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION,
     RMI4_MAX_PAGE, RMI_PDT_PROPS_HAS_BSR,
 };
@@ -2094,6 +2095,31 @@ pub fn scan_pdt(transport: &mut dyn Rmi4Transport) -> Result<PdtScan, TransportE
 /// doesn't expose that function.
 pub fn find_function(table: &[PdtEntry], function_number: u8) -> Option<&PdtEntry> {
     table.iter().find(|e| e.function_number == function_number)
+}
+
+/// Optional RMI functions a device may expose (issue #2783):
+/// F$03 passthrough/trackstick (Linux `rmi_f03_probe`), F$1A
+/// capacitive buttons (`rmi_f1a_probe`), F$21 force-click
+/// (`rmi_f21.c`, `.func = 0x21`). Each is `None` when the PDT
+/// has no such entry — all three are conditional on the
+/// device exposing the function, so absence is the normal
+/// case, not an error.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RmiOptionalFunctions {
+    pub f03: Option<PdtEntry>,
+    pub f1a: Option<PdtEntry>,
+    pub f21: Option<PdtEntry>,
+}
+
+/// Locate the optional F$03/F$1A/F$21 functions in a probed
+/// PDT (issue #2783). Discovery only: the per-function
+/// probe/config/attention handlers are the remainder.
+pub fn optional_functions(table: &[PdtEntry]) -> RmiOptionalFunctions {
+    RmiOptionalFunctions {
+        f03: find_function(table, F03_PASSTHROUGH).copied(),
+        f1a: find_function(table, F1A_CAPACITIVE_BUTTONS).copied(),
+        f21: find_function(table, F21_FORCE_CLICK).copied(),
+    }
 }
 
 // ── Shared device probe (HID + SMBus) ─────────────────────────────
