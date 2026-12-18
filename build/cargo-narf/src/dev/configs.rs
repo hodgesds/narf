@@ -155,6 +155,53 @@ use anyhow::{bail, Context, Result};
 /// no group owns.
 pub const CORE_FEATURES: &[&str] = &["user-task-smp"];
 
+/// Embedded footprint budgets (issue #1062, audit spec §3): the
+/// ceilings the `embedded` preset is measured against. The build
+/// does not enforce them yet — measuring a built image and
+/// failing the build is the enforcement remainder — but the
+/// numbers and the check live here, next to the preset resolver,
+/// so the measuring lane and the census test share one table
+/// instead of restating the audit numbers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintBudget {
+    /// Compressed kernel image ceiling.
+    pub image_compressed_bytes: u64,
+    /// Uncompressed kernel image ceiling.
+    pub image_uncompressed_bytes: u64,
+    /// Idle RAM ceiling on the audit's 512 MiB board.
+    pub idle_ram_bytes: u64,
+}
+
+impl FootprintBudget {
+    pub const EMBEDDED: FootprintBudget = FootprintBudget {
+        image_compressed_bytes: 8 * 1024 * 1024,
+        image_uncompressed_bytes: 16 * 1024 * 1024,
+        idle_ram_bytes: 64 * 1024 * 1024,
+    };
+
+    /// Names of the budgets a measurement exceeds, in table
+    /// order; empty when the footprint fits. A measurement
+    /// exactly at a ceiling fits (the budgets are `<=`).
+    pub fn violations(
+        self,
+        image_compressed_bytes: u64,
+        image_uncompressed_bytes: u64,
+        idle_ram_bytes: u64,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if image_compressed_bytes > self.image_compressed_bytes {
+            out.push("image_compressed");
+        }
+        if image_uncompressed_bytes > self.image_uncompressed_bytes {
+            out.push("image_uncompressed");
+        }
+        if idle_ram_bytes > self.idle_ram_bytes {
+            out.push("idle_ram");
+        }
+        out
+    }
+}
+
 /// Per-driver keys of `[drivers.net]`: the 18 per-driver features
 /// of `narf-drivers-net` (`drivers/net/Cargo.toml`, `default` list).
 pub const NET_KEYS: &[&str] = &[
@@ -1326,6 +1373,62 @@ mod tests {
                 resolved.features
             );
         }
+        // Exact census (#1062): the preset resolves to precisely
+        // this feature set — core, the two DT-board built-ins
+        // with their group gates, and the unclaim/suppression
+        // features for every family the preset turns out. A new
+        // selection surface defaulting to "y" changes this set
+        // and must be decided into or out of embedded here, not
+        // silently ride along.
+        let mut expected = vec![
+            "user-task-smp".to_string(),
+            "drivers-net".to_string(),
+            "narf-drivers-net/genet".to_string(),
+            "drivers-storage".to_string(),
+            "narf-drivers-storage/sdhci".to_string(),
+            "btintel-pcie-no-builtin".to_string(),
+            "btusb-no-builtin".to_string(),
+            "thunderbolt-nhi-no-builtin".to_string(),
+            "narf-drivers-usb/uvc-module-only".to_string(),
+        ];
+        expected.extend(WIRELESS_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-wireless/{}",
+                wireless_module_only_feature(key).expect("wireless key feature")
+            )
+        }));
+        expected.extend(USB_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-usb/{}",
+                usb_module_only_feature(key).expect("usb key feature")
+            )
+        }));
+        let mut got = resolved.features.clone();
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "embedded census drifted");
+        // Budget table (#1062): at-ceiling fits, one byte over
+        // names exactly the exceeded budget.
+        let budget = FootprintBudget::EMBEDDED;
+        assert!(budget
+            .violations(
+                budget.image_compressed_bytes,
+                budget.image_uncompressed_bytes,
+                budget.idle_ram_bytes,
+            )
+            .is_empty());
+        assert_eq!(
+            budget.violations(budget.image_compressed_bytes + 1, 0, 0),
+            vec!["image_compressed"]
+        );
+        assert_eq!(
+            budget.violations(
+                0,
+                budget.image_uncompressed_bytes + 1,
+                budget.idle_ram_bytes + 1
+            ),
+            vec!["image_uncompressed", "idle_ram"]
+        );
     }
 
     #[test]
