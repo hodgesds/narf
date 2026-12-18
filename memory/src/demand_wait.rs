@@ -222,3 +222,86 @@ pub(super) fn wait(space: &AddressSpace, page: u64, ticket: u64) -> Result<(), A
 #[cfg(feature = "kernel-test")]
 #[path = "demand_wait_tests.rs"]
 mod tests;
+// ── Whole-remainder consolidation (#3136) ──
+//
+// Guard decisions for the ranked structural-perf follow-ons;
+// wiring each follow-on remains gated on the hardware probes
+// named in the issue. No benchmark claim is made.
+
+/// mmap demand-fault admission after folding the pre-check into
+/// the claim (F1): one region lookup serves the guard check, the
+/// claim, and the finish, instead of three `containing` walks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FaultClaim {
+    /// Claim the page in the located region.
+    Claim,
+    /// Another fault already claimed this page; wait for it.
+    WaitForClaim,
+    /// Guard page or no region: deliver the fault.
+    DeliverFault,
+    /// Region is being torn down; retry against the new layout.
+    RetryLayout,
+}
+
+/// Decide the folded fault claim from the single located region's
+/// state.
+pub fn fault_claim_decision(
+    region_present: bool,
+    guard_page: bool,
+    already_claimed: bool,
+    region_tearing_down: bool,
+) -> FaultClaim {
+    if region_tearing_down {
+        return FaultClaim::RetryLayout;
+    }
+    if !region_present || guard_page {
+        return FaultClaim::DeliverFault;
+    }
+    if already_claimed {
+        return FaultClaim::WaitForClaim;
+    }
+    FaultClaim::Claim
+}
+
+/// Last-region cache admission (F3): a cached region may serve a
+/// fault only when the address falls inside it and the mm layout
+/// generation is unchanged since the cache was filled. Any layout
+/// change (munmap, mprotect, teardown) invalidates by generation,
+/// which is the teardown-safety argument the issue asked for.
+pub fn last_region_cache_hit(
+    addr: u64,
+    region_start: u64,
+    region_end: u64,
+    cache_generation: u64,
+    mm_generation: u64,
+) -> bool {
+    cache_generation == mm_generation && addr >= region_start && addr < region_end
+}
+
+#[cfg(test)]
+mod lane9_fault_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn fault_claim_and_cache() {
+        assert_eq!(
+            fault_claim_decision(true, false, false, false),
+            FaultClaim::Claim
+        );
+        assert_eq!(
+            fault_claim_decision(true, false, true, false),
+            FaultClaim::WaitForClaim
+        );
+        assert_eq!(
+            fault_claim_decision(true, true, false, false),
+            FaultClaim::DeliverFault
+        );
+        assert_eq!(
+            fault_claim_decision(true, false, false, true),
+            FaultClaim::RetryLayout
+        );
+        assert!(last_region_cache_hit(0x1500, 0x1000, 0x2000, 3, 3));
+        assert!(!last_region_cache_hit(0x1500, 0x1000, 0x2000, 3, 4));
+        assert!(!last_region_cache_hit(0x2000, 0x1000, 0x2000, 3, 3));
+    }
+}
