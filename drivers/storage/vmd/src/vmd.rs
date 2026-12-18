@@ -617,3 +617,140 @@ pub fn __reset_for_test() {
     VMD_INSTANCE_COUNT.store(0, Ordering::Release);
     VMD_CHILDREN_FOUND.store(0, Ordering::Release);
 }
+
+/// VMD child-bus publish admission over the merged child-bus KABI: the
+/// MEMBAR aperture and MSI remapping must be in place, a stale generation
+/// never publishes over its successor, and an empty child bus publishes as
+/// empty rather than failing probe.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmdChildPublishInput {
+    /// child count.
+    pub child_count: u32,
+    /// aperture mapped.
+    pub aperture_mapped: bool,
+    /// irq remapped.
+    pub irq_remapped: bool,
+    /// generation current.
+    pub generation_current: bool,
+}
+
+/// Outcome of the child-bus publish admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmdChildPublishDecision {
+    /// PublishChildren.
+    PublishChildren,
+    /// PublishEmpty.
+    PublishEmpty,
+    /// RefuseAperture.
+    RefuseAperture,
+    /// RefuseIrq.
+    RefuseIrq,
+    /// RefuseStale.
+    RefuseStale,
+}
+
+/// Decide the vmd child publish outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_vmd_child_publish(input: VmdChildPublishInput) -> VmdChildPublishDecision {
+    if !input.generation_current {
+        return VmdChildPublishDecision::RefuseStale;
+    }
+    if !input.aperture_mapped {
+        return VmdChildPublishDecision::RefuseAperture;
+    }
+    if !input.irq_remapped {
+        return VmdChildPublishDecision::RefuseIrq;
+    }
+    if input.child_count == 0 {
+        return VmdChildPublishDecision::PublishEmpty;
+    }
+    VmdChildPublishDecision::PublishChildren
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn vmd_child_publish_decision_code(decision: VmdChildPublishDecision) -> u32 {
+    match decision {
+        VmdChildPublishDecision::PublishChildren => 0,
+        VmdChildPublishDecision::PublishEmpty => 1,
+        VmdChildPublishDecision::RefuseAperture => 2,
+        VmdChildPublishDecision::RefuseIrq => 3,
+        VmdChildPublishDecision::RefuseStale => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn vmd_child_publish_is_refusal(decision: VmdChildPublishDecision) -> bool {
+    matches!(
+        decision,
+        VmdChildPublishDecision::RefuseAperture
+            | VmdChildPublishDecision::RefuseIrq
+            | VmdChildPublishDecision::RefuseStale
+    )
+}
+
+#[cfg(test)]
+mod vmd_child_publish_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn vmd_child_publish_decision_table() {
+        assert_eq!(
+            decide_vmd_child_publish(VmdChildPublishInput {
+                child_count: 2,
+                aperture_mapped: true,
+                irq_remapped: true,
+                generation_current: false
+            }),
+            VmdChildPublishDecision::RefuseStale
+        );
+        assert_eq!(
+            decide_vmd_child_publish(VmdChildPublishInput {
+                child_count: 2,
+                aperture_mapped: false,
+                irq_remapped: true,
+                generation_current: true
+            }),
+            VmdChildPublishDecision::RefuseAperture
+        );
+        assert_eq!(
+            decide_vmd_child_publish(VmdChildPublishInput {
+                child_count: 2,
+                aperture_mapped: true,
+                irq_remapped: false,
+                generation_current: true
+            }),
+            VmdChildPublishDecision::RefuseIrq
+        );
+        assert_eq!(
+            decide_vmd_child_publish(VmdChildPublishInput {
+                child_count: 0,
+                aperture_mapped: true,
+                irq_remapped: true,
+                generation_current: true
+            }),
+            VmdChildPublishDecision::PublishEmpty
+        );
+        assert_eq!(
+            decide_vmd_child_publish(VmdChildPublishInput {
+                child_count: 2,
+                aperture_mapped: true,
+                irq_remapped: true,
+                generation_current: true
+            }),
+            VmdChildPublishDecision::PublishChildren
+        );
+        assert_eq!(
+            vmd_child_publish_decision_code(VmdChildPublishDecision::PublishChildren),
+            0
+        );
+        assert!(vmd_child_publish_is_refusal(
+            VmdChildPublishDecision::RefuseAperture
+        ));
+    }
+}
