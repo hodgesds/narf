@@ -24,6 +24,7 @@ pub mod association;
 pub mod caps;
 pub mod ccmp;
 pub mod cqm;
+pub mod dfs_csa;
 pub mod eapol;
 pub mod ibss;
 pub mod iface;
