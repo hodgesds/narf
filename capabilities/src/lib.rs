@@ -1224,3 +1224,52 @@ pub enum CapError {
     /// caps for object B.
     ObjectMismatch,
 }
+
+// ── Bootstrap migration gate (#1538) ─────────────────────────────
+
+/// Census of `Cap::bootstrap()` call sites by kind, the numbers
+/// the migration drives to zero before the ungated path can be
+/// removed. Plain and typed/turbofish forms are both ungated;
+/// only creator-gated `bootstrap_with` sites are migrated.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootstrapCensus {
+    pub ungated_plain: usize,
+    pub ungated_typed: usize,
+    pub creator_gated: usize,
+}
+
+impl BootstrapCensus {
+    pub fn ungated_total(self) -> usize {
+        self.ungated_plain + self.ungated_typed
+    }
+
+    /// The ungated `bootstrap()` may be removed only when no
+    /// ungated site remains and at least one gated site proves
+    /// the replacement path is actually in use.
+    pub fn removal_ready(self) -> bool {
+        self.ungated_total() == 0 && self.creator_gated > 0
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_migration_gate_tests {
+    use super::*;
+
+    #[test]
+    fn removal_gate() {
+        let mid = BootstrapCensus {
+            ungated_plain: 10,
+            ungated_typed: 2,
+            creator_gated: 100,
+        };
+        assert_eq!(mid.ungated_total(), 12);
+        assert!(!mid.removal_ready());
+        let done = BootstrapCensus {
+            ungated_plain: 0,
+            ungated_typed: 0,
+            creator_gated: 112,
+        };
+        assert!(done.removal_ready());
+        assert!(!BootstrapCensus::default().removal_ready());
+    }
+}
