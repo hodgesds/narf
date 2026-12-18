@@ -38,6 +38,7 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::bpb::{Bpb, Fat32ExtBpb};
+use super::fat::VolumeState;
 use super::fatent::FatState;
 use super::fsinfo::FsInfo;
 use super::FatVersion;
@@ -183,6 +184,14 @@ pub struct FatVolume<B: BlockDevice> {
     /// instead of compounding a possibly torn metadata update.
     /// Reads and sync still proceed.
     poisoned: AtomicBool,
+    /// Volume state decoded from FAT[1] at mount (#3687):
+    /// whether the previous unmount was clean and whether a
+    /// hard error was recorded. `None` on FAT12 (no state
+    /// bits) or when the first FAT sector could not be read
+    /// at mount. Read-only reporting for now; clearing the
+    /// clean bit on read-write mount and setting it on
+    /// unmount is the write-back remainder.
+    mount_volume_state: Option<VolumeState>,
     /// Per-file content generations backing
     /// `FileOps::mmap_cache_generation`, keyed by the same value
     /// `FatNode::inode_number` reports (the directory entry's position).
@@ -434,6 +443,35 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
                 u32::from(bpb.rsvd_sec_cnt) + u32::from(bpb.num_fats) * fat_sz + root_dir_sectors;
             bpb.total_sectors().saturating_sub(meta) / u32::from(bpb.sec_per_clus).max(1)
         };
+        // Volume state from FAT[1] of the active FAT copy
+        // (#3687). A failed read reports no state rather than
+        // failing the mount: the bits are advisory (checker
+        // scheduling), and the FAT itself will surface any
+        // real I/O error on first use.
+        let mount_volume_state = {
+            let active = fat32_ext
+                .as_ref()
+                .and_then(|ext| ext.active_fat(bpb.num_fats))
+                .unwrap_or(0);
+            let fat_start = u32::from(bpb.rsvd_sec_cnt) + active * bpb.fat_size(fat32_ext.as_ref());
+            let mut sector = vec![0u8; lbs];
+            if Self::read_sector_into(&*device, &io, u64::from(fat_start), &mut sector)
+                .await
+                .is_ok()
+            {
+                let raw = match version {
+                    FatVersion::Fat12 => 0,
+                    FatVersion::Fat16 => u32::from(u16::from_le_bytes([sector[2], sector[3]])),
+                    FatVersion::Fat32 => {
+                        u32::from_le_bytes([sector[4], sector[5], sector[6], sector[7]])
+                    }
+                };
+                VolumeState::from_entry1(version, raw)
+            } else {
+                None
+            }
+        };
+
         let fat = FatState::new(
             lbs,
             total_clusters + super::fatent::FAT_START_ENT,
@@ -455,6 +493,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             tz_offset_secs: opts.tz_offset_secs,
             opts,
             poisoned: AtomicBool::new(false),
+            mount_volume_state,
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             entry_locators: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -611,6 +650,13 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// Whether FAT mirroring is disabled on this volume: dirty
     /// FAT sectors write back to the active copy only, never to
     /// the stale mirrors.
+    /// Volume state decoded from FAT[1] at mount (see the
+    /// field): clean-shutdown / hard-error as the previous
+    /// mount left them.
+    pub fn mount_volume_state(&self) -> Option<VolumeState> {
+        self.mount_volume_state
+    }
+
     pub fn fat_mirroring_disabled(&self) -> bool {
         self.fat32_ext
             .as_ref()

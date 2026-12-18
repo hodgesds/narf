@@ -228,6 +228,49 @@ fn smoke_fat_ext_flags_active_fat() -> TestResult {
 }
 kernel_test_in!("drivers/fs/fat", smoke_fat_ext_flags_active_fat);
 
+fn smoke_fat_volume_state_entry1() -> TestResult {
+    use super::fat::VolumeState;
+    // FAT32 FAT[1]: EOC + clean + no-error is the formatted
+    // value 0x0FFF_FFFF (reserved nibble aside).
+    let clean = VolumeState::from_entry1(FatVersion::Fat32, 0x0FFF_FFFF);
+    if clean
+        != Some(VolumeState {
+            clean_shutdown: true,
+            hard_error: false,
+        })
+    {
+        return TestResult::Fail("fat32 clean volume state misread");
+    }
+    // Dirty + hard error: both state bits clear.
+    let dirty = VolumeState::from_entry1(FatVersion::Fat32, 0x0FFF_FFFF & !(0b11 << 26));
+    if dirty
+        != Some(VolumeState {
+            clean_shutdown: false,
+            hard_error: true,
+        })
+    {
+        return TestResult::Fail("fat32 dirty/error volume state misread");
+    }
+    // FAT16 bits 15/14; apply preserves EOC and other bits.
+    let state = VolumeState {
+        clean_shutdown: false,
+        hard_error: false,
+    };
+    if state.apply_to_entry1(FatVersion::Fat16, 0xFFFF) != Some(0x7FFF)
+        || VolumeState::from_entry1(FatVersion::Fat16, 0x7FFF) != Some(state)
+    {
+        return TestResult::Fail("fat16 volume state apply/decode wrong");
+    }
+    // FAT12 carries no state bits.
+    if VolumeState::from_entry1(FatVersion::Fat12, 0xFFF).is_some()
+        || state.apply_to_entry1(FatVersion::Fat12, 0xFFF).is_some()
+    {
+        return TestResult::Fail("fat12 volume state invented");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_volume_state_entry1);
+
 /// FAT12 parity is the CLUSTER's (`fs/fat/fatent.c::fat12_ent_get` tests
 /// `entry & 1`), while the codec is handed an offset inside whichever FAT
 /// sector the caller read. 512 is not a multiple of 3, so from the second FAT
