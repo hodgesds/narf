@@ -71,6 +71,7 @@ cgroup-psi    = ["cgroup", "narf-scheduler/psi"]
 cgroup-psi-default-disabled = ["cgroup-psi", "narf-scheduler/psi-default-disabled"]
 cgroup-hugetlb = ["cgroup", "narf-memory/cgroup"]
 cgroup-rdma   = ["cgroup"]
+cgroup-dmem   = ["cgroup"]
 
 # Everything.
 cgroup-all = [
@@ -83,6 +84,7 @@ cgroup-all = [
     "cgroup-psi",
     "cgroup-hugetlb",
     "cgroup-rdma",
+    "cgroup-dmem",
 ]
 
 [lints]

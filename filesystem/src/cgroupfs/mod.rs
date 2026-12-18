@@ -48,6 +48,8 @@ pub mod misc;
 pub mod pids;
 #[cfg(feature = "cgroup-psi")]
 pub mod psi;
+#[cfg(feature = "cgroup-dmem")]
+pub mod dmem;
 #[cfg(feature = "cgroup-rdma")]
 pub mod rdma;
 pub mod root_flags;
@@ -88,6 +90,8 @@ pub fn register_builtin_controllers() {
     register_controller(Arc::new(hugetlb::HugetlbController));
     #[cfg(feature = "cgroup-rdma")]
     register_controller(Arc::new(rdma::RdmaController));
+    #[cfg(feature = "cgroup-dmem")]
+    register_controller(Arc::new(dmem::DmemController));
 }
 
 // ── Cgroup type (v2 §"Threads") ─────────────────────────────────────
