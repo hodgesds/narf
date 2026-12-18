@@ -55,6 +55,7 @@ pub mod uas;
 pub mod uas_streams;
 pub mod uhci;
 pub mod usb_authorization;
+pub mod uas_task_mgmt;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
 pub mod usb_devices_debugfs;
