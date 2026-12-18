@@ -40,6 +40,8 @@
 //! already refused, and the executor has no path that could
 //! resurrect them.
 
+extern crate alloc;
+
 use core::fmt;
 
 use crate::restore::{check_mapped_plan, RestorePlan, RestoreStep};
@@ -255,13 +257,78 @@ fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
     Ok(())
 }
 
+/// Audit record of one execution: which steps completed, in
+/// order, and how the child ended. The all-or-nothing contract
+/// is only as good as its evidence — a caller (or a fixture)
+/// can assert from the journal that resume never ran on a
+/// partial restore and that a failed run killed exactly the
+/// child it forked, instead of trusting the error alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecJournal {
+    /// Steps that completed, in execution order. On failure
+    /// this is the strict prefix before the failing step.
+    pub completed: alloc::vec::Vec<RestoreStep>,
+    /// The step that failed, when one did.
+    pub failed_step: Option<RestoreStep>,
+    /// `kill_child` was called (exactly once, only after a
+    /// successful fork and a later failure).
+    pub killed: bool,
+    /// Resume completed: the child is runnable. Never true
+    /// together with `killed` or a failed step.
+    pub resumed: bool,
+}
+
+impl ExecJournal {
+    /// The journal a malformed plan produces: nothing ran,
+    /// nothing was forked, nothing was killed.
+    pub fn untouched() -> Self {
+        Self {
+            completed: alloc::vec::Vec::new(),
+            failed_step: None,
+            killed: false,
+            resumed: false,
+        }
+    }
+
+    /// Structural invariants every journal must satisfy,
+    /// whatever the backend did: resume implies no failure
+    /// and no kill; a kill implies a fork completed and a
+    /// step failed; completed steps are a prefix-shaped
+    /// sequence starting with the fork when non-empty.
+    pub fn invariants_hold(&self) -> bool {
+        if self.resumed && (self.killed || self.failed_step.is_some()) {
+            return false;
+        }
+        if self.killed
+            && (self.failed_step.is_none()
+                || self.completed.first() != Some(&RestoreStep::ForkStoppedChild))
+        {
+            return false;
+        }
+        if self.completed.contains(&RestoreStep::ResumeAtSavedRip) != self.resumed {
+            return false;
+        }
+        true
+    }
+}
+
 /// Execute a slice-1 plan against `backend`, all-or-nothing
-/// per the module contract.
-pub fn execute<B: RestoreBackend>(
+/// per the module contract, returning the [`ExecJournal`]
+/// alongside the result. The journal is produced on every
+/// path — malformed (untouched), step failure (prefix +
+/// failed step + kill record), and success (full sequence,
+/// resumed).
+pub fn execute_journaled<B: RestoreBackend>(
     plan: &RestorePlan,
     backend: &mut B,
-) -> Result<(), ExecError<B::Error>> {
-    validate(plan).map_err(ExecError::Malformed)?;
+) -> (ExecJournal, Result<(), ExecError<B::Error>>) {
+    if let Err(malformed) = validate(plan) {
+        return (
+            ExecJournal::untouched(),
+            Err(ExecError::Malformed(malformed)),
+        );
+    }
+    let mut journal = ExecJournal::untouched();
     let mut forked = false;
     for step in &plan.steps {
         let result = match step {
@@ -286,19 +353,110 @@ pub fn execute<B: RestoreBackend>(
                 if *step == RestoreStep::ForkStoppedChild {
                     forked = true;
                 }
+                if *step == RestoreStep::ResumeAtSavedRip {
+                    journal.resumed = true;
+                }
+                journal.completed.push(step.clone());
             }
             Err(source) => {
+                journal.failed_step = Some(step.clone());
                 if forked {
                     backend.kill_child();
+                    journal.killed = true;
                 }
-                return Err(ExecError::Step {
-                    step: step.clone(),
-                    source,
-                });
+                return (
+                    journal,
+                    Err(ExecError::Step {
+                        step: step.clone(),
+                        source,
+                    }),
+                );
             }
         }
     }
-    Ok(())
+    (journal, Ok(()))
+}
+
+/// Execute a slice-1 plan against `backend`, all-or-nothing
+/// per the module contract.
+pub fn execute<B: RestoreBackend>(
+    plan: &RestorePlan,
+    backend: &mut B,
+) -> Result<(), ExecError<B::Error>> {
+    execute_journaled(plan, backend).1
+}
+
+/// A backend that performs nothing: every seam succeeds and
+/// records its step name. Running a plan through
+/// [`execute_journaled`] with this backend is the dry run —
+/// it proves the plan is executable-shaped (validation,
+/// ordering, fd agreement) and produces the journal a real
+/// run must match step-for-step, without forking a child or
+/// touching an fd. It is not a restore and must never be
+/// reported as one: `resumed` in a dry-run journal means
+/// "resume would run here", which is why the type is named
+/// for what it is.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DryRunBackend {
+    /// Seam names in call order.
+    pub calls: alloc::vec::Vec<&'static str>,
+    /// Times `kill_child` was called (always 0 on a dry run
+    /// that reaches this backend through the executor, since
+    /// no seam fails; kept so a journal mismatch is visible).
+    pub kills: usize,
+}
+
+impl RestoreBackend for DryRunBackend {
+    type Error = core::convert::Infallible;
+
+    fn fork_stopped_child(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+        self.calls.push("fork");
+        Ok(())
+    }
+    fn install_stdio(&mut self, _: u32, _: FdType) -> Result<(), Self::Error> {
+        self.calls.push("stdio");
+        Ok(())
+    }
+    fn open_mapped_files(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+        self.calls.push("open");
+        Ok(())
+    }
+    fn map_vmas(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+        self.calls.push("map");
+        Ok(())
+    }
+    fn populate_pages(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+        self.calls.push("populate");
+        Ok(())
+    }
+    fn create_socket(&mut self, _: &PlannedSocket) -> Result<(), Self::Error> {
+        self.calls.push("socket");
+        Ok(())
+    }
+    fn install_signals(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+        self.calls.push("signals");
+        Ok(())
+    }
+    fn resume_at_saved_rip(&mut self, _: &RestorePlan) -> Result<(), Self::Error> {
+        self.calls.push("resume");
+        Ok(())
+    }
+    fn kill_child(&mut self) {
+        self.kills += 1;
+    }
+}
+
+/// Dry-run `plan`: validate and sequence it against
+/// [`DryRunBackend`], returning the journal. A malformed plan
+/// yields the untouched journal and the named refusal.
+pub fn dry_run(
+    plan: &RestorePlan,
+) -> (
+    ExecJournal,
+    Result<(), ExecError<core::convert::Infallible>>,
+) {
+    let mut backend = DryRunBackend::default();
+    execute_journaled(plan, &mut backend)
 }
 
 #[cfg(test)]
@@ -503,5 +661,52 @@ mod tests {
             assert!(fake.calls.is_empty(), "{case:?}");
             assert_eq!(fake.kills, 0, "{case:?}");
         }
+    }
+    #[test]
+    fn journal_records_prefix_failure_and_kill() {
+        let plan = plan();
+        // Fail at populate (index 5): prefix is fork..map,
+        // failed step named, killed, never resumed.
+        let mut fake = Fake {
+            fail_at: Some(5),
+            ..Fake::default()
+        };
+        let (journal, result) = execute_journaled(&plan, &mut fake);
+        assert!(result.is_err());
+        assert_eq!(journal.completed.len(), 5);
+        assert_eq!(journal.failed_step, Some(RestoreStep::PopulatePages));
+        assert!(journal.killed);
+        assert!(!journal.resumed);
+        assert!(journal.invariants_hold());
+        assert_eq!(fake.kills, 1);
+        // Fork failure: no kill, empty prefix.
+        let mut fake = Fake {
+            fail_at: Some(0),
+            ..Fake::default()
+        };
+        let (journal, _) = execute_journaled(&plan, &mut fake);
+        assert!(journal.completed.is_empty());
+        assert!(!journal.killed);
+        assert!(journal.invariants_hold());
+    }
+
+    #[test]
+    fn dry_run_proves_shape_without_forking() {
+        let plan = plan();
+        let (journal, result) = dry_run(&plan);
+        assert!(result.is_ok());
+        assert_eq!(journal.completed, plan.steps);
+        assert!(journal.resumed);
+        assert!(!journal.killed);
+        assert!(journal.invariants_hold());
+        // Malformed plan: untouched journal, named refusal.
+        let mut bad = plan.clone();
+        bad.steps.pop();
+        let (journal, result) = dry_run(&bad);
+        assert!(matches!(
+            result,
+            Err(ExecError::Malformed(MalformedPlan::ResumeNotLastOnly))
+        ));
+        assert_eq!(journal, ExecJournal::untouched());
     }
 }
