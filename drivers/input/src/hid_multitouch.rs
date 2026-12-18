@@ -1762,6 +1762,23 @@ fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
     emitted
 }
 
+/// `ABS_MT_ORIENTATION` from contact geometry (Linux
+/// `mt_process_slot`, issue #2808): 1 when the contact is
+/// wider than tall, 0 otherwise, flipped by the class
+/// `ORIENTATION_INVERT` quirk. Missing geometry reports
+/// 0 — never an invented orientation.
+pub fn mt_orientation(width: Option<i32>, height: Option<i32>, invert: bool) -> i32 {
+    let (Some(w), Some(h)) = (width, height) else {
+        return 0;
+    };
+    let orientation = i32::from(w > h);
+    if invert {
+        1 - orientation
+    } else {
+        orientation
+    }
+}
+
 fn push_touch_for_ptp(
     slot: u8,
     contact_id: u8,
