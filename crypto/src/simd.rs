@@ -493,3 +493,61 @@ pub fn ones_complement_sum(buf: &[u8]) -> Option<u16> {
         None
     }
 }
+
+/// Crypto SIMD level selection (issue #3110): the widest
+/// level the section can actually save/restore wins.
+/// AVX-512 needs the wide (XSAVE) section and is skipped
+/// where Linux prefers YMM (`X86_FEATURE_PREFER_YMM`);
+/// AVX2 needs the wide section too; SSE fits the narrow
+/// section; with no section at all the portable path runs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CryptoSimdLevel {
+    Avx512,
+    Avx2,
+    Sse,
+    Portable,
+}
+
+/// Decide the crypto SIMD level from capabilities and
+/// section availability.
+pub fn crypto_simd_level(
+    avx512: bool,
+    prefer_ymm: bool,
+    avx2: bool,
+    sse: bool,
+    narrow_section: bool,
+    wide_section: bool,
+) -> CryptoSimdLevel {
+    if avx512 && !prefer_ymm && wide_section {
+        CryptoSimdLevel::Avx512
+    } else if avx2 && wide_section {
+        CryptoSimdLevel::Avx2
+    } else if sse && narrow_section {
+        CryptoSimdLevel::Sse
+    } else {
+        CryptoSimdLevel::Portable
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_3110_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_crypto_simd_level_selection() -> TestResult {
+
+        if crypto_simd_level(true, false, true, true, true, true)
+            != CryptoSimdLevel::Avx512
+            || crypto_simd_level(true, true, true, true, true, true)
+                != CryptoSimdLevel::Avx2
+            || crypto_simd_level(true, false, false, true, true, false)
+                != CryptoSimdLevel::Sse
+            || crypto_simd_level(true, false, true, true, false, false)
+                != CryptoSimdLevel::Portable
+        {
+            return TestResult::Fail("widest level the section can save wins");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("crypto/simd", smoke_crypto_simd_level_selection);
+}
