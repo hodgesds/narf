@@ -21,7 +21,7 @@ use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{ina226, lm75, sht3x, HwmonDevice};
+use crate::{ina219, ina226, lm75, sht3x, HwmonDevice};
 
 /// One modelled chip: 16-bit big-endian registers plus byte
 /// registers (the LM75 CONF byte).
@@ -339,3 +339,71 @@ fn smoke_sht3x_bind_and_sysfs() -> TestResult {
     }
 }
 kernel_test_in!("drivers/hwmon/sht3x", smoke_sht3x_bind_and_sysfs);
+
+fn ina219_chip(addr: u8) -> Chip {
+    let mut chip = Chip {
+        addr,
+        words: [0; 256],
+        bytes: [0; 256],
+        sht_reply: None,
+    };
+    chip.words[usize::from(ina219::REG_SHUNT_VOLTAGE)] = 2500; // 25 mV
+    chip.words[usize::from(ina219::REG_BUS_VOLTAGE)] = 3000 << 3; // 12 V
+    chip.words[usize::from(ina219::REG_CURRENT)] = 1500;
+    chip.words[usize::from(ina219::REG_POWER)] = 900;
+    chip
+}
+
+fn smoke_ina219_bind_and_calibrated() -> TestResult {
+    teardown();
+    // Voltage-only bind: no ID registers exist to check, so the
+    // explicitly instantiated client binds and publishes in0/in1
+    // with INA219 scaling (10 uV shunt LSB, bus >> 3 x 4 mV).
+    let bus = ChipBus::new(alloc::vec![ina219_chip(0x40)]);
+    let client = client_on(&bus, 0x40, "ina219");
+    let bound = ina219::bind_clients();
+    crate::sysfs_bridge::populate_hwmon_class();
+    let result = (|| {
+        if bound != 1 {
+            return Err("the ina219 client must bind");
+        }
+        if bus.word(0x40, ina219::REG_CONFIG) != ina219::config::DEFAULT {
+            return Err("probe must write the default config");
+        }
+        let k = hwmon0().ok_or("ina219 did not publish as hwmon0")?;
+        if k.attr_show("name").as_deref() != Some("ina219\n")
+            || k.attr_show("in0_input").as_deref() != Some("25\n")
+            || k.attr_show("in1_input").as_deref() != Some("12000\n")
+        {
+            return Err("ina219 in0/in1 differ from ina2xx channel order");
+        }
+        if k.attr_show("curr1_input").is_some() || k.attr_show("power1_input").is_some() {
+            return Err("uncalibrated ina219 must not publish curr/power");
+        }
+        // Calibrated path: 2 mOhm shunt, 1 mA current LSB ->
+        // CALIBRATION 20480 (INA219 constant, not INA226's 2560),
+        // curr 1500 mA, power 18 W at the 20x power LSB.
+        let dev = narf_scheduler::block_on_spin(ina219::probe_with_shunt(&client, 2000, 1000))
+            .map_err(|_| "calibrated probe must bind")?;
+        if bus.word(0x40, ina219::REG_CALIBRATION) != 20480 {
+            return Err("probe_with_shunt must program CALIBRATION");
+        }
+        if dev.read_current("curr1") != Some(1500)
+            || dev.read_power("power1") != Some(18_000_000)
+            || dev.list_labels() != ["in0", "in1", "curr1", "power1"]
+        {
+            return Err("calibrated curr/power decode wrong");
+        }
+        let bad = narf_scheduler::block_on_spin(ina219::probe_with_shunt(&client, 0, 1000));
+        if bad.is_ok() {
+            return Err("zero shunt must refuse, not fabricate calibration");
+        }
+        Ok(())
+    })();
+    teardown();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/hwmon/ina219", smoke_ina219_bind_and_calibrated);

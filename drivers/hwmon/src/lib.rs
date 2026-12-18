@@ -31,6 +31,7 @@ pub mod bcm_thermal;
 pub mod cooling;
 pub mod coretemp;
 pub mod dell_smm;
+pub mod ina219;
 pub mod ina226;
 pub mod it87;
 pub mod jc42;
@@ -308,6 +309,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-ina226", || {
         ina226::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-ina219", || {
+        ina219::register_initcalls();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "hwmon-sht3x", || {
