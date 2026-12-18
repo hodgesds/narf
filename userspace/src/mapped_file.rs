@@ -935,7 +935,10 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
     drop_advice_records(address_space_id);
     // A fork child dropped before `finish_fork_address_space` ran.
     let _ = FORK_DONT_COPY.lock().remove(&address_space_id);
+    let _ = FORK_WIPE_ON_FORK.lock().remove(&address_space_id);
     let _ = MADV_DONTDUMP_RANGES.lock().remove(&address_space_id);
+    let _ = MADV_DONTFORK_RANGES.lock().remove(&address_space_id);
+    let _ = MADV_WIPEONFORK_RANGES.lock().remove(&address_space_id);
 }
 
 /// Device page restrictions survive fd close and VMA splitting. Resolve the
@@ -4734,49 +4737,85 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     if parent_id == child_id {
         return;
     }
-    let Some(parent_bucket) = existing_mapping_owners(parent_id) else {
-        return;
-    };
+    // No owner bucket is not "nothing to inherit": an anonymous-only
+    // parent still carries madvise flag ranges (#3812) the child
+    // must inherit / have withheld below.
     let mut skipped = Vec::new();
-    let inherited: Vec<_> = parent_bucket
-        .lock()
-        .iter()
-        .filter(|mapping| {
-            // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
-            // child's tree and never duplicated. Its range is removed from
-            // the child's region copy by `finish_fork_address_space`.
-            let dont_copy = mapping.vm_flags.dont_copy;
-            if dont_copy {
-                skipped.push((mapping.base, mapping.len));
-            }
-            !dont_copy
-        })
-        .map(|mapping| MappingOwner {
-            mapper: mapping.mapper.for_space(child_id),
-            base: mapping.base,
-            len: mapping.len,
-            file_offset: mapping.file_offset,
-            ops: Arc::clone(&mapping.ops),
-            futex_identity: mapping.futex_identity,
-            lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
-            provenance: mapping.provenance.clone(),
-            pfn: mapping.pfn,
-            vm_flags: mapping.vm_flags,
-            madvise: mapping.madvise,
-            writeback: mapping.writeback.clone(),
-        })
-        .collect();
+    let inherited: Vec<_> = match existing_mapping_owners(parent_id) {
+        None => Vec::new(),
+        Some(parent_bucket) => parent_bucket
+            .lock()
+            .iter()
+            .filter(|mapping| {
+                // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
+                // child's tree and never duplicated. Its range is removed from
+                // the child's region copy by `finish_fork_address_space`.
+                let dont_copy = mapping.vm_flags.dont_copy;
+                if dont_copy {
+                    skipped.push((mapping.base, mapping.len));
+                }
+                !dont_copy
+            })
+            .map(|mapping| MappingOwner {
+                mapper: mapping.mapper.for_space(child_id),
+                base: mapping.base,
+                len: mapping.len,
+                file_offset: mapping.file_offset,
+                ops: Arc::clone(&mapping.ops),
+                futex_identity: mapping.futex_identity,
+                lifetime: mapping.lifetime.clone(),
+                private_copy: mapping.private_copy,
+                zero_from: mapping.zero_from,
+                provenance: mapping.provenance.clone(),
+                pfn: mapping.pfn,
+                vm_flags: mapping.vm_flags,
+                madvise: mapping.madvise,
+                writeback: mapping.writeback.clone(),
+            })
+            .collect(),
+    };
     mapping_owners(child_id).lock().extend(inherited);
     // Recorded batches are NOT inherited (#737 step 2): clear any the
     // child somehow already holds, so a parent's advise can never
     // install pages in the child's space.
     drop_advice_records(child_id);
+    // `dup_mmap` copies the VMA flags: a child inherits the parent's
+    // VM_DONTDUMP / VM_WIPEONFORK ranges (the madvise range sets are
+    // NARF's stand-in for those flags on anonymous VMAs, #3812), and
+    // VM_DONTFORK ranges are withheld from the child entirely, like
+    // the owner-row VM_DONTCOPY ranges above. WIPEONFORK ranges stay
+    // mapped in the child but read as zeroes, applied by
+    // `finish_fork_address_space` before the child can run.
+    for ranges in [
+        &MADV_DONTDUMP_RANGES,
+        &MADV_DONTFORK_RANGES,
+        &MADV_WIPEONFORK_RANGES,
+    ] {
+        let inherited = ranges.lock().get(&parent_id).cloned();
+        if let Some(inherited) = inherited {
+            ranges.lock().insert(child_id, inherited);
+        }
+    }
+    if let Some(dontfork) = MADV_DONTFORK_RANGES.lock().get(&parent_id).cloned() {
+        skipped.extend(dontfork);
+    }
+    if let Some(wipe) = MADV_WIPEONFORK_RANGES.lock().get(&parent_id).cloned() {
+        if !wipe.is_empty() {
+            FORK_WIPE_ON_FORK.lock().insert(child_id, wipe);
+        }
+    }
     if !skipped.is_empty() {
         FORK_DONT_COPY.lock().insert(child_id, skipped);
     }
 }
+
+/// `VM_WIPEONFORK` ranges a fork child inherited, keyed by the
+/// child's address-space identity: [`finish_fork_address_space`]
+/// discards their contents (Linux zeroes the child's copy in
+/// `dup_mmap` via `vma_iter_clear_gfp` + fresh anonymous pages)
+/// before the child can run.
+static FORK_WIPE_ON_FORK: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// The `VM_DONTCOPY` mappings of an address space, which a fork child does
 /// not get, nor their VMA policies (`dup_mmap` skips the VMA before
@@ -4808,11 +4847,19 @@ static FORK_DONT_COPY: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
 pub(crate) fn finish_fork_address_space(
     child: &narf_memory::AddressSpace,
 ) -> Result<(), AddressSpaceError> {
-    let Some(ranges) = FORK_DONT_COPY.lock().remove(&child.identity()) else {
-        return Ok(());
-    };
-    for (base, len) in ranges {
-        child.punch_fixed(narf_memory::VirtAddr::new(base), len)?;
+    if let Some(ranges) = FORK_DONT_COPY.lock().remove(&child.identity()) {
+        for (base, len) in ranges {
+            child.punch_fixed(narf_memory::VirtAddr::new(base), len)?;
+        }
+    }
+    // WIPEONFORK: the mapping stays, its contents do not. Discard
+    // like MADV_DONTNEED so the child's first read observes zeroes;
+    // a range the region copy does not cover (already punched as
+    // DONTFORK, or a hole) has nothing to wipe.
+    if let Some(ranges) = FORK_WIPE_ON_FORK.lock().remove(&child.identity()) {
+        for (base, len) in ranges {
+            let _ = child.madvise_dontneed(narf_memory::VirtAddr::new(base), len);
+        }
     }
     Ok(())
 }
@@ -4837,24 +4884,57 @@ pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
     })
 }
 
-/// `MADV_DONTDUMP` ranges per address space (#3812): anonymous VMAs
-/// have no owner row to carry `VM_DONTDUMP`, so the madvise state
-/// lives here as merged `(base, len)` ranges and
-/// [`dont_dump_ranges`] unions it with the owner-row flags. Ranges
-/// die with the address space (teardown above); a fork child starts
-/// without them (Linux copies `VM_DONTDUMP` in `dup_mmap` — the
-/// fork-copy of madvise ranges is the disclosed remainder).
+/// Madvise flag ranges per address space (#3812): anonymous VMAs
+/// have no owner row to carry `VM_DONTDUMP` / `VM_DONTFORK` /
+/// `VM_WIPEONFORK`, so the madvise state lives here as merged
+/// `(base, len)` ranges. [`dont_dump_ranges`] unions the dont-dump
+/// set with the owner-row flags; `fork_address_space` withholds
+/// dont-fork ranges from the child, wipes wipe-on-fork contents,
+/// and copies all three sets to the child as `dup_mmap` copies the
+/// flags. Ranges die with the address space (teardown above).
 static MADV_DONTDUMP_RANGES: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
+static MADV_DONTFORK_RANGES: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+static MADV_WIPEONFORK_RANGES: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Which madvise flag range set an update touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MadviseFlag {
+    DontDump,
+    DontFork,
+    WipeOnFork,
+}
 
 /// `madvise(MADV_DONTDUMP / MADV_DODUMP)`: add or remove
 /// `[start, end)` from the space's dont-dump set, keeping it merged
 /// and address-ordered.
 pub(crate) fn madvise_dontdump(address_space_id: u64, start: u64, end: u64, on: bool) {
+    madvise_flag_range(MadviseFlag::DontDump, address_space_id, start, end, on);
+}
+
+/// `madvise(MADV_DONTFORK / MADV_DOFORK / MADV_WIPEONFORK /
+/// MADV_KEEPONFORK)`: the fork-flag half of [`madvise_dontdump`].
+pub(crate) fn madvise_fork_flag(
+    flag: MadviseFlag,
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+    on: bool,
+) {
+    madvise_flag_range(flag, address_space_id, start, end, on);
+}
+
+fn madvise_flag_range(flag: MadviseFlag, address_space_id: u64, start: u64, end: u64, on: bool) {
     if start >= end {
         return;
     }
-    let mut map = MADV_DONTDUMP_RANGES.lock();
+    let mut map = match flag {
+        MadviseFlag::DontDump => MADV_DONTDUMP_RANGES.lock(),
+        MadviseFlag::DontFork => MADV_DONTFORK_RANGES.lock(),
+        MadviseFlag::WipeOnFork => MADV_WIPEONFORK_RANGES.lock(),
+    };
     let ranges = map.entry(address_space_id).or_default();
     if on {
         ranges.push((start, end - start));
@@ -6833,4 +6913,47 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/mapped_file", smoke_madvise_dontdump_ranges);
+
+    /// #3812: DONTFORK/WIPEONFORK range sets merge and subtract like
+    /// DONTDUMP, and a fork child inherits all three sets while the
+    /// parent keeps its own (dup_mmap copies the VMA flags).
+    fn smoke_madvise_fork_flag_ranges() -> TestResult {
+        const PARENT: u64 = 0xF02C_3812;
+        const CHILD: u64 = 0xF02D_3812;
+        for id in [PARENT, CHILD] {
+            let _ = MADV_DONTDUMP_RANGES.lock().remove(&id);
+            let _ = MADV_DONTFORK_RANGES.lock().remove(&id);
+            let _ = MADV_WIPEONFORK_RANGES.lock().remove(&id);
+            let _ = FORK_DONT_COPY.lock().remove(&id);
+            let _ = FORK_WIPE_ON_FORK.lock().remove(&id);
+        }
+        madvise_fork_flag(MadviseFlag::DontFork, PARENT, 0x1000, 0x3000, true);
+        madvise_fork_flag(MadviseFlag::DontFork, PARENT, 0x2000, 0x4000, true);
+        madvise_fork_flag(MadviseFlag::WipeOnFork, PARENT, 0x8000, 0x9000, true);
+        madvise_dontdump(PARENT, 0x5000, 0x6000, true);
+        fork_address_space(PARENT, CHILD);
+        let child_dontfork = MADV_DONTFORK_RANGES.lock().get(&CHILD).cloned();
+        let child_wipe = MADV_WIPEONFORK_RANGES.lock().get(&CHILD).cloned();
+        let child_dump = MADV_DONTDUMP_RANGES.lock().get(&CHILD).cloned();
+        let withheld = FORK_DONT_COPY.lock().get(&CHILD).cloned();
+        let wipe_pending = FORK_WIPE_ON_FORK.lock().get(&CHILD).cloned();
+        if child_dontfork != Some(alloc::vec![(0x1000, 0x3000)])
+            || child_wipe != Some(alloc::vec![(0x8000, 0x1000)])
+            || child_dump != Some(alloc::vec![(0x5000, 0x1000)])
+            || withheld != Some(alloc::vec![(0x1000, 0x3000)])
+            || wipe_pending != Some(alloc::vec![(0x8000, 0x1000)])
+        {
+            return TestResult::Fail("fork did not inherit/withhold madvise flag ranges");
+        }
+        // MADV_DOFORK / MADV_KEEPONFORK subtract again.
+        madvise_fork_flag(MadviseFlag::DontFork, PARENT, 0, 0x1_0000, false);
+        madvise_fork_flag(MadviseFlag::WipeOnFork, PARENT, 0, 0x1_0000, false);
+        if MADV_DONTFORK_RANGES.lock().contains_key(&PARENT)
+            || MADV_WIPEONFORK_RANGES.lock().contains_key(&PARENT)
+        {
+            return TestResult::Fail("DOFORK/KEEPONFORK left ranges behind");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/mapped_file", smoke_madvise_fork_flag_ranges);
 }
