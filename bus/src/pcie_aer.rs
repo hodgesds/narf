@@ -613,14 +613,26 @@ pub fn aer_isr() {
             AER_CORRECTABLE_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         if sts & root_sts::ERR_FATAL_NONFATAL_RECEIVED != 0 {
-            // Differentiate fatal vs non-fatal via FIRST_UE_FATAL.
-            // The ISR doesn't drive recovery; aer_collect_events()
-            // walks again with full classification.
-            if sts & root_sts::FIRST_UNCORRECTABLE_FATAL != 0 {
+            // Differentiate fatal vs non-fatal via FIRST_UE_FATAL,
+            // then drive recovery (#1844): Error Source ID names
+            // the offending function; do_recovery broadcasts to its
+            // registered ErrorCallback (igc today), with link
+            // retrain on this root port as the reset arm. Inline in
+            // IRQ context, like hotplug_isr's dispatch; threaded
+            // deferral (Linux aer_isr_one_error) is the remainder.
+            let fatal = sts & root_sts::FIRST_UNCORRECTABLE_FATAL != 0;
+            if fatal {
                 AER_FATAL_COUNT.fetch_add(1, Ordering::Relaxed);
             } else {
                 AER_NONFATAL_COUNT.fetch_add(1, Ordering::Relaxed);
             }
+            // SAFETY: same AER block as the status read above.
+            let source_id = unsafe {
+                core::ptr::read_volatile(
+                    (cfg_phys + aer + regs::ERROR_SOURCE_IDENTIFICATION as u64) as *const u32,
+                )
+            } & 0xffff;
+            drive_recovery(d, cfg_phys, source_id as u16, fatal);
         }
         crate::pcie_aer_stats::record_rootport(d.addr, sts);
         // Clear the consumed status bits (W1C).
@@ -931,4 +943,97 @@ pub unsafe fn retrain_link_live(
         settle_step,
         timeout_polls,
     )
+}
+
+/// Recovery outcomes driven from `aer_isr` (#1844), by result.
+pub static AER_RECOVERY_RECOVERED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static AER_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static AER_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Error Source ID (Requester ID: bus[15:8], device[7:3],
+/// function[2:0]) to a registry address in the root port's segment.
+pub const fn source_id_to_addr(segment: u16, source_id: u16) -> crate::BusAddr {
+    crate::BusAddr::Pcie(crate::PcieAddr::new(
+        segment,
+        (source_id >> 8) as u8,
+        ((source_id >> 3) & 0x1f) as u8,
+        (source_id & 0x7) as u8,
+    ))
+}
+
+/// Drive `pcie_recovery::do_recovery` for one root-port AER event.
+/// The subtree is the single source function the hardware named;
+/// widening to the full downstream subtree is the remainder.
+fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal: bool) {
+    use crate::pcie_recovery::{
+        do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
+    };
+    use core::sync::atomic::Ordering;
+    let segment = match root.addr {
+        crate::BusAddr::Pcie(addr) => addr.segment,
+        crate::BusAddr::Mmio(_) => 0,
+    };
+    let subtree = [source_id_to_addr(segment, source_id)];
+    let (severity, state) = if fatal {
+        (PciErrSeverity::Fatal, PciChannelState::Frozen)
+    } else {
+        (PciErrSeverity::NonFatal, PciChannelState::Normal)
+    };
+    // SAFETY: cfg_phys is the mapped ECAM window aer_isr validated.
+    let pcie_off = unsafe { crate::hotplug::find_pcie_cap_offset(cfg_phys) };
+    let outcome = do_recovery(&subtree, severity, state, &mut || {
+        let Some(off) = pcie_off else {
+            return ResetResult::Failed;
+        };
+        // SAFETY: root port config page + validated PCIe cap offset.
+        let ok = unsafe {
+            retrain_link_live(
+                cfg_phys,
+                u16::from(off),
+                &mut || core::hint::spin_loop(),
+                10_000,
+            )
+        };
+        if ok {
+            ResetResult::Recovered
+        } else {
+            ResetResult::Failed
+        }
+    });
+    match outcome {
+        RecoveryOutcome::Recovered => {
+            AER_RECOVERY_RECOVERED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        RecoveryOutcome::NoDriver => {
+            AER_RECOVERY_NO_DRIVER_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        RecoveryOutcome::ResetFailed | RecoveryOutcome::Disconnected => {
+            AER_RECOVERY_FAILED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod recovery_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_aer_source_id_to_addr() -> TestResult {
+        // 00:1f.3 -> bus 0, device 31, function 3.
+        let addr = source_id_to_addr(0, (31 << 3) | 3);
+        if addr != crate::BusAddr::Pcie(crate::PcieAddr::new(0, 0, 31, 3)) {
+            return TestResult::Fail("source id decode mismatch");
+        }
+        // Segment is carried from the root port, bus from the ID.
+        let addr = source_id_to_addr(2, (5 << 8) | (1 << 3));
+        if addr != crate::BusAddr::Pcie(crate::PcieAddr::new(2, 5, 1, 0)) {
+            return TestResult::Fail("source id segment/bus mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_aer", smoke_aer_source_id_to_addr);
 }
