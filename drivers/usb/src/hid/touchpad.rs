@@ -1189,3 +1189,51 @@ pub(crate) mod tests {
         smoke_usb_touchpad_transport_error_action
     );
 }
+
+/// What a USB touchpad resume must do (issue #2806): Linux
+/// `mt_resume` / `mt_reset_resume` re-apply the MT mode, and
+/// a reset-resume (device lost state) must also release held
+/// contacts first so no ghost fingers survive. A plain
+/// resume with the mode still applied does nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UsbResumeAction {
+    ReleaseAndReapplyMode,
+    ReapplyMode,
+    None,
+}
+
+/// Decide the resume action from whether this is a
+/// reset-resume, whether the mode survived, and whether
+/// contacts are held.
+pub fn usb_resume_action(
+    reset_resume: bool,
+    mode_applied: bool,
+    held_contacts: bool,
+) -> UsbResumeAction {
+    if reset_resume && held_contacts {
+        UsbResumeAction::ReleaseAndReapplyMode
+    } else if reset_resume || !mode_applied {
+        UsbResumeAction::ReapplyMode
+    } else {
+        UsbResumeAction::None
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2806_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_usb_touchpad_resume_action() -> TestResult {
+
+        if usb_resume_action(true, false, true) != UsbResumeAction::ReleaseAndReapplyMode
+            || usb_resume_action(true, true, false) != UsbResumeAction::ReapplyMode
+            || usb_resume_action(false, false, true) != UsbResumeAction::ReapplyMode
+            || usb_resume_action(false, true, true) != UsbResumeAction::None
+        {
+            return TestResult::Fail("reset-resume releases + reapplies; plain resume is a no-op");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/touchpad", smoke_usb_touchpad_resume_action);
+}
