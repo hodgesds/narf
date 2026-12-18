@@ -40,6 +40,18 @@ pub const POLLOUT: i16 = 0x0004;
 pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
+/// Normal data readable (Linux `POLLRDNORM`); reported
+/// beside `POLLIN` for stream sockets.
+pub const POLLRDNORM: i16 = 0x0040;
+/// Priority band readable (Linux `POLLRDBAND`). Ordinary
+/// TCP data does not raise band bits; the constant exists
+/// so interest masks can name it (#4124).
+pub const POLLRDBAND: i16 = 0x0080;
+/// Normal data writable (Linux `POLLWRNORM`); reported
+/// beside `POLLOUT` when the send buffer has room.
+pub const POLLWRNORM: i16 = 0x0100;
+/// Priority band writable (Linux `POLLWRBAND`).
+pub const POLLWRBAND: i16 = 0x0200;
 pub const POLLRDHUP: i16 = 0x2000;
 
 #[repr(C)]
@@ -324,9 +336,17 @@ pub const EPOLL_CTL_DEL: c_int = 2;
 pub const EPOLL_CTL_MOD: c_int = 3;
 
 pub const EPOLLIN: u32 = 0x0001;
+/// Urgent data (Linux `EPOLLPRI`): published on `MSG_OOB`
+/// arrival (#4124).
+pub const EPOLLPRI: u32 = 0x0002;
 pub const EPOLLOUT: u32 = 0x0004;
 pub const EPOLLERR: u32 = 0x0008;
 pub const EPOLLHUP: u32 = 0x0010;
+pub const EPOLLRDNORM: u32 = 0x0040;
+pub const EPOLLRDBAND: u32 = 0x0080;
+pub const EPOLLWRNORM: u32 = 0x0100;
+pub const EPOLLWRBAND: u32 = 0x0200;
+pub const EPOLLRDHUP: u32 = 0x2000;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug, Default)]
