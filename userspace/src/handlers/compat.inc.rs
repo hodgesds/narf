@@ -545,6 +545,66 @@ pub fn root_pin(task: u64) -> Option<FsPath> {
     task_map_get(&FS_PATH_TABLE, fs_key(task)).and_then(|paths| paths.root)
 }
 
+/// `getcwd` rendered from the pins (Linux `prepend_path(&pwd, &root)`):
+/// the cwd dentry's current path, so a renamed cwd reports its new
+/// name and a removed cwd is `Deleted` even if the same path was
+/// re-created afterwards — the two cases the cwd string cannot
+/// express (#3177). `Unavailable` (no pin, lazy-detached mount, cwd
+/// outside the root pin) leaves the caller on the string funnel.
+pub(crate) enum PinnedCwd {
+    Path(alloc::string::String),
+    Deleted,
+    Unavailable,
+}
+
+pub(crate) fn cwd_from_pin(task: u64) -> PinnedCwd {
+    let Some(pwd) = pwd_pin(task) else {
+        return PinnedCwd::Unavailable;
+    };
+    if pwd.dentry.is_dropped() {
+        return PinnedCwd::Deleted;
+    }
+    let mount_link = |mount_id: u64| match current_mount_namespace() {
+        Some(ns) => ns.mount_by_id(mount_id),
+        None => narf_filesystem::registry().mount_by_id(mount_id),
+    };
+    let Some(pwd_link) = mount_link(pwd.mount_id) else {
+        return PinnedCwd::Unavailable;
+    };
+    // `d_path` returning None here means the cwd or an ancestor below
+    // the mount root was dropped: Linux's `d_unlinked(pwd.dentry)`
+    // ENOENT, decided before any length or copy check.
+    let Some(host) = render_dentry_dir(&pwd.dentry, &pwd_link) else {
+        return PinnedCwd::Deleted;
+    };
+    let root_host = match root_pin(task) {
+        None => alloc::string::String::from("/"),
+        Some(root) => {
+            let Some(root_link) = mount_link(root.mount_id) else {
+                return PinnedCwd::Unavailable;
+            };
+            match render_dentry_dir(&root.dentry, &root_link) {
+                Some(rendered) => rendered,
+                None => return PinnedCwd::Unavailable,
+            }
+        }
+    };
+    if root_host == "/" {
+        PinnedCwd::Path(host)
+    } else if host == root_host {
+        PinnedCwd::Path(alloc::string::String::from("/"))
+    } else if let Some(rest) = host
+        .strip_prefix(root_host.as_str())
+        .filter(|rest| rest.starts_with('/'))
+    {
+        PinnedCwd::Path(alloc::string::String::from(rest))
+    } else {
+        // Cwd outside the root pin (pivot/chroot edge): the string
+        // funnel owns that spelling.
+        PinnedCwd::Unavailable
+    }
+}
+
 /// The pin for the registry's initial mount as `task` sees it: the mount
 /// covering `/` in the task's namespace, its root dentry, its id, its
 /// superblock pin. This is what a task that never chdir'd or chrooted
