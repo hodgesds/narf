@@ -14,6 +14,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod mitigations;
+pub mod dr7_codec;
 pub mod mmio;
 pub mod percpu;
 pub mod speculation;
