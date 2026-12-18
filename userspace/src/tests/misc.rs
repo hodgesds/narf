@@ -1540,6 +1540,56 @@ fn smoke_userspace_prctl_name_round_trip() -> TestResult {
         }
     }
 
+    // PR_GET_AUXV = 63: returns the full saved-auxv size and copies
+    // min(size, arg3). No exec recorded one for this fixture task, so
+    // the saved vector is the lone AT_NULL entry (16 bytes).
+    fn call2(op: u64, a: u64, b: u64) -> Option<SyscallReturn> {
+        let mut ctx = FakeCtx {
+            args: SyscallArgs {
+                arg0: op,
+                arg1: a,
+                arg2: b,
+                ..SyscallArgs::default()
+            },
+            ret: None,
+        };
+        kernel_syscall_entry(Syscall::Prctl.raw(), &mut ctx);
+        ctx.ret
+    }
+    let mut auxv_buf = [0xAAu8; 32];
+    let r = call2(63, auxv_buf.as_mut_ptr() as u64, 32);
+    if !matches!(r, Some(rr) if rr.status == SyscallReturn::OK && rr.value == 16) {
+        return TestResult::Fail("PR_GET_AUXV did not return the saved auxv size");
+    }
+    if auxv_buf[..16] != [0u8; 16] || auxv_buf[16] != 0xAA {
+        return TestResult::Fail("PR_GET_AUXV copied past the AT_NULL entry");
+    }
+    // A zero-length buffer still reports the size (Linux returns
+    // sizeof(saved_auxv) regardless of the copy length).
+    let r = call2(63, 0, 0);
+    if !matches!(r, Some(rr) if rr.status == SyscallReturn::OK && rr.value == 16) {
+        return TestResult::Fail("PR_GET_AUXV with len 0 did not report the size");
+    }
+
+    // PR_SET_PTRACER = 0x59616d61: ANY (-1) and clear (0) succeed; a
+    // nonexistent pid and values below -1 are EINVAL.
+    for (arg, want_ok) in [
+        ((-1i64) as u64, true),
+        (0, true),
+        (999_999, false),
+        ((-2i64) as u64, false),
+    ] {
+        let r = call(0x5961_6d61, arg);
+        let ok = matches!(r, Some(rr) if rr.status == SyscallReturn::OK && rr.value == 0);
+        let einval = matches!(
+            r,
+            Some(rr) if rr.status == SyscallReturn::OK && rr.value == (-22i64) as u64,
+        );
+        if ok != want_ok || (!want_ok && !einval) {
+            return TestResult::Fail("PR_SET_PTRACER validation diverged from Linux");
+        }
+    }
+
     crate::handlers::__test_prctl_reset();
     __test_clear_global();
     TestResult::Pass

@@ -11816,6 +11816,15 @@ pub fn proc_auxv_of(pid: u64) -> alloc::vec::Vec<u8> {
         .unwrap_or_else(|| alloc::vec![0u8; 16])
 }
 
+/// Packed auxv bytes keyed by scheduler task id directly (no pid
+/// translation) — `PR_GET_AUXV` reads the caller's own saved vector.
+pub(crate) fn auxv_of_task(task: u64) -> alloc::vec::Vec<u8> {
+    crate::proc_identity::read(task, |state| state.auxv.clone())
+        .flatten()
+        .map(|bytes| bytes.as_ref().clone())
+        .unwrap_or_else(|| alloc::vec![0u8; 16])
+}
+
 /// Record NUL-separated environ for a scheduler task at execve time. Procfs
 /// readers translate their visible process ID to this key before lookup.
 pub fn set_proc_environ(task: u64, envp: &[&str]) {

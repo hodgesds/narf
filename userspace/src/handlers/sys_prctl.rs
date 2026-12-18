@@ -610,6 +610,55 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             let on = current_address_space().is_some_and(|a| narf_memory::ksm::merge_any(&a));
             ctx.set_return(SyscallReturn::ok(u64::from(on)));
         }
+        63 /* PR_GET_AUXV */ => {
+            // `kernel/sys.c::prctl_get_auxv`: copy
+            // `min(arg3, sizeof(saved_auxv))` bytes to arg2 and return
+            // the full saved size, so a short buffer still learns how
+            // much there is. NARF's saved vector is the packed auxv
+            // recorded at exec (the same bytes /proc/self/auxv shows).
+            let auxv = auxv_of_task(task);
+            let len = core::cmp::min(arg_b as usize, auxv.len());
+            // SAFETY: copy_to_user range-validates the caller's buffer.
+            if len != 0 && unsafe { copy_to_user(arg_a, &auxv[..len]) }.is_err() {
+                ctx.set_return(fail);
+                return;
+            }
+            ctx.set_return(SyscallReturn::ok(auxv.len() as u64));
+        }
+        0x5961_6d61 /* PR_SET_PTRACER */ => {
+            // Yama `prctl_set_ptracer` (`security/yama/yama_lsm.c`):
+            // arg2 is a pid, 0 clears the declaration, and
+            // PR_SET_PTRACER_ANY (-1) allows any tracer. A named pid
+            // must exist and must not be in the caller's thread group;
+            // both are EINVAL. The declaration is recorded in
+            // PrctlState; with Yama scope 0 there is no descendant
+            // restriction for it to exempt from yet, so attach checks
+            // do not consult it — but crash-handler setup that calls
+            // this (Chrome, systemd-coredump helpers) now succeeds
+            // instead of failing EINVAL on an unknown option.
+            let declared = arg_a as i64;
+            if declared < -1 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            if declared > 0 {
+                let pid = declared as u64;
+                let Some(target) = pid_to_task_raw(pid).or_else(|| linux_tid_to_task_raw(pid))
+                else {
+                    ctx.set_return(errno_ret(EINVAL));
+                    return;
+                };
+                if same_thread_group(task, target) {
+                    ctx.set_return(errno_ret(EINVAL));
+                    return;
+                }
+            }
+            if !modify_prctl(task, |s| s.ptracer = declared) {
+                ctx.set_return(errno_ret(ENOSYS));
+                return;
+            }
+            ctx.set_return(SyscallReturn::ok(0));
+        }
         PR_FUTEX_HASH => {
             // `kernel/sys.c`: `prctl_get_futex_hash` returns the number
             // of slots in the process's private futex hash, or 0 when
