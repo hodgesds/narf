@@ -74,6 +74,7 @@
 #![deny(missing_debug_implementations)]
 
 extern crate alloc;
+pub mod spi_frame;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -130,8 +131,10 @@ pub struct FingerprintDevice {
 // blocks self-document.
 pub const SYNAPTICS_VID: u16 = 0x06CB;
 pub const GOODIX_VID: u16 = 0x27C6;
+pub mod transport_select;
 pub const VALIDITY_VID: u16 = 0x138A;
 pub const ELAN_VID: u16 = 0x04F3;
+pub mod i2c_frame;
 
 /// Master VID/PID table covering the common laptop fingerprint
 /// readers (Lenovo / Dell / HP / ASUS business class).
