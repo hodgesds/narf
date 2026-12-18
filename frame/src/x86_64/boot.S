@@ -124,6 +124,23 @@ _start:
     test ebp, 0x1FFFFF
     jnz .Lplaced_bad
 
+    /* Paint the stack + guard below it (#4036, the aarch64
+     * boot_stack shape): overflow past stack_bottom changes
+     * guard words instead of silently corrupting the reloc_*
+     * scratch / page tables below. eax/ebx/ebp preserved. */
+    mov ecx, offset stack_guard_bottom
+    add ecx, ebp
+    mov edx, offset stack_top
+    add edx, ebp
+    mov esi, 0x4b535441
+.Lpaint_boot_stack:
+    cmp ecx, edx
+    jae .Lpainted_boot_stack
+    mov [ecx], esi
+    add ecx, 4
+    jmp .Lpaint_boot_stack
+.Lpainted_boot_stack:
+
     /* Stack: 64 KiB in .boot.data, in the running image. */
     mov esp, offset stack_top
     add esp, ebp
@@ -1023,8 +1040,15 @@ reloc_avoid:    .fill 32, 8, 0                  /* 32 x (base, length) */
  * 16 rather than 8 because that is what the SysV ABI wants at a function
  * boundary, so the fix does not depend on the guard's threshold. */
 .align 16
+/* Painted guard below the boot stack (#4036): checked after
+ * init by x86_64::boot_stack::usage, mirroring aarch64. */
+.global stack_guard_bottom
+stack_guard_bottom:
+    .skip 4096 * 4
+.global stack_bottom
 stack_bottom:
     .skip 4096 * 16
+.global stack_top
 stack_top:
 
 /* ─── bzImage 32-bit entry (kexec, #4008/#4158) ───────────────────── */

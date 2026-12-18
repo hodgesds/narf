@@ -1229,7 +1229,7 @@ pub fn register_initcalls() {
     // binds against the same host whichever customer converts first.
     // Allocates nothing until a module binds.
     drm_module_host::install();
-    #[cfg(feature = "amdgpu")]
+    #[cfg(all(feature = "amdgpu", not(feature = "amdgpu-module-only")))]
     narf_init::register(Stage::Subsys, "amdgpu-pci", || {
         amdgpu::register_pci_driver();
         InitResult::Ok
@@ -1243,7 +1243,7 @@ pub fn register_initcalls() {
         aspeed::register_pci_driver();
         InitResult::Ok
     });
-    #[cfg(feature = "intel")]
+    #[cfg(all(feature = "intel", not(feature = "intel-module-only")))]
     narf_init::register(Stage::Subsys, "intel-gpu-pci", || {
         intel_gpu::register_pci_driver();
         InitResult::Ok
@@ -1256,7 +1256,7 @@ pub fn register_initcalls() {
         vmware_svga::register_pci_driver();
         InitResult::Ok
     });
-    #[cfg(feature = "intel")]
+    #[cfg(all(feature = "intel", not(feature = "intel-module-only")))]
     narf_init::register(Stage::Late, "intel-gpu-dp-bridge", || {
         intel_gpu_dp_bridge::register_bridge();
         InitResult::Ok
@@ -1449,6 +1449,6 @@ pub fn register_initcalls() {
 /// mounted; `bare_main` calls this after
 /// `narf_firmware::register_rootfs_scan_initcall()`.
 pub fn register_rootfs_firmware_initcalls() {
-    #[cfg(feature = "amdgpu")]
+    #[cfg(all(feature = "amdgpu", not(feature = "amdgpu-module-only")))]
     amdgpu_phoenix_handoff::register_initcalls();
 }

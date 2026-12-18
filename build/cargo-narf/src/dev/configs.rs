@@ -50,12 +50,17 @@
 //! the dual-build UVC leaf `uvcvideo`
 //! (`drivers/video/uvcvideo`; built-in binder in the USB
 //! facade, suppressed via its `uvc-module-only` feature).
+//! `[drivers.gpu]` is `amdgpu`/`intel` (#3976): the facade is
+//! always linked, so `"y"` is today's composition and `"n"`
+//! suppresses that vendor's built-in PCI registration via frame
+//! `*-no-builtin` forwarding; `"m"` is a hard error until the
+//! GPU datapath KABI lands (registration-only `.ko`s).
 //! `[drivers.platform]` / `[drivers.serial]` also carry the
 //! bcm2835 leaf keys (tracker #3944, Lane 8): their facades are
 //! always linked, so `"y"` is the plain built-in registration and
 //! `"n"`/`"m"` emit a frame `*-no-builtin` suppression feature
-//! (the accel `intel-npu-no-builtin` pattern). `[drivers.gpu]`
-//! is valid from lane 2 only; usb/fs/etc. have no valid keys yet.
+//! (the accel `intel-npu-no-builtin` pattern). fs/etc. have no
+//! valid keys yet.
 //! An unknown table or key is a hard error. Values are the exact
 //! lowercase strings `"y"` / `"n"` / `"m"`.
 //!
@@ -350,6 +355,18 @@ pub const VIDEO_KEYS: &[&str] = &["uvcvideo"];
 /// shape); the transport/console/net built-ins are not
 /// selectable and stay in for the `.ko` to bind through.
 pub const VIRTIO_KEYS: &[&str] = &["blk"];
+
+/// Per-driver keys of `[drivers.gpu]`: the two vendor feature
+/// sets of the always-linked `narf-drivers-gpu` facade (#3976).
+/// `"y"` registers the vendor built in (today's composition);
+/// `"n"` suppresses its built-in PCI initcalls via the facade's
+/// `*-module-only` features, forwarded by frame. `"m"` is NOT
+/// valid: every GPU `.ko` is registration-only until the
+/// datapath KABI (#1027/#3976) lands, so it stays a hard error
+/// through the [`MODULE_CRATES`] gate, never a silent `"n"`.
+/// aspeed/qxl/vmware/sysfb have no facade feature seam yet and
+/// stay built in either way (named remainder on #3976).
+pub const GPU_KEYS: &[&str] = &["amdgpu", "intel"];
 
 /// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
 /// crates under `drivers/usb/` (#4080 remainder item 1). Every
@@ -692,6 +709,8 @@ pub struct DriverConfig {
     pub video: BTreeMap<&'static str, Selection>,
     /// `[drivers.virtio]`, one entry per key in [`VIRTIO_KEYS`].
     pub virtio: BTreeMap<&'static str, Selection>,
+    /// `[drivers.gpu]`, one entry per key in [`GPU_KEYS`].
+    pub gpu: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -717,6 +736,7 @@ impl DriverConfig {
                 .collect(),
             video: VIDEO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             virtio: VIRTIO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            gpu: GPU_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -820,13 +840,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "thunderbolt" => (THUNDERBOLT_KEYS, &mut config.thunderbolt),
                 "video" => (VIDEO_KEYS, &mut config.video),
                 "virtio" => (VIRTIO_KEYS, &mut config.virtio),
-                "gpu" => {
-                    bail!(
-                        "unknown table in {}: [drivers.gpu] has no selection surface yet — \
-                     the gpu keys (amdgpu, intel) become valid in lane 2",
-                        file.display()
-                    );
-                }
+                "gpu" => (GPU_KEYS, &mut config.gpu),
                 other => {
                     bail!(
                         "unknown table in {}: [drivers.{other}] has no selection surface yet",
@@ -962,6 +976,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("thunderbolt", &config.thunderbolt),
         ("video", &config.video),
         ("virtio", &config.virtio),
+        ("gpu", &config.gpu),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -1101,6 +1116,16 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // staging the .ko.
     if config.virtio["blk"] != Selection::Yes {
         features.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
+    }
+    // GPU vendors: facade always linked (bluetooth shape); "n"
+    // suppresses the vendor's built-in PCI registration. "m"
+    // never reaches here — the MODULE_CRATES gate above refuses
+    // it until a GPU .ko carries a real datapath (#3976).
+    if config.gpu["amdgpu"] != Selection::Yes {
+        features.push("amdgpu-no-builtin".to_string());
+    }
+    if config.gpu["intel"] != Selection::Yes {
+        features.push("intel-gpu-no-builtin".to_string());
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1267,7 +1292,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 11] = [
+        let groups: [(&str, &[&str]); 12] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1279,6 +1304,7 @@ mod tests {
             ("thunderbolt", THUNDERBOLT_KEYS),
             ("video", VIDEO_KEYS),
             ("virtio", VIRTIO_KEYS),
+            ("gpu", GPU_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1296,8 +1322,8 @@ mod tests {
         }
         // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
-        // 1 video + 1 virtio.
-        assert_eq!(expressed, 60);
+        // 1 video + 1 virtio + 2 gpu.
+        assert_eq!(expressed, 62);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1358,6 +1384,8 @@ mod tests {
         expected.push("thunderbolt-nhi-no-builtin".to_string());
         expected.push("narf-drivers-usb/uvc-module-only".to_string());
         expected.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
+        expected.push("amdgpu-no-builtin".to_string());
+        expected.push("intel-gpu-no-builtin".to_string());
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -1417,6 +1445,8 @@ mod tests {
             "thunderbolt-nhi-no-builtin".to_string(),
             "narf-drivers-usb/uvc-module-only".to_string(),
             "narf-drivers-virtio/virtio-blk-module-only".to_string(),
+            "amdgpu-no-builtin".to_string(),
+            "intel-gpu-no-builtin".to_string(),
         ];
         expected.extend(WIRELESS_KEYS.iter().map(|key| {
             format!(
@@ -1610,6 +1640,11 @@ mod tests {
                 config.virtio.keys().copied().collect::<Vec<_>>(),
                 VIRTIO_KEYS,
                 "preset {name} is missing virtio keys"
+            );
+            assert_eq!(
+                config.gpu.keys().copied().collect::<Vec<_>>(),
+                GPU_KEYS,
+                "preset {name} is missing gpu keys"
             );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
@@ -1896,13 +1931,30 @@ mod tests {
     }
 
     #[test]
-    fn gpu_table_errors_in_lane_1() {
-        let err = load_file(&write_temp("[drivers.gpu]\namdgpu = \"y\"\n", "gpu"))
-            .expect_err("[drivers.gpu] must fail in lane 1");
-        assert!(
-            err.to_string().contains("lane 2"),
-            "error says when it lands: {err}"
-        );
+    fn gpu_table_selects_y_n_and_refuses_m() {
+        // #3976: y = today's composition, n = suppression
+        // feature, m = hard error (registration-only .ko).
+        for (key, feature) in [
+            ("amdgpu", "amdgpu-no-builtin"),
+            ("intel", "intel-gpu-no-builtin"),
+        ] {
+            let config =
+                resolve_text(&format!("[drivers.gpu]\n{key} = \"n\"\n")).expect("gpu n resolves");
+            assert!(
+                config.features.iter().any(|f| f == feature),
+                "{key}=n suppresses the built-in"
+            );
+            assert!(config.modules.is_empty());
+            let config =
+                resolve_text(&format!("[drivers.gpu]\n{key} = \"y\"\n")).expect("gpu y resolves");
+            assert!(!config.features.iter().any(|f| f == feature));
+            let err = resolve_text(&format!("[drivers.gpu]\n{key} = \"m\"\n"))
+                .expect_err("gpu m must fail until datapath KABI");
+            assert!(err.to_string().contains(key), "{err}");
+        }
+        let err =
+            resolve_text("[drivers.gpu]\nnvidia = \"y\"\n").expect_err("unknown gpu key must fail");
+        assert!(err.to_string().contains("nvidia"), "{err}");
     }
 
     #[test]

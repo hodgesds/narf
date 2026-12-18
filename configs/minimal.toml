@@ -70,3 +70,7 @@ uvcvideo = "n"
 
 [drivers.virtio]
 blk = "n"
+
+[drivers.gpu]
+amdgpu = "n"
+intel = "n"
