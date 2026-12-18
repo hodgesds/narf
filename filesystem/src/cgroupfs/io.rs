@@ -602,3 +602,70 @@ pub(crate) fn charge_io(pid: u64, unit: &'static str, dir: IoDir, bytes: u64) ->
     });
     at - now
 }
+
+/// One parsed `io.cost.qos` line (cgroup-v2.rst \u{00a7}IO): the
+/// device, control mode and cost model, with the linear-model
+/// coefficients when present. Parsing/validation only; cost
+/// enforcement (iocost proper) is the #4117 remainder, and
+/// nothing here charges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IoCostQos {
+    pub dev: u64,
+    /// `ctrl=user` (only mode Linux accepts today).
+    pub ctrl_user: bool,
+    /// `model=linear` (only model Linux accepts today).
+    pub model_linear: bool,
+    pub rbps: Option<u64>,
+    pub rseqiops: Option<u64>,
+    pub rrandiops: Option<u64>,
+    pub wbps: Option<u64>,
+    pub wseqiops: Option<u64>,
+    pub wrandiops: Option<u64>,
+}
+
+/// Parse an `io.cost.qos` write: `MAJ:MIN ctrl=user
+/// model=linear rbps=N ...`. Unknown keys, a non-user ctrl, a
+/// non-linear model, or a malformed device are refused, as
+/// Linux refuses them, rather than stored-and-ignored.
+pub fn parse_io_cost_qos(text: &str) -> Option<IoCostQos> {
+    let mut fields = text.split_whitespace();
+    let dev = parse_dev(fields.next()?).ok()?;
+    let mut qos = IoCostQos {
+        dev,
+        ..IoCostQos::default()
+    };
+    for field in fields {
+        let (key, value) = field.split_once('=')?;
+        match key {
+            "ctrl" => qos.ctrl_user = value == "user",
+            "model" => qos.model_linear = value == "linear",
+            "rbps" => qos.rbps = Some(value.parse().ok()?),
+            "rseqiops" => qos.rseqiops = Some(value.parse().ok()?),
+            "rrandiops" => qos.rrandiops = Some(value.parse().ok()?),
+            "wbps" => qos.wbps = Some(value.parse().ok()?),
+            "wseqiops" => qos.wseqiops = Some(value.parse().ok()?),
+            "wrandiops" => qos.wrandiops = Some(value.parse().ok()?),
+            _ => return None,
+        }
+        if (key == "ctrl" && !qos.ctrl_user) || (key == "model" && !qos.model_linear) {
+            return None;
+        }
+    }
+    (qos.ctrl_user && qos.model_linear).then_some(qos)
+}
+
+#[cfg(test)]
+mod lanef_iocost_qos_tests {
+    use super::*;
+
+    #[test]
+    fn io_cost_qos_parse_and_refuse() {
+        let q = parse_io_cost_qos("8:0 ctrl=user model=linear rbps=100 wbps=50").unwrap();
+        assert_eq!(q.dev, 8 << 20);
+        assert_eq!((q.rbps, q.wbps), (Some(100), Some(50)));
+        assert_eq!(parse_io_cost_qos("8:0 ctrl=auto model=linear"), None);
+        assert_eq!(parse_io_cost_qos("8:0 ctrl=user model=foo"), None);
+        assert_eq!(parse_io_cost_qos("8:0 ctrl=user model=linear bogus=1"), None);
+        assert_eq!(parse_io_cost_qos("ctrl=user model=linear"), None);
+    }
+}
