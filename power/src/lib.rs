@@ -40,6 +40,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+pub mod cpufreq_pss_fallback;
 pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
