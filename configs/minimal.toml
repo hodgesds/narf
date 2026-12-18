@@ -64,3 +64,6 @@ storage = "n"
 
 [drivers.thunderbolt]
 nhi = "n"
+
+[drivers.video]
+uvcvideo = "n"

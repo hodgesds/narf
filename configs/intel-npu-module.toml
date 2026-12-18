@@ -22,3 +22,6 @@ storage = "y"
 
 [drivers.thunderbolt]
 nhi = "y"
+
+[drivers.video]
+uvcvideo = "y"
