@@ -395,7 +395,7 @@ pub fn exfat_entry_set_checksum(entries: &[[u8; 32]]) -> u16 {
             if index == 0 && (byte_index == 2 || byte_index == 3) {
                 continue;
             }
-            sum = ((sum << 15) | (sum >> 1)).wrapping_add(u16::from(byte));
+            sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
         }
     }
     sum
@@ -471,9 +471,7 @@ pub fn exfat_validate_entry_set(entries: &[[u8; 32]]) -> ExfatEntrySetVerdict {
 /// Name capacity of a set: each name entry holds 15 UTF-16 code units,
 /// and the stream extension's `name_length` (1..=255) must fit.
 pub fn exfat_name_fits(name_entries: u8, name_length: u8) -> bool {
-    name_length >= 1
-        && usize::from(name_length) <= usize::from(name_entries) * 15
-        && name_length <= 255
+    name_length >= 1 && usize::from(name_length) <= usize::from(name_entries) * 15
 }
 
 /// Secondary count a name of `name_length` code units needs:

@@ -26,7 +26,6 @@
 //! `CAP_SYS_RAWIO` — a spidev descriptor reaches every device on
 //! the bus with no kernel driver in between.
 
-use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;

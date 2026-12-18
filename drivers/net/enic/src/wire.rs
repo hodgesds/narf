@@ -304,10 +304,10 @@ impl ResTable {
     /// least one WQ, RQ and CQ plus a devcmd region (either
     /// generation). This is admission only — presence does not
     /// prove firmware will accept OPEN/INIT/ENABLE.
-    pub fn admits_datapath(self) -> bool {
-        let queues = [self.wq, self.rq, self.cq]
-            .iter()
-            .all(|r| r.is_some_and(|r| r.count > 0));
+    pub const fn admits_datapath(self) -> bool {
+        let queues = matches!(self.wq, Some(r) if r.count > 0)
+            && matches!(self.rq, Some(r) if r.count > 0)
+            && matches!(self.cq, Some(r) if r.count > 0);
         queues && (self.devcmd.is_some() || self.devcmd2.is_some())
     }
 }
@@ -1225,7 +1225,7 @@ mod tests {
             return TestResult::Fail("enic bringup plan order/polling wrong");
         }
         // Unwind tears down only what was created, in order.
-        let (steps, n) = unwind_plan(0);
+        let (_steps, n) = unwind_plan(0);
         if n != 0 {
             return TestResult::Fail("enic unwind of nothing not empty");
         }

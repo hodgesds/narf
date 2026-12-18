@@ -10,7 +10,7 @@
 //!
 //! One virtqueue (0, req_vq) carries flush requests; the device
 //! config publishes the persistent-memory region as `le64 start`
-//! + `le64 size`. This slice matches the device, negotiates via
+//! and `le64 size`. This slice matches the device, negotiates via
 //! the shared transport core, validates and records the region,
 //! and implements the synchronous flush round-trip. It does not
 //! publish an nvdimm/DAX surface: that consumer decision is the
@@ -318,7 +318,7 @@ pub fn with_controller<R>(f: impl FnOnce(&VirtioPmemPci) -> R) -> Option<R> {
     CONTROLLER.lock().as_ref().map(f)
 }
 
-#[cfg(any(test, feature = "kernel-tests"))]
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};

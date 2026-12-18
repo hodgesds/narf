@@ -21,6 +21,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["builtin"]
+kernel-test = []
 rtl8125-module-only = []
 rtl8127-module-only = []
 builtin = [

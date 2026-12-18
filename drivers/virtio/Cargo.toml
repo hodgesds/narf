@@ -47,6 +47,7 @@ zeroize           = { version = "1", default-features = false, features = ["allo
 # initcall is not registered, so the device falls through to the module's
 # `narf_register_pci_driver` matches. Off in every normal build.
 virtio-blk-module-only = []
+kernel-test = []
 
 [lints]
 workspace = true
