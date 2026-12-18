@@ -3354,3 +3354,92 @@ impl PersistentQueueRing {
         }
     }
 }
+
+/// Persistent user exec queue (#3507 P2): a queue bound to one
+/// user context and one VM for its whole life, as in Linux xe.
+/// Registration/policy/scheduling-enable happen once at create;
+/// submission is ring append (`PersistentQueueRing`), priority
+/// updates go to the live registration, and deregistration
+/// happens only on context close, ban or reset -- never per
+/// job. A queue bound to a VM refuses work for any other VM
+/// (PDP0/ASID stability). Doorbell dispatch (P3) stays
+/// ungrounded; dispatch remains SCHED_CONTEXT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PersistentUserQueue {
+    pub ring: PersistentQueueRing,
+    pub vm_id: u32,
+    pub priority: u8,
+    pub closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserQueueVerdict {
+    Appended { offset: u32, seqno: u32 },
+    RefuseClosed,
+    RefuseWrongVm,
+    RefuseRing(QueueAppend),
+}
+
+impl PersistentUserQueue {
+    pub(crate) fn create(ring_bytes: u32, vm_id: u32, priority: u8) -> Self {
+        let mut ring = PersistentQueueRing::new(ring_bytes);
+        ring.register();
+        Self {
+            ring,
+            vm_id,
+            priority,
+            closed: false,
+        }
+    }
+    /// Submit one job for `vm_id`: append, never re-register.
+    pub(crate) fn submit(&mut self, vm_id: u32, job_bytes: u32) -> UserQueueVerdict {
+        if self.closed {
+            return UserQueueVerdict::RefuseClosed;
+        }
+        if vm_id != self.vm_id {
+            return UserQueueVerdict::RefuseWrongVm;
+        }
+        match self.ring.append(job_bytes) {
+            QueueAppend::Appended { offset, seqno, .. } => {
+                UserQueueVerdict::Appended { offset, seqno }
+            }
+            other => UserQueueVerdict::RefuseRing(other),
+        }
+    }
+    /// Priority KLV update on the live registration; returns
+    /// false once closed/banned (caller must not emit the KLV).
+    pub(crate) fn set_priority(&mut self, priority: u8) -> bool {
+        if self.closed || self.ring.banned {
+            return false;
+        }
+        self.priority = priority;
+        true
+    }
+    /// Context close / ban / reset: the only teardown paths.
+    pub(crate) fn destroy(&mut self, ban: bool) {
+        self.closed = true;
+        self.ring.deregister(ban);
+    }
+}
+
+#[cfg(test)]
+mod persistent_user_queue_tests {
+    use super::*;
+    #[test]
+    fn queue_lives_across_jobs_and_binds_one_vm() {
+        let mut q = PersistentUserQueue::create(8192, 7, 1);
+        assert!(matches!(
+            q.submit(7, 64),
+            UserQueueVerdict::Appended { seqno: 1, .. }
+        ));
+        assert!(matches!(
+            q.submit(7, 64),
+            UserQueueVerdict::Appended { seqno: 2, .. }
+        ));
+        assert_eq!(q.submit(8, 64), UserQueueVerdict::RefuseWrongVm);
+        assert!(q.set_priority(3));
+        q.destroy(false);
+        assert_eq!(q.submit(7, 64), UserQueueVerdict::RefuseClosed);
+        assert!(!q.set_priority(0));
+    }
+}

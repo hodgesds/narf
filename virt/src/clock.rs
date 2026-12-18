@@ -1143,3 +1143,64 @@ mod lane8_clock_tests {
         assert!(!pv_eoi_claimable(false, true));
     }
 }
+
+/// PV feature claim matrix (#4171 item 6): every claimed
+/// KVM_FEATURE_* bit needs both its dispatch honoured and its
+/// consumer wired; either half alone is refused by name.
+/// This is the single table CPUID construction consults, so a
+/// feature cannot be claimed by one path and stranded by
+/// another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PvFeatureFacts {
+    pub pvclock_dispatch: bool,
+    pub steal_dispatch: bool,
+    pub pv_eoi_dispatch: bool,
+    pub lapic_eoi_wired: bool,
+    pub pv_unhalt_dispatch: bool,
+    pub pv_tlb_flush_dispatch: bool,
+    pub pv_send_ipi_dispatch: bool,
+    pub poll_control_dispatch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PvFeature {
+    Clocksource,
+    StealTime,
+    PvEoi,
+    PvUnhalt,
+    PvTlbFlush,
+    PvSendIpi,
+    PollControl,
+}
+
+pub const fn pv_feature_claimable(feature: PvFeature, f: PvFeatureFacts) -> bool {
+    match feature {
+        PvFeature::Clocksource => f.pvclock_dispatch,
+        PvFeature::StealTime => f.steal_dispatch,
+        PvFeature::PvEoi => pv_eoi_claimable(f.pv_eoi_dispatch, f.lapic_eoi_wired),
+        PvFeature::PvUnhalt => f.pv_unhalt_dispatch,
+        PvFeature::PvTlbFlush => f.pv_tlb_flush_dispatch,
+        PvFeature::PvSendIpi => f.pv_send_ipi_dispatch,
+        PvFeature::PollControl => f.poll_control_dispatch,
+    }
+}
+
+#[cfg(test)]
+mod pv_feature_matrix_tests {
+    use super::*;
+    #[test]
+    fn eoi_needs_both_halves() {
+        let f = PvFeatureFacts {
+            pvclock_dispatch: true,
+            pv_eoi_dispatch: true,
+            ..PvFeatureFacts::default()
+        };
+        assert!(pv_feature_claimable(PvFeature::Clocksource, f));
+        assert!(!pv_feature_claimable(PvFeature::PvEoi, f));
+        let f = PvFeatureFacts {
+            lapic_eoi_wired: true,
+            ..f
+        };
+        assert!(pv_feature_claimable(PvFeature::PvEoi, f));
+    }
+}

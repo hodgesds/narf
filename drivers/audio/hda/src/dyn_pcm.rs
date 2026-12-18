@@ -207,3 +207,105 @@ mod tests {
         assert!(DynPcmTable::new(3, 0).is_none());
     }
 }
+
+/// Per-(pin, device-entry) sink state (#3517 runtime wiring):
+/// ELD presence, jack state and converter limits follow the
+/// binding, not the pin index. A second MST stream on one pin
+/// carries its own sink; disconnecting a pin clears every
+/// entry on it and frees their PCMs through the table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SinkState {
+    pub eld_present: bool,
+    pub jack_plugged: bool,
+    pub max_channels: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynPcmSinks {
+    pub table: DynPcmTable,
+    sinks: [[SinkState; MAX_DEV_NUM]; MAX_PINS],
+}
+
+impl DynPcmSinks {
+    pub const fn new(num_pins: u8, dev_num: u8) -> Option<Self> {
+        match DynPcmTable::new(num_pins, dev_num) {
+            Some(table) => Some(Self {
+                table,
+                sinks: [[SinkState {
+                    eld_present: false,
+                    jack_plugged: false,
+                    max_channels: 0,
+                }; MAX_DEV_NUM]; MAX_PINS],
+            }),
+            None => None,
+        }
+    }
+    /// Open: bind a PCM and record the entry's sink state.
+    pub fn open(
+        &mut self,
+        pin: u8,
+        dev_entry: u8,
+        converter: Option<u8>,
+        sink: SinkState,
+    ) -> Result<usize, DynPcmError> {
+        let pcm = self.table.bind(pin, dev_entry, converter)?;
+        self.sinks[pin as usize][dev_entry as usize] = sink;
+        Ok(pcm)
+    }
+    /// Sink state for a bound PCM, resolved through its binding.
+    pub fn sink_for_pcm(&self, pcm: usize) -> Option<SinkState> {
+        let b = self.table.binding(pcm)?;
+        Some(self.sinks[b.pin as usize][b.dev_entry as usize])
+    }
+    /// Close: free the PCM; the sink slot is reusable at once.
+    pub fn close(&mut self, pcm: usize) -> Result<PcmBinding, DynPcmError> {
+        let b = self.table.unbind(pcm)?;
+        self.sinks[b.pin as usize][b.dev_entry as usize] = SinkState::default();
+        Ok(b)
+    }
+    /// Disconnect: every entry on the pin loses PCM and sink.
+    pub fn disconnect_pin(&mut self, pin: u8) -> usize {
+        if (pin as usize) < MAX_PINS {
+            self.sinks[pin as usize] = [SinkState::default(); MAX_DEV_NUM];
+        }
+        self.table.disconnect_pin(pin)
+    }
+}
+
+#[cfg(test)]
+mod dyn_pcm_sink_tests {
+    use super::*;
+    #[test]
+    fn second_mst_stream_has_own_sink() {
+        let mut s = DynPcmSinks::new(3, 4).unwrap();
+        let a = s
+            .open(
+                1,
+                0,
+                Some(2),
+                SinkState {
+                    eld_present: true,
+                    jack_plugged: true,
+                    max_channels: 2,
+                },
+            )
+            .unwrap();
+        let b = s
+            .open(
+                1,
+                1,
+                Some(3),
+                SinkState {
+                    eld_present: true,
+                    jack_plugged: true,
+                    max_channels: 8,
+                },
+            )
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(s.sink_for_pcm(a).unwrap().max_channels, 2);
+        assert_eq!(s.sink_for_pcm(b).unwrap().max_channels, 8);
+        assert_eq!(s.disconnect_pin(1), 2);
+        assert!(s.sink_for_pcm(a).is_none());
+    }
+}

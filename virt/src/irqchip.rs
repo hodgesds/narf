@@ -2217,3 +2217,136 @@ pub mod pv_eoi_dirty {
         }
     }
 }
+
+/// Dirty-log production + PV_EOI flag page + irqchip delivery
+/// routing (#3436 P3b/P5, #3542, #4171 item 6). The bitmap is
+/// snapshot-and-clear: `take_dirty` returns the accumulated
+/// words and clears them atomically from the caller's view,
+/// so a page dirtied during the copy is never lost. The EOI
+/// flag page is test-and-clear, as Linux KVM's PV_EOI flag.
+/// Delivery routing names which in-kernel chip owns a vector
+/// source; userspace-irqchip VMs route everything to the VMM.
+pub mod delivery {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IrqSource {
+        LapicTimer,
+        IoapicPin(u8),
+        PicIrq(u8),
+        PitChannel0,
+        Msi,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IrqRoute {
+        InKernelLapic,
+        InKernelIoapic,
+        InKernelPic,
+        InKernelPit,
+        ToVmm,
+    }
+
+    pub const fn irq_route(source: IrqSource, in_kernel_irqchip: bool) -> IrqRoute {
+        if !in_kernel_irqchip {
+            return IrqRoute::ToVmm;
+        }
+        match source {
+            IrqSource::LapicTimer | IrqSource::Msi => IrqRoute::InKernelLapic,
+            IrqSource::IoapicPin(_) => IrqRoute::InKernelIoapic,
+            IrqSource::PicIrq(_) => IrqRoute::InKernelPic,
+            IrqSource::PitChannel0 => IrqRoute::InKernelPit,
+        }
+    }
+
+    /// One memslot's dirty bitmap (words supplied by the caller;
+    /// sizing is `pv_eoi_dirty::dirty_bitmap_pages`).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct DirtyLog<'a> {
+        pub words: &'a mut [u64],
+        pub logging_enabled: bool,
+    }
+
+    impl DirtyLog<'_> {
+        /// Mark guest page `page` dirty; refused (false) when
+        /// logging is off or the page is outside the slot.
+        pub fn mark(&mut self, page: u64) -> bool {
+            if !self.logging_enabled {
+                return false;
+            }
+            let word = (page / 64) as usize;
+            if word >= self.words.len() {
+                return false;
+            }
+            self.words[word] |= 1u64 << (page % 64);
+            true
+        }
+        /// Snapshot-and-clear into `out`; returns words copied.
+        pub fn take_dirty(&mut self, out: &mut [u64]) -> usize {
+            let n = self.words.len().min(out.len());
+            out[..n].copy_from_slice(&self.words[..n]);
+            for w in &mut self.words[..n] {
+                *w = 0;
+            }
+            n
+        }
+        pub fn any_dirty(&self) -> bool {
+            self.words.iter().any(|&w| w != 0)
+        }
+    }
+
+    /// PV_EOI flag page state for one vCPU.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PvEoiFlag {
+        pub registered: bool,
+        pending: bool,
+    }
+
+    impl PvEoiFlag {
+        pub fn register(&mut self) {
+            self.registered = true;
+        }
+        /// Host posts an EOI the guest must perform.
+        pub fn post(&mut self) {
+            if self.registered {
+                self.pending = true;
+            }
+        }
+        /// Guest test-and-clear: true means it owes the EOI
+        /// write and the exit stays suppressed.
+        pub fn test_and_clear(&mut self) -> bool {
+            let was = self.pending;
+            self.pending = false;
+            was && self.registered
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn dirty_snapshot_clears_and_eoi_flag() {
+            let mut words = [0u64; 2];
+            let mut log = DirtyLog {
+                words: &mut words,
+                logging_enabled: true,
+            };
+            assert!(log.mark(65));
+            assert!(!log.mark(10_000));
+            let mut out = [0u64; 2];
+            assert_eq!(log.take_dirty(&mut out), 2);
+            assert_eq!(out[1], 1 << 1);
+            assert!(!log.any_dirty());
+            let mut flag = PvEoiFlag::default();
+            flag.post();
+            assert!(!flag.test_and_clear());
+            flag.register();
+            flag.post();
+            assert!(flag.test_and_clear());
+            assert!(!flag.test_and_clear());
+            assert_eq!(
+                irq_route(IrqSource::IoapicPin(9), true),
+                IrqRoute::InKernelIoapic
+            );
+            assert_eq!(irq_route(IrqSource::Msi, false), IrqRoute::ToVmm);
+        }
+    }
+}

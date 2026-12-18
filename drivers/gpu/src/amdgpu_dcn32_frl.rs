@@ -396,3 +396,92 @@ pub const fn frl_admission(f: FrlPhaseFacts) -> FrlAdmission {
         })
     }
 }
+
+/// FRL session sequencing (#3426 phases 2-5): the order a
+/// DCN3.2 FRL bring-up must run and unwind, and the rate
+/// fallback Linux training follows. Register sequences for
+/// the HPO stream/link encoders and PHY are grounded by their
+/// own lanes and supplied as facts (`FrlPhaseFacts`); this
+/// state machine refuses to start above the TMDS ceiling
+/// until `frl_admission` admits, trains at the decided rate,
+/// falls back one rate code at a time on training failure
+/// (never below the lowest FRL rate), and rolls back in exact
+/// reverse order. No register constants here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrlStep {
+    StreamEncoder,
+    LinkEncoder,
+    Phy,
+    Train,
+    VideoAudio,
+}
+
+pub const FRL_BRINGUP: [FrlStep; 5] = [
+    FrlStep::StreamEncoder,
+    FrlStep::LinkEncoder,
+    FrlStep::Phy,
+    FrlStep::Train,
+    FrlStep::VideoAudio,
+];
+
+/// Rollback for a failure at `failed`: completed steps in
+/// reverse, as a prefix of the returned array plus its length.
+pub const fn frl_rollback(failed: FrlStep) -> ([FrlStep; 5], usize) {
+    let mut out = [FrlStep::StreamEncoder; 5];
+    let mut n = 0;
+    let mut i = 0;
+    while i < FRL_BRINGUP.len() {
+        if FRL_BRINGUP[i] as u8 == failed as u8 {
+            break;
+        }
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out[n] = FRL_BRINGUP[i];
+        n += 1;
+    }
+    (out, n)
+}
+
+/// Next training rate after a failure at SCDC code `rate`
+/// (1..=6): one code down, `None` at the floor -- the caller
+/// keeps the TMDS ceiling instead of training forever.
+pub const fn frl_fallback_rate(rate: u8) -> Option<u8> {
+    if rate > 1 && rate <= 6 {
+        Some(rate - 1)
+    } else {
+        None
+    }
+}
+
+/// A session may start only when admission admits above-TMDS
+/// and the decided rate is a real FRL code.
+pub const fn frl_session_admissible(facts: FrlPhaseFacts, rate: u8) -> bool {
+    matches!(frl_admission(facts), FrlAdmission::AdmitAboveTmds) && rate >= 1 && rate <= 6
+}
+
+#[cfg(test)]
+mod frl_session_tests {
+    use super::*;
+    #[test]
+    fn rollback_reverse_and_fallback_floor() {
+        let (steps, n) = frl_rollback(FrlStep::Train);
+        assert_eq!(
+            &steps[..n],
+            &[FrlStep::Phy, FrlStep::LinkEncoder, FrlStep::StreamEncoder]
+        );
+        assert_eq!(frl_fallback_rate(6), Some(5));
+        assert_eq!(frl_fallback_rate(1), None);
+        assert_eq!(frl_fallback_rate(0), None);
+        let full = FrlPhaseFacts {
+            stream_encoder_grounded: true,
+            link_encoder_grounded: true,
+            phy_grounded: true,
+            dsc_audio_modeset_wired: true,
+            encoder_caps_read: true,
+        };
+        assert!(frl_session_admissible(full, 4));
+        assert!(!frl_session_admissible(FrlPhaseFacts::default(), 4));
+    }
+}

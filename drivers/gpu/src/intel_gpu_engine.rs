@@ -1213,32 +1213,57 @@ pub(crate) mod tests {
     );
 }
 
-/// OAC LRC image-slot plan (#3511): RCS carries OACTXCONTROL in
-/// its first LRI group; CCS first group already has 15 registers
-/// and the second group is pinned at dword 0x21, so there is no
-/// slot without a layout change (first-group growth shifts the
-/// second group, PDP/timestamp slots, first/saved LRI headers and
-/// GuC restore zeroing). That layout must be verified against
-/// Linux `xe_lrc` reg_offsets for compute — offsets are not
-/// invented here. Until then OAC programming is live-only and
-/// this verdict names why, per engine class.
+/// OAC programming plan (#3511): RCS carries OACTXCONTROL in its
+/// LRC image slot. Compute (CCS) has no image slot -- its first
+/// LRI group is full and the second group is pinned -- and none
+/// is needed: current Linux xe (`xe_oa_configure_oac_context`
+/// after the LRI rework) programs OACTXCONTROL, OAC_OACONTROL
+/// and RING_CONTEXT_CONTROL by submitting an MI_LOAD_REGISTER_IMM
+/// batch to the target context, exactly what NARF's
+/// `per_context_job` in `intel_gpu_oa` does for CCS (with
+/// CTX_CTRL_RUN_ALONE). No LRC layout change, no invented
+/// offsets; a context switch restores the LRI-programmed state
+/// because the batch ran in that context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OacSlotPlan {
     /// Slot exists in the image; program it via the OA hook.
     ImageSlot,
-    /// No slot; live-only programming, context switch may
-    /// restore over it. Expansion needs verified layout change.
+    /// No slot and none needed: per-context LRI submission
+    /// (Linux xe model) programs the compute context.
+    LriSubmission,
+    /// Neither slot nor LRI path for this engine class.
     LiveOnlyNoSlot,
 }
 
 pub(crate) fn oac_slot_plan(engine: Engine, platform: GtPlatform) -> OacSlotPlan {
-    if engine == Engine::Rcs0 && platform.is_gen12() {
+    if engine == Engine::Rcs0 {
+        // Gen12 render (14 registers) and non-Gen12 render
+        // (16 registers, second group at 0x23) both carry the slot.
+        let _ = platform;
         OacSlotPlan::ImageSlot
-    } else if engine == Engine::Rcs0 {
-        // Non-Gen12 render grew the first group for OACTXCONTROL
-        // in #1821 (16 registers, second group at 0x23).
-        OacSlotPlan::ImageSlot
+    } else if engine.is_compute() {
+        OacSlotPlan::LriSubmission
     } else {
         OacSlotPlan::LiveOnlyNoSlot
+    }
+}
+
+#[cfg(test)]
+mod oac_plan_tests {
+    use super::*;
+    #[test]
+    fn compute_uses_lri_not_image_slot() {
+        assert_eq!(
+            oac_slot_plan(Engine::Ccs0, GtPlatform::Alchemist),
+            OacSlotPlan::LriSubmission
+        );
+        assert_eq!(
+            oac_slot_plan(Engine::Rcs0, GtPlatform::Alchemist),
+            OacSlotPlan::ImageSlot
+        );
+        assert_eq!(
+            oac_slot_plan(Engine::Bcs0, GtPlatform::Alchemist),
+            OacSlotPlan::LiveOnlyNoSlot
+        );
     }
 }
