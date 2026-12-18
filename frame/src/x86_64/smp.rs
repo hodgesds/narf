@@ -525,10 +525,7 @@ pub unsafe fn start_aps() -> u32 {
         // Two CPUs answering to one APIC ID would both find the first's
         // entry in the trampoline and share its stack: start only one.
         // `u32::MAX` is the broadcast ID and the table's empty marker.
-        if apic == u32::MAX
-            || apic == running_apic
-            || viable_aps(logical).any(|(_, a)| a == apic)
-        {
+        if apic == u32::MAX || apic == running_apic || viable_aps(logical).any(|(_, a)| a == apic) {
             let _ = writeln!(
                 Writer,
                 "  smp(x86): CPU {} (APIC {}): APIC ID already in use, not started",

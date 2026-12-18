@@ -91,9 +91,7 @@ fn smoke_mmio_bring_up_want_carries_transport_features() -> TestResult {
     if want != BLK_F_RO | VERSION_1 | ACCESS_PLATFORM | event_idx {
         return TestResult::Fail("mmio bring_up_want dropped a transport feature");
     }
-    if negotiate_features(VERSION_1 | ACCESS_PLATFORM, want)
-        != Some(VERSION_1 | ACCESS_PLATFORM)
-    {
+    if negotiate_features(VERSION_1 | ACCESS_PLATFORM, want) != Some(VERSION_1 | ACCESS_PLATFORM) {
         return TestResult::Fail("mmio negotiation claimed unoffered EVENT_IDX");
     }
     TestResult::Pass

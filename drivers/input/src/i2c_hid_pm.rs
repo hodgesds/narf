@@ -243,8 +243,7 @@ static WAKEUP_EVENTS: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u64)>> =
 /// `mt_release_contacts`) is handed to the pump through this
 /// counter: each bind pump records the generation it last saw
 /// and releases its held contacts when it changes.
-static RESUME_GENERATION: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+static RESUME_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Current resume generation (see [`RESUME_GENERATION`]).
 pub fn resume_generation() -> u64 {

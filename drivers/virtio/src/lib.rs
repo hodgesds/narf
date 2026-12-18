@@ -483,7 +483,10 @@ impl VirtioMmioDevice {
         self.write_u32(Self::REG_QUEUE_DESC_LOW, layout.desc_table as u32);
         self.write_u32(Self::REG_QUEUE_DESC_HIGH, (layout.desc_table >> 32) as u32);
         self.write_u32(Self::REG_QUEUE_DRIVER_LOW, layout.avail_ring as u32);
-        self.write_u32(Self::REG_QUEUE_DRIVER_HIGH, (layout.avail_ring >> 32) as u32);
+        self.write_u32(
+            Self::REG_QUEUE_DRIVER_HIGH,
+            (layout.avail_ring >> 32) as u32,
+        );
         self.write_u32(Self::REG_QUEUE_DEVICE_LOW, layout.used_ring as u32);
         self.write_u32(Self::REG_QUEUE_DEVICE_HIGH, (layout.used_ring >> 32) as u32);
         self.write_u32(Self::REG_QUEUE_READY, 1);

@@ -21013,8 +21013,8 @@ mod smbus_rmi_smokes {
     fn smoke_smbus_rmi_f01_suspend_resume_ctrl0() -> TestResult {
         // Issue #2775: Linux rmi_f01_suspend/resume ctrl0.
         use narf_input::rmi4::{
-            f01_resume_ctrl0, f01_suspend_ctrl0, F01_CONFIGURED, F01_NOSLEEP,
-            F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP,
+            f01_resume_ctrl0, f01_suspend_ctrl0, F01_CONFIGURED, F01_NOSLEEP, F01_SLEEP_RESERVED,
+            F01_SLEEP_SENSOR_SLEEP,
         };
         // Non-wake suspend: NOSLEEP saved + cleared, sensor sleep.
         let (ctrl, old) = f01_suspend_ctrl0(F01_CONFIGURED | F01_NOSLEEP, false);

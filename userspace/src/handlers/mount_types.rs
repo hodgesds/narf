@@ -107,7 +107,9 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 valid_options = false;
                 break;
             }
-            lowerdirs.get_or_insert_with(alloc::vec::Vec::new).push(layer);
+            lowerdirs
+                .get_or_insert_with(alloc::vec::Vec::new)
+                .push(layer);
         } else if let Some(v) = kv.strip_prefix("lowerdir=") {
             // Colon-separated, highest-priority first (Linux order).
             // A `lowerdir=` after `lowerdir+=` appends would silently

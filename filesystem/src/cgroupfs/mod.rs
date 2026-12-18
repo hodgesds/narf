@@ -36,6 +36,8 @@ pub mod controller;
 pub mod cpu;
 #[cfg(feature = "cgroup-cpuset")]
 pub mod cpuset;
+#[cfg(feature = "cgroup-dmem")]
+pub mod dmem;
 #[cfg(feature = "cgroup-hugetlb")]
 pub mod hugetlb;
 #[cfg(feature = "cgroup-io")]
@@ -48,8 +50,6 @@ pub mod misc;
 pub mod pids;
 #[cfg(feature = "cgroup-psi")]
 pub mod psi;
-#[cfg(feature = "cgroup-dmem")]
-pub mod dmem;
 #[cfg(feature = "cgroup-rdma")]
 pub mod rdma;
 pub mod root_flags;
