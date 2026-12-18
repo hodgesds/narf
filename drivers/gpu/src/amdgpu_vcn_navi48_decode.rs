@@ -172,16 +172,20 @@ impl<I: Io> Engine<I> {
         let destroy = d::ib(base, d::Phase::Destroy)?;
         // Every output starts at zero. Only hardware can produce the nonzero
         // reference checksum; stale picture data cannot satisfy this run.
-        for page in (0..d::BYTES).step_by(4096) {
-            PROVE_DECODE_ZERO_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // #1965 reduction: bulk-fill in 256 KiB chunks with one
+        // access/flush/delay per chunk instead of 1024 word writes
+        // plus a flush and delay per page (~4.2M writes total).
+        for chunk in (0..d::BYTES).step_by(256 * 1024) {
+            let pages = ((d::BYTES - chunk) / 4096).min(64);
+            PROVE_DECODE_ZERO_PAGES.fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
             self.access(|io, l| {
-                let value = if d::GUARDS.contains(&page) {
-                    d::GUARD
-                } else {
-                    0
-                };
-                for at in (page..page + 4096).step_by(4) {
-                    io.memory_write(map, at, value);
+                for page in (chunk..chunk + pages * 4096).step_by(4096) {
+                    let value = if d::GUARDS.contains(&page) {
+                        d::GUARD
+                    } else {
+                        0
+                    };
+                    io.memory_fill(map, page, 1024, value);
                 }
                 flush(io, l)
             })?;
@@ -251,17 +255,12 @@ impl<I: Io> Engine<I> {
             return Err(Error::Timeout);
         }
         let mut sum = 0u64;
-        for page in (0..d::TARGET_BYTES).step_by(4096) {
-            PROVE_DECODE_CHECKSUM_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        for chunk in (0..d::TARGET_BYTES).step_by(256 * 1024) {
+            let pages = ((d::TARGET_BYTES - chunk) / 4096).min(64);
+            PROVE_DECODE_CHECKSUM_PAGES.fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
             sum += self.access(|io, l| {
                 flush(io, l)?;
-                let mut sum = 0u64;
-                for at in (page..page + 4096).step_by(4) {
-                    for byte in io.memory_read(map, d::TARGET + at).to_le_bytes() {
-                        sum += u64::from(byte);
-                    }
-                }
-                Ok(sum)
+                Ok(io.memory_sum(map, d::TARGET + chunk, pages * 1024))
             })?;
             self.io.delay(1).await;
         }

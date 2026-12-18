@@ -258,6 +258,26 @@ pub(crate) trait Io {
     fn write(&mut self, at: u64, value: u32);
     fn memory_read(&mut self, map: MmioRegion, at: u64) -> u32;
     fn memory_write(&mut self, map: MmioRegion, at: u64, value: u32);
+    /// Fill `words` consecutive dwords at `at` with `value` (#1965:
+    /// `prove_decode` zeroes ~16 MiB; word-at-a-time through the
+    /// model dispatch dominated its TCG cost). Default is the
+    /// word loop; implementations with a bulk path override.
+    fn memory_fill(&mut self, map: MmioRegion, at: u64, words: u64, value: u32) {
+        for n in 0..words {
+            self.memory_write(map, at + n * 4, value);
+        }
+    }
+    /// Sum of the bytes of `words` consecutive dwords at `at`
+    /// (#1965 checksum phase). Default is the word loop.
+    fn memory_sum(&mut self, map: MmioRegion, at: u64, words: u64) -> u64 {
+        let mut sum = 0u64;
+        for n in 0..words {
+            for byte in self.memory_read(map, at + n * 4).to_le_bytes() {
+                sum += u64::from(byte);
+            }
+        }
+        sum
+    }
     fn memory_read8(&mut self, map: MmioRegion, at: u64) -> u8;
     fn memory_write8(&mut self, map: MmioRegion, at: u64, value: u8);
     fn doorbell(&mut self, at: u32, value: u32);
@@ -289,6 +309,38 @@ impl Io for Mmio {
     fn memory_write(&mut self, map: MmioRegion, at: u64, value: u32) {
         // SAFETY: the same retained allocation and bounded dword offsets.
         unsafe { map.write32(at, value) };
+    }
+    fn memory_fill(&mut self, map: MmioRegion, at: u64, words: u64, value: u32) {
+        // SAFETY: same retained allocation; `at` is page-aligned at
+        // every bulk call site, pairs cover whole quadwords, and an
+        // odd tail dword uses the bounded 32-bit path.
+        let pair = u64::from(value) | (u64::from(value) << 32);
+        let mut n = 0;
+        while n + 2 <= words {
+            unsafe { map.write64(at + n * 4, pair) };
+            n += 2;
+        }
+        if n < words {
+            unsafe { map.write32(at + n * 4, value) };
+        }
+    }
+    fn memory_sum(&mut self, map: MmioRegion, at: u64, words: u64) -> u64 {
+        // SAFETY: same retained allocation and alignment contract
+        // as `memory_fill`.
+        let mut sum = 0u64;
+        let mut n = 0;
+        while n + 2 <= words {
+            for byte in unsafe { map.read64(at + n * 4) }.to_le_bytes() {
+                sum += u64::from(byte);
+            }
+            n += 2;
+        }
+        if n < words {
+            for byte in unsafe { map.read32(at + n * 4) }.to_le_bytes() {
+                sum += u64::from(byte);
+            }
+        }
+        sum
     }
     fn doorbell(&mut self, at: u32, value: u32) {
         // SAFETY: constructor bounds DOORBELL; caller owns this BAR2 range.
