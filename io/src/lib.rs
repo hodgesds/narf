@@ -25,6 +25,8 @@ pub mod iommu_domain_state;
 mod iommu_e2e_tests;
 #[doc(hidden)]
 pub mod iommu_model;
+pub mod acs_grouping;
+pub mod iommu_group_domain;
 mod iommu_perdomain_tests;
 pub mod iova;
 #[cfg(target_arch = "x86_64")]
