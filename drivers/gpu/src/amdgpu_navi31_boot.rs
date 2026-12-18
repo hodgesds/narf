@@ -750,3 +750,142 @@ impl ColdBoot {
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_navi31_boot_tests.rs"]
 mod tests;
+
+/// ColdBoot stage gate: an out-of-range stage is refused, graphics firmware
+/// must be loaded and the BAR2 doorbell mapped before Cp/Sdma-class stages
+/// execute, and without silicon verification a stage is fixture-only and
+/// never claimed as hardware-proven.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Navi31StageGateInput {
+    /// stage index.
+    pub stage_index: u32,
+    /// stage count.
+    pub stage_count: u32,
+    /// fw loaded.
+    pub fw_loaded: bool,
+    /// doorbell mapped.
+    pub doorbell_mapped: bool,
+    /// silicon verified.
+    pub silicon_verified: bool,
+}
+
+/// Outcome of the Navi31 ColdBoot stage gate core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navi31StageGateDecision {
+    /// ExecuteStage.
+    ExecuteStage,
+    /// FixtureOnly.
+    FixtureOnly,
+    /// DeferFirmware.
+    DeferFirmware,
+    /// DeferDoorbell.
+    DeferDoorbell,
+    /// RefuseStage.
+    RefuseStage,
+}
+
+/// Decide the navi31 stage gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_navi31_stage_gate(input: Navi31StageGateInput) -> Navi31StageGateDecision {
+    if input.stage_index >= input.stage_count {
+        return Navi31StageGateDecision::RefuseStage;
+    }
+    if !input.fw_loaded {
+        return Navi31StageGateDecision::DeferFirmware;
+    }
+    if !input.doorbell_mapped {
+        return Navi31StageGateDecision::DeferDoorbell;
+    }
+    if !input.silicon_verified {
+        return Navi31StageGateDecision::FixtureOnly;
+    }
+    Navi31StageGateDecision::ExecuteStage
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn navi31_stage_gate_decision_code(decision: Navi31StageGateDecision) -> u32 {
+    match decision {
+        Navi31StageGateDecision::ExecuteStage => 0,
+        Navi31StageGateDecision::FixtureOnly => 1,
+        Navi31StageGateDecision::DeferFirmware => 2,
+        Navi31StageGateDecision::DeferDoorbell => 3,
+        Navi31StageGateDecision::RefuseStage => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn navi31_stage_gate_is_refusal(decision: Navi31StageGateDecision) -> bool {
+    matches!(decision, Navi31StageGateDecision::RefuseStage)
+}
+
+#[cfg(test)]
+mod navi31_stage_gate_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn navi31_stage_gate_decision_table() {
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 9,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: true,
+                silicon_verified: true
+            }),
+            Navi31StageGateDecision::RefuseStage
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 6,
+                stage_count: 9,
+                fw_loaded: false,
+                doorbell_mapped: true,
+                silicon_verified: false
+            }),
+            Navi31StageGateDecision::DeferFirmware
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 7,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: false,
+                silicon_verified: false
+            }),
+            Navi31StageGateDecision::DeferDoorbell
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 7,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: true,
+                silicon_verified: false
+            }),
+            Navi31StageGateDecision::FixtureOnly
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 7,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: true,
+                silicon_verified: true
+            }),
+            Navi31StageGateDecision::ExecuteStage
+        );
+        assert_eq!(
+            navi31_stage_gate_decision_code(Navi31StageGateDecision::ExecuteStage),
+            0
+        );
+        assert!(navi31_stage_gate_is_refusal(
+            Navi31StageGateDecision::RefuseStage
+        ));
+    }
+}
