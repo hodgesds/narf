@@ -376,6 +376,42 @@ fn iio_offset_attr(kind: HidSensorKind) -> &'static str {
 
 /// The `*_raw` attribute names for a kind, in channel order
 /// ([x, y, z] for 3-axis kinds, [value] for scalar kinds).
+/// `scan_elements` attribute names per channel, in
+/// [`iio_channel_attrs`] order: (`*_en`, `*_index`, `*_type`).
+/// Static because sysfs attribute names are `&'static str`.
+fn iio_scan_attrs(kind: HidSensorKind) -> &'static [(&'static str, &'static str, &'static str)] {
+    match kind {
+        HidSensorKind::Accelerometer3D => &[
+            ("in_accel_x_en", "in_accel_x_index", "in_accel_x_type"),
+            ("in_accel_y_en", "in_accel_y_index", "in_accel_y_type"),
+            ("in_accel_z_en", "in_accel_z_index", "in_accel_z_type"),
+        ],
+        HidSensorKind::Gyrometer3D => &[
+            ("in_anglvel_x_en", "in_anglvel_x_index", "in_anglvel_x_type"),
+            ("in_anglvel_y_en", "in_anglvel_y_index", "in_anglvel_y_type"),
+            ("in_anglvel_z_en", "in_anglvel_z_index", "in_anglvel_z_type"),
+        ],
+        HidSensorKind::Magnetometer3D => &[
+            ("in_magn_x_en", "in_magn_x_index", "in_magn_x_type"),
+            ("in_magn_y_en", "in_magn_y_index", "in_magn_y_type"),
+            ("in_magn_z_en", "in_magn_z_index", "in_magn_z_type"),
+        ],
+        HidSensorKind::AmbientLight => &[(
+            "in_illuminance_en",
+            "in_illuminance_index",
+            "in_illuminance_type",
+        )],
+        HidSensorKind::Proximity => {
+            &[("in_proximity_en", "in_proximity_index", "in_proximity_type")]
+        }
+        HidSensorKind::Inclinometer => &[
+            ("in_incli_x_en", "in_incli_x_index", "in_incli_x_type"),
+            ("in_incli_y_en", "in_incli_y_index", "in_incli_y_type"),
+            ("in_incli_z_en", "in_incli_z_index", "in_incli_z_type"),
+        ],
+    }
+}
+
 fn iio_channel_attrs(kind: HidSensorKind) -> &'static [&'static str] {
     match kind {
         HidSensorKind::Accelerometer3D => &["in_accel_x_raw", "in_accel_y_raw", "in_accel_z_raw"],
@@ -581,14 +617,12 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
             crate::iio_core::IioDevice::for_kind(sensor.kind),
         ));
         let scan = get_or_create_child(&kobj, "scan_elements");
-        for (index, attr) in iio_channel_attrs(sensor.kind).iter().enumerate() {
-            let base = attr.strip_suffix("_raw").unwrap_or(attr);
-            let en = format!("{base}_en");
+        for (index, (en, idx_attr, type_attr)) in iio_scan_attrs(sensor.kind).iter().enumerate() {
             let show_core = core.clone();
             let store_core = core.clone();
             kobject_add_writable_attr(
                 &scan,
-                &en,
+                en,
                 move || {
                     let dev = show_core.lock();
                     format!("{}\n", u8::from(dev.scan_enabled(index as u32)))
@@ -605,10 +639,8 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
                         .map_err(|_| narf_filesystem::FsError::InvalidData)
                 },
             );
-            let idx_attr = format!("{base}_index");
-            kobject_add_attr(&scan, &idx_attr, move || format!("{index}\n"));
-            let type_attr = format!("{base}_type");
-            kobject_add_attr(&scan, &type_attr, || String::from("le:s32/32>>0\n"));
+            kobject_add_attr(&scan, idx_attr, move || format!("{index}\n"));
+            kobject_add_attr(&scan, type_attr, || String::from("le:s32/32>>0\n"));
         }
         let buffer = get_or_create_child(&kobj, "buffer");
         {
@@ -631,6 +663,7 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
                 },
             );
             let len_core = core.clone();
+            let len_store_core = core.clone();
             kobject_add_writable_attr(
                 &buffer,
                 "length",
@@ -641,7 +674,8 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
                         .ok()
                         .and_then(|t| t.parse().ok())
                         .ok_or(narf_filesystem::FsError::InvalidData)?;
-                    core.lock()
+                    len_store_core
+                        .lock()
                         .set_buffer_length(n)
                         .map_err(|_| narf_filesystem::FsError::InvalidData)
                 },

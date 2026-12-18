@@ -2886,6 +2886,7 @@ pub fn probe_device_with_platform(
         },
     )
     .map_err(|_| TransportError::Protocol)?;
+    let optional = optional_functions(&table);
     Ok(Rmi4DeviceProbe {
         table,
         product,
@@ -2901,7 +2902,7 @@ pub fn probe_device_with_platform(
         f12_sensor,
         interrupt_map,
         platform,
-        optional: optional_functions(&table),
+        optional,
     })
 }
 
