@@ -86,6 +86,7 @@ pub mod accounting;
 pub mod admission;
 pub mod affinity;
 mod blocking;
+pub mod bootstrap_install_rollback;
 pub mod bootstrap_ring_admission;
 pub mod bootstrap_slot_plan;
 pub mod budget;
