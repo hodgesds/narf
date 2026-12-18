@@ -544,7 +544,14 @@ pub fn plan_mapped_files(
                 .checked_add(PAGE_SIZE - 1)
                 .map(|s| s & !(PAGE_SIZE - 1))
                 .ok_or_else(|| invalid(String::from("reg-file size overflows")))?;
-            if size == 0 || file_offset >= rounded_eof {
+            // The whole mapping, not just its start: a VMA
+            // extending past the page-rounded EOF would SIGBUS
+            // on the tail pages in the restored task and means
+            // the file was truncated/replaced since the dump.
+            let map_end = file_offset
+                .checked_add(vma.end - vma.start)
+                .ok_or_else(|| invalid(String::from("file VMA length overflows")))?;
+            if size == 0 || file_offset >= rounded_eof || map_end > rounded_eof {
                 return Err(invalid(alloc::format!(
                     "file VMA [{:#x}, {:#x}) maps {} at offset {file_offset} \
                      but the recorded file size is {size}",
