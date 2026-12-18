@@ -322,8 +322,7 @@ macro_rules! with_root_retry {
 /// writes `/mnt/home/file` where `home` is a nested
 /// subvolume in the same mount; NARF refuses every nested
 /// mutation with `ReadOnly`. The fix operates through a
-/// view for the node's tree — this is the decision half,
-/// so no mutation path changes until the view exists.
+/// view for the node's tree (`BtrfsNode::write_volume`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NestedWriteAction {
     /// Mounted subvolume: write directly, as today.
@@ -478,10 +477,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// Change mode / owners / timestamps of this inode and refresh the cache
     /// (`btrfs_setattr` -> `btrfs_update_inode`).
     async fn change_attrs(&self, change: crate::write::AttrChange) -> Result<(), FsError> {
-        if self.tree_root.is_some() {
-            return Err(FsError::ReadOnly);
-        }
-        let vol = self.volume()?;
+        let vol = self.write_volume()?;
         // Linux `inode_lock` around `setattr`.
         let _inode = crate::volume::killable(self.anchor.content_lock.lock()).await?;
         autogrow!(
@@ -500,10 +496,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// and special bits, ctime, then `posix_acl_chmod` — all under one hold
     /// of the inode lock, as Linux holds `inode_lock` across `notify_change`.
     async fn chmod(&self, perms: u16) -> Result<(), FsError> {
-        if self.tree_root.is_some() {
-            return Err(FsError::ReadOnly);
-        }
-        let vol = self.volume()?;
+        let vol = self.write_volume()?;
         let _inode = crate::volume::killable(self.anchor.content_lock.lock()).await?;
         let change = crate::write::AttrChange {
             perms: Some(perms),
@@ -562,14 +555,11 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         ty: narf_filesystem::AclType,
         value: Option<&[u8]>,
     ) -> Result<(), FsError> {
-        if self.tree_root.is_some() {
-            return Err(FsError::ReadOnly);
-        }
         let acl = match value {
             Some(v) if !v.is_empty() => narf_filesystem::PosixAcl::from_xattr(v)?,
             _ => None,
         };
-        let vol = self.volume()?;
+        let vol = self.write_volume()?;
         // Linux `inode_lock` around `set_posix_acl`.
         let _inode = crate::volume::killable(self.anchor.content_lock.lock()).await?;
         self.set_acl_locked(&vol, ty, acl).await
@@ -629,6 +619,46 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
 
     fn volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
         self.vol.upgrade().ok_or(FsError::NotFound)
+    }
+
+    /// The volume a mutation of this node operates through
+    /// (#3275): the mounted view for a mounted-subvolume node,
+    /// a view rooted at the node's own tree for a nested one.
+    /// `ReadOnly` when the mount is read-only, the subvolume
+    /// carries `BTRFS_ROOT_SUBVOL_RDONLY`, or the tree is not
+    /// tracked live (descent tracks it; an untracked tree's
+    /// pinned root may be stale, so writing through it could
+    /// resurrect a superseded tree).
+    fn write_volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
+        let vol = self.volume()?;
+        let Some(id) = self.tree_id else {
+            return Ok(vol);
+        };
+        let flags = vol.subvol_flags(id);
+        let action = nested_write_action(
+            self.tree_root,
+            flags.is_some_and(|f| f & format::ROOT_SUBVOL_RDONLY != 0),
+            flags.is_some(),
+        );
+        if action != NestedWriteAction::ThroughView || vol.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(vol.view_for_nested(id))
+    }
+
+    /// A child node created in this node's tree, inheriting
+    /// the tree pin: a file created inside a nested subvolume
+    /// lives in that subvolume, not the mounted one.
+    fn child_node(&self, ino: u64, inode: InodeItem) -> Arc<BtrfsNode<B>> {
+        // The parent mount's weak, never the write view's: the
+        // view is dropped when the creating call returns, and
+        // the child must outlive it.
+        match (self.tree_root, self.tree_id) {
+            (Some(root), Some(id)) => {
+                BtrfsNode::new_in_subvolume(self.vol.clone(), root, id, ino, inode)
+            }
+            _ => BtrfsNode::new(self.vol.clone(), None, ino, inode),
+        }
     }
 
     /// The `(fs tree, inode)` key this node's content generation is
@@ -1045,16 +1075,23 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// The fs-tree root this node reads from: a pinned subvolume root, or the
     /// live default fs-tree root.
     fn root(&self, vol: &BtrfsVolume<B>) -> u64 {
-        self.tree_root.unwrap_or_else(|| vol.fs_tree_root().0)
+        // A tracked nested tree's live root, not the root the
+        // descent pinned: writes through a view (or another
+        // mount) move it, and the pinned root is superseded.
+        match self.tree_id {
+            Some(id) => vol
+                .live_subvol_root(id)
+                .unwrap_or_else(|| self.tree_root.unwrap_or(0)),
+            None => vol.fs_tree_root().0,
+        }
     }
 
     /// The live root this node reads from, pinned against reallocation
     /// while the pin lives; `None` for a fixed (`tree_root`) root or a
     /// subvolume no mount tracks, which are read unpinned.
     fn pin_root(&self, vol: &BtrfsVolume<B>) -> Option<crate::volume::RootPin<B>> {
-        if self.tree_root.is_some() {
-            return None;
-        }
+        // Tracked trees (mounted or nested, #3275) pin their
+        // live root; an untracked nested tree reads unpinned.
         vol.pin_live_root(self.tree_id)
     }
 
@@ -1175,8 +1212,12 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             }
             format::ROOT_ITEM_KEY => {
                 let (root_tree, _) = vol.root_tree_root();
-                let (subvol_root, _lvl) =
-                    crate::roots::find_root(&**vol, root_tree, entry.location.objectid).await?;
+                let (subvol_root, lvl, flags) =
+                    crate::roots::find_root_with_flags(&**vol, root_tree, entry.location.objectid)
+                        .await?;
+                // Track it live (#3275): its root follows commits
+                // and mutations can take a view of its tree.
+                vol.track_subvol(entry.location.objectid, subvol_root, lvl, flags);
                 let ino = format::FIRST_FREE_OBJECTID;
                 let child = vol.load_inode_in(subvol_root, ino).await?;
                 Ok(BtrfsNode::new_in_subvolume(
@@ -1239,15 +1280,11 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            // The mounted subvolume is writable; a pinned child-subvolume root
-            // would need its tree id as well as its current root address. The
-            // COW write path itself
+            // Nested-subvolume files write through a view of their
+            // tree (#3275, `write_volume`). The COW write path itself
             // (`write::cow_write_file`) handles overwrite / partial / append /
             // grow of a single-regular-extent file and rejects the rest.
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             // Linux `inode_lock` around a buffered write.
             let _inode = crate::volume::killable(self.anchor.content_lock.lock()).await?;
             autogrow!(
@@ -1272,13 +1309,10 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// `ftruncate`/`O_TRUNC` (`btrfs_setattr` with `ATTR_SIZE`).
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             if !self.inode().is_regular() {
                 return Err(FsError::Unsupported);
             }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             if !vol.admits_writes() {
                 return Err(FsError::ReadOnly);
             }
@@ -1319,13 +1353,10 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// `fallocate(2)` (`btrfs_fallocate`).
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             if !self.inode().is_regular() {
                 return Err(FsError::Unsupported);
             }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             if !vol.admits_writes() {
                 return Err(FsError::ReadOnly);
             }
@@ -1546,10 +1577,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
             if let Some(ty) = narf_filesystem::AclType::from_xattr_name(name) {
                 return self.set_acl(ty, Some(value)).await;
             }
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let _inode = crate::volume::killable(self.anchor.content_lock.lock()).await?;
             autogrow!(
                 vol,
@@ -1565,10 +1593,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
             if let Some(ty) = narf_filesystem::AclType::from_xattr_name(name) {
                 return self.set_acl(ty, None).await;
             }
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let _inode = crate::volume::killable(self.anchor.content_lock.lock()).await?;
             autogrow!(
                 vol,
@@ -1802,13 +1827,10 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            // Only the mounted subvolume is writable (a pinned child subvolume
-            // would need its tree id as well as its current root address).
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
+            // Nested-subvolume directories write through a view of
+            // their tree (#3275, `write_volume`).
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             namespace_locks!(vol, dirs: [self], children: []);
             autogrow!(
                 namespace,
@@ -1818,7 +1840,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                     vol.bump_cache_generation(vol.fs_tree_id(), ino);
                     // Pin before releasing the locks: another task may immediately
                     // unlink the new name, but this returned handle must survive.
-                    Ok(BtrfsNode::new(vol.self_weak.clone(), None, ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
                 }
                 .await
             )
@@ -1827,11 +1849,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let mut victims = Vec::new();
             let result = async {
                 namespace_locks!(vol, dirs: [self], children: [(self, name)] => victims);
@@ -1850,18 +1869,15 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             namespace_locks!(vol, dirs: [self], children: []);
             autogrow!(
                 namespace,
                 vol,
                 async {
                     let (ino, inode) = crate::write::mkdir_dir(&vol, self.ino, name).await?;
-                    Ok(BtrfsNode::new(vol.self_weak.clone(), None, ino, inode) as Arc<dyn DirOps>)
+                    Ok(self.child_node(ino, inode) as Arc<dyn DirOps>)
                 }
                 .await
             )
@@ -1870,11 +1886,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let mut victims = Vec::new();
             let result = async {
                 namespace_locks!(vol, dirs: [self], children: [(self, name)] => victims);
@@ -1892,11 +1905,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let mut victims = Vec::new();
             let result = async {
                 namespace_locks!(
@@ -1928,21 +1938,20 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             if flags != 0 {
                 return Err(FsError::Unsupported); // RENAME_NOREPLACE/EXCHANGE unhandled
             }
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
-            // The destination must be a btrfs directory on the *same* volume and
-            // in the mounted subvolume — else it is a genuine cross-device move.
+            // The destination must be a btrfs directory on the *same*
+            // filesystem and in the same subvolume tree (#3275): a
+            // rename across subvolumes is EXDEV in Linux, even in
+            // one mount.
             let dest = new_dir
                 .as_any()
                 .and_then(|a| a.downcast_ref::<BtrfsNode<B>>())
                 .ok_or(FsError::CrossDevice)?;
-            if dest.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
+            if dest.tree_id != self.tree_id {
+                return Err(FsError::CrossDevice);
             }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let dest_vol = dest.volume()?;
-            if !Arc::ptr_eq(&vol, &dest_vol) {
+            if !Arc::ptr_eq(vol.core(), dest_vol.core()) {
                 return Err(FsError::CrossDevice);
             }
             let _source_path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
@@ -1989,11 +1998,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[new_name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             namespace_locks!(vol, dirs: [self], children: [(self, old_name)]);
             autogrow!(
                 namespace,
@@ -2010,19 +2016,17 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         new_name: &'a str,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let dest = new_dir
                 .as_any()
                 .and_then(|a| a.downcast_ref::<BtrfsNode<B>>())
                 .ok_or(FsError::CrossDevice)?;
-            if dest.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
+            // Hard links do not cross subvolume trees (#3275).
+            if dest.tree_id != self.tree_id {
+                return Err(FsError::CrossDevice);
             }
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             let dest_vol = dest.volume()?;
-            if !Arc::ptr_eq(&vol, &dest_vol) {
+            if !Arc::ptr_eq(vol.core(), dest_vol.core()) {
                 return Err(FsError::CrossDevice);
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(dest, &[new_name]);
@@ -2041,11 +2045,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             namespace_locks!(vol, dirs: [self], children: []);
             autogrow!(
                 namespace,
@@ -2053,7 +2054,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 async {
                     let (ino, inode) =
                         crate::write::symlink_node(&vol, self.ino, name, target).await?;
-                    Ok(BtrfsNode::new(vol.self_weak.clone(), None, ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
                 }
                 .await
             )
@@ -2067,9 +2068,6 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             // Map the VFS file type to the mode's `S_IF*` bits and the on-disk
             // `BTRFS_FT_*` directory-entry type. Default permission bits are 0644
             // (udev sets the final mode afterwards).
@@ -2087,7 +2085,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             } else {
                 glibc_to_kernel_dev(rdev)
             };
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             namespace_locks!(vol, dirs: [self], children: []);
             autogrow!(
                 namespace,
@@ -2095,7 +2093,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 async {
                     let (ino, inode) =
                         crate::write::mknod_node(&vol, self.ino, name, mode, ft, kdev).await?;
-                    Ok(BtrfsNode::new(vol.self_weak.clone(), None, ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
                 }
                 .await
             )
@@ -2104,11 +2102,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            if self.tree_root.is_some() {
-                return Err(FsError::ReadOnly);
-            }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.volume()?;
+            let vol = self.write_volume()?;
             // S_IFSOCK | perms; no device number.
             let mode = 0o140000 | u32::from(perms & 0o7777);
             namespace_locks!(vol, dirs: [self], children: []);
@@ -2119,7 +2114,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                     let (ino, inode) =
                         crate::write::mknod_node(&vol, self.ino, name, mode, format::FT_SOCK, 0)
                             .await?;
-                    Ok(BtrfsNode::new(vol.self_weak.clone(), None, ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
                 }
                 .await
             )
