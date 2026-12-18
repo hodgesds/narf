@@ -146,9 +146,14 @@ HawkPoint). Tracker #2448.
 
 ## 8. Open questions
 
-- DSDT dump from the P14s (owed by Daniel): verifies the path
-  literals and the kbdlight/mute/micmute method shapes on real
-  firmware.
+- Silicon validation on the P14s (tracker #2448 lane 7): the
+  DSDT path literals are verified (§2, 2026-11-26), but no LED
+  has been driven on the real machine yet — kbdlight levels,
+  mute/micmute, and the four generic LEDs, builtin and `.ko`
+  builds alike. This is the tracker's remaining lane; lanes
+  1–6 (mechanism, builtin surface, LED-class registration,
+  audio-micmute trigger, KABI extension, dual-build `.ko`) are
+  delivered.
 - A `narf_aml_method_exists` export is a follow-up, not a v1 item:
   it would sharpen the module backend's coarse availability
   (mute/micmute/generic) into exact per-method probes.
