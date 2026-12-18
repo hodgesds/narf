@@ -174,12 +174,13 @@ pub fn add_mt_distance_axis(caps: &mut DeviceCaps) {
 }
 
 /// Caps for a Precision Touchpad collection: slot-protocol-B axes over
-/// the profile's logical ranges, clickpad button, `INPUT_PROP_POINTER
-/// | INPUT_PROP_BUTTONPAD`, plus `INPUT_PROP_PRESSUREPAD` when the
-/// probe-time Button Type says pressurepad (Linux
-/// `mt_touch_input_configured`: pressurepad is BUTTONPAD +
-/// PRESSUREPAD; clickpad and unknown keep BUTTONPAD alone, the
-/// `buttons_count == 1` inference). Issue #2804.
+/// the profile's logical ranges, clickpad button, `INPUT_PROP_POINTER`,
+/// plus `INPUT_PROP_BUTTONPAD` only for a clickpad/pressurepad
+/// (Linux `mt_touch_input_configured`: pressurepad is BUTTONPAD +
+/// PRESSUREPAD; an unknown Button Type keeps BUTTONPAD only
+/// under the `buttons_count == 1` inference — a pad with
+/// discrete left/right buttons is not a buttonpad, and
+/// libinput must not classify it as one, #4139). Issue #2804.
 pub fn build_ptp_caps(
     profile: &PtpProfile,
     identity: &DeviceCaps,
@@ -220,7 +221,22 @@ pub fn build_ptp_caps(
         caps.add_key(evkey::BTN_RIGHT);
     }
     caps.add_prop(prop::POINTER);
-    caps.add_prop(prop::BUTTONPAD);
+    let buttons = [
+        profile.button1.is_some(),
+        profile.button2.is_some(),
+        profile.button3.is_some(),
+    ]
+    .iter()
+    .filter(|present| **present)
+    .count();
+    let buttonpad = match button_type {
+        crate::hid_mt_features::ButtonType::Clickpad
+        | crate::hid_mt_features::ButtonType::Pressurepad => true,
+        crate::hid_mt_features::ButtonType::Unknown => buttons == 1,
+    };
+    if buttonpad {
+        caps.add_prop(prop::BUTTONPAD);
+    }
     if button_type == crate::hid_mt_features::ButtonType::Pressurepad {
         caps.add_prop(prop::PRESSUREPAD);
     }
