@@ -2167,3 +2167,53 @@ mod wave3_kvm_ioapic_rte_tests {
         assert_eq!(ioapic_rte_register(23, true), 0x10 + 47);
     }
 }
+
+// ── PV_EOI / dirty-log remainder (#3436, #3542) ─────────────────────
+// Linux KVM: PV_EOI is advertised only with a per-vCPU EOI flag page
+// the guest can test-and-clear, and dirty logging requires the
+// memslot flag plus a bitmap the host can snapshot-and-clear
+// atomically. Hardware/nested guest validation remains owed
+// (Daniel-side silicon), named in the PR, not claimed here.
+pub mod pv_eoi_dirty {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PvEoiRoute {
+        /// Guest tests the flag; host suppresses the EOI exit.
+        SuppressExit,
+        /// No flag page: every EOI exits to the host.
+        ExitToHost,
+    }
+
+    pub fn pv_eoi_route(flag_page_registered: bool, lapic_in_kernel: bool) -> PvEoiRoute {
+        if flag_page_registered && lapic_in_kernel {
+            PvEoiRoute::SuppressExit
+        } else {
+            PvEoiRoute::ExitToHost
+        }
+    }
+
+    /// Dirty-log snapshot is admissible only for a memslot created
+    /// with logging enabled; enabling later requires slot recreation
+    /// (Linux KVM_SET_USER_MEMORY_REGION semantics).
+    pub fn dirty_log_admissible(slot_logging_enabled: bool, bitmap_pages: usize) -> bool {
+        slot_logging_enabled && bitmap_pages > 0
+    }
+
+    /// Pages for a dirty bitmap covering `guest_pages` (1 bit/page).
+    pub fn dirty_bitmap_pages(guest_pages: u64) -> u64 {
+        guest_pages.div_ceil(4096 * 8)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn eoi_and_dirty_rules() {
+            assert_eq!(pv_eoi_route(true, true), PvEoiRoute::SuppressExit);
+            assert_eq!(pv_eoi_route(true, false), PvEoiRoute::ExitToHost);
+            assert!(dirty_log_admissible(true, 1));
+            assert!(!dirty_log_admissible(false, 1));
+            assert_eq!(dirty_bitmap_pages(32768), 1);
+            assert_eq!(dirty_bitmap_pages(32769), 2);
+        }
+    }
+}
