@@ -1292,6 +1292,15 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
         {
             return None;
         }
+        if private_eapol(b, own, self.plan.candidate().bssid()) {
+            // Open enrollee (#2986): no in-driver security owner,
+            // publish EAP-WSC ethernet as-is (ath10k pattern).
+            let header = if b.first() == Some(&0x88) { 26 } else { 24 };
+            let mut bytes = b[4..10].to_vec();
+            bytes.extend_from_slice(&b[16..22]);
+            bytes.extend_from_slice(&b[header + 6..]);
+            return Some(bytes);
+        }
         ethernet(b)
     }
     pub fn pop_received(&mut self) -> Option<Vec<u8>> {
@@ -1461,7 +1470,8 @@ pub(super) fn private_eapol(b: &[u8], own: [u8; 6], peer: [u8; 6]) -> bool {
     if payload.len() < 12
         || payload[..8] != [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e]
         || !(1..=3).contains(&payload[8])
-        || payload[9] != 3
+        // Key (3) and EAP-Packet (0, EAP-WSC, #2986).
+        || !matches!(payload[9], 0 | 3)
     {
         return false;
     }

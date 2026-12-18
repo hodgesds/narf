@@ -1051,6 +1051,20 @@ fn eapol(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> bool {
         && frame[22] & 15 == 0
         && frame[offset..offset + 8] == [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e]
 }
+/// Ethernet form of an admitted plaintext EAPOL frame for the
+/// userspace supplicant (#2986): on an open enrollee association
+/// there is no in-driver security owner, so EAP-WSC is published
+/// as-is instead of dying at the 0x888e data refusal.
+fn eapol_ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
+    if !private_eapol(frame, own, peer) {
+        return None;
+    }
+    let header = if frame.first() == Some(&0x88) { 26 } else { 24 };
+    let mut bytes = frame[4..10].to_vec();
+    bytes.extend_from_slice(&frame[16..22]);
+    bytes.extend_from_slice(&frame[header + 6..]);
+    Some(bytes)
+}
 fn private_eapol(b: &[u8], own: [u8; 6], peer: [u8; 6]) -> bool {
     if !eapol(b, own, peer) || b[1] & 0x40 != 0 {
         return false;
@@ -1059,7 +1073,8 @@ fn private_eapol(b: &[u8], own: [u8; 6], peer: [u8; 6]) -> bool {
     b.get(at..).is_some_and(|e| {
         e.len() >= 4
             && matches!(e[0], 1..=3)
-            && e[1] == 3
+            // Key (3) and EAP-Packet (0, EAP-WSC, #2986).
+            && matches!(e[1], 0 | 3)
             && usize::from(u16::from_be_bytes([e[2], e[3]])) == e.len() - 4
     })
 }
@@ -3658,7 +3673,10 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                                 }
                             }
                         }
-                    } else if let Some(bytes) = ethernet(bytes, own, peer.ok_or(Error::State)?) {
+                    } else if let Some(bytes) =
+                        eapol_ethernet(bytes, own, peer.ok_or(Error::State)?)
+                            .or_else(|| ethernet(bytes, own, peer.unwrap_or([0; 6])))
+                    {
                         if self.station.received.len() == 64 {
                             return Err(Error::Allocation);
                         }
