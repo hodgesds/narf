@@ -50,7 +50,8 @@ use narf_driver_macros::narf_driver;
 
 #[cfg(feature = "builtin")]
 pub mod dir;
-#[cfg(feature = "builtin")]
+/// Pure inode codec: shared by both builds (the module frontend's
+/// phase-2a lookup/readdir/read decode through it).
 pub mod inode;
 #[cfg(feature = "builtin")]
 pub mod node;
@@ -71,7 +72,7 @@ narf_driver! {
         version: "0.1.0",
         license: "GPL-2.0-or-later",
         author: "narf",
-        description: "MINIX filesystem (V1/V2/V3), phase-1 module mount/statfs",
+        description: "MINIX filesystem (V1/V2/V3), module mount/statfs + read-only paths",
         target_domain: "block",
         required_caps: "FilesystemDriver:Write",
     },
@@ -90,7 +91,7 @@ fn do_register() -> i32 {
 }
 
 /// Module registration on load: claim the `minix` type through
-/// `narf_fs_register`. The return value is the registration verdict,
+/// `narf_fs_register2`. The return value is the registration verdict,
 /// so a load against a kernel that still has the built-in type (no
 /// `module-only`) fails honestly with `-EBUSY` instead of loading a
 /// driver that can never mount.
