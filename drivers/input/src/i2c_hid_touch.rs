@@ -79,6 +79,33 @@ fn axis(min: i32, max: i32) -> AxisInfo {
     }
 }
 
+/// Contact geometry as Linux `mt_process_slot`
+/// (`drivers/hid/hid-multitouch.c`) reports it: `ABS_MT_TOUCH_MAJOR`
+/// is the larger of width/height and `ABS_MT_TOUCH_MINOR` the
+/// smaller — not raw width/height (issue #2808). With only one
+/// dimension present it rides as the major and no minor is
+/// reported, as Linux does when only the width usage exists.
+pub(crate) fn touch_major_minor(
+    width: Option<i32>,
+    height: Option<i32>,
+) -> (Option<i32>, Option<i32>) {
+    match (width, height) {
+        (Some(w), Some(h)) => (Some(w.max(h)), Some(w.min(h))),
+        (Some(w), None) => (Some(w), None),
+        (None, Some(h)) => (Some(h), None),
+        (None, None) => (None, None),
+    }
+}
+
+/// Test hook for [`touch_major_minor`].
+#[doc(hidden)]
+pub fn __touch_major_minor_for_test(
+    width: Option<i32>,
+    height: Option<i32>,
+) -> (Option<i32>, Option<i32>) {
+    touch_major_minor(width, height)
+}
+
 // HID length globals describe physical extent in cm or inches. Publish the
 // corresponding evdev units/mm, rounded to nearest integer, without guessing
 // a sensor size when the descriptor omits or corrupts its physical metadata.
@@ -176,8 +203,9 @@ pub fn build_ptp_caps(
         caps.add_abs_info(abs::ABS_MT_PRESSURE, p);
     }
     // Contact size axes when the descriptor carries them
-    // (Linux hid-multitouch: Width -> ABS_MT_TOUCH_MAJOR,
-    // Height -> ABS_MT_TOUCH_MINOR).
+    // (Linux hid-multitouch declares the major axis from the
+    // Width field and the minor from Height; the reported
+    // values are max/min of the two, see `touch_major_minor`).
     if let Some(f) = profile.contacts.iter().find_map(|c| c.width.as_ref()) {
         caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(f.logical_min, f.logical_max));
     }
@@ -769,8 +797,8 @@ fn pump_touchscreen_core(
                 x: c.x,
                 y: c.y,
                 pressure: c.pressure,
-                touch_major: c.width,
-                touch_minor: c.height,
+                touch_major: touch_major_minor(c.width, c.height).0,
+                touch_minor: touch_major_minor(c.width, c.height).1,
                 distance,
                 tool_type: None,
             });
@@ -1191,8 +1219,8 @@ fn dispatch_ptp_frame(
                         x: c.x,
                         y: c.y,
                         pressure: c.pressure,
-                        touch_major: c.width,
-                        touch_minor: c.height,
+                        touch_major: touch_major_minor(c.width, c.height).0,
+                        touch_minor: touch_major_minor(c.width, c.height).1,
                         distance,
                         tool_type: None,
                     }),
