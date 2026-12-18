@@ -609,3 +609,63 @@ mod tests {
         smoke_fido_devices_come_from_the_hid_registry
     );
 }
+
+// ── CTAP2 status classification (#1007) ──────────────────────────
+
+/// CTAP2 response status byte, classified for the fixture-token
+/// conversation: success, a retryable user-presence wait, or a
+/// terminal error the caller must surface by name.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CtapStatus {
+    Success,
+    /// Keepalive / user-action pending: poll again.
+    Pending,
+    InvalidCommand,
+    InvalidParameter,
+    InvalidLength,
+    InvalidSeq,
+    Timeout,
+    ChannelBusy,
+    /// Any other code, kept numeric for the log.
+    Other(u8),
+}
+
+pub fn classify_ctap_status(code: u8) -> CtapStatus {
+    match code {
+        0x00 => CtapStatus::Success,
+        // CTAP1 keepalive status + CTAP2 user-action pending.
+        0x2d | 0x3d => CtapStatus::Pending,
+        0x01 => CtapStatus::InvalidCommand,
+        0x02 => CtapStatus::InvalidParameter,
+        0x03 => CtapStatus::InvalidLength,
+        0x04 => CtapStatus::InvalidSeq,
+        0x05 => CtapStatus::Timeout,
+        0x06 => CtapStatus::ChannelBusy,
+        other => CtapStatus::Other(other),
+    }
+}
+
+impl CtapStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Success | Self::Pending)
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ctap_status_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ctap_status_classification() -> TestResult {
+        if classify_ctap_status(0x00) != CtapStatus::Success
+            || classify_ctap_status(0x2d) != CtapStatus::Pending
+            || !classify_ctap_status(0x05).is_terminal()
+            || classify_ctap_status(0x7f) != CtapStatus::Other(0x7f)
+        {
+            return TestResult::Fail("ctap status classification drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ctap", smoke_ctap_status_classification);
+}
