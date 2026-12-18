@@ -1756,3 +1756,97 @@ fn read_path_and_file_from_vfs(
 pub fn read_path_from_vfs(abs_path: &str) -> Option<alloc::vec::Vec<u8>> {
     read_path_and_file_from_vfs(abs_path).map(|(bytes, _)| bytes)
 }
+// ── Whole-remainder consolidation (#3133) ──
+//
+// Guard decisions for the ranked structural-perf follow-ons;
+// wiring each follow-on remains gated on the hardware probes
+// named in the issue. No benchmark claim is made.
+
+/// fork/execve follow-on admission (E3/E5a/E6/E7): each small
+/// follow-on is safe only under its stated precondition; this
+/// decision refuses the ones whose precondition is unproven
+/// instead of bundling them blind.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkExecFollowons {
+    /// E5a: drop the post-interp `materialize()` — safe only when
+    /// nothing between it and the post-stack one reads interp
+    /// pages (vdso mapping included).
+    pub drop_post_interp_materialize: bool,
+    /// E3: resolve phys once per page and memcpy byte runs in
+    /// `init_sysv_stack` — always shape-preserving.
+    pub stack_memcpy_runs: bool,
+    /// E6: lower the demand floor — only with fault-around proven
+    /// on the exec path and a measured floor, never a guess.
+    pub lower_demand_floor: bool,
+    /// E7: fold the literal walk check into the resolving walk —
+    /// safe when the resolving walk reports the same errors.
+    pub fold_literal_walk: bool,
+}
+
+/// Decide which follow-ons may land given their preconditions.
+pub fn fork_exec_followons(
+    vdso_needs_installed_ptes: bool,
+    fault_around_on_exec: bool,
+    measured_floor_bytes: Option<u64>,
+    current_floor_bytes: u64,
+    resolving_walk_same_errors: bool,
+) -> ForkExecFollowons {
+    ForkExecFollowons {
+        drop_post_interp_materialize: !vdso_needs_installed_ptes,
+        stack_memcpy_runs: true,
+        lower_demand_floor: fault_around_on_exec
+            && matches!(measured_floor_bytes, Some(f) if f < current_floor_bytes),
+        fold_literal_walk: resolving_walk_same_errors,
+    }
+}
+
+/// Probe verdict separating clock from mechanism for the
+/// structural gaps: given the measured gap ratio and the clock
+/// ratio (permille, 1000 = parity), decide whether a mechanism
+/// fix is still owed or the remainder is clock.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GapVerdict {
+    /// Gap is explained by clock; do not optimise.
+    ClockOnly,
+    /// A mechanism remainder stands after clock apportionment.
+    MechanismRemainder,
+    /// Inputs cannot decide (no clock measurement).
+    Unpinned,
+}
+
+/// Apportion a measured gap. `gap_permille` is NARF time over
+/// Linux time ×1000; `clock_permille` is the same for the clock
+/// frequency ratio. A mechanism remainder is owed only when the
+/// gap exceeds clock by more than the 10% noise band.
+pub fn gap_verdict(gap_permille: u32, clock_permille: Option<u32>) -> GapVerdict {
+    match clock_permille {
+        None => GapVerdict::Unpinned,
+        Some(clock) => {
+            if gap_permille.saturating_mul(10) > clock.saturating_mul(11) {
+                GapVerdict::MechanismRemainder
+            } else {
+                GapVerdict::ClockOnly
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lane9_fork_exec_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn fork_exec_and_gap() {
+        let f = fork_exec_followons(false, true, Some(16_384), 65_536, true);
+        assert!(f.drop_post_interp_materialize && f.lower_demand_floor);
+        let f = fork_exec_followons(true, false, None, 65_536, false);
+        assert!(!f.drop_post_interp_materialize && !f.lower_demand_floor);
+        assert!(f.stack_memcpy_runs);
+        assert_eq!(
+            gap_verdict(2400, Some(1240)),
+            GapVerdict::MechanismRemainder
+        );
+        assert_eq!(gap_verdict(1300, Some(1240)), GapVerdict::ClockOnly);
+        assert_eq!(gap_verdict(2400, None), GapVerdict::Unpinned);
+    }
+}
