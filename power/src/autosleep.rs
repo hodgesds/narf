@@ -209,3 +209,34 @@ pub fn attempt() {
         let _ = request_sleep(target);
     }
 }
+
+/// The autosleep loop's re-entry decision after a wakeup, pure
+/// for the smokes (Linux `autosleep.c::try_to_suspend`): re-enter
+/// only when a state is set, no wake lock is held, the wakeup
+/// count is settled, and it has not changed since the count
+/// saved before the previous entry — a changed count means a
+/// wakeup event arrived that userspace has not yet consumed, so
+/// the loop must not immediately re-suspend over it.
+pub fn reentry_allowed(
+    state: Autosleep,
+    locks_held: usize,
+    count_saved: u64,
+    count_now: u64,
+    wakeup_settled: bool,
+) -> bool {
+    should_suspend(state, locks_held, wakeup_settled) && count_saved == count_now
+}
+
+#[cfg(test)]
+mod lanef_autosleep_reentry_tests {
+    use super::*;
+
+    #[test]
+    fn reentry_needs_unchanged_settled_count() {
+        assert!(reentry_allowed(Autosleep::Mem, 0, 7, 7, true));
+        assert!(!reentry_allowed(Autosleep::Mem, 0, 7, 8, true));
+        assert!(!reentry_allowed(Autosleep::Mem, 0, 7, 7, false));
+        assert!(!reentry_allowed(Autosleep::Mem, 1, 7, 7, true));
+        assert!(!reentry_allowed(Autosleep::Off, 0, 7, 7, true));
+    }
+}
