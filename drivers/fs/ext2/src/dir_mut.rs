@@ -1403,11 +1403,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Err(error) => return Err(error),
         };
 
+        // Count the new name before it exists (#3586): between the
+        // insert below and the old name's deletion the inode has two
+        // names, and an I/O error (or a non-journaled crash) in that
+        // window must leave the count one HIGH — e2fsck trims it —
+        // never one low, which would free a still-named inode at the
+        // next unlink. Rolled back if the insert itself fails.
+        target.links_count = target.links_count.saturating_add(1);
+        target.touch_ctime(now);
+        self.write_inode(target_ino, &target).await?;
         // The new name: the victim's dirent repointed in place
         // (`ext4_setent`), so the name exists throughout and a crash leaves
         // it naming the old inode or the new one; or a new dirent.
         let mut new_parent = self.authoritative_inode(new_parent_inode_no).await?;
-        if victim.is_some() {
+        let inserted = if victim.is_some() {
             self.dir_setent(
                 new_parent_inode_no,
                 &new_parent,
@@ -1415,7 +1424,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 target_ino,
                 target.mode,
             )
-            .await?;
+            .await
         } else {
             self.dir_insert(
                 new_parent_inode_no,
@@ -1424,16 +1433,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 target_ino,
                 target.mode,
             )
-            .await?;
+            .await
+        };
+        if let Err(error) = inserted {
+            target.links_count = target.links_count.saturating_sub(1);
+            let _ = self.write_inode(target_ino, &target).await;
+            return Err(error);
         }
-        target.touch_ctime(now);
-        self.write_inode(target_ino, &target).await?;
         // Then the old name goes. Re-read: the insert may have changed the
         // directory (old == new), and the write funnel kept the cached
         // inode identical to what it wrote.
         let mut old_parent = self.authoritative_inode(old_parent_inode_no).await?;
         self.dir_delete(old_parent_inode_no, &mut old_parent, old_name)
             .await?;
+        // The old name is gone: drop the count taken for the new one.
+        // A failure here leaves the count one high, the safe side.
+        target.links_count = target.links_count.saturating_sub(1);
+        self.write_inode(target_ino, &target).await?;
         old_parent.touch_ctime_mtime(now);
         self.write_inode(old_parent_inode_no, &old_parent).await?;
 
