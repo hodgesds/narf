@@ -1854,3 +1854,232 @@ mod w2l5_lowerdir_form_tests {
         );
     }
 }
+
+/// overlayfs redirect-xattr value domain (#4118; Linux
+/// `ovl_get_redirect` / `ovl_set_redirect`, fs/overlayfs/dir.c +
+/// xattr.c): with `redirect_dir=on`, a cross-directory rename leaves
+/// `trusted.overlay.redirect` (or `user.overlay.redirect` under
+/// userxattr) on the upper dentry holding the lower path relative to
+/// the overlay root. A layer created that way and mounted with
+/// redirect following off leaks the old name; the value must be
+/// validated before it is ever followed — absolute paths, `..`
+/// escapes, and empty values are corruption, not redirects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayRedirectVerdict {
+    /// Relative path inside the overlay root; follow it.
+    Follow,
+    /// Empty value: no redirect (xattr present but cleared).
+    Absent,
+    /// Absolute path: Linux stores relative; refuse.
+    RefuseAbsolute,
+    /// `..` component would escape the overlay root.
+    RefuseEscape,
+    /// NUL or newline in the value: not a path Linux wrote.
+    RefuseMalformed,
+    /// Longer than PATH_MAX.
+    RefuseTooLong,
+}
+
+pub const OVERLAY_REDIRECT_MAX: usize = 4096;
+
+pub fn overlay_redirect_verdict(value: &[u8]) -> OverlayRedirectVerdict {
+    if value.is_empty() {
+        return OverlayRedirectVerdict::Absent;
+    }
+    if value.len() > OVERLAY_REDIRECT_MAX {
+        return OverlayRedirectVerdict::RefuseTooLong;
+    }
+    if value.iter().any(|&b| b == 0 || b == b'\n') {
+        return OverlayRedirectVerdict::RefuseMalformed;
+    }
+    if value[0] == b'/' {
+        return OverlayRedirectVerdict::RefuseAbsolute;
+    }
+    // Component-wise escape check: a literal ".." component anywhere
+    // can climb out of the root once joined.
+    for component in value.split(|&b| b == b'/') {
+        if component == b".." {
+            return OverlayRedirectVerdict::RefuseEscape;
+        }
+        if component.is_empty() {
+            return OverlayRedirectVerdict::RefuseMalformed;
+        }
+    }
+    OverlayRedirectVerdict::Follow
+}
+
+/// Which xattr name carries the redirect for this mount: trusted.*
+/// normally, user.* under `userxattr` (rootless). Reading the wrong
+/// namespace's xattr must not follow it — a user-writable
+/// `user.overlay.redirect` on a trusted mount is an escape attempt.
+pub const fn overlay_redirect_xattr_name(userxattr: bool) -> &'static str {
+    if userxattr {
+        "user.overlay.redirect"
+    } else {
+        "trusted.overlay.redirect"
+    }
+}
+
+pub const fn overlay_opaque_xattr_name(userxattr: bool) -> &'static str {
+    if userxattr {
+        "user.overlay.opaque"
+    } else {
+        "trusted.overlay.opaque"
+    }
+}
+
+pub const fn overlay_metacopy_xattr_name(userxattr: bool) -> &'static str {
+    if userxattr {
+        "user.overlay.metacopy"
+    } else {
+        "trusted.overlay.metacopy"
+    }
+}
+
+/// Opaque-xattr value domain: Linux writes exactly "y"; anything else
+/// is not opaque (and a longer value is malformed, not truthy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayOpaqueVerdict {
+    Opaque,
+    NotOpaque,
+    Malformed,
+}
+
+pub fn overlay_opaque_verdict(value: &[u8]) -> OverlayOpaqueVerdict {
+    match value {
+        b"y" => OverlayOpaqueVerdict::Opaque,
+        b"" | b"n" => OverlayOpaqueVerdict::NotOpaque,
+        _ => OverlayOpaqueVerdict::Malformed,
+    }
+}
+
+/// Whether a rename may use redirect_dir instead of EXDEV: only when
+/// the mount enables it (`on`/`follow` for reading existing
+/// redirects, `on` for creating new ones), the source is a directory
+/// (Linux redirects directories; files copy-up), and upper/lower are
+/// on filesystems that support the xattr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayRedirectDirMode {
+    Off,
+    On,
+    Follow,
+    NoFollow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayRenameVerdict {
+    /// Same-directory rename: ordinary upper rename.
+    SameDir,
+    /// Cross-directory directory rename via redirect xattr.
+    Redirect,
+    /// Cross-directory rename refused `-EXDEV`.
+    RefuseExdev,
+}
+
+pub fn overlay_rename_verdict(
+    mode: OverlayRedirectDirMode,
+    same_directory: bool,
+    source_is_dir: bool,
+    xattr_supported: bool,
+) -> OverlayRenameVerdict {
+    if same_directory {
+        return OverlayRenameVerdict::SameDir;
+    }
+    if mode == OverlayRedirectDirMode::On && source_is_dir && xattr_supported {
+        OverlayRenameVerdict::Redirect
+    } else {
+        OverlayRenameVerdict::RefuseExdev
+    }
+}
+
+/// Whether an existing redirect xattr is followed at lookup:
+/// `on` and `follow` follow, `off`/`nofollow` ignore (and the old
+/// name leaks — the documented #4118 layer hazard).
+pub const fn overlay_redirect_followed(mode: OverlayRedirectDirMode) -> bool {
+    matches!(
+        mode,
+        OverlayRedirectDirMode::On | OverlayRedirectDirMode::Follow
+    )
+}
+
+#[cfg(test)]
+mod wave3_overlay_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn redirect_value_domain() {
+        assert_eq!(
+            overlay_redirect_verdict(b"lower/dir/name"),
+            OverlayRedirectVerdict::Follow
+        );
+        assert_eq!(
+            overlay_redirect_verdict(b""),
+            OverlayRedirectVerdict::Absent
+        );
+        assert_eq!(
+            overlay_redirect_verdict(b"/etc/passwd"),
+            OverlayRedirectVerdict::RefuseAbsolute
+        );
+        assert_eq!(
+            overlay_redirect_verdict(b"a/../../etc"),
+            OverlayRedirectVerdict::RefuseEscape
+        );
+        assert_eq!(
+            overlay_redirect_verdict(b"a//b"),
+            OverlayRedirectVerdict::RefuseMalformed
+        );
+        assert_eq!(
+            overlay_redirect_verdict(b"a\0b"),
+            OverlayRedirectVerdict::RefuseMalformed
+        );
+    }
+
+    #[test]
+    fn xattr_namespaces() {
+        assert_eq!(
+            overlay_redirect_xattr_name(false),
+            "trusted.overlay.redirect"
+        );
+        assert_eq!(overlay_redirect_xattr_name(true), "user.overlay.redirect");
+        assert_eq!(overlay_opaque_xattr_name(true), "user.overlay.opaque");
+        assert_eq!(
+            overlay_metacopy_xattr_name(false),
+            "trusted.overlay.metacopy"
+        );
+    }
+
+    #[test]
+    fn opaque_domain() {
+        assert_eq!(overlay_opaque_verdict(b"y"), OverlayOpaqueVerdict::Opaque);
+        assert_eq!(
+            overlay_opaque_verdict(b"n"),
+            OverlayOpaqueVerdict::NotOpaque
+        );
+        assert_eq!(
+            overlay_opaque_verdict(b"yes"),
+            OverlayOpaqueVerdict::Malformed
+        );
+    }
+
+    #[test]
+    fn rename_matrix() {
+        assert_eq!(
+            overlay_rename_verdict(OverlayRedirectDirMode::Off, true, true, true),
+            OverlayRenameVerdict::SameDir
+        );
+        assert_eq!(
+            overlay_rename_verdict(OverlayRedirectDirMode::On, false, true, true),
+            OverlayRenameVerdict::Redirect
+        );
+        assert_eq!(
+            overlay_rename_verdict(OverlayRedirectDirMode::Follow, false, true, true),
+            OverlayRenameVerdict::RefuseExdev
+        );
+        assert_eq!(
+            overlay_rename_verdict(OverlayRedirectDirMode::On, false, false, true),
+            OverlayRenameVerdict::RefuseExdev
+        );
+        assert!(overlay_redirect_followed(OverlayRedirectDirMode::Follow));
+        assert!(!overlay_redirect_followed(OverlayRedirectDirMode::NoFollow));
+    }
+}
