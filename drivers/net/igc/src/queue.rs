@@ -15,7 +15,7 @@ use core::{
     ptr,
     sync::atomic::{fence, Ordering},
 };
-use narf_io::{alloc_coherent, pool::DmaPool, DmaBuffer};
+use narf_io::{dma_alloc_coherent, pool::DmaPool, DmaBuffer, DmaDevice};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_net::bypass::{
     umem::DmaLease,
@@ -151,6 +151,12 @@ struct Rx {
 
 #[derive(Debug)]
 pub(crate) struct Queue {
+    /// Per-device DMA scope (#4015): every coherent allocation for
+    /// this queue (rings, RX buffers, pools, assembly buffers) is
+    /// made for the owning function, so under per-domain IOMMU
+    /// translation the buffers carry IOVAs in its default domain
+    /// instead of refusing as unscoped physical DMA.
+    dma: DmaDevice,
     pub tx_ring: DmaBuffer,
     pub rx_ring: DmaBuffer,
     tx_count: usize,
@@ -268,16 +274,25 @@ pub(crate) fn cpu_mapping_snapshot(_: &DmaBuffer) -> Option<CpuMappingSnapshot> 
     None
 }
 
-fn allocate(bytes: usize) -> Result<DmaBuffer, IgcError> {
-    alloc_coherent(bytes, DomainId::DRIVER_0).map_err(|_| IgcError::Other("DMA allocation failed"))
+fn allocate(dma: &DmaDevice, bytes: usize) -> Result<DmaBuffer, IgcError> {
+    dma_alloc_coherent(dma, bytes, DomainId::DRIVER_0)
+        .map_err(|_| IgcError::Other("DMA allocation failed"))
 }
 
 impl Queue {
     pub(crate) fn new() -> Result<Self, IgcError> {
-        Self::new_sized(COUNT, COUNT)
+        Self::new_for(DmaDevice::coherent())
     }
 
-    pub(crate) fn new_sized(tx_count: usize, rx_count: usize) -> Result<Self, IgcError> {
+    pub(crate) fn new_for(dma: DmaDevice) -> Result<Self, IgcError> {
+        Self::new_sized_for(dma, COUNT, COUNT)
+    }
+
+    pub(crate) fn new_sized_for(
+        dma: DmaDevice,
+        tx_count: usize,
+        rx_count: usize,
+    ) -> Result<Self, IgcError> {
         if [tx_count, rx_count]
             .iter()
             .any(|n| !(64..=4096).contains(n) || n % 8 != 0)
@@ -286,10 +301,11 @@ impl Queue {
         }
         let mut buffers = Vec::with_capacity(rx_count);
         for _ in 0..rx_count {
-            buffers.push(allocate(BUFFER)?);
+            buffers.push(allocate(&dma, BUFFER)?);
         }
         let tx_pool_cap = tx_frame_capacity(tx_count);
-        let tx_pool = Arc::new(DmaPool::new(
+        let tx_pool = Arc::new(DmaPool::new_for(
+            dma.clone(),
             crate::packet::MAX_TSO,
             DomainId::DRIVER_0,
             tx_pool_cap,
@@ -299,13 +315,14 @@ impl Queue {
         }
         // One spare buffer for every RX slot: a whole ring of frames can be
         // in the stack while the ring is armed again.
-        let rx_pool = DmaPool::new(BUFFER, DomainId::DRIVER_0, rx_count);
+        let rx_pool = DmaPool::new_for(dma.clone(), BUFFER, DomainId::DRIVER_0, rx_count);
         if rx_pool.prefill(rx_count) != rx_count {
             return Err(IgcError::Other("DMA allocation failed"));
         }
         let q = Self {
-            tx_ring: allocate(tx_count * 16)?,
-            rx_ring: allocate(rx_count * 16)?,
+            tx_ring: allocate(&dma, tx_count * 16)?,
+            rx_ring: allocate(&dma, rx_count * 16)?,
+            dma,
             tx_count,
             rx_count,
             gate_closed: core::sync::atomic::AtomicBool::new(false),
@@ -380,7 +397,7 @@ impl Queue {
                 if self.tx_pool.available() + posted >= self.tx_pool_cap {
                     return Err(TxCopyRefusal::Exhausted);
                 }
-                alloc_coherent(self.tx_pool.buf_len(), DomainId::DRIVER_0)
+                dma_alloc_coherent(&self.dma, self.tx_pool.buf_len(), DomainId::DRIVER_0)
                     .map_err(|_| TxCopyRefusal::Exhausted)?
             }
         };
@@ -811,7 +828,7 @@ impl Queue {
         // Split at 4 KiB boundaries; every descriptor length fits the device field.
         let data_count = ((address as usize & 4095) + length).div_ceil(4096);
         let empty_candidate = if options.launch.is_some_and(|l| l.next) {
-            let mut b = match allocate(60) {
+            let mut b = match allocate(&self.dma, 60) {
                 Ok(b) => b,
                 Err(error) => {
                     self.recycle(frame.into_parts().0);
@@ -1033,7 +1050,7 @@ impl Queue {
         self.merge_events.swap(0, Ordering::AcqRel)
     }
     pub(crate) fn post_smd(&self, r: &impl Registers, kind: u8) -> Result<(), IgcError> {
-        let mut buffer = allocate(60)?;
+        let mut buffer = allocate(&self.dma, 60)?;
         buffer.as_mut_slice()[..60].fill(0);
         self.post_options(
             r,
@@ -1263,7 +1280,7 @@ impl Queue {
                     // A bounded assembly buffer handles scatter jumbo frames and
                     // reinserts a VLAN stripped by CTRL.VME before stack dispatch.
                     if rx.partial.is_none() {
-                        rx.partial = allocate(MAX_MTU as usize + 22)
+                        rx.partial = allocate(&self.dma, MAX_MTU as usize + 22)
                             .ok()
                             .map(|b| Frame::with_offset_on_queue(b, 0, 0, q as u16));
                     }

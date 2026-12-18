@@ -47,9 +47,12 @@ impl Igc {
         let replacement = if resize {
             let mut queues = Vec::new();
             for _ in 0..settings.channels {
-                let q =
-                    Queue::new_sized(settings.tx_entries as usize, settings.rx_entries as usize)
-                        .map_err(|_| 12)?;
+                let q = Queue::new_sized_for(
+                    self.dma.clone(),
+                    settings.tx_entries as usize,
+                    settings.rx_entries as usize,
+                )
+                .map_err(|_| 12)?;
                 q.set_owner(self.name());
                 queues.push(Arc::new(q));
             }
