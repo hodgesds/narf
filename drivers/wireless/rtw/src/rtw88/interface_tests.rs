@@ -349,3 +349,41 @@ kernel_test_in!(
     "drivers/wireless/rtw88/ps",
     smoke_rtw88_power_save_interface_follows_lps_capability
 );
+
+fn smoke_rtw88_monitor_capture_gate() -> TestResult {
+    // Issue #2979: capture only active/on-channel/in-generation.
+    use narf_wireless::monitor::{Encoding, RxStatus};
+    let frame = [0x08u8; 24];
+    let status = RxStatus::new(
+        2412,
+        Encoding::Legacy {
+            bitrate_100kbps: Some(10),
+            erp_g: false,
+        },
+    );
+    let mut gate = MonitorCapture::default();
+    if gate.capture(&frame, &status, 0).is_some() {
+        return TestResult::Fail("inactive monitor must not capture");
+    }
+    gate.start(2412, 7);
+    if gate.capture(&frame, &status, 6).is_some() {
+        return TestResult::Fail("stale generation must not capture");
+    }
+    let wrong = RxStatus::new(5180, status.encoding);
+    if gate.capture(&frame, &wrong, 7).is_some() {
+        return TestResult::Fail("wrong channel must not capture");
+    }
+    match gate.capture(&frame, &status, 7) {
+        Some(bytes) if bytes.len() > frame.len() && bytes.ends_with(&frame) => {}
+        _ => return TestResult::Fail("on-channel capture must radiotap-encode"),
+    }
+    if gate.inject(&frame).is_some() {
+        return TestResult::Fail("monitor injection must be refused");
+    }
+    gate.stop();
+    if gate.capture(&frame, &status, 7).is_some() {
+        return TestResult::Fail("stopped monitor must not capture");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/rtw88", smoke_rtw88_monitor_capture_gate);
