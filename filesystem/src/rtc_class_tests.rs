@@ -613,3 +613,43 @@ fn smoke_rtc_set_time_round_trip() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/rtc_class", smoke_rtc_set_time_round_trip);
+
+fn smoke_rtc_secondary_registry() -> TestResult {
+    let mk = |clock: i64| -> Arc<dyn RtcHardware> {
+        Arc::new(FakeRtc {
+            max_ahead: 86_399,
+            programmed: IrqSafeSpinLock::new(Vec::new()),
+            irq: AtomicBool::new(false),
+            clock: AtomicI64::new(clock),
+        })
+    };
+    let a = register_secondary_hardware(mk(T0 + 10));
+    let b = register_secondary_hardware(mk(T0 + 20));
+    if a == 0 || b != a + 1 || rtc_name(a) != alloc::format!("rtc{a}") {
+        return TestResult::Fail("secondary id allocation wrong");
+    }
+    if read_secondary_time(a) != Ok(T0 + 10) || read_secondary_time(b) != Ok(T0 + 20) {
+        return TestResult::Fail("secondary read_time wrong");
+    }
+    if set_secondary_time(a, T0 + 30).is_err() || read_secondary_time(a) != Ok(T0 + 30) {
+        return TestResult::Fail("secondary set_time wrong");
+    }
+    if read_secondary_time(0).is_ok() || read_secondary_time(b + 100).is_ok() {
+        return TestResult::Fail("unregistered secondary id answered");
+    }
+    if !unregister_secondary_hardware(a) || unregister_secondary_hardware(a) {
+        return TestResult::Fail("secondary unregister wrong");
+    }
+    let c = register_secondary_hardware(mk(T0 + 40));
+    if c != a {
+        return TestResult::Fail("secondary id not reused lowest-free");
+    }
+    let ids = secondary_rtc_ids();
+    if !ids.contains(&b) || !ids.contains(&c) {
+        return TestResult::Fail("secondary id list wrong");
+    }
+    unregister_secondary_hardware(b);
+    unregister_secondary_hardware(c);
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/rtc_class", smoke_rtc_secondary_registry);

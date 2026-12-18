@@ -51,6 +51,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -586,6 +587,74 @@ pub fn unregister_hardware() {
         kobject_remove_attr(&rtc0, "wakealarm");
         add_name_attr(&rtc0);
     }
+}
+
+// ── Secondary RTCs (rtc1, rtc2, …) ─────────────────────────────────
+//
+// #4115 slice 2a: a second RTC (a Pi HAT DS1307-family chip over
+// I2C is the forcing case) has somewhere to register. rtc0 stays
+// the wall-clock/hctosys RTC exactly as before; secondary devices
+// allocate the lowest free id from 1 (Linux rtc_device_register
+// ida allocation, reused after unregister), and their time is
+// reachable by id. Publishing /dev/rtc<N> + /sys/class/rtc/rtc<N>
+// per secondary and the I2C-client bind are the next slices; until
+// then a registered secondary is recorded and time-addressable,
+// never silently folded into rtc0.
+
+/// Registered secondary RTCs by allocated id (>= 1).
+static SECONDARY: IrqSafeSpinLock<Vec<(u32, Arc<dyn RtcHardware>)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// The class name of RTC `id` (rtc0, rtc1, …). Pure.
+pub fn rtc_name(id: u32) -> String {
+    format!("rtc{id}")
+}
+
+/// Register a secondary RTC, allocating the lowest free id
+/// from 1. Returns the id.
+pub fn register_secondary_hardware(hw: Arc<dyn RtcHardware>) -> u32 {
+    let mut secondary = SECONDARY.lock();
+    let mut id = 1u32;
+    while secondary.iter().any(|(existing, _)| *existing == id) {
+        id += 1;
+    }
+    secondary.push((id, hw));
+    secondary.sort_by_key(|(existing, _)| *existing);
+    id
+}
+
+/// Unregister secondary RTC `id` (driver remove); its id is
+/// reused by the next registration. `false` if no such id.
+pub fn unregister_secondary_hardware(id: u32) -> bool {
+    let mut secondary = SECONDARY.lock();
+    let before = secondary.len();
+    secondary.retain(|(existing, _)| *existing != id);
+    secondary.len() != before
+}
+
+/// Ids of the registered secondary RTCs, ascending.
+pub fn secondary_rtc_ids() -> Vec<u32> {
+    SECONDARY.lock().iter().map(|(id, _)| *id).collect()
+}
+
+fn secondary_hardware(id: u32) -> Option<Arc<dyn RtcHardware>> {
+    SECONDARY
+        .lock()
+        .iter()
+        .find(|(existing, _)| *existing == id)
+        .map(|(_, hw)| Arc::clone(hw))
+}
+
+/// rtc_read_time for secondary RTC `id`; EINVAL for an
+/// unregistered id (never rtc0's time by fallback).
+pub fn read_secondary_time(id: u32) -> Result<i64, i32> {
+    secondary_hardware(id).ok_or(EINVAL)?.read_time()
+}
+
+/// rtc_set_time for secondary RTC `id`; EINVAL for an
+/// unregistered id. Does not step the system clock.
+pub fn set_secondary_time(id: u32, at: i64) -> Result<(), i32> {
+    secondary_hardware(id).ok_or(EINVAL)?.set_time(at)
 }
 
 /// Whether an alarm-capable RTC is registered (`RTC_FEATURE_ALARM`).
