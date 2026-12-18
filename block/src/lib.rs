@@ -42,6 +42,7 @@ mod dm_crypt_iv;
 pub mod encrypted;
 pub mod volume_key_slot;
 pub mod fs_detect;
+pub mod sealed_blob;
 pub mod io_scheduler;
 pub mod knobs;
 pub mod luks1;
