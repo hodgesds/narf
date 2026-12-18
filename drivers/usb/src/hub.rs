@@ -176,6 +176,38 @@ pub const C_PORT_ENABLE: u16 = 17;
 pub const C_PORT_SUSPEND: u16 = 18;
 pub const C_PORT_OVER_CURRENT: u16 = 19;
 pub const C_PORT_RESET: u16 = 20;
+/// PORT_TEST (USB 2.0 Table 11-17): put a downstream port into
+/// a compliance test mode; wIndex carries the port in the low
+/// byte and the test selector in the high byte.
+pub const PORT_TEST: u16 = 21;
+
+/// Compliance test selector for [`PORT_TEST`] (USB 2.0
+/// §11.24.2.13 Table 11-24; Linux `include/linux/usb/ch11.h`
+/// `USB_TEST_*`). Test equipment only: entering a mode takes
+/// the port out of normal operation until a hub reset.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum PortTestMode {
+    /// Test_J: downstream J state.
+    J = 1,
+    /// Test_K: downstream K state.
+    K = 2,
+    /// Test_SE0_NAK: SE0, NAKs IN tokens.
+    Se0Nak = 3,
+    /// Test_Packet: repeated test packet.
+    Packet = 4,
+    /// Test_Force_Enable: enable upstream-facing port.
+    ForceEnable = 5,
+}
+
+/// wIndex for SET_FEATURE(PORT_TEST): selector in bits 15:8,
+/// port in bits 7:0. Port 0 is not a downstream port.
+pub fn port_test_index(port: u8, mode: PortTestMode) -> Option<u16> {
+    if port == 0 {
+        return None;
+    }
+    Some(((mode as u16) << 8) | u16::from(port))
+}
 
 // Transaction Translator requests (USB 2.0 §11.24.2.2-11.24.2.4,
 // Linux `include/linux/usb/ch11.h` HUB_*_TT). Split-transaction
@@ -964,6 +996,31 @@ impl UsbHub {
                 &[],
             )
             .await;
+        Ok(())
+    }
+
+    /// Put a downstream port into a compliance test mode
+    /// (SET_FEATURE(PORT_TEST), selector in wIndex's high
+    /// byte). Test equipment only — the port leaves normal
+    /// operation until the hub is reset; no caller in the
+    /// enumeration path uses this.
+    pub async fn port_test(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+        mode: PortTestMode,
+    ) -> Result<(), HubError> {
+        let index = port_test_index(port, mode).ok_or(HubError::BadDescriptor)?;
+        let _ = xhci_dev
+            .control_out(
+                self.slot_id,
+                RT_HOST_TO_DEV_CLASS_OTHER,
+                REQ_SET_FEATURE,
+                PORT_TEST,
+                index,
+                &[],
+            )
+            .await?;
         Ok(())
     }
 
