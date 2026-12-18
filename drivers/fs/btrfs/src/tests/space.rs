@@ -450,7 +450,13 @@ fn sysfs_layout() -> Result<(), &'static str> {
     let allocation = dir.get_child("allocation").ok_or("no allocation/")?;
     for kind in ["data", "metadata", "system"] {
         let type_dir = allocation.get_child(kind).ok_or("no allocation/<type>/")?;
-        for attr in ["flags", "total_bytes", "bytes_used", "disk_total", "disk_used"] {
+        for attr in [
+            "flags",
+            "total_bytes",
+            "bytes_used",
+            "disk_total",
+            "disk_used",
+        ] {
             if !type_dir.has_attr(attr) {
                 return Err("a space info attribute is missing");
             }
@@ -481,7 +487,10 @@ fn sysfs_layout() -> Result<(), &'static str> {
             return Err("a present member reads as missing");
         }
     }
-    if !dir.get_child("debug").is_some_and(|debug| debug.has_attr("orphans")) {
+    if !dir
+        .get_child("debug")
+        .is_some_and(|debug| debug.has_attr("orphans"))
+    {
         return Err("no debug/orphans");
     }
     Ok(())

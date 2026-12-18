@@ -48,7 +48,9 @@ pub(crate) struct Handle<B: BlockDevice> {
 
 impl<B: BlockDevice> core::fmt::Debug for Handle<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Handle").field("dir", &self.dir.name()).finish()
+        f.debug_struct("Handle")
+            .field("dir", &self.dir.name())
+            .finish()
     }
 }
 
@@ -201,7 +203,9 @@ fn register_top<B: BlockDevice + 'static>(dir: &Kobject, view: &Weak<BtrfsVolume
     });
     add_vol_attr(dir, view, "nodesize", |vol| Ok(line(vol.nodesize())));
     add_vol_attr(dir, view, "sectorsize", |vol| Ok(line(vol.sectorsize())));
-    add_vol_attr(dir, view, "clone_alignment", |vol| Ok(line(vol.sectorsize())));
+    add_vol_attr(dir, view, "clone_alignment", |vol| {
+        Ok(line(vol.sectorsize()))
+    });
     add_vol_attr(dir, view, "metadata_uuid", |vol| {
         let uuid = narf_filesystem::wait_sync(crate::info_ioctl::metadata_uuid(vol))?;
         Ok(line(uuid_string(&uuid)))
@@ -218,7 +222,9 @@ fn register_top<B: BlockDevice + 'static>(dir: &Kobject, view: &Weak<BtrfsVolume
         Ok(format!("{name} ({name}-lib)\n"))
     });
     // `btrfs_get_fs_generation`: the newest transaction's.
-    add_vol_attr(dir, view, "generation", |vol| Ok(line(vol.newest_generation())));
+    add_vol_attr(dir, view, "generation", |vol| {
+        Ok(line(vol.newest_generation()))
+    });
     // NARF never mounts a cloned filesystem under a temporary fsid.
     kobject_add_attr(dir, "temp_fsid", || line(0));
 }
@@ -344,7 +350,10 @@ pub(crate) fn sync_devinfo<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) {
         .map(|(devid, _)| devid)
         .collect();
     for name in devinfo.child_names() {
-        if name.parse::<u64>().map_or(true, |devid| !devids.contains(&devid)) {
+        if name
+            .parse::<u64>()
+            .map_or(true, |devid| !devids.contains(&devid))
+        {
             devinfo.remove_child(&name);
         }
     }

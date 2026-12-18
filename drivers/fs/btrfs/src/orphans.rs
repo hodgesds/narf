@@ -191,9 +191,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     pub(crate) async fn evict_unlinked(&self, victims: &[u64]) {
         let tree = self.fs_tree_id();
         for &ino in victims {
-            if self.is_orphan(tree, ino)
-                && self.evict_orphan(tree, ino).await == Evicted::Stopped
-            {
+            if self.is_orphan(tree, ino) && self.evict_orphan(tree, ino).await == Evicted::Stopped {
                 return;
             }
         }
