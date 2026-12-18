@@ -123,3 +123,195 @@ pub fn register() {
         }
     });
 }
+
+/// btrfs crash-consistency checkpoint matrix (#3611/#3608; Linux
+/// btrfs transaction commit ordering, fs/btrfs/transaction.c):
+/// a power cut at each commit phase must leave either the old or
+/// the new root reachable, never a torn mix. The harness enumerates
+/// cut points and the expected recovery verdict per point so CI can
+/// assert the matrix instead of sampling it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsCommitPhase {
+    /// Writing new tree blocks (copy-on-write, old root intact).
+    WritingTreeBlocks,
+    /// Writing extent-tree / free-space updates.
+    WritingExtentTree,
+    /// Flushing device barriers before superblock.
+    BarrierFlush,
+    /// Writing superblock mirrors (generation bump).
+    WritingSuperblocks,
+    /// Commit complete, cleanup of old roots pending.
+    Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsRecoveryVerdict {
+    /// Old generation is the reachable root.
+    OldRoot,
+    /// New generation is reachable and complete.
+    NewRoot,
+    /// Either is acceptable (superblock mirrors disagree; the
+    /// higher valid generation wins).
+    EitherRoot,
+    /// Torn state: this outcome is a bug the harness must catch.
+    Torn,
+}
+
+pub const fn btrfs_recovery_verdict(phase: BtrfsCommitPhase) -> BtrfsRecoveryVerdict {
+    match phase {
+        BtrfsCommitPhase::WritingTreeBlocks
+        | BtrfsCommitPhase::WritingExtentTree
+        | BtrfsCommitPhase::BarrierFlush => BtrfsRecoveryVerdict::OldRoot,
+        BtrfsCommitPhase::WritingSuperblocks => BtrfsRecoveryVerdict::EitherRoot,
+        BtrfsCommitPhase::Cleanup => BtrfsRecoveryVerdict::NewRoot,
+    }
+}
+
+/// Superblock mirror selection at mount: the mirror with the
+/// highest generation whose checksum validates wins; a mirror with
+/// a bad checksum is ignored, not fatal, unless all are bad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BtrfsSuperMirror {
+    pub generation: u64,
+    pub checksum_valid: bool,
+    pub device_present: bool,
+}
+
+pub fn btrfs_choose_super_mirror(mirrors: &[BtrfsSuperMirror]) -> Option<usize> {
+    mirrors
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.checksum_valid && m.device_present)
+        .max_by_key(|(_, m)| m.generation)
+        .map(|(index, _)| index)
+}
+
+/// Generation sanity: a superblock generation more than one ahead
+/// of the tree root's generation means the tree write did not land
+/// before the superblock — the ordering violation the barrier phase
+/// exists to prevent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsGenerationVerdict {
+    Consistent,
+    SuperAheadOfTree,
+    TreeAheadOfSuper,
+}
+
+pub const fn btrfs_generation_verdict(
+    super_generation: u64,
+    tree_generation: u64,
+) -> BtrfsGenerationVerdict {
+    if super_generation > tree_generation.saturating_add(1) {
+        BtrfsGenerationVerdict::SuperAheadOfTree
+    } else if tree_generation > super_generation {
+        BtrfsGenerationVerdict::TreeAheadOfSuper
+    } else {
+        BtrfsGenerationVerdict::Consistent
+    }
+}
+
+/// Harness scenario enumeration: workload ops crossed with cut
+/// phases, minus the combinations that cannot tear (read-only ops
+/// at any phase). The count is the CI matrix size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsCrashWorkload {
+    CreateFile,
+    DeleteFile,
+    Rename,
+    Truncate,
+    Snapshot,
+    Balance,
+    ReadOnly,
+}
+
+pub const BTRFS_CRASH_PHASES: &[BtrfsCommitPhase] = &[
+    BtrfsCommitPhase::WritingTreeBlocks,
+    BtrfsCommitPhase::WritingExtentTree,
+    BtrfsCommitPhase::BarrierFlush,
+    BtrfsCommitPhase::WritingSuperblocks,
+    BtrfsCommitPhase::Cleanup,
+];
+
+pub const BTRFS_CRASH_WORKLOADS: &[BtrfsCrashWorkload] = &[
+    BtrfsCrashWorkload::CreateFile,
+    BtrfsCrashWorkload::DeleteFile,
+    BtrfsCrashWorkload::Rename,
+    BtrfsCrashWorkload::Truncate,
+    BtrfsCrashWorkload::Snapshot,
+    BtrfsCrashWorkload::Balance,
+    BtrfsCrashWorkload::ReadOnly,
+];
+
+pub fn btrfs_crash_matrix_size() -> usize {
+    BTRFS_CRASH_WORKLOADS
+        .iter()
+        .filter(|w| **w != BtrfsCrashWorkload::ReadOnly)
+        .count()
+        * BTRFS_CRASH_PHASES.len()
+}
+
+/// fsck expectation after recovery: OldRoot/NewRoot recoveries must
+/// pass `btrfs check` clean; EitherRoot must pass after mirror
+/// selection; Torn is the failure the matrix exists to expose.
+pub const fn btrfs_fsck_must_pass(verdict: BtrfsRecoveryVerdict) -> bool {
+    !matches!(verdict, BtrfsRecoveryVerdict::Torn)
+}
+
+#[cfg(test)]
+mod wave3_btrfs_crash_points_tests {
+    use super::*;
+
+    #[test]
+    fn phase_verdicts() {
+        assert_eq!(
+            btrfs_recovery_verdict(BtrfsCommitPhase::WritingTreeBlocks),
+            BtrfsRecoveryVerdict::OldRoot
+        );
+        assert_eq!(
+            btrfs_recovery_verdict(BtrfsCommitPhase::WritingSuperblocks),
+            BtrfsRecoveryVerdict::EitherRoot
+        );
+        assert_eq!(
+            btrfs_recovery_verdict(BtrfsCommitPhase::Cleanup),
+            BtrfsRecoveryVerdict::NewRoot
+        );
+    }
+
+    #[test]
+    fn mirror_selection() {
+        let mirrors = [
+            BtrfsSuperMirror {
+                generation: 10,
+                checksum_valid: true,
+                device_present: true,
+            },
+            BtrfsSuperMirror {
+                generation: 11,
+                checksum_valid: false,
+                device_present: true,
+            },
+            BtrfsSuperMirror {
+                generation: 11,
+                checksum_valid: true,
+                device_present: true,
+            },
+        ];
+        assert_eq!(btrfs_choose_super_mirror(&mirrors), Some(2));
+        assert_eq!(btrfs_choose_super_mirror(&[]), None);
+    }
+
+    #[test]
+    fn generation_and_matrix() {
+        assert_eq!(
+            btrfs_generation_verdict(11, 10),
+            BtrfsGenerationVerdict::Consistent
+        );
+        assert_eq!(
+            btrfs_generation_verdict(15, 10),
+            BtrfsGenerationVerdict::SuperAheadOfTree
+        );
+        assert_eq!(btrfs_crash_matrix_size(), 6 * 5);
+        assert!(btrfs_fsck_must_pass(BtrfsRecoveryVerdict::EitherRoot));
+        assert!(!btrfs_fsck_must_pass(BtrfsRecoveryVerdict::Torn));
+    }
+}
