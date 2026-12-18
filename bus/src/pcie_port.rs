@@ -27,10 +27,11 @@
 //!   `enable_root_error_reporting` (Linux `aer_enable_rootport`);
 //! - hot-plug: ports whose Slot Capabilities report
 //!   Hot-Plug Capable, Slot Control `HPIE | PDC` (Linux
-//!   `pciehp` enables presence-detect; attention-button / MRL /
-//!   power-fault enables stay off until `hotplug_isr` grows
-//!   handling for them — enabling a source the ISR only clears
-//!   would silently eat the event).
+//!   `pciehp` enables presence-detect plus, per slot caps,
+//!   attention-button / MRL / power-fault (#1847;
+//!   `hotplug::slot_control_enable`), which `hotplug_isr`
+//!   counts and, for a power fault, answers by cutting slot
+//!   power).
 //!
 //! DPC (#1845): root/downstream ports with a DPC extended
 //! capability get `configure_dpc` (Fatal-only trigger, Linux
@@ -104,9 +105,12 @@ pub fn plan_services(
     PortServices { aer, hotplug, dpc }
 }
 
-/// Slot Control bits this driver sets: master hot-plug interrupt
-/// enable + presence-detect-changed enable (`PCI_EXP_SLTCTL_HPIE |
-/// PCI_EXP_SLTCTL_PDC`, Linux `include/uapi/linux/pci_regs.h`).
+/// Slot Control bits this driver sets for a slot with no
+/// attention button, MRL sensor or power controller: master
+/// hot-plug interrupt enable + presence-detect-changed enable
+/// (`PCI_EXP_SLTCTL_HPIE | PCI_EXP_SLTCTL_PDC`). Slots with
+/// those sources get their enables too, via
+/// `hotplug::slot_control_enable` (#1847).
 pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRUPT_ENABLE
     | crate::hotplug::slot_bits::PRESENCE_DETECT_CHANGED;
 
@@ -212,7 +216,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             // SAFETY: PCIe cap offset validated above; ECAM window.
             unsafe {
                 let _ = crate::hotplug::read_and_clear_slot_status(cfg_phys, off);
-                crate::hotplug::enable_slot_irqs(cfg_phys, off, SLOT_CONTROL_ENABLE);
+                let enable = slot_caps
+                    .map(|caps| {
+                        crate::hotplug::slot_control_enable(
+                            &crate::hotplug::SlotCaps::decode(caps),
+                        )
+                    })
+                    .unwrap_or(SLOT_CONTROL_ENABLE);
+                crate::hotplug::enable_slot_irqs(cfg_phys, off, enable);
             }
         }
     }
