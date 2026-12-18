@@ -52,6 +52,7 @@ mod supervisor_wait;
 pub mod uac;
 pub mod uac_card;
 pub mod uas;
+pub mod uas_streams;
 pub mod uhci;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
