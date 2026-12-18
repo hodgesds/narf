@@ -9,8 +9,10 @@
 //! (Attention Button / Presence Detect Changed interrupts on PCIe
 //! downstream bridges, ACPI `Notify(0|1)` from firmware) arrive with
 //! the Stage-4 `interrupts/` routing work; until then the canonical
-//! dispatch path is the manual `dispatch_event` hook, which is how the
-//! Stage-3 tests drive the subsystem.
+//! dispatch path is `hotplug_isr` (wired by `pcie_port`, #1847),
+//! which routes presence-detect transitions through `SlotPolicy`
+//! power control into `dispatch_event`; tests also drive
+//! `dispatch_event` directly.
 //!
 //! Cap-gating: `register_listener` requires a live
 //! `Cap<BusRegistryCap, Grant>`. Dispatch is not cap-gated — the
@@ -520,13 +522,18 @@ pub fn hotplug_isr() {
             // SAFETY: same.
             // Through the mapped ECAM window; the raw address faults.
             let pd_state = unsafe { slot_presence_detected(cfg_phys, pcie_off) };
-            if pd_state {
-                dispatch_event(HotplugEvent::Attach {
-                    addr: d.addr,
-                    device_id: d.id,
-                });
-            } else {
-                dispatch_event(HotplugEvent::Detach { addr: d.addr });
+            // Route through SlotPolicy (#1847): insert powers the
+            // slot on before Attach dispatch, remove dispatches
+            // Detach before power-off, when a power controller is
+            // present. Slots without one keep the bare dispatch.
+            let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, &SlotCaps::decode(scap));
+            // SAFETY: cfg_phys/pcie_off validated above; ECAM window.
+            unsafe {
+                if pd_state {
+                    policy.on_insert(d.addr, d.id);
+                } else {
+                    policy.on_remove(d.addr);
+                }
             }
         }
     }
