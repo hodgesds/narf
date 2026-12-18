@@ -456,13 +456,28 @@ fn parse_efi_info(page: &[u8]) -> Result<Option<EfiInfo>, BootError> {
     if systab == 0 {
         return Ok(None);
     }
-    Ok(Some(EfiInfo {
+    let info = EfiInfo {
         systab,
         memmap: u64::from(rd_u32(page, at + 16)?) | (u64::from(rd_u32(page, at + 28)?) << 32),
         memmap_size: rd_u32(page, at + 20)?,
         memdesc_size: rd_u32(page, at + 8)?,
         memdesc_version: rd_u32(page, at + 12)?,
-    }))
+    };
+    // Half-described is absent, not recorded garbage: a memmap
+    // pointer/size/descriptor geometry the adoption slice
+    // cannot walk must not be carried as firmware truth.
+    // Descriptor size floor is the EFI 1.x descriptor (40
+    // bytes); memmap_size must hold at least one descriptor
+    // (it is a buffer size, not a descriptor multiple).
+    if info.memmap == 0
+        || info.memdesc_size < 40
+        || info.memdesc_version == 0
+        || info.memmap_size == 0
+        || info.memmap_size < info.memdesc_size
+    {
+        return Ok(None);
+    }
+    Ok(Some(info))
 }
 
 /// `screen_info` → [`FramebufferInfo`], or `None` when the loader
