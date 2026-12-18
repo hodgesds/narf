@@ -93,7 +93,6 @@ pub mod ec_hotkeys;
 pub mod edac;
 pub mod fan;
 pub mod gpio_dt;
-pub mod vendor_hwmon;
 /// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
 /// until a real driver exists (#3828 census slice A).
 #[cfg(target_arch = "x86_64")]
@@ -163,13 +162,14 @@ pub mod rtc_pl031;
 pub mod sbs;
 pub mod smbus;
 pub mod thermal;
-pub mod watchdog_dt;
 pub mod thermal_pm;
 pub mod tpm;
-pub mod tpm_slot_conversation;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
+pub mod tpm_slot_conversation;
+pub mod vendor_hwmon;
+pub mod watchdog_dt;
 /// Vendor WMI hotkey dispatch — Dell, HP, and Lenovo laptop Fn-key
 /// events delivered through ACPI WMI event GUIDs.
 /// Must init after `narf-aml` WMI GUID enumeration (Stage::Subsys,
