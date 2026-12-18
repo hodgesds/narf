@@ -498,6 +498,9 @@ pub struct GoodixContact {
     /// Touch width (LE16, Linux `ABS_MT_TOUCH_MAJOR` +
     /// `ABS_MT_WIDTH_MAJOR`).
     pub w: u16,
+    /// Active-pen contact (id byte bit 0x80, issue #2810
+    /// P5): reported as `MT_TOOL_PEN`, not a finger.
+    pub pen: bool,
 }
 
 /// Contact-report sink (Linux `input_mt_slot` +
@@ -550,7 +553,12 @@ pub fn goodix_evdev_caps(id: &str, version: u16, config: &PanelConfig) -> Device
     caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis(0, y_max));
     caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_WIDTH_MAJOR, axis(0, 255));
+    caps.add_abs_info(
+        abs::ABS_MT_TOOL_TYPE,
+        axis(0, narf_input::mt::MT_TOOL_MAX),
+    );
     caps.add_key(key::BTN_TOUCH);
+    caps.add_key(key::BTN_TOOL_PEN);
     caps.add_prop(prop::DIRECT);
     caps
 }
@@ -615,7 +623,11 @@ impl GoodixSink for GoodixEvdevSink {
                 touch_major: Some(c.w as i32),
                 touch_minor: None,
                 distance: None,
-                tool_type: None,
+                tool_type: Some(if c.pen {
+                    narf_input::mt::MT_TOOL_PEN
+                } else {
+                    narf_input::mt::MT_TOOL_FINGER
+                }),
             });
         }
         for (slot, prev) in self.prev.iter().enumerate() {
@@ -811,6 +823,7 @@ impl<B: GoodixBus> GoodixCore<B> {
                 x: p.x,
                 y: p.y,
                 w: p.size,
+                pen: p.track_id & 0x80 != 0,
             })
             .collect();
         let key_value = if data[0] & GOODIX_HAVE_KEY != 0 {
