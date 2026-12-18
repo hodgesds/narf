@@ -37,6 +37,7 @@ pub mod module_wire;
 pub mod monitor;
 #[cfg(feature = "kernel")]
 pub mod nl80211;
+pub mod p2p_ie;
 pub mod packet_key;
 pub mod pmsr;
 pub mod rate;
