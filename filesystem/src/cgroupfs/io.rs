@@ -9,6 +9,8 @@
 //!     from real block-layer traffic via the `narf-block` cgroup hook.
 //!   * `io.weight` (rw) — default per-cgroup weight (1..=10000).
 //!   * `io.max`    (rw) — per-device `rbps/wbps/riops/wiops` limits.
+//!   * `io.cost.qos` / `io.cost.model` (rw) — cost rates, paced
+//!     through the same budget as `io.max` (#4117).
 //!
 //! ## Accounting
 //!
@@ -66,7 +68,14 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
 
-const FILES: &[&str] = &["io.stat", "io.max", "io.weight", "io.latency"];
+const FILES: &[&str] = &[
+    "io.stat",
+    "io.max",
+    "io.weight",
+    "io.latency",
+    "io.cost.qos",
+    "io.cost.model",
+];
 
 /// Default `io.weight` for a fresh cgroup (cgroup-v2 default is 100).
 const DEFAULT_WEIGHT: u64 = 100;
@@ -146,6 +155,8 @@ impl Controller for IoController {
             pace: IrqSafeSpinLock::new(BTreeMap::new()),
             latency: IrqSafeSpinLock::new(BTreeMap::new()),
             dev_weight: IrqSafeSpinLock::new(BTreeMap::new()),
+            cost_qos: IrqSafeSpinLock::new(BTreeMap::new()),
+            cost_model: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
 }
@@ -169,6 +180,15 @@ pub struct IoState {
     /// weight; proportional-share enforcement is the remainder
     /// (#4117), so nothing acts on these yet either.
     dev_weight: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    /// Per-device `io.cost.qos` rows (#4117). Enforced through the
+    /// same pacing budget as `io.max`: the row's rates bound the
+    /// request start exactly like a bps/iops limit, so publishing
+    /// the file is not a stored-and-ignored knob.
+    cost_qos: IrqSafeSpinLock<BTreeMap<u64, IoCostQos>>,
+    /// Per-device `io.cost.model` rows; a model row without a qos
+    /// row paces nothing (Linux: qos enables cost control), a qos
+    /// row's own coefficients pace when present.
+    cost_model: IrqSafeSpinLock<BTreeMap<u64, crate::io_cost_model::IoCostModel>>,
 }
 
 impl IoState {
@@ -200,11 +220,47 @@ impl IoState {
 
     /// The earliest time, no earlier than `now`, a request in `dir` on
     /// `dev` may start under this level's `io.max` row.
-    fn earliest(&self, dev: u64, dir: IoDir, now: u64) -> u64 {
-        let (bps, iops) = match self.limits.lock().get(&dev) {
+    /// Effective pacing limits: `io.max` merged (tightest wins)
+    /// with any `io.cost.qos`/`io.cost.model` rates for `dev`.
+    fn effective_limits(&self, dev: u64, dir: IoDir) -> (Option<u64>, Option<u64>) {
+        let (mut bps, mut iops) = match self.limits.lock().get(&dev) {
             Some(l) => l.for_dir(dir),
-            None => return now,
+            None => (None, None),
         };
+        let mut tighten = |b: Option<u64>, i: Option<u64>| {
+            if let Some(b) = b.filter(|v| *v > 0) {
+                bps = Some(bps.map_or(b, |cur| cur.min(b)));
+            }
+            if let Some(i) = i.filter(|v| *v > 0) {
+                iops = Some(iops.map_or(i, |cur| cur.min(i)));
+            }
+        };
+        if let Some(q) = self.cost_qos.lock().get(&dev) {
+            match dir {
+                IoDir::Read => tighten(q.rbps, q.rseqiops.into_iter().chain(q.rrandiops).min()),
+                IoDir::Write | IoDir::Discard => {
+                    tighten(q.wbps, q.wseqiops.into_iter().chain(q.wrandiops).min())
+                }
+            }
+        }
+        if self.cost_qos.lock().contains_key(&dev) {
+            if let Some(m) = self.cost_model.lock().get(&dev) {
+                match dir {
+                    IoDir::Read => tighten(Some(m.rbps), Some(m.rseqiops.min(m.rrandiops))),
+                    IoDir::Write | IoDir::Discard => {
+                        tighten(Some(m.wbps), Some(m.wseqiops.min(m.wrandiops)))
+                    }
+                }
+            }
+        }
+        (bps, iops)
+    }
+
+    fn earliest(&self, dev: u64, dir: IoDir, now: u64) -> u64 {
+        let (bps, iops) = self.effective_limits(dev, dir);
+        if bps.is_none() && iops.is_none() {
+            return now;
+        }
         let pace = self.pace.lock().get(&dev).map(|p| p[pace_slot(dir)]);
         let pace = pace.unwrap_or_default();
         let mut at = now;
@@ -222,10 +278,7 @@ impl IoState {
     /// is later than `start` only when another request took the budget
     /// in between.
     fn reserve(&self, dev: u64, dir: IoDir, bytes: u64, start: u64) -> u64 {
-        let (bps, iops) = match self.limits.lock().get(&dev) {
-            Some(l) => l.for_dir(dir),
-            None => return start,
-        };
+        let (bps, iops) = self.effective_limits(dev, dir);
         if bps.is_none() && iops.is_none() {
             return start;
         }
@@ -278,6 +331,35 @@ impl ControllerState for IoState {
                 for (&dev, &target) in self.latency.lock().iter() {
                     let (maj, min) = split_dev(dev);
                     let _ = writeln!(out, "{maj}:{min} target={target}");
+                }
+                out
+            }
+            "io.cost.qos" => {
+                let mut out = String::new();
+                for q in self.cost_qos.lock().values() {
+                    let (maj, min) = split_dev(q.dev);
+                    let _ = write!(out, "{maj}:{min} ctrl=user model=linear");
+                    for (k, v) in [
+                        ("rbps", q.rbps),
+                        ("rseqiops", q.rseqiops),
+                        ("rrandiops", q.rrandiops),
+                        ("wbps", q.wbps),
+                        ("wseqiops", q.wseqiops),
+                        ("wrandiops", q.wrandiops),
+                    ] {
+                        if let Some(v) = v {
+                            let _ = write!(out, " {k}={v}");
+                        }
+                    }
+                    out.push('\n');
+                }
+                out
+            }
+            "io.cost.model" => {
+                let mut out = String::new();
+                for m in self.cost_model.lock().values() {
+                    out.push_str(&crate::io_cost_model::render_model_line(m));
+                    out.push('\n');
                 }
                 out
             }
@@ -371,12 +453,36 @@ impl ControllerState for IoState {
                 }
                 Ok(())
             }
+            "io.cost.qos" => {
+                let qos = parse_io_cost_qos(text).ok_or(FsError::InvalidData)?;
+                if !dev_exists(qos.dev) {
+                    return Err(FsError::NoDevice);
+                }
+                let dev = qos.dev;
+                self.cost_qos.lock().insert(dev, qos);
+                self.pace.lock().remove(&dev);
+                Ok(())
+            }
+            "io.cost.model" => {
+                let model =
+                    crate::io_cost_model::parse_model_line(text).ok_or(FsError::InvalidData)?;
+                let dev = (u64::from(model.major) << 20) | u64::from(model.minor);
+                if !dev_exists(dev) {
+                    return Err(FsError::NoDevice);
+                }
+                self.cost_model.lock().insert(dev, model);
+                self.pace.lock().remove(&dev);
+                Ok(())
+            }
             _ => Err(FsError::ReadOnly),
         }
     }
 
     fn writable(&self, file: &str) -> bool {
-        matches!(file, "io.max" | "io.weight" | "io.latency")
+        matches!(
+            file,
+            "io.max" | "io.weight" | "io.latency" | "io.cost.qos" | "io.cost.model"
+        )
     }
 
     fn as_any(&self) -> &dyn Any {
