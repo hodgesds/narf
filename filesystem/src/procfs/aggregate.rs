@@ -805,8 +805,11 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "nr_dirty_background_threshold {background_thresh}");
     let _ = writeln!(s, "pgpgin 0");
     let _ = writeln!(s, "pgpgout 0");
-    let _ = writeln!(s, "pswpin 0");
-    let _ = writeln!(s, "pswpout 0");
+    // Swap page-in/out are tracked per area (#3697); report the
+    // totals instead of hardcoded zeros.
+    let swap = narf_memory::swap_stats();
+    let _ = writeln!(s, "pswpin {}", swap.pages_in);
+    let _ = writeln!(s, "pswpout {}", swap.pages_out);
     let _ = writeln!(s, "pgalloc_dma 0");
     let _ = writeln!(s, "pgalloc_dma32 0");
     let _ = writeln!(s, "pgalloc_normal {}", fs.total.saturating_sub(fs.free));
