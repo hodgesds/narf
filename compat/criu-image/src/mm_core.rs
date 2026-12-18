@@ -499,6 +499,30 @@ pub fn parse_mm(bytes: &[u8]) -> Result<MmEntry> {
 }
 
 fn validate_mm(mm: &MmEntry) -> Result<()> {
+    // The exe is restored from its reg-file id; id 0 resolves
+    // to nothing and would leave the executor guessing which
+    // file to exec/map as the program text.
+    if mm.exe_file_id == 0 {
+        return Err(invalid(String::from(
+            "mm_entry exe_file_id is 0; no executable file to restore",
+        )));
+    }
+    // Saved auxv is AT_NULL-terminated in a real image. Entries
+    // after AT_NULL, or no terminator at all, are corrupt: the
+    // executor installs this vector on the restored stack, and
+    // a missing terminator walks it into whatever follows.
+    // An empty auxv is the synthetic-fixture shape and stays
+    // allowed; a present one must terminate exactly at its end.
+    if !mm.saved_auxv.is_empty() {
+        match mm.saved_auxv.iter().position(|(ty, _)| *ty == 0) {
+            Some(at) if at + 1 == mm.saved_auxv.len() => {}
+            _ => {
+                return Err(invalid(String::from(
+                    "mm_saved_auxv is not AT_NULL-terminated at its end",
+                )))
+            }
+        }
+    }
     for (name, start, end) in [
         ("code", mm.start_code, mm.end_code),
         ("data", mm.start_data, mm.end_data),
