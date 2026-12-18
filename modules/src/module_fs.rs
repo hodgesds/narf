@@ -1334,7 +1334,6 @@ mod flood2_2952_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_module_fs_unregister_decision() -> TestResult {
-
         if fs_unregister_decision(false, true, 0) != FsUnregister::NotFound
             || fs_unregister_decision(true, false, 0) != FsUnregister::NotOwner
             || fs_unregister_decision(true, true, 2) != FsUnregister::BusyMounts
