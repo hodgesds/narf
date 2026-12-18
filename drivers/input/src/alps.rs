@@ -3394,3 +3394,60 @@ fn ss4_ts_y(p: &[u8; 6]) -> i32 {
 fn ss4_ts_z(p: &[u8; 6]) -> i32 {
     (p[4] & 0x7F) as i8 as i32
 }
+
+/// Tap/buttonpad/stick-bits half of the `alps_hw_init`
+/// remainder (issue #2826), complementing [`hw_init_plan`]:
+/// tap mode is programmed on the v3+ absolute-mode pads,
+/// the BUTTONPAD property only on `FLAG_BUTTONPAD` models,
+/// and STICK_BITS only on `FLAG_STICK_BITS` (v5/v6)
+/// models. Flag-gated steps never run on a model whose
+/// flags do not name them.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlpsHwInitTapPlan {
+    pub tap_mode: bool,
+    pub buttonpad: bool,
+    pub stick_bits: bool,
+}
+
+/// Decide the tap/buttonpad/stick-bits setup for one model.
+pub const fn hw_init_tap_plan(version: AlpsVersion, flags: u16) -> AlpsHwInitTapPlan {
+    AlpsHwInitTapPlan {
+        tap_mode: matches!(
+            version,
+            AlpsVersion::V3
+                | AlpsVersion::V3Rushmore
+                | AlpsVersion::V4
+                | AlpsVersion::V5
+                | AlpsVersion::V6
+                | AlpsVersion::V7
+                | AlpsVersion::V8
+        ),
+        buttonpad: flags & FLAG_BUTTONPAD != 0,
+        stick_bits: flags & FLAG_STICK_BITS != 0
+            && matches!(version, AlpsVersion::V5 | AlpsVersion::V6),
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2826_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_alps_hw_init_tap_plan() -> TestResult {
+
+        let v5 = hw_init_tap_plan(AlpsVersion::V5, FLAG_BUTTONPAD | FLAG_STICK_BITS);
+        if !v5.tap_mode || !v5.buttonpad || !v5.stick_bits {
+            return TestResult::Fail("v5 flagged model gets all three steps");
+        }
+        let v1 = hw_init_tap_plan(AlpsVersion::V1, FLAG_BUTTONPAD | FLAG_STICK_BITS);
+        if v1.tap_mode || !v1.buttonpad || v1.stick_bits {
+            return TestResult::Fail("v1: no tap/stick-bits, buttonpad follows the flag");
+        }
+        let bare = hw_init_tap_plan(AlpsVersion::V6, 0);
+        if !bare.tap_mode || bare.buttonpad || bare.stick_bits {
+            return TestResult::Fail("unflagged v6 gets tap only");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_hw_init_tap_plan);
+}
