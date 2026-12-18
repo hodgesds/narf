@@ -20,3 +20,5 @@ extern crate alloc;
 pub mod firmware_asset;
 pub mod future_heap;
 pub mod watchdog_work;
+pub mod wps_pbc_window;
+pub mod wps_selected_registrar;
