@@ -4826,3 +4826,36 @@ impl Dp {
         self.rx_refill_retry_at = None;
     }
 }
+
+/// WoW-resume refill-retry re-arm decision (#4096 item 2),
+/// pure for the resume path: a retry cancelled at M3 entry
+/// must re-arm on resume when its ring is still underfilled,
+/// or the ring stays underfilled until reap traffic happens
+/// to top it. Re-arm only when the ring was underfilled at
+/// suspend *and* is still short of its posted target after
+/// resume — a ring firmware refilled across M3 needs no
+/// retry, and a full ring must not arm a spurious one.
+/// Whether firmware preserves ring pointers across M3 is
+/// still unverified; this decision takes the post-resume
+/// posted count as observed, never assumed.
+pub fn wow_refill_rearm(
+    underfilled_at_suspend: bool,
+    posted_after_resume: usize,
+    target_entries: usize,
+) -> bool {
+    underfilled_at_suspend && target_entries > 0 && posted_after_resume < target_entries
+}
+
+#[cfg(test)]
+mod w2l5_wow_rearm_tests {
+    use super::wow_refill_rearm;
+
+    #[test]
+    fn rearm_only_when_still_underfilled() {
+        assert!(wow_refill_rearm(true, 10, 64));
+        assert!(!wow_refill_rearm(true, 64, 64));
+        assert!(!wow_refill_rearm(true, 128, 64));
+        assert!(!wow_refill_rearm(false, 10, 64));
+        assert!(!wow_refill_rearm(true, 0, 0));
+    }
+}
