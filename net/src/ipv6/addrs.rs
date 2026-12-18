@@ -89,17 +89,63 @@ fn iface_namespace(iface: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Ethernet multicast MAC for an IPv6 multicast group (RFC 2464
+/// §7): `33:33:` || low 32 bits of the group address.
+pub fn multicast_mac(group: &[u8; 16]) -> [u8; 6] {
+    [0x33, 0x33, group[12], group[13], group[14], group[15]]
+}
+
+/// Register/drop the hardware multicast groups an IPv6 address
+/// needs on its device (Linux `addrconf_join_solict` /
+/// `igmp6_join_group` -> `dev_mc_add`): the solicited-node
+/// group for DAD/ND and the all-nodes group. Refcounted in
+/// `dev_hw_addr_add`, so several addresses sharing a
+/// solicited-node group (same low 24 bits) hold one entry.
+/// Loopback has no Ethernet filter and is skipped. A device
+/// that is not (yet) registered simply has nowhere to record
+/// the group; address configuration itself must not fail.
+fn mc_hw_addr(net_ns_id: u64, iface: &str, addr: &[u8; 16], add: bool) {
+    if iface == "lo" || *addr == LOOPBACK {
+        return;
+    }
+    let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) else {
+        return;
+    };
+    for group in [ALL_NODES_MULTICAST, solicited_node_multicast(addr)] {
+        let mac = multicast_mac(&group);
+        if add {
+            let _ = crate::iface::dev_hw_addr_add(net_ns_id, dev.ifindex, mac, false);
+        } else {
+            let _ = crate::iface::dev_hw_addr_del(net_ns_id, dev.ifindex, mac, false);
+        }
+    }
+}
+
 /// Add an IPv6 address binding (RFC 4862 §5.5.3).
 pub fn add(addr: Ipv6IfAddr) {
     add_in(iface_namespace(&addr.iface), addr);
 }
 
 pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
-    let mut g = ADDRS.lock();
-    g.retain(|e| {
-        !(e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr)
-    });
-    g.push(NamespacedAddr { net_ns_id, addr });
+    let existed = {
+        let mut g = ADDRS.lock();
+        let existed = g.iter().any(|e| {
+            e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr
+        });
+        g.retain(|e| {
+            !(e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr)
+        });
+        g.push(NamespacedAddr {
+            net_ns_id,
+            addr: addr.clone(),
+        });
+        existed
+    };
+    // Re-adding the same address (lifetime refresh) must not
+    // double-count its multicast groups.
+    if !existed {
+        mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
+    }
 }
 
 /// Remove an address by `(iface, addr)`.
@@ -108,10 +154,16 @@ pub fn remove(iface: &str, addr: &[u8; 16]) -> bool {
 }
 
 pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
-    let mut g = ADDRS.lock();
-    let before = g.len();
-    g.retain(|e| !(e.net_ns_id == net_ns_id && e.addr.iface == iface && &e.addr.addr == addr));
-    g.len() != before
+    let removed = {
+        let mut g = ADDRS.lock();
+        let before = g.len();
+        g.retain(|e| !(e.net_ns_id == net_ns_id && e.addr.iface == iface && &e.addr.addr == addr));
+        g.len() != before
+    };
+    if removed {
+        mc_hw_addr(net_ns_id, iface, addr, false);
+    }
+    removed
 }
 
 /// Transition an address to a new state (e.g. Tentative → Preferred
@@ -334,16 +386,29 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
 
 /// Walk every address and demote/expire per the current time.
 pub fn age_tick(now_ns: u64) {
-    let mut g = ADDRS.lock();
-    for e in g.iter_mut() {
-        if e.addr.state == AddrState::Preferred && now_ns >= e.addr.preferred_deadline_ns {
-            e.addr.state = AddrState::Deprecated;
+    let expired: Vec<(u64, String, [u8; 16])> = {
+        let mut g = ADDRS.lock();
+        for e in g.iter_mut() {
+            if e.addr.state == AddrState::Preferred && now_ns >= e.addr.preferred_deadline_ns {
+                e.addr.state = AddrState::Deprecated;
+            }
+            if e.addr.state != AddrState::Invalid && now_ns >= e.addr.valid_deadline_ns {
+                e.addr.state = AddrState::Invalid;
+            }
         }
-        if e.addr.state != AddrState::Invalid && now_ns >= e.addr.valid_deadline_ns {
-            e.addr.state = AddrState::Invalid;
-        }
+        let expired = g
+            .iter()
+            .filter(|e| e.addr.state == AddrState::Invalid)
+            .map(|e| (e.net_ns_id, e.addr.iface.clone(), e.addr.addr))
+            .collect();
+        g.retain(|e| e.addr.state != AddrState::Invalid);
+        expired
+    };
+    // Expiry drops the address's multicast groups like an
+    // explicit remove; the iface lock is never taken under ADDRS.
+    for (net_ns_id, iface, addr) in expired {
+        mc_hw_addr(net_ns_id, &iface, &addr, false);
     }
-    g.retain(|e| e.addr.state != AddrState::Invalid);
 }
 
 /// Pick a source address for sending to `dst` on `iface`. Returns the
