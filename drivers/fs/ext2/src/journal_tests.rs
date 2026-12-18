@@ -1928,6 +1928,80 @@ kernel_test_in!(
     smoke_ext4_orphan_drain_commits_between_transactions
 );
 
+/// #3587's named missing fixture: a linked truncate far past the
+/// journal transaction limit. With the limit shrunk to 8 blocks
+/// the planner frees one block per chunk and commits between
+/// chunks; the truncate must succeed, the mount must stay
+/// writable (no journal abort / read-only wedge), and a remount
+/// must see the file at size 0 with its blocks back.
+fn smoke_ext4_oversized_truncate_splits_transactions() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in 0..12usize {
+        image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 500); // s_free_blocks_count
+    put_le32(&mut image, 1024 + 16, 20); // s_free_inodes_count
+    put_le16(&mut image, 2 * FS_BS + 12, 500); // bg_free_blocks_count
+    put_le16(&mut image, 2 * FS_BS + 14, 20); // bg_free_inodes_count
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    if !volume.journaling() {
+        return TestResult::Fail("a read-write mount must journal");
+    }
+    let root = volume.root();
+    let Ok(file) = run(root.create("huge")) else {
+        return TestResult::Fail("create failed");
+    };
+    // 64 blocks through the single-indirect map.
+    let data = vec![0xA5u8; 64 * FS_BS];
+    if run(file.write(0, &data)).is_err() {
+        return TestResult::Fail("write failed");
+    }
+    if run(volume.journal_commit()).is_err() {
+        return TestResult::Fail("commit before truncate failed");
+    }
+    // One planner chunk per transaction from here: freeing 64
+    // blocks is eight times the whole transaction limit.
+    volume.__test_set_transaction_limit(8);
+    if run(file.truncate(0)).is_err() {
+        return TestResult::Fail("oversized truncate failed instead of splitting");
+    }
+    if file.stat().size != 0 {
+        return TestResult::Fail("truncated file is not empty");
+    }
+    // The journal did not abort: the mount still writes.
+    let Ok(after) = run(root.create("after")) else {
+        return TestResult::Fail("mount wedged read-only after oversized truncate");
+    };
+    if run(after.write(0, b"alive")).is_err() || run(volume.journal_commit()).is_err() {
+        return TestResult::Fail("write after oversized truncate failed");
+    }
+    drop(after);
+    drop(file);
+    drop(root);
+    drop(volume);
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("remount after oversized truncate failed");
+    };
+    let Ok(file) = run(volume.root().lookup_async("huge")) else {
+        return TestResult::Fail("truncated file missing after remount");
+    };
+    if file.stat().size != 0 {
+        return TestResult::Fail("remounted truncated file is not empty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_oversized_truncate_splits_transactions
+);
+
 /// `data=ordered` for an inode whose last link is gone: the commit
 /// must not write its dirty pages out under `inode_update_lock`
 /// before checkpointing the transaction that deletes it. A commit

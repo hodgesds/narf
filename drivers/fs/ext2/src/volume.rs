@@ -3161,7 +3161,26 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // inode mapping only blocks not yet freed; the
         // caller's orphan record finishes the rest.
         let mut at = first;
-        let mut chunk: u64 = 8192;
+        // Size chunks by the planner against the live journal
+        // limit (#3587): a chunk's estimated credits fit one
+        // transaction, so freeing splits across transactions
+        // instead of aborting the journal. Without a journal
+        // there is nothing to split for.
+        let planned_chunk = |remaining: u64| -> u64 {
+            match self.journal_limit() {
+                Some(limit) => orphan::ext4_plan_free_chunk(
+                    orphan::Ext4FreeWork {
+                        blocks: remaining,
+                        extent_blocks: 0,
+                        indirect_blocks: 0,
+                    },
+                    limit as u64,
+                )
+                .map_or(8192, |plan| plan.blocks.max(1)),
+                None => 8192,
+            }
+        };
+        let mut chunk: u64 = planned_chunk(end - first);
         while at < end {
             let chunk_end = end.min(at.saturating_add(chunk));
             let mut deferred = free_list::FreeList::default();
@@ -3185,7 +3204,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if freed == 0 {
                 chunk = chunk.saturating_mul(2);
             } else {
-                chunk = 8192;
+                chunk = planned_chunk(end - at);
                 if at < end && self.journal_due() {
                     self.journal_commit().await?;
                 }

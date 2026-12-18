@@ -365,6 +365,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .is_some_and(|j| j.running.lock().len() >= j.limit.load(Ordering::Relaxed))
     }
 
+    /// The running transaction's block limit (a quarter of the
+    /// log, capped), or `None` without a journal. The truncate
+    /// chunk planner sizes its chunks against this (#3587).
+    pub(crate) fn journal_limit(&self) -> Option<usize> {
+        self.jbd.as_ref().map(|j| j.limit.load(Ordering::Relaxed))
+    }
+
     /// Test hook: shrink the transaction limit, so a fixture reaches
     /// it with a handful of blocks instead of a quarter of a
     /// minimum-size log.
