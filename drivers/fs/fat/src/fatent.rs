@@ -252,9 +252,10 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         (FAT_START_ENT..self.max_cluster()).contains(&cluster)
     }
 
-    /// LBA one past the primary FAT.
+    /// LBA one past the FAT copy in use (the active copy when
+    /// mirroring is disabled, else the primary).
     fn fat_end(&self) -> u64 {
-        u64::from(self.bpb.rsvd_sec_cnt) + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()))
+        u64::from(self.fat_start_sector()) + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()))
     }
 
     fn eoc(&self) -> u32 {
@@ -515,7 +516,9 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
 
     /// Write every dirty FAT sector to every FAT copy (`fat_mirror_bhs`
     /// plus the buffer write-back), consecutive sectors as one request per
-    /// copy. The primary copy is written before the backups.
+    /// copy. The primary copy is written before the backups. With
+    /// `BPB_ExtFlags` mirroring disabled, only the active copy is
+    /// written.
     pub async fn writeback_fat(&self) -> Result<(), FsError> {
         let mut st = self.fat.lock().await;
         self.writeback_locked(&mut st).await
@@ -528,8 +531,17 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         let lbs = self.bpb.bytes_per_sec as usize;
         let max_sectors = (self.max_io_bytes().await / lbs).max(1);
         let fat_sz = u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
+        // With mirroring disabled the cached sectors already
+        // name the active copy: write them there only and leave
+        // the stale mirrors untouched, as Linux does. Otherwise
+        // mirror to every copy, primary first.
+        let copies = if self.fat_mirroring_disabled() {
+            1
+        } else {
+            u64::from(self.bpb.num_fats)
+        };
         for (lba, bytes, _) in st.cache.dirty_runs(max_sectors) {
-            for copy in 0..u64::from(self.bpb.num_fats) {
+            for copy in 0..copies {
                 self.write_run(lba + copy * fat_sz, &bytes).await?;
             }
             for (i, sector) in bytes.chunks_exact(lbs).enumerate() {

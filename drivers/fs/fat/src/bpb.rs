@@ -57,6 +57,35 @@ pub struct Fat32ExtBpb {
     pub fil_sys_type: [u8; 8],
 }
 
+impl Fat32ExtBpb {
+    /// FATGEN `BPB_ExtFlags` bit 7: FAT mirroring is disabled and
+    /// only the active FAT (bits 0..3) is updated. Linux
+    /// `fat_fill_super` reads the same bits into
+    /// `sbi->options.fat` / `FAT_MIRRORING_DISABLED` handling:
+    /// with mirroring on, the active-FAT field is ignored and
+    /// every copy is kept identical.
+    pub fn mirroring_disabled(&self) -> bool {
+        let flags = self.ext_flags;
+        flags & 0x0080 != 0
+    }
+
+    /// The active FAT index (bits 0..3) when mirroring is
+    /// disabled, validated against `num_fats`: an index naming a
+    /// copy the volume does not have is corrupt geometry, not a
+    /// reason to fall back to the primary and read a stale FAT.
+    /// `None` when mirroring is enabled (primary + mirror all)
+    /// or when the index is out of range; callers distinguish
+    /// via [`Self::mirroring_disabled`].
+    pub fn active_fat(&self, num_fats: u8) -> Option<u32> {
+        if !self.mirroring_disabled() {
+            return None;
+        }
+        let flags = self.ext_flags;
+        let active = u32::from(flags & 0x000f);
+        (active < u32::from(num_fats)).then_some(active)
+    }
+}
+
 impl Bpb {
     pub fn total_sectors(&self) -> u32 {
         if self.tot_sec_16 != 0 {

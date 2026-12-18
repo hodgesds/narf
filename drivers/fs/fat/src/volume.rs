@@ -397,6 +397,17 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
 
         let version = bpb.detect_version(fat32_ext.as_ref());
 
+        // `BPB_ExtFlags` with mirroring disabled must name an
+        // active FAT the volume actually has; reading the primary
+        // instead would silently use a stale FAT (#3687).
+        if let Some(ext) = fat32_ext.as_ref() {
+            if ext.mirroring_disabled() && ext.active_fat(bpb.num_fats).is_none() {
+                unregister(io.cap);
+                core::mem::forget(io); // unregister already ran; skip Drop
+                return Err(FsError::Unsupported);
+            }
+        }
+
         let mut fsinfo = None;
         if version == FatVersion::Fat32 {
             if let Some(ref ext) = fat32_ext {
@@ -581,13 +592,38 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         data_sectors / self.bpb.sec_per_clus as u32
     }
 
+    /// First sector of the FAT copy entries are read from and
+    /// written to: the primary copy normally, the
+    /// `BPB_ExtFlags` active copy when FAT32 mirroring is
+    /// disabled (#3687). An out-of-range active index falls back
+    /// to the primary here only because mount geometry already
+    /// refuses it (see `mount_with_opts`); this accessor never
+    /// invents a copy the volume does not have.
+    pub fn fat_start_sector(&self) -> u32 {
+        let active = self
+            .fat32_ext
+            .as_ref()
+            .and_then(|ext| ext.active_fat(self.bpb.num_fats))
+            .unwrap_or(0);
+        self.bpb.rsvd_sec_cnt as u32 + active * self.bpb.fat_size(self.fat32_ext.as_ref())
+    }
+
+    /// Whether FAT mirroring is disabled on this volume: dirty
+    /// FAT sectors write back to the active copy only, never to
+    /// the stale mirrors.
+    pub fn fat_mirroring_disabled(&self) -> bool {
+        self.fat32_ext
+            .as_ref()
+            .is_some_and(|ext| ext.mirroring_disabled())
+    }
+
     pub fn sector_of_fat_entry(&self, cluster: u32) -> (u32, usize) {
         let fat_offset = match self.version {
             FatVersion::Fat12 => cluster + (cluster / 2),
             FatVersion::Fat16 => cluster * 2,
             FatVersion::Fat32 => cluster * 4,
         };
-        let sec_num = self.bpb.rsvd_sec_cnt as u32 + (fat_offset / self.bpb.bytes_per_sec as u32);
+        let sec_num = self.fat_start_sector() + (fat_offset / self.bpb.bytes_per_sec as u32);
         let ent_offset = (fat_offset % self.bpb.bytes_per_sec as u32) as usize;
         (sec_num, ent_offset)
     }
@@ -654,7 +690,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         if src.len() != io.lbs {
             return Err(FsError::Io(BlockError::InvalidRange));
         }
-        let start = u64::from(self.bpb.rsvd_sec_cnt);
+        let start = u64::from(self.fat_start_sector());
         let end = start + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
         if (start..end).contains(&lba) {
             self.invalidate_chain_positions();

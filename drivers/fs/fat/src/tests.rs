@@ -10,7 +10,7 @@
 use alloc::string::String;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::bpb::Bpb;
+use super::bpb::{Bpb, Fat32ExtBpb};
 use super::dir::calculate_checksum;
 use super::fat::{parse_entry, write_entry, FatEntry};
 use super::FatVersion;
@@ -194,6 +194,39 @@ kernel_test_in!(
 kernel_test_in!("drivers/fs/fat", smoke_fat_sfn_reassemble_round_trip);
 kernel_test_in!("drivers/fs/fat", smoke_fat_entry_codec_round_trip_fat32);
 kernel_test_in!("drivers/fs/fat", smoke_fat_entry_codec_fat12_packed);
+
+fn smoke_fat_ext_flags_active_fat() -> TestResult {
+    let ext = |ext_flags: u16| Fat32ExtBpb {
+        fat_sz_32: 100,
+        ext_flags,
+        fs_ver: 0,
+        root_clus: 2,
+        fs_info: 1,
+        bk_boot_sec: 6,
+        reserved: [0; 12],
+        drv_num: 0x80,
+        reserved1: 0,
+        boot_sig: 0x29,
+        vol_id: 0,
+        vol_lab: [b' '; 11],
+        fil_sys_type: *b"FAT32   ",
+    };
+    // Mirroring on: active field ignored, primary + mirror all.
+    if ext(0x0001).mirroring_disabled() || ext(0x0001).active_fat(2).is_some() {
+        return TestResult::Fail("fat mirroring-on ext_flags misread");
+    }
+    // Mirroring off, active = second copy of two.
+    if !ext(0x0081).mirroring_disabled() || ext(0x0081).active_fat(2) != Some(1) {
+        return TestResult::Fail("fat active-FAT index misread");
+    }
+    // Mirroring off naming a copy the volume does not have:
+    // corrupt geometry mount refuses, never a primary fallback.
+    if ext(0x0082).active_fat(2).is_some() || ext(0x0080).active_fat(0).is_some() {
+        return TestResult::Fail("fat out-of-range active FAT accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_ext_flags_active_fat);
 
 /// FAT12 parity is the CLUSTER's (`fs/fat/fatent.c::fat12_ent_get` tests
 /// `entry & 1`), while the codec is handed an offset inside whichever FAT
