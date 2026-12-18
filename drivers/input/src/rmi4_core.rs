@@ -1796,6 +1796,33 @@ pub fn resume_f01(
     transport.write_block(f01.control_addr(), &[ctrl])
 }
 
+/// F$11 rezero step of resume (Linux `rmi_f11_resume`,
+/// issue #2775): wait `rezero_wait_ms`, then issue
+/// `RMI_F11_REZERO` at the F$11 command address. This is
+/// the decision half — no F$11 function means no rezero
+/// (absence is normal, not an error), and an unset
+/// platform wait is 0 (Linux `rezero_wait` default). The
+/// REZERO command byte is deliberately not named here:
+/// it is not grounded in-tree yet, and inventing a
+/// register value would be worse than the gap.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct F11RezeroPlan {
+    pub command_addr: u16,
+    pub wait_ms: u32,
+}
+
+/// Decide the resume rezero step for one device (see
+/// [`F11RezeroPlan`]).
+pub fn f11_rezero_plan(
+    f11_command_addr: Option<u16>,
+    rezero_wait_ms: Option<u32>,
+) -> Option<F11RezeroPlan> {
+    Some(F11RezeroPlan {
+        command_addr: f11_command_addr?,
+        wait_ms: rezero_wait_ms.unwrap_or(0),
+    })
+}
+
 /// Program the F$01 IRQ-enable mask at `control_base + 1`
 /// (Linux `rmi_driver_set_irq_bits`, `rmi_driver.c:672`):
 /// read the current mask, OR in the interrupt sources the

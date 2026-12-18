@@ -27760,6 +27760,24 @@ kernel_test_in!(
     smoke_rmi4_platform_laptop_default_matches_old_flip
 );
 
+fn smoke_rmi4_f11_rezero_plan() -> TestResult {
+    // Issue #2775: resume rezero decision.
+    use crate::rmi4_core::f11_rezero_plan;
+    if f11_rezero_plan(None, Some(100)).is_some() {
+        return TestResult::Fail("no F$11 must mean no rezero");
+    }
+    match f11_rezero_plan(Some(0x0011), None) {
+        Some(plan) if plan.command_addr == 0x0011 && plan.wait_ms == 0 => {}
+        _ => return TestResult::Fail("unset wait must default to 0"),
+    }
+    match f11_rezero_plan(Some(0x0011), Some(250)) {
+        Some(plan) if plan.wait_ms == 250 => {}
+        _ => return TestResult::Fail("platform wait must carry through"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f11_rezero_plan);
+
 fn smoke_alps_hw_init_plan_gating() -> TestResult {
     // Issue #2826: flag-gated hw_init remainder decision.
     use crate::alps::{hw_init_plan, AlpsVersion, FLAG_DUALPOINT, FLAG_PASS};
