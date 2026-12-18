@@ -247,7 +247,6 @@ pub mod amdgpu_dcn32_dml;
 pub mod amdgpu_dcn32_dsc;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn32_frl;
-pub mod vc4;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn32_mst;
 #[cfg(feature = "amdgpu")]
@@ -323,6 +322,7 @@ pub mod amdgpu_dmub_firmware;
 pub mod amdgpu_rdna2_dmub;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_smn;
+pub mod vc4;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_dmub as amdgpu_dmub_navi22;

@@ -512,9 +512,7 @@ fn read_zone_ptr(slot: &Slot, sb: &Superblock, zone: u32, idx: u32) -> Result<Op
     read_bytes(slot, offset, &mut buf[..ptr_size])?;
     let z = match sb.version {
         MinixVersion::V1 => u32::from(u16::from_le_bytes([buf[0], buf[1]])),
-        MinixVersion::V2 | MinixVersion::V3 => {
-            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
-        }
+        MinixVersion::V2 | MinixVersion::V3 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
     };
     Ok(if z == 0 { None } else { Some(z) })
 }
