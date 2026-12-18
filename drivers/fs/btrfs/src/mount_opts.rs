@@ -318,3 +318,323 @@ impl MountOptions {
         out
     }
 }
+
+/// btrfs mount-option value domains (Linux `btrfs_parse_param` /
+/// `btrfs_parse_options`, fs/btrfs/super.c): #3610 is accepted no-op
+/// mount options — an option Linux would refuse (bad value) or honour
+/// (changed behaviour) must not be silently swallowed. This parser
+/// classifies one `key[=value]` token into honoured-here,
+/// known-but-unimplemented (refuse loudly), or invalid value, with the
+/// Linux value domains for the common options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsMountOpt {
+    /// `compress=<algo>[:<level>]` with a Linux-valid algo/level pair.
+    Compress {
+        algo: BtrfsCompressAlgo,
+        level: Option<i32>,
+    },
+    /// `compress-force` variant of the above.
+    CompressForce {
+        algo: BtrfsCompressAlgo,
+        level: Option<i32>,
+    },
+    /// `space_cache=v1|v2|clear_cache` family (also `clear_cache`).
+    SpaceCache(BtrfsSpaceCache),
+    /// Boolean flag options Linux accepts bare or `=0/1` via fsconfig.
+    Flag(BtrfsFlagOpt),
+    /// `subvol=<path>` / `subvolid=<n>`.
+    SubvolId(u64),
+    /// `device=<path>` (scanned before mount proper).
+    Device,
+    /// `max_inline=<bytes>`, `thread_pool=<n>`, `commit=<seconds>`,
+    /// `metadata_ratio=<n>`: bounded integers.
+    BoundedInt { key: &'static str, value: u64 },
+    /// Known Linux option whose semantics are not implemented here:
+    /// refuse rather than accept as a no-op (#3610).
+    Unimplemented(&'static str),
+    /// Unknown key or out-of-domain value: `-EINVAL`, as Linux.
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsCompressAlgo {
+    Zlib,
+    Lzo,
+    Zstd,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsSpaceCache {
+    V1,
+    V2,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsFlagOpt {
+    Degraded,
+    Discard,
+    Ssd,
+    NoSsd,
+    SsdSpread,
+    Nodatacow,
+    Nodatasum,
+    Noacl,
+    NoBarrier,
+    Flushoncommit,
+    SkipBalance,
+    UserSubvolRmAllowed,
+    EnospcDebug,
+    CheckIntegrity,
+}
+
+const FLAG_OPTS: &[(&str, BtrfsFlagOpt)] = &[
+    ("degraded", BtrfsFlagOpt::Degraded),
+    ("discard", BtrfsFlagOpt::Discard),
+    ("ssd", BtrfsFlagOpt::Ssd),
+    ("nossd", BtrfsFlagOpt::NoSsd),
+    ("ssd_spread", BtrfsFlagOpt::SsdSpread),
+    ("nodatacow", BtrfsFlagOpt::Nodatacow),
+    ("nodatasum", BtrfsFlagOpt::Nodatasum),
+    ("noacl", BtrfsFlagOpt::Noacl),
+    ("nobarrier", BtrfsFlagOpt::NoBarrier),
+    ("flushoncommit", BtrfsFlagOpt::Flushoncommit),
+    ("skip_balance", BtrfsFlagOpt::SkipBalance),
+    ("user_subvol_rm_allowed", BtrfsFlagOpt::UserSubvolRmAllowed),
+    ("enospc_debug", BtrfsFlagOpt::EnospcDebug),
+    ("check_integrity", BtrfsFlagOpt::CheckIntegrity),
+];
+
+/// Options Linux knows but whose semantics change on-disk behaviour;
+/// accepting them as no-ops is the #3610 defect, so they classify as
+/// unimplemented until the semantics land.
+const UNIMPLEMENTED_OPTS: &[&str] = &[
+    "autodefrag",
+    "inode_cache",
+    "recovery",
+    "usebackuproot",
+    "rescan_uuid_tree",
+    "fatal_errors",
+    "treelog",
+    "notreelog",
+    "reserve_metadata",
+    "alloc_start",
+];
+
+fn parse_compress(value: &str) -> Option<(BtrfsCompressAlgo, Option<i32>)> {
+    let (algo, level) = match value.split_once(':') {
+        Some((a, l)) => (a, Some(l.parse::<i32>().ok()?)),
+        None => (value, None),
+    };
+    let algo = match algo {
+        "zlib" => BtrfsCompressAlgo::Zlib,
+        "lzo" => BtrfsCompressAlgo::Lzo,
+        "zstd" => BtrfsCompressAlgo::Zstd,
+        "no" | "none" => BtrfsCompressAlgo::None,
+        _ => return None,
+    };
+    // Linux level domains: zlib 1..=9, zstd -15..=15, lzo/none no level.
+    let ok = match (algo, level) {
+        (_, None) => true,
+        (BtrfsCompressAlgo::Zlib, Some(l)) => (1..=9).contains(&l),
+        (BtrfsCompressAlgo::Zstd, Some(l)) => (-15..=15).contains(&l),
+        (BtrfsCompressAlgo::Lzo | BtrfsCompressAlgo::None, Some(_)) => false,
+    };
+    ok.then_some((algo, level))
+}
+
+/// Classify one mount-option token. Bare `compress` means zlib in
+/// Linux; bare `space_cache` means v1; `discard=async|sync` are the
+/// only valued discard forms.
+pub fn btrfs_classify_mount_opt(token: &str) -> BtrfsMountOpt {
+    let (key, value) = match token.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (token, None),
+    };
+    match key {
+        "compress" | "compress-force" => {
+            let parsed = match value {
+                None => Some((BtrfsCompressAlgo::Zlib, None)),
+                Some(v) => parse_compress(v),
+            };
+            match parsed {
+                Some((algo, level)) if key == "compress" => BtrfsMountOpt::Compress { algo, level },
+                Some((algo, level)) => BtrfsMountOpt::CompressForce { algo, level },
+                None => BtrfsMountOpt::Invalid,
+            }
+        }
+        "space_cache" => match value {
+            None | Some("v1") => BtrfsMountOpt::SpaceCache(BtrfsSpaceCache::V1),
+            Some("v2") => BtrfsMountOpt::SpaceCache(BtrfsSpaceCache::V2),
+            _ => BtrfsMountOpt::Invalid,
+        },
+        "clear_cache" if value.is_none() => BtrfsMountOpt::SpaceCache(BtrfsSpaceCache::Clear),
+        "discard" => match value {
+            None | Some("async") | Some("sync") => BtrfsMountOpt::Flag(BtrfsFlagOpt::Discard),
+            _ => BtrfsMountOpt::Invalid,
+        },
+        "subvol" => match value {
+            Some(v) if !v.is_empty() => BtrfsMountOpt::SubvolId(0),
+            _ => BtrfsMountOpt::Invalid,
+        },
+        "subvolid" => match value.and_then(|v| v.parse::<u64>().ok()) {
+            Some(id) if id >= 5 => BtrfsMountOpt::SubvolId(id),
+            _ => BtrfsMountOpt::Invalid,
+        },
+        "device" => match value {
+            Some(v) if !v.is_empty() => BtrfsMountOpt::Device,
+            _ => BtrfsMountOpt::Invalid,
+        },
+        "max_inline" | "thread_pool" | "commit" | "metadata_ratio" => {
+            let bound = match key {
+                "thread_pool" => 256,
+                "commit" => 86_400,
+                "metadata_ratio" => 100,
+                _ => 1 << 20,
+            };
+            match value.and_then(|v| v.parse::<u64>().ok()) {
+                Some(n) if n <= bound => BtrfsMountOpt::BoundedInt {
+                    key: match key {
+                        "max_inline" => "max_inline",
+                        "thread_pool" => "thread_pool",
+                        "commit" => "commit",
+                        _ => "metadata_ratio",
+                    },
+                    value: n,
+                },
+                _ => BtrfsMountOpt::Invalid,
+            }
+        }
+        _ => {
+            if let Some((_, flag)) = FLAG_OPTS.iter().find(|(name, _)| *name == key) {
+                if value.is_none() {
+                    return BtrfsMountOpt::Flag(*flag);
+                }
+                return BtrfsMountOpt::Invalid;
+            }
+            if let Some(name) = UNIMPLEMENTED_OPTS.iter().find(|name| **name == key) {
+                return BtrfsMountOpt::Unimplemented(name);
+            }
+            BtrfsMountOpt::Invalid
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave3_btrfs_mount_opt_tests {
+    use super::*;
+
+    #[test]
+    fn compress_domains() {
+        assert_eq!(
+            btrfs_classify_mount_opt("compress"),
+            BtrfsMountOpt::Compress {
+                algo: BtrfsCompressAlgo::Zlib,
+                level: None
+            }
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("compress=zstd:3"),
+            BtrfsMountOpt::Compress {
+                algo: BtrfsCompressAlgo::Zstd,
+                level: Some(3)
+            }
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("compress-force=zstd:-15"),
+            BtrfsMountOpt::CompressForce {
+                algo: BtrfsCompressAlgo::Zstd,
+                level: Some(-15)
+            }
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("compress=zstd:16"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("compress=zlib:0"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("compress=lzo:1"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("compress=brotli"),
+            BtrfsMountOpt::Invalid
+        );
+    }
+
+    #[test]
+    fn space_cache_and_flags() {
+        assert_eq!(
+            btrfs_classify_mount_opt("space_cache"),
+            BtrfsMountOpt::SpaceCache(BtrfsSpaceCache::V1)
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("space_cache=v2"),
+            BtrfsMountOpt::SpaceCache(BtrfsSpaceCache::V2)
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("space_cache=v3"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("degraded"),
+            BtrfsMountOpt::Flag(BtrfsFlagOpt::Degraded)
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("degraded=yes"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("discard=async"),
+            BtrfsMountOpt::Flag(BtrfsFlagOpt::Discard)
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("discard=maybe"),
+            BtrfsMountOpt::Invalid
+        );
+    }
+
+    #[test]
+    fn unimplemented_never_silent() {
+        assert_eq!(
+            btrfs_classify_mount_opt("autodefrag"),
+            BtrfsMountOpt::Unimplemented("autodefrag")
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("notreelog"),
+            BtrfsMountOpt::Unimplemented("notreelog")
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("frobnicate"),
+            BtrfsMountOpt::Invalid
+        );
+    }
+
+    #[test]
+    fn bounded_ints_and_subvol() {
+        assert_eq!(
+            btrfs_classify_mount_opt("commit=30"),
+            BtrfsMountOpt::BoundedInt {
+                key: "commit",
+                value: 30
+            }
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("commit=999999"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("subvolid=256"),
+            BtrfsMountOpt::SubvolId(256)
+        );
+        assert_eq!(
+            btrfs_classify_mount_opt("subvolid=4"),
+            BtrfsMountOpt::Invalid
+        );
+        assert_eq!(btrfs_classify_mount_opt("device="), BtrfsMountOpt::Invalid);
+    }
+}
