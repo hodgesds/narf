@@ -48,6 +48,54 @@ pub(crate) mod supervisor;
 #[path = "system_sleep.rs"]
 mod system_sleep;
 type Error = station::Error;
+
+/// Monitor capture gate (issue #2980): the capture half of
+/// monitor mode for rtlwifi, which today advertises station
+/// only and has no capture path. Linux rtlwifi likewise has
+/// no driver monitor vif (`rtl_op_add_interface` refuses
+/// `NL80211_IFTYPE_MONITOR`; mac80211 adds the mode and
+/// capture rides the normal RX path), so this gate is where
+/// a received frame may become a radiotap capture: started
+/// down-only on a selected channel under a capture
+/// generation, `capture` encodes through the shared
+/// `narf_wireless::monitor::encode_rx` only while active,
+/// on-channel and in-generation. Injection is refused.
+#[allow(dead_code)] // wired by the set_iftype slice under #2980
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MonitorCapture {
+    generation: u64,
+    channel_mhz: Option<u32>,
+}
+
+#[allow(dead_code)]
+impl MonitorCapture {
+    fn start(&mut self, channel_mhz: u32, generation: u64) {
+        self.channel_mhz = Some(channel_mhz);
+        self.generation = generation;
+    }
+
+    fn stop(&mut self) {
+        self.channel_mhz = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn capture(
+        &self,
+        frame: &[u8],
+        status: &narf_wireless::monitor::RxStatus,
+        generation: u64,
+    ) -> Option<Vec<u8>> {
+        if self.channel_mhz != Some(status.frequency_mhz) || generation != self.generation {
+            return None;
+        }
+        narf_wireless::monitor::encode_rx(frame, status).ok()
+    }
+
+    fn inject(&self, _frame: &[u8]) -> Option<()> {
+        None
+    }
+}
+
 struct EndpointState {
     rx: crate::platform::ipc::Producer<Frame, RX_RING_N>,
     tx: crate::platform::ipc::Consumer<Frame, TX_RING_N>,
@@ -2390,4 +2438,48 @@ impl Interface for Registered {
     ) -> &IrqSafeSpinLock<Option<crate::platform::ipc::Producer<Frame, TX_RING_N>>> {
         self.0.tx_ring()
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod monitor_capture_tests {
+    use super::MonitorCapture;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_rtlwifi_monitor_capture_gate() -> TestResult {
+        // Issue #2980: capture only active/on-channel/in-generation.
+        use narf_wireless::monitor::{Encoding, RxStatus};
+        let frame = [0x08u8; 24];
+        let status = RxStatus::new(
+            2412,
+            Encoding::Legacy {
+                bitrate_100kbps: Some(10),
+                erp_g: false,
+            },
+        );
+        let mut gate = MonitorCapture::default();
+        if gate.capture(&frame, &status, 0).is_some() {
+            return TestResult::Fail("inactive monitor must not capture");
+        }
+        gate.start(2412, 7);
+        if gate.capture(&frame, &status, 6).is_some() {
+            return TestResult::Fail("stale generation must not capture");
+        }
+        let wrong = RxStatus::new(5180, status.encoding);
+        if gate.capture(&frame, &wrong, 7).is_some() {
+            return TestResult::Fail("wrong channel must not capture");
+        }
+        match gate.capture(&frame, &status, 7) {
+            Some(bytes) if bytes.len() > frame.len() && bytes.ends_with(&frame) => {}
+            _ => return TestResult::Fail("on-channel capture must radiotap-encode"),
+        }
+        if gate.inject(&frame).is_some() {
+            return TestResult::Fail("monitor injection must be refused");
+        }
+        gate.stop();
+        if gate.capture(&frame, &status, 7).is_some() {
+            return TestResult::Fail("stopped monitor must not capture");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/rtlwifi", smoke_rtlwifi_monitor_capture_gate);
 }
