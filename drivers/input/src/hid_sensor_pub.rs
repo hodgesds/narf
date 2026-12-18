@@ -338,6 +338,35 @@ fn iio_scale(kind: HidSensorKind) -> &'static str {
     }
 }
 
+/// The per-channel `*_sampling_frequency` attribute name for a
+/// kind (Linux `hid-sensor-hub` publishes the rate per channel
+/// type, e.g. `in_accel_sampling_frequency`; iio-sensor-proxy
+/// reads either shape).
+fn iio_sampling_frequency_attr(kind: HidSensorKind) -> &'static str {
+    match kind {
+        HidSensorKind::Accelerometer3D => "in_accel_sampling_frequency",
+        HidSensorKind::Gyrometer3D => "in_anglvel_sampling_frequency",
+        HidSensorKind::Magnetometer3D => "in_magn_sampling_frequency",
+        HidSensorKind::AmbientLight => "in_illuminance_sampling_frequency",
+        HidSensorKind::Proximity => "in_proximity_sampling_frequency",
+        HidSensorKind::Inclinometer => "in_incli_sampling_frequency",
+    }
+}
+
+/// The per-channel `*_offset` attribute name for a kind. Raw
+/// values are signed and already zero-centred, so the offset is
+/// an honest 0 (Linux IIO: `SI = (raw + offset) * scale`).
+fn iio_offset_attr(kind: HidSensorKind) -> &'static str {
+    match kind {
+        HidSensorKind::Accelerometer3D => "in_accel_offset",
+        HidSensorKind::Gyrometer3D => "in_anglvel_offset",
+        HidSensorKind::Magnetometer3D => "in_magn_offset",
+        HidSensorKind::AmbientLight => "in_illuminance_offset",
+        HidSensorKind::Proximity => "in_proximity_offset",
+        HidSensorKind::Inclinometer => "in_incli_offset",
+    }
+}
+
 /// The `*_raw` attribute names for a kind, in channel order
 /// ([x, y, z] for 3-axis kinds, [value] for scalar kinds).
 fn iio_channel_attrs(kind: HidSensorKind) -> &'static [&'static str] {
@@ -443,21 +472,29 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
     // for the producer pump to programme through its existing
     // feature-report path. Stores refuse on transports that cannot
     // programme the interval.
-    let show_sensor = sensor.clone();
-    let store_sensor = sensor.clone();
-    kobject_add_writable_attr(
-        &kobj,
-        "sampling_frequency",
-        move || match show_sensor.interval_ms() {
-            Some(ms) => format_sampling_frequency_hz(ms),
-            None => String::new(),
-        },
-        move |data| {
-            let interval_ms =
-                parse_sampling_frequency_hz(data).ok_or(narf_filesystem::FsError::InvalidData)?;
-            store_sensor.request_interval(interval_ms)
-        },
-    );
+    // Both the device-level `sampling_frequency` and the
+    // per-channel `in_<chan>_sampling_frequency` (Linux
+    // hid-sensor-hub shape) drive the same requested interval.
+    for attr in ["sampling_frequency", iio_sampling_frequency_attr(sensor.kind)] {
+        let show_sensor = sensor.clone();
+        let store_sensor = sensor.clone();
+        kobject_add_writable_attr(
+            &kobj,
+            attr,
+            move || match show_sensor.interval_ms() {
+                Some(ms) => format_sampling_frequency_hz(ms),
+                None => String::new(),
+            },
+            move |data| {
+                let interval_ms = parse_sampling_frequency_hz(data)
+                    .ok_or(narf_filesystem::FsError::InvalidData)?;
+                store_sensor.request_interval(interval_ms)
+            },
+        );
+    }
+    kobject_add_attr(&kobj, iio_offset_attr(sensor.kind), || {
+        String::from("0\n")
+    });
 
     // Linux path: /sys/bus/iio/devices/iio:device<N> is where
     // iio-sensor-proxy-style consumers look. The device itself
