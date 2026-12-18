@@ -2763,6 +2763,8 @@ fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
             device_type: src.device_type,
             direction: src.direction,
             virtual_bus_id: src.virtual_bus_id,
+            dmic_geometry: src.dmic_geometry,
+            dmic_mic_count: src.dmic_nb_mics,
         };
     }
     let mut links = if narf_acpi::is_nhlt_known() {

@@ -73,6 +73,10 @@ pub struct NhltEndpoint {
     pub device_type: u8,
     pub direction: u8,
     pub virtual_bus_id: u8,
+    /// DMIC array geometry (`NHLT_MIC_ARRAY_*`), 0 = none.
+    pub dmic_geometry: u8,
+    /// Vendor mic count from the specific config, 0 = unstated.
+    pub dmic_mic_count: u8,
 }
 
 /// What the NHLT (and the SoundWire ACPI scan) say about the
@@ -92,6 +96,12 @@ pub struct LinkSummary {
     /// usable link property is present, which is also Linux's
     /// answer when `CONFIG_SND_SOC_SOF_INTEL_SOUNDWIRE` is off.
     pub sdw_link_mask: u32,
+    /// DMIC array geometry retained from the NHLT specific
+    /// config (`intel_nhlt_get_dmic_geo`, #4130 slice 1): the
+    /// topology/DMIC-PCM slice reads this instead of re-parsing.
+    pub dmic_geometry: u8,
+    /// DMIC mic count when the vendor config states one.
+    pub dmic_mic_count: u8,
 }
 
 impl LinkSummary {
@@ -111,6 +121,12 @@ impl LinkSummary {
             }
             if ep.device_type == nhlt_device::DMIC {
                 summary.dmic = true;
+            }
+            if ep.dmic_geometry != 0 && summary.dmic_geometry == 0 {
+                summary.dmic_geometry = ep.dmic_geometry;
+            }
+            if ep.dmic_mic_count != 0 && summary.dmic_mic_count == 0 {
+                summary.dmic_mic_count = ep.dmic_mic_count;
             }
         }
         summary
