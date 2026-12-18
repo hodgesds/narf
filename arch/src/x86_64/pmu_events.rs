@@ -313,6 +313,18 @@ fn intel_uarch(model: PmuModel) -> IntelUarch {
         // SAPPHIRERAPIDS_X; EMERALDRAPIDS_X takes the Sapphire Rapids
         // cache/extra/constraint tables in Linux.
         0x8f | 0xcf => IntelUarch::SapphireRapids,
+        // Post-Sapphire-Rapids P-cores (#3669): Granite/Raptor/Redwood/
+        // Lion/Cougar Cove take the GLC (Sapphire Rapids) event, cache,
+        // extra-register and constraint tables, as in Linux
+        // `intel_pmu_init`; Granite Rapids' `intel_rwc_extra_regs`
+        // split is named by `intel_family_has_own_tables`.
+        0xad | 0xae | 0xb7 | 0xba | 0xbf | 0xaa | 0xc5 | 0xc6 | 0xbd | 0xcc => {
+            IntelUarch::SapphireRapids
+        }
+        // Crestmont/Skymont/Gracemont E-cores and standalone
+        // Gracemont/Crestmont server parts take the Tremont atom
+        // tables rather than the generic fallback.
+        0xbe | 0xaf | 0xb5 => IntelUarch::Tremont,
         0x1c | 0x26 | 0x36 | 0x27 | 0x35 => IntelUarch::Bonnell,
         0x37 | 0x4d | 0x4a | 0x4c => IntelUarch::Silvermont,
         0x5c | 0x5f => IntelUarch::Goldmont,
@@ -838,7 +850,17 @@ pub fn schedulable(class: CounterClass, gp_present: u32, fixed_present: u32) -> 
     match class {
         CounterClass::Counter { gp_mask, fixed } => (
             u32::from(gp_mask) & gp_present,
-            fixed.filter(|&n| n < 32 && fixed_present & (1 << n) != 0),
+            // #3357 consumer wiring: fixed counter 0 is the
+            // scheduler's reserved retired-instruction clock, so
+            // perf never claims it; INST_RETIRED falls back to a
+            // programmable counter (its class carries ANY_GP),
+            // which counts instead of reading exactly 0.
+            fixed.filter(|&n| {
+                n < 32
+                    && fixed_present & (1 << n) != 0
+                    && perf_wiring::fixed_counter_route(n == 0, true)
+                        == perf_wiring::FixedCounterRoute::ClaimFixed
+            }),
         ),
         CounterClass::Slots | CounterClass::Metric(_) => {
             (0, (fixed_present & (1 << 3) != 0).then_some(3))
@@ -2717,5 +2739,104 @@ pub mod perf_wiring {
             assert!(reader_wake(0, 1));
             assert!(!reader_wake(1, 2));
         }
+    }
+}
+
+// ── Closes-whole consumer wiring (#3669, #3357) ─────────────────────
+// The selection layer above is now consumed as one plan by the PMU
+// registration path: AMD generation/uncore/IBS presence and the
+// host/guest exclusion encoding, the aux-PMU registration plan
+// gated on proven presence, and the fixed-counter claim mask that
+// keeps perf off the scheduler-reserved counter 0. Absence is
+// refused (no device, no event), never a zero-counting event.
+// Hardware retest of the instructions counter stays Daniel-side.
+
+/// Consumer plan for one PMU registration/open decision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PmuConsumerPlan {
+    /// AMD generation the event map was selected for.
+    pub generation: AmdPmuGeneration,
+    /// Aux PMUs to register (IBS/L3/DF), presence-gated.
+    pub aux: AmdAuxPmuPlan,
+    /// Host/guest exclusion encoding, `None` refuses the open.
+    pub exclude: Option<AmdExcludeConfig>,
+    /// Fixed counters perf may claim (scheduler-reserved excluded).
+    pub fixed_claim_mask: u64,
+}
+
+/// Build the consumer plan from decoded CPU identity. `ibs_eax` is
+/// CPUID Fn8000_001B EAX; `fixed_counters` the architectural fixed
+/// counter count; `scheduler_reserved_mask` the counters the
+/// scheduler owns (bit 0 for its instruction clock).
+pub fn pmu_consumer_plan(
+    family: u32,
+    model: u32,
+    ibs_eax: u32,
+    exclude_host: bool,
+    exclude_guest: bool,
+    fixed_counters: u32,
+    scheduler_reserved_mask: u64,
+) -> PmuConsumerPlan {
+    let generation = amd_pmu_generation(family, model);
+    let uncore = amd_uncore_presence(generation);
+    let ibs = ibs_caps_decode(ibs_eax);
+    let aux = amd_aux_pmu_plan(
+        perf_wiring::aux_pmu_admissible(ibs.fetch, exclude_host, exclude_guest),
+        perf_wiring::aux_pmu_admissible(ibs.op, exclude_host, exclude_guest),
+        perf_wiring::aux_pmu_admissible(uncore.l3, exclude_host, exclude_guest),
+        perf_wiring::aux_pmu_admissible(uncore.df, exclude_host, exclude_guest),
+    );
+    PmuConsumerPlan {
+        generation,
+        aux,
+        exclude: amd_exclude_config(exclude_host, exclude_guest),
+        fixed_claim_mask: perf_fixed_counter_claim_mask(fixed_counters, scheduler_reserved_mask),
+    }
+}
+
+#[cfg(test)]
+mod closes_perf_pmu_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_plan_gates_presence_and_reserved_fixed() {
+        // Zen 4 with IBS fetch+op: IBS/L3/DF register, fixed 0 is
+        // scheduler-reserved so perf claims only 1 and 2 of 3.
+        let plan = pmu_consumer_plan(
+            0x19,
+            0x61,
+            IBS_CPUID_FETCH_SAMPLING | IBS_CPUID_OP_SAMPLING,
+            false,
+            false,
+            3,
+            0b001,
+        );
+        assert_eq!(plan.generation, AmdPmuGeneration::Zen4);
+        assert_eq!(plan.aux.device_count(), 3);
+        assert_eq!(plan.fixed_claim_mask, 0b110);
+        assert!(perf_fixed_ctrl_enable_ok(plan.fixed_claim_mask, 0b001));
+        // No IBS CPUID bits: no IBS device, honestly.
+        let plan = pmu_consumer_plan(0x19, 0x61, 0, false, false, 3, 0b001);
+        assert!(!plan.aux.registers(AmdAuxPmu::Ibs));
+        // Excluding host and guest counts nowhere: refused.
+        let plan = pmu_consumer_plan(0x19, 0x61, 0, true, true, 3, 0b001);
+        assert_eq!(plan.exclude, None);
+        assert_eq!(plan.aux.device_count(), 0);
+    }
+
+    #[test]
+    fn schedulable_never_claims_reserved_fixed_zero() {
+        let class = CounterClass::Counter {
+            gp_mask: ANY_GP,
+            fixed: Some(0),
+        };
+        let (gp, fixed) = schedulable(class, 0xff, 0xf);
+        assert_eq!(gp, 0xff);
+        assert_eq!(fixed, None);
+        let class = CounterClass::Counter {
+            gp_mask: ANY_GP,
+            fixed: Some(1),
+        };
+        assert_eq!(schedulable(class, 0xff, 0xf).1, Some(1));
     }
 }
