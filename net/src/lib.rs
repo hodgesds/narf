@@ -187,6 +187,7 @@ pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
 pub mod udp_sock;
+pub mod urgent_state;
 pub mod user_timeout;
 pub mod unix_park;
 pub mod veth;
