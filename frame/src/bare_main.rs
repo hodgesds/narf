@@ -5867,6 +5867,47 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 raw.magic,
                 raw.payload.raw()
             );
+            // For a bzImage handoff, name the zero-page header fields
+            // the parser judged: a present-but-wrong mark vs a page
+            // that is not boot_params at all look identical in the
+            // error alone (kexec-guest 50397490037 still BadMagic
+            // with the right magic and payload).
+            #[cfg(target_arch = "x86_64")]
+            if raw.magic == narf_boot::x86_64::bzimage::BOOT_MAGIC {
+                let page = raw.payload.kernel_ptr::<u8>();
+                // SAFETY: the shim contract guarantees a readable
+                // zero page at payload; offsets are the boot_params
+                // header fields, all inside that page.
+                let rd16 =
+                    |at: usize| unsafe { u16::from_le_bytes([*page.add(at), *page.add(at + 1)]) };
+                let rd32 = |at: usize| unsafe {
+                    u32::from_le_bytes([
+                        *page.add(at),
+                        *page.add(at + 1),
+                        *page.add(at + 2),
+                        *page.add(at + 3),
+                    ])
+                };
+                let _ = writeln!(
+                    console::Writer,
+                    "  boot_params hdr: setup_sects={} boot_flag={:#06x} \
+                     magic={:02x}{:02x}{:02x}{:02x} version={:#06x} \
+                     xloadflags={:#06x} cmd_line_ptr={:#x} \
+                     ramdisk={:#x}+{:#x} e820_entries={}",
+                    unsafe { *page.add(0x1f1) },
+                    rd16(0x1fe),
+                    unsafe { *page.add(0x202) },
+                    unsafe { *page.add(0x203) },
+                    unsafe { *page.add(0x204) },
+                    unsafe { *page.add(0x205) },
+                    rd16(0x206),
+                    rd16(0x236),
+                    rd32(0x228),
+                    rd32(0x218),
+                    rd32(0x21c),
+                    unsafe { *page.add(0x1e8) },
+                );
+            }
         }
     }
 

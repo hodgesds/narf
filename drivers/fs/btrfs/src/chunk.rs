@@ -493,14 +493,7 @@ impl ChunkMap {
             .checked_add(length)
             .filter(|_| length != 0)
             .ok_or(FsError::InvalidData)?;
-        if self.entries.iter().any(|entry| {
-            logical_start < entry.logical_start.saturating_add(entry.length)
-                && entry.logical_start < end
-        }) {
-            return Err(FsError::InvalidData);
-        }
-
-        self.entries.push(ChunkMapEntry {
+        let entry = ChunkMapEntry {
             logical_start,
             length,
             chunk_type,
@@ -508,7 +501,22 @@ impl ChunkMap {
             profile,
             sub_stripes,
             stripes,
-        });
+        };
+        // The sys-array seed and the chunk tree both carry the system
+        // chunk(s): re-inserting the identical item is the normal mount
+        // path, not an overlap. A same-range item that disagrees, or any
+        // other overlapping range, is still corruption.
+        if self.entries.iter().any(|existing| existing == &entry) {
+            return Ok(());
+        }
+        if self.entries.iter().any(|existing| {
+            logical_start < existing.logical_start.saturating_add(existing.length)
+                && existing.logical_start < end
+        }) {
+            return Err(FsError::InvalidData);
+        }
+
+        self.entries.push(entry);
         Ok(())
     }
 
@@ -736,5 +744,48 @@ pub mod crash_harness {
             assert!(!raid56_write_admissible(true, false));
             assert!(raid56_write_admissible(true, true));
         }
+    }
+}
+
+#[cfg(test)]
+mod insert_tests {
+    use super::*;
+
+    fn chunk_item(length: u64, physical: u64) -> Vec<u8> {
+        let mut item = alloc::vec![0u8; CHUNK_HEADER_SIZE + STRIPE_SIZE];
+        item[0..8].copy_from_slice(&length.to_le_bytes());
+        item[16..24].copy_from_slice(&65536u64.to_le_bytes());
+        // type 0 (DATA|single), one stripe, one sub-stripe.
+        item[44..46].copy_from_slice(&1u16.to_le_bytes());
+        item[46..48].copy_from_slice(&1u16.to_le_bytes());
+        item[48..56].copy_from_slice(&1u64.to_le_bytes());
+        item[56..64].copy_from_slice(&physical.to_le_bytes());
+        item
+    }
+
+    #[test]
+    fn identical_reinsert_is_idempotent_conflicting_overlap_refused() {
+        // Mount seeds the map from the superblock sys array, then the
+        // chunk tree yields the same system chunk again.
+        let mut map = ChunkMap::new();
+        let item = chunk_item(8 << 20, 8 << 20);
+        map.insert_chunk_item(8 << 20, &item).unwrap();
+        map.insert_chunk_item(8 << 20, &item).unwrap();
+        assert_eq!(map.len(), 1);
+        // Same range, different geometry: corruption.
+        let moved = chunk_item(8 << 20, 16 << 20);
+        assert_eq!(
+            map.insert_chunk_item(8 << 20, &moved),
+            Err(FsError::InvalidData)
+        );
+        // Partial overlap: corruption.
+        let overlapping = chunk_item(8 << 20, 24 << 20);
+        assert_eq!(
+            map.insert_chunk_item(12 << 20, &overlapping),
+            Err(FsError::InvalidData)
+        );
+        // Adjacent chunk is fine.
+        map.insert_chunk_item(16 << 20, &overlapping).unwrap();
+        assert_eq!(map.len(), 2);
     }
 }
