@@ -554,19 +554,12 @@ fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
     ] {
         for start in [0usize, 1, 3] {
             let slice = &buf[start..start + len];
-            kt_assert_eq!(
-                crate::simd::ones_complement_sum(slice),
-                Some(oracle(slice))
-            );
+            kt_assert_eq!(crate::simd::ones_complement_sum(slice), Some(oracle(slice)));
         }
     }
     let ones = [0xFFu8; 4097];
-    kt_assert_eq!(
-        crate::simd::ones_complement_sum(&ones),
-        Some(oracle(&ones))
-    );
+    kt_assert_eq!(crate::simd::ones_complement_sum(&ones), Some(oracle(&ones)));
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("crypto", smoke_crypto_simd_ones_complement_sum);
-
