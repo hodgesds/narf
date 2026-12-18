@@ -758,11 +758,50 @@ mod lanef_blk_discard_seg_tests {
 
     #[test]
     fn discard_segment_round_trip() {
-        let seg = BlkDiscardSegment { sector: 4096, num_sectors: 128, unmap: true };
+        let seg = BlkDiscardSegment {
+            sector: 4096,
+            num_sectors: 128,
+            unmap: true,
+        };
         assert_eq!(BlkDiscardSegment::decode(&seg.encode()), Some(seg));
         let mut bad = seg.encode();
         bad[12] = 0x02;
         assert_eq!(BlkDiscardSegment::decode(&bad), None);
         assert_eq!(BlkDiscardSegment::decode(&bad[..8]), None);
+    }
+}
+
+/// `VIRTIO_BLK_F_MQ` queue-count decision (#4106), pure for
+/// probe: the config `num_queues` is honoured only when MQ
+/// was negotiated, clamped to the CPUs that can submit and
+/// to a sane cap; a device reporting 0 queues under MQ is
+/// broken and falls back to the single request queue rather
+/// than probing with none.
+pub fn blk_mq_queue_count(
+    mq_negotiated: bool,
+    config_num_queues: u16,
+    online_cpus: usize,
+) -> usize {
+    const MAX_QUEUES: usize = 64;
+    if !mq_negotiated || config_num_queues == 0 {
+        return 1;
+    }
+    usize::from(config_num_queues)
+        .min(online_cpus.max(1))
+        .min(MAX_QUEUES)
+}
+
+#[cfg(test)]
+mod w2l5_blk_mq_tests {
+    use super::blk_mq_queue_count;
+
+    #[test]
+    fn mq_clamp() {
+        assert_eq!(blk_mq_queue_count(false, 8, 8), 1);
+        assert_eq!(blk_mq_queue_count(true, 0, 8), 1);
+        assert_eq!(blk_mq_queue_count(true, 4, 8), 4);
+        assert_eq!(blk_mq_queue_count(true, 32, 8), 8);
+        assert_eq!(blk_mq_queue_count(true, 128, 256), 64);
+        assert_eq!(blk_mq_queue_count(true, 4, 0), 1);
     }
 }
