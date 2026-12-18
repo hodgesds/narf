@@ -235,3 +235,156 @@ mod tests {
     }
     kernel_test_in!("filesystem/cgroupfs/rdma", smoke_cgroup_rdma_max_parse);
 }
+
+/// cgroup-v2 `rdma` controller charge decision (#4117; Linux
+/// kernel/cgroup/rdma.c): per-device `hca_handle` and `hca_object`
+/// limits in `rdma.max`, usage in `rdma.current`. Creating a QP/CQ/MR
+/// charges hca_object, opening a device context charges hca_handle;
+/// a charge that would exceed any ancestor's limit is refused
+/// `-ENOSPC`-shape and counted in `rdma.events`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RdmaAccount {
+    pub handle_current: u64,
+    pub object_current: u64,
+    pub handle_max: Option<u64>,
+    pub object_max: Option<u64>,
+    pub max_events: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdmaResource {
+    Handle,
+    Object,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdmaChargeVerdict {
+    Admit,
+    RefuseOverMax {
+        level: usize,
+        resource: RdmaResource,
+    },
+    RefuseUnknownDevice,
+}
+
+pub fn rdma_charge_verdict(
+    levels_leaf_to_root: &[RdmaAccount],
+    resource: RdmaResource,
+    device_known: bool,
+) -> RdmaChargeVerdict {
+    if !device_known {
+        return RdmaChargeVerdict::RefuseUnknownDevice;
+    }
+    for (index, level) in levels_leaf_to_root.iter().enumerate() {
+        let (current, max) = match resource {
+            RdmaResource::Handle => (level.handle_current, level.handle_max),
+            RdmaResource::Object => (level.object_current, level.object_max),
+        };
+        if let Some(max) = max {
+            if current >= max {
+                return RdmaChargeVerdict::RefuseOverMax {
+                    level: index,
+                    resource,
+                };
+            }
+        }
+    }
+    RdmaChargeVerdict::Admit
+}
+
+impl RdmaAccount {
+    pub fn apply_charge(&mut self, resource: RdmaResource) {
+        match resource {
+            RdmaResource::Handle => self.handle_current += 1,
+            RdmaResource::Object => self.object_current += 1,
+        }
+    }
+
+    pub fn apply_uncharge(&mut self, resource: RdmaResource) {
+        match resource {
+            RdmaResource::Handle => self.handle_current = self.handle_current.saturating_sub(1),
+            RdmaResource::Object => self.object_current = self.object_current.saturating_sub(1),
+        }
+    }
+
+    pub fn note_refusal(&mut self) {
+        self.max_events += 1;
+    }
+}
+
+/// Whether a device may be registered for rdma accounting: Linux
+/// registers a device only with a name and a parent cgroup root;
+/// duplicate registration is refused so limits are not split across
+/// two accounts for one HCA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdmaRegisterVerdict {
+    Admit,
+    RefuseDuplicate,
+    RefuseBadName,
+}
+
+pub fn rdma_register_verdict(name: &str, already_registered: bool) -> RdmaRegisterVerdict {
+    if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b == b'/') {
+        RdmaRegisterVerdict::RefuseBadName
+    } else if already_registered {
+        RdmaRegisterVerdict::RefuseDuplicate
+    } else {
+        RdmaRegisterVerdict::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_cgroup_rdma_charge_tests {
+    use super::*;
+
+    fn acct(handle: u64, object: u64) -> RdmaAccount {
+        RdmaAccount {
+            handle_current: handle,
+            object_current: object,
+            handle_max: Some(2),
+            object_max: Some(100),
+            max_events: 0,
+        }
+    }
+
+    #[test]
+    fn charge_matrix() {
+        let chain = [acct(1, 50), acct(2, 60)];
+        assert_eq!(
+            rdma_charge_verdict(&chain, RdmaResource::Object, true),
+            RdmaChargeVerdict::Admit
+        );
+        assert_eq!(
+            rdma_charge_verdict(&chain, RdmaResource::Handle, true),
+            RdmaChargeVerdict::RefuseOverMax {
+                level: 1,
+                resource: RdmaResource::Handle
+            }
+        );
+        assert_eq!(
+            rdma_charge_verdict(&chain, RdmaResource::Handle, false),
+            RdmaChargeVerdict::RefuseUnknownDevice
+        );
+    }
+
+    #[test]
+    fn transitions_and_register() {
+        let mut account = acct(0, 0);
+        account.apply_charge(RdmaResource::Handle);
+        account.apply_charge(RdmaResource::Object);
+        account.apply_uncharge(RdmaResource::Handle);
+        assert_eq!((account.handle_current, account.object_current), (0, 1));
+        assert_eq!(
+            rdma_register_verdict("mlx5_0", false),
+            RdmaRegisterVerdict::Admit
+        );
+        assert_eq!(
+            rdma_register_verdict("mlx5_0", true),
+            RdmaRegisterVerdict::RefuseDuplicate
+        );
+        assert_eq!(
+            rdma_register_verdict("", false),
+            RdmaRegisterVerdict::RefuseBadName
+        );
+    }
+}

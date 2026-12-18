@@ -542,3 +542,177 @@ impl ControllerState for CpuState {
         self
     }
 }
+
+/// cgroup-v2 `cpu.max` / `cpu.weight` / `cpu.max.burst` domains
+/// (#4117 containers remainder; Linux kernel/sched/core.c
+/// `cpu_max_write` + cgroup-v2.rst §CPU): `cpu.max` is
+/// `$MAX $PERIOD` with MAX a microsecond quota or `max`, PERIOD
+/// 1000..=1000000 µs; weight is 1..=10000 (default 100, nice mapping
+/// is logarithmic); burst may not exceed the quota. The bandwidth
+/// decision converts quota/period into runnable time per period so
+/// the scheduler seam has exact numbers to enforce.
+pub const CPU_MAX_PERIOD_MIN_US: u64 = 1_000;
+pub const CPU_MAX_PERIOD_MAX_US: u64 = 1_000_000;
+pub const CPU_WEIGHT_MIN: u32 = 1;
+pub const CPU_WEIGHT_MAX: u32 = 10_000;
+pub const CPU_WEIGHT_DEFAULT: u32 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuMax {
+    /// Quota in µs per period; `None` is `max` (unlimited).
+    pub quota_us: Option<u64>,
+    pub period_us: u64,
+}
+
+impl Default for CpuMax {
+    fn default() -> Self {
+        Self {
+            quota_us: None,
+            period_us: 100_000,
+        }
+    }
+}
+
+/// Parse a `cpu.max` write: `max`, `MAX`, `MAX PERIOD`, or
+/// `max PERIOD`. A quota of 0 is invalid in Linux (it would mean
+/// never runnable); quota may exceed period (multi-CPU bandwidth).
+pub fn cpu_parse_max(text: &str) -> Option<CpuMax> {
+    let mut fields = text.split_whitespace();
+    let first = fields.next()?;
+    let quota_us = if first == "max" {
+        None
+    } else {
+        let q: u64 = first.parse().ok()?;
+        if q == 0 {
+            return None;
+        }
+        Some(q)
+    };
+    let period_us = match fields.next() {
+        None => 100_000,
+        Some(p) => {
+            let p: u64 = p.parse().ok()?;
+            if !(CPU_MAX_PERIOD_MIN_US..=CPU_MAX_PERIOD_MAX_US).contains(&p) {
+                return None;
+            }
+            p
+        }
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(CpuMax {
+        quota_us,
+        period_us,
+    })
+}
+
+/// Bandwidth in thousandths of one CPU (1000 = one full CPU), the
+/// shape systemd's CPUQuota percentage maps onto.
+pub fn cpu_bandwidth_millicpus(max: CpuMax) -> Option<u64> {
+    max.quota_us
+        .map(|q| q.saturating_mul(1000) / max.period_us.max(1))
+}
+
+/// Runtime left in this period given consumption, including burst
+/// credit accumulated while idle (capped at `burst_us`). Negative
+/// means throttled until the next period.
+pub fn cpu_runtime_left_us(max: CpuMax, consumed_us: u64, burst_credit_us: u64) -> Option<i64> {
+    max.quota_us.map(|q| {
+        let budget = q.saturating_add(burst_credit_us) as i64;
+        budget - consumed_us as i64
+    })
+}
+
+/// Burst validation: `cpu.max.burst` may not exceed the quota, and
+/// is meaningless (refused) when quota is `max`.
+pub fn cpu_burst_valid(max: CpuMax, burst_us: u64) -> bool {
+    match max.quota_us {
+        Some(q) => burst_us <= q,
+        None => burst_us == 0,
+    }
+}
+
+/// Nice-to-weight mapping Linux uses for `cpu.weight.nice`
+/// (-20..=19): weight = 100 * 1.25^(-nice), clamped to the weight
+/// domain. Table-free integer form via repeated scaling.
+pub fn cpu_weight_from_nice(nice: i32) -> Option<u32> {
+    if !(-20..=19).contains(&nice) {
+        return None;
+    }
+    // 100 * (5/4)^(-nice) computed in fixed point.
+    let mut weight: u64 = 100 << 16;
+    if nice < 0 {
+        for _ in 0..-nice {
+            weight = weight * 5 / 4;
+        }
+    } else {
+        for _ in 0..nice {
+            weight = weight * 4 / 5;
+        }
+    }
+    let weight = (weight >> 16) as u32;
+    Some(weight.clamp(CPU_WEIGHT_MIN, CPU_WEIGHT_MAX))
+}
+
+pub const fn cpu_weight_valid(weight: u32) -> bool {
+    weight >= CPU_WEIGHT_MIN && weight <= CPU_WEIGHT_MAX
+}
+
+#[cfg(test)]
+mod wave3_cgroup_cpu_max_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_max_parse_domain() {
+        assert_eq!(
+            cpu_parse_max("max 100000"),
+            Some(CpuMax {
+                quota_us: None,
+                period_us: 100_000
+            })
+        );
+        assert_eq!(
+            cpu_parse_max("50000 100000"),
+            Some(CpuMax {
+                quota_us: Some(50_000),
+                period_us: 100_000
+            })
+        );
+        assert_eq!(cpu_parse_max("0 100000"), None);
+        assert_eq!(cpu_parse_max("50000 999"), None);
+        assert_eq!(cpu_parse_max("50000 1000001"), None);
+        assert_eq!(cpu_parse_max("50000 100000 extra"), None);
+        // Quota above period = more than one CPU, legal.
+        assert!(cpu_parse_max("200000 100000").is_some());
+    }
+
+    #[test]
+    fn bandwidth_and_runtime() {
+        let half = cpu_parse_max("50000 100000").unwrap();
+        assert_eq!(cpu_bandwidth_millicpus(half), Some(500));
+        assert_eq!(cpu_bandwidth_millicpus(CpuMax::default()), None);
+        assert_eq!(cpu_runtime_left_us(half, 30_000, 0), Some(20_000));
+        assert_eq!(cpu_runtime_left_us(half, 60_000, 0), Some(-10_000));
+        assert_eq!(cpu_runtime_left_us(half, 60_000, 20_000), Some(10_000));
+    }
+
+    #[test]
+    fn burst_rules() {
+        let half = cpu_parse_max("50000 100000").unwrap();
+        assert!(cpu_burst_valid(half, 50_000));
+        assert!(!cpu_burst_valid(half, 50_001));
+        assert!(cpu_burst_valid(CpuMax::default(), 0));
+        assert!(!cpu_burst_valid(CpuMax::default(), 1));
+    }
+
+    #[test]
+    fn nice_mapping_monotonic() {
+        assert_eq!(cpu_weight_from_nice(0), Some(100));
+        assert!(cpu_weight_from_nice(-20).unwrap() > cpu_weight_from_nice(0).unwrap());
+        assert!(cpu_weight_from_nice(19).unwrap() < 100);
+        assert_eq!(cpu_weight_from_nice(20), None);
+        assert!(cpu_weight_valid(10_000));
+        assert!(!cpu_weight_valid(0));
+    }
+}
