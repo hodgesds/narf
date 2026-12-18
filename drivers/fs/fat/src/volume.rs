@@ -1229,7 +1229,7 @@ pub fn fat_bpb_verdict(bpb: FatBpb) -> FatBpbVerdict {
 
 /// Cluster-to-sector: cluster N (N >= 2) starts at
 /// first_data_sector + (N-2) * sectors_per_cluster.
-pub const fn fat_cluster_first_sector(
+pub fn fat_cluster_first_sector(
     geometry: &FatGeometry,
     sectors_per_cluster: u8,
     cluster: u32,
