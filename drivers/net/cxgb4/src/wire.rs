@@ -611,3 +611,148 @@ mod tests {
     }
     kernel_test_in!("drivers/net/cxgb4", smoke_cxgb4_admission_plan);
 }
+
+/// SGE queue admission after FW admission: only the MASTER function
+/// programs queues, the queue id must exist, the ring is a non-zero power
+/// of two, and the doorbell path must be ready. No SGE register constants
+/// are invented; probe still refuses.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cxgb4SgeQueueInput {
+    /// fw master.
+    pub fw_master: bool,
+    /// queue id.
+    pub queue_id: u32,
+    /// queue count.
+    pub queue_count: u32,
+    /// ring size.
+    pub ring_size: u32,
+    /// doorbell ready.
+    pub doorbell_ready: bool,
+}
+
+/// Outcome of the SGE queue programming admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cxgb4SgeQueueDecision {
+    /// ProgramQueue.
+    ProgramQueue,
+    /// DeferDoorbell.
+    DeferDoorbell,
+    /// RefuseSlave.
+    RefuseSlave,
+    /// RefuseQueue.
+    RefuseQueue,
+    /// RefuseRingSize.
+    RefuseRingSize,
+}
+
+/// Decide the cxgb4 sge queue outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_cxgb4_sge_queue(input: Cxgb4SgeQueueInput) -> Cxgb4SgeQueueDecision {
+    if !input.fw_master {
+        return Cxgb4SgeQueueDecision::RefuseSlave;
+    }
+    if input.queue_id >= input.queue_count {
+        return Cxgb4SgeQueueDecision::RefuseQueue;
+    }
+    if !input.ring_size.is_power_of_two() {
+        return Cxgb4SgeQueueDecision::RefuseRingSize;
+    }
+    if !input.doorbell_ready {
+        return Cxgb4SgeQueueDecision::DeferDoorbell;
+    }
+    Cxgb4SgeQueueDecision::ProgramQueue
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn cxgb4_sge_queue_decision_code(decision: Cxgb4SgeQueueDecision) -> u32 {
+    match decision {
+        Cxgb4SgeQueueDecision::ProgramQueue => 0,
+        Cxgb4SgeQueueDecision::DeferDoorbell => 1,
+        Cxgb4SgeQueueDecision::RefuseSlave => 2,
+        Cxgb4SgeQueueDecision::RefuseQueue => 3,
+        Cxgb4SgeQueueDecision::RefuseRingSize => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn cxgb4_sge_queue_is_refusal(decision: Cxgb4SgeQueueDecision) -> bool {
+    matches!(
+        decision,
+        Cxgb4SgeQueueDecision::RefuseSlave
+            | Cxgb4SgeQueueDecision::RefuseQueue
+            | Cxgb4SgeQueueDecision::RefuseRingSize
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod cxgb4_sge_queue_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_cxgb4_sge_queue_wave3700() -> TestResult {
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: false,
+            queue_id: 0,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::RefuseSlave
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 4,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::RefuseQueue
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 0,
+            queue_count: 4,
+            ring_size: 1000,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::RefuseRingSize
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 0,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: false,
+        }) != Cxgb4SgeQueueDecision::DeferDoorbell
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 1,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::ProgramQueue
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if cxgb4_sge_queue_decision_code(Cxgb4SgeQueueDecision::ProgramQueue) != 0 {
+            return TestResult::Fail("cxgb4-sge-queue decision code wrong");
+        }
+        if !cxgb4_sge_queue_is_refusal(Cxgb4SgeQueueDecision::RefuseSlave) {
+            return TestResult::Fail("cxgb4-sge-queue refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/cxgb4/src", smoke_cxgb4_sge_queue_wave3700);
+}
