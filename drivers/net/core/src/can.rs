@@ -355,3 +355,84 @@ mod tests {
         assert!(fc.may_transmit().is_ok());
     }
 }
+
+// ── CAN_RAW receive filters (Linux struct can_filter) ────────────
+
+/// Inverted-filter flag: lives in the filter's can_id word
+/// (Linux `CAN_INV_FILTER`), match when the masked comparison
+/// does NOT hold.
+pub const CAN_INV_FILTER: u32 = 0x2000_0000;
+
+/// One receive filter, ABI-shaped like Linux `struct can_filter`
+/// (`can_id`, `can_mask`). Flag bits (EFF/RTR/ERR) participate
+/// only when set in the mask, exactly as in Linux's
+/// `can_rcv_filter` comparison.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CanFilter {
+    pub can_id: u32,
+    pub can_mask: u32,
+}
+
+impl CanFilter {
+    /// Accept-all filter (mask 0 matches every frame).
+    pub const ALL: Self = Self {
+        can_id: 0,
+        can_mask: 0,
+    };
+
+    pub fn matches(&self, frame_id: u32) -> bool {
+        let inverted = self.can_id & CAN_INV_FILTER != 0;
+        let want = self.can_id & !CAN_INV_FILTER;
+        let matched = frame_id & self.can_mask == want & self.can_mask;
+        matched != inverted
+    }
+
+    pub fn matches_frame(&self, frame: &CanFrame) -> bool {
+        self.matches(frame.can_id)
+    }
+}
+
+/// A socket's filter set: a frame is received when any filter
+/// matches; an empty set receives nothing (Linux drops frames
+/// for sockets with no filters installed).
+pub fn filter_set_matches(filters: &[CanFilter], frame_id: u32) -> bool {
+    filters.iter().any(|f| f.matches(frame_id))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn can_raw_filter_semantics() {
+        let std = CanFrame::new(0x123, false, false, &[1]).expect("frame");
+        let ext = CanFrame::new(0x123, true, false, &[1]).expect("frame");
+
+        assert!(CanFilter::ALL.matches_frame(&std));
+        assert!(!filter_set_matches(&[], std.can_id));
+
+        // Id-only mask matches both standard and extended 0x123.
+        let id_only = CanFilter {
+            can_id: 0x123,
+            can_mask: CAN_SFF_MASK,
+        };
+        assert!(id_only.matches_frame(&std) && id_only.matches_frame(&ext));
+
+        // Adding EFF to the mask distinguishes them.
+        let std_only = CanFilter {
+            can_id: 0x123,
+            can_mask: CAN_SFF_MASK | CAN_EFF_FLAG,
+        };
+        assert!(std_only.matches_frame(&std));
+        assert!(!std_only.matches_frame(&ext));
+
+        // Inverted filter: everything except 0x123.
+        let inverted = CanFilter {
+            can_id: 0x123 | CAN_INV_FILTER,
+            can_mask: CAN_SFF_MASK,
+        };
+        assert!(!inverted.matches_frame(&std));
+        let other = CanFrame::new(0x124, false, false, &[]).expect("frame");
+        assert!(inverted.matches_frame(&other));
+    }
+}
