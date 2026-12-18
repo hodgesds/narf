@@ -3573,6 +3573,27 @@ fn populate_tracing_dir(kernel: &Arc<Kobject>) {
         },
     );
     get_or_create_child(&tracing, "events");
+    // Dynamic-event definition files (`trace_kprobe.c` /
+    // `trace_uprobe.c` / `trace_events.c`): `perf probe` and
+    // `perf trace` read these to list existing probes. No
+    // kprobe/uprobe PMU exists yet (#4099 remainder), so the
+    // lists are honestly empty and a definition write is EINVAL
+    // rather than a probe that never fires; the empty/clear
+    // write (truncate) succeeds as on Linux.
+    for name in ["dynamic_events", "kprobe_events", "uprobe_events"] {
+        kobject_add_writable_attr(
+            &tracing,
+            name,
+            || String::new(),
+            |data: &[u8]| {
+                if data.iter().all(|b| b.is_ascii_whitespace()) {
+                    Ok(())
+                } else {
+                    Err(crate::FsError::InvalidData)
+                }
+            },
+        );
+    }
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -6821,6 +6842,17 @@ fn smoke_sysfs_tracing_projection() -> TestResult {
         || tracing.get_child("events").is_none()
     {
         return TestResult::Fail("tracing discovery attrs wrong");
+    }
+    for name in ["dynamic_events", "kprobe_events", "uprobe_events"] {
+        if tracing.attr_show(name).as_deref() != Some("")
+            || tracing.attr_store(name, b"") != Some(Ok(()))
+            || !matches!(
+                tracing.attr_store(name, b"p:myprobe do_sys_open\n"),
+                Some(Err(FsError::InvalidData))
+            )
+        {
+            return TestResult::Fail("dynamic event files must be empty and refuse definitions");
+        }
     }
     if tracing.attr_store("set_event", b"\n") != Some(Ok(()))
         || !matches!(
