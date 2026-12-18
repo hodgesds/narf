@@ -2957,10 +2957,11 @@ impl Dp {
     /// Service a due RX refill retry: top every pdev's refill ring
     /// back to full (an explicit request, not the `req_entries = 0`
     /// 3/4-free top-up). A retry that short-posts again re-arms from
-    /// the service pass's clock. Monitor/status buffer rings arm the
-    /// same deadline on a short-post but are not topped here: their
-    /// buffer manager differs by monitor mode (`rx_buf_rbm` vs
-    /// `SW3_BM`), so they still rely on their reap-path replenish.
+    /// the service pass's clock. Monitor/status buffer rings are
+    /// topped too (#4096): the monitor buffer ring's manager is
+    /// `SW3_BM` in full-monitor mode and `rx_buf_rbm` otherwise
+    /// (the two reap paths in `dp_mon`), the status refill rings
+    /// always take `rx_buf_rbm` (the status reap path).
     pub fn service_refill_retry(&mut self, hal: &mut Hal, io: &impl ChipIo, now_ms: u64) {
         let Some(at) = self.rx_refill_retry_at else {
             return;
@@ -2974,6 +2975,38 @@ impl Dp {
             // Capped to the ring's free entries inside
             // `rxbufs_replenish`; `u32::MAX` is "fill the ring".
             self.replenish_refill_for(hal, io, mac_id, u32::MAX);
+            self.replenish_monitor_for(hal, io, mac_id);
+        }
+    }
+
+    /// Top one pdev's monitor buffer ring and monitor-status
+    /// refill rings back to full, with the buffer manager each
+    /// reap path uses (see `service_refill_retry`). The pdev is
+    /// taken out of its slot while replenishing, as in
+    /// `replenish_refill_for`.
+    pub fn replenish_monitor_for(&mut self, hal: &mut Hal, io: &impl ChipIo, mac_id: u32) {
+        let status_mgr = self.cfg.hal_params.rx_buf_rbm;
+        let mon_mgr = if self.cfg.full_monitor_mode {
+            rbm::SW3_BM
+        } else {
+            status_mgr
+        };
+        let (mut pdev, slot) = if self.pdev.as_ref().is_some_and(|p| p.mac_id == mac_id) {
+            (self.pdev.take().unwrap(), None)
+        } else if let Some(idx) = self.extra_pdevs.iter().position(|p| p.mac_id == mac_id) {
+            (self.extra_pdevs.remove(idx), Some(idx))
+        } else {
+            return;
+        };
+        if let Some(ring) = pdev.rxdma_mon_buf_ring.as_mut() {
+            self.rxbufs_replenish(hal, io, mac_id, ring, u32::MAX, mon_mgr);
+        }
+        for ring in pdev.rx_mon_status_refill_ring.iter_mut() {
+            self.rxbufs_replenish(hal, io, mac_id, ring, u32::MAX, status_mgr);
+        }
+        match slot {
+            None => self.pdev = Some(pdev),
+            Some(idx) => self.extra_pdevs.insert(idx, pdev),
         }
     }
 
