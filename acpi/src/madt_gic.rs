@@ -133,6 +133,28 @@ pub struct MadtGic {
     pub translators: Vec<GicIts>,
 }
 
+impl MadtGic {
+    /// MPIDR affinities of the CPUs ACPI says are present
+    /// (issue #3222 P3): GICC entries flagged enabled or
+    /// online-capable, deduplicated, in MADT order, capped
+    /// at `cap` (the programme lands at <=64 CPUs first).
+    /// A disabled, non-online-capable entry is not a CPU
+    /// boot may start.
+    pub fn enabled_mpidrs(&self, cap: usize) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        for gicc in &self.cpu_interfaces {
+            if out.len() >= cap {
+                break;
+            }
+            let present = gicc.enabled() || gicc.flags & GICC_ONLINE_CAPABLE != 0;
+            if present && !out.contains(&gicc.mpidr) {
+                out.push(gicc.mpidr);
+            }
+        }
+        out
+    }
+}
+
 /// Decode the GIC subtables from MADT bytes (the whole table,
 /// including the 36-byte SDT header and the 8-byte MADT header tail;
 /// subtables start at offset 44). Unknown/short entries are skipped
