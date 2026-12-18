@@ -53,8 +53,10 @@ pub mod rtw88;
 
 pub mod rtw88_monitor_iftype;
 pub mod rtw88_monitor_radiotap;
+pub mod rtw88_rx_status;
 #[cfg(feature = "builtin")]
 pub mod rtw89;
+pub mod rtw89_rx_dma_recalc;
 
 #[cfg(feature = "module")]
 mod module_probe;
