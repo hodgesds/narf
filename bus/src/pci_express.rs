@@ -538,6 +538,44 @@ pub fn program_ltr(
     Ok(true)
 }
 
+/// Apply the CLKREQ# decision ([`crate::pci_link::clkreq_enable`],
+/// #1848) to the bridge end of a link: read both ends' Link
+/// Capabilities and the bridge's Link Control, and set
+/// `LNKCTL_CLKREQ_EN` on the bridge only when both ends advertise
+/// CLKPM and ASPM L1 is programmed. Returns `Ok(true)` when the
+/// bit was set (or already set), `Ok(false)` when the decision
+/// leaves the link untouched — safe to offer unconditionally at
+/// probe, like [`program_ltr`]. The decision existed since #4349
+/// with no programmer; clock power management could never turn on.
+pub fn apply_clkreq(
+    cap: &Cap<BusDeviceCap, Write>,
+    endpoint: &BusDevice,
+    bridge: &BusDevice,
+) -> Result<bool, PcieCapError> {
+    cap.check_live()?;
+    let read_cap: Cap<BusDeviceCap, Read> = cap.derive()?;
+    let endpoint_caps = read_status(&read_cap, endpoint)?.link_caps;
+    let bridge_status = read_status(&read_cap, bridge)?;
+    // Link Control is not in the snapshot; read it directly
+    // (a zero-mask RMW write-back could re-trigger RW1S bits).
+    let bridge_cfg = pcie_cfg_phys(bridge)?;
+    // SAFETY: cap-list walker bounded.
+    let bridge_off = unsafe { pci_cap::find_cap(bridge, PCIE_CAP_ID) }
+        .map_err(|_| PcieCapError::NotPcie)?
+        .ok_or(PcieCapError::NotExpress)?;
+    // SAFETY: off + 0x10 < 0x100; aligned 16-bit access.
+    let bridge_ctl = unsafe { cfg_read16(bridge_cfg, bridge_off + 0x10) };
+    let Some(want) =
+        crate::pci_link::clkreq_enable(endpoint_caps, bridge_status.link_caps, bridge_ctl)
+    else {
+        return Ok(false);
+    };
+    if want != bridge_ctl {
+        clear_and_set_link_control(cap, bridge, 0, crate::pci_link::LNKCTL_CLKREQ_EN)?;
+    }
+    Ok(true)
+}
+
 #[inline]
 fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PcieCapError> {
     match device.kind {
