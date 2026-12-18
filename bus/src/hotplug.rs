@@ -517,6 +517,26 @@ pub fn hotplug_isr() {
         }
         // SAFETY: same.
         let sts = unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) };
+        // Attention / MRL / power-fault (#1847): counted, and a
+        // power fault cuts slot power when a controller is
+        // present — leaving a faulted slot powered is the unsafe
+        // default. Button/MRL policy (operator-requested removal)
+        // has no consumer yet; the counts are the record until
+        // one lands, and enabling the sources means the events
+        // are no longer silently eaten.
+        if sts & slot_bits::ATTENTION_BUTTON_PRESSED != 0 {
+            HOTPLUG_ATTENTION_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if sts & slot_bits::MRL_SENSOR_CHANGED != 0 {
+            HOTPLUG_MRL_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if sts & slot_bits::POWER_FAULT_DETECTED != 0 {
+            HOTPLUG_POWER_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+            if SlotCaps::decode(scap).power_ctrl {
+                // SAFETY: cfg_phys/pcie_off validated above.
+                unsafe { slot_power_off(cfg_phys, pcie_off) };
+            }
+        }
         if sts & slot_bits::PRESENCE_DETECT_CHANGED != 0 {
             HOTPLUG_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
             // SAFETY: same.
@@ -543,6 +563,39 @@ pub fn hotplug_isr() {
 /// it observes a presence-detect change. Diagnostic.
 pub static HOTPLUG_EVENT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Attention-button presses observed by `hotplug_isr` (#1847).
+pub static HOTPLUG_ATTENTION_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// MRL sensor changes observed by `hotplug_isr` (#1847).
+pub static HOTPLUG_MRL_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// Power faults observed by `hotplug_isr` (#1847). A fault cuts
+/// slot power when a power controller is present (Linux
+/// `pciehp` power-fault handling); the count is the record.
+pub static HOTPLUG_POWER_FAULT_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Slot Control interrupt enables for a slot with `caps` (#1847):
+/// the master hot-plug interrupt enable plus every per-event
+/// enable whose source the slot actually has — presence-detect
+/// always, attention-button only with a button, MRL only with a
+/// sensor, power-fault only with a power controller (a fault on
+/// a slot software cannot power off has no action to take).
+/// Linux `pciehp` enables the same set from the same caps
+/// (`pciehp_enable_interrupt`).
+pub const fn slot_control_enable(caps: &SlotCaps) -> u16 {
+    let mut bits = slot_bits::HOT_PLUG_INTERRUPT_ENABLE | slot_bits::PRESENCE_DETECT_CHANGED;
+    if caps.attn_button {
+        bits |= slot_bits::ATTENTION_BUTTON_PRESSED;
+    }
+    if caps.mrl_sensor {
+        bits |= slot_bits::MRL_SENSOR_CHANGED;
+    }
+    if caps.power_ctrl {
+        bits |= slot_bits::POWER_FAULT_DETECTED;
+    }
+    bits
+}
 
 // ── Power control ──────────────────────────────────────────────────
 //
@@ -690,4 +743,36 @@ impl SlotPolicy {
             unsafe { slot_power_off(self.cfg_phys, self.pcie_cap_off) };
         }
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod slot_enable_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_slot_control_enable() -> TestResult {
+        let bare = SlotCaps::decode(slot_cap::HOT_PLUG_CAPABLE);
+        if slot_control_enable(&bare)
+            != slot_bits::HOT_PLUG_INTERRUPT_ENABLE | slot_bits::PRESENCE_DETECT_CHANGED
+        {
+            return TestResult::Fail("bare slot must enable presence-detect only");
+        }
+        let full = SlotCaps::decode(
+            slot_cap::HOT_PLUG_CAPABLE
+                | slot_cap::ATTENTION_BUTTON
+                | slot_cap::MRL_SENSOR
+                | slot_cap::POWER_CONTROLLER,
+        );
+        let want = slot_bits::HOT_PLUG_INTERRUPT_ENABLE
+            | slot_bits::PRESENCE_DETECT_CHANGED
+            | slot_bits::ATTENTION_BUTTON_PRESSED
+            | slot_bits::MRL_SENSOR_CHANGED
+            | slot_bits::POWER_FAULT_DETECTED;
+        if slot_control_enable(&full) != want {
+            return TestResult::Fail("full slot must enable every sourced event");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_slot_control_enable);
 }
