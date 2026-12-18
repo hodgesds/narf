@@ -51,7 +51,9 @@ pub fn register_signal_waker(task_id: u64, waker: core::task::Waker) {
     let mut waker = Some(waker);
     if crate::task::with_task_local(task_id, |task| {
         *task.uctx.signal_waker.lock() = waker.take();
-    }).is_some() {
+    })
+    .is_some()
+    {
         return;
     }
     // Early/no-task callers retain the registry fallback. Ordinary user
@@ -74,7 +76,11 @@ fn signal_wake_cuts_deadline(deadline: u64, sigwait_set: u64, deliverable: bool)
 }
 
 #[doc(hidden)]
-pub fn __test_signal_wake_cuts_deadline(deadline: u64, sigwait_set: u64, deliverable: bool) -> bool {
+pub fn __test_signal_wake_cuts_deadline(
+    deadline: u64,
+    sigwait_set: u64,
+    deliverable: bool,
+) -> bool {
     signal_wake_cuts_deadline(deadline, sigwait_set, deliverable)
 }
 
@@ -117,19 +123,24 @@ pub(crate) fn signal_wake_up(task_id: u64, deliverable: bool) {
             None
         };
         (
-            uctx.sem_wait_pending.load(Ordering::Acquire).then(|| (
-                uctx.sem_wait_ipc_ns.load(Ordering::Relaxed),
-                uctx.sem_wait_id.load(Ordering::Relaxed),
-            )),
+            uctx.sem_wait_pending.load(Ordering::Acquire).then(|| {
+                (
+                    uctx.sem_wait_ipc_ns.load(Ordering::Relaxed),
+                    uctx.sem_wait_id.load(Ordering::Relaxed),
+                )
+            }),
             fallback,
             precise,
         )
     });
     let mut task_state = task_state;
-    let waker = task_state.as_mut().and_then(|(_, _, waker)| waker.take()).or_else(|| {
-        let mut g = SIGNAL_WAKERS[signal_waker_shard(task_id)].values.lock();
-        g.as_mut().and_then(|m| m.remove(&task_id))
-    });
+    let waker = task_state
+        .as_mut()
+        .and_then(|(_, _, waker)| waker.take())
+        .or_else(|| {
+            let mut g = SIGNAL_WAKERS[signal_waker_shard(task_id)].values.lock();
+            g.as_mut().and_then(|m| m.remove(&task_id))
+        });
     let had_wait_waker = waker.is_some();
     if let Some(w) = waker {
         w.wake();
@@ -157,7 +168,9 @@ pub(crate) fn signal_wake_up(task_id: u64, deliverable: bool) {
 pub fn drop_signal_waker(task_id: u64) {
     if crate::task::with_task_local(task_id, |task| {
         task.uctx.signal_waker.lock().take();
-    }).is_some() {
+    })
+    .is_some()
+    {
         return;
     }
     let mut g = SIGNAL_WAKERS[signal_waker_shard(task_id)].values.lock();
@@ -173,9 +186,9 @@ pub fn drop_signal_waker(task_id: u64) {
 /// that from an ordinary interruptible park is the whole question for the
 /// SMP signal-wake lost-wakeup.
 pub fn dbg_has_signal_waker(task_id: u64) -> bool {
-    if let Some(present) = crate::task::with_task_local(task_id, |task| {
-        task.uctx.signal_waker.lock().is_some()
-    }) {
+    if let Some(present) =
+        crate::task::with_task_local(task_id, |task| task.uctx.signal_waker.lock().is_some())
+    {
         return present;
     }
     let g = SIGNAL_WAKERS[signal_waker_shard(task_id)].values.lock();
@@ -327,9 +340,8 @@ pub fn clear_tcb_owner(tcb_id: u32) {
     let mut g = TCB_CELL[tcb_owner_shard(tcb_id)].lock();
     if let Some(m) = g.as_mut() {
         if let Some(cell) = m.remove(&tcb_id) {
-            let closed = narf_filesystem::POLL_IN
-                | narf_filesystem::POLL_HUP
-                | crate::epoll::EPOLLRDHUP;
+            let closed =
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP;
             cell.set(closed, 0);
             // Linux wait-queue: fire the close/EOF edge unconditionally.
             cell.notify(closed);
@@ -365,9 +377,7 @@ pub fn tcb_cell(tcb_id: u32) -> alloc::sync::Arc<narf_lib::readiness::Readiness>
     let mut g = TCB_CELL[tcb_owner_shard(tcb_id)].lock();
     g.get_or_insert_with(alloc::collections::BTreeMap::new)
         .entry(tcb_id)
-        .or_insert_with(|| {
-            alloc::sync::Arc::new(narf_lib::readiness::Readiness::new(initial))
-        })
+        .or_insert_with(|| alloc::sync::Arc::new(narf_lib::readiness::Readiness::new(initial)))
         .clone()
 }
 
@@ -380,10 +390,7 @@ pub fn tcb_cell(tcb_id: u32) -> alloc::sync::Arc<narf_lib::readiness::Readiness>
 /// blocking `accept()` and epoll waiters through the identical durable path.
 /// The caller registers this before publishing the TCB owner; removal is
 /// paired with [`clear_tcb_owner`].
-pub fn register_tcb_readiness(
-    tcb_id: u32,
-    cell: alloc::sync::Arc<narf_lib::readiness::Readiness>,
-) {
+pub fn register_tcb_readiness(tcb_id: u32, cell: alloc::sync::Arc<narf_lib::readiness::Readiness>) {
     let mut g = TCB_CELL[tcb_owner_shard(tcb_id)].lock();
     g.get_or_insert_with(alloc::collections::BTreeMap::new)
         .insert(tcb_id, cell);
@@ -491,8 +498,7 @@ pub fn wake_io_waiters(key: u64) {
         // pthread cancellation from reaching userspace.
         if let Some(cell) = tcb_cell_lookup(key as u32) {
             let poll = narf_net::tcp_stack::poll_state(key as u32);
-            let readable = poll.readable
-                || narf_net::tcp_stack::listen_has_pending(key as u32);
+            let readable = poll.readable || narf_net::tcp_stack::listen_has_pending(key as u32);
             // A FIN/RST must also publish RDHUP/ERR/HUP on the cell: an
             // epoll armed for EPOLLRDHUP alone (or relying on the always-on
             // ERR/HUP) otherwise never takes this wake and finds the
@@ -786,10 +792,8 @@ fn park_pending_future(caller: &'static core::panic::Location<'static>) -> bool 
         let parks = uc
             .uninterruptible_parks
             .load(core::sync::atomic::Ordering::Relaxed);
-        uc.uninterruptible_parks.store(
-            parks.wrapping_add(1),
-            core::sync::atomic::Ordering::Relaxed,
-        );
+        uc.uninterruptible_parks
+            .store(parks.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
         PARK_SITE_UNINTERRUPTIBLE
     };
     uc.park_site
@@ -875,7 +879,9 @@ pub(crate) fn parked_park_site(task: u64) -> Option<alloc::string::String> {
 /// runnable from, if it is there now.
 pub(crate) fn yielded_site(task: u64) -> Option<alloc::string::String> {
     location_text(crate::task::task_get(task).map_or(0, |t| {
-        t.uctx.yield_site.load(core::sync::atomic::Ordering::Relaxed)
+        t.uctx
+            .yield_site
+            .load(core::sync::atomic::Ordering::Relaxed)
     }))
 }
 
@@ -934,7 +940,8 @@ pub(crate) fn cond_resched() -> bool {
         crate::user_task::install_current(uctx);
         // SAFETY: as above.
         let uc = unsafe { &*uctx };
-        uc.yield_site.store(0, core::sync::atomic::Ordering::Relaxed);
+        uc.yield_site
+            .store(0, core::sync::atomic::Ordering::Relaxed);
     }
     yielded
 }
@@ -1127,11 +1134,10 @@ pub fn address_space_of_task(task: u64) -> Option<Arc<AddressSpace>> {
 
 /// Test hook — swap the by-task resolver, returning the previous one.
 #[doc(hidden)]
-pub fn __test_swap_as_for_task_lookup(lookup: Option<AsForTaskLookupFn>) -> Option<AsForTaskLookupFn> {
-    let prev = AS_FOR_TASK_LOOKUP.swap(
-        lookup.map(|f| f as usize).unwrap_or(0),
-        Ordering::AcqRel,
-    );
+pub fn __test_swap_as_for_task_lookup(
+    lookup: Option<AsForTaskLookupFn>,
+) -> Option<AsForTaskLookupFn> {
+    let prev = AS_FOR_TASK_LOOKUP.swap(lookup.map(|f| f as usize).unwrap_or(0), Ordering::AcqRel);
     if prev == 0 {
         None
     } else {
@@ -1187,7 +1193,11 @@ pub fn active_user_as() -> Option<Arc<AddressSpace>> {
 pub fn exit_landing() -> Option<(u64, u64)> {
     let rip = EXIT_LANDING_RIP.load(Ordering::Acquire);
     let rsp = EXIT_LANDING_RSP.load(Ordering::Acquire);
-    if rip == 0 { None } else { Some((rip, rsp)) }
+    if rip == 0 {
+        None
+    } else {
+        Some((rip, rsp))
+    }
 }
 
 // ── Exit-landing registration ──────────────────────────────────────
@@ -1279,8 +1289,8 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::AtomicBool;
 #[cfg(feature = "native-ring")]
 use narf_abi::{
-    Completion, CompletionDrain, CompletionQueue, SharedRing, Submission, SubmissionDrain,
-    SubmissionQueue, completion_channel, submission_channel,
+    completion_channel, submission_channel, Completion, CompletionDrain, CompletionQueue,
+    SharedRing, Submission, SubmissionDrain, SubmissionQueue,
 };
 #[cfg(any(target_arch = "x86_64", feature = "native-ring"))]
 use narf_memory::PhysAddr;
@@ -1543,7 +1553,10 @@ fn wait_for_demand_owner(
             }
         }
     }
-    let mut signal = SignalWait { task: current_task_id(), armed: false };
+    let mut signal = SignalWait {
+        task: current_task_id(),
+        armed: false,
+    };
     poll_blocking(core::future::poll_fn(|cx| {
         let result = wait.as_mut().poll(cx);
         if result.is_ready() {
@@ -1639,7 +1652,10 @@ pub fn init_per_task_state() {
     crate::vlan_files::install();
     // `queues/tx-<n>/byte_queue_limits/*` and `net.core.dev_weight*`.
     crate::txq_files::install();
-    narf_filesystem::procfs::net::register_table("net/unix", crate::socket::proc_sockets::render_unix);
+    narf_filesystem::procfs::net::register_table(
+        "net/unix",
+        crate::socket::proc_sockets::render_unix,
+    );
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).
@@ -1721,7 +1737,12 @@ pub fn take_user_ends(task: u64) -> Option<UserRingEnds> {
 /// allocating ownerless replacement rings.
 #[cfg(feature = "native-ring")]
 pub fn take_kernel_ends(task: u64) -> Option<TaskRings> {
-    BOOTSTRAP_TABLE.lock().as_mut()?.get_mut(&task)?.kernel.take()
+    BOOTSTRAP_TABLE
+        .lock()
+        .as_mut()?
+        .get_mut(&task)?
+        .kernel
+        .take()
 }
 
 /// Look up the shared ring pair Bootstrap minted for `task`.
@@ -1872,9 +1893,8 @@ fn proc_namespace_fd_from_path(
             // must not make an otherwise nonexistent pathname usable.
             if components.next()? != "ns"
                 || !same_thread_group(process_task, thread)
-                || crate::task::task_get(thread)?
-                    .state
-                    .load(Ordering::Acquire) == crate::task::TASK_ZOMBIE
+                || crate::task::task_get(thread)?.state.load(Ordering::Acquire)
+                    == crate::task::TASK_ZOMBIE
             {
                 return None;
             }
@@ -2092,15 +2112,12 @@ fn open_impl_reserved(
         ctx.set_return(errno_ret(ELOOP)); // -ELOOP
         return;
     }
-    let mut fast_create = if mnt_len == 0
-        && !proc_magic_path
-        && flags & O_CREAT != 0
-        && flags & 0o400000 == 0
-    {
-        resolve_create_fast(&path_owned)
-    } else {
-        None
-    };
+    let mut fast_create =
+        if mnt_len == 0 && !proc_magic_path && flags & O_CREAT != 0 && flags & 0o400000 == 0 {
+            resolve_create_fast(&path_owned)
+        } else {
+            None
+        };
     let fast_create_mount_id = fast_create.as_ref().map(FastCreateResolution::mount_id);
     let path_owned = if fast_create.is_some() {
         path_owned
@@ -2110,10 +2127,7 @@ fn open_impl_reserved(
         // path it asked the kernel to refuse. Outside one, an unresolvable
         // path keeps the long-standing "use it as written and let the
         // lookup fail" behaviour, which is what the other callers rely on.
-        match resolve_vfs_symlink_path_scoped(
-            &path_owned,
-            follow_final,
-        ) {
+        match resolve_vfs_symlink_path_scoped(&path_owned, follow_final) {
             Ok(resolved) => resolved,
             Err(errno) if current_resolve_scope().is_some() => {
                 pressure_ns_diag::report("open-scope", errno, &path_owned, flags, None);
@@ -2166,8 +2180,8 @@ fn open_impl_reserved(
         // filesystem pathname to walk. The proc magic link therefore obtains
         // another reference to the same object, with a fresh per-open
         // description and the caller's requested status/fd flags.
-        let ops = fd::with_table(owner, |table| table.get(n).map(|entry| entry.ops.clone()))
-            .flatten();
+        let ops =
+            fd::with_table(owner, |table| table.get(n).map(|entry| entry.ops.clone())).flatten();
         let Some(ops) = ops else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
@@ -2269,11 +2283,11 @@ fn open_impl_reserved(
         if let Some(nsfd) = proc_namespace_fd_from_path(task, path, &proc_prefix) {
             let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
             let new_fd = reservation.install(crate::fd::FdEntry {
-                    ops,
-                    offset: 0,
-                    flags: open_fd_flags,
-                    status_flags: open_status_flags,
-                });
+                ops,
+                offset: 0,
+                flags: open_fd_flags,
+                status_flags: open_status_flags,
+            });
             match new_fd {
                 Some(n) => {
                     crate::mqueue::register_fd_path(task, n, path, current_mount_id_at(path));
@@ -2331,14 +2345,19 @@ fn open_impl_reserved(
                 let accessor = current_accessor(task);
                 let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
                 let new_fd = reservation.install(crate::fd::FdEntry {
-                        ops: node,
-                        offset: 0,
-                        flags: open_fd_flags,
-                        status_flags: open_status_flags,
-                    });
+                    ops: node,
+                    offset: 0,
+                    flags: open_fd_flags,
+                    status_flags: open_status_flags,
+                });
                 match new_fd {
                     Some(n) => {
-                        crate::mqueue::register_fd_tmpfile(task, n, path, current_mount_id_at(path));
+                        crate::mqueue::register_fd_tmpfile(
+                            task,
+                            n,
+                            path,
+                            current_mount_id_at(path),
+                        );
                         ctx.set_return(SyscallReturn::ok(n as u64));
                     }
                     None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
@@ -2435,11 +2454,11 @@ fn open_impl_reserved(
                     return;
                 }
                 let new_fd = reservation.install(crate::fd::FdEntry {
-                        ops: lops,
-                        offset: 0,
-                        flags: open_fd_flags,
-                        status_flags: open_status_flags,
-                    });
+                    ops: lops,
+                    offset: 0,
+                    flags: open_fd_flags,
+                    status_flags: open_status_flags,
+                });
                 match new_fd {
                     Some(n) => {
                         crate::mqueue::register_fd_path(task, n, path, current_mount_id_at(path));
@@ -2469,54 +2488,53 @@ fn open_impl_reserved(
     // The directory the walk found the file in (Linux `dget_parent` of the
     // opened dentry), for the open's check against it below.
     let mut open_parent: Option<Arc<dyn narf_filesystem::DirOps>> = None;
-    let ops = if let Some(FastCreateResolution::Existing { node, parent, .. }) =
-        fast_create.as_ref()
-    {
-        open_parent = Some(Arc::clone(parent));
-        Some(Arc::clone(node))
-    } else if fast_create.is_some() {
-        None
-    } else if mnt_len == 0 {
-        current_resolve_absolute(path, |fs, root, rel| {
-            if rel.is_empty() {
-                // A file-rooted mount (mount --bind of a file) resolves to the
-                // file at its own path; a directory-rooted mount yields None
-                // here and is handled by the directory branch below.
-                fs.root_file()
-            } else {
-                match poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, rel))? {
-                    Ok((file, parent)) => {
-                        open_parent = parent;
-                        Some(file)
-                    }
-                    Err(error) => {
-                        if error.is_walk_failure() {
-                            walk_failure = Some(error);
+    let ops =
+        if let Some(FastCreateResolution::Existing { node, parent, .. }) = fast_create.as_ref() {
+            open_parent = Some(Arc::clone(parent));
+            Some(Arc::clone(node))
+        } else if fast_create.is_some() {
+            None
+        } else if mnt_len == 0 {
+            current_resolve_absolute(path, |fs, root, rel| {
+                if rel.is_empty() {
+                    // A file-rooted mount (mount --bind of a file) resolves to the
+                    // file at its own path; a directory-rooted mount yields None
+                    // here and is handled by the directory branch below.
+                    fs.root_file()
+                } else {
+                    match poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, rel))? {
+                        Ok((file, parent)) => {
+                            open_parent = parent;
+                            Some(file)
                         }
-                        None
+                        Err(error) => {
+                            if error.is_walk_failure() {
+                                walk_failure = Some(error);
+                            }
+                            None
+                        }
                     }
                 }
-            }
-        })
-        .flatten()
-    } else {
-        let mount_owned = match copy_user_path(mnt_ptr, mnt_len) {
-            Some(s) => s,
-            None => {
-                ctx.set_return(errno_ret(EFAULT)); // -EFAULT
-                return;
-            }
-        };
-        narf_filesystem::registry()
-            .with_mount_root(&mount_owned, |_fs, root| {
-                let (file, parent) =
-                    poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, path))?
-                        .ok()?;
-                open_parent = parent;
-                Some(file)
             })
             .flatten()
-    };
+        } else {
+            let mount_owned = match copy_user_path(mnt_ptr, mnt_len) {
+                Some(s) => s,
+                None => {
+                    ctx.set_return(errno_ret(EFAULT)); // -EFAULT
+                    return;
+                }
+            };
+            narf_filesystem::registry()
+                .with_mount_root(&mount_owned, |_fs, root| {
+                    let (file, parent) =
+                        poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, path))?
+                            .ok()?;
+                    open_parent = parent;
+                    Some(file)
+                })
+                .flatten()
+        };
     if let (None, Some(error)) = (ops.as_ref(), walk_failure) {
         ctx.set_return(errno_ret(copy_fs_errno(error)));
         return;
@@ -2550,11 +2568,11 @@ fn open_impl_reserved(
                 return;
             }
             let new_fd = reservation.install(crate::fd::FdEntry {
-                    ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
-                    offset: 0,
-                    flags: open_fd_flags,
-                    status_flags: open_status_flags,
-                });
+                ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
+                offset: 0,
+                flags: open_fd_flags,
+                status_flags: open_status_flags,
+            });
             match new_fd {
                 Some(n) => {
                     // Record the backing path so /proc/<pid>/fd/<n> readlinks
@@ -2579,9 +2597,7 @@ fn open_impl_reserved(
             // Linux checks path-based LSM policy before publishing a new
             // inode. The old order created the file and only then let
             // Landlock reject the open, leaving a forbidden side effect.
-            if let Err(denied) =
-                crate::landlock::landlock_check_open(task, path, want_r, want_w)
-            {
+            if let Err(denied) = crate::landlock::landlock_check_open(task, path, want_r, want_w) {
                 ctx.set_return(denied);
                 return;
             }
@@ -2640,9 +2656,7 @@ fn open_impl_reserved(
                         owner.0,
                         owner.1,
                     )) {
-                        Some(Ok(file)) => {
-                            Some(dirsync_parent(path, &*parent).map(|()| file))
-                        }
+                        Some(Ok(file)) => Some(dirsync_parent(path, &*parent).map(|()| file)),
                         other => other,
                     }
                 })
@@ -2651,24 +2665,25 @@ fn open_impl_reserved(
                         if may_create_in(&*parent, task).is_err() {
                             return Some(Err(narf_filesystem::FsError::PermissionDenied));
                         }
-                        let inherited =
-                            inherit_acls_from_parent(&*parent, (create_mode & 0o7777) as u16, false);
+                        let inherited = inherit_acls_from_parent(
+                            &*parent,
+                            (create_mode & 0o7777) as u16,
+                            false,
+                        );
                         permissions = inherited.mode;
                         inherited_access = inherited.access;
                         owner = (inherited.uid, inherited.gid);
                         // `IS_DIRSYNC(dir)`: the new name commits before the
-                    // open returns.
-                    match poll_blocking(parent.create_with_attrs(
-                        &leaf,
-                        permissions,
-                        owner.0,
-                        owner.1,
-                    )) {
-                        Some(Ok(file)) => {
-                            Some(dirsync_parent(path, &*parent).map(|()| file))
+                        // open returns.
+                        match poll_blocking(parent.create_with_attrs(
+                            &leaf,
+                            permissions,
+                            owner.0,
+                            owner.1,
+                        )) {
+                            Some(Ok(file)) => Some(dirsync_parent(path, &*parent).map(|()| file)),
+                            other => other,
                         }
-                        other => other,
-                    }
                     })
                 });
             match create_result {
@@ -2708,42 +2723,42 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::Io(_) => 5,             // EIO
                         narf_filesystem::FsError::InvalidPath
                         | narf_filesystem::FsError::InvalidData => 22, // EINVAL
-                        narf_filesystem::FsError::SymlinkLoop => 40,   // ELOOP
+                        narf_filesystem::FsError::SymlinkLoop => 40,      // ELOOP
                         narf_filesystem::FsError::CrossDevice => 18,      // EXDEV
                         // The name is taken — the backends' "exists"
                         // (`memfs::create_with_attrs`), which linkat/rename
                         // already read as EEXIST.
-                        narf_filesystem::FsError::Busy => 17,             // EEXIST
-                        narf_filesystem::FsError::ReadOnly => 30,         // EROFS
+                        narf_filesystem::FsError::Busy => 17, // EEXIST
+                        narf_filesystem::FsError::ReadOnly => 30, // EROFS
                         // The directory has no create op (the trait default):
                         // `lookup_open`'s `if (!dir_inode->i_op->create)
                         // { error = -EACCES; ... }` — sysfs answers EACCES.
-                        narf_filesystem::FsError::Unsupported => 13,      // EACCES
+                        narf_filesystem::FsError::Unsupported => 13, // EACCES
                         narf_filesystem::FsError::BrokenPipe
                         | narf_filesystem::FsError::StreamXrun
                         | narf_filesystem::FsError::Stalled => 32, // EPIPE
                         narf_filesystem::FsError::BadFileState => 77,
                         narf_filesystem::FsError::StreamSuspended => 86,
                         narf_filesystem::FsError::NoDeviceAddress => 6,
-                        narf_filesystem::FsError::BadFd => 9,             // EBADF
-                        narf_filesystem::FsError::WouldBlock => 11,       // EAGAIN
-                        narf_filesystem::FsError::TimedOut => 62,         // ETIME
+                        narf_filesystem::FsError::BadFd => 9, // EBADF
+                        narf_filesystem::FsError::WouldBlock => 11, // EAGAIN
+                        narf_filesystem::FsError::TimedOut => 62, // ETIME
                         narf_filesystem::FsError::TransferTimedOut => 110, // ETIMEDOUT
-                        narf_filesystem::FsError::OutOfRange => 34,       // ERANGE
-                        narf_filesystem::FsError::NotATty => 25,          // ENOTTY
-                        narf_filesystem::FsError::Protocol => 71,         // EPROTO
-                        narf_filesystem::FsError::Overflow => 75,         // EOVERFLOW
-                        narf_filesystem::FsError::NoData => 61,           // ENODATA
+                        narf_filesystem::FsError::OutOfRange => 34, // ERANGE
+                        narf_filesystem::FsError::NotATty => 25, // ENOTTY
+                        narf_filesystem::FsError::Protocol => 71, // EPROTO
+                        narf_filesystem::FsError::Overflow => 75, // EOVERFLOW
+                        narf_filesystem::FsError::NoData => 61, // ENODATA
                         narf_filesystem::FsError::HostUnreachable => 113, // EHOSTUNREACH
-                        narf_filesystem::FsError::IsADirectory => 21,     // EISDIR
-                        narf_filesystem::FsError::RemoteIo => 121,        // EREMOTEIO
-                        narf_filesystem::FsError::TooManyLinks => 31,     // EMLINK
-                        narf_filesystem::FsError::Corrupted => 117,       // EUCLEAN
-                        narf_filesystem::FsError::BadChecksum => 74,      // EBADMSG
-                        narf_filesystem::FsError::NameTooLong => 36,      // ENAMETOOLONG
-                        narf_filesystem::FsError::Canceled => 125,        // ECANCELED
-                        narf_filesystem::FsError::Interrupted => 4,       // EINTR
-                        narf_filesystem::FsError::NoKey => 126,           // ENOKEY
+                        narf_filesystem::FsError::IsADirectory => 21, // EISDIR
+                        narf_filesystem::FsError::RemoteIo => 121, // EREMOTEIO
+                        narf_filesystem::FsError::TooManyLinks => 31, // EMLINK
+                        narf_filesystem::FsError::Corrupted => 117, // EUCLEAN
+                        narf_filesystem::FsError::BadChecksum => 74, // EBADMSG
+                        narf_filesystem::FsError::NameTooLong => 36, // ENAMETOOLONG
+                        narf_filesystem::FsError::Canceled => 125, // ECANCELED
+                        narf_filesystem::FsError::Interrupted => 4, // EINTR
+                        narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
@@ -2830,12 +2845,15 @@ fn open_impl_reserved(
         } else {
             ops
         };
-        let new_fd = fd::install(task, crate::fd::FdEntry {
+        let new_fd = fd::install(
+            task,
+            crate::fd::FdEntry {
                 ops,
                 offset: 0,
                 flags: open_fd_flags,
                 status_flags: open_status_flags,
-            });
+            },
+        );
         match new_fd {
             Some(n) => {
                 crate::mqueue::register_fd_path(task, n, path, current_mount_id_at(path));
@@ -3111,9 +3129,9 @@ fn open_impl_reserved(
     {
         // Excluded from writeback, and followed by the cache invalidation:
         // see `mapped_file::size_change_serialized`.
-        let Some(outcome) = crate::mapped_file::size_change_serialized(&ops, || {
-            poll_blocking(ops.truncate(0))
-        }) else {
+        let Some(outcome) =
+            crate::mapped_file::size_change_serialized(&ops, || poll_blocking(ops.truncate(0)))
+        else {
             // Killed while waiting for the file's writeback lock.
             ctx.set_return(errno_ret(EINTR));
             return;
@@ -3146,7 +3164,8 @@ fn open_impl_reserved(
             Some((dir, _)) => dir,
         };
         let pts = alloc::format!("{dir}/pts");
-        match narf_filesystem::devfs_pty::ptmx_open_beside(ops.clone(), resolve_dir_absolute(&pts)) {
+        match narf_filesystem::devfs_pty::ptmx_open_beside(ops.clone(), resolve_dir_absolute(&pts))
+        {
             Ok(master) => master,
             Err(error) => {
                 ctx.set_return(errno_ret(copy_fs_errno(error)));
@@ -3208,11 +3227,11 @@ fn open_impl_reserved(
     }
 
     let new_fd = match reservation.install(crate::fd::FdEntry {
-            ops,
-            offset: 0,
-            flags: open_fd_flags,
-            status_flags: open_status_flags,
-        }) {
+        ops,
+        offset: 0,
+        flags: open_fd_flags,
+        status_flags: open_status_flags,
+    }) {
         Some(n) => n,
         None => {
             ctx.set_return(errno_ret(EMFILE)); // -EMFILE
@@ -3296,11 +3315,11 @@ fn open_fifo(
     ));
     handle.set_packetized(status_flags & crate::fd::O_DIRECT != 0);
     let new_fd = match reservation.install(crate::fd::FdEntry {
-            ops: handle,
-            offset: 0,
-            flags: fd_flags,
-            status_flags,
-        }) {
+        ops: handle,
+        offset: 0,
+        flags: fd_flags,
+        status_flags,
+    }) {
         Some(n) => n,
         None => {
             // `fs/namei.c::do_open` allocates the descriptor with
@@ -3583,7 +3602,8 @@ fn fanotify_read_to_user(
     // RLIMIT_NOFILE cannot cover every object in this drain, the read fails
     // -EMFILE and the queue keeps its events, rather than delivering metadata
     // that names descriptors which were never installed.
-    let Some(reserved) = fd::with_table_alloc(task, |table| table.reserve_fds(fd_count)).flatten() else {
+    let Some(reserved) = fd::with_table_alloc(task, |table| table.reserve_fds(fd_count)).flatten()
+    else {
         return Err(EMFILE as u64);
     };
     if reserved.len() != fd_count {
@@ -3592,11 +3612,14 @@ fn fanotify_read_to_user(
     }
     let mut reserved_iter = reserved.iter().copied();
     let mut installs = alloc::vec::Vec::with_capacity(fd_count);
-    let mut staging = alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
+    let mut staging =
+        alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
     for (ops, mask, pid) in resolved {
         let fd = match ops {
             Some(ops) => {
-                let fd = reserved_iter.next().expect("one reservation per resolved fanotify object");
+                let fd = reserved_iter
+                    .next()
+                    .expect("one reservation per resolved fanotify object");
                 installs.push((fd, ops));
                 fd as i32
             }
@@ -3616,10 +3639,10 @@ fn fanotify_read_to_user(
                 (
                     fd,
                     fd::FdEntry {
-                    ops,
-                    offset: 0,
-                    flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
+                        ops,
+                        offset: 0,
+                        flags: 0,
+                        status_flags: crate::fd::O_RDONLY,
                     },
                 )
             })
@@ -3686,12 +3709,15 @@ fn fanotify_open_object(task: u64, abs: &str) -> i32 {
     let Some(ops) = fanotify_resolve_object(abs) else {
         return -1;
     };
-    match fd::install(task, fd::FdEntry {
+    match fd::install(
+        task,
+        fd::FdEntry {
             ops,
             offset: 0,
             flags: 0,
             status_flags: crate::fd::O_RDONLY,
-        }) {
+        },
+    ) {
         Some(n) => n as i32,
         None => -1,
     }
@@ -4399,11 +4425,7 @@ fn linux_stat_from_fs(
 /// every stat entry the i386 table serves writes (`stat64`, `lstat64`,
 /// `fstat64`, `fstatat64` — the old `newstat` family is not served). The
 /// values are the same `kstat`; only the encoding differs.
-fn put_linux_stat(
-    ctx: &dyn TrapContext,
-    out_ptr: u64,
-    st: &linux_compat::Stat,
-) -> Result<(), u64> {
+fn put_linux_stat(ctx: &dyn TrapContext, out_ptr: u64, st: &linux_compat::Stat) -> Result<(), u64> {
     #[cfg(target_arch = "x86_64")]
     if ctx.in_ia32_syscall() {
         let bytes = stat64_bytes(st);
@@ -4574,47 +4596,46 @@ fn stat_linux_path(ctx: &mut dyn TrapContext, raw: &str, out_arg: u64, follow_fi
     let anchored_proc_view = anchored_procfs_view(raw);
     let magic_src = anchored_proc_view.as_deref().unwrap_or(raw);
     let magic_owned;
-    let raw: &str = if let Some((owner, n)) =
-        proc_fd_link_owner(task, magic_src).filter(|_| follow_final)
-    {
-        if owner != task {
-            // `/proc/<pid>/fd/N` names the pid's descriptor, not the
-            // caller's (see `open_impl`): stat what it names.
-            if !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
-                ctx.set_return(errno_ret(EACCES));
+    let raw: &str =
+        if let Some((owner, n)) = proc_fd_link_owner(task, magic_src).filter(|_| follow_final) {
+            if owner != task {
+                // `/proc/<pid>/fd/N` names the pid's descriptor, not the
+                // caller's (see `open_impl`): stat what it names.
+                if !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+                    ctx.set_return(errno_ret(EACCES));
+                    return;
+                }
+                let ops = fd::with_table(owner, |t| t.get(n).map(|e| e.ops.clone())).flatten();
+                match ops {
+                    Some(ops) => stat_linux_ops(ctx, &ops, out_ptr),
+                    None => ctx.set_return(errno_ret(ENOENT)),
+                }
                 return;
             }
-            let ops = fd::with_table(owner, |t| t.get(n).map(|e| e.ops.clone())).flatten();
-            match ops {
-                Some(ops) => stat_linux_ops(ctx, &ops, out_ptr),
-                None => ctx.set_return(errno_ret(ENOENT)),
-            }
-            return;
-        }
-        if anchored_proc_view.is_some() || !fd_file_within_root(task, n) {
-            stat_linux_fd(ctx, n, out_ptr);
-            return;
-        }
-        match fd_path_for_task(task, n).filter(|p| p.starts_with('/')) {
-            // A descriptor with a real filesystem path: stat that node. The
-            // path is the fd's view (chroot-stripped), so it goes back through
-            // resolve_cwd_path below to re-root under the task's chroot.
-            Some(real) => {
-                magic_owned = real;
-                follow_final = false;
-                &magic_owned
-            }
-            // A pathless/anonymous fd (memfd, socket, O_TMPFILE, pipe): there is
-            // no name to walk, so stat the descriptor's node directly, exactly
-            // as `fstat`/`AT_EMPTY_PATH` does.
-            None => {
+            if anchored_proc_view.is_some() || !fd_file_within_root(task, n) {
                 stat_linux_fd(ctx, n, out_ptr);
                 return;
             }
-        }
-    } else {
-        raw
-    };
+            match fd_path_for_task(task, n).filter(|p| p.starts_with('/')) {
+                // A descriptor with a real filesystem path: stat that node. The
+                // path is the fd's view (chroot-stripped), so it goes back through
+                // resolve_cwd_path below to re-root under the task's chroot.
+                Some(real) => {
+                    magic_owned = real;
+                    follow_final = false;
+                    &magic_owned
+                }
+                // A pathless/anonymous fd (memfd, socket, O_TMPFILE, pipe): there is
+                // no name to walk, so stat the descriptor's node directly, exactly
+                // as `fstat`/`AT_EMPTY_PATH` does.
+                None => {
+                    stat_linux_fd(ctx, n, out_ptr);
+                    return;
+                }
+            }
+        } else {
+            raw
+        };
     // `link_path_walk` sees the name as written: `file/`, `file/.` and
     // `file/../x` are -ENOTDIR, which the normalised path below cannot
     // tell. A name ending in a slash is also followed even for lstat, so the
@@ -4802,16 +4823,16 @@ const SEEK_END: u64 = 2;
 fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
     use narf_filesystem::FsError;
     let code: i64 = match e {
-        FsError::NotFound => -ENOENT,  // may_delete_dentry: d_is_negative
-        FsError::InvalidPath => -EISDIR,  // may_delete_dentry: d_is_dir(victim)
+        FsError::NotFound => -ENOENT,    // may_delete_dentry: d_is_negative
+        FsError::InvalidPath => -EISDIR, // may_delete_dentry: d_is_dir(victim)
         // `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)`, whose two
         // failures are these: sb_permission gives EROFS, the mode check EACCES.
         FsError::ReadOnly => -EROFS,
         FsError::PermissionDenied => -EACCES,
         // may_delete_dentry: IS_APPEND / check_sticky / IS_IMMUTABLE.
         FsError::OperationNotPermitted => -EPERM,
-        FsError::Busy => -EBUSY,  // is_local_mountpoint
-        FsError::SymlinkLoop => -ELOOP,  // path walk
+        FsError::Busy => -EBUSY,        // is_local_mountpoint
+        FsError::SymlinkLoop => -ELOOP, // path walk
         // From `dir->i_op->unlink` itself.
         FsError::NoSpace => -ENOSPC,
         FsError::QuotaExceeded => -EDQUOT,
@@ -4825,7 +4846,7 @@ fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
-        _ => -EPERM,  // `if (!dir->i_op->unlink)`
+        _ => -EPERM, // `if (!dir->i_op->unlink)`
     };
     code as u64
 }
@@ -4873,13 +4894,13 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         // NARF's directory backends signal a non-empty victim as `Busy`, and
         // that is overwhelmingly the case a caller of rmdir is in. The
         // mountpoint case is caught before the filesystem is reached.
-        FsError::Busy => -ENOTEMPTY,  // from ->rmdir
-        FsError::InvalidPath => -ENOTDIR,  // may_delete_dentry: !d_is_dir
-        FsError::ReadOnly => -EROFS,  // inode_permission
-        FsError::PermissionDenied => -EACCES,  // inode_permission
-        FsError::OperationNotPermitted => -EPERM,  // sticky / immutable
-        FsError::NoSpace => -ENOSPC,  // from ->rmdir
-        FsError::QuotaExceeded => -EDQUOT,  // ditto
+        FsError::Busy => -ENOTEMPTY,              // from ->rmdir
+        FsError::InvalidPath => -ENOTDIR,         // may_delete_dentry: !d_is_dir
+        FsError::ReadOnly => -EROFS,              // inode_permission
+        FsError::PermissionDenied => -EACCES,     // inode_permission
+        FsError::OperationNotPermitted => -EPERM, // sticky / immutable
+        FsError::NoSpace => -ENOSPC,              // from ->rmdir
+        FsError::QuotaExceeded => -EDQUOT,        // ditto
         FsError::Io(_) => -EIO,
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
@@ -4890,7 +4911,7 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
-        FsError::Unsupported => -EPERM,  // `if (!dir->i_op->rmdir)`
+        FsError::Unsupported => -EPERM, // `if (!dir->i_op->rmdir)`
         _ => -EPERM,
     };
     code as u64
@@ -4914,7 +4935,7 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::Busy => -ENOTEMPTY,
         FsError::InvalidPath => -EINVAL,
         FsError::CrossDevice => -EXDEV,
-        FsError::ReadOnly => -EROFS,  // inode_permission
+        FsError::ReadOnly => -EROFS, // inode_permission
         FsError::QuotaExceeded => -EDQUOT,
         // `vfs_rename` reaches both `may_delete_dentry` and
         // `may_create_dentry`, so the same inode_permission failures apply,
@@ -4968,7 +4989,11 @@ impl LastComponent {
     pub(crate) fn of(raw: &str) -> Self {
         let trimmed = raw.trim_end_matches('/');
         if trimmed.is_empty() {
-            return if raw.is_empty() { Self::Norm } else { Self::Root };
+            return if raw.is_empty() {
+                Self::Norm
+            } else {
+                Self::Root
+            };
         }
         match trimmed.rsplit('/').next().unwrap_or(trimmed) {
             "." => Self::Dot,
@@ -5135,10 +5160,12 @@ fn resolve_final_symlink_target(path_ref: &str) -> Option<alloc::string::String>
         let file = if rel.is_empty() {
             fs.root_file()
         } else {
-            narf_filesystem::resolve_dentry(root.clone(), rel).ok().or_else(|| {
-                poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
-                    .and_then(|result| result.ok())
-            })
+            narf_filesystem::resolve_dentry(root.clone(), rel)
+                .ok()
+                .or_else(|| {
+                    poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
+                        .and_then(|result| result.ok())
+                })
         };
         file.and_then(|file| {
             if file.stat().mode.file_type != narf_filesystem::FileType::Symlink {
@@ -5239,10 +5266,12 @@ fn unix_socket_path_key_depth(
             // capability so this identity path never makes an in-memory
             // S_IFSOCK node disappear. (A final symlink was already followed by
             // the follow_final preamble above; here `rel` is the real node.)
-            narf_filesystem::resolve_dentry(root.clone(), rel).ok().or_else(|| {
-                poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
-                    .and_then(|result| result.ok())
-            })
+            narf_filesystem::resolve_dentry(root.clone(), rel)
+                .ok()
+                .or_else(|| {
+                    poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
+                        .and_then(|result| result.ok())
+                })
         };
         file.and_then(|file| {
             let ino = file.ino();
@@ -5311,10 +5340,12 @@ fn unix_path_final_node_exists_depth(path: &str, depth: usize) -> bool {
         let file = if rel.is_empty() {
             fs.root_file()
         } else {
-            narf_filesystem::resolve_dentry(root.clone(), rel).ok().or_else(|| {
-                poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
-                    .and_then(|result| result.ok())
-            })
+            narf_filesystem::resolve_dentry(root.clone(), rel)
+                .ok()
+                .or_else(|| {
+                    poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
+                        .and_then(|result| result.ok())
+                })
         };
         file.map(|file| file.ino() != 0).unwrap_or(false)
     })
@@ -5528,9 +5559,7 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
             Some(Some(Err(narf_filesystem::FsError::NotFound))) => {
                 ctx.set_return(errno_ret(ENOENT))
             }
-            Some(Some(Err(narf_filesystem::FsError::Busy))) => {
-                ctx.set_return(errno_ret(EEXIST))
-            }
+            Some(Some(Err(narf_filesystem::FsError::Busy))) => ctx.set_return(errno_ret(EEXIST)),
             Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
                 ctx.set_return(errno_ret(EDQUOT))
             }
@@ -5542,9 +5571,7 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
             }
             // A read-only filesystem refusing the new name is EROFS, never
             // the EXDEV this branch's fallback reports.
-            Some(Some(Err(narf_filesystem::FsError::ReadOnly))) => {
-                ctx.set_return(errno_ret(EROFS))
-            }
+            Some(Some(Err(narf_filesystem::FsError::ReadOnly))) => ctx.set_return(errno_ret(EROFS)),
             // `ext4_link`'s own failures: the link limit, a full or damaged
             // filesystem, an I/O error.
             Some(Some(Err(
@@ -5559,8 +5586,8 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         return;
     }
     let new_leaf = alloc::string::String::from(&new_path[new_split + 1..]);
-    let outcome = narf_filesystem::registry()
-        .resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
+    let outcome =
+        narf_filesystem::registry().resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
             match poll_blocking(parent.link(old_leaf, &new_leaf)) {
                 // `IS_DIRSYNC(dir)`: the new name commits before returning.
                 Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
@@ -5574,12 +5601,8 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         }
         // link(2) errno map: missing source → ENOENT, existing dest →
         // EEXIST, directory source / no-hard-link fs → EPERM.
-        Some(Some(Err(narf_filesystem::FsError::NotFound))) => {
-            ctx.set_return(errno_ret(ENOENT))
-        }
-        Some(Some(Err(narf_filesystem::FsError::Busy))) => {
-            ctx.set_return(errno_ret(EEXIST))
-        }
+        Some(Some(Err(narf_filesystem::FsError::NotFound))) => ctx.set_return(errno_ret(ENOENT)),
+        Some(Some(Err(narf_filesystem::FsError::Busy))) => ctx.set_return(errno_ret(EEXIST)),
         Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
             ctx.set_return(errno_ret(EDQUOT))
         }
@@ -5587,16 +5610,12 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         // `Unsupported` -> EINVAL mapping told fontconfig's FcAtomicLock its
         // link(tmp, .LCK) was malformed instead of "no hard links here",
         // which is the errno its mkdir-lock fallback keys on.
-        Some(Some(Err(narf_filesystem::FsError::Unsupported))) => {
-            ctx.set_return(errno_ret(EPERM))
-        }
+        Some(Some(Err(narf_filesystem::FsError::Unsupported))) => ctx.set_return(errno_ret(EPERM)),
         // `fs/namei.c::vfs_link` surfaces the filesystem's own error rather
         // than a blanket one; the `-1` sentinel here reached userspace as
         // EPERM, which link(2) also returns legitimately (a directory source,
         // or an immutable inode), so a caller could not tell the two apart.
-        Some(Some(Err(error))) => {
-            ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64))
-        }
+        Some(Some(Err(error))) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
         _ => ctx.set_return(errno_ret(EIO)), // -EIO
     }
 }
@@ -6031,16 +6050,16 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::StreamSuspended => 86,
         narf_filesystem::FsError::NoDeviceAddress => 6,
         narf_filesystem::FsError::WouldBlock => EAGAIN,
-        narf_filesystem::FsError::TimedOut => 62,  // ETIME
+        narf_filesystem::FsError::TimedOut => 62, // ETIME
         narf_filesystem::FsError::TransferTimedOut => 110, // ETIMEDOUT
-        narf_filesystem::FsError::OutOfRange => 34,  // ERANGE
-        narf_filesystem::FsError::NotATty => 25,     // ENOTTY
-        narf_filesystem::FsError::Protocol => 71,    // EPROTO
-        narf_filesystem::FsError::Overflow => 75,    // EOVERFLOW
-        narf_filesystem::FsError::NoData => 61,      // ENODATA
+        narf_filesystem::FsError::OutOfRange => 34, // ERANGE
+        narf_filesystem::FsError::NotATty => 25,  // ENOTTY
+        narf_filesystem::FsError::Protocol => 71, // EPROTO
+        narf_filesystem::FsError::Overflow => 75, // EOVERFLOW
+        narf_filesystem::FsError::NoData => 61,   // ENODATA
         narf_filesystem::FsError::HostUnreachable => 113, // EHOSTUNREACH
         narf_filesystem::FsError::IsADirectory => 21, // EISDIR
-        narf_filesystem::FsError::RemoteIo => 121,   // EREMOTEIO
+        narf_filesystem::FsError::RemoteIo => 121, // EREMOTEIO
         narf_filesystem::FsError::TooManyLinks => EMLINK,
         // Linux EFSCORRUPTED / EFSBADCRC.
         narf_filesystem::FsError::Corrupted => EUCLEAN,
@@ -6091,9 +6110,7 @@ fn read_pipe_user(
                 // `wait_event_interruptible_exclusive(pipe->rd_wait, ...)`.
                 let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
                 let parked = park_on_wait_entry(ctx, || pipe.wait_owner(), interest, u64::MAX)
-                    .unwrap_or_else(|| {
-                        park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), interest)
-                    });
+                    .unwrap_or_else(|| park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), interest));
                 if !parked {
                     ctx.set_return(errno_ret(EAGAIN));
                     return;
@@ -6136,19 +6153,33 @@ unsafe fn write_pipe_user(
     let mut slept = false;
     loop {
         // SAFETY: the syscall adapter guarantees full initialization on Ok.
-        match unsafe { crate::pipe::write_from_raw_iter(pipe, count - total, slept, |offset, ptr, len| copy(total + offset, ptr, len)) } {
+        match unsafe {
+            crate::pipe::write_from_raw_iter(pipe, count - total, slept, |offset, ptr, len| {
+                copy(total + offset, ptr, len)
+            })
+        } {
             Ok((n, full)) => {
                 total += n;
-                if total == count || (n != 0 && !full) { break; }
+                if total == count || (n != 0 && !full) {
+                    break;
+                }
             }
             Err(errno) => {
-                if errno == EPIPE as u64 { raise_signal_pending(task, 13); }
-                if total == 0 { ctx.set_return(errno_ret(errno as i64)); return; }
+                if errno == EPIPE as u64 {
+                    raise_signal_pending(task, 13);
+                }
+                if total == 0 {
+                    ctx.set_return(errno_ret(errno as i64));
+                    return;
+                }
                 break;
             }
         }
         if endpoint.nonblocking() {
-            if total == 0 { ctx.set_return(errno_ret(EAGAIN)); return; }
+            if total == 0 {
+                ctx.set_return(errno_ret(EAGAIN));
+                return;
+            }
             break;
         }
         // With no committed bytes the syscall can safely resume in place:
@@ -6177,7 +6208,10 @@ unsafe fn write_pipe_user(
             continue;
         }
         if has_interrupting_signal(task) {
-            if total == 0 { ctx.set_return(errno_ret(EINTR)); return; }
+            if total == 0 {
+                ctx.set_return(errno_ret(EINTR));
+                return;
+            }
             break;
         }
         if narf_scheduler::stackful::current_stackful_waker().is_none() {
@@ -6187,8 +6221,14 @@ unsafe fn write_pipe_user(
             // Register before checking pending signals: a signal racing this
             // check must leave the task runnable before it parks on pipe space.
             register_signal_waker(task, cx.waker().clone());
-            if has_interrupting_signal(task) { return Poll::Ready(false); }
-            match endpoint.ops.arm_readiness_exclusive(task, narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR, cx.waker()) {
+            if has_interrupting_signal(task) {
+                return Poll::Ready(false);
+            }
+            match endpoint.ops.arm_readiness_exclusive(
+                task,
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
+                cx.waker(),
+            ) {
                 Some(Poll::Ready(_)) => Poll::Ready(true),
                 Some(Poll::Pending) => Poll::Pending,
                 None => Poll::Ready(false),
@@ -6198,12 +6238,17 @@ unsafe fn write_pipe_user(
         endpoint.ops.disarm_readiness(task);
         if ready != Some(true) {
             pipe.pass_on_wakeup(false);
-            if total == 0 { ctx.set_return(errno_ret(EINTR)); return; }
+            if total == 0 {
+                ctx.set_return(errno_ret(EINTR));
+                return;
+            }
             break;
         }
         slept = true;
     }
-    if total != 0 { wake_fifo_io_waiters(endpoint.ops.as_ref()); }
+    if total != 0 {
+        wake_fifo_io_waiters(endpoint.ops.as_ref());
+    }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }
 
@@ -6266,7 +6311,11 @@ fn rw_verify_area_pos(pos: u64, count: usize) -> Result<(), i64> {
 ///           if (!unsigned_offsets(file)) return -EINVAL;
 ///   }
 /// ```
-fn rw_verify_area_file(ops: &dyn narf_filesystem::FileOps, pos: u64, count: usize) -> Result<(), i64> {
+fn rw_verify_area_file(
+    ops: &dyn narf_filesystem::FileOps,
+    pos: u64,
+    count: usize,
+) -> Result<(), i64> {
     rw_verify_area_pos_mode(pos, count, ops.unsigned_offsets())
 }
 
@@ -6371,10 +6420,7 @@ fn copy_fd_endpoint(task: u64, fd_num: u32) -> Option<CopyFdEndpoint> {
     })
 }
 
-fn copy_fd_endpoint_from_table(
-    table: &crate::fd::FdTable,
-    fd_num: u32,
-) -> Option<CopyFdEndpoint> {
+fn copy_fd_endpoint_from_table(table: &crate::fd::FdTable, fd_num: u32) -> Option<CopyFdEndpoint> {
     let entry = table.get(fd_num)?;
     let status_flags = table.status_flags(fd_num)?;
     // `fdget()` is `__fget_light(fd, FMODE_PATH)`: an O_PATH file is
@@ -6510,7 +6556,9 @@ fn copy_fd_to_fd(
         let want = core::cmp::min(CHUNK, count - total);
         let step_out_off = out_off;
         let moved = if crate::pipe::is_pipe(input_ops.as_ref()) {
-            if let Some(result) = crate::pipe::transfer(input_ops.as_ref(), output_ops.as_ref(), want, false) {
+            if let Some(result) =
+                crate::pipe::transfer(input_ops.as_ref(), output_ops.as_ref(), want, false)
+            {
                 result
             } else {
                 let mut sink_off = step_out_off;
@@ -6619,10 +6667,9 @@ fn copy_fd_to_fd(
     // not return until the bytes moved are on stable storage. Streams
     // (pipes, sockets) have no such promise and are left alone.
     if total != 0 && !output.ops.is_stream() {
-        let sync = crate::killable_wait::WriteSync::of_description(
-            output.description.status_flags(),
-        )
-        .with_sb_flags(output.description.sb_flags());
+        let sync =
+            crate::killable_wait::WriteSync::of_description(output.description.status_flags())
+                .with_sb_flags(output.description.sb_flags());
         if sync != crate::killable_wait::WriteSync::None {
             let last = output_start.saturating_add(total as u64 - 1);
             match poll_blocking(output.ops.fsync_range(
@@ -6759,9 +6806,8 @@ impl Caps {
 /// `MMF_HAS_MDWE_NO_INHERIT` on the mm.
 ///
 /// Absent means MDWE is off, which is every task until one asks for it.
-static MDWE_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u64>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
+static MDWE_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections::BTreeMap<u64, u64>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// `PR_MDWE_REFUSE_EXEC_GAIN` — refuse mappings that gain execute.
 pub(crate) const PR_MDWE_REFUSE_EXEC_GAIN: u64 = 1;
@@ -6813,7 +6859,11 @@ pub(crate) fn set_task_mdwe(task: u64, bits: u64) {
 /// A mapping that is already executable may stay executable — otherwise
 /// mprotect could never drop WRITE from a W+X region inherited from before
 /// MDWE was set, and a process could not even make itself safer.
-pub(crate) fn mdwe_denies(task: u64, old: narf_memory::RegionPerms, new: narf_memory::RegionPerms) -> bool {
+pub(crate) fn mdwe_denies(
+    task: u64,
+    old: narf_memory::RegionPerms,
+    new: narf_memory::RegionPerms,
+) -> bool {
     if task_mdwe(task) & PR_MDWE_REFUSE_EXEC_GAIN == 0 {
         return false;
     }
@@ -7123,13 +7173,11 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
         HeldNs::Net(ns) => task_ns_capable(caller, &ns.owner_user_ns(), CAP_SYS_ADMIN),
         HeldNs::Ipc(ns) => task_ns_capable(caller, &ns.owner_user_ns(), CAP_SYS_ADMIN),
         HeldNs::Pid(ns) => task_ns_capable(caller, &ns.owner_user_ns(), CAP_SYS_ADMIN),
-        HeldNs::Mnt(ns) => match ns
-            .owner()
-            .and_then(|owner| {
-                owner
-                    .as_any()
-                    .downcast_ref::<crate::namespaces::UserNamespace>()
-            }) {
+        HeldNs::Mnt(ns) => match ns.owner().and_then(|owner| {
+            owner
+                .as_any()
+                .downcast_ref::<crate::namespaces::UserNamespace>()
+        }) {
             Some(user_ns) => task_ns_capable(caller, user_ns, CAP_SYS_ADMIN),
             None => task_capable(caller, CAP_SYS_ADMIN),
         },
@@ -7165,9 +7213,7 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 
     let extra = match held {
         // `!ns_capable(user_ns, CAP_SYS_CHROOT)` — mount only.
-        HeldNs::Mnt(_) => {
-            task_capable_in_own_ns(caller, CAP_SYS_CHROOT)
-        }
+        HeldNs::Mnt(_) => task_capable_in_own_ns(caller, CAP_SYS_CHROOT),
         _ => true,
     };
     if target_admin && own_admin && extra {
@@ -7472,7 +7518,6 @@ pub(crate) fn ambient_clear_all(task: u64) {
     let caps = read_caps(task);
     write_caps(task, Caps { ambient: 0, ..caps });
 }
-
 
 /// `security/commoncap.c::cap_emulate_setxuid` — make the capability sets
 /// follow a uid change.
@@ -8606,7 +8651,10 @@ fn xattr_side_get(path: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
         alloc::string::String::from(path),
         alloc::string::String::from(name),
     );
-    XATTR_TABLE.lock().as_ref().and_then(|m| m.get(&key).cloned())
+    XATTR_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&key).cloned())
 }
 
 /// Whether the side table holds `(path, name)` — the attribute exists
@@ -9461,9 +9509,8 @@ fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn
         // `XATTR_REPLACE` of a side-tabled value the real store does
         // not hold: the attribute exists, so the replace lands in the
         // side table below instead of failing ENODATA.
-        Some(Err(
-            narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData,
-        )) if flags & XATTR_REPLACE != 0 && xattr_side_contains(&path, &name) => {}
+        Some(Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData))
+            if flags & XATTR_REPLACE != 0 && xattr_side_contains(&path, &name) => {}
         // `Unsupported` is ambiguous and the two readings need different
         // answers. For an ORDINARY xattr it means "this filesystem has no
         // xattr store", and falling through to the generic table below is
@@ -9531,9 +9578,7 @@ fn xattr_get_core(
         // node without a store (overlay copy-up onto a store-backed
         // upper). Fall through to the side table; only a miss there is
         // ENODATA. Same shape as `exec_file_caps_xattr`.
-        Some(Err(
-            narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData,
-        )) => {}
+        Some(Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData)) => {}
         Some(Err(error)) => {
             if let Some(errno) = xattr_errno(error) {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -9669,9 +9714,7 @@ fn xattr_remove_core(
         // The real store does not hold it, but the side table may
         // (overlay copy-up): removing that entry is the remove, and
         // only a miss in both stores is ENODATA.
-        Some(Err(
-            narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData,
-        )) => {
+        Some(Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData)) => {
             if xattr_side_remove(&path, &name) {
                 ctx.set_return(SyscallReturn::ok(0));
             } else {
@@ -10219,9 +10262,7 @@ fn with_numa_scan<R>(scope: u64, f: impl FnOnce(&mut crate::numa_faults::Scan) -
         .lock()
         .get_or_insert_with(alloc::collections::BTreeMap::new)
         .entry(scope)
-        .or_insert(crate::numa_faults::Scan::at(
-            AddressSpace::USER_FIXED_FLOOR,
-        )))
+        .or_insert(crate::numa_faults::Scan::at(AddressSpace::USER_FIXED_FLOOR)))
 }
 
 /// When this task next samples a page (`p->node_stamp`), in ns of its CPU
@@ -10345,8 +10386,9 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
                 node,
                 migrated: node != before,
                 last: last.map(|(task, _)| task),
-                running: last
-                    .map_or(0, |(_, cpu)| narf_scheduler::dbg_cpu_current_task(cpu as usize)),
+                running: last.map_or(0, |(_, cpu)| {
+                    narf_scheduler::dbg_cpu_current_task(cpu as usize)
+                }),
                 passes,
                 writable: perms.contains(narf_memory::RegionPerms::WRITE),
                 cpu_node: local,
@@ -10388,7 +10430,11 @@ fn numa_nearest_with_cpus(node: usize) -> usize {
     (0..narf_lib::smp::online_count())
         .map(numa_node_for_cpu)
         // SAFETY: narf-frame provides the `#[no_mangle]` definition.
-        .min_by_key(|&near| (near as usize != node, unsafe { narf_node_distance(node as u32, near) }))
+        .min_by_key(|&near| {
+            (near as usize != node, unsafe {
+                narf_node_distance(node as u32, near)
+            })
+        })
         .map_or(node, |near| near as usize)
 }
 
@@ -10475,7 +10521,11 @@ pub fn numa_balance_tick() {
     // "Delay this task enough that another task of this mm will likely win
     // the next time around."
     let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
-    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+    if let Some(stamp) = NUMA_BALANCE_TICKS
+        .lock()
+        .as_mut()
+        .and_then(|t| t.get_mut(&task))
+    {
         *stamp = stamp.saturating_add(2 * tick_ns);
     }
     let mut next = with_numa_scan(scope, |scan| scan.cursor);
@@ -10510,7 +10560,11 @@ pub fn numa_balance_tick() {
     // eligible policy range; the long interval begins only after a page has
     // actually been sampled. Pacing is this task's, so only this task
     // hurries — its siblings keep their own stagger.
-    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+    if let Some(stamp) = NUMA_BALANCE_TICKS
+        .lock()
+        .as_mut()
+        .and_then(|t| t.get_mut(&task))
+    {
         *stamp = NUMA_TICKS_PROMPT;
     }
 }
@@ -10550,7 +10604,11 @@ fn mpol_effective_nodemask(policy: StoredPolicy, allowed: u64) -> u64 {
     } else {
         policy.nodemask & allowed
     };
-    if effective == 0 { allowed } else { effective }
+    if effective == 0 {
+        allowed
+    } else {
+        effective
+    }
 }
 
 fn mpol_initial_nodemask_valid(mode: u32, nodemask: u64, allowed: u64) -> bool {
@@ -10779,8 +10837,7 @@ pub(crate) fn io_account_reissued(task: u64, read: bool, ret: i64) {
 
 /// Read a task's I/O accounting, for `/proc/<pid>/io`.
 pub fn io_accounting_of(task: u64) -> TaskIoAccounting {
-    crate::task::with_task_local(task, |owner| owner.io_accounting.snapshot())
-        .unwrap_or_default()
+    crate::task::with_task_local(task, |owner| owner.io_accounting.snapshot()).unwrap_or_default()
 }
 
 /// Bind the inode to a task instance. A retained inode cannot follow PID reuse.
@@ -10832,7 +10889,9 @@ impl narf_filesystem::procfs::IoSource for ProcIoTarget {
     }
 
     fn owners(&self) -> (u32, u32) {
-        let Some(task) = self.live_task() else { return (0, 0) };
+        let Some(task) = self.live_task() else {
+            return (0, 0);
+        };
         if !crate::proc_task::dumpable(task.tid) {
             // fs/proc/base.c::task_dump_owner uses namespace root when mapped.
             return (
@@ -10998,7 +11057,11 @@ fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<Store
 }
 
 /// Take `[start, end)` out of `ranges`, cutting the entries it overlaps.
-fn mbind_remove_range(ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>, start: u64, end: u64) {
+fn mbind_remove_range(
+    ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>,
+    start: u64,
+    end: u64,
+) {
     if !ranges
         .iter()
         .any(|&(range_start, len, _)| range_start < end && start < range_start.saturating_add(len))
@@ -11368,7 +11431,11 @@ fn adjtimex_core(timex_ptr: u64, writeback_on_error: bool, clock_gate: Result<()
         return -errno;
     }
     let mut txc = narf_time::ntp::Timex {
-        modes: u32::from_ne_bytes(buf[TIMEX_OFF_MODES..TIMEX_OFF_MODES + 4].try_into().unwrap()),
+        modes: u32::from_ne_bytes(
+            buf[TIMEX_OFF_MODES..TIMEX_OFF_MODES + 4]
+                .try_into()
+                .unwrap(),
+        ),
         offset: timex_i64(&buf, TIMEX_OFF_OFFSET),
         freq: timex_i64(&buf, TIMEX_OFF_FREQ),
         maxerror: timex_i64(&buf, TIMEX_OFF_MAXERROR),
@@ -11779,7 +11846,11 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             let mut staging = alloc::vec![0u8; iovec.len];
             // `filemap_read`: killable, see `killable_wait::read`.
             let read = match crate::killable_wait::read(
-                &endpoint.ops, off, &mut staging, iovec.len, endpoint.read_options(),
+                &endpoint.ops,
+                off,
+                &mut staging,
+                iovec.len,
+                endpoint.read_options(),
             ) {
                 Ok(read) => read.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
@@ -11995,8 +12066,13 @@ pub struct ShmemSyscallVtable {
     /// True when SHM_LOCK has made this registry frame unevictable.
     pub frame_locked: fn(phys: u64) -> bool,
     /// Charge and lock a whole handle, enforcing the caller's per-user limit.
-    pub lock:
-        fn(handle: u64, user_ns: u64, uid: u32, limit: u64, bypass: bool) -> Result<(), ShmemLockError>,
+    pub lock: fn(
+        handle: u64,
+        user_ns: u64,
+        uid: u32,
+        limit: u64,
+        bypass: bool,
+    ) -> Result<(), ShmemLockError>,
     /// Unlock a whole handle and release its stored user charge.
     pub unlock: fn(handle: u64) -> bool,
     /// Atomically replace one registry backing entry after all aliases moved.
@@ -12207,7 +12283,10 @@ fn mprotect_unsplit(
         if !crate::mapped_file::protection_allowed(as_ref.identity(), lo, hi - lo, prot) {
             return Err(EACCES);
         }
-        let Some(old) = as_ref.perms_intersecting(VirtAddr::new(lo), hi - lo).first().copied()
+        let Some(old) = as_ref
+            .perms_intersecting(VirtAddr::new(lo), hi - lo)
+            .first()
+            .copied()
         else {
             return Err(ENOMEM);
         };
@@ -12243,7 +12322,11 @@ fn mprotect_unsplit(
 /// The `RegionPerms` of `mprotect`'s `prot` and the address space's
 /// execute-only key (allocated for a `PROT_EXEC`-only request without one,
 /// as `execute_only_pkey` does).
-fn mprotect_perms(as_ref: &Arc<AddressSpace>, prot: u32, key: Option<u8>) -> (RegionPerms, Option<u8>) {
+fn mprotect_perms(
+    as_ref: &Arc<AddressSpace>,
+    prot: u32,
+    key: Option<u8>,
+) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
         perms = perms | RegionPerms::READ;
@@ -12327,10 +12410,8 @@ fn mprotect_apply(
         {
             return Err(EACCES);
         }
-        let transition = narf_memory::wx::classify_mprotect_range(
-            intersecting.into_iter(),
-            perms.prot_only(),
-        );
+        let transition =
+            narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), perms.prot_only());
         match transition {
             // W^X refusals, whatever the caller holds → EACCES.
             narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
@@ -12341,19 +12422,21 @@ fn mprotect_apply(
                     // No JIT capability for the RW→RX flip → EACCES.
                     return Err(EACCES);
                 };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| match e {
-                    // W^X / revoked capability: a policy denial, as MDWE's
-                    // `error = -EACCES` (mm/mprotect.c).
-                    narf_memory::wx::WxError::DenyWX
-                    | narf_memory::wx::WxError::DenyXtoWX
-                    | narf_memory::wx::WxError::CapRevoked => EACCES,
-                    narf_memory::wx::WxError::Unmapped => ENOMEM,
-                    narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
+                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
+                    match e {
+                        // W^X / revoked capability: a policy denial, as MDWE's
+                        // `error = -EACCES` (mm/mprotect.c).
+                        narf_memory::wx::WxError::DenyWX
+                        | narf_memory::wx::WxError::DenyXtoWX
+                        | narf_memory::wx::WxError::CapRevoked => EACCES,
+                        narf_memory::wx::WxError::Unmapped => ENOMEM,
+                        narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
+                    }
                 })
             }
-            narf_memory::wx::WxTransition::Allow => {
-                as_ref.mprotect_range(base, len, protection).map_err(mprotect_errno)
-            }
+            narf_memory::wx::WxTransition::Allow => as_ref
+                .mprotect_range(base, len, protection)
+                .map_err(mprotect_errno),
         }
     }
 }
@@ -12732,12 +12815,12 @@ fn place_clone_into_cgroup(
     }
     .map_err(|error| {
         match error {
-            narf_filesystem::FsError::NotFound => 19,          // ENODEV
+            narf_filesystem::FsError::NotFound => 19,         // ENODEV
             narf_filesystem::FsError::PermissionDenied => 13, // EACCES
             narf_filesystem::FsError::Busy => 16,             // EBUSY
-            narf_filesystem::FsError::BadFd => 9,              // EBADF
-            narf_filesystem::FsError::Unsupported => 95,       // EOPNOTSUPP
-            _ => 22,                                           // EINVAL
+            narf_filesystem::FsError::BadFd => 9,             // EBADF
+            narf_filesystem::FsError::Unsupported => 95,      // EOPNOTSUPP
+            _ => 22,                                          // EINVAL
         }
     });
     if narf_filesystem::cgroupfs::cgevt_trace_enabled() {
@@ -13223,10 +13306,7 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
             if signal_pending_bits(parent_task) & sig_bit(9) != 0 {
                 // SIGKILL aborts TASK_KILLABLE waits. Remove the stale row so
                 // a recycled child pid cannot wake the dying parent.
-                VFORK_WAIT
-                    .lock()
-                    .as_mut()
-                    .map(|m| m.remove(&child_pid));
+                VFORK_WAIT.lock().as_mut().map(|m| m.remove(&child_pid));
                 break;
             }
             crate::user_task::own_stack_park();
@@ -13372,10 +13452,8 @@ fn validate_clone_args(ca: &CloneArgs, legacy: bool, requested_tids: &[i32]) -> 
     }
     #[cfg(feature = "container")]
     {
-        let levels = crate::pid_ns::clone_pid_levels(
-            current_task_id(),
-            ca.flags & CLONE_NEWPID != 0,
-        )?;
+        let levels =
+            crate::pid_ns::clone_pid_levels(current_task_id(), ca.flags & CLONE_NEWPID != 0)?;
         if requested_tids.len() > levels {
             return Err(EINVAL);
         }
@@ -13557,12 +13635,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         let mut gs_base = unsafe { narf_arch::x86_64::user_mode::user_gs_base() };
         if ctx.in_ia32_syscall() && flags & CLONE_SETTLS != 0 {
             let mut fs_base = current_user_tls_base();
-            let ret = crate::compat32::tls::clone_settls(
-                &mut segs,
-                &mut gs_base,
-                &mut fs_base,
-                ca.tls,
-            );
+            let ret =
+                crate::compat32::tls::clone_settls(&mut segs, &mut gs_base, &mut fs_base, ca.tls);
             if ret != 0 {
                 ctx.set_return(SyscallReturn::ok(ret as u64));
                 return;
@@ -13635,8 +13709,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // also closes the CLONE_FILES sibling race between a free-fd probe and the
     // eventual install.
     let reserved_pidfd = if flags & CLONE_PIDFD != 0 {
-        let reserved = crate::fd::with_table_alloc(parent_pid, |table| table.reserve_fds(1))
-            .flatten();
+        let reserved =
+            crate::fd::with_table_alloc(parent_pid, |table| table.reserve_fds(1)).flatten();
         let Some(fd) = reserved.and_then(|fds| fds.first().copied()) else {
             ctx.set_return(errno_ret(EMFILE)); // EMFILE
             return;
@@ -13730,15 +13804,16 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         let owner_ids = read_uidgid(parent_pid);
         let owner_host_uid = owner_ids.euid;
         let owner_host_gid = owner_ids.egid;
-        let parent_could_setfcap =
-            task_ns_capable(parent_pid, &parent_user_ns, CAP_SETFCAP);
-        Some(crate::namespaces::UserNamespace::new_child_with_credentials(
-            parent_user_ns,
-            owner_host_uid,
-            owner_host_gid,
-            parent_could_setfcap,
-            user_ns_limits(parent_pid),
-        ))
+        let parent_could_setfcap = task_ns_capable(parent_pid, &parent_user_ns, CAP_SETFCAP);
+        Some(
+            crate::namespaces::UserNamespace::new_child_with_credentials(
+                parent_user_ns,
+                owner_host_uid,
+                owner_host_gid,
+                parent_could_setfcap,
+                user_ns_limits(parent_pid),
+            ),
+        )
     } else {
         None
     };
@@ -13862,9 +13937,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // Linux performs the set_tid capability check from alloc_pid(), after
         // copy_mm(). Keep it beside PID allocation so an earlier address-space
         // allocation failure retains Linux's ENOMEM precedence.
-        if !requested_tids.is_empty()
-            && !capable(CAP_CHECKPOINT_RESTORE)
-            && !capable(CAP_SYS_ADMIN)
+        if !requested_tids.is_empty() && !capable(CAP_CHECKPOINT_RESTORE) && !capable(CAP_SYS_ADMIN)
         {
             if let Some(fd) = reserved_pidfd {
                 let _ = crate::fd::with_table(parent_pid, |table| {
@@ -13953,11 +14026,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // below, well past the point the spawned child could already be running).
     if !share_thread {
         let link = child_wait_link.expect("non-thread clone must have a wait-parent link");
-        parent_of_set_with_signal(
-            child_visible_pid,
-            link.parent,
-            link.exit_signal,
-        );
+        parent_of_set_with_signal(child_visible_pid, link.parent, link.exit_signal);
     }
 
     // CLONE_VFORK: register the parent as suspended on this child BEFORE the
@@ -14057,7 +14126,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if let Some(allowed) = inherited {
         child_spec.affinity.allowed = allowed;
     }
-    handler_sys_fork::trace_fork_affinity(parent_pid, child_spec.affinity.allowed, inherited.is_some());
+    handler_sys_fork::trace_fork_affinity(
+        parent_pid,
+        child_spec.affinity.allowed,
+        inherited.is_some(),
+    );
     if share_thread {
         // `CLONE_THREAD` shares the parent's mm and usually its hottest data.
         // Keep Linux's clone wake-affinity shape: start the sibling on the
@@ -14342,7 +14415,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // SAFETY: Valid memory or trusted environment
         let _ = unsafe { copy_to_user(ca.parent_tid, &tid_bytes) };
     }
-
 
     // CLONE_CHILD_CLEARTID: stash for the exit-observer to consume.
     // Pass the child's AS root phys so the observer can write the
@@ -14826,7 +14898,11 @@ pub(crate) fn notify_cldstop(task: u64, tracer: Option<u64>, why: i32) {
 fn stage_stopcont(parent: u64, event: StopContEvent) -> bool {
     let mut g = PENDING_STOPCONT[job_control_shard(parent)].map.lock();
     g.as_mut().is_some_and(|m| {
-        let slot = m.entry(parent).or_default().entry(event.child_pid).or_default();
+        let slot = m
+            .entry(parent)
+            .or_default()
+            .entry(event.child_pid)
+            .or_default();
         let replaced = slot.event.is_some();
         slot.event = Some(event);
         replaced
@@ -14870,9 +14946,8 @@ fn publish_cldstop(parent: u64, event: StopContEvent, why: i32, si_status: u32, 
     // `prepare_signal`, unless a tracer may want it; keep it when blocked (so
     // sigpending/signalfd can observe it) or traced.
     let action = sigaction_lookup_full(parent, SIGCHLD as usize);
-    let explicitly_suppressed = action.is_some_and(|action| {
-        action.handler == 1 || action.flags & SA_NOCLDSTOP != 0
-    });
+    let explicitly_suppressed =
+        action.is_some_and(|action| action.handler == 1 || action.flags & SA_NOCLDSTOP != 0);
     let default_ignored = action.is_none_or(|action| action.handler == 0);
     let default_must_queue = default_ignored
         && (signal_mask_of(parent) & sig_bit(u32::from(SIGCHLD)) != 0
@@ -14880,7 +14955,8 @@ fn publish_cldstop(parent: u64, event: StopContEvent, why: i32, si_status: u32, 
     if !explicitly_suppressed && (!default_ignored || default_must_queue) {
         // To the parent PROCESS's shared set (`PIDTYPE_TGID`).
         let pid = report_pid_to(parent, child_pid) as u32;
-        let info = QueuedSiginfo::generic(why, u64::from(si_status), pid).with_user_of(task, parent);
+        let info =
+            QueuedSiginfo::generic(why, u64::from(si_status), pid).with_user_of(task, parent);
         let _ = raise_group_signal(parent, 17, GroupSigInfo::Queued(info));
     }
     // The producer has lapped the waiter's look at this child. Ask the
@@ -15247,9 +15323,8 @@ pub(crate) fn live_group_members(task: u64) -> alloc::vec::Vec<u64> {
     let mut members: alloc::vec::Vec<u64> = thread_group_members(pid)
         .into_iter()
         .filter(|&t| {
-            crate::task::task_get(t).is_some_and(|task| {
-                task.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING
-            })
+            crate::task::task_get(t)
+                .is_some_and(|task| task.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING)
         })
         .collect();
     if !members.contains(&task) {
@@ -15308,9 +15383,10 @@ fn wants_signal(t: u64, signum: u32) -> bool {
     }
     let bit = sig_bit(signum);
     if signal_mask_of(t) & bit != 0 {
-        let waiting =
-            crate::user_task::with_user_task_ctx(t, |u| u.sigwait_set.load(Ordering::Acquire) & bit != 0)
-                .unwrap_or(false);
+        let waiting = crate::user_task::with_user_task_ctx(t, |u| {
+            u.sigwait_set.load(Ordering::Acquire) & bit != 0
+        })
+        .unwrap_or(false);
         if !waiting {
             return false;
         }
@@ -15606,9 +15682,15 @@ pub fn stage_pending_termination(task: u64, status: i32) {
     vfork_child_release(task);
     let mut g = PENDING_TERMINATION.lock();
     if let Some(m) = g.as_mut() {
-        let slot = m.entry(task).or_insert(PendingTermination { status, group: true });
+        let slot = m.entry(task).or_insert(PendingTermination {
+            status,
+            group: true,
+        });
         if !slot.group {
-            *slot = PendingTermination { status, group: true };
+            *slot = PendingTermination {
+                status,
+                group: true,
+            };
         }
     }
 }
@@ -15627,7 +15709,10 @@ pub(crate) fn stage_thread_exit_termination(pid: u64, tid: u64, status: i32) {
     }
     let mut g = PENDING_TERMINATION.lock();
     if let Some(m) = g.as_mut() {
-        m.entry(pid).or_insert(PendingTermination { status, group: false });
+        m.entry(pid).or_insert(PendingTermination {
+            status,
+            group: false,
+        });
     }
 }
 
@@ -15651,7 +15736,8 @@ pub(crate) fn exit_code_of_system_init(pid: u64, tid: u64, group_dead: bool) -> 
         .and_then(|m| m.get(&pid))
         .filter(|t| t.group && t.status != 0)
         .map(|t| t.status);
-    group.or_else(|| crate::task::with_task_ref(tid, |t| t.exit_code.load(Ordering::Acquire)))
+    group
+        .or_else(|| crate::task::with_task_ref(tid, |t| t.exit_code.load(Ordering::Acquire)))
         .or(Some(0))
 }
 
@@ -15806,9 +15892,8 @@ pub(crate) fn finish_wait_child(
         } else {
             false
         };
-        let rusage_fault = !status_fault
-            && rusage_ptr != 0
-            && write_rusage(rusage_ptr, &rusage).is_err();
+        let rusage_fault =
+            !status_fault && rusage_ptr != 0 && write_rusage(rusage_ptr, &rusage).is_err();
         if status_fault || rusage_fault {
             errno_ret(EFAULT).value
         } else {
@@ -15998,28 +16083,33 @@ pub(crate) fn own_stack_block_until(ctx: &mut dyn TrapContext, completed: impl F
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed: impl Fn() -> bool) {
-    let is_wait = allow_wait && crate::user_task::current_user_task().is_some_and(|uctx| {
-        // SAFETY: in-flight task's poller-pinned UserTaskCtx; single-CPU access.
-        unsafe {
-            // Every blocking park funnels through here — mark the syscall
-            // restart-pending so the exit trap can distinguish a rewound
-            // will-re-execute frame from a completed one when it delivers a
-            // signal (see `syscall_parked_restarting`).
-            (*uctx)
-                .syscall_parked_restarting
-                .store(true, core::sync::atomic::Ordering::Release);
-            // A fresh park is `-ERESTARTSYS` until its handler says
-            // otherwise (after this returns), so no kind outlives one park.
-            (*uctx).syscall_restart_kind.store(
-                crate::user_task::SYSCALL_RESTART_SYS,
-                core::sync::atomic::Ordering::Release,
-            );
-            (*uctx)
-                .wait_child_pending
-                .load(core::sync::atomic::Ordering::Acquire)
-        }
-    });
+fn own_stack_block_routed(
+    ctx: &mut dyn TrapContext,
+    allow_wait: bool,
+    completed: impl Fn() -> bool,
+) {
+    let is_wait = allow_wait
+        && crate::user_task::current_user_task().is_some_and(|uctx| {
+            // SAFETY: in-flight task's poller-pinned UserTaskCtx; single-CPU access.
+            unsafe {
+                // Every blocking park funnels through here — mark the syscall
+                // restart-pending so the exit trap can distinguish a rewound
+                // will-re-execute frame from a completed one when it delivers a
+                // signal (see `syscall_parked_restarting`).
+                (*uctx)
+                    .syscall_parked_restarting
+                    .store(true, core::sync::atomic::Ordering::Release);
+                // A fresh park is `-ERESTARTSYS` until its handler says
+                // otherwise (after this returns), so no kind outlives one park.
+                (*uctx).syscall_restart_kind.store(
+                    crate::user_task::SYSCALL_RESTART_SYS,
+                    core::sync::atomic::Ordering::Release,
+                );
+                (*uctx)
+                    .wait_child_pending
+                    .load(core::sync::atomic::Ordering::Acquire)
+            }
+        });
     if is_wait {
         own_stack_wait_child(ctx);
     } else {
@@ -16116,6 +16206,13 @@ pub(crate) fn park_reexecute_on_io(ctx: &mut dyn TrapContext) -> bool {
     park_reexecute_on_io_until(ctx, deadline, false)
 }
 
+/// [`park_reexecute_on_io`] with an explicit wake deadline: the
+/// park still ends early on a readiness notify (peer_wait shape,
+/// #4094), the deadline is only the backstop / SO_SNDTIMEO bound.
+pub(crate) fn park_reexecute_on_io_deadline(ctx: &mut dyn TrapContext, deadline: u64) -> bool {
+    park_reexecute_on_io_until(ctx, deadline, false)
+}
+
 /// Whether this syscall can park its task and re-execute (the precondition
 /// [`park_reexecute_on_io_until`] checks): false in kernel-test and nested
 /// contexts, which have to wait in place instead.
@@ -16170,8 +16267,7 @@ fn park_reexecute_on_io_until(
         // Not an epoll park: a stale `epoll_wait_fd` from an interrupted
         // epoll_wait would route this park's recheck to that epoll instance.
         uc.epoll_wait_fd.store(0, Ordering::Release);
-        uc.durable_io_wait
-            .store(durable_io_wait, Ordering::Release);
+        uc.durable_io_wait.store(durable_io_wait, Ordering::Release);
         uc.epoll_park_gen
             .store(narf_net::readiness::generation(), Ordering::Release);
         ctx.save_user_state(uc.state.get() as *mut u8);
@@ -16342,7 +16438,11 @@ pub(crate) fn encode_waitid_siginfo(parent: u64, child_pid: u64, found: WaitStat
         (CLD_CONTINUED, 18)
     } else if wstatus & 0xff == 0x7f {
         // WIFSTOPPED: low byte 0x7f, the code from bit 8.
-        let code = if found.trapped { CLD_TRAPPED } else { CLD_STOPPED };
+        let code = if found.trapped {
+            CLD_TRAPPED
+        } else {
+            CLD_STOPPED
+        };
         (code, (wstatus >> 8) & 0xffff)
     } else if wstatus & 0x7f == 0 {
         // WIFEXITED: low 7 bits zero; exit code in bits 8..16.
@@ -16437,12 +16537,7 @@ pub fn __test_clear_pending_exits(parent: u64) {
 /// This uses the production publication path so ABI tests cover Linux-style
 /// replacement rather than manipulating the backing map directly.
 #[doc(hidden)]
-pub fn __test_stage_stopcont(
-    parent: u64,
-    child: u64,
-    wstatus: i32,
-    is_continued: bool,
-) {
+pub fn __test_stage_stopcont(parent: u64, child: u64, wstatus: i32, is_continued: bool) {
     parent_of_set(child, parent);
     let Some((parent, ptraced, exit_signal)) = get_wait_recipient(child) else {
         return;
@@ -16526,10 +16621,7 @@ fn adjust_parent_child_count(old: Option<ChildLink>, new: Option<ChildLink>) {
                 let mut shard = PARENT_CHILD_COUNTS[parent_child_count_shard(old.parent)]
                     .counts
                     .lock();
-                if let Some(counts) = shard
-                    .get_or_insert_with(BTreeMap::new)
-                    .get_mut(&old.parent)
-                {
+                if let Some(counts) = shard.get_or_insert_with(BTreeMap::new).get_mut(&old.parent) {
                     if old.exit_signal == SIGCHLD {
                         counts.sigchld = counts.sigchld.saturating_sub(1);
                     }
@@ -16945,7 +17037,11 @@ fn find_alive_thread(pid: u64, dying: u64) -> Option<u64> {
     };
     pid_to_task_raw(pid)
         .filter(|&leader| alive(leader))
-        .or_else(|| thread_group_members(pid).into_iter().find(|&task| alive(task)))
+        .or_else(|| {
+            thread_group_members(pid)
+                .into_iter()
+                .find(|&task| alive(task))
+        })
 }
 
 /// `pid_ns->child_reaper`: a thread of the init process of `task`'s pid
@@ -17014,7 +17110,11 @@ fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
             return true;
         }
     }
-    if let Some(m) = PENDING_EXITS[pending_exit_shard(parent)].map.lock().as_mut() {
+    if let Some(m) = PENDING_EXITS[pending_exit_shard(parent)]
+        .map
+        .lock()
+        .as_mut()
+    {
         m.entry(parent).or_default().push(entry);
         if entry.ptraced {
             TRACED_ZOMBIES.fetch_add(1, Ordering::Relaxed);
@@ -17086,11 +17186,11 @@ fn orphanize_children_of(parent_tid: u64) {
     // a Task can re-enter the exit observers, which take this lock.
     let release_after;
     {
-    let _tasklist = TASKLIST.lock();
-    let thread_reaper =
-        task_to_pid_raw(parent_tid).and_then(|pid| find_alive_thread(pid, parent_tid));
-    let reaper = thread_reaper.or_else(|| find_process_reaper(parent_tid));
-    release_after = move_children(parent_tid, reaper, thread_reaper.is_none(), true);
+        let _tasklist = TASKLIST.lock();
+        let thread_reaper =
+            task_to_pid_raw(parent_tid).and_then(|pid| find_alive_thread(pid, parent_tid));
+        let reaper = thread_reaper.or_else(|| find_process_reaper(parent_tid));
+        release_after = move_children(parent_tid, reaper, thread_reaper.is_none(), true);
     }
     release_unwaited(&release_after);
 }
@@ -17253,12 +17353,16 @@ pub(crate) fn exec_reset_exit_signal(pid: u64) {
 /// process has stayed with the leader.
 pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     let pid = task_to_pid_raw(task).unwrap_or(task);
-    let (Some(from), Some(to)) = (crate::task::task_get(task), crate::task::task_get(leader)) else {
+    let (Some(from), Some(to)) = (crate::task::task_get(task), crate::task::task_get(leader))
+    else {
         return;
     };
     sched_exec_adopt(task, leader);
     let ids = [task, leader].map(narf_scheduler::TaskId);
-    if ids.iter().any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some()) {
+    if ids
+        .iter()
+        .any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some())
+    {
         if let Some(allowed) = narf_scheduler::task_affinity(ids[0]) {
             let _ = narf_scheduler::set_task_affinity(ids[1], allowed);
         }
@@ -17266,7 +17370,10 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     narf_scheduler::set_task_mems_allowed(leader, narf_scheduler::task_mems_allowed(task));
     for (from, to) in [
         (&from.uctx.timer_slack_ns, &to.uctx.timer_slack_ns),
-        (&from.uctx.default_timer_slack_ns, &to.uctx.default_timer_slack_ns),
+        (
+            &from.uctx.default_timer_slack_ns,
+            &to.uctx.default_timer_slack_ns,
+        ),
     ] {
         to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -17282,7 +17389,10 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     personality_fork(task, leader);
     let thread = read_prctl(task);
     modify_prctl(leader, |s| {
-        *s = PrctlState { child_subreaper: s.child_subreaper, ..thread };
+        *s = PrctlState {
+            child_subreaper: s.child_subreaper,
+            ..thread
+        };
     });
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
@@ -17355,7 +17465,10 @@ pub fn sysrq_show_tasks() {
                 let _ = writeln!(w, "sysrq: tid={tid} pid={pid} comm={comm} RUNNING");
             }
             None => {
-                let _ = writeln!(w, "sysrq: tid={tid} pid={pid} comm={comm} (kernel/no user context)");
+                let _ = writeln!(
+                    w,
+                    "sysrq: tid={tid} pid={pid} comm={comm} (kernel/no user context)"
+                );
             }
         }
     }
@@ -17379,8 +17492,10 @@ fn task_tables_exit_observer(_pid: u64, tid: u64) {
 /// Exit observer for the LAST thread of a group: drop the process-wide rows a
 /// leader left behind when it exited first.
 pub(crate) fn process_tables_exit_observer(pid: u64, tid: u64) {
-    let kept = crate::task::with_task_ref(tid, |t| t.group_exec.rows_kept.swap(false, Ordering::AcqRel))
-        .unwrap_or(false);
+    let kept = crate::task::with_task_ref(tid, |t| {
+        t.group_exec.rows_kept.swap(false, Ordering::AcqRel)
+    })
+    .unwrap_or(false);
     if kept {
         release_process_tables(pid_to_task_raw(pid).unwrap_or(tid));
     }
@@ -17450,7 +17565,13 @@ pub(crate) fn zap_pid_ns_processes(pid: u64, tid: u64) {
     if reboot != 0 {
         if let Some(m) = PENDING_TERMINATION.lock().as_mut() {
             let status = encode_signaled_status(reboot, false);
-            m.insert(pid, PendingTermination { status, group: true });
+            m.insert(
+                pid,
+                PendingTermination {
+                    status,
+                    group: true,
+                },
+            );
         }
     }
 }
@@ -17538,25 +17659,13 @@ pub fn __test_set_foreground_task(tid: u64) {
 /// by the `PENDING_EXITS` reap path, so this only gates the block-vs-ECHILD
 /// decision once no matching exit is queued: a true result means "a child is
 /// still running, block for it"; false means "no such child — return ECHILD".
-fn has_living_child(
-    parents: &WaitParentIds,
-    want: i64,
-    want_pgid: u64,
-    options: u32,
-) -> bool {
+fn has_living_child(parents: &WaitParentIds, want: i64, want_pgid: u64, options: u32) -> bool {
     let is_parent = if want_pgid == 0 && want > 0 {
         // A specific-pid wait needs one direct child-link lookup, not a scan of
         // every process in the system.
         child_link_get(want as u64).is_some_and(|link| {
             parents.contains(link.parent)
-                && wait_child_matches(
-                    want as u64,
-                    want,
-                    0,
-                    link.exit_signal,
-                    false,
-                    options,
-                )
+                && wait_child_matches(want as u64, want, 0, link.exit_signal, false, options)
         })
     } else if want_pgid == 0 {
         // Any-child waits are the stress-ng steady state. The publication-time
@@ -17579,14 +17688,7 @@ fn has_living_child(
         links.as_ref().is_some_and(|map| {
             map.iter().any(|(&child, link)| {
                 parents.contains(link.parent)
-                    && wait_child_matches(
-                        child,
-                        want,
-                        want_pgid,
-                        link.exit_signal,
-                        false,
-                        options,
-                    )
+                    && wait_child_matches(child, want, want_pgid, link.exit_signal, false, options)
             })
         })
     };
@@ -17800,7 +17902,11 @@ pub fn __test_forget_thread(task: u64) {
             .and_then(|m| m.remove(&task))
     };
     if let Some(linux_tid) = linux_tid {
-        if let Some(m) = LINUX_TID_TO_TASK[pid_task_shard(linux_tid)].map.lock().as_mut() {
+        if let Some(m) = LINUX_TID_TO_TASK[pid_task_shard(linux_tid)]
+            .map
+            .lock()
+            .as_mut()
+        {
             m.remove(&linux_tid);
         }
     }
@@ -17826,7 +17932,6 @@ fn pid_task_snapshot() -> alloc::vec::Vec<(u64, u64)> {
     snapshot.sort_unstable_by_key(|&(pid, _)| pid);
     snapshot
 }
-
 
 pub fn pid_task_map_init() {
     let _mutation = PID_TASK_MUTATION.lock();
@@ -17894,7 +17999,6 @@ pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
     let _mutation = PID_TASK_MUTATION.lock();
     set_task_pid_locked(task_raw, pid_raw);
 }
-
 
 /// Register all Linux identity views for a non-leader thread. Linux TIDs and
 /// process IDs share one allocator; TaskId remains scheduler-private.
@@ -18020,7 +18124,11 @@ pub(crate) fn release_exited_thread_task(pid: u64, tid: u64) {
         crate::pidfd::notify_thread_exit(linux_tid);
         #[cfg(feature = "cgroup")]
         narf_filesystem::cgroupfs::thread_exited(linux_tid);
-        if let Some(m) = LINUX_TID_TO_TASK[pid_task_shard(linux_tid)].map.lock().as_mut() {
+        if let Some(m) = LINUX_TID_TO_TASK[pid_task_shard(linux_tid)]
+            .map
+            .lock()
+            .as_mut()
+        {
             if m.get(&linux_tid) == Some(&tid) {
                 m.remove(&linux_tid);
             }
@@ -18906,10 +19014,7 @@ fn console_tiocsctty(tty_id: u32) {
     // tty) was a *background* reader: its first read raised SIGTTIN, it
     // stopped at "login:" and no keystroke ever reached it.
     let pgrp = read_pgid(task);
-    if let (true, Some(port)) = (
-        pgrp != 0,
-        narf_filesystem::console_tty::port_by_id(tty_id),
-    ) {
+    if let (true, Some(port)) = (pgrp != 0, narf_filesystem::console_tty::port_by_id(tty_id)) {
         port.set_fg_pgrp(pgrp);
     }
 }
@@ -19336,11 +19441,7 @@ pub fn current_ucred() -> crate::socket::Ucred {
     let cached = crate::task::current_cached_identity(task);
     let (pid, euid, egid) = cached.unwrap_or_else(|| {
         let ids = read_uidgid(task);
-        (
-            task_to_pid_raw(task).unwrap_or(task),
-            ids.euid,
-            ids.egid,
-        )
+        (task_to_pid_raw(task).unwrap_or(task), ids.euid, ids.egid)
     });
     let (uid, gid) = (euid, egid);
     crate::socket::Ucred {
@@ -19511,7 +19612,10 @@ pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
     // supplementarily — which is precisely how kwin lost /dev/dri/card0
     // (crw-rw---- root:video) despite narf being in `video`, and with it the
     // whole Plasma session.
-    let groups = cred.groups.as_deref().map_or_else(alloc::vec::Vec::new, <[u32]>::to_vec);
+    let groups = cred
+        .groups
+        .as_deref()
+        .map_or_else(alloc::vec::Vec::new, <[u32]>::to_vec);
     let effective_caps = cred.caps.effective;
     #[cfg(feature = "container")]
     {
@@ -19786,7 +19890,8 @@ pub(crate) fn may_delete_in(
 ) -> Result<(), i64> {
     may_create_in(dir, task)?;
     let (dir_uid, _) = dir.dir_owners();
-    if dir.dir_mode() & 0o1000 != 0 && !sticky_permits_removal(dir_uid, victim_uid, victim_gid, task)
+    if dir.dir_mode() & 0o1000 != 0
+        && !sticky_permits_removal(dir_uid, victim_uid, victim_gid, task)
     {
         return Err(-EPERM); // -EPERM
     }
@@ -20231,9 +20336,9 @@ fn read_rlimit(task: u64, resource: usize) -> Option<RLimitPair> {
     if resource >= RLIMIT_COUNT {
         return None;
     }
-    if let Some(limit) = crate::task::with_task_local(task, |owner| {
-        owner.read_rlimit_once(resource)
-    }) {
+    if let Some(limit) =
+        crate::task::with_task_local(task, |owner| owner.read_rlimit_once(resource))
+    {
         return limit;
     }
     // Early boot and synthetic tests can name a task without an Arc<Task>.
@@ -20243,7 +20348,9 @@ fn read_rlimit(task: u64, resource: usize) -> Option<RLimitPair> {
         .lock()
         .as_ref()
         .and_then(|state| state.rows.get(&key).cloned());
-    limits.map_or(Some(default_rlimits()[resource]), |limits| limits.read_once(resource))
+    limits.map_or(Some(default_rlimits()[resource]), |limits| {
+        limits.read_once(resource)
+    })
 }
 
 const RLIMIT_NICE: usize = 13;
@@ -20407,20 +20514,35 @@ const SIGXCPU: u32 = 24;
 /// service belongs to the calling thread. Re-arm soft warnings every second.
 pub fn realtime_watchdog_tick() {
     let runtime = narf_scheduler::stackful::current_realtime_runtime_ns() / 1_000;
-    if runtime == 0 { return; }
+    if runtime == 0 {
+        return;
+    }
     let task = current_task_id();
-    let Some(limits) = read_rlimit(task, 15) else { return; };
-    if limits.cur == RLIM_INFINITY { return; }
-    let Some(pid) = task_to_pid_raw(task) else { return; };
+    let Some(limits) = read_rlimit(task, 15) else {
+        return;
+    };
+    if limits.cur == RLIM_INFINITY {
+        return;
+    }
+    let Some(pid) = task_to_pid_raw(task) else {
+        return;
+    };
     if limits.max != RLIM_INFINITY && runtime >= limits.max {
         kill_process(pid, 9, GroupSigInfo::Kernel);
     } else if runtime >= limits.cur {
         kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
-        let _ = update_rlimit_atomic(task, None, 15,
-            Some(RLimitPair { cur: limits.cur.saturating_add(1_000_000).min(limits.max), max: limits.max }), true);
+        let _ = update_rlimit_atomic(
+            task,
+            None,
+            15,
+            Some(RLimitPair {
+                cur: limits.cur.saturating_add(1_000_000).min(limits.max),
+                max: limits.max,
+            }),
+            true,
+        );
     }
 }
-
 
 /// `kernel/time/posix-cpu-timers.c::check_process_timers`, RLIMIT_CPU arm:
 ///
@@ -20526,7 +20648,11 @@ pub(crate) fn user_ns_limits(task: u64) -> crate::ucounts::Limits {
         cred.ids.uid == 0 && cred.user_ns.as_ref().is_none_or(|ns| ns.is_initial())
     });
     [
-        if is_root { i64::MAX } else { limit(RLIMIT_NPROC) },
+        if is_root {
+            i64::MAX
+        } else {
+            limit(RLIMIT_NPROC)
+        },
         limit(RLIMIT_SIGPENDING),
     ]
 }
@@ -20940,7 +21066,9 @@ pub fn prctl_init() {
 #[doc(hidden)]
 pub(crate) fn __test_prctl_subreaper_and_pdeathsig(task: u64) -> Option<(bool, u32)> {
     let g = PRCTL_TABLE.lock();
-    g.as_ref()?.get(&task).map(|s| (s.child_subreaper, s.pdeathsig))
+    g.as_ref()?
+        .get(&task)
+        .map(|s| (s.child_subreaper, s.pdeathsig))
 }
 
 #[doc(hidden)]
@@ -21205,7 +21333,6 @@ pub(crate) fn resolve_who_targets(scope: WhoScope, who: i32, caller: u64) -> all
     out
 }
 
-
 static NICE_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, i32>>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 // Linux keeps nice in each task's scheduler state, so the common
@@ -21255,7 +21382,9 @@ fn read_current_nice() -> i32 {
 fn write_nice(task: u64, prio: i32) -> bool {
     let _update = SCHED_UPDATES.lock();
     let state = read_sched_state(task);
-    if apply_user_scheduling(task, &state, prio).is_err() { return false; }
+    if apply_user_scheduling(task, &state, prio).is_err() {
+        return false;
+    }
     write_nice_raw(task, prio)
 }
 
@@ -21282,7 +21411,6 @@ fn write_nice_raw(task: u64, prio: i32) -> bool {
 pub fn __test_write_current_nice(prio: i32) -> bool {
     write_nice(current_task_id(), prio)
 }
-
 
 // ── Times — POSIX process CPU times ───────────────────────────────
 //
@@ -21492,15 +21620,10 @@ impl ShmAttachmentRegistry {
     }
 
     fn get(&self, key: &ShmAttachmentKey) -> Option<&alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key)
-            .ok()
-            .map(|index| &self.entries[index].1)
+        self.search(*key).ok().map(|index| &self.entries[index].1)
     }
 
-    fn get_mut(
-        &mut self,
-        key: &ShmAttachmentKey,
-    ) -> Option<&mut alloc::vec::Vec<ShmAttachment>> {
+    fn get_mut(&mut self, key: &ShmAttachmentKey) -> Option<&mut alloc::vec::Vec<ShmAttachment>> {
         self.search(*key)
             .ok()
             .map(|index| &mut self.entries[index].1)
@@ -21520,10 +21643,7 @@ impl ShmAttachmentRegistry {
         start..end
     }
 
-    fn as_slice(
-        &self,
-        as_key: u64,
-    ) -> &[(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)] {
+    fn as_slice(&self, as_key: u64) -> &[(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)] {
         let bounds = self.as_bounds(as_key);
         &self.entries[bounds]
     }
@@ -21538,11 +21658,7 @@ impl ShmAttachmentRegistry {
 
     /// Ensure a key exists and its value Vec can accept `additional` records.
     /// Both allocations complete before the empty key is published.
-    fn try_reserve_key(
-        &mut self,
-        key: ShmAttachmentKey,
-        additional: usize,
-    ) -> Result<(), ()> {
+    fn try_reserve_key(&mut self, key: ShmAttachmentKey, additional: usize) -> Result<(), ()> {
         match self.search(key) {
             Ok(index) => self.entries[index]
                 .1
@@ -21589,30 +21705,23 @@ impl ShmAttachmentRegistry {
         &mut self,
         mut keep: impl FnMut(&ShmAttachmentKey, &mut alloc::vec::Vec<ShmAttachment>) -> bool,
     ) {
-        self.entries
-            .retain_mut(|(key, entries)| keep(key, entries));
+        self.entries.retain_mut(|(key, entries)| keep(key, entries));
     }
 }
-type ShmAddressSpaceOwners =
-    alloc::collections::BTreeMap<u64, alloc::collections::BTreeSet<u64>>;
+type ShmAddressSpaceOwners = alloc::collections::BTreeMap<u64, alloc::collections::BTreeSet<u64>>;
 type ShmObjectKey = (u64, u64); // (IPC namespace id, namespace-local shmid)
 
 static SHM_SEGMENTS: narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<ShmObjectKey, ShmSegment>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
-static SHM_ATTACHMENTS: narf_lib::sync::IrqSafeSpinLock<
-    Option<ShmAttachmentRegistry>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-static SHM_AS_OWNERS: narf_lib::sync::IrqSafeSpinLock<
-    Option<ShmAddressSpaceOwners>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-type ShmMappingTransactions = alloc::collections::BTreeMap<
-    u64,
-    alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<()>>,
->;
-static SHM_MAPPING_TRANSACTIONS: narf_lib::sync::IrqSafeSpinLock<
-    Option<ShmMappingTransactions>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
+static SHM_ATTACHMENTS: narf_lib::sync::IrqSafeSpinLock<Option<ShmAttachmentRegistry>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+static SHM_AS_OWNERS: narf_lib::sync::IrqSafeSpinLock<Option<ShmAddressSpaceOwners>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+type ShmMappingTransactions =
+    alloc::collections::BTreeMap<u64, alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<()>>>;
+static SHM_MAPPING_TRANSACTIONS: narf_lib::sync::IrqSafeSpinLock<Option<ShmMappingTransactions>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 static SHM_NEXT_MREMAP_PREPARATION: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(feature = "container"))]
 static SHM_NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -21719,9 +21828,7 @@ fn shm_register_as_owner(as_key: u64, pid: u64) {
         .insert(pid);
 }
 
-fn shm_mapping_transaction(
-    as_key: u64,
-) -> alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<()>> {
+fn shm_mapping_transaction(as_key: u64) -> alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<()>> {
     SHM_MAPPING_TRANSACTIONS
         .lock()
         .get_or_insert_with(alloc::collections::BTreeMap::new)
@@ -21806,10 +21913,7 @@ fn shm_fork_process(
             })
             .collect();
         for (base, entry) in &inherited {
-            if map
-                .try_push((child_key, *base), entry.clone())
-                .is_err()
-            {
+            if map.try_push((child_key, *base), entry.clone()).is_err() {
                 panic!("could not reserve inherited SysV attachment registry entry");
             }
         }
@@ -21856,10 +21960,11 @@ pub fn drop_address_space_shm(address_space_id: u64) {
         .lock()
         .as_mut()
         .is_some_and(|owners| owners.remove(&address_space_id).is_some());
-    let attached = SHM_ATTACHMENTS
-        .lock()
-        .as_ref()
-        .is_some_and(|map| map.entries.iter().any(|((key, _), _)| *key == address_space_id));
+    let attached = SHM_ATTACHMENTS.lock().as_ref().is_some_and(|map| {
+        map.entries
+            .iter()
+            .any(|((key, _), _)| *key == address_space_id)
+    });
     if tracked || attached {
         shm_close_address_spaces(&[address_space_id], 0);
     } else if let Some(map) = SHM_MAPPING_TRANSACTIONS.lock().as_mut() {
@@ -22319,13 +22424,16 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         {
             return Err(ShmMremapPrepareError::PreparationConflict);
         }
-        map.push_reserved((as_key, new_base), ShmAttachment {
-            ipc_ns: object.0,
-            shmid: object.1,
-            base: new_base,
-            fragments,
-            pending_mremap: Some(token),
-        });
+        map.push_reserved(
+            (as_key, new_base),
+            ShmAttachment {
+                ipc_ns: object.0,
+                shmid: object.1,
+                base: new_base,
+                fragments,
+                pending_mremap: Some(token),
+            },
+        );
     }
     Ok(PreparedShmMremapAlias {
         as_key,
@@ -22454,12 +22562,7 @@ impl PreparedShmMremapAlias {
 
     /// Commit an ordinary move: fixed-target retirement, complete source
     /// transfer, then publication of the prepared destination attachment.
-    pub(crate) fn commit_relocation(
-        mut self,
-        old_base: u64,
-        old_len: u64,
-        target_punched: bool,
-    ) {
+    pub(crate) fn commit_relocation(mut self, old_base: u64, old_len: u64, target_punched: bool) {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
@@ -22618,18 +22721,14 @@ mod shm_mremap_registry_tests {
             );
     }
 
-    fn insert_attachment(
-        object: ShmObjectKey,
-        base: u64,
-        fragments: alloc::vec::Vec<(u64, u64)>,
-    ) {
+    fn insert_attachment(object: ShmObjectKey, base: u64, fragments: alloc::vec::Vec<(u64, u64)>) {
         let attachment = ShmAttachment {
-                ipc_ns: object.0,
-                shmid: object.1,
-                base,
-                fragments,
-                pending_mremap: None,
-            };
+            ipc_ns: object.0,
+            shmid: object.1,
+            base,
+            fragments,
+            pending_mremap: None,
+        };
         if SHM_ATTACHMENTS
             .lock()
             .get_or_insert_with(ShmAttachmentRegistry::new)
@@ -22674,9 +22773,7 @@ mod shm_mremap_registry_tests {
                 .lock()
                 .as_ref()
                 .and_then(|map| map.get(&(AS_KEY, TARGET)))
-                .is_some_and(|entries| {
-                    entries.len() == 1 && entries[0].pending_mremap.is_some()
-                });
+                .is_some_and(|entries| entries.len() == 1 && entries[0].pending_mremap.is_some());
             let before = SHM_SEGMENTS
                 .lock()
                 .as_ref()
@@ -22783,16 +22880,11 @@ mod shm_mremap_registry_tests {
             .map_err(|_| "relocation prepare failed")?;
             prepared.abort_relocation(SOURCE, 0x2000, 0x1000, true, true);
             let attachments = SHM_ATTACHMENTS.lock();
-            let map = attachments
-                .as_ref()
-                .ok_or("attachment table disappeared")?;
+            let map = attachments.as_ref().ok_or("attachment table disappeared")?;
             if map.contains_key(&(AS_KEY, TARGET))
-                || map
-                    .get(&(AS_KEY, SOURCE))
-                    .is_none_or(|entries| {
-                        entries.len() != 1
-                            || entries[0].fragments != alloc::vec![(SOURCE, 0x1000)]
-                    })
+                || map.get(&(AS_KEY, SOURCE)).is_none_or(|entries| {
+                    entries.len() != 1 || entries[0].fragments != alloc::vec![(SOURCE, 0x1000)]
+                })
             {
                 return Err("failed fixed move did not mirror target+source shrink");
             }
@@ -22879,9 +22971,8 @@ mod shm_mremap_registry_tests {
         let transaction = shm_mapping_transaction(AS_KEY);
         let guard = transaction.lock();
         // SAFETY: the synthetic AS mapping transaction remains held.
-        let result = unsafe {
-            shm_prepare_mremap_shared_alias_locked(AS_KEY, SOURCE, 0x2000, TARGET, 111)
-        };
+        let result =
+            unsafe { shm_prepare_mremap_shared_alias_locked(AS_KEY, SOURCE, 0x2000, TARGET, 111) };
         let passed = matches!(result, Err(ShmMremapPrepareError::PartialSysvSource))
             && !SHM_ATTACHMENTS
                 .lock()
@@ -23031,7 +23122,10 @@ mod child_reap_signalfd_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("userspace", smoke_on_child_exit_unwatched_signalfd_not_ready);
+    kernel_test_in!(
+        "userspace",
+        smoke_on_child_exit_unwatched_signalfd_not_ready
+    );
 }
 
 /// Final `ipc_namespace` teardown removes every public id immediately. SHM
@@ -23119,4 +23213,3 @@ pub(crate) fn shm_ipc_namespace_drop(ipc_ns: u64) {
 /// (`sys_sleep`'s busy-wait + the FB drain pump registration)
 /// continue to use `narf_userspace::handlers::sleep_pumps`.
 pub use narf_scheduler::sleep_pumps;
-

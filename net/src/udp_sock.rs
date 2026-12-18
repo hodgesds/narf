@@ -119,6 +119,8 @@ pub struct UdpOptions {
     /// every fragment/GSO segment, `ip_copy_metadata`) until then;
     /// other qdiscs ignore it, as in Linux.
     pub edt_ns: u64,
+    /// `sk_mark` (SO_MARK): fwmark policy routing + nft meta mark.
+    pub mark: u32,
 }
 
 impl Default for UdpOptions {
@@ -140,6 +142,7 @@ impl Default for UdpOptions {
             priority: 0,
             tstamp: None,
             edt_ns: 0,
+            mark: 0,
         }
     }
 }
@@ -700,7 +703,7 @@ fn udp_send_inner(
         dev: iface,
         nexthop,
         src,
-    } = iface::ethernet_route_in(net_ns_id, dst.ip, options.bind_to_device)
+    } = iface::ethernet_route_marked_in(net_ns_id, dst.ip, options.bind_to_device, options.mark)
         .ok_or(UdpError::NoInterface)?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;

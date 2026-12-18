@@ -376,6 +376,80 @@ pub fn route_lookup_in(net_ns_id: u64, dst: Ipv4Addr) -> Option<RouteResult> {
     route_lookup_preferred_in(net_ns_id, dst, None)
 }
 
+/// One fwmark policy rule (`ip rule add fwmark M table T`,
+/// Linux `fib_rules`): packets whose mark matches select `table`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FibRule {
+    pub net_ns_id: u64,
+    pub priority: u32,
+    pub mark: u32,
+    pub mask: u32,
+    pub table: u8,
+}
+
+static FIB_RULES: IrqSafeSpinLock<Vec<FibRule>> = IrqSafeSpinLock::new(Vec::new());
+
+pub fn fib_rule_add(rule: FibRule) {
+    let mut rules = FIB_RULES.lock();
+    rules.retain(|r| !(r.net_ns_id == rule.net_ns_id && r.priority == rule.priority));
+    rules.push(rule);
+    rules.sort_by_key(|r| r.priority);
+}
+
+pub fn fib_rule_delete(net_ns_id: u64, priority: u32) -> bool {
+    let mut rules = FIB_RULES.lock();
+    let before = rules.len();
+    rules.retain(|r| !(r.net_ns_id == net_ns_id && r.priority == priority));
+    rules.len() != before
+}
+
+pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
+    FIB_RULES
+        .lock()
+        .iter()
+        .filter(|r| r.net_ns_id == net_ns_id)
+        .copied()
+        .collect()
+}
+
+/// Table a packet mark selects, if any rule matches.
+pub fn fib_rule_table(net_ns_id: u64, mark: u32) -> Option<u8> {
+    if mark == 0 {
+        return None;
+    }
+    FIB_RULES
+        .lock()
+        .iter()
+        .find(|r| r.net_ns_id == net_ns_id && mark & r.mask == r.mark & r.mask)
+        .map(|r| r.table)
+}
+
+/// `ip_route_output` with `flowi4_mark` (SO_MARK, #4093): a
+/// matching fwmark rule restricts the lookup to its table; no
+/// match (or no route in that table) falls through to the main
+/// lookup, as Linux's rule walk does.
+pub fn route_lookup_marked_in(net_ns_id: u64, dst: Ipv4Addr, mark: u32) -> Option<RouteResult> {
+    if let Some(table_id) = fib_rule_table(net_ns_id, mark) {
+        let table = ROUTE_TABLE.lock();
+        if let Some(route) = table
+            .iter()
+            .find(|r| r.net_ns_id == net_ns_id && r.table == table_id && r.dst.contains(dst))
+            .cloned()
+        {
+            drop(table);
+            let nexthop = route.gateway.unwrap_or(dst);
+            let src = choose_src(&route, nexthop);
+            return Some(RouteResult {
+                iface: route.iface,
+                nexthop,
+                src,
+                gateway: route.gateway,
+            });
+        }
+    }
+    route_lookup_in(net_ns_id, dst)
+}
+
 pub(crate) fn route_lookup_preferred_in(
     net_ns_id: u64,
     dst: Ipv4Addr,

@@ -9,11 +9,10 @@
 //! Modelled: `UDP_SEGMENT` (the socket's default GSO size), `UDP_GRO`
 //! (accept coalesced GSO datagrams and report `UDP_GRO` cmsgs) and
 //! `UDP_NO_CHECK6_TX` (zero IPv6 UDP checksums; refused by GSO sends).
-//! `UDP_ENCAP` is IPsec's (`super::super::xfrm`). `UDP_CORK` and
-//! `UDP_NO_CHECK6_RX` are not modelled — NARF has
-//! no UDP corking and no per-socket IPv6
-//! zero-checksum acceptance — so setting them stays -ENOPROTOOPT; reading
-//! them reports their (never changed) default 0, as Linux does.
+//! `UDP_ENCAP` is IPsec's (`super::super::xfrm`). `UDP_CORK`
+//! accumulates sends into one datagram until uncork (#4093).
+//! `UDP_NO_CHECK6_RX` records per-socket IPv6 zero-checksum
+//! acceptance (the IPv6 receive path consults it).
 
 use super::*;
 
@@ -65,6 +64,26 @@ impl SocketFile {
                 self.options.lock().ext.udp_no_check6_tx = on;
                 OK
             }
+            UDP_NO_CHECK6_RX => {
+                self.options.lock().ext.udp_no_check6_rx = on;
+                OK
+            }
+            UDP_CORK => {
+                // `udp_lib_setsockopt`: corking accumulates;
+                // uncorking flushes the pending datagram at once.
+                let was = {
+                    let mut o = self.options.lock();
+                    let was = o.ext.udp_cork;
+                    o.ext.udp_cork = on;
+                    was
+                };
+                if was && !on {
+                    if let Some(sock) = self.self_weak.upgrade() {
+                        sock.udp_cork_flush();
+                    }
+                }
+                OK
+            }
             // `UDP_ENCAP_ESPINUDP` sockets decapsulate ESP (RFC 3948).
             UDP_ENCAP => self.udp_encap_opt(val),
             // `UDPLITE_*_CSCOV`: `if (!is_udplite) return -ENOPROTOOPT;`.
@@ -84,10 +103,11 @@ impl SocketFile {
             UDP_NO_CHECK6_TX => i32::from(o.ext.udp_no_check6_tx),
             // `up->encap_type`, kept by the xfrm layer.
             UDP_ENCAP => i32::from(self.udp_encap()),
-            // Never settable here, so their defaults: `udp_test_bit(CORK)`,
-            // `udp_get_no_check6_rx`, `up->pcslen` and `up->pcrlen` are all
-            // 0 on a UDP socket.
-            UDP_CORK | UDP_NO_CHECK6_RX | UDPLITE_SEND_CSCOV | UDPLITE_RECV_CSCOV => 0,
+            UDP_CORK => i32::from(o.ext.udp_cork),
+            // Never settable here, so their defaults:
+            // `udp_get_no_check6_rx`, `up->pcslen`, `up->pcrlen` = 0.
+            UDP_NO_CHECK6_RX => i32::from(o.ext.udp_no_check6_rx),
+            UDPLITE_SEND_CSCOV | UDPLITE_RECV_CSCOV => 0,
             _ => return ENOPROTOOPT_R,
         };
         drop(o);

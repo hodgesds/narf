@@ -233,6 +233,8 @@ pub struct Tcb {
     /// (`__ip_queue_xmit`, `ip_build_and_send_pkt`), inherited by a
     /// passive child from its listener (`sk_clone_lock`).
     pub priority: u32,
+    /// `sk->sk_mark` (SO_MARK): fwmark policy routing for egress.
+    pub mark: u32,
     /// `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE`): the ceiling on
     /// the pacing rate, `u64::MAX` when unset. Inherited by a passive
     /// child from its listener (`sk_clone_lock`).
@@ -481,6 +483,16 @@ fn ipv4_tcp_route(
     oif: u32,
     dif: u32,
 ) -> Result<iface::Ipv4Egress, i32> {
+    ipv4_tcp_route_marked(net_ns_id, peer, oif, dif, 0)
+}
+
+fn ipv4_tcp_route_marked(
+    net_ns_id: u64,
+    peer: [u8; 4],
+    oif: u32,
+    dif: u32,
+    mark: u32,
+) -> Result<iface::Ipv4Egress, i32> {
     let dst = crate::ipv4::Ipv4Addr(peer);
     if oif != 0 {
         let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
@@ -491,8 +503,12 @@ fn ipv4_tcp_route(
         .then(|| iface::by_index_in(net_ns_id, dif))
         .flatten();
     let preferred = ingress.as_ref().map(|dev| dev.name.as_str());
-    let route = crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
-        .ok_or(errno::ENETUNREACH as i32)?;
+    let route = if mark != 0 {
+        crate::route::route_lookup_marked_in(net_ns_id, dst, mark)
+    } else {
+        crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
+    }
+    .ok_or(errno::ENETUNREACH as i32)?;
     let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
@@ -1112,6 +1128,7 @@ impl Tcb {
             nexthop: remote_addr,
             oif: 0,
             priority: 0,
+            mark: 0,
             max_pacing_rate: u64::MAX,
             pacing_rate: u64::MAX,
             wstamp_ns: 0,
@@ -2497,6 +2514,8 @@ pub struct ConnectOptions {
     /// `sk->sk_priority` of the connecting socket: the SYN's
     /// `skb->priority` already.
     pub priority: u32,
+    /// `sk->sk_mark` (SO_MARK) of the connecting socket.
+    pub mark: u32,
 }
 
 impl Default for ConnectOptions {
@@ -2507,6 +2526,7 @@ impl Default for ConnectOptions {
             local_port: 0,
             oif: 0,
             priority: 0,
+            mark: 0,
         }
     }
 }
@@ -2561,7 +2581,7 @@ pub fn connect_start_in(
         dev: iface,
         nexthop,
         src,
-    } = ipv4_tcp_route(net_ns_id, remote_addr, options.oif, 0)?;
+    } = ipv4_tcp_route_marked(net_ns_id, remote_addr, options.oif, 0, options.mark)?;
     let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
@@ -3315,6 +3335,37 @@ pub fn close(id: u32) -> Result<(), ()> {
     close_linger(id, false)
 }
 
+/// `SO_LINGER {1, secs>0}` close (#4083 item 6): Linux `tcp_close`
+/// waits up to `linger` seconds for unsent/unacked data to be
+/// ACKed before returning. Wait (pumping RX/timers like
+/// `connect_wait`) until the send queue drains or the deadline
+/// passes, then the normal FIN close. `{1,0}` keeps the RST path.
+pub fn close_linger_wait(id: u32, linger_on: bool, linger_secs: u32) -> Result<(), ()> {
+    if linger_on && linger_secs > 0 {
+        if let Some(arc) = lookup_tcb(id) {
+            let drained = |arc: &Arc<IrqSafeSpinLock<Tcb>>| {
+                let t = arc.lock();
+                t.send_buf.is_empty() && t.snd_una == t.snd_nxt
+                    || matches!(t.state, TcpState::Closed | TcpState::TimeWait)
+            };
+            if !drained(&arc) {
+                let deadline = narf_scheduler::narf_time::Deadline::after_ns(
+                    u64::from(linger_secs).saturating_mul(1_000_000_000),
+                );
+                let _ = narf_scheduler::responsive_spin_until(
+                    || {
+                        while iface::drain_pump() {}
+                        tick_retransmit(&arc);
+                        drained(&arc)
+                    },
+                    deadline,
+                );
+            }
+        }
+    }
+    close_linger(id, linger_on && linger_secs == 0)
+}
+
 /// Linux `tcp_close` for the last reference to a socket. `zero_linger` is
 /// `SO_LINGER {1, 0}`.
 ///
@@ -3796,6 +3847,16 @@ fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
 pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
     arc.lock().priority = priority;
+    Ok(())
+}
+
+/// `SO_MARK` on a connection: `sk->sk_mark`, consulted by the
+/// egress route lookup (fwmark policy routing, #4093).
+pub fn set_mark(id: u32, mark: u32) -> Result<(), ()> {
+    let arc = lookup_tcb(id).ok_or(())?;
+    let mut t = arc.lock();
+    t.mark = mark;
+    t.egress = None;
     Ok(())
 }
 

@@ -638,6 +638,7 @@ pub const MSG_TRUNC: u32 = 0x20;
 /// `MSG_NOSIGNAL` (include/linux/socket.h): suppress the `SIGPIPE` that a
 /// broken-pipe send would otherwise raise to the caller.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const MSG_MORE: u32 = 0x8000;
 /// AF_UNIX datagram send-buffer ceiling. Linux rejects a datagram with
 /// `len > sk_sndbuf - 32` → -EMSGSIZE (`unix_dgram_sendmsg`). NARF does not
 /// track a per-socket SO_SNDBUF, so this uses the Linux default sndbuf
@@ -652,6 +653,83 @@ const UNIX_MAX_DGRAM_QLEN: usize = 512;
 /// Linux `unix_recvq_full` for a datagram inbox of `len` packets.
 const fn unix_recvq_full(len: usize) -> bool {
     len > UNIX_MAX_DGRAM_QLEN
+}
+
+impl SocketFile {
+    /// UDP cork gate (`udp_sendmsg` corking, #4093): when
+    /// `UDP_CORK` is set or the send carries `MSG_MORE`, payload
+    /// accumulates and the send reports success without emitting;
+    /// the first uncorked send (or uncork via setsockopt) flushes
+    /// the accumulated bytes as ONE datagram through `flush`.
+    /// Returns `Some(result)` when the send is fully handled.
+    pub(crate) fn udp_cork_gate(
+        self: &Arc<Self>,
+        buf: &[u8],
+        flags: u32,
+        addr: Option<&SockAddr>,
+        flush: impl FnOnce(&Arc<Self>, &[u8], Option<&SockAddr>) -> SocketOpResult,
+    ) -> Option<SocketOpResult> {
+        let (corked, buffered) = {
+            let o = self.options.lock();
+            (o.ext.udp_cork, !o.ext.udp_cork_buf.is_empty())
+        };
+        if self.options.lock().ext.udp_cork_flushing {
+            return None;
+        }
+        if corked || flags & MSG_MORE != 0 {
+            let mut o = self.options.lock();
+            if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
+                return Some(SocketOpResult::Err(SockError::MsgSize));
+            }
+            if o.ext.udp_cork_buf.is_empty() {
+                o.ext.udp_cork_addr = addr.cloned();
+            }
+            o.ext.udp_cork_buf.extend_from_slice(buf);
+            return Some(SocketOpResult::Ok(buf.len() as u64));
+        }
+        if buffered {
+            // Final send of a MSG_MORE sequence: append and flush
+            // as one datagram to the captured destination.
+            let (mut combined, saved_addr) = {
+                let mut o = self.options.lock();
+                if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
+                    return Some(SocketOpResult::Err(SockError::MsgSize));
+                }
+                let combined = core::mem::take(&mut o.ext.udp_cork_buf);
+                let saved = o.ext.udp_cork_addr.take();
+                o.ext.udp_cork_flushing = true;
+                (combined, saved)
+            };
+            combined.extend_from_slice(buf);
+            let result = flush(self, &combined, saved_addr.as_ref().or(addr));
+            self.options.lock().ext.udp_cork_flushing = false;
+            return Some(match result {
+                SocketOpResult::Ok(_) => SocketOpResult::Ok(buf.len() as u64),
+                other => other,
+            });
+        }
+        None
+    }
+
+    /// Flush any corked datagram (uncork / close), #4093.
+    pub(crate) fn udp_cork_flush(self: &Arc<Self>) {
+        let (combined, saved_addr) = {
+            let mut o = self.options.lock();
+            if o.ext.udp_cork_buf.is_empty() || o.ext.udp_cork_flushing {
+                return;
+            }
+            let combined = core::mem::take(&mut o.ext.udp_cork_buf);
+            let saved = o.ext.udp_cork_addr.take();
+            o.ext.udp_cork_flushing = true;
+            (combined, saved)
+        };
+        if self.domain == AF_INET6 {
+            let _ = self.inet6_dgram_send(&combined, 0, saved_addr.as_ref());
+        } else {
+            let _ = self.inet_dgram_send(&combined, 0, saved_addr.as_ref());
+        }
+        self.options.lock().ext.udp_cork_flushing = false;
+    }
 }
 
 // ── Address shape ───────────────────────────────────────────────
@@ -2182,6 +2260,7 @@ impl SocketFile {
         }
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+        let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
@@ -4102,11 +4181,11 @@ impl SocketFile {
             Reg::Tcb(id) => {
                 // `SO_LINGER {1, 0}` aborts with an RST (Linux `tcp_close` →
                 // `tcp_disconnect`).
-                let zero_linger = {
+                let (linger_on, linger_sec) = {
                     let opts = self.options.lock();
-                    opts.linger_on && opts.linger_sec == 0
+                    (opts.linger_on, opts.linger_sec)
                 };
-                let _ = narf_net::tcp_stack::close_linger(id, zero_linger);
+                let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
                 crate::handlers::clear_tcb_owner(id);
             }
             Reg::None => {}
@@ -4168,6 +4247,9 @@ impl SocketFile {
             // no fd remains to poll it through.
             self.set_listener_readiness_mask(narf_filesystem::POLL_HUP);
             self.listener_readiness.notify(narf_filesystem::POLL_HUP);
+            // peer_wait wake (#4094): parked connects re-execute
+            // and see ECONNREFUSED from the closed listener.
+            narf_net::readiness::notify(0);
         }
     }
 }
@@ -9504,6 +9586,7 @@ impl SocketFile {
                         opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
                         if let Some(id) = tos_tcb {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+                            let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
                         }
                     }
                     opts.ip_tos = tos;
@@ -10744,6 +10827,10 @@ impl SocketFile {
                     // so this must not be -EINVAL.
                     SocketState::UnixListener { backlog: b, .. } => {
                         *b = narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32;
+                        drop(state);
+                        // peer_wait wake (#4094): a grown backlog may
+                        // admit a parked blocking connect.
+                        narf_net::readiness::notify(0);
                         return SocketOpResult::Ok(0);
                     }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
@@ -10847,6 +10934,9 @@ impl SocketFile {
                         if let Some(s) = pending.pop_front() {
                             s.unix_pending_accept.store(false, Ordering::Release);
                             self.set_listener_readiness(!pending.is_empty());
+                            // peer_wait wake (#4094): accept drained
+                            // a slot for a parked blocking connect.
+                            narf_net::readiness::notify(0);
                             SocketOpResult::Accepted {
                                 socket: s,
                                 peer: None,
@@ -11523,9 +11613,14 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, oif, priority) = {
+                            let (syn_retries, oif, priority, mark) = {
                                 let o = self.options.lock();
-                                (o.tcp_syncnt as u8, o.bindtodevice_index, o.ext.priority)
+                                (
+                                    o.tcp_syncnt as u8,
+                                    o.bindtodevice_index,
+                                    o.ext.priority,
+                                    o.ext.mark,
+                                )
                             };
                             // `tcp_v4_connect`: a bound socket keeps its
                             // address and port (`inet_saddr`, `inet_num`).
@@ -11546,6 +11641,7 @@ impl SocketFile {
                                 local_port: bound.map_or(0, |(_, p)| p),
                                 oif,
                                 priority,
+                                mark,
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
                             // handshake is waited for (or not) by the caller.
@@ -13803,6 +13899,11 @@ fn unix_skb_truesize(unit: usize) -> usize {
 /// so it does not pin the refcount.)
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        // UDP_CORK/MSG_MORE: flush the pending datagram on close
+        // (Linux `udp_destruct_sock` -> `udp_flush_pending_frames`).
+        if let Some(sock) = self.self_weak.upgrade() {
+            sock.udp_cork_flush();
+        }
         // Push sealed TLS records TCP will still take, scrub the keys.
         self.ktls_release();
         // `espintcp_close`.
@@ -13883,11 +13984,11 @@ impl Drop for SocketFile {
             _ => None,
         };
         if let Some(id) = wired_tcb {
-            let zero_linger = {
+            let (linger_on, linger_sec) = {
                 let opts = self.options.lock();
-                opts.linger_on && opts.linger_sec == 0
+                (opts.linger_on, opts.linger_sec)
             };
-            let _ = narf_net::tcp_stack::close_linger(id, zero_linger);
+            let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
             crate::handlers::clear_tcb_owner(id);
         }
         // Closing this endpoint deads BOTH directions of the connection:

@@ -987,6 +987,11 @@ impl SocketFile {
         flags: u32,
         addr: Option<&SockAddr>,
     ) -> SocketOpResult {
+        if let Some(result) = self.udp_cork_gate(buf, flags, addr, |sock, combined, dest| {
+            sock.inet_dgram_send(combined, 0, dest)
+        }) {
+            return result;
+        }
         let ns = self.net_ns_id();
         // This send's IP_PKTINFO (`ip_cmsg_send`), taken before any early
         // return so it never outlives the sendmsg that carried it. A nonzero
@@ -1249,6 +1254,7 @@ impl SocketFile {
                 priority,
                 tstamp: tstamp.clone(),
                 edt_ns,
+                mark: self.options.lock().ext.mark,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1560,6 +1566,7 @@ impl SocketFile {
             priority,
             tstamp,
             edt_ns,
+            mark: self.options.lock().ext.mark,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);

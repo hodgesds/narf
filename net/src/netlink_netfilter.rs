@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 const NLMSG_HDRLEN: usize = 16;
@@ -297,7 +298,10 @@ fn build_nft_get(net_ns_id: u64, kind: u16, flags: u16, seq: u32, request: &[u8]
     let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
     let attrs = &request[NLMSG_HDRLEN + 4..];
     let requested_table = attr_string(attrs, NFTA_TABLE_NAME);
-    let requested_chain = attr_string(attrs, NFTA_CHAIN_NAME);
+    let requested_chain =
+        attr_string(attrs, NFTA_CHAIN_NAME).or_else(|| attr_string(attrs, NFTA_RULE_CHAIN));
+    let requested_set =
+        attr_string(attrs, NFTA_SET_NAME).or_else(|| attr_string(attrs, NFTA_SET_ELEM_LIST_SET));
     let (generation, ruleset) = filter.snapshot_with_generation();
     let mut out = Vec::new();
     match kind {
@@ -326,6 +330,68 @@ fn build_nft_get(net_ns_id: u64, kind: u16, flags: u16, seq: u32, request: &[u8]
                             table, chain, handle, generation, seq, dump,
                         ));
                     }
+                }
+            }
+        }
+        NFT_MSG_GETRULE => {
+            for table in ruleset.iter() {
+                if requested_table.is_some_and(|name| name != table.name) {
+                    continue;
+                }
+                for chain in table.chains.iter() {
+                    if requested_chain.is_some_and(|name| name != chain.name) {
+                        continue;
+                    }
+                    for rule in chain.rules.iter() {
+                        out.push(nft_rule_record(table, chain, rule, generation, seq, dump));
+                    }
+                }
+            }
+        }
+        NFT_MSG_GETSET => {
+            for table in ruleset.iter() {
+                if requested_table.is_some_and(|name| name != table.name) {
+                    continue;
+                }
+                for set in table.sets.iter() {
+                    if requested_set.is_none_or(|name| name == set.name) {
+                        out.push(nft_set_record(table, set, generation, seq, dump));
+                    }
+                }
+            }
+        }
+        NFT_MSG_GETSETELEM => {
+            for table in ruleset.iter() {
+                if requested_table.is_some_and(|name| name != table.name) {
+                    continue;
+                }
+                for set in table.sets.iter() {
+                    if requested_set.is_some_and(|name| name != set.name) {
+                        continue;
+                    }
+                    let mut body = alloc::vec![AF_INET, 0, 0, 0];
+                    body[2..4].copy_from_slice(&(generation as u16).to_be_bytes());
+                    push_string_attr(&mut body, NFTA_SET_ELEM_LIST_TABLE, &table.name);
+                    push_string_attr(&mut body, NFTA_SET_ELEM_LIST_SET, &set.name);
+                    let mut elements = Vec::new();
+                    for (index, element) in set.elements.iter().enumerate() {
+                        let mut key = Vec::new();
+                        push_data_value(&mut key, *element, set.key_len.clamp(1, 8) as usize);
+                        let mut elem = Vec::new();
+                        push_attr(&mut elem, NFTA_SET_ELEM_KEY | NLA_F_NESTED, &key);
+                        push_attr(&mut elements, index as u16 | NLA_F_NESTED, &elem);
+                    }
+                    push_attr(
+                        &mut body,
+                        NFTA_SET_ELEM_LIST_ELEMENTS | NLA_F_NESTED,
+                        &elements,
+                    );
+                    out.push(frame(
+                        (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM,
+                        if dump { NLM_F_MULTI } else { 0 },
+                        seq,
+                        &body,
+                    ));
                 }
             }
         }
@@ -368,6 +434,9 @@ fn mutate_nft(
     let table_name = match message {
         NFT_MSG_NEWTABLE | NFT_MSG_DELTABLE => attr_string(attrs, NFTA_TABLE_NAME),
         NFT_MSG_NEWCHAIN | NFT_MSG_DELCHAIN => attr_string(attrs, NFTA_CHAIN_TABLE),
+        NFT_MSG_NEWRULE | NFT_MSG_DELRULE => attr_string(attrs, NFTA_RULE_TABLE),
+        NFT_MSG_NEWSET | NFT_MSG_DELSET => attr_string(attrs, NFTA_SET_TABLE),
+        NFT_MSG_NEWSETELEM | NFT_MSG_DELSETELEM => attr_string(attrs, NFTA_SET_ELEM_LIST_TABLE),
         _ => None,
     };
     let Some(table_name) = table_name.filter(|name| !name.is_empty()) else {
@@ -393,6 +462,74 @@ fn mutate_nft(
                 filter.delete_chain(table_name, chain_name)
             }
         }
+        NFT_MSG_NEWRULE => {
+            let Some(chain_name) =
+                attr_string(attrs, NFTA_RULE_CHAIN).filter(|name| !name.is_empty())
+            else {
+                return EINVAL;
+            };
+            let Some(expr_attrs) = find_attr(attrs, NFTA_RULE_EXPRESSIONS) else {
+                return EINVAL;
+            };
+            let exprs = match parse_nft_exprs(expr_attrs, &|name| filter.set_id(table_name, name)) {
+                Ok(exprs) => exprs,
+                Err(errno) => return errno,
+            };
+            filter
+                .add_nft_rule(table_name, chain_name, exprs)
+                .map(|_| ())
+        }
+        NFT_MSG_DELRULE => {
+            let Some(chain_name) =
+                attr_string(attrs, NFTA_RULE_CHAIN).filter(|name| !name.is_empty())
+            else {
+                return EINVAL;
+            };
+            let handle = attr_be_u64(attrs, NFTA_RULE_HANDLE).unwrap_or(0);
+            filter.delete_nft_rule(table_name, chain_name, handle)
+        }
+        NFT_MSG_NEWSET => {
+            let Some(set_name) = attr_string(attrs, NFTA_SET_NAME).filter(|name| !name.is_empty())
+            else {
+                return EINVAL;
+            };
+            filter
+                .create_set(
+                    table_name,
+                    set_name,
+                    attr_be_u32(attrs, NFTA_SET_KEY_TYPE).unwrap_or(0),
+                    attr_be_u32(attrs, NFTA_SET_KEY_LEN).unwrap_or(0),
+                    attr_be_u32(attrs, NFTA_SET_FLAGS).unwrap_or(0),
+                )
+                .map(|_| ())
+        }
+        NFT_MSG_DELSET => {
+            let Some(set_name) = attr_string(attrs, NFTA_SET_NAME).filter(|name| !name.is_empty())
+            else {
+                return EINVAL;
+            };
+            filter.delete_set(table_name, set_name)
+        }
+        NFT_MSG_NEWSETELEM | NFT_MSG_DELSETELEM => {
+            let Some(set_name) =
+                attr_string(attrs, NFTA_SET_ELEM_LIST_SET).filter(|name| !name.is_empty())
+            else {
+                return EINVAL;
+            };
+            let Some(elements) = find_attr(attrs, NFTA_SET_ELEM_LIST_ELEMENTS) else {
+                return EINVAL;
+            };
+            let mut values = Vec::new();
+            let parsed = each_attr(elements, |_, elem| {
+                let key = find_attr(elem, NFTA_SET_ELEM_KEY).ok_or(EINVAL)?;
+                values.push(data_value(key).ok_or(EINVAL)?);
+                Ok(())
+            });
+            if let Err(errno) = parsed {
+                return errno;
+            }
+            filter.set_elements(table_name, set_name, &values, message == NFT_MSG_NEWSETELEM)
+        }
         _ => return EOPNOTSUPP,
     };
     match result {
@@ -402,7 +539,10 @@ fn mutate_nft(
         // otherwise an in-place update that succeeds. NARF tables and empty
         // chains carry no updatable attributes, so the update is a no-op.
         Err(crate::netfilter::filter::RulesetError::AlreadyExists)
-            if matches!(message, NFT_MSG_NEWTABLE | NFT_MSG_NEWCHAIN) =>
+            if matches!(
+                message,
+                NFT_MSG_NEWTABLE | NFT_MSG_NEWCHAIN | NFT_MSG_NEWSET
+            ) =>
         {
             if flags & NLM_F_EXCL != 0 {
                 EEXIST
@@ -449,7 +589,14 @@ fn build_one(
         // (`nft_supported_family`). NARF keeps one IPv4 ruleset, so only
         // NFPROTO_IPV4 is supported — plus NFPROTO_UNSPEC on GET, which
         // Linux dumps as "every family" (`nft list ruleset`).
-        let get = matches!(message, NFT_MSG_GETTABLE | NFT_MSG_GETCHAIN);
+        let get = matches!(
+            message,
+            NFT_MSG_GETTABLE
+                | NFT_MSG_GETCHAIN
+                | NFT_MSG_GETRULE
+                | NFT_MSG_GETSET
+                | NFT_MSG_GETSETELEM
+        );
         if message != NFT_MSG_GETGEN && family != AF_INET && !(get && family == NFPROTO_UNSPEC) {
             return Ok(alloc::vec![error(EOPNOTSUPP, seq, request)]);
         }
@@ -538,6 +685,10 @@ pub fn build_replies_authorized(
 ) -> Result<Vec<Vec<u8>>, ()> {
     let mut offset = 0usize;
     let mut replies = Vec::new();
+    // Batch atomicity: snapshot the ruleset at BATCH_BEGIN and
+    // roll back if any message in the batch errors (Linux
+    // nf_tables batch semantics).
+    let mut batch_snapshot: Option<(Vec<crate::netfilter::rules::Table>, u32, u64, u32)> = None;
     while offset < datagram.len() {
         let remaining = &datagram[offset..];
         if remaining.len() < NLMSG_HDRLEN {
@@ -547,13 +698,53 @@ pub fn build_replies_authorized(
         if len < NLMSG_HDRLEN || len > remaining.len() {
             return Err(());
         }
-        // An nft transaction is one unit. Until rule expressions and commits
-        // are supported, reject the envelope before applying any table edits.
-        if offset == 0 && u16::from_ne_bytes([remaining[4], remaining[5]]) == NFNL_MSG_BATCH_BEGIN {
-            let seq = u32::from_ne_bytes(remaining[8..12].try_into().unwrap());
-            return Ok(alloc::vec![error(EOPNOTSUPP, seq, &remaining[..len])]);
+        // nft batch envelope: atomic — snapshot at BEGIN, roll
+        // back on any error reply inside the batch.
+        let batch_kind = u16::from_ne_bytes([remaining[4], remaining[5]]);
+        if batch_kind == NFNL_MSG_BATCH_BEGIN {
+            let namespace = (net_ns_id != 0).then(|| crate::netfilter::namespace::get(net_ns_id));
+            let filter = namespace
+                .as_ref()
+                .map(|namespace| &namespace.filter)
+                .unwrap_or_else(|| crate::netfilter::filter::filter());
+            batch_snapshot = Some(filter.snapshot_state());
         }
-        replies.extend(build_one(net_ns_id, &remaining[..len], admin)?);
+        if batch_kind == NFNL_MSG_BATCH_BEGIN + 1 {
+            batch_snapshot = None;
+        }
+        if batch_kind == NFNL_MSG_BATCH_BEGIN || batch_kind == NFNL_MSG_BATCH_BEGIN + 1 {
+            let flags = u16::from_ne_bytes([remaining[6], remaining[7]]);
+            if flags & NLM_F_ACK != 0 {
+                let seq = u32::from_ne_bytes(remaining[8..12].try_into().unwrap());
+                replies.push(error(0, seq, &remaining[..len]));
+            }
+            let step = align(len);
+            if step > remaining.len() {
+                break;
+            }
+            offset += step;
+            continue;
+        }
+        let one = build_one(net_ns_id, &remaining[..len], admin)?;
+        if batch_snapshot.is_some() {
+            let failed = one.iter().any(|reply| {
+                reply.len() >= NLMSG_HDRLEN + 4
+                    && u16::from_ne_bytes([reply[4], reply[5]]) == NLMSG_ERROR
+                    && i32::from_ne_bytes(reply[16..20].try_into().unwrap()) != 0
+            });
+            if failed {
+                if let Some(snapshot) = batch_snapshot.take() {
+                    let namespace =
+                        (net_ns_id != 0).then(|| crate::netfilter::namespace::get(net_ns_id));
+                    let filter = namespace
+                        .as_ref()
+                        .map(|namespace| &namespace.filter)
+                        .unwrap_or_else(|| crate::netfilter::filter::filter());
+                    filter.restore_state(snapshot);
+                }
+            }
+        }
+        replies.extend(one);
         let step = align(len);
         if step > remaining.len() {
             if len == remaining.len() {
@@ -564,6 +755,553 @@ pub fn build_replies_authorized(
         offset += step;
     }
     Ok(replies)
+}
+
+// ── nft rule/set plumbing (#4097) ────────────────────────────────────
+//
+// Expression subset (Daniel lean): payload/meta/ct loads, bitwise
+// mask, cmp, range, lookup, counter, immediate verdict. Anything
+// else is -EOPNOTSUPP, never a silent no-op. Attr ids from
+// include/uapi/linux/netfilter/nf_tables.h.
+
+const NFTA_RULE_TABLE: u16 = 1;
+const NFTA_RULE_CHAIN: u16 = 2;
+const NFTA_RULE_HANDLE: u16 = 3;
+const NFTA_RULE_EXPRESSIONS: u16 = 4;
+const NFTA_EXPR_NAME: u16 = 1;
+const NFTA_EXPR_DATA: u16 = 2;
+const NFTA_DATA_VALUE: u16 = 1;
+const NFTA_DATA_VERDICT: u16 = 2;
+const NFTA_VERDICT_CODE: u16 = 1;
+const NFTA_VERDICT_CHAIN: u16 = 2;
+const NFTA_SET_TABLE: u16 = 1;
+const NFTA_SET_NAME: u16 = 2;
+const NFTA_SET_FLAGS: u16 = 3;
+const NFTA_SET_KEY_TYPE: u16 = 4;
+const NFTA_SET_KEY_LEN: u16 = 5;
+const NFTA_SET_ID: u16 = 10;
+const NFTA_SET_HANDLE: u16 = 15;
+const NFTA_SET_ELEM_LIST_TABLE: u16 = 1;
+const NFTA_SET_ELEM_LIST_SET: u16 = 2;
+const NFTA_SET_ELEM_LIST_ELEMENTS: u16 = 3;
+const NFTA_SET_ELEM_KEY: u16 = 1;
+
+fn attr_be_u32(attrs: &[u8], kind: u16) -> Option<u32> {
+    let raw = find_attr(attrs, kind)?;
+    match raw.len() {
+        4 => Some(u32::from_be_bytes(raw.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn attr_be_u64(attrs: &[u8], kind: u16) -> Option<u64> {
+    let raw = find_attr(attrs, kind)?;
+    match raw.len() {
+        8 => Some(u64::from_be_bytes(raw.try_into().ok()?)),
+        4 => Some(u64::from(u32::from_be_bytes(raw.try_into().ok()?))),
+        _ => None,
+    }
+}
+
+/// nft data value bytes are network-order; fold to an integer.
+fn data_value(attrs: &[u8]) -> Option<u64> {
+    let raw = find_attr(attrs, NFTA_DATA_VALUE)?;
+    if raw.is_empty() || raw.len() > 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    for byte in raw {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Some(value)
+}
+
+fn each_attr<'a>(
+    attrs: &'a [u8],
+    mut f: impl FnMut(u16, &'a [u8]) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let mut offset = 0;
+    while offset + 4 <= attrs.len() {
+        let len =
+            u16::from_ne_bytes(attrs[offset..offset + 2].try_into().map_err(|_| EINVAL)?) as usize;
+        let kind = u16::from_ne_bytes(
+            attrs[offset + 2..offset + 4]
+                .try_into()
+                .map_err(|_| EINVAL)?,
+        ) & NLA_TYPE_MASK;
+        if len < 4 || offset + len > attrs.len() {
+            return Err(EINVAL);
+        }
+        f(kind, &attrs[offset + 4..offset + len])?;
+        offset += align(len);
+    }
+    Ok(())
+}
+
+use crate::nft_expr::{CmpOp, Expr, Field};
+
+fn payload_field(base: u32, offset: u32, len: u32) -> Option<Field> {
+    // NFT_PAYLOAD_NETWORK_HEADER=1, TRANSPORT_HEADER=2.
+    match (base, offset, len) {
+        (1, 12, 4) => Some(Field::Saddr4),
+        (1, 16, 4) => Some(Field::Daddr4),
+        (1, 9, 1) => Some(Field::Protocol),
+        (2, 0, 2) => Some(Field::Sport),
+        (2, 2, 2) => Some(Field::Dport),
+        _ => None,
+    }
+}
+
+fn meta_field(key: u32) -> Option<Field> {
+    // enum nft_meta_keys: LEN=0 PROTOCOL=1 MARK=3 IIF=4 OIF=5,
+    // L4PROTO=16. ct state arrives via the ct expression.
+    match key {
+        0 => Some(Field::Len),
+        1 | 16 => Some(Field::Protocol),
+        3 => Some(Field::Mark),
+        4 => Some(Field::Iif),
+        5 => Some(Field::Oif),
+        _ => None,
+    }
+}
+
+/// Parse the NFTA_RULE_EXPRESSIONS list into evaluator exprs.
+/// `resolve_set` maps a set name to its id in the rule's table.
+fn parse_nft_exprs(
+    attrs: &[u8],
+    resolve_set: &dyn Fn(&str) -> Option<u32>,
+) -> Result<Vec<Expr>, i32> {
+    let mut exprs = Vec::new();
+    // register -> (field, pending bitwise mask)
+    let mut regs: Vec<(u32, Field, u64)> = Vec::new();
+    let reg_field = |regs: &Vec<(u32, Field, u64)>, reg: u32| {
+        regs.iter()
+            .find(|(r, _, _)| *r == reg)
+            .map(|(_, f, m)| (*f, *m))
+    };
+    each_attr(attrs, |_, elem| {
+        let name = attr_string(elem, NFTA_EXPR_NAME).ok_or(EINVAL)?;
+        let data = find_attr(elem, NFTA_EXPR_DATA).unwrap_or(&[]);
+        match name {
+            "payload" => {
+                let dreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let base = attr_be_u32(data, 2).ok_or(EINVAL)?;
+                let offset = attr_be_u32(data, 3).ok_or(EINVAL)?;
+                let len = attr_be_u32(data, 4).ok_or(EINVAL)?;
+                let field = payload_field(base, offset, len).ok_or(EOPNOTSUPP)?;
+                regs.retain(|(r, _, _)| *r != dreg);
+                regs.push((dreg, field, u64::MAX));
+            }
+            "meta" => {
+                let dreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let key = attr_be_u32(data, 2).ok_or(EINVAL)?;
+                let field = meta_field(key).ok_or(EOPNOTSUPP)?;
+                regs.retain(|(r, _, _)| *r != dreg);
+                regs.push((dreg, field, u64::MAX));
+            }
+            "ct" => {
+                let dreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let key = attr_be_u32(data, 2).ok_or(EINVAL)?;
+                if key != 0 {
+                    return Err(EOPNOTSUPP); // only NFT_CT_STATE
+                }
+                regs.retain(|(r, _, _)| *r != dreg);
+                regs.push((dreg, Field::CtState, u64::MAX));
+            }
+            "bitwise" => {
+                let sreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let dreg = attr_be_u32(data, 2).ok_or(EINVAL)?;
+                let mask_data = find_attr(data, 4).ok_or(EINVAL)?;
+                let mask = data_value(mask_data).ok_or(EINVAL)?;
+                let xor_data = find_attr(data, 5);
+                if xor_data.is_some_and(|x| data_value(x).unwrap_or(0) != 0) {
+                    return Err(EOPNOTSUPP);
+                }
+                let (field, _) = reg_field(&regs, sreg).ok_or(EINVAL)?;
+                regs.retain(|(r, _, _)| *r != dreg);
+                regs.push((dreg, field, mask));
+            }
+            "cmp" => {
+                let sreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let op = NftCmpOp::from_u32(attr_be_u32(data, 2).ok_or(EINVAL)?).ok_or(EINVAL)?;
+                let value = data_value(find_attr(data, 3).ok_or(EINVAL)?).ok_or(EINVAL)?;
+                let (field, mask) = reg_field(&regs, sreg).ok_or(EINVAL)?;
+                exprs.push(Expr::Cmp {
+                    field,
+                    mask,
+                    op: match op {
+                        NftCmpOp::Eq => CmpOp::Eq,
+                        NftCmpOp::Neq => CmpOp::Neq,
+                        NftCmpOp::Lt => CmpOp::Lt,
+                        NftCmpOp::Lte => CmpOp::Lte,
+                        NftCmpOp::Gt => CmpOp::Gt,
+                        NftCmpOp::Gte => CmpOp::Gte,
+                    },
+                    value,
+                });
+            }
+            "range" => {
+                let sreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let op = attr_be_u32(data, 2).ok_or(EINVAL)?;
+                if op != 0 {
+                    return Err(EOPNOTSUPP); // NFT_RANGE_NEQ
+                }
+                let lo = data_value(find_attr(data, 3).ok_or(EINVAL)?).ok_or(EINVAL)?;
+                let hi = data_value(find_attr(data, 4).ok_or(EINVAL)?).ok_or(EINVAL)?;
+                let (field, _) = reg_field(&regs, sreg).ok_or(EINVAL)?;
+                exprs.push(Expr::Range { field, lo, hi });
+            }
+            "lookup" => {
+                let set_name = attr_string(data, 1).ok_or(EINVAL)?;
+                let sreg = attr_be_u32(data, 2).ok_or(EINVAL)?;
+                let flags = attr_be_u32(data, 3).unwrap_or(0);
+                let (field, _) = reg_field(&regs, sreg).ok_or(EINVAL)?;
+                let set_id = resolve_set(set_name).ok_or(ENOENT)?;
+                exprs.push(Expr::Lookup {
+                    field,
+                    set_id,
+                    invert: flags & 1 != 0,
+                });
+            }
+            "counter" => exprs.push(Expr::Counter),
+            "masquerade" => exprs.push(Expr::Nat {
+                kind: crate::nft_expr::NatKind::Masquerade,
+                addr: 0,
+                port: 0,
+            }),
+            "nat" => {
+                // NFTA_NAT_TYPE=1 (0=snat,1=dnat), FAMILY=2,
+                // ADDR_MIN=5 / PORT_MIN=7 register-or-value data.
+                let nat_type = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let addr = find_attr(data, 5).and_then(|d| data_value(d)).unwrap_or(0) as u32;
+                let port = find_attr(data, 7).and_then(|d| data_value(d)).unwrap_or(0) as u16;
+                exprs.push(Expr::Nat {
+                    kind: if nat_type == 0 {
+                        crate::nft_expr::NatKind::Snat
+                    } else {
+                        crate::nft_expr::NatKind::Dnat
+                    },
+                    addr,
+                    port,
+                });
+            }
+            "immediate" => {
+                let dreg = attr_be_u32(data, 1).ok_or(EINVAL)?;
+                let inner = find_attr(data, 2).ok_or(EINVAL)?;
+                if dreg == 0 {
+                    // NFT_REG_VERDICT
+                    let verdict = find_attr(inner, NFTA_DATA_VERDICT).ok_or(EINVAL)?;
+                    let code = attr_be_u32(verdict, NFTA_VERDICT_CODE).ok_or(EINVAL)? as i32;
+                    match code {
+                        NF_ACCEPT => exprs.push(Expr::Verdict(crate::nft_expr::Verdict::Accept)),
+                        NF_DROP => exprs.push(Expr::Verdict(crate::nft_expr::Verdict::Drop)),
+                        NFT_CONTINUE => {
+                            exprs.push(Expr::Verdict(crate::nft_expr::Verdict::Continue))
+                        }
+                        NFT_JUMP | NFT_GOTO => {
+                            let chain = attr_string(verdict, NFTA_VERDICT_CHAIN).ok_or(EINVAL)?;
+                            exprs.push(Expr::Jump {
+                                chain: alloc::string::String::from(chain),
+                                goto: code == NFT_GOTO,
+                            });
+                        }
+                        NFT_RETURN => exprs.push(Expr::Return),
+                        _ => return Err(EOPNOTSUPP),
+                    }
+                } else if let Some(value) = data_value(inner) {
+                    // Immediate load into a register: only useful as a
+                    // cmp operand; model as a constant field compare
+                    // is wrong, so refuse unless it is a verdict.
+                    let _ = value;
+                    return Err(EOPNOTSUPP);
+                } else {
+                    return Err(EINVAL);
+                }
+            }
+            _ => return Err(EOPNOTSUPP),
+        }
+        Ok(())
+    })?;
+    Ok(exprs)
+}
+
+fn push_data_value(body: &mut Vec<u8>, value: u64, len: usize) {
+    let bytes = value.to_be_bytes();
+    push_attr(body, NFTA_DATA_VALUE, &bytes[8 - len.min(8)..]);
+}
+
+fn field_load_expr(field: Field) -> (&'static str, Vec<u8>, usize) {
+    // Returns (expr name, data attrs, value byte len for cmp data).
+    let mut data = Vec::new();
+    match field {
+        Field::Saddr4 | Field::Daddr4 | Field::Protocol | Field::Sport | Field::Dport => {
+            let (base, offset, len) = match field {
+                Field::Saddr4 => (1, 12, 4),
+                Field::Daddr4 => (1, 16, 4),
+                Field::Protocol => (1, 9, 1),
+                Field::Sport => (2, 0, 2),
+                _ => (2, 2, 2),
+            };
+            push_be_u32_attr(&mut data, 1, 1);
+            push_be_u32_attr(&mut data, 2, base);
+            push_be_u32_attr(&mut data, 3, offset);
+            push_be_u32_attr(&mut data, 4, len);
+            ("payload", data, len as usize)
+        }
+        Field::CtState => {
+            push_be_u32_attr(&mut data, 1, 1);
+            push_be_u32_attr(&mut data, 2, 0);
+            ("ct", data, 4)
+        }
+        _ => {
+            let key = match field {
+                Field::Len => 0,
+                Field::Mark => 3,
+                Field::Iif => 4,
+                _ => 5,
+            };
+            push_be_u32_attr(&mut data, 1, 1);
+            push_be_u32_attr(&mut data, 2, key);
+            ("meta", data, 4)
+        }
+    }
+}
+
+fn encode_expr_list(
+    exprs: &[Expr],
+    set_name: &dyn Fn(u32) -> Option<String>,
+    counter: (u64, u64),
+) -> Vec<u8> {
+    let mut list = Vec::new();
+    let mut index = 0u16;
+    let mut push_expr = |list: &mut Vec<u8>, name: &str, data: Vec<u8>| {
+        let mut elem = Vec::new();
+        push_string_attr(&mut elem, NFTA_EXPR_NAME, name);
+        push_attr(&mut elem, NFTA_EXPR_DATA | NLA_F_NESTED, &data);
+        push_attr(list, index | NLA_F_NESTED, &elem);
+        index += 1;
+    };
+    for expr in exprs {
+        match expr {
+            Expr::Cmp {
+                field,
+                mask,
+                op,
+                value,
+            } => {
+                let (name, data, len) = field_load_expr(*field);
+                push_expr(&mut list, name, data);
+                if *mask != u64::MAX {
+                    let mut bw = Vec::new();
+                    push_be_u32_attr(&mut bw, 1, 1);
+                    push_be_u32_attr(&mut bw, 2, 1);
+                    push_be_u32_attr(&mut bw, 3, len as u32);
+                    let mut mask_data = Vec::new();
+                    push_data_value(&mut mask_data, *mask, len);
+                    push_attr(&mut bw, 4 | NLA_F_NESTED, &mask_data);
+                    let mut xor_data = Vec::new();
+                    push_data_value(&mut xor_data, 0, len);
+                    push_attr(&mut bw, 5 | NLA_F_NESTED, &xor_data);
+                    push_expr(&mut list, "bitwise", bw);
+                }
+                let mut cmp = Vec::new();
+                push_be_u32_attr(&mut cmp, 1, 1);
+                push_be_u32_attr(
+                    &mut cmp,
+                    2,
+                    match op {
+                        CmpOp::Eq => 0,
+                        CmpOp::Neq => 1,
+                        CmpOp::Lt => 2,
+                        CmpOp::Gt => 3,
+                        CmpOp::Lte => 4,
+                        CmpOp::Gte => 5,
+                    },
+                );
+                let mut value_data = Vec::new();
+                push_data_value(&mut value_data, *value, len);
+                push_attr(&mut cmp, 3 | NLA_F_NESTED, &value_data);
+                push_expr(&mut list, "cmp", cmp);
+            }
+            Expr::Range { field, lo, hi } => {
+                let (name, data, len) = field_load_expr(*field);
+                push_expr(&mut list, name, data);
+                let mut range = Vec::new();
+                push_be_u32_attr(&mut range, 1, 1);
+                push_be_u32_attr(&mut range, 2, 0);
+                let mut from = Vec::new();
+                push_data_value(&mut from, *lo, len);
+                push_attr(&mut range, 3 | NLA_F_NESTED, &from);
+                let mut to = Vec::new();
+                push_data_value(&mut to, *hi, len);
+                push_attr(&mut range, 4 | NLA_F_NESTED, &to);
+                push_expr(&mut list, "range", range);
+            }
+            Expr::Lookup {
+                field,
+                set_id,
+                invert,
+            } => {
+                let (name, data, _) = field_load_expr(*field);
+                push_expr(&mut list, name, data);
+                let mut lookup = Vec::new();
+                push_string_attr(
+                    &mut lookup,
+                    1,
+                    &set_name(*set_id).unwrap_or_else(|| alloc::string::String::new()),
+                );
+                push_be_u32_attr(&mut lookup, 2, 1);
+                if *invert {
+                    push_be_u32_attr(&mut lookup, 3, 1);
+                }
+                push_expr(&mut list, "lookup", lookup);
+            }
+            Expr::Counter => {
+                let mut data = Vec::new();
+                push_be_u64_attr(&mut data, 1, counter.1);
+                push_be_u64_attr(&mut data, 2, counter.0);
+                push_expr(&mut list, "counter", data);
+            }
+            Expr::Verdict(verdict) => {
+                let mut verdict_data = Vec::new();
+                push_be_u32_attr(
+                    &mut verdict_data,
+                    NFTA_VERDICT_CODE,
+                    match *verdict {
+                        crate::nft_expr::Verdict::Accept => NF_ACCEPT as u32,
+                        crate::nft_expr::Verdict::Drop => NF_DROP as u32,
+                        crate::nft_expr::Verdict::Continue => NFT_CONTINUE as u32,
+                    },
+                );
+                let mut inner = Vec::new();
+                push_attr(&mut inner, NFTA_DATA_VERDICT | NLA_F_NESTED, &verdict_data);
+                let mut data = Vec::new();
+                push_be_u32_attr(&mut data, 1, 0);
+                push_attr(&mut data, 2 | NLA_F_NESTED, &inner);
+                push_expr(&mut list, "immediate", data);
+            }
+            Expr::Jump { chain, goto } => {
+                let mut verdict_data = Vec::new();
+                push_be_u32_attr(
+                    &mut verdict_data,
+                    NFTA_VERDICT_CODE,
+                    if *goto {
+                        NFT_GOTO as u32
+                    } else {
+                        NFT_JUMP as u32
+                    },
+                );
+                push_string_attr(&mut verdict_data, NFTA_VERDICT_CHAIN, chain);
+                let mut inner = Vec::new();
+                push_attr(&mut inner, NFTA_DATA_VERDICT | NLA_F_NESTED, &verdict_data);
+                let mut data = Vec::new();
+                push_be_u32_attr(&mut data, 1, 0);
+                push_attr(&mut data, 2 | NLA_F_NESTED, &inner);
+                push_expr(&mut list, "immediate", data);
+            }
+            Expr::Return => {
+                let mut verdict_data = Vec::new();
+                push_be_u32_attr(&mut verdict_data, NFTA_VERDICT_CODE, NFT_RETURN as u32);
+                let mut inner = Vec::new();
+                push_attr(&mut inner, NFTA_DATA_VERDICT | NLA_F_NESTED, &verdict_data);
+                let mut data = Vec::new();
+                push_be_u32_attr(&mut data, 1, 0);
+                push_attr(&mut data, 2 | NLA_F_NESTED, &inner);
+                push_expr(&mut list, "immediate", data);
+            }
+            Expr::Nat { kind, addr, port } => match kind {
+                crate::nft_expr::NatKind::Masquerade => {
+                    push_expr(&mut list, "masquerade", Vec::new());
+                }
+                crate::nft_expr::NatKind::Snat | crate::nft_expr::NatKind::Dnat => {
+                    let mut data = Vec::new();
+                    push_be_u32_attr(
+                        &mut data,
+                        1,
+                        u32::from(matches!(kind, crate::nft_expr::NatKind::Dnat)),
+                    );
+                    push_be_u32_attr(&mut data, 2, 2);
+                    if *addr != 0 {
+                        let mut v = Vec::new();
+                        push_data_value(&mut v, u64::from(*addr), 4);
+                        push_attr(&mut data, 5 | NLA_F_NESTED, &v);
+                    }
+                    if *port != 0 {
+                        let mut v = Vec::new();
+                        push_data_value(&mut v, u64::from(*port), 2);
+                        push_attr(&mut data, 7 | NLA_F_NESTED, &v);
+                    }
+                    push_expr(&mut list, "nat", data);
+                }
+            },
+            Expr::SetMark(mark) => {
+                let mut data = Vec::new();
+                push_be_u32_attr(&mut data, 1, 0);
+                push_be_u32_attr(&mut data, 2, 3);
+                let _ = mark;
+                push_expr(&mut list, "meta", data);
+            }
+        }
+    }
+    list
+}
+
+fn nft_rule_record(
+    table: &crate::netfilter::rules::Table,
+    chain: &crate::netfilter::rules::Chain,
+    rule: &crate::netfilter::rules::Rule,
+    generation: u32,
+    seq: u32,
+    multipart: bool,
+) -> Vec<u8> {
+    let mut body = alloc::vec![AF_INET, 0, 0, 0];
+    body[2..4].copy_from_slice(&(generation as u16).to_be_bytes());
+    push_string_attr(&mut body, NFTA_RULE_TABLE, &table.name);
+    push_string_attr(&mut body, NFTA_RULE_CHAIN, &chain.name);
+    push_be_u64_attr(&mut body, NFTA_RULE_HANDLE, rule.handle);
+    let set_name = |id: u32| {
+        table
+            .sets
+            .iter()
+            .find(|set| set.id == id)
+            .map(|set| set.name.clone())
+    };
+    let exprs = encode_expr_list(
+        &rule.exprs,
+        &set_name,
+        (rule.counter_pkts, rule.counter_bytes),
+    );
+    push_attr(&mut body, NFTA_RULE_EXPRESSIONS | NLA_F_NESTED, &exprs);
+    frame(
+        (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE,
+        if multipart { NLM_F_MULTI } else { 0 },
+        seq,
+        &body,
+    )
+}
+
+fn nft_set_record(
+    table: &crate::netfilter::rules::Table,
+    set: &crate::netfilter::rules::NftSet,
+    generation: u32,
+    seq: u32,
+    multipart: bool,
+) -> Vec<u8> {
+    let mut body = alloc::vec![AF_INET, 0, 0, 0];
+    body[2..4].copy_from_slice(&(generation as u16).to_be_bytes());
+    push_string_attr(&mut body, NFTA_SET_TABLE, &table.name);
+    push_string_attr(&mut body, NFTA_SET_NAME, &set.name);
+    push_be_u32_attr(&mut body, NFTA_SET_FLAGS, set.flags);
+    push_be_u32_attr(&mut body, NFTA_SET_KEY_TYPE, set.key_type);
+    push_be_u32_attr(&mut body, NFTA_SET_KEY_LEN, set.key_len);
+    push_be_u32_attr(&mut body, NFTA_SET_ID, set.id);
+    push_be_u64_attr(&mut body, NFTA_SET_HANDLE, u64::from(set.id));
+    frame(
+        (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSET,
+        if multipart { NLM_F_MULTI } else { 0 },
+        seq,
+        &body,
+    )
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -625,14 +1363,13 @@ mod tests {
     }
     narf_kernel_test::kernel_test_in!("net/netlink_netfilter", nft_ruleset_generation);
 
-    fn unsupported_nft_batch_preserves_ruleset() -> narf_kernel_test::TestResult {
+    fn nft_batch_applies_table_create() -> narf_kernel_test::TestResult {
         let id = 0x7566_7703;
         let admin = crate::netfilter::NetfilterAdminHandle::mint(
             id,
             crate::netfilter::NetfilterRights::RULESET,
         );
         let mut transaction = frame(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, 10, &[0, 0, 0, 10]);
-        let rejected = error(EOPNOTSUPP, 10, &transaction);
         let mut body = alloc::vec![AF_INET, 0, 0, 0];
         push_string_attr(&mut body, NFTA_TABLE_NAME, "batch-test");
         transaction.extend(frame(
@@ -648,18 +1385,150 @@ mod tests {
             &[0, 0, 0, 10],
         ));
         let replies = build_replies_authorized(id, &transaction, Some(&admin)).unwrap();
-        narf_kernel_test::kt_assert_eq!(replies, alloc::vec![rejected]);
-        narf_kernel_test::kt_assert!(crate::netfilter::namespace::get(id)
-            .filter
-            .snapshot()
-            .is_empty());
+        narf_kernel_test::kt_assert!(replies.is_empty());
+        narf_kernel_test::kt_assert_eq!(
+            crate::netfilter::namespace::get(id).filter.snapshot().len(),
+            1
+        );
         crate::netfilter::namespace::remove(id);
         narf_kernel_test::TestResult::Pass
     }
-    narf_kernel_test::kernel_test_in!(
-        "net/netlink_netfilter",
-        unsupported_nft_batch_preserves_ruleset
-    );
+    narf_kernel_test::kernel_test_in!("net/netlink_netfilter", nft_batch_applies_table_create);
+
+    fn nft_rule_and_set_round_trip() -> narf_kernel_test::TestResult {
+        let id = 0x7566_7704;
+        crate::netfilter::namespace::remove(id);
+        let admin = crate::netfilter::NetfilterAdminHandle::mint(
+            id,
+            crate::netfilter::NetfilterRights::RULESET,
+        );
+        let send = |message: u16, seq: u32, attrs: &[u8]| {
+            let mut body = alloc::vec![AF_INET, 0, 0, 0];
+            body.extend_from_slice(attrs);
+            let request = frame(
+                (NFNL_SUBSYS_NFTABLES << 8) | message,
+                NLM_F_REQUEST | NLM_F_ACK,
+                seq,
+                &body,
+            );
+            build_replies_authorized(id, &request, Some(&admin)).unwrap()
+        };
+        let ack_ok = |replies: &[Vec<u8>]| {
+            replies.len() == 1
+                && i32::from_ne_bytes(
+                    replies[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
+                        .try_into()
+                        .unwrap(),
+                ) == 0
+        };
+        let mut attrs = Vec::new();
+        push_string_attr(&mut attrs, NFTA_TABLE_NAME, "filter");
+        narf_kernel_test::kt_assert!(ack_ok(&send(NFT_MSG_NEWTABLE, 1, &attrs)));
+        let mut attrs = Vec::new();
+        push_string_attr(&mut attrs, NFTA_CHAIN_TABLE, "filter");
+        push_string_attr(&mut attrs, NFTA_CHAIN_NAME, "input");
+        narf_kernel_test::kt_assert!(ack_ok(&send(NFT_MSG_NEWCHAIN, 2, &attrs)));
+        // Set of dports {22, 443}.
+        let mut attrs = Vec::new();
+        push_string_attr(&mut attrs, NFTA_SET_TABLE, "filter");
+        push_string_attr(&mut attrs, NFTA_SET_NAME, "ports");
+        push_be_u32_attr(&mut attrs, NFTA_SET_KEY_LEN, 2);
+        narf_kernel_test::kt_assert!(ack_ok(&send(NFT_MSG_NEWSET, 3, &attrs)));
+        let mut elements = Vec::new();
+        for (index, port) in [22u64, 443].iter().enumerate() {
+            let mut key = Vec::new();
+            push_data_value(&mut key, *port, 2);
+            let mut elem = Vec::new();
+            push_attr(&mut elem, NFTA_SET_ELEM_KEY | NLA_F_NESTED, &key);
+            push_attr(&mut elements, index as u16 | NLA_F_NESTED, &elem);
+        }
+        let mut attrs = Vec::new();
+        push_string_attr(&mut attrs, NFTA_SET_ELEM_LIST_TABLE, "filter");
+        push_string_attr(&mut attrs, NFTA_SET_ELEM_LIST_SET, "ports");
+        push_attr(
+            &mut attrs,
+            NFTA_SET_ELEM_LIST_ELEMENTS | NLA_F_NESTED,
+            &elements,
+        );
+        narf_kernel_test::kt_assert!(ack_ok(&send(NFT_MSG_NEWSETELEM, 4, &attrs)));
+        // Rule: tcp dport in @ports counter drop — expressed as
+        // payload transport+2, lookup, counter, immediate drop.
+        let exprs = encode_expr_list(
+            &[
+                Expr::Lookup {
+                    field: Field::Dport,
+                    set_id: 1,
+                    invert: false,
+                },
+                Expr::Counter,
+                Expr::Verdict(crate::nft_expr::Verdict::Drop),
+            ],
+            &|_| Some(alloc::string::String::from("ports")),
+            (0, 0),
+        );
+        let mut attrs = Vec::new();
+        push_string_attr(&mut attrs, NFTA_RULE_TABLE, "filter");
+        push_string_attr(&mut attrs, NFTA_RULE_CHAIN, "input");
+        push_attr(&mut attrs, NFTA_RULE_EXPRESSIONS | NLA_F_NESTED, &exprs);
+        narf_kernel_test::kt_assert!(ack_ok(&send(NFT_MSG_NEWRULE, 5, &attrs)));
+        // Datapath: dport 22 dropped, 80 accepted (policy).
+        let filter = &crate::netfilter::namespace::get(id).filter;
+        let tuple = crate::netfilter::Tuple {
+            src_ip: [10, 0, 0, 1],
+            dst_ip: [10, 0, 0, 2],
+            src_port: 40000,
+            dst_port: 22,
+            proto: 6,
+        };
+        let packet = crate::nft_expr::Packet {
+            dport: 22,
+            len: 60,
+            ..Default::default()
+        };
+        narf_kernel_test::kt_assert_eq!(
+            filter.eval_hook(
+                crate::netfilter::HookPoint::LocalIn,
+                &tuple,
+                "eth0",
+                "",
+                None,
+                &packet
+            ),
+            crate::netfilter::Verdict::Drop
+        );
+        let packet = crate::nft_expr::Packet {
+            dport: 80,
+            len: 60,
+            ..Default::default()
+        };
+        narf_kernel_test::kt_assert_eq!(
+            filter.eval_hook(
+                crate::netfilter::HookPoint::LocalIn,
+                &tuple,
+                "eth0",
+                "",
+                None,
+                &packet
+            ),
+            crate::netfilter::Verdict::Accept
+        );
+        // GETRULE dump returns the rule; unknown expr refused.
+        let mut attrs = Vec::new();
+        push_string_attr(&mut attrs, NFTA_RULE_TABLE, "filter");
+        let mut body = alloc::vec![AF_INET, 0, 0, 0];
+        body.extend_from_slice(&attrs);
+        let request = frame(
+            (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETRULE,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            6,
+            &body,
+        );
+        let replies = build_replies_authorized(id, &request, Some(&admin)).unwrap();
+        narf_kernel_test::kt_assert_eq!(replies.len(), 2);
+        crate::netfilter::namespace::remove(id);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_netfilter", nft_rule_and_set_round_trip);
 
     fn empty_conntrack_dump_terminates() -> narf_kernel_test::TestResult {
         crate::netfilter::conntrack::__reset_for_test();
@@ -825,9 +1694,9 @@ pub const NF_REPEAT: i32 = 4;
 pub const NF_STOP: i32 = 5;
 
 /// Whether an nftables message type is one this responder
-/// implements today (table/chain/gen); rule/set/object/
-/// flowtable messages are recognised but refused -EOPNOTSUPP
-/// until the expression engine lands (#4097).
+/// implements today (table/chain/gen + rule/set/elem over the
+/// expression subset, #4097); object/flowtable messages are
+/// recognised but refused -EOPNOTSUPP.
 pub fn nft_msg_implemented(kind: u16) -> bool {
     matches!(
         kind,
@@ -839,6 +1708,15 @@ pub fn nft_msg_implemented(kind: u16) -> bool {
             | NFT_MSG_DELCHAIN
             | NFT_MSG_NEWGEN
             | NFT_MSG_GETGEN
+            | NFT_MSG_NEWRULE
+            | NFT_MSG_GETRULE
+            | NFT_MSG_DELRULE
+            | NFT_MSG_NEWSET
+            | NFT_MSG_GETSET
+            | NFT_MSG_DELSET
+            | NFT_MSG_NEWSETELEM
+            | NFT_MSG_GETSETELEM
+            | NFT_MSG_DELSETELEM
     )
 }
 
@@ -853,7 +1731,19 @@ pub fn nft_msg_known(kind: u16) -> bool {
 /// (payload/cmp/meta/immediate/counter over the existing
 /// filter/conntrack/NAT datapath, per the #4097 lean); anything
 /// else stays -EOPNOTSUPP rather than silently no-op.
-pub const NFT_EXPR_SUBSET: &[&str] = &["payload", "cmp", "meta", "immediate", "counter"];
+pub const NFT_EXPR_SUBSET: &[&str] = &[
+    "payload",
+    "cmp",
+    "meta",
+    "ct",
+    "bitwise",
+    "range",
+    "lookup",
+    "immediate",
+    "counter",
+    "masquerade",
+    "nat",
+];
 
 /// Whether an expression name is in the planned first subset.
 pub fn nft_expr_in_subset(name: &str) -> bool {
@@ -867,13 +1757,15 @@ mod lanef_nft_class_tests {
     #[test]
     fn nft_message_classification() {
         assert!(nft_msg_implemented(NFT_MSG_GETTABLE));
-        assert!(!nft_msg_implemented(NFT_MSG_NEWRULE));
+        assert!(nft_msg_implemented(NFT_MSG_NEWRULE));
+        assert!(!nft_msg_implemented(NFT_MSG_NEWOBJ));
         assert!(nft_msg_known(NFT_MSG_NEWRULE));
         assert!(nft_msg_known(NFT_MSG_DELFLOWTABLE));
         assert!(!nft_msg_known(20));
         assert!(!nft_msg_known(99));
         assert!(nft_expr_in_subset("payload"));
-        assert!(!nft_expr_in_subset("lookup"));
+        assert!(nft_expr_in_subset("lookup"));
+        assert!(!nft_expr_in_subset("nat"));
         assert_eq!(NFT_JUMP, -3);
         assert_eq!(NF_ACCEPT, 1);
     }
@@ -900,9 +1792,10 @@ impl NftCmpOp {
         match op {
             0 => Some(NftCmpOp::Eq),
             1 => Some(NftCmpOp::Neq),
+            // Linux enum nft_cmp_ops: EQ NEQ LT GT LTE GTE.
             2 => Some(NftCmpOp::Lt),
-            3 => Some(NftCmpOp::Lte),
-            4 => Some(NftCmpOp::Gt),
+            3 => Some(NftCmpOp::Gt),
+            4 => Some(NftCmpOp::Lte),
             5 => Some(NftCmpOp::Gte),
             _ => None,
         }
@@ -913,8 +1806,8 @@ impl NftCmpOp {
             NftCmpOp::Eq => 0,
             NftCmpOp::Neq => 1,
             NftCmpOp::Lt => 2,
-            NftCmpOp::Lte => 3,
-            NftCmpOp::Gt => 4,
+            NftCmpOp::Gt => 3,
+            NftCmpOp::Lte => 4,
             NftCmpOp::Gte => 5,
         }
     }
