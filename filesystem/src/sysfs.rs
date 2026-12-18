@@ -3581,13 +3581,13 @@ pub fn populate_kernel_dir() {
 /// exists. kprobe/uprobe PMUs and `perf trace` remain #4099.
 fn populate_tracing_dir(kernel: &Arc<Kobject>) {
     let tracing = get_or_create_child(kernel, "tracing");
-    kobject_add_attr(&tracing, "available_events", || String::new());
+    kobject_add_attr(&tracing, "available_events", String::new);
     kobject_add_attr(&tracing, "available_tracers", || "nop\n".to_string());
     kobject_add_attr(&tracing, "current_tracer", || "nop\n".to_string());
     kobject_add_writable_attr(
         &tracing,
         "set_event",
-        || String::new(),
+        String::new,
         |data: &[u8]| {
             if data.iter().all(|b| b.is_ascii_whitespace()) {
                 Ok(())
@@ -3608,7 +3608,7 @@ fn populate_tracing_dir(kernel: &Arc<Kobject>) {
         kobject_add_writable_attr(
             &tracing,
             name,
-            || String::new(),
+            String::new,
             |data: &[u8]| {
                 if data.iter().all(|b| b.is_ascii_whitespace()) {
                     Ok(())

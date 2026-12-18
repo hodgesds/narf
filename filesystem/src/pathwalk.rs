@@ -2515,12 +2515,14 @@ mod tests {
 /// form is (mount id, inode id); resolution of `..` and absolute
 /// paths is decided against the pin, never against a string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct FsPin {
     pub mount_id: u64,
     pub inode_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum PathStart {
     /// Absolute path: start at the pinned root.
     Root(FsPin),
@@ -2530,6 +2532,7 @@ pub enum PathStart {
     Dirfd(FsPin),
 }
 
+#[cfg(test)]
 pub fn path_start(absolute: bool, root: FsPin, cwd: FsPin, dirfd: Option<FsPin>) -> PathStart {
     if absolute {
         PathStart::Root(root)
@@ -2546,12 +2549,14 @@ pub fn path_start(absolute: bool, root: FsPin, cwd: FsPin, dirfd: Option<FsPin>)
 /// parent directory. The jail check compares pins, so a renamed root
 /// directory is still the jail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum DotDotStep {
     ParentDir,
     CrossMountUp { mountpoint: FsPin },
     StayAtRoot,
 }
 
+#[cfg(test)]
 pub fn dotdot_step(
     current: FsPin,
     root: FsPin,
@@ -2574,12 +2579,14 @@ pub fn dotdot_step(
 /// unhashed) is `-ENOENT` even if the path string was recreated;
 /// a renamed cwd renders its new name (the pin followed the inode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum GetcwdVerdict {
     RenderFromPin,
     DeletedCwdEnoent,
     CwdOutsideRoot,
 }
 
+#[cfg(test)]
 pub fn getcwd_verdict(cwd_deleted: bool, cwd_under_root: bool) -> GetcwdVerdict {
     if cwd_deleted {
         GetcwdVerdict::DeletedCwdEnoent
@@ -2595,12 +2602,14 @@ pub fn getcwd_verdict(cwd_deleted: bool, cwd_under_root: bool) -> GetcwdVerdict 
 /// outside the new root is the classic escape the caller must fix by
 /// chdir("/") itself — the kernel does not do it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum ChrootVerdict {
     Admit { cwd_inside_new_root: bool },
     RefuseNotDir,
     RefuseNoCapability,
 }
 
+#[cfg(test)]
 pub fn chroot_verdict(
     has_cap_sys_chroot: bool,
     target_is_dir: bool,
@@ -2622,6 +2631,7 @@ pub fn chroot_verdict(
 /// root must not be the current root, and neither may be on the
 /// initial ramfs mount (Linux `pivot_root` EINVAL arms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum PivotRootVerdict {
     Admit,
     RefuseNotDir,
@@ -2631,6 +2641,7 @@ pub enum PivotRootVerdict {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(test)]
 pub struct PivotRootFacts {
     pub new_root_is_dir: bool,
     pub put_old_is_dir: bool,
@@ -2639,6 +2650,7 @@ pub struct PivotRootFacts {
     pub on_initramfs: bool,
 }
 
+#[cfg(test)]
 pub fn pivot_root_verdict(facts: PivotRootFacts) -> PivotRootVerdict {
     if !facts.new_root_is_dir || !facts.put_old_is_dir {
         PivotRootVerdict::RefuseNotDir
@@ -2741,6 +2753,7 @@ mod wave3_pathwalk_root_pin_tests {
 // even if the path was re-created, `..` jails at the root pin, and
 // /proc/<pid>/cwd|root render from the pin. The string funnel may
 // be deleted only when every caller resolves through pins.
+#[cfg(test)]
 pub mod pin_resolution {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum ResolveSource {
