@@ -1334,7 +1334,6 @@ mod flood2_2952_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_module_fs_unregister_decision() -> TestResult {
-
         if fs_unregister_decision(false, true, 0) != FsUnregister::NotFound
             || fs_unregister_decision(true, false, 0) != FsUnregister::NotOwner
             || fs_unregister_decision(true, true, 2) != FsUnregister::BusyMounts
@@ -1345,4 +1344,177 @@ mod flood2_2952_tests {
         TestResult::Pass
     }
     kernel_test_in!("modules/fs", smoke_module_fs_unregister_decision);
+}
+
+/// fs .ko ops-table completeness validation (#3978/#2952; Linux
+/// `file_system_type` + inode/file operations shape): a filesystem
+/// module registering through the phase-2 C-ABI must supply a
+/// coherent ops table — lookup/readdir/read for a read-only fs,
+/// plus the write set before it may claim read-write. A table that
+/// claims rw but lacks write/truncate is refused at registration,
+/// not discovered at first write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsOpsTable {
+    pub mount: bool,
+    pub lookup: bool,
+    pub readdir: bool,
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub unlink: bool,
+    pub rename: bool,
+    pub truncate: bool,
+    pub mkdir: bool,
+    pub rmdir: bool,
+    pub symlink: bool,
+    pub link: bool,
+    pub setattr: bool,
+    pub getxattr: bool,
+    pub setxattr: bool,
+    pub sync_fs: bool,
+    pub statfs: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsOpsVerdict {
+    ReadOnly,
+    ReadWrite,
+    RefuseNoMount,
+    RefuseIncompleteReadOnly,
+    RefuseIncompleteReadWrite,
+    RefuseWriteWithoutCreate,
+}
+
+pub fn fs_ops_verdict(ops: FsOpsTable, claims_read_write: bool) -> FsOpsVerdict {
+    if !ops.mount {
+        return FsOpsVerdict::RefuseNoMount;
+    }
+    if !ops.lookup || !ops.readdir || !ops.read {
+        return FsOpsVerdict::RefuseIncompleteReadOnly;
+    }
+    if !claims_read_write {
+        return FsOpsVerdict::ReadOnly;
+    }
+    if ops.write && !ops.create {
+        return FsOpsVerdict::RefuseWriteWithoutCreate;
+    }
+    if !ops.write || !ops.create || !ops.unlink || !ops.truncate || !ops.setattr {
+        return FsOpsVerdict::RefuseIncompleteReadWrite;
+    }
+    FsOpsVerdict::ReadWrite
+}
+
+/// ABI version negotiation for the fs C-ABI: the module declares
+/// the ABI it was built against; the kernel accepts the current
+/// version and one prior (phase-1 register vs phase-2 register2),
+/// refusing newer (unknown layout) and older (dropped).
+pub const FS_MODULE_ABI_CURRENT: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsAbiVerdict {
+    Current,
+    PriorAccepted,
+    RefuseTooNew,
+    RefuseTooOld,
+}
+
+pub const fn fs_abi_verdict(module_abi: u32) -> FsAbiVerdict {
+    if module_abi == FS_MODULE_ABI_CURRENT {
+        FsAbiVerdict::Current
+    } else if module_abi + 1 == FS_MODULE_ABI_CURRENT {
+        FsAbiVerdict::PriorAccepted
+    } else if module_abi > FS_MODULE_ABI_CURRENT {
+        FsAbiVerdict::RefuseTooNew
+    } else {
+        FsAbiVerdict::RefuseTooOld
+    }
+}
+
+/// Generation-stamped instance identity: a mounted instance from a
+/// module generation that has since unloaded must not be called
+/// into. The verdict compares the instance generation with the
+/// registry's current generation for that type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsInstanceVerdict {
+    Live,
+    RefuseStaleGeneration,
+    RefuseUnregistered,
+}
+
+pub fn fs_instance_verdict(
+    instance_generation: u64,
+    registry_generation: Option<u64>,
+) -> FsInstanceVerdict {
+    match registry_generation {
+        None => FsInstanceVerdict::RefuseUnregistered,
+        Some(current) if current == instance_generation => FsInstanceVerdict::Live,
+        Some(_) => FsInstanceVerdict::RefuseStaleGeneration,
+    }
+}
+
+/// Symbol CRC gate on the load path: every KABI symbol the module
+/// imports must match the kernel's CRC for that symbol; one
+/// mismatch refuses the load (per-symbol CRC, standing direction).
+pub fn fs_kabi_crc_verdict(imports: &[(u32, u32)]) -> bool {
+    imports
+        .iter()
+        .all(|(module_crc, kernel_crc)| module_crc == kernel_crc)
+}
+
+#[cfg(test)]
+mod wave3_fs_module_ops_tests {
+    use super::*;
+
+    fn ro_ops() -> FsOpsTable {
+        FsOpsTable {
+            mount: true,
+            lookup: true,
+            readdir: true,
+            read: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ops_completeness() {
+        assert_eq!(fs_ops_verdict(ro_ops(), false), FsOpsVerdict::ReadOnly);
+        assert_eq!(
+            fs_ops_verdict(ro_ops(), true),
+            FsOpsVerdict::RefuseIncompleteReadWrite
+        );
+        let mut rw = ro_ops();
+        rw.write = true;
+        rw.create = true;
+        rw.unlink = true;
+        rw.truncate = true;
+        rw.setattr = true;
+        assert_eq!(fs_ops_verdict(rw, true), FsOpsVerdict::ReadWrite);
+        assert_eq!(
+            fs_ops_verdict(FsOpsTable::default(), false),
+            FsOpsVerdict::RefuseNoMount
+        );
+    }
+
+    #[test]
+    fn abi_negotiation() {
+        assert_eq!(fs_abi_verdict(2), FsAbiVerdict::Current);
+        assert_eq!(fs_abi_verdict(1), FsAbiVerdict::PriorAccepted);
+        assert_eq!(fs_abi_verdict(3), FsAbiVerdict::RefuseTooNew);
+        assert_eq!(fs_abi_verdict(0), FsAbiVerdict::RefuseTooOld);
+    }
+
+    #[test]
+    fn instance_generation_and_crc() {
+        assert_eq!(fs_instance_verdict(5, Some(5)), FsInstanceVerdict::Live);
+        assert_eq!(
+            fs_instance_verdict(5, Some(6)),
+            FsInstanceVerdict::RefuseStaleGeneration
+        );
+        assert_eq!(
+            fs_instance_verdict(5, None),
+            FsInstanceVerdict::RefuseUnregistered
+        );
+        assert!(fs_kabi_crc_verdict(&[(1, 1), (2, 2)]));
+        assert!(!fs_kabi_crc_verdict(&[(1, 1), (2, 3)]));
+    }
 }
