@@ -1850,3 +1850,57 @@ mod lane9_fork_exec_remainder_tests {
         assert_eq!(gap_verdict(2400, None), GapVerdict::Unpinned);
     }
 }
+
+// ── Closes-whole consumer wiring (#3133) ────────────────────────────
+// The exec path consumes the follow-on admission and the gap
+// verdict together: a follow-on runs only under its precondition,
+// and mechanism work is owed only when the gap exceeds clock by
+// more than the noise band. Numbers stay out of the tree.
+
+/// Exec consumer decision: admitted follow-ons plus whether a
+/// mechanism remainder is still owed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ForkExecConsumer {
+    /// Follow-ons admitted under their preconditions.
+    pub followons: ForkExecFollowons,
+    /// Clock-vs-mechanism verdict for the residual gap.
+    pub gap: GapVerdict,
+}
+
+/// Build the exec consumer decision.
+pub fn fork_exec_consumer(
+    vdso_needs_installed_ptes: bool,
+    fault_around_on_exec: bool,
+    measured_floor_bytes: Option<u64>,
+    current_floor_bytes: u64,
+    resolving_walk_same_errors: bool,
+    gap_permille: u32,
+    clock_permille: Option<u32>,
+) -> ForkExecConsumer {
+    ForkExecConsumer {
+        followons: fork_exec_followons(
+            vdso_needs_installed_ptes,
+            fault_around_on_exec,
+            measured_floor_bytes,
+            current_floor_bytes,
+            resolving_walk_same_errors,
+        ),
+        gap: gap_verdict(gap_permille, clock_permille),
+    }
+}
+
+#[cfg(test)]
+mod closes_fork_exec_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn exec_consumer_admission_and_gap() {
+        let c = fork_exec_consumer(false, true, Some(16_384), 65_536, true, 2400, Some(1240));
+        assert!(c.followons.drop_post_interp_materialize);
+        assert!(c.followons.lower_demand_floor);
+        assert_eq!(c.gap, GapVerdict::MechanismRemainder);
+        let c = fork_exec_consumer(true, false, None, 65_536, false, 1300, Some(1240));
+        assert!(!c.followons.drop_post_interp_materialize);
+        assert_eq!(c.gap, GapVerdict::ClockOnly);
+    }
+}

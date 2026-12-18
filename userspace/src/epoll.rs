@@ -5224,3 +5224,29 @@ mod lane9_epoll_remainder_tests {
         assert!(!epoll_may_park(epoll_park_scan_start(), 0, Some(0)));
     }
 }
+
+// ── Closes-whole consumer wiring (#3135) ────────────────────────────
+// The park decision consumes the combined scan as one value: the
+// waiter folds interests once (one ready-lock pass in
+// `park_recheck`) and parks only when the folded scan admits it.
+// The wake-outside-waiters-lock shape (F1) is already in
+// `wake_one_waiter`; no scheduler wake runs under nested locks.
+
+/// Park consumer decision from the folded combined scan.
+pub fn epoll_park_consumer(scan: EpollParkScan, now_ms: u64, timeout_ms: Option<u64>) -> bool {
+    epoll_may_park(scan, now_ms, timeout_ms)
+}
+
+#[cfg(test)]
+mod closes_epoll_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn park_consumer_uses_combined_scan() {
+        let scan = epoll_park_scan_fold(epoll_park_scan_start(), false, Some(200), true);
+        assert!(epoll_park_consumer(scan, 100, None));
+        assert!(!epoll_park_consumer(scan, 200, None));
+        let ready = epoll_park_scan_fold(epoll_park_scan_start(), true, None, true);
+        assert!(!epoll_park_consumer(ready, 0, None));
+    }
+}
