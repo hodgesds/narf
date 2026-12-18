@@ -21,6 +21,8 @@
 
 pub mod args;
 pub mod bgrt;
+pub mod e820_map;
+pub mod bzimage;
 pub mod dtb_crc;
 pub mod esrt;
 pub mod firmware;
