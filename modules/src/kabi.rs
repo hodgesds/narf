@@ -4291,6 +4291,31 @@ kernel_abi! {
         }
     }
 
+    /// Whether an AML method exists at `path` (Linux
+    /// `acpi_has_method`, tracker #2448): exact per-method
+    /// availability probing for module drivers, so a missing
+    /// method means "do not register the LED" instead of a
+    /// registered-but-dead device. Returns `1` when a Method
+    /// node exists at the path, `0` when it does not (including
+    /// a non-Method node at the path), `-EINVAL` for a
+    /// null/empty/non-UTF-8 path.
+    ///
+    /// # Safety
+    /// `path` must name `path_len` readable bytes, valid for the
+    /// call.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_aml_method_exists(path: *const u8, path_len: usize) -> i32 {
+        if path.is_null() || path_len == 0 {
+            return -22;
+        }
+        // SAFETY: the module promises the path bytes are readable.
+        let path_bytes = unsafe { core::slice::from_raw_parts(path, path_len) };
+        let Ok(path) = core::str::from_utf8(path_bytes) else {
+            return -22;
+        };
+        i32::from(narf_aml::method_exists(path))
+    }
+
     /// Discover ACPI devices by HID (Linux `acpi_get_devices` /
     /// the namespace walk by HID). Writes the matching device paths
     /// NUL-separated into `out_buf`, in namespace order; `out_count`

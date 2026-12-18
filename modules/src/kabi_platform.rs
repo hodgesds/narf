@@ -5,7 +5,8 @@
 //! Platform-driver KABI family (tracker #2448).
 //!
 //! The kernel-side implementation behind the `narf_register_acpi_driver`,
-//! `narf_aml_evaluate_method`, `narf_acpi_find_devices_by_hid`,
+//! `narf_aml_evaluate_method`, `narf_aml_method_exists`,
+//! `narf_acpi_find_devices_by_hid`,
 //! `narf_acpi_register_notify_handler`, `narf_led_register`,
 //! `narf_led_register_multicolor`,
 //! `narf_led_register_trigger`, `narf_led_register_trigger_attrs`,
