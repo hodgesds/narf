@@ -1041,6 +1041,32 @@ impl ProvisionedRoots {
         Ok(Self { ders })
     }
 
+    /// Provision from several PEM bundles — the store-directory
+    /// shape (`/etc/ssl/certs/*.pem`, one file per root or per
+    /// bundle) a production caller loading a system store
+    /// actually has. Same fail-closed, all-or-nothing contract
+    /// as [`Self::from_pem_bundle`]: any malformed bundle or
+    /// non-certificate block provisions nothing. Identical DER
+    /// roots appearing in more than one bundle are provisioned
+    /// once (distro stores routinely overlap), so `root_count`
+    /// is the distinct-root count. An empty bundle list is an
+    /// error, not an empty store.
+    pub fn from_pem_bundles(bundles: &[&[u8]]) -> Result<Self, X509Error> {
+        if bundles.is_empty() {
+            return Err(X509Error::Malformed);
+        }
+        let mut ders: Vec<Vec<u8>> = Vec::new();
+        for bundle in bundles {
+            for der in decode_pem_bundle(bundle)? {
+                parse_certificate(&der)?;
+                if !ders.contains(&der) {
+                    ders.push(der);
+                }
+            }
+        }
+        Ok(Self { ders })
+    }
+
     /// Number of provisioned roots.
     pub fn root_count(&self) -> usize {
         self.ders.len()
@@ -1191,4 +1217,31 @@ mod pem_tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tls-x509", smoke_provisioned_roots);
+
+    fn smoke_provisioned_roots_multi_bundle() -> TestResult {
+        // Same EC test CA in two bundles (store-directory
+        // overlap): provisioned once, not twice.
+        let pem = b"-----BEGIN CERTIFICATE-----\n\
+            MIIBkDCCATWgAwIBAgIUKPLiGyKLDozHgFXIRDzohIYJbBAwCgYIKoZIzj0EAwIwFTETMBEGA1UE\
+            AwwKVGVzdCBDQSBFQzAeFw0yNjExMDgwMzQwNTdaFw00MTExMDQwMzQwNTdaMBUxEzARBgNVBAMM\
+            ClRlc3QgQ0EgRUMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQivmfd94oBMSBdKKO0YX9n3H8S\
+            CgvUHqVASknFDP/rsUkeh5G9YHrmUfiJWGUO3j+aEB6c33aFsL/WirlFT3x6o2MwYTAdBgNVHQ4E\
+            FgQUafUDoa6w8MgKZIGKvoe7ig2wbTYwHwYDVR0jBBgwFoAUafUDoa6w8MgKZIGKvoe7ig2wbTYw\
+            DwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAOoy2NuW\
+            A7jRj4bKLm3RFfJuBMVXaLLyPD0IdJYB1gToAiEAo+x5OeQsdG5bL8pLZKrIe59Jn2rCjhsArCdW\
+            JUAZLUc=\
+            -----END CERTIFICATE-----\n";
+        match ProvisionedRoots::from_pem_bundles(&[pem, pem]) {
+            Ok(roots) if roots.root_count() == 1 => {}
+            _ => return TestResult::Fail("overlapping bundles must dedupe"),
+        }
+        // Fail closed: empty list, and one bad bundle among good.
+        if ProvisionedRoots::from_pem_bundles(&[]).is_ok()
+            || ProvisionedRoots::from_pem_bundles(&[pem, b"no certs"]).is_ok()
+        {
+            return TestResult::Fail("multi-bundle provisioning must fail closed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tls-x509", smoke_provisioned_roots_multi_bundle);
 }
