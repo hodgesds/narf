@@ -665,7 +665,43 @@ mod lanef_iocost_qos_tests {
         assert_eq!((q.rbps, q.wbps), (Some(100), Some(50)));
         assert_eq!(parse_io_cost_qos("8:0 ctrl=auto model=linear"), None);
         assert_eq!(parse_io_cost_qos("8:0 ctrl=user model=foo"), None);
-        assert_eq!(parse_io_cost_qos("8:0 ctrl=user model=linear bogus=1"), None);
+        assert_eq!(
+            parse_io_cost_qos("8:0 ctrl=user model=linear bogus=1"),
+            None
+        );
         assert_eq!(parse_io_cost_qos("ctrl=user model=linear"), None);
+    }
+}
+
+/// `io.max` row admission decision (#4117), pure for the
+/// store path: Linux refuses a row naming a device that
+/// does not exist (`-ENODEV`) instead of keeping a limit
+/// that can never apply. A row is admitted only when its
+/// `major:minor` resolves to a known block device; clearing
+/// a row (`max` values) for an unknown device is likewise
+/// refused, matching Linux's lookup-first order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IoMaxRowDecision {
+    Admit,
+    /// `-ENODEV`: no such block device.
+    UnknownDevice,
+}
+
+pub fn io_max_row_decision(device_known: bool) -> IoMaxRowDecision {
+    if device_known {
+        IoMaxRowDecision::Admit
+    } else {
+        IoMaxRowDecision::UnknownDevice
+    }
+}
+
+#[cfg(test)]
+mod w2l5_io_max_row_tests {
+    use super::{io_max_row_decision, IoMaxRowDecision};
+
+    #[test]
+    fn unknown_device_refused() {
+        assert_eq!(io_max_row_decision(true), IoMaxRowDecision::Admit);
+        assert_eq!(io_max_row_decision(false), IoMaxRowDecision::UnknownDevice);
     }
 }
