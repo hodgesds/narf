@@ -66,6 +66,7 @@ pub(crate) use platform::{firmware_asset, future_heap, watchdog_work};
 pub mod rtl8xxxu;
 
 pub mod rtlwifi;
+pub mod rtlwifi_monitor_channel;
 pub mod rtlwifi_monitor_iftype;
 
 /// The module build's netdev and wiphy, which either driver's station
