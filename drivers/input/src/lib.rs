@@ -17,6 +17,7 @@ extern crate alloc;
 
 pub mod alps;
 pub mod alps_otp_plan;
+pub mod alps_resolution;
 pub mod amd_sfh;
 pub mod goodix;
 pub mod goodix_berlin;
