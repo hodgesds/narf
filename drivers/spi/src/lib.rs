@@ -62,6 +62,7 @@ pub mod intel_lpss;
 pub mod intel_spi_flash;
 pub mod pl022;
 pub mod spidev;
+pub mod spidev_dev;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -346,6 +347,10 @@ pub fn register_initcalls() {
         } else {
             InitResult::Ok
         }
+    });
+    narf_init::register(Stage::Device, "spidev-devfs", || {
+        spidev_dev::init();
+        InitResult::Ok
     });
     narf_init::register(Stage::Device, "pl022-spi", || {
         let n = pl022::probe_all();
