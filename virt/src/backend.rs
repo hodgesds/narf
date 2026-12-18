@@ -1876,6 +1876,7 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
                 msrpm_pa: self.msrpm_pa,
                 npt: Some(npt),
                 tsc_offset: vcpu.tsc.offset as u64,
+                pause_filter_thresh: 0,
             };
             svm::build_vmcb(vmcb, &self.caps, &cfg).map_err(|_| Errno::Einval)?;
             self.guest = Some(
@@ -3049,6 +3050,7 @@ mod tests {
             msrpm_pa: 0x21_0000,
             npt: Some(NptRoot::new(0x22_0000).unwrap()),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         svm::build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
         let mut guest = svm::GuestRegs::default();
@@ -3518,6 +3520,7 @@ mod tests {
             msrpm_pa: 0x21_0000,
             npt: Some(NptRoot::new(0x22_0000).unwrap()),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         svm::build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
         let mut guest = svm::Vcpu::new(0x23_0000, 0x24_0000, &caps, None).unwrap();

@@ -1289,6 +1289,11 @@ pub enum BuildError {
     /// nested paging so the guest can never reach host
     /// physical memory through its own page tables.
     NptRequired,
+    /// PAUSE filter threshold requested but the CPU does
+    /// not advertise PauseFilter (CPUID 0x8000000A EDX[10]):
+    /// programming the threshold/intercept would risk
+    /// invalid guest state.
+    PauseFilterUnsupported,
 }
 
 /// Inputs for [`build_vmcb`]: a long-mode guest at CPL 0 with
@@ -1305,6 +1310,15 @@ pub struct GuestConfig {
     pub msrpm_pa: u64,
     pub npt: Option<NptRoot>,
     pub tsc_offset: u64,
+    /// PAUSE filter threshold (APM §15.5.1): 0 disables the
+    /// filter (PAUSE runs in hardware, the default); nonzero
+    /// intercepts PAUSE only after that many consecutive
+    /// PAUSE executions in a spin loop, so a contended guest
+    /// yields instead of burning its slice. Requires the
+    /// PauseFilter CPUID feature; the threshold value is
+    /// policy the caller owns (Linux KVM's ple_gap analogue),
+    /// never a default invented here.
+    pub pause_filter_thresh: u16,
 }
 
 /// The default intercept set: default-deny where the guest
@@ -1491,6 +1505,9 @@ pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<
     if !page_aligned_nonzero(cfg.msrpm_pa) {
         return Err(BuildError::MsrpmMisaligned(cfg.msrpm_pa));
     }
+    if cfg.pause_filter_thresh != 0 && !caps.pause_filter {
+        return Err(BuildError::PauseFilterUnsupported);
+    }
     match (cfg.npt, caps.np) {
         (Some(_), false) => return Err(BuildError::NpUnsupported),
         (None, true) => return Err(BuildError::NptRequired),
@@ -1506,6 +1523,11 @@ pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<
     ctl.guest_asid = cfg.asid;
     ctl.tlb_ctl = tlb_ctl::FLUSH_ALL_ASID;
     ctl.int_ctl = int_ctl::V_GIF;
+    if cfg.pause_filter_thresh != 0 {
+        intercept::set(&mut ctl.intercepts, intercept::PAUSE);
+        ctl.pause_filter_thresh = cfg.pause_filter_thresh;
+        ctl.pause_filter_count = 0;
+    }
     if let Some(npt) = cfg.npt {
         ctl.misc_ctl = misc_ctl::NP_ENABLE;
         ctl.nested_cr3 = npt.pa();
@@ -3295,6 +3317,7 @@ pub mod tests {
             msrpm_pa: 0x31_0000,
             npt: Some(npt),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         let mut vmcb = Vmcb::zeroed();
         build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
@@ -3374,6 +3397,7 @@ pub mod tests {
             msrpm_pa: 0x31_0000,
             npt: Some(NptRoot::new(0x20_0000).unwrap()),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         let mut v = Vmcb::zeroed();
         assert_eq!(build_vmcb(&mut v, &caps, &bad), Err(BuildError::AsidZero));
@@ -3402,6 +3426,24 @@ pub mod tests {
         );
         assert!(NptRoot::new(0).is_err());
         assert!(NptRoot::new(0x1234).is_err());
+
+        // PAUSE filter: threshold without the CPUID feature
+        // refuses by name; with it, PAUSE intercepts and the
+        // threshold/count program; zero leaves PAUSE alone.
+        bad.npt = Some(NptRoot::new(0x20_0000).unwrap());
+        bad.pause_filter_thresh = 128;
+        assert_eq!(
+            build_vmcb(&mut v, &caps, &bad),
+            Err(BuildError::PauseFilterUnsupported)
+        );
+        let pf_caps = SvmCaps {
+            pause_filter: true,
+            ..caps
+        };
+        build_vmcb(&mut v, &pf_caps, &bad).unwrap();
+        assert!(intercept::is_set(&v.control.intercepts, intercept::PAUSE));
+        assert_eq!(v.control.pause_filter_thresh, 128);
+        assert_eq!(v.control.pause_filter_count, 0);
         TestResult::Pass
     }
 
@@ -4069,6 +4111,7 @@ pub mod tests {
             msrpm_pa,
             npt: Some(npt_root),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         // SAFETY: exclusive test buffer, exactly one Vmcb.
         let vmcb = unsafe { &mut *(SVM_TEST_VMCB.ptr() as *mut Vmcb) };
