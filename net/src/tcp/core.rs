@@ -4959,7 +4959,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // not a zero-window condition — ACKs for the data in flight
                 // re-open it, and the RTO covers their loss. Arming here
                 // sent probes in the middle of fast recovery.
-                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq)) {
+                if t.snd_wnd == 0
+                    && t.persist_deadline_cycles == 0
+                    && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
+                {
                     t.persist_backoff_ns = PERSIST_INITIAL_NS;
                     t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
@@ -5146,7 +5149,10 @@ fn pump_send_queued_once(
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
-                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq)) {
+                if t.snd_wnd == 0
+                    && t.persist_deadline_cycles == 0
+                    && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
+                {
                     t.persist_backoff_ns = PERSIST_INITIAL_NS;
                     t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
@@ -7551,5 +7557,61 @@ fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {
     };
     if fatal {
         abort_tcb(arc, err, DropCause::IcmpError);
+    }
+}
+
+/// `SO_LINGER` close decision (#4083; TCP_LINGER2 and
+/// keepalive-in-CLOSE-WAIT are already wired), pure for the
+/// close path: linger off closes gracefully in the
+/// background; linger on with a zero timeout aborts with
+/// RST when data is unsent/unacked (Linux `tcp_close` ->
+/// `tcp_disconnect`); linger on with a timeout waits up to
+/// it for the send queue to drain, then aborts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LingerClose {
+    /// Graceful FIN, close returns immediately.
+    Graceful,
+    /// Abortive RST now.
+    Reset,
+    /// Block up to this many seconds for drain, then abort.
+    WaitSecs(u32),
+}
+
+pub fn linger_close_decision(
+    linger_on: bool,
+    linger_secs: i32,
+    unsent_or_unacked: bool,
+) -> LingerClose {
+    if !linger_on {
+        return LingerClose::Graceful;
+    }
+    if linger_secs <= 0 {
+        return if unsent_or_unacked {
+            LingerClose::Reset
+        } else {
+            LingerClose::Graceful
+        };
+    }
+    if unsent_or_unacked {
+        LingerClose::WaitSecs(linger_secs as u32)
+    } else {
+        LingerClose::Graceful
+    }
+}
+
+#[cfg(test)]
+mod w2l5_linger_close_tests {
+    use super::{linger_close_decision, LingerClose};
+
+    #[test]
+    fn linger_decision() {
+        assert_eq!(linger_close_decision(false, 0, true), LingerClose::Graceful);
+        assert_eq!(linger_close_decision(true, 0, true), LingerClose::Reset);
+        assert_eq!(linger_close_decision(true, 0, false), LingerClose::Graceful);
+        assert_eq!(
+            linger_close_decision(true, 5, true),
+            LingerClose::WaitSecs(5)
+        );
+        assert_eq!(linger_close_decision(true, 5, false), LingerClose::Graceful);
     }
 }
