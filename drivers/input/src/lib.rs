@@ -60,6 +60,8 @@ pub mod rmi_f12_query;
 pub mod rmi_gpio_data;
 pub mod smbus_rmi;
 pub mod smbus_rmi_attn;
+pub mod usb_rmi_dispatch;
+pub mod usb_rmi_pump_recovery;
 pub mod wacom;
 pub mod wbdi;
 
