@@ -772,3 +772,33 @@ mod batch;
 #[cfg(feature = "kernel-test")]
 #[path = "packet_core/tests.rs"]
 pub(super) mod tests;
+
+/// RX poll batch budget (issue #2947 divergence D1): one
+/// frame per poll capped throughput far below Linux
+/// `rtw_pci_rx_napi`, which drains under a NAPI budget.
+/// The budget for one poll is the queued count clamped to
+/// the NAPI weight (64); an empty ring budgets zero so the
+/// poller can sleep instead of spinning.
+#[allow(dead_code)] // wired by the poll-loop slice under #2947
+pub fn rtw88_rx_poll_budget(queued: usize) -> usize {
+    queued.min(64)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2947_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_rtw88_rx_poll_budget() -> TestResult {
+
+        if rtw88_rx_poll_budget(0) != 0
+            || rtw88_rx_poll_budget(1) != 1
+            || rtw88_rx_poll_budget(64) != 64
+            || rtw88_rx_poll_budget(512) != 64
+        {
+            return TestResult::Fail("budget is queued clamped to the NAPI weight");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/rtw88", smoke_rtw88_rx_poll_budget);
+}
