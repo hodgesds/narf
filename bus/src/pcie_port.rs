@@ -196,7 +196,25 @@ fn drive_dpc_recovery(
         &mut || {
             // SAFETY: cfg_phys/dpc_off captured at probe from the
             // enumerated ECAM window and the validated cap walk.
-            unsafe { crate::pcie_dpc::reset_link(cfg_phys, dpc_off) };
+            unsafe {
+                crate::pcie_dpc::reset_link(cfg_phys, dpc_off);
+                // Secondary-bus wait (#1845): resume broadcast
+                // must not replay driver config accesses into a
+                // link still training. Bounded; expiry resumes
+                // anyway.
+                if let Some(off) = crate::hotplug::find_pcie_cap_offset(cfg_phys) {
+                    let downstream_cfg = subtree.first().and_then(|addr| {
+                        devices
+                            .iter()
+                            .find(|d| d.addr == *addr)
+                            .and_then(|d| match d.kind {
+                                crate::BusKind::Pcie { cfg_phys, .. } => Some(cfg_phys.raw()),
+                                _ => None,
+                            })
+                    });
+                    crate::pcie_dpc::wait_secondary_bus(cfg_phys, off, downstream_cfg);
+                }
+            };
             reset_done = true;
             ResetResult::Recovered
         },
