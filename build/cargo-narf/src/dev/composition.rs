@@ -933,3 +933,120 @@ surprise = true
         );
     }
 }
+
+/// Release publish gate: a non-release build skips the gate, a release
+/// build that never boot-smoked the exact release composition (module rows
+/// plus autoload set) may not publish, and a release composition with no
+/// module rows is a configuration error, not a publishable image.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseSmokeGateInput {
+    /// release build.
+    pub release_build: bool,
+    /// boot smoke ran.
+    pub boot_smoke_ran: bool,
+    /// module rows.
+    pub module_rows: u32,
+    /// autoload rows.
+    pub autoload_rows: u32,
+}
+
+/// Outcome of the release-config boot-smoke publish gate core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseSmokeGateDecision {
+    /// PublishReady.
+    PublishReady,
+    /// SkipNonRelease.
+    SkipNonRelease,
+    /// RequireReleaseSmoke.
+    RequireReleaseSmoke,
+    /// RefuseNoModules.
+    RefuseNoModules,
+}
+
+/// Decide the release smoke gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_release_smoke_gate(input: ReleaseSmokeGateInput) -> ReleaseSmokeGateDecision {
+    if !input.release_build {
+        return ReleaseSmokeGateDecision::SkipNonRelease;
+    }
+    if input.module_rows == 0 {
+        return ReleaseSmokeGateDecision::RefuseNoModules;
+    }
+    if !input.boot_smoke_ran {
+        return ReleaseSmokeGateDecision::RequireReleaseSmoke;
+    }
+    ReleaseSmokeGateDecision::PublishReady
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn release_smoke_gate_decision_code(decision: ReleaseSmokeGateDecision) -> u32 {
+    match decision {
+        ReleaseSmokeGateDecision::PublishReady => 0,
+        ReleaseSmokeGateDecision::SkipNonRelease => 1,
+        ReleaseSmokeGateDecision::RequireReleaseSmoke => 2,
+        ReleaseSmokeGateDecision::RefuseNoModules => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn release_smoke_gate_is_refusal(decision: ReleaseSmokeGateDecision) -> bool {
+    matches!(decision, ReleaseSmokeGateDecision::RefuseNoModules)
+}
+
+#[cfg(test)]
+mod release_smoke_gate_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn release_smoke_gate_decision_table() {
+        assert_eq!(
+            decide_release_smoke_gate(ReleaseSmokeGateInput {
+                release_build: false,
+                boot_smoke_ran: false,
+                module_rows: 0,
+                autoload_rows: 0
+            }),
+            ReleaseSmokeGateDecision::SkipNonRelease
+        );
+        assert_eq!(
+            decide_release_smoke_gate(ReleaseSmokeGateInput {
+                release_build: true,
+                boot_smoke_ran: true,
+                module_rows: 0,
+                autoload_rows: 2
+            }),
+            ReleaseSmokeGateDecision::RefuseNoModules
+        );
+        assert_eq!(
+            decide_release_smoke_gate(ReleaseSmokeGateInput {
+                release_build: true,
+                boot_smoke_ran: false,
+                module_rows: 9,
+                autoload_rows: 2
+            }),
+            ReleaseSmokeGateDecision::RequireReleaseSmoke
+        );
+        assert_eq!(
+            decide_release_smoke_gate(ReleaseSmokeGateInput {
+                release_build: true,
+                boot_smoke_ran: true,
+                module_rows: 9,
+                autoload_rows: 2
+            }),
+            ReleaseSmokeGateDecision::PublishReady
+        );
+        assert_eq!(
+            release_smoke_gate_decision_code(ReleaseSmokeGateDecision::PublishReady),
+            0
+        );
+        assert!(release_smoke_gate_is_refusal(
+            ReleaseSmokeGateDecision::RefuseNoModules
+        ));
+    }
+}
