@@ -150,6 +150,7 @@ pub mod amdgpu;
 pub mod amdgpu_apu_platform;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_displayobj;
+pub mod fixture_deadline;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_atom_encoder_caps;
 #[cfg(feature = "amdgpu")]
