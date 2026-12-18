@@ -371,3 +371,88 @@ mod tests {
         );
     }
 }
+
+// ── Device-tree binding surface (#1053 remainder) ────────────────
+
+/// Extract the consumer supply name from a DT property name:
+/// `vmmc-supply` → `vmmc`, `phy-supply` → `phy` (Linux regulator
+/// binding convention). Rejects non-supply properties, an empty
+/// supply name, and names with characters a DT property cannot
+/// carry in this position.
+pub fn supply_name_from_property(property: &str) -> Option<&str> {
+    let name = property.strip_suffix("-supply")?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// `regulator-fixed` DT properties (Linux
+/// `Documentation/devicetree/bindings/regulator/fixed-regulator.yaml`):
+/// the subset the fixed provider needs at probe.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FixedRegulatorProps {
+    pub microvolt: u32,
+    pub always_on: bool,
+    pub boot_on: bool,
+    pub startup_delay_us: u32,
+}
+
+impl FixedRegulatorProps {
+    /// Lower to board constraints; a zero microvolt rail is a
+    /// board-description error, not a 0 V regulator.
+    pub fn constraints(self) -> Result<Constraints, RegulatorError> {
+        if self.microvolt == 0 {
+            return Err(RegulatorError::InvalidRange);
+        }
+        Ok(Constraints {
+            min_uv: self.microvolt,
+            max_uv: self.microvolt,
+            always_on: self.always_on,
+            boot_on: self.boot_on,
+        })
+    }
+
+    pub fn provider(self) -> FixedRegulator {
+        FixedRegulator::new(self.microvolt, self.boot_on)
+    }
+}
+
+#[cfg(test)]
+mod dt_binding_tests {
+    use super::*;
+
+    #[test]
+    fn supply_property_names_parse() {
+        assert_eq!(supply_name_from_property("vmmc-supply"), Some("vmmc"));
+        assert_eq!(supply_name_from_property("phy-supply"), Some("phy"));
+        assert_eq!(supply_name_from_property("vbus-supply"), Some("vbus"));
+        assert_eq!(supply_name_from_property("-supply"), None);
+        assert_eq!(supply_name_from_property("regulator-name"), None);
+        assert_eq!(supply_name_from_property("vmmc supply"), None);
+    }
+
+    #[test]
+    fn fixed_props_lower_to_constraints() {
+        let props = FixedRegulatorProps {
+            microvolt: 3_300_000,
+            always_on: false,
+            boot_on: true,
+            startup_delay_us: 100,
+        };
+        let constraints = props.constraints().expect("constraints");
+        assert_eq!(constraints.min_uv, 3_300_000);
+        assert!(constraints.boot_on && !constraints.always_on);
+        assert!(props.provider().is_enabled());
+
+        let bad = FixedRegulatorProps {
+            microvolt: 0,
+            ..props
+        };
+        assert_eq!(bad.constraints(), Err(RegulatorError::InvalidRange));
+    }
+}
