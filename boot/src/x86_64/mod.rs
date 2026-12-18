@@ -495,9 +495,10 @@ fn reserve_tpm_eventlog(regions: &'static [MemRegion]) -> &'static [MemRegion] {
 ///
 /// Unlike the firmware paths there is no EFI runtime handoff
 /// here: the firmware record stays `EMPTY`, so EFI runtime
-/// services and the ESRT/BGRT/memattr reservations are absent on
-/// this path and efivars refuse honestly rather than reaching for
-/// runtime services nobody preserved. What does carry over
+/// services and the memattr reservation are absent on this path
+/// and efivars refuse honestly rather than reaching for runtime
+/// services nobody preserved. ESRT/BGRT reservations do run,
+/// resolved through the recorded tables (#4269 slice 2). What does carry over
 /// (#4269) is the configuration-table set: `efi_info` + the
 /// `SETUP_EFI` setup-data node name the systab and the physical
 /// config-table array, which are recorded so DMI and the TPM
@@ -636,6 +637,19 @@ fn kexec_firmware_carryover(
     if !recorded {
         return regions;
     }
+    // The loader's EFI memmap copy: evidence for the ESRT/BGRT
+    // reservations below (which descriptor holds each table),
+    // never runtime adoption.
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe {
+        crate::firmware::record_kexec_efi_memory_map(
+            efi.memmap,
+            efi.memmap_size,
+            efi.memdesc_size,
+            efi.memdesc_version,
+            &read,
+        )
+    };
     // SAFETY: single-threaded boot, before any reader runs.
     unsafe {
         crate::firmware::record_kexec_firmware(crate::firmware::KexecFirmware {
@@ -648,7 +662,69 @@ fn kexec_firmware_carryover(
             setup_data_malformed: summary.malformed,
         })
     };
+    // ESRT/BGRT from the recorded tables + parsed memmap, the
+    // same reservations the firmware path makes; both optional
+    // and never boot-failing. Memattr stays absent: its table
+    // walk keys on the systab, whose ConfigurationTable field is
+    // a converted runtime VA on this path.
+    let regions = reserve_esrt_kexec(regions);
+    let regions = reserve_bgrt_kexec(regions);
     reserve_tpm_eventlog(regions)
+}
+
+/// `regions` with the ESRT carved out, resolved through the
+/// recorded configuration tables (kexec path, #4269).
+fn reserve_esrt_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let Some(phys) = crate::firmware::efi_config_tables().and_then(|t| t.esrt) else {
+        return regions;
+    };
+    let map = crate::firmware::efi_memory_map().unwrap_or(&[]);
+    let Some((lo, hi)) = crate::esrt::find_at(phys, map, &read).and_then(|e| e.reservation())
+    else {
+        return regions;
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP written only here.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return regions;
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return regions;
+    }
+    crate::esrt::record_reserved(lo, hi);
+    carved
+}
+
+/// `regions` with the BGRT image carved out, resolved through
+/// the recorded RSDP (kexec path, #4269).
+fn reserve_bgrt_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let Some(rsdp) = crate::firmware::efi_config_tables().and_then(|t| t.acpi_rsdp()) else {
+        return regions;
+    };
+    let map = crate::firmware::efi_memory_map().unwrap_or(&[]);
+    let Some(bgrt) = crate::bgrt::find_from_rsdp(rsdp, map, &read) else {
+        return regions;
+    };
+    let Some((lo, hi)) = bgrt.reservation() else {
+        crate::bgrt::record_accepted(bgrt);
+        return regions;
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_BGRT written only here.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_BGRT) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return regions;
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return regions;
+    }
+    crate::bgrt::record_accepted(bgrt);
+    carved
 }
 
 /// `regions` with `[lo, hi)` page-rounded and carved out of usable

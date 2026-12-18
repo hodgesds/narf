@@ -118,6 +118,17 @@ pub fn find(
         .or_else(|| {
             crate::firmware::find_efi_config_table(efi_system_table, &ACPI_TABLE_GUID, read)
         })?;
+    find_from_rsdp(rsdp, map, read)
+}
+
+/// [`find`] from an already-resolved RSDP: the kexec path, where
+/// the RSDP comes from the recorded configuration tables and
+/// walking the systab would follow a runtime VA (#4269).
+pub fn find_from_rsdp(
+    rsdp: u64,
+    map: &[EfiMemoryDescriptor],
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<Bgrt> {
     let table = find_table(rsdp, b"BGRT", read)?;
     let mut t = [0u8; BGRT_LEN as usize];
     if !read(table, &mut t) || u32::from_le_bytes(t[4..8].try_into().ok()?) < BGRT_LEN {
