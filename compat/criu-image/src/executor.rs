@@ -8,8 +8,8 @@
 //! sequencing contract between that plan and the OS seams
 //! that do the work (fork a stopped child, install stdio,
 //! open mapped files, map VMAs, populate pages, create
-//! sockets, install signals, restorer blob
-//! + sigreturn). The mapped-file (#4261) and socket (#4262)
+//! sockets, install signals, restorer blob and
+//! sigreturn). The mapped-file (#4261) and socket (#4262)
 //! plans are wired into the plan by
 //! [`crate::restore::extend_with_mapped_files_and_sockets`]
 //! and re-validated here, so a hand-built plan cannot open
