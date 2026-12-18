@@ -648,3 +648,193 @@ pub(crate) fn report_refusal(sb: &Superblock, refusal: Refusal) {
     let _ = writeln!(narf_console::Writer, "{line}");
     narf_filesystem::rw_refusal::record(&line);
 }
+
+/// ext4 superblock feature gate (Linux `ext4_fill_super` feature
+/// checks, fs/ext4/super.c): compat features may be ignored,
+/// incompat features must be understood or the mount is refused,
+/// ro-compat features allow a read-only mount only. #3586 is the
+/// non-journaled power-off windows; the first line of defence is
+/// never mounting read-write a filesystem whose on-disk state
+/// (needs_recovery, orphan file, error flag) says replay/fsck first.
+pub const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
+pub const EXT4_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004;
+pub const EXT4_FEATURE_INCOMPAT_JOURNAL_DEV: u32 = 0x0008;
+pub const EXT4_FEATURE_INCOMPAT_META_BG: u32 = 0x0010;
+pub const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
+pub const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+pub const EXT4_FEATURE_INCOMPAT_MMP: u32 = 0x0100;
+pub const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
+pub const EXT4_FEATURE_INCOMPAT_EA_INODE: u32 = 0x0400;
+pub const EXT4_FEATURE_INCOMPAT_DIRDATA: u32 = 0x1000;
+pub const EXT4_FEATURE_INCOMPAT_CSUM_SEED: u32 = 0x2000;
+pub const EXT4_FEATURE_INCOMPAT_LARGEDIR: u32 = 0x4000;
+pub const EXT4_FEATURE_INCOMPAT_INLINE_DATA: u32 = 0x8000;
+pub const EXT4_FEATURE_INCOMPAT_ENCRYPT: u32 = 0x1_0000;
+pub const EXT4_FEATURE_INCOMPAT_CASEFOLD: u32 = 0x2_0000;
+
+pub const EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
+pub const EXT4_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
+pub const EXT4_FEATURE_RO_COMPAT_HUGE_FILE: u32 = 0x0004;
+pub const EXT4_FEATURE_RO_COMPAT_GDT_CSUM: u32 = 0x0010;
+pub const EXT4_FEATURE_RO_COMPAT_DIR_NLINK: u32 = 0x0020;
+pub const EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
+pub const EXT4_FEATURE_RO_COMPAT_QUOTA: u32 = 0x0100;
+pub const EXT4_FEATURE_RO_COMPAT_BIGALLOC: u32 = 0x0200;
+pub const EXT4_FEATURE_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+pub const EXT4_FEATURE_RO_COMPAT_REPLICA: u32 = 0x0800;
+pub const EXT4_FEATURE_RO_COMPAT_READONLY: u32 = 0x1000;
+pub const EXT4_FEATURE_RO_COMPAT_PROJECT: u32 = 0x2000;
+pub const EXT4_FEATURE_RO_COMPAT_VERITY: u32 = 0x8000;
+pub const EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT: u32 = 0x1_0000;
+
+/// Incompat features this implementation understands; anything else
+/// refuses the mount outright, as Linux refuses unknown incompat.
+pub const EXT4_SUPPORTED_INCOMPAT: u32 = EXT4_FEATURE_INCOMPAT_FILETYPE
+    | EXT4_FEATURE_INCOMPAT_RECOVER
+    | EXT4_FEATURE_INCOMPAT_EXTENTS
+    | EXT4_FEATURE_INCOMPAT_64BIT
+    | EXT4_FEATURE_INCOMPAT_FLEX_BG
+    | EXT4_FEATURE_INCOMPAT_CSUM_SEED
+    | EXT4_FEATURE_INCOMPAT_LARGEDIR
+    | EXT4_FEATURE_INCOMPAT_INLINE_DATA;
+
+/// Ro-compat features understood for read-write; unknown ones degrade
+/// to read-only rather than refusing, per Linux.
+pub const EXT4_SUPPORTED_RO_COMPAT_RW: u32 = EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER
+    | EXT4_FEATURE_RO_COMPAT_LARGE_FILE
+    | EXT4_FEATURE_RO_COMPAT_HUGE_FILE
+    | EXT4_FEATURE_RO_COMPAT_GDT_CSUM
+    | EXT4_FEATURE_RO_COMPAT_DIR_NLINK
+    | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE
+    | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ext4MountGate {
+    ReadWrite,
+    /// Unknown ro-compat feature: mount ro, name the bits.
+    ReadOnlyUnknownRoCompat(u32),
+    /// Journal needs replay before any mount that would write.
+    NeedsRecovery,
+    /// Orphan file present: replay/orphan cleanup first.
+    OrphanPresent,
+    /// Unknown incompat feature: refuse entirely.
+    RefuseUnknownIncompat(u32),
+    /// Filesystem error flag set and errors=remount-ro/panic policy
+    /// has not been consulted: refuse rw.
+    RefuseErrorState,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ext4SbFeatures {
+    pub incompat: u32,
+    pub ro_compat: u32,
+    /// s_state EXT2_ERROR_FS.
+    pub error_state: bool,
+    /// Caller already replayed the journal this mount.
+    pub recovered: bool,
+}
+
+pub fn ext4_mount_gate(sb: Ext4SbFeatures, want_rw: bool) -> Ext4MountGate {
+    let unknown_incompat = sb.incompat & !EXT4_SUPPORTED_INCOMPAT;
+    if unknown_incompat != 0 {
+        return Ext4MountGate::RefuseUnknownIncompat(unknown_incompat);
+    }
+    if sb.incompat & EXT4_FEATURE_INCOMPAT_RECOVER != 0 && !sb.recovered {
+        return Ext4MountGate::NeedsRecovery;
+    }
+    if sb.ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT != 0 && !sb.recovered {
+        return Ext4MountGate::OrphanPresent;
+    }
+    if sb.error_state && want_rw {
+        return Ext4MountGate::RefuseErrorState;
+    }
+    let unknown_ro = sb.ro_compat & !EXT4_SUPPORTED_RO_COMPAT_RW;
+    if unknown_ro != 0 && want_rw {
+        return Ext4MountGate::ReadOnlyUnknownRoCompat(unknown_ro);
+    }
+    Ext4MountGate::ReadWrite
+}
+
+/// Whether `errors=` policy permits continuing after a metadata
+/// error: continue / remount-ro / panic (Linux `ext4_error`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ext4ErrorsPolicy {
+    Continue,
+    RemountRo,
+    Panic,
+}
+
+pub fn ext4_parse_errors_policy(value: &str) -> Option<Ext4ErrorsPolicy> {
+    match value {
+        "continue" => Some(Ext4ErrorsPolicy::Continue),
+        "remount-ro" => Some(Ext4ErrorsPolicy::RemountRo),
+        "panic" => Some(Ext4ErrorsPolicy::Panic),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod wave3_ext4_sb_gate_tests {
+    use super::*;
+
+    fn sb(incompat: u32, ro_compat: u32) -> Ext4SbFeatures {
+        Ext4SbFeatures {
+            incompat,
+            ro_compat,
+            error_state: false,
+            recovered: false,
+        }
+    }
+
+    #[test]
+    fn known_features_mount_rw() {
+        let f = sb(
+            EXT4_FEATURE_INCOMPAT_EXTENTS | EXT4_FEATURE_INCOMPAT_64BIT,
+            EXT4_FEATURE_RO_COMPAT_METADATA_CSUM,
+        );
+        assert_eq!(ext4_mount_gate(f, true), Ext4MountGate::ReadWrite);
+    }
+
+    #[test]
+    fn unknown_incompat_refuses_even_ro() {
+        let f = sb(EXT4_FEATURE_INCOMPAT_ENCRYPT, 0);
+        assert_eq!(
+            ext4_mount_gate(f, false),
+            Ext4MountGate::RefuseUnknownIncompat(EXT4_FEATURE_INCOMPAT_ENCRYPT)
+        );
+    }
+
+    #[test]
+    fn recovery_and_orphan_precede_rw() {
+        let f = sb(EXT4_FEATURE_INCOMPAT_RECOVER, 0);
+        assert_eq!(ext4_mount_gate(f, true), Ext4MountGate::NeedsRecovery);
+        let mut done = f;
+        done.recovered = true;
+        assert_eq!(ext4_mount_gate(done, true), Ext4MountGate::ReadWrite);
+        let f = sb(0, EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT);
+        assert_eq!(ext4_mount_gate(f, true), Ext4MountGate::OrphanPresent);
+    }
+
+    #[test]
+    fn unknown_ro_compat_degrades_to_ro() {
+        let f = sb(0, EXT4_FEATURE_RO_COMPAT_VERITY);
+        assert_eq!(
+            ext4_mount_gate(f, true),
+            Ext4MountGate::ReadOnlyUnknownRoCompat(EXT4_FEATURE_RO_COMPAT_VERITY)
+        );
+        assert_eq!(ext4_mount_gate(f, false), Ext4MountGate::ReadWrite);
+    }
+
+    #[test]
+    fn error_state_and_policy_parse() {
+        let mut f = sb(0, 0);
+        f.error_state = true;
+        assert_eq!(ext4_mount_gate(f, true), Ext4MountGate::RefuseErrorState);
+        assert_eq!(ext4_mount_gate(f, false), Ext4MountGate::ReadWrite);
+        assert_eq!(
+            ext4_parse_errors_policy("remount-ro"),
+            Some(Ext4ErrorsPolicy::RemountRo)
+        );
+        assert_eq!(ext4_parse_errors_policy("ignore"), None);
+    }
+}
