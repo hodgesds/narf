@@ -12,7 +12,9 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use core::task::{Context, Waker};
-use narf_capabilities::{Cap, CapError, CapSlot, CapTable, CapType, Grant, Rights};
+use narf_capabilities::{
+    Cap, CapError, CapKind, CapSlot, CapTable, CapType, Create, Grant, Read, Rights, Write,
+};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 
 use crate::TaskId;
@@ -76,7 +78,128 @@ pub struct CallerAuthority {
     bootstrap_rings: IrqSafeSpinLock<crate::bootstrap_ring_admission::BootstrapRingRecord>,
 }
 
+/// Bootstrap cap marker types (#2543 enumerated set).
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapRing;
+impl CapType for BootstrapRing {
+    const KIND: CapKind = CapKind::Ring;
+}
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapEndpoint;
+impl CapType for BootstrapEndpoint {
+    const KIND: CapKind = CapKind::Endpoint;
+}
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapMemory;
+impl CapType for BootstrapMemory {
+    const KIND: CapKind = CapKind::SharedRegion;
+}
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapClock;
+impl CapType for BootstrapClock {
+    const KIND: CapKind = CapKind::Timer;
+}
+
+/// Root creator provenance (#2543/#1538): the scheduler is
+/// the task creator; it mints its `Cap<Task, Create>` once
+/// at first task preparation and holds it kernel-side
+/// forever. It is never installed into any task table.
+fn root_creator() -> Cap<crate::Task, Create> {
+    static CREATOR: IrqSafeSpinLock<Option<Cap<crate::Task, Create>>> = IrqSafeSpinLock::new(None);
+    let mut slot = CREATOR.lock();
+    if let Some(cap) = *slot {
+        return cap;
+    }
+    let cap = Cap::<crate::Task, Create>::bootstrap();
+    *slot = Some(cap);
+    cap
+}
+
+/// Enumerated bootstrap set (#2543): slots 0..6 =
+/// Task(Read), SubmissionRing(Write), CompletionRing(Read),
+/// Endpoint(Write), Memory(Write), Clock(Read). Validated
+/// by `bootstrap_slot_plan`, minted creator-gated via
+/// `bootstrap_with`, installed transactionally (rollback
+/// on failure). Perf: cold path, task creation only.
+pub fn bootstrap_plan() -> crate::bootstrap_slot_plan::BootstrapPlan {
+    use crate::bootstrap_slot_plan::{
+        BootstrapEntry, BootstrapKind, BootstrapPlan, BootstrapRights,
+    };
+    BootstrapPlan::validate(&[
+        BootstrapEntry {
+            slot: 0,
+            kind: BootstrapKind::Task,
+            rights: BootstrapRights::READ,
+        },
+        BootstrapEntry {
+            slot: 1,
+            kind: BootstrapKind::SubmissionRing,
+            rights: BootstrapRights::WRITE,
+        },
+        BootstrapEntry {
+            slot: 2,
+            kind: BootstrapKind::CompletionRing,
+            rights: BootstrapRights::READ,
+        },
+        BootstrapEntry {
+            slot: 3,
+            kind: BootstrapKind::Endpoint,
+            rights: BootstrapRights::WRITE,
+        },
+        BootstrapEntry {
+            slot: 4,
+            kind: BootstrapKind::Memory,
+            rights: BootstrapRights::WRITE,
+        },
+        BootstrapEntry {
+            slot: 5,
+            kind: BootstrapKind::Clock,
+            rights: BootstrapRights::READ,
+        },
+    ])
+    .expect("enumerated bootstrap plan is well-formed")
+}
+
 impl CallerAuthority {
+    /// Populate this task's bootstrap slots (#2543).
+    /// Idempotent: an already-populated table is left alone.
+    pub fn populate_bootstrap(&self) -> Result<usize, CapError> {
+        if self.bootstrap_populated() {
+            return Ok(self.bootstrap_count());
+        }
+        let creator = root_creator();
+        let plan = bootstrap_plan();
+        self.install_bootstrap_plan(&plan, &mut |entry| {
+            use crate::bootstrap_slot_plan::BootstrapKind;
+            match entry.kind {
+                BootstrapKind::Task => {
+                    let cap = Cap::<crate::Task, Read>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::SubmissionRing => {
+                    let cap = Cap::<BootstrapRing, Write>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::CompletionRing => {
+                    let cap = Cap::<BootstrapRing, Read>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::Endpoint => {
+                    let cap = Cap::<BootstrapEndpoint, Write>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::Memory => {
+                    let cap = Cap::<BootstrapMemory, Write>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::Clock => {
+                    let cap = Cap::<BootstrapClock, Read>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+            }
+        })
+    }
+
     pub(crate) fn prepared(id: TaskId, domain: DomainId) -> Self {
         Self {
             id,
@@ -346,6 +469,7 @@ pub fn create_user_authority(
     id: TaskId,
 ) -> Result<(Arc<CallerAuthority>, AuthorityControl), CapError> {
     let owner = Arc::new(CallerAuthority::prepared(id, DomainId::USERSPACE_K));
+    let _ = owner.populate_bootstrap();
     let mut owners = OWNERS.lock();
     if owners.contains_key(&id) {
         return Err(CapError::Revoked);
@@ -405,6 +529,7 @@ pub(crate) fn prepare(id: TaskId, domain: DomainId) -> Arc<CallerAuthority> {
         return owner.clone();
     }
     let owner = Arc::new(CallerAuthority::prepared(id, domain));
+    let _ = owner.populate_bootstrap();
     owners.insert(id, owner.clone());
     owner
 }
