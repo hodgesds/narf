@@ -963,7 +963,8 @@ impl KvmHost {
             // XSAVE/XCRS ioctls round-trip stored state
             // that the SVM backend now applies on guest
             // entry (guest XSAVE area sync), and DEBUGREGS
-            // still round-trips stored-only; XSAVE2's
+            // applies DR6/DR7 through the VMCB save area
+            // while DR0..DR3 stay stored-only; XSAVE2's
             // extra[] tail is not stored at all. The caps
             // still answer 0: this answer is stateless and
             // cannot know whether the host has a usable
