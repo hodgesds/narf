@@ -32,6 +32,7 @@ pub mod dfu;
 pub mod dwc2;
 pub mod dwc3;
 pub mod ehci;
+pub mod ehci_qtd;
 mod enumeration_wait;
 pub mod fingerprint;
 pub mod firmware;
