@@ -184,6 +184,7 @@ pub mod tls_x25519;
 pub mod tls_x509;
 pub mod tun_pi;
 pub mod txq;
+pub mod udp_cork;
 pub mod udp_gso;
 pub mod udp_sock;
 pub mod user_timeout;
