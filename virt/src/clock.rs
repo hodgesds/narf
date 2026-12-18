@@ -451,8 +451,15 @@ impl StealTime {
     /// that is not running.
     pub fn schedule_out(&mut self, now_ns: u64) {
         self.preempted |= KVM_VCPU_PREEMPTED;
-        self.descheduled_at_ns = Some(now_ns);
-        self.version = self.version.wrapping_add(2);
+        // Idempotent: a second schedule-out without an
+        // intervening schedule-in (nested preemption
+        // notification, residency re-checkout) must not move
+        // the deschedule timestamp forward and lose the
+        // stolen time already accrued (#4171).
+        if self.descheduled_at_ns.is_none() {
+            self.descheduled_at_ns = Some(now_ns);
+            self.version = self.version.wrapping_add(2);
+        }
     }
 
     /// vCPU scheduled back in. Returns `true` if the guest
