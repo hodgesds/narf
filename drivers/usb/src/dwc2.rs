@@ -541,6 +541,81 @@ impl ChannelConfig {
     }
 }
 
+/// Split-transaction position (`HCSPLT.XactPos`, Linux
+/// `DWUSB_HCSPLT_XACTPOS_*`): which piece of a split
+/// transaction this channel carries.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SplitXactPos {
+    /// Whole transaction in one split (`XACTPOS_ALL`).
+    All = 0,
+    /// First piece (`XACTPOS_BEGIN`).
+    Begin = 1,
+    /// Middle piece (`XACTPOS_MID`).
+    Mid = 2,
+    /// Last piece (`XACTPOS_END`).
+    End = 3,
+}
+
+/// One channel's split-transaction binding, as `HCSPLT`
+/// encodes it (Linux `dwc2.h` `DWUSB_HCSPLT_*`): a
+/// full/low-speed device behind a high-speed hub is reached
+/// by start-split / complete-split transactions addressed
+/// to the hub and its port. Fixture codec only (#4176):
+/// enumeration wiring and the split scheduler remain the
+/// remainder, and nothing here programs hardware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SplitConfig {
+    /// Hub port the device sits on (1..=127; 0 is not a
+    /// port and refuses).
+    pub port_addr: u8,
+    /// Hub device address (1..=127).
+    pub hub_addr: u8,
+    /// Transaction position.
+    pub xact_pos: SplitXactPos,
+    /// Complete-split (vs start-split) transaction.
+    pub complete_split: bool,
+}
+
+impl SplitConfig {
+    /// The `HCSPLT` value with `Spltena` set, or refusal
+    /// for an address the 7-bit fields cannot encode.
+    /// `PrtAddr` 0:6, `HubAddr` 7:13, `XactPos` 14:15,
+    /// `ComplSplt` 16, `Spltena` 31.
+    pub fn hcsplt(&self) -> Result<u32, Dwc2Error> {
+        if self.port_addr == 0 || self.port_addr > 127 || self.hub_addr == 0 || self.hub_addr > 127
+        {
+            return Err(Dwc2Error::BadChannel);
+        }
+        let mut v = u32::from(self.port_addr)
+            | (u32::from(self.hub_addr) << 7)
+            | ((self.xact_pos as u32) << 14)
+            | (1u32 << 31);
+        if self.complete_split {
+            v |= 1u32 << 16;
+        }
+        Ok(v)
+    }
+
+    /// Decode a raw `HCSPLT` read; `None` when `Spltena`
+    /// is clear (no split binding on this channel).
+    pub fn decode(raw: u32) -> Option<Self> {
+        if raw & (1u32 << 31) == 0 {
+            return None;
+        }
+        Some(Self {
+            port_addr: (raw & 0x7f) as u8,
+            hub_addr: ((raw >> 7) & 0x7f) as u8,
+            xact_pos: match (raw >> 14) & 0x3 {
+                0 => SplitXactPos::All,
+                1 => SplitXactPos::Begin,
+                2 => SplitXactPos::Mid,
+                _ => SplitXactPos::End,
+            },
+            complete_split: raw & (1u32 << 16) != 0,
+        })
+    }
+}
+
 /// Data PID (`HCTSIZ.PID`, Linux `DWUSB_HC_PID_*`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Pid {
