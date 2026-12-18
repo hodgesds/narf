@@ -2885,9 +2885,20 @@ fn smoke_ath11k_dp_service_srng_groups() -> TestResult {
     s[0] = 0x138 << 1;
     s[1] = 9;
     check!(st.produce(&r.io, &s), "status");
+    // Whole-pass TX cap spent (#3663): group 0 defers its TX
+    // reclaim and reports capped so the runtime reschedules it,
+    // instead of the per-group floor reclaiming unboundedly
+    // across groups in one executor turn.
+    let o0_deferred = r.dp.service_srng_bounded(&mut r.hal, &r.io, 0, 64, 0);
+    check!(
+        o0_deferred.tx_done.is_empty()
+            && o0_deferred.tx_capped
+            && o0_deferred.reo_status.len() == 1,
+        "tx cap 0 defers group TX reclaim, RX parts still run"
+    );
     let o0 = r.dp.service_srng(&mut r.hal, &r.io, 0, 64);
     check!(
-        o0.tx_done.len() == 1 && o0.reo_status.len() == 1 && o0.reo_status[0].cmd_num == 9,
+        o0.tx_done.len() == 1 && o0_deferred.reo_status[0].cmd_num == 9,
         "group 0 services TX completion and REO status"
     );
     // Group 1 = RXDMA err of mac 1 (rxdma2host[1] = 2); group 11 out of range.

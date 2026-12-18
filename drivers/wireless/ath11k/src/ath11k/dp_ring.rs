@@ -4713,6 +4713,28 @@ impl Dp {
         grp_id: usize,
         budget: u32,
     ) -> DpServiceOutput {
+        self.service_srng_bounded(hal, io, grp_id, budget, DP_TX_COMPLETION_BUDGET)
+    }
+
+    /// [`Self::service_srng`] with the TX-completion allowance
+    /// additionally capped at `tx_cap`. Linux runs each ext
+    /// group as its own NAPI owner, so a per-group TX floor is
+    /// a per-CPU bound there; NARF multiplexes every group
+    /// under one runtime lock (the all-group poll fallback), so
+    /// the caller shares one TX budget across the groups of a
+    /// service pass or a single executor turn reclaims up to
+    /// `groups * DP_TX_COMPLETION_BUDGET` completions (#3663
+    /// executor-turn latency). A cap of 0 defers this group's
+    /// TX reclaim entirely; `tx_capped` reports the deferral
+    /// so the caller reschedules instead of losing the work.
+    pub fn service_srng_bounded(
+        &mut self,
+        hal: &mut Hal,
+        io: &impl ChipIo,
+        grp_id: usize,
+        budget: u32,
+        tx_cap: u32,
+    ) -> DpServiceOutput {
         let mut o = DpServiceOutput::default();
         let mask = *self.cfg.hw.ring_mask;
         if grp_id >= mask.tx.len() {
@@ -4721,8 +4743,20 @@ impl Dp {
         let mut budget = budget as i64;
         // TX rings in this group share one completion budget, floored
         // at NAPI_POLL_WEIGHT so zero RX allowance still reclaims
-        // in-flight ownership (bounded, and charged to tx_work_done).
-        let mut tx_budget = budget.max(i64::from(DP_TX_COMPLETION_BUDGET));
+        // in-flight ownership (bounded, and charged to tx_work_done),
+        // and capped by the caller's whole-pass TX allowance.
+        let mut tx_budget = budget
+            .max(i64::from(DP_TX_COMPLETION_BUDGET))
+            .min(i64::from(tx_cap));
+        if tx_cap == 0
+            && (0..self.cfg.num_tx_rings()).any(|i| {
+                (1u8 << self.cfg.hal_params.tcl2wbm_rbm_map[i].wbm_ring_num) & mask.tx[grp_id] != 0
+            })
+        {
+            // TX work may be pending but the pass budget is
+            // spent: report capped so the group reschedules.
+            o.tx_capped = true;
+        }
         for i in 0..self.cfg.num_tx_rings() {
             let wbm = self.cfg.hal_params.tcl2wbm_rbm_map[i].wbm_ring_num;
             if (1u8 << wbm) & mask.tx[grp_id] != 0 {

@@ -2097,6 +2097,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         let start = self.napi_next_group;
         let mut deferred = false;
         let mut tx_done_total = 0usize;
+        // One TX-completion budget for the whole locked step,
+        // shared across groups (#3663): without it the
+        // per-group TX floor lets one executor turn reclaim
+        // groups * NAPI_BUDGET completions while RX is bounded
+        // by DP_SERVICE_BUDGET. Deferred groups reschedule via
+        // tx_capped and rotation resumes at the first of them.
+        let mut tx_remaining = DP_SERVICE_BUDGET;
         for offset in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
             let grp = (start + offset) % ATH11K_EXT_IRQ_GRP_NUM_MAX;
             if !group_has_rings(&mask, grp) {
@@ -2107,12 +2114,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 self.stats.dp_irqs[grp] += 1;
             }
             let allowance = remaining.min(NAPI_BUDGET);
+            let tx_cap = tx_remaining.min(NAPI_BUDGET);
             let out = {
                 let hif = &mut self.core.hif;
-                // Zero RX allowance still reclaims this group's TX ownership.
+                // Zero RX allowance still reclaims this group's TX
+                // ownership, within the shared TX budget.
                 self.dp
-                    .service_srng(&mut hif.ce.hal, &hif.io, grp, allowance)
+                    .service_srng_bounded(&mut hif.ce.hal, &hif.io, grp, allowance, tx_cap)
             };
+            tx_remaining = tx_remaining.saturating_sub(out.tx_work_done);
             tx_done_total += out.tx_done.len();
             let work = out.work_done as usize + out.tx_done.len() + out.reo_status.len();
             if work != 0 && !fired {
@@ -2122,7 +2132,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             if allowance == 0 || out.work_done >= allowance || out.tx_capped {
                 still_scheduled |= 1 << grp;
             }
-            if allowance == 0 && remaining == 0 && !deferred {
+            if !deferred
+                && ((allowance == 0 && remaining == 0) || (out.tx_capped && tx_remaining == 0))
+            {
                 // First group deferred by the step bound (or a staged
                 // batch): resume rotation here so it polls first next pass.
                 deferred = true;
