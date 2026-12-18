@@ -1189,3 +1189,52 @@ mod group_tests {
     }
     kernel_test_in!("wireless/eapol", smoke_eapol_group_rekey_failures_and_igtk);
 }
+
+/// Control-port admission (issue #2986): Linux delivers
+/// control-port-protocol frames with no packet-type check
+/// (`cfg80211_rx_control_port`); the type split is the
+/// consumer's. NARF's shared path was Key-only, so EAP-WSC
+/// (EAP-Packet, type 0) never reached a consumer. This
+/// names the split every family routes by: Key to the
+/// supplicant, EAP-Packet to the WPS consumer once
+/// associated, everything else dropped.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ControlPortAdmission {
+    SupplicantKey,
+    WpsPacket,
+    Drop,
+}
+
+/// Decide where one control-port frame goes.
+pub fn control_port_admission(packet_type: u8, associated: bool) -> ControlPortAdmission {
+    match packet_type {
+        x if x == EapolType::EapolKey as u8 => ControlPortAdmission::SupplicantKey,
+        x if x == EapolType::EapPacket as u8 && associated => {
+            ControlPortAdmission::WpsPacket
+        }
+        _ => ControlPortAdmission::Drop,
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2986_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_eapol_control_port_admission() -> TestResult {
+
+        if control_port_admission(EapolType::EapolKey as u8, false)
+            != ControlPortAdmission::SupplicantKey
+            || control_port_admission(EapolType::EapPacket as u8, true)
+                != ControlPortAdmission::WpsPacket
+            || control_port_admission(EapolType::EapPacket as u8, false)
+                != ControlPortAdmission::Drop
+            || control_port_admission(EapolType::EapolStart as u8, true)
+                != ControlPortAdmission::Drop
+        {
+            return TestResult::Fail("Key to supplicant, associated EAP-Packet to WPS");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("wireless/eapol", smoke_eapol_control_port_admission);
+}
