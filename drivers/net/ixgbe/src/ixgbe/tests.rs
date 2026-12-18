@@ -5453,8 +5453,9 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     use super::queues::RegBank;
     use super::vmdq::{
         dispatch_vf_message, pfmbmem, rah, ral, vlvf, vlvfb, DispatchOutcome, VfTable, REG_MAXFRS,
-        VF_API_NEGOTIATE, VF_GET_QUEUES, VF_RESET, VF_SET_LPE, VF_SET_MACVLAN, VF_SET_MAC_ADDR,
-        VF_SET_MULTICAST, VF_SET_VLAN, VLVF_VIEN, VT_MSGTYPE_ACK, VT_MSGTYPE_CTS, VT_MSGTYPE_NACK,
+        VF_API_NEGOTIATE, VF_GET_LINK_STATE, VF_GET_QUEUES, VF_RESET, VF_SET_LPE, VF_SET_MACVLAN,
+        VF_SET_MAC_ADDR, VF_SET_MULTICAST, VF_SET_VLAN, VLVF_VIEN, VT_MSGTYPE_ACK, VT_MSGTYPE_CTS,
+        VT_MSGTYPE_NACK,
     };
     let mut bank = FakeBank::new();
     let mut table = VfTable::new();
@@ -5627,6 +5628,25 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     }
     if bank3.read32(pfmbmem(0)) != (0x77 | VT_MSGTYPE_NACK | VT_MSGTYPE_CTS) {
         return TestResult::Fail("unknown message reply wrong");
+    }
+    // GET_LINK_STATE: ACK|CTS, word 1 = link_enable (default on,
+    // then off after the admin state flips).
+    match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(VF_GET_LINK_STATE, 0)) {
+        Ok(DispatchOutcome::Replied) => {}
+        _ => return TestResult::Fail("GET_LINK_STATE did not reply"),
+    }
+    if bank3.read32(pfmbmem(0)) != (VF_GET_LINK_STATE | VT_MSGTYPE_ACK | VT_MSGTYPE_CTS)
+        || bank3.read32(pfmbmem(0) + 4) != 1
+    {
+        return TestResult::Fail("GET_LINK_STATE enabled reply wrong");
+    }
+    table5.vfs[0].link_enable = false;
+    match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(VF_GET_LINK_STATE, 0)) {
+        Ok(DispatchOutcome::Replied) => {}
+        _ => return TestResult::Fail("GET_LINK_STATE (disabled) did not reply"),
+    }
+    if bank3.read32(pfmbmem(0) + 4) != 0 {
+        return TestResult::Fail("GET_LINK_STATE disabled reply wrong");
     }
     match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(VF_SET_MULTICAST, 0)) {
         Ok(DispatchOutcome::Replied) => {}
