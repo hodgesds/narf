@@ -791,9 +791,22 @@ pub fn parse_fdinfo(bytes: &[u8]) -> Result<Vec<FdinfoEntry>> {
                 2 => flags = Some(as_u32("fdinfo_entry", field, value)?),
                 3 => raw_type = Some(as_u32("fdinfo_entry", field, value)?),
                 4 => fd = Some(as_u32("fdinfo_entry", field, value)?),
-                // 5 xattr_security_selinux: known, inert in this slice.
+                // 5 xattr_security_selinux: a per-fd LSM label.
+                // Restoring the fd without it leaves it less
+                // confined than the image says (same rule as
+                // inventory lsm_type), and no label-restore seam
+                // exists, so a non-empty label refuses by name
+                // instead of being dropped as inert.
                 5 => {
-                    as_str("fdinfo_entry", field, value)?;
+                    let label = as_str("fdinfo_entry", field, value)?;
+                    if !label.is_empty() {
+                        return Err(Refusal::UnsupportedImage {
+                            what: alloc::format!(
+                                "fdinfo SELinux label {label:?}; no label-restore seam, \
+                                 refusing rather than restoring less confined"
+                            ),
+                        });
+                    }
                 }
                 _ => {
                     return Err(Refusal::UnknownField {
