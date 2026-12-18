@@ -1588,3 +1588,32 @@ pub mod tests {
     }
     kernel_test_in!("drivers/input/goodix", smoke_goodix_registry);
 }
+
+/// Touch-key edge decode (issue #2810 P5): the GT9xx key
+/// byte surfaced in [`IrqOutcome`] is a level bitmap (Linux
+/// `goodix_ts_irq_handler` reports `key_value` bits against
+/// the configured key map). Emission needs edges, not
+/// levels: returns `(pressed, released)` masks between the
+/// previous and current byte, so a held key reports once.
+pub fn goodix_touch_key_edges(previous: u8, current: u8) -> (u8, u8) {
+    (current & !previous, previous & !current)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2810_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_goodix_touch_key_edges() -> TestResult {
+
+        if goodix_touch_key_edges(0, 0b101) != (0b101, 0)
+            || goodix_touch_key_edges(0b101, 0b101) != (0, 0)
+            || goodix_touch_key_edges(0b101, 0b010) != (0b010, 0b101)
+            || goodix_touch_key_edges(0xff, 0) != (0, 0xff)
+        {
+            return TestResult::Fail("edges are pressed/released masks, held keys silent");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix", smoke_goodix_touch_key_edges);
+}
