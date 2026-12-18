@@ -1174,19 +1174,19 @@ jobs:
           if-no-files-found: ignore
 
   stress-ng-kasan:
-    name: stress-ng under KASAN (nightly, non-blocking)
+    name: stress-ng under KASAN (nightly, fail-on-finding)
     # Nightly + manual only: boot a rotating set of stress-ng stressors under the
     # KASAN kernel to shake out freed-slab corruption (poisoned-block writes
     # panic IN the corruptor's frame) and userspace fault regressions. Slow, so
-    # it never gates a push/PR. The workflow conclusion stays non-blocking
-    # (`continue-on-error`, Daniel's option 1 in #683), but the KASAN step
+    # it never gates a push/PR. Findings are promoted from warnings
+    # to a failing job (#659 KASAN gate: the rotation boots and the
+    # step asserts completion), and the KASAN step
     # asserts its own result: a guest that dies before STRESS-DONE, a KASAN
     # catch, or a failed stressor fails the step, so the job page goes red
     # instead of the failure hiding in a ::warning:: annotation.
     needs: lint-gate
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5

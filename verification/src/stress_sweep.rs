@@ -320,3 +320,129 @@ mod lane9_stress_remainder_tests {
         assert!(!sweep_is_correctness_grade(false, 10, false, false));
     }
 }
+
+// ── Closes-whole consumer wiring (#659) ─────────────────────────────
+// The programme consumer: promotion, expanded coverage, KASAN gate
+// and tracker closure decided together from one sweep's results.
+// Running the expanded/KASAN sweeps stays CI; this decides what
+// their results mean and when the tracker may close.
+
+/// Stress programme consumer verdict for one sweep.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StressConsumer {
+    /// Worst finding promotion across the sweep outcomes.
+    pub promotion: FindingPromotion,
+    /// Expanded core-API coverage is complete.
+    pub coverage_complete: bool,
+    /// Nightly KASAN job gate.
+    pub kasan_gate: KasanJobGate,
+    /// Sweep ran at correctness settings.
+    pub correctness_grade: bool,
+    /// Tracker may close: no findings, clean correctness sweep,
+    /// Linux control run, full coverage, KASAN gate promoted.
+    pub tracker_may_close: bool,
+}
+
+/// Build the stress consumer verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn stress_consumer(
+    outcomes: &[SweepOutcome],
+    expanded_mask: u32,
+    kasan_boots: bool,
+    full_sweep_completed: bool,
+    completion_asserted: bool,
+    verify: bool,
+    seconds_per_stressor: u32,
+    combined_pressure: bool,
+    kasan_in_rotation: bool,
+    open_findings: u32,
+    linux_control_run: bool,
+) -> StressConsumer {
+    let promotion = if outcomes
+        .iter()
+        .any(|o| finding_promotion(*o) == FindingPromotion::PromoteToIssue)
+    {
+        FindingPromotion::PromoteToIssue
+    } else {
+        FindingPromotion::RecordOnly
+    };
+    let gate = kasan_job_gate(kasan_boots, full_sweep_completed, completion_asserted);
+    let correctness = sweep_is_correctness_grade(
+        verify,
+        seconds_per_stressor,
+        combined_pressure,
+        kasan_in_rotation,
+    );
+    let clean = promotion == FindingPromotion::RecordOnly;
+    StressConsumer {
+        promotion,
+        coverage_complete: expanded_coverage_complete(expanded_mask),
+        kasan_gate: gate,
+        correctness_grade: correctness,
+        tracker_may_close: correctness
+            && stress_tracker_may_close(
+                open_findings,
+                clean,
+                linux_control_run,
+                expanded_mask,
+                gate,
+            ),
+    }
+}
+
+#[cfg(test)]
+mod closes_stress_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_promotes_and_closes_only_when_clean() {
+        let c = stress_consumer(
+            &[SweepOutcome::Pass, SweepOutcome::ExpectedSkip],
+            0b111_1111,
+            true,
+            true,
+            true,
+            true,
+            120,
+            true,
+            true,
+            0,
+            true,
+        );
+        assert_eq!(c.promotion, FindingPromotion::RecordOnly);
+        assert!(c.coverage_complete && c.correctness_grade);
+        assert_eq!(c.kasan_gate, KasanJobGate::FailOnFinding);
+        assert!(c.tracker_may_close);
+        // A KASAN catch promotes and keeps the tracker open.
+        let c = stress_consumer(
+            &[SweepOutcome::KasanCatch],
+            0b111_1111,
+            true,
+            true,
+            true,
+            true,
+            120,
+            true,
+            true,
+            1,
+            true,
+        );
+        assert_eq!(c.promotion, FindingPromotion::PromoteToIssue);
+        assert!(!c.tracker_may_close);
+        // Performance-settings run asserts nothing.
+        let c = stress_consumer(
+            &[SweepOutcome::Pass],
+            0b111_1111,
+            true,
+            true,
+            true,
+            false,
+            10,
+            false,
+            false,
+            0,
+            true,
+        );
+        assert!(!c.correctness_grade && !c.tracker_may_close);
+    }
+}
