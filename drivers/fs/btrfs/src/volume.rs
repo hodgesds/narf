@@ -5872,7 +5872,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             let dev_total = format::le64(&*member.dev_item.lock(), 8).unwrap_or(0);
             let fits_below = dev_total.min(member.capacity);
             for &offset in format::SUPERBLOCK_MIRROR_OFFSETS.iter().take(max_mirrors) {
-                if offset + format::SUPERBLOCK_SIZE as u64 >= fits_below
+                // Linux `write_dev_supers` skips a mirror only when it
+                // would extend *past* `commit_total_bytes`
+                // (`sb_bytenr + BTRFS_SUPER_INFO_SIZE > total_bytes`): a
+                // mirror ending exactly at the device's total_bytes fits
+                // and is written. The `>=` here dropped that exact-fit
+                // mirror, leaving the member with one fewer superblock
+                // copy than Linux writes (#3609).
+                if offset + format::SUPERBLOCK_SIZE as u64 > fits_below
                     && offset != format::SUPERBLOCK_OFFSET
                 {
                     continue; // this mirror doesn't fit on this member
@@ -5892,6 +5899,16 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                     return Err(FsError::ReadOnly);
                 }
                 let written = member.write(offset, &copy, primary).await;
+                if written.is_err() {
+                    // Count every failed superblock write against the
+                    // member (`BTRFS_DEV_STAT_WRITE_ERRS`, as Linux's
+                    // super-write completion does), mirror failures
+                    // included: a tolerated mirror error was previously
+                    // invisible in the device stats (#3609), so a member
+                    // silently losing its backup supers looked healthy.
+                    self.dev_stats
+                        .inc_and_print(*devid, crate::repair::DEV_STAT_WRITE_ERRS);
+                }
                 if primary && written.is_err() {
                     device_ok = false;
                     break;
