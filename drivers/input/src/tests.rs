@@ -21071,6 +21071,38 @@ mod smbus_rmi_smokes {
     }
     kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f30_control_size);
 
+    fn smoke_rmi_optional_functions_discovery() -> TestResult {
+        // Issue #2783: F$03/F$1A/F$21 discovery from the PDT.
+        use crate::rmi4_core::optional_functions;
+        use narf_input::rmi4::PdtEntry;
+        let entry = |function_number: u8| PdtEntry {
+            page: 0,
+            function_number,
+            function_version: 0,
+            interrupt_source_count: 1,
+            query_base: 0,
+            command_base: 0,
+            control_base: 0,
+            data_base: 0,
+        };
+        let found = optional_functions(&[entry(0x01), entry(0x1A), entry(0x21)]);
+        if found.f03.is_some()
+            || found.f1a.map(|e| e.function_number) != Some(0x1A)
+            || found.f21.map(|e| e.function_number) != Some(0x21)
+        {
+            return TestResult::Fail("optional F$1A/F$21 must resolve, F$03 absent");
+        }
+        let none = optional_functions(&[entry(0x01), entry(0x12)]);
+        if none.f03.is_some() || none.f1a.is_some() || none.f21.is_some() {
+            return TestResult::Fail("no optional functions must resolve to None");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_rmi_optional_functions_discovery
+    );
+
     fn smoke_smbus_rmi_f01_config_rmw() -> TestResult {
         // NOSLEEP preserved across bring-up.
         let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
