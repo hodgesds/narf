@@ -526,3 +526,60 @@ mod clock_protocol_tests {
         assert_eq!(ClockAttributes::decode(&payload[..10]), None);
     }
 }
+
+// ── Power-domain protocol codecs (DEN0056 §4.4) ─────────────────
+
+/// Power-domain message IDs.
+pub mod power_msg {
+    pub const PROTOCOL_VERSION: u8 = 0x0;
+    pub const PROTOCOL_ATTRIBUTES: u8 = 0x1;
+    pub const PROTOCOL_MESSAGE_ATTRIBUTES: u8 = 0x2;
+    pub const POWER_DOMAIN_ATTRIBUTES: u8 = 0x3;
+    pub const POWER_STATE_SET: u8 = 0x4;
+    pub const POWER_STATE_GET: u8 = 0x5;
+    pub const POWER_STATE_NOTIFY: u8 = 0x6;
+    pub const POWER_STATE_CHANGE_REQUESTED_NOTIFY: u8 = 0x7;
+    pub const NAME_GET: u8 = 0x8;
+}
+
+/// POWER_STATE_SET flags: bit 0 = asynchronous completion.
+pub const POWER_STATE_SET_ASYNC: u32 = 1 << 0;
+/// Power state value for ON (all other bits are platform states;
+/// bit 30 is the generic OFF request in DEN0056).
+pub const POWER_STATE_ON: u32 = 0;
+pub const POWER_STATE_OFF: u32 = 1 << 30;
+
+/// Encode a POWER_STATE_SET payload: flags, domain id, state.
+pub fn encode_power_state_set(flags: u32, domain_id: u32, state: u32) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[0..4].copy_from_slice(&flags.to_le_bytes());
+    buf[4..8].copy_from_slice(&domain_id.to_le_bytes());
+    buf[8..12].copy_from_slice(&state.to_le_bytes());
+    buf
+}
+
+/// Decode a POWER_STATE_GET reply payload (status word already
+/// stripped by the transport layer): the current state word.
+pub fn decode_power_state(payload: &[u8]) -> Option<u32> {
+    if payload.len() < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        payload[0], payload[1], payload[2], payload[3],
+    ]))
+}
+
+#[cfg(test)]
+mod scmi_power_domain_tests {
+    use super::*;
+
+    #[test]
+    fn power_state_set_layout_and_decode() {
+        let buf = encode_power_state_set(POWER_STATE_SET_ASYNC, 3, POWER_STATE_OFF);
+        assert_eq!(&buf[0..4], &1u32.to_le_bytes());
+        assert_eq!(&buf[4..8], &3u32.to_le_bytes());
+        assert_eq!(decode_power_state(&buf[8..12]), Some(POWER_STATE_OFF));
+        assert_eq!(decode_power_state(&buf[..3]), None);
+        assert_eq!(protocol::POWER_DOMAIN, 0x11);
+    }
+}
