@@ -385,13 +385,49 @@ pub const fn flr_poll_decision(elapsed_ms: u64, vendor_id: u16) -> FlrPoll {
     FlrPoll::Wait
 }
 
+/// Device Status Transactions Pending (`PCI_EXP_DEVSTA_TRPND`,
+/// bit 5): the function still has non-posted transactions
+/// outstanding.
+pub const DEVSTA_TRPND: u16 = 0x0020;
+/// Bounded pre-FLR quiesce wait, mirroring Linux
+/// `pci_wait_for_pending`'s 0/100/200/400 ms reads (700 ms total).
+pub const FLR_PENDING_WAIT_MS: u64 = 700;
+
+/// Pure half of the pre-FLR quiesce wait (#1850 step 2): FLR may
+/// be issued once Transactions Pending clears; while it is set
+/// the wait continues until the bounded window expires, after
+/// which FLR is issued anyway — Linux `pcie_flr` ignores
+/// `pci_wait_for_pending`'s result the same way, because a wedged
+/// function is exactly the one FLR exists for. An all-ones
+/// Device Status (function gone) never reads as quiesced.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlrPending {
+    /// Transactions Pending clear: issue FLR now.
+    Quiesced,
+    /// Still pending inside the bounded window: keep waiting.
+    Wait,
+    /// Window expired with transactions still pending: issue
+    /// FLR anyway (wedged-function path).
+    IssueAnyway,
+}
+
+pub const fn flr_pending_decision(devsta: u16, elapsed_ms: u64) -> FlrPending {
+    if devsta != u16::MAX && devsta & DEVSTA_TRPND == 0 {
+        return FlrPending::Quiesced;
+    }
+    if elapsed_ms >= FLR_PENDING_WAIT_MS {
+        return FlrPending::IssueAnyway;
+    }
+    FlrPending::Wait
+}
+
 /// Issue a Function-Level Reset (FLR) on `device`.
 ///
 /// Steps (PCIe base 5.0 §6.6.2):
 ///   1. Confirm Device Caps bit 28 (FLR Capable) is set.
-///   2. Wait for any in-flight transactions to complete (driver's
-///      job — typically by quiescing its queues; here we just spin
-///      a bit and assume cooperation).
+///   2. Wait for Transactions Pending to clear (bounded;
+///      [`flr_pending_decision`]) — the queue quiesce itself
+///      remains the driver's job.
 ///   3. Set Device Control bit 15 (Initiate FLR).
 ///   4. Wait at least 100 ms for the function to complete the reset
 ///      (PCIe spec mandate).
@@ -414,6 +450,26 @@ pub fn function_level_reset(
         return Err(PcieCapError::FlrUnsupported);
     }
 
+    // 2. Quiesce: bounded wait for Transactions Pending to
+    // clear before issuing FLR (#1850). `pci_reset::reset_flr`
+    // already waits; this path assumed cooperation and issued
+    // into in-flight transactions.
+    let cfg_phys = pcie_cfg_phys(device)?;
+    // SAFETY: cap-list walker bounded.
+    let off = unsafe { pci_cap::find_cap(device, PCIE_CAP_ID) }
+        .map_err(|_| PcieCapError::NotPcie)?
+        .ok_or(PcieCapError::NotExpress)?;
+    let wait_start_ns = narf_time::monotonic_ns();
+    let _ = narf_scheduler::responsive_spin_until(
+        || {
+            // SAFETY: off + 0xA < 0x100; aligned 16-bit access.
+            let devsta = unsafe { cfg_read16(cfg_phys, off + 0xA) };
+            let elapsed_ms = narf_time::monotonic_ns().saturating_sub(wait_start_ns) / 1_000_000;
+            !matches!(flr_pending_decision(devsta, elapsed_ms), FlrPending::Wait)
+        },
+        narf_time::Deadline::after_ms(FLR_PENDING_WAIT_MS),
+    );
+
     // 3. Set DevCtl.InitiateFLR (bit 15).
     let _ = set_device_control(cap, device, 1 << 15)?;
 
@@ -426,7 +482,6 @@ pub fn function_level_reset(
     // polling; `pci_reset::reset_flr` does the same).
     // responsive_spin_until ticks sleep_pumps so cursor/FB stay
     // alive across the post-FLR settle wait.
-    let cfg_phys = pcie_cfg_phys(device)?;
     let issued_ns = narf_time::monotonic_ns();
     let elapsed_ms = || narf_time::monotonic_ns().saturating_sub(issued_ns) / 1_000_000;
     let _ = narf_scheduler::responsive_spin_until(
@@ -620,6 +675,19 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pci_express", smoke_flr_poll_enforces_minimum_wait);
+
+    fn smoke_flr_pending_decision() -> TestResult {
+        if flr_pending_decision(0, 0) != FlrPending::Quiesced
+            || flr_pending_decision(DEVSTA_TRPND, 0) != FlrPending::Wait
+            || flr_pending_decision(DEVSTA_TRPND, FLR_PENDING_WAIT_MS - 1) != FlrPending::Wait
+            || flr_pending_decision(DEVSTA_TRPND, FLR_PENDING_WAIT_MS) != FlrPending::IssueAnyway
+            || flr_pending_decision(u16::MAX, 0) != FlrPending::Wait
+        {
+            return TestResult::Fail("FLR pending decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_flr_pending_decision);
 
     fn smoke_flr_supported_bit() -> TestResult {
         let mut status = PcieStatus {
