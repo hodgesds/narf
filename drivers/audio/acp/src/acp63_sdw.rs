@@ -383,7 +383,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // claim here).
         return Err(ProbeError::NotForThisDriver);
     }
-    let cards = compose_cards(mmio)?;
+    let bq_params = crate::native_firmware::rt1316_bq_params(&device);
+    let cards = compose_cards(mmio, &bq_params)?;
     *BOUND.lock() = Some(register_cards(cards, device.addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-sdw".into(),
@@ -405,6 +406,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// "PDM-only" (composed bind).
 fn compose_cards(
     mmio: MmioRegion,
+    bq_params: &[u8],
 ) -> Result<Vec<Arc<CodecCard<AcpSdwTransport>>>, narf_bus::ProbeError> {
     use narf_bus::ProbeError;
     if mmio.len < regs::MANAGER_OFFSET + regs::SW_ERROR_INTR_MASK + 4
@@ -435,8 +437,16 @@ fn compose_cards(
     }
     // Attach-time vendor init, before any card is published: a
     // codec whose init fails is not published half-initialised.
+    // Firmware BQ parameters tune one amp; with several RT1316s
+    // enumerated there is no way to know which one they belong
+    // to, so they are applied only to a lone RT1316.
+    let rt1316_count = enumerated
+        .iter()
+        .filter(|p| p.id.mfg_id == crate::soundwire::REALTEK_MFG_ID && p.id.part_id == 0x1316)
+        .count();
     for peripheral in &enumerated {
-        if init_codec(&bus, peripheral).is_err() {
+        let params: &[u8] = if rt1316_count == 1 { bq_params } else { &[] };
+        if init_codec(&bus, peripheral, params).is_err() {
             bus.transport().disable_manager();
             return Err(ProbeError::BadDevice);
         }
@@ -477,11 +487,17 @@ const RT711_CALIBRATION_TIMEOUT_MS: u64 = 5_000;
 /// Run an enumerated peripheral's vendor attach-time init, if it
 /// has one (RT711: `soundwire_rt711::io_init` +
 /// `soundwire_rt711::rt711_calibration`; RT1316:
-/// `soundwire_rt1316::io_init`). Unknown codecs need none: the
-/// generic conversation is all they get. Jack-detect arming
-/// (`soundwire_rt711::jack_init`) is deliberately not run here —
-/// it belongs to the jack consumer, which does not exist yet.
-fn init_codec<T: Transport>(bus: &Bus<T>, peripheral: &Peripheral) -> Result<(), SdwError> {
+/// `soundwire_rt1316::io_init` + firmware BQ parameters).
+/// Unknown codecs need none: the generic conversation is all
+/// they get. Jack-detect arming (`soundwire_rt711::jack_init`)
+/// runs in the jack service task, the consumer that reports to
+/// the card's ALSA jack controls (Linux `set_jack` →
+/// `jack_init`).
+fn init_codec<T: Transport>(
+    bus: &Bus<T>,
+    peripheral: &Peripheral,
+    bq_params: &[u8],
+) -> Result<(), SdwError> {
     match (peripheral.id.mfg_id, peripheral.id.part_id) {
         (crate::soundwire::REALTEK_MFG_ID, 0x0711) => {
             soundwire_rt711::io_init(bus, peripheral.dev_num)?;
@@ -505,7 +521,13 @@ fn init_codec<T: Transport>(bus: &Bus<T>, peripheral: &Peripheral) -> Result<(),
             Ok(())
         }
         (crate::soundwire::REALTEK_MFG_ID, 0x1316) => {
-            soundwire_rt1316::io_init(bus, peripheral.dev_num)
+            soundwire_rt1316::io_init(bus, peripheral.dev_num)?;
+            // Firmware BQ tuning, after the blind-write init:
+            // Linux applies it at component probe once the first
+            // hw init has run (`rt1316_apply_bq_params`). Empty
+            // parameters are the no-property case and write
+            // nothing.
+            soundwire_rt1316::apply_bq_params(bus, peripheral.dev_num, bq_params)
         }
         _ => Ok(()),
     }
@@ -533,14 +555,15 @@ fn register_cards(cards: Vec<Arc<CodecCard<AcpSdwTransport>>>, addr: narf_bus::B
         if capture_card.is_none() {
             capture_card = Some(index);
         }
-        // RT711 cards get an interrupt service task: the manager
-        // has no alert IRQ route for slave interrupts, so the task
+        // RT711 cards get a jack service task: the manager has
+        // no alert IRQ route for slave interrupts, so the task
         // polls SCP INT1 on the tree's 2 ms audio service cadence
         // (HDA stream service, ACP PDM service) and runs the 250 ms
         // deferred jack detection on impl-def alerts, reporting
-        // plug/unplug to the mixer jack sink.
+        // plug/unplug and headset buttons to the card's ALSA jack
+        // controls.
         if profile == RT711_CODEC_PROFILE {
-            spawn_rt711_jack_service(Arc::downgrade(&card.bus()), card.dev_num(), index);
+            spawn_rt711_jack_service(Arc::downgrade(&card), index);
         }
         registered.push(card);
     }
@@ -550,47 +573,121 @@ fn register_cards(cards: Vec<Arc<CodecCard<AcpSdwTransport>>>, addr: narf_bus::B
     }
 }
 
-/// Service loop for one RT711 codec's SDW impl-def interrupts:
-/// consume the pending SCP INT1 alert, arm the 250 ms deferred
-/// jack detection on the impl-def bit, and report a detected
-/// plug/unplug to the mixer jack sink (Linux
+/// ALSA jack type bits for a detected jack state (Linux
+/// `rt711->jack_type`: headphone, headset, or 0).
+fn jack_type_bits(state: soundwire_rt711::JackState) -> u32 {
+    use crate::soundwire::{JACK_HEADPHONE, JACK_MICROPHONE};
+    match state {
+        soundwire_rt711::JackState::Out => 0,
+        soundwire_rt711::JackState::Headphone => JACK_HEADPHONE,
+        soundwire_rt711::JackState::Headset => JACK_HEADPHONE | JACK_MICROPHONE,
+    }
+}
+
+/// Report one jack status to the card's controls, notifying
+/// control subscribers on a real transition (Linux
+/// `snd_soc_jack_report`).
+fn report_jack(card: &CodecCard<AcpSdwTransport>, card_index: u32, status: u32) {
+    if card.report_jack_status(status) {
+        narf_drivers_sound::control_changed(card_index, crate::soundwire::JACK_SENSE_CONTROL);
+        narf_drivers_sound::control_changed(card_index, crate::soundwire::JACK_BUTTON_CONTROL);
+    }
+}
+
+/// Service loop for one RT711 codec: the ALSA jack consumer.
+/// Arms jack detection (`jack_init`, JD1 — the AMD legacy
+/// machine driver's quirk; the codec's own default wiring),
+/// consumes SCP INT1 alerts, runs the 250 ms deferred jack
+/// detection on the impl-def bit, and reports jack type plus
+/// headset buttons to the card's jack controls (Linux
 /// `sdw_handle_slave_alerts` → `rt711_interrupt_callback` →
-/// `rt711_jack_detect_handler` → `snd_soc_jack_report`).
+/// `rt711_jack_detect_handler` / `rt711_btn_check_handler` →
+/// `snd_soc_jack_report`). A reported button is immediately
+/// followed by its release report and a 200 ms re-check, as in
+/// Linux, so a held button re-reports and a released one stops.
 ///
 /// The ACP manager has no alert IRQ route for slave interrupts,
 /// so the loop polls on the tree's 2 ms audio service cadence
 /// (HDA stream service, ACP PDM service), exactly as a controller
-/// without an interrupt route keeps its service loop. The impl-def
-/// unmask is programmed here at attach (Linux programs INTMASK1
-/// from `scp_int1_mask` at slave init) and retried until it
-/// sticks, so a transport hiccup at probe time does not lose
-/// interrupts permanently; a failed alert read just skips the
-/// tick. The task ends when the bus is dropped.
-fn spawn_rt711_jack_service(
-    bus: Weak<IrqSafeSpinLock<Bus<AcpSdwTransport>>>,
-    dev_num: u8,
-    card_index: u32,
-) {
+/// without an interrupt route keeps its service loop. The
+/// impl-def unmask (Linux programs INTMASK1 from
+/// `scp_int1_mask` at slave init) and `jack_init` are retried
+/// until they stick, so a transport hiccup at probe time does
+/// not lose jack detection permanently; a failed alert read
+/// just skips the tick. The task ends when the card is dropped.
+fn spawn_rt711_jack_service(card: Weak<CodecCard<AcpSdwTransport>>, card_index: u32) {
     narf_scheduler::spawn(async move {
-        let mut detector = crate::soundwire_rt711::JackDetector::new();
+        let mut detector = soundwire_rt711::JackDetector::new();
         let mut unmasked = false;
+        let mut jack_armed = false;
+        let mut btn_recheck: Option<Deadline> = None;
         loop {
             narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
-            let Some(bus) = bus.upgrade() else {
+            let Some(card) = card.upgrade() else {
                 break;
             };
-            let outcome = {
+            let dev_num = card.dev_num();
+            // One bus-locked step: arm/unmask, service the alert,
+            // and run any button reads the outcome calls for.
+            // Returns the statuses to report, in order, and
+            // whether to (re-)arm the button re-check.
+            let (reports, recheck) = {
+                let bus = card.bus();
                 let bus = bus.lock();
                 if !unmasked {
                     unmasked = bus.enable_impl_def_interrupt(dev_num).is_ok();
                 }
-                crate::soundwire_rt711::service_interrupt(&bus, dev_num, &mut detector)
+                if !jack_armed {
+                    jack_armed =
+                        soundwire_rt711::jack_init(&bus, dev_num, soundwire_rt711::JdSrc::Jd1)
+                            .is_ok();
+                    if jack_armed {
+                        // Linux `jack_init` schedules the first
+                        // jack detection 250 ms out.
+                        detector.arm();
+                    }
+                }
+                let mut reports = [None, None];
+                let mut recheck = false;
+                let outcome = soundwire_rt711::service_interrupt(&bus, dev_num, &mut detector);
+                if let Ok(soundwire_rt711::JackDetectOutcome::Done(Ok(state))) = outcome {
+                    // Button events only exist on a headset
+                    // (Linux reads them when the jack is, or
+                    // becomes, a headset); a failed button read
+                    // reports the jack type alone.
+                    let buttons = if state == soundwire_rt711::JackState::Headset {
+                        soundwire_rt711::button_detect(&bus, dev_num).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let jack_type = jack_type_bits(state);
+                    reports[0] = Some(jack_type | buttons);
+                    if buttons != 0 {
+                        // Button released, then re-check in
+                        // 200 ms (Linux jack handler tail).
+                        reports[1] = Some(jack_type);
+                        recheck = true;
+                    }
+                } else if btn_recheck.is_some_and(|deadline| deadline.expired()) {
+                    btn_recheck = None;
+                    if detector.last_state() == Some(soundwire_rt711::JackState::Headset) {
+                        if let Ok(buttons) = soundwire_rt711::button_check(&bus, dev_num) {
+                            let jack_type = jack_type_bits(soundwire_rt711::JackState::Headset);
+                            reports[0] = Some(jack_type | buttons);
+                            if buttons != 0 {
+                                reports[1] = Some(jack_type);
+                                recheck = true;
+                            }
+                        }
+                    }
+                }
+                (reports, recheck)
             };
-            if let Ok(crate::soundwire_rt711::JackDetectOutcome::Done(Ok(state))) = outcome {
-                narf_drivers_sound::mixer::jack_event(
-                    card_index as usize,
-                    state != crate::soundwire_rt711::JackState::Out,
-                );
+            for status in reports.into_iter().flatten() {
+                report_jack(&card, card_index, status);
+            }
+            if recheck {
+                btn_recheck = Some(Deadline::after_ms(soundwire_rt711::BUTTON_CHECK_DEFER_MS));
             }
         }
     });
@@ -607,13 +704,15 @@ fn spawn_rt711_jack_service(
 /// Declines when this binding already bound (idempotence guard).
 pub(crate) fn bind_composed(
     mmio: MmioRegion,
-    addr: narf_bus::BusAddr,
+    device: &BusDevice,
 ) -> Result<(), narf_bus::ProbeError> {
     use narf_bus::ProbeError;
     if BOUND.lock().is_some() {
         return Err(ProbeError::NotForThisDriver);
     }
-    let cards = compose_cards(mmio)?;
+    let bq_params = crate::native_firmware::rt1316_bq_params(device);
+    let cards = compose_cards(mmio, &bq_params)?;
+    let addr = device.addr;
     *BOUND.lock() = Some(register_cards(cards, addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-sdw".into(),
@@ -944,7 +1043,7 @@ mod tests {
         fixture.model.write(POWER_STATUS, 0);
         fixture.model.write(CONTROL, 1);
         fixture.model.write(PIN_CONFIG, 4);
-        let cards = match compose_cards(fixture.model.mmio) {
+        let cards = match compose_cards(fixture.model.mmio, &[]) {
             Ok(cards) => cards,
             Err(_) => return TestResult::Fail("composed bind failed with answering codec"),
         };
@@ -991,7 +1090,7 @@ mod tests {
         fixture.model.write(POWER_STATUS, 0);
         fixture.model.write(CONTROL, 1);
         fixture.model.write(PIN_CONFIG, 4);
-        let cards = match compose_cards(fixture.model.mmio) {
+        let cards = match compose_cards(fixture.model.mmio, &[]) {
             Ok(cards) => cards,
             Err(_) => return TestResult::Fail("composed bind failed with answering codec"),
         };
@@ -1027,7 +1126,7 @@ mod tests {
     fn composed_bind_empty_bus_fails_closed() -> TestResult {
         let fixture = Fixture::new(false, false);
         if !matches!(
-            compose_cards(fixture.model.mmio),
+            compose_cards(fixture.model.mmio, &[]),
             Err(narf_bus::ProbeError::NotForThisDriver)
         ) {
             return TestResult::Fail("empty bus must decline composed bind");
@@ -1043,7 +1142,7 @@ mod tests {
     fn composed_bind_stuck_manager_fails_closed() -> TestResult {
         let fixture = Fixture::new(true, true);
         if !matches!(
-            compose_cards(fixture.model.mmio),
+            compose_cards(fixture.model.mmio, &[]),
             Err(narf_bus::ProbeError::BadDevice)
         ) {
             return TestResult::Fail("stuck manager must fail composed bind");

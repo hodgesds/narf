@@ -42,6 +42,7 @@
 //! blocks at 0x100*n).
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering};
 use narf_drivers_sound::{
     format::{ChannelCount, HwParams, SampleFormat, SampleRate},
     hardware::{PcmCapabilities, PcmDevice, PcmHardware},
@@ -666,6 +667,28 @@ pub trait PayloadEngineFactory: Send + Sync + core::fmt::Debug {
 /// samples moved. A full stop invalidates prepare on both layers
 /// (acp63 semantics: restart needs a fresh prepare); pause/resume is
 /// the path that preserves queued samples and position.
+/// ALSA jack type bits (Linux `include/sound/jack.h`):
+/// `SND_JACK_HEADPHONE` / `SND_JACK_MICROPHONE`, whose union is
+/// `SND_JACK_HEADSET`. Button bits live in
+/// [`crate::soundwire_rt711::JACK_BTN_MASK`].
+pub const JACK_HEADPHONE: u32 = 0x0001;
+pub const JACK_MICROPHONE: u32 = 0x0002;
+
+/// The RT711 card's jack-sense control identity (index 0 of its
+/// control list); the binding names it in `control_changed`
+/// notifications when the service task reports a plug/unplug.
+pub const JACK_SENSE_CONTROL: narf_drivers_sound::mixer::ControlId =
+    narf_drivers_sound::mixer::ControlId {
+        index: 0,
+        kind: narf_drivers_sound::mixer::ControlKind::JackSense,
+    };
+/// The RT711 card's headset-button control identity (index 1).
+pub const JACK_BUTTON_CONTROL: narf_drivers_sound::mixer::ControlId =
+    narf_drivers_sound::mixer::ControlId {
+        index: 1,
+        kind: narf_drivers_sound::mixer::ControlKind::JackButton,
+    };
+
 #[derive(Debug)]
 pub struct CodecCard<T: Transport> {
     bus: Arc<IrqSafeSpinLock<Bus<T>>>,
@@ -676,6 +699,10 @@ pub struct CodecCard<T: Transport> {
     capture_claimed: Arc<IrqSafeSpinLock<bool>>,
     capture_claimed2: Arc<IrqSafeSpinLock<bool>>,
     payload_factory: Option<Arc<dyn PayloadEngineFactory>>,
+    /// Last reported ALSA jack status (type bits | button bits),
+    /// written by the binding's jack service task and read through
+    /// the jack controls. Only RT711-profile cards expose them.
+    jack_status: AtomicU32,
 }
 
 impl<T: Transport> CodecCard<T> {
@@ -695,7 +722,21 @@ impl<T: Transport> CodecCard<T> {
             capture_claimed: Arc::new(IrqSafeSpinLock::new(false)),
             capture_claimed2: Arc::new(IrqSafeSpinLock::new(false)),
             payload_factory: None,
+            jack_status: AtomicU32::new(0),
         }
+    }
+
+    /// Report an ALSA jack status (`snd_soc_jack_report`): store
+    /// the type|button mask the jack controls read back, returning
+    /// whether it changed so the caller notifies subscribers only
+    /// on a real transition.
+    pub fn report_jack_status(&self, status: u32) -> bool {
+        self.jack_status.swap(status, Ordering::AcqRel) != status
+    }
+
+    /// The last reported ALSA jack status mask.
+    pub fn jack_status(&self) -> u32 {
+        self.jack_status.load(Ordering::Acquire)
     }
 
     /// The codec profile this card was built with (vendor profiles
@@ -755,6 +796,37 @@ impl<T: Transport + 'static> PcmDevice for CodecCard<T> {
     }
     fn capabilities(&self, capture: bool) -> PcmCapabilities {
         PcmCapabilities::fixed(self.default_params(capture))
+    }
+    fn controls(&self) -> Vec<narf_drivers_sound::mixer::ControlId> {
+        // The RT711 headset codec is the jack consumer's card:
+        // jack sense + headset button, both read-only reports
+        // from the binding's service task. Other profiles have
+        // no jack to report.
+        if self.profile == RT711_CODEC_PROFILE {
+            alloc::vec![JACK_SENSE_CONTROL, JACK_BUTTON_CONTROL]
+        } else {
+            Vec::new()
+        }
+    }
+    fn get_control(
+        &self,
+        id: narf_drivers_sound::mixer::ControlId,
+    ) -> Result<narf_drivers_sound::mixer::ControlValue, SoundError> {
+        use narf_drivers_sound::mixer::ControlValue;
+        if !self.controls().contains(&id) {
+            return Err(SoundError::NoSuchControl);
+        }
+        let status = self.jack_status();
+        match id.kind {
+            narf_drivers_sound::mixer::ControlKind::JackSense => {
+                Ok(ControlValue::boolean(status & JACK_HEADPHONE != 0))
+            }
+            narf_drivers_sound::mixer::ControlKind::JackButton => Ok(ControlValue::integer(
+                (status & crate::soundwire_rt711::JACK_BTN_MASK) as i32,
+                0,
+            )),
+            _ => Err(SoundError::NoSuchControl),
+        }
     }
     fn open(&self, capture: bool, device: u32) -> Result<Box<dyn PcmHardware>, SoundError> {
         let direction = if capture {
