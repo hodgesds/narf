@@ -343,32 +343,6 @@ kernel_abi! {
     /// must be a valid `ModuleProbeFn` pointer that stays mapped for as long
     /// as the driver is registered. Module unload removes the callback and
     /// its device contexts before unmapping the owner's text.
-    /// Register a virtio leaf driver (`register_virtio_driver`)
-    /// for `device_id`; `probe` is an
-    /// `extern "C" fn(name_ptr, name_len) -> i32` called for each
-    /// bound device of that class. Returns 0 or `-EINVAL`.
-    ///
-    /// # Safety
-    /// `probe` must stay mapped while registered; module unload
-    /// removes it before unmapping the owner's text.
-    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
-    fn narf_virtio_register_driver(device_id: u32, probe: usize) -> i32 {
-        if probe == 0 {
-            return -22;
-        }
-        // SAFETY: module promises the callback stays mapped.
-        unsafe { narf_drivers_virtio::register_module_leaf_driver(device_id, probe) }
-    }
-
-    /// Number of bound virtio-mmio devices.
-    ///
-    /// # Safety
-    /// No preconditions beyond the ABI's blanket one.
-    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
-    fn narf_virtio_mmio_bound_count() -> usize {
-        narf_drivers_virtio::mmio_bound_count()
-    }
-
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_pci_driver(
         name: *const u8,
@@ -395,6 +369,32 @@ kernel_abi! {
         // SAFETY: the validated callback remains owned by `owner`; the module
         // unload path removes it before that owner's text is unmapped.
         unsafe { narf_bus::register_module_pci_driver(owner, name, vendor, device, probe) }
+    }
+
+    /// Register a virtio leaf driver (`register_virtio_driver`)
+    /// for `device_id`; `probe` is an
+    /// `extern "C" fn(name_ptr, name_len) -> i32` called for each
+    /// bound device of that class. Returns 0 or `-EINVAL`.
+    ///
+    /// # Safety
+    /// `probe` must stay mapped while registered; module unload
+    /// removes it before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_virtio_register_driver(device_id: u32, probe: usize) -> i32 {
+        if probe == 0 {
+            return -22;
+        }
+        // SAFETY: module promises the callback stays mapped.
+        unsafe { narf_drivers_virtio::register_module_leaf_driver(device_id, probe) }
+    }
+
+    /// Number of bound virtio-mmio devices.
+    ///
+    /// # Safety
+    /// No preconditions beyond the ABI's blanket one.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_virtio_mmio_bound_count() -> usize {
+        narf_drivers_virtio::mmio_bound_count()
     }
 
     /// Publish the child bus behind an Intel VMD bridge this
