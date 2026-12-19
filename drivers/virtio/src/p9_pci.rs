@@ -27,13 +27,11 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
-    CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
-    CC_DRIVER_FEATURE_SELECT, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER,
-    CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
 };
 
@@ -133,49 +131,12 @@ impl VirtioP9Pci {
         let device_region = unsafe { map_cap(device, &device_cap) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset → ACK → DRIVER.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: VERSION_1 only.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: identity-mapped MMIO.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, 0);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
+        // FEATURES_OK verified, FAILED on rejection.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe { crate::pci::bring_up(&common, 0) }?;
+        let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Read mount-tag.
         // SAFETY: same.
@@ -196,8 +157,9 @@ impl VirtioP9Pci {
         }
 
         // SAFETY: identity-mapped MMIO.
-        let (q_buf, requestq, request_notify_off) = unsafe { setup_queue(&dma, &common, 0) }?;
+        let (q_buf, mut requestq, request_notify_off) = unsafe { setup_queue(&dma, &common, 0) }?;
 
+        requestq.set_event_idx(event_idx);
         // SAFETY: same.
         unsafe {
             common.write8(
@@ -462,19 +424,10 @@ unsafe fn setup_queue(
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
-    // SAFETY: identity-mapped MMIO.
-    unsafe {
-        common.write16(CC_QUEUE_SIZE, qsize);
-        common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
-    }
-    // SAFETY: same.
-    let notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
-    // SAFETY: same.
-    unsafe {
-        common.write16(CC_QUEUE_ENABLE, 1);
-    }
+    // Shared queue-setup helper (#4102): size clamp already done
+    // above; programming, NO_VECTOR and enable are the core's.
+    // SAFETY: identity-mapped MMIO; layout over buf.
+    let notify_off = unsafe { crate::pci::setup_queue(common, idx, &layout, 0xFFFF) }?;
     // SAFETY: Virtqueue::new wipes the layout regions.
     let q = unsafe { Virtqueue::new(layout) };
     Ok((buf, q, notify_off))

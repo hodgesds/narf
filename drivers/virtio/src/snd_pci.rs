@@ -36,17 +36,16 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_FEATURE,
-    CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT,
-    CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF,
-    CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, CC_QUEUE_DESC,
+    CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT,
+    CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
 
 mod sound_card;
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
 };
 /// Re-exported for the kernel tests: the mute-report helper lives
@@ -493,69 +492,15 @@ impl VirtioSoundPci {
         // SAFETY: caller-owned.
         let common = unsafe { map_cap(device, &caps.common) }?;
 
-        // Reset + ACK + DRIVER. The specification requires observing zero
-        // before reinitializing; in particular, that observation guarantees
-        // that the device has stopped using queue memory from a prior driver.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-        }
-        let reset = narf_scheduler::responsive_spin_until(
-            || {
-                // SAFETY: caller-owned, live common-cfg mapping.
-                unsafe { common.read8(CC_DEVICE_STATUS) == 0 }
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !reset {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
-        // SAFETY: reset completion was observed above; status negotiation may
-        // now begin on the same caller-owned common-cfg mapping.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: VERSION_1, plus VIRTIO_SND_F_CTLS when
-        // the device offers it. The low word is otherwise written as
-        // zero: no other low-word feature is used, and a feature must
-        // never be negotiated that the device did not offer.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        let ctls = feats & (1u64 << VIRTIO_SND_F_CTLS) != 0;
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, u32::from(ctls));
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // Shared transport bring-up (#4102): reset+wait (the device
+        // must be observed stopped before queue memory is reused),
+        // ACK/DRIVER, VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when
+        // offered, plus VIRTIO_SND_F_CTLS; FEATURES_OK verified,
+        // FAILED on rejection.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe { crate::pci::bring_up(&common, 1u64 << VIRTIO_SND_F_CTLS) }?;
+        let ctls = negotiated & (1u64 << VIRTIO_SND_F_CTLS) != 0;
+        let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Read device-cfg topology. The device cap's BAR is the
         // start of the device-cfg window; layout is
@@ -667,13 +612,17 @@ impl VirtioSoundPci {
         // SAFETY: Virtqueue::new wipes the layout regions; the
         // backing pages may be recycled (alloc_frame doesn't zero).
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let control_q = unsafe { Virtqueue::new(ctrl_layout) };
+        let mut control_q = unsafe { Virtqueue::new(ctrl_layout) };
         // SAFETY: same.
         let mut event_q = unsafe { Virtqueue::new(event_layout) };
         // SAFETY: same.
-        let tx_q = unsafe { Virtqueue::new(tx_layout) };
+        let mut tx_q = unsafe { Virtqueue::new(tx_layout) };
         // SAFETY: same.
-        let rx_q = unsafe { Virtqueue::new(rx_layout) };
+        let mut rx_q = unsafe { Virtqueue::new(rx_layout) };
+        control_q.set_event_idx(event_idx);
+        event_q.set_event_idx(event_idx);
+        tx_q.set_event_idx(event_idx);
+        rx_q.set_event_idx(event_idx);
         // Populate the event queue (spec initialization step 6):
         // one 8-byte device-writable buffer per entry, then a kick so
         // the device knows buffers are available. A slot that fails

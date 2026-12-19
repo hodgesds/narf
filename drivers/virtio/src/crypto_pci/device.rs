@@ -45,10 +45,9 @@ use super::engine::{Queue, Reply, Transport, XportError, XportFuture};
 use super::proto::{cfg, Config, Format, Service, S_HW_READY};
 use crate::pci::{
     alloc_msix_config_vector, bind_config_msix_vector, bind_queue_msix_vector, discover, map_cap,
-    VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION, CC_DEVICE_FEATURE,
-    CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT,
-    CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
-    CC_QUEUE_MSIX_VECTOR, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION, CC_DEVICE_STATUS, CC_NUM_QUEUES,
+    CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_MSIX_VECTOR,
+    CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
@@ -79,6 +78,11 @@ const FAILED: u8 = 2;
 
 /// Driver features this driver understands.
 const DRIVER_FEATURES: u64 = (1 << VIRTIO_F_VERSION_1)
+    // Transport features every class takes when offered (#4102):
+    // descriptor addresses are platform/bus addresses, and queues
+    // honour EVENT_IDX notification suppression.
+    | (1 << crate::VIRTIO_F_ACCESS_PLATFORM)
+    | (1 << crate::pci::VIRTIO_RING_F_EVENT_IDX)
     | (1 << super::proto::F_REVISION_1)
     | (1 << super::proto::F_CIPHER_STATELESS_MODE)
     | (1 << super::proto::F_HASH_STATELESS_MODE)
@@ -611,42 +615,21 @@ impl VirtioCryptoPci {
         let device_cfg = unsafe { map_cap(&device, dev_cap) }?;
         let mult = caps.notify.notify_off_multiplier as u64;
 
-        if !reset(&common) {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // the crypto stateless modes conditional on REVISION_1
+        // (§5.9.3.1, `negotiate`); FEATURES_OK verified, FAILED on
+        // rejection.
+        // SAFETY: caller-owned device.
+        let features = unsafe {
+            crate::pci::bring_up_select(&common, |offered| negotiate(offered).unwrap_or(0))
+        }?;
         let ack = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
-        // SAFETY: mapped common-config region (all accesses below).
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(CC_DEVICE_STATUS, ack as u8);
-        }
         let fail = |e: VirtioPciError| {
-            // SAFETY: as above.
+            // SAFETY: mapped common-config region.
             unsafe { common.write8(CC_DEVICE_STATUS, (ack | VIRTIO_STATUS_FAILED) as u8) };
             e
         };
-        // SAFETY: as above.
-        let offered = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            let lo = common.read32(CC_DEVICE_FEATURE) as u64;
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            lo | (common.read32(CC_DEVICE_FEATURE) as u64) << 32
-        };
-        let features = negotiate(offered)
-            .ok_or(VirtioPciError::DeviceRejectedFeatures)
-            .map_err(fail)?;
-        // SAFETY: as above.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, features as u32);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, (features >> 32) as u32);
-            common.write8(CC_DEVICE_STATUS, (ack | VIRTIO_STATUS_FEATURES_OK) as u8);
-        }
-        // SAFETY: as above.
-        if unsafe { common.read8(CC_DEVICE_STATUS) } & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(fail(VirtioPciError::DeviceRejectedFeatures));
-        }
 
         let mut config = read_config(&common, &device_cfg);
         if config.status & S_HW_READY == 0 {
@@ -689,7 +672,14 @@ impl VirtioCryptoPci {
                 DATA_QUEUE_DEPTH
             };
             let slot = plan.as_ref().and_then(|p| p.queues[i]).map(|(_, s)| s);
-            match Self::setup_queue(&regs, qi, depth, mult, slot) {
+            match Self::setup_queue(
+                &regs,
+                qi,
+                depth,
+                mult,
+                slot,
+                features & (1 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0,
+            ) {
                 Ok(q) => queues.push(q),
                 Err(e) => {
                     if let Some(p) = plan.as_ref() {
@@ -785,6 +775,7 @@ impl VirtioCryptoPci {
         depth: u16,
         mult: u64,
         msix_slot: Option<u16>,
+        event_idx: bool,
     ) -> Result<Arc<HwQueue>, VirtioPciError> {
         let common = &regs.common;
         // SAFETY: mapped common-config region (all accesses below).
@@ -821,7 +812,8 @@ impl VirtioCryptoPci {
         };
         // SAFETY: `ring` is a zeroed page of coherent DMA memory this
         // queue owns for its lifetime.
-        let vq = unsafe { Virtqueue::new(layout) };
+        let mut vq = unsafe { Virtqueue::new(layout) };
+        vq.set_event_idx(event_idx);
         // SAFETY: as above.
         unsafe { common.write16(CC_QUEUE_ENABLE, 1) };
         let mut slots = Vec::with_capacity(size as usize);
