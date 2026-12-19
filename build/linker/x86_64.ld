@@ -296,6 +296,16 @@ SECTIONS
         QUAD(__kernel_start);
         QUAD(__kernel_end);
     } :data
+    /* Physical bounds of the boot CPU's stack and its painted
+     * guard (#4036), as values the kernel half can read (same
+     * reason as `.kernel_bounds`): guard base, stack bottom,
+     * stack top. `frame/src/x86_64/boot_stack.rs` reads them. */
+    .boot_stack_bounds : AT(ADDR(.boot_stack_bounds) - KERNEL_VIRT_BASE) ALIGN(8) {
+        __boot_stack_bounds = .;
+        QUAD(stack_guard_bottom);
+        QUAD(stack_bottom);
+        QUAD(stack_top);
+    } :data
     /*
      * The GOT holds runtime-resolved function pointers (e.g. the
      * compiler-builtins `memcpy`/`memset` reached via `call *GOT(%rip)`).

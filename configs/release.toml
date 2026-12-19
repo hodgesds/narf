@@ -63,3 +63,7 @@ uvcvideo = "y"
 
 [drivers.virtio]
 blk = "y"
+
+[drivers.gpu]
+amdgpu = "y"
+intel = "y"

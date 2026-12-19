@@ -149,6 +149,11 @@ btusb-no-builtin = ["narf-drivers-bluetooth-btusb/module-only"]
 # [drivers.thunderbolt] nhi = "m"/"n": suppress the built-in NHI/CM
 # initcalls so the loaded .ko (or nothing) owns the match (#4080).
 thunderbolt-nhi-no-builtin = ["narf-drivers-thunderbolt/module-only"]
+# [drivers.gpu] amdgpu/intel = "n": suppress that vendor's built-in
+# PCI registration in the always-linked GPU facade (#3976). "m" is
+# refused in configs.rs until the GPU datapath KABI lands.
+amdgpu-no-builtin = ["narf-drivers-gpu/amdgpu-module-only"]
+intel-gpu-no-builtin = ["narf-drivers-gpu/intel-module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]

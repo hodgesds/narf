@@ -5785,6 +5785,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = narf_init::run_stage(s);
                         // The boot stack runs every initcall. One that reached past its
                         // bottom is named here, before what lies below is relied on.
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            let stack = x86_64::boot_stack::usage();
+                            if stack.guard_written != 0 {
+                                panic!(
+                                    "boot stack overflow in init stage {}: {} of {} bytes used, \
+                             {} guard words written, lowest at phys {:#x?}",
+                                    s.name(),
+                                    stack.used,
+                                    stack.size,
+                                    stack.guard_written,
+                                    stack.lowest_written
+                                );
+                            }
+                        }
                         #[cfg(target_arch = "aarch64")]
                         {
                             let stack = aarch64::boot_stack::usage();
@@ -5809,6 +5824,17 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             );
             init_depth::print_top(&mut console::Writer);
             let _ = narf_init::print_summary(&mut console::Writer);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let stack = x86_64::boot_stack::usage();
+                let _ = writeln!(
+                    console::Writer,
+                    "  boot stack: {} of {} bytes used after init ({} byte guard intact)",
+                    stack.used,
+                    stack.size,
+                    stack.guard
+                );
+            }
             #[cfg(target_arch = "aarch64")]
             {
                 let stack = aarch64::boot_stack::usage();
