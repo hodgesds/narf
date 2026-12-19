@@ -73,6 +73,8 @@ narf-firmware-smbios = { path = "../firmware/smbios" }
 # (`narf_hwmon_*`), its function's Devicetree node (`narf_pci_of_node_props`)
 # and its oneshot INTx line (`narf_pci_intx_*`).
 narf-drivers-hwmon = { path = "../drivers/hwmon" }
+# `narf_virtio_*`: transport leaf-driver registration for virtio .ko leaves.
+narf-drivers-virtio = { path = "../drivers/virtio" }
 narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-interrupts   = { path = "../interrupts" }
 # Sound PCM+mixer KABI (`kabi_sound.rs`): a module's card registers into

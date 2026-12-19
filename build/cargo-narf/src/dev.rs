@@ -6751,14 +6751,16 @@ mod narf_versions_tests {
         // PWM/serial leaf-framework exports, the narf_led_fw_*
         // firmware-LED exports, the kabi_crypto exports
         // (narf_crypto_register_alg and friends) and
-        // narf_led_activity) plus this PR's kabi_dmaengine exports
-        // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister).
+        // narf_led_activity, the kabi_dmaengine exports
+        // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister))
+        // plus this PR's virtio transport exports
+        // (narf_virtio_register_driver, narf_virtio_mmio_bound_count).
         // The hash folds the whole `kernel_abi!`
         // table, so any export add/remove/signature change moves it —
         // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x24d4_c0e9
+            0x7274_9883
         );
     }
 

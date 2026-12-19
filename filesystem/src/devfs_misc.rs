@@ -439,3 +439,173 @@ impl FileOps for DevTun {
         })
     }
 }
+
+// ── /dev/vhost-net, /dev/vhost-vsock, /dev/vhost-scsi ───────────────
+//
+// Linux `drivers/vhost/`: open creates a per-open vhost device,
+// ioctls (VHOST_SET_OWNER, SET_MEM_TABLE, SET_VRING_*) configure
+// it. State lives in `narf-drivers-virtio`; frame installs hooks.
+
+/// Hooks frame installs for the vhost chardevs. `kind`: 0=net,
+/// 1=vsock, 2=scsi. `open` returns an opaque handle; `ioctl`
+/// receives the raw argument word plus, for SET_MEM_TABLE, the
+/// region bytes read from userspace.
+#[derive(Debug)]
+pub struct VhostHooks {
+    pub open: fn(u32) -> u64,
+    pub close: fn(u64),
+    pub ioctl: fn(u64, u32, u64, &[u8]) -> Result<u64, i32>,
+}
+
+static VHOST_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<VhostHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the vhost hooks (frame, at boot).
+pub fn install_vhost_hooks(hooks: VhostHooks) {
+    *VHOST_HOOKS.lock() = Some(hooks);
+}
+
+/// One open `/dev/vhost-*` file.
+pub struct DevVhost {
+    kind: u32,
+    handle: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
+}
+
+impl DevVhost {
+    pub fn new(kind: u32) -> Self {
+        Self {
+            kind,
+            handle: narf_lib::sync::IrqSafeSpinLock::new(None),
+        }
+    }
+
+    fn ensure_open(&self) -> Result<u64, FsError> {
+        let mut guard = self.handle.lock();
+        if let Some(handle) = *guard {
+            return Ok(handle);
+        }
+        let hooks = VHOST_HOOKS.lock();
+        let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+        let handle = (hooks.open)(self.kind);
+        *guard = Some(handle);
+        Ok(handle)
+    }
+}
+
+impl core::fmt::Debug for DevVhost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevVhost")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DevVhost {
+    fn drop(&mut self) {
+        if let Some(handle) = *self.handle.lock() {
+            if let Some(hooks) = VHOST_HOOKS.lock().as_ref() {
+                (hooks.close)(handle);
+            }
+        }
+    }
+}
+
+const VHOST_SET_MEM_TABLE: u32 = 0x4008_af05;
+
+impl FileOps for DevVhost {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms: 0o600,
+            },
+            mtime_cycles: 0,
+        }
+    }
+
+    fn rdev(&self) -> u64 {
+        // misc minors: vhost-net 238, vhost-vsock 241, vhost-scsi 242.
+        let minor = match self.kind {
+            1 => 241,
+            2 => 242,
+            _ => 238,
+        };
+        crate::devfs::linux_makedev(10, minor)
+    }
+
+    fn ino(&self) -> u64 {
+        0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn crate::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            let handle = self.ensure_open()?;
+            // For pointer-argument ioctls, fetch the fixed-size
+            // struct (or the mem table header + regions) and pass
+            // the bytes through; scalar ioctls pass arg directly.
+            let mut bytes = alloc::vec![0u8; 64];
+            let payload: &[u8] = if cmd == VHOST_SET_MEM_TABLE {
+                let mut header = [0u8; 8];
+                context.read(arg, &mut header)?;
+                let nregions = u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize;
+                if nregions > 509 {
+                    return Err(FsError::InvalidData);
+                }
+                bytes.resize(8 + nregions * 32, 0);
+                context.read(arg, &mut bytes)?;
+                &bytes
+            } else if cmd & 0xc000_0000 != 0 {
+                // _IOR/_IOW with size in bits 16..30.
+                let size = ((cmd >> 16) & 0x3fff) as usize;
+                if size > 0 && size <= 64 {
+                    context.read(arg, &mut bytes[..size])?;
+                    &bytes[..size]
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            let result = {
+                let hooks = VHOST_HOOKS.lock();
+                let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+                (hooks.ioctl)(handle, cmd, arg, payload)
+            };
+            match result {
+                Ok(value) => {
+                    // _IOR: write the result struct back when the
+                    // payload buffer was used for output.
+                    if cmd & 0x8000_0000 != 0 && !payload.is_empty() {
+                        let mut out = payload.to_vec();
+                        if out.len() >= 8 {
+                            out[..8].copy_from_slice(&value.to_ne_bytes());
+                        }
+                        context.write(arg, &out)?;
+                    }
+                    Ok(0)
+                }
+                Err(errno) => Err(match errno {
+                    16 => FsError::Busy,
+                    19 => FsError::NoDevice,
+                    95 => FsError::Unsupported,
+                    _ => FsError::InvalidData,
+                }),
+            }
+        })
+    }
+}

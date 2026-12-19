@@ -4,14 +4,13 @@
 
 //! virtio-mmio legacy (version 1) transport layout (#4104).
 //!
-//! The mmio probe rejects version 1 and only blk binds over
-//! virtio-mmio, so aarch64 QEMU virtio-mmio net/console/rng stay
-//! unbound. The legacy-PFN slice landed for PCI; this is the mmio
+//! The legacy-PFN slice landed for PCI; this is the mmio
 //! half: the version-1 register map (virtio spec §4.2.2 legacy
 //! interface), guest-page-size/PFN queue addressing, and the
-//! split-ring memory layout a legacy queue requires. Binding the
-//! classes over it and the legacy-vs-modern policy call remain
-//! the #4104 remainder.
+//! split-ring memory layout a legacy queue requires. The probe
+//! accepts version 1, `bring_up_legacy`/`setup_queue_legacy` in
+//! the transport drive it, and mmio class binding claims
+//! net/console/rng/input/balloon devices by device_id.
 
 /// `MagicValue` register offset (reads `0x74726976`, "virt").
 pub const REG_MAGIC: u32 = 0x000;

@@ -519,6 +519,14 @@ fn install_procfs_net_hooks() {
         set_owner_group: narf_net::tun_pi::tun_set_owner_group,
         readable: narf_net::tun_pi::tun_readable,
     });
+    // /dev/vhost-* (#4107): chardev hooks into the vhost core.
+    narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
+        open: narf_drivers_virtio::vhost_model::vhost_open,
+        close: narf_drivers_virtio::vhost_model::vhost_close,
+        ioctl: narf_drivers_virtio::vhost_model::vhost_ioctl_bytes,
+    });
+    // Builtin virtio leaf drivers claim bound mmio devices.
+    narf_drivers_virtio::register_builtin_leaf_drivers();
 
     pn::install_hooks(
         tcp_adapter,

@@ -11,8 +11,11 @@
 //! `include/uapi/linux/vhost.h`. This module is that ABI's
 //! validation core: ioctl numbers, the memory-table region rules
 //! (alignment, overlap, wrapping), vring sizing, and the feature
-//! acknowledgement subset rule. The chardev, the KVM wiring, and
-//! the transport KABI conversion remain the #4107 remainder.
+//! acknowledgement subset rule, plus the per-open device state
+//! machine the ioctls drive. The `/dev/vhost-*` chardev binding
+//! (filesystem `DevVhost` + frame hooks into the registry below)
+//! drives it from userspace; kick/call eventfds are recorded per
+//! vring for the KVM guest datapath to signal.
 
 /// `VHOST_GET_FEATURES` (`_IOR(VHOST_VIRTIO, 0x00, __u64)`).
 pub const VHOST_GET_FEATURES: u32 = 0x8008_af00;
@@ -229,4 +232,369 @@ pub mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("drivers/virtio", smoke_vhost_model);
+}
+
+// ── device state + ioctl dispatch ────────────────────────────────
+//
+// `struct vhost_dev` per open of `/dev/vhost-net|vsock|scsi`: the
+// owner/features/memory-table/vring state the ioctls mutate, with
+// Linux's ordering rules (owner first, features subset, mem table
+// validated before pinning, vring num power-of-two). The chardev
+// binding and the KVM guest datapath (kick/call eventfd wiring
+// into a running VM) remain the programme remainder; this is the
+// state machine they drive.
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+/// Which vhost backend an open file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VhostKind {
+    Net,
+    Vsock,
+    Scsi,
+}
+
+impl VhostKind {
+    /// `/dev` node name.
+    pub fn dev_name(self) -> &'static str {
+        match self {
+            VhostKind::Net => "vhost-net",
+            VhostKind::Vsock => "vhost-vsock",
+            VhostKind::Scsi => "vhost-scsi",
+        }
+    }
+    /// Number of vrings the backend exposes.
+    pub fn num_vrings(self) -> usize {
+        match self {
+            VhostKind::Net => 2,
+            VhostKind::Vsock => 3,
+            VhostKind::Scsi => 3,
+        }
+    }
+    /// Features `VHOST_GET_FEATURES` offers: VERSION_1 (32),
+    /// ACCESS_PLATFORM (33), RING_INDIRECT_DESC (28),
+    /// RING_EVENT_IDX (29), plus net MRG_RXBUF (15) for net.
+    pub fn offered_features(self) -> u64 {
+        let base = (1u64 << 32) | (1u64 << 33) | (1u64 << 28) | (1u64 << 29);
+        match self {
+            VhostKind::Net => base | (1 << 15),
+            _ => base,
+        }
+    }
+}
+
+/// One vring's configured state (`struct vhost_virtqueue`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VringState {
+    pub num: u32,
+    pub desc_user_addr: u64,
+    pub avail_user_addr: u64,
+    pub used_user_addr: u64,
+    pub log_addr: u64,
+    pub base: u32,
+    pub kick_fd: i32,
+    pub call_fd: i32,
+    pub err_fd: i32,
+}
+
+/// `struct vhost_vring_addr` fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VringAddr {
+    pub index: u32,
+    pub flags: u32,
+    pub desc_user_addr: u64,
+    pub used_user_addr: u64,
+    pub avail_user_addr: u64,
+    pub log_guest_addr: u64,
+}
+
+const EINVAL: i32 = 22;
+const EBUSY: i32 = 16;
+const ENOSYS: i32 = 38;
+
+/// Per-open vhost device state.
+#[derive(Clone, Debug)]
+pub struct VhostDevice {
+    pub kind: VhostKind,
+    owner: OwnerState,
+    features: u64,
+    mem: Vec<MemRegion>,
+    vrings: Vec<VringState>,
+}
+
+impl VhostDevice {
+    pub fn new(kind: VhostKind) -> Self {
+        Self {
+            kind,
+            owner: OwnerState::Unowned,
+            features: 0,
+            mem: Vec::new(),
+            vrings: alloc::vec![
+                VringState {
+                    kick_fd: -1,
+                    call_fd: -1,
+                    err_fd: -1,
+                    ..VringState::default()
+                };
+                kind.num_vrings()
+            ],
+        }
+    }
+
+    pub fn owner(&self) -> OwnerState {
+        self.owner
+    }
+    pub fn features(&self) -> u64 {
+        self.features
+    }
+    pub fn mem_table(&self) -> &[MemRegion] {
+        &self.mem
+    }
+    pub fn vring(&self, index: u32) -> Option<&VringState> {
+        self.vrings.get(index as usize)
+    }
+
+    /// Dispatch one vhost ioctl. `arg` carries the scalar payload
+    /// (features, vring index/num/base, fd) and `mem`/`addr` the
+    /// structured payloads for SET_MEM_TABLE / SET_VRING_ADDR.
+    /// Returns the scalar result (features/base) or an errno.
+    pub fn ioctl(
+        &mut self,
+        cmd: u32,
+        arg: u64,
+        mem: Option<&[MemRegion]>,
+        addr: Option<&VringAddr>,
+    ) -> Result<u64, i32> {
+        let next = self.owner.apply(cmd).ok_or(if cmd == VHOST_SET_OWNER {
+            EBUSY
+        } else {
+            EINVAL
+        })?;
+        match cmd {
+            VHOST_GET_FEATURES => Ok(self.kind.offered_features()),
+            VHOST_SET_OWNER | VHOST_RESET_OWNER => {
+                self.owner = next;
+                if cmd == VHOST_RESET_OWNER {
+                    self.features = 0;
+                    self.mem.clear();
+                    for v in &mut self.vrings {
+                        *v = VringState {
+                            kick_fd: -1,
+                            call_fd: -1,
+                            err_fd: -1,
+                            ..VringState::default()
+                        };
+                    }
+                }
+                Ok(0)
+            }
+            VHOST_SET_FEATURES => {
+                if !features_ack_ok(self.kind.offered_features(), arg) {
+                    return Err(EINVAL);
+                }
+                self.features = arg;
+                Ok(0)
+            }
+            VHOST_SET_MEM_TABLE => {
+                let regions = mem.ok_or(EINVAL)?;
+                validate_mem_table(regions).map_err(|_| EINVAL)?;
+                self.mem = regions.to_vec();
+                Ok(0)
+            }
+            VHOST_SET_VRING_NUM => {
+                // arg packs index in low 32, num in high 32.
+                let index = arg as u32;
+                let num = (arg >> 32) as u32;
+                if !valid_vring_num(num) {
+                    return Err(EINVAL);
+                }
+                let v = self.vrings.get_mut(index as usize).ok_or(EINVAL)?;
+                v.num = num;
+                Ok(0)
+            }
+            VHOST_SET_VRING_ADDR => {
+                let addr = addr.ok_or(EINVAL)?;
+                // Ring addresses must translate through the mem
+                // table when one is set (Linux pins them there).
+                if !self.mem.is_empty() {
+                    for a in [
+                        addr.desc_user_addr,
+                        addr.avail_user_addr,
+                        addr.used_user_addr,
+                    ] {
+                        if a != 0
+                            && !self.mem.iter().any(|r| {
+                                a >= r.userspace_addr && a < r.userspace_addr + r.memory_size
+                            })
+                        {
+                            return Err(EINVAL);
+                        }
+                    }
+                }
+                let v = self.vrings.get_mut(addr.index as usize).ok_or(EINVAL)?;
+                v.desc_user_addr = addr.desc_user_addr;
+                v.avail_user_addr = addr.avail_user_addr;
+                v.used_user_addr = addr.used_user_addr;
+                v.log_addr = addr.log_guest_addr;
+                Ok(0)
+            }
+            VHOST_SET_VRING_BASE => {
+                let index = arg as u32;
+                let base = (arg >> 32) as u32;
+                let v = self.vrings.get_mut(index as usize).ok_or(EINVAL)?;
+                v.base = base;
+                Ok(0)
+            }
+            VHOST_GET_VRING_BASE => {
+                let index = arg as u32;
+                let v = self.vrings.get(index as usize).ok_or(EINVAL)?;
+                Ok(u64::from(v.base))
+            }
+            VHOST_SET_VRING_KICK | VHOST_SET_VRING_CALL | VHOST_SET_VRING_ERR => {
+                let index = arg as u32;
+                let fd = (arg >> 32) as u32 as i32;
+                let v = self.vrings.get_mut(index as usize).ok_or(EINVAL)?;
+                match cmd {
+                    VHOST_SET_VRING_KICK => v.kick_fd = fd,
+                    VHOST_SET_VRING_CALL => v.call_fd = fd,
+                    _ => v.err_fd = fd,
+                }
+                Ok(0)
+            }
+            _ => Err(ENOSYS),
+        }
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_ordering_and_state() {
+        let mut dev = VhostDevice::new(VhostKind::Net);
+        // Before owner: only GET_FEATURES.
+        assert!(dev.ioctl(VHOST_SET_FEATURES, 0, None, None).is_err());
+        let offered = dev.ioctl(VHOST_GET_FEATURES, 0, None, None).unwrap();
+        assert!(offered & (1 << 32) != 0);
+        dev.ioctl(VHOST_SET_OWNER, 0, None, None).unwrap();
+        assert_eq!(dev.ioctl(VHOST_SET_OWNER, 0, None, None), Err(EBUSY));
+        assert!(dev
+            .ioctl(VHOST_SET_FEATURES, offered | (1 << 40), None, None)
+            .is_err());
+        dev.ioctl(VHOST_SET_FEATURES, offered, None, None).unwrap();
+        let mem = [MemRegion {
+            guest_phys_addr: 0,
+            memory_size: 0x10_0000,
+            userspace_addr: 0x7f00_0000,
+        }];
+        dev.ioctl(VHOST_SET_MEM_TABLE, 0, Some(&mem), None).unwrap();
+        dev.ioctl(VHOST_SET_VRING_NUM, (256u64 << 32) | 0, None, None)
+            .unwrap();
+        assert!(dev
+            .ioctl(VHOST_SET_VRING_NUM, (100u64 << 32) | 0, None, None)
+            .is_err());
+        let addr = VringAddr {
+            index: 0,
+            flags: 0,
+            desc_user_addr: 0x7f00_1000,
+            used_user_addr: 0x7f00_2000,
+            avail_user_addr: 0x7f00_3000,
+            log_guest_addr: 0,
+        };
+        dev.ioctl(VHOST_SET_VRING_ADDR, 0, None, Some(&addr))
+            .unwrap();
+        dev.ioctl(VHOST_RESET_OWNER, 0, None, None).unwrap();
+        assert_eq!(dev.features(), 0);
+        assert!(dev.mem_table().is_empty());
+    }
+}
+
+static VHOST_OPEN: IrqSafeSpinLock<Vec<(u64, VhostDevice)>> = IrqSafeSpinLock::new(Vec::new());
+static NEXT_VHOST_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// Open a vhost device (chardev open): kind 0=net 1=vsock 2=scsi.
+pub fn vhost_open(kind: u32) -> u64 {
+    let handle = NEXT_VHOST_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let kind = match kind {
+        1 => VhostKind::Vsock,
+        2 => VhostKind::Scsi,
+        _ => VhostKind::Net,
+    };
+    VHOST_OPEN.lock().push((handle, VhostDevice::new(kind)));
+    handle
+}
+
+/// Close a vhost device (chardev release): state is dropped,
+/// which is `VHOST_RESET_OWNER` + file release in Linux.
+pub fn vhost_close(handle: u64) {
+    VHOST_OPEN.lock().retain(|(h, _)| *h != handle);
+}
+
+/// Chardev ioctl entry: `payload` carries the userspace struct
+/// bytes for pointer ioctls (mem table / vring addr / state).
+pub fn vhost_ioctl_bytes(handle: u64, cmd: u32, arg: u64, payload: &[u8]) -> Result<u64, i32> {
+    let u32_at = |off: usize| -> u32 {
+        payload
+            .get(off..off + 4)
+            .map_or(0, |b| u32::from_ne_bytes(b.try_into().unwrap()))
+    };
+    let u64_at = |off: usize| -> u64 {
+        payload
+            .get(off..off + 8)
+            .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap()))
+    };
+    // Decode the argument into the state machine's packed form.
+    let (packed, mem, addr) = match cmd {
+        VHOST_SET_FEATURES => (u64_at(0), None, None),
+        VHOST_SET_MEM_TABLE => {
+            let nregions = u32_at(0) as usize;
+            let mut regions = Vec::new();
+            for i in 0..nregions {
+                let off = 8 + i * 32;
+                regions.push(MemRegion {
+                    guest_phys_addr: u64_at(off),
+                    memory_size: u64_at(off + 8),
+                    userspace_addr: u64_at(off + 16),
+                });
+            }
+            (0, Some(regions), None)
+        }
+        VHOST_SET_VRING_ADDR => (
+            0,
+            None,
+            Some(VringAddr {
+                index: u32_at(0),
+                flags: u32_at(4),
+                desc_user_addr: u64_at(8),
+                used_user_addr: u64_at(16),
+                avail_user_addr: u64_at(24),
+                log_guest_addr: u64_at(32),
+            }),
+        ),
+        VHOST_SET_VRING_NUM | VHOST_SET_VRING_BASE => (
+            u64::from(u32_at(0)) | (u64::from(u32_at(4)) << 32),
+            None,
+            None,
+        ),
+        VHOST_GET_VRING_BASE => (u64::from(u32_at(0)), None, None),
+        VHOST_SET_VRING_KICK | VHOST_SET_VRING_CALL | VHOST_SET_VRING_ERR => (
+            u64::from(u32_at(0)) | (u64::from(u32_at(4)) << 32),
+            None,
+            None,
+        ),
+        _ => (arg, None, None),
+    };
+    let mut g = VHOST_OPEN.lock();
+    let dev = g
+        .iter_mut()
+        .find(|(h, _)| *h == handle)
+        .map(|(_, d)| d)
+        .ok_or(19)?;
+    dev.ioctl(cmd, packed, mem.as_deref(), addr.as_ref())
 }
