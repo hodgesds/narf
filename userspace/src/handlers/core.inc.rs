@@ -10429,11 +10429,11 @@ fn numa_nearest_with_cpus(node: usize) -> usize {
     }
     (0..narf_lib::smp::online_count())
         .map(numa_node_for_cpu)
-        // SAFETY: narf-frame provides the `#[no_mangle]` definition.
         .min_by_key(|&near| {
-            (near as usize != node, unsafe {
-                narf_node_distance(node as u32, near)
-            })
+            // SAFETY: narf-frame provides the `#[no_mangle]` definition,
+            // which takes plain node ids and returns a distance.
+            let distance = unsafe { narf_node_distance(node as u32, near) };
+            (near as usize != node, distance)
         })
         .map_or(node, |near| near as usize)
 }
