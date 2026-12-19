@@ -1291,6 +1291,36 @@ fn smoke_kabi_ambient_exports_are_pinned() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_ambient_exports_are_pinned);
 
+/// #4018 items 6-7 pin: driver-registration exports are cap-gated
+/// (an empty manifest must not resolve them), and there is no
+/// module-export KABI — a `.ko` cannot register its own exports,
+/// so `register_export*` stays an in-kernel-only path and the
+/// shadowing refusal in `smoke_export_shadowing_refused` is the
+/// whole module-to-module story (DESIGN.md §2 census closure).
+fn smoke_kabi_registration_exports_are_gated() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let empty = Manifest::default();
+    for name in [
+        "narf_register_pci_driver",
+        "narf_register_pci_class_driver",
+        "narf_register_usb_driver",
+        "narf_register_sdio_driver",
+        "narf_register_dt_driver",
+    ] {
+        match crate::symbols::resolve(name, None, &empty) {
+            Err(crate::symbols::ResolveError::CapMissing(_)) => {}
+            _ => return TestResult::Fail("registration export resolved without a cap"),
+        }
+    }
+    for name in crate::kabi::NAMES {
+        if *name == "narf_register_export" || *name == "narf_export" {
+            return TestResult::Fail("module-export KABI exists; DESIGN.md census is stale");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_registration_exports_are_gated);
+
 /// #4165 slice 1: `narf_kmalloc` has no shared-heap fallback. Called
 /// in FRAME context (this smoke's context) it returns null and counts
 /// a `frame-context` refusal instead of handing back shared memory;

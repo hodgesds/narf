@@ -222,6 +222,29 @@ tags, so tagging the image makes ordinary compiler-generated ADRP references
 fault. The image is still private and W^X-sealed. Without MTE, aarch64 has no
 domain-enforcement fallback today.
 
+#### KABI bypass census closure (#4018)
+
+The census remainder is closed as follows; each item names where
+its enforcement or its owning programme lives, so this table is
+the claim, not a summary of one:
+
+| # | Bypass / gap | Disposition |
+|---|---|---|
+| 1 | Defined-but-unplaced (`SHN_ABS`/`SHN_COMMON`/reserved) symbol relocates to raw `st_value` | Rejected in `relocator.rs`; no raw-address fallback |
+| 2 | `SHN_ABS` lifecycle symbols honoured verbatim | Refused in production (`loader.rs`); section-relative required, ABS only behind the e2e fixture path |
+| 3 | Relocation addend escapes the export (`S + A`) | Imported symbols accept only the canonical addend per reloc type (`-4` x86_64 PC-relative, else `0`); local `st_value + A` must stay in-section |
+| 4 | FRAME-open runtime: CPL0 module, kernel memory reachable | **Documented weaker claim, by decision:** KABI + caps are a link gate plus cross-driver isolation, not kernel-core isolation (this section, top of file). Closing FRAME is #4011 S5 / #4165, perf-gated on PKS hardware (`docs/FRAME_CONFINEMENT.md`); it is not claimed here |
+| 5 | Cap check ignored the manifest `Right` | Required right is carried on the export and checked under the subset lattice (`symbols::resolve`); `X:Read` never resolves a write export |
+| 6 | Ungated driver registration + owner-0 attribution | `narf_register_{pci,pci_class,usb,sdio,dt}_driver` are `BusDevice:Write`-gated and refuse owner-0 registration, which unload would never sweep; pinned by `smoke_kabi_registration_exports_are_gated` |
+| 7 | Module-to-module exports: dead path, shadowing | No `narf_register_export` KABI exists and none is added: `register_export*` is in-kernel only, a different owner may not shadow an existing export, same-owner replacement is idempotent, and provider references are pinned at resolve time (§6) |
+| 8 | Builtin drivers have no execution domain | **Documented, by decision:** statically linked drivers run in FRAME with the TCB; `BUILTIN_DOMAIN`-style constants tag DMA/allocations, they do not enter a domain. The isolation path for a builtin driver is conversion to a `.ko` (#3944) or builtin callback scoping (#4011 S4); neither is claimed done here |
+
+Items 4 and 8 are the two halves of one statement: today,
+hardware domains isolate loadable modules from each other, and
+nothing isolates any driver — builtin or loadable — from kernel
+core. Any text claiming more than that is wrong until #4011
+S4/S5 land and are verified.
+
 ### 3. Versioned ABI
 
 Linux's `MODVERSIONS` mechanism is a per-symbol CRC over the
@@ -634,11 +657,11 @@ pub const KERNEL_MODULE_ID: ModuleId = ModuleId(0);
 pub fn alloc_module_id() -> ModuleId;
 
 /// Register with explicit owner (for callers that need control).
-pub fn register_export_owned_by(owner: ModuleId, export: KernelExport);
+pub fn register_export_owned_by(owner: ModuleId, export: KernelExport) -> bool; // false = refused shadow
 
 /// Register using the current init-attribution context.
 /// Outside invoke_init this is KERNEL_MODULE_ID (permanent).
-pub fn register_export(export: KernelExport);  // thin wrapper, not a shim
+pub fn register_export(export: KernelExport) -> bool;  // thin wrapper, not a shim
 
 /// Sweep all KSYMTAB entries owned by module_id. Returns count removed.
 /// Called from sys_delete_module after invoke_exit, before registry::remove.
