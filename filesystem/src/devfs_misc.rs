@@ -24,7 +24,6 @@
 //!   layer (`filesystem/src/fuse.rs` carries the protocol types but the
 //!   channel device node is deferred until a full FUSE daemon is available).
 
-use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
