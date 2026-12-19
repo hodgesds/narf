@@ -1471,11 +1471,11 @@ pub fn passthrough_mode_v3<T: AlpsTransport>(
 
 /// Trackstick probe + setup (Linux `alps_probe_trackstick_v3`
 /// + `alps_setup_trackstick_v3`, issue #2826): bit 7 of
-/// `reg_base + 0x08` is trackstick-present; setup enters
-/// passthrough, reads the trackstick E7 report, sends the
-/// magic extended-mode sequence (SETSCALE11 x3, nibbles
-/// 0x9/0x4), writes 0x82 to `reg_base + 0x08` (present +
-/// ProcessAuxExtendedData) and leaves passthrough.
+///   `reg_base + 0x08` is trackstick-present; setup enters
+///   passthrough, reads the trackstick E7 report, sends the
+///   magic extended-mode sequence (SETSCALE11 x3, nibbles
+///   0x9/0x4), writes 0x82 to `reg_base + 0x08` (present +
+///   ProcessAuxExtendedData) and leaves passthrough.
 pub fn setup_trackstick_v3<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> TrackstickSetup {
     let Some((table, addr_command)) = nibble_commands(version) else {
         return TrackstickSetup::Absent;
