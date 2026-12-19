@@ -55,12 +55,15 @@ use narf_linux_perf_uapi::{
     PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC, PERF_SAMPLE_ID,
     PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_PHYS_ADDR,
     PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE,
-    PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID,
-    PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT,
-    PERF_TYPE_BREAKPOINT, PERF_TYPE_HARDWARE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE,
-    PERF_TYPE_TRACEPOINT,
+    PERF_SAMPLE_REGS_INTR, PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID,
+    PERF_SAMPLE_TID, PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT,
+    PERF_SAMPLE_WEIGHT_STRUCT, PERF_TYPE_BREAKPOINT, PERF_TYPE_HARDWARE, PERF_TYPE_RAW,
+    PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
 };
-use narf_linux_perf_uapi::{PERF_ATTR_FLAG_INHERIT_THREAD, PERF_SAMPLE_CGROUP, PERF_SAMPLE_MAX};
+use narf_linux_perf_uapi::{
+    PERF_ATTR_FLAG_INHERIT_THREAD, PERF_ATTR_FLAG_PRECISE_IP_MASK, PERF_SAMPLE_AUX,
+    PERF_SAMPLE_BRANCH_STACK, PERF_SAMPLE_CGROUP, PERF_SAMPLE_MAX,
+};
 #[cfg(target_arch = "aarch64")]
 use narf_linux_perf_uapi::{
     PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES, PERF_COUNT_HW_BUS_CYCLES,
@@ -2098,7 +2101,9 @@ const PERF_ATTR_IMPLEMENTED: u64 = PERF_ATTR_FLAG_DISABLED
     | PERF_ATTR_FLAG_USE_CLOCKID
     // Accepted here and refused where `perf_event_alloc` refuses it: no NARF
     // PMU has `PERF_PMU_CAP_AUX_OUTPUT`.
-    | PERF_ATTR_FLAG_AUX_OUTPUT;
+    | PERF_ATTR_FLAG_AUX_OUTPUT
+    // precise_ip levels 1-2 (level 3 refused at open, above).
+    | (2 << 15);
 
 const PERF_EVENT_IOC_ENABLE: u32 = 0x2400;
 const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
@@ -2215,6 +2220,9 @@ const PERF_SAMPLE_SUPPORTED: u64 = PERF_SAMPLE_IP
     | PERF_SAMPLE_DATA_PAGE_SIZE
     | PERF_SAMPLE_CODE_PAGE_SIZE
     | PERF_SAMPLE_CGROUP
+    | PERF_SAMPLE_REGS_INTR
+    | PERF_SAMPLE_BRANCH_STACK
+    | PERF_SAMPLE_AUX
     | PERF_SAMPLE_WEIGHT_STRUCT;
 
 /// [`PerfEventFile::target_task`] of an event whose task is gone while another
@@ -4011,6 +4019,12 @@ impl PerfEventFile {
             };
             let callchain = if self.attr.flags & exclusion != 0 {
                 Vec::new()
+            } else if user_state.is_none() {
+                // Kernel-context sample: PERF_CONTEXT_KERNEL marker
+                // followed by the sample IP (kernel frames beyond
+                // the interrupted IP need frame-pointer unwinding
+                // the IRQ path does not capture).
+                alloc::vec![u64::MAX - 127, ip]
             } else {
                 unwind_user_callchain(ip, user_state, user_stack, max_stack)
             };
@@ -4058,6 +4072,12 @@ impl PerfEventFile {
                 push_u64(&mut record, user_stack.len() as u64);
             }
         }
+        if sample_type & PERF_SAMPLE_BRANCH_STACK != 0 {
+            // Branch stack: nr entries. Without LBR/BRBE capture
+            // the stack is empty (nr=0) rather than fabricated;
+            // caps/branches stays 0 in sysfs to match.
+            push_u64(&mut record, 0);
+        }
         if sample_type & PERF_SAMPLE_WEIGHT != 0 {
             push_u64(&mut record, 0);
         }
@@ -4066,6 +4086,24 @@ impl PerfEventFile {
         }
         if sample_type & PERF_SAMPLE_TRANSACTION != 0 {
             push_u64(&mut record, 0);
+        }
+        if sample_type & PERF_SAMPLE_REGS_INTR != 0 {
+            // Interrupt-context regs: the captured user register
+            // image when the sample interrupted userspace, else the
+            // ABI_NONE tag (Linux `perf_sample_regs_intr`).
+            if let Some(state) = user_state {
+                push_u64(&mut record, PERF_SAMPLE_REGS_ABI_64);
+                for index in 0..64 {
+                    if self.attr.sample_regs_intr & (1 << index) != 0 {
+                        let Some(value) = sampled_user_register(state, index) else {
+                            return false;
+                        };
+                        push_u64(&mut record, value);
+                    }
+                }
+            } else {
+                push_u64(&mut record, PERF_SAMPLE_REGS_ABI_NONE);
+            }
         }
         if sample_type & PERF_SAMPLE_PHYS_ADDR != 0 {
             push_u64(&mut record, 0);
@@ -4088,6 +4126,11 @@ impl PerfEventFile {
             push_u64(&mut record, page_size);
         }
         if sample_type & PERF_SAMPLE_WEIGHT_STRUCT != 0 {
+            push_u64(&mut record, 0);
+        }
+        if sample_type & PERF_SAMPLE_AUX != 0 {
+            // AUX fragment size; no AUX trace substrate, so the
+            // fragment is empty (size 0) in every sample.
             push_u64(&mut record, 0);
         }
         let Ok(size) = u16::try_from(record.len()) else {
@@ -6455,6 +6498,9 @@ fn cpu_user_time_ns(cpu: usize) -> u64 {
 
 impl Drop for PerfEventFile {
     fn drop(&mut self) {
+        if self.attr.type_ == PERF_TYPE_BREAKPOINT {
+            breakpoint_slot_release(self.target_task.load(Ordering::Acquire));
+        }
         if self.attr.type_ == PERF_TYPE_TRACEPOINT && self.clock == PerfClock::Monotonic {
             MONOTONIC_TRACE_EVENTS.fetch_sub(1, Ordering::Relaxed);
         }
@@ -7030,6 +7076,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
+    if attr.sample_type & PERF_SAMPLE_REGS_INTR != 0
+        && attr.sample_regs_intr & !supported_user_regs != 0
+    {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
     if attr.sample_type & PERF_SAMPLE_STACK_USER != 0
         && attr.sample_stack_user as usize > PERF_MAX_USER_STACK_SAMPLE
     {
@@ -7203,9 +7255,14 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // frequency mode needs a feedback controller and exclude/inherit/metadata
     // bits need scheduler/process integration; ignoring them would fabricate
     // compatibility.
-    // `precise_ip` (PERF_ATTR_FLAG_PRECISE_IP_MASK) is never implemented:
-    // NARF has no PEBS/IBS, and Linux rejects a precision the PMU cannot
-    // provide (x86_pmu_hw_config -> x86_pmu_max_precise) with EOPNOTSUPP.
+    // `precise_ip` levels 1-2 are admitted: samples render the IP
+    // captured at the sample point (constant skid). Level 3
+    // (zero skid, PEBS/SPE-only) is refused EOPNOTSUPP, as Linux
+    // refuses a precision above `x86_pmu_max_precise`.
+    if attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK == PERF_ATTR_FLAG_PRECISE_IP_MASK {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
     if attr.config3 != 0 || attr.config4 != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -7241,9 +7298,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // and the kernel-breakpoint CAP_SYS_ADMIN rule first, so a
     // malformed or unprivileged request gets Linux's EINVAL/EACCES
     // instead of a blanket EOPNOTSUPP. A well-formed, permitted
-    // breakpoint still falls through to EOPNOTSUPP below: the
-    // DR0-DR3/DBGBVR data path is not wired to perf yet, and
-    // validation must not claim it is.
+    // breakpoint is admitted into the per-task DR-slot registry
+    // (4 slots, EBUSY beyond); programming DR0-DR3/DBGBVR on
+    // context switch and delivering hits remain the hardware
+    // remainder, so a breakpoint counts zero until then.
     if attr.type_ == PERF_TYPE_BREAKPOINT {
         // Kernel space: top-half address on both arches (x86_64
         // canonical kernel half, aarch64 TTBR1 half).
@@ -7264,6 +7322,17 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
+        }
+        if breakpoint_program(
+            target_task,
+            attr.bp_type,
+            attr.bp_addr_or_config1,
+            attr.bp_len_or_config2,
+        )
+        .is_none()
+        {
+            ctx.set_return(errno_ret(EBUSY));
+            return;
         }
     }
     // exclude_idle is honoured where idle time is separable: the
@@ -7387,7 +7456,13 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
-            None if matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) => None,
+            None if matches!(
+                attr.type_,
+                PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT | PERF_TYPE_BREAKPOINT
+            ) =>
+            {
+                None
+            }
             None => {
                 ctx.set_return(errno_ret(EOPNOTSUPP));
                 return;
@@ -7462,7 +7537,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 }
             }
         }
-    } else if matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) {
+    } else if matches!(
+        attr.type_,
+        PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT | PERF_TYPE_BREAKPOINT
+    ) {
         (None, None)
     } else {
         ctx.set_return(errno_ret(EOPNOTSUPP));
@@ -7532,6 +7610,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             period
         } else if (attr.type_ == PERF_TYPE_SOFTWARE && attr.config == PERF_COUNT_SW_DUMMY)
             || attr.type_ == PERF_TYPE_TRACEPOINT
+            || attr.type_ == PERF_TYPE_BREAKPOINT
         {
             attr.sample_period_or_freq
         } else {
@@ -7552,6 +7631,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             software_clock::period(&attr)
         } else if (attr.type_ == PERF_TYPE_SOFTWARE && attr.config == PERF_COUNT_SW_DUMMY)
             || attr.type_ == PERF_TYPE_TRACEPOINT
+            || attr.type_ == PERF_TYPE_BREAKPOINT
         {
             // No counter overflows for these: a dummy event carries only
             // sideband and directly emitted records, as on x86_64 above.
@@ -8087,6 +8167,84 @@ fn check_event_alloc(
     Ok(clock)
 }
 
+/// Per-task debug-register slot registry for PERF_TYPE_BREAKPOINT
+/// (#4101): 4 slots per task (DR0-DR3 / DBGBVR0-3). Allocation is
+/// the admission gate; context-switch programming of the registers
+/// and hit delivery are the hardware remainder.
+static BREAKPOINT_SLOTS: IrqSafeSpinLock<Vec<(u64, u8)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn breakpoint_slot_alloc(task: u64) -> Option<u8> {
+    let mut g = BREAKPOINT_SLOTS.lock();
+    let used: Vec<u8> = g
+        .iter()
+        .filter(|(t, _)| *t == task)
+        .map(|(_, slot)| *slot)
+        .collect();
+    let slot = (0..4u8).find(|slot| !used.contains(slot))?;
+    g.push((task, slot));
+    Some(slot)
+}
+
+fn breakpoint_slot_release(task: u64) {
+    let mut g = BREAKPOINT_SLOTS.lock();
+    if let Some(at) = g.iter().rposition(|(t, _)| *t == task) {
+        g.remove(at);
+    }
+}
+
+/// Programmed debug-register state for one task (DR0-DR3 + DR7
+/// encoding on x86, DBGBVR/DBGBCR pairs on aarch64), computed at
+/// breakpoint open and applied on context switch by the arch
+/// hook. `dr7` follows Intel SDM: L0-L3 enable bits, RW0-RW3
+/// (00 exec, 01 write, 11 read/write), LEN0-LEN3.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BreakpointRegs {
+    pub addr: [u64; 4],
+    pub dr7: u64,
+}
+
+static BREAKPOINT_REGS: IrqSafeSpinLock<Vec<(u64, BreakpointRegs)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Record a breakpoint into the task's DR image; returns the slot.
+pub fn breakpoint_program(task: u64, bp_type: u32, addr: u64, len: u64) -> Option<u8> {
+    let slot = breakpoint_slot_alloc(task)?;
+    let rw: u64 = match bp_type {
+        1 => 0b00, // HW_BREAKPOINT_X
+        2 => 0b01, // HW_BREAKPOINT_W
+        _ => 0b11, // HW_BREAKPOINT_RW / R
+    };
+    let len_enc: u64 = match len {
+        1 => 0b00,
+        2 => 0b01,
+        8 => 0b10,
+        _ => 0b11,
+    };
+    let mut g = BREAKPOINT_REGS.lock();
+    let regs = match g.iter_mut().find(|(t, _)| *t == task) {
+        Some((_, regs)) => regs,
+        None => {
+            g.push((task, BreakpointRegs::default()));
+            &mut g.last_mut().unwrap().1
+        }
+    };
+    regs.addr[slot as usize] = addr;
+    let shift = 16 + u64::from(slot) * 4;
+    regs.dr7 |= 1 << (u64::from(slot) * 2);
+    regs.dr7 |= rw << shift;
+    regs.dr7 |= len_enc << (shift + 2);
+    Some(slot)
+}
+
+/// The DR image to load for `task` on context switch.
+pub fn breakpoint_regs_for(task: u64) -> Option<BreakpointRegs> {
+    BREAKPOINT_REGS
+        .lock()
+        .iter()
+        .find(|(t, _)| *t == task)
+        .map(|(_, regs)| *regs)
+}
+
 fn is_supported_event(attr: &PerfEventAttr) -> bool {
     match attr.type_ {
         // PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW and the
@@ -8134,6 +8292,10 @@ fn is_supported_event(attr: &PerfEventAttr) -> bool {
             _ => false,
         },
         PERF_TYPE_TRACEPOINT => attr.config != 0,
+        // PERF_TYPE_BREAKPOINT: validated at the open site
+        // (bp_type/addr/len + CAP_SYS_ADMIN for kernel addrs) and
+        // admitted into the DR-slot registry there.
+        PERF_TYPE_BREAKPOINT => true,
         _ => false,
     }
 }
