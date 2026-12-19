@@ -24,6 +24,8 @@ builtin = [
     "dep:narf-memory", "dep:narf-net", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
 ]
 module = ["dep:narf-module-rt"]
+# Kernel-test registry smokes (i40e ptp).
+kernel-test = []
 
 [dependencies]
 narf-driver-macros = { path = "../../../driver-macros" }

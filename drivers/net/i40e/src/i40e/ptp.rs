@@ -54,11 +54,11 @@ pub const STAT0_TXTIME_VALID: u32 = 1 << 0;
 pub const STAT1_RXTIME_VALID: u32 = 0xf;
 
 /// Linux `I40E_PTP_40GB_INCVAL`.
-pub const INCVAL_40GB: u64 = 0x0199_9999_99;
+pub const INCVAL_40GB: u64 = 0x01_9999_9999;
 /// Linux `I40E_PTP_10GB_INCVAL`.
-pub const INCVAL_10GB: u64 = 0x0333_3333_33;
+pub const INCVAL_10GB: u64 = 0x03_3333_3333;
 /// Linux `I40E_PTP_1GB_INCVAL`.
-pub const INCVAL_1GB: u64 = 0x2000_0000_00;
+pub const INCVAL_1GB: u64 = 0x20_0000_0000;
 /// Largest |ppb| `adjfine` accepts here (Linux `max_adj` is
 /// far larger; the stack's ppb contract is bounded by the
 /// other Intel drivers' TIMINCA range).

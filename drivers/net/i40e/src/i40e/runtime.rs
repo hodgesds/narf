@@ -242,6 +242,8 @@ impl I40eNic {
         let _ptp = self.ptp.lock();
         // SAFETY: leased hardware; low read latches high.
         let lo = unsafe { hw.csr.read32(ptp::REG_TIME_L) };
+        // SAFETY: leased hardware; high half latched by the low
+        // read, ptp lock held across the pair.
         let hi = unsafe { hw.csr.read32(ptp::REG_TIME_H) };
         Ok((u64::from(hi) << 32) | u64::from(lo))
     }
@@ -325,6 +327,8 @@ impl I40eNic {
                 if stat & ptp::STAT0_TXTIME_VALID != 0 {
                     // SAFETY: leased hardware; high read clears.
                     let lo = unsafe { hw.csr.read32(ptp::REG_TXTIME_L) };
+                    // SAFETY: leased hardware; high read clears the
+                    // TXTIME slot, state lock held across the pair.
                     let hi = unsafe { hw.csr.read32(ptp::REG_TXTIME_H) };
                     state.pending_tx = None;
                     state.events.push_back(narf_net::nic::Timestamp {
@@ -355,6 +359,8 @@ impl I40eNic {
         let slot = (0..4).find(|i| stat & (1 << i) != 0)?;
         // SAFETY: leased hardware; high read clears the slot.
         let lo = unsafe { hw.csr.read32(ptp::reg_rxtime_l(slot)) };
+        // SAFETY: leased hardware; high read clears the RXTIME
+        // slot, state lock held across the pair.
         let hi = unsafe { hw.csr.read32(ptp::reg_rxtime_h(slot)) };
         Some((u64::from(hi) << 32) | u64::from(lo))
     }
