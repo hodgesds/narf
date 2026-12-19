@@ -1765,7 +1765,7 @@ pub fn bond_tick(now_ms: u64) {
                 }
             }
         };
-        let mut update = |slot: usize| {
+        let update = |slot: usize| {
             let mut g = LAST.lock();
             if let Some(e) = g.iter_mut().find(|(id, _, _, _)| *id == bond.id) {
                 match slot {

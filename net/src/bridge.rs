@@ -836,10 +836,34 @@ fn handle_bpdu(bridge_name: &str, port_ifindex: u32, frame: &[u8]) {
         id[2..].copy_from_slice(&dev_mac);
         id
     };
-    if root_id < own_id && (bridge.root_id == [0; 8] || root_id <= bridge.root_id) {
+    // Root-port election (`br_stp_become_root_bridge` /
+    // designated-port comparison): the candidate cost is the
+    // advertised root path cost plus this port's own path cost;
+    // ties on root ID and cost break on the lower port priority,
+    // then the lower ifindex.
+    let (port_cost, port_priority) = bridge
+        .ports
+        .iter()
+        .find(|p| p.ifindex == port_ifindex)
+        .map_or((100, 0x80), |p| (p.path_cost, p.priority));
+    let candidate_cost = root_cost.saturating_add(port_cost);
+    let current_root_priority = bridge
+        .ports
+        .iter()
+        .find(|p| p.ifindex == bridge.root_port)
+        .map_or(0xff, |p| p.priority);
+    let better_path = bridge.root_id == [0; 8]
+        || root_id < bridge.root_id
+        || (root_id == bridge.root_id
+            && (candidate_cost < bridge.root_path_cost
+                || (candidate_cost == bridge.root_path_cost
+                    && (port_priority < current_root_priority
+                        || (port_priority == current_root_priority
+                            && port_ifindex < bridge.root_port)))));
+    if root_id < own_id && better_path {
         bridge.root_id = root_id;
         bridge.root_port = port_ifindex;
-        bridge.root_path_cost = root_cost.saturating_add(100);
+        bridge.root_path_cost = candidate_cost;
         bridge.topology_change = true;
         for port in bridge.ports.iter_mut() {
             port.state = if port.ifindex == port_ifindex {
@@ -1027,6 +1051,10 @@ pub fn bridge_tick(now_ms: u64) {
                     bpdu[13..17].copy_from_slice(&bridge.root_path_cost.to_be_bytes());
                     bpdu[17..19].copy_from_slice(&bridge.priority.to_be_bytes());
                     bpdu[19..25].copy_from_slice(&dev_mac);
+                    // Port ID: priority in the high byte, port
+                    // number in the low byte (`br_port_id`).
+                    let port_id = (u16::from(port.priority) << 8) | (port.ifindex as u16 & 0xff);
+                    bpdu[25..27].copy_from_slice(&port_id.to_be_bytes());
                     hellos.push((port.name.clone(), frame));
                 }
             }

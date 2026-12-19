@@ -87,7 +87,9 @@ pub fn alt_create(kind: AltKind) -> u32 {
         shutdown_rd: false,
         shutdown_wr: false,
         subflows: if kind == AltKind::Mptcp { 1 } else { 0 },
-        tag: id.wrapping_mul(0x9e37_79b9),
+        // A zero SCTP verification tag is only valid in INIT;
+        // keep the association tag nonzero.
+        tag: id.wrapping_mul(0x9e37_79b9) | 1,
     });
     id
 }
@@ -199,7 +201,7 @@ pub fn alt_connect(id: u32, addr: u32, port: u32) -> Result<(), i32> {
         shutdown_rd: false,
         shutdown_wr: false,
         subflows: if kind == AltKind::Mptcp { 1 } else { 0 },
-        tag: accepted_id.wrapping_mul(0x9e37_79b9),
+        tag: accepted_id.wrapping_mul(0x9e37_79b9) | 1,
     });
     if let Some(ep) = g.iter_mut().find(|e| e.id == id) {
         ep.peer = Some(accepted_id);
@@ -223,11 +225,16 @@ pub fn alt_accept(id: u32) -> Result<u32, i32> {
 /// Send stream bytes / one message to the connected peer.
 pub fn alt_send(id: u32, data: &[u8]) -> Result<usize, i32> {
     let mut g = ENDPOINTS.lock();
-    let (kind, peer) = g
+    let (kind, peer, tag) = g
         .iter()
         .find(|e| e.id == id)
-        .map(|e| (e.kind, e.peer))
+        .map(|e| (e.kind, e.peer, e.tag))
         .ok_or(EINVAL)?;
+    // SCTP/DCCP data carries the association verification tag /
+    // service code; a zero tag means no association was set up.
+    if matches!(kind, AltKind::Sctp | AltKind::Dccp) && tag == 0 {
+        return Err(ENOTCONN);
+    }
     if g.iter().find(|e| e.id == id).is_some_and(|e| e.shutdown_wr) {
         return Err(32); // EPIPE
     }
@@ -345,6 +352,12 @@ pub fn mptcp_add_subflow(id: u32) -> Result<u32, i32> {
     }
     ep.subflows = ep.subflows.saturating_add(1);
     Ok(ep.subflows)
+}
+
+/// SCTP verification tag / DCCP service code of an endpoint
+/// (reported through association status queries).
+pub fn alt_tag(id: u32) -> Option<u32> {
+    ENDPOINTS.lock().iter().find(|e| e.id == id).map(|e| e.tag)
 }
 
 /// Local (addr, port) of an endpoint.

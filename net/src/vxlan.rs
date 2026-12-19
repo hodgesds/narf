@@ -544,6 +544,16 @@ fn vxlan_fill_info(name: &str) -> Option<Vec<u8>> {
     put_attr(&mut out, IFLA_VXLAN_L3MISS, &[u8::from(p.l3miss)]);
     put_attr(&mut out, IFLA_VXLAN_PORT, &p.dst_port.to_be_bytes());
     put_attr(&mut out, IFLA_VXLAN_UDP_CSUM, &[u8::from(dev.udp_csum)]);
+    if let Some(remote6) = dev.remote6 {
+        put_attr(&mut out, IFLA_VXLAN_GROUP6, &remote6);
+    }
+    if let Some(local6) = dev.local6 {
+        put_attr(&mut out, IFLA_VXLAN_LOCAL6, &local6);
+    }
+    put_attr(&mut out, IFLA_VXLAN_GBP, &[u8::from(dev.gbp)]);
+    if dev.label != 0 {
+        put_attr(&mut out, IFLA_VXLAN_LABEL, &dev.label.to_ne_bytes());
+    }
     Some(out)
 }
 
@@ -607,13 +617,15 @@ fn vxlan_hard_start_xmit(
     };
     let hash = u32::from(frame[5]) ^ (u32::from(frame[11]) << 8);
     let src_port = lo + (hash % u32::from(hi - lo + 1)) as u16;
-    let mut options = crate::udp_sock::UdpOptions::default();
-    options.broadcast = true;
-    options.ip_ttl = dev.params.ttl;
-    options.ip_tos = dev.params.tos;
-    options.bind_to_device = dev.link;
-    options.ip_src_override = dev.local;
-    options.no_check_tx = !dev.udp_csum;
+    let options = crate::udp_sock::UdpOptions {
+        broadcast: true,
+        ip_ttl: dev.params.ttl,
+        ip_tos: dev.params.tos,
+        bind_to_device: dev.link,
+        ip_src_override: dev.local,
+        no_check_tx: !dev.udp_csum,
+        ..crate::udp_sock::UdpOptions::default()
+    };
     crate::udp_sock::udp_send_from(
         dev.net_ns_id,
         src_port,
