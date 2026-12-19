@@ -9,8 +9,12 @@
 //! sizing/accounting core for that stack: 16 KiB guarded like
 //! x86_64's hardirq stack, the entry switch decision (IRQ
 //! switches, sync exceptions do not), nested-IRQ depth
-//! accounting, and high-water reporting. The vec.S switch and
-//! per-CPU allocation wiring remain the remainder.
+//! accounting, and high-water reporting. The wiring is
+//! `frame/src/aarch64/trap.rs` (`init_percpu_stacks` allocates
+//! the guarded stack per CPU, `irq_stack_report` is the
+//! high-water report) plus the `vec.S`
+//! `run_aarch64_irq_dispatch_on_stack` switch shim, which
+//! accounts nesting in the per-CPU block this model sizes.
 
 /// IRQ stack size: Linux arm64 `IRQ_STACK_SIZE` parity with the
 /// x86_64 hardirq stack.

@@ -9,7 +9,12 @@
 //! handler, restore. This module is the plan as checked steps
 //! so the assembly and the model cannot drift: which steps run
 //! for IRQ vs sync exceptions, and the invariant that the
-//! interrupted stack pointer is restored exactly once.
+//! interrupted stack pointer is restored exactly once. The
+//! implemented sequence (`run_aarch64_irq_dispatch_on_stack`)
+//! saves the interrupted SP and LR in the IRQ stack's top slot,
+//! runs the handler body, then restores SP exactly once; the
+//! trap frame itself is saved on the interrupted stack by the
+//! vector entry before the switch, as in Linux `kernel_entry`.
 
 /// One entry/exit step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
