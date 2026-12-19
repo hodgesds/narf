@@ -145,7 +145,13 @@ pub fn populate_root(dir: &Path, seed: u64, scale: usize) {
     );
     std::fs::create_dir_all(at.join("var/empty")).unwrap();
     std::fs::create_dir_all(at.join("tmp")).unwrap();
-    std::fs::set_permissions(at.join("var/empty"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // var/empty stays 0755, not 0700: `btrfs restore -m` does not
+    // apply the recorded mode to empty directories (it leaves the
+    // mkdir default), so the restore oracle reported want 755
+    // against the image's correct 700 (ci 50467393407). Restrictive
+    // dir-mode coverage remains via @home/.ssh (0700, non-empty,
+    // restored faithfully).
+    std::fs::set_permissions(at.join("var/empty"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let user = home.join("daniel");
     write(
@@ -219,11 +225,12 @@ pub fn mkfs(img: &Path, rootdir: &Path, spec: &MkfsSpec) -> Result<(), String> {
     // 0:0, like a real rootfs: `--rootdir` otherwise stamps the
     // invoking user's uid/gid, and the restore oracle's `btrfs
     // restore -m` then chowns restored dirs to that uid/gid inside
-    // its namespace — a 0700 dir (var/empty) is then unsearchable
-    // by the namespace root, which has no DAC override over
-    // init-namespace files (ci 50422896967: searching var/empty
-    // failed -1). `--map-auto` (the restore oracle's mapping, via
-    // the newuidmap/newgidmap helpers and the subuid/subgid range)
+    // its namespace — a 0700 dir is then unsearchable by the
+    // namespace root, which has no DAC override over
+    // init-namespace files (ci 50422896967: searching var/empty,
+    // then 0700, failed -1). `--map-auto` (the restore oracle's
+    // mapping, via the newuidmap/newgidmap helpers and the
+    // subuid/subgid range)
     // is required: a bare `--map-root-user` gid_map write can fail
     // unprivileged, silently falling back to a plain mkfs below.
     // Where user namespaces are unavailable, fall back to a plain
