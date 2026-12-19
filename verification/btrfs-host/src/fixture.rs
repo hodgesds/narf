@@ -217,11 +217,17 @@ pub fn mkfs(img: &Path, rootdir: &Path, spec: &MkfsSpec) -> Result<(), String> {
     .into();
     // Run mkfs as root of a user namespace so the image owners are
     // 0:0, like a real rootfs: `--rootdir` otherwise stamps the
-    // invoking user's uid, and the restore oracle's `btrfs restore
-    // -m` then chowns to an unmapped uid inside its namespace and
-    // fails EPERM (ci 50414578971, even with a subuid range). Where
-    // user namespaces are unavailable, fall back to a plain mkfs —
-    // the image is still valid, only the oracle may refuse it.
+    // invoking user's uid/gid, and the restore oracle's `btrfs
+    // restore -m` then chowns restored dirs to that uid/gid inside
+    // its namespace — a 0700 dir (var/empty) is then unsearchable
+    // by the namespace root, which has no DAC override over
+    // init-namespace files (ci 50422896967: searching var/empty
+    // failed -1). `--map-auto` (the restore oracle's mapping, via
+    // the newuidmap/newgidmap helpers and the subuid/subgid range)
+    // is required: a bare `--map-root-user` gid_map write can fail
+    // unprivileged, silently falling back to a plain mkfs below.
+    // Where user namespaces are unavailable, fall back to a plain
+    // mkfs — the image is still valid, only the oracle may refuse it.
     for unshare in [true, false] {
         let _ = std::fs::remove_file(img);
         let f = std::fs::File::create(img).unwrap();
@@ -229,7 +235,7 @@ pub fn mkfs(img: &Path, rootdir: &Path, spec: &MkfsSpec) -> Result<(), String> {
         drop(f);
         let out = if unshare {
             Command::new("unshare")
-                .args(["--map-root-user", "--map-group=0", "mkfs.btrfs"])
+                .args(["--map-auto", "--map-root-user", "mkfs.btrfs"])
                 .args(&args)
                 .output()
         } else {
