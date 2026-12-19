@@ -258,6 +258,9 @@ pub struct DtUsb {
     pub tx_fifo_words: [u32; 15],
     /// How many `tx_fifo_words` entries the tree stated.
     pub tx_fifo_count: usize,
+    /// `vbus-supply` provider phandle (VBUS power rail, #1053),
+    /// when the node declares one.
+    pub vbus_supply: Option<u32>,
 }
 
 /// Why a DT node or a core was declined.
@@ -1152,6 +1155,7 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc2Error> {
         let mut np_tx_fifo_words = None;
         let mut tx_fifo_words = [0u32; 15];
         let mut tx_fifo_count = 0usize;
+        let mut vbus_supply = None;
         for (name, value) in props {
             match name {
                 "compatible" => matched = fdt::compatible_matches(value, COMPATIBLE),
@@ -1182,6 +1186,10 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc2Error> {
                         }
                     }
                 }
+                "vbus-supply" => {
+                    vbus_supply =
+                        narf_regulator::dt_supply_phandle([("vbus-supply", value)], "vbus")
+                }
                 _ => {}
             }
         }
@@ -1203,6 +1211,7 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc2Error> {
             np_tx_fifo_words,
             tx_fifo_words,
             tx_fifo_count,
+            vbus_supply,
         ));
     });
     found.ok_or(Dwc2Error::NotFound)?
@@ -1219,6 +1228,7 @@ fn parse_dt_node(
     np_tx_fifo_words: Option<u32>,
     tx_fifo_words: [u32; 15],
     tx_fifo_count: usize,
+    vbus_supply: Option<u32>,
 ) -> Result<DtUsb, Dwc2Error> {
     let (reg, reg_size) = reg
         .filter(|(_, size)| *size >= REG_WINDOW)
@@ -1234,6 +1244,7 @@ fn parse_dt_node(
         np_tx_fifo_words,
         tx_fifo_words,
         tx_fifo_count,
+        vbus_supply,
     })
 }
 
@@ -1254,6 +1265,10 @@ pub struct Bound {
 }
 
 static BOUND: IrqSafeSpinLock<Option<Bound>> = IrqSafeSpinLock::new(None);
+
+/// The declared `vbus-supply` rail, held enabled for the life
+/// of the bound core (#1053); `None` where undeclared.
+static VBUS_SUPPLY: IrqSafeSpinLock<Option<narf_regulator::Regulator>> = IrqSafeSpinLock::new(None);
 
 /// The bound core, once probed: the host-channel slice
 /// consumes this.
@@ -1287,6 +1302,21 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // claiming it would leave the port dark with no gadget
     // driver to serve it.
     force_mode_bits(node.dr_mode).map_err(|_| narf_bus::ProbeError::Other("dwc2 peripheral"))?;
+    // Regulator framework (#1053): enable the declared VBUS
+    // rail before host takeover. Undeclared keeps firmware
+    // state (Pi 4); a declared rail that cannot resolve or
+    // enable fails the probe rather than enumerating a dark
+    // port.
+    let vbus_rail = match node.vbus_supply {
+        Some(phandle) => {
+            narf_regulator::register_dt_fixed_regulators(blob);
+            let rail =
+                narf_regulator::lookup(phandle).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+            rail.enable().map_err(|_| narf_bus::ProbeError::BadDevice)?;
+            Some(rail)
+        }
+        None => None,
+    };
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window, at least the
@@ -1324,6 +1354,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         fifo.map(|f| f.total_words),
         host.is_some(),
     );
+    *VBUS_SUPPLY.lock() = vbus_rail;
     *BOUND.lock() = Some(Bound {
         node,
         core,

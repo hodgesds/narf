@@ -466,6 +466,7 @@ fn smoke_cap_kind_full_registry_round_trip() -> TestResult {
         CapKind::I3cBus,
         CapKind::Pwm,
         CapKind::Clock,
+        CapKind::Regulator,
         CapKind::Firmware,
         CapKind::FirmwareRegistry,
         CapKind::Bluetooth,

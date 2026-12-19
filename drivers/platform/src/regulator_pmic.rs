@@ -4,7 +4,8 @@
 
 //! PMIC rail descriptors (issue #1053).
 //!
-//! PMIC providers over I2C/SPMI are the regulator remainder.
+//! The PMIC provider itself is `narf_regulator::PmicRegulator`
+//! over a `RegBus` (I2C adapter: [`super::regulator_i2c`]).
 //! Their rail tables are data, and bad data (inverted ranges,
 //! steps that do not divide the range, two rails sharing an
 //! enable bit) should fail at registration, not at first

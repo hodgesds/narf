@@ -147,8 +147,12 @@ pub mod power_service;
 /// Intel DTT — Dynamic Tuning Technology processor thermal device.
 #[cfg(target_arch = "x86_64")]
 pub mod proc_thermal;
-/// Regulator framework core (#1053).
-pub mod regulator;
+/// Regulator framework (#1053): the top-level `narf-regulator`
+/// crate, sibling to `narf-clk`, re-exported here where the
+/// framework core first landed.
+pub use narf_regulator as regulator;
+/// I2C adapter for the regulator framework's PMIC `RegBus` seam.
+pub mod regulator_i2c;
 pub mod regulator_pmic;
 pub mod regulator_sequence;
 pub mod regulator_supply;

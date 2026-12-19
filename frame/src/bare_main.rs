@@ -4038,6 +4038,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_i3c::register_initcalls();
             narf_pwm::register_initcalls();
             narf_clk::register_initcalls();
+            narf_regulator::register_initcalls();
             // Intel LPSS PWM controller (#1699): the first production
             // `PwmDevice` implementor. Registers its PCI match entries
             // at Stage::Subsys; the bus probe_all walk binds matched
