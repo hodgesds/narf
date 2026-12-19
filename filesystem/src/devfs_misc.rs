@@ -254,6 +254,9 @@ impl FileOps for DevBtrfsControl {
 // `narf-net`; frame installs hooks so filesystem keeps no net
 // dependency (same split as bonding_masters).
 
+/// `tun_set_owner_group(name, owner, group)` hook signature.
+pub type SetOwnerGroupFn = fn(&str, Option<u32>, Option<u32>) -> Result<(), i32>;
+
 /// Hooks frame installs for `/dev/net/tun`.
 #[derive(Debug)]
 pub struct TunHooks {
@@ -266,7 +269,7 @@ pub struct TunHooks {
     /// `tun_set_persist(name, on)`.
     pub set_persist: fn(&str, bool) -> Result<(), i32>,
     /// `tun_set_owner_group(name, owner, group)`.
-    pub set_owner_group: fn(&str, Option<u32>, Option<u32>) -> Result<(), i32>,
+    pub set_owner_group: SetOwnerGroupFn,
     /// Readable check for poll.
     pub readable: fn(&str) -> bool,
 }
