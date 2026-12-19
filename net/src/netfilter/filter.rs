@@ -405,21 +405,6 @@ impl Filter {
         verdict
     }
 
-    /// Snapshot every chain bound to `hook` across every table —
-    /// returns clones to avoid lock-during-eval.
-    fn chains_at(&self, hook: HookPoint) -> Vec<Chain> {
-        let ruleset = self.inner.lock();
-        let mut out = Vec::new();
-        for t in &ruleset.tables {
-            for c in t.chains.iter() {
-                if c.hook == hook {
-                    out.push(c.clone());
-                }
-            }
-        }
-        out
-    }
-
     /// Consistent ruleset snapshot for read-only nfnetlink enumeration.
     /// Cloning under the one store lock prevents userspace from observing a
     /// table/chain/rule mixture from different updates.

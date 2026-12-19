@@ -973,8 +973,8 @@ fn parse_nft_exprs(
                 // NFTA_NAT_TYPE=1 (0=snat,1=dnat), FAMILY=2,
                 // ADDR_MIN=5 / PORT_MIN=7 register-or-value data.
                 let nat_type = attr_be_u32(data, 1).ok_or(EINVAL)?;
-                let addr = find_attr(data, 5).and_then(|d| data_value(d)).unwrap_or(0) as u32;
-                let port = find_attr(data, 7).and_then(|d| data_value(d)).unwrap_or(0) as u16;
+                let addr = find_attr(data, 5).and_then(data_value).unwrap_or(0) as u32;
+                let port = find_attr(data, 7).and_then(data_value).unwrap_or(0) as u16;
                 exprs.push(Expr::Nat {
                     kind: if nat_type == 0 {
                         crate::nft_expr::NatKind::Snat
@@ -1145,11 +1145,7 @@ fn encode_expr_list(
                 let (name, data, _) = field_load_expr(*field);
                 push_expr(&mut list, name, data);
                 let mut lookup = Vec::new();
-                push_string_attr(
-                    &mut lookup,
-                    1,
-                    &set_name(*set_id).unwrap_or_else(|| alloc::string::String::new()),
-                );
+                push_string_attr(&mut lookup, 1, &set_name(*set_id).unwrap_or_default());
                 push_be_u32_attr(&mut lookup, 2, 1);
                 if *invert {
                     push_be_u32_attr(&mut lookup, 3, 1);
