@@ -61,13 +61,20 @@ impl Geometry {
     }
     pub(in crate::rtlwifi) fn ceiling(self, domain: &RegulatoryDomain) -> Result<i16, Error> {
         let center = 2407 + 5 * u32::from(self.center());
+        // AUTO_BW span admission (#4073).
+        if !domain.allows_bandwidth(center - 20, center + 20, 40) {
+            return Err(Error::Power(super::super::channel_power::Error::Policy));
+        }
         let mut ceiling = None;
         for rule in &domain.rules {
             if rule.freq_start_mhz < center + 20 && rule.freq_end_mhz > center - 20 {
-                if rule.freq_start_mhz > center - 20
-                    || rule.freq_end_mhz < center + 20
-                    || rule.max_bandwidth_mhz < 40
-                    || !rule.flags.is_empty()
+                // AUTO_BW/NO_160MHZ shape bandwidth (#4073); any
+                // other flag refuses.
+                if rule.flags.bits()
+                    & !(narf_wireless::reg::RegFlags::AUTO_BW
+                        | narf_wireless::reg::RegFlags::NO_160MHZ)
+                        .bits()
+                    != 0
                 {
                     return Err(Error::Power(super::super::channel_power::Error::Policy));
                 }

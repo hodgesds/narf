@@ -1163,22 +1163,28 @@ fn occupied_ceiling(
 ) -> Option<i8> {
     use narf_wireless::reg::RegFlags;
     let (low, high) = channel.span();
-    let mut covered = false;
+    // AUTO_BW span admission (#4073): the whole occupied span must be
+    // covered and every overlapping rule must allow the width through
+    // the shared span test, so a wide channel crosses a rule boundary
+    // only through AUTO_BW on both sides. AUTO_BW/NO_160MHZ are
+    // bandwidth shaping, not transmit prohibitions.
+    if !domain.allows_bandwidth(low, high, channel.width()) {
+        return None;
+    }
+    let tolerated = RegFlags::NO_P2P | RegFlags::AUTO_BW | RegFlags::NO_160MHZ;
     let mut ceiling: Option<i8> = None;
     for rule in &domain.rules {
         if rule.freq_start_mhz >= high || rule.freq_end_mhz <= low {
             continue;
         }
         if rule.freq_start_mhz >= rule.freq_end_mhz
-            || rule.max_bandwidth_mhz < channel.width()
-            || transmit && rule.flags.bits() & !RegFlags::NO_P2P.bits() != 0
+            || transmit && rule.flags.bits() & !tolerated.bits() != 0
         {
             return None;
         }
-        covered |= rule.freq_start_mhz <= low && rule.freq_end_mhz >= high;
         ceiling = Some(ceiling.map_or(rule.max_power_dbm, |old| old.min(rule.max_power_dbm)));
     }
-    covered.then_some(ceiling).flatten()
+    ceiling
 }
 fn rsn(ies: &[u8]) -> Option<narf_wireless::rsn::RsnIe> {
     let mut rest = ies;

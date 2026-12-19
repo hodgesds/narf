@@ -129,19 +129,23 @@ impl Span {
             flags: RegFlags::empty(),
             dfs_cac_ms: 0,
         };
+        // AUTO_BW span admission (#4073): KR/GT/VN 6 GHz AUTO-BW rules
+        // jointly admit a wide span through the shared span test; the
+        // old single-rule fit refused every such grant. NO_IR and the
+        // flag union remain judged per overlapping rule.
+        if !domain.allows_bandwidth(low, high, self.mhz()) {
+            return None;
+        }
         let mut covered = false;
         for rule in domain
             .rules
             .iter()
             .filter(|rule| rule.freq_start_mhz < high && rule.freq_end_mhz > low)
         {
-            if rule.freq_end_mhz <= rule.freq_start_mhz
-                || rule.max_bandwidth_mhz < self.mhz()
-                || rule.flags.contains(RegFlags::NO_IR)
-            {
+            if rule.freq_end_mhz <= rule.freq_start_mhz || rule.flags.contains(RegFlags::NO_IR) {
                 return None;
             }
-            covered |= rule.freq_start_mhz <= low && rule.freq_end_mhz >= high;
+            covered = true;
             result.max_power_dbm = result.max_power_dbm.min(rule.max_power_dbm);
             result.flags |= rule.flags;
         }

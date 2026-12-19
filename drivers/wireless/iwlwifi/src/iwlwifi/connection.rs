@@ -4523,22 +4523,25 @@ pub(super) fn channel_power_width(
     let mut span_power = None;
     let low = frequency - mhz / 2;
     let high = frequency + mhz / 2;
-    let mut covering = false;
+    // AUTO_BW span admission (#4073): shared span test instead of the
+    // single-rule fit, so adjacent AUTO_BW rules can jointly admit a
+    // wide channel; NO_IR remains judged per overlapping rule.
+    if !domain.allows_bandwidth(low, high, mhz) {
+        return None;
+    }
     for rule in &domain.rules {
         if rule.freq_end_mhz <= low || rule.freq_start_mhz >= high {
             continue;
         }
         if rule.freq_end_mhz <= rule.freq_start_mhz
-            || rule.max_bandwidth_mhz < mhz
             || rule.flags.contains(narf_wireless::reg::RegFlags::NO_IR)
         {
             return None;
         }
-        covering |= rule.freq_start_mhz <= low && rule.freq_end_mhz >= high;
         span_power =
             Some(span_power.map_or(rule.max_power_dbm, |old: i8| old.min(rule.max_power_dbm)));
     }
-    covering.then_some(power.min(span_power?))
+    Some(power.min(span_power?))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
