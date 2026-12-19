@@ -5726,6 +5726,19 @@ impl SocketFile {
             // `unix_poll` report as HUP|OUT (see `unconnected_poll_bits`)
             // rather than never-ready.
             SocketState::Fresh | SocketState::UnixBound { .. } => self.unconnected_poll_bits(),
+            // AF_VSOCK / SCTP / DCCP / MPTCP endpoint (#4092): always
+            // writable; readable when the alt-proto registry holds
+            // queued stream bytes, messages, or a pending accept.
+            SocketState::AltProto { id } => {
+                let mut bits = narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM;
+                if narf_net::alt_proto::alt_readable(*id) {
+                    bits |= narf_filesystem::POLL_IN;
+                    if self.kind == SOCK_STREAM {
+                        bits |= narf_filesystem::POLL_RDNORM;
+                    }
+                }
+                bits
+            }
             // A listener whose last descriptor closed is never ready:
             // its queue is gone and no fd can accept from it (#1103).
             SocketState::UnixListenerClosed => 0,
