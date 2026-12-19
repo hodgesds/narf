@@ -6,8 +6,9 @@ name: kexec-guest
 # (packaging/test-kexec-guest.sh owns the verdict). This is the CI
 # execution the harness was waiting on; local QEMU stays on HOLD, so
 # this workflow is where the first real guest-kexec verdict comes
-# from. Path-scoped on PRs (full guest boot), manual, and weekly so
-# main keeps a current verdict. A green run is userspace-reached
+# from. Path-scoped on PRs and main pushes (full guest boot only when
+# kexec-related code changed), manual, and weekly so main keeps
+# a current verdict. A green run is userspace-reached
 # evidence: banner after the exec marker, `uname -a` from both
 # kernels (Linux guest before kexec, NARF initramfs PID 1 after),
 # and no kernel panic after the exec marker. Run 50388929838 was
@@ -18,19 +19,39 @@ on:
   workflow_dispatch: {}
   schedule:
     - cron: "17 5 * * 1"
+  # Only when kexec-related code changed: the guest boot is a full
+  # QEMU run, so unrelated PRs and main pushes must not pay for it.
+  # The path list is the harness's actual input surface: the
+  # workflow + its setup action, the harness script, the boot /
+  # bzImage emission path, the kexec-demo preset, and the x86_64
+  # early-boot frame code the kexec'd kernel enters through.
   pull_request:
     paths:
       - ".github/workflows/kexec-guest.yml"
+      - ".github/actions/setup-rust-cache/**"
       - "packaging/test-kexec-guest.sh"
       - "boot/**"
       - "build/cargo-narf/src/dev/bzimage_image.rs"
+      - "build/cargo-narf/src/dev/configs.rs"
       - "configs/kexec-demo.toml"
-      - "frame/src/x86_64/boot.S"
-      - "build/linker/x86_64.ld"
-      - "frame/src/x86_64/smp.rs"
-      - "arch/src/x86_64/smp.rs"
-      - "boot/protocol/src/bzimage.rs"
+      - "frame/src/x86_64/**"
       - "frame/src/bare_main.rs"
+      - "arch/src/x86_64/smp.rs"
+      - "build/linker/x86_64.ld"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/kexec-guest.yml"
+      - ".github/actions/setup-rust-cache/**"
+      - "packaging/test-kexec-guest.sh"
+      - "boot/**"
+      - "build/cargo-narf/src/dev/bzimage_image.rs"
+      - "build/cargo-narf/src/dev/configs.rs"
+      - "configs/kexec-demo.toml"
+      - "frame/src/x86_64/**"
+      - "frame/src/bare_main.rs"
+      - "arch/src/x86_64/smp.rs"
+      - "build/linker/x86_64.ld"
 
 concurrency:
   group: kexec-guest-${{ github.event.pull_request.number || github.ref }}
