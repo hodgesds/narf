@@ -83,13 +83,101 @@ fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState
     }
 }
 
+/// Flags [`aarch64_irq_dispatch_body`] returns to the outer dispatch,
+/// which runs on the interrupted stack (see [`dispatch_irq`]).
+const IRQ_BODY_TICK: u64 = 1 << 0;
+const IRQ_BODY_SPURIOUS: u64 = 1 << 1;
+
+unsafe extern "C" {
+    /// Asm shim (`vec.S`): runs `aarch64_irq_dispatch_body(frame)` on
+    /// this CPU's dedicated per-CPU IRQ stack (Linux
+    /// `call_on_irq_stack`, x86_64 `run_irq_dispatch_on_stack`
+    /// parity), unless already nested on it — then it runs on the
+    /// current stack with the nesting accounted — or the stack is
+    /// not installed yet (early boot), in which case it runs on the
+    /// interrupted stack exactly as before this stack existed.
+    /// Returns the body's `IRQ_BODY_*` flags.
+    fn run_aarch64_irq_dispatch_on_stack(frame: *mut TrapFrame) -> u64;
+}
+
+/// Outer IRQ dispatch, on the interrupted stack. Only the handler
+/// body (ack + handler chain + EOI) moves to the per-CPU IRQ stack;
+/// the tail below — watchdog, signal delivery, preemption, freezer
+/// — stays here so a `kernel_switch` continuation is never stranded
+/// on the shared IRQ stack (Linux reschedules on the thread stack;
+/// same split as x86_64). The 816-byte trap frame `vec.S` saved
+/// before this call is the bounded remainder the interrupted stack
+/// still pays, as with Linux `kernel_entry`.
 fn dispatch_irq(frame: &mut TrapFrame) {
     let hardirq_account =
         narf_scheduler::interrupt_account_enter(narf_scheduler::InterruptKind::HardIrq);
+    // SAFETY: `frame` is the live vector frame; the shim preserves it
+    // across the stack switch and the body reads it through the
+    // pointer, so it stays valid on the interrupted stack. IRQs are
+    // masked by exception entry and the body never unmasks them, so
+    // the switch cannot be re-entered mid-sequence; a nested IRQ
+    // taken from a handler that unmasked would find SP already
+    // inside the IRQ stack and be accounted, not re-switched.
+    let flags = unsafe { run_aarch64_irq_dispatch_on_stack(frame as *mut TrapFrame) };
+    // End accounting before the reschedule tail: try_preempt may switch to
+    // the executor and not resume this trap continuation for an arbitrary
+    // interval, which must not be billed as hard-IRQ residency.
+    drop(hardirq_account);
+    if flags & IRQ_BODY_SPURIOUS != 0 {
+        // Spurious: no EOI was sent and there is no tick/signal/
+        // preempt tail to run.
+        return;
+    }
+    let tick = flags & IRQ_BODY_TICK != 0;
+    if tick {
+        narf_userspace::handlers::realtime_watchdog_tick();
+        // In EL1 too: nothing else samples the CPU-clock itimers.
+        narf_userspace::handlers::timer_tick_raise_due_signals();
+        if (frame.spsr & 0xF) == 0 {
+            narf_userspace::handlers::numa_balance_tick();
+        }
+    }
+    // An EL0 CPU-bound RT thread must receive its watchdog signal even without
+    // making another syscall. EOI and interrupt accounting completed above.
+    if frame.spsr & 0xF == 0 {
+        let mut ctx = Aarch64TrapContext::from_svc(frame);
+        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+        }
+    }
+    if tick || narf_scheduler::stackful::realtime_irq_pending() {
+        // SAFETY: this is the live vector frame, and EOI/accounting completed
+        // above before a switch can strand the trap continuation.
+        unsafe {
+            narf_scheduler::stackful::try_preempt_aarch64_irq(frame, tick);
+        }
+    }
+    // The freezer's exit-to-user freeze point, from the state the
+    // preemption above switches from: after EOI, accounting and the RCU IRQ
+    // section. A no-op outside a freeze.
+    if tick && frame.spsr & 0xF == 0 {
+        narf_userspace::handlers::freeze_on_user_tick();
+    }
+}
+
+/// The IRQ handler body, run on this CPU's per-CPU IRQ stack by
+/// [`run_aarch64_irq_dispatch_on_stack`] (or on the interrupted
+/// stack before that stack is installed / when nested on it).
+/// Contains the GIC ack, the whole handler chain and EOI, so a deep
+/// handler chain spends IRQ-stack budget, not the interrupted
+/// task's. Nothing here may schedule, signal-deliver or switch
+/// tasks: that tail lives in [`dispatch_irq`] on the interrupted
+/// stack. Returns `IRQ_BODY_*` flags for that tail.
+#[unsafe(no_mangle)]
+extern "C" fn aarch64_irq_dispatch_body(frame: *mut TrapFrame) -> u64 {
+    // SAFETY: `frame` is the live trap frame on the interrupted
+    // stack (shim contract); the outer dispatch waits for this call.
+    let frame = unsafe { &mut *frame };
     // An interrupt on an idle CPU rejoins the RCU census before any handler
-    // runs (Linux `rcu_irq_enter`); dropped before a preemption switch can
-    // carry this frame to another CPU.
-    let rcu_irq = narf_rcu::IrqEntry::enter();
+    // runs (Linux `rcu_irq_enter`); the guard drops at the end of the
+    // body, before the outer dispatch's preemption switch can carry
+    // this frame to another CPU.
+    let _rcu_irq = narf_rcu::IrqEntry::enter();
     // SAFETY: we are in the IRQ handler by the vector-table contract, and
     // IRQs are only unmasked after `gic::init_bsp` / `gic::init_ap`.
     let iar = unsafe { narf_interrupts::aarch64::ack_irq() };
@@ -105,9 +193,6 @@ fn dispatch_irq(frame: &mut TrapFrame) {
             narf_interrupts::with_interrupted_state(frame.elr, Some(&state), || {
                 narf_interrupts::aarch64::timer::on_timer_tick();
             });
-            if (frame.spsr & 0xF) == 0 {
-                narf_userspace::handlers::numa_balance_tick();
-            }
             // Re-arm the timer for another round. Same value as the
             // initial programming — the Stage-2 period is controlled
             // by whoever called `start_timer` originally; for the
@@ -120,7 +205,7 @@ fn dispatch_irq(frame: &mut TrapFrame) {
         narf_interrupts::aarch64::SPURIOUS_INTID => {
             // Spurious: the CPU interface returned the spurious INTID;
             // don't EOI, just return.
-            return;
+            return IRQ_BODY_SPURIOUS;
         }
         _ => {
             // Driver-registered IRQ. The dispatch table is keyed on a
@@ -143,34 +228,10 @@ fn dispatch_irq(frame: &mut TrapFrame) {
     unsafe {
         narf_interrupts::aarch64::eoi_for(iar);
     }
-    drop(hardirq_account);
-    let tick = intid == narf_interrupts::aarch64::TIMER_PPI;
-    if tick {
-        narf_userspace::handlers::realtime_watchdog_tick();
-        // In EL1 too: nothing else samples the CPU-clock itimers.
-        narf_userspace::handlers::timer_tick_raise_due_signals();
-    }
-    // An EL0 CPU-bound RT thread must receive its watchdog signal even without
-    // making another syscall. EOI and interrupt accounting completed above.
-    if frame.spsr & 0xF == 0 {
-        let mut ctx = Aarch64TrapContext::from_svc(frame);
-        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
-            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
-        }
-    }
-    drop(rcu_irq);
-    if tick || narf_scheduler::stackful::realtime_irq_pending() {
-        // SAFETY: this is the live vector frame, and EOI/accounting completed
-        // above before a switch can strand the trap continuation.
-        unsafe {
-            narf_scheduler::stackful::try_preempt_aarch64_irq(frame, tick);
-        }
-    }
-    // The freezer's exit-to-user freeze point, from the state the
-    // preemption above switches from: after EOI, accounting and the RCU IRQ
-    // section. A no-op outside a freeze.
-    if tick && frame.spsr & 0xF == 0 {
-        narf_userspace::handlers::freeze_on_user_tick();
+    if intid == narf_interrupts::aarch64::TIMER_PPI {
+        IRQ_BODY_TICK
+    } else {
+        0
     }
 }
 
@@ -758,26 +819,204 @@ const _: () = assert!(narf_memory::kstack::KSTACK_SHIFT == 17);
 /// NARF's report also walks and prints a backtrace, so it gets 16 KiB.
 const OVERFLOW_STACK_BYTES: usize = 16 * 1024;
 
-/// Give this CPU its kernel-stack overflow stack and publish the top in
-/// `TPIDR_EL1` (unused otherwise: NARF finds the CPU id via MPIDR), which the
-/// `vec.S` overflow path loads before it may store anything. The stack is a
-/// guarded `KernelStack` itself and lives for the life of the CPU. Must run on
-/// each CPU before it runs anything on a guarded stack; TPIDR_EL1 is UNKNOWN
-/// at reset, so this writes it unconditionally.
-pub fn init_overflow_stack() {
+/// IRQ-stack size per CPU: Linux arm64 `IRQ_STACK_SIZE` parity with
+/// the x86_64 hardirq stack, from the arch model so the sizing
+/// decision lives in one place.
+const IRQ_STACK_BYTES: usize = narf_arch::irq_stack_model::IRQ_STACK_BYTES;
+
+/// Deepest IRQ nesting the accounting treats as nesting rather than
+/// a bug (arch model). The handler still runs past it — an IRQ
+/// cannot be dropped — but the entry is counted as an overflow.
+const IRQ_MAX_NESTING: u64 = narf_arch::irq_stack_model::MAX_NESTING as u64;
+
+/// This CPU's entry stacks, pointed to by `TPIDR_EL1` (unused
+/// otherwise: NARF finds the CPU id via MPIDR). `vec.S` reads this
+/// before it may store anything on the overflow path, and the IRQ
+/// dispatch shim reads it to switch stacks, so the field offsets
+/// are part of the asm contract — asserted below, do not reorder.
+/// Linux keeps a per-CPU offset in `TPIDR_EL1` for the same reason;
+/// here it is a direct pointer to the one per-CPU block entry code
+/// needs.
+#[repr(C)]
+struct PerCpuStacks {
+    /// Top of the guarded overflow stack, or 0 if it could not be
+    /// allocated (the overflow path then hangs rather than
+    /// reporting on a stack it does not have).
+    overflow_top: u64,
+    /// Base of the guarded IRQ stack, or 0 if not installed.
+    irq_base: u64,
+    /// Top of the guarded IRQ stack, or 0 if not installed. The
+    /// shim switches SP here, saving the interrupted SP and LR in
+    /// the top 16-byte slot.
+    irq_top: u64,
+    /// Current IRQ dispatch nesting depth on the IRQ stack.
+    irq_depth: u64,
+    /// Deepest nesting seen.
+    irq_max_depth: u64,
+    /// IRQ dispatches run on the IRQ stack, nested included.
+    irq_entries: u64,
+    /// Entries past [`IRQ_MAX_NESTING`].
+    irq_overflows: u64,
+}
+
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, overflow_top) == 0);
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_base) == 8);
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_top) == 16);
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_depth) == 24);
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_max_depth) == 32);
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_entries) == 40);
+const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_overflows) == 48);
+const _: () = assert!(IRQ_MAX_NESTING == 8);
+
+/// This CPU's [`PerCpuStacks`], or `None` before
+/// [`init_percpu_stacks`] published it (`TPIDR_EL1` is zeroed by
+/// `init_traps` / the AP vector install, so the null check is
+/// sound from the first vector entry).
+fn percpu_stacks() -> Option<&'static PerCpuStacks> {
+    let ptr: u64;
+    // SAFETY: TPIDR_EL1 is an EL1 software register; reading it has
+    // no architectural side effect.
+    unsafe {
+        core::arch::asm!("mrs {p}, tpidr_el1", p = out(reg) ptr, options(nomem, nostack));
+    }
+    if ptr == 0 {
+        None
+    } else {
+        // SAFETY: a non-zero TPIDR_EL1 is only ever written by
+        // `init_percpu_stacks` with a leaked `PerCpuStacks` that
+        // lives for the life of the CPU.
+        Some(unsafe { &*(ptr as *const PerCpuStacks) })
+    }
+}
+
+/// Snapshot of this CPU's IRQ-stack accounting and high-water mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqStackReport {
+    /// Current nesting depth.
+    pub depth: u64,
+    /// Deepest nesting seen.
+    pub max_depth: u64,
+    /// IRQ dispatches run on the IRQ stack.
+    pub entries: u64,
+    /// Entries past the nesting cap.
+    pub overflows: u64,
+    /// Deepest bytes ever used, from the paint scan.
+    pub high_water_bytes: usize,
+    /// Total IRQ-stack size.
+    pub total_bytes: usize,
+    /// The bottom canary is intact (false suspects an overflow
+    /// reached the base; the guard page below is the hard stop).
+    pub canary_intact: bool,
+}
+
+/// Report this CPU's IRQ stack, or `None` if it is not installed.
+/// The high-water mark is a paint scan (`stack_highwater`): the
+/// stack was painted at install and the lowest overwritten word is
+/// the deepest use. A snapshot — an IRQ landing mid-scan on this
+/// CPU can only deepen the true mark, never corrupt the scan
+/// (aligned word reads).
+pub fn irq_stack_report() -> Option<IrqStackReport> {
+    let stacks = percpu_stacks()?;
+    if stacks.irq_base == 0 || stacks.irq_top <= stacks.irq_base {
+        return None;
+    }
+    let words = ((stacks.irq_top - stacks.irq_base) / 8) as usize;
+    // SAFETY: [irq_base, irq_top) is this CPU's guarded IRQ stack,
+    // mapped for the life of the CPU; the scan only reads it.
+    let image = unsafe { core::slice::from_raw_parts(stacks.irq_base as *const u64, words) };
+    let scan = narf_memory::stack_highwater::scan(image);
+    // SAFETY: the accounting fields are written only by the asm
+    // shim on this CPU with IRQs masked at entry; volatile reads
+    // keep the snapshot honest against that writer.
+    let (depth, max_depth, entries, overflows) = unsafe {
+        (
+            core::ptr::addr_of!(stacks.irq_depth).read_volatile(),
+            core::ptr::addr_of!(stacks.irq_max_depth).read_volatile(),
+            core::ptr::addr_of!(stacks.irq_entries).read_volatile(),
+            core::ptr::addr_of!(stacks.irq_overflows).read_volatile(),
+        )
+    };
+    Some(IrqStackReport {
+        depth,
+        max_depth,
+        entries,
+        overflows,
+        high_water_bytes: scan.used_bytes,
+        total_bytes: scan.total_bytes,
+        canary_intact: scan.canary_intact,
+    })
+}
+
+/// Give this CPU its overflow and IRQ stacks and publish them in
+/// `TPIDR_EL1`, which `vec.S` reads before it may store anything.
+/// Both are guarded `KernelStack`s and live for the life of the
+/// CPU. Must run on each CPU before it runs anything on a guarded
+/// stack and before IRQs are unmasked on it; until it runs,
+/// `TPIDR_EL1` is zero and IRQ dispatch stays on the interrupted
+/// stack. A stack that cannot be allocated is left uninstalled
+/// (logged) rather than failing bring-up: IRQ dispatch then keeps
+/// the old on-task-stack behaviour, and the overflow path hangs
+/// instead of reporting — both strictly no worse than not having
+/// the stack. Call exactly once per CPU.
+pub fn init_percpu_stacks() {
+    let stacks: &'static mut PerCpuStacks =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpuStacks {
+            overflow_top: 0,
+            irq_base: 0,
+            irq_top: 0,
+            irq_depth: 0,
+            irq_max_depth: 0,
+            irq_entries: 0,
+            irq_overflows: 0,
+        }));
     match narf_memory::kstack::KernelStack::alloc(OVERFLOW_STACK_BYTES) {
         Ok(stack) => {
-            let top = stack.top() & !0xF;
+            stacks.overflow_top = stack.top() & !0xF;
             core::mem::forget(stack); // per-CPU, never freed
-                                      // SAFETY: TPIDR_EL1 is an EL1 software register no other NARF
-                                      // code uses; writing it has no architectural side effect.
-            unsafe {
-                core::arch::asm!("msr tpidr_el1, {t}", t = in(reg) top, options(nomem, nostack))
-            };
         }
         Err(e) => {
             let _ = writeln!(Writer, "  kstack: no overflow stack for this CPU: {e:?}");
         }
+    }
+    match narf_memory::kstack::KernelStack::alloc(IRQ_STACK_BYTES) {
+        Ok(stack) => {
+            let base = stack.base();
+            let top = stack.top() & !0xF;
+            // Paint for the high-water scan: canary at the base
+            // word, paint above it. The stack is not in use yet —
+            // the shim cannot switch to it until TPIDR_EL1 is
+            // published below.
+            // SAFETY: [base, top) is the fresh guarded stack just
+            // allocated for this CPU and nothing else references it.
+            unsafe {
+                let words = ((top - base) / 8) as usize;
+                let image = core::slice::from_raw_parts_mut(base as *mut u64, words);
+                if let Some((canary, rest)) = image.split_first_mut() {
+                    *canary = narf_memory::stack_highwater::CANARY;
+                    rest.fill(narf_memory::stack_highwater::PAINT);
+                }
+            }
+            stacks.irq_base = base;
+            stacks.irq_top = top;
+            core::mem::forget(stack); // per-CPU, never freed
+        }
+        Err(e) => {
+            let _ = writeln!(
+                Writer,
+                "  kstack: no IRQ stack for this CPU, IRQ dispatch stays on the task stack: {e:?}"
+            );
+        }
+    }
+    // Publish last: before this write TPIDR_EL1 is zero and every
+    // entry path takes its no-stack fallback.
+    // SAFETY: TPIDR_EL1 is an EL1 software register no other NARF
+    // code writes; `stacks` is leaked for the life of the CPU.
+    unsafe {
+        core::arch::asm!(
+            "msr tpidr_el1, {p}",
+            p = in(reg) stacks as *mut PerCpuStacks as u64,
+            options(nomem, nostack)
+        );
     }
 }
 
@@ -1510,6 +1749,34 @@ fn smoke_aarch64_trap_save_user_state_round_trip() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aarch64", smoke_aarch64_trap_save_user_state_round_trip);
+
+fn smoke_aarch64_irq_stack_report() -> TestResult {
+    // The boot CPU's IRQ stack is installed before kernel tests run
+    // and the timer has been dispatching on it: the report must
+    // name the full 16 KiB stack, a sane nesting account, an
+    // intact canary, and a high-water mark inside the stack that
+    // at least covers the saved-SP/LR slot.
+    let Some(report) = irq_stack_report() else {
+        return TestResult::Fail("irq stack not installed on boot CPU");
+    };
+    if report.total_bytes != IRQ_STACK_BYTES {
+        return TestResult::Fail("irq stack size wrong");
+    }
+    if !report.canary_intact {
+        return TestResult::Fail("irq stack canary smashed");
+    }
+    if report.entries == 0 || report.max_depth == 0 {
+        return TestResult::Fail("no irq dispatch accounted on irq stack");
+    }
+    if report.depth > report.max_depth || report.max_depth > IRQ_MAX_NESTING {
+        return TestResult::Fail("irq nesting account insane");
+    }
+    if report.high_water_bytes < 16 || report.high_water_bytes > report.total_bytes {
+        return TestResult::Fail("irq stack high-water insane");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aarch64", smoke_aarch64_irq_stack_report);
 
 // ── SA_* delivery smokes (aarch64 parity) ─────────────────────────
 //

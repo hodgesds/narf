@@ -34,7 +34,8 @@ static MPIDR_TABLE: [AtomicU32; MAX_CPUS] = {
 /// [`MPIDR_TABLE`] inverted, affinity → logical id, so [`current_cpu`]
 /// costs a hash probe rather than a scan of up to `MAX_CPUS` entries
 /// (Linux keeps the id in a per-CPU offset register instead; here
-/// `TPIDR_EL1` holds the overflow-stack top). Open addressing with linear
+/// `TPIDR_EL1` points at the per-CPU entry-stack block). Open
+/// addressing with linear
 /// probing over twice `MAX_CPUS` slots. A slot packs `aff << 32 | logical`;
 /// a key, once inserted, is never removed, only given a new logical id
 /// ([`NO_LOGICAL`] once that id moved to another affinity), so the table

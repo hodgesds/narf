@@ -43,7 +43,8 @@ pub fn report(how: &str, hit: GuardHit, fault: u64, pc: u64, sp: u64, fp: u64)
 // x86_64
 pub fn gdt::df_ist_top() -> u64;              // this CPU's #DF IST stack top
 // aarch64
-pub fn aarch64::trap::init_overflow_stack();  // per CPU, sets TPIDR_EL1
+pub fn aarch64::trap::init_percpu_stacks();  // per CPU, sets TPIDR_EL1
+pub fn aarch64::trap::irq_stack_report() -> Option<IrqStackReport>;
 extern "C" fn rust_aarch64_bad_stack(frame: &mut TrapFrame, old_sp: u64);
 ```
 
@@ -435,9 +436,10 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   vector first runs `KSTACK_CHECK` — for an SP in `KSTACK_L0_SLOT`, bit
   `KSTACK_SHIFT` of `SP - 816` set means the frame push would land below the
   stack's base — and branches, storing nothing, to `__narf_kstack_overflow`,
-  which moves to this CPU's overflow stack (`TPIDR_EL1`, a guarded 16 KiB
-  `KernelStack` set by `init_overflow_stack` before the CPU runs anything on a
-  guarded stack) and calls `rust_aarch64_bad_stack`; an EL1 data abort on
+  which moves to this CPU's overflow stack (top in the `TPIDR_EL1` per-CPU
+  block, a guarded 16 KiB `KernelStack` set by `init_percpu_stacks` before
+  the CPU runs anything on a guarded stack) and calls
+  `rust_aarch64_bad_stack`; an EL1 data abort on
   guard VA with SP still inside the stack is reported from the sync dispatch.
   `TPIDRRO_EL0` is entry scratch for that check and is zero whenever EL0 runs.
   The report (`kstack_overflow::report`) prints CPU, task, stack bounds, guard
@@ -487,10 +489,19 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 
 ### aarch64
 - EL1 vector table aligned to 2 KiB; four groups of four vectors.
-- `TPIDR_EL1` holds this CPU's kernel-stack overflow-stack top (written by
-  `init_overflow_stack`; read by `vec.S` before it may store). The CPU id
-  comes from MPIDR (`narf_arch::aarch64::cpu::current_cpu`), not from a
-  `CpuLocal` pointer in `TPIDR_EL1`.
+- `TPIDR_EL1` points at this CPU's entry-stack block (overflow-stack top,
+  IRQ-stack bounds and nesting accounting; written by `init_percpu_stacks`,
+  zeroed by `init_traps`/AP install so zero means not-yet-installed, read
+  by `vec.S` before it may store). The CPU id comes from MPIDR
+  (`narf_arch::aarch64::cpu::current_cpu`), not from a `CpuLocal` pointer
+  in `TPIDR_EL1`.
+- IRQ dispatch runs on a dedicated per-CPU guarded 16 KiB IRQ stack
+  (Linux arm64 `IRQ_STACK_SIZE`, x86_64 hardirq parity): the
+  `run_aarch64_irq_dispatch_on_stack` shim switches SP for the ack +
+  handler + EOI body only, accounts nesting (already-on-IRQ-stack runs
+  in place), and the preempt/signal tail stays on the interrupted stack.
+  Sync exceptions never switch. `irq_stack_report` gives depth, entries
+  and the paint-scan high-water mark.
 - SP_EL0 for user, SP_EL1 for kernel; SPSel=1 on entry.
 - CPU-time boundary (`scheduler/` §3.4.1): `__narf_vec_sync_el0` calls
   `narf_cputime_user_exit` before its dispatcher and

@@ -275,6 +275,94 @@ __narf_vec_irq:
     eret
 .size __narf_vec_irq, . - __narf_vec_irq
 
+/* ──────────────────────────────────────────────────────────────
+ * run_aarch64_irq_dispatch_on_stack(frame in x0) -> flags in x0
+ *
+ * Run `aarch64_irq_dispatch_body(frame)` on this CPU's dedicated
+ * per-CPU IRQ stack (Linux arm64 `call_on_irq_stack`, x86_64
+ * `run_irq_dispatch_on_stack` parity), so the handler chain never
+ * spends the interrupted task's stack budget. The trap frame stays
+ * on the interrupted stack and is read through the pointer; the
+ * preempt/signal tail stays there too (see `dispatch_irq`).
+ *
+ * PerCpuStacks (TPIDR_EL1, offsets asserted in trap.rs):
+ *   +8 irq_base, +16 irq_top, +24 depth, +32 max_depth,
+ *   +40 entries, +48 overflows (entries past the nesting cap, 8).
+ *
+ * Cases:
+ *   - No block / no IRQ stack (early boot): tail-call the body on
+ *     the interrupted stack, exactly the pre-IRQ-stack behaviour.
+ *   - SP already inside [irq_base, irq_top): nested IRQ. Run the
+ *     body on the current stack — re-switching would clobber the
+ *     saved-SP slot — with depth/max/entries accounted.
+ *   - Otherwise: save interrupted SP + LR in the IRQ stack's top
+ *     16-byte slot, switch SP, call the body, restore both.
+ * Sync exceptions never come through here: they stay on the
+ * interrupted stack where the fault state lives.
+ * Clobbers x9-x15 (caller-saved); x0 (frame/flags) is the body's.
+ * ────────────────────────────────────────────────────────────── */
+/* Account one IRQ-stack entry. In: x9 = PerCpuStacks*.
+ * Clobbers x12-x13; preserves x0, x9-x11 and x30 (inlined, no
+ * call, because LR is not saved yet at either use site). */
+.macro IRQ_ACCOUNT_ENTER
+    ldr     x12, [x9, #24]         /* depth */
+    add     x12, x12, #1
+    str     x12, [x9, #24]
+    ldr     x13, [x9, #32]         /* max_depth */
+    cmp     x12, x13
+    b.ls    4f
+    str     x12, [x9, #32]
+4:  ldr     x13, [x9, #40]         /* entries */
+    add     x13, x13, #1
+    str     x13, [x9, #40]
+    cmp     x12, #8                /* IRQ_MAX_NESTING (trap.rs) */
+    b.ls    5f
+    ldr     x13, [x9, #48]         /* overflows */
+    add     x13, x13, #1
+    str     x13, [x9, #48]
+5:
+.endm
+
+.align 4
+.global run_aarch64_irq_dispatch_on_stack
+.type run_aarch64_irq_dispatch_on_stack, @function
+run_aarch64_irq_dispatch_on_stack:
+    mrs     x9, tpidr_el1          /* PerCpuStacks* */
+    cbz     x9, 3f                 /* not published yet: direct */
+    ldr     x10, [x9, #16]         /* irq_top */
+    cbz     x10, 3f                /* no IRQ stack: direct */
+    ldr     x11, [x9, #8]          /* irq_base */
+    mov     x12, sp
+    cmp     x12, x11
+    b.lo    1f                     /* SP below base: switch */
+    cmp     x12, x10
+    b.lo    2f                     /* base <= SP < top: nested */
+1:  /* Switch to the IRQ stack. */
+    IRQ_ACCOUNT_ENTER
+    mov     x12, sp                /* interrupted SP */
+    mov     sp, x10                /* irq_top */
+    stp     x12, x30, [sp, #-16]!  /* save interrupted SP + LR */
+    bl      aarch64_irq_dispatch_body
+    ldp     x12, x30, [sp], #16
+    mov     sp, x12                /* back to the interrupted stack */
+    mrs     x9, tpidr_el1
+    ldr     x12, [x9, #24]
+    sub     x12, x12, #1
+    str     x12, [x9, #24]         /* depth-- */
+    ret
+2:  /* Nested on the IRQ stack: account, run here, unaccount. */
+    IRQ_ACCOUNT_ENTER
+    stp     x29, x30, [sp, #-16]!
+    bl      aarch64_irq_dispatch_body
+    ldp     x29, x30, [sp], #16
+    mrs     x9, tpidr_el1
+    ldr     x12, [x9, #24]
+    sub     x12, x12, #1
+    str     x12, [x9, #24]         /* depth-- */
+    ret
+3:  b       aarch64_irq_dispatch_body  /* tail-call, LR intact */
+.size run_aarch64_irq_dispatch_on_stack, . - run_aarch64_irq_dispatch_on_stack
+
 .align 4
 .type __narf_vec_sync_spx, @function
 __narf_vec_sync_spx:
@@ -332,13 +420,23 @@ __narf_vec_serror:
 
 /* Kernel-stack overflow (from KSTACK_CHECK): x0 = scratch, the interrupted
  * x0 is in TPIDRRO_EL0, SP is the overflowed stack pointer. Switch to this
- * CPU's overflow stack (top in TPIDR_EL1, set by `init_overflow_stack`),
- * keep the old SP on it, rebuild the full frame there and report. Linux:
- * `__bad_stack` → `handle_bad_stack`. */
+ * CPU's overflow stack (top at [TPIDR_EL1], the PerCpuStacks block set by
+ * `init_percpu_stacks`), keep the old SP on it, rebuild the full frame
+ * there and report. Linux: `__bad_stack` → `handle_bad_stack`. Before the
+ * block is published TPIDR_EL1 is zero (init_traps / AP install zero it)
+ * and there is no stack to report on: hang rather than store through a
+ * garbage SP. */
 .align 4
 .type __narf_kstack_overflow, @function
 __narf_kstack_overflow:
-    mrs     x0, tpidr_el1          /* x0 = overflow stack top */
+    mrs     x0, tpidr_el1          /* x0 = PerCpuStacks* */
+    cbz     x0, 1f
+    ldr     x0, [x0]               /* x0 = overflow stack top */
+    cbz     x0, 1f
+    b       2f
+1:  wfe
+    b       1b
+2:
     add     sp, sp, x0             /* sp' = sp + top            */
     sub     x0, sp, x0             /* x0  = sp (overflowed)     */
     sub     sp, sp, x0             /* sp  = top                 */
