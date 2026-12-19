@@ -1198,6 +1198,17 @@ pub struct WacomTablet {
     evdev_node: alloc::sync::Arc<narf_input::evdev::DeviceNode>,
 }
 
+impl core::fmt::Debug for WacomTablet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WacomTablet")
+            .field("slot_id", &self.slot_id)
+            .field("interrupt_in_ep", &self.interrupt_in_ep)
+            .field("state", &self.state)
+            .field("evdev_id", &self.evdev_id)
+            .finish_non_exhaustive()
+    }
+}
+
 static TABLETS: crate::xhci::PerController<alloc::vec::Vec<WacomTablet>> =
     crate::per_controller_vec!();
 
@@ -1222,7 +1233,7 @@ pub async fn try_bind_wacom_already_addressed(
     }
     let (iface, _off, ep) =
         super::touchpad::find_hid_interface(cfg).ok_or(super::HidError::NoInterruptIn)?;
-    let mut state = WacomState::new(pid).ok_or(super::HidError::NotBootKeyboard)?;
+    let state = WacomState::new(pid).ok_or(super::HidError::NotBootKeyboard)?;
     xhci_dev
         .configure_endpoints(slot_id, &[ep])
         .await
