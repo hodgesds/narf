@@ -357,17 +357,18 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
             };
             let mut state = self.state.lock().await;
             state.clear_transmit();
-            // Boxed sub-futures, as in interface_power::run_admin:
-            // by-value park/wake state machines inflate this frame.
+            // Heap-built sub-futures, as in interface_power::run_admin:
+            // by-value park/wake state machines inflate this frame, and
+            // a direct `Box::pin(..)` still reserves the child slot.
             let result = if event.up() && event.current() {
                 // Every real UP follows initial DOWN or a real DOWN; a
                 // coalesced reversal still retires the old association.
-                match alloc::boxed::Box::pin(state.park()).await {
-                    Ok(()) => alloc::boxed::Box::pin(state.wake()).await,
+                match crate::future_heap::build(|| state.park()).await {
+                    Ok(()) => crate::future_heap::build(|| state.wake()).await,
                     Err(error) => Err(error),
                 }
             } else {
-                alloc::boxed::Box::pin(state.park()).await
+                crate::future_heap::build(|| state.park()).await
             };
             if result.is_err() {
                 state.slot = Slot::Failed;
@@ -393,7 +394,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
             if event.up() && !current && same {
                 // Registration loss during a wake cannot publish to a
                 // successor; finish this device's park and close it.
-                let _ = alloc::boxed::Box::pin(state.park()).await;
+                let _ = crate::future_heap::build(|| state.park()).await;
                 drop(state);
                 self.close();
                 self.admin.lock().running = false;
