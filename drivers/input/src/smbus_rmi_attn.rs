@@ -148,7 +148,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_aml::resource::ResourceItem;
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
-use narf_input::evdev::{bus, DeviceCaps, DeviceNode, InputId, ROUTER};
+use narf_input::evdev::{bus, dispatch_key_to_node, DeviceCaps, DeviceNode, InputId, ROUTER};
 use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
 use crate::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
@@ -409,12 +409,28 @@ pub fn service_attn(
     // pump-owned via a thread-local-free static-free
     // reconstruction is wrong, so the handler runs with
     // the probe-derived state stored on the pump state.
-    let _optional = crate::rmi4_core::service_optional_functions(
+    let optional = crate::rmi4_core::service_optional_functions(
         transport,
         probe,
         sources,
         state.optional_state_mut(probe),
     );
+    // Emit F$1A capacitive-button keys + F$21 force-click
+    // (#2783) instead of discarding the serviced events.
+    if let Some(node) = node {
+        for &(code, pressed) in &optional.f1a_keys[..optional.f1a_key_count] {
+            dispatch_key_to_node(node, code, pressed);
+        }
+        match optional.force_edge {
+            Some(crate::rmi_f21_force::ForceEdge::Pressed) => {
+                dispatch_key_to_node(node, 0x110, true)
+            }
+            Some(crate::rmi_f21_force::ForceEdge::Released) => {
+                dispatch_key_to_node(node, 0x110, false)
+            }
+            _ => {}
+        }
+    }
     let read = read_smbus_rmi_buttons(transport, probe, sources);
     let buttons = read.map(|(buttons, _)| buttons);
     if let Some((_, extra)) = read {
@@ -897,11 +913,95 @@ pub fn bind_and_spawn() -> AttnBindOutcome {
         "  smbus-rmi-attn: pump spawned ({})",
         if irq_wired { "irq" } else { "polled" }
     );
+    // Record for the system-PM hook (#2775) before the pump
+    // takes ownership; register the hook once.
+    *PM_DEVICE.lock() = Some((probe.clone(), session_state.clone(), false));
+    register_rmi_pm();
     narf_scheduler::spawn_stackful(pump_task(probe, session_state, node, irq_line));
     if irq_wired {
         AttnBindOutcome::BoundIrq
     } else {
         AttnBindOutcome::BoundPolled
+    }
+}
+
+/// Bound device snapshot for system PM (#2775):
+/// (probe, session state, saved NOSLEEP).
+static PM_DEVICE: narf_lib::sync::IrqSafeSpinLock<
+    Option<(Rmi4DeviceProbe, SmbusRmiSessionState, bool)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+static PM_HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Register the RMI system-PM hook once (#2775): suspend
+/// sleeps the device via `rmi4_core::suspend_device`,
+/// resume re-awakens + rezeroes via `resume_device`.
+fn register_rmi_pm() {
+    if PM_HOOK_REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    narf_power::system_pm::register_async_system_pm("rmi4-smbus", Arc::new(RmiSystemPm));
+}
+
+#[derive(Debug)]
+struct RmiSystemPm;
+
+impl narf_power::system_pm::AsyncSystemPm for RmiSystemPm {
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            let snapshot = PM_DEVICE.lock().clone();
+            if let Some((probe, mut session, _)) = snapshot {
+                let result = with_smbus_rmi(&mut session, |t| {
+                    crate::rmi4_core::suspend_device(
+                        t,
+                        &probe,
+                        crate::rmi_suspend_plan::SuspendInputs {
+                            transport: crate::rmi_suspend_plan::RmiTransport::Smbus,
+                            flavour: crate::rmi_suspend_plan::SuspendFlavour::System,
+                            wake_requested: false,
+                            wake_capable: false,
+                            current_nosleep: probe.platform.f01.nosleep_mode.is_some(),
+                            has_irq: true,
+                        },
+                    )
+                });
+                if let Some(Ok(state)) = result {
+                    if let Some(slot) = PM_DEVICE.lock().as_mut() {
+                        slot.1 = session;
+                        slot.2 = state.saved_nosleep;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            let snapshot = PM_DEVICE.lock().clone();
+            if let Some((probe, mut session, saved_nosleep)) = snapshot {
+                let _ = with_smbus_rmi(&mut session, |t| {
+                    crate::rmi4_core::resume_device(
+                        t,
+                        &probe,
+                        crate::rmi_resume_plan::ResumeInputs {
+                            transport: crate::rmi_resume_plan::RmiTransport::Smbus,
+                            flavour: crate::rmi_resume_plan::SuspendFlavour::System,
+                            saved_nosleep,
+                            wake_armed: false,
+                            has_irq: true,
+                            has_f11: probe.f11.is_some(),
+                            has_f12: probe.f12.is_some(),
+                            rezero_wait_ms: 0,
+                        },
+                    )
+                });
+                if let Some(slot) = PM_DEVICE.lock().as_mut() {
+                    slot.1 = session;
+                }
+            }
+            Ok(())
+        })
     }
 }
 

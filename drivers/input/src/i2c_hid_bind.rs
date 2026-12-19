@@ -451,6 +451,15 @@ pub fn bind_all() -> usize {
     // when their parent doesn't have a recognisable controller
     // HID. Verbose but it's one-shot at boot.
     narf_aml::dump_all_devices();
+    // Goodix direct-I2C touchscreens (#2810 P2): route
+    // GDIX/GDX9110 to the GT9xx driver, never i2c-hid.
+    for &hid in crate::goodix::GOODIX_TOUCHSCREEN_ACPI_IDS {
+        for child in narf_aml::find_all_devices_by_hid(hid) {
+            if seen.insert(child.path.clone()) && bind_one(&child.path) {
+                bound += 1;
+            }
+        }
+    }
     // First pass: devices whose _HID matches directly.
     for &hid in &["PNP0C50", "ACPI0C50"] {
         for child in narf_aml::find_all_devices_by_hid(hid) {
@@ -526,11 +535,14 @@ fn bind_one(path: &str) -> bool {
             return false;
         }
         if crate::goodix::is_goodix_touchscreen(&hid) {
+            // Route to the direct-I2C Goodix driver (#2810
+            // P2) instead of binding as HID.
+            let bound = crate::goodix::bind_acpi_device(path);
             let _ = writeln!(
                 narf_console::Writer,
-                "  i2c-hid-bind: {path} _HID {hid} is a Goodix touchscreen (direct-I2C driver), not i2c-hid; not binding"
+                "  i2c-hid-bind: {path} _HID {hid} routed to goodix GT9xx (bound={bound})"
             );
-            return false;
+            return bound;
         }
     }
     // A live pump already owns this path — `bind_all()` is

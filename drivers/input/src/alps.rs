@@ -1417,11 +1417,113 @@ pub fn hw_init<T: AlpsTransport>(t: &mut T, protocol: AlpsProtocol) -> bool {
     if remainder.passthrough_bracket {
         let _ = passthrough_mode_v2(t, false);
     }
-    // Trackstick setup remainder is plan-visible
-    // (remainder.trackstick_setup) but its register
-    // sequence is not grounded in-tree; do not invent it.
-    let _ = remainder.trackstick_setup;
+    if ok && remainder.trackstick_setup {
+        // Linux `alps_hw_init_v3` / `_rushmore_v3`: probe +
+        // setup the trackstick before absolute reporting.
+        // No trackstick present is not an error; an EIO
+        // during setup fails hw_init.
+        ok = setup_trackstick_v3(t, protocol.version) != TrackstickSetup::IoError;
+    }
     ok
+}
+
+/// Outcome of [`setup_trackstick_v3`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TrackstickSetup {
+    /// Trackstick present and configured for extended packets.
+    Configured,
+    /// No trackstick (probe bit clear / E7 report failed).
+    Absent,
+    /// Wire error during setup (Linux `-EIO`).
+    IoError,
+}
+
+/// Passthrough mode v3 (Linux `alps_passthrough_mode_v3`):
+/// in command mode, set/clear bit 0 of `reg_base + 0x08`
+/// (PS2AuxControl), then exit command mode. `reg_base` is
+/// 0 (Pinnacle) or 0xc2c0 (Rushmore).
+pub fn passthrough_mode_v3<T: AlpsTransport>(
+    t: &mut T,
+    version: AlpsVersion,
+    enable: bool,
+) -> bool {
+    let Some((table, addr_command)) = nibble_commands(version) else {
+        return false;
+    };
+    if enter_command_mode(t).is_none() {
+        let _ = exit_command_mode(t);
+        return false;
+    }
+    let reg_base: u16 = match version {
+        AlpsVersion::V3Rushmore => 0xc2c0,
+        _ => 0,
+    };
+    let ok = match read_reg(t, table, addr_command, reg_base + 0x08) {
+        Some(reg) => {
+            let value = if enable { reg | 0x01 } else { reg & !0x01 };
+            write_current_reg(t, table, value)
+        }
+        None => false,
+    };
+    let _ = exit_command_mode(t);
+    ok
+}
+
+/// Trackstick probe + setup (Linux `alps_probe_trackstick_v3`
+/// + `alps_setup_trackstick_v3`, issue #2826): bit 7 of
+///   `reg_base + 0x08` is trackstick-present; setup enters
+///   passthrough, reads the trackstick E7 report, sends the
+///   magic extended-mode sequence (SETSCALE11 x3, nibbles
+///   0x9/0x4), writes 0x82 to `reg_base + 0x08` (present +
+///   ProcessAuxExtendedData) and leaves passthrough.
+pub fn setup_trackstick_v3<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> TrackstickSetup {
+    let Some((table, addr_command)) = nibble_commands(version) else {
+        return TrackstickSetup::Absent;
+    };
+    let reg_base: u16 = match version {
+        AlpsVersion::V3Rushmore => 0xc2c0,
+        _ => 0,
+    };
+    if enter_command_mode(t).is_none() {
+        let _ = exit_command_mode(t);
+        return TrackstickSetup::IoError;
+    }
+    let present = read_reg(t, table, addr_command, reg_base + 0x08).map(|reg| reg & 0x80 != 0);
+    let _ = exit_command_mode(t);
+    match present {
+        None => return TrackstickSetup::IoError,
+        Some(false) => return TrackstickSetup::Absent,
+        Some(true) => {}
+    }
+    if !passthrough_mode_v3(t, version, true) {
+        return TrackstickSetup::IoError;
+    }
+    // E7 report for the trackstick; failure means assume
+    // there is no trackstick after all (Linux).
+    if rpt_cmd(t, None, CMD_SET_SCALE21).is_none() {
+        let _ = passthrough_mode_v3(t, version, false);
+        return TrackstickSetup::Absent;
+    }
+    let magic = t.send(CMD_SET_SCALE11)
+        && t.send(CMD_SET_SCALE11)
+        && t.send(CMD_SET_SCALE11)
+        && send_nibble(t, table, 0x9)
+        && send_nibble(t, table, 0x4);
+    if !magic {
+        let _ = passthrough_mode_v3(t, version, false);
+        return TrackstickSetup::IoError;
+    }
+    if enter_command_mode(t).is_none() {
+        let _ = exit_command_mode(t);
+        let _ = passthrough_mode_v3(t, version, false);
+        return TrackstickSetup::IoError;
+    }
+    let ok = write_reg(t, table, addr_command, reg_base + 0x08, 0x82);
+    let _ = exit_command_mode(t);
+    if !passthrough_mode_v3(t, version, false) || !ok {
+        return TrackstickSetup::IoError;
+    }
+    TrackstickSetup::Configured
 }
 
 pub fn enter_absolute_mode<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> bool {

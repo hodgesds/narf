@@ -562,6 +562,21 @@ pub struct MtPumpState {
     /// frame; `None` until the first frame completes, or when the
     /// descriptor carries no Scan Time field (decoded as 0).
     last_frame_scan_time: Option<u32>,
+    /// BTN_TOOL finger-count decision (#2808,
+    /// `hid_mt_btn_tool`): saturates at QUINTTAP, palms
+    /// excluded by the caller.
+    btn_tool: crate::hid_mt_btn_tool::BtnToolState,
+    /// Two-stage pending-palm release (#2807,
+    /// `hid_mt_pending_palm`).
+    pending_palm: crate::hid_mt_pending_palm::PendingPalmState,
+    /// Slots classified palm in the frame being emitted.
+    palm_slots: u32,
+    /// Live slot mask at the previous frame commit
+    /// (`hid_mt_frame_commit` diff input).
+    prev_live_mask: u32,
+    /// Frame commits rendered (diagnostic; SYN_REPORT is
+    /// the last step of every commit).
+    pub frame_commits: u64,
 }
 
 impl Default for MtPumpState {
@@ -583,7 +598,68 @@ impl MtPumpState {
             accum_ptp: FrameAccumulator::new(),
             accum_screen: FrameAccumulator::new(),
             last_frame_scan_time: None,
+            btn_tool: crate::hid_mt_btn_tool::BtnToolState::new(),
+            pending_palm: crate::hid_mt_pending_palm::PendingPalmState::new(),
+            palm_slots: 0,
+            prev_live_mask: 0,
+            frame_commits: 0,
         }
+    }
+
+    /// Live slot mask.
+    fn live_mask(&self) -> u32 {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.contact_id.is_some())
+            .fold(0u32, |m, (i, _)| m | (1u32 << i))
+    }
+
+    /// End-of-frame commit (#2807/#2808): advance the
+    /// pending-palm state (releasing slots whose palm
+    /// classification persisted), render the frame-commit
+    /// ordering, and emit BTN_TOUCH/BTN_TOOL aggregates.
+    /// Returns events emitted.
+    fn commit_frame(&mut self, touchpad: bool) -> usize {
+        let mut emitted = 0usize;
+        let release = self
+            .pending_palm
+            .advance_frame(self.live_mask(), self.palm_slots);
+        for slot in 0..MAX_SLOTS {
+            if release & (1u32 << slot) != 0 {
+                if let Some(cid) = self.slots[slot].contact_id {
+                    push_release_event(slot as u8, cid);
+                    self.release(cid);
+                    emitted += 1;
+                }
+            }
+        }
+        let current = self.live_mask();
+        let mut tracking_ids = [0i32; crate::hid_mt_frame_commit::MAX_FRAME_SLOTS];
+        for (i, s) in self.slots.iter().enumerate() {
+            if let Some(cid) = s.contact_id {
+                tracking_ids[i] = i32::from(cid);
+            }
+        }
+        let fingers = current.count_ones();
+        let diff = crate::hid_mt_frame_commit::FrameDiff {
+            previous_live: self.prev_live_mask,
+            current_live: current,
+            tracking_ids,
+            fingers,
+        };
+        if !crate::hid_mt_frame_commit::frame_is_noop(&diff) {
+            let commit = crate::hid_mt_frame_commit::render_frame_commit(&diff);
+            debug_assert!(matches!(
+                commit.steps().last(),
+                Some(crate::hid_mt_frame_commit::CommitStep::SynReport)
+            ));
+            self.frame_commits += 1;
+        }
+        self.prev_live_mask = current;
+        emitted += emit_tool_keys(self, touchpad);
+        self.palm_slots = 0;
+        emitted
     }
 
     /// Allocate or look up the slot for `contact_id`. Returns
@@ -669,6 +745,7 @@ impl MtPumpState {
         for s in self.slots.iter_mut() {
             s.seen_this_frame = false;
         }
+        self.palm_slots = 0;
     }
 
     /// Slot table snapshot — `(slot, contact_id)` pairs. Test
@@ -1642,6 +1719,9 @@ fn emit_ptp_frame(
                     continue;
                 }
             };
+            if contact_tool_type(dev.quirks, c.confidence) == narf_input::mt::MT_TOOL_PALM {
+                state.palm_slots |= 1u32 << slot;
+            }
             let st = if was_active {
                 TouchState::Move
             } else {
@@ -1716,7 +1796,7 @@ fn emit_ptp_frame(
         emitted += 1;
     }
 
-    emitted += emit_tool_keys(state, true);
+    emitted += state.commit_frame(true);
     let _ = push_global(InputEvent::TouchFrameEnd);
     emitted += 1;
 
@@ -1810,6 +1890,9 @@ fn emit_screen_frame(
                     continue;
                 }
             };
+            if contact_tool_type(dev.quirks, c.confidence) == narf_input::mt::MT_TOOL_PALM {
+                state.palm_slots |= 1u32 << slot;
+            }
             let st = if was_active {
                 TouchState::Move
             } else {
@@ -1848,7 +1931,7 @@ fn emit_screen_frame(
         }
     }
 
-    emitted += emit_tool_keys(state, false);
+    emitted += state.commit_frame(false);
     let _ = push_global(InputEvent::TouchFrameEnd);
     emitted += 1;
 
@@ -1868,16 +1951,15 @@ fn emit_screen_frame(
 /// reports no tool key, matching the evdev emitter. Returns
 /// the number of events pushed.
 fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
-    let count = state
-        .slots
-        .iter()
-        .filter(|s| s.contact_id.is_some())
-        .count();
-    let prev = state.last_finger_count as usize;
-    if count == prev {
-        return 0;
-    }
-    state.last_finger_count = count.min(u8::MAX as usize) as u8;
+    // Finger count excludes palm-classified slots (#2807):
+    // palms carry ABS_MT_TOOL_TYPE=MT_TOOL_PALM, not a
+    // finger-count button. The decision saturates at
+    // QUINTTAP for >5 fingers (Linux
+    // `input_mt_report_finger_count`, `hid_mt_btn_tool`).
+    let live = state.live_mask();
+    let count = (live & !state.palm_slots).count_ones();
+    let prev = u32::from(state.last_finger_count);
+    state.last_finger_count = count.min(u32::from(u8::MAX)) as u8;
     let mut emitted = 0usize;
     if (count > 0) != (prev > 0) {
         let _ = push_global(InputEvent::Button(ButtonEvent {
@@ -1888,21 +1970,12 @@ fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
         emitted += 1;
     }
     if touchpad {
-        for (at, code) in [
-            btn::BTN_TOOL_FINGER,
-            btn::BTN_TOOL_DOUBLETAP,
-            btn::BTN_TOOL_TRIPLETAP,
-            btn::BTN_TOOL_QUADTAP,
-            btn::BTN_TOOL_QUINTTAP,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let down = count == at + 1;
-            if down != (prev == at + 1) {
+        let commit = state.btn_tool.commit(count);
+        for (button, pressed) in [(commit.release, false), (commit.press, true)] {
+            if let Some(button) = button {
                 let _ = push_global(InputEvent::Button(ButtonEvent {
-                    code,
-                    pressed: down,
+                    code: button.evdev_code(),
+                    pressed,
                 }));
                 MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
                 emitted += 1;

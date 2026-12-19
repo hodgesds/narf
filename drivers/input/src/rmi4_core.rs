@@ -1854,14 +1854,17 @@ pub fn resume_device(
                 apply_irq_mask(transport, probe)?;
             }
             crate::rmi_resume_plan::ResumeStep::F11Rezero => {
-                // Decision only: the REZERO command byte is
-                // not grounded in-tree (see F11RezeroPlan),
-                // so presence is checked and the write
-                // stays the named remainder.
-                let _ = f11_rezero_plan(
+                // Linux `rmi_f11_resume`: write
+                // RMI_F11_REZERO (0x01, drivers/input/rmi4/
+                // rmi_f11.c) to the F$11 command register so
+                // the sensor recalibrates to the current
+                // capacitive state (#2775).
+                if let Some(plan) = f11_rezero_plan(
                     probe.f11.map(|f| f.command_addr()),
                     Some(inputs.rezero_wait_ms),
-                );
+                ) {
+                    transport.write_block(plan.command_addr, &[RMI_F11_REZERO])?;
+                }
             }
             _ => {}
         }
@@ -1869,15 +1872,15 @@ pub fn resume_device(
     Ok(())
 }
 
+/// Linux `RMI_F11_REZERO` (`drivers/input/rmi4/rmi_f11.c`).
+pub const RMI_F11_REZERO: u8 = 0x01;
+
 /// F$11 rezero step of resume (Linux `rmi_f11_resume`,
 /// issue #2775): wait `rezero_wait_ms`, then issue
 /// `RMI_F11_REZERO` at the F$11 command address. This is
 /// the decision half — no F$11 function means no rezero
 /// (absence is normal, not an error), and an unset
-/// platform wait is 0 (Linux `rezero_wait` default). The
-/// REZERO command byte is deliberately not named here:
-/// it is not grounded in-tree yet, and inventing a
-/// register value would be worse than the gap.
+/// platform wait is 0 (Linux `rezero_wait` default).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct F11RezeroPlan {
     pub command_addr: u16,
@@ -2327,6 +2330,11 @@ pub struct RmiOptionalEvents {
     pub f1a_pressed: u32,
     /// F$1A newly-released button mask.
     pub f1a_released: u32,
+    /// Evdev key codes for F$1A edges via the validated
+    /// keymap (#2783, `rmi_f1a_keymap`): (code, pressed).
+    pub f1a_keys: [(u16, bool); 16],
+    /// Valid entries in `f1a_keys`.
+    pub f1a_key_count: usize,
     /// F$21 force-click edge this pass.
     pub force_edge: Option<crate::rmi_f21_force::ForceEdge>,
     /// F$03-routed trackstick buttons, when F$03 fired.
@@ -2364,7 +2372,32 @@ pub fn service_optional_functions(
                 let current = u32::from_le_bytes(buf);
                 // Button count bound from the keymap
                 // validation shape: at most 32 lines.
-                let (pressed, released) = f1a_button_edges(state.f1a_prev, current, 32);
+                // Validated keymap (#2783): default
+                // KEY_BACK/FORWARD/SEARCH mapping, checked
+                // by `rmi_f1a_keymap` at service time; an
+                // invalid map reports no keys.
+                let keymap =
+                    crate::rmi_f1a_keymap::F1aKeymap::validate(&[158, 159, 217, 116, 115, 114], 16)
+                        .ok();
+                let (pressed, released) = f1a_button_edges(state.f1a_prev, current, 16);
+                if let Some(keymap) = keymap {
+                    for button in 0..16usize {
+                        let bit = 1u32 << button;
+                        let edge = if pressed & bit != 0 {
+                            Some(true)
+                        } else if released & bit != 0 {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        if let (Some(down), Some(code)) = (edge, keymap.code_for(button)) {
+                            if events.f1a_key_count < events.f1a_keys.len() {
+                                events.f1a_keys[events.f1a_key_count] = (code, down);
+                                events.f1a_key_count += 1;
+                            }
+                        }
+                    }
+                }
                 state.f1a_prev = current;
                 state.f1a_pressed_edges =
                     state.f1a_pressed_edges.saturating_add(pressed.count_ones());
