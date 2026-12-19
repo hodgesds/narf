@@ -167,6 +167,12 @@ pub mod rtc_pl031;
 /// service it feeds is x86_64-gated too.
 #[cfg(target_arch = "x86_64")]
 pub mod sbs;
+/// SCMI mailbox transport + clock/voltage providers
+/// (`arm,scmi`, #1051): SMT shared-memory channel execution,
+/// DT discovery, and providers registered into the clock
+/// and regulator frameworks, gated on base-protocol
+/// discovery.
+pub mod scmi;
 pub mod smbus;
 pub mod thermal;
 pub mod thermal_pm;
@@ -369,6 +375,12 @@ pub fn register_initcalls() {
     // bcm2835-mbox: claim the VideoCore mailbox node on DT
     // boards (Pi 4); binds nothing where the node is absent.
     bcm2835_mbox::register_dt_driver();
+    // arm-scmi: claim the SCMI firmware node on DT boards;
+    // binds nothing where absent, and defers until a mailbox
+    // controller registers its doorbell. Registered here so
+    // its clock/regulator providers exist before consumers
+    // resolve them in the Stage::Device walk.
+    scmi::register_dt_driver();
     // bcm2835-cprman: claim the CPRMAN clock controller node
     // on DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers in the tree, so the

@@ -48,9 +48,9 @@
 //! First providers: [`FixedClock`] and [`FixedFactorClock`],
 //! registered from the tree by [`register_dt_fixed_clocks`]. The
 //! BCM2835 mailbox firmware-clock provider seam lives with the
-//! mailbox driver (`drivers/platform`); a CPRMAN register-level
-//! provider and an SCMI clock backend plug in behind the same
-//! trait later. A trivial firmware-set provider (rate stated by
+//! mailbox driver (`drivers/platform`); the SCMI clock backend
+//! (`drivers/platform/src/scmi.rs`, #1051) plugs in behind the
+//! same trait, gated on base-protocol discovery. A trivial firmware-set provider (rate stated by
 //! ACPI, enable a no-op) is just [`FixedClock`] under another
 //! registration path, so x86 consumers get the same API.
 

@@ -53,7 +53,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub mod module_fetch;
 pub mod registry;
 mod request;
-/// SCMI message framing + base-protocol codec (#1051).
+/// SCMI message framing, base/clock protocol client (#1051);
+/// transport execution and providers live in
+/// `drivers/platform/src/scmi.rs`.
 pub mod scmi;
 pub mod scmi_perf;
 pub mod scmi_provider;

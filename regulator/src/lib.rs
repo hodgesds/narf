@@ -48,9 +48,9 @@
 //! by [`register_dt_fixed_regulators`], and [`PmicRegulator`]
 //! over a [`RegBus`] — the register-bus seam I2C and SPMI PMIC
 //! drivers adapt (the I2C adapter lives in `drivers/platform`).
-//! An SCMI voltage-domain provider (#1051) plugs in behind the
-//! same trait later; it is sequenced after this framework, per
-//! that issue.
+//! The SCMI voltage-domain provider (`drivers/platform/src/
+//! scmi.rs`, #1051) plugs in behind the same trait, one rail
+//! per DT regulator child, gated on base-protocol discovery.
 //!
 //! First consumers, wired at their probe/power paths: SDHCI
 //! `vmmc`/`vqmmc-supply` (I/O voltage follows the 1.8 V
