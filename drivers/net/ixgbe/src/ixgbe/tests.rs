@@ -6015,19 +6015,38 @@ fn smoke_ixgbe_phc_clock() -> TestResult {
     let control = super::IxgbeMtuControl {
         controller: device.clone(),
     };
-    if control.clock_index() != -1
-        || control.timestamp_info() != ((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6), 1, 1)
-    {
+    if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
         return TestResult::Fail("ixgbe ts_info/clock_index wrong before registration");
     }
     if control
-        .timestamps(narf_net::nic::TimestampConfig {
-            tx: false,
-            rx: true,
-        })
-        .is_ok()
+        .timestamps(narf_net::nic::TimestampConfig { tx: true, rx: true })
+        .is_err()
+        || !device.ptp_reserve_tx(77)
+        || device.ptp_reserve_tx(78)
     {
-        return TestResult::Fail("ixgbe claimed RX hwtstamp capture it does not deliver");
+        return TestResult::Fail("ixgbe hwtstamp enable/reserve wrong");
+    }
+    // SAFETY: fixture-owned MMIO backing.
+    unsafe {
+        device.mmio.write32(super::ptp::REG_TXSTMPL, 500_000_001);
+        device.mmio.write32(super::ptp::REG_TXSTMPH, 2);
+        device.mmio.write32(
+            super::ptp::REG_TSYNCTXCTL,
+            super::ptp::TSYNC_ENABLED | super::ptp::TSYNC_VALID,
+        );
+        device.mmio.write32(super::ptp::REG_RXSTMPL, 250);
+        device.mmio.write32(super::ptp::REG_RXSTMPH, 3);
+        device.mmio.write32(
+            super::ptp::REG_TSYNCRXCTL,
+            super::ptp::TSYNC_ENABLED | super::ptp::TSYNCRXCTL_TYPE_ALL | super::ptp::TSYNC_VALID,
+        );
+    }
+    let event = control.take_timestamp();
+    if !matches!(event, Ok(Some(e)) if e.cookie == 77
+        && e.nanoseconds == 2_500_000_001 && e.error.is_none())
+        || device.ptp_rx_timestamp_ns() != Some(3_000_000_250)
+    {
+        return TestResult::Fail("ixgbe TX/RX timestamp capture delivery wrong");
     }
     if control
         .timestamps(narf_net::nic::TimestampConfig::default())

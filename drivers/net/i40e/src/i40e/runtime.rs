@@ -22,6 +22,44 @@ struct Runtime {
     status: RecoveryStatus,
 }
 
+/// i40e PTP clock state (Linux `i40e_ptp.c`): the PRTTSYN
+/// counter registered as a PHC at probe, one outstanding TX
+/// timestamp request, completed events for `take_timestamp`.
+#[derive(Debug)]
+struct PtpState {
+    config: narf_net::nic::TimestampConfig,
+    ppb: i32,
+    pending_tx: Option<(u64, u64)>,
+    events: alloc::collections::VecDeque<narf_net::nic::Timestamp>,
+    skipped: u64,
+    timeouts: u64,
+}
+impl PtpState {
+    const fn new() -> Self {
+        Self {
+            config: narf_net::nic::TimestampConfig {
+                tx: false,
+                rx: false,
+            },
+            ppb: 0,
+            pending_tx: None,
+            events: alloc::collections::VecDeque::new(),
+            skipped: 0,
+            timeouts: 0,
+        }
+    }
+    fn cancel_pending(&mut self, error: i32) {
+        if let Some((cookie, _)) = self.pending_tx.take() {
+            self.events.push_back(narf_net::nic::Timestamp {
+                cookie,
+                nanoseconds: 0,
+                transmit: true,
+                error: Some(error),
+            });
+        }
+    }
+}
+
 /// A stable registered interface. MAC, frame-ring endpoints and queue count
 /// survive every reset; runtime hardware is never exposed as a borrowed field.
 pub struct I40eNic {
@@ -36,6 +74,10 @@ pub struct I40eNic {
     /// WoL state (issue #792): the stored enable plus the
     /// platform-supplied board record.
     wol: IrqSafeSpinLock<wol::WolState>,
+    /// PTP clock state (#4076), stable across hardware rebuilds.
+    ptp: IrqSafeSpinLock<PtpState>,
+    /// Registered PHC index (`/dev/ptpN`), -1 before probe.
+    phc_index: core::sync::atomic::AtomicI32,
     /// True while the PF is suspended (datapath gate).
     suspended: AtomicBool,
     pub(super) rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
@@ -75,6 +117,8 @@ impl I40eNic {
             tx_rejected: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
             wol: IrqSafeSpinLock::new(wol::WolState::default()),
+            ptp: IrqSafeSpinLock::new(PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             suspended: AtomicBool::new(false),
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx)),
@@ -163,6 +207,162 @@ impl I40eNic {
     }
     pub fn transmit(&self, frame: &[u8]) -> Result<(), I40eError> {
         self.transmit_with_meta(frame, narf_net::TxMeta::plain())
+    }
+
+    // ── PTP hardware clock (#4076) ──────────────────────────────
+
+    pub fn phc_index(&self) -> i32 {
+        self.phc_index.load(Ordering::Acquire)
+    }
+    pub(super) fn set_phc_index(&self, index: i32) {
+        self.phc_index.store(index, Ordering::Release);
+    }
+    pub fn ptp_ppb(&self) -> i32 {
+        self.ptp.lock().ppb
+    }
+    pub fn ptp_config(&self) -> narf_net::nic::TimestampConfig {
+        self.ptp.lock().config
+    }
+
+    /// Start the PRTTSYN counter at the link-speed increment
+    /// (Linux `i40e_ptp_init`): TSYNENA on, INCVAL programmed.
+    pub fn ptp_init(&self) {
+        let Some((hw, _)) = self.lease() else { return };
+        let inc = ptp::incval(self.link_status().speed());
+        // SAFETY: leased hardware; CSR window owned by this PF.
+        unsafe {
+            hw.csr.write32(ptp::REG_INC_L, inc as u32);
+            hw.csr.write32(ptp::REG_INC_H, (inc >> 32) as u32);
+            hw.csr.write32(ptp::REG_CTL1, ptp::ctl1_word(false));
+        }
+    }
+
+    pub fn clock_read_ns(&self) -> Result<u64, i32> {
+        let (hw, _) = self.lease().ok_or(19)?;
+        let _ptp = self.ptp.lock();
+        // SAFETY: leased hardware; low read latches high.
+        let lo = unsafe { hw.csr.read32(ptp::REG_TIME_L) };
+        // SAFETY: leased hardware; high half latched by the low
+        // read, ptp lock held across the pair.
+        let hi = unsafe { hw.csr.read32(ptp::REG_TIME_H) };
+        Ok((u64::from(hi) << 32) | u64::from(lo))
+    }
+
+    pub fn clock_set_ns(&self, ns: u64) -> Result<(), i32> {
+        let (hw, _) = self.lease().ok_or(19)?;
+        let _ptp = self.ptp.lock();
+        // SAFETY: leased hardware; high write commits.
+        unsafe {
+            hw.csr.write32(ptp::REG_TIME_L, ns as u32);
+            hw.csr.write32(ptp::REG_TIME_H, (ns >> 32) as u32);
+        }
+        Ok(())
+    }
+
+    /// Step + frequency adjust (Linux `i40e_ptp_adjtime` /
+    /// `adjfine`): delta steps the counter, ppb reprograms
+    /// INCVAL from the link-speed base.
+    pub fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        let inc = ptp::adjfine_incval(self.link_status().speed(), ppb).ok_or(34)?;
+        if delta_ns != 0 {
+            let now = self.clock_read_ns()?;
+            let next = u64::try_from(i128::from(now) + i128::from(delta_ns)).map_err(|_| 22)?;
+            self.clock_set_ns(next)?;
+        }
+        let (hw, _) = self.lease().ok_or(19)?;
+        let mut state = self.ptp.lock();
+        // SAFETY: leased hardware.
+        unsafe {
+            hw.csr.write32(ptp::REG_INC_L, inc as u32);
+            hw.csr.write32(ptp::REG_INC_H, (inc >> 32) as u32);
+        }
+        state.ppb = ppb;
+        Ok(())
+    }
+
+    /// Apply an hwtstamp config (Linux
+    /// `i40e_ptp_set_timestamp_mode`): RX capture programs
+    /// CTL1 V2+UDP; TX is gated by the reservation path.
+    /// Disabling TX cancels an outstanding request.
+    pub fn set_ptp_config(&self, config: narf_net::nic::TimestampConfig) -> Result<(), i32> {
+        let (hw, _) = self.lease().ok_or(19)?;
+        let mut state = self.ptp.lock();
+        if !config.tx && state.config.tx {
+            state.cancel_pending(125);
+        }
+        // SAFETY: leased hardware.
+        unsafe { hw.csr.write32(ptp::REG_CTL1, ptp::ctl1_word(config.rx)) };
+        state.config = config;
+        Ok(())
+    }
+
+    pub fn ptp_reserve_tx(&self, cookie: u64) -> bool {
+        let mut state = self.ptp.lock();
+        if !state.config.tx {
+            return false;
+        }
+        if state.pending_tx.is_some() || state.events.len() >= 252 {
+            state.skipped += 1;
+            return false;
+        }
+        state.pending_tx = Some((cookie, narf_time::monotonic_ns()));
+        true
+    }
+
+    pub fn ptp_unreserve_tx(&self, cookie: u64) {
+        let mut state = self.ptp.lock();
+        if state.pending_tx.is_some_and(|(c, _)| c == cookie) {
+            state.pending_tx = None;
+        }
+    }
+
+    /// Collect a completed TX stamp and pop the oldest event;
+    /// a request older than a second completes ETIMEDOUT.
+    pub fn ptp_take_timestamp(&self) -> Option<narf_net::nic::Timestamp> {
+        let mut state = self.ptp.lock();
+        if let Some((cookie, start)) = state.pending_tx {
+            if let Some((hw, _)) = self.lease() {
+                // SAFETY: leased hardware.
+                let stat = unsafe { hw.csr.read32(ptp::REG_STAT0) };
+                if stat & ptp::STAT0_TXTIME_VALID != 0 {
+                    // SAFETY: leased hardware; high read clears.
+                    let lo = unsafe { hw.csr.read32(ptp::REG_TXTIME_L) };
+                    // SAFETY: leased hardware; high read clears the
+                    // TXTIME slot, state lock held across the pair.
+                    let hi = unsafe { hw.csr.read32(ptp::REG_TXTIME_H) };
+                    state.pending_tx = None;
+                    state.events.push_back(narf_net::nic::Timestamp {
+                        cookie,
+                        nanoseconds: (u64::from(hi) << 32) | u64::from(lo),
+                        transmit: true,
+                        error: None,
+                    });
+                } else if narf_time::monotonic_ns().saturating_sub(start) > 1_000_000_000 {
+                    state.timeouts += 1;
+                    state.cancel_pending(110);
+                }
+            }
+        }
+        state.events.pop_front()
+    }
+
+    /// Captured RX stamp from the first valid RXTIME slot, when
+    /// RX capture is on (reading high clears the slot).
+    pub fn ptp_rx_timestamp_ns(&self) -> Option<u64> {
+        let state = self.ptp.lock();
+        if !state.config.rx {
+            return None;
+        }
+        let (hw, _) = self.lease()?;
+        // SAFETY: leased hardware.
+        let stat = unsafe { hw.csr.read32(ptp::REG_STAT1) } & ptp::STAT1_RXTIME_VALID;
+        let slot = (0..4).find(|i| stat & (1 << i) != 0)?;
+        // SAFETY: leased hardware; high read clears the slot.
+        let lo = unsafe { hw.csr.read32(ptp::reg_rxtime_l(slot)) };
+        // SAFETY: leased hardware; high read clears the RXTIME
+        // slot, state lock held across the pair.
+        let hi = unsafe { hw.csr.read32(ptp::reg_rxtime_h(slot)) };
+        Some((u64::from(hi) << 32) | u64::from(lo))
     }
     /// Compatibility polling across all hardware queues. Returns
     /// `None` while the PF is suspended.
@@ -615,6 +815,10 @@ async fn queue_pump(
             drained += 1;
             let delivered = if let Some((buffer, len, meta)) = packet {
                 let mut frame = Frame::new(buffer, len as u32);
+                let mut meta = meta;
+                if meta.timestamp_ns.is_none() {
+                    meta.timestamp_ns = device.ptp_rx_timestamp_ns();
+                }
                 frame.set_rx_meta(meta);
                 // RX fan-out (issue #784), e1000's `dispatch_rx_frame`
                 // shape via the shared helper: an attached ring

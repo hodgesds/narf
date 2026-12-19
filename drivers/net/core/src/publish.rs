@@ -231,6 +231,14 @@ pub fn deliver_rx(name: &str, frame: &mut [u8]) {
     }
 }
 
+/// [`deliver_rx`] carrying the hardware RX timestamp the driver
+/// captured for this frame (`skb_hwtstamps`), when it has one.
+pub fn deliver_rx_timestamped(name: &str, frame: &mut [u8], timestamp_ns: Option<u64>) {
+    if !name.is_empty() {
+        narf_net::iface::on_native_rx_timestamped(name, frame, timestamp_ns);
+    }
+}
+
 /// Interfaces whose frame-ring consumer has attached, by `iface`
 /// name. This is the shared-mechanism form of e1000's per-device
 /// `rx_mirror_enabled` flag: e1000 sets it inside `Interface::rx_ring`
@@ -366,7 +374,8 @@ pub fn dispatch_rx(
     mirror: impl FnOnce(Frame),
 ) {
     mirror_rx(frame, mirror_attached, mirror);
-    deliver_rx(name, frame.payload_mut());
+    let timestamp_ns = frame.rx_meta().timestamp_ns;
+    deliver_rx_timestamped(name, frame.payload_mut(), timestamp_ns);
 }
 
 /// Capture the DMA packet before a native XDP program rewrites it.
