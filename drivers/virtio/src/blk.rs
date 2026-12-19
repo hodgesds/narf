@@ -301,14 +301,13 @@ impl VirtioBlkDevice {
         let p_buf = alloc_coherent(4096, domain).map_err(|_| VirtioError::NoMemory)?;
         self.pool = Some(DmaPool::new(p_buf));
         self.queue_buf = Some(q_buf);
+        // SAFETY: `layout` was just produced by VirtqueueLayout::new over
+        // `q_buf`, a freshly allocated DMA-coherent page that we own and
+        // keep alive in `self.queue_buf`, so the memory it describes is
+        // device-accessible for the queue's lifetime.
         let mut queue = unsafe { Virtqueue::new(layout) };
         queue.set_event_idx(negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0);
         *self.inner.lock() = Some(VirtioBlkInner {
-            // SAFETY: `layout` was just produced by VirtqueueLayout::new over
-            // `q_buf`, a freshly allocated DMA-coherent page that we own and
-            // keep alive in `self.queue_buf`, so the memory it describes is
-            // device-accessible for the queue's lifetime.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
             queue,
             requests: BTreeMap::new(),
         });
