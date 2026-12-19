@@ -14,9 +14,16 @@
 //! enforces the shared budget table in
 //! [`super::configs::FootprintBudget`] (the one table, not a
 //! restated copy), reports the trend/headroom, and diffs an
-//! optional initcall census against its pin.
+//! optional initcall census against its pin. With `--image`
+//! the built kernel image is measured directly (uncompressed
+//! length, zstd-compressed length at level 3) instead of
+//! trusting hand-supplied byte counts; idle RAM stays a
+//! supplied boot measurement, the one number a host-side
+//! command cannot observe.
 
-use anyhow::{bail, Result};
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
 
 use super::configs::{FootprintBudget, FootprintMeasurement};
 use super::embedded_census::{acceptable_without_repin, census_diff};
@@ -103,18 +110,38 @@ pub fn tightest_margin_permille(current: Footprint) -> u32 {
         .unwrap_or(0)
 }
 
+/// Measure a built kernel image: uncompressed length and
+/// zstd-compressed length (level 3, the zstd default the
+/// firmware unpacker in this crate already links). Returns
+/// `(compressed, uncompressed)` in bytes.
+pub fn measure_image(path: &std::path::Path) -> Result<(u64, u64)> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading built image {}", path.display()))?;
+    let compressed = zstd::encode_all(&bytes[..], 3)
+        .with_context(|| format!("compressing built image {}", path.display()))?;
+    Ok((compressed.len() as u64, bytes.len() as u64))
+}
+
 /// `cargo narf ci embedded-budget` arguments: one measured
 /// footprint, the previous measurement for the trend (each
 /// field defaults to the current value, i.e. no growth), and
 /// an optional initcall census to diff against its pin.
+/// `--image` measures the built image directly and conflicts
+/// with the hand-supplied image byte counts.
 #[derive(clap::Args)]
 pub struct Args {
-    /// Measured compressed kernel image size, bytes.
-    #[arg(long)]
-    image_compressed_bytes: u64,
+    /// Built kernel image to measure (uncompressed length and
+    /// zstd-compressed length) instead of supplying byte counts.
+    #[arg(long, conflicts_with_all = ["image_compressed_bytes", "image_uncompressed_bytes"])]
+    image: Option<PathBuf>,
+    /// Measured compressed kernel image size, bytes. Required
+    /// unless `--image` is given.
+    #[arg(long, required_unless_present = "image")]
+    image_compressed_bytes: Option<u64>,
     /// Measured uncompressed kernel image size, bytes.
-    #[arg(long)]
-    image_uncompressed_bytes: u64,
+    /// Required unless `--image` is given.
+    #[arg(long, required_unless_present = "image")]
+    image_uncompressed_bytes: Option<u64>,
     /// Measured idle RAM footprint, bytes.
     #[arg(long)]
     idle_ram_bytes: u64,
@@ -140,9 +167,27 @@ pub struct Args {
 /// Over-budget measurements and census additions (drift that
 /// needs a re-pin) fail the command.
 pub fn run(args: &Args) -> Result<()> {
+    let (image_compressed, image_uncompressed) = match &args.image {
+        Some(path) => {
+            let measured = measure_image(path)?;
+            println!(
+                "embedded budget: measured {} ({} compressed, {} uncompressed bytes)",
+                path.display(),
+                measured.0,
+                measured.1
+            );
+            measured
+        }
+        None => (
+            args.image_compressed_bytes
+                .expect("clap requires byte counts without --image"),
+            args.image_uncompressed_bytes
+                .expect("clap requires byte counts without --image"),
+        ),
+    };
     let current = Footprint {
-        image_compressed: args.image_compressed_bytes,
-        image_uncompressed: args.image_uncompressed_bytes,
+        image_compressed,
+        image_uncompressed,
         idle_ram: args.idle_ram_bytes,
     };
     let previous = Footprint {
@@ -270,8 +315,9 @@ mod tests {
     #[test]
     fn run_enforces_and_diffs() {
         let fits = Args {
-            image_compressed_bytes: 4 * 1024 * 1024,
-            image_uncompressed_bytes: 8 * 1024 * 1024,
+            image: None,
+            image_compressed_bytes: Some(4 * 1024 * 1024),
+            image_uncompressed_bytes: Some(8 * 1024 * 1024),
             idle_ram_bytes: 32 * 1024 * 1024,
             previous_image_compressed_bytes: None,
             previous_image_uncompressed_bytes: None,
@@ -281,8 +327,9 @@ mod tests {
         };
         assert!(run(&fits).is_ok());
         let over = Args {
-            image_compressed_bytes: BUDGET_COMPRESSED + 1,
-            image_uncompressed_bytes: 0,
+            image: None,
+            image_compressed_bytes: Some(BUDGET_COMPRESSED + 1),
+            image_uncompressed_bytes: Some(0),
             idle_ram_bytes: 0,
             previous_image_compressed_bytes: None,
             previous_image_uncompressed_bytes: None,
@@ -291,6 +338,33 @@ mod tests {
             measured_initcall: Vec::new(),
         };
         assert!(run(&over).is_err());
+    }
+
+    #[test]
+    fn measure_image_reads_built_image() {
+        let dir = std::env::temp_dir().join(format!("narf-embedded-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("kernel.bin");
+        // Highly compressible payload: compressed must shrink.
+        std::fs::write(&path, vec![0u8; 1024 * 1024]).expect("write image");
+        let (compressed, uncompressed) = measure_image(&path).expect("measure");
+        assert_eq!(uncompressed, 1024 * 1024);
+        assert!(compressed < uncompressed / 10, "compressed {compressed}");
+        // The measured image runs through the budget gate.
+        let args = Args {
+            image: Some(path.clone()),
+            image_compressed_bytes: None,
+            image_uncompressed_bytes: None,
+            idle_ram_bytes: 32 * 1024 * 1024,
+            previous_image_compressed_bytes: None,
+            previous_image_uncompressed_bytes: None,
+            previous_idle_ram_bytes: None,
+            pinned_initcall: Vec::new(),
+            measured_initcall: Vec::new(),
+        };
+        assert!(run(&args).is_ok());
+        assert!(measure_image(&dir.join("missing.bin")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
