@@ -129,9 +129,10 @@ fn channels_of(count: u32) -> Option<ChannelCount> {
     })
 }
 
-/// Mixer kind by code, in `ControlKind` declaration order (the ABI
-/// file's table). A kind added to the facade without a code here is
-/// simply not registrable from a module yet.
+/// Mixer kind by code (the ABI file's append-only table: existing
+/// codes never move when a kind is added mid-enum). A kind added to
+/// the facade without a code here is simply not registrable from a
+/// module yet.
 fn kind_of(code: u32) -> Option<ControlKind> {
     Some(match code {
         0 => ControlKind::MasterVolume,
@@ -151,6 +152,7 @@ fn kind_of(code: u32) -> Option<ControlKind> {
         14 => ControlKind::Iec958Default,
         15 => ControlKind::Iec958Switch,
         16 => ControlKind::ChannelMap,
+        17 => ControlKind::JackButton,
         _ => return None,
     })
 }
@@ -174,6 +176,7 @@ fn kind_code(kind: ControlKind) -> u32 {
         ControlKind::Iec958Default => 14,
         ControlKind::Iec958Switch => 15,
         ControlKind::ChannelMap => 16,
+        ControlKind::JackButton => 17,
     }
 }
 
