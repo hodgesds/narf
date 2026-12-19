@@ -2,18 +2,18 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! nftables expression evaluation subset (#4097 remainder).
+//! nftables expression evaluation (#4097).
 //!
-//! Message/verdict classification landed; `NFT_MSG_NEWRULE` still
-//! refuses because there is no expression engine. This module is
-//! the evaluator core for the subset the issue's lean names —
-//! payload/meta loads, cmp, and verdict — over the packet fields
-//! the existing filter/conntrack datapath already exposes. A rule
+//! The evaluator core for payload/meta/ct loads, cmp, range,
+//! lookup, counter, verdict, jump/goto/return to regular chains,
+//! NAT (masquerade/snat/dnat) and mark-set expressions, over the
+//! packet fields the filter/conntrack datapath exposes. A rule
 //! is a list of expressions; evaluation is Linux's: expressions
 //! run in order, a failed cmp breaks to the next rule, a verdict
-//! expression ends the chain. The nfnetlink rule/set plumbing
-//! and the scope call remain the #4097 remainder.
+//! expression ends the chain. The nfnetlink rule/set plumbing in
+//! `netlink_netfilter` wires it to userspace.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A packet field a payload/meta expression can load.
@@ -37,6 +37,8 @@ pub enum Field {
     Len,
     /// Conntrack state bits (meta ct state, simplified).
     CtState,
+    /// Packet mark (meta mark; SO_MARK / fwmark).
+    Mark,
 }
 
 /// The packet facts evaluation reads.
@@ -60,6 +62,8 @@ pub struct Packet {
     pub len: u32,
     /// Conntrack state bits.
     pub ct_state: u32,
+    /// Packet mark (meta mark).
+    pub mark: u32,
 }
 
 impl Packet {
@@ -74,6 +78,7 @@ impl Packet {
             Field::Oif => u64::from(self.oif),
             Field::Len => u64::from(self.len),
             Field::CtState => u64::from(self.ct_state),
+            Field::Mark => u64::from(self.mark),
         }
     }
 }
@@ -119,8 +124,16 @@ pub enum Verdict {
     Continue,
 }
 
-/// One expression in a rule.
+/// NAT action (`masquerade` / `snat` / `dnat` expressions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatKind {
+    Masquerade,
+    Snat,
+    Dnat,
+}
+
+/// One expression in a rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     /// `payload/meta load + cmp`: compare a field, optionally
     /// masked first (the nft bitwise+cmp pair, folded).
@@ -145,34 +158,129 @@ pub enum Expr {
     },
     /// Terminal verdict expression.
     Verdict(Verdict),
+    /// Set lookup (nft `lookup`): the field value must be an
+    /// element of set `set_id` (or must not, when `invert`).
+    Lookup {
+        /// Field to load.
+        field: Field,
+        /// Filter-owned set id (see netfilter::filter::Filter).
+        set_id: u32,
+        /// `NFT_LOOKUP_F_INV`.
+        invert: bool,
+    },
+    /// Counter expression: counts packets/bytes reaching it;
+    /// evaluation continues (accounting lives in the chain).
+    Counter,
+    /// Jump/goto to a regular chain in the same table.
+    Jump { chain: String, goto: bool },
+    /// Return from a regular chain (or break to policy at base).
+    Return,
+    /// NAT rewrite: masquerade (addr 0 = egress address chosen by
+    /// the datapath), snat/dnat to `addr`/`port` (0 = keep).
+    Nat { kind: NatKind, addr: u32, port: u16 },
+    /// Set packet mark (`meta mark set`).
+    SetMark(u32),
 }
 
-/// Evaluate one rule: `Some(verdict)` when a verdict expression
-/// is reached, `None` when a match fails (break to next rule).
-/// A rule with no verdict expression continues.
+/// Outcome of evaluating one rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleOutcome {
+    Verdict(Verdict),
+    Jump { chain: String, goto: bool },
+    Return,
+}
+
+/// Evaluate one rule: `Some(outcome)` when a verdict/jump/return
+/// expression is reached, `None` when a match fails (break to
+/// next rule). A rule with no verdict expression continues. NAT
+/// and mark expressions mutate `packet` in place.
 pub fn eval_rule(exprs: &[Expr], packet: &Packet) -> Option<Verdict> {
+    let mut pkt = *packet;
+    match eval_rule_outcome(exprs, &mut pkt, &|_, _| false) {
+        Some(RuleOutcome::Verdict(v)) => Some(v),
+        Some(_) => Some(Verdict::Continue),
+        None => None,
+    }
+}
+
+/// [`eval_rule`] with set membership resolved by `in_set(set_id, value)`.
+pub fn eval_rule_with_sets(
+    exprs: &[Expr],
+    packet: &Packet,
+    in_set: &dyn Fn(u32, u64) -> bool,
+) -> Option<Verdict> {
+    let mut pkt = *packet;
+    match eval_rule_outcome(exprs, &mut pkt, in_set) {
+        Some(RuleOutcome::Verdict(v)) => Some(v),
+        Some(_) => Some(Verdict::Continue),
+        None => None,
+    }
+}
+
+/// Full rule evaluation with jump/goto/return and packet mutation.
+pub fn eval_rule_outcome(
+    exprs: &[Expr],
+    packet: &mut Packet,
+    in_set: &dyn Fn(u32, u64) -> bool,
+) -> Option<RuleOutcome> {
     for expr in exprs {
-        match *expr {
+        match expr {
             Expr::Cmp {
                 field,
                 mask,
                 op,
                 value,
             } => {
-                if !op.apply(packet.field(field) & mask, value) {
+                if !op.apply(packet.field(*field) & mask, *value) {
                     return None;
                 }
             }
             Expr::Range { field, lo, hi } => {
-                let v = packet.field(field);
-                if v < lo || v > hi {
+                let v = packet.field(*field);
+                if v < *lo || v > *hi {
                     return None;
                 }
             }
-            Expr::Verdict(verdict) => return Some(verdict),
+            Expr::Verdict(verdict) => return Some(RuleOutcome::Verdict(*verdict)),
+            Expr::Lookup {
+                field,
+                set_id,
+                invert,
+            } => {
+                if in_set(*set_id, packet.field(*field)) == *invert {
+                    return None;
+                }
+            }
+            Expr::Counter => {}
+            Expr::Jump { chain, goto } => {
+                return Some(RuleOutcome::Jump {
+                    chain: chain.clone(),
+                    goto: *goto,
+                });
+            }
+            Expr::Return => return Some(RuleOutcome::Return),
+            Expr::Nat { kind, addr, port } => match kind {
+                NatKind::Masquerade | NatKind::Snat => {
+                    if *addr != 0 {
+                        packet.saddr4 = *addr;
+                    }
+                    if *port != 0 {
+                        packet.sport = *port;
+                    }
+                }
+                NatKind::Dnat => {
+                    if *addr != 0 {
+                        packet.daddr4 = *addr;
+                    }
+                    if *port != 0 {
+                        packet.dport = *port;
+                    }
+                }
+            },
+            Expr::SetMark(mark) => packet.mark = *mark,
         }
     }
-    Some(Verdict::Continue)
+    Some(RuleOutcome::Verdict(Verdict::Continue))
 }
 
 /// Evaluate a chain of rules in order; the first rule reaching a

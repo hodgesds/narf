@@ -40,16 +40,16 @@ use crate::pkt::{
 
 pub use crate::tcp::core::fin_wait2_timeout_ns;
 pub use crate::tcp::core::{
-    accept, close, close_linger, connect, connect6_errno_in, connect6_errno_with_options_in,
-    connect6_start_in, connect_errno_in, connect_in, connect_start_in, connect_status,
-    connect_wait, endpoints, endpoints6, getsockopt_cong, getsockopt_int, has_peer_name, listen,
-    listen6_in, listen_has_pending, listen_in, listen_on_in, lookup_tcb, poll_err_hup, poll_rdhup,
-    poll_state, readable, recv, recv_errno, recv_peek_errno, release, remove_tcb, send, send_errno,
-    setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sock_error, tick_retransmit,
-    writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK, TCP_DEFER_ACCEPT,
-    TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY,
-    TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS,
-    TCP_USER_TIMEOUT,
+    accept, close, close_linger, close_linger_wait, connect, connect6_errno_in,
+    connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
+    connect_start_in, connect_status, connect_wait, endpoints, endpoints6, getsockopt_cong,
+    getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending, listen_in, listen_on_in,
+    lookup_tcb, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_peek_errno,
+    release, remove_tcb, send, send_errno, setsockopt_int, setsockopt_str, shutdown,
+    shutdown_errno, take_sock_error, tick_retransmit, writable, ConnectStatus, PollState, Tcb,
+    TCP_CONGESTION, TCP_CORK, TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE,
+    TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK,
+    TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};

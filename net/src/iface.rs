@@ -2717,13 +2717,26 @@ impl Ipv4Egress {
 /// Keep the output device and next hop from one FIB lookup. If no Ethernet
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
+    ethernet_route_marked_in(net_ns_id, dst, oif, 0)
+}
+
+/// [`ethernet_route_in`] with `flowi4_mark` (SO_MARK fwmark policy
+/// routing, #4093).
+pub(crate) fn ethernet_route_marked_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    oif: u32,
+    mark: u32,
+) -> Option<Ipv4Egress> {
     if oif != 0 {
         let dev = by_index_in(net_ns_id, oif)?;
         let route =
             crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
         return Some(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
+    if let Some(route) =
+        crate::route::route_lookup_marked_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), mark)
+    {
         if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
             if dev.link_layer == LinkLayer::Ethernet {
                 return Some(Ipv4Egress::from_route(dev, route));

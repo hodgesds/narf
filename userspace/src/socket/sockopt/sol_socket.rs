@@ -227,8 +227,8 @@ impl SocketFile {
                 if !net_raw_or_admin() {
                     return Some(EPERM_R);
                 }
-                // LINUX-GAP: sk_setsockopt SO_MARK — stored and reported;
-                // NARF has no fwmark policy routing or netfilter mark match.
+                // sk_mark: fwmark policy routing (route::fib_rules)
+                // and nft `meta mark` matching consume it (#4093).
                 self.options.lock().ext.mark = val as u32;
                 OK
             }
