@@ -750,12 +750,14 @@ impl WacomState {
 /// Push an absolute-axis event. Returns 1 if pushed, 0 if ring not initialised.
 #[inline]
 fn push_abs(axis: u16, value: i32) -> usize {
+    sink_abs(axis, value);
     push_global(InputEvent::Absolute(AbsoluteEvent { axis, value })) as usize
 }
 
 /// Push a button event. Returns 1 if pushed.
 #[inline]
 fn push_btn(code: u16, pressed: bool) -> usize {
+    sink_key(code, pressed);
     push_global(InputEvent::Button(ButtonEvent { code, pressed })) as usize
 }
 
@@ -1118,4 +1120,207 @@ mod tests {
         let btn0 = btn_evts.iter().any(|e| e.code == 0x100 && e.pressed); // BTN_0
         assert!(btn0, "BTN_0 not pressed in Cintiq ExpressKey report");
     }
+}
+
+// ── USB bind + evdev pump (issue #4139) ─────────────────────────────
+// Linux wacom_probe: match VID 0x056A + feature-table PID, send the
+// pen-mode feature report, pump interrupt reports through the
+// decoder, publish pen/pad events on an evdev node.
+
+/// Wacom USB vendor ID.
+pub const WACOM_VENDOR_ID: u16 = 0x056A;
+
+/// evdev sink for the tablet currently decoding. The decoder's
+/// push helpers are free functions (global-ring era); the pump
+/// installs the bound device's node here for the duration of one
+/// report decode so events land on that device's evdev node as
+/// well as the legacy global ring. Single-threaded pump context.
+static EVDEV_SINK: narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::sync::Arc<narf_input::evdev::DeviceNode>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+fn sink_abs(axis: u16, value: i32) {
+    if let Some(node) = EVDEV_SINK.lock().as_ref() {
+        narf_input::evdev::dispatch_abs_to_node(node, axis, value);
+    }
+}
+fn sink_key(code: u16, pressed: bool) {
+    if let Some(node) = EVDEV_SINK.lock().as_ref() {
+        narf_input::evdev::dispatch_key_to_node(node, code, pressed);
+    }
+}
+
+/// Pen/pad evdev caps from the feature row (Linux wacom_setup_pen_caps
+/// / pad caps): ABS_X/Y/PRESSURE/DISTANCE/TILT, tool + stylus keys,
+/// ExpressKey BTN_0.. range.
+pub fn wacom_evdev_caps(f: &WacomFeatures) -> narf_input::evdev::DeviceCaps {
+    let mut caps = narf_input::evdev::DeviceCaps::new();
+    let info = |max: i32| narf_input::AxisInfo {
+        min: 0,
+        max,
+        fuzz: 0,
+        flat: 0,
+        res: 0,
+    };
+    caps.add_abs_info(abs::ABS_X, info(f.x_max as i32));
+    caps.add_abs_info(abs::ABS_Y, info(f.y_max as i32));
+    caps.add_abs_info(abs::ABS_PRESSURE, info(f.pressure_max as i32));
+    caps.add_abs_info(abs::ABS_DISTANCE, info(f.distance_max as i32));
+    caps.add_abs(abs::ABS_TILT_X);
+    caps.add_abs(abs::ABS_TILT_Y);
+    caps.add_abs(abs::ABS_WHEEL);
+    caps.add_abs(ABS_MISC);
+    for code in [
+        BTN_TOUCH,
+        btn::BTN_STYLUS,
+        btn::BTN_STYLUS2,
+        btn::BTN_TOOL_PEN,
+        btn::BTN_TOOL_RUBBER,
+        btn::BTN_TOOL_BRUSH,
+        btn::BTN_TOOL_PENCIL,
+        btn::BTN_TOOL_AIRBRUSH,
+        btn::BTN_TOOL_MOUSE,
+        btn::BTN_TOOL_LENS,
+    ] {
+        caps.add_key(code);
+    }
+    for i in 0..f.num_buttons.min(16) {
+        caps.add_key(0x100 + u16::from(i)); // BTN_0..
+    }
+    caps
+}
+
+pub struct WacomTablet {
+    pub slot_id: u8,
+    interrupt_in_ep: u8,
+    state: WacomState,
+    evdev_id: narf_input::evdev::DeviceId,
+    evdev_node: alloc::sync::Arc<narf_input::evdev::DeviceNode>,
+}
+
+impl core::fmt::Debug for WacomTablet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WacomTablet")
+            .field("slot_id", &self.slot_id)
+            .field("interrupt_in_ep", &self.interrupt_in_ep)
+            .field("state", &self.state)
+            .field("evdev_id", &self.evdev_id)
+            .finish_non_exhaustive()
+    }
+}
+
+static TABLETS: crate::xhci::PerController<alloc::vec::Vec<WacomTablet>> =
+    crate::per_controller_vec!();
+
+/// True when (vid, pid) is a Wacom tablet in the feature table.
+pub fn is_wacom_tablet(vid: u16, pid: u16) -> bool {
+    vid == WACOM_VENDOR_ID && lookup(pid).is_some()
+}
+
+/// Bind an already-addressed Wacom tablet: configure the interrupt
+/// endpoint, SET_CONFIGURATION, pen-mode feature report, arm the
+/// endpoint, register the evdev node. No disable_slot on failure —
+/// the attach dispatcher owns slot lifecycle.
+pub async fn try_bind_wacom_already_addressed(
+    xhci_dev: &crate::xhci::Xhci,
+    slot_id: u8,
+    vid: u16,
+    pid: u16,
+    cfg: &[u8],
+) -> Result<(), super::HidError> {
+    if !is_wacom_tablet(vid, pid) {
+        return Err(super::HidError::NotBootKeyboard);
+    }
+    let (iface, _off, ep) =
+        super::touchpad::find_hid_interface(cfg).ok_or(super::HidError::NoInterruptIn)?;
+    let state = WacomState::new(pid).ok_or(super::HidError::NotBootKeyboard)?;
+    xhci_dev
+        .configure_endpoints(slot_id, &[ep])
+        .await
+        .map_err(super::HidError::Xhci)?;
+    if cfg.len() < 9 || cfg[1] != 2 {
+        return Err(super::HidError::NoInterruptIn);
+    }
+    xhci_dev
+        .control_out(
+            slot_id,
+            0x00,
+            super::STD_REQ_SET_CONFIGURATION,
+            cfg[5] as u16,
+            0,
+            &[],
+        )
+        .await
+        .map_err(super::HidError::Xhci)?;
+    // Pen-mode feature report (Linux wacom_set_device_mode): without
+    // it the tablet stays in mouse-compat mode and pen reports never
+    // carry pressure/tilt. Failure is fatal to the bind — a tablet
+    // that refuses pen mode is not usable as a tablet.
+    if state.needs_mode_select() {
+        let (report_id, value) = WacomState::pen_mode_report();
+        xhci_dev
+            .control_out(
+                slot_id,
+                0x21,
+                0x09,
+                (3u16 << 8) | u16::from(report_id),
+                iface as u16,
+                &[report_id, value],
+            )
+            .await
+            .map_err(super::HidError::Xhci)?;
+    }
+    let dci = ((ep.ep_addr & 0x0F) * 2) + 1;
+    xhci_dev
+        .arm_interrupt_in(slot_id, dci, 64)
+        .map_err(super::HidError::Xhci)?;
+    let caps = wacom_evdev_caps(state.features);
+    let (evdev_id, evdev_node) = narf_input::evdev::ROUTER.register_device(caps);
+    TABLETS.of(xhci_dev.id()).lock().push(WacomTablet {
+        slot_id,
+        interrupt_in_ep: dci,
+        state,
+        evdev_id,
+        evdev_node,
+    });
+    Ok(())
+}
+
+impl WacomTablet {
+    fn pump_once(&mut self, xhci_dev: &crate::xhci::Xhci) -> usize {
+        let mut total = 0usize;
+        let mut buf = [0u8; 64];
+        while let Ok(Some(n)) =
+            xhci_dev.poll_interrupt_in(self.slot_id, self.interrupt_in_ep, &mut buf)
+        {
+            if n == 0 {
+                break;
+            }
+            *EVDEV_SINK.lock() = Some(self.evdev_node.clone());
+            total += self.state.handle_report(&buf[..n]);
+            narf_input::evdev::dispatch_syn_report_to_node(&self.evdev_node);
+            *EVDEV_SINK.lock() = None;
+        }
+        total
+    }
+}
+
+/// Drain reports from every bound tablet.
+pub fn pump_all(xhci_dev: &crate::xhci::Xhci) -> usize {
+    let mut total = 0usize;
+    super::pump_unlocked(TABLETS.of(xhci_dev.id()), |t| {
+        total += t.pump_once(xhci_dev);
+    });
+    total
+}
+
+/// Detach the tablet on `slot_id`, unregistering its evdev node.
+pub fn detach_wacom(controller: u8, slot_id: u8) -> bool {
+    let mut g = TABLETS.of(controller).lock();
+    if let Some(pos) = g.iter().position(|t| t.slot_id == slot_id) {
+        let t = g.remove(pos);
+        narf_input::evdev::ROUTER.unregister_device(t.evdev_id);
+        return true;
+    }
+    false
 }

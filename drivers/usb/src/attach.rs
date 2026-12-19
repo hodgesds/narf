@@ -62,6 +62,9 @@ pub enum AttachOutcome {
     /// Device bound as a HID Precision Touchpad (PTP). Slot stays
     /// alive; entry was added to `hid::touchpad::TOUCHPADS`.
     Touchpad,
+    /// Device bound as a Wacom graphics tablet (issue #4139). Slot
+    /// stays alive; entry added to `hid::wacom::TABLETS`.
+    WacomTablet,
     /// Device bound as a USB-HID RMI4 / Elan touchpad (Synaptics /
     /// Elan vendor HID protocols, issue #1681). Slot stays alive;
     /// entry was added to `hid::rmi_elan::RMI_ELAN_DEVICES`.
@@ -1055,6 +1058,7 @@ fn unbind_classes(controller: u8, slot_id: u8) {
     hid::detach_boot_keyboard(controller, slot_id);
     hid::keyboard::unregister_keyboard_evdev(controller, slot_id);
     mouse::detach_mouse(controller, slot_id);
+    hid::wacom::detach_wacom(controller, slot_id);
     hid::touchpad::unregister_touchpad_evdev(controller, slot_id);
     hid::rmi_elan::unregister_rmi_elan_evdev(controller, slot_id);
     hid::consumer::detach_consumer(controller, slot_id);
@@ -1737,6 +1741,7 @@ pub(crate) fn driver_name(outcome: &AttachOutcome) -> &'static str {
         AttachOutcome::Keyboard
         | AttachOutcome::Mouse
         | AttachOutcome::Touchpad
+        | AttachOutcome::WacomTablet
         | AttachOutcome::RmiElanTouchpad
         | AttachOutcome::GenericHid
         | AttachOutcome::ConsumerControl
@@ -1934,6 +1939,19 @@ async fn class_cascade(
         .await
         .map(authorized_view)
     {
+        // Wacom tablet (issue #4139): VID/PID table match wins over
+        // the generic HID shapes below — a tablet in pen mode does
+        // not present a PTP descriptor, and binding it as mouse/
+        // generic would lose pressure/tilt.
+        if hid::wacom::is_wacom_tablet(dev_vid, dev_pid)
+            && hid::wacom::try_bind_wacom_already_addressed(
+                xhci_dev, slot_id, dev_vid, dev_pid, &cfg_blob,
+            )
+            .await
+            .is_ok()
+        {
+            return AttachOutcome::WacomTablet;
+        }
         // PTP touchpad first — HID class with Report descriptor
         // shape matching a precision-touchpad device.
         if let Some((iface, hid_off, ep)) = hid::touchpad::find_hid_interface(&cfg_blob) {
