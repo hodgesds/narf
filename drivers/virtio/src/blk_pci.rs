@@ -12,7 +12,7 @@
 //! itself with `bus::register_pci_driver` for vendor 0x1AF4, device
 //! 0x1041 (modern virtio-blk).
 
-use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -38,11 +38,48 @@ use crate::{
 // with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
 pub use narf_drivers_virtio_blk::defs::{
     VIRTIO_BLK_CFG_DISCARD_SECTOR_ALIGNMENT, VIRTIO_BLK_CFG_MAX_DISCARD_SECTORS,
-    VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SECTORS, VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP,
-    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_WRITE_ZEROES, VIRTIO_BLK_PCI_DEVICE,
-    VIRTIO_BLK_PCI_VENDOR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH,
-    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
+    VIRTIO_BLK_CFG_MAX_SECURE_ERASE_SECTORS, VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SECTORS,
+    VIRTIO_BLK_CFG_NUM_QUEUES, VIRTIO_BLK_CFG_SECURE_ERASE_SECTOR_ALIGNMENT,
+    VIRTIO_BLK_CFG_TOPOLOGY_ALIGNMENT_OFFSET, VIRTIO_BLK_CFG_TOPOLOGY_MIN_IO_SIZE,
+    VIRTIO_BLK_CFG_TOPOLOGY_OPT_IO_SIZE, VIRTIO_BLK_CFG_TOPOLOGY_PHYSICAL_BLOCK_EXP,
+    VIRTIO_BLK_CFG_WCE, VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP,
+    VIRTIO_BLK_CFG_ZONED_MAX_ACTIVE_ZONES, VIRTIO_BLK_CFG_ZONED_MAX_APPEND_SECTORS,
+    VIRTIO_BLK_CFG_ZONED_MAX_OPEN_ZONES, VIRTIO_BLK_CFG_ZONED_MODEL,
+    VIRTIO_BLK_CFG_ZONED_WRITE_GRANULARITY, VIRTIO_BLK_CFG_ZONED_ZONE_SECTORS,
+    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_CONFIG_WCE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH,
+    VIRTIO_BLK_F_GEOMETRY, VIRTIO_BLK_F_LIFETIME, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_SECURE_ERASE, VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_F_SIZE_MAX, VIRTIO_BLK_F_TOPOLOGY,
+    VIRTIO_BLK_F_WRITE_ZEROES, VIRTIO_BLK_F_ZONED, VIRTIO_BLK_PCI_DEVICE, VIRTIO_BLK_PCI_VENDOR,
+    VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_LIFETIME,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_SECURE_ERASE, VIRTIO_BLK_T_WRITE_ZEROES,
 };
+
+/// Host cap on F_MQ request queues set up (Linux bounds by CPU
+/// count; NARF caps queue DMA at probe like the other classes).
+pub const MAX_BLK_QUEUES: u16 = 8;
+
+/// Negotiated virtio-blk config snapshot (#4106). Fields are zero /
+/// false when their feature was not negotiated.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlkFeatures {
+    pub negotiated: u64,
+    pub size_max: u32,
+    pub seg_max: u32,
+    pub blk_size: u32,
+    pub read_only: bool,
+    pub physical_block_exp: u8,
+    pub alignment_offset: u8,
+    pub min_io_size: u16,
+    pub opt_io_size: u32,
+    pub writeback: bool,
+    pub num_queues: u16,
+    pub zone_sectors: u32,
+    pub max_open_zones: u32,
+    pub max_active_zones: u32,
+    pub max_append_sectors: u32,
+    pub zone_write_granularity: u32,
+    pub zone_model: u8,
+}
 
 /// Max sectors per virtio-blk read round-trip. 128 × 512 B = 64 KiB, the
 /// size of one contiguous coherent payload (order-4 buddy block). Bounds
@@ -169,6 +206,12 @@ pub struct VirtioBlkPci {
     /// Queue 0 with its queued request table (chains, header/status
     /// slots, completion matching) — see [`crate::blk_mq`].
     mq: alloc::sync::Arc<crate::blk_mq::BlkQueue>,
+    /// Extra F_MQ request queues (device queues 1..), round-robined
+    /// by the synchronous paths; queue 0 stays `mq`.
+    extra_mqs: alloc::vec::Vec<alloc::sync::Arc<crate::blk_mq::BlkQueue>>,
+    _extra_q_bufs: alloc::vec::Vec<DmaBuffer>,
+    next_queue: AtomicUsize,
+    features: BlkFeatures,
     /// DMA buffer holding the descriptor table + avail + used rings.
     _q_buf: DmaBuffer,
     /// Negotiated queue size.
@@ -236,16 +279,33 @@ impl VirtioBlkPci {
 
         // 3-5. Shared transport bring-up (#4102): reset+wait,
         // ACK/DRIVER, VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when
-        // offered, plus FLUSH/DISCARD/WRITE_ZEROES when offered
-        // (without FLUSH the SyncBlock advertisement would be a lie,
-        // #841); FEATURES_OK verified, FAILED on rejection.
+        // offered, plus every class feature we implement (#4106) —
+        // size/seg limits, geometry, RO, blk_size, topology,
+        // config-WCE, MQ, lifetime, secure-erase and zoned
+        // characteristics (zone ops are refused by name below
+        // until a zoned block layer exists; the characteristics
+        // are decoded and exposed, as Linux exposes them via
+        // queue limits only under CONFIG_BLK_DEV_ZONED). Without
+        // FLUSH the SyncBlock advertisement would be a lie (#841);
+        // FEATURES_OK verified, FAILED on rejection.
         // SAFETY: caller-owned device.
         let negotiated = unsafe {
             crate::pci::bring_up(
                 &common,
-                (1u64 << VIRTIO_BLK_F_FLUSH)
+                (1u64 << VIRTIO_BLK_F_SIZE_MAX)
+                    | (1u64 << VIRTIO_BLK_F_SEG_MAX)
+                    | (1u64 << VIRTIO_BLK_F_GEOMETRY)
+                    | (1u64 << VIRTIO_BLK_F_RO)
+                    | (1u64 << VIRTIO_BLK_F_BLK_SIZE)
+                    | (1u64 << VIRTIO_BLK_F_FLUSH)
+                    | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
+                    | (1u64 << VIRTIO_BLK_F_CONFIG_WCE)
+                    | (1u64 << VIRTIO_BLK_F_MQ)
                     | (1u64 << VIRTIO_BLK_F_DISCARD)
-                    | (1u64 << VIRTIO_BLK_F_WRITE_ZEROES),
+                    | (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
+                    | (1u64 << VIRTIO_BLK_F_LIFETIME)
+                    | (1u64 << VIRTIO_BLK_F_SECURE_ERASE)
+                    | (1u64 << VIRTIO_BLK_F_ZONED),
             )
         }?;
         let flush_supported = negotiated & (1u64 << VIRTIO_BLK_F_FLUSH) != 0;
@@ -282,6 +342,109 @@ impl VirtioBlkPci {
                 && device_cfg.length > VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP
                 // SAFETY: bounds checked against mapped length.
                 && unsafe { device_cfg.read8(VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP) } != 0,
+            max_secure_erase_sectors: if negotiated & (1u64 << VIRTIO_BLK_F_SECURE_ERASE) != 0 {
+                cfg32(VIRTIO_BLK_CFG_MAX_SECURE_ERASE_SECTORS)
+            } else {
+                0
+            },
+            secure_erase_alignment_sectors: if negotiated & (1u64 << VIRTIO_BLK_F_SECURE_ERASE) != 0
+            {
+                cfg32(VIRTIO_BLK_CFG_SECURE_ERASE_SECTOR_ALIGNMENT)
+            } else {
+                0
+            },
+        };
+        let cfg8 = |off: u64| -> u8 {
+            if device_cfg.length > off {
+                // SAFETY: bounds checked against mapped length.
+                unsafe { device_cfg.read8(off) }
+            } else {
+                0
+            }
+        };
+        let cfg16 = |off: u64| -> u16 {
+            if device_cfg.length >= off + 2 {
+                // SAFETY: bounds checked against mapped length.
+                unsafe { device_cfg.read16(off) }
+            } else {
+                0
+            }
+        };
+        let has = |bit: u64| negotiated & (1u64 << bit) != 0;
+        let features = BlkFeatures {
+            negotiated,
+            size_max: if has(VIRTIO_BLK_F_SIZE_MAX) {
+                cfg32(8)
+            } else {
+                0
+            },
+            seg_max: if has(VIRTIO_BLK_F_SEG_MAX) {
+                cfg32(12)
+            } else {
+                0
+            },
+            blk_size: if has(VIRTIO_BLK_F_BLK_SIZE) {
+                cfg32(20)
+            } else {
+                0
+            },
+            read_only: has(VIRTIO_BLK_F_RO),
+            physical_block_exp: if has(VIRTIO_BLK_F_TOPOLOGY) {
+                cfg8(VIRTIO_BLK_CFG_TOPOLOGY_PHYSICAL_BLOCK_EXP)
+            } else {
+                0
+            },
+            alignment_offset: if has(VIRTIO_BLK_F_TOPOLOGY) {
+                cfg8(VIRTIO_BLK_CFG_TOPOLOGY_ALIGNMENT_OFFSET)
+            } else {
+                0
+            },
+            min_io_size: if has(VIRTIO_BLK_F_TOPOLOGY) {
+                cfg16(VIRTIO_BLK_CFG_TOPOLOGY_MIN_IO_SIZE)
+            } else {
+                0
+            },
+            opt_io_size: if has(VIRTIO_BLK_F_TOPOLOGY) {
+                cfg32(VIRTIO_BLK_CFG_TOPOLOGY_OPT_IO_SIZE)
+            } else {
+                0
+            },
+            writeback: has(VIRTIO_BLK_F_CONFIG_WCE) && cfg8(VIRTIO_BLK_CFG_WCE) != 0,
+            num_queues: if has(VIRTIO_BLK_F_MQ) {
+                cfg16(VIRTIO_BLK_CFG_NUM_QUEUES)
+            } else {
+                1
+            },
+            zone_sectors: if has(VIRTIO_BLK_F_ZONED) {
+                cfg32(VIRTIO_BLK_CFG_ZONED_ZONE_SECTORS)
+            } else {
+                0
+            },
+            max_open_zones: if has(VIRTIO_BLK_F_ZONED) {
+                cfg32(VIRTIO_BLK_CFG_ZONED_MAX_OPEN_ZONES)
+            } else {
+                0
+            },
+            max_active_zones: if has(VIRTIO_BLK_F_ZONED) {
+                cfg32(VIRTIO_BLK_CFG_ZONED_MAX_ACTIVE_ZONES)
+            } else {
+                0
+            },
+            max_append_sectors: if has(VIRTIO_BLK_F_ZONED) {
+                cfg32(VIRTIO_BLK_CFG_ZONED_MAX_APPEND_SECTORS)
+            } else {
+                0
+            },
+            zone_write_granularity: if has(VIRTIO_BLK_F_ZONED) {
+                cfg32(VIRTIO_BLK_CFG_ZONED_WRITE_GRANULARITY)
+            } else {
+                0
+            },
+            zone_model: if has(VIRTIO_BLK_F_ZONED) {
+                cfg8(VIRTIO_BLK_CFG_ZONED_MODEL)
+            } else {
+                0
+            },
         };
 
         // 6. Queue 0 setup.
@@ -322,6 +485,48 @@ impl VirtioBlkPci {
             common.write16(CC_QUEUE_ENABLE, 1);
         }
 
+        // 6b. F_MQ extra request queues: config num_queues clamped
+        // to the transport queue count and the host cap, using the
+        // pure clamp decision in blk.rs. A queue that cannot be
+        // sized stops the extras (queue 0 remains usable).
+        let want_queues = crate::blk::blk_mq_queue_count(
+            has(VIRTIO_BLK_F_MQ),
+            features.num_queues,
+            MAX_BLK_QUEUES as usize,
+        )
+        .min(n_q as usize);
+        let mut extra_raw: alloc::vec::Vec<(u16, u16, VirtqueueLayout, DmaBuffer, u16)> =
+            alloc::vec::Vec::new();
+        for idx in 1..want_queues as u16 {
+            // SAFETY: queue_select=idx; queue_size returns its max.
+            let qmax = unsafe {
+                common.write16(CC_QUEUE_SELECT, idx);
+                common.read16(CC_QUEUE_SIZE)
+            };
+            if qmax == 0 {
+                break;
+            }
+            let qs = qsize.min(qmax);
+            let buf = match narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0) {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            let Some(lay) = VirtqueueLayout::new(qs, buf.dma_addr().raw()) else {
+                break;
+            };
+            // SAFETY: identity-mapped MMIO, queue idx selected.
+            let nof = unsafe {
+                common.write16(CC_QUEUE_SIZE, qs);
+                common.write64_split(CC_QUEUE_DESC, lay.desc_table);
+                common.write64_split(CC_QUEUE_DRIVER, lay.avail_ring);
+                common.write64_split(CC_QUEUE_DEVICE, lay.used_ring);
+                let nof = common.read16(CC_QUEUE_NOTIFY_OFF);
+                common.write16(CC_QUEUE_ENABLE, 1);
+                nof
+            };
+            extra_raw.push((idx, qs, lay, buf, nof));
+        }
+
         // 7. DRIVER_OK.
         // SAFETY: same.
         unsafe {
@@ -351,12 +556,41 @@ impl VirtioBlkPci {
         queue.set_event_idx(negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0);
         let notify_off = (queue_notify_off as u64) * (notify_off_multiplier as u64);
         let mq = crate::blk_mq::BlkQueue::new(queue, qsize, notify, notify_off, pool);
+        let mut extra_mqs = alloc::vec::Vec::new();
+        let mut extra_q_bufs = alloc::vec::Vec::new();
+        for (idx, qs, lay, buf, nof) in extra_raw {
+            let epool = narf_io::dma_alloc_coherent(
+                &dma,
+                (((qs / 3).max(1) as usize) * crate::blk_mq::SLOT_BYTES).max(4096),
+                DomainId::DRIVER_0,
+            )
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+            // SAFETY: caller-owned notify cap, remapped per queue.
+            let enotify = unsafe { map_cap(device, &caps.notify) }?;
+            // SAFETY: coherent queue page, exclusively owned.
+            let mut eq = unsafe { Virtqueue::new(lay) };
+            eq.set_event_idx(negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0);
+            let emq = crate::blk_mq::BlkQueue::new(
+                eq,
+                qs,
+                enotify,
+                (nof as u64) * (notify_off_multiplier as u64),
+                epool,
+            );
+            emq.set_queue_idx(idx);
+            extra_mqs.push(emq);
+            extra_q_bufs.push(buf);
+        }
 
         Ok(Self {
             dma,
             common,
             device_cfg,
             mq,
+            extra_mqs,
+            _extra_q_bufs: extra_q_bufs,
+            next_queue: AtomicUsize::new(0),
+            features,
             _q_buf: q_buf,
             qsize,
             irq_vector: None,
@@ -473,8 +707,11 @@ impl VirtioBlkPci {
             core::ptr::copy_nonoverlapping(data.as_ptr(), payload.cpu_mut_ptr::<u8>(), data.len());
         }
         compiler_fence(Ordering::Release);
+        if self.features.read_only {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
         let status = crate::blk_mq::submit_sync(
-            &self.mq,
+            self.next_mq(),
             crate::blk_mq::BlkOp::Write,
             sector,
             Some(alloc::sync::Arc::new(payload)),
@@ -495,6 +732,76 @@ impl VirtioBlkPci {
         self.discard
     }
 
+    /// Negotiated feature/config snapshot (#4106).
+    pub fn features(&self) -> BlkFeatures {
+        self.features
+    }
+
+    /// Number of request queues set up (1 without F_MQ).
+    pub fn queue_count(&self) -> usize {
+        1 + self.extra_mqs.len()
+    }
+
+    /// Next request queue, round-robin across F_MQ queues.
+    pub fn next_mq(&self) -> &alloc::sync::Arc<crate::blk_mq::BlkQueue> {
+        let n = self.queue_count();
+        if n == 1 {
+            return &self.mq;
+        }
+        let i = self.next_queue.fetch_add(1, Ordering::Relaxed) % n;
+        if i == 0 {
+            &self.mq
+        } else {
+            &self.extra_mqs[i - 1]
+        }
+    }
+
+    /// Secure-erase `[sector, sector+sectors)` in chunks of the
+    /// negotiated max. Refused when F_SECURE_ERASE was not
+    /// negotiated or the device is read-only.
+    pub fn secure_erase(&self, sector: u64, sectors: u64) -> Result<(), VirtioPciError> {
+        let max = self.discard.max_secure_erase_sectors;
+        if max == 0 || self.features.read_only {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
+        for (at, n) in crate::blk_mq::discard_chunks(sector, sectors, max) {
+            let status = crate::blk_mq::submit_sync(
+                self.next_mq(),
+                crate::blk_mq::BlkOp::SecureErase,
+                at,
+                None,
+                n as usize,
+            )?;
+            crate::blk_mq::ok(status)?;
+        }
+        Ok(())
+    }
+
+    /// Storage lifetime data (`VIRTIO_BLK_T_GET_LIFETIME`) into
+    /// `out`; refused when F_LIFETIME was not negotiated.
+    pub fn get_lifetime(&self, out: &mut [u8]) -> Result<(), VirtioPciError> {
+        if self.features.negotiated & (1u64 << VIRTIO_BLK_F_LIFETIME) == 0 || out.is_empty() {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
+        let payload = narf_io::dma_alloc_coherent(&self.dma, out.len(), DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let payload = alloc::sync::Arc::new(payload);
+        let status = crate::blk_mq::submit_sync(
+            self.next_mq(),
+            crate::blk_mq::BlkOp::GetLifetime,
+            0,
+            Some(alloc::sync::Arc::clone(&payload)),
+            out.len(),
+        )?;
+        crate::blk_mq::ok(status)?;
+        compiler_fence(Ordering::Acquire);
+        // SAFETY: live coherent buffer the device finished writing.
+        unsafe {
+            core::ptr::copy_nonoverlapping(payload.cpu_ptr::<u8>(), out.as_mut_ptr(), out.len());
+        }
+        Ok(())
+    }
+
     /// Drain the device's volatile write cache with a
     /// VIRTIO_BLK_T_FLUSH request (VirtIO 1.2 §5.2.6): a header-only
     /// chain, no payload. Returns Ok(()) without touching the
@@ -507,7 +814,8 @@ impl VirtioBlkPci {
         if !self.flush_supported {
             return Ok(());
         }
-        let status = crate::blk_mq::submit_sync(&self.mq, crate::blk_mq::BlkOp::Flush, 0, None, 0)?;
+        let status =
+            crate::blk_mq::submit_sync(self.next_mq(), crate::blk_mq::BlkOp::Flush, 0, None, 0)?;
         crate::blk_mq::ok(status)
     }
 
@@ -534,7 +842,7 @@ impl VirtioBlkPci {
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let payload = alloc::sync::Arc::new(payload);
         let status = crate::blk_mq::submit_sync(
-            &self.mq,
+            self.next_mq(),
             crate::blk_mq::BlkOp::Read,
             sector,
             Some(alloc::sync::Arc::clone(&payload)),
@@ -632,10 +940,10 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
     fn lba_size(&self) -> u32 {
         512
     }
-    /// No VIRTIO_BLK_F_TOPOLOGY is negotiated; like Linux
+    /// F_TOPOLOGY is negotiated when offered (#4106); like Linux
     /// `virtblk_probe` (`.features = BLK_FEAT_ROTATIONAL`) the
-    /// disk is treated as rotational. Discard/write-zeroes
-    /// limits report exactly what was negotiated (#4106).
+    /// disk is still treated as rotational. Discard/write-zeroes
+    /// limits report exactly what was negotiated.
     fn topology(&self) -> narf_block::BlockTopology {
         let d = probed_device_ref()
             .map(|dev| dev.discard_limits())

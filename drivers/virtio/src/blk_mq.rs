@@ -38,7 +38,8 @@ use narf_time::timer::{self as wheel, TimerList, TimerRef};
 
 use crate::blk_pci::{
     STALLED_QUEUE_STATE, STALLED_REQUEST, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD,
-    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_LIFETIME, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_T_SECURE_ERASE, VIRTIO_BLK_T_WRITE_ZEROES,
 };
 use crate::pci::{VirtioPciError, VirtioRegion};
 use crate::queue::{VirtqDesc, Virtqueue, VIRTQ_DESC_F_WRITE};
@@ -79,6 +80,11 @@ pub enum BlkOp {
     WriteZeroes {
         unmap: bool,
     },
+    /// `VIRTIO_BLK_T_SECURE_ERASE`; segment as for Discard.
+    SecureErase,
+    /// `VIRTIO_BLK_T_GET_LIFETIME`; device writes lifetime data
+    /// into the payload buffer (read direction).
+    GetLifetime,
 }
 
 /// Negotiated discard / write-zeroes limits (VirtIO 1.2
@@ -91,6 +97,9 @@ pub struct BlkDiscardLimits {
     pub discard_alignment_sectors: u32,
     pub max_write_zeroes_sectors: u32,
     pub write_zeroes_may_unmap: bool,
+    /// Secure-erase limits (zero max = not negotiated).
+    pub max_secure_erase_sectors: u32,
+    pub secure_erase_alignment_sectors: u32,
 }
 
 /// Split `[lba, lba+blocks)` into chunks of at most `max`
@@ -167,6 +176,8 @@ pub struct BlkQueue {
     queue: IrqSafeSpinLock<Option<Virtqueue>>,
     notify: VirtioRegion,
     notify_off: u64,
+    /// Device queue index kicked on submit (F_MQ queues > 0).
+    queue_idx: u16,
     /// Header/status slots, `slots.len() * SLOT_BYTES` bytes.
     pool: DmaBuffer,
     slots: Box<[Slot]>,
@@ -224,6 +235,7 @@ impl BlkQueue {
             queue: IrqSafeSpinLock::new(Some(queue)),
             notify,
             notify_off,
+            queue_idx: 0,
             pool,
             slots: slots.into_boxed_slice(),
             tags: IrqSafeSpinLock::new(TagState {
@@ -245,6 +257,22 @@ impl BlkQueue {
             .queue
             .store(Arc::as_ptr(&q) as *mut BlkQueue, Ordering::Release);
         q
+    }
+
+    /// Set the device queue index kicked on submit. Call once
+    /// after construction, before the queue serves I/O (F_MQ).
+    pub fn set_queue_idx(self: &Arc<Self>, idx: u16) {
+        // SAFETY: single-threaded bring-up; no submit can race the
+        // write because the Arc has not been published yet.
+        unsafe {
+            let p = Arc::as_ptr(self) as *mut Self;
+            (*p).queue_idx = idx;
+        }
+    }
+
+    /// Device queue index this queue kicks.
+    pub fn queue_idx(&self) -> u16 {
+        self.queue_idx
     }
 
     /// Requests the queue can hold at once.
@@ -351,13 +379,13 @@ impl BlkQueue {
         len: usize,
     ) -> Result<ReqId, VirtioPciError> {
         let segs: Vec<(u64, u32)> = match (&payload, op) {
-            (Some(p), BlkOp::Read | BlkOp::Write) => {
+            (Some(p), BlkOp::Read | BlkOp::Write | BlkOp::GetLifetime) => {
                 if len == 0 || len > p.len() {
                     return Err(VirtioPciError::QueueTooSmall);
                 }
                 alloc::vec![(p.dma_addr().raw(), len as u32)]
             }
-            (None, BlkOp::Discard | BlkOp::WriteZeroes { .. }) => {
+            (None, BlkOp::Discard | BlkOp::WriteZeroes { .. } | BlkOp::SecureErase) => {
                 // One segment in the slot's spare bytes (header
                 // 0..16, status 16, segment 32..48 of 64); the
                 // header sector field is 0 for these types and
@@ -385,7 +413,7 @@ impl BlkQueue {
             _ => Vec::new(),
         };
         let header_sector = match op {
-            BlkOp::Discard | BlkOp::WriteZeroes { .. } => 0,
+            BlkOp::Discard | BlkOp::WriteZeroes { .. } | BlkOp::SecureErase => 0,
             _ => sector,
         };
         self.post_segments(slot, op, header_sector, &segs, payload, None)
@@ -414,6 +442,8 @@ impl BlkQueue {
             BlkOp::Flush => VIRTIO_BLK_T_FLUSH,
             BlkOp::Discard => VIRTIO_BLK_T_DISCARD,
             BlkOp::WriteZeroes { .. } => VIRTIO_BLK_T_WRITE_ZEROES,
+            BlkOp::SecureErase => VIRTIO_BLK_T_SECURE_ERASE,
+            BlkOp::GetLifetime => VIRTIO_BLK_T_GET_LIFETIME,
         };
         let header_phys = self.header_phys(slot);
         // SAFETY: the pool is a live coherent buffer; the slot's 64 bytes are
@@ -440,7 +470,7 @@ impl BlkQueue {
                 descs.push(VirtqDesc {
                     addr,
                     len,
-                    flags: if op == BlkOp::Read {
+                    flags: if op == BlkOp::Read || op == BlkOp::GetLifetime {
                         VIRTQ_DESC_F_WRITE
                     } else {
                         0
@@ -485,7 +515,7 @@ impl BlkQueue {
         compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
-            self.notify.write16(self.notify_off, 0);
+            self.notify.write16(self.notify_off, self.queue_idx);
         }
         self.arm_timer(deadline);
         Ok(ReqId { slot })

@@ -917,6 +917,12 @@ pub enum PageTableFormat {
     /// `io-pgtable-arm.c` `ARM_64_LPAE_S2`): type `0b11` table/page,
     /// MemAttr OIWB, S2AP at bits 7:6, inner-shareable, AF set, XN.
     ArmS2,
+    /// virtio-iommu: no guest page table is walked by the device;
+    /// mappings are pushed with MAP/UNMAP requests via
+    /// [`IommuHw::map_range`]. The in-memory table is bookkeeping
+    /// (software translate / direct-mapping checks) in VT-d leaf
+    /// encoding.
+    Virtio,
 }
 
 /// Levels of every NARF per-domain table: 4 × 9 index bits + 12-bit
@@ -954,6 +960,7 @@ impl PageTableFormat {
             PageTableFormat::AmdV1 => pte & AMDV1_PR != 0,
             PageTableFormat::VtdSecondStage => pte & (VTDSS_R | VTDSS_W) != 0,
             PageTableFormat::ArmS2 => pte & 0b11 == ARMS2_TYPE_TABLE,
+            PageTableFormat::Virtio => pte & (VTDSS_R | VTDSS_W) != 0,
         }
     }
 
@@ -974,6 +981,7 @@ impl PageTableFormat {
             }
             PageTableFormat::VtdSecondStage => VTDSS_R | VTDSS_W | oa,
             PageTableFormat::ArmS2 => ARMS2_TYPE_TABLE | oa,
+            PageTableFormat::Virtio => VTDSS_R | VTDSS_W | oa,
         }
     }
 
@@ -996,6 +1004,16 @@ impl PageTableFormat {
                 e
             }
             PageTableFormat::VtdSecondStage => {
+                let mut e = oa;
+                if perms.read() {
+                    e |= VTDSS_R;
+                }
+                if perms.write() {
+                    e |= VTDSS_W;
+                }
+                e
+            }
+            PageTableFormat::Virtio => {
                 let mut e = oa;
                 if perms.read() {
                     e |= VTDSS_R;
@@ -1034,6 +1052,7 @@ impl PageTableFormat {
             PageTableFormat::ArmS2 => IommuPerms::from_bits(
                 ((pte & ARMS2_S2AP_READ != 0) as u8) | (((pte & ARMS2_S2AP_WRITE != 0) as u8) << 1),
             ),
+            PageTableFormat::Virtio => IommuPerms::from_bits((pte & 0b11) as u8),
         }
     }
 }
@@ -1095,6 +1114,25 @@ pub trait IommuHw: Send + Sync {
     /// Default: none.
     fn direct_mappings(&self, _bdf: Bdf) -> alloc::vec::Vec<DirectMapping> {
         alloc::vec::Vec::new()
+    }
+    /// Push one mapping to a request-based backend (virtio-iommu
+    /// MAP). Page-table backends ignore this: their PTEs are the
+    /// mapping. Called after the bookkeeping PTEs are visible.
+    fn map_range(
+        &self,
+        _domain_id: u16,
+        _iova: u64,
+        _phys: u64,
+        _len: u64,
+        _perms: IommuPerms,
+    ) -> Result<(), IoError> {
+        Ok(())
+    }
+    /// Remove one mapping from a request-based backend
+    /// (virtio-iommu UNMAP, which also invalidates). Called from
+    /// teardown before `flush_iotlb`.
+    fn unmap_range(&self, _domain_id: u16, _iova: u64, _len: u64) -> Result<(), IoError> {
+        Ok(())
     }
 }
 
@@ -1569,6 +1607,10 @@ impl Paging {
             }
             self.pt.map_page(iova, iova, m.perms)?;
         }
+        // Request-based backends need the identity range pushed too;
+        // domain id is not known here, and direct mappings are
+        // per-device firmware ranges the virtio backend does not
+        // report, so this is a no-op for it today.
         Ok(())
     }
 
@@ -1583,6 +1625,10 @@ impl Paging {
         // PTE stores are globally visible before the invalidation command
         // is queued (invariant #4 style ordering on the CPU side).
         core::sync::atomic::fence(Ordering::SeqCst);
+        if let Err(e) = self.hw.0.unmap_range(domain_id, pfn << 12, pages << 12) {
+            self.iova.quarantine(pfn);
+            return Err(e);
+        }
         match self.hw.0.flush_iotlb(domain_id, pfn << 12, pages << 12) {
             Ok(()) => {
                 self.iova.free(pfn);
@@ -1838,6 +1884,13 @@ impl IommuDomain {
                 }
             }
             core::sync::atomic::fence(Ordering::SeqCst);
+            if let Err(e) =
+                p.hw.0
+                    .map_range(self.domain_id, pfn << 12, phys_base, pages << 12, perms)
+            {
+                p.teardown(self.domain_id, pfn, pages)?;
+                return Err(e);
+            }
             if let Err(e) = p.hw.0.sync_map(self.domain_id, pfn << 12, pages << 12) {
                 p.teardown(self.domain_id, pfn, pages)?;
                 return Err(e);

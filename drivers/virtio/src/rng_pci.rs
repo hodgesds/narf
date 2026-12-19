@@ -19,8 +19,8 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    bring_up, discover, driver_ok, map_cap, queue_max, setup_queue, VirtioCaps, VirtioPciError,
-    VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
+    bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
+    VirtioPciError, VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 
@@ -28,6 +28,9 @@ pub const VIRTIO_RNG_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_RNG_PCI_DEVICE: u16 = 0x1044;
 
 pub struct VirtioRngPci {
+    common: VirtioRegion,
+    pub irq_vector: Option<u8>,
+    msix: Option<narf_bus::MsixTable>,
     dma: DmaDevice,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
@@ -110,6 +113,9 @@ impl VirtioRngPci {
         let mut queue = unsafe { Virtqueue::new(layout) };
         queue.set_event_idx(negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0);
         Ok(Self {
+            common,
+            irq_vector: None,
+            msix: None,
             dma,
             notify,
             notify_off_multiplier,
@@ -118,6 +124,22 @@ impl VirtioRngPci {
             queue_notify_off,
             ready: true,
         })
+    }
+
+    /// Bind queue 0 to MSI-X (#4106).
+    ///
+    /// # Safety
+    /// Caller owns the device's BAR + cfg-space exclusively.
+    pub unsafe fn enable_msix(
+        &mut self,
+        cap: &Cap<BusDeviceCap, Write>,
+        device: &BusDevice,
+    ) -> Result<u8, VirtioPciError> {
+        // SAFETY: caller-asserted.
+        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, 0)? };
+        self.irq_vector = Some(v);
+        self.msix = Some(table);
+        Ok(v)
     }
 
     /// Diagnostic snapshot of the queue's used_idx — useful when a
