@@ -109,7 +109,10 @@ fn frame_half(out: &mut Vec<u8>, wrapped: &WrappedSlot) -> Result<(), SlotServic
     Ok(())
 }
 
-fn unframe_half(bytes: &[u8]) -> Result<(u64, &[u8], &[u8], usize), SlotServiceError> {
+/// One unframed half: `(epoch, params, blob, bytes consumed)`.
+type UnframedHalf<'a> = (u64, &'a [u8], &'a [u8], usize);
+
+fn unframe_half(bytes: &[u8]) -> Result<UnframedHalf<'_>, SlotServiceError> {
     if bytes.len() < 10 {
         return Err(SlotServiceError::Failed);
     }
