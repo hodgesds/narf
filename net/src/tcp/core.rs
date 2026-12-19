@@ -4289,10 +4289,6 @@ fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool)
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
 
-/// Build & send one data segment carrying `payload` from sequence
-/// number `seq`. Honours options (timestamps when negotiated) and
-/// updates the retransmit queue.
-
 /// Urgent pointer for a segment at `seq` carrying `payload_len`
 /// bytes: nonzero (with URG) when the pending urgent byte lies in
 /// this segment. Linux `tcp_urg` reads the mark as
@@ -4306,6 +4302,9 @@ fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
     }
 }
 
+/// Build & send one data segment carrying `payload` from sequence
+/// number `seq`. Honours options (timestamps when negotiated) and
+/// updates the retransmit queue.
 fn send_data(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     seq: u32,
@@ -5917,6 +5916,7 @@ fn send_stateless_rst6(
         Vec::new(),
         &[],
         false,
+        0,
     );
     let _ = iface.xmit(&frame);
 }
@@ -5982,6 +5982,7 @@ fn send_stateless_rst(
         Vec::new(),
         &[],
         false,
+        0,
     );
     if crate::tcp_stack::nf_tx_filter_in(
         net_ns_id,
@@ -7544,6 +7545,7 @@ pub fn __tcb_frame_pool_queue_for_test(
         Vec::new(),
         &[],
         false,
+        0,
     );
     match frame {
         TxFrame::Dma(f) => {
