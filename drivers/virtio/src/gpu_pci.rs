@@ -367,9 +367,15 @@ impl VirtioGpuPci {
         // VirGL accepted precisely when offered, blob/context-init
         // only alongside VirGL; FEATURES_OK verified, FAILED on
         // rejection.
+        // The complete offered bitmap is retained on the controller
+        // for capability diagnostics (`host_offers_virgl`); capture it
+        // from the select closure, as `bring_up_select` returns only
+        // the negotiated mask.
+        let mut offered_features = 0u64;
         // SAFETY: caller-owned device.
         let negotiated = unsafe {
             crate::pci::bring_up_select(&common, |feats| {
+                offered_features = feats;
                 let mut want = 0u64;
                 if features_offer_virgl(feats) {
                     want |= 1u64 << VIRTIO_GPU_F_VIRGL;
@@ -458,7 +464,7 @@ impl VirtioGpuPci {
             notify_off_multiplier,
             irq_vector,
             msix,
-            offered_features: feats,
+            offered_features,
             virgl_enabled,
             resource_blob_enabled,
             context_init_enabled,
