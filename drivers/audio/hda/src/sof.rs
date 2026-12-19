@@ -458,6 +458,7 @@ pub enum Reason {
     UnknownClass,
     DmicPresent,
     SoundWirePresent,
+    DmiChromebook,
     NoDspLinks,
     NoConfigRow,
     UnknownDevice,
@@ -472,6 +473,7 @@ impl Reason {
             Reason::UnknownClass => "unknown class, Linux selects legacy",
             Reason::DmicPresent => "DMICs in NHLT",
             Reason::SoundWirePresent => "SoundWire links in ACPI",
+            Reason::DmiChromebook => "Google Chromebook DMI row",
             Reason::NoDspLinks => "no DMIC/SoundWire links",
             Reason::NoConfigRow => "no intel-dsp-config row, SOF claims it",
             Reason::UnknownDevice => "no SOF platform for this device id",
@@ -514,6 +516,23 @@ pub fn decide(
     dsp_driver: Option<Driver>,
     links: LinkSummary,
 ) -> Decision {
+    decide_with_dmi(vendor, device, class, dsp_driver, links, false)
+}
+
+/// [`decide`] with the DMI input Linux's table consults. The
+/// Google Chromebook rows force SST on SKL/KBL-LP and SOF on the
+/// CNL..TGL/EHL generations even when Coreboot exposes no NHLT
+/// DMIC/SoundWire links; `google_chromebook` is the
+/// `DMI_SYS_VENDOR = "Google"` match reduced to a fact by the
+/// caller, which owns SMBIOS access.
+pub fn decide_with_dmi(
+    vendor: u16,
+    device: u16,
+    class: u32,
+    dsp_driver: Option<Driver>,
+    links: LinkSummary,
+    google_chromebook: bool,
+) -> Decision {
     let platform = if vendor == 0x8086 {
         platform(device)
     } else {
@@ -541,21 +560,27 @@ pub fn decide(
     };
     match platform.policy {
         Policy::SstOnlyIfDmic => {
-            if links.dmic {
+            if google_chromebook {
+                decision(Driver::Sst, Reason::DmiChromebook)
+            } else if links.dmic {
                 decision(Driver::Sst, Reason::DmicPresent)
             } else {
                 decision(Driver::Legacy, Reason::NoDspLinks)
             }
         }
         Policy::SofOnlyIfDmic => {
-            if links.dmic {
+            if google_chromebook {
+                decision(Driver::Sof, Reason::DmiChromebook)
+            } else if links.dmic {
                 decision(Driver::Sof, Reason::DmicPresent)
             } else {
                 decision(Driver::Legacy, Reason::NoDspLinks)
             }
         }
         Policy::SofOnlyIfDmicOrSdw => {
-            if links.sdw_link_mask != 0 {
+            if google_chromebook {
+                decision(Driver::Sof, Reason::DmiChromebook)
+            } else if links.sdw_link_mask != 0 {
                 decision(Driver::Sof, Reason::SoundWirePresent)
             } else if links.dmic {
                 decision(Driver::Sof, Reason::DmicPresent)
@@ -648,6 +673,26 @@ mod tests {
         let d = decide(0x8086, 0x51c8, 0x040180, None, links(true, 0));
         assert_eq!(d.driver, Driver::Legacy);
         assert_eq!(d.reason, Reason::UnknownClass);
+    }
+
+    #[test]
+    fn google_chromebook_dmi_forces_dsp_stack_without_nhlt() {
+        let skl = decide_with_dmi(0x8086, 0x9d70, CLASS_DSP_ONLY, None, links(false, 0), true);
+        assert_eq!(skl.driver, Driver::Sst);
+        assert_eq!(skl.reason, Reason::DmiChromebook);
+        let tgl = decide_with_dmi(0x8086, 0xa0c8, CLASS_HDA_DSP, None, links(false, 0), true);
+        assert_eq!(tgl.driver, Driver::Sof);
+        assert_eq!(tgl.reason, Reason::DmiChromebook);
+        // Forced legacy still wins over the DMI row, as in Linux.
+        let forced = decide_with_dmi(
+            0x8086,
+            0xa0c8,
+            CLASS_HDA_DSP,
+            parse_dsp_driver(1),
+            links(false, 0),
+            true,
+        );
+        assert_eq!(forced.driver, Driver::Legacy);
     }
 
     #[test]

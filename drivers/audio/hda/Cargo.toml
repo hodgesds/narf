@@ -33,7 +33,7 @@ builtin = [
     "dep:narf-io", "dep:narf-lib", "dep:narf-power", "dep:narf-scheduler",
     "dep:narf-time",
     "dep:narf-aml", "dep:narf-console", "dep:narf-interrupts", "dep:narf-memory",
-    "dep:narf-acpi",
+    "dep:narf-acpi", "dep:narf-firmware-smbios",
 ]
 module = []
 kernel-test = [
@@ -60,6 +60,7 @@ narf-console      = { path = "../../../console", optional = true }
 narf-interrupts   = { path = "../../../interrupts", optional = true }
 narf-memory       = { path = "../../../memory", optional = true }
 narf-acpi         = { path = "../../../acpi", optional = true }
+narf-firmware-smbios = { path = "../../../firmware/smbios", optional = true }
 
 narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
 
