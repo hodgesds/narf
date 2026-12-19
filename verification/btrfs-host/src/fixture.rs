@@ -229,7 +229,7 @@ pub fn mkfs(img: &Path, rootdir: &Path, spec: &MkfsSpec) -> Result<(), String> {
         drop(f);
         let out = if unshare {
             Command::new("unshare")
-                .args(["--map-root-user", "mkfs.btrfs"])
+                .args(["--map-root-user", "--map-group=0", "mkfs.btrfs"])
                 .args(&args)
                 .output()
         } else {
