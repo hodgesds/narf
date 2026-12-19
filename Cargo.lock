@@ -1338,6 +1338,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-pwm",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2172,6 +2173,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2504,6 +2506,7 @@ dependencies = [
  "narf-crypto",
  "narf-drivers",
  "narf-drivers-extcon",
+ "narf-drivers-i2c",
  "narf-drivers-platform-acpi-input",
  "narf-drivers-platform-samsung-hotkey",
  "narf-drivers-platform-system76-kbd",
@@ -2522,6 +2525,7 @@ dependencies = [
  "narf-memory",
  "narf-power",
  "narf-pwm",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
  "narf-tpm",
@@ -2912,6 +2916,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-power",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]
@@ -3045,6 +3050,7 @@ dependencies = [
  "narf-memory",
  "narf-net",
  "narf-power",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]
@@ -3889,6 +3895,7 @@ dependencies = [
  "narf-power",
  "narf-pwm",
  "narf-rcu",
+ "narf-regulator",
  "narf-scheduler",
  "narf-scmi",
  "narf-security",
@@ -4287,6 +4294,16 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-time",
+]
+
+[[package]]
+name = "narf-regulator"
+version = "7.0.0"
+dependencies = [
+ "narf-capabilities",
+ "narf-firmware-fdt",
+ "narf-kernel-test",
+ "narf-lib",
 ]
 
 [[package]]

@@ -160,6 +160,7 @@ members = [
     "usbpd",
     "pwm",
     "clk",
+    "regulator",
     "pinctrl",
     "shmem",
     "compat/relibc",

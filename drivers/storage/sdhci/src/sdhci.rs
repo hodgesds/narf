@@ -1727,6 +1727,9 @@ impl Sdhci {
     /// failure arm): POWER_ON off, 1 ms, POWER_ON on, preserving
     /// the 3.3 V field. Returns the recovery-required error.
     fn voltage_switch_power_cycle(&self) -> SdhciError {
+        // The I/O rail returns to 3.3 V with the card (#1053);
+        // best-effort here — the switch already failed.
+        let _ = dt::set_vqmmc_uv(3_300_000);
         let pwr = self.io.read8(REG_POWER_CONTROL);
         self.io.write8(REG_POWER_CONTROL, pwr & !POWER_ON);
         Self::sleep_ms(POWER_CYCLE_MS);
@@ -1742,11 +1745,14 @@ impl Sdhci {
     /// 1 ms, check DAT[3:0] == 1.
     ///
     /// POWER_CONTROL is deliberately untouched: the card supply
-    /// stays 3.3 V (the SD card's operating range is 2.7–3.6 V);
-    /// the 1.8 V signalling rail is the controller's own
-    /// HOST_CONTROL2-switched rail (on AMD FCH hosts Linux leaves
-    /// vqmmc unmodelled and the switch is exactly this register
-    /// dance). On failure the card is power-cycled by
+    /// stays 3.3 V (the SD card's operating range is 2.7–3.6 V).
+    /// The 1.8 V signalling rail is the controller's own
+    /// HOST_CONTROL2-switched rail, plus — where the board
+    /// declares a `vqmmc-supply` (#1053) — that regulator, asked
+    /// for 1.8 V before the host bit flips so the rail actually
+    /// follows; on boards without one (AMD FCH, Pi 4) the switch
+    /// is exactly this register dance. On failure the card is
+    /// power-cycled by
     /// `voltage_switch_power_cycle` and `VoltageSwitchFailed` is
     /// returned; the caller must re-identify.
     fn switch_signal_voltage(&self) -> Result<(), SdhciError> {
@@ -1760,6 +1766,17 @@ impl Sdhci {
             let _ = writeln!(
                 narf_console::Writer,
                 "  sdhci: DAT lines not low after CMD11; power-cycling",
+            );
+            return Err(self.voltage_switch_power_cycle());
+        }
+        // Ask the declared I/O rail for 1.8 V first (#1053): a
+        // rail that cannot reach it fails the switch before the
+        // host bit flips, instead of signalling at a voltage
+        // the rail never reached.
+        if dt::set_vqmmc_uv(1_800_000).is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  sdhci: vqmmc-supply refused 1.8 V; power-cycling",
             );
             return Err(self.voltage_switch_power_cycle());
         }

@@ -37,8 +37,8 @@
 //!   and the probe resolves it through the clock framework
 //!   (#1052), prepare/enabling it for the life of the host when
 //!   a provider is registered. On the Pi 4 the provider is the
-//!   CPRMAN, which has no clock provider yet, so resolution
-//!   defers: the core derives its divider from the CAPABILITIES
+//!   CPRMAN provider registers, resolution can defer: the core
+//!   derives its divider from the CAPABILITIES
 //!   base clock, which EMMC2 reports, and the firmware leaves
 //!   the CPRMAN clock running, as it does for the PL011
 //!   console. No clock rate is invented either way.
@@ -107,6 +107,13 @@ pub struct DtHost {
     /// (`BCM2711_CLOCK_EMMC2` / `BCM2835_CLOCK_EMMC` in Linux).
     pub clock_phandle: u32,
     pub clock_specifier: u32,
+    /// `vmmc-supply` provider phandle (card power rail, #1053),
+    /// when the node declares one.
+    pub vmmc_supply: Option<u32>,
+    /// `vqmmc-supply` provider phandle (I/O signalling rail,
+    /// #1053), when the node declares one. Its voltage follows
+    /// the 1.8 V signalling switch.
+    pub vqmmc_supply: Option<u32>,
     /// `broken-cd`: no card-detect pin (Pi 4 EMMC2).
     pub broken_cd: bool,
     pub bus_width: Option<u32>,
@@ -176,6 +183,8 @@ fn parse_props(
     let mut clocks = None;
     let mut broken_cd = false;
     let mut bus_width = None;
+    let mut vmmc_supply = None;
+    let mut vqmmc_supply = None;
     for (name, value) in props {
         match name {
             "compatible" => {
@@ -189,6 +198,12 @@ fn parse_props(
             "interrupts" => interrupts = Some(value),
             "clocks" => clocks = Some(value),
             "broken-cd" => broken_cd = true,
+            "vmmc-supply" => {
+                vmmc_supply = narf_regulator::dt_supply_phandle([("vmmc-supply", value)], "vmmc")
+            }
+            "vqmmc-supply" => {
+                vqmmc_supply = narf_regulator::dt_supply_phandle([("vqmmc-supply", value)], "vqmmc")
+            }
             "bus-width" if value.len() >= 4 => {
                 bus_width = Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
             }
@@ -227,6 +242,8 @@ fn parse_props(
         interrupt_cells: raw.len() / 4,
         clock_phandle,
         clock_specifier,
+        vmmc_supply,
+        vqmmc_supply,
         broken_cd,
         bus_width,
         // Filled by `parse_node` from the translator, which owns
@@ -424,6 +441,48 @@ pub fn dt_clock() -> Option<narf_clk::Clock> {
     DT_CLOCK.lock().clone()
 }
 
+/// The DT host's resolved supplies, held enabled for the life
+/// of the host (#1053): `vmmc` is the card power rail,
+/// `vqmmc` the I/O signalling rail whose voltage follows the
+/// 1.8 V switch. `None` where the node declares no rail —
+/// firmware state stands, as on the Pi 4.
+static DT_VMMC: IrqSafeSpinLock<Option<narf_regulator::Regulator>> = IrqSafeSpinLock::new(None);
+static DT_VQMMC: IrqSafeSpinLock<Option<narf_regulator::Regulator>> = IrqSafeSpinLock::new(None);
+
+/// Set the I/O signalling rail to `uv` when the board declares
+/// a `vqmmc-supply` (Linux `mmc_regulator_set_vqmmc`): the
+/// 1.8 V signalling switch asks for 1.8 V here *before* it
+/// flips HOST_CONTROL2, and the power-cycle recovery asks for
+/// 3.3 V again, so the rail the host bit assumes actually
+/// follows. No declared rail is `Ok` — the host's own switched
+/// rail is the whole story on those boards. A declared rail
+/// that refuses is an error the switch must not paper over.
+pub fn set_vqmmc_uv(uv: u32) -> Result<(), narf_regulator::RegulatorError> {
+    let rail = DT_VQMMC.lock().clone();
+    match rail {
+        Some(rail) => rail.set_voltage_exact_uv(uv).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// Resolve and enable one declared supply at probe. A declared
+/// rail whose provider has not registered, or that refuses to
+/// enable, fails the probe: running the host unpowered (or at
+/// a signalling voltage the rail never reached) corrupts
+/// silently, which is the failure #1053 exists to end.
+fn enable_supply(
+    blob: &[u8],
+    phandle: Option<u32>,
+) -> Result<Option<narf_regulator::Regulator>, narf_bus::ProbeError> {
+    let Some(phandle) = phandle else {
+        return Ok(None);
+    };
+    narf_regulator::register_dt_fixed_regulators(blob);
+    let rail = narf_regulator::lookup(phandle).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    rail.enable().map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    Ok(Some(rail))
+}
+
 /// Register the DT match. The Stage::Device `probe_all_dt` walk
 /// binds enabled nodes.
 pub fn register_dt_driver() {
@@ -455,6 +514,20 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let clock = narf_clk::lookup_recorded(host.clock_phandle, host.clock_specifier)
         .ok()
         .filter(|clock| clock.prepare_enable().is_ok());
+    // Regulator framework (#1053): enable the declared card
+    // power and I/O signalling rails before touching the host.
+    // Undeclared rails keep firmware state (Pi 4); declared
+    // rails that cannot resolve or enable fail the probe.
+    let vmmc = enable_supply(blob, host.vmmc_supply)?;
+    let vqmmc = match enable_supply(blob, host.vqmmc_supply) {
+        Ok(rail) => rail,
+        Err(e) => {
+            if let Some(rail) = &vmmc {
+                let _ = rail.disable();
+            }
+            return Err(e);
+        }
+    };
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
@@ -489,6 +562,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         Err(e) => {
             if let Some(clock) = &clock {
                 clock.disable_unprepare();
+            }
+            if let Some(rail) = &vmmc {
+                let _ = rail.disable();
+            }
+            if let Some(rail) = &vqmmc {
+                let _ = rail.disable();
             }
             let _ = writeln!(
                 narf_console::Writer,
@@ -557,6 +636,8 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         }
     }
     *DT_CLOCK.lock() = clock;
+    *DT_VMMC.lock() = vmmc;
+    *DT_VQMMC.lock() = vqmmc;
     *CONTROLLER.lock() = Some(dev);
     let is_emmc = publish_installed();
     narf_drivers::record_bound(narf_drivers::BoundDriver {

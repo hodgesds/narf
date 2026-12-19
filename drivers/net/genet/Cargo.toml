@@ -22,7 +22,7 @@ builtin = [
     "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-console", "dep:narf-interrupts",
     "dep:narf-drivers", "dep:narf-firmware-fdt", "dep:narf-io",
     "dep:narf-kernel-test", "dep:narf-lib", "dep:narf-memory",
-    "dep:narf-net", "dep:narf-scheduler", "dep:narf-time",
+    "dep:narf-net", "dep:narf-scheduler", "dep:narf-time", "dep:narf-regulator",
 ]
 
 [dependencies]
@@ -41,6 +41,7 @@ narf-memory       = { path = "../../../memory", optional = true }
 narf-net          = { path = "../../../net", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-time         = { path = "../../../time", optional = true }
+narf-regulator    = { path = "../../../regulator", optional = true }
 
 [lints]
 workspace = true

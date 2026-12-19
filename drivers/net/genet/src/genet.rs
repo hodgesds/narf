@@ -137,6 +137,9 @@ pub struct DtNode {
     /// DT `mac-address` / `local-mac-address`, when present and
     /// valid.
     pub mac: Option<[u8; 6]>,
+    /// `phy-supply` provider phandle (PHY power rail, #1053),
+    /// when the node declares one.
+    pub phy_supply: Option<u32>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -204,6 +207,7 @@ fn parse_props(
     let mut phy_mode = None;
     let mut phy_handle = None;
     let mut mac = None;
+    let mut phy_supply = None;
     for (name, value) in props {
         match name {
             "compatible" => {
@@ -220,6 +224,9 @@ fn parse_props(
                     .and_then(PhyMode::of_str);
             }
             "phy-handle" => phy_handle = cells_of(value).next(),
+            "phy-supply" => {
+                phy_supply = narf_regulator::dt_supply_phandle([("phy-supply", value)], "phy")
+            }
             "mac-address" | "local-mac-address" if value.len() >= 6 => {
                 let addr = [value[0], value[1], value[2], value[3], value[4], value[5]];
                 if mac_valid(addr) {
@@ -256,6 +263,7 @@ fn parse_props(
         phy_mode: phy_mode.ok_or(DtError::BadPhyMode)?,
         phy_addr,
         mac,
+        phy_supply,
     })
 }
 
@@ -778,6 +786,10 @@ impl Genet {
 
 static CONTROLLER: IrqSafeSpinLock<Option<Arc<Genet>>> = IrqSafeSpinLock::new(None);
 
+/// The declared `phy-supply` rail, held enabled for the life
+/// of the controller (#1053); `None` where undeclared.
+static PHY_SUPPLY: IrqSafeSpinLock<Option<narf_regulator::Regulator>> = IrqSafeSpinLock::new(None);
+
 /// Bound DT interrupt lines, kept for the kernel's lifetime.
 /// Index 0 is INTRL2_0 (default queue), index 1 INTRL2_1
 /// (priority queues); a slot stays `None` when that line could
@@ -970,6 +982,21 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     if CONTROLLER.lock().is_some() {
         return Ok(());
     }
+    // Regulator framework (#1053): enable the declared PHY
+    // power rail before bring-up reads the PHY ID. Undeclared
+    // keeps firmware state (Pi 4); a declared rail that cannot
+    // resolve or enable fails the probe rather than reading an
+    // unpowered PHY.
+    let phy_rail = match node.phy_supply {
+        Some(phandle) => {
+            narf_regulator::register_dt_fixed_regulators(blob);
+            let rail =
+                narf_regulator::lookup(phandle).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+            rail.enable().map_err(|_| narf_bus::ProbeError::BadDevice)?;
+            Some(rail)
+        }
+        None => None,
+    };
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
@@ -998,9 +1025,13 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                 path,
                 e
             );
+            if let Some(rail) = &phy_rail {
+                let _ = rail.disable();
+            }
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    *PHY_SUPPLY.lock() = phy_rail;
     // Publish the register window for the hard-IRQ handler
     // before binding: the handler services INTRL2 through it,
     // and no line is unmasked until it is set.

@@ -1046,6 +1046,7 @@ pub enum CapKind {
     I3cBus = 0x00D0,
     Pwm = 0x00D1,
     Clock = 0x00D2,
+    Regulator = 0x00D3,
 
     // Firmware
     Firmware = 0x00E0,
@@ -1195,6 +1196,7 @@ const KIND_NAMES: &[(&str, CapKind)] = &[
     ("I3cBus", CapKind::I3cBus),
     ("Pwm", CapKind::Pwm),
     ("Clock", CapKind::Clock),
+    ("Regulator", CapKind::Regulator),
     ("Firmware", CapKind::Firmware),
     ("FirmwareRegistry", CapKind::FirmwareRegistry),
     ("Bluetooth", CapKind::Bluetooth),
