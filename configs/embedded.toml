@@ -7,8 +7,8 @@
 # RTC, ...) are always in — see build/cargo-narf/src/dev/configs.rs.
 # Footprint budgets/census from the audit spec live in
 # build/cargo-narf/src/dev/configs.rs (FootprintBudget::EMBEDDED
-# + the exact-census test); measuring a built image against
-# them in the build stays the #1062 remainder.
+# + the exact-census test); `cargo narf ci embedded-budget
+# --image <built-image>` measures a built image against them.
 
 [drivers.net]
 aqc1xx = "n"

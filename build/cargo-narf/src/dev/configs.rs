@@ -161,11 +161,11 @@ use anyhow::{bail, Context, Result};
 pub const CORE_FEATURES: &[&str] = &["user-task-smp"];
 
 /// Embedded footprint budgets (issue #1062, audit spec §3): the
-/// ceilings the `embedded` preset is measured against. The build
-/// does not enforce them yet — measuring a built image and
-/// failing the build is the enforcement remainder — but the
+/// ceilings the `embedded` preset is measured against.
+/// `cargo narf ci embedded-budget --image <built-image>`
+/// measures a built image directly and fails over budget; the
 /// numbers and the check live here, next to the preset resolver,
-/// so the measuring lane and the census test share one table
+/// so the measuring command and the census test share one table
 /// instead of restating the audit numbers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FootprintBudget {
