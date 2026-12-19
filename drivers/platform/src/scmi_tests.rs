@@ -185,7 +185,7 @@ fn process(inner: &mut PeerInner) {
     let (status, reply_payload) = dispatch(inner, header, &payload);
     let mut reply = Vec::new();
     reply.extend_from_slice(&header.pack().to_le_bytes());
-    reply.extend_from_slice(&(status as i32).to_le_bytes());
+    reply.extend_from_slice(&status.to_le_bytes());
     reply.extend_from_slice(&reply_payload);
     let mut frame = alloc::vec![0u8; inner.channel.len()];
     let used = smt_frame(&reply, false, &mut frame).expect("fixture frame");
@@ -457,10 +457,10 @@ fn scmi_tree(base: u32, suffix: &'static [u8], clock_cells: u32, with_shmem: boo
     )
 }
 
-fn peer_factory(
-    peer: &Arc<ScpPeer>,
-) -> impl Fn(&ChannelDesc) -> Result<(Arc<dyn SmtChannel>, Arc<dyn MailboxDoorbell>), narf_bus::ProbeError>
-{
+type PeerFactoryResult =
+    Result<(Arc<dyn SmtChannel>, Arc<dyn MailboxDoorbell>), narf_bus::ProbeError>;
+
+fn peer_factory(peer: &Arc<ScpPeer>) -> impl Fn(&ChannelDesc) -> PeerFactoryResult {
     let peer = peer.clone();
     move |_desc| {
         Ok((
