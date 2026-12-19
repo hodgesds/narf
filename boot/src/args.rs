@@ -155,6 +155,17 @@ impl<'a> KernelCmdline<'a> {
         }
     }
 
+    /// The `init=<path>` value when it is an absolute path, whatever
+    /// it names: Linux execs that path as PID 1 from the root
+    /// filesystem (initramfs or mounted root), so `init=/bin/sh` and
+    /// `init=/init` are as valid as the distro paths
+    /// [`KernelCmdline::distro_init`] special-cases. `None` when
+    /// `init=` is absent, empty, or relative.
+    #[must_use]
+    pub fn init_path(&self) -> Option<&'a str> {
+        self.value("init").filter(|path| path.starts_with('/'))
+    }
+
     /// True iff the command line selects an installed distro init via
     /// `init=` — the boolean form of [`KernelCmdline::distro_init`], for
     /// callers that only need to know a distro root is in play (e.g. the
@@ -318,6 +329,26 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/args", smoke_distro_init_selection);
+
+    fn smoke_init_path_accepts_any_absolute_path() -> TestResult {
+        for (line, want) in [
+            ("", None),
+            ("init=", None),
+            ("init=relative/init", None),
+            ("init=/init", Some("/init")),
+            ("init=/bin/busybox -- sh /uname.sh", Some("/bin/busybox")),
+            (
+                "init=/usr/lib/systemd/systemd",
+                Some("/usr/lib/systemd/systemd"),
+            ),
+        ] {
+            if KernelCmdline::new(line).init_path() != want {
+                return TestResult::Fail("init_path selection differs");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/args", smoke_init_path_accepts_any_absolute_path);
 
     fn smoke_console_loglevel_obeys_order_and_bounds() -> TestResult {
         for (raw, expected) in [

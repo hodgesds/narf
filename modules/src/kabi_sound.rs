@@ -511,6 +511,7 @@ impl ModuleCard {
                     capture_default: self.capture_default,
                     noninterleaved: self.noninterleaved,
                     controls: Vec::new(),
+                    control_wires: Vec::new(),
                     pcm_devices: Vec::new(),
                     long_name: None,
                     mixer_name: None,

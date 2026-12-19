@@ -4421,7 +4421,7 @@ pub fn svm_exit_was_armed(intercepts: SvmIntercepts, exitcode: u64) -> bool {
 /// the guest reprogram the host's view of the machine.
 pub fn svm_minimum_intercepts() -> SvmIntercepts {
     SvmIntercepts {
-        cr: (1 << (16 + 0)) | (1 << (16 + 3)) | (1 << (16 + 4)),
+        cr: (1 << 16) | (1 << (16 + 3)) | (1 << (16 + 4)),
         dr: 0,
         exceptions: 0,
         misc1: SVM_MISC1_CPUID

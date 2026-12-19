@@ -115,14 +115,15 @@ impl VirtioBalloonPci {
         // and STATS_VQ; reporting/free-page-hint/deflate-on-OOM
         // remain remainder and are not claimed.
         // SAFETY: caller-owned device.
+        // SAFETY: caller-owned device.
         let negotiated = unsafe {
             bring_up(
                 &common,
                 VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ,
             )
         }?;
-        // SAFETY: caller-owned device.
         let device_cfg = match &caps.device_cfg {
+            // SAFETY: caller-owned device.
             Some(cap) => unsafe { map_cap(device, cap) }.ok(),
             None => None,
         };
@@ -189,6 +190,7 @@ impl VirtioBalloonPci {
         // inflated before probe is not ours to zero.
         let actual = device_cfg
             .as_ref()
+            // SAFETY: mapped device config cap.
             .map(|cfg| unsafe { cfg.read32(CFG_ACTUAL) })
             .unwrap_or(0);
         Ok(Self {

@@ -1818,15 +1818,12 @@ pub fn suspend_device(
     let plan = crate::rmi_suspend_plan::plan_suspend(inputs);
     let mut saved = inputs.current_nosleep;
     for step in plan.steps() {
-        match step {
-            crate::rmi_suspend_plan::SuspendStep::WriteSleepMode { wake_capable_mode } => {
-                saved = suspend_f01(transport, probe, wake_capable_mode)?;
-            }
-            // QuiescePump / SaveNosleep / ClearNosleep are
-            // subsumed by suspend_f01's read-modify-write;
-            // DisableIrq / EnableWake / HidSetPowerSleep /
-            // UsbAllowAutosuspend are transport steps.
-            _ => {}
+        // QuiescePump / SaveNosleep / ClearNosleep are
+        // subsumed by suspend_f01's read-modify-write;
+        // DisableIrq / EnableWake / HidSetPowerSleep /
+        // UsbAllowAutosuspend are transport steps.
+        if let crate::rmi_suspend_plan::SuspendStep::WriteSleepMode { wake_capable_mode } = step {
+            saved = suspend_f01(transport, probe, wake_capable_mode)?;
         }
     }
     Ok(crate::rmi_suspend_plan::RmiSuspendState {
@@ -2886,6 +2883,7 @@ pub fn probe_device_with_platform(
         },
     )
     .map_err(|_| TransportError::Protocol)?;
+    let optional = optional_functions(&table);
     Ok(Rmi4DeviceProbe {
         table,
         product,
@@ -2901,7 +2899,7 @@ pub fn probe_device_with_platform(
         f12_sensor,
         interrupt_map,
         platform,
-        optional: optional_functions(&table),
+        optional,
     })
 }
 

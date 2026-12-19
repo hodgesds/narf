@@ -4207,7 +4207,7 @@ fn smoke_btrfs_nested_subvolume_writable() -> TestResult {
     }
     // Rename across subvolume trees is EXDEV, as in Linux.
     if !matches!(
-        poll_once(snap.rename_to("inside.txt", &*root, "escaped.txt")),
+        poll_once(snap.rename_to("inside.txt", &*root, "escaped.txt", 0)),
         Some(Err(FsError::CrossDevice))
     ) {
         return TestResult::Fail("cross-subvolume rename was not EXDEV");

@@ -3254,6 +3254,7 @@ mod identity_tests {
 /// and deregistration happens only on teardown/reset/ban — not
 /// per job. Doorbell dispatch (P3) remains ungrounded in-tree and
 /// is not modelled here; dispatch stays SCHED_CONTEXT.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PersistentQueueRing {
     pub ring_bytes: u32,
@@ -3264,6 +3265,7 @@ pub(crate) struct PersistentQueueRing {
     pub banned: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueueAppend {
     /// Byte offset in ring, seqno stamp for the breadcrumb slot.
@@ -3280,6 +3282,7 @@ pub(crate) enum QueueAppend {
     RefuseBadJob,
 }
 
+#[cfg(test)]
 impl PersistentQueueRing {
     pub(crate) const fn new(ring_bytes: u32) -> Self {
         Self {
@@ -3364,6 +3367,7 @@ impl PersistentQueueRing {
 /// job. A queue bound to a VM refuses work for any other VM
 /// (PDP0/ASID stability). Doorbell dispatch (P3) stays
 /// ungrounded; dispatch remains SCHED_CONTEXT.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PersistentUserQueue {
     pub ring: PersistentQueueRing,
@@ -3372,6 +3376,7 @@ pub(crate) struct PersistentUserQueue {
     pub closed: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UserQueueVerdict {
     Appended { offset: u32, seqno: u32 },
@@ -3380,6 +3385,7 @@ pub(crate) enum UserQueueVerdict {
     RefuseRing(QueueAppend),
 }
 
+#[cfg(test)]
 impl PersistentUserQueue {
     pub(crate) fn create(ring_bytes: u32, vm_id: u32, priority: u8) -> Self {
         let mut ring = PersistentQueueRing::new(ring_bytes);

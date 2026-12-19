@@ -208,7 +208,7 @@ pub fn attempt() {
     };
     let (count, settled) = narf_bus::wakeup_count::pm_get_wakeup_count();
     if should_suspend(current, active_locks().len(), settled) {
-        SAVED_COUNT.store(count, Ordering::Release);
+        SAVED_COUNT.store(u64::from(count), Ordering::Release);
         SAVED_ARMED.store(true, Ordering::Release);
         let _ = request_sleep(target);
     }
@@ -230,7 +230,7 @@ pub fn on_resume() {
         current,
         active_locks().len(),
         SAVED_COUNT.load(Ordering::Acquire),
-        count,
+        u64::from(count),
         settled,
     ) {
         attempt();

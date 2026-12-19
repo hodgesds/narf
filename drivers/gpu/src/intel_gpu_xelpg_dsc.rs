@@ -1624,6 +1624,7 @@ pub(crate) const fn qp_bpp_index(bits_per_pixel_x16: u16) -> usize {
 /// (exact `intel_qp_tables.c` contents, blob 6f8e4ec5 in the Linux
 /// tree consulted; not derivable from the 8-bpc table), so
 /// `compute_params` still refuses bpc != 8 by name.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DscBpcVerdict {
     Admit(u8),
@@ -1631,6 +1632,7 @@ pub(crate) enum DscBpcVerdict {
     RefuseMstDeepColour,
 }
 
+#[cfg(test)]
 pub(crate) const fn dsc_bpc_verdict(
     sink_max_bpc: u8,
     source_max_bpc: u8,

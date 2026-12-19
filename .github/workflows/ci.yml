@@ -303,6 +303,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends btrfs-progs
+          # The restore oracle runs `btrfs restore -m` as root of a
+          # user namespace (`unshare --map-auto --map-root-user`) and
+          # chowns to the image owners; without a subuid/subgid range
+          # for the runner user that chown is EPERM (ci 50408003439).
+          echo "runner:100000:65536" | sudo tee -a /etc/subuid /etc/subgid
 
       - name: btrfs-host root scenario with crash cuts
         run: cargo narf smoke btrfs-host-rw --scenario root --seeds 1 --ops 1000 --cuts 16

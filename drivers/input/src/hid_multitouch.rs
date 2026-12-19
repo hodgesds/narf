@@ -2083,7 +2083,7 @@ macro_rules! __mt_quirk_bitflags {
     (
         $(#[$outer:meta])*
         pub struct $name:ident: $repr:ty {
-            $(const $flag:ident = $value:expr;)*
+            $($(#[$flag_attr:meta])* const $flag:ident = $value:expr;)*
         }
     ) => {
         $(#[$outer])*
@@ -2093,7 +2093,7 @@ macro_rules! __mt_quirk_bitflags {
 
         impl $name {
             pub const EMPTY: Self = Self(0);
-            $(pub const $flag: Self = Self($value);)*
+            $($(#[$flag_attr])* pub const $flag: Self = Self($value);)*
 
             #[inline] pub const fn bits(self) -> $repr { self.0 }
             #[inline] pub const fn from_bits_truncate(b: $repr) -> Self { Self(b) }

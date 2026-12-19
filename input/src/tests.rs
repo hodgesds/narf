@@ -1513,7 +1513,7 @@ kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_overrides);
 // F$30 extra buttons ride the frame tail (issue #4139): edges
 // only, only for declared keys, inside the frame's one SYN.
 fn smoke_evdev_mt_frame_tail_extra_buttons() -> TestResult {
-    use crate::evdev::{key, DeviceCaps, EventType, MtEvdevState, MtFrameTail, ROUTER};
+    use crate::evdev::{key, DeviceCaps, EvdevEvent, EventType, MtEvdevState, MtFrameTail, ROUTER};
     let mut caps = DeviceCaps::new();
     caps.add_key(key::BTN_SIDE);
     caps.add_key(key::BTN_FORWARD);
@@ -1532,13 +1532,13 @@ fn smoke_evdev_mt_frame_tail_extra_buttons() -> TestResult {
     while let Some(ev) = reader.poll_event() {
         events.push(ev);
     }
-    let has = |code: u16, value: i32| {
+    let has = |events: &[EvdevEvent], code: u16, value: i32| {
         events
             .iter()
             .any(|e| e.type_ == EventType::Key && e.code == code && e.value == value)
     };
-    if !has(key::BTN_SIDE, 1)
-        || has(key::BTN_EXTRA, 1)
+    if !has(&events, key::BTN_SIDE, 1)
+        || has(&events, key::BTN_EXTRA, 1)
         || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
     {
         ROUTER.unregister_device(id);
@@ -1557,7 +1557,7 @@ fn smoke_evdev_mt_frame_tail_extra_buttons() -> TestResult {
     while let Some(ev) = reader.poll_event() {
         events.push(ev);
     }
-    if !has(key::BTN_SIDE, 0) || !has(key::BTN_FORWARD, 1) {
+    if !has(&events, key::BTN_SIDE, 0) || !has(&events, key::BTN_FORWARD, 1) {
         ROUTER.unregister_device(id);
         return TestResult::Fail("extra button release/press edges missing");
     }

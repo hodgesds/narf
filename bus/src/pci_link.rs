@@ -293,7 +293,7 @@ pub struct LinkDowngrade {
 }
 
 impl LinkDowngrade {
-    pub fn any(self) -> bool {
+    pub const fn any(self) -> bool {
         self.speed || self.width
     }
 }
@@ -302,9 +302,9 @@ impl LinkDowngrade {
 /// no claim (a port that reads 0 is absent, not downgraded).
 pub const fn classify_downgrade(lnkcap: u32, lnksta: u16) -> LinkDowngrade {
     let max_speed = lnkcap & 0xf;
-    let cur_speed = u32::from(lnksta) & 0xf;
+    let cur_speed = (lnksta as u32) & 0xf;
     let max_width = (lnkcap >> 4) & 0x3f;
-    let cur_width = (u32::from(lnksta) >> 4) & 0x3f;
+    let cur_width = ((lnksta as u32) >> 4) & 0x3f;
     LinkDowngrade {
         speed: max_speed != 0 && cur_speed != 0 && cur_speed < max_speed,
         width: max_width != 0 && cur_width != 0 && cur_width < max_width,
@@ -673,7 +673,7 @@ mod tests {
             return TestResult::Fail("L1SS without L1/common support must refuse");
         }
         // Control 1 RMW preserves PCIPM + threshold bits.
-        if l1ss_ctl1_with_aspm(0xffff_ffff, L1SS_ASPM_L1_1) != (0xffff_ffff & !L1SS_ASPM_L1_2) {
+        if l1ss_ctl1_with_aspm(0xffff_ffff, L1SS_ASPM_L1_1) != !L1SS_ASPM_L1_2 {
             return TestResult::Fail("L1SS ctl1 replacement drift");
         }
         TestResult::Pass

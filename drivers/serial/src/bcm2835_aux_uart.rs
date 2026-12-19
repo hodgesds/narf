@@ -719,7 +719,7 @@ pub fn donatable_runs(ram: (u64, u64), reserved: &[(u64, u64)]) -> alloc::vec::V
             continue;
         }
         match runs.last_mut() {
-            Some((_, len)) if cur == runs.last().unwrap().0 + *len => *len += BLOCK,
+            Some((base, len)) if cur == *base + *len => *len += BLOCK,
             _ => runs.push(block),
         }
         cur += BLOCK;

@@ -491,7 +491,7 @@ pub const fn may_allocate(caps: u8) -> bool {
 /// RESET is never an unwind step. Returns opcodes in execution
 /// order in a fixed buffer plus their count.
 pub const fn admission_unwind(role: AdmissionRole, completed: usize) -> ([FwOpcode; 1], usize) {
-    if role != AdmissionRole::Refuse && completed > 0 {
+    if !matches!(role, AdmissionRole::Refuse) && completed > 0 {
         ([FwOpcode::Bye], 1)
     } else {
         ([FwOpcode::Bye], 0)

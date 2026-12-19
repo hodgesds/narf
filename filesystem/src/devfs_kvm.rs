@@ -136,8 +136,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};
 use narf_virt::abi::{
-    get_u32, get_u64, Errno, KvmResult, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_MEM_GUEST_MEMFD,
-    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RUN, KVM_SET_USER_MEMORY_REGION,
+    get_u32, get_u64, Errno, KvmResult, KVM_CHECK_EXTENSION as KVM_CHECK_EXTENSION_IOCTL,
+    KVM_CREATE_VCPU as KVM_CREATE_VCPU_IOCTL, KVM_MEM_GUEST_MEMFD, KVM_MEM_LOG_DIRTY_PAGES,
+    KVM_MEM_READONLY, KVM_RUN as KVM_RUN_IOCTL,
+    KVM_SET_USER_MEMORY_REGION as KVM_SET_USER_MEMORY_REGION_IOCTL,
     KVM_USERSPACE_MEMORY_REGION_SIZE,
 };
 use narf_virt::chardev::{
@@ -756,14 +758,14 @@ fn dispatch_routed(
             KvmHost::dispatch_system_query(cmd, arg, buf).unwrap_or(Err(Errno::Einval))
         }
         FdKind::Vm => {
-            if cmd == KVM_CHECK_EXTENSION {
+            if cmd == KVM_CHECK_EXTENSION_IOCTL {
                 return Ok(KvmHost::check_extension_for(arg as u32, Some(file.vm)));
             }
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
             let bridge = bridge_handle(registry);
             let mut vm = lock_vm(&handle);
             let result = vm.dispatch_at(cmd, arg, buf, pins, narf_time::monotonic_ns());
-            if cmd == KVM_CREATE_VCPU {
+            if cmd == KVM_CREATE_VCPU_IOCTL {
                 if let Ok(id) = result {
                     // Construct the real vendor backend on the
                     // CREATE_VCPU path (seam 1/5), still under
@@ -787,7 +789,7 @@ fn dispatch_routed(
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
             let bridge = bridge_handle(registry);
             let mut vm = lock_vm(&handle);
-            if cmd == KVM_RUN {
+            if cmd == KVM_RUN_IOCTL {
                 // Residency wiring: pin this thread to its
                 // CPU (preemption disabled) from checkout
                 // through checkin, so SVM enable, guest
@@ -1464,7 +1466,7 @@ impl KvmFile {
                 // the VMM reads from its mapping. The copies
                 // take the per-VM lock separately from dispatch,
                 // so no lock is held across the two.
-                let area = if cmd == KVM_RUN {
+                let area = if cmd == KVM_RUN_IOCTL {
                     self.run.lock().clone()
                 } else {
                     None
@@ -1500,11 +1502,12 @@ impl KvmFile {
                 // then records the slot against exactly this
                 // token; if it refuses (overlap, unknown VM),
                 // the token drops here and unpins.
-                let pre_pinned = if cmd == KVM_SET_USER_MEMORY_REGION && self.kind == FdKind::Vm {
-                    prepare_memslot_pins(context, &buf)?
-                } else {
-                    None
-                };
+                let pre_pinned =
+                    if cmd == KVM_SET_USER_MEMORY_REGION_IOCTL && self.kind == FdKind::Vm {
+                        prepare_memslot_pins(context, &buf)?
+                    } else {
+                        None
+                    };
                 let result = match &pre_pinned {
                     Some(pins) => dispatch_routed(registry, self, cmd, arg, Some(&mut buf), pins),
                     None => {

@@ -675,6 +675,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
 /// Power-off safety (#3687) depends on never following a torn chain
 /// forever: a cycle or an out-of-range link must stop the walk with a
 /// named error instead of looping or reading outside the volume.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FatChainStep {
     /// Link to the next cluster (2..=max_cluster).
@@ -690,6 +691,7 @@ pub enum FatChainStep {
 }
 
 /// EOC threshold and bad-cluster value per FAT width (12/16/32).
+#[cfg(test)]
 pub const fn fat_chain_thresholds(fat_bits: u32) -> Option<(u32, u32)> {
     match fat_bits {
         12 => Some((0x0FF8, 0x0FF7)),
@@ -703,6 +705,7 @@ pub const fn fat_chain_thresholds(fat_bits: u32) -> Option<(u32, u32)> {
 /// cluster number on the volume (`count_of_clusters + 1`); links above it
 /// that are not EOC/bad markers are corruption, as Linux treats them in
 /// `fat_chain_add`/`fat_ent_read` bounds checks.
+#[cfg(test)]
 pub fn fat_chain_step(fat_bits: u32, entry: u32, max_cluster: u32) -> FatChainStep {
     let Some((eoc, bad)) = fat_chain_thresholds(fat_bits) else {
         return FatChainStep::Corrupt(entry);
@@ -730,6 +733,7 @@ pub fn fat_chain_step(fat_bits: u32, entry: u32, max_cluster: u32) -> FatChainSt
 /// most once, so `count_of_clusters` steps is the hard bound. Exceeding
 /// it proves a cycle (the classic torn-FAT power-off artefact) without
 /// needing a visited set.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FatChainWalk {
     pub budget: u32,
@@ -737,6 +741,7 @@ pub struct FatChainWalk {
     pub last: u32,
 }
 
+#[cfg(test)]
 impl FatChainWalk {
     pub const fn new(start_cluster: u32, count_of_clusters: u32) -> Self {
         Self {
@@ -765,6 +770,7 @@ impl FatChainWalk {
 /// Byte length a chain of `clusters` clusters covers, capped at the file
 /// size Linux reports: a chain longer than the directory entry claims is
 /// truncated to `file_size`, a shorter one is a short read (torn write).
+#[cfg(test)]
 pub fn fat_chain_bytes(clusters: u32, cluster_bytes: u32, file_size: u64) -> u64 {
     let covered = u64::from(clusters) * u64::from(cluster_bytes);
     covered.min(file_size)
@@ -774,6 +780,7 @@ pub fn fat_chain_bytes(clusters: u32, cluster_bytes: u32, file_size: u64) -> u64
 /// `fat_calc_dir_size`/truncate paths expect
 /// `ceil(file_size / cluster_bytes)` clusters (0 for an empty file,
 /// whose start cluster must also be 0).
+#[cfg(test)]
 pub fn fat_chain_len_consistent(clusters: u32, cluster_bytes: u32, file_size: u64) -> bool {
     if cluster_bytes == 0 {
         return false;

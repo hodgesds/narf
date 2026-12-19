@@ -422,7 +422,7 @@ const UNIMPLEMENTED_OPTS: &[&str] = &[
     "alloc_start",
 ];
 
-fn parse_compress(value: &str) -> Option<(BtrfsCompressAlgo, Option<i32>)> {
+fn parse_compress_classify(value: &str) -> Option<(BtrfsCompressAlgo, Option<i32>)> {
     let (algo, level) = match value.split_once(':') {
         Some((a, l)) => (a, Some(l.parse::<i32>().ok()?)),
         None => (value, None),
@@ -456,7 +456,7 @@ pub fn btrfs_classify_mount_opt(token: &str) -> BtrfsMountOpt {
         "compress" | "compress-force" => {
             let parsed = match value {
                 None => Some((BtrfsCompressAlgo::Zlib, None)),
-                Some(v) => parse_compress(v),
+                Some(v) => parse_compress_classify(v),
             };
             match parsed {
                 Some((algo, level)) if key == "compress" => BtrfsMountOpt::Compress { algo, level },

@@ -1224,6 +1224,7 @@ pub(crate) mod tests {
 /// CTX_CTRL_RUN_ALONE). No LRC layout change, no invented
 /// offsets; a context switch restores the LRI-programmed state
 /// because the batch ran in that context.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OacSlotPlan {
     /// Slot exists in the image; program it via the OA hook.
@@ -1235,6 +1236,7 @@ pub(crate) enum OacSlotPlan {
     LiveOnlyNoSlot,
 }
 
+#[cfg(test)]
 pub(crate) fn oac_slot_plan(engine: Engine, platform: GtPlatform) -> OacSlotPlan {
     if engine == Engine::Rcs0 {
         // Gen12 render (14 registers) and non-Gen12 render

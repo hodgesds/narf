@@ -209,23 +209,12 @@ pub struct CSndOverwriteHead {
 /// (NUL-padded; empty = the card's name stands in). Carried in
 /// the additive trailing registration section below.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CSndPcmDevice {
     pub capture: u32,
     pub device: u32,
     pub caps: CSndCaps,
     pub name: [u8; 32],
-}
-
-impl Default for CSndPcmDevice {
-    fn default() -> Self {
-        Self {
-            capture: 0,
-            device: 0,
-            caps: CSndCaps::default(),
-            name: [0; 32],
-        }
-    }
 }
 
 /// One control's ALSA id placement (`snd_ctl_elem_id`

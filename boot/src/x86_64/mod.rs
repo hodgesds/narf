@@ -202,6 +202,12 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         // SAFETY: Valid memory or trusted environment
         if unsafe { pvh::is_hvm_start_info(raw.payload) } {
             Protocol::Pvh
+        } else if looks_like_boot_params(raw.payload) {
+            // The bzImage shim's register magic did not survive, but
+            // the payload is a loader-built zero page: route on the
+            // page, the same payload-probe discrimination PVH uses.
+            // SAFETY: same contract as parse_raw itself.
+            return unsafe { parse_raw_bzimage(raw) };
         } else {
             return Err(BootError::BadMagic);
         }
@@ -487,6 +493,32 @@ fn reserve_tpm_eventlog(regions: &'static [MemRegion]) -> &'static [MemRegion] {
             regions
         }
     }
+}
+
+/// Payload probe for the bzImage handoff when the shim's register
+/// magic is absent: the page at `payload` parses as a setup header
+/// (zeroed file marks accepted, as in `parse_zero_page`) and carries
+/// a plausible e820 count. Bounded to the identity window exactly
+/// as `parse_raw_bzimage` bounds its read; anything outside it is
+/// not probed.
+fn looks_like_boot_params(payload: PhysAddr) -> bool {
+    let page_phys = payload.raw();
+    let window_end = narf_memory::mapped_window_end();
+    let Some(page_end) = page_phys.checked_add(bzimage::ZERO_PAGE_SIZE as u64) else {
+        return false;
+    };
+    if page_phys == 0 || page_end > window_end {
+        return false;
+    }
+    // SAFETY: payload is inside the identity window checked above;
+    // the bootloader contract guarantees a readable handoff page.
+    let page =
+        unsafe { core::slice::from_raw_parts(payload.kernel_ptr::<u8>(), bzimage::ZERO_PAGE_SIZE) };
+    if bzimage::read_boot_params_header(page).is_err() {
+        return false;
+    }
+    // e820_entries at 0x1e8 (see bzimage::off::E820_ENTRIES).
+    matches!(page.get(0x1e8), Some(&entries) if entries != 0 && usize::from(entries) <= bzimage::E820_MAX_ENTRIES)
 }
 
 /// The bzImage (kexec) handoff: `raw.payload` is the physical

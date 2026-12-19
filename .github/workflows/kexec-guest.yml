@@ -7,9 +7,12 @@ name: kexec-guest
 # execution the harness was waiting on; local QEMU stays on HOLD, so
 # this workflow is where the first real guest-kexec verdict comes
 # from. Path-scoped on PRs (full guest boot), manual, and weekly so
-# main keeps a current verdict. A green run is banner-level evidence
-# (shim + boot_params + _start handoff + AP bringup at --cpus 4),
-# not a userspace-reached claim.
+# main keeps a current verdict. A green run is userspace-reached
+# evidence: banner after the exec marker, `uname -a` from both
+# kernels (Linux guest before kexec, NARF initramfs PID 1 after),
+# and no kernel panic after the exec marker. Run 50388929838 was
+# banner-green under the old verdict while panicking on a BadMagic
+# boot parse; the harness now fails that shape.
 
 on:
   workflow_dispatch: {}
@@ -26,6 +29,8 @@ on:
       - "build/linker/x86_64.ld"
       - "frame/src/x86_64/smp.rs"
       - "arch/src/x86_64/smp.rs"
+      - "boot/protocol/src/bzimage.rs"
+      - "frame/src/bare_main.rs"
 
 concurrency:
   group: kexec-guest-${{ github.event.pull_request.number || github.ref }}
@@ -86,7 +91,7 @@ jobs:
           cargo narf build bzimage --verify /tmp/narf-bzImage
           ls -l /tmp/narf-bzImage
 
-      - name: Guest kexec into NARF (4 vCPUs, AP bringup exercised)
+      - name: Guest kexec into NARF (4 vCPUs, uname -a both kernels)
         run: |
           packaging/test-kexec-guest.sh \
             --bzimage /tmp/narf-bzImage \
@@ -94,7 +99,8 @@ jobs:
             --kexec /usr/sbin/kexec \
             --busybox /bin/busybox \
             --guest-libs /tmp/guest-libs \
-            --append "console=ttyS0" \
+            --uname-both \
+            --append "console=ttyS0 init=/bin/busybox -- sh /uname.sh" \
             --cpus 4 --memory 2048 --timeout 600 \
             --log /tmp/kexec-serial.log
 

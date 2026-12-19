@@ -5295,7 +5295,7 @@ impl narf_net::watchdog::NetdevWatchdog for Igb {
 
 #[cfg(any(test, feature = "builtin"))]
 mod tests {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -5309,7 +5309,7 @@ mod tests {
         vfta_bit, vfta_word, wol_supported, wol_suspend_program, wus_clear_word,
         wus_delivered_wake_packet, AdvRxDescRead, AdvRxDescWb, AdvTxCtxtDesc, AdvTxDataDesc,
         DmaBuffer, DomainId, EthtoolPause, Frame, Igb, IgbStats, IrqSafeSpinLock, IvarScheme,
-        MmioRegion, TxMeta, TxRingCursor, VlanFilter, WolFilters, ADVTXD_DCMD_DEXT,
+        MmioRegion, PtpState, TxMeta, TxRingCursor, VlanFilter, WolFilters, ADVTXD_DCMD_DEXT,
         ADVTXD_DTYP_CTXT, ADV_RXD_STAT_VP, CTRL_ADVD3WUC, CTRL_RST, EEPROM_APME, EITR_CNT_IGNR,
         EITR_START, IGB_82576, IGB_82576_NS, IGB_DRIVER_VERSION, IGB_I210_COPPER, IGB_I211_COPPER,
         IGB_I350_COPPER, IGB_MAX_QUEUES, IGB_MAX_QUEUES_82575, IGB_MAX_QUEUES_I211, IGB_STAT_NAMES,

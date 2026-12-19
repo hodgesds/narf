@@ -189,42 +189,69 @@ pub struct MkfsSpec<'a> {
 }
 
 pub fn mkfs(img: &Path, rootdir: &Path, spec: &MkfsSpec) -> Result<(), String> {
-    let _ = std::fs::remove_file(img);
-    let f = std::fs::File::create(img).unwrap();
-    f.set_len(spec.size).unwrap();
-    drop(f);
-    let out = Command::new("mkfs.btrfs")
-        .args(["-q", "-f", "-U", spec.uuid, "-L", "narf-host-root"])
-        .args([
-            "-n",
-            &spec.nodesize.to_string(),
-            "-s",
-            "4096",
-            "--csum",
-            spec.csum,
-        ])
-        .args(["-O", spec.features])
-        .arg("--rootdir")
-        .arg(rootdir)
-        .args([
-            "--subvol",
-            "default:@",
-            "--subvol",
-            "rw:@home",
-            "--compress",
-            "zstd:1",
-        ])
-        .arg(img)
-        .output()
+    let args: Vec<std::ffi::OsString> = [
+        "-q".into(),
+        "-f".into(),
+        "-U".into(),
+        spec.uuid.into(),
+        "-L".into(),
+        "narf-host-root".into(),
+        "-n".into(),
+        spec.nodesize.to_string().into(),
+        "-s".into(),
+        "4096".into(),
+        "--csum".into(),
+        spec.csum.into(),
+        "-O".into(),
+        spec.features.into(),
+        "--rootdir".into(),
+        rootdir.as_os_str().into(),
+        "--subvol".into(),
+        "default:@".into(),
+        "--subvol".into(),
+        "rw:@home".into(),
+        "--compress".into(),
+        "zstd:1".into(),
+        img.as_os_str().into(),
+    ]
+    .into();
+    // Run mkfs as root of a user namespace so the image owners are
+    // 0:0, like a real rootfs: `--rootdir` otherwise stamps the
+    // invoking user's uid, and the restore oracle's `btrfs restore
+    // -m` then chowns to an unmapped uid inside its namespace and
+    // fails EPERM (ci 50414578971, even with a subuid range). Where
+    // user namespaces are unavailable, fall back to a plain mkfs —
+    // the image is still valid, only the oracle may refuse it.
+    for unshare in [true, false] {
+        let _ = std::fs::remove_file(img);
+        let f = std::fs::File::create(img).unwrap();
+        f.set_len(spec.size).unwrap();
+        drop(f);
+        let out = if unshare {
+            Command::new("unshare")
+                .args(["--map-root-user", "mkfs.btrfs"])
+                .args(&args)
+                .output()
+        } else {
+            Command::new("mkfs.btrfs").args(&args).output()
+        }
         .map_err(|e| format!("mkfs.btrfs: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "mkfs.btrfs failed: {}{}",
+        if out.status.success() {
+            return Ok(());
+        }
+        let text = format!(
+            "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
-        ));
+        );
+        if unshare
+            && (text.contains("unshare") || text.contains("uid_map") || text.contains("gid_map"))
+        {
+            continue;
+        }
+        return Err(format!("mkfs.btrfs failed: {text}"));
     }
-    Ok(())
+    unreachable!()
 }
 
 /// The tiny fixture of the `regress` scenario: one file per regression case

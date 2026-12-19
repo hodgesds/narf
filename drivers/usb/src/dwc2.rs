@@ -1575,6 +1575,7 @@ fn wait_stage<T: Dwc2Io>(
 /// TX space before enabling the channel and push the packet
 /// only after `CHENA` (Linux slave-mode order); IN stages
 /// drain through [`wait_stage`].
+#[allow(clippy::too_many_arguments)]
 fn run_stage<T: Dwc2Io>(
     io: &T,
     ch: u8,
@@ -1632,6 +1633,7 @@ fn run_stage<T: Dwc2Io>(
 /// ends the data stage early, as USB allows. `data` is the
 /// IN sink or OUT source per `data_in`; its length must cover
 /// `setup.length` for IN and equal it for OUT.
+#[allow(clippy::too_many_arguments)]
 pub fn control_transfer<T: Dwc2Io>(
     io: &T,
     ch: u8,

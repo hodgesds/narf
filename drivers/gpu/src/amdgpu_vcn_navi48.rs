@@ -317,10 +317,12 @@ impl Io for Mmio {
         let pair = u64::from(value) | (u64::from(value) << 32);
         let mut n = 0;
         while n + 2 <= words {
+            // SAFETY: retained allocation, bounded quadword offset.
             unsafe { map.write64(at + n * 4, pair) };
             n += 2;
         }
         if n < words {
+            // SAFETY: retained allocation, bounded dword offset.
             unsafe { map.write32(at + n * 4, value) };
         }
     }
@@ -330,12 +332,14 @@ impl Io for Mmio {
         let mut sum = 0u64;
         let mut n = 0;
         while n + 2 <= words {
+            // SAFETY: retained allocation, bounded quadword offset.
             for byte in unsafe { map.read64(at + n * 4) }.to_le_bytes() {
                 sum += u64::from(byte);
             }
             n += 2;
         }
         if n < words {
+            // SAFETY: retained allocation, bounded dword offset.
             for byte in unsafe { map.read32(at + n * 4) }.to_le_bytes() {
                 sum += u64::from(byte);
             }

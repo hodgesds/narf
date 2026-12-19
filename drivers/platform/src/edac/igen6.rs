@@ -101,7 +101,6 @@ pub fn res_config_for(did: u16) -> Option<ResConfig> {
 
 const NUM_CHANNELS: usize = 2;
 const NUM_DIMMS: usize = 2;
-const NUM_IMC: usize = 2;
 const MAX_IMC_TO_PROBE: u64 = 8;
 
 const MCHBAR_OFFSET: u64 = 0x48;

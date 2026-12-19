@@ -341,7 +341,7 @@ pub fn with_controller<R>(f: impl FnOnce(&VirtioVideoPci) -> R) -> Option<R> {
     CONTROLLER.lock().as_ref().map(f)
 }
 
-#[cfg(any(test, feature = "kernel-tests"))]
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};

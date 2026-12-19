@@ -1273,6 +1273,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 /// no inode lock. Mixing them in one batch under the lock is the
 /// concurrency defect; the planner splits a folio run into
 /// allocating and non-allocating batches with credit estimates.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WritebackFolio {
     pub index: u64,
@@ -1282,12 +1283,14 @@ pub struct WritebackFolio {
     pub writeback: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritebackBatchKind {
     Allocating,
     NonAllocating,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WritebackBatch {
     pub kind: WritebackBatchKind,
@@ -1301,12 +1304,14 @@ pub struct WritebackBatch {
 
 /// Credits per allocating folio: bitmap + group descriptor +
 /// extent/inode block, matching the orphan-split accounting shape.
+#[cfg(test)]
 pub const WRITEBACK_CREDITS_PER_ALLOC_FOLIO: u64 = 3;
 
 /// Plan the first batch from a folio slice (sorted by index):
 /// consecutive dirty, not-under-writeback folios of the same
 /// allocating class, capped by `max_batch`. Clean or in-flight
 /// folios break the batch.
+#[cfg(test)]
 pub fn writeback_plan_batch(folios: &[WritebackFolio], max_batch: u32) -> Option<WritebackBatch> {
     let first = folios.iter().find(|f| f.dirty && !f.writeback)?;
     let kind = if first.allocating {
@@ -1346,6 +1351,7 @@ pub fn writeback_plan_batch(folios: &[WritebackFolio], max_batch: u32) -> Option
 
 /// Whole-run batch count, for the caller to decide whether the
 /// inode lock is needed at all for this writeback pass.
+#[cfg(test)]
 pub fn writeback_batch_count(folios: &[WritebackFolio], max_batch: u32) -> u32 {
     let mut remaining: &[WritebackFolio] = folios;
     let mut batches = 0;
@@ -1366,6 +1372,7 @@ pub fn writeback_batch_count(folios: &[WritebackFolio], max_batch: u32) -> u32 {
 
 /// Whether any folio in the run needs allocation (and therefore
 /// the inode lock + journal transaction) this pass.
+#[cfg(test)]
 pub fn writeback_needs_allocation(folios: &[WritebackFolio]) -> bool {
     folios
         .iter()
@@ -1375,6 +1382,7 @@ pub fn writeback_needs_allocation(folios: &[WritebackFolio]) -> bool {
 /// Cluster size decision: allocation clustering groups folios into
 /// one extent allocation; the cluster is bounded by the extent
 /// tree's contiguous run and the journal credit budget.
+#[cfg(test)]
 pub fn writeback_cluster_folios(contiguous_folios: u32, credit_budget: u64) -> u32 {
     let by_credits = (credit_budget / WRITEBACK_CREDITS_PER_ALLOC_FOLIO) as u32;
     contiguous_folios.min(by_credits.max(1))

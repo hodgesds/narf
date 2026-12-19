@@ -416,6 +416,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
     if !per_domain && vendor == IommuVendor::IntelVtd {
         // Mirror of the AMD-Vi inherited diagnostic above, for the
         // kexec case (#4268): config/MMIO state survives the

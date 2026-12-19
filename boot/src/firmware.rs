@@ -222,6 +222,7 @@ pub fn efi_memory_map_descriptor_size() -> usize {
 /// # Safety
 /// Single-threaded boot path: called once from `parse_raw`
 /// before any reader runs.
+#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn record_kexec_efi_memory_map(
     memmap: u64,
     memmap_size: u32,
@@ -230,7 +231,7 @@ pub(crate) unsafe fn record_kexec_efi_memory_map(
     read: &dyn Fn(u64, &mut [u8]) -> bool,
 ) -> bool {
     let stride = memdesc_size as usize;
-    if memmap == 0 || stride < 40 || stride > MAX_EFI_DESCRIPTOR_SIZE {
+    if memmap == 0 || !(40..=MAX_EFI_DESCRIPTOR_SIZE).contains(&stride) {
         return false;
     }
     let count = memmap_size as usize / stride;
@@ -524,6 +525,7 @@ pub(crate) unsafe fn record_efi_config_tables(read: &dyn Fn(u64, &mut [u8]) -> b
 ///
 /// # Safety
 /// Single-threaded boot path: no reader may run concurrently.
+#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn record_efi_config_tables_kexec(
     systab: u64,
     tables: u64,
@@ -571,6 +573,7 @@ static mut KEXEC_FIRMWARE: Option<KexecFirmware> = None;
 ///
 /// # Safety
 /// Single-threaded boot path: no reader may run concurrently.
+#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn record_kexec_firmware(fw: KexecFirmware) {
     // SAFETY: caller contract — single writer before any reader.
     unsafe { core::ptr::addr_of_mut!(KEXEC_FIRMWARE).write(Some(fw)) };

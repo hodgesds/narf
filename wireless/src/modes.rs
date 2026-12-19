@@ -14,7 +14,7 @@
 //! cannot claim a mode its datapath cannot carry, and the
 //! refusal names exactly which piece is missing. The engines
 //! behind the modes are shared: `roam::RoamSession` (802.11k/v
-//! + FT admission), `tim::ApStationTable` (AP AID/TIM), and
+//! and FT admission), `tim::ApStationTable` (AP AID/TIM), and
 //! `p2p_ie::GoNegotiation` (GO/client decision).
 
 use crate::iface::WirelessModes;

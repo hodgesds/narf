@@ -159,6 +159,8 @@ pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
             );
             ctx.set_return(errno_ret(ENOSYS));
         }
+        // LINUX-GAP: SW_SUSPEND is -EINVAL (see module docs).
+        CMD_SW_SUSPEND => ctx.set_return(errno_ret(EINVAL)),
         _ => ctx.set_return(errno_ret(EINVAL)),
     }
 }

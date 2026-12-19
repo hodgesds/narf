@@ -284,6 +284,10 @@ impl Queue {
         Self::new_for(DmaDevice::coherent())
     }
 
+    pub(crate) fn new_sized(tx_count: usize, rx_count: usize) -> Result<Self, IgcError> {
+        Self::new_sized_for(DmaDevice::coherent(), tx_count, rx_count)
+    }
+
     pub(crate) fn new_for(dma: DmaDevice) -> Result<Self, IgcError> {
         Self::new_sized_for(dma, COUNT, COUNT)
     }

@@ -59,6 +59,8 @@ builtin = [
 # Module: NO kernel crates. The only undefined symbols in the `.ko` are the
 # C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u` gate enforces that.
 module = []
+# Kernel-test registry smokes (e1000_ptp).
+kernel-test = []
 
 [dependencies]
 # Always present: a decl-macro crate with no object code of its own, so it is

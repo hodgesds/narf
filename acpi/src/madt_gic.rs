@@ -358,7 +358,6 @@ mod flood2_3222_tests {
     use super::*;
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::IrqSafeSpinLock;
 
     fn smoke_acpi_gicd_distributor_decision() -> TestResult {
         let mut madt = MadtGic {

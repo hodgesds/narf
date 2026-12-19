@@ -147,13 +147,13 @@ pub mod power_service;
 /// Intel DTT — Dynamic Tuning Technology processor thermal device.
 #[cfg(target_arch = "x86_64")]
 pub mod proc_thermal;
-/// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
-#[cfg(target_arch = "x86_64")]
 /// Regulator framework core (#1053).
 pub mod regulator;
 pub mod regulator_pmic;
 pub mod regulator_sequence;
 pub mod regulator_supply;
+/// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
+#[cfg(target_arch = "x86_64")]
 pub mod rtc_cmos;
 /// The ARM PL031 RTC's alarm, `rtc0`'s hardware on aarch64 (rtc-pl031).
 pub mod rtc_pl031;

@@ -781,6 +781,7 @@ pub fn ext4_plan_free_chunk(work: Ext4FreeWork, max_credits: u64) -> Option<Ext4
 /// (so a crash replays the truncate), an unlinked inode is recorded at
 /// unlink, and a pure fallocate/punch that keeps i_size needs no
 /// orphan record at all.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ext4OrphanPlacement {
     WithSizeChange,
@@ -788,6 +789,7 @@ pub enum Ext4OrphanPlacement {
     NotNeeded,
 }
 
+#[cfg(test)]
 pub fn ext4_orphan_placement(
     linked: bool,
     size_shrinks: bool,
@@ -804,6 +806,7 @@ pub fn ext4_orphan_placement(
 
 /// Number of transactions a free of `work` needs at `max_credits`,
 /// for the caller to decide whether to take the chunked path at all.
+#[cfg(test)]
 pub fn ext4_free_transactions(work: Ext4FreeWork, max_credits: u64) -> u64 {
     let mut remaining = work;
     let mut count = 0;
@@ -826,6 +829,7 @@ pub fn ext4_free_transactions(work: Ext4FreeWork, max_credits: u64) -> u64 {
 /// that grows the file allocates (bitmap + extent credits per block),
 /// punch-hole frees like truncate but never shrinks i_size, so it
 /// never needs the orphan record.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ext4RangeOp {
     TruncateShrink,
@@ -834,6 +838,7 @@ pub enum Ext4RangeOp {
     ZeroRange,
 }
 
+#[cfg(test)]
 pub const fn ext4_range_op_needs_orphan(op: Ext4RangeOp, linked: bool) -> bool {
     matches!(op, Ext4RangeOp::TruncateShrink) && linked
 }

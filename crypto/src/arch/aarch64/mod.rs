@@ -84,6 +84,7 @@ mod drivers;
 
 #[cfg(feature = "kernel")]
 mod api_tests;
+#[cfg(any(test, feature = "kernel"))]
 mod core_tests;
 
 /// Probed CPU features, cached.

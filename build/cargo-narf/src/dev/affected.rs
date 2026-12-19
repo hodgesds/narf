@@ -4003,6 +4003,7 @@ mod tests {
 
 /// Kernel-test matrix shape (decision 1): one job per affected
 /// tag up to the threshold, fixed groups beyond it.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MatrixMode {
     /// Mode A: one job per affected tag.
@@ -4013,10 +4014,12 @@ pub enum MatrixMode {
 
 /// Tag count at which the matrix switches from per-tag jobs to
 /// the fixed groups (the tracker's N=16 lean).
+#[cfg(test)]
 pub const MATRIX_PER_TAG_THRESHOLD: usize = 16;
 
 /// Choose the matrix mode for an affected-tag count. A full run
 /// always takes the fixed groups.
+#[cfg(test)]
 pub fn matrix_mode(affected_tags: usize, full_run: bool) -> MatrixMode {
     if full_run || affected_tags > MATRIX_PER_TAG_THRESHOLD {
         MatrixMode::FixedGroups
@@ -4029,6 +4032,7 @@ pub fn matrix_mode(affected_tags: usize, full_run: bool) -> MatrixMode {
 /// in-job phase 2; boot-smoke is standalone and the aggregate
 /// runs the production boot only on the divergence where
 /// kernel-test ran without boot-smoke.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Phase2Plan {
     /// Boot-smoke already ran standalone; aggregate does not
@@ -4043,6 +4047,7 @@ pub enum Phase2Plan {
 }
 
 /// Decide the phase-2 plan from what the fan-out ran.
+#[cfg(test)]
 pub fn phase2_plan(kernel_test_ran: bool, boot_smoke_ran: bool) -> Phase2Plan {
     match (kernel_test_ran, boot_smoke_ran) {
         (_, true) => Phase2Plan::StandaloneOnly,
@@ -4054,12 +4059,14 @@ pub fn phase2_plan(kernel_test_ran: bool, boot_smoke_ran: bool) -> Phase2Plan {
 /// Artifact retention for the kernel-test image (decision 3):
 /// one day, the musl precedent; post-mortem value does not pay
 /// for a week of ~100 MB artifacts per run.
+#[cfg(test)]
 pub const KERNEL_TEST_ARTIFACT_RETENTION_DAYS: u32 = 1;
 
 /// L5 group-split decision: a fixed group splits when its
 /// measured duration exceeds the split threshold and it contains
 /// a separable subsystem; splitting a group that is merely slow
 /// because of one inseparable suite buys nothing.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GroupSplit {
     Keep,
@@ -4069,9 +4076,11 @@ pub enum GroupSplit {
 /// Duration above which a fixed group is a split candidate
 /// (seconds; btrfs at its 900 s cap and wireless at ~15 min are
 /// the named candidates).
+#[cfg(test)]
 pub const GROUP_SPLIT_THRESHOLD_SECS: u32 = 600;
 
 /// Decide whether a fixed group splits on re-measurement.
+#[cfg(test)]
 pub fn group_split(measured_secs: u32, separable_subsystem: bool) -> GroupSplit {
     if measured_secs > GROUP_SPLIT_THRESHOLD_SECS && separable_subsystem {
         GroupSplit::Split
@@ -4083,6 +4092,7 @@ pub fn group_split(measured_secs: u32, separable_subsystem: bool) -> GroupSplit 
 /// Publish dry-run state: what a release dispatch would do,
 /// without dispatching. The bot cannot dispatch workflows and
 /// publishing is Daniel's call; this only names the state.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PublishDryRun {
     /// No release exists and the workflow fix is in: a dispatch
@@ -4099,6 +4109,7 @@ pub enum PublishDryRun {
 }
 
 /// Decide the publish dry-run state.
+#[cfg(test)]
 pub fn publish_dry_run(
     release_exists: bool,
     release_smoke_passed: bool,
@@ -4166,6 +4177,7 @@ mod lane9_ci_release_remainder_tests {
 // publish path without publishing.
 
 /// CI/release consumer plan for one fan-out/publish decision.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CiReleaseConsumer {
     /// Matrix shape for the affected tags.
@@ -4181,6 +4193,7 @@ pub struct CiReleaseConsumer {
 }
 
 /// Build the CI/release consumer plan.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn ci_release_consumer(
     affected_tags: usize,

@@ -699,6 +699,14 @@ impl<H: HidIo> HidRmiTransport<H> {
         self.io
     }
 
+    /// Drop the cached page-select (mirror of the async
+    /// session's `invalidate_page_cache`): a device reset
+    /// invalidates the page the host thinks is selected.
+    pub fn invalidate_page_cache(&mut self) {
+        self.current_page = None;
+        self.read_request_pending = false;
+    }
+
     /// Switch into RMI mode by writing the Set_RMI_Mode Feature
     /// report. Idempotent — the device echoes its current mode in
     /// the next ATTN report.
@@ -1820,6 +1828,7 @@ impl<'d> HidRmiSession<'d> {
         if f11.is_none() && f12.is_none() {
             return Err(TransportError::Protocol);
         }
+        let optional = crate::rmi4_core::optional_functions(&table);
         let probe = Rmi4DeviceProbe {
             table,
             product,
@@ -1835,7 +1844,7 @@ impl<'d> HidRmiSession<'d> {
             f12_sensor,
             interrupt_map,
             platform: crate::rmi4_platform::RmiDevicePlatformData::laptop_default(),
-            optional: crate::rmi4_core::optional_functions(&table),
+            optional,
         };
         // F$01 status at bring-up (issue #2774): a device that
         // reset before probe finished reports UNCONFIGURED here.

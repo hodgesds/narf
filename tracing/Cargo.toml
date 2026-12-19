@@ -18,5 +18,8 @@ narf-capabilities = { path = "../capabilities" }
 narf-time         = { path = "../time" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
+[features]
+kernel-test = []
+
 [lints]
 workspace = true

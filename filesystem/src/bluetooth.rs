@@ -989,7 +989,6 @@ pub fn bnep_info(dst: [u8; 6]) -> Option<BnepConnInfo> {
     f(dst)
 }
 
-
 // ── ISO socket handler registry (#4062) ─────────────────────────────
 
 /// Whether an ISO socket datapath is installed. The pump installs

@@ -18621,8 +18621,8 @@ fn install_recv_ancillary(
         // `ttyname` of the session's stdin reads that link.
         if let Some(newfd) = fd::with_table_alloc(task, |t| {
             t.open_transferred(
-                passed.ops,
-                passed.description,
+                passed.ops.clone(),
+                passed.description.clone(),
                 passed.status_flags,
                 if cloexec { crate::fd::FD_CLOEXEC } else { 0 },
             )

@@ -84,8 +84,11 @@ const FEATURES: [(&str, bool, u64); 13] = [
     ("simple_quota", false, fmt::INCOMPAT_SIMPLE_QUOTA),
 ];
 
+/// One space-info field: sysfs name and its reader.
+type SpaceField = (&'static str, fn(&SpaceInfo) -> u64);
+
 /// The fields of a space info's directory (`space_info_attrs`).
-const SPACE_FIELDS: [(&str, fn(&SpaceInfo) -> u64); 9] = [
+const SPACE_FIELDS: [SpaceField; 9] = [
     ("total_bytes", |info| info.total_bytes),
     ("bytes_used", |info| info.bytes_used),
     ("bytes_pinned", |info| info.bytes_pinned),

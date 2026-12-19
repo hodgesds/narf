@@ -924,22 +924,24 @@ pub fn discover_dt_h4(blob: &[u8]) -> Vec<DiscoveredH4> {
         parents.retain(|(d, _)| *d < depth);
         // This node's own reg (for children to match against).
         let mut reg_base = None;
-        let mut compatibles: Vec<&str> = Vec::new();
-        let mut max_speed = None;
+        let mut compatibles: Vec<alloc::string::String> = Vec::new();
         for (name, value) in props {
             match name {
                 "reg" => {
                     reg_base = cells.read_one_reg(value, 0).map(|(addr, _)| addr);
                 }
                 "compatible" => {
-                    narf_firmware_fdt::for_each_compatible_string(value, |c| compatibles.push(c));
+                    narf_firmware_fdt::for_each_compatible_string(value, |c| {
+                        compatibles.push(alloc::string::String::from(c))
+                    });
                 }
                 _ => {}
             }
         }
         if node_status(props) != Status::Disabled {
-            max_speed = prop_u32(props, "max-speed");
-            if let Some(baud) = discovery_bind_baud(&compatibles, max_speed) {
+            let max_speed = prop_u32(props, "max-speed");
+            let refs: Vec<&str> = compatibles.iter().map(|c| c.as_str()).collect();
+            if let Some(baud) = discovery_bind_baud(&refs, max_speed) {
                 if let Some((_, parent_reg)) = parents.iter().rev().find(|(d, _)| *d + 1 == depth) {
                     found.push(DiscoveredH4 {
                         parent_reg: *parent_reg,

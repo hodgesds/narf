@@ -20,6 +20,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+#[cfg(target_arch = "x86_64")]
 use narf_drivers_platform::vendor_hwmon::{thinkpad_level_pwm, thinkpad_pwm_level};
 
 use crate::{registry, HwmonDevice};
@@ -52,28 +53,43 @@ impl HwmonDevice for ThinkpadHwmon {
         if label != "fan1" {
             return false;
         }
-        use narf_drivers_platform::thinkpad_acpi::{set_fan_level, FanLevel};
-        let level = match thinkpad_pwm_level(u32::from(level)) {
-            0 => FanLevel::Auto,
-            1 => FanLevel::L1,
-            2 => FanLevel::L2,
-            3 => FanLevel::L3,
-            4 => FanLevel::L4,
-            5 => FanLevel::L5,
-            6 => FanLevel::L6,
-            7 => FanLevel::L7,
-            _ => FanLevel::FullSpeed,
-        };
-        set_fan_level(level);
-        true
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = level;
+            false
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_drivers_platform::thinkpad_acpi::{set_fan_level, FanLevel};
+            let level = match thinkpad_pwm_level(u32::from(level)) {
+                0 => FanLevel::Auto,
+                1 => FanLevel::L1,
+                2 => FanLevel::L2,
+                3 => FanLevel::L3,
+                4 => FanLevel::L4,
+                5 => FanLevel::L5,
+                6 => FanLevel::L6,
+                7 => FanLevel::L7,
+                _ => FanLevel::FullSpeed,
+            };
+            set_fan_level(level);
+            true
+        }
     }
 
     fn read_pwm(&self, label: &str) -> Option<u8> {
         if label != "fan1" {
             return None;
         }
-        let level = narf_drivers_platform::thinkpad_acpi::fan_level() as u32;
-        u8::try_from(thinkpad_level_pwm(level)).ok()
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let level = narf_drivers_platform::thinkpad_acpi::fan_level() as u32;
+            u8::try_from(thinkpad_level_pwm(level)).ok()
+        }
     }
 
     fn supports_fan_control(&self, label: &str) -> bool {
@@ -99,7 +115,14 @@ impl HwmonDevice for HpWmiHwmon {
         if label != "temp1" {
             return None;
         }
-        narf_drivers_platform::hp_wmi::hdd_temp_millidegree().ok()
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            narf_drivers_platform::hp_wmi::hdd_temp_millidegree().ok()
+        }
     }
 
     fn read_fan(&self, _label: &str) -> Option<u32> {

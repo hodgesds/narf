@@ -760,8 +760,8 @@ fn smoke_rtw8852c_rx_rings_follow_haxi_v1_geometry() -> TestResult {
     // AX_RXD_BW_v1_MASK: dword1 bit 29 is C bandwidth, B INTER_PPDU.
     let mut wide = packet(0, &payload);
     wide[8..12].copy_from_slice(&(1u32 << 29).to_le_bytes());
-    if rx_packet::Descriptor::parse_v1(&wide).map(|d| d.bandwidth) != Ok(1)
-        || rx_packet::Descriptor::parse(&wide).map(|d| d.bandwidth) != Ok(0)
+    if crate::rtw89::rx_packet::Descriptor::parse_v1(&wide).map(|d| d.bandwidth) != Ok(1)
+        || crate::rtw89::rx_packet::Descriptor::parse(&wide).map(|d| d.bandwidth) != Ok(0)
     {
         return TestResult::Fail("C RX descriptor bandwidth layout differs from AX_RXD_BW_v1_MASK");
     }

@@ -3581,21 +3581,16 @@ pub fn populate_kernel_dir() {
 /// exists. kprobe/uprobe PMUs and `perf trace` remain #4099.
 fn populate_tracing_dir(kernel: &Arc<Kobject>) {
     let tracing = get_or_create_child(kernel, "tracing");
-    kobject_add_attr(&tracing, "available_events", || String::new());
+    kobject_add_attr(&tracing, "available_events", String::new);
     kobject_add_attr(&tracing, "available_tracers", || "nop\n".to_string());
     kobject_add_attr(&tracing, "current_tracer", || "nop\n".to_string());
-    kobject_add_writable_attr(
-        &tracing,
-        "set_event",
-        || String::new(),
-        |data: &[u8]| {
-            if data.iter().all(|b| b.is_ascii_whitespace()) {
-                Ok(())
-            } else {
-                Err(crate::FsError::InvalidData)
-            }
-        },
-    );
+    kobject_add_writable_attr(&tracing, "set_event", String::new, |data: &[u8]| {
+        if data.iter().all(|b| b.is_ascii_whitespace()) {
+            Ok(())
+        } else {
+            Err(crate::FsError::InvalidData)
+        }
+    });
     get_or_create_child(&tracing, "events");
     // Dynamic-event definition files (`trace_kprobe.c` /
     // `trace_uprobe.c` / `trace_events.c`): `perf probe` and
@@ -3605,18 +3600,13 @@ fn populate_tracing_dir(kernel: &Arc<Kobject>) {
     // rather than a probe that never fires; the empty/clear
     // write (truncate) succeeds as on Linux.
     for name in ["dynamic_events", "kprobe_events", "uprobe_events"] {
-        kobject_add_writable_attr(
-            &tracing,
-            name,
-            || String::new(),
-            |data: &[u8]| {
-                if data.iter().all(|b| b.is_ascii_whitespace()) {
-                    Ok(())
-                } else {
-                    Err(crate::FsError::InvalidData)
-                }
-            },
-        );
+        kobject_add_writable_attr(&tracing, name, String::new, |data: &[u8]| {
+            if data.iter().all(|b| b.is_ascii_whitespace()) {
+                Ok(())
+            } else {
+                Err(crate::FsError::InvalidData)
+            }
+        });
     }
 }
 

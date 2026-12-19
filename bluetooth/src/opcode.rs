@@ -373,12 +373,6 @@ pub const HCI_LE_LTK_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LE_CONTROLLER, 0x0
 pub const HCI_LE_READ_MAX_DATA_LENGTH: u16 = opcode(OGF_LE_CONTROLLER, 0x002F);
 pub const HCI_LE_SET_DATA_LENGTH: u16 = opcode(OGF_LE_CONTROLLER, 0x0022);
 
-// ── BLE Audio / ISO (§7.8.97..) — for ISO Data Path setup ─────────
-/// HCI_LE_Setup_ISO_Data_Path (§7.8.109).
-pub const HCI_LE_SETUP_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006E);
-/// HCI_LE_Remove_ISO_Data_Path (§7.8.110).
-pub const HCI_LE_REMOVE_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006F);
-
 #[cfg(test)]
 mod selftest_ext {
     use super::*;

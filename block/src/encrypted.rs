@@ -835,34 +835,6 @@ fn check_geometry(
     Ok((offset / backing_lba, length))
 }
 
-/// An engine for `spec` keyed with `key` inside KEYS, with the table
-/// information a LUKS mapping of it reports.
-fn keyed_engine(
-    spec: &str,
-    key: &VkBytes,
-    features: CryptFeatures,
-) -> Result<(CryptEngine, CryptTableInfo), CtrError> {
-    let mut engine = CryptEngine::prepare(
-        spec,
-        key.len(),
-        CryptOptions {
-            sector_size: features.sector_size,
-            iv_large_sectors: true,
-        },
-    )?;
-    {
-        let _keys = KeysScope::enter();
-        key.with_bytes(|bytes| engine.set_key(bytes))?;
-    }
-    let table = CryptTableInfo {
-        cipher: spec.into(),
-        key_size: key.len(),
-        key_string: None,
-        features,
-    };
-    Ok((engine, table))
-}
-
 impl BlockDeviceSync for EncryptedBlockDevice {
     fn accounts_process_io(&self) -> bool {
         self.inner.accounts_process_io()

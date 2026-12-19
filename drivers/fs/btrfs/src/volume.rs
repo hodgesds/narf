@@ -1297,6 +1297,9 @@ impl<B: BlockDevice> VolCore<B> {
         }
     }
 
+    /// All orphans not yet evicted (test assertions; the
+    /// production pass reads bounded pieces via `orphans_after`).
+    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn orphan_snapshot(&self) -> Vec<(u64, u64)> {
         self.orphans.lock().iter().copied().collect()
     }
@@ -6463,9 +6466,7 @@ pub mod degraded_heal {
     /// (`offset + len <= fits_below`); the old `>=` test skipped
     /// exact-fit mirrors.
     pub fn mirror_fits(offset: u64, len: u64, fits_below: u64) -> bool {
-        offset
-            .checked_add(len)
-            .map_or(false, |end| end <= fits_below)
+        offset.checked_add(len).is_some_and(|end| end <= fits_below)
     }
 
     /// Mirror read errors are counted; reaching the threshold
