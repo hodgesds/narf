@@ -67,6 +67,40 @@ pub const CFG_LEN: usize = 16;
 // Queue indices.
 const QIDX_RX: u16 = 0;
 const QIDX_TX: u16 = 1;
+const QIDX_CTRL_RX: u16 = 2;
+const QIDX_CTRL_TX: u16 = 3;
+/// Host cap on multiport ports set up (#4106).
+pub const MAX_PORTS: u32 = 8;
+
+/// Queue indices for `port`: port 0 is 0/1, control is 2/3, port
+/// n>=1 is 2+2n / 3+2n (VirtIO 1.2 §5.3.2).
+pub fn port_queue_indices(port: u32) -> (u16, u16) {
+    if port == 0 {
+        (QIDX_RX, QIDX_TX)
+    } else {
+        ((2 + 2 * port) as u16, (3 + 2 * port) as u16)
+    }
+}
+
+/// One extra multiport port (port >= 1) with its queue pair.
+pub struct ConsolePort {
+    rx_queue: IrqSafeSpinLock<Option<Virtqueue>>,
+    tx_queue: IrqSafeSpinLock<Option<Virtqueue>>,
+    _rx_buf: DmaBuffer,
+    _tx_buf: DmaBuffer,
+    rx_pool: DmaBuffer,
+    rx_notify_off: u16,
+    tx_notify_off: u16,
+    port: u32,
+}
+
+impl core::fmt::Debug for ConsolePort {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConsolePort")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
 
 // Number of pre-posted RX descriptors (one byte per descriptor —
 // chunky RX is built up by aggregating the used ring).
@@ -194,6 +228,16 @@ pub struct VirtioConsolePci {
     /// Map of descriptor head index → byte offset into `rx_pool`.
     rx_slots: IrqSafeSpinLock<Vec<u64>>,
     cfg: ConsoleConfig,
+    pub negotiated: u64,
+    device_cfg: Option<VirtioRegion>,
+    extra_ports: Vec<ConsolePort>,
+    ctrl_rx: Option<IrqSafeSpinLock<Option<Virtqueue>>>,
+    ctrl_tx: Option<IrqSafeSpinLock<Option<Virtqueue>>>,
+    _ctrl_rx_buf: Option<DmaBuffer>,
+    _ctrl_tx_buf: Option<DmaBuffer>,
+    ctrl_pool: Option<DmaBuffer>,
+    ctrl_rx_notify_off: u16,
+    ctrl_tx_notify_off: u16,
     rx_notify_off: u16,
     tx_notify_off: u16,
     /// Allocated MSI-X IDT vector (queue 0 / receiveq); `None` until
@@ -215,9 +259,9 @@ impl core::fmt::Debug for VirtioConsolePci {
 }
 
 impl VirtioConsolePci {
-    /// Bring up the console on its first port (queues 0 + 1). Does
-    /// not negotiate `F_MULTIPORT` — single-port consoles are the
-    /// QEMU default and the simplest useful surface.
+    /// Bring up the console: port 0 (queues 0 + 1), plus the
+    /// multiport control pair and per-port queue pairs when
+    /// `F_MULTIPORT` is negotiated (#4106).
     ///
     /// # Safety
     /// Caller owns the device's BAR window exclusively.
@@ -249,10 +293,18 @@ impl VirtioConsolePci {
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
-        // F_SIZE; FEATURES_OK verified, FAILED on rejection. F_MULTIPORT
-        // stays unnegotiated (single-port surface).
+        // F_SIZE, F_MULTIPORT (per-port queues + control queues
+        // below) and F_EMERG_WRITE (#4106); FEATURES_OK verified,
+        // FAILED on rejection.
         // SAFETY: caller-owned device.
-        let negotiated = unsafe { crate::pci::bring_up(&common, 1u64 << VIRTIO_CONSOLE_F_SIZE) }?;
+        let negotiated = unsafe {
+            crate::pci::bring_up(
+                &common,
+                (1u64 << VIRTIO_CONSOLE_F_SIZE)
+                    | (1u64 << VIRTIO_CONSOLE_F_MULTIPORT)
+                    | (1u64 << VIRTIO_CONSOLE_F_EMERG_WRITE),
+            )
+        }?;
         let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Read device-specific cfg if present.
@@ -284,6 +336,75 @@ impl VirtioConsolePci {
         let (tx_buf, mut tx_q, tx_notify_off) =
             // SAFETY: same.
             unsafe { setup_queue(&common, QIDX_TX, &dma) }?;
+        // Multiport: control pair (2/3) + per-port pairs.
+        let multiport = negotiated & (1u64 << VIRTIO_CONSOLE_F_MULTIPORT) != 0;
+        let ports = if multiport && n_q >= 4 {
+            cfg.max_nr_ports
+                .clamp(1, MAX_PORTS)
+                .min(u32::from(n_q.saturating_sub(2) / 2).max(1))
+        } else {
+            1
+        };
+        let (ctrl_rx, ctrl_tx, ctrl_rx_buf, ctrl_tx_buf, ctrl_rx_notify_off, ctrl_tx_notify_off) =
+            if multiport && n_q >= 4 {
+                // SAFETY: identity-mapped MMIO.
+                let (rb, mut rq, rno) = unsafe { setup_queue(&common, QIDX_CTRL_RX, &dma) }?;
+                // SAFETY: same.
+                let (tb, mut tq, tno) = unsafe { setup_queue(&common, QIDX_CTRL_TX, &dma) }?;
+                rq.set_event_idx(event_idx);
+                tq.set_event_idx(event_idx);
+                (
+                    Some(IrqSafeSpinLock::new(Some(rq))),
+                    Some(IrqSafeSpinLock::new(Some(tq))),
+                    Some(rb),
+                    Some(tb),
+                    rno,
+                    tno,
+                )
+            } else {
+                (None, None, None, None, 0, 0)
+            };
+        let mut extra_ports = Vec::new();
+        for port in 1..ports {
+            let (rx_idx, tx_idx) = port_queue_indices(port);
+            // SAFETY: identity-mapped MMIO.
+            let Ok((rb, mut rq, rno)) = (unsafe { setup_queue(&common, rx_idx, &dma) }) else {
+                break;
+            };
+            // SAFETY: same.
+            let Ok((tb, mut tq, tno)) = (unsafe { setup_queue(&common, tx_idx, &dma) }) else {
+                break;
+            };
+            rq.set_event_idx(event_idx);
+            tq.set_event_idx(event_idx);
+            let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+                .map_err(|_| VirtioPciError::BarMapFailed)?;
+            // SAFETY: page-sized DMA.
+            unsafe {
+                core::ptr::write_bytes(rx_pool.cpu_mut_ptr::<u8>(), 0, 4096);
+            }
+            extra_ports.push(ConsolePort {
+                rx_queue: IrqSafeSpinLock::new(Some(rq)),
+                tx_queue: IrqSafeSpinLock::new(Some(tq)),
+                _rx_buf: rb,
+                _tx_buf: tb,
+                rx_pool,
+                rx_notify_off: rno,
+                tx_notify_off: tno,
+                port,
+            });
+        }
+        let ctrl_pool = if ctrl_rx.is_some() {
+            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+                .map_err(|_| VirtioPciError::BarMapFailed)?;
+            // SAFETY: page-sized DMA.
+            unsafe {
+                core::ptr::write_bytes(p.cpu_mut_ptr::<u8>(), 0, 4096);
+            }
+            Some(p)
+        } else {
+            None
+        };
 
         rx_q.set_event_idx(event_idx);
         tx_q.set_event_idx(event_idx);
@@ -341,7 +462,7 @@ impl VirtioConsolePci {
         // (rx_q_lock contains the populated queue; we move it into self.)
         let _ = &mut rx_q_lock;
 
-        Ok(Self {
+        let dev = Self {
             dma,
             common,
             notify,
@@ -353,12 +474,305 @@ impl VirtioConsolePci {
             rx_pool,
             rx_slots: IrqSafeSpinLock::new(rx_slots),
             cfg,
+            negotiated,
+            device_cfg,
+            extra_ports,
+            ctrl_rx,
+            ctrl_tx,
+            _ctrl_rx_buf: ctrl_rx_buf,
+            _ctrl_tx_buf: ctrl_tx_buf,
+            ctrl_pool,
+            ctrl_rx_notify_off,
+            ctrl_tx_notify_off,
             rx_notify_off,
             tx_notify_off,
             irq_vector: None,
             msix: None,
             ready: true,
-        })
+        };
+        dev.init_multiport();
+        Ok(dev)
+    }
+
+    /// Ports set up (1 without F_MULTIPORT).
+    pub fn port_count(&self) -> usize {
+        1 + self.extra_ports.len()
+    }
+
+    fn init_multiport(&self) {
+        // Post control-rx buffers and per-port rx buffers, then
+        // tell the device we are ready (DEVICE_READY + PORT_READY
+        // per port, §5.3.6.5).
+        if let (Some(lock), Some(pool)) = (&self.ctrl_rx, &self.ctrl_pool) {
+            let phys = pool.dma_addr().raw();
+            let mut g = lock.lock();
+            if let Some(q) = g.as_mut() {
+                for i in 0..8u64 {
+                    let descs = [VirtqDesc {
+                        addr: phys + i * 64,
+                        len: 64,
+                        flags: VIRTQ_DESC_F_WRITE,
+                        next: 0,
+                    }];
+                    let _ = q.add_buffer(&descs);
+                }
+            }
+            drop(g);
+            self.kick(self.ctrl_rx_notify_off, QIDX_CTRL_RX);
+        }
+        for port in &self.extra_ports {
+            let phys = port.rx_pool.dma_addr().raw();
+            let mut g = port.rx_queue.lock();
+            if let Some(q) = g.as_mut() {
+                for i in 0..RX_PREPOST as u64 {
+                    let descs = [VirtqDesc {
+                        addr: phys + i * RX_BUF_LEN as u64,
+                        len: RX_BUF_LEN,
+                        flags: VIRTQ_DESC_F_WRITE,
+                        next: 0,
+                    }];
+                    let _ = q.add_buffer(&descs);
+                }
+            }
+            drop(g);
+            self.kick(port.rx_notify_off, port_queue_indices(port.port).0);
+        }
+        if self.ctrl_tx.is_some() {
+            let _ = self.send_control(0, ControlEvent::DeviceReady, 1);
+            for port in 0..self.port_count() as u32 {
+                let _ = self.send_control(port, ControlEvent::PortReady, 1);
+            }
+        }
+    }
+
+    fn kick(&self, notify_off: u16, idx: u16) {
+        let off = (notify_off as u64) * (self.notify_off_multiplier as u64);
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: identity-mapped notify region.
+        unsafe {
+            self.notify.write16(off, idx);
+        }
+    }
+
+    /// Send one multiport control message on the control tx queue.
+    pub fn send_control(
+        &self,
+        port: u32,
+        event: ControlEvent,
+        value: u16,
+    ) -> Result<(), VirtioPciError> {
+        let (Some(lock), Some(pool)) = (&self.ctrl_tx, &self.ctrl_pool) else {
+            return Err(VirtioPciError::NoQueues);
+        };
+        let msg = build_control(port, event, value);
+        // Control tx staging at pool+0x800 (rx slots occupy low half).
+        // SAFETY: live coherent DMA.
+        unsafe {
+            for (i, b) in msg.iter().enumerate() {
+                core::ptr::write_volatile(pool.cpu_mut_ptr_at::<u8>(0x800 + i as u64), *b);
+            }
+        }
+        let descs = [VirtqDesc {
+            addr: pool.dma_addr().raw() + 0x800,
+            len: CONTROL_HDR_LEN as u32,
+            flags: 0,
+            next: 0,
+        }];
+        let head = {
+            let mut g = lock.lock();
+            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
+            q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
+        };
+        self.kick(self.ctrl_tx_notify_off, QIDX_CTRL_TX);
+        let mut q_err = false;
+        let done = narf_scheduler::responsive_spin_until(
+            || {
+                let elem = {
+                    let mut g = lock.lock();
+                    match g.as_mut() {
+                        Some(q) => q.poll_used(),
+                        None => {
+                            q_err = true;
+                            return true;
+                        }
+                    }
+                };
+                matches!(elem, Some((id, _)) if id == head as u32)
+            },
+            narf_time::Deadline::after_ms(1_000),
+        );
+        if q_err || !done {
+            return Err(VirtioPciError::QueueTooSmall);
+        }
+        let mut g = lock.lock();
+        if let Some(q) = g.as_mut() {
+            q.free_chain(head as u32);
+        }
+        Ok(())
+    }
+
+    /// Drain multiport control messages, reposting buffers.
+    pub fn poll_control(&self) -> Vec<ControlMsg> {
+        let mut out = Vec::new();
+        let (Some(lock), Some(pool)) = (&self.ctrl_rx, &self.ctrl_pool) else {
+            return out;
+        };
+        loop {
+            let elem = {
+                let mut g = lock.lock();
+                g.as_mut().and_then(|q| q.poll_used())
+            };
+            let Some((id, len)) = elem else { break };
+            let slot = (id as usize % 8) * 64;
+            let n = (len as usize).min(64);
+            let mut buf = [0u8; 64];
+            for (i, b) in buf.iter_mut().enumerate().take(n) {
+                // SAFETY: live coherent DMA.
+                *b = unsafe { core::ptr::read_volatile(pool.cpu_ptr_at::<u8>((slot + i) as u64)) };
+            }
+            if let Some(msg) = decode_control(&buf[..n]) {
+                out.push(msg);
+            }
+            let mut g = lock.lock();
+            if let Some(q) = g.as_mut() {
+                q.free_chain(id);
+                let descs = [VirtqDesc {
+                    addr: pool.dma_addr().raw() + slot as u64,
+                    len: 64,
+                    flags: VIRTQ_DESC_F_WRITE,
+                    next: 0,
+                }];
+                let _ = q.add_buffer(&descs);
+            }
+        }
+        out
+    }
+
+    /// Emergency-write one byte (F_EMERG_WRITE), refused when
+    /// the feature was not negotiated.
+    pub fn emerg_write(&self, byte: u8) -> Result<(), VirtioPciError> {
+        if self.negotiated & (1u64 << VIRTIO_CONSOLE_F_EMERG_WRITE) == 0 {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
+        let cfg = self
+            .device_cfg
+            .as_ref()
+            .ok_or(VirtioPciError::NoCommonCfg)?;
+        // SAFETY: emerg_wr is the config-declared register offset
+        // within the mapped device-cfg window.
+        unsafe {
+            cfg.write8(u64::from(self.cfg.emerg_wr), byte);
+        }
+        Ok(())
+    }
+
+    /// Write to `port` (0 = the console port).
+    pub fn write_port(&self, port: u32, data: &[u8]) -> Result<usize, VirtioPciError> {
+        if port == 0 {
+            return self.write_bytes(data);
+        }
+        let p = self
+            .extra_ports
+            .iter()
+            .find(|p| p.port == port)
+            .ok_or(VirtioPciError::NoQueues)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if data.len() > 4096 {
+            return Err(VirtioPciError::QueueTooSmall);
+        }
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            for (i, &b) in data.iter().enumerate() {
+                core::ptr::write_volatile(buf.cpu_mut_ptr_at::<u8>(i as u64), b);
+            }
+        }
+        let descs = [VirtqDesc {
+            addr: buf.dma_addr().raw(),
+            len: data.len() as u32,
+            flags: 0,
+            next: 0,
+        }];
+        let head = {
+            let mut g = p.tx_queue.lock();
+            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
+            q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
+        };
+        self.kick(p.tx_notify_off, port_queue_indices(port).1);
+        let mut q_err = false;
+        let done = narf_scheduler::responsive_spin_until(
+            || {
+                let elem = {
+                    let mut g = p.tx_queue.lock();
+                    match g.as_mut() {
+                        Some(q) => q.poll_used(),
+                        None => {
+                            q_err = true;
+                            return true;
+                        }
+                    }
+                };
+                matches!(elem, Some((id, _)) if id == head as u32)
+            },
+            narf_time::Deadline::after_ms(1_000),
+        );
+        if q_err || !done {
+            return Err(VirtioPciError::QueueTooSmall);
+        }
+        let mut g = p.tx_queue.lock();
+        if let Some(q) = g.as_mut() {
+            q.free_chain(head as u32);
+        }
+        Ok(data.len())
+    }
+
+    /// Read available bytes from `port` (0 = the console port).
+    pub fn read_port(&self, port: u32, out: &mut [u8]) -> Result<usize, VirtioPciError> {
+        if port == 0 {
+            return self.read_bytes(out);
+        }
+        let p = self
+            .extra_ports
+            .iter()
+            .find(|p| p.port == port)
+            .ok_or(VirtioPciError::NoQueues)?;
+        let mut written = 0usize;
+        while written < out.len() {
+            let elem = {
+                let mut g = p.rx_queue.lock();
+                g.as_mut().and_then(|q| q.poll_used())
+            };
+            let Some((id, len)) = elem else { break };
+            let slot = (id as usize % RX_PREPOST as usize) * RX_BUF_LEN as usize;
+            let n = (len as usize)
+                .min(out.len() - written)
+                .min(RX_BUF_LEN as usize);
+            for i in 0..n {
+                // SAFETY: live coherent DMA, in-pool offset.
+                out[written + i] = unsafe {
+                    core::ptr::read_volatile(p.rx_pool.cpu_ptr_at::<u8>((slot + i) as u64))
+                };
+            }
+            written += n;
+            let mut g = p.rx_queue.lock();
+            if let Some(q) = g.as_mut() {
+                q.free_chain(id);
+                let descs = [VirtqDesc {
+                    addr: p.rx_pool.dma_addr().raw() + slot as u64,
+                    len: RX_BUF_LEN,
+                    flags: VIRTQ_DESC_F_WRITE,
+                    next: 0,
+                }];
+                let _ = q.add_buffer(&descs);
+            }
+        }
+        if written > 0 {
+            self.kick(p.rx_notify_off, port_queue_indices(port).0);
+        }
+        Ok(written)
     }
 
     /// Bind queue 0 (receiveq) to an MSI-X vector so the kernel

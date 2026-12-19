@@ -10,9 +10,8 @@
 //! the queue plan Linux `drivers/scsi/virtio_scsi.c` uses:
 //! one control queue, one event queue, then `num_queues` command
 //! queues, with segment/sector limits clamped to what the host
-//! can actually submit. Wiring the extra command queues into the
-//! class driver and the hotplug event feature remain the
-//! remainder.
+//! can actually submit. The class driver wires the plan into
+//! bring-up (extra command queues + hotplug/change eventq).
 
 /// Size of `struct virtio_scsi_config` on the wire.
 pub const CONFIG_LEN: usize = 36;

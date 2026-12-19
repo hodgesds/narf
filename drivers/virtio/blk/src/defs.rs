@@ -126,6 +126,20 @@ pub const VIRTIO_BLK_F_FLUSH: u64 = 9;
 pub const VIRTIO_BLK_F_DISCARD: u64 = 13;
 /// Feature bit number: write zeroes (`VIRTIO_BLK_T_WRITE_ZEROES`).
 pub const VIRTIO_BLK_F_WRITE_ZEROES: u64 = 14;
+/// Feature bit number: geometry (`cylinders`/`heads`/`sectors`).
+pub const VIRTIO_BLK_F_GEOMETRY: u64 = 4;
+/// Feature bit number: topology fields are valid.
+pub const VIRTIO_BLK_F_TOPOLOGY: u64 = 10;
+/// Feature bit number: writeback mode (`wce`) is in config.
+pub const VIRTIO_BLK_F_CONFIG_WCE: u64 = 11;
+/// Feature bit number: more than one request queue (`num_queues`).
+pub const VIRTIO_BLK_F_MQ: u64 = 12;
+/// Feature bit number: storage lifetime (`VIRTIO_BLK_T_GET_LIFETIME`).
+pub const VIRTIO_BLK_F_LIFETIME: u64 = 15;
+/// Feature bit number: secure erase (`VIRTIO_BLK_T_SECURE_ERASE`).
+pub const VIRTIO_BLK_F_SECURE_ERASE: u64 = 16;
+/// Feature bit number: zoned device characteristics are in config.
+pub const VIRTIO_BLK_F_ZONED: u64 = 17;
 
 /// Request types (`struct virtio_blk_outhdr::type`).
 pub const VIRTIO_BLK_T_IN: u32 = 0;
@@ -133,6 +147,12 @@ pub const VIRTIO_BLK_T_OUT: u32 = 1;
 pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
 pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
 pub const VIRTIO_BLK_T_WRITE_ZEROES: u32 = 13;
+/// Get device ID string.
+pub const VIRTIO_BLK_T_GET_ID: u32 = 8;
+/// Get storage lifetime information.
+pub const VIRTIO_BLK_T_GET_LIFETIME: u32 = 10;
+/// Secure erase; segment payload as for discard.
+pub const VIRTIO_BLK_T_SECURE_ERASE: u32 = 14;
 
 /// Completion status byte.
 pub const VIRTIO_BLK_S_OK: u8 = 0;
@@ -162,3 +182,35 @@ pub const VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SECTORS: u64 = 48;
 pub const VIRTIO_BLK_CFG_MAX_WRITE_ZEROES_SEG: u64 = 52;
 /// `write_zeroes_may_unmap` (u8).
 pub const VIRTIO_BLK_CFG_WRITE_ZEROES_MAY_UNMAP: u64 = 56;
+/// `geometry.cylinders` (le16), valid under F_GEOMETRY.
+pub const VIRTIO_BLK_CFG_GEOMETRY_CYLINDERS: u64 = 16;
+/// `topology.physical_block_exp` (u8), valid under F_TOPOLOGY.
+pub const VIRTIO_BLK_CFG_TOPOLOGY_PHYSICAL_BLOCK_EXP: u64 = 24;
+/// `topology.alignment_offset` (u8).
+pub const VIRTIO_BLK_CFG_TOPOLOGY_ALIGNMENT_OFFSET: u64 = 25;
+/// `topology.min_io_size` (le16, in logical blocks).
+pub const VIRTIO_BLK_CFG_TOPOLOGY_MIN_IO_SIZE: u64 = 26;
+/// `topology.opt_io_size` (le32, in logical blocks).
+pub const VIRTIO_BLK_CFG_TOPOLOGY_OPT_IO_SIZE: u64 = 28;
+/// `wce` (u8), valid under F_CONFIG_WCE.
+pub const VIRTIO_BLK_CFG_WCE: u64 = 32;
+/// `num_queues` (le16), valid under F_MQ.
+pub const VIRTIO_BLK_CFG_NUM_QUEUES: u64 = 34;
+/// `max_secure_erase_sectors` (le32), valid under F_SECURE_ERASE.
+pub const VIRTIO_BLK_CFG_MAX_SECURE_ERASE_SECTORS: u64 = 60;
+/// `max_secure_erase_seg` (le32).
+pub const VIRTIO_BLK_CFG_MAX_SECURE_ERASE_SEG: u64 = 64;
+/// `secure_erase_sector_alignment` (le32, in 512-byte sectors).
+pub const VIRTIO_BLK_CFG_SECURE_ERASE_SECTOR_ALIGNMENT: u64 = 68;
+/// `zoned.zone_sectors` (le32), valid under F_ZONED.
+pub const VIRTIO_BLK_CFG_ZONED_ZONE_SECTORS: u64 = 72;
+/// `zoned.max_open_zones` (le32).
+pub const VIRTIO_BLK_CFG_ZONED_MAX_OPEN_ZONES: u64 = 76;
+/// `zoned.max_active_zones` (le32).
+pub const VIRTIO_BLK_CFG_ZONED_MAX_ACTIVE_ZONES: u64 = 80;
+/// `zoned.max_append_sectors` (le32).
+pub const VIRTIO_BLK_CFG_ZONED_MAX_APPEND_SECTORS: u64 = 84;
+/// `zoned.write_granularity` (le32, in 512-byte sectors).
+pub const VIRTIO_BLK_CFG_ZONED_WRITE_GRANULARITY: u64 = 88;
+/// `zoned.model` (u8).
+pub const VIRTIO_BLK_CFG_ZONED_MODEL: u64 = 92;

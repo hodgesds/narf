@@ -23,8 +23,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{MemoryHotplugError, PhysAddr};
 
 use crate::pci::{
-    bring_up, discover, driver_ok, map_cap, queue_max, setup_queue, VirtioCaps, VirtioPciError,
-    VirtioRegion, CC_CONFIG_GENERATION, VIRTIO_RING_F_EVENT_IDX,
+    bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
+    VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
@@ -97,6 +97,8 @@ pub struct VirtioMemPci {
     /// scratch) WITHOUT masking interrupts while waiting — see
     /// [`crate::req_gate`].
     req_gate: AtomicBool,
+    pub irq_vector: Option<u8>,
+    msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
 }
 
@@ -196,8 +198,26 @@ impl VirtioMemPci {
             online_blocks: IrqSafeSpinLock::new(Vec::new()),
             config: IrqSafeSpinLock::new(config),
             req_gate: AtomicBool::new(false),
+            irq_vector: None,
+            msix: None,
             ready: true,
         })
+    }
+
+    /// Bind queue 0 to MSI-X (#4106).
+    ///
+    /// # Safety
+    /// Caller owns the PCI function exclusively.
+    pub unsafe fn enable_msix(
+        &mut self,
+        cap: &Cap<BusDeviceCap, Write>,
+        device: &BusDevice,
+    ) -> Result<u8, VirtioPciError> {
+        // SAFETY: caller-asserted.
+        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, 0)? };
+        self.irq_vector = Some(v);
+        self.msix = Some(table);
+        Ok(v)
     }
 
     fn read64(region: &VirtioRegion, offset: u64) -> u64 {

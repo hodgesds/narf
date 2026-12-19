@@ -36,9 +36,9 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, CC_QUEUE_DESC,
-    CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT,
-    CC_QUEUE_SIZE,
+    discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
+    CC_DEVICE_STATUS, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
+    CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
@@ -455,6 +455,8 @@ pub struct VirtioSoundPci {
     /// CONTROLLER hold did) starved timers/RCU on every submit.
     req_gate: AtomicBool,
     pub cfg: VirtioSndConfig,
+    pub irq_vector: Option<u8>,
+    msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
 }
 
@@ -478,6 +480,23 @@ impl VirtioSoundPci {
             },
             narf_time::Deadline::after_ms(1_000),
         )
+    }
+
+    /// Bind the event queue (1) to MSI-X (#4106); jack/stream
+    /// events are the asynchronous surface.
+    ///
+    /// # Safety
+    /// Caller owns the device exclusively.
+    pub unsafe fn enable_msix(
+        &mut self,
+        cap: &Cap<BusDeviceCap, Write>,
+        device: &BusDevice,
+    ) -> Result<u8, VirtioPciError> {
+        // SAFETY: caller-asserted.
+        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, 1)? };
+        self.irq_vector = Some(v);
+        self.msix = Some(table);
+        Ok(v)
     }
 
     /// # Safety
@@ -680,6 +699,8 @@ impl VirtioSoundPci {
             jack_connected: IrqSafeSpinLock::new(Vec::new()),
             req_gate: AtomicBool::new(false),
             cfg,
+            irq_vector: None,
+            msix: None,
             ready: true,
         })
     }

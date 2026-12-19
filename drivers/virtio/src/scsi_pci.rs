@@ -12,7 +12,7 @@
 //! response descriptor chain on the cmd queue and polls used.
 //! `submit_tmf` does the same on the controlq for task-management.
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
 
 extern crate alloc;
 
@@ -48,6 +48,36 @@ const CTRLQ_IDX: u16 = 0;
 const EVENTQ_IDX: u16 = 1;
 const CMDQ0_IDX: u16 = 2;
 
+/// Feature bits (VirtIO 1.2 §5.6.3). T10_PI (3) is declined: no
+/// protection-information path exists, so negotiating it would lie.
+pub const VIRTIO_SCSI_F_INOUT: u64 = 0;
+pub const VIRTIO_SCSI_F_HOTPLUG: u64 = 1;
+pub const VIRTIO_SCSI_F_CHANGE: u64 = 2;
+/// Host cap on command queues set up (#4106).
+pub const MAX_CMD_QUEUES: u32 = 8;
+/// Event buffers posted on the eventq.
+const EVENT_BUFFERS: usize = 4;
+/// `struct virtio_scsi_event` wire size (event, reason, lun[8]).
+const EVENT_LEN: usize = 16;
+
+/// One extra command queue beyond cmdq[0], with its own scratch
+/// pool so concurrent submits never share request/response slots.
+pub struct ScsiCmdQueue {
+    q: IrqSafeSpinLock<Option<Virtqueue>>,
+    _buf: DmaBuffer,
+    pool: DmaBuffer,
+    notify_off: u16,
+    idx: u16,
+}
+
+impl core::fmt::Debug for ScsiCmdQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ScsiCmdQueue")
+            .field("idx", &self.idx)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct VirtioScsiPci {
     common: VirtioRegion,
     notify: VirtioRegion,
@@ -56,6 +86,12 @@ pub struct VirtioScsiPci {
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     eventq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmdq: IrqSafeSpinLock<Option<Virtqueue>>,
+    extra_cmdqs: alloc::vec::Vec<ScsiCmdQueue>,
+    next_cmdq: AtomicUsize,
+    pub config: Option<crate::scsi_config::ScsiConfig>,
+    pub negotiated: u64,
+    event_pool: DmaBuffer,
+    event_notify_off: u16,
     _ctrl_buf: DmaBuffer,
     _event_buf: DmaBuffer,
     _cmd_buf: DmaBuffer,
@@ -97,10 +133,19 @@ impl VirtioScsiPci {
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
-        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // INOUT (submit_cmd already chains data-out + data-in),
+        // HOTPLUG and CHANGE (eventq buffers below) (#4106);
         // FEATURES_OK verified, FAILED on rejection.
         // SAFETY: caller-owned device.
-        let negotiated = unsafe { crate::pci::bring_up(&common, 0) }?;
+        let negotiated = unsafe {
+            crate::pci::bring_up(
+                &common,
+                (1u64 << VIRTIO_SCSI_F_INOUT)
+                    | (1u64 << VIRTIO_SCSI_F_HOTPLUG)
+                    | (1u64 << VIRTIO_SCSI_F_CHANGE),
+            )
+        }?;
         let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // SAFETY: same.
@@ -108,14 +153,57 @@ impl VirtioScsiPci {
         if n_q < 3 {
             return Err(VirtioPciError::NoQueues);
         }
+        // Device config (§5.6.4) drives the command-queue count
+        // and limits via the scsi_config plan (#4106); a missing
+        // or broken config falls back to one command queue.
+        let config = caps.device_cfg.as_ref().and_then(|cap| {
+            // SAFETY: caller-owned device cfg cap.
+            let region = unsafe { map_cap(device, cap) }.ok()?;
+            let mut buf = [0u8; crate::scsi_config::CONFIG_LEN];
+            if (region.length as usize) < crate::scsi_config::CONFIG_LEN {
+                return None;
+            }
+            for (i, slot) in buf.iter_mut().enumerate() {
+                // SAFETY: bounded by CONFIG_LEN and region length.
+                *slot = unsafe { region.read8(i as u64) };
+            }
+            crate::scsi_config::decode(&buf)
+        });
+        let cmd_queues = config
+            .map(|cfg| crate::scsi_config::plan(&cfg, MAX_CMD_QUEUES, 128).cmd_queues)
+            .unwrap_or(1)
+            .min(u32::from(n_q).saturating_sub(2).max(1));
 
         // SAFETY: identity-mapped MMIO.
         let (ctrl_buf, mut ctrlq, ctrl_notify_off) =
             unsafe { setup_queue(&dma, &common, CTRLQ_IDX) }?;
         // SAFETY: identity-mapped MMIO.
-        let (event_buf, mut eventq, _) = unsafe { setup_queue(&dma, &common, EVENTQ_IDX) }?;
+        let (event_buf, mut eventq, event_notify_off) =
+            unsafe { setup_queue(&dma, &common, EVENTQ_IDX) }?;
         // SAFETY: identity-mapped MMIO.
         let (cmd_buf, mut cmdq, cmd_notify_off) = unsafe { setup_queue(&dma, &common, CMDQ0_IDX) }?;
+        let mut extra_cmdqs = alloc::vec::Vec::new();
+        for n in 1..cmd_queues {
+            let idx = CMDQ0_IDX + n as u16;
+            // SAFETY: identity-mapped MMIO.
+            let Ok((buf, mut q, nof)) = (unsafe { setup_queue(&dma, &common, idx) }) else {
+                break;
+            };
+            q.set_event_idx(event_idx);
+            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+                .map_err(|_| VirtioPciError::BarMapFailed)?;
+            // SAFETY: page-sized DMA.
+            unsafe {
+                core::ptr::write_bytes(epool.cpu_mut_ptr::<u8>(), 0, 8192);
+            }
+            extra_cmdqs.push(ScsiCmdQueue {
+                q: IrqSafeSpinLock::new(Some(q)),
+                _buf: buf,
+                pool: epool,
+                notify_off: nof,
+                idx,
+            });
+        }
 
         ctrlq.set_event_idx(event_idx);
         eventq.set_event_idx(event_idx);
@@ -131,6 +219,12 @@ impl VirtioScsiPci {
             );
         }
 
+        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
+        }
         let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
@@ -138,13 +232,19 @@ impl VirtioScsiPci {
             core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
         }
 
-        Ok(Self {
+        let dev = Self {
             common,
             notify,
             notify_off_multiplier,
             ctrlq: IrqSafeSpinLock::new(Some(ctrlq)),
             eventq: IrqSafeSpinLock::new(Some(eventq)),
             cmdq: IrqSafeSpinLock::new(Some(cmdq)),
+            extra_cmdqs,
+            next_cmdq: AtomicUsize::new(0),
+            config,
+            negotiated,
+            event_pool,
+            event_notify_off,
             _ctrl_buf: ctrl_buf,
             _event_buf: event_buf,
             _cmd_buf: cmd_buf,
@@ -154,7 +254,78 @@ impl VirtioScsiPci {
             irq_vector: None,
             msix: None,
             ready: true,
-        })
+        };
+        dev.post_event_buffers();
+        Ok(dev)
+    }
+
+    /// Command queues set up (1 + extras).
+    pub fn cmd_queue_count(&self) -> usize {
+        1 + self.extra_cmdqs.len()
+    }
+
+    fn post_event_buffers(&self) {
+        let phys = self.event_pool.dma_addr().raw();
+        let mut g = self.eventq.lock();
+        if let Some(q) = g.as_mut() {
+            for i in 0..EVENT_BUFFERS {
+                let descs = [VirtqDesc {
+                    addr: phys + (i * EVENT_LEN) as u64,
+                    len: EVENT_LEN as u32,
+                    flags: VIRTQ_DESC_F_WRITE,
+                    next: 0,
+                }];
+                let _ = q.add_buffer(&descs);
+            }
+        }
+        drop(g);
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: identity-mapped notify region; eventq is queue 1
+        // (notify offset 0 fallback is harmless if unprogrammed).
+        unsafe {
+            self.notify.write16(
+                (self.event_notify_off as u64) * (self.notify_off_multiplier as u64),
+                EVENTQ_IDX,
+            );
+        }
+    }
+
+    /// Drain hotplug/change events from the eventq, reposting
+    /// each buffer. Returns `(event, reason)` pairs.
+    pub fn poll_events(&self) -> alloc::vec::Vec<(u32, u32)> {
+        let mut out = alloc::vec::Vec::new();
+        let phys = self.event_pool.dma_addr().raw();
+        loop {
+            let elem = {
+                let mut g = self.eventq.lock();
+                g.as_mut().and_then(|q| q.poll_used())
+            };
+            let Some((id, len)) = elem else { break };
+            if len as usize >= 8 {
+                let slot = (id as usize % EVENT_BUFFERS) * EVENT_LEN;
+                // SAFETY: event pool is live coherent DMA.
+                let (event, reason) = unsafe {
+                    let p = self.event_pool.cpu_ptr::<u8>().add(slot);
+                    (
+                        core::ptr::read_volatile(p as *const u32),
+                        core::ptr::read_volatile(p.add(4) as *const u32),
+                    )
+                };
+                out.push((event, reason));
+            }
+            let mut g = self.eventq.lock();
+            if let Some(q) = g.as_mut() {
+                q.free_chain(id);
+                let descs = [VirtqDesc {
+                    addr: phys + ((id as usize % EVENT_BUFFERS) * EVENT_LEN) as u64,
+                    len: EVENT_LEN as u32,
+                    flags: VIRTQ_DESC_F_WRITE,
+                    next: 0,
+                }];
+                let _ = q.add_buffer(&descs);
+            }
+        }
+        out
     }
 
     /// Bind the first cmd queue (queue 2) to MSI-X so cmd
@@ -200,7 +371,22 @@ impl VirtioScsiPci {
         if data_in_len > 4096 || data_out.len() > 4096 {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let pool_phys = self.pool.dma_addr().raw();
+        // Round-robin across command queues (#4106); each extra
+        // queue has its own scratch pool.
+        if let Some(cfg) = self.config {
+            let segs = 2 + u32::from(!data_out.is_empty()) + u32::from(data_in_len > 0);
+            if segs > cfg.seg_max {
+                return Err(VirtioPciError::QueueTooSmall);
+            }
+        }
+        let sel = self.next_cmdq.fetch_add(1, Ordering::Relaxed) % self.cmd_queue_count();
+        let (cmdq_lock, pool, cmd_notify_off, cmd_idx) = if sel == 0 {
+            (&self.cmdq, &self.pool, self.cmd_notify_off, CMDQ0_IDX)
+        } else {
+            let e = &self.extra_cmdqs[sel - 1];
+            (&e.q, &e.pool, e.notify_off, e.idx)
+        };
+        let pool_phys = pool.dma_addr().raw();
         let req_phys = pool_phys;
         let resp_phys = pool_phys + 0x800;
         let data_phys = pool_phys + 0x1000;
@@ -262,15 +448,15 @@ impl VirtioScsiPci {
             });
         }
         let head = {
-            let mut g = self.cmdq.lock();
+            let mut g = cmdq_lock.lock();
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        let off = (self.cmd_notify_off as u64) * (self.notify_off_multiplier as u64);
+        let off = (cmd_notify_off as u64) * (self.notify_off_multiplier as u64);
         compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
-            self.notify.write16(off, CMDQ0_IDX);
+            self.notify.write16(off, cmd_idx);
         }
 
         // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
@@ -279,7 +465,7 @@ impl VirtioScsiPci {
         let done = narf_scheduler::responsive_spin_until(
             || {
                 let elem = {
-                    let mut g = self.cmdq.lock();
+                    let mut g = cmdq_lock.lock();
                     match g.as_mut() {
                         Some(q) => q.poll_used(),
                         None => {
@@ -331,7 +517,7 @@ impl VirtioScsiPci {
                 );
             }
         }
-        let mut g = self.cmdq.lock();
+        let mut g = cmdq_lock.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
         }

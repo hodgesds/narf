@@ -29,7 +29,7 @@ pub use fuse::{
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
 
 use alloc::vec::Vec;
 
@@ -51,6 +51,29 @@ use crate::{
 
 const HIPRIO_IDX: u16 = 0;
 const REQUEST_IDX_0: u16 = 1;
+/// `VIRTIO_FS_F_NOTIFICATION` (bit 0): queue 1 is the notification
+/// queue and request queues start at 2 (VirtIO 1.2 §5.11).
+pub const VIRTIO_FS_F_NOTIFICATION: u64 = 0;
+/// Host cap on request queues set up (#4106).
+pub const MAX_REQUEST_QUEUES: u32 = 8;
+const NOTIFY_BUFFERS: usize = 4;
+
+/// One extra request queue with its own scratch pool.
+pub struct FsRequestQueue {
+    q: IrqSafeSpinLock<Option<Virtqueue>>,
+    _buf: DmaBuffer,
+    pool: DmaBuffer,
+    notify_off: u16,
+    idx: u16,
+}
+
+impl core::fmt::Debug for FsRequestQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FsRequestQueue")
+            .field("idx", &self.idx)
+            .finish_non_exhaustive()
+    }
+}
 
 pub struct VirtioFsPci {
     common: VirtioRegion,
@@ -58,6 +81,15 @@ pub struct VirtioFsPci {
     notify_off_multiplier: u32,
     hiprio: IrqSafeSpinLock<Option<Virtqueue>>,
     requestq: IrqSafeSpinLock<Option<Virtqueue>>,
+    extra_requestqs: Vec<FsRequestQueue>,
+    next_requestq: AtomicUsize,
+    /// First request queue index (1, or 2 with notification).
+    request_idx_0: u16,
+    pub negotiated: u64,
+    notifyq: Option<IrqSafeSpinLock<Option<Virtqueue>>>,
+    _notify_buf: Option<DmaBuffer>,
+    notify_pool: Option<DmaBuffer>,
+    notify_notify_off: u16,
     _hiprio_buf: DmaBuffer,
     _request_buf: DmaBuffer,
     /// 8 KiB scratch — request at +0, response at +0x1000.
@@ -102,33 +134,84 @@ impl VirtioFsPci {
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
-        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
-        // FEATURES_OK verified, FAILED on rejection.
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // F_NOTIFICATION (notification queue + shifted request
+        // queues, #4106); FEATURES_OK verified, FAILED on rejection.
         // SAFETY: caller-owned device.
-        let negotiated = unsafe { crate::pci::bring_up(&common, 0) }?;
+        let negotiated =
+            unsafe { crate::pci::bring_up(&common, 1u64 << VIRTIO_FS_F_NOTIFICATION) }?;
         let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Read device cfg.
-        let mut cfg_buf = [0u8; config::FS_CONFIG_LEN];
+        let mut cfg_buf = [0u8; config::FS_CONFIG_LEN + 4];
         // SAFETY: same.
         unsafe {
             for (i, slot) in cfg_buf.iter_mut().enumerate() {
-                *slot = device_region.read8(i as u64);
+                if (i as u64) < device_region.length {
+                    *slot = device_region.read8(i as u64);
+                }
             }
         }
         let cfg = decode_device_config(&cfg_buf).ok_or(VirtioPciError::NoCommonCfg)?;
 
         // SAFETY: same.
         let n_q = unsafe { common.read16(CC_NUM_QUEUES) };
-        if n_q < 2 {
+        let has_notify = negotiated & (1u64 << VIRTIO_FS_F_NOTIFICATION) != 0;
+        let request_idx_0: u16 = if has_notify { 2 } else { REQUEST_IDX_0 };
+        if n_q <= request_idx_0 {
             return Err(VirtioPciError::NoQueues);
         }
+        let want_requestqs = cfg
+            .num_request_queues
+            .clamp(1, MAX_REQUEST_QUEUES)
+            .min(u32::from(n_q - request_idx_0));
 
         // SAFETY: identity-mapped MMIO.
         let (hi_buf, mut hiprio, _) = unsafe { setup_queue(&dma, &common, HIPRIO_IDX) }?;
+        let (notify_buf, notifyq, notify_notify_off) = if has_notify {
+            // SAFETY: identity-mapped MMIO.
+            let (b, mut q, nof) = unsafe { setup_queue(&dma, &common, 1) }?;
+            q.set_event_idx(event_idx);
+            (Some(b), Some(IrqSafeSpinLock::new(Some(q))), nof)
+        } else {
+            (None, None, 0)
+        };
         let (req_buf, mut requestq, request_notify_off) =
             // SAFETY: identity-mapped MMIO.
-            unsafe { setup_queue(&dma, &common, REQUEST_IDX_0) }?;
+            unsafe { setup_queue(&dma, &common, request_idx_0) }?;
+        let mut extra_requestqs = Vec::new();
+        for n in 1..want_requestqs {
+            let idx = request_idx_0 + n as u16;
+            // SAFETY: identity-mapped MMIO.
+            let Ok((buf, mut q, nof)) = (unsafe { setup_queue(&dma, &common, idx) }) else {
+                break;
+            };
+            q.set_event_idx(event_idx);
+            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+                .map_err(|_| VirtioPciError::BarMapFailed)?;
+            // SAFETY: page-sized DMA.
+            unsafe {
+                core::ptr::write_bytes(epool.cpu_mut_ptr::<u8>(), 0, 8192);
+            }
+            extra_requestqs.push(FsRequestQueue {
+                q: IrqSafeSpinLock::new(Some(q)),
+                _buf: buf,
+                pool: epool,
+                notify_off: nof,
+                idx,
+            });
+        }
+        let notify_pool = if has_notify {
+            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+                .map_err(|_| VirtioPciError::BarMapFailed)?;
+            // SAFETY: page-sized DMA.
+            unsafe {
+                core::ptr::write_bytes(p.cpu_mut_ptr::<u8>(), 0, 4096);
+            }
+            Some(p)
+        } else {
+            None
+        };
 
         hiprio.set_event_idx(event_idx);
         requestq.set_event_idx(event_idx);
@@ -150,12 +233,20 @@ impl VirtioFsPci {
             core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
         }
 
-        Ok(Self {
+        let dev = Self {
             common,
             notify,
             notify_off_multiplier,
             hiprio: IrqSafeSpinLock::new(Some(hiprio)),
             requestq: IrqSafeSpinLock::new(Some(requestq)),
+            extra_requestqs,
+            next_requestq: AtomicUsize::new(0),
+            request_idx_0,
+            negotiated,
+            notifyq,
+            _notify_buf: notify_buf,
+            notify_pool,
+            notify_notify_off,
             _hiprio_buf: hi_buf,
             _request_buf: req_buf,
             pool,
@@ -164,7 +255,85 @@ impl VirtioFsPci {
             irq_vector: None,
             msix: None,
             ready: true,
-        })
+        };
+        dev.post_notify_buffers();
+        Ok(dev)
+    }
+
+    /// Request queues set up (1 + extras).
+    pub fn request_queue_count(&self) -> usize {
+        1 + self.extra_requestqs.len()
+    }
+
+    fn notify_buf_len(&self) -> usize {
+        (self.config.notify_buf_size as usize).clamp(64, 1024)
+    }
+
+    fn post_notify_buffers(&self) {
+        let (Some(lock), Some(pool)) = (&self.notifyq, &self.notify_pool) else {
+            return;
+        };
+        let phys = pool.dma_addr().raw();
+        let len = self.notify_buf_len();
+        {
+            let mut g = lock.lock();
+            if let Some(q) = g.as_mut() {
+                for i in 0..NOTIFY_BUFFERS {
+                    let descs = [VirtqDesc {
+                        addr: phys + (i * len) as u64,
+                        len: len as u32,
+                        flags: VIRTQ_DESC_F_WRITE,
+                        next: 0,
+                    }];
+                    let _ = q.add_buffer(&descs);
+                }
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: identity-mapped notify region; notification queue is 1.
+        unsafe {
+            self.notify.write16(
+                (self.notify_notify_off as u64) * (self.notify_off_multiplier as u64),
+                1,
+            );
+        }
+    }
+
+    /// Drain FUSE notify messages, reposting each buffer.
+    pub fn poll_notifications(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let (Some(lock), Some(pool)) = (&self.notifyq, &self.notify_pool) else {
+            return out;
+        };
+        let phys = pool.dma_addr().raw();
+        let len = self.notify_buf_len();
+        loop {
+            let elem = {
+                let mut g = lock.lock();
+                g.as_mut().and_then(|q| q.poll_used())
+            };
+            let Some((id, used)) = elem else { break };
+            let slot = (id as usize % NOTIFY_BUFFERS) * len;
+            let n = (used as usize).min(len);
+            let mut msg = alloc::vec![0u8; n];
+            for (i, b) in msg.iter_mut().enumerate() {
+                // SAFETY: notify pool is live coherent DMA.
+                *b = unsafe { core::ptr::read_volatile(pool.cpu_ptr::<u8>().add(slot + i)) };
+            }
+            out.push(msg);
+            let mut g = lock.lock();
+            if let Some(q) = g.as_mut() {
+                q.free_chain(id);
+                let descs = [VirtqDesc {
+                    addr: phys + slot as u64,
+                    len: len as u32,
+                    flags: VIRTQ_DESC_F_WRITE,
+                    next: 0,
+                }];
+                let _ = q.add_buffer(&descs);
+            }
+        }
+        out
     }
 
     /// Bind the first request queue (queue 1) to MSI-X.
@@ -181,17 +350,18 @@ impl VirtioFsPci {
         // so the first request queue's vector is managed.
         let masks = vp_vq_affinity(
             Some(narf_interrupts::group_cpus::IrqAffinity {
-                pre_vectors: u32::from(REQUEST_IDX_0),
+                pre_vectors: u32::from(self.request_idx_0),
                 ..Default::default()
             }),
             2,
         );
         let desc = masks
             .as_ref()
-            .and_then(|m| m.get(usize::from(REQUEST_IDX_0)));
+            .and_then(|m| m.get(usize::from(self.request_idx_0)));
         // SAFETY: caller-asserted.
-        let (v, table) =
-            unsafe { enable_msix_queue_affinity(&self.common, cap, device, REQUEST_IDX_0, desc)? };
+        let (v, table) = unsafe {
+            enable_msix_queue_affinity(&self.common, cap, device, self.request_idx_0, desc)?
+        };
         self.irq_vector = Some(v);
         self.msix = Some(table);
         Ok(v)
@@ -205,7 +375,19 @@ impl VirtioFsPci {
         if req.is_empty() || req.len() > 0x1000 || resp_max > 0x1000 {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let pool_phys = self.pool.dma_addr().raw();
+        let sel = self.next_requestq.fetch_add(1, Ordering::Relaxed) % self.request_queue_count();
+        let (requestq_lock, pool, request_notify_off, request_idx) = if sel == 0 {
+            (
+                &self.requestq,
+                &self.pool,
+                self.request_notify_off,
+                self.request_idx_0,
+            )
+        } else {
+            let e = &self.extra_requestqs[sel - 1];
+            (&e.q, &e.pool, e.notify_off, e.idx)
+        };
+        let pool_phys = pool.dma_addr().raw();
         let req_phys = pool_phys;
         let resp_phys = pool_phys + 0x1000;
         // SAFETY: identity-mapped DMA.
@@ -237,15 +419,15 @@ impl VirtioFsPci {
             },
         ];
         let head = {
-            let mut g = self.requestq.lock();
+            let mut g = requestq_lock.lock();
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        let off = (self.request_notify_off as u64) * (self.notify_off_multiplier as u64);
+        let off = (request_notify_off as u64) * (self.notify_off_multiplier as u64);
         compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
-            self.notify.write16(off, REQUEST_IDX_0);
+            self.notify.write16(off, request_idx);
         }
         // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
         // while waiting for the device to publish a used-ring entry.
@@ -254,7 +436,7 @@ impl VirtioFsPci {
         let done = narf_scheduler::responsive_spin_until(
             || {
                 let elem = {
-                    let mut g = self.requestq.lock();
+                    let mut g = requestq_lock.lock();
                     match g.as_mut() {
                         Some(q) => q.poll_used(),
                         None => {
@@ -289,7 +471,7 @@ impl VirtioFsPci {
                 );
             }
         }
-        let mut g = self.requestq.lock();
+        let mut g = requestq_lock.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
         }

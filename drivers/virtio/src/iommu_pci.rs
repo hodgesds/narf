@@ -33,6 +33,21 @@ use crate::{
 pub const VIRTIO_IOMMU_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_IOMMU_PCI_DEVICE: u16 = 0x1057;
 
+/// Feature bits (VirtIO 1.2 §5.16.3).
+pub const VIRTIO_IOMMU_F_INPUT_RANGE: u64 = 0;
+pub const VIRTIO_IOMMU_F_DOMAIN_RANGE: u64 = 1;
+pub const VIRTIO_IOMMU_F_MAP_UNMAP: u64 = 2;
+pub const VIRTIO_IOMMU_F_BYPASS: u64 = 3;
+pub const VIRTIO_IOMMU_F_PROBE: u64 = 4;
+pub const VIRTIO_IOMMU_F_MMIO: u64 = 5;
+pub const VIRTIO_IOMMU_F_BYPASS_CONFIG: u64 = 6;
+/// Attach flag: endpoint bypasses translation.
+pub const VIRTIO_IOMMU_ATTACH_F_BYPASS: u32 = 1 << 0;
+/// Map flags.
+pub const VIRTIO_IOMMU_MAP_F_READ: u32 = 1 << 0;
+pub const VIRTIO_IOMMU_MAP_F_WRITE: u32 = 1 << 1;
+pub const VIRTIO_IOMMU_MAP_F_MMIO: u32 = 1 << 2;
+
 /// virtio-iommu device-specific config (VirtIO 1.2 §5.16.4).
 ///
 /// Wire layout (all LE):
@@ -44,6 +59,9 @@ pub const VIRTIO_IOMMU_PCI_DEVICE: u16 = 0x1057;
 ///   +0x20 probe_size       : u32
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IommuDeviceConfig {
+    /// `bypass` config byte (@0x24, F_BYPASS_CONFIG): 1 = endpoints
+    /// bypass translation by default.
+    pub bypass: u8,
     pub page_size_mask: u64,
     pub input_range_start: u64,
     pub input_range_end: u64,
@@ -65,6 +83,7 @@ impl IommuDeviceConfig {
         let r64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
         let r32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         Some(Self {
+            bypass: if bytes.len() > 0x24 { bytes[0x24] } else { 0 },
             page_size_mask: r64(0x00),
             input_range_start: r64(0x08),
             input_range_end: r64(0x10),
@@ -401,6 +420,7 @@ pub const STATUS_OK: u8 = 0;
 /// pool — the driver issues one request at a time.
 pub struct VirtioIommuPci {
     pub config: IommuDeviceConfig,
+    pub negotiated: u64,
     common: VirtioRegion,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
@@ -451,10 +471,24 @@ impl VirtioIommuPci {
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
-        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
-        // FEATURES_OK verified, FAILED on rejection.
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // every implemented class feature (#4106) — ranges (config
+        // decode), map/unmap, bypass attach, probe, MMIO map flag
+        // and bypass config; FEATURES_OK verified, FAILED on
+        // rejection.
         // SAFETY: caller-owned device.
-        let negotiated = unsafe { crate::pci::bring_up(&common, 0) }?;
+        let negotiated = unsafe {
+            crate::pci::bring_up(
+                &common,
+                (1u64 << VIRTIO_IOMMU_F_INPUT_RANGE)
+                    | (1u64 << VIRTIO_IOMMU_F_DOMAIN_RANGE)
+                    | (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP)
+                    | (1u64 << VIRTIO_IOMMU_F_BYPASS)
+                    | (1u64 << VIRTIO_IOMMU_F_PROBE)
+                    | (1u64 << VIRTIO_IOMMU_F_MMIO)
+                    | (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG),
+            )
+        }?;
         let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // SAFETY: same.
@@ -498,6 +532,7 @@ impl VirtioIommuPci {
 
         Ok(Self {
             config,
+            negotiated,
             common,
             notify,
             notify_off_multiplier,
@@ -626,6 +661,32 @@ impl VirtioIommuPci {
         let r = ReqAttach { domain, endpoint }.encode(0);
         self.submit_request(&r)
     }
+    /// Attach with bypass (F_BYPASS); refused when not negotiated.
+    pub fn attach_bypass(&self, domain: u32, endpoint: u32) -> Result<u8, VirtioPciError> {
+        if self.negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS) == 0 {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
+        let r = ReqAttach { domain, endpoint }.encode(VIRTIO_IOMMU_ATTACH_F_BYPASS);
+        self.submit_request(&r)
+    }
+    /// Probe an endpoint's reserved-memory properties (F_PROBE).
+    /// Returns the device status byte.
+    pub fn probe_endpoint(&self, endpoint: u32) -> Result<u8, VirtioPciError> {
+        if self.negotiated & (1u64 << VIRTIO_IOMMU_F_PROBE) == 0 {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
+        let mut req = [0u8; ReqHeader::WIRE_SIZE + 16];
+        req[..ReqHeader::WIRE_SIZE].copy_from_slice(
+            &ReqHeader {
+                op: IommuOp::Probe,
+                flags: 0,
+            }
+            .encode(),
+        );
+        req[ReqHeader::WIRE_SIZE..ReqHeader::WIRE_SIZE + 4]
+            .copy_from_slice(&endpoint.to_le_bytes());
+        self.submit_request(&req)
+    }
     pub fn detach(&self, domain: u32, endpoint: u32) -> Result<u8, VirtioPciError> {
         let r = ReqDetach { domain, endpoint }.encode(0);
         self.submit_request(&r)
@@ -638,6 +699,14 @@ impl VirtioIommuPci {
         phys_start: u64,
         map_flags: u32,
     ) -> Result<u8, VirtioPciError> {
+        if self.negotiated & (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP) == 0 {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
+        if map_flags & VIRTIO_IOMMU_MAP_F_MMIO != 0
+            && self.negotiated & (1u64 << VIRTIO_IOMMU_F_MMIO) == 0
+        {
+            return Err(VirtioPciError::DeviceRejectedFeatures);
+        }
         let r = ReqMap {
             domain,
             virt_start,
@@ -738,7 +807,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
+    let map_unmap = dev.negotiated & (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP) != 0;
     *CONTROLLER.lock() = Some(dev);
+    if map_unmap {
+        // Best-effort: a silicon backend may already own
+        // per-domain mode, in which case this stays a plain
+        // virtio-iommu driver.
+        let _ = narf_io::iommu::enable_per_domain(&BACKEND);
+    }
     Ok(())
 }
 
@@ -760,6 +836,103 @@ pub fn is_probed() -> bool {
 
 pub fn with_controller<R>(f: impl FnOnce(&VirtioIommuPci) -> R) -> Option<R> {
     CONTROLLER.lock().as_ref().map(f)
+}
+
+/// DMA backend wiring (#4106): virtio-iommu as the per-domain
+/// `IommuHw` backend, so other devices' DMA domains map through
+/// this device (Linux `drivers/iommu/virtio-iommu.c`). Endpoint
+/// ids are PCI BDFs. Registered at probe when F_MAP_UNMAP was
+/// negotiated and no silicon backend already owns per-domain mode.
+#[derive(Debug)]
+pub struct VirtioIommuBackend;
+
+static BACKEND: VirtioIommuBackend = VirtioIommuBackend;
+
+fn status_ok(status: Result<u8, VirtioPciError>) -> Result<(), narf_io::IoError> {
+    match status {
+        Ok(STATUS_OK) => Ok(()),
+        _ => Err(narf_io::IoError::NotMapped),
+    }
+}
+
+impl narf_io::iommu::IommuHw for VirtioIommuBackend {
+    fn name(&self) -> &'static str {
+        "virtio-iommu"
+    }
+    fn format(&self) -> narf_io::iommu::PageTableFormat {
+        narf_io::iommu::PageTableFormat::Virtio
+    }
+    fn coherent_walk(&self) -> bool {
+        true
+    }
+    fn attach(
+        &self,
+        bdf: narf_io::iommu::Bdf,
+        domain_id: u16,
+        _root: u64,
+        _levels: u8,
+    ) -> Result<(), narf_io::IoError> {
+        with_controller(|c| status_ok(c.attach(u32::from(domain_id), u32::from(bdf.raw()))))
+            .unwrap_or(Err(narf_io::IoError::NotMapped))
+    }
+    fn block_unattached(&self) -> Result<(), narf_io::IoError> {
+        // Endpoints nobody attached must not bypass: only true
+        // when the device does not default to bypass. A bypass-
+        // default device cannot provide blocking, so refuse to
+        // enter per-domain mode on it (fail closed).
+        with_controller(|c| {
+            if c.config.bypass != 0 && c.negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG) != 0 {
+                Err(narf_io::IoError::DomainMismatch)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_or(Err(narf_io::IoError::NotMapped))
+    }
+    fn detach(&self, bdf: narf_io::iommu::Bdf, domain_id: u16) -> Result<(), narf_io::IoError> {
+        with_controller(|c| status_ok(c.detach(u32::from(domain_id), u32::from(bdf.raw()))))
+            .unwrap_or(Err(narf_io::IoError::NotMapped))
+    }
+    fn flush_iotlb(&self, _domain_id: u16, _iova: u64, _len: u64) -> Result<(), narf_io::IoError> {
+        // UNMAP already invalidates on the device.
+        Ok(())
+    }
+    fn map_range(
+        &self,
+        domain_id: u16,
+        iova: u64,
+        phys: u64,
+        len: u64,
+        perms: narf_io::iommu::IommuPerms,
+    ) -> Result<(), narf_io::IoError> {
+        let mut flags = 0;
+        if perms.read() {
+            flags |= VIRTIO_IOMMU_MAP_F_READ;
+        }
+        if perms.write() {
+            flags |= VIRTIO_IOMMU_MAP_F_WRITE;
+        }
+        with_controller(|c| {
+            status_ok(c.map(
+                u32::from(domain_id),
+                iova,
+                iova.saturating_add(len).saturating_sub(1),
+                phys,
+                flags,
+            ))
+        })
+        .unwrap_or(Err(narf_io::IoError::NotMapped))
+    }
+    fn unmap_range(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), narf_io::IoError> {
+        with_controller(|c| {
+            status_ok(c.unmap(
+                u32::from(domain_id),
+                iova,
+                iova.saturating_add(len).saturating_sub(1),
+            ))
+        })
+        .unwrap_or(Err(narf_io::IoError::NotMapped))
+    }
 }
 
 mod tests;
