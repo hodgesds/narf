@@ -13,8 +13,9 @@
   encrypting/decrypting sectors as they pass through.
 - **On-disk Metadata Format**: A standard header for storing the TPM-sealed key 
   and algorithm parameters.
-- **Key Unsealing Protocol**: Interaction with `narf-tpm` to retrieve the 
-  Volume Key (VK) only if the system TCB is in a verified state.
+- **Key Unsealing Protocol**: Interaction with the suspend slot service
+  (TPM/token/passphrase custody anchors) to retrieve the Volume Key (VK)
+  only if the system TCB is in a verified state.
 - **LUKS1 unlock**: Strict parsing, bounded PBKDF2 work, anti-forensic stripe
   merge, volume-key authentication, and a payload-offset block adapter.
 - **LUKS2 unlock**: Redundant checksummed metadata selection, bounded JSON
@@ -42,8 +43,21 @@ The encrypted volume starts with a 4096-byte metadata block (LBA 0).
 | `0x0C` | Algorithm | 4 bytes | `0x00000001` (AES-256-XTS) |
 | `0x10` | Key Size | 4 bytes | `64` (512 bits for XTS) |
 | `0x14` | Salt | 32 bytes | Random salt for KDF (if used) |
-| `0x34` | Sealed Key Len | 4 bytes | Length of the TPM-sealed blob |
-| `0x38` | Sealed Key Blob | Variable | The TPM-sealed Volume Key (VK) |
+| `0x34` | Sealed Key Len | 4 bytes | Length of the sealed blob in the slot record |
+| `0x38` | Slot Record | Variable | `NARF_SLK` slot header (24 bytes: magic, version, factor, policy-digest length, sealed-blob length; little-endian), then the policy digest, then the sealed blob |
+
+The slot record is the suspend slot service's wrap of the VK
+(#1005): `EncryptedBlockDevice::format` generates the VK from
+key-material entropy and wraps it through a
+`VolumeKeySlotService`; `open` validates the record
+(`slot_open_decision`) and unwraps through the same service.
+The power crate's `AnchorVolumeKeySlot` implements the service
+over the suspend custody anchors (TPM PCR-policy sealing,
+token, passphrase), wrapping the 64-byte VK as two 32-byte
+custody secrets; the policy digest is SHA-256 of the anchor
+params and is verified before unwrap. No hardcoded key
+material exists on this path; a refusing factor fails the
+open closed.
 
 ## 3. Key Management
 

@@ -35,7 +35,6 @@ use narf_crypto::api::Dir;
 use narf_lib::assert::current_domain;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_tpm::TpmDevice;
 use zeroize::Zeroizing;
 
 use crate::dm_crypt::{CryptEngine, CryptFeatures, CryptOptions, CryptTableInfo, CtrError};
@@ -249,7 +248,7 @@ impl VkBytes {
     /// Construct a redacted key wrapper for a volume key of 1 to 64 bytes
     /// (whatever the cipher specification takes). Domain gating is
     /// identical to [`Self::new`].
-    pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self, ()> {
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, ()> {
         if !(1..=64).contains(&bytes.len()) {
             return Err(());
         }
@@ -450,22 +449,56 @@ impl EncryptedBlockDevice {
             .status(params.iv_offset_sectors, device, params.data_offset_sectors)
     }
 
-    /// TPM-sealed volume open — not implemented, and now honestly so
-    /// (#944/#1005).
-    ///
-    /// This used to ignore `tpm` and key the volume from hardcoded
-    /// public byte strings: any production caller would have shipped
-    /// an "encrypted" volume keyed by a constant. Until the suspend
-    /// slot service wraps the volume key (#1005 remainder: generate
-    /// VK, seal against PCR policy, persist the blob, unseal here),
-    /// this refuses. The real unlock paths are
-    /// [`Self::open_luks1`]/[`Self::open_luks2`] (passphrase) and
-    /// [`Self::from_dm_crypt`] (caller-supplied key).
-    pub async fn open(
-        _inner: Arc<dyn BlockDeviceSync>,
-        _tpm: &dyn TpmDevice,
+    /// Slot-wrapped volume open (#1005): read the header region,
+    /// validate the slot record, and unwrap the volume key through
+    /// the suspend slot service (`service`). The key material only
+    /// ever exists inside [`VkBytes`] and the engine's zeroizing
+    /// transforms; a factor that refuses (PCR drift, absent token)
+    /// fails the open closed.
+    pub fn open(
+        inner: Arc<dyn BlockDeviceSync>,
+        service: &dyn VolumeKeySlotService,
     ) -> Result<Self, BlockIoError> {
-        Err(BlockIoError::DriverError)
+        let region = read_header_region(inner.as_ref())?;
+        let header = parse_encryption_header(&region).ok_or(BlockIoError::DriverError)?;
+        if header.key_size != SLOT_VOLUME_KEY_LEN as u32 {
+            return Err(BlockIoError::DriverError);
+        }
+        let slot_off = ENCRYPTION_HEADER_LEN;
+        let slot = SlotHeader::decode(&region[slot_off..]).ok_or(BlockIoError::DriverError)?;
+        if slot.factor != service.factor() || header.sealed_key_len != slot.sealed_blob_len {
+            return Err(BlockIoError::DriverError);
+        }
+        let after = &region[slot_off + SLOT_HEADER_LEN..];
+        slot_open_decision(slot, true, after.len()).map_err(|_| BlockIoError::DriverError)?;
+        let digest_len = slot.policy_digest_len as usize;
+        let blob_len = slot.sealed_blob_len as usize;
+        let policy_digest = &after[..digest_len];
+        let sealed_blob = &after[digest_len..digest_len + blob_len];
+        let volume_key = service
+            .unwrap_volume_key(&slot, policy_digest, sealed_blob)
+            .map_err(|_| BlockIoError::DriverError)?;
+        if volume_key.len() != SLOT_VOLUME_KEY_LEN {
+            return Err(BlockIoError::DriverError);
+        }
+        let params = DmCryptParams {
+            data_offset_sectors: DATA_OFFSET_LBAS * u64::from(inner.lba_size()) / 512,
+            length_sectors: 0,
+            iv_offset_sectors: 0,
+            sector_size: 512,
+            iv_large_sectors: false,
+        };
+        // Length is the rest of the device past the header region.
+        let total_sectors = inner.capacity() * u64::from(inner.lba_size()) / 512;
+        let params = DmCryptParams {
+            length_sectors: total_sectors
+                .checked_sub(params.data_offset_sectors)
+                .ok_or(BlockIoError::OutOfRange)?,
+            ..params
+        };
+        volume_key
+            .with_bytes(|key| Self::from_dm_crypt(inner, key, params))
+            .map_err(|_| BlockIoError::DriverError)
     }
 
     /// Open an existing LUKS1 partition with the default bounded-work policy.
@@ -678,18 +711,60 @@ impl EncryptedBlockDevice {
         })
     }
 
-    /// TPM-sealed volume format — not implemented (#944/#1005).
-    ///
-    /// This used to return `Ok(())` while writing nothing: a caller
-    /// would believe the device was formatted as an encrypted volume
-    /// when it was untouched. Until the suspend slot service lane
-    /// lands (generate VK, seal against PCR policy, write the
-    /// header), this refuses rather than lie.
-    pub async fn format(
-        _inner: Arc<dyn BlockDeviceSync>,
-        _tpm: &dyn TpmDevice,
+    /// Slot-wrapped volume format (#1005): generate a fresh volume
+    /// key from key-material entropy, wrap it through the suspend
+    /// slot service, and persist the header + slot record in the
+    /// header region. Refuses (writing nothing) when entropy is
+    /// unavailable, the factor refuses, or the wrapped record does
+    /// not fit the header region — a caller must never believe a
+    /// volume was formatted when it was not.
+    pub fn format(
+        inner: Arc<dyn BlockDeviceSync>,
+        service: &dyn VolumeKeySlotService,
     ) -> Result<(), BlockIoError> {
-        Err(BlockIoError::DriverError)
+        let mut raw = Zeroizing::new([0u8; SLOT_VOLUME_KEY_LEN]);
+        narf_crypto::try_fill_key_material(&mut *raw).map_err(|_| BlockIoError::DriverError)?;
+        let volume_key = {
+            let _keys = KeysScope::enter();
+            VkBytes::from_slice(&*raw).map_err(|_| BlockIoError::DriverError)?
+        };
+        let wrapped = service
+            .wrap_volume_key(&volume_key)
+            .map_err(|_| BlockIoError::DriverError)?;
+        if wrapped.factor != service.factor() {
+            return Err(BlockIoError::DriverError);
+        }
+        let slot = SlotHeader {
+            factor: wrapped.factor,
+            policy_digest_len: wrapped.policy_digest.len() as u32,
+            sealed_blob_len: wrapped.sealed_blob.len() as u32,
+        };
+        let slot_encoded = slot.encode().ok_or(BlockIoError::DriverError)?;
+        let region_len = header_region_len(inner.as_ref())?;
+        let record_len = ENCRYPTION_HEADER_LEN
+            + SLOT_HEADER_LEN
+            + wrapped.policy_digest.len()
+            + wrapped.sealed_blob.len();
+        if record_len > region_len {
+            return Err(BlockIoError::BufferTooSmall);
+        }
+        let mut region = alloc::vec![0u8; region_len];
+        region[..8].copy_from_slice(MAGIC);
+        region[8..12].copy_from_slice(&SLOT_FORMAT_VERSION.to_le_bytes());
+        region[12..16].copy_from_slice(&ALGORITHM_AES_XTS_PLAIN64.to_le_bytes());
+        region[16..20].copy_from_slice(&(SLOT_VOLUME_KEY_LEN as u32).to_le_bytes());
+        // Salt stays zero: the slot wrap is the key protection;
+        // no passphrase KDF runs on this format.
+        region[52..56].copy_from_slice(&slot.sealed_blob_len.to_le_bytes());
+        let slot_off = ENCRYPTION_HEADER_LEN;
+        region[slot_off..slot_off + SLOT_HEADER_LEN].copy_from_slice(&slot_encoded);
+        let digest_off = slot_off + SLOT_HEADER_LEN;
+        region[digest_off..digest_off + wrapped.policy_digest.len()]
+            .copy_from_slice(&wrapped.policy_digest);
+        let blob_off = digest_off + wrapped.policy_digest.len();
+        region[blob_off..blob_off + wrapped.sealed_blob.len()]
+            .copy_from_slice(&wrapped.sealed_blob);
+        write_header_region(inner.as_ref(), &region)
     }
 
     fn crypt_buffer(&self, encrypt: bool, lba: u64, data: &mut [u8]) -> Result<(), BlockIoError> {
@@ -979,7 +1054,7 @@ impl BlockDeviceSync for EncryptedBlockDevice {
 // ── Slot-wrapped volume-key header (#1005) ───────────────────────
 
 /// Magic for the slot-wrapped volume-key record that follows the
-/// [`EncryptionHeader`] once the suspend slot service lands.
+/// [`EncryptionHeader`] (#1005).
 pub const SLOT_HEADER_MAGIC: &[u8; 8] = b"NARF_SLK";
 pub const SLOT_HEADER_VERSION: u32 = 1;
 /// Sealed blobs are bounded so a corrupt length cannot make the
@@ -1151,5 +1226,197 @@ mod slot_open_decision_tests {
             slot_open_decision(bad_digest, true, 4096),
             Err(SlotOpenRefusal::BadPolicyDigestLen)
         );
+    }
+}
+
+// ── Slot service wiring (#1005) ─────────────────────────────────
+
+/// Slot-format version written by [`EncryptedBlockDevice::format`].
+pub const SLOT_FORMAT_VERSION: u32 = 1;
+/// `EncryptionHeader.algorithm` value for `aes-xts-plain64`.
+pub const ALGORITHM_AES_XTS_PLAIN64: u32 = 1;
+/// Volume-key length for slot-wrapped volumes: 64 bytes is
+/// AES-256-XTS (specification §2). The suspend slot service's
+/// custody secret is 32 bytes, so its adapter wraps the key as
+/// two halves under the same factor.
+pub const SLOT_VOLUME_KEY_LEN: usize = 64;
+/// Serialized [`EncryptionHeader`] length: magic, version,
+/// algorithm, key_size, salt, sealed_key_len (little-endian).
+pub const ENCRYPTION_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 32 + 4;
+
+/// A volume key wrapped by a slot factor, ready to persist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrappedVolumeKey {
+    pub factor: SlotFactor,
+    /// Policy digest binding the wrap (for TPM: SHA-256 of the
+    /// anchor params, verified before unwrap).
+    pub policy_digest: Vec<u8>,
+    /// Opaque sealed blob in the factor's own framing.
+    pub sealed_blob: Vec<u8>,
+}
+
+/// Why a slot service could not wrap or unwrap. Deliberately
+/// coarse: distinctions would be an oracle against the factor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SlotServiceError {
+    /// Factor absent (no TPM, no token, no provider).
+    Unavailable,
+    /// Factor present and refused (policy drift, wrong secret).
+    Refused,
+    /// Malformed record or internal failure.
+    Failed,
+}
+
+/// The suspend slot service as the block layer sees it (#1005).
+/// The trait lives here because `narf-power` depends on
+/// `narf-block`; the power crate implements it over its custody
+/// anchors (TPM sealing, token, passphrase) so a LUKS volume key
+/// is wrapped by the same machinery that wraps suspend keys.
+pub trait VolumeKeySlotService: Send + Sync {
+    fn factor(&self) -> SlotFactor;
+    fn wrap_volume_key(&self, volume_key: &VkBytes) -> Result<WrappedVolumeKey, SlotServiceError>;
+    fn unwrap_volume_key(
+        &self,
+        header: &SlotHeader,
+        policy_digest: &[u8],
+        sealed_blob: &[u8],
+    ) -> Result<VkBytes, SlotServiceError>;
+}
+
+fn header_region_len(inner: &dyn BlockDeviceSync) -> Result<usize, BlockIoError> {
+    let lba = inner.lba_size() as usize;
+    if !(512..=4096).contains(&lba) || !lba.is_power_of_two() {
+        return Err(BlockIoError::DriverError);
+    }
+    if inner.capacity() <= DATA_OFFSET_LBAS {
+        return Err(BlockIoError::OutOfRange);
+    }
+    Ok(DATA_OFFSET_LBAS as usize * lba)
+}
+
+fn read_header_region(inner: &dyn BlockDeviceSync) -> Result<Vec<u8>, BlockIoError> {
+    let mut region = alloc::vec![0u8; header_region_len(inner)?];
+    inner.read(HEADER_LBA, DATA_OFFSET_LBAS as u16, &mut region)?;
+    Ok(region)
+}
+
+fn write_header_region(inner: &dyn BlockDeviceSync, region: &[u8]) -> Result<(), BlockIoError> {
+    inner.write(HEADER_LBA, DATA_OFFSET_LBAS as u16, region)
+}
+
+fn parse_encryption_header(region: &[u8]) -> Option<EncryptionHeader> {
+    if region.len() < ENCRYPTION_HEADER_LEN || &region[..8] != MAGIC {
+        return None;
+    }
+    let word = |off: usize| {
+        u32::from_le_bytes([
+            region[off],
+            region[off + 1],
+            region[off + 2],
+            region[off + 3],
+        ])
+    };
+    if word(8) != SLOT_FORMAT_VERSION || word(12) != ALGORITHM_AES_XTS_PLAIN64 {
+        return None;
+    }
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&region[20..52]);
+    Some(EncryptionHeader {
+        magic: *MAGIC,
+        version: word(8),
+        algorithm: word(12),
+        key_size: word(16),
+        salt,
+        sealed_key_len: word(52),
+    })
+}
+
+#[cfg(test)]
+mod slot_service_tests {
+    use super::*;
+    use crate::registry::BlockDeviceSync;
+
+    struct RamDisk {
+        data: IrqSafeSpinLock<Vec<u8>>,
+    }
+
+    impl BlockDeviceSync for RamDisk {
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn capacity(&self) -> u64 {
+            (self.data.lock().len() / 512) as u64
+        }
+        fn read(&self, lba: u64, _n: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+            let data = self.data.lock();
+            let start = lba as usize * 512;
+            out.copy_from_slice(&data[start..start + out.len()]);
+            Ok(())
+        }
+        fn write(&self, lba: u64, _n: u16, data: &[u8]) -> Result<(), BlockIoError> {
+            let mut disk = self.data.lock();
+            let start = lba as usize * 512;
+            disk[start..start + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// Fixture slot service: XOR wrap under a fixture pad, the
+    /// shape of the real anchors without pretending to be one.
+    struct FixtureSlot;
+
+    impl VolumeKeySlotService for FixtureSlot {
+        fn factor(&self) -> SlotFactor {
+            SlotFactor::TpmPcrPolicy
+        }
+        fn wrap_volume_key(
+            &self,
+            volume_key: &VkBytes,
+        ) -> Result<WrappedVolumeKey, SlotServiceError> {
+            let sealed_blob =
+                volume_key.with_bytes(|key| key.iter().map(|b| b ^ 0xa5).collect::<Vec<u8>>());
+            Ok(WrappedVolumeKey {
+                factor: SlotFactor::TpmPcrPolicy,
+                policy_digest: alloc::vec![0x5a; 32],
+                sealed_blob,
+            })
+        }
+        fn unwrap_volume_key(
+            &self,
+            _header: &SlotHeader,
+            policy_digest: &[u8],
+            sealed_blob: &[u8],
+        ) -> Result<VkBytes, SlotServiceError> {
+            if policy_digest != [0x5a; 32] {
+                return Err(SlotServiceError::Refused);
+            }
+            let raw: Vec<u8> = sealed_blob.iter().map(|b| b ^ 0xa5).collect();
+            VkBytes::from_slice(&raw).map_err(|_| SlotServiceError::Failed)
+        }
+    }
+
+    #[test]
+    fn slot_format_open_round_trip() {
+        let disk: Arc<dyn BlockDeviceSync> = Arc::new(RamDisk {
+            data: IrqSafeSpinLock::new(alloc::vec![0u8; 512 * 64]),
+        });
+        EncryptedBlockDevice::format(disk.clone(), &FixtureSlot).expect("format");
+        let device = EncryptedBlockDevice::open(disk.clone(), &FixtureSlot).expect("open");
+        assert_eq!(device.key_len(), SLOT_VOLUME_KEY_LEN);
+        assert_eq!(device.cipher(), "aes-xts-plain64");
+        // A tampered policy digest fails closed.
+        let mut region = alloc::vec![0u8; 512];
+        disk.read(0, 1, &mut region).unwrap();
+        region[ENCRYPTION_HEADER_LEN + SLOT_HEADER_LEN] ^= 0xff;
+        disk.write(0, 1, &region).unwrap();
+        assert!(EncryptedBlockDevice::open(disk, &FixtureSlot).is_err());
+    }
+
+    #[test]
+    fn slot_open_refuses_unformatted() {
+        let disk: Arc<dyn BlockDeviceSync> = Arc::new(RamDisk {
+            data: IrqSafeSpinLock::new(alloc::vec![0u8; 512 * 64]),
+        });
+        assert!(EncryptedBlockDevice::open(disk, &FixtureSlot).is_err());
     }
 }

@@ -78,6 +78,7 @@ mod slots;
 mod token_anchor;
 mod tpm_anchor;
 mod tpm_lifecycle;
+mod volume_key_slot;
 
 pub use anchor::{AnchorError, AnchorKind, KeyCustodyAnchor, UnwrapCtx, WrapCtx, WrappedSlot};
 pub use custody::Secret32;
@@ -117,6 +118,7 @@ pub use tpm_lifecycle::{
     classify_refusal, EpochState, LockoutState, ShutdownOutcome, StartupOutcome, TpmLifecycle,
     TpmLifecycleError, TpmRefusal,
 };
+pub use volume_key_slot::AnchorVolumeKeySlot;
 
 /// Crate-visible writer surface for fixtures (the resume-env
 /// smokes craft hook-region images the service itself does not

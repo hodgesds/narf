@@ -104,9 +104,7 @@ kernel_test_in!("block", smoke_block_deadline_promotes_expired);
 fn smoke_block_encrypted_round_trip() -> TestResult {
     use crate::encrypted::{DmCryptParams, EncryptedBlockDevice};
     use crate::registry::{BlockDeviceSync, BlockIoError};
-    use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use async_trait::async_trait;
     use narf_lib::sync::IrqSafeSpinLock;
 
     struct MemoryBlockDevice {
@@ -143,50 +141,55 @@ fn smoke_block_encrypted_round_trip() -> TestResult {
         data: IrqSafeSpinLock::new(alloc::vec![0u8; 1024 * 512]),
     });
 
-    // Mock TPM
-    struct MockTpm;
-    #[async_trait]
-    impl narf_tpm::TpmDevice for MockTpm {
-        fn get_info(&self) -> narf_tpm::TpmInfo {
-            narf_tpm::TpmInfo {
-                manufacturer: 0,
-                version: 2,
-                spec_level: 0,
+    // Fixture slot service (#1005): XOR wrap under a fixture pad,
+    // the shape of the suspend anchors without pretending to be one.
+    struct FixtureSlot;
+    impl crate::encrypted::VolumeKeySlotService for FixtureSlot {
+        fn factor(&self) -> crate::encrypted::SlotFactor {
+            crate::encrypted::SlotFactor::TpmPcrPolicy
+        }
+        fn wrap_volume_key(
+            &self,
+            volume_key: &crate::encrypted::VkBytes,
+        ) -> Result<crate::encrypted::WrappedVolumeKey, crate::encrypted::SlotServiceError>
+        {
+            Ok(crate::encrypted::WrappedVolumeKey {
+                factor: crate::encrypted::SlotFactor::TpmPcrPolicy,
+                policy_digest: alloc::vec![0x5a; 32],
+                sealed_blob: volume_key.with_bytes(|key| key.iter().map(|b| b ^ 0xa5).collect()),
+            })
+        }
+        fn unwrap_volume_key(
+            &self,
+            _header: &crate::encrypted::SlotHeader,
+            policy_digest: &[u8],
+            sealed_blob: &[u8],
+        ) -> Result<crate::encrypted::VkBytes, crate::encrypted::SlotServiceError> {
+            if policy_digest != [0x5a; 32] {
+                return Err(crate::encrypted::SlotServiceError::Refused);
             }
-        }
-        async fn submit_raw(&self, _cmd: &[u8]) -> Result<alloc::vec::Vec<u8>, narf_tpm::TpmError> {
-            unimplemented!()
-        }
-        async fn get_random(&self, _bytes: u16) -> Result<alloc::vec::Vec<u8>, narf_tpm::TpmError> {
-            unimplemented!()
-        }
-        async fn extend_pcr(&self, _pcr: u32, _digest: &[u8]) -> Result<(), narf_tpm::TpmError> {
-            Ok(())
-        }
-        async fn read_pcr(&self, _pcr: u32) -> Result<alloc::vec::Vec<u8>, narf_tpm::TpmError> {
-            unimplemented!()
+            let raw: alloc::vec::Vec<u8> = sealed_blob.iter().map(|b| b ^ 0xa5).collect();
+            crate::encrypted::VkBytes::from_slice(&raw)
+                .map_err(|_| crate::encrypted::SlotServiceError::Failed)
         }
     }
-    let tpm = MockTpm;
+    let slot = FixtureSlot;
 
     let success = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let s = success.clone();
 
     narf_scheduler::spawn(async move {
-        // #944/#1005: the TPM-sealed placeholder must refuse, not key
-        // the volume from hardcoded material or claim a format.
+        // #1005: slot-wrapped format/open round-trips through the
+        // slot service; an unformatted device refuses to open.
         assert!(
-            EncryptedBlockDevice::open(inner.clone() as Arc<dyn BlockDeviceSync>, &tpm)
-                .await
-                .is_err(),
-            "placeholder TPM open must refuse"
+            EncryptedBlockDevice::open(inner.clone() as Arc<dyn BlockDeviceSync>, &slot).is_err(),
+            "unformatted slot open must refuse"
         );
-        assert!(
-            EncryptedBlockDevice::format(inner.clone() as Arc<dyn BlockDeviceSync>, &tpm)
-                .await
-                .is_err(),
-            "placeholder TPM format must refuse"
-        );
+        EncryptedBlockDevice::format(inner.clone() as Arc<dyn BlockDeviceSync>, &slot)
+            .expect("slot format");
+        let slot_enc = EncryptedBlockDevice::open(inner.clone() as Arc<dyn BlockDeviceSync>, &slot)
+            .expect("slot open");
+        assert_eq!(slot_enc.key_len(), 64);
         // The round trip itself uses an explicit test key through the
         // real raw-key constructor, same 8-LBA data offset as before.
         let enc = EncryptedBlockDevice::from_dm_crypt(
