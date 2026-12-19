@@ -74,6 +74,7 @@ mod tests {
     extern crate alloc;
 
     use super::*;
+    use alloc::boxed::Box;
     use async_trait::async_trait;
     use narf_drivers_i2c::I2cError;
     use narf_kernel_test::{kernel_test_in, TestResult};
