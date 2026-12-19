@@ -175,9 +175,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
         };
         if spawn {
             let device = self.clone();
-            crate::platform::scheduler::spawn(async move {
+            // Boxed: constructing the run_admin future by value in
+            // this sync callback was a 60 KiB stack frame
+            // (frame-budget gate, ci 50418063293).
+            crate::platform::scheduler::spawn(alloc::boxed::Box::pin(async move {
                 device.run_admin().await;
-            });
+            }));
         }
     }
     /// `rtl.ko`: the `IFF_UP` a module never receives (the netif bridge owns
@@ -290,9 +293,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
         }
         if spawn {
             let device = self.clone();
-            crate::platform::scheduler::spawn(async move {
+            // Boxed: constructing the run_admin future by value in
+            // this sync callback was a 60 KiB stack frame
+            // (frame-budget gate, ci 50418063293).
+            crate::platform::scheduler::spawn(alloc::boxed::Box::pin(async move {
                 device.run_admin().await;
-            });
+            }));
         }
         result.map_err(|_| WirelessError::HardwareError)
     }
