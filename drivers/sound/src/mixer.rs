@@ -62,6 +62,12 @@ pub enum ControlKind {
     CaptureVolume,
     /// Jack-Sense — read-only, 1 = plugged.
     JackSense,
+    /// Headset button — read-only integer carrying the ALSA
+    /// `SND_JACK_BTN_0..3` mask currently reported for the jack
+    /// (Linux `snd_soc_jack_report`'s button bits; the RT711
+    /// consumer reports press then release, so a resting read is
+    /// normally 0 and subscribers see the transitions).
+    JackButton,
     /// HDMI/DP sink jack — read-only, 1 = a monitor with valid ELD is
     /// attached (Linux `snd_jack_report(SND_JACK_AVOUT)`).
     HdmiJack,
@@ -99,6 +105,7 @@ impl ControlKind {
             ControlKind::MicMute => "Capture Switch",
             ControlKind::CaptureVolume => "Capture Volume",
             ControlKind::JackSense => "Headphone Jack",
+            ControlKind::JackButton => "Headset Button",
             // PCM device 0 is the only playback PCM a native card has.
             ControlKind::HdmiJack => "HDMI/DP,pcm=0 Jack",
             ControlKind::Eld => "ELD",
@@ -149,6 +156,7 @@ impl ControlKind {
         matches!(
             self,
             ControlKind::JackSense
+                | ControlKind::JackButton
                 | ControlKind::HdmiJack
                 | ControlKind::Eld
                 | ControlKind::Iec958ConMask
@@ -162,7 +170,7 @@ impl ControlKind {
     pub const fn iface(self) -> u32 {
         match self {
             // SNDRV_CTL_ELEM_IFACE_CARD (Linux jack_detect_kctl).
-            ControlKind::HdmiJack => 0,
+            ControlKind::HdmiJack | ControlKind::JackButton => 0,
             ControlKind::Eld | ControlKind::ChannelMap => 3,
             _ => 2,
         }

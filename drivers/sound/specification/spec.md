@@ -218,7 +218,9 @@ ENOMEM for a short buffer as Linux's callbacks return; its TLV_WRITE and
 TLV_COMMAND are ENXIO.
 
 Native controls live on the interface Linux uses for them: HDMI/DP jacks
-(`HDMI/DP,pcm=N Jack`) on CARD, `ELD` on PCM as a read-only volatile BYTES
+(`HDMI/DP,pcm=N Jack`) and the headset-button report (`Headset Button`, a
+read-only integer carrying the `SND_JACK_BTN_0..3` mask, reported press
+then release by the RT711 jack consumer) on CARD, `ELD` on PCM as a read-only volatile BYTES
 element whose count is the current ELD length (at most 128 bytes),
 `Playback Channel Map` on PCM as eight INTEGER elements in 0..=36
 (`SNDRV_CHMAP_*`, `ControlValue::Integers`), and everything else on MIXER:
