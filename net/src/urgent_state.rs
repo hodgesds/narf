@@ -4,15 +4,14 @@
 
 //! TCP urgent-data (out-of-band) receiver state (#4124 remainder).
 //!
-//! The loopback path reports `EPOLLPRI` and honours `SO_OOBINLINE`;
-//! what remains is the wired-TCB urgent pointer, `SIOCATMARK`, and
-//! `SIGURG`. This module is the pure state machine those three
+//! The loopback path and the wired TCB both report `EPOLLPRI`,
+//! honour `SO_OOBINLINE`, answer `SIOCATMARK`, and owe `SIGURG`
+//! on a new mark. This module is the pure state machine those
 //! share, in Linux `net/ipv4/tcp.c` terms: the urgent mark is a
 //! stream offset, `tcp_at_mark` compares the read position against
 //! it, a new mark beyond the old one raises `SIGURG` to the socket
 //! owner, and inline mode delivers the urgent byte in sequence
-//! instead of holding it for `recv(MSG_OOB)`. Wiring it into the
-//! wired TCB receive path remains the remainder.
+//! instead of holding it for `recv(MSG_OOB)`.
 
 /// Receiver-side urgent state for one TCP socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
