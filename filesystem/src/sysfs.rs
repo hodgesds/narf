@@ -2626,6 +2626,88 @@ where
     kobject_add_writable_attr(&class_net, "bonding_masters", show, store);
 }
 
+/// Per-bond `/sys/class/net/<bond>/bonding/*` hooks (frame wires
+/// these to `narf-net` bonding show/store).
+#[derive(Debug)]
+pub struct BondingAttrHooks {
+    pub is_bond: fn(&str) -> bool,
+    pub show: fn(&str, &str) -> Option<String>,
+    pub store: fn(&str, &str, &[u8]) -> Result<(), i32>,
+}
+
+static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the per-bond bonding sysfs hooks.
+pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
+    *BONDING_ATTR_HOOKS.lock() = Some(hooks);
+}
+
+/// `bonding/*` attribute names published for bond devices.
+const BONDING_ATTRS: &[&str] = &[
+    "mode",
+    "miimon",
+    "updelay",
+    "downdelay",
+    "arp_interval",
+    "arp_ip_target",
+    "arp_validate",
+    "arp_all_targets",
+    "fail_over_mac",
+    "primary_reselect",
+    "num_peer_notif",
+    "all_slaves_active",
+    "packets_per_slave",
+    "ad_lacp_rate",
+    "ad_select",
+    "tlb_dynamic_lb",
+    "xmit_hash_policy",
+    "min_links",
+    "resend_igmp",
+    "active_slave",
+    "primary",
+    "slaves",
+];
+
+fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
+    let is_bond = BONDING_ATTR_HOOKS
+        .lock()
+        .as_ref()
+        .is_some_and(|hooks| (hooks.is_bond)(name));
+    if !is_bond {
+        return;
+    }
+    let bonding = get_or_create_child(kobj, "bonding");
+    for attr in BONDING_ATTRS {
+        let bond_name = String::from(name);
+        let attr_name = *attr;
+        kobject_add_writable_attr(
+            &bonding,
+            attr_name,
+            move || {
+                BONDING_ATTR_HOOKS
+                    .lock()
+                    .as_ref()
+                    .and_then(|hooks| (hooks.show)(&bond_name, attr_name))
+                    .unwrap_or_default()
+            },
+            {
+                let bond_name = String::from(name);
+                move |buf: &[u8]| {
+                    let hooks = BONDING_ATTR_HOOKS.lock();
+                    let hooks = hooks.as_ref().ok_or(crate::FsError::NoDevice)?;
+                    (hooks.store)(&bond_name, attr_name, buf).map_err(|errno| match errno {
+                        19 => crate::FsError::NoDevice,
+                        16 => crate::FsError::Busy,
+                        95 => crate::FsError::Unsupported,
+                        _ => crate::FsError::InvalidData,
+                    })
+                }
+            },
+        );
+    }
+}
+
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
 /// kobject for an interface registered or updated after boot (for example
 /// async-firmware wireless radios), optionally emitting `ADD`/`CHANGE` (or
@@ -2797,6 +2879,7 @@ fn publish_net_iface_entry(
         ),
     };
     class_net.add_symlink(name_owned.clone(), class_target);
+    publish_bonding_attrs(&kobj, &name_owned);
 
     if info.is_wireless {
         let class_ieee80211 = {

@@ -2756,23 +2756,31 @@ fn apply_mutation(
                 }
                 let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
                 let master = u32::from_ne_bytes(master);
-                let current = crate::bonding::bond_of_slave(&iface_name);
+                let current = crate::bonding::bond_of_slave(&iface_name)
+                    .or_else(|| crate::bridge::bridge_of_port(&iface_name));
                 if master == 0 {
-                    if let Some(bond) = current {
+                    if let Some(bond) = crate::bonding::bond_of_slave(&iface_name) {
                         crate::bonding::release_slave(&bond, &iface_name)?;
+                    } else if let Some(bridge) = crate::bridge::bridge_of_port(&iface_name) {
+                        crate::bridge::remove_port(&bridge, &iface_name)?;
                     }
                 } else {
                     let bond =
                         iface_name_for_index_in(authority.net_ns_id, master).ok_or(ENODEV)?;
                     if current.as_deref() != Some(bond.as_str()) {
-                        if !crate::bonding::is_bond_master(&bond) {
-                            *msg = Some("master device is not a bond");
+                        let _ = link_ops::take_extack();
+                        if crate::bonding::is_bond_master(&bond) {
+                            crate::bonding::enslave(&bond, &iface_name).inspect_err(|_| {
+                                *msg = link_ops::take_extack();
+                            })?;
+                        } else if crate::bridge::is_bridge_master(&bond) {
+                            crate::bridge::add_port(&bond, &iface_name).inspect_err(|_| {
+                                *msg = link_ops::take_extack();
+                            })?;
+                        } else {
+                            *msg = Some("master device is not a bond or bridge");
                             return Err(EOPNOTSUPP);
                         }
-                        let _ = link_ops::take_extack();
-                        crate::bonding::enslave(&bond, &iface_name).inspect_err(|_| {
-                            *msg = link_ops::take_extack();
-                        })?;
                     }
                 }
             }

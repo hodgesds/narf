@@ -245,3 +245,197 @@ impl FileOps for DevBtrfsControl {
         })
     }
 }
+
+// ── /dev/net/tun ─────────────────────────────────────────────────────
+//
+// Linux `drivers/net/tun.c`: open `/dev/net/tun` (misc 10:200),
+// `ioctl(TUNSETIFF, &ifr)` attaches/creates the tun/tap device,
+// then read/write move packets. The device state lives in
+// `narf-net`; frame installs hooks so filesystem keeps no net
+// dependency (same split as bonding_masters).
+
+/// `tun_set_owner_group(name, owner, group)` hook signature.
+pub type SetOwnerGroupFn = fn(&str, Option<u32>, Option<u32>) -> Result<(), i32>;
+
+/// Hooks frame installs for `/dev/net/tun`.
+#[derive(Debug)]
+pub struct TunHooks {
+    /// `tun_set_iff(name, flags) -> actual name or errno`.
+    pub set_iff: fn(&str, u16) -> Result<alloc::string::String, i32>,
+    /// `tun_read(name, buf) -> bytes or errno` (EAGAIN when empty).
+    pub read: fn(&str, &mut [u8]) -> Result<usize, i32>,
+    /// `tun_write(name, packet) -> bytes or errno`.
+    pub write: fn(&str, &[u8]) -> Result<usize, i32>,
+    /// `tun_set_persist(name, on)`.
+    pub set_persist: fn(&str, bool) -> Result<(), i32>,
+    /// `tun_set_owner_group(name, owner, group)`.
+    pub set_owner_group: SetOwnerGroupFn,
+    /// Readable check for poll.
+    pub readable: fn(&str) -> bool,
+}
+
+static TUN_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<TunHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the tun hooks (frame, at boot).
+pub fn install_tun_hooks(hooks: TunHooks) {
+    *TUN_HOOKS.lock() = Some(hooks);
+}
+
+fn errno_to_fs(errno: i32) -> FsError {
+    match errno {
+        11 => FsError::WouldBlock,
+        19 => FsError::NoDevice,
+        17 => FsError::AlreadyExists,
+        16 => FsError::Busy,
+        95 => FsError::Unsupported,
+        90 => FsError::FileTooLarge,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// `/dev/net` directory (`tun` node inside).
+#[derive(Debug)]
+pub struct DevNetDir;
+
+impl crate::DirOps for DevNetDir {
+    fn lookup(&self, name: &str) -> Option<alloc::sync::Arc<dyn FileOps>> {
+        (name == "tun").then(|| {
+            alloc::sync::Arc::new(DevTun {
+                attached: narf_lib::sync::IrqSafeSpinLock::new(None),
+            }) as alloc::sync::Arc<dyn FileOps>
+        })
+    }
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        alloc::boxed::Box::new(core::iter::once(crate::DirEntry {
+            name: alloc::borrow::Cow::Borrowed("tun"),
+            file_type: FileType::Special,
+        }))
+    }
+}
+
+/// One open `/dev/net/tun` file.
+pub struct DevTun {
+    attached: narf_lib::sync::IrqSafeSpinLock<Option<alloc::string::String>>,
+}
+
+impl core::fmt::Debug for DevTun {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevTun").finish_non_exhaustive()
+    }
+}
+
+const TUNSETIFF: u32 = 0x4004_54ca;
+const TUNSETPERSIST: u32 = 0x4004_54cb;
+const TUNSETOWNER: u32 = 0x4004_54cc;
+const TUNSETGROUP: u32 = 0x4004_54ce;
+const TUNGETIFF: u32 = 0x8004_54d2;
+
+impl FileOps for DevTun {
+    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let name = self.attached.lock().clone().ok_or(FsError::InvalidData)?;
+            let hooks = TUN_HOOKS.lock();
+            let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+            (hooks.read)(&name, buf).map_err(errno_to_fs)
+        })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let name = self.attached.lock().clone().ok_or(FsError::InvalidData)?;
+            let hooks = TUN_HOOKS.lock();
+            let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+            (hooks.write)(&name, buf).map_err(errno_to_fs)
+        })
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms: 0o666,
+            },
+            mtime_cycles: 0,
+        }
+    }
+
+    fn rdev(&self) -> u64 {
+        crate::devfs::linux_makedev(10, 200)
+    }
+
+    fn ino(&self) -> u64 {
+        0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+
+    fn poll_readiness(&self) -> u32 {
+        // POLLIN when a packet is queued, POLLOUT always.
+        let readable = self.attached.lock().as_ref().is_some_and(|name| {
+            TUN_HOOKS
+                .lock()
+                .as_ref()
+                .is_some_and(|hooks| (hooks.readable)(name))
+        });
+        if readable {
+            0x1 | 0x4
+        } else {
+            0x4
+        }
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn crate::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            match cmd {
+                TUNSETIFF | TUNGETIFF => {
+                    // struct ifreq: char name[16]; short flags; ...
+                    let mut ifr = [0u8; 40];
+                    context.read(arg, &mut ifr)?;
+                    if cmd == TUNGETIFF {
+                        let name = self.attached.lock().clone().ok_or(FsError::InvalidData)?;
+                        ifr[..16].fill(0);
+                        ifr[..name.len().min(15)].copy_from_slice(name.as_bytes());
+                        context.write(arg, &ifr)?;
+                        return Ok(0);
+                    }
+                    let len = ifr[..16].iter().position(|b| *b == 0).unwrap_or(16);
+                    let template =
+                        core::str::from_utf8(&ifr[..len]).map_err(|_| FsError::InvalidData)?;
+                    let flags = u16::from_ne_bytes([ifr[16], ifr[17]]);
+                    let actual = {
+                        let hooks = TUN_HOOKS.lock();
+                        let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+                        (hooks.set_iff)(template, flags).map_err(errno_to_fs)?
+                    };
+                    ifr[..16].fill(0);
+                    ifr[..actual.len().min(15)].copy_from_slice(actual.as_bytes());
+                    context.write(arg, &ifr)?;
+                    *self.attached.lock() = Some(actual);
+                    Ok(0)
+                }
+                TUNSETPERSIST | TUNSETOWNER | TUNSETGROUP => {
+                    let name = self.attached.lock().clone().ok_or(FsError::InvalidData)?;
+                    let hooks = TUN_HOOKS.lock();
+                    let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+                    match cmd {
+                        TUNSETPERSIST => {
+                            (hooks.set_persist)(&name, arg != 0).map_err(errno_to_fs)?
+                        }
+                        TUNSETOWNER => (hooks.set_owner_group)(&name, Some(arg as u32), None)
+                            .map_err(errno_to_fs)?,
+                        _ => (hooks.set_owner_group)(&name, None, Some(arg as u32))
+                            .map_err(errno_to_fs)?,
+                    }
+                    Ok(0)
+                }
+                _ => Err(FsError::Unsupported),
+            }
+        })
+    }
+}

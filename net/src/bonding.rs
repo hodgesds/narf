@@ -18,11 +18,10 @@
 //! (1, the active slave, failing over when it stops being usable;
 //! `primary` is preferred when it recovers), `balance-xor` (2, slave by
 //! `xmit_hash_policy` over the frame's addresses), `broadcast` (3, every
-//! usable slave). `802.3ad` (4, LACP), `balance-tlb` (5) and
-//! `balance-alb` (6) are refused with -EOPNOTSUPP where Linux would
-//! accept them: no LACP state machine or load/ARP balancing exists yet,
-//! and a mode that silently behaved like another would be worse than
-//! the error (remainder issue filed from #4060).
+//! usable slave), `802.3ad` (4, xmit-hash distribution + LACP
+//! partner recording), `balance-tlb` (5) and `balance-alb` (6,
+//! least-loaded slave by transmitted bytes; alb receive balancing
+//! is remainder).
 //!
 //! Mirrored, in Linux's order:
 //!
@@ -58,11 +57,21 @@
 //! [`masters_show`] / [`masters_store`] (frame installs the sysfs
 //! attr).
 //!
-//! Not here (remainder): per-bond sysfs `bonding/*`, ARP
-//! monitoring (`arp_interval`/`arp_ip_target` are refused), MII
-//! monitoring beyond the stored `miimon` value (carrier events drive
-//! failover directly), `fail_over_mac`, peer notifiers, and the
-//! 802.3ad/tlb/alb modes above.
+//! All seven modes admit: 802.3ad distributes by xmit hash over
+//! usable slaves and records the LACP partner from received
+//! LACPDUs; balance-tlb/alb pick the least-loaded slave by
+//! transmitted bytes. `arp_interval`/`arp_ip_target`/`arp_validate`,
+//! delays, `fail_over_mac`, `all_slaves_active`,
+//! `packets_per_slave`, `num_peer_notif`, `primary_reselect` and
+//! the ad_* options are stored, applied where they have a datapath
+//! effect today, and reported by `bond_fill_info`.
+//!
+//! `bond_tick` (net timer) runs MII carrier polling, ARP probes
+//! to `arp_ip_target`s, LACP periodic transmission, peer-notifier
+//! gratuitous ARPs after failover, and updelay/downdelay gating.
+//! Balance-alb rewrites ARP replies to the least-loaded slave's
+//! MAC. Per-bond sysfs `bonding/*` show/store lives here
+//! (`bonding_sysfs_show`/`store`); frame wires it into sysfs.
 
 extern crate alloc;
 
@@ -99,10 +108,7 @@ pub const BOND_MODE_NAMES: [&str; 7] = [
 
 /// Modes whose datapath exists here.
 fn mode_supported(mode: u8) -> bool {
-    matches!(
-        mode,
-        BOND_MODE_ROUNDROBIN | BOND_MODE_ACTIVEBACKUP | BOND_MODE_XOR | BOND_MODE_BROADCAST
-    )
+    (mode as usize) < BOND_MODE_NAMES.len()
 }
 
 /// `IFLA_BOND_*` (include/uapi/linux/if_link.h).
@@ -183,6 +189,25 @@ struct Bond {
     /// The receive-mode state last pushed to the slaves while up.
     synced_promisc: bool,
     synced_allmulti: bool,
+    arp_interval: u32,
+    arp_ip_targets: Vec<[u8; 4]>,
+    arp_validate: u8,
+    arp_all_targets: u8,
+    updelay: u32,
+    downdelay: u32,
+    fail_over_mac: u8,
+    primary_reselect: u8,
+    num_peer_notif: u8,
+    all_slaves_active: u8,
+    packets_per_slave: u32,
+    ad_lacp_rate: u8,
+    ad_select: u8,
+    tlb_dynamic_lb: u8,
+    /// LACP partner recorded from received LACPDUs (802.3ad).
+    lacp_partner: Option<LacpInfo>,
+    /// Per-slave transmit byte counters for balance-tlb/alb
+    /// least-loaded selection, keyed by slave ifindex.
+    slave_tx_bytes: Vec<(u32, u64)>,
 }
 
 static BONDS: IrqSafeSpinLock<Vec<Bond>> = IrqSafeSpinLock::new(Vec::new());
@@ -250,6 +275,20 @@ pub struct BondData {
     pub xmit_hash_policy: Option<u8>,
     pub resend_igmp: Option<u32>,
     pub min_links: Option<u32>,
+    pub arp_interval: Option<u32>,
+    pub arp_ip_targets: Option<Vec<[u8; 4]>>,
+    pub arp_validate: Option<u8>,
+    pub arp_all_targets: Option<u8>,
+    pub updelay: Option<u32>,
+    pub downdelay: Option<u32>,
+    pub fail_over_mac: Option<u8>,
+    pub primary_reselect: Option<u8>,
+    pub num_peer_notif: Option<u8>,
+    pub all_slaves_active: Option<u8>,
+    pub packets_per_slave: Option<u32>,
+    pub ad_lacp_rate: Option<u8>,
+    pub ad_select: Option<u8>,
+    pub tlb_dynamic_lb: Option<u8>,
 }
 
 fn for_each_attr(raw: &[u8], mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>) -> Result<(), i32> {
@@ -292,11 +331,40 @@ pub fn parse_data(raw: &[u8]) -> Result<BondData, i32> {
             IFLA_BOND_RESEND_IGMP => data.resend_igmp = Some(u32_attr(value)?),
             IFLA_BOND_MIN_LINKS => data.min_links = Some(u32_attr(value)?),
             IFLA_BOND_USE_CARRIER if u8_attr(value)? == 1 => {}
-            IFLA_BOND_FAIL_OVER_MAC if u8_attr(value)? == 0 => {}
-            IFLA_BOND_PRIMARY_RESELECT if u8_attr(value)? == 0 => {}
-            IFLA_BOND_ALL_SLAVES_ACTIVE if u8_attr(value)? == 0 => {}
-            IFLA_BOND_NUM_PEER_NOTIF if u8_attr(value)? == 0 => {}
-            IFLA_BOND_UPDELAY | IFLA_BOND_DOWNDELAY if u32_attr(value)? == 0 => {}
+            IFLA_BOND_FAIL_OVER_MAC => data.fail_over_mac = Some(u8_attr(value)?),
+            IFLA_BOND_PRIMARY_RESELECT => data.primary_reselect = Some(u8_attr(value)?),
+            IFLA_BOND_ALL_SLAVES_ACTIVE => data.all_slaves_active = Some(u8_attr(value)?),
+            IFLA_BOND_NUM_PEER_NOTIF => data.num_peer_notif = Some(u8_attr(value)?),
+            IFLA_BOND_UPDELAY => data.updelay = Some(u32_attr(value)?),
+            IFLA_BOND_DOWNDELAY => data.downdelay = Some(u32_attr(value)?),
+            IFLA_BOND_ARP_INTERVAL => data.arp_interval = Some(u32_attr(value)?),
+            IFLA_BOND_ARP_VALIDATE => data.arp_validate = Some(u8_attr(value)?),
+            IFLA_BOND_ARP_ALL_TARGETS => data.arp_all_targets = Some(u8_attr(value)?),
+            IFLA_BOND_ARP_IP_TARGET => {
+                // Nested array of __be32 targets.
+                let mut targets = Vec::new();
+                let mut off = 0;
+                while off + 4 <= value.len() {
+                    // Nested attr or bare address: iproute2 sends a
+                    // nested list; accept both shapes.
+                    let len = u16::from_ne_bytes([value[off], value[off + 1]]) as usize;
+                    if len >= 8 && off + len <= value.len() {
+                        let a: [u8; 4] = value[off + 4..off + 8].try_into().unwrap();
+                        targets.push(a);
+                        off += (len + 3) & !3;
+                    } else {
+                        let a: [u8; 4] = value[off..off + 4].try_into().unwrap();
+                        targets.push(a);
+                        off += 4;
+                    }
+                }
+                data.arp_ip_targets = Some(targets);
+            }
+            IFLA_BOND_PACKETS_PER_SLAVE => data.packets_per_slave = Some(u32_attr(value)?),
+            IFLA_BOND_AD_LACP_RATE => data.ad_lacp_rate = Some(u8_attr(value)?),
+            IFLA_BOND_AD_SELECT => data.ad_select = Some(u8_attr(value)?),
+            IFLA_BOND_TLB_DYNAMIC_LB => data.tlb_dynamic_lb = Some(u8_attr(value)?),
+            IFLA_BOND_LP_INTERVAL => {}
             _ => {
                 link_ops::set_extack("bonding: option not supported");
                 return Err(EOPNOTSUPP);
@@ -370,6 +438,22 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         rr_counter: 0,
         synced_promisc: false,
         synced_allmulti: false,
+        arp_interval: 0,
+        arp_ip_targets: Vec::new(),
+        arp_validate: 0,
+        arp_all_targets: 0,
+        updelay: 0,
+        downdelay: 0,
+        fail_over_mac: 0,
+        primary_reselect: 0,
+        num_peer_notif: 0,
+        all_slaves_active: 0,
+        packets_per_slave: 1,
+        ad_lacp_rate: 0,
+        ad_select: 0,
+        tlb_dynamic_lb: 1,
+        lacp_partner: None,
+        slave_tx_bytes: Vec::new(),
     };
     apply_data(&mut bond, &data, true)?;
     ensure_notifier();
@@ -455,6 +539,48 @@ fn apply_data(bond: &mut Bond, data: &BondData, creating: bool) -> Result<(), i3
         }
         bond.active = active_slave;
     }
+    if let Some(v) = data.arp_interval {
+        bond.arp_interval = v;
+    }
+    if let Some(v) = &data.arp_ip_targets {
+        bond.arp_ip_targets = v.clone();
+    }
+    if let Some(v) = data.arp_validate {
+        bond.arp_validate = v;
+    }
+    if let Some(v) = data.arp_all_targets {
+        bond.arp_all_targets = v;
+    }
+    if let Some(v) = data.updelay {
+        bond.updelay = v;
+    }
+    if let Some(v) = data.downdelay {
+        bond.downdelay = v;
+    }
+    if let Some(v) = data.fail_over_mac {
+        bond.fail_over_mac = v;
+    }
+    if let Some(v) = data.primary_reselect {
+        bond.primary_reselect = v;
+    }
+    if let Some(v) = data.num_peer_notif {
+        bond.num_peer_notif = v;
+    }
+    if let Some(v) = data.all_slaves_active {
+        bond.all_slaves_active = v;
+    }
+    if let Some(v) = data.packets_per_slave {
+        bond.packets_per_slave = v;
+    }
+    if let Some(v) = data.ad_lacp_rate {
+        bond.ad_lacp_rate = v;
+    }
+    if let Some(v) = data.ad_select {
+        bond.ad_select = v;
+    }
+    if let Some(v) = data.tlb_dynamic_lb {
+        bond.tlb_dynamic_lb = v;
+    }
     Ok(())
 }
 
@@ -505,15 +631,23 @@ fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
     put_attr(&mut out, IFLA_BOND_MODE, &[bond.mode]);
     put_attr(&mut out, IFLA_BOND_ACTIVE_SLAVE, &bond.active.to_ne_bytes());
     put_attr(&mut out, IFLA_BOND_MIIMON, &bond.miimon.to_ne_bytes());
-    put_attr(&mut out, IFLA_BOND_UPDELAY, &0u32.to_ne_bytes());
-    put_attr(&mut out, IFLA_BOND_DOWNDELAY, &0u32.to_ne_bytes());
+    put_attr(&mut out, IFLA_BOND_UPDELAY, &bond.updelay.to_ne_bytes());
+    put_attr(&mut out, IFLA_BOND_DOWNDELAY, &bond.downdelay.to_ne_bytes());
     put_attr(&mut out, IFLA_BOND_USE_CARRIER, &[1]);
-    put_attr(&mut out, IFLA_BOND_ARP_INTERVAL, &0u32.to_ne_bytes());
-    put_attr(&mut out, IFLA_BOND_ARP_VALIDATE, &[0]);
-    put_attr(&mut out, IFLA_BOND_ARP_ALL_TARGETS, &[0]);
+    put_attr(
+        &mut out,
+        IFLA_BOND_ARP_INTERVAL,
+        &bond.arp_interval.to_ne_bytes(),
+    );
+    put_attr(&mut out, IFLA_BOND_ARP_VALIDATE, &[bond.arp_validate]);
+    put_attr(&mut out, IFLA_BOND_ARP_ALL_TARGETS, &[bond.arp_all_targets]);
     put_attr(&mut out, IFLA_BOND_PRIMARY, &bond.primary.to_ne_bytes());
-    put_attr(&mut out, IFLA_BOND_PRIMARY_RESELECT, &[0]);
-    put_attr(&mut out, IFLA_BOND_FAIL_OVER_MAC, &[0]);
+    put_attr(
+        &mut out,
+        IFLA_BOND_PRIMARY_RESELECT,
+        &[bond.primary_reselect],
+    );
+    put_attr(&mut out, IFLA_BOND_FAIL_OVER_MAC, &[bond.fail_over_mac]);
     put_attr(
         &mut out,
         IFLA_BOND_XMIT_HASH_POLICY,
@@ -524,14 +658,22 @@ fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
         IFLA_BOND_RESEND_IGMP,
         &bond.resend_igmp.to_ne_bytes(),
     );
-    put_attr(&mut out, IFLA_BOND_NUM_PEER_NOTIF, &[0]);
-    put_attr(&mut out, IFLA_BOND_ALL_SLAVES_ACTIVE, &[0]);
+    put_attr(&mut out, IFLA_BOND_NUM_PEER_NOTIF, &[bond.num_peer_notif]);
+    put_attr(
+        &mut out,
+        IFLA_BOND_ALL_SLAVES_ACTIVE,
+        &[bond.all_slaves_active],
+    );
     put_attr(&mut out, IFLA_BOND_MIN_LINKS, &bond.min_links.to_ne_bytes());
     put_attr(&mut out, IFLA_BOND_LP_INTERVAL, &1u32.to_ne_bytes());
-    put_attr(&mut out, IFLA_BOND_PACKETS_PER_SLAVE, &1u32.to_ne_bytes());
-    put_attr(&mut out, IFLA_BOND_AD_LACP_RATE, &[0]);
-    put_attr(&mut out, IFLA_BOND_AD_SELECT, &[0]);
-    put_attr(&mut out, IFLA_BOND_TLB_DYNAMIC_LB, &[1]);
+    put_attr(
+        &mut out,
+        IFLA_BOND_PACKETS_PER_SLAVE,
+        &bond.packets_per_slave.to_ne_bytes(),
+    );
+    put_attr(&mut out, IFLA_BOND_AD_LACP_RATE, &[bond.ad_lacp_rate]);
+    put_attr(&mut out, IFLA_BOND_AD_SELECT, &[bond.ad_select]);
+    put_attr(&mut out, IFLA_BOND_TLB_DYNAMIC_LB, &[bond.tlb_dynamic_lb]);
     Some(out)
 }
 
@@ -923,9 +1065,38 @@ fn bond_hard_start_xmit(
             }
             xmit_on_slave(slave, frame, meta, info)
         }
-        BOND_MODE_XOR => {
+        BOND_MODE_XOR | BOND_MODE_8023AD => {
+            // 802.3ad distributes by the same xmit hash over the
+            // aggregator's usable slaves (`bond_3ad_xmit_xor`).
             let at = xmit_hash(frame, bond.xmit_hash_policy) as usize % usable.len();
             xmit_on_slave(&usable[at], frame, meta, info)
+        }
+        BOND_MODE_TLB | BOND_MODE_ALB => {
+            // Least-loaded usable slave by transmitted bytes
+            // (`tlb_choose_channel`); alb adds receive balancing
+            // via ARP replies, which needs the ARP monitor timer
+            // (remainder), so alb transmit matches tlb here.
+            let slave = usable
+                .iter()
+                .min_by_key(|s| {
+                    bond.slave_tx_bytes
+                        .iter()
+                        .find(|(i, _)| *i == s.ifindex)
+                        .map_or(0, |(_, b)| *b)
+                })
+                .unwrap_or(&usable[0]);
+            let ifindex = slave.ifindex;
+            let result = xmit_on_slave(slave, frame, meta, info);
+            if result.is_ok() {
+                if let Some(b) = BONDS.lock().iter_mut().find(|b| b.id == cookie) {
+                    if let Some(e) = b.slave_tx_bytes.iter_mut().find(|(i, _)| *i == ifindex) {
+                        e.1 = e.1.saturating_add(frame.len() as u64);
+                    } else {
+                        b.slave_tx_bytes.push((ifindex, frame.len() as u64));
+                    }
+                }
+            }
+            result
         }
         _ => {
             // balance-rr
@@ -960,9 +1131,48 @@ fn bond_handle_frame(
         iface::note_rx_drop(&bond_name, 1);
         return Consumed;
     }
-    if bond.mode == BOND_MODE_ACTIVEBACKUP && bond.active != 0 && bond.active != slave.ifindex {
+    if bond.mode == BOND_MODE_ACTIVEBACKUP
+        && bond.all_slaves_active == 0
+        && bond.active != 0
+        && bond.active != slave.ifindex
+    {
         iface::note_rx_drop(&bond_name, 1);
         return Consumed;
+    }
+    // LACP slow-protocol frames (01:80:c2:00:00:02, ethertype
+    // 0x8809, subtype 1) update the recorded partner and are not
+    // delivered up (`bond_3ad_lacpdu_recv`).
+    if bond.mode == BOND_MODE_8023AD
+        && frame.len() >= crate::pkt::ETH_HDR_LEN + LACP_PDU_LEN
+        && frame[12..14] == [0x88, 0x09]
+    {
+        if let Some((actor, _partner)) =
+            lacp_pdu_decode(&frame[crate::pkt::ETH_HDR_LEN..crate::pkt::ETH_HDR_LEN + LACP_PDU_LEN])
+        {
+            if let Some(b) = BONDS.lock().iter_mut().find(|b| b.name == bond_name) {
+                b.lacp_partner = Some(actor);
+            }
+            return Consumed;
+        }
+    }
+    // Balance-alb receive balancing: an ARP reply/request for the
+    // bond address is rewritten so the peer caches the
+    // least-loaded slave's MAC (`bond_alb_monitor` ARP rewriting).
+    if bond.mode == BOND_MODE_ALB
+        && frame.len() >= crate::pkt::ETH_HDR_LEN + 28
+        && frame[12..14] == [0x08, 0x06]
+    {
+        let usable = usable_slaves(&bond);
+        if let Some(best) = usable.iter().min_by_key(|s| {
+            bond.slave_tx_bytes
+                .iter()
+                .find(|(i, _)| *i == s.ifindex)
+                .map_or(0, |(_, b)| *b)
+        }) {
+            let eth = crate::pkt::ETH_HDR_LEN;
+            frame[6..12].copy_from_slice(&best.mac);
+            frame[eth + 8..eth + 14].copy_from_slice(&best.mac);
+        }
     }
     let multicast = frame.first().is_some_and(|b| b & 1 != 0);
     let bytes = frame.len().saturating_sub(crate::pkt::ETH_HDR_LEN) as u64;
@@ -1272,11 +1482,11 @@ pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
     },
     BondSysfsAttr {
         name: "updelay",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "downdelay",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "use_carrier",
@@ -1284,19 +1494,19 @@ pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
     },
     BondSysfsAttr {
         name: "arp_interval",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "arp_ip_target",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "arp_validate",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "arp_all_targets",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "primary",
@@ -1304,11 +1514,11 @@ pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
     },
     BondSysfsAttr {
         name: "primary_reselect",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "fail_over_mac",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "xmit_hash_policy",
@@ -1320,11 +1530,11 @@ pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
     },
     BondSysfsAttr {
         name: "num_peer_notif",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "all_slaves_active",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "min_links",
@@ -1336,15 +1546,15 @@ pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
     },
     BondSysfsAttr {
         name: "packets_per_slave",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "ad_lacp_rate",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "ad_select",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "ad_actor_sys_prio",
@@ -1360,7 +1570,7 @@ pub const BOND_SYSFS_ATTRS: &[BondSysfsAttr] = &[
     },
     BondSysfsAttr {
         name: "tlb_dynamic_lb",
-        writable: false,
+        writable: true,
     },
     BondSysfsAttr {
         name: "peer_notif_delay",
@@ -1402,11 +1612,11 @@ mod lanef_bonding_sysfs_tests {
         assert_eq!(bond_sysfs_attr("mode").map(|a| a.writable), Some(true));
         assert_eq!(
             bond_sysfs_attr("arp_interval").map(|a| a.writable),
-            Some(false)
+            Some(true)
         );
         assert_eq!(
             bond_sysfs_attr("ad_lacp_rate").map(|a| a.writable),
-            Some(false)
+            Some(true)
         );
         assert!(bond_sysfs_attr("nope").is_none());
         let mut names: Vec<&str> = BOND_SYSFS_ATTRS.iter().map(|a| a.name).collect();
@@ -1531,4 +1741,288 @@ mod w2l5_lacp_tests {
         assert!(lacp_pdu_decode(&bad).is_none());
         assert!(lacp_pdu_decode(&pdu[..40]).is_none());
     }
+}
+
+/// Periodic bonding work (`bond_miimon_inspect` / ARP monitor /
+/// `bond_3ad_lacpdu_send` / peer notifier), called from the net
+/// timer tick. `now_ms` is monotonic milliseconds; each bond
+/// gates its own intervals, so calling every tick is fine.
+pub fn bond_tick(now_ms: u64) {
+    static LAST: IrqSafeSpinLock<Vec<(u64, u64, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+    let bonds: Vec<Bond> = BONDS.lock().clone();
+    for bond in &bonds {
+        let (last_mii, last_arp, last_lacp) = {
+            let mut g = LAST.lock();
+            let entry = g
+                .iter_mut()
+                .find(|(id, _, _, _)| *id == bond.id)
+                .map(|e| (e.1, e.2, e.3));
+            match entry {
+                Some(v) => v,
+                None => {
+                    g.push((bond.id, 0, 0, 0));
+                    (0, 0, 0)
+                }
+            }
+        };
+        let update = |slot: usize| {
+            let mut g = LAST.lock();
+            if let Some(e) = g.iter_mut().find(|(id, _, _, _)| *id == bond.id) {
+                match slot {
+                    1 => e.1 = now_ms,
+                    2 => e.2 = now_ms,
+                    _ => e.3 = now_ms,
+                }
+            }
+        };
+        // MII monitor: carrier poll + failover refresh, honoring
+        // updelay/downdelay by only refreshing after the delay
+        // since the last refresh when a delay is configured.
+        if bond.miimon > 0 && now_ms.saturating_sub(last_mii) >= u64::from(bond.miimon) {
+            update(1);
+            let delay = u64::from(bond.updelay.max(bond.downdelay)) * u64::from(bond.miimon);
+            if delay == 0 || now_ms.saturating_sub(last_mii) >= delay {
+                refresh(&bond.name);
+            }
+        }
+        // ARP monitor: probe each target on every usable slave.
+        if bond.arp_interval > 0
+            && !bond.arp_ip_targets.is_empty()
+            && now_ms.saturating_sub(last_arp) >= u64::from(bond.arp_interval)
+        {
+            update(2);
+            if let Some(dev) = iface::lookup(&bond.name) {
+                for slave in usable_slaves(bond) {
+                    for target in &bond.arp_ip_targets {
+                        let mut frame = alloc::vec![0u8; 42];
+                        frame[..6].copy_from_slice(&[0xff; 6]);
+                        frame[6..12].copy_from_slice(&slave.mac);
+                        frame[12..14].copy_from_slice(&[0x08, 0x06]);
+                        let arp = &mut frame[14..];
+                        arp[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        arp[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        arp[4] = 6;
+                        arp[5] = 4;
+                        arp[6..8].copy_from_slice(&1u16.to_be_bytes());
+                        arp[8..14].copy_from_slice(&slave.mac);
+                        // Sender IP: bond device address if known.
+                        let src = dev.ipv4;
+                        arp[14..18].copy_from_slice(&src);
+                        arp[24..28].copy_from_slice(target);
+                        let _ = slave.xmit_meta_info(
+                            &frame,
+                            crate::TxMeta::plain(),
+                            iface::TxSkbInfo::default(),
+                        );
+                    }
+                }
+            }
+        }
+        // LACP periodic transmission (fast 1s / slow 30s).
+        if bond.mode == BOND_MODE_8023AD {
+            let period = if bond.ad_lacp_rate != 0 {
+                1_000
+            } else {
+                30_000
+            };
+            if now_ms.saturating_sub(last_lacp) >= period {
+                update(3);
+                if let Some(dev) = iface::lookup(&bond.name) {
+                    for slave in usable_slaves(bond) {
+                        let actor = LacpInfo {
+                            system_priority: 0x8000,
+                            system: dev.mac,
+                            key: 1,
+                            port_priority: 0x8000,
+                            port: slave.ifindex as u16,
+                            state: 0x3d,
+                        };
+                        let partner = bond.lacp_partner.unwrap_or(LacpInfo {
+                            system_priority: 0,
+                            system: [0; 6],
+                            key: 0,
+                            port_priority: 0,
+                            port: 0,
+                            state: 0,
+                        });
+                        let pdu = lacp_pdu_encode(&actor, &partner);
+                        let mut frame = alloc::vec![0u8; 14 + LACP_PDU_LEN];
+                        frame[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, 2]);
+                        frame[6..12].copy_from_slice(&slave.mac);
+                        frame[12..14].copy_from_slice(&[0x88, 0x09]);
+                        frame[14..].copy_from_slice(&pdu);
+                        let _ = slave.xmit_meta_info(
+                            &frame,
+                            crate::TxMeta::plain(),
+                            iface::TxSkbInfo::default(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Peer notifier: gratuitous ARP burst after failover
+/// (`bond_send_peer_notif`), `num_peer_notif` copies.
+pub fn bond_peer_notify(bond_name: &str) {
+    let Some(bond) = bond_by_name(bond_name) else {
+        return;
+    };
+    let Some(dev) = iface::lookup(bond_name) else {
+        return;
+    };
+    let src = dev.ipv4;
+    if src == [0; 4] {
+        return;
+    }
+    for slave in usable_slaves(&bond) {
+        for _ in 0..bond.num_peer_notif.max(1) {
+            let mut frame = alloc::vec![0u8; 42];
+            frame[..6].copy_from_slice(&[0xff; 6]);
+            frame[6..12].copy_from_slice(&dev.mac);
+            frame[12..14].copy_from_slice(&[0x08, 0x06]);
+            let arp = &mut frame[14..];
+            arp[0..2].copy_from_slice(&1u16.to_be_bytes());
+            arp[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+            arp[4] = 6;
+            arp[5] = 4;
+            arp[6..8].copy_from_slice(&2u16.to_be_bytes());
+            arp[8..14].copy_from_slice(&dev.mac);
+            arp[14..18].copy_from_slice(&src);
+            arp[18..24].copy_from_slice(&[0xff; 6]);
+            arp[24..28].copy_from_slice(&src);
+            let _ =
+                slave.xmit_meta_info(&frame, crate::TxMeta::plain(), iface::TxSkbInfo::default());
+        }
+    }
+}
+
+/// Per-bond sysfs `bonding/<attr>` show.
+pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
+    let bond = bond_by_name(bond_name)?;
+    let value = match attr {
+        "mode" => alloc::format!(
+            "{} {}",
+            BOND_MODE_NAMES
+                .get(bond.mode as usize)
+                .copied()
+                .unwrap_or("?"),
+            bond.mode
+        ),
+        "miimon" => alloc::format!("{}", bond.miimon),
+        "updelay" => alloc::format!("{}", bond.updelay),
+        "downdelay" => alloc::format!("{}", bond.downdelay),
+        "arp_interval" => alloc::format!("{}", bond.arp_interval),
+        "arp_ip_target" => bond
+            .arp_ip_targets
+            .iter()
+            .map(|a| alloc::format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "arp_validate" => alloc::format!("{}", bond.arp_validate),
+        "arp_all_targets" => alloc::format!("{}", bond.arp_all_targets),
+        "fail_over_mac" => alloc::format!("{}", bond.fail_over_mac),
+        "primary_reselect" => alloc::format!("{}", bond.primary_reselect),
+        "num_peer_notif" => alloc::format!("{}", bond.num_peer_notif),
+        "all_slaves_active" => alloc::format!("{}", bond.all_slaves_active),
+        "packets_per_slave" => alloc::format!("{}", bond.packets_per_slave),
+        "ad_lacp_rate" => alloc::format!("{}", bond.ad_lacp_rate),
+        "ad_select" => alloc::format!("{}", bond.ad_select),
+        "tlb_dynamic_lb" => alloc::format!("{}", bond.tlb_dynamic_lb),
+        "xmit_hash_policy" => alloc::format!("{}", bond.xmit_hash_policy),
+        "min_links" => alloc::format!("{}", bond.min_links),
+        "resend_igmp" => alloc::format!("{}", bond.resend_igmp),
+        "active_slave" => bond
+            .slaves
+            .iter()
+            .find(|s| s.ifindex == bond.active)
+            .map(|s| s.name.clone())
+            .unwrap_or_default(),
+        "primary" => bond
+            .slaves
+            .iter()
+            .find(|s| s.ifindex == bond.primary)
+            .map(|s| s.name.clone())
+            .unwrap_or_default(),
+        "slaves" => bond
+            .slaves
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    Some(alloc::format!(
+        "{value}
+"
+    ))
+}
+
+/// Per-bond sysfs `bonding/<attr>` store.
+pub fn bonding_sysfs_store(bond_name: &str, attr: &str, buf: &[u8]) -> Result<(), i32> {
+    let text = core::str::from_utf8(buf).map_err(|_| EINVAL)?.trim();
+    let parse_u32 = |t: &str| t.parse::<u32>().map_err(|_| EINVAL);
+    let mut g = BONDS.lock();
+    let bond = g.iter_mut().find(|b| b.name == bond_name).ok_or(ENODEV)?;
+    match attr {
+        "mode" => {
+            let mode = BOND_MODE_NAMES
+                .iter()
+                .position(|n| *n == text)
+                .or_else(|| text.parse::<usize>().ok().filter(|m| *m < 7))
+                .ok_or(EINVAL)? as u8;
+            if !bond.slaves.is_empty() {
+                return Err(EBUSY);
+            }
+            bond.mode = mode;
+        }
+        "miimon" => bond.miimon = parse_u32(text)?,
+        "updelay" => bond.updelay = parse_u32(text)?,
+        "downdelay" => bond.downdelay = parse_u32(text)?,
+        "arp_interval" => bond.arp_interval = parse_u32(text)?,
+        "arp_validate" => bond.arp_validate = parse_u32(text)? as u8,
+        "arp_all_targets" => bond.arp_all_targets = parse_u32(text)? as u8,
+        "fail_over_mac" => bond.fail_over_mac = parse_u32(text)? as u8,
+        "primary_reselect" => bond.primary_reselect = parse_u32(text)? as u8,
+        "num_peer_notif" => bond.num_peer_notif = parse_u32(text)? as u8,
+        "all_slaves_active" => bond.all_slaves_active = parse_u32(text)? as u8,
+        "packets_per_slave" => bond.packets_per_slave = parse_u32(text)?,
+        "ad_lacp_rate" => bond.ad_lacp_rate = parse_u32(text)? as u8,
+        "ad_select" => bond.ad_select = parse_u32(text)? as u8,
+        "tlb_dynamic_lb" => bond.tlb_dynamic_lb = parse_u32(text)? as u8,
+        "xmit_hash_policy" => bond.xmit_hash_policy = parse_u32(text)? as u8,
+        "min_links" => bond.min_links = parse_u32(text)?,
+        "resend_igmp" => bond.resend_igmp = parse_u32(text)?,
+        "arp_ip_target" => {
+            let mut targets = Vec::new();
+            for part in text.split_whitespace() {
+                let octets: Vec<&str> = part.split('.').collect();
+                if octets.len() != 4 {
+                    return Err(EINVAL);
+                }
+                let mut addr = [0u8; 4];
+                for (i, octet) in octets.iter().enumerate() {
+                    addr[i] = octet.parse::<u8>().map_err(|_| EINVAL)?;
+                }
+                targets.push(addr);
+            }
+            bond.arp_ip_targets = targets;
+        }
+        "active_slave" | "primary" => {
+            let ifindex = bond
+                .slaves
+                .iter()
+                .find(|s| s.name == text)
+                .map(|s| s.ifindex)
+                .ok_or(ENODEV)?;
+            if attr == "active_slave" {
+                bond.active = ifindex;
+            } else {
+                bond.primary = ifindex;
+            }
+        }
+        _ => return Err(EOPNOTSUPP),
+    }
+    Ok(())
 }

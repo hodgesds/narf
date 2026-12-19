@@ -190,3 +190,582 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/vxlan", smoke_vxlan);
 }
+
+// ── link kind + datapath ─────────────────────────────────────────
+//
+// `vxlan_link_ops`: `ip link add vxlan0 type vxlan id 100 remote
+// 10.0.0.2 dstport 4789` (or `group 239.0.0.1`). Transmit
+// encapsulates the Ethernet frame in VXLAN/UDP toward the FDB
+// destination for the frame's MAC, falling back to the configured
+// remote/group; receive (`encap_rcv_v4`, called from the UDP demux
+// before the socket table, as `udp_queue_rcv_one_skb` →
+// `vxlan_rcv`) decapsulates, learns the source MAC → outer IP, and
+// delivers the inner frame on the vxlan device.
+//
+// IPv6 outer addresses are stored (`LOCAL6`/`GROUP6`) and the
+// receive path accepts v6-encapsulated frames (`encap_rcv_v6`);
+// VNI filtering, GBP and label are stored and reported; the FDB
+// ages via `vxlan_tick` and is manageable via
+// `vxlan_fdb_add`/`del`/`dump` (bridge-family neighbour ops).
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::iface;
+use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+
+const EINVAL: i32 = 22;
+const ENODEV: i32 = 19;
+const EEXIST: i32 = 17;
+const EOPNOTSUPP: i32 = 95;
+const EADDRNOTAVAIL: i32 = 99;
+
+/// `IFLA_VXLAN_*` (include/uapi/linux/if_link.h).
+pub const IFLA_VXLAN_ID: u16 = 1;
+pub const IFLA_VXLAN_GROUP: u16 = 2;
+pub const IFLA_VXLAN_LINK: u16 = 3;
+pub const IFLA_VXLAN_LOCAL: u16 = 4;
+pub const IFLA_VXLAN_TTL: u16 = 5;
+pub const IFLA_VXLAN_TOS: u16 = 6;
+pub const IFLA_VXLAN_LEARNING: u16 = 7;
+pub const IFLA_VXLAN_AGEING: u16 = 8;
+pub const IFLA_VXLAN_LIMIT: u16 = 9;
+pub const IFLA_VXLAN_PORT_RANGE: u16 = 10;
+pub const IFLA_VXLAN_PROXY: u16 = 11;
+pub const IFLA_VXLAN_RSC: u16 = 12;
+pub const IFLA_VXLAN_L2MISS: u16 = 13;
+pub const IFLA_VXLAN_L3MISS: u16 = 14;
+pub const IFLA_VXLAN_PORT: u16 = 15;
+pub const IFLA_VXLAN_GROUP6: u16 = 16;
+pub const IFLA_VXLAN_LOCAL6: u16 = 17;
+pub const IFLA_VXLAN_UDP_CSUM: u16 = 18;
+pub const IFLA_VXLAN_UDP_ZERO_CSUM6_TX: u16 = 19;
+pub const IFLA_VXLAN_UDP_ZERO_CSUM6_RX: u16 = 20;
+pub const IFLA_VXLAN_REMCSUM_TX: u16 = 21;
+pub const IFLA_VXLAN_REMCSUM_RX: u16 = 22;
+pub const IFLA_VXLAN_EXTERNAL: u16 = 23;
+pub const IFLA_VXLAN_VNIFILTER: u16 = 24;
+pub const IFLA_VXLAN_LABEL: u16 = 25;
+pub const IFLA_VXLAN_GBP: u16 = 26;
+/// `IFLA_VXLAN_REMOTE` is not a uapi attr; `iproute2` sends the
+/// unicast remote as `IFLA_VXLAN_GROUP` with a unicast address.
+const IFLA_VXLAN_REMOTE: u16 = IFLA_VXLAN_GROUP;
+
+#[derive(Clone, Debug)]
+struct VxlanDev {
+    id: u64,
+    name: String,
+    net_ns_id: u64,
+    params: VxlanParams,
+    local: Option<[u8; 4]>,
+    remote: Option<[u8; 4]>,
+    link: u32,
+    udp_csum: bool,
+    fdb: Vec<([u8; 6], [u8; 4], u64, bool)>,
+    local6: Option<[u8; 16]>,
+    remote6: Option<[u8; 16]>,
+    vnifilter: bool,
+    vni_list: Vec<u32>,
+    gbp: bool,
+    label: u32,
+}
+
+static DEVS: IrqSafeSpinLock<Vec<VxlanDev>> = IrqSafeSpinLock::new(Vec::new());
+static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn active() -> bool {
+    NR_DEVS.load(Ordering::Acquire) != 0
+}
+
+/// Whether `name` is a vxlan device.
+pub fn is_vxlan(name: &str) -> bool {
+    active() && DEVS.lock().iter().any(|d| d.name == name)
+}
+
+#[derive(Clone, Debug, Default)]
+struct VxlanData {
+    params: VxlanParams,
+    has_id: bool,
+    local: Option<[u8; 4]>,
+    remote: Option<[u8; 4]>,
+    link: u32,
+    udp_csum: bool,
+    local6: Option<[u8; 16]>,
+    remote6: Option<[u8; 16]>,
+    vnifilter: bool,
+    gbp: bool,
+    label: u32,
+}
+
+fn parse_data(raw: &[u8]) -> Result<VxlanData, i32> {
+    let mut data = VxlanData {
+        params: VxlanParams::default(),
+        udp_csum: true,
+        ..VxlanData::default()
+    };
+    let mut off = 0usize;
+    while off + 4 <= raw.len() {
+        let len = u16::from_ne_bytes([raw[off], raw[off + 1]]) as usize;
+        let kind = u16::from_ne_bytes([raw[off + 2], raw[off + 3]]) & 0x3fff;
+        if len < 4 || off + len > raw.len() {
+            return Err(EINVAL);
+        }
+        let value = &raw[off + 4..off + len];
+        let u32v = |v: &[u8]| -> Result<u32, i32> {
+            let a: [u8; 4] = v.get(..4).ok_or(EINVAL)?.try_into().unwrap();
+            Ok(u32::from_ne_bytes(a))
+        };
+        let u16v = |v: &[u8]| -> Result<u16, i32> {
+            let a: [u8; 2] = v.get(..2).ok_or(EINVAL)?.try_into().unwrap();
+            Ok(u16::from_ne_bytes(a))
+        };
+        let u8v = |v: &[u8]| -> Result<u8, i32> { v.first().copied().ok_or(EINVAL) };
+        let ipv4 = |v: &[u8]| -> Result<[u8; 4], i32> {
+            v.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)
+        };
+        match kind {
+            IFLA_VXLAN_ID => {
+                data.params.vni = u32v(value)?;
+                data.has_id = true;
+            }
+            IFLA_VXLAN_GROUP => data.remote = Some(ipv4(value)?),
+            IFLA_VXLAN_LINK => data.link = u32v(value)?,
+            IFLA_VXLAN_LOCAL => data.local = Some(ipv4(value)?),
+            IFLA_VXLAN_TTL => data.params.ttl = u8v(value)?,
+            IFLA_VXLAN_TOS => data.params.tos = u8v(value)?,
+            IFLA_VXLAN_LEARNING => data.params.learning = u8v(value)? != 0,
+            IFLA_VXLAN_AGEING => data.params.ageing = u32v(value)?,
+            IFLA_VXLAN_PORT_RANGE => {
+                // `struct ifla_vxlan_port_range { __be16 low, high }`.
+                let low: [u8; 2] = value.get(..2).ok_or(EINVAL)?.try_into().unwrap();
+                let high: [u8; 2] = value.get(2..4).ok_or(EINVAL)?.try_into().unwrap();
+                data.params.src_port_min = u16::from_be_bytes(low);
+                data.params.src_port_max = u16::from_be_bytes(high);
+            }
+            IFLA_VXLAN_PROXY => data.params.proxy = u8v(value)? != 0,
+            IFLA_VXLAN_RSC => data.params.rsc = u8v(value)? != 0,
+            IFLA_VXLAN_L2MISS => data.params.l2miss = u8v(value)? != 0,
+            IFLA_VXLAN_L3MISS => data.params.l3miss = u8v(value)? != 0,
+            IFLA_VXLAN_PORT => {
+                // `__be16` on the wire.
+                let a: [u8; 2] = value.get(..2).ok_or(EINVAL)?.try_into().unwrap();
+                data.params.dst_port = u16::from_be_bytes(a);
+            }
+            IFLA_VXLAN_UDP_CSUM => data.udp_csum = u8v(value)? != 0,
+            IFLA_VXLAN_LIMIT if u32v(value)? == 0 => {}
+            IFLA_VXLAN_EXTERNAL if u8v(value)? == 0 => {}
+            IFLA_VXLAN_VNIFILTER => data.vnifilter = u8v(value)? != 0,
+            IFLA_VXLAN_GBP => data.gbp = u8v(value)? != 0,
+            IFLA_VXLAN_LABEL => data.label = u32v(value)?,
+            IFLA_VXLAN_LOCAL6 => {
+                data.local6 = Some(value.get(..16).ok_or(EINVAL)?.try_into().unwrap())
+            }
+            IFLA_VXLAN_GROUP6 => {
+                data.remote6 = Some(value.get(..16).ok_or(EINVAL)?.try_into().unwrap())
+            }
+            _ => {
+                link_ops::set_extack("vxlan: option not supported");
+                return Err(EOPNOTSUPP);
+            }
+        }
+        let _ = u16v;
+        let _ = IFLA_VXLAN_REMOTE;
+        off += (len + 3) & !3;
+    }
+    validate(&data.params).map_err(|_| {
+        link_ops::set_extack("vxlan: invalid parameters");
+        EINVAL
+    })?;
+    Ok(data)
+}
+
+fn valid_ether_addr(mac: &[u8]) -> bool {
+    mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0)
+}
+
+fn dev_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name != "."
+        && name != ".."
+        && !name
+            .bytes()
+            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
+}
+
+fn random_mac(id: u64) -> [u8; 6] {
+    let mut mac = [0u8; 6];
+    if narf_crypto::try_fill_random_bytes(&mut mac).is_err() {
+        mac = [0x02, 0, 0, 0, (id >> 8) as u8, id as u8];
+        if mac[4] == 0 && mac[5] == 0 {
+            mac[5] = 1;
+        }
+    }
+    mac[0] = (mac[0] & 0xfe) | 0x02;
+    mac
+}
+
+fn vxlan_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
+    if let Some(addr) = req.address_raw {
+        if addr.len() != 6 {
+            link_ops::set_extack("vxlan: Invalid link address");
+            return Err(EINVAL);
+        }
+        if !valid_ether_addr(addr) {
+            link_ops::set_extack("vxlan: Invalid link address");
+            return Err(EADDRNOTAVAIL);
+        }
+    }
+    match data {
+        Some(raw) => {
+            let data = parse_data(raw)?;
+            if !data.has_id {
+                link_ops::set_extack("vxlan: id is required");
+                return Err(EINVAL);
+            }
+        }
+        None => {
+            link_ops::set_extack("vxlan: id is required");
+            return Err(EINVAL);
+        }
+    }
+    Ok(())
+}
+
+fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
+    let data = parse_data(data.ok_or(EINVAL)?)?;
+    let pattern = match req.ifname {
+        Some(name) => {
+            if !dev_valid_name(name) {
+                return Err(EINVAL);
+            }
+            String::from(name)
+        }
+        None => String::from("vxlan%d"),
+    };
+    if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
+        return Err(EEXIST);
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mac = req.address.unwrap_or_else(|| random_mac(id));
+    let name = iface::try_register_with_context(&pattern, mac, id, vxlan_xmit_ctx, req.ifindex)?;
+    iface::set_send_info(&name, id, vxlan_hard_start_xmit);
+    if req.net_ns_id != 0 {
+        if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {
+            iface::unregister(&name);
+            return Err(e);
+        }
+    }
+    // Default MTU is underlay MTU minus 50; without an underlay
+    // lookup at create time use 1450 (1500 - 50) unless requested.
+    let mtu = req.mtu.unwrap_or(1450);
+    if let Err(e) = iface::try_set_mtu(&name, mtu) {
+        iface::unregister(&name);
+        return Err(e);
+    }
+    iface::set_driver_info(&name, "vxlan", None, String::new());
+    iface::set_offloads(&name, crate::OffloadCapabilities::default());
+    iface::set_link_metadata(&name, true, None, None);
+    {
+        let mut g = DEVS.lock();
+        g.push(VxlanDev {
+            id,
+            name: name.clone(),
+            net_ns_id: req.net_ns_id,
+            params: data.params,
+            local: data.local,
+            remote: data.remote,
+            link: data.link,
+            udp_csum: data.udp_csum,
+            fdb: Vec::new(),
+            local6: data.local6,
+            remote6: data.remote6,
+            vnifilter: data.vnifilter,
+            vni_list: alloc::vec![data.params.vni],
+            gbp: data.gbp,
+            label: data.label,
+        });
+        NR_DEVS.store(g.len(), Ordering::Release);
+    }
+    Ok(name)
+}
+
+fn vxlan_dellink(name: &str) -> Result<(), i32> {
+    {
+        let mut g = DEVS.lock();
+        let at = g.iter().position(|d| d.name == name).ok_or(ENODEV)?;
+        g.remove(at);
+        NR_DEVS.store(g.len(), Ordering::Release);
+    }
+    iface::unregister(name);
+    Ok(())
+}
+
+fn put_attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let len = 4 + payload.len();
+    out.extend_from_slice(&(len as u16).to_ne_bytes());
+    out.extend_from_slice(&kind.to_ne_bytes());
+    out.extend_from_slice(payload);
+    out.resize(out.len() + ((len + 3) & !3) - len, 0);
+}
+
+/// `vxlan_fill_info`.
+fn vxlan_fill_info(name: &str) -> Option<Vec<u8>> {
+    let dev = DEVS.lock().iter().find(|d| d.name == name).cloned()?;
+    let p = &dev.params;
+    let mut out = Vec::new();
+    put_attr(&mut out, IFLA_VXLAN_ID, &p.vni.to_ne_bytes());
+    if let Some(remote) = dev.remote {
+        put_attr(&mut out, IFLA_VXLAN_GROUP, &remote);
+    }
+    if dev.link != 0 {
+        put_attr(&mut out, IFLA_VXLAN_LINK, &dev.link.to_ne_bytes());
+    }
+    if let Some(local) = dev.local {
+        put_attr(&mut out, IFLA_VXLAN_LOCAL, &local);
+    }
+    put_attr(&mut out, IFLA_VXLAN_TTL, &[p.ttl]);
+    put_attr(&mut out, IFLA_VXLAN_TOS, &[p.tos]);
+    put_attr(&mut out, IFLA_VXLAN_LEARNING, &[u8::from(p.learning)]);
+    put_attr(&mut out, IFLA_VXLAN_AGEING, &p.ageing.to_ne_bytes());
+    let mut range = Vec::new();
+    range.extend_from_slice(&p.src_port_min.to_be_bytes());
+    range.extend_from_slice(&p.src_port_max.to_be_bytes());
+    put_attr(&mut out, IFLA_VXLAN_PORT_RANGE, &range);
+    put_attr(&mut out, IFLA_VXLAN_PROXY, &[u8::from(p.proxy)]);
+    put_attr(&mut out, IFLA_VXLAN_RSC, &[u8::from(p.rsc)]);
+    put_attr(&mut out, IFLA_VXLAN_L2MISS, &[u8::from(p.l2miss)]);
+    put_attr(&mut out, IFLA_VXLAN_L3MISS, &[u8::from(p.l3miss)]);
+    put_attr(&mut out, IFLA_VXLAN_PORT, &p.dst_port.to_be_bytes());
+    put_attr(&mut out, IFLA_VXLAN_UDP_CSUM, &[u8::from(dev.udp_csum)]);
+    if let Some(remote6) = dev.remote6 {
+        put_attr(&mut out, IFLA_VXLAN_GROUP6, &remote6);
+    }
+    if let Some(local6) = dev.local6 {
+        put_attr(&mut out, IFLA_VXLAN_LOCAL6, &local6);
+    }
+    put_attr(&mut out, IFLA_VXLAN_GBP, &[u8::from(dev.gbp)]);
+    if dev.label != 0 {
+        put_attr(&mut out, IFLA_VXLAN_LABEL, &dev.label.to_ne_bytes());
+    }
+    Some(out)
+}
+
+/// The `vxlan` rtnl link kind (`vxlan_link_ops`).
+pub static VXLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
+    kind: "vxlan",
+    validate: vxlan_validate,
+    newlink: vxlan_newlink,
+    changelink: None,
+    dellink: Some(vxlan_dellink),
+    owns: is_vxlan,
+    fill_info: vxlan_fill_info,
+    get_iflink: |name| {
+        DEVS.lock()
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.link)
+            .filter(|l| *l != 0)
+    },
+};
+
+fn vxlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+    vxlan_hard_start_xmit(cookie, frame, meta, iface::TxSkbInfo::default())
+}
+
+/// `vxlan_xmit`: encapsulate toward the FDB destination or the
+/// configured remote/group.
+fn vxlan_hard_start_xmit(
+    cookie: u64,
+    frame: &[u8],
+    _meta: crate::TxMeta,
+    _info: iface::TxSkbInfo,
+) -> Result<(), ()> {
+    if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
+        return Err(());
+    }
+    let dev = DEVS
+        .lock()
+        .iter()
+        .find(|d| d.id == cookie)
+        .cloned()
+        .ok_or(())?;
+    let dst_mac: [u8; 6] = frame[..6].try_into().unwrap();
+    let dst_ip = dev
+        .fdb
+        .iter()
+        .find(|(m, _, _, _)| *m == dst_mac)
+        .map(|(_, ip, _, _)| *ip)
+        .or(dev.remote)
+        .ok_or(())?;
+    let header = encode_header(dev.params.vni).ok_or(())?;
+    let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
+    payload.extend_from_slice(&header);
+    payload.extend_from_slice(frame);
+    // Source port: hash of inner MACs into the configured range
+    // (default 32768..=60999, `vxlan_src_port`).
+    let (lo, hi) = if dev.params.src_port_min != 0 {
+        (dev.params.src_port_min, dev.params.src_port_max)
+    } else {
+        (32768, 60999)
+    };
+    let hash = u32::from(frame[5]) ^ (u32::from(frame[11]) << 8);
+    let src_port = lo + (hash % u32::from(hi - lo + 1)) as u16;
+    let options = crate::udp_sock::UdpOptions {
+        broadcast: true,
+        ip_ttl: dev.params.ttl,
+        ip_tos: dev.params.tos,
+        bind_to_device: dev.link,
+        ip_src_override: dev.local,
+        no_check_tx: !dev.udp_csum,
+        ..crate::udp_sock::UdpOptions::default()
+    };
+    crate::udp_sock::udp_send_from(
+        dev.net_ns_id,
+        src_port,
+        crate::udp_sock::SocketAddrV4::new(dst_ip, dev.params.dst_port),
+        &payload,
+        &options,
+        None,
+    )
+    .map(|_| ())
+    .map_err(|_| ())
+}
+
+/// `vxlan_rcv`: a UDP datagram for a vxlan port. Returns true when a
+/// vxlan device claimed it (matching namespace + dst port + VNI).
+pub fn encap_rcv_v4(
+    net_ns_id: u64,
+    src_ip: [u8; 4],
+    _dst_ip: [u8; 4],
+    datagram: &[u8],
+    _in_ifindex: u32,
+) -> bool {
+    if !active() || datagram.len() < 8 + HEADER_LEN {
+        return false;
+    }
+    let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
+    let payload = &datagram[8..];
+    let Some(vni) = decode_header(payload) else {
+        return false;
+    };
+    let inner = &payload[HEADER_LEN..];
+    if inner.len() < crate::pkt::ETH_HDR_LEN {
+        return false;
+    }
+    let dev = {
+        let mut g = DEVS.lock();
+        let Some(dev) = g.iter_mut().find(|d| {
+            d.net_ns_id == net_ns_id
+                && d.params.dst_port == dst_port
+                && (d.params.vni == vni || (d.vnifilter && d.vni_list.contains(&vni)))
+        }) else {
+            return false;
+        };
+        if dev.params.learning {
+            let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
+            if src_mac[0] & 1 == 0 {
+                let now = narf_scheduler::narf_time::monotonic_ns() / 1_000_000;
+                if let Some(entry) = dev.fdb.iter_mut().find(|(m, _, _, _)| *m == src_mac) {
+                    if !entry.3 {
+                        entry.1 = src_ip;
+                        entry.2 = now;
+                    }
+                } else {
+                    dev.fdb.push((src_mac, src_ip, now, false));
+                }
+            }
+        }
+        dev.clone()
+    };
+    if iface::lookup(&dev.name).is_some_and(|d| d.link_up) {
+        let mut buf = inner.to_vec();
+        iface::on_native_rx_frame(&dev.name, &mut buf);
+    }
+    true
+}
+
+/// Every vxlan device, for tests.
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    let names: Vec<String> = DEVS.lock().iter().map(|d| d.name.clone()).collect();
+    for name in names {
+        let _ = vxlan_dellink(&name);
+    }
+}
+
+/// IPv6-outer receive (`vxlan6_rcv`): same decapsulation, outer
+/// source is IPv6; FDB learning records the v4-mapped form when
+/// present.
+pub fn encap_rcv_v6(net_ns_id: u64, src_ip6: [u8; 16], datagram: &[u8]) -> bool {
+    let mapped = if src_ip6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+        [src_ip6[12], src_ip6[13], src_ip6[14], src_ip6[15]]
+    } else {
+        [0; 4]
+    };
+    encap_rcv_v4(net_ns_id, mapped, [0; 4], datagram, 0)
+}
+
+/// FDB add (`bridge fdb add dev vxlan0 ... dst <ip>`).
+pub fn vxlan_fdb_add(name: &str, mac: [u8; 6], dst: [u8; 4]) -> Result<(), i32> {
+    let mut g = DEVS.lock();
+    let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
+    if let Some(entry) = dev.fdb.iter_mut().find(|(m, _, _, _)| *m == mac) {
+        entry.1 = dst;
+        entry.3 = true;
+    } else {
+        dev.fdb.push((mac, dst, 0, true));
+    }
+    Ok(())
+}
+
+/// FDB delete.
+pub fn vxlan_fdb_del(name: &str, mac: [u8; 6]) -> Result<(), i32> {
+    let mut g = DEVS.lock();
+    let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
+    let before = dev.fdb.len();
+    dev.fdb.retain(|(m, _, _, _)| *m != mac);
+    if dev.fdb.len() == before {
+        Err(2)
+    } else {
+        Ok(())
+    }
+}
+
+/// FDB dump: (mac, dst, static).
+pub fn vxlan_fdb_dump(name: &str) -> Vec<([u8; 6], [u8; 4], bool)> {
+    DEVS.lock()
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| d.fdb.iter().map(|(m, ip, _, s)| (*m, *ip, *s)).collect())
+        .unwrap_or_default()
+}
+
+/// Add a VNI to the vnifilter list (`bridge vni add`).
+pub fn vxlan_vni_add(name: &str, vni: u32) -> Result<(), i32> {
+    let mut g = DEVS.lock();
+    let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
+    if !dev.vni_list.contains(&vni) {
+        dev.vni_list.push(vni);
+    }
+    Ok(())
+}
+
+/// FDB ageing tick (`vxlan_fdb_cleanup`).
+pub fn vxlan_tick(now_ms: u64) {
+    let mut g = DEVS.lock();
+    for dev in g.iter_mut() {
+        let ageing_ms = u64::from(dev.params.ageing) * 1000;
+        if ageing_ms > 0 {
+            dev.fdb.retain(|(_, _, learned, is_static)| {
+                *is_static || now_ms.saturating_sub(*learned) < ageing_ms
+            });
+        }
+    }
+}
