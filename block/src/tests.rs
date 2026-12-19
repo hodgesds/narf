@@ -104,9 +104,7 @@ kernel_test_in!("block", smoke_block_deadline_promotes_expired);
 fn smoke_block_encrypted_round_trip() -> TestResult {
     use crate::encrypted::{DmCryptParams, EncryptedBlockDevice};
     use crate::registry::{BlockDeviceSync, BlockIoError};
-    use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use async_trait::async_trait;
     use narf_lib::sync::IrqSafeSpinLock;
 
     struct MemoryBlockDevice {
