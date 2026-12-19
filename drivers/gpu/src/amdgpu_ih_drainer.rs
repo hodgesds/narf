@@ -56,8 +56,13 @@
 //! spawns this task on boots where the native display path is not
 //! requested; when display engines are requested the native
 //! `serve_hpd` owns the source and this task is not started. The
-//! exclusive subscription enforces never-both. The Phoenix IH
-//! bring-up the APU path still lacks remains a remainder.
+//! exclusive subscription enforces never-both. The APU path has
+//! its own IH bring-up: Phoenix/Strix OSSSYS6 rings
+//! (`amdgpu_ih_phoenix::Rings`, constructed and initialized in
+//! Phoenix ColdBoot) are drain-based with no subscribe API, so
+//! they neither need nor can take this subscription; this
+//! legacy-controller drainer is the Navi22 live-host task
+//! #1855 asked for.
 //!
 //! ## Timestamp source
 //!
