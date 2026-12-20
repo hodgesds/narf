@@ -126,8 +126,8 @@ impl Kind {
 /// module datapath never alias an xHCI device.
 pub const LEGACY_ID_BASE: u8 = crate::xhci::MAX_CONTROLLERS as u8;
 const MAX_LEGACY_CONTROLLERS: usize = 16;
-/// USB addresses are 1..=127; slot id == USB address on legacy
-/// controllers (there is no slot context indirection).
+// USB addresses are 1..=127; slot id == USB address on legacy
+// controllers (there is no slot context indirection).
 
 // ── Register access ─────────────────────────────────────────────
 
@@ -136,6 +136,9 @@ const MAX_LEGACY_CONTROLLERS: usize = 16;
 #[derive(Debug)]
 enum Regs {
     Mmio(MmioRegion),
+    // I/O-port base is only read on x86_64; aarch64 has no I/O
+    // space, so the field is intentionally unread there.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     Io(u16),
 }
 
@@ -419,7 +422,8 @@ impl core::fmt::Debug for LegacyController {
 }
 
 static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<LegacyController>>> = IrqSafeSpinLock::new(Vec::new());
-static ON_BOUND: IrqSafeSpinLock<Option<fn(Arc<LegacyController>)>> = IrqSafeSpinLock::new(None);
+type OnBound = fn(Arc<LegacyController>);
+static ON_BOUND: IrqSafeSpinLock<Option<OnBound>> = IrqSafeSpinLock::new(None);
 
 /// Every bound legacy controller, in probe order.
 pub fn controllers() -> Vec<Arc<LegacyController>> {
@@ -1088,9 +1092,10 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
         let devfn = (addr.device << 3) | addr.function;
         // SAFETY: GIC init precedes PCI probes; isr services
         // every registered legacy controller and acks status.
-        if let Ok(line) =
-            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, isr) }
-        {
+        let requested =
+            // SAFETY: as above; registration is one-shot per function.
+            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, isr) };
+        if let Ok(line) = requested {
             LINES.lock().push(line);
             let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::INTX_DISABLE);
         }
@@ -1743,7 +1748,7 @@ impl LegacyController {
             Kind::Uhci => 1024,
         };
         let mut stages = Vec::new();
-        if let Some(_) = setup {
+        if setup.is_some() {
             stages.push(Stage {
                 pid: Pid::Setup,
                 off: 0,
@@ -1810,6 +1815,7 @@ impl LegacyController {
     /// on EP0 (dci 1); otherwise the endpoint kind at `dci`
     /// decides direction. `out_data` is copied into the bounce
     /// buffer for OUT stages.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &self,
         slot: u8,
@@ -2227,7 +2233,7 @@ impl LegacyController {
                 // Isochronous TD on the endpoint's ED.
                 let frame = {
                     let base = inner.arena.base();
-                    u32::from(inner.arena.read32(base + 0x80) & 0xFFFF)
+                    inner.arena.read32(base + 0x80) & 0xFFFF
                 };
                 let mut d0 = 0xE000_0000u32;
                 d0 |= (frame + 2) & 0xFFFF; // starting frame
@@ -3177,12 +3183,7 @@ async fn enumerate(
     reset_again: ResetAgain<'_>,
 ) -> Option<(u8, [u8; 18], Vec<u8>)> {
     let _ = bound;
-    if controller
-        .alloc_device(0, root_port, parent, speed, tt)
-        .is_none()
-    {
-        return None;
-    }
+    controller.alloc_device(0, root_port, parent, speed, tt)?;
     let dev0 = crate::device::USBDevice::new_legacy(controller.clone(), 0, root_port, speed);
     let mut head = [0u8; 8];
     let read = dev0
