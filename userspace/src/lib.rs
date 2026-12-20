@@ -168,6 +168,7 @@ mod abi_af_alg_tests;
 mod abi_af_key_tests;
 mod abi_aio_tests;
 mod abi_alarm_clock_tests;
+mod abi_alt_proto_tests;
 mod abi_async_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
