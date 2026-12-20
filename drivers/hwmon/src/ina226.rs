@@ -37,6 +37,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use crate::{AttrMode, HwmonError};
 use narf_console::Writer;
 use narf_drivers_i2c::client::I2cClient;
 use narf_drivers_i2c::smbus::{self, I2cFunc};
@@ -152,6 +153,46 @@ pub fn power_uw(reg: u16, current_lsb_ua: u32) -> i64 {
     i64::from(reg) * 25 * i64::from(current_lsb_ua)
 }
 
+/// Averaging samples per AVG field value (datasheet table 3;
+/// Linux `ina226_avg_tab`).
+pub const AVG_SAMPLES: [u32; 8] = [1, 4, 16, 64, 128, 256, 512, 1024];
+
+/// Bus + shunt conversion time at the power-on conversion-time
+/// fields (both 1.1 ms), microseconds. Linux `ina2xx` never
+/// touches the conversion-time fields and derives
+/// `update_interval` from this total times the averaging rate
+/// (`INA226_TOTAL_CONV_TIME_DEFAULT`); [`probe`] programs
+/// exactly those fields, so the same derivation holds here.
+pub const TOTAL_CONV_TIME_US: u32 = 2200;
+
+/// `update_interval` in milliseconds for a config register
+/// value: `DIV_ROUND_CLOSEST(avg * 2200, 1000)` (Linux
+/// `ina226_reg_to_interval`). The range over the AVG field is
+/// 2..=2253 ms.
+pub fn reg_to_interval_ms(config_reg: u16) -> u32 {
+    let field = usize::from((config_reg >> config::AVG_SHIFT) & 0b111);
+    (AVG_SAMPLES[field] * TOTAL_CONV_TIME_US + 500) / 1000
+}
+
+/// The AVG field value closest to a requested
+/// `update_interval` in milliseconds (Linux
+/// `ina226_interval_to_reg`: `DIV_ROUND_CLOSEST(interval *
+/// 1000, 2200)` averages, then `find_closest` in
+/// [`AVG_SAMPLES`], ties to the smaller rate as `find_closest`
+/// does). Requests outside 2..=2253 ms clamp to the nearest
+/// end through the table.
+pub fn interval_to_avg_field(interval_ms: u32) -> u16 {
+    let avg = (u64::from(interval_ms) * 1000 + u64::from(TOTAL_CONV_TIME_US / 2))
+        / u64::from(TOTAL_CONV_TIME_US);
+    let mut best = 0usize;
+    for (i, &samples) in AVG_SAMPLES.iter().enumerate() {
+        if u64::from(samples).abs_diff(avg) < u64::from(AVG_SAMPLES[best]).abs_diff(avg) {
+            best = i;
+        }
+    }
+    best as u16
+}
+
 // ── Driver object ────────────────────────────────────────────────────
 
 /// Why [`probe`] / [`probe_with_shunt`] did not bind a client.
@@ -183,6 +224,23 @@ pub struct Ina226 {
 impl Ina226 {
     async fn read_reg(&self, reg: u8) -> Result<u16, I2cError> {
         smbus::read_word_swapped(self.bus.as_ref(), self.addr, reg).await
+    }
+
+    async fn write_reg(&self, reg: u8, value: u16) -> Result<(), I2cError> {
+        smbus::write_word_data(self.bus.as_ref(), self.addr, reg, value.swap_bytes()).await
+    }
+}
+
+fn hwmon_error(e: I2cError) -> HwmonError {
+    match e {
+        I2cError::Nack => HwmonError::NoResponse,
+        I2cError::Timeout => HwmonError::Timeout,
+        I2cError::Busy => HwmonError::Busy,
+        I2cError::ArbLost => HwmonError::Again,
+        I2cError::InvalidArgs => HwmonError::InvalidValue,
+        I2cError::Abort(_) | I2cError::BadHardware | I2cError::Unsupported | I2cError::Protocol => {
+            HwmonError::Io
+        }
     }
 }
 
@@ -235,6 +293,33 @@ impl crate::HwmonDevice for Ina226 {
 
     fn set_fan(&self, _label: &str, _level: u8) -> bool {
         false
+    }
+
+    /// Linux `ina2xx` publishes a writable `update_interval`
+    /// on INA226 (and INA230/231, which this driver does not
+    /// bind): it programs the AVG averaging field and leaves
+    /// the conversion-time fields alone.
+    fn update_interval_mode(&self) -> Option<AttrMode> {
+        Some(AttrMode::ReadWrite)
+    }
+
+    fn read_update_interval_ms(&self) -> Option<u32> {
+        let config_reg = narf_filesystem::wait_sync(self.read_reg(REG_CONFIG)).ok()?;
+        Some(reg_to_interval_ms(config_reg))
+    }
+
+    fn write_update_interval_ms(&self, value: i64) -> Result<(), HwmonError> {
+        // Linux parses with `kstrtoul`: a negative interval is
+        // not a value the attribute accepts.
+        let interval_ms = u32::try_from(value).map_err(|_| HwmonError::InvalidValue)?;
+        let field = interval_to_avg_field(interval_ms);
+        narf_filesystem::wait_sync(async {
+            let config_reg = self.read_reg(REG_CONFIG).await?;
+            let updated =
+                (config_reg & !(0b111 << config::AVG_SHIFT)) | (field << config::AVG_SHIFT);
+            self.write_reg(REG_CONFIG, updated).await
+        })
+        .map_err(hwmon_error)
     }
 
     fn list_labels(&self) -> Vec<&str> {
@@ -396,4 +481,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/hwmon/ina226", smoke_ina226_codec);
+
+    fn smoke_ina226_update_interval() -> TestResult {
+        // Power-on config (avg=1): 2200 us rounds to 2 ms, the
+        // documented lower limit; avg=1024 is the 2253 ms upper
+        // limit (Linux ina2xx Documentation/hwmon/ina2xx).
+        if reg_to_interval_ms(config::DEFAULT) != 2
+            || reg_to_interval_ms(config::DEFAULT | (7 << config::AVG_SHIFT)) != 2253
+            || reg_to_interval_ms(config::DEFAULT | (2 << config::AVG_SHIFT)) != 35
+        {
+            return TestResult::Fail("ina226 reg_to_interval_ms wrong");
+        }
+        // Requests map to the closest averaging rate and clamp
+        // at both ends of the table.
+        if interval_to_avg_field(0) != 0
+            || interval_to_avg_field(2) != 0
+            || interval_to_avg_field(35) != 2
+            || interval_to_avg_field(1000) != 6
+            || interval_to_avg_field(2253) != 7
+            || interval_to_avg_field(u32::MAX) != 7
+        {
+            return TestResult::Fail("ina226 interval_to_avg_field wrong");
+        }
+        // Every field round-trips through its reported interval.
+        for field in 0..8u16 {
+            let ms = reg_to_interval_ms(field << config::AVG_SHIFT);
+            if interval_to_avg_field(ms) != field {
+                return TestResult::Fail("ina226 update_interval round-trip wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/hwmon/ina226", smoke_ina226_update_interval);
 }

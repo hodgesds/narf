@@ -143,6 +143,37 @@ pub trait HwmonDevice: core::fmt::Debug {
         true
     }
 
+    /// Whether, and how, the chip publishes `update_interval` —
+    /// Linux's `HWMON_C_UPDATE_INTERVAL` in the chip channel's
+    /// config, with `is_visible` deciding 0444 vs 0644. `None`
+    /// means the attribute does not exist: the sysfs ABI makes
+    /// every entry except `name` optional, created only if the
+    /// chip has the feature, so a device with no variable update
+    /// rate publishes nothing rather than a nominal interval.
+    /// Default: none.
+    fn update_interval_mode(&self) -> Option<AttrMode> {
+        None
+    }
+
+    /// Read `update_interval`: the interval in milliseconds at
+    /// which the chip updates readings (0 where the driver uses
+    /// it for single-shot, as Linux `sht3x.c` does). Only called
+    /// when [`HwmonDevice::update_interval_mode`] returns `Some`;
+    /// `None` when the read fails. Default: none.
+    fn read_update_interval_ms(&self) -> Option<u32> {
+        None
+    }
+
+    /// Write `update_interval` (Linux `hwmon_ops.write` on the
+    /// chip channel); the value is what `kstrtol` parsed. Only
+    /// called for [`AttrMode::ReadWrite`]. The driver programs
+    /// the closest interval the hardware supports, as Linux
+    /// drivers do, and a following read reports what was
+    /// actually programmed. Default: refused.
+    fn write_update_interval_ms(&self, _value: i64) -> Result<(), HwmonError> {
+        Err(HwmonError::InvalidValue)
+    }
+
     /// Read back the current PWM duty (0–255) of a fan channel, by the
     /// same label [`HwmonDevice::set_fan`] takes. Returns `None` if the
     /// channel is not controllable or the read fails. Default: `None`.
