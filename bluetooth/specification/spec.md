@@ -825,8 +825,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   channel's multiplexer — mux SABM/DISC, per-DLCI open/data/close
   with mirrored DLCIs (no server-channel → DLCI mapping computed),
   C/R flipped on responses, UIH staging per DLC, DM for data on
-  closed DLCs. Multiplexer-control UIH commands (MSC/PN/RPN/RLS/NSC)
-  are unanswered (peer proceeds with defaults).
+  closed DLCs. Multiplexer-control UIH commands on DLCI 0
+  (PN/MSC/RPN/RLS/FCon/FCOff/Test) are answered with state recorded
+  per DLC (modem signals, line status, negotiated MTU, port
+  settings, aggregate flow; getters on the session); unknown MCC
+  types get NSC, malformed MCCs are dropped, MCCs before mux-open
+  get DM, and MCC responses update state unanswered. PN negotiates
+  down to no credit-based flow control (CL=0, K=0 — the session
+  never returns credits) and MTU ≤ 127.
 - **HOGP** (`hogp`): HID-over-GATT profile builder. Composes the
   mandatory HID Service layout (HID Information, Report Map, HID
   Control Point + N Reports each with a Report Reference descriptor
