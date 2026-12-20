@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): crypto/algapi.c, crypto/kpp.c,
-// crypto/akcipher.c, crypto/ecdh.c, drivers/char/hw_random/core.c.
+// crypto/akcipher.c, crypto/ecdh.c, crypto/sig.c,
+// drivers/char/hw_random/core.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! In-kernel smokes for the module crypto surface (`kabi_crypto.rs`),
@@ -605,3 +606,358 @@ fn smoke_kabi_crypto_v2_refusals() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_crypto_v2_refusals);
+
+/// A version-3 descriptor at priority 1, as [`desc2`].
+fn desc3(name: &str, driver: &str, kind: u32, out: u32, flags: u32, sizes: [u32; 6]) -> AlgDescV3 {
+    let mut d = AlgDescV3 {
+        name: [0; NAME_LEN],
+        driver: [0; NAME_LEN],
+        kind,
+        priority: 1,
+        block_size: 0,
+        out_size: out,
+        iv_size: 0,
+        tag_mask: 0,
+        n_key_sizes: 0,
+        key_sizes: [0; MAX_KEY_SIZES],
+        flags,
+        sizes,
+        reserved: [0; 2],
+    };
+    d.name[..name.len()].copy_from_slice(name.as_bytes());
+    d.driver[..driver.len()].copy_from_slice(driver.as_bytes());
+    d
+}
+
+static SIG_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// A module Ed25519 computed by the generic implementation;
+/// `cookie` 1 flips a signature byte on [`OP_SIGN`].
+extern "C" fn sig_cb(
+    cookie: u64,
+    op: u32,
+    req: *const u8,
+    req_len: usize,
+    reply: *mut u8,
+    cap: usize,
+    out: *mut usize,
+) -> i32 {
+    SIG_CALLS.fetch_add(1, SeqCst);
+    // SAFETY: the kernel passes `req_len` readable bytes.
+    let Some((hdr, body)) = (unsafe { request(req, req_len) }) else {
+        return EINVAL;
+    };
+    let (k, iv, aad) = (
+        hdr.key_len as usize,
+        hdr.iv_len as usize,
+        hdr.aad_len as usize,
+    );
+    if body.len() != k + iv + aad + hdr.data_len as usize {
+        return EINVAL;
+    }
+    let (key, rest) = body.split_at(k);
+    let (ctx, rest) = rest.split_at(iv);
+    let (aad, msg) = rest.split_at(aad);
+    let Ok(mut t) = capi::alloc_sig_driver("ed25519-generic") else {
+        return ENODEV;
+    };
+    let r = match op {
+        OP_PUBLIC_KEY => t
+            .set_priv_key(key)
+            .map(|()| t.public_key().map(<[u8]>::to_vec).unwrap_or_default()),
+        OP_SIGN => t
+            .set_priv_key(key)
+            .and_then(|()| capi::run_sync(t.sign_with(msg.to_vec(), ctx, aad))),
+        OP_VERIFY => {
+            t.set_pub_key(key);
+            capi::run_sync(t.verify_ctx(msg.to_vec(), ctx, aad.to_vec()))
+        }
+        _ => return EINVAL,
+    };
+    match r {
+        Ok(mut v) => {
+            if cookie == 1 && op == OP_SIGN {
+                if let Some(b) = v.first_mut() {
+                    *b ^= 1;
+                }
+            }
+            // SAFETY: the kernel passes `cap` writable bytes and a
+            // valid `out`.
+            unsafe { answer(&v, reply, cap, out) }
+        }
+        Err(CryptoError::Auth) => EBADMSG,
+        Err(CryptoError::BadKey) => EKEYREJECTED,
+        Err(_) => EINVAL,
+    }
+}
+
+fn smoke_kabi_crypto_v3_sig() -> TestResult {
+    // Ed25519: pk/sk 32, signature 64, deterministic.
+    let d = desc3(
+        "ed25519",
+        "ed25519-kabi-test",
+        KIND_SIG,
+        64,
+        0,
+        [32, 32, 0, 0, 0, 0],
+    );
+    let calls = SIG_CALLS.load(SeqCst);
+    let Ok(h) = register_alg_v3(OWNER, &d, sig_cb as usize, 0) else {
+        return TestResult::Fail("register_alg_v3 refused a sig descriptor");
+    };
+    kt_assert_eq!(settle(h), STATE_LIVE);
+    kt_assert!(SIG_CALLS.load(SeqCst) > calls);
+    let Ok(mut tfm) = capi::alloc_sig_driver("ed25519-kabi-test") else {
+        let _ = unregister_alg(OWNER, h);
+        return TestResult::Fail("module sig not allocatable");
+    };
+    let sk = [0x2au8; 32];
+    kt_assert_eq!(tfm.set_priv_key(&sk), Ok(()));
+    let reference = capi::alloc_sig_driver("ed25519-generic").and_then(|mut t| {
+        t.set_priv_key(&sk)?;
+        Ok(t.public_key().map(<[u8]>::to_vec))
+    });
+    kt_assert!(reference.is_ok_and(|pk| pk.as_deref() == tfm.public_key()));
+    let sig = tfm.sign_sync(b"module signature");
+    kt_assert!(sig.as_ref().is_ok_and(|s| s.len() == 64));
+    kt_assert!(sig
+        .as_deref()
+        .is_ok_and(|s| tfm.verify_sync(b"module signature", s) == Ok(())));
+    // A flipped signature and a flipped message are Auth, as the
+    // registration self-test already required of the module.
+    let mut bad = sig.clone().unwrap_or_default();
+    if let Some(b) = bad.first_mut() {
+        *b ^= 1;
+    }
+    kt_assert_eq!(
+        tfm.verify_sync(b"module signature", &bad),
+        Err(CryptoError::Auth)
+    );
+    kt_assert_eq!(
+        sig.as_deref()
+            .map_err(|e| *e)
+            .and_then(|s| tfm.verify_sync(b"module signaturf", s)),
+        Err(CryptoError::Auth)
+    );
+    // Over-long keys and signatures fail before the module.
+    let calls = SIG_CALLS.load(SeqCst);
+    kt_assert_eq!(tfm.set_priv_key(&[0u8; 33]), Err(CryptoError::BadKey));
+    kt_assert_eq!(tfm.verify_sync(b"x", &[0u8; 65]), Err(CryptoError::Auth));
+    kt_assert_eq!(SIG_CALLS.load(SeqCst), calls);
+    kt_assert_eq!(unregister_alg(OWNER, h), 0);
+    kt_assert_eq!(tfm.sign_sync(b"x"), Err(CryptoError::NotFound));
+    // A wrong implementation fails its self-test.
+    let bad = desc3(
+        "ed25519",
+        "ed25519-kabi-bad",
+        KIND_SIG,
+        64,
+        0,
+        [32, 32, 0, 0, 0, 0],
+    );
+    let Ok(h) = register_alg_v3(OWNER, &bad, sig_cb as usize, 1) else {
+        return TestResult::Fail("register_alg_v3 refused");
+    };
+    kt_assert_eq!(settle(h), ELIBBAD);
+    kt_assert_eq!(unregister_alg(OWNER, h), 0);
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_crypto_v3_sig);
+
+static KEM_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// A module ML-KEM-768 computed by the generic implementation.
+extern "C" fn kem_cb(
+    _cookie: u64,
+    op: u32,
+    req: *const u8,
+    req_len: usize,
+    reply: *mut u8,
+    cap: usize,
+    out: *mut usize,
+) -> i32 {
+    KEM_CALLS.fetch_add(1, SeqCst);
+    // SAFETY: the kernel passes `req_len` readable bytes.
+    let Some((hdr, body)) = (unsafe { request(req, req_len) }) else {
+        return EINVAL;
+    };
+    let k = hdr.key_len as usize;
+    if body.len() != k + hdr.data_len as usize || hdr.iv_len != 0 || hdr.aad_len != 0 {
+        return EINVAL;
+    }
+    let (key, data) = body.split_at(k);
+    let Ok(mut t) = capi::alloc_kem_driver("mlkem768-generic") else {
+        return ENODEV;
+    };
+    let r = match op {
+        OP_KEYGEN => t.keypair_from_seed(key).map(|(ek, dk)| {
+            let mut both = ek;
+            both.extend_from_slice(&dk);
+            both
+        }),
+        OP_ENCAPS => t.encaps_with(key, data).map(|(ct, ss)| {
+            let mut both = ct;
+            both.extend_from_slice(&ss);
+            both
+        }),
+        OP_DECAPS => t
+            .set_decaps_key(key)
+            .and_then(|()| t.decaps(data))
+            .map(|ss| ss.to_vec()),
+        _ => return EINVAL,
+    };
+    match r {
+        // SAFETY: the kernel passes `cap` writable bytes and a
+        // valid `out`.
+        Ok(v) => unsafe { answer(&v, reply, cap, out) },
+        Err(CryptoError::BadKey) => EKEYREJECTED,
+        Err(_) => EINVAL,
+    }
+}
+
+fn smoke_kabi_crypto_v3_kem_and_fallback() -> TestResult {
+    // ML-KEM-768 object sizes (FIPS 203): seed 64, ek 1184,
+    // dk 2400, m 32, ct 1088, ss 32.
+    let sizes = [64, 1184, 2400, 32, 1088, 32];
+    let d = desc3("mlkem768", "mlkem768-kabi-test", KIND_KEM, 32, 0, sizes);
+    let calls = KEM_CALLS.load(SeqCst);
+    let Ok(h) = register_alg_v3(OWNER, &d, kem_cb as usize, 0) else {
+        return TestResult::Fail("register_alg_v3 refused a kem descriptor");
+    };
+    kt_assert_eq!(settle(h), STATE_LIVE);
+    kt_assert!(KEM_CALLS.load(SeqCst) > calls);
+    let Ok(mut tfm) = capi::alloc_kem_driver("mlkem768-kabi-test") else {
+        let _ = unregister_alg(OWNER, h);
+        return TestResult::Fail("module kem not allocatable");
+    };
+    kt_assert!(tfm
+        .sizes()
+        .is_ok_and(|s| (s.seed, s.ek, s.dk, s.m, s.ct, s.ss) == (64, 1184, 2400, 32, 1088, 32)));
+    let seed = [0x5au8; 64];
+    let ek = tfm.keygen_from_seed(&seed);
+    let reference = capi::alloc_kem_driver("mlkem768-generic")
+        .and_then(|t| t.keypair_from_seed(&seed).map(|(ek, _)| ek));
+    kt_assert!(ek.is_ok() && ek == reference);
+    let m = [0xa5u8; 32];
+    let enc = ek
+        .as_deref()
+        .map_err(|e| *e)
+        .and_then(|ek| tfm.encaps_with(ek, &m));
+    kt_assert!(enc
+        .as_ref()
+        .is_ok_and(|(ct, ss)| ct.len() == 1088 && ss.len() == 32));
+    let dec = enc
+        .as_ref()
+        .map_err(|e| *e)
+        .and_then(|(ct, _)| tfm.decaps(ct));
+    kt_assert!(match (&dec, &enc) {
+        (Ok(ss), Ok((_, want))) => &ss[..] == &want[..],
+        _ => false,
+    });
+    // Wrongly sized objects fail before the module.
+    let calls = KEM_CALLS.load(SeqCst);
+    kt_assert_eq!(tfm.keygen_from_seed(&seed[..63]), Err(CryptoError::BadKey));
+    kt_assert!(ek
+        .as_deref()
+        .is_ok_and(|ek| matches!(tfm.encaps_with(&ek[..1183], &m), Err(CryptoError::BadKey))));
+    kt_assert_eq!(tfm.decaps(&[0u8; 1087]), Err(CryptoError::BadLength));
+    kt_assert_eq!(KEM_CALLS.load(SeqCst), calls);
+    kt_assert_eq!(unregister_alg(OWNER, h), 0);
+    // Verify-only on the fallback: the self-test's public-key
+    // derivation and verifies run on the CPU implementation, and
+    // signing is refused by name.
+    let vo = desc3(
+        "ed25519",
+        "ed25519-kabi-verify-only",
+        KIND_SIG,
+        64,
+        FLAG_NEED_FALLBACK | FLAG_VERIFY_ONLY,
+        [32, 32, 0, 0, 0, 0],
+    );
+    let Ok(h) = register_alg_v3(OWNER, &vo, notsupp_cb as usize, 0) else {
+        return TestResult::Fail("register_alg_v3 refused a verify-only descriptor");
+    };
+    kt_assert_eq!(settle(h), STATE_LIVE);
+    let Ok(mut tfm) = capi::alloc_sig_driver("ed25519-kabi-verify-only") else {
+        let _ = unregister_alg(OWNER, h);
+        return TestResult::Fail("verify-only module sig not allocatable");
+    };
+    kt_assert_eq!(tfm.set_priv_key(&[0x2au8; 32]), Ok(()));
+    kt_assert_eq!(tfm.sign_sync(b"x"), Err(CryptoError::NotFound));
+    kt_assert_eq!(unregister_alg(OWNER, h), 0);
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_crypto_v3_kem_and_fallback);
+
+fn smoke_kabi_crypto_v3_refusals() -> TestResult {
+    let cb = sig_cb as usize;
+    let ok = desc3(
+        "ed25519",
+        "sig-kabi-refused",
+        KIND_SIG,
+        64,
+        0,
+        [32, 32, 0, 0, 0, 0],
+    );
+    // Earlier kinds keep their earlier descriptors, in both
+    // directions.
+    let mut d = ok;
+    d.kind = KIND_HASH;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    let v2 = desc2("ed25519", "sig-kabi-refused", KIND_SIG, 64, 0);
+    kt_assert_eq!(register_alg_v2(OWNER, &v2, cb, 0), Err(EINVAL));
+    let v1 = desc("ed25519", "sig-kabi-refused", KIND_SIG, 64);
+    kt_assert_eq!(register_alg(OWNER, &v1, cb, 0), Err(EINVAL));
+    // Unknown flags and kinds, reserved words.
+    d = ok;
+    d.flags = 1 << 7;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    d = ok;
+    d.kind = KIND_KEM + 1;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    d = ok;
+    d.reserved[1] = 1;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    // Symmetric fields a signature has no use for.
+    d = ok;
+    d.block_size = 16;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    d = ok;
+    d.n_key_sizes = 1;
+    d.key_sizes[0] = 32;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    // Object-size bounds: missing, oversized, and the unused tail.
+    d = ok;
+    d.sizes[0] = 0;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    d = ok;
+    d.out_size = MAX_SIG_KEM_OBJECT + 1;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    d = ok;
+    d.sizes[3] = 1;
+    kt_assert_eq!(register_alg_v3(OWNER, &d, cb, 0), Err(EINVAL));
+    // A KEM's sizes are all present, its shared-secret size
+    // repeats out_size, and verify-only is a signature flag.
+    let kem = desc3(
+        "mlkem768",
+        "kem-kabi-refused",
+        KIND_KEM,
+        32,
+        0,
+        [64, 1184, 2400, 32, 1088, 32],
+    );
+    let mut k = kem;
+    k.sizes[4] = 0;
+    kt_assert_eq!(register_alg_v3(OWNER, &k, cb, 0), Err(EINVAL));
+    k = kem;
+    k.sizes[5] = 64;
+    kt_assert_eq!(register_alg_v3(OWNER, &k, cb, 0), Err(EINVAL));
+    k = kem;
+    k.flags = FLAG_VERIFY_ONLY;
+    kt_assert_eq!(register_alg_v3(OWNER, &k, cb, 0), Err(EINVAL));
+    kt_assert!(capi::list()
+        .iter()
+        .all(|r| !r.info.driver.contains("kabi-refused")));
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_crypto_v3_refusals);

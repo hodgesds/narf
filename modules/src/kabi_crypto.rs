@@ -16,13 +16,14 @@
 //! The boundary is plain data plus one C-ABI callback per
 //! registration, so nothing of `narf_crypto`'s Rust types crosses it:
 //!
-//! - an algorithm is described by an [`AlgDesc`] (version 1) or
-//!   [`AlgDescV2`] (version 2) and served by
+//! - an algorithm is described by an [`AlgDesc`] (version 1),
+//!   [`AlgDescV2`] (version 2) or [`AlgDescV3`] (version 3) and served by
 //!   `extern "C" fn(cookie, op, req, req_len, reply, reply_cap,
 //!   out_len) -> i32` ([`AlgCallback`]); the kernel wraps it in a
-//!   `HashImpl` / `SkcipherImpl` / `AeadImpl` (and, from version 2, a
-//!   `KppImpl` / `AkcipherImpl`) and registers that with the crypto
-//!   API at the priority the module asked for, behind the same
+//!   `HashImpl` / `SkcipherImpl` / `AeadImpl` (and, from version 2,
+//!   a `KppImpl` / `AkcipherImpl`, from version 3 a `SigImpl` /
+//!   `KemImpl`) and registers that with the crypto API at the
+//!   priority the module asked for, behind the same
 //!   known-answer self-test and differential fuzz as a built-in
 //!   driver;
 //! - an entropy source is a name, a quality and
@@ -54,6 +55,15 @@
 //!   cannot link itself (the CCP's `xts(aes)` runs only whole engine
 //!   units).
 //!
+//! Version 3 adds the remaining request/reply kinds, signature
+//! ([`KIND_SIG`]: [`OP_PUBLIC_KEY`], [`OP_SIGN`], [`OP_VERIFY`]) and
+//! key encapsulation ([`KIND_KEM`]: [`OP_KEYGEN`], [`OP_ENCAPS`],
+//! [`OP_DECAPS`]), described by [`AlgDescV3`] with the object sizes
+//! the kernel bounds every request and reply by. A verify-only
+//! engine declares [`FLAG_VERIFY_ONLY`]. The synchronous
+//! single-block cipher and stateful DRBG kinds stay kernel-only:
+//! neither fits the one-callback shape.
+//!
 //! The kernel never calls a module from inside one of the module's
 //! own export calls. Registering an algorithm therefore only queues
 //! it; the self-test and registration run from a kernel task after
@@ -76,7 +86,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use narf_crypto::api::{
     self as capi, AeadImpl, AkcipherImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
-    Kind, KppImpl, SkcipherImpl,
+    KemImpl, KemSizes, Kind, KppImpl, SigImpl, SkcipherImpl,
 };
 use narf_crypto::hwrng::{self, HwRng, HwRngError};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -244,6 +254,8 @@ struct ModAlg {
     tag_mask: u32,
     /// Set for [`KIND_KPP`].
     curve: Option<KppCurve>,
+    /// [`AlgDescV3::sizes`] for [`KIND_SIG`] / [`KIND_KEM`].
+    sizes: [usize; 6],
 }
 
 impl ModAlg {
@@ -549,6 +561,187 @@ impl AkcipherImpl for ModAlg {
     }
 }
 
+impl ModAlg {
+    /// A signature request. The declared sizes are maxima (a
+    /// `pkcs1(rsa,…)` key or signature follows the modulus), so the
+    /// kernel refuses an over-long key, signature or randomness
+    /// before the module sees it and bounds the reply by the
+    /// declared maximum; an empty or over-long reply is a hardware
+    /// failure, never a truncated signature a caller could mistake
+    /// for a real one.
+    fn sig(
+        &self,
+        op: u32,
+        key: &[u8],
+        ctx: &[u8],
+        aad: &[u8],
+        msg: &[u8],
+        cap: usize,
+        fallback: impl FnOnce(&str) -> Result<Vec<u8>, CryptoError>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let hdr = ReqHeader {
+            key_len: key.len() as u32,
+            iv_len: ctx.len() as u32,
+            aad_len: aad.len() as u32,
+            data_len: msg.len() as u32,
+            ..ReqHeader::default()
+        };
+        let r = self.call(op, hdr, &[key, ctx, aad, msg], cap);
+        let mut out = self.answer(r, fallback, 0)?;
+        if out.len() > cap
+            || (op != OP_VERIFY && out.is_empty())
+            || (op == OP_VERIFY && !out.is_empty())
+        {
+            out.zeroize();
+            return Err(CryptoError::Hardware);
+        }
+        Ok(out)
+    }
+
+    /// A KEM request. Every object size is exact, so the kernel
+    /// refuses a wrongly sized seed, key, randomness or ciphertext
+    /// before the module sees it — with the same errors the
+    /// generic handle raises — and a reply of any other size is a
+    /// hardware failure.
+    fn kem(
+        &self,
+        op: u32,
+        key: &[u8],
+        data: &[u8],
+        want: usize,
+        fallback: impl FnOnce(&str) -> Result<Vec<u8>, CryptoError>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let hdr = ReqHeader {
+            key_len: key.len() as u32,
+            data_len: data.len() as u32,
+            ..ReqHeader::default()
+        };
+        let r = self.call(op, hdr, &[key, data], want);
+        let mut out = self.answer(r, fallback, 0)?;
+        if out.len() != want {
+            out.zeroize();
+            return Err(CryptoError::Hardware);
+        }
+        Ok(out)
+    }
+}
+
+impl SigImpl for ModAlg {
+    fn public_key(&self, sk: &[u8]) -> CryptoFuture {
+        if sk.is_empty() || sk.len() > self.sizes[1] {
+            return capi::ready(Err(CryptoError::BadKey));
+        }
+        capi::ready(
+            self.sig(OP_PUBLIC_KEY, sk, &[], &[], &[], self.sizes[0], |driver| {
+                let mut t = capi::alloc_sig_driver(driver)?;
+                t.set_priv_key(sk)?;
+                t.public_key()
+                    .map(<[u8]>::to_vec)
+                    .ok_or(CryptoError::Hardware)
+            }),
+        )
+    }
+
+    fn sign(&self, sk: &[u8], msg: Vec<u8>, ctx: &[u8], rnd: &[u8]) -> CryptoFuture {
+        if !self.can_sign() {
+            return capi::ready(Err(CryptoError::NotFound));
+        }
+        if sk.is_empty() || sk.len() > self.sizes[1] {
+            return capi::ready(Err(CryptoError::BadKey));
+        }
+        if !rnd.is_empty() && rnd.len() != self.sizes[2] {
+            return capi::ready(Err(CryptoError::BadLength));
+        }
+        capi::ready(
+            self.sig(OP_SIGN, sk, ctx, rnd, &msg, self.out_size, |driver| {
+                let mut t = capi::alloc_sig_driver(driver)?;
+                t.set_priv_key(sk)?;
+                capi::run_sync(t.sign_with(msg.clone(), ctx, rnd))
+            }),
+        )
+    }
+
+    fn verify(&self, pk: &[u8], msg: Vec<u8>, ctx: &[u8], sig: Vec<u8>) -> CryptoFuture {
+        if pk.is_empty() || pk.len() > self.sizes[0] {
+            return capi::ready(Err(CryptoError::BadKey));
+        }
+        if sig.is_empty() || sig.len() > self.out_size {
+            return capi::ready(Err(CryptoError::Auth));
+        }
+        capi::ready(self.sig(OP_VERIFY, pk, ctx, &sig, &msg, 0, |driver| {
+            let mut t = capi::alloc_sig_driver(driver)?;
+            t.set_pub_key(pk);
+            capi::run_sync(t.verify_ctx(msg.clone(), ctx, sig.clone()))
+        }))
+    }
+
+    fn rnd_len(&self) -> usize {
+        self.sizes[2]
+    }
+
+    fn can_sign(&self) -> bool {
+        self.flags & FLAG_VERIFY_ONLY == 0
+    }
+}
+
+impl KemImpl for ModAlg {
+    fn sizes(&self) -> KemSizes {
+        KemSizes {
+            seed: self.sizes[0],
+            ek: self.sizes[1],
+            dk: self.sizes[2],
+            m: self.sizes[3],
+            ct: self.sizes[4],
+            ss: self.sizes[5],
+        }
+    }
+
+    fn keygen(&self, seed: &[u8]) -> CryptoFuture {
+        if seed.len() != self.sizes[0] {
+            return capi::ready(Err(CryptoError::BadKey));
+        }
+        let want = self.sizes[1] + self.sizes[2];
+        capi::ready(self.kem(OP_KEYGEN, seed, &[], want, |driver| {
+            let t = capi::alloc_kem_driver(driver)?;
+            let (ek, dk) = t.keypair_from_seed(seed)?;
+            let mut both = ek;
+            both.extend_from_slice(&dk);
+            Ok(both)
+        }))
+    }
+
+    fn encaps(&self, ek: &[u8], m: &[u8]) -> CryptoFuture {
+        if ek.len() != self.sizes[1] {
+            return capi::ready(Err(CryptoError::BadKey));
+        }
+        if m.len() != self.sizes[3] {
+            return capi::ready(Err(CryptoError::BadLength));
+        }
+        let want = self.sizes[4] + self.sizes[5];
+        capi::ready(self.kem(OP_ENCAPS, ek, m, want, |driver| {
+            let t = capi::alloc_kem_driver(driver)?;
+            let (ct, ss) = t.encaps_with(ek, m)?;
+            let mut both = ct;
+            both.extend_from_slice(&ss);
+            Ok(both)
+        }))
+    }
+
+    fn decaps(&self, dk: &[u8], ct: Vec<u8>) -> CryptoFuture {
+        if dk.len() != self.sizes[2] {
+            return capi::ready(Err(CryptoError::BadKey));
+        }
+        if ct.len() != self.sizes[4] {
+            return capi::ready(Err(CryptoError::BadLength));
+        }
+        capi::ready(self.kem(OP_DECAPS, dk, &ct, self.sizes[5], |driver| {
+            let mut t = capi::alloc_kem_driver(driver)?;
+            t.set_decaps_key(dk)?;
+            t.decaps(&ct).map(|ss| ss.to_vec())
+        }))
+    }
+}
+
 /// Queue `owner`'s version-1 algorithm `desc` (kinds hash, skcipher
 /// and AEAD only) served by `callback(cookie, ..)`; returns its
 /// handle. The self-test and registration run later, from a kernel
@@ -626,6 +819,7 @@ pub fn register_alg_v2(
         out_size: desc.out_size as usize,
         tag_mask: desc.tag_mask,
         curve: if kind == Kind::Kpp { curve } else { None },
+        sizes: [0; 6],
     });
     let imp = match kind {
         Kind::Hash => Imp::Hash(adapter),
@@ -634,6 +828,19 @@ pub fn register_alg_v2(
         Kind::Akcipher => Imp::Akcipher(adapter),
         _ => Imp::Aead(adapter),
     };
+    queue(owner, driver, kind, live, info, imp)
+}
+
+/// Queue a validated registration for the self-test task; returns
+/// its handle, or `-EEXIST` when the driver name is already queued.
+fn queue(
+    owner: u64,
+    driver: String,
+    kind: Kind,
+    live: Arc<AtomicBool>,
+    info: AlgInfo,
+    imp: Imp,
+) -> Result<u64, i32> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     {
         let mut algs = ALGS.lock();
@@ -652,6 +859,82 @@ pub fn register_alg_v2(
     }
     kick();
     Ok(handle)
+}
+
+/// Queue `owner`'s version-3 algorithm `desc` (signature and KEM
+/// kinds only), as [`register_alg`]. The declared object sizes are
+/// validated here, once, so the request path only ever bounds
+/// against them: every size is present and within
+/// [`MAX_SIG_KEM_OBJECT`], a KEM's shared-secret size repeats
+/// `out_size`, and the symmetric descriptor fields a signature or
+/// KEM has no use for are zero rather than silently ignored.
+pub fn register_alg_v3(
+    owner: u64,
+    desc: &AlgDescV3,
+    callback: usize,
+    cookie: u64,
+) -> Result<u64, i32> {
+    if !callback_ok(owner, callback) {
+        return Err(EINVAL);
+    }
+    let (Some(name), Some(driver)) = (name_of(&desc.name), name_of(&desc.driver)) else {
+        return Err(EINVAL);
+    };
+    let kind = match desc.kind {
+        KIND_SIG => Kind::Sig,
+        KIND_KEM => Kind::Kem,
+        _ => return Err(EINVAL),
+    };
+    let bounded = |n: u32| (1..=MAX_SIG_KEM_OBJECT).contains(&n);
+    if desc.flags & !FLAGS_V3 != 0
+        || (kind == Kind::Kem && desc.flags & FLAG_VERIFY_ONLY != 0)
+        || desc.reserved != [0; 2]
+        || desc.block_size != 0
+        || desc.iv_size != 0
+        || desc.tag_mask != 0
+        || desc.n_key_sizes != 0
+        || desc.key_sizes != [0; MAX_KEY_SIZES]
+        || !bounded(desc.out_size)
+        || (kind == Kind::Sig
+            && (!bounded(desc.sizes[0])
+                || !bounded(desc.sizes[1])
+                || desc.sizes[2] > MAX_SIG_KEM_OBJECT
+                || desc.sizes[3..] != [0; 3]))
+        || (kind == Kind::Kem
+            && (!desc.sizes.iter().all(|&n| bounded(n)) || desc.sizes[5] != desc.out_size))
+    {
+        return Err(EINVAL);
+    }
+    let info = AlgInfo {
+        name: name.clone(),
+        driver: driver.clone(),
+        priority: desc.priority,
+        kind,
+        block_size: 0,
+        out_size: desc.out_size as usize,
+        iv_size: 0,
+        key_sizes: Vec::new(),
+        offload: true,
+    };
+    let live = Arc::new(AtomicBool::new(true));
+    let adapter = Arc::new(ModAlg {
+        owner,
+        callback,
+        cookie,
+        live: live.clone(),
+        name,
+        kind,
+        flags: desc.flags,
+        out_size: desc.out_size as usize,
+        tag_mask: 0,
+        curve: None,
+        sizes: desc.sizes.map(|n| n as usize),
+    });
+    let imp = match kind {
+        Kind::Sig => Imp::Sig(adapter),
+        _ => Imp::Kem(adapter),
+    };
+    queue(owner, driver, kind, live, info, imp)
 }
 
 /// Start the registration task unless one is already queued.
