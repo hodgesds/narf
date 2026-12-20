@@ -60,12 +60,13 @@ pub const SND_RATES_HZ: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192
 /// Channel counts by mask bit: mono, stereo, quad, 5.1, 7.1.
 pub const SND_CHANNELS: [u32; 5] = [1, 2, 4, 6, 8];
 
-/// Mixer control-kind codes, in the facade `ControlKind` declaration
-/// order: MasterVolume, MasterMute, HeadphoneVolume, HeadphoneMute,
-/// SpeakerVolume, SpeakerMute, MicBoost, MicMute, CaptureVolume,
-/// JackSense, HdmiJack, Eld, Iec958ConMask, Iec958ProMask,
-/// Iec958Default, Iec958Switch, ChannelMap.
-pub const SND_CONTROL_KIND_COUNT: u32 = 17;
+/// Mixer control-kind codes, append-only (existing codes never move
+/// when a kind is added mid-enum in the facade): MasterVolume,
+/// MasterMute, HeadphoneVolume, HeadphoneMute, SpeakerVolume,
+/// SpeakerMute, MicBoost, MicMute, CaptureVolume, JackSense,
+/// HdmiJack, Eld, Iec958ConMask, Iec958ProMask, Iec958Default,
+/// Iec958Switch, ChannelMap, JackButton.
+pub const SND_CONTROL_KIND_COUNT: u32 = 18;
 
 /// Control-value tags (`CSndControlValue::tag`).
 pub const SND_VALUE_INTEGER: u32 = 0;

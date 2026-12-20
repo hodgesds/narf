@@ -36,10 +36,12 @@
 //! (`amd_program_scp_addr`).
 //!
 //! Boundaries, stated plainly:
-//! - The BQ filter parameters (`realtek,bq-params`, applied by
-//!   Linux from device-tree/firmware) have no in-tree values and
-//!   are not programmed here; the blind-write table is the whole
-//!   static init.
+//! - The BQ filter parameters (`realtek,bq-params`) are
+//!   platform-supplied, exactly as in Linux: [`apply_bq_params`]
+//!   programs the firmware/DT triples the binding hands it after
+//!   `io_init` (Linux's component-probe apply), and no platform
+//!   values are baked in here. No parameters supplied is the
+//!   Linux `bq_params_cnt == 0` case: nothing is programmed.
 //! - The IV-sense channel select (UDMPU cluster control) keeps its
 //!   reset default (`L,R`); no caller changes it yet.
 //! - SDCA reads (`paged_read` / `amp_power_state` / `mute_state`)
@@ -260,6 +262,26 @@ pub fn io_init<T: Transport>(bus: &Bus<T>, dev: u8) -> Result<(), SdwError> {
     // Initial settings - blind write.
     for &(addr, value) in BLIND_WRITE {
         reg_write(bus, dev, addr, value)?;
+    }
+    Ok(())
+}
+
+/// Apply platform BQ filter parameters (`rt1316_apply_bq_params`):
+/// `params` is the raw `realtek,bq-params` byte array, a sequence
+/// of `(reg_lo, reg_hi, data)` triples; each programs the 16-bit
+/// register `reg_lo | reg_hi << 8` with `data`, in order, through
+/// the same paged write path as the blind-write table. Linux
+/// trusts `realtek,bq-params-cnt` and reads past the end of a
+/// count that is not a multiple of three; here a malformed length
+/// fails closed with `InvalidParams` before anything is written.
+/// An empty slice is Linux's no-property case and writes nothing.
+pub fn apply_bq_params<T: Transport>(bus: &Bus<T>, dev: u8, params: &[u8]) -> Result<(), SdwError> {
+    if params.len() % 3 != 0 {
+        return Err(SdwError::InvalidParams);
+    }
+    for triple in params.chunks_exact(3) {
+        let reg = u32::from(triple[0]) | (u32::from(triple[1]) << 8);
+        reg_write(bus, dev, reg, triple[2])?;
     }
     Ok(())
 }
@@ -617,6 +639,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/soundwire-rt1316", io_init_conversation);
+
+    fn apply_bq_params_triples() -> TestResult {
+        let bus = Bus::new(FakeTransport::new());
+        // No property supplied: nothing written (Linux cnt == 0).
+        if apply_bq_params(&bus, 1, &[]) != Ok(()) || !bus.transport().log().is_empty() {
+            return TestResult::Fail("empty BQ params must write nothing");
+        }
+        // Malformed length fails closed before any write.
+        if apply_bq_params(&bus, 1, &[0x10, 0xc0]) != Err(SdwError::InvalidParams)
+            || !bus.transport().log().is_empty()
+        {
+            return TestResult::Fail("malformed BQ params must fail closed");
+        }
+        // Triples are (reg_lo, reg_hi, data): a direct register
+        // below 0x8000 and a paged one above it, in order.
+        if apply_bq_params(&bus, 1, &[0x04, 0x30, 0xa0, 0x10, 0xc0, 0x5a]) != Ok(()) {
+            return TestResult::Fail("apply_bq_params failed");
+        }
+        let expected = [
+            w(1, 0x3004, 0xa0),
+            w(1, 0x0048, 0x00),
+            w(1, 0x0049, 0x01),
+            w(1, 0xc010, 0x5a),
+        ];
+        if bus.transport().log() != expected {
+            return TestResult::Fail("BQ params framing mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt1316", apply_bq_params_triples);
 
     fn amp_enable_disable_conversations() -> TestResult {
         let bus = Bus::new(FakeTransport::new());

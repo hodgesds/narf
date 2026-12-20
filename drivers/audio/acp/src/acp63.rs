@@ -723,7 +723,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     // as SDW cards next to the PDM capture card. Failure here is not
     // a PDM error — it just means PDM-only, exactly as before — so
     // the result is deliberately swallowed.
-    let _ = crate::acp63_sdw::bind_composed(dev.mmio, device.addr);
+    let _ = crate::acp63_sdw::bind_composed(dev.mmio, &device);
     let weak = Arc::downgrade(&dev);
     narf_scheduler::spawn(async move {
         loop {
