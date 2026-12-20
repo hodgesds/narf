@@ -576,9 +576,16 @@ impl ModAlg {
         ctx: &[u8],
         aad: &[u8],
         msg: &[u8],
-        cap: usize,
         fallback: impl FnOnce(&str) -> Result<Vec<u8>, CryptoError>,
     ) -> Result<Vec<u8>, CryptoError> {
+        // The reply cap follows the op: a public key is bounded by
+        // its declared maximum, a signature by `out_size`, and a
+        // verify reply must be empty.
+        let cap = match op {
+            OP_PUBLIC_KEY => self.sizes[0],
+            OP_SIGN => self.out_size,
+            _ => 0,
+        };
         let hdr = ReqHeader {
             key_len: key.len() as u32,
             iv_len: ctx.len() as u32,
@@ -631,15 +638,13 @@ impl SigImpl for ModAlg {
         if sk.is_empty() || sk.len() > self.sizes[1] {
             return capi::ready(Err(CryptoError::BadKey));
         }
-        capi::ready(
-            self.sig(OP_PUBLIC_KEY, sk, &[], &[], &[], self.sizes[0], |driver| {
-                let mut t = capi::alloc_sig_driver(driver)?;
-                t.set_priv_key(sk)?;
-                t.public_key()
-                    .map(<[u8]>::to_vec)
-                    .ok_or(CryptoError::Hardware)
-            }),
-        )
+        capi::ready(self.sig(OP_PUBLIC_KEY, sk, &[], &[], &[], |driver| {
+            let mut t = capi::alloc_sig_driver(driver)?;
+            t.set_priv_key(sk)?;
+            t.public_key()
+                .map(<[u8]>::to_vec)
+                .ok_or(CryptoError::Hardware)
+        }))
     }
 
     fn sign(&self, sk: &[u8], msg: Vec<u8>, ctx: &[u8], rnd: &[u8]) -> CryptoFuture {
@@ -652,13 +657,11 @@ impl SigImpl for ModAlg {
         if !rnd.is_empty() && rnd.len() != self.sizes[2] {
             return capi::ready(Err(CryptoError::BadLength));
         }
-        capi::ready(
-            self.sig(OP_SIGN, sk, ctx, rnd, &msg, self.out_size, |driver| {
-                let mut t = capi::alloc_sig_driver(driver)?;
-                t.set_priv_key(sk)?;
-                capi::run_sync(t.sign_with(msg.clone(), ctx, rnd))
-            }),
-        )
+        capi::ready(self.sig(OP_SIGN, sk, ctx, rnd, &msg, |driver| {
+            let mut t = capi::alloc_sig_driver(driver)?;
+            t.set_priv_key(sk)?;
+            capi::run_sync(t.sign_with(msg.clone(), ctx, rnd))
+        }))
     }
 
     fn verify(&self, pk: &[u8], msg: Vec<u8>, ctx: &[u8], sig: Vec<u8>) -> CryptoFuture {
@@ -668,7 +671,7 @@ impl SigImpl for ModAlg {
         if sig.is_empty() || sig.len() > self.out_size {
             return capi::ready(Err(CryptoError::Auth));
         }
-        capi::ready(self.sig(OP_VERIFY, pk, ctx, &sig, &msg, 0, |driver| {
+        capi::ready(self.sig(OP_VERIFY, pk, ctx, &sig, &msg, |driver| {
             let mut t = capi::alloc_sig_driver(driver)?;
             t.set_pub_key(pk);
             capi::run_sync(t.verify_ctx(msg.clone(), ctx, sig.clone()))

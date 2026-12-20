@@ -851,7 +851,7 @@ fn smoke_kabi_crypto_v3_kem_and_fallback() -> TestResult {
         .map_err(|e| *e)
         .and_then(|(ct, _)| tfm.decaps(ct));
     kt_assert!(match (&dec, &enc) {
-        (Ok(ss), Ok((_, want))) => &ss[..] == &want[..],
+        (Ok(ss), Ok((_, want))) => ss[..] == want[..],
         _ => false,
     });
     // Wrongly sized objects fail before the module.
