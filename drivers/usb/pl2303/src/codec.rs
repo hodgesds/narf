@@ -79,6 +79,37 @@ pub const CONTROL_DTR: u16 = 0x01;
 /// SET_CONTROL_LINE_STATE `wValue` bit: assert RTS. Linux: `CONTROL_RTS`
 pub const CONTROL_RTS: u16 = 0x02;
 
+/// `bmRequestType` for SEND_BREAK. Linux: `BREAK_REQUEST_TYPE`
+pub const BREAK_REQUEST_TYPE: u8 = 0x21;
+
+/// `bRequest` for SEND_BREAK. Linux: `BREAK_REQUEST`
+pub const BREAK_REQUEST: u8 = 0x23;
+
+/// SEND_BREAK `wValue` that starts a break. Linux: `BREAK_ON`
+pub const BREAK_ON: u16 = 0xffff;
+
+/// SEND_BREAK `wValue` that ends a break. Linux: `BREAK_OFF`
+pub const BREAK_OFF: u16 = 0x0000;
+
+/// Vendor-write `wIndex` selecting no flow control in
+/// `pl2303_set_termios`.
+pub const FLOW_NONE: u16 = 0x0000;
+
+/// Vendor-write `wIndex` selecting RTS/CTS on HX-class parts in
+/// `pl2303_set_termios`.
+pub const FLOW_RTS_CTS: u16 = 0x0061;
+
+/// Vendor-write `wIndex` selecting RTS/CTS on legacy parts in
+/// `pl2303_set_termios`. NARF has no PL2303 type detection yet, so
+/// the port layer programs the HX form used by the bound
+/// 067B:2303/2304 parts; this constant records the legacy form
+/// for the type-detection follow-on rather than guessing a type.
+pub const FLOW_RTS_CTS_LEGACY: u16 = 0x0041;
+
+/// Vendor-write `wIndex` selecting transmit XON/XOFF in
+/// `pl2303_set_termios`.
+pub const FLOW_XON_XOFF: u16 = 0x00c0;
+
 /// `bRequest` for GET_LINE_CODING.
 /// Linux: `GET_LINE_REQUEST`
 pub const GET_LINE_REQUEST: u8 = 0x21;
@@ -256,6 +287,20 @@ pub const fn encode_control_lines(dtr: bool, rts: bool) -> u16 {
     lines
 }
 
+/// Vendor-write `wIndex` for a flow-control selection, as in
+/// Linux `pl2303_set_termios`: hardware RTS/CTS wins over
+/// software XON/XOFF, and neither selects [`FLOW_NONE`]. The
+/// vendor write itself is `setup_vendor_write(0, index)`.
+pub const fn flow_control_index(rts_cts: bool, xon_xoff: bool) -> u16 {
+    if rts_cts {
+        FLOW_RTS_CTS
+    } else if xon_xoff {
+        FLOW_XON_XOFF
+    } else {
+        FLOW_NONE
+    }
+}
+
 /// The 8-byte SETUP packet for `(bmRequestType, bRequest, wValue, wIndex,
 /// wLength)`, little-endian per USB 2.0 §9.3.
 pub const fn setup_packet(
@@ -371,6 +416,20 @@ mod tests {
             setup_packet(rt, req, v, i, l),
             [0x40, 0x01, 0x04, 0x04, 0x01, 0x00, 0, 0]
         );
+    }
+
+    #[test]
+    fn flow_and_break_encodings() {
+        assert_eq!(flow_control_index(false, false), 0x0000);
+        assert_eq!(flow_control_index(true, false), 0x0061);
+        assert_eq!(flow_control_index(false, true), 0x00c0);
+        assert_eq!(flow_control_index(true, true), 0x0061);
+        assert_eq!(
+            setup_vendor_write(0, FLOW_RTS_CTS),
+            (0x40, 0x01, 0, 0x61, 0)
+        );
+        assert_eq!((BREAK_REQUEST_TYPE, BREAK_REQUEST), (0x21, 0x23));
+        assert_eq!((BREAK_ON, BREAK_OFF), (0xffff, 0x0000));
     }
 
     #[test]

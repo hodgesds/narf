@@ -74,13 +74,14 @@ use super::{DataBits, FlowControl, ModemStatus, Parity, StopBits, UsbSerial};
 // SET_MHS encoders live in the shared codec crate so the loadable `.ko`
 // uses the same values; re-exported here so existing paths keep resolving.
 pub use narf_drivers_usb_cp210x::codec::{
-    build_ifc_enable, build_set_baudrate, encode_modem_ctrl, setup_packet, BITS_DATA_5,
-    BITS_DATA_6, BITS_DATA_7, BITS_DATA_8, BITS_DATA_MASK, BITS_PARITY_EVEN, BITS_PARITY_MARK,
-    BITS_PARITY_NONE, BITS_PARITY_ODD, BITS_PARITY_SPACE, BITS_STOP_1, BITS_STOP_1_5, BITS_STOP_2,
-    BREAK_OFF, BREAK_ON, CONTROL_CTS, CONTROL_DCD, CONTROL_DSR, CONTROL_DTR, CONTROL_RING,
-    CONTROL_RTS, CONTROL_WRITE_DTR, CONTROL_WRITE_RTS, GET_MDMSTS, IFC_ENABLE, LINE_CTL_8N1, PIDS,
-    PID_CP2101, PID_CP2102, PID_CP2103, PID_CP2105, PID_CP2108, PID_EA80,
-    REQTYPE_HOST_TO_INTERFACE, REQTYPE_INTERFACE_TO_HOST, SET_BAUDDIV, SET_BAUDRATE, SET_BREAK,
+    apply_flow_control, build_ifc_enable, build_set_baudrate, encode_modem_ctrl, setup_packet,
+    special_chars, BITS_DATA_5, BITS_DATA_6, BITS_DATA_7, BITS_DATA_8, BITS_DATA_MASK,
+    BITS_PARITY_EVEN, BITS_PARITY_MARK, BITS_PARITY_NONE, BITS_PARITY_ODD, BITS_PARITY_SPACE,
+    BITS_STOP_1, BITS_STOP_1_5, BITS_STOP_2, BREAK_OFF, BREAK_ON, CONTROL_CTS, CONTROL_DCD,
+    CONTROL_DSR, CONTROL_DTR, CONTROL_RING, CONTROL_RTS, CONTROL_WRITE_DTR, CONTROL_WRITE_RTS,
+    FLOW_CTL_LEN, GET_FLOW, GET_MDMSTS, IFC_ENABLE, LINE_CTL_8N1, PIDS, PID_CP2101, PID_CP2102,
+    PID_CP2103, PID_CP2105, PID_CP2108, PID_EA80, REQTYPE_HOST_TO_INTERFACE,
+    REQTYPE_INTERFACE_TO_HOST, SET_BAUDDIV, SET_BAUDRATE, SET_BREAK, SET_CHARS, SET_FLOW,
     SET_LINE_CTL, SET_MHS, UART_DISABLE, UART_ENABLE, VID_SILABS,
 };
 
@@ -176,6 +177,10 @@ pub struct Cp210xState {
     pub dtr: bool,
     /// RTS state.
     pub rts: bool,
+    /// Flow-control selection last recorded for this port. The
+    /// wire programming itself is the port layer's configure plan
+    /// (AN571 GET_FLOW/SET_FLOW read-modify-write).
+    pub flow: FlowControl,
 }
 
 impl Cp210xState {
@@ -189,6 +194,7 @@ impl Cp210xState {
             modem: ModemStatus::default(),
             dtr: false,
             rts: false,
+            flow: FlowControl::None,
         }
     }
 }
@@ -211,10 +217,11 @@ impl UsbSerial for Cp210xState {
         Ok(())
     }
 
-    fn set_flow(&mut self, _flow: FlowControl) -> Result<(), Cp210xError> {
-        // CP210x flow control is configured via the SET_FLOW request
-        // (0x13) which writes a 16-byte `cp210x_flow_ctl` structure.
-        // Deferred to the physical transfer layer.
+    fn set_flow(&mut self, flow: FlowControl) -> Result<(), Cp210xError> {
+        // Record the selection; the bound-port layer programs it
+        // on the wire through the GET_FLOW/SET_FLOW
+        // read-modify-write in its configure plan.
+        self.flow = flow;
         Ok(())
     }
 

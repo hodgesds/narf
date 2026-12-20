@@ -53,6 +53,15 @@ pub const SET_MHS: u8 = 0x07;
 /// Linux: cp210x.c l.348 `CP210X_GET_MDMSTS`
 pub const GET_MDMSTS: u8 = 0x08;
 
+/// Write the 16-byte flow-control structure. Linux: `CP210X_SET_FLOW`
+pub const SET_FLOW: u8 = 0x13;
+
+/// Read the 16-byte flow-control structure. Linux: `CP210X_GET_FLOW`
+pub const GET_FLOW: u8 = 0x14;
+
+/// Write the special-character structure. Linux: `CP210X_SET_CHARS`
+pub const SET_CHARS: u8 = 0x19;
+
 /// Set baud rate directly (full 32-bit Hz value).
 /// Linux: cp210x.c l.365 `CP210X_SET_BAUDRATE`
 pub const SET_BAUDRATE: u8 = 0x1E;
@@ -148,6 +157,109 @@ pub const PID_EA80: u16 = 0xEA80;
 pub const PIDS: [u16; 6] = [
     PID_CP2102, PID_CP2101, PID_CP2103, PID_CP2105, PID_CP2108, PID_EA80,
 ];
+
+// ── Flow control (AN571 SET_FLOW / Linux cp210x_set_flow_control) ──
+
+/// Length of the `cp210x_flow_ctl` structure read by GET_FLOW and
+/// written by SET_FLOW: four little-endian `u32` fields
+/// (`ulControlHandshake`, `ulFlowReplace`, `ulXonLimit`,
+/// `ulXoffLimit`).
+pub const FLOW_CTL_LEN: usize = 16;
+
+// ulControlHandshake fields (Linux cp210x.c `cp210x_set_flow_control`).
+pub const FLOW_HANDSHAKE_DTR_MASK: u32 = 0x0000_0003;
+pub const FLOW_HANDSHAKE_DTR_INACTIVE: u32 = 0;
+pub const FLOW_HANDSHAKE_DTR_ACTIVE: u32 = 1;
+pub const FLOW_HANDSHAKE_DTR_FLOW: u32 = 2;
+pub const FLOW_HANDSHAKE_CTS: u32 = 1 << 3;
+pub const FLOW_HANDSHAKE_DSR: u32 = 1 << 4;
+pub const FLOW_HANDSHAKE_DCD: u32 = 1 << 5;
+pub const FLOW_HANDSHAKE_DSR_SENSITIVITY: u32 = 1 << 6;
+
+// ulFlowReplace fields (Linux cp210x.c `cp210x_set_flow_control`).
+pub const FLOW_REPLACE_AUTO_TRANSMIT: u32 = 1 << 0;
+pub const FLOW_REPLACE_AUTO_RECEIVE: u32 = 1 << 1;
+pub const FLOW_REPLACE_RTS_MASK: u32 = 0x0000_00c0;
+pub const FLOW_REPLACE_RTS_INACTIVE: u32 = 0;
+pub const FLOW_REPLACE_RTS_ACTIVE: u32 = 1 << 6;
+pub const FLOW_REPLACE_RTS_FLOW: u32 = 2 << 6;
+
+/// XON/XOFF characters programmed through SET_CHARS when software
+/// flow control is enabled (the standard DC1/DC3 pair Linux uses
+/// from the termios START/STOP characters by default).
+pub const XON_CHAR: u8 = 0x11;
+pub const XOFF_CHAR: u8 = 0x13;
+
+/// Receive-buffer limits Linux programs for IXOFF.
+pub const FLOW_XON_XOFF_LIMIT: u32 = 128;
+
+/// The six-byte `cp210x_special_chars` payload for SET_CHARS:
+/// EOF/error/break/event are zero, XON/XOFF carry DC1/DC3.
+pub const fn special_chars() -> [u8; 6] {
+    [0, 0, 0, 0, XON_CHAR, XOFF_CHAR]
+}
+
+/// Apply a flow-control selection to a GET_FLOW structure.
+///
+/// This is the pure transform half of Linux
+/// `cp210x_set_flow_control`: unrelated bits read from the device
+/// are preserved, DSR/DCD handshaking and DSR sensitivity are
+/// cleared, DTR/RTS are encoded as active/inactive or, for RTS
+/// under hardware flow control, as device-driven. Software flow
+/// control enables both auto-transmit (IXON) and auto-receive
+/// (IXOFF) and programs both limits to
+/// [`FLOW_XON_XOFF_LIMIT`]; otherwise the auto bits are cleared
+/// and the limits are preserved.
+pub const fn apply_flow_control(
+    current: [u8; FLOW_CTL_LEN],
+    rts_cts: bool,
+    xon_xoff: bool,
+    dtr: bool,
+    rts: bool,
+) -> [u8; FLOW_CTL_LEN] {
+    let mut handshake = u32::from_le_bytes([current[0], current[1], current[2], current[3]]);
+    let mut replace = u32::from_le_bytes([current[4], current[5], current[6], current[7]]);
+    let mut xon_limit = u32::from_le_bytes([current[8], current[9], current[10], current[11]]);
+    let mut xoff_limit = u32::from_le_bytes([current[12], current[13], current[14], current[15]]);
+
+    handshake &= !(FLOW_HANDSHAKE_DTR_MASK
+        | FLOW_HANDSHAKE_DSR
+        | FLOW_HANDSHAKE_DCD
+        | FLOW_HANDSHAKE_DSR_SENSITIVITY);
+    handshake |= if dtr {
+        FLOW_HANDSHAKE_DTR_ACTIVE
+    } else {
+        FLOW_HANDSHAKE_DTR_INACTIVE
+    };
+    if rts_cts {
+        handshake |= FLOW_HANDSHAKE_CTS;
+    } else {
+        handshake &= !FLOW_HANDSHAKE_CTS;
+    }
+
+    replace &= !(FLOW_REPLACE_AUTO_TRANSMIT | FLOW_REPLACE_AUTO_RECEIVE | FLOW_REPLACE_RTS_MASK);
+    if rts_cts {
+        if rts {
+            replace |= FLOW_REPLACE_RTS_FLOW;
+        }
+    } else if rts {
+        replace |= FLOW_REPLACE_RTS_ACTIVE;
+    }
+    if xon_xoff {
+        replace |= FLOW_REPLACE_AUTO_TRANSMIT | FLOW_REPLACE_AUTO_RECEIVE;
+        xon_limit = FLOW_XON_XOFF_LIMIT;
+        xoff_limit = FLOW_XON_XOFF_LIMIT;
+    }
+
+    let h = handshake.to_le_bytes();
+    let r = replace.to_le_bytes();
+    let x = xon_limit.to_le_bytes();
+    let y = xoff_limit.to_le_bytes();
+    [
+        h[0], h[1], h[2], h[3], r[0], r[1], r[2], r[3], x[0], x[1], x[2], x[3], y[0], y[1], y[2],
+        y[3],
+    ]
+}
 
 // ── Control transfer builders ─────────────────────────────────────
 
@@ -275,6 +387,63 @@ mod tests {
             ),
             [0x41, 0x07, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00]
         );
+    }
+
+    #[test]
+    fn flow_control_transform_matches_linux_fields() {
+        // Start from unrelated set bits in every field; the
+        // transform must preserve bits Linux does not own.
+        let mut current = [0xffu8; FLOW_CTL_LEN];
+        current[8..12].copy_from_slice(&7u32.to_le_bytes());
+        current[12..16].copy_from_slice(&9u32.to_le_bytes());
+
+        let none = apply_flow_control(current, false, false, true, false);
+        let handshake = u32::from_le_bytes(none[0..4].try_into().unwrap());
+        let replace = u32::from_le_bytes(none[4..8].try_into().unwrap());
+        assert_eq!(
+            handshake & FLOW_HANDSHAKE_DTR_MASK,
+            FLOW_HANDSHAKE_DTR_ACTIVE
+        );
+        assert_eq!(handshake & FLOW_HANDSHAKE_CTS, 0);
+        assert_eq!(
+            handshake & (FLOW_HANDSHAKE_DSR | FLOW_HANDSHAKE_DCD | FLOW_HANDSHAKE_DSR_SENSITIVITY),
+            0
+        );
+        assert_eq!(replace & FLOW_REPLACE_RTS_MASK, FLOW_REPLACE_RTS_INACTIVE);
+        assert_eq!(
+            replace & (FLOW_REPLACE_AUTO_TRANSMIT | FLOW_REPLACE_AUTO_RECEIVE),
+            0
+        );
+        assert_eq!(u32::from_le_bytes(none[8..12].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(none[12..16].try_into().unwrap()), 9);
+
+        let hw = apply_flow_control(current, true, false, false, true);
+        let handshake = u32::from_le_bytes(hw[0..4].try_into().unwrap());
+        let replace = u32::from_le_bytes(hw[4..8].try_into().unwrap());
+        assert_eq!(
+            handshake & FLOW_HANDSHAKE_DTR_MASK,
+            FLOW_HANDSHAKE_DTR_INACTIVE
+        );
+        assert_ne!(handshake & FLOW_HANDSHAKE_CTS, 0);
+        assert_eq!(replace & FLOW_REPLACE_RTS_MASK, FLOW_REPLACE_RTS_FLOW);
+
+        let sw = apply_flow_control(current, false, true, true, true);
+        let replace = u32::from_le_bytes(sw[4..8].try_into().unwrap());
+        assert_eq!(replace & FLOW_REPLACE_RTS_MASK, FLOW_REPLACE_RTS_ACTIVE);
+        assert_eq!(
+            replace & (FLOW_REPLACE_AUTO_TRANSMIT | FLOW_REPLACE_AUTO_RECEIVE),
+            FLOW_REPLACE_AUTO_TRANSMIT | FLOW_REPLACE_AUTO_RECEIVE
+        );
+        assert_eq!(
+            u32::from_le_bytes(sw[8..12].try_into().unwrap()),
+            FLOW_XON_XOFF_LIMIT
+        );
+        assert_eq!(
+            u32::from_le_bytes(sw[12..16].try_into().unwrap()),
+            FLOW_XON_XOFF_LIMIT
+        );
+        assert_eq!(special_chars(), [0, 0, 0, 0, 0x11, 0x13]);
+        assert_eq!((SET_FLOW, GET_FLOW, SET_CHARS), (0x13, 0x14, 0x19));
     }
 
     #[test]

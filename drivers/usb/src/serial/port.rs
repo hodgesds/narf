@@ -54,13 +54,16 @@
 //! - One port per device: multi-port chips (FT2232H, CP2105,
 //!   CP2108) bind their first interface (FTDI channel A). Further
 //!   channels are a follow-on, not silently claimed here.
-//! - Flow control reaches the device for FTDI (its `SET_FLOW_CTRL`
-//!   encoding is fully modelled in the codec). For CP210x the
-//!   AN571 `SET_FLOW` 16-byte structure and for PL2303/CH341 their
-//!   vendor flow paths are not modelled yet, so requesting a
-//!   non-`None` flow mode on those families returns
-//!   [`PortError::Unsupported`] instead of the codec states'
-//!   historical silent no-op.
+//! - Flow control reaches the device for every family: FTDI
+//!   `SET_FLOW_CTRL`, CP210x AN571 GET_FLOW/SET_FLOW
+//!   read-modify-write (plus SET_CHARS for XON/XOFF), PL2303
+//!   vendor-write flow selection, and CH341 WRITE_REG to its
+//!   flow-control register pair. CH341 has no hardware XON/XOFF
+//!   mode (Linux leaves it to the line discipline), so that one
+//!   combination still returns [`PortError::Unsupported`] typed
+//!   rather than silently doing nothing. PL2303 type detection
+//!   (legacy/HX/HXN) remains absent as before: the flow write
+//!   uses the HX form for the bound 067B:2303/2304 parts.
 //! - The termios ioctl surface is #756 and suspend/resume
 //!   line-state replay is #763; this module is the datapath those
 //!   follow-ons compose with. The replay lives in the
@@ -139,10 +142,60 @@ impl Default for LineSettings {
 
 // ── Control-transfer plans ────────────────────────────────────────
 
+/// A read-modify-write step embedded in a [`ControlXfer`]: the
+/// executor first issues the described control-IN read, transforms
+/// the bytes with the family codec's pure function, then issues
+/// the transfer itself with the transformed result. This is how
+/// CP210x flow control (GET_FLOW → SET_FLOW) and CH341 break
+/// (READ_REG → WRITE_REG) preserve device bits the driver does
+/// not own, exactly as Linux does, instead of guessing register
+/// contents.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ControlRmw {
+    /// CP210x: read GET_FLOW (16 bytes, interface-indexed), apply
+    /// `cp210x::apply_flow_control`, write SET_FLOW.
+    Cp210xFlow {
+        flow: FlowControl,
+        dtr: bool,
+        rts: bool,
+    },
+    /// CH341: read the break register pair (2 bytes), apply
+    /// `ch341::apply_break`, write it back. The write encodes the
+    /// transformed bytes in `w_index`, so it has no data stage.
+    Ch341Break { on: bool },
+}
+
+impl ControlRmw {
+    /// The control-IN read that starts this step:
+    /// `(bmRequestType, bRequest, wValue, wIndex, wLength)`.
+    /// `iface` is the bound interface (CP210x indexes by it;
+    /// CH341 register reads do not).
+    pub fn read_request(&self, iface: u16) -> (u8, u8, u16, u16, usize) {
+        match *self {
+            ControlRmw::Cp210xFlow { .. } => (
+                cp210x::REQTYPE_INTERFACE_TO_HOST,
+                cp210x::GET_FLOW,
+                0,
+                iface,
+                cp210x::FLOW_CTL_LEN,
+            ),
+            ControlRmw::Ch341Break { .. } => (
+                ch341::RT_DEV_TO_HOST_VENDOR,
+                ch341::REQ_READ_REG,
+                ch341::REG_BREAK,
+                0,
+                2,
+            ),
+        }
+    }
+}
+
 /// One host-to-device control transfer with its data stage
 /// (possibly empty). Plans are ordered lists of these; executing a
 /// plan means issuing the transfers in order and stopping at the
-/// first failure.
+/// first failure. A transfer may carry a [`ControlRmw`] step, in
+/// which case its data stage (or, for CH341 break, its `w_index`)
+/// is computed from the read at execution time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlXfer {
     pub bm_request_type: u8,
@@ -150,6 +203,7 @@ pub struct ControlXfer {
     pub w_value: u16,
     pub w_index: u16,
     pub data: Vec<u8>,
+    pub rmw: Option<ControlRmw>,
 }
 
 impl ControlXfer {
@@ -160,6 +214,7 @@ impl ControlXfer {
             w_value,
             w_index,
             data: Vec::new(),
+            rmw: None,
         }
     }
 
@@ -174,6 +229,34 @@ impl ControlXfer {
         x.data.extend_from_slice(data);
         x
     }
+
+    /// A read-modify-write transfer: `rmw` describes the read and
+    /// transform; the executor fills in the write payload.
+    pub fn rmw(
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        rmw: ControlRmw,
+    ) -> Self {
+        let mut x = Self::new(bm_request_type, b_request, w_value, w_index);
+        x.rmw = Some(rmw);
+        x
+    }
+}
+
+/// The CP210x SET_FLOW read-modify-write transfer for a flow
+/// selection and modem-line state (Linux
+/// `cp210x_set_flow_control`, also the form its tiocmset uses
+/// under CRTSCTS because SET_MHS can stall in auto-RTS mode).
+fn cp210x_flow_xfer(iface: u8, flow: FlowControl, dtr: bool, rts: bool) -> ControlXfer {
+    ControlXfer::rmw(
+        cp210x::REQTYPE_HOST_TO_INTERFACE,
+        cp210x::SET_FLOW,
+        0,
+        iface as u16,
+        ControlRmw::Cp210xFlow { flow, dtr, rts },
+    )
 }
 
 /// FTDI chip generation for a product ID. The H parts are the
@@ -284,12 +367,6 @@ pub fn configure_plan(
             ));
         }
         ChipFamily::Cp210x => {
-            if settings.flow != FlowControl::None {
-                // AN571 SET_FLOW (0x13) writes a 16-byte flow
-                // structure that is not modelled yet; refuse rather
-                // than silently dropping the request.
-                return Err(PortError::Unsupported("cp210x set-flow (AN571 SET_FLOW)"));
-            }
             let (rt, req, wv, wi, data) = cp210x::build_set_baudrate(settings.baud, iface);
             plan.push(ControlXfer::with_data(rt, req, wv, wi, &data));
             let (rt, req, wv, wi, _) = cp210x::build_set_line_ctl(
@@ -299,17 +376,30 @@ pub fn configure_plan(
                 iface,
             );
             plan.push(ControlXfer::new(rt, req, wv, wi));
-            plan.push(ControlXfer::new(
-                cp210x::REQTYPE_HOST_TO_INTERFACE,
-                cp210x::SET_MHS,
-                cp210x::encode_modem_ctrl(settings.dtr, settings.rts),
-                iface as u16,
+            if settings.flow == FlowControl::XonXoff {
+                // Linux programs the special characters before
+                // enabling auto-transmit/auto-receive.
+                plan.push(ControlXfer::with_data(
+                    cp210x::REQTYPE_HOST_TO_INTERFACE,
+                    cp210x::SET_CHARS,
+                    0,
+                    iface as u16,
+                    &cp210x::special_chars(),
+                ));
+            }
+            // Always the GET_FLOW/SET_FLOW read-modify-write, even
+            // for FlowControl::None: it is the only transfer that
+            // turns a previously enabled flow mode back off, and
+            // it carries the DTR/RTS state (Linux set_termios
+            // does not also issue SET_MHS).
+            plan.push(cp210x_flow_xfer(
+                iface,
+                settings.flow,
+                settings.dtr,
+                settings.rts,
             ));
         }
         ChipFamily::Pl2303 => {
-            if settings.flow != FlowControl::None {
-                return Err(PortError::Unsupported("pl2303 set-flow"));
-            }
             let (rt, req, wv, wi, _) = pl2303::setup_set_line_coding();
             let coding = pl2303::build_line_coding(
                 settings.baud,
@@ -326,13 +416,27 @@ pub fn configure_plan(
                 pl2303::encode_control_lines(settings.dtr, settings.rts),
                 iface as u16,
             ));
+            // Flow selection last, as in Linux pl2303_set_termios:
+            // vendor write (0, 0x61 RTS/CTS / 0xc0 XON-XOFF / 0
+            // none). Always written so turning flow off works.
+            let (rt, req, wv, wi, _) = pl2303::setup_vendor_write(
+                0,
+                pl2303::flow_control_index(
+                    settings.flow == FlowControl::RtsCts,
+                    settings.flow == FlowControl::XonXoff,
+                ),
+            );
+            plan.push(ControlXfer::new(rt, req, wv, wi));
         }
         ChipFamily::Ch341 => {
             if settings.baud == 0 || ch341::calc_divisor(settings.baud).is_none() {
                 return Err(PortError::UnsupportedBaud(settings.baud));
             }
-            if settings.flow != FlowControl::None {
-                return Err(PortError::Unsupported("ch341 set-flow"));
+            if settings.flow == FlowControl::XonXoff {
+                // No hardware XON/XOFF on CH341; Linux leaves
+                // software flow control to the line discipline.
+                // Refuse typed rather than silently dropping it.
+                return Err(PortError::Unsupported("ch341 xon/xoff (no hardware mode)"));
             }
             let words = ch341::baud_control_words(settings.baud)
                 .ok_or(PortError::UnsupportedBaud(settings.baud))?;
@@ -357,6 +461,16 @@ pub fn configure_plan(
                 ch341::REQ_MODEM_CTRL,
                 ch341::encode_modem_ctrl(settings.dtr, settings.rts),
                 0,
+            ));
+            // Flow register last, as in Linux ch341_set_termios.
+            // Always written (0x0000 for none) so turning RTS/CTS
+            // back off works.
+            let (reg, word) = ch341::flow_control_write(settings.flow == FlowControl::RtsCts);
+            plan.push(ControlXfer::new(
+                ch341::RT_HOST_TO_DEV_VENDOR,
+                ch341::REQ_WRITE_REG,
+                reg,
+                word,
             ));
         }
     }
@@ -415,14 +529,23 @@ pub fn decode_modem_byte(family: ChipFamily, byte: u8) -> ModemStatus {
 }
 
 /// The single control transfer that drives the DTR/RTS output
-/// lines for a family — exactly the modem transfer embedded in
-/// [`configure_plan`], factored out so a modem-only change
+/// lines for a family, factored out so a modem-only change
 /// (TIOCMSET & friends, #756) does not reprogram baud and line
 /// format along with it. Encodings are the family codecs' own:
 /// FTDI `MODEM_CTRL` mask/value word, CP210x AN571 `SET_MHS`,
 /// PL2303 CDC `SET_CONTROL_LINE_STATE` (wValue bit 0 = DTR,
-/// bit 1 = RTS), CH341 `MODEM_CTRL` register write.
-pub fn modem_plan(family: ChipFamily, iface: u8, dtr: bool, rts: bool) -> Vec<ControlXfer> {
+/// bit 1 = RTS), CH341 `MODEM_CTRL` register write. The one
+/// exception is CP210x under RTS/CTS flow control: Linux
+/// tiocmset routes modem changes through GET_FLOW/SET_FLOW
+/// there because SET_MHS can stall once RTS is device-driven,
+/// so `flow` (the port's current selection) selects that form.
+pub fn modem_plan(
+    family: ChipFamily,
+    iface: u8,
+    flow: FlowControl,
+    dtr: bool,
+    rts: bool,
+) -> Vec<ControlXfer> {
     match family {
         ChipFamily::Ftdi => alloc::vec![ControlXfer::new(
             ftdi::RT_HOST_TO_DEV,
@@ -430,6 +553,9 @@ pub fn modem_plan(family: ChipFamily, iface: u8, dtr: bool, rts: bool) -> Vec<Co
             ftdi::encode_modem_ctrl(dtr, rts),
             0,
         )],
+        ChipFamily::Cp210x if flow == FlowControl::RtsCts => {
+            alloc::vec![cp210x_flow_xfer(iface, flow, dtr, rts)]
+        }
         ChipFamily::Cp210x => alloc::vec![ControlXfer::new(
             cp210x::REQTYPE_HOST_TO_INTERFACE,
             cp210x::SET_MHS,
@@ -457,14 +583,15 @@ pub fn modem_plan(family: ChipFamily, iface: u8, dtr: bool, rts: bool) -> Vec<Co
 /// current format word is rewritten with the break bit set or
 /// clear, the Linux `ftdi_break_ctl` form).
 ///
-/// Grounded families: FTDI (AN232B / `ftdi_sio.h`
-/// `FTDI_SIO_SET_BREAK`, bit 14 of the SET_DATA wValue) and
-/// CP210x (AN571 §5.20 `SET_BREAK`). PL2303 break (believed to
-/// be the CDC PSTN `SEND_BREAK` request) and CH341 break (a
-/// `REG_BREAK` read-modify-write whose bit layout the in-tree
-/// codec does not model, and which needs a control-IN stage the
-/// plan executor does not issue) are refused with a typed
-/// [`PortError::Unsupported`] rather than guessed at.
+/// All four families are grounded: FTDI (AN232B / `ftdi_sio.h`
+/// `FTDI_SIO_SET_BREAK`, bit 14 of the SET_DATA wValue), CP210x
+/// (AN571 §5.20 `SET_BREAK`), PL2303 (CDC PSTN `SEND_BREAK`,
+/// Linux `pl2303_set_break`), and CH341 (the `REG_BREAK`
+/// read-modify-write of Linux `ch341_break_ctl`, executed
+/// through the plan executor's [`ControlRmw`] step). The CH341
+/// simulate-break quirk subset (parts whose break register read
+/// fails) is not modelled: those parts surface the read failure
+/// as [`PortError::Transfer`] instead of a simulated break.
 pub fn break_plan(
     family: ChipFamily,
     iface: u8,
@@ -495,12 +622,30 @@ pub fn break_plan(
             },
             iface as u16,
         )]),
-        ChipFamily::Pl2303 => Err(PortError::Unsupported(
-            "pl2303 send-break (CDC SEND_BREAK not modelled)",
-        )),
-        ChipFamily::Ch341 => Err(PortError::Unsupported(
-            "ch341 break (REG_BREAK read-modify-write not modelled)",
-        )),
+        // Linux pl2303_set_break: SEND_BREAK on 0x21, wValue
+        // 0xffff / 0x0000, wIndex 0 (the interface index Linux
+        // uses for this request, as for SET_CONTROL_LINE_STATE
+        // on the single-interface parts bound here).
+        ChipFamily::Pl2303 => Ok(alloc::vec![ControlXfer::new(
+            pl2303::BREAK_REQUEST_TYPE,
+            pl2303::BREAK_REQUEST,
+            if on {
+                pl2303::BREAK_ON
+            } else {
+                pl2303::BREAK_OFF
+            },
+            0,
+        )]),
+        // Linux ch341_break_ctl: READ_REG the break pair, clear
+        // or set NBREAK + LCR_ENABLE_TX, WRITE_REG it back with
+        // the transformed bytes in wIndex.
+        ChipFamily::Ch341 => Ok(alloc::vec![ControlXfer::rmw(
+            ch341::RT_HOST_TO_DEV_VENDOR,
+            ch341::REQ_WRITE_REG,
+            ch341::REG_BREAK,
+            0,
+            ControlRmw::Ch341Break { on },
+        )]),
     }
 }
 
@@ -702,6 +847,22 @@ pub trait ControlTransport {
         w_index: u16,
         data: &[u8],
     ) -> Result<(), PortError>;
+
+    /// Issue one control-IN transfer into `out`, returning the
+    /// byte count. Only read-modify-write plan steps need it;
+    /// the default refuses typed so out-only transports (and the
+    /// CDC-ACM fixture) keep working unchanged.
+    async fn control_in(
+        &self,
+        _slot_id: u8,
+        _bm_request_type: u8,
+        _b_request: u8,
+        _w_value: u16,
+        _w_index: u16,
+        _out: &mut [u8],
+    ) -> Result<usize, PortError> {
+        Err(PortError::Transfer)
+    }
 }
 
 impl ControlTransport for Xhci {
@@ -727,6 +888,28 @@ impl ControlTransport for Xhci {
         .map(|_| ())
         .map_err(|_| PortError::Transfer)
     }
+
+    async fn control_in(
+        &self,
+        slot_id: u8,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        out: &mut [u8],
+    ) -> Result<usize, PortError> {
+        Xhci::control_in(
+            self,
+            slot_id,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            out,
+        )
+        .await
+        .map_err(|_| PortError::Transfer)
+    }
 }
 
 /// Execute a control plan against a live device, in order,
@@ -737,16 +920,69 @@ pub async fn apply_plan<T: ControlTransport + ?Sized>(
     plan: &[ControlXfer],
 ) -> Result<(), PortError> {
     for x in plan {
-        transport
-            .control_out(
-                slot_id,
-                x.bm_request_type,
-                x.b_request,
-                x.w_value,
-                x.w_index,
-                &x.data,
-            )
-            .await?;
+        match x.rmw {
+            None => {
+                transport
+                    .control_out(
+                        slot_id,
+                        x.bm_request_type,
+                        x.b_request,
+                        x.w_value,
+                        x.w_index,
+                        &x.data,
+                    )
+                    .await?;
+            }
+            Some(ControlRmw::Cp210xFlow { flow, dtr, rts }) => {
+                let (rt, req, wv, wi, len) =
+                    ControlRmw::Cp210xFlow { flow, dtr, rts }.read_request(x.w_index);
+                let mut current = [0u8; cp210x::FLOW_CTL_LEN];
+                let n = transport
+                    .control_in(slot_id, rt, req, wv, wi, &mut current[..len])
+                    .await?;
+                if n != len {
+                    return Err(PortError::Transfer);
+                }
+                let next = cp210x::apply_flow_control(
+                    current,
+                    flow == FlowControl::RtsCts,
+                    flow == FlowControl::XonXoff,
+                    dtr,
+                    rts,
+                );
+                transport
+                    .control_out(
+                        slot_id,
+                        x.bm_request_type,
+                        x.b_request,
+                        x.w_value,
+                        x.w_index,
+                        &next,
+                    )
+                    .await?;
+            }
+            Some(ControlRmw::Ch341Break { on }) => {
+                let (rt, req, wv, wi, len) = ControlRmw::Ch341Break { on }.read_request(0);
+                let mut current = [0u8; 2];
+                let n = transport
+                    .control_in(slot_id, rt, req, wv, wi, &mut current[..len])
+                    .await?;
+                if n != len {
+                    return Err(PortError::Transfer);
+                }
+                let next = ch341::apply_break(current, on);
+                transport
+                    .control_out(
+                        slot_id,
+                        x.bm_request_type,
+                        x.b_request,
+                        x.w_value,
+                        u16::from_le_bytes(next),
+                        &[],
+                    )
+                    .await?;
+            }
+        }
     }
     Ok(())
 }
@@ -890,15 +1126,15 @@ pub async fn set_modem_lines(
     dtr: bool,
     rts: bool,
 ) -> Result<(), PortError> {
-    let (family, iface, tty_index) = {
+    let (family, iface, tty_index, flow) = {
         let g = SERIAL_PORTS.of(xhci_dev.id()).lock();
         let p = g
             .iter()
             .find(|p| p.slot_id == slot_id)
             .ok_or(PortError::UnknownDevice)?;
-        (p.family, p.iface, p.tty_index)
+        (p.family, p.iface, p.tty_index, p.settings.flow)
     };
-    let plan = modem_plan(family, iface, dtr, rts);
+    let plan = modem_plan(family, iface, flow, dtr, rts);
     apply_plan(xhci_dev, slot_id, &plan).await?;
     let settings = {
         let mut g = SERIAL_PORTS.of(xhci_dev.id()).lock();
@@ -918,8 +1154,6 @@ pub async fn set_modem_lines(
 
 /// Raise or clear the break condition on a bound port (the
 /// actuation behind TCSBRK / TIOCSBRK / TIOCCBRK, #756).
-/// Families whose break encoding is not grounded return
-/// [`PortError::Unsupported`] from [`break_plan`].
 pub async fn set_break_state(xhci_dev: &Xhci, slot_id: u8, on: bool) -> Result<(), PortError> {
     let (family, iface, settings) = {
         let g = SERIAL_PORTS.of(xhci_dev.id()).lock();
@@ -1387,8 +1621,8 @@ pub mod tests {
         // CP2102 (10C4:EA60) on interface 0, default settings.
         // AN571: IFC_ENABLE(UART_ENABLE) → SET_BAUDRATE with the
         // rate as a 4-byte LE data stage (115200 = 00 C2 01 00) →
-        // SET_LINE_CTL wValue 0x0800 (8N1) → SET_MHS 0x0303
-        // (WRITE_DTR|WRITE_RTS|DTR|RTS).
+        // SET_LINE_CTL wValue 0x0800 (8N1) → GET_FLOW/SET_FLOW
+        // read-modify-write carrying no-flow + DTR/RTS active.
         let plan = match open_plan(ChipFamily::Cp210x, 0xEA60, 0, &LineSettings::default()) {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("CP210x open plan should build"),
@@ -1417,9 +1651,19 @@ pub mod tests {
         if line.b_request != cp210x::SET_LINE_CTL || line.w_value != 0x0800 {
             return TestResult::Fail("CP210x SET_LINE_CTL 8N1 mismatch");
         }
-        let mhs = &plan[3];
-        if mhs.b_request != cp210x::SET_MHS || mhs.w_value != 0x0303 {
-            return TestResult::Fail("CP210x SET_MHS mismatch");
+        let flow = &plan[3];
+        if flow.bm_request_type != 0x41
+            || flow.b_request != cp210x::SET_FLOW
+            || flow.w_value != 0
+            || flow.w_index != 0
+            || flow.rmw
+                != Some(ControlRmw::Cp210xFlow {
+                    flow: FlowControl::None,
+                    dtr: true,
+                    rts: true,
+                })
+        {
+            return TestResult::Fail("CP210x SET_FLOW RMW mismatch");
         }
         TestResult::Pass
     }
@@ -1449,9 +1693,16 @@ pub mod tests {
         if plan[1].w_value != 0x0722 {
             return TestResult::Fail("CP210x 7E2 line-control word mismatch");
         }
-        // DTR low / RTS high: WRITE bits set, only RTS value set.
-        if plan[2].w_value != 0x0302 {
-            return TestResult::Fail("CP210x SET_MHS DTR-low/RTS-high mismatch");
+        // DTR low / RTS high ride the SET_FLOW transform.
+        if plan[2].b_request != cp210x::SET_FLOW
+            || plan[2].rmw
+                != Some(ControlRmw::Cp210xFlow {
+                    flow: FlowControl::None,
+                    dtr: false,
+                    rts: true,
+                })
+        {
+            return TestResult::Fail("CP210x SET_FLOW DTR-low/RTS-high mismatch");
         }
         TestResult::Pass
     }
@@ -1744,16 +1995,16 @@ pub mod tests {
     // ── Typed refusals (no silent no-ops) ────────────────────
 
     fn smoke_serial_refusals_are_typed() -> TestResult {
-        // CP210x hardware flow control is refused with a typed
-        // error until AN571 SET_FLOW is modelled — never the old
-        // codec-state silent no-op.
+        // CH341 XON/XOFF has no hardware mode: typed refusal,
+        // never a silent no-op. Every other family/mode pair
+        // builds a plan (pinned in the flow test below).
         let s = LineSettings {
-            flow: FlowControl::RtsCts,
+            flow: FlowControl::XonXoff,
             ..LineSettings::default()
         };
-        match configure_plan(ChipFamily::Cp210x, 0xEA60, 0, &s) {
+        match configure_plan(ChipFamily::Ch341, 0x7523, 0, &s) {
             Err(PortError::Unsupported(_)) => {}
-            _ => return TestResult::Fail("CP210x RtsCts must be a typed refusal"),
+            _ => return TestResult::Fail("CH341 XonXoff must be a typed refusal"),
         }
         // Baud 0 is unrepresentable in every family's model.
         let z = LineSettings {
@@ -1772,7 +2023,99 @@ pub mod tests {
     }
     kernel_test_in!("drivers/usb/serial/port", smoke_serial_refusals_are_typed);
 
+    fn smoke_serial_flow_plans_pinned() -> TestResult {
+        // CP210x RTS/CTS: baud, line, SET_FLOW RMW (no SET_CHARS).
+        let s = LineSettings {
+            flow: FlowControl::RtsCts,
+            ..LineSettings::default()
+        };
+        let plan = match configure_plan(ChipFamily::Cp210x, 0xEA60, 1, &s) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("CP210x RtsCts plan should build"),
+        };
+        if plan.len() != 3
+            || plan[2].b_request != cp210x::SET_FLOW
+            || plan[2].w_index != 1
+            || plan[2].rmw
+                != Some(ControlRmw::Cp210xFlow {
+                    flow: FlowControl::RtsCts,
+                    dtr: true,
+                    rts: true,
+                })
+        {
+            return TestResult::Fail("CP210x RtsCts must end in SET_FLOW RMW");
+        }
+        // CP210x XON/XOFF: SET_CHARS (DC1/DC3) before SET_FLOW.
+        let s = LineSettings {
+            flow: FlowControl::XonXoff,
+            ..LineSettings::default()
+        };
+        let plan = match configure_plan(ChipFamily::Cp210x, 0xEA60, 0, &s) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("CP210x XonXoff plan should build"),
+        };
+        if plan.len() != 4
+            || plan[2].b_request != cp210x::SET_CHARS
+            || plan[2].data != alloc::vec![0, 0, 0, 0, 0x11, 0x13]
+            || plan[3].b_request != cp210x::SET_FLOW
+        {
+            return TestResult::Fail("CP210x XonXoff must SET_CHARS then SET_FLOW");
+        }
+        // PL2303: flow vendor write is last for every mode.
+        for (flow, want) in [
+            (FlowControl::None, 0x0000u16),
+            (FlowControl::RtsCts, 0x0061),
+            (FlowControl::XonXoff, 0x00c0),
+        ] {
+            let s = LineSettings {
+                flow,
+                ..LineSettings::default()
+            };
+            let plan = match configure_plan(ChipFamily::Pl2303, 0x2303, 0, &s) {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("PL2303 flow plan should build"),
+            };
+            let last = &plan[plan.len() - 1];
+            if plan.len() != 3
+                || last.bm_request_type != 0x40
+                || last.b_request != pl2303::VENDOR_WRITE_REQUEST
+                || last.w_value != 0
+                || last.w_index != want
+            {
+                return TestResult::Fail("PL2303 flow vendor write mismatch");
+            }
+        }
+        // CH341: flow register write is last; none still writes
+        // 0x0000 so RTS/CTS can be turned back off.
+        for (flow, want) in [
+            (FlowControl::None, 0x0000u16),
+            (FlowControl::RtsCts, 0x0101),
+        ] {
+            let s = LineSettings {
+                flow,
+                ..LineSettings::default()
+            };
+            let plan = match configure_plan(ChipFamily::Ch341, 0x7523, 0, &s) {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("CH341 flow plan should build"),
+            };
+            let last = &plan[plan.len() - 1];
+            if last.b_request != ch341::REQ_WRITE_REG
+                || last.w_value != 0x2727
+                || last.w_index != want
+            {
+                return TestResult::Fail("CH341 flow register write mismatch");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/serial/port", smoke_serial_flow_plans_pinned);
+
     // ── Suspend / resume replay (#763) ───────────────────────
+
+    /// One recorded control-IN request:
+    /// (slot, bmRequestType, bRequest, wValue, wIndex).
+    type RecordedControlIn = (u8, u8, u8, u16, u16);
 
     /// Recording `ControlTransport` fake: logs every transfer as
     /// (slot, xfer) and refuses transfers for scripted dead
@@ -1780,6 +2123,7 @@ pub mod tests {
     /// conversation with no silicon.
     struct FakeTransport {
         log: IrqSafeSpinLock<Vec<(u8, ControlXfer)>>,
+        reads: IrqSafeSpinLock<Vec<RecordedControlIn>>,
         dead: Vec<u8>,
     }
 
@@ -1787,6 +2131,7 @@ pub mod tests {
         fn new(dead: Vec<u8>) -> Self {
             FakeTransport {
                 log: IrqSafeSpinLock::new(Vec::new()),
+                reads: IrqSafeSpinLock::new(Vec::new()),
                 dead,
             }
         }
@@ -1809,6 +2154,29 @@ pub mod tests {
             x.data.extend_from_slice(data);
             self.log.lock().push((slot_id, x));
             Ok(())
+        }
+
+        async fn control_in(
+            &self,
+            slot_id: u8,
+            bm_request_type: u8,
+            b_request: u8,
+            w_value: u16,
+            w_index: u16,
+            out: &mut [u8],
+        ) -> Result<usize, PortError> {
+            if self.dead.contains(&slot_id) {
+                return Err(PortError::Transfer);
+            }
+            self.reads
+                .lock()
+                .push((slot_id, bm_request_type, b_request, w_value, w_index));
+            // Canned device state: all-ones registers, so the
+            // transform's preserved bits are visible in the write.
+            for b in out.iter_mut() {
+                *b = 0xff;
+            }
+            Ok(out.len())
         }
     }
 
@@ -1952,7 +2320,20 @@ pub mod tests {
                 Ok(p) => p,
                 Err(_) => return TestResult::Fail("resume: open plan must build"),
             };
-            for x in plan {
+            for mut x in plan {
+                // The fake serves all-ones RMW reads and logs the
+                // executed write, so the expected SET_FLOW entry
+                // is the transformed structure, not the plan step.
+                if let Some(ControlRmw::Cp210xFlow { flow, dtr, rts }) = x.rmw.take() {
+                    x.data = cp210x::apply_flow_control(
+                        [0xff; 16],
+                        flow == FlowControl::RtsCts,
+                        flow == FlowControl::XonXoff,
+                        dtr,
+                        rts,
+                    )
+                    .into();
+                }
                 expected.push((slot, x));
             }
         }
@@ -2083,15 +2464,26 @@ pub mod tests {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("FTDI configure plan should build"),
         };
-        let only = modem_plan(ChipFamily::Ftdi, 0, true, false);
+        let only = modem_plan(ChipFamily::Ftdi, 0, FlowControl::None, true, false);
         if only.len() != 1 || only[0] != full[2] {
             return TestResult::Fail("FTDI modem plan must equal configure plan's MODEM_CTRL");
         }
         if only[0].w_value != ftdi::encode_modem_ctrl(true, false) {
             return TestResult::Fail("FTDI modem plan wValue must be DTR-high/RTS-low encoding");
         }
-        // CP210x: SET_MHS is transfer index 2, indexed by iface.
+        // CP210x without flow control: modem-only is SET_MHS,
+        // indexed by iface. Under RTS/CTS it is the SET_FLOW RMW
+        // embedded in the configure plan (Linux tiocmset form).
+        let only = modem_plan(ChipFamily::Cp210x, 3, FlowControl::None, false, true);
+        if only.len() != 1
+            || only[0].b_request != cp210x::SET_MHS
+            || only[0].w_value != cp210x::encode_modem_ctrl(false, true)
+            || only[0].w_index != 3
+        {
+            return TestResult::Fail("CP210x modem plan must be SET_MHS without flow");
+        }
         let s = LineSettings {
+            flow: FlowControl::RtsCts,
             dtr: false,
             rts: true,
             ..LineSettings::default()
@@ -2100,9 +2492,9 @@ pub mod tests {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("CP210x configure plan should build"),
         };
-        let only = modem_plan(ChipFamily::Cp210x, 3, false, true);
+        let only = modem_plan(ChipFamily::Cp210x, 3, FlowControl::RtsCts, false, true);
         if only.len() != 1 || only[0] != full[2] || only[0].w_index != 3 {
-            return TestResult::Fail("CP210x modem plan must equal configure plan's SET_MHS");
+            return TestResult::Fail("CP210x RtsCts modem plan must equal configure SET_FLOW");
         }
         // PL2303: SET_CONTROL_LINE_STATE is transfer index 1;
         // DTR bit 0 / RTS bit 1 of wValue.
@@ -2110,17 +2502,17 @@ pub mod tests {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("PL2303 configure plan should build"),
         };
-        let only = modem_plan(ChipFamily::Pl2303, 0, true, true);
+        let only = modem_plan(ChipFamily::Pl2303, 0, FlowControl::None, true, true);
         if only.len() != 1 || only[0] != full[1] || only[0].w_value != 0x0003 {
             return TestResult::Fail("PL2303 modem plan must equal configure plan's line-state");
         }
-        // CH341: MODEM_CTRL is the last configure transfer.
+        // CH341: MODEM_CTRL precedes the flow register write.
         let full = match configure_plan(ChipFamily::Ch341, 0x7523, 0, &LineSettings::default()) {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("CH341 configure plan should build"),
         };
-        let only = modem_plan(ChipFamily::Ch341, 0, true, true);
-        if only.len() != 1 || only[0] != full[full.len() - 1] {
+        let only = modem_plan(ChipFamily::Ch341, 0, FlowControl::None, true, true);
+        if only.len() != 1 || only[0] != full[full.len() - 2] {
             return TestResult::Fail("CH341 modem plan must equal configure plan's MODEM_CTRL");
         }
         TestResult::Pass
@@ -2195,22 +2587,109 @@ pub mod tests {
         smoke_break_plan_ftdi_and_cp210x_pinned
     );
 
-    fn smoke_break_plan_unmodelled_families_refuse() -> TestResult {
-        // PL2303 / CH341 break encodings are not grounded in the
-        // vendor documents the codecs cite, so they refuse with a
-        // typed error instead of emitting a guessed transfer.
-        match break_plan(ChipFamily::Pl2303, 0, &LineSettings::default(), true) {
-            Err(PortError::Unsupported(_)) => {}
-            _ => return TestResult::Fail("PL2303 break must be a typed refusal"),
+    fn smoke_break_plan_pl2303_and_ch341_pinned() -> TestResult {
+        // PL2303: SEND_BREAK 0x21/0x23, wValue 0xffff / 0x0000.
+        for (on, want) in [(true, 0xffffu16), (false, 0x0000)] {
+            let plan = match break_plan(ChipFamily::Pl2303, 0, &LineSettings::default(), on) {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("PL2303 break plan should build"),
+            };
+            if plan.len() != 1
+                || plan[0].bm_request_type != 0x21
+                || plan[0].b_request != pl2303::BREAK_REQUEST
+                || plan[0].w_value != want
+                || plan[0].w_index != 0
+            {
+                return TestResult::Fail("PL2303 SEND_BREAK mismatch");
+            }
         }
-        match break_plan(ChipFamily::Ch341, 0, &LineSettings::default(), true) {
-            Err(PortError::Unsupported(_)) => {}
-            _ => return TestResult::Fail("CH341 break must be a typed refusal"),
+        // CH341: WRITE_REG break pair carrying the RMW step.
+        for on in [true, false] {
+            let plan = match break_plan(ChipFamily::Ch341, 0, &LineSettings::default(), on) {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("CH341 break plan should build"),
+            };
+            if plan.len() != 1
+                || plan[0].bm_request_type != 0x40
+                || plan[0].b_request != ch341::REQ_WRITE_REG
+                || plan[0].w_value != ch341::REG_BREAK
+                || plan[0].rmw != Some(ControlRmw::Ch341Break { on })
+            {
+                return TestResult::Fail("CH341 break RMW mismatch");
+            }
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/usb/serial/port",
-        smoke_break_plan_unmodelled_families_refuse
+        smoke_break_plan_pl2303_and_ch341_pinned
+    );
+
+    fn smoke_rmw_plan_execution_transforms_reads() -> TestResult {
+        // CP210x flow RMW against the fake's all-ones GET_FLOW:
+        // the SET_FLOW write must preserve unrelated bits while
+        // encoding RTS/CTS + DTR/RTS active.
+        let fake = FakeTransport::new(alloc::vec![]);
+        let s = LineSettings {
+            flow: FlowControl::RtsCts,
+            ..LineSettings::default()
+        };
+        let plan = match configure_plan(ChipFamily::Cp210x, 0xEA60, 2, &s) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("CP210x RtsCts plan should build"),
+        };
+        if narf_scheduler::block_on_spin(apply_plan(&fake, 7, &plan)).is_err() {
+            return TestResult::Fail("CP210x flow plan must execute against fake");
+        }
+        {
+            let reads = fake.reads.lock();
+            if reads.len() != 1 || reads[0] != (7, 0xc1, cp210x::GET_FLOW, 0, 2) {
+                return TestResult::Fail("CP210x flow must GET_FLOW on the interface first");
+            }
+            let log = fake.log.lock();
+            let last = &log[log.len() - 1].1;
+            let want = cp210x::apply_flow_control([0xff; 16], true, false, true, true);
+            if last.b_request != cp210x::SET_FLOW || last.data.as_slice() != want.as_slice() {
+                return TestResult::Fail("CP210x SET_FLOW write must be the transformed read");
+            }
+        }
+        // CH341 break RMW: all-ones read, break-on clears NBREAK
+        // and LCR_ENABLE_TX, write-back rides wIndex little-endian.
+        let fake = FakeTransport::new(alloc::vec![]);
+        let plan = match break_plan(ChipFamily::Ch341, 0, &LineSettings::default(), true) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("CH341 break plan should build"),
+        };
+        if narf_scheduler::block_on_spin(apply_plan(&fake, 9, &plan)).is_err() {
+            return TestResult::Fail("CH341 break plan must execute against fake");
+        }
+        {
+            let reads = fake.reads.lock();
+            if reads.len() != 1 || reads[0] != (9, 0xc0, ch341::REQ_READ_REG, ch341::REG_BREAK, 0) {
+                return TestResult::Fail("CH341 break must READ_REG the break pair first");
+            }
+            let log = fake.log.lock();
+            if log.len() != 1
+                || log[0].1.b_request != ch341::REQ_WRITE_REG
+                || log[0].1.w_value != ch341::REG_BREAK
+                || log[0].1.w_index != 0xbffe
+                || !log[0].1.data.is_empty()
+            {
+                return TestResult::Fail("CH341 break write-back mismatch");
+            }
+        }
+        // A dead slot fails the read and stops the plan: no write.
+        let fake = FakeTransport::new(alloc::vec![9]);
+        if narf_scheduler::block_on_spin(apply_plan(&fake, 9, &plan)).is_ok() {
+            return TestResult::Fail("CH341 break on a dead slot must fail");
+        }
+        if !fake.log.lock().is_empty() {
+            return TestResult::Fail("failed RMW read must not write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/serial/port",
+        smoke_rmw_plan_execution_transforms_reads
     );
 }

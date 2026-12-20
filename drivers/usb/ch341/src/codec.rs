@@ -121,6 +121,28 @@ pub const REG_BAUD_HIGH: u16 = 0x1312;
 /// Low divisor register address in `wValue`.
 pub const REG_BAUD_LOW: u16 = 0x0F2C;
 
+/// Flow-control register pair address in `wValue`
+/// (`CH341_REG_FLOW_CTL << 8 | CH341_REG_FLOW_CTL`).
+/// Linux: ch341.c `ch341_set_flow_control`
+pub const REG_FLOW_CTL: u16 = 0x2727;
+
+/// Flow-control register value: no hardware flow control.
+/// Linux: ch341.c `CH341_FLOW_CTL_NONE`
+pub const FLOW_CTL_NONE: u8 = 0x00;
+
+/// Flow-control register value: RTS/CTS hardware flow control.
+/// Linux: ch341.c `CH341_FLOW_CTL_RTSCTS`
+pub const FLOW_CTL_RTSCTS: u8 = 0x01;
+
+/// Break register pair address in `wValue`
+/// (`CH341_REG_LCR << 8 | CH341_REG_BREAK`).
+/// Linux: ch341.c `ch341_break_ctl`
+pub const REG_BREAK: u16 = 0x1805;
+
+/// Active-low break bit in the first break-register byte.
+/// Linux: ch341.c `CH341_NBREAK_BITS`
+pub const NBREAK_BITS: u8 = 0x01;
+
 /// Line-control register address.
 /// Linux: ch341.c `ch341_set_baudrate_lcr` → wValue = 0x2518
 /// (`CH341_REG_LCR2 << 8 | CH341_REG_LCR`)
@@ -333,6 +355,39 @@ pub const fn encode_modem_ctrl(dtr: bool, rts: bool) -> u16 {
     (!control) & 0xFF
 }
 
+/// Build the `(wValue, wIndex)` pair that programs hardware flow
+/// control. Linux writes the same flow-control byte to both
+/// halves of the register pair: `wIndex` is `0x0101` for RTS/CTS
+/// and `0x0000` for none (`ch341_set_flow_control`). CH341 has no
+/// hardware XON/XOFF mode in Linux; software flow control remains
+/// a line-discipline function there.
+pub const fn flow_control_write(rts_cts: bool) -> (u16, u16) {
+    let flow = if rts_cts {
+        FLOW_CTL_RTSCTS
+    } else {
+        FLOW_CTL_NONE
+    } as u16;
+    (REG_FLOW_CTL, (flow << 8) | flow)
+}
+
+/// Apply a break selection to the two bytes read from
+/// [`REG_BREAK`]. Entering break clears `CH341_NBREAK_BITS` in
+/// byte 0 and `CH341_LCR_ENABLE_TX` in byte 1; leaving break sets
+/// both. All other register bits are preserved. This is the pure
+/// transform half of Linux `ch341_break_ctl` (the read and the
+/// write-back are the caller's control transfers).
+pub const fn apply_break(current: [u8; 2], on: bool) -> [u8; 2] {
+    let mut out = current;
+    if on {
+        out[0] &= !NBREAK_BITS;
+        out[1] &= !LCR_ENABLE_TX;
+    } else {
+        out[0] |= NBREAK_BITS;
+        out[1] |= LCR_ENABLE_TX;
+    }
+    out
+}
+
 // ── Host tests ────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -412,6 +467,18 @@ mod tests {
         assert_eq!(encode_modem_ctrl(true, false), 0xDF);
         assert_eq!(encode_modem_ctrl(false, true), 0xBF);
         assert_eq!(encode_modem_ctrl(false, false), 0xFF);
+    }
+
+    #[test]
+    fn flow_control_and_break_encodings() {
+        assert_eq!(flow_control_write(false), (0x2727, 0x0000));
+        assert_eq!(flow_control_write(true), (0x2727, 0x0101));
+        // Unrelated bits survive in both break-register bytes.
+        assert_eq!(apply_break([0xff, 0xff], true), [0xfe, 0xbf]);
+        assert_eq!(apply_break([0x00, 0x00], false), [0x01, 0x40]);
+        assert_eq!(apply_break([0xaa, 0x55], true), [0xaa, 0x15]);
+        assert_eq!(apply_break([0xaa, 0x15], false), [0xab, 0x55]);
+        assert_eq!(REG_BREAK, 0x1805);
     }
 
     #[test]
