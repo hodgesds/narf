@@ -65,6 +65,9 @@ pub use narf_drivers_net_vmxnet3::vmxnet3;
 
 pub use narf_drivers_net_core::*;
 
+/// Bosch M_CAN controller driver (#1060): built in, DT-probed.
+pub mod m_can;
+
 // Per-driver smoke tests register against `narf-kernel-test` and land in the
 // same `narf.tests` ELF section. They reach into the driver modules via the
 // re-exports above, so the suite compiles only when every driver crate is
@@ -316,4 +319,8 @@ pub fn register_initcalls() {
         narf_drivers_net_genet::register();
         InitResult::Ok
     });
+    // M_CAN (#1060): registering a DT match is not itself an
+    // initcall — the Stage::Device probe walk binds enabled
+    // nodes — so it needs no census entry.
+    m_can::register_dt_driver();
 }

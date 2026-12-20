@@ -49,6 +49,8 @@ narf-init         = { path = "../../init" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-driver-runtime = { path = "../runtime", default-features = false, features = ["kernel"] }
 narf-firmware    = { path = "../../firmware" }
+narf-firmware-fdt = { path = "../../firmware/fdt" }
+narf-clk         = { path = "../../clk" }
 narf-scheduler   = { path = "../../scheduler" }
 narf-time        = { path = "../../time" }
 

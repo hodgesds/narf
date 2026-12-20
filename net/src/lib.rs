@@ -91,6 +91,7 @@ pub mod bonding_sysfs;
 mod bonding_tests;
 pub mod bridge;
 pub mod bypass;
+pub mod can;
 pub mod cbpf;
 pub mod dhcp;
 pub mod dns;

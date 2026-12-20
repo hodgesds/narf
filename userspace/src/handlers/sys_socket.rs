@@ -75,6 +75,11 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         // table, so (as for AF_PACKET) only once the namespace is set.
         sock.init_pfkey();
     }
+    if domain == crate::socket::AF_CAN {
+        // raw_create joins the CAN framework's fan-out in the
+        // creator's network namespace.
+        sock.init_can();
+    }
     if domain == crate::socket::AF_NETLINK {
         if let Some(owner) = crate::task::task_get(task) {
             crate::network_daemon::delegate_socket(&owner, &sock);
@@ -174,10 +179,10 @@ pub(super) fn validate_socket_create(
     task: u64,
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
-        AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET, AF_UNIX,
-        AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO,
-        BT_MAX_PROTO, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET,
-        SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+        AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_CAN, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET,
+        AF_UNIX, AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP, BTPROTO_RFCOMM,
+        BTPROTO_SCO, BT_MAX_PROTO, CAN_NPROTO, CAN_RAW, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
+        PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
     const SOCK_MAX: u32 = 11; // SOCK_PACKET + 1, include/linux/net.h
@@ -276,6 +281,23 @@ pub(super) fn validate_socket_create(
                 return Err(EPROTONOSUPPORT);
             }
             Ok((domain, kind, PF_KEY_V2))
+        }
+        AF_CAN => {
+            // `can_create`: protocol at or above CAN_NPROTO is
+            // -EINVAL; an unregistered protocol (BCM, ISOTP,
+            // J1939, protocol 0) is -EPROTONOSUPPORT — only
+            // CAN_RAW is implemented. `raw_create` then
+            // requires SOCK_RAW.
+            if protocol >= CAN_NPROTO {
+                return Err(EINVAL);
+            }
+            if protocol != CAN_RAW as i32 {
+                return Err(EPROTONOSUPPORT);
+            }
+            if kind != SOCK_RAW {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            Ok((domain, kind, CAN_RAW))
         }
         AF_PACKET => {
             // packet_create checks authority before type, and treats protocol
