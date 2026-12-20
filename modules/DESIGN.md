@@ -87,10 +87,14 @@ through the exports in `kabi_crypto.rs` gated on `HwCrypto` with Write
 (`narf_crypto_register_alg`, `narf_crypto_alg_state`,
 `narf_crypto_unregister_alg`, `narf_hwrng_register`,
 `narf_hwrng_unregister`): a plain-data `AlgDesc` (ABI version 1: hash,
-skcipher, AEAD) or `AlgDescV2` (version 2: adds kpp, akcipher and the
-`FLAG_NEED_FALLBACK` fallback to the best CPU implementation) or a
-name and quality, plus one C-ABI callback each. Key-agreement inputs
-are validated on the kernel side before a module sees them, and every
+skcipher, AEAD), `AlgDescV2` (version 2: adds kpp, akcipher and the
+`FLAG_NEED_FALLBACK` fallback to the best CPU implementation) or
+`AlgDescV3` (version 3: sig and kem, with the object sizes the
+kernel bounds every request and reply by, and a verify-only flag
+for signature engines that cannot sign) or a name and quality, plus
+one C-ABI callback each. Key-agreement inputs are validated on the
+kernel side before a module sees them, as are signature and KEM
+object sizes, and every
 request buffer, which carries the key, is zeroized after the call.
 The kernel never calls a module from
 inside one of that module's own export calls, so a registered
@@ -98,7 +102,7 @@ algorithm's self-test runs later from a kernel task, once the module
 is Live; the module polls `narf_crypto_alg_state` for the outcome.
 Unregistering or unloading removes both kinds and fails transforms
 still held with `NotFound` rather than calling freed module text.
-The plain data of both ABIs (versions, descriptor and request layouts,
+The plain data of these ABIs (versions, descriptor and request layouts,
 ops, callback signatures) is in `kabi_crypto_abi.rs` and
 `kabi_dmaengine_abi.rs`, shared source a module compiles with
 `#[path]`, as the sound and control-channel ABIs are; the AMD CCP
