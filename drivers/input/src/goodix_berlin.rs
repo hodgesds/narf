@@ -32,60 +32,63 @@
 //!   driver constant).
 //!
 //! What this module is: the full Berlin protocol as a transport-neutral
-//! core ([`BerlinCore`] over [`BerlinBus`] + [`BerlinPower`]) plus the
-//! I2C transport ([`I2cBerlinBus`], Linux's regmap over
-//! [`narf_drivers_i2c::I2cBus`]), the evdev publication
-//! ([`berlin_evdev_caps`], [`BerlinEvdevSink`]) and the client probe
-//! ([`bind_clients`], kind `"gt9916"` — Linux's `i2c_device_id` name).
+//! core ([`BerlinCore`] over [`BerlinBus`] + [`BerlinPower`]), the I2C
+//! transport ([`I2cBerlinBus`], Linux's regmap over
+//! [`narf_drivers_i2c::I2cBus`]), the SPI transport ([`SpiBerlinBus`]:
+//! 0xF0/0xF1 flag + BE32 register + 0xFF dummy bytes on reads, mode 0,
+//! regmap-style chunking), the evdev publication
+//! ([`berlin_evdev_caps`], [`BerlinEvdevSink`]), and the production
+//! binds that drive it (issue #3001):
 //!
-//! What it is not (remainder, filed as a follow-up issue):
+//! - DT probe ([`register_dt_driver`]): a `DtMatch` for
+//!   `goodix,gt9916` / `goodix,gt9897` (GT9897 SPI-only, as in Linux;
+//!   GT9916 on either bus). The probe parses the binding properties
+//!   (`reg`, `interrupts`, `reset-gpios`, `touchscreen-size-x/y`,
+//!   `spi-max-frequency`), resolves the parent I2C/SPI bus and the
+//!   reset/IRQ GPIO controllers from the registries by node path
+//!   (the name DT controller drivers register under), resolves
+//!   `avdd-supply` (required) and `vddio-supply` (optional) through
+//!   the regulator framework, probes the core, requests the IRQ on
+//!   its GPIO controller, and spawns the pump. A parent bus, GPIO
+//!   controller or regulator provider that has not registered yet
+//!   defers the probe (the node stays unbound; the Stage::Late
+//!   re-walk retries it) — on a board whose TLMM/GENI-class parent
+//!   drivers do not exist in-tree yet the node simply never binds,
+//!   exactly as a Linux deferred probe with no provider driver.
+//! - IRQ pump: the GPIO handler records the interrupt in a per-device
+//!   slot; the pump task drains [`BerlinCore::handle_irq`] while the
+//!   level line stays asserted, then rearms the pin. IRQs are gated
+//!   on ([`BerlinCore::enable_irq`]) only once the line is requested.
+//! - Regulator consumer ([`RegulatorPower`]): real avdd/vddio
+//!   `Regulator` handles enabled in Linux's power-on order (vddio ->
+//!   3 ms -> avdd -> 15 ms -> reset release -> 4 ms -> dev-confirm ->
+//!   100 ms boot wait, sequenced by [`BerlinCore::power_on`]), plus
+//!   the reset GPIO with its DT-declared polarity.
+//! - I2C client bind ([`bind_clients`], kind `"gt9916"`): when the
+//!   client's ACPI companion names a GPIO interrupt, the same pump
+//!   is wired; otherwise the probed device is held in the module
+//!   registry ([`take_probed_devices`]).
 //!
-//! - IRQ-line / pump wiring. Linux binds the IRQ from the firmware
-//!   node (OF `interrupts`, or ACPI `_DSD` `compatible`); NARF has no
-//!   Berlin IRQ routing yet — no ACPI ID exists for Berlin in Linux,
-//!   and the DT boards that carry it (Qualcomm QRD) need a TLMM GPIO
-//!   driver and a QCOM I2C controller NARF does not have. Probed
-//!   devices are held in the module registry
-//!   ([`take_probed_devices`]) for that follow-up to drive via
-//!   [`BerlinCore::handle_irq`]; the core starts with IRQs gated off
-//!   ([`BerlinCore::irq_enabled`]).
-//! - DT probe for either bus. The SPI transport
-//!   (`goodix_berlin_spi.c`) is modelled ([`SpiBerlinBus`]: 0xF0/0xF1
-//!   flag + BE32 register + 0xFF dummy bytes on reads, mode 0,
-//!   regmap-style chunking against the controller's max transfer
-//!   size), and GT9897 selects via [`GT9897_DATA`] +
-//!   [`BerlinCore::probe_with_ic_data`], as Linux binds GT9897 over
-//!   SPI only. What is missing is the board glue: no DT matching
-//!   (`goodix,gt9897` / `goodix,gt9916`), no SPI client registry to
-//!   bind from, and no IRQ/reset/regulator wiring — the same
-//!   TLMM-GPIO + parent-bus + regulator-framework blockers as the
-//!   I2C DT path. Nothing probes over SPI in production yet.
-//! - Everything Linux itself does not implement for Berlin either:
-//!   ESD management, firmware update/flashing, config update/flashing,
-//!   stylus events (reported types are skipped, as in Linux), gesture
-//!   events, revision B.
-//!
-//! Power model: NARF has no regulator framework (see
-//! `drivers/backlight/src/pwm_bl.rs`: regulator sequencing is "not
-//! modelled"). [`FixedSupplyPower`] models the fixed/always-on supply
-//! case — both rails are treated as always on, so enable/disable are
-//! no-ops — and drives the reset line through a real GPIO controller
-//! when the platform supplies one. A platform with switched supplies
-//! provides its own [`BerlinPower`] instead; the sequencing, delays
-//! and device-confirm in [`BerlinCore::power_on`] run either way.
-//! The reset line is active-low on every grounded board (DT
-//! `reset-gpios` `GPIO_ACTIVE_LOW`), and NARF's `GpioController`
-//! drives physical levels, so assert = drive low.
+//! What it is not: everything Linux itself does not implement for
+//! Berlin either — ESD management, firmware update/flashing, config
+//! update/flashing, stylus events (reported types are skipped, as in
+//! Linux), gesture events, revision B. Board parent-controller
+//! drivers (Qualcomm TLMM GPIO, GENI I2C/SPI) are their own drivers;
+//! this module consumes whichever parents register.
 
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use narf_drivers_gpio::{GpioController, GpioError};
+use narf_drivers_gpio::{
+    GpioController, GpioDirection, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull,
+};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 use narf_drivers_spi::{SpiBus, SpiError, SpiMode};
 use narf_input::evdev::{
@@ -706,9 +709,9 @@ impl BerlinBus for SpiBerlinBus {
     }
 }
 
-/// Production Berlin SPI device type: SPI transport + fixed
-/// supplies. Nothing constructs it until the DT bind lands.
-pub type BerlinSpiDevice = BerlinCore<SpiBerlinBus, FixedSupplyPower>;
+/// Production Berlin SPI device type: SPI transport + regulator
+/// supplies, constructed by the DT probe.
+pub type BerlinSpiDevice = BerlinCore<SpiBerlinBus, RegulatorPower>;
 
 // ── Power: fixed/always-on supplies ─────────────────────────────────
 
@@ -762,6 +765,80 @@ impl BerlinPower for FixedSupplyPower {
             Some((controller, pin)) => controller
                 // Active-low: assert = drive low, release = drive high.
                 .set_pin(*pin, !asserted)
+                .map_err(BerlinError::Gpio),
+            None => Ok(()),
+        }
+    }
+}
+
+/// [`BerlinPower`] over the regulator framework (issue #3001):
+/// the DT probe resolves `avdd-supply` / `vddio-supply` into real
+/// [`narf_regulator::Regulator`] handles and hands them here;
+/// [`BerlinCore::power_on`] sequences the enables with Linux's
+/// delays. A missing handle is the fixed/always-on rail case
+/// (vddio is optional in the binding; avdd is required, so the DT
+/// probe never constructs this with `avdd: None` from a DT node —
+/// the I2C-client bind, which has no supply description, does).
+/// The reset line carries its DT-declared polarity
+/// (`reset-gpios` flags bit 0, `GPIO_ACTIVE_LOW`); NARF's
+/// [`GpioController`] drives physical levels.
+#[derive(Debug, Default)]
+pub struct RegulatorPower {
+    avdd: Option<narf_regulator::Regulator>,
+    vddio: Option<narf_regulator::Regulator>,
+    reset: Option<(Arc<dyn GpioController>, u16, bool)>,
+}
+
+impl RegulatorPower {
+    /// Supplies + reset as resolved by the DT probe. `reset` is
+    /// `(controller, pin, active_low)`.
+    pub fn new(
+        avdd: Option<narf_regulator::Regulator>,
+        vddio: Option<narf_regulator::Regulator>,
+        reset: Option<(Arc<dyn GpioController>, u16, bool)>,
+    ) -> Self {
+        Self { avdd, vddio, reset }
+    }
+
+    /// Always-on supplies, no reset line (the I2C-client bind,
+    /// which carries no supply/reset description).
+    pub fn fixed() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl BerlinPower for RegulatorPower {
+    async fn enable_vddio(&mut self) -> Result<(), BerlinError> {
+        match &self.vddio {
+            Some(rail) => rail.enable().map_err(|_| BerlinError::Power),
+            None => Ok(()),
+        }
+    }
+
+    async fn enable_avdd(&mut self) -> Result<(), BerlinError> {
+        match &self.avdd {
+            Some(rail) => rail.enable().map_err(|_| BerlinError::Power),
+            None => Ok(()),
+        }
+    }
+
+    async fn disable_avdd(&mut self) {
+        if let Some(rail) = &self.avdd {
+            let _ = rail.disable();
+        }
+    }
+
+    async fn disable_vddio(&mut self) {
+        if let Some(rail) = &self.vddio {
+            let _ = rail.disable();
+        }
+    }
+
+    async fn set_reset(&mut self, asserted: bool) -> Result<(), BerlinError> {
+        match &self.reset {
+            Some((controller, pin, active_low)) => controller
+                .set_pin(*pin, asserted != *active_low)
                 .map_err(BerlinError::Gpio),
             None => Ok(()),
         }
@@ -1269,8 +1346,8 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
         Ok(())
     }
 
-    /// Gate the IRQ (called by the pump follow-up once it binds the
-    /// interrupt line).
+    /// Gate the IRQ on (called by the pump bind once it requests
+    /// the interrupt line).
     pub fn enable_irq(&mut self) {
         self.irq_enabled = true;
     }
@@ -1311,15 +1388,16 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
     }
 }
 
-/// Production Berlin device: I2C transport + fixed supplies.
-pub type BerlinI2cDevice = BerlinCore<I2cBerlinBus, FixedSupplyPower>;
+/// Production Berlin device: I2C transport + regulator supplies.
+pub type BerlinI2cDevice = BerlinCore<I2cBerlinBus, RegulatorPower>;
 
 // ── Client probe + registry ─────────────────────────────────────────
 
-/// Probed Berlin devices, held for the IRQ-pump follow-up: the pump
-/// takes devices out via [`take_probed_devices`] and drives
-/// [`BerlinCore::handle_irq`] on them. The registry itself never
-/// holds a lock across an await — devices are taken out before use.
+/// Probed Berlin devices with no IRQ line wired (I2C-client bind
+/// without a resolvable GPIO interrupt), held for
+/// [`take_probed_devices`]. DT-bound and ACPI-GPIO-bound devices
+/// are owned by their pump tasks instead. The registry itself
+/// never holds a lock across an await.
 static PROBED_DEVICES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<BerlinI2cDevice>>>> =
     IrqSafeSpinLock::new(Vec::new());
 
@@ -1328,8 +1406,8 @@ pub fn probed_device_count() -> usize {
     PROBED_DEVICES.lock().len()
 }
 
-/// Take all probed devices out of the registry (pump follow-up /
-/// tests). The registry is empty afterwards.
+/// Take all held probed devices out of the registry. The
+/// registry is empty afterwards.
 pub fn take_probed_devices() -> Vec<Arc<IrqSafeSpinLock<BerlinI2cDevice>>> {
     core::mem::take(&mut *PROBED_DEVICES.lock())
 }
@@ -1340,19 +1418,26 @@ pub fn __reset_registry_for_test() {
 }
 
 /// Probe every registered I2C client of kind `"gt9916"` (Linux
-/// `i2c_device_id` name) with the I2C transport + fixed supplies.
-/// A client that fails probe stays registered and unbound, as in
-/// Linux. Returns how many bound. Probed devices land in the module
-/// registry for the IRQ-pump follow-up.
+/// `i2c_device_id` name) with the I2C transport. When the client's
+/// ACPI companion names a GPIO interrupt and that controller is
+/// registered, the IRQ pump is wired exactly as on the DT path;
+/// otherwise the probed device is held in the module registry. A
+/// client that fails probe stays registered and unbound, as in
+/// Linux. Returns how many bound.
 pub fn bind_clients() -> usize {
     let mut bound = 0usize;
     for client in narf_drivers_i2c::client::clients_of_kind(BERLIN_I2C_KIND) {
+        if client.is_bound() {
+            continue;
+        }
         let bus = I2cBerlinBus::new(client.bus().clone(), client.addr());
-        let power = FixedSupplyPower::new();
         // Initcall context: no executor poll, spin the probe
         // (same as the spd5118 `bind_clients` precedent).
-        match narf_scheduler::block_on_spin(BerlinCore::probe(bus, power, BerlinConfig::default()))
-        {
+        match narf_scheduler::block_on_spin(BerlinCore::probe(
+            bus,
+            RegulatorPower::fixed(),
+            BerlinConfig::default(),
+        )) {
             Ok(core) => {
                 // Bound: i2c-dev's I2C_SLAVE now reports the address busy.
                 client.mark_bound();
@@ -1361,9 +1446,33 @@ pub fn bind_clients() -> usize {
                     "  goodix-berlin: bound i2c client addr {:#04x}",
                     client.addr(),
                 );
-                PROBED_DEVICES
-                    .lock()
-                    .push(Arc::new(IrqSafeSpinLock::new(core)));
+                let pump_target = match client.acpi_irq() {
+                    Some(narf_drivers_i2c::client::AcpiIrq::Gpio {
+                        controller, pin, ..
+                    }) => narf_drivers_gpio::registry::find(controller).map(|ctrl| (ctrl, *pin)),
+                    _ => None,
+                };
+                match pump_target {
+                    Some((ctrl, pin)) => {
+                        // ACPI GpioInt for Berlin is level-low
+                        // (the binding's trigger); the pump drains
+                        // while the line is asserted.
+                        if let Err(e) = finish_pump(core, ctrl, pin, IRQ_TYPE_LEVEL_LOW) {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "  goodix-berlin: irq pump bind failed ({e:?})"
+                            );
+                        }
+                    }
+                    None => {
+                        // No IRQ line described/resolved: hold the
+                        // probed device in the registry rather than
+                        // dropping a working touchscreen.
+                        PROBED_DEVICES
+                            .lock()
+                            .push(Arc::new(IrqSafeSpinLock::new(core)));
+                    }
+                }
                 bound += 1;
             }
             Err(e) => {
@@ -1379,17 +1488,468 @@ pub fn bind_clients() -> usize {
     bound
 }
 
-/// Stage::Device initcall: probe `gt9916` I2C clients.
+// ── IRQ pump ────────────────────────────────────────────────────────
+
+/// `IRQ_TYPE_*` values (`dt-bindings/interrupt-controller/irq.h`).
+/// The Berlin binding requires level-low; the others are accepted
+/// so a board that wires the line differently still pumps.
+pub const IRQ_TYPE_EDGE_RISING: u32 = 1;
+/// Falling-edge trigger.
+pub const IRQ_TYPE_EDGE_FALLING: u32 = 2;
+/// Level-high trigger.
+pub const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
+/// Level-low trigger (the binding's required trigger).
+pub const IRQ_TYPE_LEVEL_LOW: u32 = 8;
+
+/// Pump slots: the GPIO handler signature is `fn(pin)`, so each
+/// device claims a slot whose handler records into that slot's
+/// pending flag. Eight Berlin panels per boot is far past any
+/// real board; a ninth bind fails loudly instead of sharing.
+const MAX_PUMP_SLOTS: usize = 8;
+static PUMP_CLAIMED: [AtomicBool; MAX_PUMP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_PUMP_SLOTS];
+static PUMP_PENDING: [AtomicBool; MAX_PUMP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_PUMP_SLOTS];
+
+fn pump_handler<const N: usize>(_pin: u16) {
+    PUMP_PENDING[N].store(true, Ordering::Release);
+}
+
+const PUMP_HANDLERS: [GpioIrqHandler; MAX_PUMP_SLOTS] = [
+    pump_handler::<0>,
+    pump_handler::<1>,
+    pump_handler::<2>,
+    pump_handler::<3>,
+    pump_handler::<4>,
+    pump_handler::<5>,
+    pump_handler::<6>,
+    pump_handler::<7>,
+];
+
+fn claim_pump_slot() -> Option<usize> {
+    (0..MAX_PUMP_SLOTS).find(|&i| {
+        PUMP_CLAIMED[i]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    })
+}
+
+fn release_pump_slot(slot: usize) {
+    PUMP_PENDING[slot].store(false, Ordering::Release);
+    PUMP_CLAIMED[slot].store(false, Ordering::Release);
+}
+
+/// Request the IRQ line and spawn the pump task owning `core`.
+/// The handler only records the interrupt; the pump drains
+/// `handle_irq` while a level line stays asserted (bounded, so a
+/// stuck line cannot livelock the task), rearms the pin, and
+/// otherwise sleeps. A bus error backs off 100 ms, as the GT9xx
+/// pump does — the device may reappear after a reset.
+fn finish_pump<B: BerlinBus + 'static, P: BerlinPower + 'static>(
+    mut core: BerlinCore<B, P>,
+    ctrl: Arc<dyn GpioController>,
+    pin: u16,
+    irq_type: u32,
+) -> Result<(), narf_bus::ProbeError> {
+    let (level_triggered, polarity, pull) = match irq_type {
+        IRQ_TYPE_LEVEL_LOW => (true, 1, GpioPull::Up),
+        IRQ_TYPE_LEVEL_HIGH => (true, 0, GpioPull::Down),
+        IRQ_TYPE_EDGE_FALLING => (false, 1, GpioPull::Up),
+        IRQ_TYPE_EDGE_RISING => (false, 0, GpioPull::Down),
+        _ => return Err(narf_bus::ProbeError::BadDevice),
+    };
+    let Some(slot) = claim_pump_slot() else {
+        return Err(narf_bus::ProbeError::Other("goodix-berlin: no pump slot"));
+    };
+    let config = GpioIrqConfig {
+        level_triggered,
+        polarity,
+    };
+    if let Err(e) = ctrl.register_irq(pin, pull, config, PUMP_HANDLERS[slot]) {
+        release_pump_slot(slot);
+        let _ = writeln!(
+            narf_console::Writer,
+            "  goodix-berlin: register_irq pin {pin} failed ({e:?})"
+        );
+        return Err(narf_bus::ProbeError::BadDevice);
+    }
+    core.enable_irq();
+    let asserted_low = polarity == 1;
+    narf_scheduler::spawn_stackful(async move {
+        loop {
+            let pending = PUMP_PENDING[slot].swap(false, Ordering::AcqRel);
+            let asserted = level_triggered
+                && ctrl
+                    .read_pin(pin)
+                    .map(|high| high != asserted_low)
+                    .unwrap_or(false);
+            if pending || asserted {
+                for _ in 0..16 {
+                    match core.handle_irq().await {
+                        Ok(IrqOutcome::NoEvent) => break,
+                        Ok(_) => {
+                            if !level_triggered
+                                || !ctrl
+                                    .read_pin(pin)
+                                    .map(|high| high != asserted_low)
+                                    .unwrap_or(false)
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "  goodix-berlin: irq drain failed ({e:?}), backing off"
+                            );
+                            narf_time::sleep_ms(100).await;
+                            break;
+                        }
+                    }
+                }
+                let _ = ctrl.rearm_irq(pin);
+            }
+            narf_time::sleep_ms(1).await;
+        }
+    });
+    Ok(())
+}
+
+// ── DT probe ────────────────────────────────────────────────────────
+
+/// SPI chunk bound handed to [`SpiBerlinBus`]: Linux derives it
+/// from `spi_max_transfer_size(controller)`; NARF's `SpiBus` has
+/// no such query, and 4096 leaves every Berlin frame (the largest
+/// is the 1 KiB IC-info block plus prefix) in one chunk on any
+/// controller that can clock it. A controller with a smaller
+/// hardware limit fails the transfer loudly, never truncates.
+pub const BERLIN_SPI_MAX_TRANSFER: usize = 4096;
+
+/// Parsed Berlin DT node (the `goodix,gt9916.yaml` properties).
+#[derive(Debug)]
+pub struct BerlinDtNode {
+    /// Per-IC data selected by the compatible.
+    pub ic_data: &'static BerlinIcData,
+    /// `reg`: I2C address or SPI chip-select.
+    pub reg: u32,
+    /// `touchscreen-size-x` (required by the binding).
+    pub size_x: u32,
+    /// `touchscreen-size-y` (required by the binding).
+    pub size_y: u32,
+    /// `reset-gpios`: `(controller phandle, pin, active_low)`.
+    pub reset: Option<(u32, u16, bool)>,
+    /// Interrupt: `(controller phandle, pin, IRQ_TYPE_*)`.
+    pub irq: (u32, u16, u32),
+    /// `spi-max-frequency` (SPI nodes).
+    pub spi_max_frequency: Option<u32>,
+}
+
+fn dt_cell(value: &[u8], index: usize) -> Option<u32> {
+    let bytes = value.get(index * 4..index * 4 + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Parse one Berlin node's properties. Pure: phandle resolution
+/// and registry lookups are the probe's job. `inherited_irq_parent`
+/// is the closest ancestor `interrupt-parent`, for nodes using
+/// legacy `interrupts` without their own. `None` is a binding
+/// violation (missing required property, malformed specifier,
+/// more than the binding's single interrupt).
+pub fn parse_dt_node(
+    props: &[(&str, &[u8])],
+    inherited_irq_parent: Option<u32>,
+) -> Option<BerlinDtNode> {
+    let mut ic_data = None;
+    let mut reg = None;
+    let mut size_x = None;
+    let mut size_y = None;
+    let mut reset = None;
+    let mut irq = None;
+    let mut irq_parent = inherited_irq_parent;
+    let mut legacy_interrupts: Option<&[u8]> = None;
+    let mut spi_max_frequency = None;
+    for (name, value) in props {
+        match *name {
+            "compatible" => {
+                if narf_firmware_fdt::compatible_matches(value, GT9897_OF_COMPATIBLE) {
+                    ic_data = Some(&GT9897_DATA);
+                } else if narf_firmware_fdt::compatible_matches(value, BERLIN_OF_COMPATIBLE) {
+                    ic_data = Some(&GT9916_DATA);
+                }
+            }
+            "reg" => reg = dt_cell(value, 0),
+            "touchscreen-size-x" => size_x = dt_cell(value, 0),
+            "touchscreen-size-y" => size_y = dt_cell(value, 0),
+            "reset-gpios" => {
+                let phandle = dt_cell(value, 0)?;
+                let pin = u16::try_from(dt_cell(value, 1)?).ok()?;
+                // GPIO_ACTIVE_LOW is flags bit 0; a missing flags
+                // cell defaults active-high per the GPIO binding.
+                let active_low = dt_cell(value, 2).unwrap_or(0) & 1 != 0;
+                reset = Some((phandle, pin, active_low));
+            }
+            "interrupt-parent" => irq_parent = dt_cell(value, 0),
+            "interrupts" => legacy_interrupts = Some(value),
+            "interrupts-extended" => {
+                // One specifier: <phandle pin type> for a GPIO
+                // interrupt parent (#interrupt-cells = 2). The
+                // binding allows at most one interrupt.
+                if value.len() != 12 {
+                    return None;
+                }
+                irq = Some((
+                    dt_cell(value, 0)?,
+                    u16::try_from(dt_cell(value, 1)?).ok()?,
+                    dt_cell(value, 2)?,
+                ));
+            }
+            "spi-max-frequency" => spi_max_frequency = dt_cell(value, 0),
+            _ => {}
+        }
+    }
+    if irq.is_none() {
+        let value = legacy_interrupts?;
+        // <pin type>, exactly one interrupt (binding maxItems 1).
+        if value.len() != 8 {
+            return None;
+        }
+        irq = Some((
+            irq_parent?,
+            u16::try_from(dt_cell(value, 0)?).ok()?,
+            dt_cell(value, 1)?,
+        ));
+    }
+    let size_x = size_x.filter(|&v| v != 0)?;
+    let size_y = size_y.filter(|&v| v != 0)?;
+    Some(BerlinDtNode {
+        ic_data: ic_data?,
+        reg: reg?,
+        size_x,
+        size_y,
+        reset,
+        irq: irq?,
+        spi_max_frequency,
+    })
+}
+
+/// Full path of the node carrying `phandle`, if present.
+fn phandle_path(blob: &[u8], phandle: u32) -> Option<String> {
+    let mut found = None;
+    narf_firmware_fdt::for_phandle(blob, phandle, |path, _props, _cells| {
+        let mut full = String::new();
+        for i in 0..path.depth() as usize {
+            full.push('/');
+            full.push_str(path.segment(i).unwrap_or(""));
+        }
+        found = Some(full);
+    });
+    found
+}
+
+/// Resolve a GPIO controller by DT phandle: controller drivers
+/// register under their node path, so phandle -> path -> registry.
+fn gpio_by_phandle(blob: &[u8], phandle: u32) -> Option<Arc<dyn GpioController>> {
+    narf_drivers_gpio::registry::find(&phandle_path(blob, phandle)?)
+}
+
+/// Collect `path`'s properties plus the closest ancestor
+/// `interrupt-parent` from the blob.
+fn collect_dt_props(blob: &[u8], path: &str) -> (Vec<(String, Vec<u8>)>, Option<u32>) {
+    let mut node_props = Vec::new();
+    let mut inherited: Option<(usize, u32)> = None;
+    narf_firmware_fdt::walk_nodes(blob, |node_path, props| {
+        let mut full = String::new();
+        for i in 0..node_path.depth() as usize {
+            full.push('/');
+            full.push_str(node_path.segment(i).unwrap_or(""));
+        }
+        if full == path {
+            for (name, value) in props {
+                node_props.push((String::from(name), value.to_vec()));
+            }
+            return;
+        }
+        // Ancestor of the target node?
+        if path.len() > full.len()
+            && path.starts_with(&full)
+            && path.as_bytes().get(full.len()) == Some(&b'/')
+        {
+            if let Some(parent) = narf_firmware_fdt::prop_interrupt_parent(props) {
+                if inherited.map(|(len, _)| full.len() > len).unwrap_or(true) {
+                    inherited = Some((full.len(), parent));
+                }
+            }
+        }
+    });
+    (node_props, inherited.map(|(_, parent)| parent))
+}
+
+/// DT probe for one Berlin node. Deferred (node left unbound for
+/// the next walk) when the parent bus, a GPIO controller, or a
+/// regulator provider has not registered yet; `BadDevice` on a
+/// binding violation or a failed core probe.
+fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError> {
+    use narf_bus::ProbeError;
+    let (owned_props, inherited_parent) = collect_dt_props(blob, path);
+    let props: Vec<(&str, &[u8])> = owned_props
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .collect();
+    let node = parse_dt_node(&props, inherited_parent).ok_or(ProbeError::BadDevice)?;
+    let parent_path = match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+        None => return Err(ProbeError::BadDevice),
+    };
+
+    // Reset GPIO (optional in the binding, driven when described).
+    let reset = match node.reset {
+        Some((phandle, pin, active_low)) => {
+            let ctrl = gpio_by_phandle(blob, phandle)
+                .ok_or(ProbeError::Other("goodix-berlin: deferred, reset gpio"))?;
+            if pin >= ctrl.pin_count() {
+                return Err(ProbeError::BadDevice);
+            }
+            // Output, asserted, before power-on (Linux
+            // devm_gpiod_get GPIOD_OUT_LOW logical). A controller
+            // whose direction is firmware-fixed refuses with
+            // Unsupported; the drive below still applies.
+            let _ = ctrl.set_direction(pin, GpioDirection::Output);
+            ctrl.set_pin(pin, !active_low)
+                .map_err(|_| ProbeError::BadDevice)?;
+            Some((ctrl, pin, active_low))
+        }
+        None => None,
+    };
+
+    // IRQ GPIO controller.
+    let (irq_phandle, irq_pin, irq_type) = node.irq;
+    let irq_ctrl = gpio_by_phandle(blob, irq_phandle)
+        .ok_or(ProbeError::Other("goodix-berlin: deferred, irq gpio"))?;
+    if irq_pin >= irq_ctrl.pin_count() {
+        return Err(ProbeError::BadDevice);
+    }
+
+    // Supplies: avdd required, vddio optional (binding).
+    let avdd = match narf_regulator::resolve_dt_supply(blob, path, "avdd") {
+        Ok(rail) => Some(rail),
+        Err(narf_regulator::RegulatorError::Deferred) => {
+            return Err(ProbeError::Other("goodix-berlin: deferred, avdd supply"));
+        }
+        Err(_) => return Err(ProbeError::BadDevice),
+    };
+    let vddio = match narf_regulator::resolve_dt_supply(blob, path, "vddio") {
+        Ok(rail) => Some(rail),
+        Err(narf_regulator::RegulatorError::NotFound) => None,
+        Err(narf_regulator::RegulatorError::Deferred) => {
+            return Err(ProbeError::Other("goodix-berlin: deferred, vddio supply"));
+        }
+        Err(_) => return Err(ProbeError::BadDevice),
+    };
+    let power = RegulatorPower::new(avdd, vddio, reset);
+    let config = BerlinConfig {
+        size_x: node.size_x,
+        size_y: node.size_y,
+    };
+
+    if let Some(bus) = narf_drivers_i2c::registry::find(parent_path) {
+        // Linux binds GT9897 over SPI only; an I2C-parent GT9897
+        // node is not this driver's (the i2c id table has gt9916).
+        if node.ic_data == &GT9897_DATA {
+            return Err(ProbeError::NotForThisDriver);
+        }
+        let addr = u8::try_from(node.reg)
+            .ok()
+            .filter(|&a| a != 0 && a <= 0x7f)
+            .ok_or(ProbeError::BadDevice)?;
+        let core = narf_scheduler::block_on_spin(BerlinCore::probe_with_ic_data(
+            I2cBerlinBus::new(bus, addr),
+            power,
+            config,
+            node.ic_data,
+        ))
+        .map_err(|e| {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  goodix-berlin: dt probe {path} failed ({e:?})"
+            );
+            ProbeError::BadDevice
+        })?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  goodix-berlin: dt bound {path} (i2c addr {addr:#04x}, irq pin {irq_pin})"
+        );
+        return finish_pump(core, irq_ctrl, irq_pin, irq_type);
+    }
+    if let Some(bus) = narf_drivers_spi::registry::find(parent_path) {
+        let cs = u8::try_from(node.reg).map_err(|_| ProbeError::BadDevice)?;
+        let freq = node
+            .spi_max_frequency
+            .filter(|&f| f != 0)
+            .ok_or(ProbeError::BadDevice)?;
+        let spi = SpiBerlinBus::new(bus, cs, node.ic_data, BERLIN_SPI_MAX_TRANSFER);
+        spi.setup(freq).map_err(|_| ProbeError::BadDevice)?;
+        let core = narf_scheduler::block_on_spin(BerlinCore::probe_with_ic_data(
+            spi,
+            power,
+            config,
+            node.ic_data,
+        ))
+        .map_err(|e| {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  goodix-berlin: dt probe {path} failed ({e:?})"
+            );
+            ProbeError::BadDevice
+        })?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  goodix-berlin: dt bound {path} (spi cs {cs}, irq pin {irq_pin})"
+        );
+        return finish_pump(core, irq_ctrl, irq_pin, irq_type);
+    }
+    Err(ProbeError::Other(
+        "goodix-berlin: deferred, parent bus not registered",
+    ))
+}
+
+/// Register the DT match (`goodix,gt9916` / `goodix,gt9897`).
+/// The Stage::Device/Late `probe_all_dt` walks bind enabled nodes.
+pub fn register_dt_driver() {
+    narf_bus::register_dt_driver(narf_bus::DtMatch {
+        name: "goodix-berlin",
+        compatible: &[BERLIN_OF_COMPATIBLE, GT9897_OF_COMPATIBLE],
+        probe: dt_probe,
+    });
+}
+
+/// Initcalls: DT match at Subsys; I2C-client bind + DT walk at
+/// Device; a Late DT re-walk so nodes deferred on a parent bus /
+/// GPIO / regulator provider that registered at Device still bind.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     let _ = writeln!(
         narf_console::Writer,
-        "  goodix-berlin: loaded (i2c kind \"{}\", OF \"{}\")",
+        "  goodix-berlin: loaded (i2c kind \"{}\", OF \"{}\" / \"{}\")",
         BERLIN_I2C_KIND,
         BERLIN_OF_COMPATIBLE,
+        GT9897_OF_COMPATIBLE,
     );
+    narf_init::register(Stage::Subsys, "goodix-berlin-dt", || {
+        register_dt_driver();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Device, "goodix-berlin-i2c", || {
-        if bind_clients() == 0 {
+        let bound = bind_clients();
+        let dt_bound = narf_bus::probe_all_dt();
+        if bound == 0 && dt_bound == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    narf_init::register(Stage::Late, "goodix-berlin-dt-late", || {
+        if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
             InitResult::Ok
@@ -2693,6 +3253,121 @@ pub mod tests {
         "drivers/input/goodix-berlin",
         smoke_berlin_spi_max_transfer_too_small
     );
+
+    // ── DT probe parse + regulator power (issue #3001) ─────────────
+
+    fn cell_bytes(cells: &[u32]) -> Vec<u8> {
+        cells.iter().flat_map(|c| c.to_be_bytes()).collect()
+    }
+
+    fn smoke_berlin_dt_parse() -> TestResult {
+        // GT9897 SPI node as the binding describes it: reg = CS 1,
+        // level-low interrupt on GPIO phandle 0x11 pin 42,
+        // active-low reset on the same controller pin 43.
+        let compat = b"goodix,gt9897\0".to_vec();
+        let reg = cell_bytes(&[1]);
+        let size_x = cell_bytes(&[1080]);
+        let size_y = cell_bytes(&[2400]);
+        let reset = cell_bytes(&[0x11, 43, 1]);
+        let irq = cell_bytes(&[0x11, 42, IRQ_TYPE_LEVEL_LOW]);
+        let freq = cell_bytes(&[10_000_000]);
+        let props: Vec<(&str, &[u8])> = alloc::vec![
+            ("compatible", &compat),
+            ("reg", &reg),
+            ("touchscreen-size-x", &size_x),
+            ("touchscreen-size-y", &size_y),
+            ("reset-gpios", &reset),
+            ("interrupts-extended", &irq),
+            ("spi-max-frequency", &freq),
+        ];
+        let Some(node) = parse_dt_node(&props, None) else {
+            return TestResult::Fail("gt9897 dt node refused");
+        };
+        if node.ic_data != &GT9897_DATA
+            || node.reg != 1
+            || node.size_x != 1080
+            || node.size_y != 2400
+            || node.reset != Some((0x11, 43, true))
+            || node.irq != (0x11, 42, IRQ_TYPE_LEVEL_LOW)
+            || node.spi_max_frequency != Some(10_000_000)
+        {
+            return TestResult::Fail("gt9897 dt node mis-parsed");
+        }
+        // Legacy interrupts + inherited interrupt-parent, GT9916.
+        let compat = b"goodix,gt9916\0".to_vec();
+        let reg = cell_bytes(&[0x5d]);
+        let legacy = cell_bytes(&[7, IRQ_TYPE_LEVEL_LOW]);
+        let props: Vec<(&str, &[u8])> = alloc::vec![
+            ("compatible", &compat),
+            ("reg", &reg),
+            ("touchscreen-size-x", &size_x),
+            ("touchscreen-size-y", &size_y),
+            ("interrupts", &legacy),
+        ];
+        let Some(node) = parse_dt_node(&props, Some(0x22)) else {
+            return TestResult::Fail("gt9916 legacy dt node refused");
+        };
+        if node.ic_data != &GT9916_DATA || node.reg != 0x5d || node.irq != (0x22, 7, 8) {
+            return TestResult::Fail("gt9916 legacy dt node mis-parsed");
+        }
+        // Binding violations refuse: no size, two interrupts.
+        let props: Vec<(&str, &[u8])> = alloc::vec![
+            ("compatible", &compat),
+            ("reg", &reg),
+            ("interrupts", &legacy),
+        ];
+        if parse_dt_node(&props, Some(0x22)).is_some() {
+            return TestResult::Fail("missing touchscreen-size accepted");
+        }
+        let two = cell_bytes(&[7, IRQ_TYPE_LEVEL_LOW, 8, IRQ_TYPE_LEVEL_LOW]);
+        let props: Vec<(&str, &[u8])> = alloc::vec![
+            ("compatible", &compat),
+            ("reg", &reg),
+            ("touchscreen-size-x", &size_x),
+            ("touchscreen-size-y", &size_y),
+            ("interrupts", &two),
+        ];
+        if parse_dt_node(&props, Some(0x22)).is_some() {
+            return TestResult::Fail("two interrupts accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_dt_parse);
+
+    fn smoke_berlin_regulator_power() -> TestResult {
+        // Real regulator handles: enable/disable must reach the
+        // provider refcount, in vddio-then-avdd order.
+        let vddio = match narf_regulator::Regulator::from_provider(
+            "berlin-vddio",
+            Arc::new(narf_regulator::FixedRegulator::new(1_800_000, false)),
+            narf_regulator::Constraints::fixed(1_800_000),
+        ) {
+            Ok(rail) => rail,
+            Err(_) => return TestResult::Fail("vddio rail construction failed"),
+        };
+        let avdd = match narf_regulator::Regulator::from_provider(
+            "berlin-avdd",
+            Arc::new(narf_regulator::FixedRegulator::new(3_000_000, false)),
+            narf_regulator::Constraints::fixed(3_000_000),
+        ) {
+            Ok(rail) => rail,
+            Err(_) => return TestResult::Fail("avdd rail construction failed"),
+        };
+        let mut power = RegulatorPower::new(Some(avdd.clone()), Some(vddio.clone()), None);
+        if run(power.enable_vddio()).is_err() || !vddio.is_enabled() || avdd.is_enabled() {
+            return TestResult::Fail("vddio enable did not reach provider alone");
+        }
+        if run(power.enable_avdd()).is_err() || !avdd.is_enabled() {
+            return TestResult::Fail("avdd enable did not reach provider");
+        }
+        run(power.disable_avdd());
+        run(power.disable_vddio());
+        if avdd.is_enabled() || vddio.is_enabled() {
+            return TestResult::Fail("disable did not drop provider enables");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_regulator_power);
 
     // ── Client bind path ────────────────────────────────────────────
 

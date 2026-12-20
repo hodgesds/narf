@@ -4017,6 +4017,7 @@ dependencies = [
  "narf-drivers-spi",
  "narf-drivers-virtio",
  "narf-filesystem",
+ "narf-firmware-fdt",
  "narf-firmware-smbios",
  "narf-hid",
  "narf-init",
@@ -4026,6 +4027,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-power",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]
