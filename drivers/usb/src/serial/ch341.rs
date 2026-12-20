@@ -66,11 +66,12 @@ use super::{DataBits, FlowControl, ModemStatus, Parity, StopBits, UsbSerial};
 // loadable `.ko` uses the same values; re-exported here so existing paths
 // keep resolving.
 pub use narf_drivers_usb_ch341::codec::{
-    baud_control_words, calc_divisor, encode_modem_ctrl, lcr_write, CLKRATE, IDS, ID_CH340,
-    ID_CH340K, ID_CH341, ID_CH341_ALT, LCR_8N1, LCR_CS5, LCR_CS6, LCR_CS7, LCR_CS8, LCR_ENABLE_PAR,
-    LCR_ENABLE_RX, LCR_ENABLE_TX, LCR_MARK_SPACE, LCR_PAR_EVEN, LCR_STOP_BITS_2, MAX_BPS, MIN_BPS,
-    REG_BAUD_HIGH, REG_BAUD_LOW, REG_LCR, REQ_MODEM_CTRL, REQ_READ_REG, REQ_SERIAL_INIT,
-    REQ_WRITE_REG, RT_DEV_TO_HOST_VENDOR, RT_HOST_TO_DEV_VENDOR,
+    apply_break, baud_control_words, calc_divisor, encode_modem_ctrl, flow_control_write,
+    lcr_write, CLKRATE, FLOW_CTL_NONE, FLOW_CTL_RTSCTS, IDS, ID_CH340, ID_CH340K, ID_CH341,
+    ID_CH341_ALT, LCR_8N1, LCR_CS5, LCR_CS6, LCR_CS7, LCR_CS8, LCR_ENABLE_PAR, LCR_ENABLE_RX,
+    LCR_ENABLE_TX, LCR_MARK_SPACE, LCR_PAR_EVEN, LCR_STOP_BITS_2, MAX_BPS, MIN_BPS, NBREAK_BITS,
+    REG_BAUD_HIGH, REG_BAUD_LOW, REG_BREAK, REG_FLOW_CTL, REG_LCR, REQ_MODEM_CTRL, REQ_READ_REG,
+    REQ_SERIAL_INIT, REQ_WRITE_REG, RT_DEV_TO_HOST_VENDOR, RT_HOST_TO_DEV_VENDOR,
 };
 
 // ── LCR encoding ─────────────────────────────────────────────────
@@ -157,6 +158,9 @@ pub fn decode_modem_status(byte: u8) -> ModemStatus {
 pub enum Ch341Error {
     /// Baud rate not achievable with the CH341 clock.
     UnsupportedBaud(u32),
+    /// Flow-control mode with no CH341 hardware encoding
+    /// (XON/XOFF is a line-discipline function on this family).
+    UnsupportedFlow,
     /// A control transfer to the device failed.
     ControlTransferFailed,
 }
@@ -183,6 +187,10 @@ pub struct Ch341State {
     pub dtr: bool,
     /// RTS assertion state.
     pub rts: bool,
+    /// Flow-control selection last recorded for this port. The
+    /// wire programming itself is the port layer's configure plan
+    /// (WRITE_REG to the flow-control register pair).
+    pub flow: FlowControl,
 }
 
 impl Ch341State {
@@ -195,6 +203,7 @@ impl Ch341State {
             modem: ModemStatus::default(),
             dtr: false,
             rts: false,
+            flow: FlowControl::None,
         }
     }
 }
@@ -220,11 +229,16 @@ impl UsbSerial for Ch341State {
         Ok(())
     }
 
-    fn set_flow(&mut self, _flow: FlowControl) -> Result<(), Ch341Error> {
-        // CH341 hardware flow control (RTS/CTS) is toggled via the
-        // modem control register; XON/XOFF is not supported in
-        // hardware.  Flow-control wiring deferred — requires
-        // CH341_REQ_WRITE_REG to the flow-control register (0x2727).
+    fn set_flow(&mut self, flow: FlowControl) -> Result<(), Ch341Error> {
+        // CH341 programs RTS/CTS through WRITE_REG to the
+        // flow-control register pair (0x2727) in the bound-port
+        // layer's configure plan. It has no hardware XON/XOFF
+        // mode (Linux leaves that to the line discipline), so
+        // refuse it typed instead of recording a silent no-op.
+        if flow == FlowControl::XonXoff {
+            return Err(Ch341Error::UnsupportedFlow);
+        }
+        self.flow = flow;
         Ok(())
     }
 
