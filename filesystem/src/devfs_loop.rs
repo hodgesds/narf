@@ -339,12 +339,26 @@ pub fn enumerate_loop_devices() -> Vec<(String, FileType)> {
 // ── binding lifecycle ───────────────────────────────────────────────
 
 /// The status fields a bind or `LOOP_SET_STATUS64` carries.
-#[derive(Clone, Copy, Debug, Default)]
+// NOTE: no derived `Default` — `[u8; 64]` has no `Default` impl on
+// the pinned toolchain (array `Default` is capped at 32 elements),
+// so do not re-add `Default` to this derive.
+#[derive(Clone, Copy, Debug)]
 struct LoopInfo {
     offset: u64,
     size_limit: u64,
     flags: u32,
     file_name: [u8; 64],
+}
+
+impl Default for LoopInfo {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            size_limit: 0,
+            flags: 0,
+            file_name: [0; 64],
+        }
+    }
 }
 
 fn validate_block_size(block_size: u32) -> Result<(), FsError> {
