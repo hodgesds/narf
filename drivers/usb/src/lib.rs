@@ -34,6 +34,7 @@ pub mod dfu;
 pub mod dwc2;
 pub mod dwc2_host;
 pub mod dwc3;
+pub mod dwc3_core;
 pub mod dwc3_gadget;
 pub mod dwc3_glue;
 pub mod ehci;
@@ -306,6 +307,13 @@ pub fn register_initcalls() {
     // identification; binds nothing where the node is absent.
     narf_init::register(Stage::Subsys, "dwc2", || {
         dwc2::register_dt_driver();
+        InitResult::Ok
+    });
+    // DWC3 (SoC USB3, #1061): DT claim; host mode fronts the
+    // xHCI stack, peripheral mode runs the UDC + CDC-ACM
+    // gadget. Binds nothing where the node is absent.
+    narf_init::register(Stage::Subsys, "dwc3", || {
+        dwc3_core::register_dt_driver();
         InitResult::Ok
     });
     // Stage::Device runs after Stage::Subsys, so the xHCI controller

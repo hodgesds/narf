@@ -71,7 +71,10 @@ use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
+use narf_bus::{
+    enable_msix, map_bar, BarKind, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
+    MsixTable,
+};
 use narf_capabilities::{Cap, Write};
 use narf_io::{alloc_coherent, DmaBuffer};
 use narf_lib::id::DomainId;
@@ -1463,7 +1466,22 @@ impl Xhci {
     ) -> Result<Self, XhciError> {
         // SAFETY: caller-authority.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| XhciError::BarMapFailed)?;
+        // SAFETY: caller owns BAR0 exclusively.
+        unsafe { Self::bring_up_mmio(device, cap, mmio) }
+    }
 
+    /// Bring up over an already-mapped register window: the
+    /// platform (DT) entry point DWC3 host mode fronts
+    /// (#1061), where the xHCI register file is the SoC
+    /// window base rather than a PCI BAR.
+    ///
+    /// # Safety
+    /// Caller owns the window exclusively.
+    pub unsafe fn bring_up_mmio(
+        device: &BusDevice,
+        cap: &Cap<BusDeviceCap, Write>,
+        mmio: MmioRegion,
+    ) -> Result<Self, XhciError> {
         if mmio.len < 0x20 {
             return Err(XhciError::BarMapFailed);
         }
@@ -1800,8 +1818,8 @@ impl Xhci {
         // is non-zero.
         // SAFETY: same.
         let p2 = unsafe { mmio.read32(0x08) }; // HCSPARAMS2
-        let max_scratch_hi = ((p2 >> 21) & 0x1F) as u32;
-        let max_scratch_lo = ((p2 >> 27) & 0x1F) as u32;
+        let max_scratch_hi = (p2 >> 21) & 0x1F;
+        let max_scratch_lo = (p2 >> 27) & 0x1F;
         let max_scratch = (max_scratch_hi << 5) | max_scratch_lo;
         let mut scratch_pages: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::new();
         let scratch = if max_scratch > 0 {
@@ -2112,15 +2130,22 @@ impl Xhci {
         // the MSI/INTx path. PCIe Base Spec §6.1 (MSI-X Capability) +
         // §6.1.4 (INTx Emulation) describe the fallback contract.
         //   <https://pcisig.com/specifications/pciexpress/>
-        let (msix, irq_vector, irq_mode) = match Self::try_enable_msix(cap, device) {
-            Ok((tbl, v)) => (Some(tbl), Some(v), IrqMode::Msix),
-            Err(_) => match Self::try_enable_msi(cap, device) {
-                Ok(v) => (None, Some(v), IrqMode::Msi),
-                Err(_) => match Self::try_install_intx(cap, device) {
-                    Some(v) => (None, Some(v), IrqMode::Intx),
-                    None => (None, None, IrqMode::Polling),
+        // Platform (DT) controllers have no PCI MSI/INTx to
+        // enable; they run polling until a DT interrupt
+        // binding lands (#1061).
+        let (msix, irq_vector, irq_mode) = if matches!(device.kind, BusKind::DtPlatform { .. }) {
+            (None, None, IrqMode::Polling)
+        } else {
+            match Self::try_enable_msix(cap, device) {
+                Ok((tbl, v)) => (Some(tbl), Some(v), IrqMode::Msix),
+                Err(_) => match Self::try_enable_msi(cap, device) {
+                    Ok(v) => (None, Some(v), IrqMode::Msi),
+                    Err(_) => match Self::try_install_intx(cap, device) {
+                        Some(v) => (None, Some(v), IrqMode::Intx),
+                        None => (None, None, IrqMode::Polling),
+                    },
                 },
-            },
+            }
         };
 
         Ok(Self {
@@ -7581,7 +7606,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     )
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: caller-authority.
-    let mut dev = match unsafe { Xhci::bring_up(&device, &cap) } {
+    let dev = match unsafe { Xhci::bring_up(&device, &cap) } {
         Ok(d) => d,
         Err(e) => {
             use core::fmt::Write as _;
@@ -7596,6 +7621,18 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    register_controller(dev, &device, &cap)
+}
+
+/// Register a brought-up controller: assign its `xhci<N>` id,
+/// publish it to the supervisor, arm interrupts, record the
+/// bound driver and PM handlers. Shared by the PCI probe and
+/// the platform (DT) probe DWC3 host mode fronts (#1061).
+fn register_controller(
+    mut dev: Xhci,
+    device: &BusDevice,
+    cap: &Cap<BusDeviceCap, Write>,
+) -> Result<(), narf_bus::ProbeError> {
     let (controller, name, hook) = {
         let mut controllers = CONTROLLERS.lock();
         if controllers.len() >= MAX_CONTROLLERS {
@@ -7609,7 +7646,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         (controller, alloc::format!("xhci{id}"), hook)
     };
     IS_PROBED.store(true, core::sync::atomic::Ordering::Release);
-    controller.arm_interrupts(&device, &cap);
+    controller.arm_interrupts(device, cap);
     {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -7646,11 +7683,58 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         );
     }
     // xhci_ext_cap_init: devices behind vendor extended capabilities.
-    ext_caps::ext_cap_init(&device, &controller);
+    ext_caps::ext_cap_init(device, &controller);
     if let Some(hook) = hook {
         hook(controller);
     }
     Ok(())
+}
+
+/// Platform (DT) xHCI probe: the register window is an SoC
+/// `reg` window, not a PCI BAR — DWC3 host mode fronts this
+/// (#1061). The controller registers exactly like a PCI one
+/// and the USB supervisor enumerates it; interrupts run in
+/// polling mode until a DT interrupt binding lands. Class
+/// triple is USB xHCI (0x0C/0x03/0x30); vendor/device are 0,
+/// as for other non-PCI transports.
+pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
+    let device = BusDevice {
+        addr: BusAddr::Mmio(narf_memory::PhysAddr::new(base)),
+        id: DeviceId {
+            vendor: 0,
+            device: 0,
+            class: 0x0c_03_30,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::DtPlatform {
+            base: narf_memory::PhysAddr::new(base),
+            len,
+        },
+    };
+    if CONTROLLERS.lock().iter().any(|c| c.bus_addr == device.addr) {
+        return Ok(());
+    }
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    // SAFETY: the DT node is the claiming driver's exclusive
+    // claim and `base`/`len` are its firmware-described
+    // register window.
+    let region = unsafe {
+        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
+    }
+    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = MmioRegion {
+        phys: narf_memory::PhysAddr::new(base),
+        virt: region.va(),
+        len,
+        kind: BarKind::Mmio64 {
+            prefetchable: false,
+        },
+    };
+    // SAFETY: caller owns the window exclusively (above).
+    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    register_controller(dev, &device, &cap)
 }
 
 /// xHCI suspend handler — halts the controller (R/S bit cleared
