@@ -874,10 +874,10 @@ fn verify_hostname(leaf: &Certificate, hostname: &str) -> Result<(), X509Error> 
 }
 
 /// A trust store: a set of DER root certificates, provisioned at
-/// runtime. The store starts empty — there are no baked-in public
-/// roots; callers add roots via [`RootStore::add_root_der`] (for
-/// example from a provisioned Mozilla bundle or an enterprise CA).
-/// Fixtures build a store from a baked-in test CA.
+/// runtime. The store starts empty; callers add roots via
+/// [`RootStore::add_root_der`], or provision the baked-in Mozilla
+/// roots with [`ProvisionedRoots::baked`] (#1802). Fixtures build a
+/// store from a baked-in test CA.
 #[derive(Debug, Default)]
 pub struct RootStore<'a> {
     roots: Vec<Certificate<'a>>,
@@ -1030,7 +1030,29 @@ pub struct ProvisionedRoots {
     ders: Vec<Vec<u8>>,
 }
 
+/// The baked-in Mozilla root bundle (#1802): the NSS root
+/// programme as distributed by Debian/Ubuntu `ca-certificates`
+/// 20260816ubuntu0.24.04.2, imported 2026-12-20. Trust roots are
+/// source — committed under normal review and refreshed by
+/// re-import, never fetched at runtime (there is no in-kernel
+/// HTTP fetch). Three SHA-1-self-signed roots are excluded at
+/// import because this module deliberately rejects SHA-1; see
+/// the bundle header for provenance and the excluded names.
+pub const BAKED_ROOTS_PEM: &[u8] = include_bytes!("tls_roots/mozilla-roots.pem");
+
 impl ProvisionedRoots {
+    /// Provision the baked-in Mozilla roots ([`BAKED_ROOTS_PEM`]).
+    /// Same fail-closed contract as [`Self::from_pem_bundle`]: a
+    /// malformed baked bundle provisions nothing, so a bad
+    /// re-import is caught by the first caller (and by the
+    /// `smoke_baked_roots` kernel test) rather than silently
+    /// trusting a partial store. Pair with
+    /// [`Self::store_at`] so roots outside their validity window
+    /// at connection time are not pinned.
+    pub fn baked() -> Result<Self, X509Error> {
+        Self::from_pem_bundle(BAKED_ROOTS_PEM)
+    }
+
     /// Provision from a PEM bundle. Every block must decode and
     /// parse as a certificate.
     pub fn from_pem_bundle(pem: &[u8]) -> Result<Self, X509Error> {
@@ -1278,4 +1300,40 @@ mod pem_tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tls-x509", smoke_provisioned_roots_multi_bundle);
+
+    fn smoke_baked_roots() -> TestResult {
+        // The baked Mozilla bundle (#1802) must provision whole:
+        // every block parses, is a self-issued CA, and the count
+        // matches the import recorded in the bundle header (117 =
+        // 121 ca-certificates roots minus 3 SHA-1-self-signed
+        // exclusions and any locally injected CA). A re-import
+        // updates this count deliberately, never silently.
+        let Ok(roots) = ProvisionedRoots::baked() else {
+            return TestResult::Fail("baked Mozilla bundle must provision");
+        };
+        if roots.root_count() != 117 {
+            return TestResult::Fail("baked root count drift");
+        }
+        for der in &roots.ders {
+            let Ok(cert) = parse_certificate(der) else {
+                return TestResult::Fail("baked root must parse");
+            };
+            if !cert.is_ca || cert.subject != cert.issuer {
+                return TestResult::Fail("baked root must be a self-issued CA");
+            }
+        }
+        // At the import date (2026-12-20) essentially the whole
+        // bundle is inside its validity window; a store_at that
+        // pins almost nothing means the bundle has rotted.
+        match roots.store_at(1_797_724_800) {
+            Ok(store) if store.root_count() >= 110 => {}
+            _ => return TestResult::Fail("baked roots must be valid at import date"),
+        }
+        // Before every root's notBefore, fail closed.
+        if roots.store_at(0).is_ok() {
+            return TestResult::Fail("baked store_at(0) must fail closed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tls-x509", smoke_baked_roots);
 }

@@ -22,6 +22,14 @@ SPDX-FileCopyrightText = "NOASSERTION"
 SPDX-License-Identifier = "GPL-2.0-only"
 SPDX-FileComment = "Linux net/wireless/certs/sforshee.hex and net/wireless/certs/wens.hex"
 
+# Mozilla NSS root programme via Debian/Ubuntu ca-certificates
+# 20260816ubuntu0.24.04.2, imported 2026-12-20 (see bundle header).
+[[annotations]]
+path = "net/src/tls_roots/mozilla-roots.pem"
+SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-License-Identifier = "MPL-2.0"
+SPDX-FileComment = "Mozilla NSS root certificates via ca-certificates; trust roots are source, refreshed by re-import."
+
 [[annotations]]
 path = ["firmware/regdb/regulatory.db", "firmware/regdb/regulatory.db.p7s"]
 SPDX-FileCopyrightText = [

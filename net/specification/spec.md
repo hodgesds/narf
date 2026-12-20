@@ -3867,7 +3867,12 @@ its Ethernet driver brings up a link. References (public-only):
   —, `key_share_groups`, hostname-check flag); `RootStore`
   (empty by default, `add_root_der` provisioning; a pinned
   non-CA cert authenticates only itself as a leaf, never as an
-  issuer). Production ciphersuites (`Cipher`): TLS_AES_128_GCM_SHA256
+  issuer); `ProvisionedRoots` (owned DER from a PEM bundle /
+  multi-bundle store directory, validity-filtered `store_at`,
+  and `baked()` — the Mozilla NSS roots committed as source in
+  `net/src/tls_roots/mozilla-roots.pem`, refreshed by re-import,
+  never fetched at runtime; SHA-1-self-signed roots excluded at
+  import, fail-closed). Production ciphersuites (`Cipher`): TLS_AES_128_GCM_SHA256
   (0x1301), TLS_AES_256_GCM_SHA384 (0x1302) and
   TLS_CHACHA20_POLY1305_SHA256 (0x1303); a ServerHello selecting a
   suite not offered is refused. Record protection, the key schedule
