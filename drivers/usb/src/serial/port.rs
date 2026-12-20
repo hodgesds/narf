@@ -2113,13 +2113,17 @@ pub mod tests {
 
     // ── Suspend / resume replay (#763) ───────────────────────
 
+    /// One recorded control-IN request:
+    /// (slot, bmRequestType, bRequest, wValue, wIndex).
+    type RecordedControlIn = (u8, u8, u8, u16, u16);
+
     /// Recording `ControlTransport` fake: logs every transfer as
     /// (slot, xfer) and refuses transfers for scripted dead
     /// slots, so the replay executor runs against a fake
     /// conversation with no silicon.
     struct FakeTransport {
         log: IrqSafeSpinLock<Vec<(u8, ControlXfer)>>,
-        reads: IrqSafeSpinLock<Vec<(u8, u8, u8, u16, u16)>>,
+        reads: IrqSafeSpinLock<Vec<RecordedControlIn>>,
         dead: Vec<u8>,
     }
 
