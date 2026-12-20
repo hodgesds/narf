@@ -255,8 +255,8 @@ pub use mempolicy::{
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{
-    current_pager_name, install_pager, NoopPager, Pager, PagerAuthority, PagerError, SwapSlot,
-    ZpoolPager,
+    current_pager_name, discard_via_installed, install_pager, page_in_via_installed, NoopPager,
+    Pager, PagerAuthority, PagerError, SwapSlot, ZpoolPager, ZpoolPagerStats,
 };
 pub use swap::{
     add_swap_area, add_swap_area_tiered, backend_name as swap_backend_name,
