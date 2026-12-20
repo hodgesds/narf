@@ -34,6 +34,8 @@ narf-drivers-leds   = { path = "../leds" }
 narf-drivers-platform = { path = "../platform" }
 narf-kernel-test    = { path = "../../verification/kernel-test" }
 narf-bus            = { path = "../../bus" }
+narf-regulator      = { path = "../../regulator" }
+narf-firmware-fdt   = { path = "../../firmware/fdt" }
 narf-driver-runtime = { path = "../runtime" }
 narf-power          = { path = "../../power" }
 narf-memory         = { path = "../../memory" }
