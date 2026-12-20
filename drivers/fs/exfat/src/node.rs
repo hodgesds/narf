@@ -1394,7 +1394,13 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         let src = self
             .find_group(&src_groups, &old_utf16)
             .ok_or(FsError::NotFound)?;
-        let same_dir = self.state.lock().first_cluster == dest_dir.state.lock().first_cluster;
+        // Read each first cluster in its own statement: a spinlock
+        // guard temporary lives to the end of the full expression,
+        // so locking both sides of one comparison self-deadlocks
+        // when `dest_dir` is this same node (same-directory rename).
+        let src_first_cluster_of_dir = self.state.lock().first_cluster;
+        let dst_first_cluster_of_dir = dest_dir.state.lock().first_cluster;
+        let same_dir = src_first_cluster_of_dir == dst_first_cluster_of_dir;
         let (dst_clusters, dst_slots) = if same_dir {
             (src_clusters.clone(), src_slots.clone())
         } else {
