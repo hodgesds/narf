@@ -131,6 +131,13 @@ pub(super) const ENTRIES: &[Entry] = &[
         visible: || true,
     },
     Entry {
+        name: "loop-control",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_loop::DevLoopControl)),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
         name: "btrfs-control",
         file_type: FileType::Special,
         file: || Some(Arc::new(crate::devfs_misc::DevBtrfsControl)),
