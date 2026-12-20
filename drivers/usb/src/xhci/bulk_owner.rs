@@ -10,7 +10,11 @@
 //! Isochronous endpoints hold an [`IsochPool`] instead of a single
 //! [`State`]: up to [`ISOCH_PIPELINE_DEPTH`] TDs in flight at once
 //! (#2060), each with its own owner state, so Transfer Events route
-//! by originating TRB pointer to the slot that owns them.
+//! by originating TRB pointer to the slot that owns them. Bulk
+//! endpoints with xHCI streams (#833) hold a [`StreamPool`] of the
+//! same shape, one owner state per stream ID, so a UAS tag's TD on
+//! the status/data pipes completes independently of every other
+//! tag sharing the endpoint.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -34,6 +38,9 @@ pub struct Token {
     serial: u64,
     slot: u8,
     endpoint: u8,
+    /// xHCI stream ID the TD was posted on; 0 for a non-streamed
+    /// endpoint ring (#833).
+    stream: u32,
     trb: u64,
     length: usize,
     direction: Direction,
@@ -44,6 +51,9 @@ impl Token {
     }
     pub(super) fn endpoint(&self) -> u8 {
         self.endpoint
+    }
+    pub(super) fn stream(&self) -> u32 {
+        self.stream
     }
     pub(crate) fn generation(&self) -> u64 {
         self.generation
@@ -69,6 +79,8 @@ pub(super) struct Endpoint {
     pub generation: u64,
     pub slot: u8,
     pub dci: u8,
+    /// Stream ID within the endpoint; 0 = the default ring.
+    pub stream: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +89,9 @@ pub(super) struct StopIdentity {
     pub serial: u64,
     pub slot: u8,
     pub dci: u8,
+    /// Stream whose ring the Set TR Dequeue Pointer command must
+    /// name (dword 2 bits 31:16); 0 for a non-streamed endpoint.
+    pub stream: u32,
     /// Originating TRB pointer. Serials are per-owner-state, so
     /// two isoch pipeline slots can hold the same serial at once;
     /// the TRB pointer is what disambiguates them (#2060).
@@ -182,6 +197,7 @@ impl State {
             generation,
             slot,
             dci: endpoint,
+            stream,
         } = id;
         if generation == 0 || slot == 0 || !(2..=31).contains(&endpoint) {
             return Err(Error::Stale);
@@ -208,6 +224,7 @@ impl State {
             serial,
             slot,
             endpoint,
+            stream,
             trb,
             length,
             direction,
@@ -264,6 +281,7 @@ impl State {
             || pending.identity.generation != generation
             || pending.identity.slot != token.slot
             || pending.identity.dci != token.endpoint
+            || pending.identity.stream != token.stream
             || pending.serial != token.serial
             || pending.trb != token.trb
         {
@@ -292,6 +310,7 @@ impl State {
             serial: p.serial,
             slot: p.identity.slot,
             dci: p.identity.dci,
+            stream: p.identity.stream,
             trb: p.trb,
         })
     }
@@ -303,6 +322,7 @@ impl State {
             || p.identity.generation != id.generation
             || p.identity.slot != id.slot
             || p.identity.dci != id.dci
+            || p.identity.stream != id.stream
         {
             return Err(Error::Stale);
         }
@@ -340,6 +360,7 @@ impl State {
             serial: p.serial,
             slot: p.identity.slot,
             dci: p.identity.dci,
+            stream: p.identity.stream,
             trb: p.trb,
         }))
     }
@@ -577,6 +598,171 @@ impl IsochPool {
         self.slots[slot].finish_stop(id)?;
         for slot in self.slots.iter_mut() {
             slot.force_reset();
+        }
+        Ok(())
+    }
+}
+
+/// Per-endpoint bulk-stream pool (#833): one single-pending owner
+/// state per stream ID, indexed by stream ID (index 0 is the
+/// reserved stream and never begun). The endpoint state holds one
+/// transfer ring and one DMA page per stream, indexed the same
+/// way. Completion identity stays per-TD: Transfer Events route by
+/// originating TRB pointer, exactly as in [`IsochPool`], because
+/// the event itself does not name the stream it came from.
+///
+/// A stop retires only the stopped stream's TD. Stop Endpoint
+/// halts the whole endpoint, but the sibling streams' rings and
+/// queued TDs survive it; the stop coordinator re-rings their
+/// doorbells after Set TR Dequeue Pointer so they resume.
+#[derive(Debug)]
+pub(super) struct StreamPool {
+    slots: alloc::vec::Vec<State>,
+}
+impl StreamPool {
+    /// `entries` is the Primary Stream Array size (a power of
+    /// two); usable stream IDs are `1..entries`.
+    pub fn new(entries: u32) -> Self {
+        Self {
+            slots: (0..entries).map(|_| State::new()).collect(),
+        }
+    }
+
+    /// Any stream TD in flight on this endpoint.
+    pub fn active(&self) -> bool {
+        self.slots.iter().any(State::active)
+    }
+
+    /// Stream IDs with a TD in flight, for doorbell re-ringing
+    /// after an endpoint-wide Stop Endpoint.
+    pub fn active_streams(&self) -> alloc::vec::Vec<u32> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.active())
+            .map(|(stream, _)| stream as u32)
+            .collect()
+    }
+
+    /// Begin one TD on `stream` (see [`State::begin`] for the
+    /// publication contract). Stream 0 and IDs past the array are
+    /// stale, never begun.
+    pub fn begin_on(
+        &mut self,
+        stream: u32,
+        id: Endpoint,
+        direction: Direction,
+        length: usize,
+        publish: impl FnOnce() -> u64,
+    ) -> Result<Token, Error> {
+        if stream == 0 || id.stream != stream {
+            return Err(Error::Stale);
+        }
+        let state = self.slots.get_mut(stream as usize).ok_or(Error::Stale)?;
+        state.begin(id, direction, length, publish)
+    }
+
+    /// Route a Transfer Event to the stream whose TD it names.
+    /// Exact pointer matches win over the stopping quarantine, as
+    /// in [`IsochPool::record`]: a sibling stream's genuine
+    /// completion latches even while another stream is mid-stop.
+    pub fn record(&mut self, event: super::event_wait::Event) -> bool {
+        for slot in self.slots.iter_mut() {
+            if slot.record_exact(event) {
+                return true;
+            }
+        }
+        self.slots.iter().any(|slot| slot.quarantines(&event))
+    }
+
+    pub fn take_matching(
+        &mut self,
+        predicate: &mut dyn FnMut(&super::event_wait::Event) -> bool,
+    ) -> Result<Option<super::event_wait::Event>, Error> {
+        for slot in self.slots.iter_mut() {
+            if let Some(event) = slot.take_matching(predicate)? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    fn slot_of(&self, token: &Token) -> Option<usize> {
+        let stream = token.stream as usize;
+        (token.stream != 0
+            && self
+                .slots
+                .get(stream)
+                .is_some_and(|slot| slot.pending_trb() == Some(token.trb)))
+        .then_some(stream)
+    }
+
+    /// Route validation to the stream holding `token`'s TD.
+    pub fn validate(&self, generation: u64, token: &Token) -> Result<(), Error> {
+        let slot = self.slot_of(token).ok_or(Error::Stale)?;
+        self.slots[slot].validate(generation, token)
+    }
+
+    /// Complete `token`'s TD from its stream's owner state, with
+    /// the bulk completion discipline of [`State::complete`].
+    pub fn complete(
+        &mut self,
+        generation: u64,
+        token: &Token,
+        event: &[u32; 4],
+        consume: impl FnOnce(usize),
+    ) -> Result<Option<usize>, Error> {
+        let slot = self.slot_of(token).ok_or(Error::Stale)?;
+        self.slots[slot].complete(generation, token, event, consume)
+    }
+
+    /// Route a stop claim to the stream holding `token`'s TD.
+    pub fn begin_stop(&mut self, generation: u64, token: &Token) -> Result<StopIdentity, Error> {
+        let slot = self.slot_of(token).ok_or(Error::Stale)?;
+        self.slots[slot].begin_stop(generation, token)
+    }
+
+    pub fn validate_stop(&self, id: StopIdentity) -> Result<(), Error> {
+        let slot = self.slots.get(id.stream as usize).ok_or(Error::Stale)?;
+        slot.validate_stop(id)
+    }
+
+    /// Finish a stop: release only the stopped stream's TD. The
+    /// sibling streams were halted by the endpoint-wide Stop
+    /// Endpoint but their TDs remain queued on their rings; the
+    /// caller re-rings their doorbells to resume them.
+    pub fn finish_stop(&mut self, id: StopIdentity) -> Result<(), Error> {
+        let slot = self.slots.get_mut(id.stream as usize).ok_or(Error::Stale)?;
+        slot.finish_stop(id)
+    }
+
+    /// Begin halt recovery for every stream at once: quarantine
+    /// each retained TD so no Transfer Event for this endpoint
+    /// enters the lossy global queues while Reset Endpoint + the
+    /// per-stream Set TR Dequeue Pointer sequence runs. Returns
+    /// one identity per retained TD.
+    pub fn begin_halt_recovery(
+        &mut self,
+        generation: u64,
+    ) -> Result<alloc::vec::Vec<StopIdentity>, Error> {
+        let mut identities = alloc::vec::Vec::new();
+        for slot in self.slots.iter_mut() {
+            if let Some(id) = slot.begin_halt_recovery(generation)? {
+                identities.push(id);
+            }
+        }
+        Ok(identities)
+    }
+
+    /// Finish halt recovery after the hardware sequence proved
+    /// every stream ring dead at its canonical cursor: release
+    /// every retained TD. Tokens for them go stale.
+    pub fn finish_halt_recovery(&mut self, identities: &[StopIdentity]) -> Result<(), Error> {
+        for id in identities {
+            self.finish_stop(*id)?;
+        }
+        if self.active() {
+            return Err(Error::Stale);
         }
         Ok(())
     }

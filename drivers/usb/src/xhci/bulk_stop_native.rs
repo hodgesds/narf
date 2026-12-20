@@ -3,10 +3,14 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! xHCI adapter for the real Stop Endpoint / Set TR Dequeue coordinator.
-//! Serves both the bulk TDs (`Xhci::stop_bulk`) and the isochronous
-//! TDs (`Xhci::stop_isoch`, #885 timeout retirement): the coordinator
-//! is endpoint-type agnostic, and the claim/context/commit steps
-//! dispatch on the endpoint kind to the matching owner state.
+//! Serves the bulk TDs (`Xhci::stop_bulk`, streamed or not — #833),
+//! and the isochronous TDs (`Xhci::stop_isoch`, #885 timeout
+//! retirement): the coordinator is endpoint-type agnostic, and the
+//! claim/context/commit steps dispatch on the endpoint kind (and,
+//! for bulk, on the token's stream) to the matching owner state.
+//! Stopping one stream halts the whole endpoint (Stop Endpoint has
+//! no stream field); the sibling streams' TDs stay queued and
+//! commit re-rings their doorbells so they resume.
 use super::{
     bulk_owner,
     bulk_stop::{self, Bus, Context, Plan},
@@ -49,20 +53,33 @@ impl Bus for Xhci {
             ep.isoch
                 .begin_stop(device.generation, token)
                 .map_err(super::bulk_error)?
+        } else if token.stream() != 0 {
+            ep.streams
+                .as_mut()
+                .ok_or(XhciError::CmdFailed(0xfa))?
+                .owners
+                .begin_stop(device.generation, token)
+                .map_err(super::bulk_error)?
         } else {
             ep.bulk
                 .begin_stop(device.generation, token)
                 .map_err(super::bulk_error)?
         };
+        // The plan's ring/cursor are the stopped TD's own ring: a
+        // stream ring for a streamed TD, the endpoint ring else.
+        let (ring, enq, pcs) = if identity.stream != 0 {
+            let streams = ep.streams.as_ref().ok_or(XhciError::CmdFailed(0xfa))?;
+            let idx = identity.stream as usize;
+            (
+                streams.rings[idx].dma_addr().raw(),
+                streams.enq[idx],
+                streams.pcs[idx],
+            )
+        } else {
+            (ep.tr.dma_addr().raw(), ep.enq, ep.pcs)
+        };
         device.endpoint_configuration = true;
-        Plan::new(
-            identity,
-            ep.tr.dma_addr().raw(),
-            CTRL_TR_TRBS,
-            ep.enq,
-            ep.pcs,
-        )
-        .map_err(Into::into)
+        Plan::new(identity, ring, CTRL_TR_TRBS, enq, pcs).map_err(Into::into)
     }
     async fn command(&self, words: [u32; 4]) -> Result<(), XhciError> {
         let deadline = narf_time::Deadline::after_ms(250);
@@ -105,6 +122,13 @@ impl Bus for Xhci {
             ep.isoch
                 .validate_stop(plan.identity)
                 .map_err(super::bulk_error)?;
+        } else if plan.identity.stream != 0 {
+            ep.streams
+                .as_ref()
+                .ok_or(XhciError::CmdFailed(0xfa))?
+                .owners
+                .validate_stop(plan.identity)
+                .map_err(super::bulk_error)?;
         } else {
             ep.bulk
                 .validate_stop(plan.identity)
@@ -120,6 +144,22 @@ impl Bus for Xhci {
                 core::ptr::read_volatile(d._device_ctx.cpu_ptr_at::<u32>(offset as u64)),
                 core::ptr::read_volatile(d._device_ctx.cpu_ptr_at::<u64>(offset as u64 + 8)),
             )
+        };
+        // A streamed endpoint's output-context dequeue references
+        // the stream array; the stopped stream's own dequeue (with
+        // SCT/DCS low bits) lives in its Stream Context, which the
+        // xHC updates on Stop / Set TR Dequeue Pointer.
+        let dequeue = if plan.identity.stream != 0 {
+            let streams = ep.streams.as_ref().ok_or(XhciError::CmdFailed(0xfa))?;
+            let off = u64::from(plan.identity.stream) * super::streams::STREAM_CTX_BYTES as u64;
+            streams.psa.sync(off as usize, 16);
+            device_dma_barrier();
+            // SAFETY: the stream ID was validated against the
+            // array at begin; its 16-byte context lies in the
+            // retained array page.
+            unsafe { core::ptr::read_volatile(streams.psa.cpu_ptr_at::<u64>(off)) }
+        } else {
+            dequeue
         };
         Ok(Context {
             state: (state & 7) as u8,
@@ -138,40 +178,67 @@ impl Bus for Xhci {
         Ok(())
     }
     fn commit(&self, plan: Plan) -> Result<(), XhciError> {
-        let mut devices = self.devices.lock();
-        let d = devices
-            .get_mut(usize::from(plan.identity.slot))
-            .and_then(Option::as_mut)
-            .ok_or(XhciError::CmdFailed(0xfd))?;
-        if d.generation != plan.identity.generation || !d.endpoint_configuration {
-            return Err(XhciError::CmdFailed(0xfd));
+        let resume = {
+            let mut devices = self.devices.lock();
+            let d = devices
+                .get_mut(usize::from(plan.identity.slot))
+                .and_then(Option::as_mut)
+                .ok_or(XhciError::CmdFailed(0xfd))?;
+            if d.generation != plan.identity.generation || !d.endpoint_configuration {
+                return Err(XhciError::CmdFailed(0xfd));
+            }
+            let ep = d
+                .eps
+                .get_mut(usize::from(plan.identity.dci - 2))
+                .and_then(Option::as_mut)
+                .ok_or(XhciError::CmdFailed(0xfa))?;
+            let mut resume = alloc::vec::Vec::new();
+            if ep.kind.is_isochronous() {
+                ep.isoch
+                    .validate_stop(plan.identity)
+                    .map_err(super::bulk_error)?;
+                ep.enq = plan.enqueue;
+                ep.pcs = plan.cycle;
+                ep.isoch
+                    .finish_stop(plan.identity)
+                    .map_err(super::bulk_error)?;
+            } else if plan.identity.stream != 0 {
+                let streams = ep.streams.as_mut().ok_or(XhciError::CmdFailed(0xfa))?;
+                streams
+                    .owners
+                    .validate_stop(plan.identity)
+                    .map_err(super::bulk_error)?;
+                let idx = plan.identity.stream as usize;
+                streams.enq[idx] = plan.enqueue;
+                streams.pcs[idx] = plan.cycle;
+                streams
+                    .owners
+                    .finish_stop(plan.identity)
+                    .map_err(super::bulk_error)?;
+                // Stop Endpoint halted every stream; the siblings'
+                // TDs are still queued on their rings and resume
+                // when their doorbells ring again.
+                resume = streams.owners.active_streams();
+            } else {
+                ep.bulk
+                    .validate_stop(plan.identity)
+                    .map_err(super::bulk_error)?;
+                ep.enq = plan.enqueue;
+                ep.pcs = plan.cycle;
+                ep.bulk
+                    .finish_stop(plan.identity)
+                    .map_err(super::bulk_error)?;
+            }
+            d.endpoint_configuration = false;
+            resume
+        };
+        for stream in resume {
+            self.ring_slot_doorbell_stream(
+                plan.identity.slot,
+                u32::from(plan.identity.dci),
+                stream,
+            );
         }
-        let ep = d
-            .eps
-            .get_mut(usize::from(plan.identity.dci - 2))
-            .and_then(Option::as_mut)
-            .ok_or(XhciError::CmdFailed(0xfa))?;
-        if ep.kind.is_isochronous() {
-            ep.isoch
-                .validate_stop(plan.identity)
-                .map_err(super::bulk_error)?;
-        } else {
-            ep.bulk
-                .validate_stop(plan.identity)
-                .map_err(super::bulk_error)?;
-        }
-        ep.enq = plan.enqueue;
-        ep.pcs = plan.cycle;
-        if ep.kind.is_isochronous() {
-            ep.isoch
-                .finish_stop(plan.identity)
-                .map_err(super::bulk_error)?;
-        } else {
-            ep.bulk
-                .finish_stop(plan.identity)
-                .map_err(super::bulk_error)?;
-        }
-        d.endpoint_configuration = false;
         Ok(())
     }
 }

@@ -2,16 +2,19 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! USB Attached SCSI (UAS / UASP) — detection + streams negotiation.
+//! USB Attached SCSI (UAS / UASP) — detection, streams
+//! negotiation, and the Information Unit codecs (#833).
 //!
-//! Slice 1 of #833 identifies UAS interfaces in a Configuration
-//! Descriptor blob and negotiates the bulk-stream count the host
-//! controller and the device can both support. Slice 2a adds the
-//! Information Unit codecs and the tag allocator (the tag is the
-//! stream ID) below. It still does NOT move SCSI commands: the
-//! attach-cascade wiring and live queueing are slice 2b. Until then
-//! the attach cascade stays BOT-only, so a UAS device keeps working
-//! through its BOT alternate setting — just without queueing.
+//! This module identifies UAS interfaces in a Configuration
+//! Descriptor blob, negotiates the bulk-stream count the host
+//! controller and the device can both support, and encodes/decodes
+//! the Command / Sense / Response / Task Management IUs (the tag
+//! is the stream ID). The live queued transport that moves SCSI
+//! commands over the four pipes is
+//! [`crate::uas_transport`]; the attach cascade binds UAS first
+//! and falls back to the BOT alternate setting when negotiation
+//! or the UAS bind fails, so a UAS device keeps working either
+//! way — with queueing when streams negotiate.
 //!
 //! ## References
 //!
@@ -66,7 +69,7 @@
 //!   be 4, so an extra endpoint in the alternate setting is ignored
 //!   rather than fatal. The four pipes are what the transport needs.
 
-use crate::xhci::{cap, EndpointConfig, EndpointKind};
+use crate::xhci::{cap, EndpointConfig, EndpointKind, SsCompanion};
 
 /// Interface class for USB Mass Storage (USB 2.0 §9.6.5;
 /// Linux `USB_CLASS_MASS_STORAGE`).
@@ -171,14 +174,16 @@ pub const fn device_max_streams(bm_attributes: u8) -> u32 {
     }
 }
 
-/// Negotiated usable stream count: the most the host controller, the
+/// Negotiated stream-array size: the most the host controller, the
 /// device, and the request can all agree on, rounded down to a power
-/// of two. Returns `None` when fewer than two streams survive — stream
-/// ID 0 is reserved, so a single usable stream cannot carry a tag
-/// (Linux bulk-streams: do not request fewer than two streams).
+/// of two. The count is the Primary Stream Array size (Linux
+/// `num_streams`): it includes reserved stream ID 0, so usable tags
+/// are `1..count` and a count of 2 would queue exactly one command
+/// — no queueing at all. Returns `None` below 4 (three usable
+/// tags: at least two commands plus the task-management tag).
 pub fn negotiate_stream_count(hc_max: u32, dev_max: u32, requested: u32) -> Option<u32> {
     let min = hc_max.min(dev_max).min(requested);
-    if min < 2 {
+    if min < 4 {
         return None;
     }
     // Largest power of two <= min.
@@ -188,12 +193,13 @@ pub fn negotiate_stream_count(hc_max: u32, dev_max: u32, requested: u32) -> Opti
 /// Endpoint Context `MaxPStreams` value for a negotiated stream count
 /// (xHCI 1.2 §6.2.3 Table 6-8: the Primary Stream Array holds
 /// `2^(MaxPStreams+1)` entries, so `MaxPStreams = log2(count) - 1`).
-/// `None` unless `count` is a power of two in `2..=65536`
-/// (`MaxPStreams` is only valid at 1..=15). The caller must pass a
+/// `None` unless `count` is a power of two in `4..=65536`
+/// (`MaxPStreams` 0 means *no streams*, so a 2-entry array cannot
+/// be encoded; valid values are 1..=15). The caller must pass a
 /// count already clamped to the host controller's `MaxPSASize`, so
 /// the result never exceeds what the HC advertises.
 pub const fn max_pstreams_encode(stream_count: u32) -> Option<u8> {
-    if !stream_count.is_power_of_two() || stream_count < 2 {
+    if !stream_count.is_power_of_two() || stream_count < 4 {
         return None;
     }
     let exponent = stream_count.trailing_zeros();
@@ -206,10 +212,18 @@ pub const fn max_pstreams_encode(stream_count: u32) -> Option<u8> {
 /// The negotiated stream configuration for a [`UasEndpointSet`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UasStreams {
-    /// Usable stream IDs are 1..=`count` (stream 0 is reserved).
+    /// Primary Stream Array size, including reserved stream 0:
+    /// usable stream IDs (UAS tags) are `1..count`.
     pub count: u32,
     /// Endpoint Context `MaxPStreams` value for `count`.
     pub max_pstreams: u8,
+}
+
+impl UasStreams {
+    /// Usable tags: `count - 1` (stream 0 is reserved).
+    pub const fn usable_tags(&self) -> u32 {
+        self.count - 1
+    }
 }
 
 /// Negotiate streams for a detected UAS setting against the host
@@ -242,14 +256,13 @@ pub fn negotiate_streams(
 
 /// Binding preference: `Some((set, streams))` when the configuration
 /// blob carries a complete UAS alternate setting *and* the host
-/// controller and the device can negotiate at least two streams for
-/// it, `None` otherwise. `None` means "stay on BOT" — the current
-/// attach behaviour — never "fail the bind". The attach cascade does
-/// not call this yet: slice 2 wires it in alongside the Command /
-/// Status IU transport, which is what makes a UAS bind usable.
-/// `requested` is the stream count to ask for; pass
-/// [`UAS_REQUESTED_STREAMS`] (Linux's 256) unless a caller has a
-/// reason to ask for fewer.
+/// controller and the device can negotiate a usable stream array
+/// for it, `None` otherwise. `None` means "stay on BOT", never
+/// "fail the bind": the MSC attach tries UAS first and falls back
+/// to the BOT alternate setting on any UAS bind failure.
+/// `requested` is the stream-array size to ask for; the attach
+/// path caps it at 32 entries (31 tags) to bound the per-stream
+/// ring/DMA allocation.
 pub fn prefer_uas(
     cfg: &[u8],
     max_psa_size: u8,
@@ -362,8 +375,15 @@ pub fn find_uas_endpoints(cfg: &[u8]) -> Result<UasEndpointSet, UasError> {
                     }
                     if let Some(p) = pending.as_mut() {
                         p.max_streams = device_max_streams(cfg[i + 3]);
+                        // Retain the companion itself: configure
+                        // needs bMaxBurst for the Endpoint Context,
+                        // in whichever descriptor order it arrived.
+                        p.ep.companion = SsCompanion::parse(&cfg[i..i + len]);
                         if let Some(slot) = p.bound_slot {
                             pipe_streams[slot] = p.max_streams;
+                            if let Some(pipe) = pipes[slot].as_mut() {
+                                pipe.companion = p.ep.companion;
+                            }
                         }
                     }
                 }
@@ -460,7 +480,7 @@ fn finish_uas(
     }
 }
 
-// ── Information Units (slice 2a of #833) ─────────────────────────
+// ── Information Units (#833) ────────────────────────────────────
 //
 // Wire layouts per T10 UAS / UASP rev 1.0 as mirrored by Linux
 // `drivers/usb/storage/uas.c` (`struct iu`, `struct command_iu`,
@@ -1030,13 +1050,14 @@ mod tests {
         assert_eq!(negotiate_stream_count(65536, 32, 16), Some(16));
         assert_eq!(negotiate_stream_count(65536, 32, 20), Some(16));
         assert_eq!(negotiate_stream_count(4, 4, 4), Some(4));
-        assert_eq!(negotiate_stream_count(3, 3, 3), Some(2));
+        assert_eq!(negotiate_stream_count(3, 3, 3), None);
+        assert_eq!(negotiate_stream_count(2, 32, 256), None);
         assert_eq!(negotiate_stream_count(0, 32, 256), None);
         assert_eq!(negotiate_stream_count(65536, 0, 256), None);
         assert_eq!(negotiate_stream_count(65536, 1, 256), None);
         assert_eq!(negotiate_stream_count(65536, 32, 1), None);
         // MaxPStreams encode: PSA entries 2^(v+1) = count.
-        assert_eq!(max_pstreams_encode(2), Some(0));
+        assert_eq!(max_pstreams_encode(2), None);
         assert_eq!(max_pstreams_encode(4), Some(1));
         assert_eq!(max_pstreams_encode(32), Some(4));
         assert_eq!(max_pstreams_encode(65536), Some(15));
