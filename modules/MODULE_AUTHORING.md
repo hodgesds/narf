@@ -328,6 +328,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_monitor_begin` | `(u64, u32, *mut u64) -> i32` | begin AF_PACKET monitor publication on this module's own device/interface; returns an opaque token; requires `NetIface` |
 | `narf_netif_monitor_frame` | `(u64, u64, *const u8, usize) -> i32` | publish one radiotap+MPDU buffer only to AF_PACKET, under a monitor token; requires `NetIface` |
 | `narf_netif_monitor_end` | `(u64, u64) -> i32` | end the capture a monitor token issued and drop its handle; requires `NetIface` |
+| `narf_netif_monitor_enable_tx` | `(u64, u64, usize) -> i32` | register the module radiotap injection callback `extern "C" fn(dev, frame, len) -> i32` for a monitor token capture generation; retired with the generation; requires `NetIface` |
 | `narf_wireless_open` | `(u64, u32, u32, *mut u64) -> i32` | open a versioned permanent wireless host on this module's existing probe device; requires `NetIface` |
 | `narf_wireless_open_with_event` | `(u64, u32, u32, usize, *mut u64) -> i32` | open a versioned permanent wireless host with a per-session event callback for native-to-module control-plane events; requires `NetIface` |
 | `narf_wireless_submit` | `(u64, u64, u32, *const u8, usize, *mut u64) -> i32` | copy one bounded family-protocol request into retained host work; only poll's terminal result completes it; requires `NetIface` |

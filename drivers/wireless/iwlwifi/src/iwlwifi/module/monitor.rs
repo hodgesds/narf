@@ -15,8 +15,13 @@
 //! channel by default) and starts the native listener on administrative UP.
 //! The capture token is the kernel's (`narf_netif_monitor_begin`), taken
 //! only after the listener's firmware receipts, as built in. Injection is
-//! not carried: the KABI has no monitor TX hook, so the listener is started
-//! receive-only.
+//! carried through the KABI monitor-TX hook
+//! (`narf_netif_monitor_enable_tx`): radiotap transmits on the monitor
+//! netdev reach the radio callback bound to the capture generation and
+//! buffer into the same `monitor_session::InjectQueue` the built-in hook
+//! uses, drained by the service step onto the monitor station queue. A
+//! listener whose emission program is refused stays receive-only: no hook
+//! is registered and transmits drop, as mac80211's refusal drops them.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -25,6 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_wireless::monitor::Channel;
 use narf_wireless::WirelessError;
 
+use super::super::monitor_session::InjectQueue;
 use super::super::monitor_wire;
 use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 
@@ -35,6 +41,7 @@ mod ffi {
         pub fn narf_netif_monitor_begin(dev: u64, ifindex: u32, out_token: *mut u64) -> i32;
         pub fn narf_netif_monitor_frame(dev: u64, token: u64, frame: *const u8, len: usize) -> i32;
         pub fn narf_netif_monitor_end(dev: u64, token: u64) -> i32;
+        pub fn narf_netif_monitor_enable_tx(dev: u64, token: u64, callback: usize) -> i32;
     }
 }
 
@@ -71,6 +78,9 @@ pub(super) struct Host {
     /// A native start failed for this administrative UP: retry only after
     /// DOWN or a new channel selection, never in a service loop.
     refused: AtomicBool,
+    /// Injected frames from the KABI monitor-TX hook, drained by the
+    /// service step (`monitor_session::drain_injection`).
+    pub inject_queue: InjectQueue,
 }
 
 impl Host {
@@ -82,6 +92,7 @@ impl Host {
             channel: IrqSafeSpinLock::new(None),
             token: IrqSafeSpinLock::new(None),
             refused: AtomicBool::new(false),
+            inject_queue: InjectQueue::new(),
         })
     }
 
@@ -206,8 +217,16 @@ impl Host {
     }
 
     /// Begin AF_PACKET publication after the listener's receipts
-    /// (`begin_monitor_rx` built in). `false` when the kernel refused.
-    pub fn begin(&self) -> bool {
+    /// (`begin_monitor_rx` built in), and, when the listener installed an
+    /// emission program (`injecting`), register `tx_callback` as the
+    /// generation's injection hook (`enable_monitor_tx` built in). A
+    /// refused hook leaves the capture receive-only. `false` when the
+    /// kernel refused the capture itself.
+    pub fn begin(
+        &self,
+        injecting: bool,
+        tx_callback: extern "C" fn(u64, *const u8, usize) -> i32,
+    ) -> bool {
         let mut token = 0u64;
         // SAFETY: `token` is a live local.
         let rc =
@@ -217,11 +236,36 @@ impl Host {
             return false;
         }
         *self.token.lock() = Some(token);
+        if injecting && self.inject_queue.open().is_some() {
+            // SAFETY: `tx_callback` is this module's own text; the kernel
+            // retires the hook with the capture generation.
+            let rc = unsafe {
+                ffi::narf_netif_monitor_enable_tx(super::device(), token, tx_callback as usize)
+            };
+            if rc != 0 {
+                super::netdev::log(format_args!(
+                    "monitor injection hook refused ({rc}); receive-only"
+                ));
+                self.inject_queue.close();
+            }
+        }
         true
     }
 
-    /// Retire the capture token (`end_monitor_rx`).
+    /// The KABI injection callback body: buffer one radiotap frame for
+    /// the current capture generation. Refused while no emission program
+    /// is installed or after the listener retired.
+    pub fn inject_frame(&self, frame: &[u8]) -> i32 {
+        match self.inject_queue.inject_current(frame) {
+            Ok(()) => 0,
+            Err(()) => EOPNOTSUPP,
+        }
+    }
+
+    /// Retire the capture token (`end_monitor_rx`) and its injection
+    /// generation.
     pub fn end(&self) {
+        self.inject_queue.close();
         let token = self.token.lock().take();
         if let Some(token) = token {
             // SAFETY: `token` is a handle this module's begin call returned.
@@ -264,50 +308,31 @@ pub(super) fn default_channel(channels: &[u8]) -> Option<Channel> {
     })
 }
 
-/// Monitor injection admission in the module build (issue
-/// #2982): capture is carried, injection is not, because
-/// the KABI has no monitor TX hook. The refusal is named
-/// (not a generic unsupported) so the slice that adds the
-/// hook flips exactly this decision; injection also needs
-/// an active monitor session even once the hook exists.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MonitorInjectAdmission {
-    Allow,
-    RefuseNoKabiTxHook,
-    RefuseNoSession,
-}
-
-/// Decide a monitor injection request in `iwlwifi.ko`.
-#[allow(dead_code)] // wired by the KABI TX hook slice under #2982
-pub fn monitor_inject_admission(
-    kabi_tx_hook: bool,
-    session_active: bool,
-) -> MonitorInjectAdmission {
-    if !kabi_tx_hook {
-        MonitorInjectAdmission::RefuseNoKabiTxHook
-    } else if !session_active {
-        MonitorInjectAdmission::RefuseNoSession
-    } else {
-        MonitorInjectAdmission::Allow
-    }
-}
-
 #[cfg(any(test, feature = "kernel-test"))]
-mod flood2_2982_tests {
+mod monitor_tx_tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn smoke_iwlwifi_ko_monitor_inject_admission() -> TestResult {
-        if monitor_inject_admission(false, true) != MonitorInjectAdmission::RefuseNoKabiTxHook
-            || monitor_inject_admission(true, false) != MonitorInjectAdmission::RefuseNoSession
-            || monitor_inject_admission(true, true) != MonitorInjectAdmission::Allow
-        {
-            return TestResult::Fail("no KABI hook refuses by name; session required");
+    fn smoke_iwlwifi_ko_monitor_inject_queue_generation_fence() -> TestResult {
+        let host = Host::boxed(true, 7);
+        // No emission program: the queue is closed and refuses.
+        if host.inject_frame(&[0u8; 32]) == 0 {
+            return TestResult::Fail("closed injection queue accepted a frame");
+        }
+        if host.inject_queue.open().is_none() || host.inject_frame(&[0u8; 32]) != 0 {
+            return TestResult::Fail("open injection queue refused a frame");
+        }
+        if host.inject_queue.next().is_none() {
+            return TestResult::Fail("injected frame was not buffered");
+        }
+        host.end();
+        if host.inject_frame(&[0u8; 32]) == 0 || host.inject_queue.next().is_some() {
+            return TestResult::Fail("retired injection generation kept its queue");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/wireless/iwlwifi",
-        smoke_iwlwifi_ko_monitor_inject_admission
+        smoke_iwlwifi_ko_monitor_inject_queue_generation_fence
     );
 }
