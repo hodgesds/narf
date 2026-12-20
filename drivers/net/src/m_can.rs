@@ -113,9 +113,7 @@ mod cccr {
 
 /// PSR bits.
 mod psr {
-    pub const LEC_MASK: u32 = 0x7;
     pub const EP: u32 = 1 << 5;
-    pub const EW: u32 = 1 << 6;
     pub const BO: u32 = 1 << 7;
 }
 

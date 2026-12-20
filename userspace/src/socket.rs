@@ -5152,7 +5152,6 @@ impl FileOps for SocketFile {
             Packet(Arc<narf_net::raw_sock::PacketSock>),
             Key(Arc<narf_net::key::PfkeySock>),
             Can(Arc<narf_net::can::CanSock>),
-            Can(Arc<narf_net::can::CanSock>),
             Legacy,
         }
         let d = match &*self.state.lock() {
@@ -5323,6 +5322,7 @@ impl SocketFile {
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
             Key(Arc<narf_net::key::PfkeySock>),
+            Can(Arc<narf_net::can::CanSock>),
             // AF_ALG: the datagram cell, reconciled to what a parked send or
             // receive can make progress on (`AlgState::wake_mask`).
             Alg(u32),
