@@ -2,18 +2,21 @@
 
 Clean room MINIX filesystem driver for NARF.
 
-## Status: Read-only first cut
+## Status: Read/write
 
 - [x] Volume mount (V1, V2, V3 superblock magic detection)
 - [x] Inode lookup by number
 - [x] Directory walk (fixed-size entries)
-- [x] File data read via direct + single-indirect + double-indirect zone pointers
-- [x] V2/V3 triple-indirect zone pointers
-- [x] `lookup_async` / `lookup_dir_async` / `enumerate_async`
-- [x] `read` for files
-- [ ] Write paths (TODO — needs the bitmap allocator)
-- [ ] Symlinks (TODO — only the layout markers parse)
-- [ ] Bitmap-based block / inode allocator (TODO — write-only)
+- [x] File data read/write via direct + single/double-indirect zone
+      pointers (V2/V3 triple-indirect too), truncate grow/shrink
+- [x] Bitmap-based inode / zone allocator
+- [x] Create / mkdir / unlink / rmdir / symlink
+- [x] Rename with replacement, cross-directory moves
+      (`RENAME_NOREPLACE` / `RENAME_EXCHANGE`), hard links
+- [x] `mknod` character/block/FIFO inodes (device number in
+      `i_zone[0]`), pathname sockets
+- [x] `chmod` / `chown` / `utimens` persisted (16-bit ids,
+      whole-second timestamps)
 
 ## Version targeted
 

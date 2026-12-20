@@ -2677,3 +2677,218 @@ kernel_test_in!(
     "drivers/fs/minix/readdir",
     smoke_minix_readdir_positions_survive_unlinks
 );
+
+// ── Namespace + metadata completion ──────────────────────────────────
+//
+// Rename replacement / cross-directory / exchange, hard links,
+// mknod, and the chmod/chown/utimens hooks — the operations that
+// used to fall through to the trait defaults (rename refused an
+// existing target outright).
+
+fn mount_minix3() -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use super::volume::MinixVolume;
+
+    let img = build_minix3_image(b"hello minix\n");
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = poll_once(MinixVolume::mount(device, DomainId::DRIVER_0))?.ok()?;
+    Some(volume.root())
+}
+
+fn smoke_minix_rename_replace_link_exchange() -> TestResult {
+    use narf_filesystem::{FileType, FsError};
+
+    let Some(root) = mount_minix3() else {
+        return TestResult::Fail("mount failed");
+    };
+    // Two files; rename replaces the victim (Linux semantics).
+    let Some(Ok(_)) = poll_once(root.create("a.txt")) else {
+        return TestResult::Fail("create a.txt failed");
+    };
+    let Some(Ok(_)) = poll_once(root.create("b.txt")) else {
+        return TestResult::Fail("create b.txt failed");
+    };
+    let Some(Ok(a)) = poll_once(root.lookup_async("a.txt")) else {
+        return TestResult::Fail("lookup a.txt failed");
+    };
+    let a_ino = a.ino();
+    if !matches!(poll_once(root.rename("a.txt", "b.txt")), Some(Ok(()))) {
+        return TestResult::Fail("rename over existing file refused");
+    }
+    if poll_once(root.lookup_async("a.txt")).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("old name survived rename");
+    }
+    let Some(Ok(b)) = poll_once(root.lookup_async("b.txt")) else {
+        return TestResult::Fail("lookup b.txt after rename failed");
+    };
+    if b.ino() != a_ino {
+        return TestResult::Fail("rename did not keep the inode");
+    }
+    // RENAME_NOREPLACE refuses an existing target.
+    let Some(Ok(_)) = poll_once(root.create("c.txt")) else {
+        return TestResult::Fail("create c.txt failed");
+    };
+    if !matches!(
+        poll_once(root.rename_to("c.txt", &*root, "b.txt", 1)),
+        Some(Err(FsError::AlreadyExists))
+    ) {
+        return TestResult::Fail("RENAME_NOREPLACE did not refuse");
+    }
+    // Hard link: second name, nlink 2, unlink one name keeps data.
+    if !matches!(poll_once(root.link("b.txt", "b-link.txt")), Some(Ok(()))) {
+        return TestResult::Fail("hard link failed");
+    }
+    let Some(Ok(linked)) = poll_once(root.lookup_async("b-link.txt")) else {
+        return TestResult::Fail("lookup hard link failed");
+    };
+    if linked.ino() != a_ino || linked.inode_attrs().nlink != 2 {
+        return TestResult::Fail("hard link inode/nlink wrong");
+    }
+    if !matches!(poll_once(root.unlink("b.txt")), Some(Ok(()))) {
+        return TestResult::Fail("unlink one hard-link name failed");
+    }
+    let Some(Ok(linked)) = poll_once(root.lookup_async("b-link.txt")) else {
+        return TestResult::Fail("hard link died with the other name");
+    };
+    if linked.inode_attrs().nlink != 1 {
+        return TestResult::Fail("nlink not decremented by unlink");
+    }
+    // Cross-directory move of a directory repoints `..` and the
+    // parents' link counts; exchange swaps two entries.
+    let Some(Ok(_)) = poll_once(root.mkdir("d1")) else {
+        return TestResult::Fail("mkdir d1 failed");
+    };
+    let Some(Ok(_)) = poll_once(root.mkdir("d2")) else {
+        return TestResult::Fail("mkdir d2 failed");
+    };
+    let Some(Ok(d1)) = poll_once(root.lookup_dir_async("d1")) else {
+        return TestResult::Fail("lookup_dir d1 failed");
+    };
+    let Some(Ok(_)) = poll_once(d1.mkdir("inner")) else {
+        return TestResult::Fail("mkdir d1/inner failed");
+    };
+    let Some(Ok(d2)) = poll_once(root.lookup_dir_async("d2")) else {
+        return TestResult::Fail("lookup_dir d2 failed");
+    };
+    let root_nlink_before = root.inode_attrs().nlink;
+    if !matches!(
+        poll_once(d1.rename_to("inner", &*d2, "inner", 0)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("cross-directory dir rename failed");
+    }
+    let Some(Ok(inner)) = poll_once(d2.lookup_dir_async("inner")) else {
+        return TestResult::Fail("moved dir not in d2");
+    };
+    let Some(Ok(entries)) = poll_once(inner.enumerate_async(0, 8)) else {
+        return TestResult::Fail("enumerate moved dir failed");
+    };
+    if !entries
+        .iter()
+        .any(|(n, ft)| n == ".." && *ft == FileType::Dir)
+    {
+        return TestResult::Fail("moved dir lost ..");
+    }
+    // Root gained no subdirectory; d1 lost one, d2 gained one.
+    if root.inode_attrs().nlink != root_nlink_before {
+        return TestResult::Fail("root nlink moved on cross-dir rename");
+    }
+    // Moving a directory into its own subtree is refused.
+    if poll_once(root.rename_to("d2", &*inner, "loop", 0)).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("rename into own subtree allowed");
+    }
+    // Exchange c.txt with the hard-linked file.
+    if !matches!(
+        poll_once(root.rename_to("c.txt", &*root, "b-link.txt", 2)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("RENAME_EXCHANGE failed");
+    }
+    let Some(Ok(c_now)) = poll_once(root.lookup_async("c.txt")) else {
+        return TestResult::Fail("lookup c.txt after exchange failed");
+    };
+    if c_now.ino() != a_ino {
+        return TestResult::Fail("exchange did not swap inodes");
+    }
+    // Hard-linking a directory is EPERM.
+    if !matches!(
+        poll_once(root.link("d1", "d1-link")),
+        Some(Err(FsError::OperationNotPermitted))
+    ) {
+        return TestResult::Fail("directory hard link not refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_rename_replace_link_exchange);
+
+fn smoke_minix_mknod_and_metadata() -> TestResult {
+    use narf_filesystem::FileType;
+
+    let Some(root) = mount_minix3() else {
+        return TestResult::Fail("mount failed");
+    };
+    // mknod a char device (1,3) and a FIFO; both stat with their
+    // real type and the device reports st_rdev.
+    let Some(Ok(null)) = poll_once(root.mknod("null", FileType::Special, (1 << 8) | 3)) else {
+        return TestResult::Fail("mknod char device failed");
+    };
+    let Some(Ok(stat)) = poll_once(null.stat_async()) else {
+        return TestResult::Fail("stat mknod failed");
+    };
+    if stat.mode.file_type != FileType::Special || null.rdev() != (1 << 8) | 3 {
+        return TestResult::Fail("char device type/rdev wrong");
+    }
+    let Some(Ok(fifo)) = poll_once(root.mknod("pipe", FileType::Fifo, 0)) else {
+        return TestResult::Fail("mknod fifo failed");
+    };
+    let Some(Ok(stat)) = poll_once(fifo.stat_async()) else {
+        return TestResult::Fail("stat fifo failed");
+    };
+    if stat.mode.file_type != FileType::Fifo {
+        return TestResult::Fail("fifo type wrong");
+    }
+    // Unlinking the device must not free zone (1<<8|3) as data:
+    // the volume stays usable afterwards.
+    if !matches!(poll_once(root.unlink("null")), Some(Ok(()))) {
+        return TestResult::Fail("unlink device failed");
+    }
+    // chmod/chown/utimens persist on a regular file.
+    let Some(Ok(file)) = poll_once(root.create("meta.txt")) else {
+        return TestResult::Fail("create meta.txt failed");
+    };
+    if !matches!(poll_once(file.set_perms(0o4755)), Some(Ok(()))) {
+        return TestResult::Fail("set_perms failed");
+    }
+    if !matches!(poll_once(file.set_owners(1000, 100)), Some(Ok(()))) {
+        return TestResult::Fail("set_owners failed");
+    }
+    if file.owners() != (1000, 100) {
+        return TestResult::Fail("owners not persisted");
+    }
+    let Some(Ok(stat)) = poll_once(file.stat_async()) else {
+        return TestResult::Fail("stat meta.txt failed");
+    };
+    // chown killed the setuid bit; 0755 remains.
+    if stat.mode.perms != 0o755 {
+        return TestResult::Fail("chown did not kill setuid / perms wrong");
+    }
+    let when_ns = 1_700_000_000u64 * 1_000_000_000;
+    if !matches!(
+        poll_once(file.set_times_async(Some(when_ns), Some(when_ns))),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("set_times failed");
+    }
+    if file.inode_attrs().mtime_ns != when_ns || file.inode_attrs().atime_ns != when_ns {
+        return TestResult::Fail("times not persisted");
+    }
+    // An id the 16-bit format cannot hold is refused, not truncated.
+    if poll_once(file.set_owners(70_000, 0)).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("oversize uid accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_mknod_and_metadata);
