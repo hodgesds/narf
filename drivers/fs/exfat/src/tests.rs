@@ -875,8 +875,16 @@ fn exfat_file_entry(img: &mut [u8]) -> &mut [u8] {
 }
 
 /// Write create / modified / accessed timestamp, 10 ms and UTC-offset
-/// fields (§7.4.4-§7.4.10: offsets 8, 12, 16, 20, 21, 22, 23, 24).
-fn put_exfat_times(fe: &mut [u8], crt: (u32, u8, u8), modif: (u32, u8, u8), acc: (u32, u8)) {
+/// fields (§7.4.4-§7.4.10: offsets 8, 12, 16, 20, 21, 22, 23, 24) into
+/// the image's file entry, then refinalise the entry set's §6.3.3
+/// SetChecksum — the fixture is built with a valid checksum and the
+/// scanner verifies it, so mutating the entry (times, attributes)
+/// without recomputing it makes the entry invisible to lookup.
+fn put_exfat_times(img: &mut [u8], crt: (u32, u8, u8), modif: (u32, u8, u8), acc: (u32, u8)) {
+    let root_lba =
+        (CLUSTER_HEAP_OFFSET + (ROOT_DIRECTORY_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
+    let root = lba_off(img, root_lba);
+    let fe = &mut root[64..96];
     write_le_u32(fe, 8, crt.0);
     write_le_u32(fe, 12, modif.0);
     write_le_u32(fe, 16, acc.0);
@@ -885,6 +893,8 @@ fn put_exfat_times(fe: &mut [u8], crt: (u32, u8, u8), modif: (u32, u8, u8), acc:
     fe[22] = crt.2;
     fe[23] = modif.2;
     fe[24] = acc.1;
+    let group_len = (1 + root[65] as usize) * DIR_ENTRY_SIZE;
+    crate::dir::finalize_set_checksum(&mut root[64..64 + group_len]);
 }
 
 /// A file reports LastModified exactly — 10 ms increment and UTC offset
@@ -899,7 +909,7 @@ fn smoke_exfat_file_reports_exact_times() -> TestResult {
 
     let mut img = build_exfat_image("HELLO.TXT", b"hi\n");
     put_exfat_times(
-        exfat_file_entry(&mut img),
+        &mut img,
         (exfat_ts(2000, 2, 29, 12, 34, 56), 199, 0x80 | 0x3F),
         // 2023-11-14 22:13:20 at UTC+2 (0x08 × 15 min) + 570 ms.
         (exfat_ts(2023, 11, 14, 22, 13, 20), 57, 0x80 | 0x08),
@@ -944,16 +954,13 @@ fn smoke_exfat_dir_reports_mtime() -> TestResult {
     use crate::volume::ExfatVolume;
 
     let mut img = build_exfat_image("SUB", b"");
-    {
-        let fe = exfat_file_entry(&mut img);
-        write_le_u16(fe, 4, file_attr::DIRECTORY);
-        put_exfat_times(
-            fe,
-            (0, 0, 0),
-            (exfat_ts(2000, 2, 29, 12, 34, 56), 0, 0x80),
-            (exfat_ts(2000, 2, 29, 0, 0, 0), 0x80),
-        );
-    }
+    write_le_u16(exfat_file_entry(&mut img), 4, file_attr::DIRECTORY);
+    put_exfat_times(
+        &mut img,
+        (0, 0, 0),
+        (exfat_ts(2000, 2, 29, 12, 34, 56), 0, 0x80),
+        (exfat_ts(2000, 2, 29, 0, 0, 0), 0x80),
+    );
     let device = RamBlockDevice::from_image(LBS as u32, img);
     let before = narf_time::now_wall().as_nanos().max(0) as u64;
     let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
