@@ -657,10 +657,8 @@ impl<I: HostIo, P: PlatformGlue> UfshciDriver<I, P> {
         function: u8,
         input_param: u8,
     ) -> Result<(), DriverError> {
-        let dword0 = ((slot as u32) << 24)
-            | ((function as u32) << 16)
-            | ((lun as u32) << 8)
-            | input_param as u32;
+        let dword0 =
+            (slot << 24) | ((function as u32) << 16) | ((lun as u32) << 8) | input_param as u32;
         let mut desc = [0u8; UTMRD_LEN];
         desc[0..4].copy_from_slice(&dword0.to_le_bytes());
         desc[4..8].copy_from_slice(&(OcsStatus::Invalid as u32).to_le_bytes());
