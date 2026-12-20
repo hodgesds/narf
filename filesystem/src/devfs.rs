@@ -2352,6 +2352,7 @@ impl DirOps for DevDir {
             return Some(Arc::new(crate::devfs_vt::DevVcs { kind, vt }));
         }
         providers::lookup(name)
+            .or_else(|| crate::devfs_loop::lookup_loop_file(name))
             .or_else(|| crate::devfs_block::lookup_block_file(name))
             .or_else(|| dynamic_lookup_file(&DYNAMIC_NODES, name))
     }
@@ -2409,6 +2410,10 @@ impl DirOps for DevDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
+        // Loop devices exist (and enumerate) before they are bound,
+        // when the block registry does not know them yet; bound
+        // ones dedupe against `block_extras` by name below.
+        let loop_extras = crate::devfs_loop::enumerate_loop_devices();
         let block_extras = crate::devfs_block::enumerate_block_devices()
             .into_iter()
             .filter(|(name, _)| static_entry_type(name).is_none());
@@ -2436,6 +2441,7 @@ impl DirOps for DevDir {
                     .into_iter()
                     .filter(|(name, _)| static_entry_type(name).is_none()),
             )
+            .chain(loop_extras)
             .chain(block_extras)
             .chain(vcs_extras)
             .chain(tty_extras)

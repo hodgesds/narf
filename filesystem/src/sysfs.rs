@@ -1367,6 +1367,7 @@ pub fn refresh_block_devices() {
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
                     number: crate::device_mapper::device_number(dev.name)
+                        .or_else(|| crate::devfs_loop::device_number(dev.name))
                         .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
                     backing: mapping.as_ref().and_then(|info| info.backing),
                     backing_id: mapping.and_then(|info| info.backing_id),

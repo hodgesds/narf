@@ -234,6 +234,9 @@ impl BlockFile {
         const BLKBSZGET: u32 = 0x8008_1270; // encoded size_t, but returns int soft block size
         const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12,114,size_t) -> u64 byte capacity
         const BLKPBSZGET: u32 = 0x127B; // _IO(0x12,123) -> int, physical block size
+        const BLKDISCARD: u32 = 0x1277; // _IO(0x12,119), arg -> u64 range[2]
+        const BLKSECDISCARD: u32 = 0x127D; // _IO(0x12,125), arg -> u64 range[2]
+        const BLKZEROOUT: u32 = 0x127F; // _IO(0x12,127), arg -> u64 range[2]
 
         let capacity = self.byte_capacity();
         match cmd {
@@ -269,6 +272,45 @@ impl BlockFile {
                 // blkdev_ioctl uses put_int. Writing eight bytes corrupts
                 // callers such as libblkid that pass a four-byte int.
                 ctx.write(arg, &self.block_size.to_le_bytes())?;
+                Ok(0)
+            }
+            BLKDISCARD | BLKSECDISCARD | BLKZEROOUT => {
+                // The argument points at a `u64 range[2]`: byte
+                // offset and byte length (Linux `blkdev_ioctl`'s
+                // discard/zeroout arms).
+                let mut raw = [0u8; 16];
+                ctx.read(arg, &mut raw)?;
+                let start = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                let bs = u64::from(self.block_size.max(1));
+                if start % bs != 0
+                    || len % bs != 0
+                    || start.checked_add(len).is_none_or(|end| end > capacity)
+                {
+                    return Err(FsError::InvalidData);
+                }
+                if cmd == BLKZEROOUT {
+                    // Write zeroes over the range in bounded chunks.
+                    let zeroes = alloc::vec![0u8; 64 * 1024];
+                    let mut done = 0u64;
+                    while done < len {
+                        let take = (len - done).min(zeroes.len() as u64) as usize;
+                        self.write_sync(start + done, &zeroes[..take])?;
+                        done += take as u64;
+                    }
+                    return Ok(0);
+                }
+                if cmd == BLKSECDISCARD {
+                    // No device here guarantees secure erase;
+                    // refusing beats claiming it happened.
+                    return Err(FsError::OperationNotSupported);
+                }
+                if !self.dev.supports_trim() {
+                    return Err(FsError::OperationNotSupported);
+                }
+                self.dev
+                    .trim(self.start_lba + start / bs, len / bs)
+                    .map_err(Self::map_io)?;
                 Ok(0)
             }
             BLKFLSBUF => {
@@ -537,8 +579,9 @@ impl FileOps for BlockFile {
 pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let mut file = BlockFile::from_dev(dev);
-        let (major, minor) =
-            crate::device_mapper::device_number(name).unwrap_or((BLOCK_EXT_MAJOR, minor as u32));
+        let (major, minor) = crate::device_mapper::device_number(name)
+            .or_else(|| crate::devfs_loop::device_number(name))
+            .unwrap_or((BLOCK_EXT_MAJOR, minor as u32));
         file.rdev = crate::devfs::linux_makedev(major, minor);
         // Carry the registry name so chown/chmod persist across lookups.
         file.name = Some(String::from(name));

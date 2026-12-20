@@ -94,6 +94,7 @@ pub mod devfs_block;
 pub mod devfs_hwrng;
 pub mod devfs_input;
 pub mod devfs_kvm;
+pub mod devfs_loop;
 pub mod devfs_misc;
 pub mod devfs_ptp;
 pub mod devfs_pty;

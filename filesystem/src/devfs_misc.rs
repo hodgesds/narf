@@ -16,10 +16,11 @@
 //! `/dev/full` to simulate a disk-full condition without actually filling a
 //! disk.
 //!
+//! Loop devices (`/dev/loop-control`, `/dev/loop<N>`) live in
+//! `devfs_loop`.
+//!
 //! ## Deferred
 //!
-//! - `/dev/loop0..7` — file-backed loopback block devices.  These require
-//!   the `block/` loopback driver which is not yet implemented.
 //! - `/dev/fuse` — userspace filesystem channel.  Requires the FUSE transport
 //!   layer (`filesystem/src/fuse.rs` carries the protocol types but the
 //!   channel device node is deferred until a full FUSE daemon is available).
