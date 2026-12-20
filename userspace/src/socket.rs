@@ -38,6 +38,7 @@ use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 
 pub(crate) mod af_alg;
+pub(crate) mod can;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_port;
@@ -55,6 +56,7 @@ mod tstamp;
 mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
+pub use can::{AF_CAN, CAN_NPROTO, CAN_RAW, SOL_CAN_RAW};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use pfkey::{AF_KEY, PF_KEY_V2};
@@ -1791,6 +1793,8 @@ enum SocketState {
     },
     /// `AF_KEY` (PF_KEY v2) socket in its network namespace's table.
     Key { sock: Arc<narf_net::key::PfkeySock> },
+    /// `PF_CAN`/`CAN_RAW` socket in the CAN framework's fan-out.
+    Can { sock: Arc<narf_net::can::CanSock> },
     /// AF_BYPASS / AF_XDP-equivalent socket. Carries an Arc to a
     /// kernel-bypass state struct so `dispatch_op` can route into
     /// `crate::xdp_socket` for the four-ring setup, bind, and
@@ -5147,6 +5151,7 @@ impl FileOps for SocketFile {
             Netlink,
             Packet(Arc<narf_net::raw_sock::PacketSock>),
             Key(Arc<narf_net::key::PfkeySock>),
+            Can(Arc<narf_net::can::CanSock>),
             Legacy,
         }
         let d = match &*self.state.lock() {
@@ -5175,6 +5180,7 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkXfrm { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
             SocketState::Key { sock } => D::Key(sock.clone()),
+            SocketState::Can { sock } => D::Can(sock.clone()),
             _ => D::Legacy,
         };
         match d {
@@ -5209,6 +5215,10 @@ impl FileOps for SocketFile {
                 true
             }
             D::Key(sock) => {
+                sock.readiness().disarm(task_id);
+                true
+            }
+            D::Can(sock) => {
                 sock.readiness().disarm(task_id);
                 true
             }
@@ -5312,6 +5322,7 @@ impl SocketFile {
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
             Key(Arc<narf_net::key::PfkeySock>),
+            Can(Arc<narf_net::can::CanSock>),
             // AF_ALG: the datagram cell, reconciled to what a parked send or
             // receive can make progress on (`AlgState::wake_mask`).
             Alg(u32),
@@ -5356,6 +5367,7 @@ impl SocketFile {
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
             SocketState::Key { sock } => Arm::Key(sock.clone()),
+            SocketState::Can { sock } => Arm::Can(sock.clone()),
             SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
             _ => Arm::Legacy,
         };
@@ -5598,6 +5610,20 @@ impl SocketFile {
             // `datagram_poll` on a PF_KEY socket: the cell holds POLL_IN
             // while a message is queued and POLL_OUT always.
             Arm::Key(sock) => {
+                let ready = arm_one(
+                    sock.readiness(),
+                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
+                );
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        sock.readiness().disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // `datagram_poll` on a CAN_RAW socket: POLL_IN
+            // while a frame is queued, POLL_OUT always.
+            Arm::Can(sock) => {
                 let ready = arm_one(
                     sock.readiness(),
                     interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
@@ -6029,6 +6055,7 @@ impl SocketFile {
             }
             SocketState::Packet { sock } => sock.poll_mask(),
             SocketState::Key { sock } => sock.poll_mask(),
+            SocketState::Can { sock } => sock.poll_mask(),
             SocketState::Bypass { state } => {
                 // Kernel-bypass path: readiness is managed by the XDP
                 // layer directly; drive any queued TX descriptors and report
@@ -6304,6 +6331,7 @@ impl SocketFile {
             | SocketState::NetlinkCrypto { replies }
             | SocketState::NetlinkXfrm { replies } => replies.front().map(Vec::len).unwrap_or(0),
             SocketState::Packet { sock } => sock.inq(),
+            SocketState::Can { sock } => sock.inq(),
             // An accepted L2CAP/RFCOMM channel reports its staged
             // inbound bytes; a listener or unconnected socket has
             // nothing queued.
@@ -6360,6 +6388,10 @@ impl SocketFile {
         // AF_KEY: `pfkey_ops`, mostly `sock_no_*`.
         if self.domain == AF_KEY {
             return self.dispatch_pfkey(op);
+        }
+        // PF_CAN: `raw_ops` (bind/send/recv/options).
+        if self.domain == AF_CAN {
+            return self.dispatch_can(op);
         }
         // AF_BLUETOOTH owns getsockname/bind/options for its sockaddr_hci, so
         // route it before the cross-family defaults (like AF_PACKET).
@@ -14011,6 +14043,7 @@ impl Drop for SocketFile {
             sock.release();
         }
         self.release_pfkey();
+        self.release_can();
         if let SocketState::Inet6Raw {
             icmp6_sock_id: Some(id),
             ..

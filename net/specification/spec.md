@@ -3115,6 +3115,23 @@ registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
 
+### CAN devices and PF_CAN (`can`, Linux `net/can`, `drivers/net/can`)
+
+CAN controllers register through `can::register_device` as `can%d`
+netdevs (`ARPHRD_CAN`, MTU 16 classic / 72 FD, down at registration);
+`IFF_UP`/`IFF_DOWN` reach the driver's `CanDevice::set_up` with the
+configured nominal/data bitrates (`can::set_bitrate`, refused while
+up), and carrier follows administrative state and bus-off
+(`can::report_state`). Received frames enter via `can::deliver_rx`
+and controller error events via `can::deliver_error`. The socket
+surface is `PF_CAN`/`CAN_RAW` only (`can_create` errnos for other
+protocols): bind by `sockaddr_can` ifindex (0 = all devices),
+frame-sized send/recv (`can_frame` 16 B, `canfd_frame` 72 B), and
+`SOL_CAN_RAW` options — receive filters (join-filters optional),
+error filter, loopback, receive-own, FD frames — with Linux
+delivery semantics. The in-tree controller is Bosch M_CAN
+(`drivers/net/src/m_can.rs`, DT `bosch,m_can`).
+
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
 
 `net::wireguard` is the WireGuard device and its generic-netlink family.
