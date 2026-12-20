@@ -172,6 +172,16 @@ fn task_net_admin_capable(task: u64) -> bool {
 /// AF_INET6 registers TCP and UDP. Raw IPv6 remains unavailable until its
 /// checksum and ICMPv6 filtering ABI is implemented; unlike UDP, it must not
 /// be advertised as a socket whose operations cannot work.
+///
+/// The alternative protocols (#4092) register here too, over the
+/// `narf_net::alt_proto` endpoint registry (`socket/alt.rs`):
+///   - `vsock_create`: STREAM/DGRAM/SEQPACKET, protocol 0; another
+///     type → -ESOCKTNOSUPPORT, another protocol → -EPROTONOSUPPORT.
+///   - SCTP: SEQPACKET (one-to-many) or STREAM (one-to-one) with
+///     IPPROTO_SCTP; SEQPACKET with protocol 0 resolves to SCTP,
+///     the only seqpacket protocol `inetsw` registers.
+///   - DCCP: DGRAM with IPPROTO_DCCP. MPTCP: STREAM with
+///     IPPROTO_MPTCP.
 pub(super) fn validate_socket_create(
     raw_domain: u64,
     kind: u32,
@@ -180,9 +190,10 @@ pub(super) fn validate_socket_create(
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
         AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_CAN, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET,
-        AF_UNIX, AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP, BTPROTO_RFCOMM,
-        BTPROTO_SCO, BT_MAX_PROTO, CAN_NPROTO, CAN_RAW, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
-        PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+        AF_UNIX, AF_VSOCK, AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP,
+        BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, CAN_NPROTO, CAN_RAW, IPPROTO_DCCP, IPPROTO_ICMP,
+        IPPROTO_MPTCP, IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP, PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET,
+        SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
     const SOCK_MAX: u32 = 11; // SOCK_PACKET + 1, include/linux/net.h
@@ -224,15 +235,21 @@ pub(super) fn validate_socket_create(
             match kind {
                 SOCK_STREAM => match protocol {
                     0 | IPPROTO_TCP => Ok((domain, kind, IPPROTO_TCP)),
+                    IPPROTO_SCTP | IPPROTO_MPTCP => Ok((domain, kind, protocol)),
+                    _ => Err(EPROTONOSUPPORT),
+                },
+                SOCK_SEQPACKET => match protocol {
+                    0 | IPPROTO_SCTP => Ok((domain, kind, IPPROTO_SCTP)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_DGRAM if domain == AF_INET6 => match protocol {
                     0 | IPPROTO_UDP => Ok((domain, kind, IPPROTO_UDP)),
+                    IPPROTO_DCCP => Ok((domain, kind, protocol)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_DGRAM => match protocol {
                     0 | IPPROTO_UDP => Ok((domain, kind, IPPROTO_UDP)),
-                    IPPROTO_ICMP => Ok((domain, kind, protocol)),
+                    IPPROTO_ICMP | IPPROTO_DCCP => Ok((domain, kind, protocol)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_RAW => {
@@ -360,6 +377,15 @@ pub(super) fn validate_socket_create(
                 return Err(EPROTONOSUPPORT);
             }
             Ok((domain, kind, raw_proto as u32))
+        }
+        AF_VSOCK => {
+            if protocol != 0 {
+                return Err(EPROTONOSUPPORT);
+            }
+            match kind {
+                SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET => Ok((domain, kind, 0)),
+                _ => Err(ESOCKTNOSUPPORT),
+            }
         }
         AF_BYPASS => Ok((domain, kind, raw_proto as u32)),
         _ => Err(EAFNOSUPPORT),
