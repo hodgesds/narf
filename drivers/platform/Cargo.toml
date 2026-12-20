@@ -50,6 +50,8 @@ narf-firmware-smbios = { path = "../../firmware/smbios" }
 narf-firmware-fdt    = { path = "../../firmware/fdt" }
 narf-clk             = { path = "../../clk" }
 narf-regulator       = { path = "../../regulator" }
+# SCMI wire codecs + protocol client (drivers/platform/src/scmi.rs).
+narf-firmware        = { path = "../../firmware" }
 narf-drivers-i2c     = { path = "../i2c" }
 # Used only by the TPM device model (tpm_fixture): the model's AK
 # derivation and Quote signing need real P-256 math, and a third

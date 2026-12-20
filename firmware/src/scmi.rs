@@ -10,12 +10,13 @@
 //! SCMI: the OS asks the platform firmware instead of owning the
 //! controller. Until now SCMI existed in-tree only as the
 //! `CapKind::Scmi` taxonomy reservation. This module is the wire
-//! layer the clock/regulator provider backends will sit on:
+//! layer the clock/regulator provider backends sit on:
 //! message-header framing, the shared-memory transport (SMT)
-//! channel layout, status codes, and a base-protocol discovery
+//! channel layout, status codes, and a discovery/clock/voltage
 //! client over a transport trait. The mailbox doorbell transport
-//! itself and the clock/voltage protocol providers are the
-//! remainder.
+//! execution, DT discovery, and the clock/voltage providers
+//! registered into the `clk`/`regulator` frameworks live in
+//! `drivers/platform/src/scmi.rs`.
 //!
 //! ## References (public)
 //!
@@ -262,7 +263,12 @@ impl<T: ScmiTransport> ScmiClient<T> {
         }
     }
 
-    fn command(
+    /// One command/response exchange: frame the header and
+    /// payload words, run the transport, and validate the
+    /// reply's protocol/message/token echo and status word.
+    /// Returns the reply length; the payload after the header
+    /// and status words is `reply[8..len]`.
+    pub fn transact(
         &mut self,
         protocol_id: u8,
         message_id: u8,
@@ -311,13 +317,13 @@ impl<T: ScmiTransport> ScmiClient<T> {
     /// PROTOCOL_VERSION + PROTOCOL_ATTRIBUTES + DISCOVER_VENDOR.
     pub fn discover_base(&mut self) -> Result<BaseInfo, ScmiError> {
         let mut reply = [0u8; 64];
-        let len = self.command(protocol::BASE, base_msg::PROTOCOL_VERSION, &[], &mut reply)?;
+        let len = self.transact(protocol::BASE, base_msg::PROTOCOL_VERSION, &[], &mut reply)?;
         if len < 12 {
             return Err(ScmiError::MalformedReply);
         }
         let version = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
 
-        let len = self.command(
+        let len = self.transact(
             protocol::BASE,
             base_msg::PROTOCOL_ATTRIBUTES,
             &[],
@@ -328,7 +334,7 @@ impl<T: ScmiTransport> ScmiClient<T> {
         }
         let attrs = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
 
-        let len = self.command(protocol::BASE, base_msg::DISCOVER_VENDOR, &[], &mut reply)?;
+        let len = self.transact(protocol::BASE, base_msg::DISCOVER_VENDOR, &[], &mut reply)?;
         if len < 8 + 16 {
             return Err(ScmiError::MalformedReply);
         }
@@ -345,6 +351,63 @@ impl<T: ScmiTransport> ScmiClient<T> {
             vendor_len,
         })
     }
+
+    /// BASE_DISCOVER_LIST_PROTOCOLS, paged by `skip` until the
+    /// firmware returns no more: the reply carries a count word
+    /// then that many protocol IDs packed as bytes (four per
+    /// word, zero-padded). Writes up to `out.len()` IDs and
+    /// returns how many were written. A reply whose payload is
+    /// longer than the count requires is accepted (some
+    /// firmware pads to a fixed size); a shorter one is
+    /// malformed. This list is what gates provider
+    /// registration: a protocol the firmware does not list
+    /// must never be registered.
+    pub fn discover_protocols(&mut self, out: &mut [u8]) -> Result<usize, ScmiError> {
+        let mut written = 0usize;
+        let mut skip = 0u32;
+        loop {
+            let mut reply = [0u8; 128];
+            let len = self.transact(
+                protocol::BASE,
+                base_msg::DISCOVER_LIST_PROTOCOLS,
+                &[skip],
+                &mut reply,
+            )?;
+            if len < 12 {
+                return Err(ScmiError::MalformedReply);
+            }
+            let count = reply_word(&reply, len, 2).ok_or(ScmiError::MalformedReply)? as usize;
+            if count == 0 {
+                return Ok(written);
+            }
+            let packed = count.div_ceil(4) * 4;
+            if len < 12 + packed {
+                return Err(ScmiError::MalformedReply);
+            }
+            for i in 0..count {
+                if written < out.len() {
+                    out[written] = reply[12 + i];
+                    written += 1;
+                }
+            }
+            skip += count as u32;
+            if written >= out.len() {
+                return Ok(written);
+            }
+        }
+    }
+}
+
+/// The `index`-th little-endian word of a reply (word 0 is the
+/// message header, word 1 the status), bounds-checked against
+/// the reply length the transport reported.
+pub(crate) fn reply_word(reply: &[u8], len: usize, index: usize) -> Option<u32> {
+    let start = index.checked_mul(4)?;
+    let bytes = reply.get(start..start + 4)?;
+    if start + 4 > len {
+        return None;
+    }
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 #[cfg(test)]
@@ -501,6 +564,132 @@ impl ClockAttributes {
     pub fn name_str(&self) -> &[u8] {
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
         &self.name[..end]
+    }
+
+    /// Attributes bit 0: the clock is currently enabled.
+    pub fn enabled(&self) -> bool {
+        self.attributes & CLOCK_CONFIG_ENABLE != 0
+    }
+}
+
+/// One CLOCK_DESCRIBE_RATES page: how many rates this page
+/// returned, how many remain after it, and whether the rates
+/// are a segmented `{min, max, step}` triplet instead of a
+/// discrete list (flags bits 11:0 returned, bit 12 segmented,
+/// bits 31:16 remaining — the same flag layout as voltage
+/// DESCRIBE_LEVELS).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DescribeRates {
+    pub returned: usize,
+    pub remaining: usize,
+    pub segmented: bool,
+}
+
+impl<T: ScmiTransport> ScmiClient<T> {
+    /// Clock PROTOCOL_ATTRIBUTES: number of clocks (bits 15:0).
+    pub fn clock_count(&mut self) -> Result<u32, ScmiError> {
+        let mut reply = [0u8; 64];
+        let len = self.transact(
+            protocol::CLOCK,
+            clock_msg::PROTOCOL_ATTRIBUTES,
+            &[],
+            &mut reply,
+        )?;
+        let attrs = reply_word(&reply, len, 2).ok_or(ScmiError::MalformedReply)?;
+        Ok(attrs & 0xffff)
+    }
+
+    /// CLOCK_ATTRIBUTES for one clock.
+    pub fn clock_attributes(&mut self, clock_id: u32) -> Result<ClockAttributes, ScmiError> {
+        let mut reply = [0u8; 64];
+        let len = self.transact(
+            protocol::CLOCK,
+            clock_msg::CLOCK_ATTRIBUTES,
+            &[clock_id],
+            &mut reply,
+        )?;
+        if len < 8 + 20 {
+            return Err(ScmiError::MalformedReply);
+        }
+        ClockAttributes::decode(&reply[8..len]).ok_or(ScmiError::MalformedReply)
+    }
+
+    /// CLOCK_RATE_GET: current rate in Hz.
+    pub fn clock_rate(&mut self, clock_id: u32) -> Result<u64, ScmiError> {
+        let mut reply = [0u8; 64];
+        let len = self.transact(
+            protocol::CLOCK,
+            clock_msg::CLOCK_RATE_GET,
+            &[clock_id],
+            &mut reply,
+        )?;
+        if len < 8 + 8 {
+            return Err(ScmiError::MalformedReply);
+        }
+        decode_clock_rate(&reply[8..len]).ok_or(ScmiError::MalformedReply)
+    }
+
+    /// CLOCK_RATE_SET (synchronous), then CLOCK_RATE_GET so the
+    /// caller learns the rate actually achieved — firmware may
+    /// round to a neighbouring achievable rate.
+    pub fn clock_set_rate(&mut self, clock_id: u32, rate_hz: u64) -> Result<u64, ScmiError> {
+        let mut reply = [0u8; 64];
+        self.transact(
+            protocol::CLOCK,
+            clock_msg::CLOCK_RATE_SET,
+            &[0, clock_id, rate_hz as u32, (rate_hz >> 32) as u32],
+            &mut reply,
+        )?;
+        self.clock_rate(clock_id)
+    }
+
+    /// CLOCK_CONFIG_SET: enable or disable the gate.
+    pub fn clock_set_enabled(&mut self, clock_id: u32, enable: bool) -> Result<(), ScmiError> {
+        let mut reply = [0u8; 64];
+        let attrs = if enable { CLOCK_CONFIG_ENABLE } else { 0 };
+        self.transact(
+            protocol::CLOCK,
+            clock_msg::CLOCK_CONFIG_SET,
+            &[clock_id, attrs],
+            &mut reply,
+        )?;
+        Ok(())
+    }
+
+    /// One CLOCK_DESCRIBE_RATES page starting at `rate_index`:
+    /// rates are 64-bit values after the flags word. Writes up
+    /// to `out.len()` rates; a page returning more than fits
+    /// is malformed for this caller, never truncated silently.
+    pub fn clock_describe_rates(
+        &mut self,
+        clock_id: u32,
+        rate_index: u32,
+        out: &mut [u64],
+    ) -> Result<DescribeRates, ScmiError> {
+        let mut reply = [0u8; 512];
+        let len = self.transact(
+            protocol::CLOCK,
+            clock_msg::CLOCK_DESCRIBE_RATES,
+            &[clock_id, rate_index],
+            &mut reply,
+        )?;
+        let flags = reply_word(&reply, len, 2).ok_or(ScmiError::MalformedReply)?;
+        let returned = (flags & 0xfff) as usize;
+        let remaining = (flags >> 16) as usize;
+        let segmented = flags & (1 << 12) != 0;
+        if returned > out.len() || len < 12 + returned * 8 {
+            return Err(ScmiError::MalformedReply);
+        }
+        for (i, slot) in out.iter_mut().take(returned).enumerate() {
+            let lo = reply_word(&reply, len, 3 + i * 2).ok_or(ScmiError::MalformedReply)?;
+            let hi = reply_word(&reply, len, 4 + i * 2).ok_or(ScmiError::MalformedReply)?;
+            *slot = u64::from(lo) | (u64::from(hi) << 32);
+        }
+        Ok(DescribeRates {
+            returned,
+            remaining,
+            segmented,
+        })
     }
 }
 

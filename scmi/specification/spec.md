@@ -11,8 +11,17 @@
 - **Platform Management** — abstract interface for clocks, power domains, and performance states.
 
 **Does NOT own:**
-- SCMI Transport — implemented by separate transport drivers (e.g., SMC, Mailbox).
 - Device-specific logic — handled by drivers consuming SCMI capabilities.
+
+The wire implementation lives with the firmware codecs
+(`firmware/src/scmi*.rs`: framing, base/clock/voltage client,
+provider-registration decisions) and the mailbox transport
+execution, DT discovery, and clock/regulator framework
+providers in `drivers/platform/src/scmi.rs` (#1051). Mailbox
+controllers register their doorbell by DT phandle; an SCMI
+node whose controller has not registered defers its probe.
+Provider registration is gated on base-protocol discovery:
+protocols the firmware does not list never register.
 
 ## 2. Assumptions
 - A transport mechanism (SMC, Mailbox, or Shared Memory) is available.
@@ -52,8 +61,12 @@ pub trait ScmiPerformance {
 ```
 
 ## 4. Invariants & safety properties
-- All SCMI operations are asynchronous to avoid blocking the caller during firmware communication.
 - Capability-based access ensures only authorized tasks can modify platform states.
+- Transport exchanges are bounded polls on the SMT channel-free
+  bit, serialised on the instance handle lock; a wedged SCP
+  surfaces as a transport error, never an unbounded spin.
+- Clock/voltage providers register only for protocols the
+  firmware lists in base discovery and the tree describes.
 
 ## 5. Architecture notes
 - The subsystem provides traits that are implemented by the SCMI protocol engine.
