@@ -6,7 +6,7 @@
 //!
 //! The leaf modules the storage drivers and smokes share: SD/MMC protocol
 //! (`sd_proto`), eMMC (`emmc`), RPMB authenticated frames (`rpmb`), UFS
-//! (`ufs`), and the request gate (`req_gate`). Per-driver crates depend on
+//! (`ufs`, `ufshci_driver`), and the request gate (`req_gate`). Per-driver crates depend on
 //! this; the `narf-drivers-storage` facade re-exports it. Mirrors
 //! `narf-drivers-net-core`.
 #![no_std]
@@ -21,4 +21,5 @@ pub mod ufs;
 pub mod ufs_command_upiu;
 pub mod ufs_doorbell;
 pub mod ufs_lun;
+pub mod ufshci_driver;
 pub mod ufshci_host;

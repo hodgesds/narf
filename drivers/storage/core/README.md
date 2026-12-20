@@ -13,8 +13,14 @@ device itself, and per-driver crates depend on it (the
   (card revision, bus width, partition and boot/RPMB sizes, user
   capacity, lifetime/health estimates).
 - `src/ufs.rs` — UFSHCI 3.0 register layout plus UTP transfer-descriptor
-  and UPIU codecs (JESD223D/JESD220D). This is the bytes-on-the-wire
-  layer; live MMIO bring-up and DMA submission land on top of it.
+  and UPIU codecs (JESD223D/JESD220D), the bytes-on-the-wire layer.
+- `src/ufshci_driver.rs` — the UFSHCI host driver (#938): probe/platform
+  glue (clocks + LVDS PHY seam), UTRL/UTMRL DMA submission, SCSI-command
+  UPIU data path, and LUN enumeration to block registration with
+  partition scan, fixture-validated against a UFSHCI register model.
+  The companion `ufs_command_upiu` / `ufs_doorbell` / `ufs_lun` /
+  `ufshci_host` modules hold the builder, allocator, publication
+  decision and host state machine it composes.
 - `src/req_gate.rs` — per-device request gate (`ReqGate`): mutual
   exclusion for a synchronous transfer spins on a per-device
   `AtomicBool` without masking interrupts, instead of holding the

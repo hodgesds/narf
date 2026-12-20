@@ -20,11 +20,11 @@
 //!
 //! Register layout + transfer-descriptor + UPIU codecs for the
 //! UFSHCI 3.0 host controller, plus the bring-up sequence planner
-//! (#938 slice: CAP/VER decode and the ordered register program a
-//! live driver executes). Live MMIO execution + DMA submission
-//! lands on top once the platform glue (clock control + LVDS PHY
-//! init) is wired; this layer is the bytes-on-the-wire half and
-//! the order they must be written in.
+//! (CAP/VER decode and the ordered register program). The live
+//! driver that executes it — probe/platform glue, UTRL/UTMRL DMA
+//! submission, SCSI UPIU data path, LUN block publication — is
+//! `ufshci_driver` (#938); this layer is the bytes-on-the-wire
+//! half and the order they must be written in.
 //!
 //! Memory model:
 //!
@@ -718,7 +718,7 @@ mod bringup_tests {
         let cap64 = 7 | (1 << 24);
         assert!(BringupPlan::new(cap64, 0x10_0000, 0x20_0000).is_some());
         assert!(BringupPlan::new(cap64, 0, 0x20_0000).is_none());
-        assert!(BringupPlan::new(cap64, 0x10_0400, 0x20_0000).is_none());
+        assert!(BringupPlan::new(cap64, 0x10_0404, 0x20_0000).is_none());
         // Above 4 GiB needs 64AS.
         assert!(BringupPlan::new(7, 0x1_0000_0000, 0x20_0000).is_none());
         assert!(BringupPlan::new(cap64, 0x1_0000_0000, 0x20_0000).is_some());

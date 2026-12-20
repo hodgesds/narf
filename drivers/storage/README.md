@@ -23,8 +23,9 @@ sizes, user capacity, and lifetime/health estimates. `rtsx` drives Realtek
 card-reader bridges and provides the block-device bridge that publishes an
 enumerated card as a block device. The enterprise storage controllers —
 `megaraid`, `smartpqi`, and `mpt3sas` — bring up LSI/Broadcom MegaRAID,
-Microsemi smartpqi, and Fusion-MPT SAS/SATA HBAs respectively. `ufs` covers
-Universal Flash Storage host-controller interface bring-up, and `vmd` handles
+Microsemi smartpqi, and Fusion-MPT SAS/SATA HBAs respectively. `ufs` / `ufshci_driver` cover
+Universal Flash Storage host-controller bring-up (probe/platform glue,
+UTRL/UTMRL DMA, SCSI UPIU data path, LUN block publication), and `vmd` handles
 Intel Volume Management Device, which re-roots a subtree of NVMe/storage
 functions behind a PCIe bridge and must inject its children into the bus
 registry early enough for the same PCI walk to probe them.
