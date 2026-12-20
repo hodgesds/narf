@@ -35,6 +35,7 @@ narf-net          = { path = "../../net" }
 narf-firmware     = { path = "../../firmware" }
 narf-firmware-fdt = { path = "../../firmware/fdt" }
 narf-regulator    = { path = "../../regulator" }
+narf-clk          = { path = "../../clk" }
 narf-drivers-video = { path = "../video" }
 narf-drivers-fingerprint = { path = "../fingerprint" }
 narf-drivers-sound = { path = "../sound" }
