@@ -59,7 +59,7 @@ use super::dir::{
     verify_set_checksum, ExfatTimes, FileDirectoryEntry, FileNameEntry, StreamExtensionEntry,
     DIR_ENTRY_SIZE, EXFAT_TZ_VALID,
 };
-use super::fat::{self, FatEntry};
+use super::fat;
 use super::volume::ExfatVolume;
 
 /// One reassembled directory entry: the primary file entry plus
@@ -389,7 +389,8 @@ fn parse_groups(slots: &[[u8; DIR_ENTRY_SIZE]], cluster_count: u32) -> Vec<Parse
             }
             let entry = read_filename_entry(slot);
             let take = name_length.saturating_sub(name_utf16.len()).min(15);
-            name_utf16.extend_from_slice(&entry.file_name[..take]);
+            let file_name = entry.file_name;
+            name_utf16.extend_from_slice(&file_name[..take]);
         }
         if secondary != expected_secondaries
             || !names_ok
@@ -1442,7 +1443,8 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             return Err(FsError::AlreadyExists);
         }
         // A directory may not move into its own subtree.
-        if src.is_directory() && dest_dir.ancestors.contains(&src.stream.first_cluster) {
+        let src_first_cluster = src.stream.first_cluster;
+        if src.is_directory() && dest_dir.ancestors.contains(&src_first_cluster) {
             return Err(FsError::InvalidData);
         }
 

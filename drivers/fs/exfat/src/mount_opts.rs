@@ -135,9 +135,10 @@ fn apply(opts: &mut ExfatOpts, opt: Opt<'_>) -> Result<(), FsError> {
         }
         "iocharset" => fsopts::string_value(opt.value)?,
         "errors" => {
-            opts.errors = match fsopts::enum_value(opt.value, ERRORS)? {
-                "panic" => ErrorsPolicy::Panic,
-                "remount-ro" => ErrorsPolicy::RemountRo,
+            fsopts::enum_value(opt.value, ERRORS)?;
+            opts.errors = match opt.value {
+                Some("panic") => ErrorsPolicy::Panic,
+                Some("remount-ro") => ErrorsPolicy::RemountRo,
                 _ => ErrorsPolicy::Continue,
             };
         }

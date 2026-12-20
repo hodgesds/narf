@@ -291,7 +291,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             return Err(FsError::Unsupported);
         }
 
-        if !(2..=boot.cluster_count + 1).contains(&boot.first_cluster_of_root_directory) {
+        let root_first_cluster = boot.first_cluster_of_root_directory;
+        if !(2..=boot.cluster_count + 1).contains(&root_first_cluster) {
             unregister(io.cap);
             core::mem::forget(io);
             return Err(FsError::Unsupported);
@@ -836,7 +837,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     async fn verify_boot_checksum(device: &B, io: &VolumeIo, sector0: &[u8]) -> bool {
         let lbs = io.lbs;
         let mut checksum: u32 = 0;
-        let mut feed = |bytes: &[u8], skip: &[usize], checksum: &mut u32| {
+        let feed = |bytes: &[u8], skip: &[usize], checksum: &mut u32| {
             for (i, &b) in bytes.iter().enumerate() {
                 if skip.contains(&i) {
                     continue;
