@@ -593,6 +593,24 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
                     count += 1;
                 }
             }
+            3 if entry.len() >= 20 => {
+                // Type 3: GICC affinity (ACPI 6.5 Table 5.35, the
+                // aarch64 SRAT CPU entry): [2..6] proximity domain,
+                // [6..10] ACPI processor UID (the MADT GICC UID),
+                // [10..14] flags. Keyed by UID in CPU_NODE, as the
+                // x86 entries are keyed by APIC ID; the aarch64 boot
+                // arm numbers logical CPUs in GICC order and QEMU /
+                // SBSA firmware assign UID == that order.
+                let proximity = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                let uid = u32::from_le_bytes([entry[6], entry[7], entry[8], entry[9]]);
+                let flags = u32::from_le_bytes([entry[10], entry[11], entry[12], entry[13]]);
+                if flags & 1 != 0 && (uid as usize) < MAX_CPUS {
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[uid as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
+                    count += 1;
+                }
+            }
             _ => {}
         }
 
@@ -2225,6 +2243,12 @@ pub struct FadtPm {
     /// 2 mobile, 3 workstation, 4 enterprise server, 5 SOHO server,
     /// 6 appliance PC, 7 performance server, 8 tablet.
     pub preferred_pm_profile: u8,
+    /// FADT `ARM_BOOT_ARCH` (offset 129, ACPI 6.5 Table 5.9):
+    /// bit 0 = PSCI compliant, bit 1 = PSCI use HVC. The aarch64
+    /// ACPI boot path's PSCI conduit source (#3222): Linux
+    /// `acpi_psci_init` reads exactly these bits; 0 on FADTs too
+    /// short to carry the field.
+    pub arm_boot_arch: u16,
 }
 
 static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
@@ -2347,6 +2371,11 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
         no_cmos_rtc: total > 110 && u16::from_le_bytes([body[109], body[110]]) & 1 << 5 != 0,
         flags,
         preferred_pm_profile: if total > 132 { body[45] } else { 0 },
+        arm_boot_arch: if total >= 131 {
+            u16::from_le_bytes([body[129], body[130]])
+        } else {
+            0
+        },
     };
     *FADT_PM.lock() = Some(pm);
     Ok(pm)
@@ -2986,6 +3015,8 @@ pub enum SratEntryKind {
     LocalApic,
     Memory,
     LocalX2Apic,
+    /// Type 3: GICC affinity (aarch64).
+    Gicc,
     /// Anything we don't decode. Carries the raw type byte so a
     /// caller can decide what to do.
     Other(u8),
@@ -3064,6 +3095,24 @@ pub unsafe fn __parse_srat_body_for_test(body: &[u8]) -> u32 {
                 if flags & 1 != 0 && (x2apic as usize) < MAX_CPUS {
                     let node = pxm_to_node(proximity).unwrap_or(0);
                     CPU_NODE[x2apic as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
+                    count += 1;
+                }
+            }
+            3 if entry.len() >= 20 => {
+                // Type 3: GICC affinity (ACPI 6.5 Table 5.35, the
+                // aarch64 SRAT CPU entry): [2..6] proximity domain,
+                // [6..10] ACPI processor UID (the MADT GICC UID),
+                // [10..14] flags. Keyed by UID in CPU_NODE, as the
+                // x86 entries are keyed by APIC ID; the aarch64 boot
+                // arm numbers logical CPUs in GICC order and QEMU /
+                // SBSA firmware assign UID == that order.
+                let proximity = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                let uid = u32::from_le_bytes([entry[6], entry[7], entry[8], entry[9]]);
+                let flags = u32::from_le_bytes([entry[10], entry[11], entry[12], entry[13]]);
+                if flags & 1 != 0 && (uid as usize) < MAX_CPUS {
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[uid as usize].store(node, Ordering::Release);
                     node_seen[node as usize] = true;
                     count += 1;
                 }
@@ -4012,6 +4061,11 @@ pub struct MadtGicDiscovery {
 /// `rsdp_phys` must point at identity-mapped memory; the XSDT
 /// chain it leads to must likewise be identity-mapped.
 pub unsafe fn parse_madt_gic_tables(rsdp_phys: PhysAddr) -> Result<MadtGicDiscovery, AcpiError> {
+    // Cache the RSDP here too: this is the first ACPI walk on the
+    // aarch64 boot arm (before SRAT), and ITS/IORT discovery reads
+    // `cached_rsdp` — a machine with MADT but no SRAT must not lose
+    // its ITS description.
+    CACHED_RSDP.store(rsdp_phys.raw(), Ordering::Release);
     // SPCR first: independent of the GIC outcome, and a machine
     // whose MADT is unusable may still name its console UART.
     // SAFETY: caller assertion, same chain as below.

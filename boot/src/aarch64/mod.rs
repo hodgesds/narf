@@ -121,6 +121,57 @@ pub unsafe fn select_console(
     (PhysAddr::new(base), clock_hz, kind)
 }
 
+/// Early EFI/ACPI discovery for the aarch64 boot arm (#3222):
+/// record the EFI handoff + configuration tables from the DTB
+/// `/chosen` properties before `parse_raw`, so the frame can parse
+/// MADT/GTDT/SPCR and drive the GIC from ACPI (ACPI-preferred, DT
+/// fallback) instead of probing the GIC from DT first and only
+/// publishing ACPI discovery afterwards. `parse_raw` repeats the
+/// recording idempotently. `None` on a DT-only boot, when firmware
+/// published no ACPI GUID, or when the RSDP sits outside the
+/// direct map the early table walk can read (the later, post-MMU
+/// parse still gets its chance; DT decides the GIC meanwhile).
+///
+/// # Safety
+/// As [`locate_dtb`]: boot CPU, boot identity map installed, the
+/// loader's devicetree untouched, single-threaded.
+pub unsafe fn early_efi_rsdp(raw: &RawBootInfo) -> Option<PhysAddr> {
+    const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
+    // SAFETY: caller contract.
+    let blob = unsafe { locate_dtb(raw) }
+        // SAFETY: the loader's devicetree, readable through the boot
+        // map; the parser checks the magic and caps the size.
+        .and_then(|p| unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) })?;
+    store_efi_handoff(blob);
+    let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe { crate::firmware::record_efi_config_tables(&read) };
+    let rsdp = crate::firmware::efi_config_tables()?.acpi_rsdp()?;
+    (rsdp != 0 && rsdp < narf_memory::direct_map_phys_end()).then(|| PhysAddr::new(rsdp))
+}
+
+/// Adopt an SPCR-described PL011 as the boot console (#3222 P4):
+/// ACPI-preferred means the firmware console UART wins over the
+/// DT/QEMU-virt default when the boot page tables map it Device.
+/// Returns whether the base was adopted; `parse_raw` then reports
+/// it as `uart_phys` like a DT-selected console.
+pub fn select_spcr_console(base: u64, low_board: bool) -> bool {
+    // A DT-selected mini-UART console is a board whose firmware
+    // routes stdout there; the console backend refuses a kind
+    // switch mid-boot, and SPCR does not override that board fact.
+    if base == 0
+        || !boot_device_window(base, low_board)
+        || CONSOLE_IS_AUX.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    CONSOLE_PHYS.store(base, core::sync::atomic::Ordering::Relaxed);
+    // SPCR states no UARTCLK; none is invented (firmware baud stands).
+    CONSOLE_CLOCK_HZ.store(0, core::sync::atomic::Ordering::Relaxed);
+    CONSOLE_IS_AUX.store(false, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
 fn console_phys() -> u64 {
     CONSOLE_PHYS.load(core::sync::atomic::Ordering::Relaxed)
 }

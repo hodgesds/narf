@@ -56,7 +56,17 @@ trap 'rm -rf "$tmp"' EXIT
 # tree `cargo narf build iso-boot` leaves in target/ is named after the
 # guest size it was dumped for (target/qemu-virt-1024M.dtb under CI's
 # NARF_QEMU_MEM_MB), not this test's 512 MiB, so dump our own.
-machine="virt,gic-version=3,mte=on,highmem-ecam=off,acpi=off"
+# NARF_AARCH64_ACPI=1 boots the ACPI variant (#3222 P6): AAVMF
+# publishes ACPI tables (acpi=on) alongside the DTB, and the boot
+# must consume them live — MADT GIC probe, GICC SMP discovery,
+# FADT PSCI conduit, AML namespace — asserted on the log below.
+# The default leg stays acpi=off, the DT-only coverage.
+acpi_mode=${NARF_AARCH64_ACPI:-0}
+if [[ $acpi_mode == 1 ]]; then
+    machine="virt,gic-version=3,mte=on,highmem-ecam=off,acpi=on"
+else
+    machine="virt,gic-version=3,mte=on,highmem-ecam=off,acpi=off"
+fi
 dtb=$tmp/qemu-virt.dtb
 qemu-system-aarch64 \
     -machine "$machine,dumpdtb=$dtb" \
@@ -141,6 +151,29 @@ then
     tail -200 "$tmp/positive.log" >&2
     echo "packaged aarch64 UEFI boot failed" >&2
     exit 1
+fi
+
+if [[ $acpi_mode == 1 ]]; then
+    # ACPI-preferred consumption, each line a live consumer (#3222):
+    # early MADT discovery, GIC probed from ACPI, SMP from GICC,
+    # PSCI conduit from FADT, AML namespace built from DSDT.
+    for marker in \
+        'acpi: early MADT GIC discovery' \
+        'gic: V3 enabled' \
+        'Acpi), timer PPI' \
+        'smp: 2 CPU(s) advertised (source: ACPI GICC)' \
+        'psci: conduit=' \
+        'method=Acpi' \
+        'aml: namespace built'
+    do
+        if ! grep -Fq "$marker" "$tmp/positive.log"; then
+            tail -200 "$tmp/positive.log" >&2
+            echo "aarch64 ACPI boot missing consumption marker: $marker" >&2
+            exit 1
+        fi
+    done
+    echo "packaged aarch64 UEFI ACPI boot passed (ACPI-preferred consumption verified)"
+    exit 0
 fi
 
 cp "$tmp/esp.img" "$tmp/tampered.img"

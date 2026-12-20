@@ -188,7 +188,7 @@ extern "C" fn aarch64_irq_dispatch_body(frame: *mut TrapFrame) -> u64 {
             // Software-Generated Interrupt (cross-CPU IPI).
             narf_interrupts::aarch64::sgi::on_sgi(n as u8);
         }
-        n if n == narf_interrupts::aarch64::TIMER_PPI => {
+        n if n == narf_interrupts::aarch64::timer_ppi() => {
             let state = interrupted_state(frame);
             narf_interrupts::with_interrupted_state(frame.elr, Some(&state), || {
                 narf_interrupts::aarch64::timer::on_timer_tick();
@@ -228,7 +228,7 @@ extern "C" fn aarch64_irq_dispatch_body(frame: *mut TrapFrame) -> u64 {
     unsafe {
         narf_interrupts::aarch64::eoi_for(iar);
     }
-    if intid == narf_interrupts::aarch64::TIMER_PPI {
+    if intid == narf_interrupts::aarch64::timer_ppi() {
         IRQ_BODY_TICK
     } else {
         0

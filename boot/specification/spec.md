@@ -319,6 +319,13 @@ A failed validation panics in `boot/` *before* any subsystem
 consumes the data; this prevents a malicious or buggy bootloader
 from turning into a kernel-side memory-corruption primitive.
 
+
+aarch64 ACPI boot (#3222): `aarch64::early_efi_rsdp` records the EFI
+handoff + configuration tables before `parse_raw` so the frame can
+parse MADT/GTDT/SPCR and consume ACPI live (ACPI-preferred, DT
+fallback); `aarch64::select_spcr_console` adopts an SPCR PL011 as
+the boot console when the boot page tables map it Device.
+
 ## 4. Invariants & safety properties
 
 - `BootInfo` is consumed exactly once; never dangles.

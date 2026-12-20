@@ -1851,18 +1851,87 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             "  vbar_el1: loaded — 16 EL1 vectors routed"
         );
 
-        // GIC bring-up. Version (v2 / v3) and register windows come from
-        // the devicetree; `probe` falls back to the QEMU virt GICv3 bases
-        // only when the tree has no GIC node and the v3 sysreg interface
-        // exists. Selecting the backend here, once, before any IRQ is
+        // ACPI-preferred firmware discovery (#3222): record the EFI
+        // handoff early and parse MADT/GTDT/SPCR before the GIC probe,
+        // so a valid ACPI description drives the interrupt controller,
+        // timer PPI and console UART live — not merely published for
+        // later consumers. Any refusal leaves the DT description
+        // authoritative wholesale (Daniel, 2026-12-10; Linux arm64
+        // `acpi_disabled` fallback shape).
+        // SAFETY: pre-MMU boot environment, single-threaded, the same
+        // environment `parse_raw` below reads the DTB/EFI handoff in.
+        let early_rsdp = unsafe { narf_boot::aarch64::early_efi_rsdp(&raw) };
+        let acpi_gic = early_rsdp.and_then(|rsdp| {
+            // SAFETY: RSDP + table chain in the direct map (checked in
+            // `early_efi_rsdp`); checksums verified inside the walk.
+            match unsafe { narf_acpi::parse_madt_gic_tables(rsdp) } {
+                Ok(d) => {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  acpi: early MADT GIC discovery ({} CPU(s), {} redistributor range(s), {} ITS, GTDT {})",
+                        d.cpus, d.redistributor_ranges, d.translators, d.gtdt
+                    );
+                    // GTDT timer PPI replaces the architectural default.
+                    if let Some(gtdt) = narf_acpi::madt_gic::discovered_gtdt() {
+                        if narf_interrupts::aarch64::set_timer_ppi_from_gtdt(
+                            gtdt.non_secure_el1_interrupt,
+                        ) {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  acpi: GTDT timer PPI {}",
+                                gtdt.non_secure_el1_interrupt
+                            );
+                        }
+                    }
+                    // SPCR PL011 becomes the boot console when the boot
+                    // page tables map it Device.
+                    if let Some(spcr) = narf_acpi::spcr_info() {
+                        if spcr.iface == 3
+                            && spcr.addr_space_id == 0
+                            && narf_boot::aarch64::select_spcr_console(
+                                spcr.base,
+                                crate::aarch64::loaded_low(),
+                            )
+                        {
+                            console::early_init(
+                                narf_memory::PhysAddr::new(spcr.base),
+                                console::UartKind::Pl011,
+                            );
+                            let _ = writeln!(
+                                console::Writer,
+                                "  acpi: SPCR PL011 console at {:#x}",
+                                spcr.base
+                            );
+                        }
+                    }
+                    narf_interrupts::aarch64::gic::probe_acpi(feats.gicv3_sysreg)
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  acpi: early MADT GIC discovery refused: {e:?} (DT GIC description stands)"
+                    );
+                    None
+                }
+            }
+        });
+
+        // GIC bring-up. ACPI MADT first (above); otherwise version
+        // (v2 / v3) and register windows come from the devicetree, and
+        // `probe` falls back to the QEMU virt GICv3 bases only when
+        // the tree has no GIC node and the v3 sysreg interface exists.
+        // Selecting the backend here, once, before any IRQ is
         // unmasked, is what lets the trap path branch on a boot constant.
         // SAFETY: pre-MMU, low RAM identity-mapped (the same environment
         // `parse_raw` below reads the DTB in).
         let dtb = unsafe { narf_boot::aarch64::locate_dtb(&raw) };
-        // SAFETY: BSP, IRQs masked, before init_bsp; the DTB pointer is
-        // identity-reachable and header-validated inside `probe`.
-        let gic = unsafe {
-            narf_interrupts::aarch64::gic::probe(dtb.map(|p| p.raw()), feats.gicv3_sysreg)
+        let gic = match acpi_gic {
+            Some(desc) => Ok((desc, narf_interrupts::aarch64::gic::ProbeSource::Acpi)),
+            // SAFETY: BSP, IRQs masked, before init_bsp; the DTB pointer
+            // is identity-reachable and header-validated inside `probe`.
+            None => unsafe {
+                narf_interrupts::aarch64::gic::probe(dtb.map(|p| p.raw()), feats.gicv3_sysreg)
+            },
         };
         match gic {
             Ok((desc, source)) => {
@@ -1883,7 +1952,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     },
                     desc.cpu.base,
                     source,
-                    narf_interrupts::aarch64::TIMER_PPI
+                    narf_interrupts::aarch64::timer_ppi()
                 );
                 // Install the unified `narf_memory::tlb_shootdown::shootdown`
                 // → SGI fan-out hook on aarch64 too.
@@ -2805,14 +2874,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         }
                         // aarch64 ACPI interrupt/timer discovery
                         // (#3222): MADT GIC subtables + GTDT + SPCR,
-                        // ACPI-preferred with DT fallback. The GIC
-                        // probe above already ran from DT (early
-                        // interrupts cannot wait for this walk);
-                        // publication here is what later consumers
-                        // (SMP CPU discovery from GICC, ITS,
-                        // redistributor ranges, SPCR console UART)
-                        // read, and a refused publication leaves
-                        // the DT description authoritative.
+                        // ACPI-preferred with DT fallback. The early
+                        // boot arm already consumed this discovery
+                        // live (GIC probe, GTDT timer PPI, SPCR
+                        // console); re-parsing here is idempotent
+                        // publication for the later consumers (SMP
+                        // CPU discovery from GICC, ITS, PSCI conduit
+                        // from FADT), and a refused publication
+                        // leaves the DT description authoritative.
                         #[cfg(target_arch = "aarch64")]
                         match unsafe { narf_acpi::parse_madt_gic_tables(p) } {
                             Ok(d) => {
@@ -2843,6 +2912,45 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                     "  acpi: MADT GIC discovery skipped: {:?} (DT GIC description stands)",
                                     e
                                 );
+                            }
+                        }
+                        // PPTT (CPU/cache topology) + IORT (SMMU/ITS
+                        // ID mappings): the remaining ARM tables the
+                        // ACPI boot path consumes (#3222). IORT feeds
+                        // ITS DeviceID translation via discovery;
+                        // PPTT publication is what topology consumers
+                        // read. Absence is normal on DT-shaped boots.
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            // SAFETY: same validated RSDP.
+                            match unsafe { narf_acpi::parse_pptt(p) } {
+                                Ok(n) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: PPTT parsed, {n} topology node(s)"
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: PPTT parse skipped: {e:?}"
+                                    );
+                                }
+                            }
+                            // SAFETY: same validated RSDP.
+                            match unsafe { narf_acpi::parse_iort(p) } {
+                                Ok(n) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: IORT parsed, {n} node(s)"
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: IORT parse skipped: {e:?}"
+                                    );
+                                }
                             }
                         }
                         // SAFETY: same.
@@ -3683,8 +3791,39 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // BSP's default SGI handlers (PANIC_HALT, RESCHED).
                 narf_interrupts::aarch64::sgi::install_defaults();
 
-                // SMP discovery: count CPUs from the DTB.
-                if let Some(p) = info.dtb_phys {
+                // SMP discovery, ACPI-preferred (#3222 P3): enabled
+                // GICC MPIDRs (capped at the 64-CPU landing cap) set
+                // the CPU count and the logical map AP `CPU_ON`
+                // targets, boot CPU logical 0, the rest in MADT
+                // order. Only when the boot CPU is among them —
+                // otherwise the table does not describe this machine
+                // and DT discovery below decides wholesale.
+                let acpi_cpus = narf_acpi::madt_gic::discovered().and_then(|madt| {
+                    let mpidrs = madt.enabled_mpidrs(narf_acpi::madt_gic::ACPI_BOOT_CPU_CAP);
+                    let boot = narf_arch::aarch64::cpu::mpidr_aff();
+                    mpidrs
+                        .iter()
+                        .any(|&m| narf_arch::aarch64::cpu::aff_of_mpidr(m) == boot)
+                        .then_some(mpidrs)
+                });
+                if let Some(mpidrs) = acpi_cpus {
+                    narf_lib::smp::set_cpu_count(mpidrs.len() as u32);
+                    let boot = narf_arch::aarch64::cpu::mpidr_aff();
+                    narf_arch::aarch64::cpu::set_cpu_logical_map(0, boot);
+                    let mut next = 1u32;
+                    for &mpidr in &mpidrs {
+                        let aff = narf_arch::aarch64::cpu::aff_of_mpidr(mpidr);
+                        if aff != boot {
+                            narf_arch::aarch64::cpu::set_cpu_logical_map(next, aff);
+                            next += 1;
+                        }
+                    }
+                    let _ = writeln!(
+                        console::Writer,
+                        "  smp: {} CPU(s) advertised (source: ACPI GICC)",
+                        narf_lib::smp::cpu_count()
+                    );
+                } else if let Some(p) = info.dtb_phys {
                     // SAFETY: DTB validated by boot/aarch64.
                     let n = unsafe { narf_lib::smp::count_aarch64_cpus_in_dtb(p.raw()) };
                     if n > 0 {
@@ -3729,20 +3868,24 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 }
 
-                // PSCI conduit selection: read the DT `/psci`
-                // `method` ("hvc" / "smc"), program the conduit in
-                // arch, and negotiate PSCI version + features.
-                // Falls back to HVC (the QEMU virt conduit) with no
-                // DTB / node / method. Must run before `start_aps`
-                // — CPU_ON follows the selected conduit — and before
-                // the scheduler goes idle.
+                // PSCI conduit selection, ACPI-preferred (#3222):
+                // FADT `ARM_BOOT_ARCH` when the ACPI boot path won
+                // (MADT published + FADT parsed), else the DT
+                // `/psci` `method` ("hvc" / "smc"). Must run before
+                // `start_aps` — CPU_ON follows the selected conduit
+                // — and before the scheduler goes idle.
+                let arm_boot_arch = narf_acpi::madt_gic::discovered()
+                    .and_then(|_| narf_acpi::fadt_pm())
+                    .map(|pm| pm.arm_boot_arch);
                 // SAFETY: DTB validated by boot/aarch64.
-                let psci = unsafe { aarch64::psci::init_from_dtb(info.dtb_phys.map(|p| p.raw())) };
+                let psci = unsafe {
+                    aarch64::psci::init_acpi_or_dtb(info.dtb_phys.map(|p| p.raw()), arm_boot_arch)
+                };
                 let _ = writeln!(
                     console::Writer,
-                    "  psci: conduit={:?} method={} present={} version={}.{} cpu_suspend={} cpu_on={}",
+                    "  psci: conduit={:?} method={:?} present={} version={}.{} cpu_suspend={} cpu_on={}",
                     psci.conduit,
-                    if psci.method_found { "dt" } else { "default" },
+                    psci.source,
                     psci.present,
                     psci.version.0,
                     psci.version.1,

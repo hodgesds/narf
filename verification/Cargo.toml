@@ -61,7 +61,7 @@ narf-firmware-fw-cfg = { path = "../firmware/fw_cfg" }
 narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-block      = { path = "../block" }
 narf-console    = { path = "../console" }
-narf-interrupts = { path = "../interrupts" }
+narf-interrupts = { path = "../interrupts", features = ["kernel-test"] }
 narf-time       = { path = "../time" }
 narf-crypto     = { path = "../crypto" }
 narf-net        = { path = "../net" }
