@@ -58,17 +58,29 @@
 //! (UNIT ATTENTION, spin-up), a Phase Error or an unparseable
 //! CSW triggers Reset Recovery (§5.3) and one retry, and a
 //! durable failure surfaces with its sense data attached
-//! ([`MscError::Sense`]). UAS (USB Attached SCSI) detection and
-//! streams negotiation live in [`crate::uas`] (slice 1 of #833);
-//! the Command/Status IU transport that would make a UAS bind
-//! usable is slice 2, so the attach cascade stays BOT-only and a
-//! UAS device keeps working through its BOT alternate setting.
+//! ([`MscError::Sense`]).
+//!
+//! ## UAS (#833)
+//!
+//! A SuperSpeed device offering a UAS alternate setting binds
+//! UAS first: streams negotiated against the controller's
+//! MaxPSASize, the four pipes configured (status/data streamed,
+//! command plain), SET_INTERFACE to the UAS setting, LUNs from
+//! REPORT LUNS, and every SCSI command below funnelled through
+//! the queued Command/Status IU transport in
+//! [`crate::uas_transport`] — tags are stream IDs, so block I/O
+//! queues instead of serialising. Any UAS bind failure before
+//! publication unwinds to the BOT alternate setting; there is
+//! no mid-I/O transport switch. Devices without UAS, without
+//! streams, or on a streamless controller bind BOT exactly as
+//! before.
 
 use alloc::vec::Vec;
 
 use core::future::Future;
 
-use crate::xhci::{self, EndpointConfig, EndpointKind, Xhci};
+use crate::uas_transport::{UasData, UasShared};
+use crate::xhci::{self, EndpointConfig, EndpointKind, PortSpeed, Xhci};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Maximum payload (in target blocks) we'll cram into a single
@@ -276,6 +288,20 @@ pub trait BotTransport {
     /// Feed the hub idle-suspend activity timer after a completed
     /// transfer (#840). No-op by default, as above.
     fn note_hub_activity(&self, _hub_port: Option<(u8, u8)>) {}
+    /// One queued UAS exchange (#833) for a device bound over
+    /// UAS. Only the production transport implements it;
+    /// BOT fixtures refuse, which is unreachable for a device
+    /// whose `uas` state is set (only the real bind sets it).
+    fn uas_exchange(
+        &self,
+        _shared: &UasShared,
+        _lun: u8,
+        _hub_port: Option<(u8, u8)>,
+        _cb: &[u8],
+        _data: UasData<'_>,
+    ) -> impl Future<Output = Result<usize, MscError>> {
+        async { Err(MscError::EndpointsMissing) }
+    }
 }
 
 impl BotTransport for Xhci {
@@ -342,6 +368,17 @@ impl BotTransport for Xhci {
             crate::attach::mark_port_activity(self.id(), hub_slot, port);
         }
     }
+
+    async fn uas_exchange(
+        &self,
+        shared: &UasShared,
+        lun: u8,
+        hub_port: Option<(u8, u8)>,
+        cb: &[u8],
+        data: UasData<'_>,
+    ) -> Result<usize, MscError> {
+        crate::uas_transport::uas_exchange(self, shared, lun, hub_port, cb, data).await
+    }
 }
 
 /// One bulk-only-transport mass storage device. Ties a previously
@@ -402,6 +439,13 @@ pub struct MscDevice {
     /// ([`xhci::Xhci::id`]); `slot_id` is only unique within it. Set by
     /// the binder after attach (0 for fixtures).
     pub controller: u8,
+    /// Live UAS transport state when this LUN bound over UAS
+    /// (#833), shared by every LUN of the interface; `None` on
+    /// the BOT path. The `cmd_*` funnels dispatch on it, so the
+    /// whole SCSI command set rides whichever transport bound.
+    /// `bulk_in`/`bulk_out` then name the status / data-out pipe
+    /// DCIs for want of a better label; nothing BOT-shaped runs.
+    pub uas: Option<alloc::sync::Arc<UasShared>>,
 }
 
 /// Walk a Configuration Descriptor (§9.6.3) tree looking for the
@@ -613,6 +657,7 @@ impl MscDevice {
             tag: IrqSafeSpinLock::new(1),
             hub_port: None,
             controller: 0,
+            uas: None,
         };
         let (block_bytes, last_lba10) = dev.read_capacity_10(t).await?;
         dev.lba_bytes = block_bytes;
@@ -849,7 +894,13 @@ impl MscDevice {
         // ALLOCATION LENGTH = 18 (fixed-format sense, SPC-4 Table 26).
         let cb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
         let mut out = [0u8; 18];
-        let n = self.bot_data_in(t, &cb, &mut out).await?;
+        let n = match &self.uas {
+            Some(shared) => {
+                t.uas_exchange(shared, self.lun, self.hub_port, &cb, UasData::In(&mut out))
+                    .await?
+            }
+            None => self.bot_data_in(t, &cb, &mut out).await?,
+        };
         if n < 18 {
             return Err(MscError::BadLength);
         }
@@ -883,6 +934,16 @@ impl MscDevice {
         err: MscError,
     ) -> Result<(), MscError> {
         match err {
+            // UAS delivers sense in the Sense IU itself: a
+            // retryable condition retries once directly, a
+            // durable one surfaces as-is.
+            MscError::Sense(sense) => {
+                if sense_is_retryable(&sense) {
+                    Ok(())
+                } else {
+                    Err(MscError::Sense(sense))
+                }
+            }
             MscError::CswStatus(1) => match self.request_sense_raw(t).await {
                 Ok(sense) => {
                     if sense_is_retryable(&sense) {
@@ -894,8 +955,16 @@ impl MscDevice {
                 Err(_) => Err(err),
             },
             MscError::CswStatus(2) | MscError::BadCsw => {
-                self.reset_recovery(t).await;
-                Ok(())
+                if self.uas.is_some() {
+                    // UAS recovery already ran inside the exchange
+                    // (TMF abort / LUN reset / teardown); a BOT
+                    // Mass Storage Reset must never be sent to a
+                    // UAS alternate setting.
+                    Err(err)
+                } else {
+                    self.reset_recovery(t).await;
+                    Ok(())
+                }
             }
             other => Err(other),
         }
@@ -905,6 +974,20 @@ impl MscDevice {
     /// recovery (#830): one raw attempt, recovery, at most one
     /// retry. Used by TEST UNIT READY and SYNCHRONIZE CACHE(10).
     async fn cmd_no_data<T: BotTransport>(&self, t: &T, cb: &[u8]) -> Result<(), MscError> {
+        if let Some(shared) = &self.uas {
+            return match t
+                .uas_exchange(shared, self.lun, self.hub_port, cb, UasData::None)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    self.recover_from_failure(t, e).await?;
+                    t.uas_exchange(shared, self.lun, self.hub_port, cb, UasData::None)
+                        .await
+                        .map(|_| ())
+                }
+            };
+        }
         match self.bot_no_data(t, cb).await {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -922,6 +1005,19 @@ impl MscDevice {
         cb: &[u8],
         out: &mut [u8],
     ) -> Result<usize, MscError> {
+        if let Some(shared) = &self.uas {
+            return match t
+                .uas_exchange(shared, self.lun, self.hub_port, cb, UasData::In(out))
+                .await
+            {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    self.recover_from_failure(t, e).await?;
+                    t.uas_exchange(shared, self.lun, self.hub_port, cb, UasData::In(out))
+                        .await
+                }
+            };
+        }
         match self.bot_data_in(t, cb, out).await {
             Ok(n) => Ok(n),
             Err(e) => {
@@ -939,6 +1035,19 @@ impl MscDevice {
         cb: &[u8],
         data: &[u8],
     ) -> Result<usize, MscError> {
+        if let Some(shared) = &self.uas {
+            return match t
+                .uas_exchange(shared, self.lun, self.hub_port, cb, UasData::Out(data))
+                .await
+            {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    self.recover_from_failure(t, e).await?;
+                    t.uas_exchange(shared, self.lun, self.hub_port, cb, UasData::Out(data))
+                        .await
+                }
+            };
+        }
         match self.bot_data_out(t, cb, data).await {
             Ok(n) => Ok(n),
             Err(e) => {
@@ -969,7 +1078,13 @@ impl MscDevice {
         // ALLOCATION LENGTH = 18 (fixed-format sense, SPC-4 Table 26).
         let cb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
         let mut out = [0u8; 18];
-        let n = self.bot_data_in(t, &cb, &mut out).await?;
+        let n = match &self.uas {
+            Some(shared) => {
+                t.uas_exchange(shared, self.lun, self.hub_port, &cb, UasData::In(&mut out))
+                    .await?
+            }
+            None => self.bot_data_in(t, &cb, &mut out).await?,
+        };
         if n < 18 {
             return Err(MscError::BadLength);
         }
@@ -1311,6 +1426,288 @@ fn insert_device(mut dev: MscDevice) -> usize {
     }
 }
 
+/// BOT alternate setting of one interface: endpoints plus the
+/// alternate-setting number a SET_INTERFACE must select after a
+/// failed UAS bind (the device may currently sit on its UAS
+/// setting; assuming alt 0 would talk BOT to UAS pipes).
+#[derive(Debug)]
+pub struct BotAltSetting {
+    pub bulk_in: EndpointConfig,
+    pub bulk_out: EndpointConfig,
+    pub interface: u8,
+    pub alt_setting: u8,
+}
+
+/// Find the BOT alternate setting (08/06/50) in `cfg`, with its
+/// bulk pair and companion descriptors retained. Unlike
+/// [`find_bot_endpoints`] this does not stop at the first BOT
+/// interface's endpoints bleeding into a following setting: each
+/// interface descriptor resets the collection, and the first
+/// complete BOT setting wins.
+pub fn find_bot_alt_setting(cfg: &[u8]) -> Result<BotAltSetting, MscError> {
+    let mut i = 0usize;
+    let mut in_match = false;
+    let mut interface = 0u8;
+    let mut alt_setting = 0u8;
+    let mut bulk_in: Option<EndpointConfig> = None;
+    let mut bulk_out: Option<EndpointConfig> = None;
+    let mut pending: Option<EndpointConfig> = None;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() {
+            break;
+        }
+        match cfg[i + 1] {
+            4 if len >= 9 => {
+                if in_match {
+                    if let (Some(bi), Some(bo)) = (bulk_in, bulk_out) {
+                        return Ok(BotAltSetting {
+                            bulk_in: bi,
+                            bulk_out: bo,
+                            interface,
+                            alt_setting,
+                        });
+                    }
+                }
+                in_match = cfg[i + 5] == MSC_INTERFACE_CLASS
+                    && cfg[i + 6] == MSC_INTERFACE_SUBCLASS
+                    && cfg[i + 7] == MSC_INTERFACE_PROTOCOL;
+                if in_match {
+                    interface = cfg[i + 2];
+                    alt_setting = cfg[i + 3];
+                    bulk_in = None;
+                    bulk_out = None;
+                }
+                pending = None;
+            }
+            5 if len >= 7 && in_match => {
+                let ep_addr = cfg[i + 2];
+                let is_in = ep_addr & 0x80 != 0;
+                if cfg[i + 3] & 0x03 == 2 {
+                    let ep = EndpointConfig {
+                        ep_addr,
+                        max_packet: u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]),
+                        kind: if is_in {
+                            EndpointKind::BulkIn
+                        } else {
+                            EndpointKind::BulkOut
+                        },
+                        interval: 0,
+                        companion: None,
+                    };
+                    if is_in {
+                        bulk_in = Some(ep);
+                    } else {
+                        bulk_out = Some(ep);
+                    }
+                    pending = Some(ep);
+                } else {
+                    pending = None;
+                }
+            }
+            // SuperSpeed companion belongs to the pending endpoint.
+            0x30 if in_match => {
+                if let Some(ep) = pending.as_mut() {
+                    ep.companion = xhci::SsCompanion::parse(&cfg[i..i + len]);
+                    let slot = if ep.ep_addr & 0x80 != 0 {
+                        &mut bulk_in
+                    } else {
+                        &mut bulk_out
+                    };
+                    if let Some(bound) = slot.as_mut() {
+                        if bound.ep_addr == ep.ep_addr {
+                            bound.companion = ep.companion;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    if in_match {
+        if let (Some(bi), Some(bo)) = (bulk_in, bulk_out) {
+            return Ok(BotAltSetting {
+                bulk_in: bi,
+                bulk_out: bo,
+                interface,
+                alt_setting,
+            });
+        }
+    }
+    Err(MscError::EndpointsMissing)
+}
+
+fn dci_of(ep: &EndpointConfig) -> u8 {
+    let num = ep.ep_addr & 0x0F;
+    if ep.ep_addr & 0x80 != 0 {
+        num * 2 + 1
+    } else {
+        num * 2
+    }
+}
+
+/// REPORT LUNS (SPC-4 §6.27, opcode 0xA0) over UAS to LUN 0:
+/// UAS has no GET MAX LUN class request, the LUN list is a SCSI
+/// command. Returns the LUN numbers (low byte of each 8-byte
+/// entry; single-level LUNs only, capped like the BOT probe).
+/// Any failure degrades to LUN 0 only, mirroring GET MAX LUN.
+async fn uas_report_luns(xhci_dev: &Xhci, shared: &UasShared) -> Vec<u8> {
+    let mut out = [0u8; 8 + 8 * 16];
+    // SELECT REPORT 0, allocation length covers 16 LUN entries.
+    let mut cb = [0u8; 12];
+    cb[0] = 0xA0;
+    let alloc = out.len() as u32;
+    cb[6..10].copy_from_slice(&alloc.to_be_bytes());
+    let n = match crate::uas_transport::uas_exchange(
+        xhci_dev,
+        shared,
+        0,
+        None,
+        &cb,
+        UasData::In(&mut out),
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(_) => return alloc::vec![0],
+    };
+    if n < 8 {
+        return alloc::vec![0];
+    }
+    let list_len = u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize;
+    let entries = (list_len / 8).min((n - 8) / 8).min(16);
+    let mut luns = Vec::new();
+    for e in 0..entries {
+        let lun = out[8 + e * 8 + 1];
+        if lun <= MAX_LUN_PROBE && !luns.contains(&lun) {
+            luns.push(lun);
+        }
+    }
+    if luns.is_empty() {
+        luns.push(0);
+    }
+    luns
+}
+
+/// Try the UAS bind (#833): negotiate streams, configure the
+/// four pipes (status/data streamed, command plain), select the
+/// UAS alternate setting, discover LUNs via REPORT LUNS, and
+/// attach each LUN over the queued transport. On any failure
+/// the configured pipes are dropped again so the BOT fallback
+/// can configure its own (DCIs may overlap between settings),
+/// and the error propagates to that fallback. Nothing is
+/// published here; the caller inserts/registers on success.
+async fn try_bind_uas(
+    xhci_dev: &Xhci,
+    slot_id: u8,
+    cfg: &[u8],
+) -> Result<Vec<MscDevice>, MscError> {
+    // Cap the array at 32 entries (31 tags): per streamed pipe
+    // that is 32 rings + 32 DMA pages, already ~200 pages across
+    // three pipes; deeper queues buy nothing at this chunk size.
+    let (set, streams) =
+        crate::uas::prefer_uas(cfg, xhci_dev.max_psa_size(), 32).ok_or(MscError::NotMsc)?;
+    let choice = crate::uas_transport::choose_transport(crate::uas_transport::UasPreconditions {
+        has_uas_alt_setting: true,
+        host_can_stream: xhci_dev.max_psa_size() > 0,
+        negotiated_streams: streams.usable_tags(),
+        quirk_denied: false,
+    });
+    if choice != crate::uas_transport::TransportChoice::Uas {
+        return Err(MscError::NotMsc);
+    }
+    let usable = streams.usable_tags();
+    let endpoints = [set.command_out, set.status_in, set.data_in, set.data_out];
+    let dcis = [
+        dci_of(&set.command_out),
+        dci_of(&set.status_in),
+        dci_of(&set.data_in),
+        dci_of(&set.data_out),
+    ];
+    xhci_dev
+        .configure_endpoints_streamed(slot_id, &endpoints, &[0, usable, usable, usable])
+        .await
+        .map_err(MscError::Xhci)?;
+    let result = async {
+        if set.alt_setting != 0 {
+            xhci_dev
+                .control_out(
+                    slot_id,
+                    crate::control::RT_RECIP_INTERFACE,
+                    crate::control::REQ_SET_INTERFACE,
+                    u16::from(set.alt_setting),
+                    u16::from(set.interface),
+                    &[],
+                )
+                .await
+                .map_err(MscError::Xhci)?;
+        }
+        let shared = alloc::sync::Arc::new(
+            UasShared::new(slot_id, dcis, set.interface, set.alt_setting, usable)
+                .ok_or(MscError::EndpointsMissing)?,
+        );
+        let luns = uas_report_luns(xhci_dev, &shared).await;
+        let mut devs = Vec::new();
+        let mut last_err: Option<MscError> = None;
+        for lun in &luns {
+            let mut dev = MscDevice {
+                slot_id,
+                bulk_in: dcis[1],
+                bulk_out: dcis[3],
+                lun: *lun,
+                interface: set.interface,
+                lba_bytes: 0,
+                last_lba: 0,
+                cmd16: false,
+                generation: 0,
+                tag: IrqSafeSpinLock::new(1),
+                hub_port: None,
+                controller: 0,
+                uas: Some(shared.clone()),
+            };
+            let attached = async {
+                let (block_bytes, last_lba10) = dev.read_capacity_10(xhci_dev).await?;
+                dev.lba_bytes = block_bytes;
+                dev.last_lba = u64::from(last_lba10);
+                if last_lba10 == u32::MAX {
+                    let (block_bytes16, last_lba16) = dev.read_capacity_16(xhci_dev).await?;
+                    dev.lba_bytes = block_bytes16;
+                    dev.last_lba = last_lba16;
+                    dev.cmd16 = last_lba16 > u64::from(u32::MAX);
+                }
+                Ok::<(), MscError>(())
+            }
+            .await;
+            match attached {
+                Ok(()) => devs.push(dev),
+                Err(e) => {
+                    if luns.len() == 1 {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        if devs.is_empty() {
+            return Err(last_err.unwrap_or(MscError::EndpointsMissing));
+        }
+        Ok(devs)
+    }
+    .await;
+    if result.is_err() {
+        // Unwind the pipe configuration so BOT can configure its
+        // setting; best-effort — if the drop fails the BOT
+        // configure will surface its own error.
+        if let Some(generation) = xhci_dev.device_generation(slot_id) {
+            let _ = xhci_dev
+                .drop_endpoints_generation(slot_id, generation, &dcis)
+                .await;
+        }
+    }
+    result
+}
+
 /// Bind to an already-addressed device using its full configuration
 /// descriptor `cfg`. Returns the new device's index in
 /// [`MSC_DEVICES`] on success; the caller can then look it up to
@@ -1324,17 +1721,20 @@ fn insert_device(mut dev: MscDevice) -> usize {
 /// `hub_port` is the device's hub context — (parent hub slot
 /// id, downstream port) — when it sits behind
 /// a hub, `None` on a root port. Recorded on the device so its
-/// BOT transfers can resume / feed its port (#840).
+/// transfers can resume / feed its port (#840).
+///
+/// Transport choice (#833): SuperSpeed + UAS setting + stream
+/// negotiation binds UAS (queued); anything else, or any UAS
+/// bind failure before publication, binds BOT. The fallback
+/// never runs mid-I/O.
 pub async fn try_bind_msc_already_addressed(
     xhci_dev: &Xhci,
     slot_id: u8,
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, MscError> {
-    let (ep_in, ep_out, interface) = find_bot_endpoints(cfg)?;
     // SET_CONFIGURATION before any class-specific request (USB 2.0
-    // §9.4.7). Use cfg value 1 — every MSC device the bring-up arc
-    // targets ships a single config at value 1.
+    // §9.4.7), once, whichever transport binds.
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
     if xhci_dev
         .control_out(
@@ -1350,15 +1750,67 @@ pub async fn try_bind_msc_already_addressed(
     {
         return Err(MscError::EndpointsMissing);
     }
-    xhci_dev
-        .configure_endpoints(slot_id, &[ep_in, ep_out])
-        .await
-        .map_err(MscError::Xhci)?;
-    let bulk_in_dci = ((ep_in.ep_addr & 0x0F) * 2) + 1;
-    let bulk_out_dci = (ep_out.ep_addr & 0x0F) * 2; // xHCI OUT DCI: ep_num * 2
-                                                    // One device instance per LUN (#831): GET MAX LUN, then a
-                                                    // READ CAPACITY conversation per LUN inside attach_all_luns.
-    let devs = attach_all_luns(xhci_dev, slot_id, bulk_in_dci, bulk_out_dci, interface).await?;
+    // UAS first on a SuperSpeed link (#833): queued streams when
+    // the device offers a UAS setting and the controller can
+    // stream. Any failure before publication falls back to BOT
+    // below — a device that lies about UAS still gets storage.
+    let super_speed = matches!(
+        xhci_dev.device_info(slot_id).map(|(_, speed, _)| speed),
+        Some(PortSpeed::Super | PortSpeed::SuperPlus)
+    );
+    let devs = if super_speed {
+        match try_bind_uas(xhci_dev, slot_id, cfg).await {
+            Ok(devs) => devs,
+            Err(uas_err) => {
+                // BOT fallback: select the BOT alternate setting
+                // explicitly (the device may sit on UAS), then
+                // the historic BOT bind. No BOT setting means
+                // the UAS failure is the bind failure.
+                let bot = find_bot_alt_setting(cfg).map_err(|_| uas_err)?;
+                if bot.alt_setting != 0 {
+                    xhci_dev
+                        .control_out(
+                            slot_id,
+                            crate::control::RT_RECIP_INTERFACE,
+                            crate::control::REQ_SET_INTERFACE,
+                            u16::from(bot.alt_setting),
+                            u16::from(bot.interface),
+                            &[],
+                        )
+                        .await
+                        .map_err(MscError::Xhci)?;
+                }
+                xhci_dev
+                    .configure_endpoints(slot_id, &[bot.bulk_in, bot.bulk_out])
+                    .await
+                    .map_err(MscError::Xhci)?;
+                attach_all_luns(
+                    xhci_dev,
+                    slot_id,
+                    dci_of(&bot.bulk_in),
+                    dci_of(&bot.bulk_out),
+                    bot.interface,
+                )
+                .await?
+            }
+        }
+    } else {
+        let (ep_in, ep_out, interface) = find_bot_endpoints(cfg)?;
+        xhci_dev
+            .configure_endpoints(slot_id, &[ep_in, ep_out])
+            .await
+            .map_err(MscError::Xhci)?;
+        // One device instance per LUN (#831): GET MAX LUN, then a
+        // READ CAPACITY conversation per LUN inside attach_all_luns.
+        attach_all_luns(
+            xhci_dev,
+            slot_id,
+            dci_of(&ep_in),
+            dci_of(&ep_out),
+            interface,
+        )
+        .await?
+    };
     let mut first_idx = None;
     for mut dev in devs {
         // Record the hub context *after* attach: the READ
@@ -1471,6 +1923,14 @@ pub fn detach_msc(controller: u8, slot_id: u8) {
                 .as_ref()
                 .is_some_and(|d| d.controller == controller && d.slot_id == slot_id)
             {
+                // UAS: tear the shared transport down first so
+                // in-flight exchanges abort out and no new
+                // command trusts pipes whose slot is going away.
+                if let Some(dev) = slot.as_ref() {
+                    if let Some(shared) = &dev.uas {
+                        shared.teardown();
+                    }
+                }
                 *slot = None;
                 indices.push(idx);
             }
@@ -1492,6 +1952,11 @@ pub fn unbind_all_msc(controller: u8) {
         let mut g = MSC_DEVICES.lock();
         for (idx, slot) in g.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|d| d.controller == controller) {
+                if let Some(dev) = slot.as_ref() {
+                    if let Some(shared) = &dev.uas {
+                        shared.teardown();
+                    }
+                }
                 *slot = None;
                 indices.push(idx);
             }
@@ -1676,6 +2141,7 @@ pub fn __insert_msc_for_test(slot_id: u8) -> usize {
         tag: IrqSafeSpinLock::new(1),
         hub_port: None,
         controller: 0,
+        uas: None,
     };
     let idx = insert_device(dev);
     register_msc_block_device(idx);
@@ -1926,10 +2392,9 @@ impl UsbMscBlockDevice {
         })
     }
 
-    /// Snapshot the (controller, device-fields) pair a BOT exchange
-    /// needs, without holding any registry lock across the transfer
-    /// (`flush` and `write_fua` share this helper; `read`/`write`
-    /// build the same snapshot inline). The snapshot is the
+    /// Snapshot the (controller, device-fields) pair an exchange
+    /// needs, without holding any registry lock across the transfer.
+    /// The snapshot is the
     /// identity gate, identical to `read`/`write`: the registry is
     /// consulted before the controller lookup and before the caller
     /// takes the I/O claim — the entry must be live *and* still the
@@ -1940,8 +2405,10 @@ impl UsbMscBlockDevice {
     /// context rides along so the snapshot's transfer funnels can
     /// resume / feed the port (#840). The
     /// snapshot's tag counter restarts at 1 — safe because
-    /// `MscIoClaim` serialises exchanges per device, so the tag
-    /// only has to match the CSW of the exchange in flight.
+    /// `MscIoClaim` serialises BOT exchanges per device, so the tag
+    /// only has to match the CSW of the exchange in flight. A UAS
+    /// snapshot instead clones the shared transport Arc, and its
+    /// tags come from the shared admission state.
     fn transport_snapshot(
         &self,
     ) -> Result<(alloc::sync::Arc<Xhci>, MscDevice), narf_block::BlockIoError> {
@@ -1956,6 +2423,7 @@ impl UsbMscBlockDevice {
             generation,
             hub_port,
             controller,
+            uas,
         ) = {
             let g = MSC_DEVICES.lock();
             let dev = match g.get(self.idx).and_then(|slot| slot.as_ref()) {
@@ -1976,6 +2444,7 @@ impl UsbMscBlockDevice {
                 dev.generation,
                 dev.hub_port,
                 dev.controller,
+                dev.uas.clone(),
             )
         };
         let c = match xhci::controller_by_id(controller) {
@@ -1997,6 +2466,7 @@ impl UsbMscBlockDevice {
                 tag: IrqSafeSpinLock::new(1),
                 hub_port,
                 controller,
+                uas,
             },
         ))
     }
@@ -2071,6 +2541,17 @@ impl Drop for MscIoClaim {
     }
 }
 
+/// The I/O claim a block op needs: BOT serialises per slot;
+/// UAS queues by tag, so taking the claim would defeat the
+/// transport — UAS ops run unclaimed (admission is the bound).
+fn io_claim(dev: &MscDevice) -> Option<Option<MscIoClaim>> {
+    if dev.uas.is_some() {
+        Some(None)
+    } else {
+        MscIoClaim::acquire(dev.controller, dev.slot_id).map(Some)
+    }
+}
+
 /// Keep each BOT command within the xHCI endpoint's single-page DMA buffer.
 /// Filesystem requests (notably 16 KiB btrfs nodes) can span many commands.
 fn block_chunks(
@@ -2139,8 +2620,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     /// as an error, never as success (#829).
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = MscIoClaim::acquire(dev_snapshot.controller, dev_snapshot.slot_id)
-        else {
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         let result = sync_bridge(async { dev_snapshot.synchronize_cache(&*c).await });
@@ -2175,8 +2655,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = MscIoClaim::acquire(dev_snapshot.controller, dev_snapshot.slot_id)
-        else {
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -2206,70 +2685,11 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         if out.len() < expected {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
-        // Snapshot the device handle outside the registry locks so
-        // we can drive the async read_blocks via `sync_bridge`
-        // without holding any IrqSafeSpinLock across the .await
-        // (see `sync_bridge` for the in-poll callers). The snapshot
-        // is the identity gate, and it runs before the I/O claim is
-        // taken: the entry must be live *and* still the bind this
-        // adapter was built from (generation match). A tombstone
-        // or a generation mismatch — the index was reused by a
-        // replugged disk — fails DeviceRemoved without issuing
-        // anything against the current occupant. The hub context
-        // rides along so the snapshot's transfer funnels can
-        // resume / feed the port (#840).
-        let (
-            slot_id,
-            bulk_in_dci,
-            bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            cmd16,
-            generation,
-            hub_port,
-            controller,
-        ) = {
-            let g = MSC_DEVICES.lock();
-            let dev = match g.get(self.idx).and_then(|slot| slot.as_ref()) {
-                Some(d) => d,
-                None => return Err(narf_block::BlockIoError::DeviceRemoved),
-            };
-            if dev.generation != self.generation {
-                return Err(narf_block::BlockIoError::DeviceRemoved);
-            }
-            (
-                dev.slot_id,
-                dev.bulk_in,
-                dev.bulk_out,
-                dev.lun,
-                dev.interface,
-                dev.lba_bytes,
-                dev.cmd16,
-                dev.generation,
-                dev.hub_port,
-                dev.controller,
-            )
-        };
-        let c = match xhci::controller_by_id(controller) {
-            Some(c) => c,
-            None => return Err(narf_block::BlockIoError::DeviceRemoved),
-        };
-        let dev_snapshot = MscDevice {
-            slot_id,
-            bulk_in: bulk_in_dci,
-            bulk_out: bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            last_lba: 0,
-            cmd16,
-            generation,
-            tag: IrqSafeSpinLock::new(1),
-            hub_port,
-            controller,
-        };
-        let Some(_claim) = MscIoClaim::acquire(controller, slot_id) else {
+        // Snapshot (identity gate) before the I/O claim; UAS
+        // snapshots carry the shared transport and skip the
+        // serialising claim so commands queue by tag (#833).
+        let (c, dev_snapshot) = self.transport_snapshot()?;
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -2295,64 +2715,9 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         if data.len() < expected {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
-        // Identity gate, identical to `read`: snapshot the live
-        // entry and compare bind generations before the I/O claim
-        // is taken, so a stale adapter never issues a write against
-        // the disk that reused its index after a replug. The hub
-        // context rides along so the snapshot's transfer funnels
-        // can resume / feed the port (#840).
-        let (
-            slot_id,
-            bulk_in_dci,
-            bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            cmd16,
-            generation,
-            hub_port,
-            controller,
-        ) = {
-            let g = MSC_DEVICES.lock();
-            let dev = match g.get(self.idx).and_then(|slot| slot.as_ref()) {
-                Some(d) => d,
-                None => return Err(narf_block::BlockIoError::DeviceRemoved),
-            };
-            if dev.generation != self.generation {
-                return Err(narf_block::BlockIoError::DeviceRemoved);
-            }
-            (
-                dev.slot_id,
-                dev.bulk_in,
-                dev.bulk_out,
-                dev.lun,
-                dev.interface,
-                dev.lba_bytes,
-                dev.cmd16,
-                dev.generation,
-                dev.hub_port,
-                dev.controller,
-            )
-        };
-        let c = match xhci::controller_by_id(controller) {
-            Some(c) => c,
-            None => return Err(narf_block::BlockIoError::DeviceRemoved),
-        };
-        let dev_snapshot = MscDevice {
-            slot_id,
-            bulk_in: bulk_in_dci,
-            bulk_out: bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            last_lba: 0,
-            cmd16,
-            generation,
-            tag: IrqSafeSpinLock::new(1),
-            hub_port,
-            controller,
-        };
-        let Some(_claim) = MscIoClaim::acquire(controller, slot_id) else {
+        // Identity gate + claim, identical to `read`.
+        let (c, dev_snapshot) = self.transport_snapshot()?;
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {

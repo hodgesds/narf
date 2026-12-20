@@ -89,7 +89,8 @@ pub enum AttachOutcome {
     /// `serial::port::SERIAL_PORTS` and a `/dev/ttyUSB<N>` node
     /// published via `serial::devfs_bridge`.
     SerialVendor,
-    /// Device bound as a USB Mass Storage (BBB BOT) device. Slot
+    /// Device bound as a USB Mass Storage device (UAS queued
+    /// streams on SuperSpeed, BOT otherwise/fallback, #833). Slot
     /// stays alive; entry was added to `msc::MSC_DEVICES` and the
     /// block-layer registration / partition scan runs from the
     /// caller's hot path.
@@ -2074,11 +2075,11 @@ async fn class_cascade(
         {
             return AttachOutcome::SerialAcm;
         }
-        // USB Mass Storage (BBB BOT) — bInterfaceClass=0x08,
-        // SubClass=0x06, Protocol=0x50. `find_bot_endpoints`
-        // walks the config blob; if it doesn't find an MSC
-        // interface it returns EndpointsMissing and we fall through.
-        // `msc-module-only` hands BOT sticks to a loadable driver: they
+        // USB Mass Storage — UAS (08/06/62, queued streams) on
+        // SuperSpeed with BOT (08/06/50) fallback, BOT otherwise
+        // (#833). The bind walks the config blob itself and
+        // declines when no MSC interface matches.
+        // `msc-module-only` hands sticks to a loadable driver: they
         // fall through to the class registry's module matches below.
         if !cfg!(feature = "msc-module-only") {
             if let Ok(_idx) = crate::msc::try_bind_msc_already_addressed(

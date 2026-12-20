@@ -11,6 +11,7 @@ fn id() -> Endpoint {
         generation: 42,
         slot: 5,
         dci: 3,
+        stream: 0,
     }
 }
 fn event(token: &Token, code: u8, residue: u32) -> [u32; 4] {

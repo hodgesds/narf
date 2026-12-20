@@ -525,6 +525,10 @@ pub struct Xhci {
     /// 64-byte support is a follow-up. Caps the slot allocator if
     /// the controller reports CSZ=1.
     csz_64byte: bool,
+    /// HCCPARAMS1.MaxPSASize (bits 15:12): the Primary Stream
+    /// Array holds at most `2^(max_psa_size+1)` entries; 0 means
+    /// the controller cannot do bulk streams (#833 UAS).
+    max_psa_size: u8,
     /// Per-port USB protocol major version, indexed 1..=max_ports.
     /// Populated by walking the xHCI Extended Capabilities list
     /// (cap id 2 = Supported Protocol Capability) at init. 0 means
@@ -730,11 +734,64 @@ pub struct Device {
     eps: alloc::vec::Vec<Option<EndpointState>>,
 }
 
+/// One bulk endpoint's xHCI stream state (#833): the Primary
+/// Stream Context Array the Endpoint Context points at, plus one
+/// transfer ring, one DMA page and one completion owner per
+/// stream ID, all indexed by stream ID (index 0 is the reserved
+/// stream; its ring/page exist only to keep the indexing direct
+/// and are never begun or rung).
+///
+/// The array entries for IDs past `usable` stay zeroed, as Linux
+/// leaves them: a device asking for an unconfigured stream ID
+/// gets a controller error instead of an empty ring that waits
+/// forever (`xhci_alloc_stream_info`).
+#[derive(Debug)]
+pub struct StreamEndpoint {
+    /// Endpoint Context `MaxPStreams` value programmed for this
+    /// endpoint; the array holds `2^(max_pstreams+1)` entries.
+    pub max_pstreams: u8,
+    /// Primary Stream Context Array entries (`2^(max_pstreams+1)`).
+    pub entries: u32,
+    /// Usable stream IDs are `1..=usable` (the tag space the
+    /// caller negotiated; never past `entries - 1`).
+    pub usable: u32,
+    /// The Primary Stream Context Array itself: `entries` 16-byte
+    /// stream contexts (xHCI 1.2 §6.2.4), retained for the
+    /// endpoint's lifetime. The Endpoint Context TR Dequeue
+    /// Pointer references this allocation while MaxPStreams > 0.
+    psa: DmaBuffer,
+    /// Per-stream completion owners.
+    owners: bulk_owner::StreamPool,
+    /// Per-stream transfer rings, indexed by stream ID.
+    rings: alloc::vec::Vec<DmaBuffer>,
+    /// Per-stream DMA scratch pages, indexed by stream ID: a
+    /// stream's TD stages here, so concurrent tags never share a
+    /// page.
+    dma_bufs: alloc::vec::Vec<DmaBuffer>,
+    /// Per-stream producer-cycle state.
+    pcs: alloc::vec::Vec<u32>,
+    /// Per-stream next-free TRB index.
+    enq: alloc::vec::Vec<usize>,
+}
+
+impl StreamEndpoint {
+    /// Any stream TD in flight.
+    fn active(&self) -> bool {
+        self.owners.active()
+    }
+}
+
 /// One bulk / interrupt / isoch endpoint's runtime state. Lives
 /// for as long as the slot is configured.
 #[derive(Debug)]
 pub struct EndpointState {
     bulk: bulk_owner::State,
+    /// xHCI bulk streams (#833), present only on an endpoint
+    /// configured through `configure_endpoints_streamed` with a
+    /// nonzero stream count. The plain `bulk`/`tr`/`dma_buf`
+    /// state is never begun on such an endpoint: its ring is the
+    /// stream array, and every TD rides a stream ring.
+    streams: Option<StreamEndpoint>,
     /// Per-endpoint isochronous pipeline (#2060): up to
     /// `ISOCH_PIPELINE_DEPTH` TDs in flight at once, each in its
     /// own owner state with its own DMA page (see `isoch_bufs`).
@@ -926,14 +983,12 @@ pub fn companion_after(cfg: &[u8], ep_offset: usize) -> Option<SsCompanion> {
 
 /// Endpoint Context dword 0 bits for `MaxPStreams` (xHCI 1.2 §6.2.3
 /// Table 6-8, bits 14:10; Linux `EP_MAXPSTREAMS(p)`). The value is
-/// the negotiated stream count encoded as `MaxPStreams =
-/// log2(count) - 1` (see `uas::max_pstreams_encode`); 0 disables
-/// streams. Slice 2 ORs this into the Endpoint Context dword 0 built
-/// by `configure_endpoints_generation` once Stream Context Arrays
-/// exist — writing a nonzero value today would be invalid (§6.2.3.2:
-/// `MaxPStreams > 0` requires the TR Dequeue Pointer to reference a
-/// Primary Stream Context Array, which this tree does not allocate
-/// yet), so nothing calls this yet.
+/// the Primary Stream Array size encoded as `MaxPStreams =
+/// log2(entries) - 1` (see `uas::max_pstreams_encode`); 0 disables
+/// streams. `configure_endpoints_streamed` ORs this (with LSA)
+/// into the Endpoint Context dword 0 and points the TR Dequeue
+/// Pointer at the allocated Primary Stream Context Array, as
+/// §6.2.3.2 requires for a nonzero value.
 pub const fn ep_context_max_pstreams_field(max_pstreams: u8) -> u32 {
     ((max_pstreams as u32) & 0x1f) << 10
 }
@@ -1506,6 +1561,7 @@ impl Xhci {
         // SAFETY: same.
         let hcc1 = unsafe { mmio.read32(CAP_HCCPARAMS1) };
         let csz_64byte = (hcc1 & (1 << 2)) != 0;
+        let max_psa_size = ((hcc1 >> 12) & 0xF) as u8;
         // HCCPARAMS1.AC64 (bit 0): 1 = 64-bit DMA addresses supported,
         // 0 = controller can only consume <4 GiB phys addrs. The
         // driver hands the controller `alloc_coherent` buffers
@@ -2130,6 +2186,7 @@ impl Xhci {
             rts_off: rtsoff as u64,
             db_off: dboff as u64,
             csz_64byte,
+            max_psa_size,
             port_protocols,
             usb3_min_rev,
             port_siblings,
@@ -2548,6 +2605,14 @@ impl Xhci {
     /// diagnostics.
     pub fn uses_64byte_contexts(&self) -> bool {
         self.csz_64byte
+    }
+
+    /// HCCPARAMS1.MaxPSASize: 0 when the controller cannot do
+    /// bulk streams, else the Primary Stream Array entry cap is
+    /// `2^(max_psa_size + 1)` (#833). UAS stream negotiation
+    /// (`crate::uas::prefer_uas`) takes this value.
+    pub fn max_psa_size(&self) -> u8 {
+        self.max_psa_size
     }
 
     /// Stride between adjacent contexts inside an Input or Device
@@ -3335,6 +3400,10 @@ impl Xhci {
                 // hold a pending TD for this endpoint.
                 if endpoint.kind.is_isochronous() {
                     endpoint.isoch.record(event)
+                } else if let Some(streams) = endpoint.streams.as_mut() {
+                    // Streamed bulk (#833): the event names no
+                    // stream, so the pool routes by TRB pointer.
+                    streams.owners.record(event)
                 } else {
                     endpoint.bulk.record(event)
                 }
@@ -3375,6 +3444,15 @@ impl Xhci {
                         .map_err(bulk_error)?
                     {
                         return Ok(Some(event));
+                    }
+                    if let Some(streams) = endpoint.streams.as_mut() {
+                        if let Some(event) = streams
+                            .owners
+                            .take_matching(predicate)
+                            .map_err(bulk_error)?
+                        {
+                            return Ok(Some(event));
+                        }
                     }
                 }
             }
@@ -3918,9 +3996,11 @@ impl Xhci {
     ///
     /// Covers EP0 (DCI 1; claim state in `Device::control`, released
     /// via `ControlState::force_reset` only at commit, after the
-    /// hardware proof) and bulk endpoints (claim state in the
+    /// hardware proof), bulk endpoints (claim state in the
     /// endpoint's `bulk_owner`, quarantined via
-    /// `begin_halt_recovery`). Interrupt and isochronous endpoints
+    /// `begin_halt_recovery`), and streamed bulk endpoints (#833:
+    /// every stream TD quarantined, one Set TR Dequeue Pointer per
+    /// usable stream ring). Interrupt and isochronous endpoints
     /// are refused — their submission paths retain no token state
     /// to quarantine, and this coordinator does not guess at their
     /// ownership.
@@ -3945,10 +4025,17 @@ impl Xhci {
         enum Claim {
             Control,
             Bulk(Option<bulk_owner::StopIdentity>),
+            /// Streamed bulk (#833): every retained stream TD is
+            /// quarantined, and each usable stream ring gets its
+            /// own Set TR Dequeue Pointer to its canonical cursor.
+            Streams(alloc::vec::Vec<bulk_owner::StopIdentity>),
         }
+        // One stream ring's recovery target: (stream, dequeue
+        // target, canonical enqueue, canonical cycle).
+        type StreamTarget = (u32, u64, usize, u32);
         // Claim the slot's configuration window and capture the ring
-        // cursor, before any command is published.
-        let (claim, target, new_enq, new_pcs) = {
+        // cursor(s), before any command is published.
+        let (claim, target, new_enq, new_pcs, stream_targets) = {
             let mut devices = self.devices.lock();
             let device = match devices
                 .get_mut(usize::from(slot_id))
@@ -3960,6 +4047,7 @@ impl Xhci {
             if device.endpoint_configuration {
                 return Err(XhciError::NotReady);
             }
+            let mut stream_targets: alloc::vec::Vec<StreamTarget> = alloc::vec::Vec::new();
             let (ring, enq, pcs, claim) = if dci == 1 {
                 (
                     device.ctrl_tr.dma_addr().raw(),
@@ -3986,21 +4074,40 @@ impl Xhci {
                 ) {
                     return Err(XhciError::CmdFailed(0xf8));
                 }
-                let identity = ep
-                    .bulk
-                    .begin_halt_recovery(generation)
-                    .map_err(bulk_error)?;
-                (
-                    ep.tr.dma_addr().raw(),
-                    ep.enq,
-                    ep.pcs,
-                    Claim::Bulk(identity),
-                )
+                if let Some(streams) = ep.streams.as_mut() {
+                    let identities = streams
+                        .owners
+                        .begin_halt_recovery(generation)
+                        .map_err(bulk_error)?;
+                    for stream in 1..=streams.usable {
+                        let idx = stream as usize;
+                        let (s_enq, s_pcs) = Self::canonical_cursor(
+                            CTRL_TR_TRBS,
+                            streams.enq[idx],
+                            streams.pcs[idx],
+                        );
+                        let s_target = (streams.rings[idx].dma_addr().raw() + (s_enq as u64) * 16)
+                            | u64::from(s_pcs & 1);
+                        stream_targets.push((stream, s_target, s_enq, s_pcs));
+                    }
+                    (0, 0, 0, Claim::Streams(identities))
+                } else {
+                    let identity = ep
+                        .bulk
+                        .begin_halt_recovery(generation)
+                        .map_err(bulk_error)?;
+                    (
+                        ep.tr.dma_addr().raw(),
+                        ep.enq,
+                        ep.pcs,
+                        Claim::Bulk(identity),
+                    )
+                }
             };
             let (new_enq, new_pcs) = Self::canonical_cursor(CTRL_TR_TRBS, enq, pcs);
             let target = (ring + (new_enq as u64) * 16) | u64::from(new_pcs & 1);
             device.endpoint_configuration = true;
-            (claim, target, new_enq, new_pcs)
+            (claim, target, new_enq, new_pcs, stream_targets)
         };
 
         // Reset Endpoint, then prove Stopped from the readback.
@@ -4013,16 +4120,59 @@ impl Xhci {
         if state != 3 {
             return Err(XhciError::CmdFailed(0xf8));
         }
-        // Set TR Dequeue Pointer to the canonical cursor, then prove
-        // Stopped at exactly that dequeue.
-        <Self as bulk_stop::Bus>::command(
-            self,
-            Self::endpoint_command_words(TRB_TYPE_SET_TR_DEQUEUE_CMD, slot_id, dci, target),
-        )
-        .await?;
-        let (state, dequeue) = self.endpoint_context_snapshot(slot_id, generation, dci)?;
-        if state != 3 || dequeue != target {
-            return Err(XhciError::CmdFailed(0xf8));
+        if stream_targets.is_empty() {
+            // Set TR Dequeue Pointer to the canonical cursor, then
+            // prove Stopped at exactly that dequeue.
+            <Self as bulk_stop::Bus>::command(
+                self,
+                Self::endpoint_command_words(TRB_TYPE_SET_TR_DEQUEUE_CMD, slot_id, dci, target),
+            )
+            .await?;
+            let (state, dequeue) = self.endpoint_context_snapshot(slot_id, generation, dci)?;
+            if state != 3 || dequeue != target {
+                return Err(XhciError::CmdFailed(0xf8));
+            }
+        } else {
+            // Streamed endpoint: one Set TR Dequeue Pointer per
+            // usable stream ring, naming the stream in dword 2,
+            // each proven from its Stream Context readback
+            // (dequeue | SCT_FOR_TRB).
+            for (stream, s_target, _, _) in &stream_targets {
+                let mut words = Self::endpoint_command_words(
+                    TRB_TYPE_SET_TR_DEQUEUE_CMD,
+                    slot_id,
+                    dci,
+                    *s_target,
+                );
+                words[2] = stream << 16;
+                <Self as bulk_stop::Bus>::command(self, words).await?;
+                let (state, _) = self.endpoint_context_snapshot(slot_id, generation, dci)?;
+                if state != 3 {
+                    return Err(XhciError::CmdFailed(0xf8));
+                }
+                let dequeue = {
+                    let devices = self.devices.lock();
+                    let device = devices
+                        .get(usize::from(slot_id))
+                        .and_then(Option::as_ref)
+                        .ok_or(XhciError::CmdFailed(0xfd))?;
+                    let ep = device
+                        .eps
+                        .get(usize::from(dci - 2))
+                        .and_then(Option::as_ref)
+                        .ok_or(XhciError::CmdFailed(0xfa))?;
+                    let streams = ep.streams.as_ref().ok_or(XhciError::CmdFailed(0xfa))?;
+                    let off = u64::from(*stream) * streams::STREAM_CTX_BYTES as u64;
+                    streams.psa.sync(off as usize, 16);
+                    device_dma_barrier();
+                    // SAFETY: stream was validated against the
+                    // array at claim; its context is in the page.
+                    unsafe { core::ptr::read_volatile(streams.psa.cpu_ptr_at::<u64>(off)) }
+                };
+                if dequeue != s_target | 2 {
+                    return Err(XhciError::CmdFailed(0xf8));
+                }
+            }
         }
         // Purge the endpoint's queued Transfer Events, re-verifying
         // the claim first (the Stop profile's order).
@@ -4033,7 +4183,7 @@ impl Xhci {
                 && (event[3] >> 16) & 0x1f == u32::from(dci))
         });
         // Commit: release the retained claim state and publish the
-        // canonical cursor as the ring's software position.
+        // canonical cursor(s) as the ring software position(s).
         {
             let mut devices = self.devices.lock();
             let device = match devices
@@ -4058,6 +4208,22 @@ impl Xhci {
                     ep.bulk.finish_halt_recovery(identity).map_err(bulk_error)?;
                     ep.enq = new_enq;
                     ep.pcs = new_pcs;
+                }
+                Claim::Streams(identities) => {
+                    let ep = device
+                        .eps
+                        .get_mut(usize::from(dci - 2))
+                        .and_then(Option::as_mut)
+                        .ok_or(XhciError::CmdFailed(0xfa))?;
+                    let streams = ep.streams.as_mut().ok_or(XhciError::CmdFailed(0xfa))?;
+                    streams
+                        .owners
+                        .finish_halt_recovery(&identities)
+                        .map_err(bulk_error)?;
+                    for (stream, _, s_enq, s_pcs) in &stream_targets {
+                        streams.enq[*stream as usize] = *s_enq;
+                        streams.pcs[*stream as usize] = *s_pcs;
+                    }
                 }
             }
             device.endpoint_configuration = false;
@@ -4683,14 +4849,20 @@ impl Xhci {
     /// Ring the slot's doorbell. Dword layout (§5.6):
     /// bits[7:0] = DB Target (DCI), bits[31:16] = Stream ID.
     fn ring_slot_doorbell(&self, slot_id: u8, dci: u32) {
+        self.ring_slot_doorbell_stream(slot_id, dci, 0);
+    }
+
+    /// Ring the slot's doorbell for one stream of a bulk endpoint
+    /// (#833): DB Target (DCI) in bits [7:0], Stream ID in bits
+    /// [31:16] (xHCI 1.2 §5.6, Linux `DB_STREAM`).
+    fn ring_slot_doorbell_stream(&self, slot_id: u8, dci: u32, stream_id: u32) {
         let off = self.db_off + (slot_id as u64) * 4;
         // SAFETY: identity-mapped MMIO; slot_id < MaxSlots so the
         // doorbell array entry exists.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
-            // Stream 0: no endpoint carries streams yet (#833);
-            // the word layout is streams::doorbell_word.
-            self.mmio.write32(off, streams::doorbell_word(dci, 0));
+            self.mmio
+                .write32(off, streams::doorbell_word(dci, stream_id));
         }
     }
 
@@ -5595,11 +5767,51 @@ impl Xhci {
             .await
     }
 
+    /// Configure endpoints with xHCI bulk streams (#833 UAS):
+    /// `usable_streams[i]` is the usable stream-ID count
+    /// (`1..=usable_streams[i]`) for `endpoints[i]`, 0 for a plain
+    /// endpoint ring. A streamed endpoint must be bulk on a
+    /// SuperSpeed slot; its Primary Stream Context Array, per-stream
+    /// rings and DMA pages are allocated here and retained in the
+    /// endpoint state, the Endpoint Context carries MaxPStreams +
+    /// LSA with the TR Dequeue Pointer referencing the array
+    /// (Linux `xhci_setup_streams_ep_input_ctx`), and TDs ride it
+    /// through [`Self::begin_bulk_stream_in`] /
+    /// [`Self::begin_bulk_stream_out`]. Refused before any command
+    /// is published when the controller's MaxPSASize cannot hold
+    /// the array, so the caller can fall back (UAS → BOT).
+    pub async fn configure_endpoints_streamed(
+        &self,
+        slot_id: u8,
+        endpoints: &[EndpointConfig],
+        usable_streams: &[u32],
+    ) -> Result<(), XhciError> {
+        if endpoints.len() != usable_streams.len() {
+            return Err(XhciError::CmdFailed(0xFB));
+        }
+        let generation = self
+            .device_generation(slot_id)
+            .ok_or(XhciError::CmdFailed(0xFD))?;
+        self.configure_endpoints_inner(slot_id, generation, endpoints, Some(usable_streams))
+            .await
+    }
+
     pub(crate) async fn configure_endpoints_generation(
         &self,
         slot_id: u8,
         generation: u64,
         endpoints: &[EndpointConfig],
+    ) -> Result<(), XhciError> {
+        self.configure_endpoints_inner(slot_id, generation, endpoints, None)
+            .await
+    }
+
+    async fn configure_endpoints_inner(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        endpoints: &[EndpointConfig],
+        usable_streams: Option<&[u32]>,
     ) -> Result<(), XhciError> {
         if endpoints.is_empty() {
             return Ok(());
@@ -5681,7 +5893,7 @@ impl Xhci {
         let mut max_dci = existing_max;
         let quirks = crate::usb_quirks::of((self.id, slot_id, generation));
 
-        for mut ep in endpoints.iter().copied() {
+        for (ep_index, mut ep) in endpoints.iter().copied().enumerate() {
             // usb_parse_endpoint's LINEAR_*_INTR_BINTERVAL fix.
             crate::usb_quirks::fix_endpoint(quirks, speed, &mut ep);
             let dci = ep.dci();
@@ -5699,6 +5911,19 @@ impl Xhci {
             .ok_or(XhciError::CmdFailed(0xFB))?;
             max_dci = max_dci.max(dci as u32);
             add_mask |= 1 << dci;
+            let usable = usable_streams.map_or(0, |counts| counts[ep_index]);
+            if usable != 0
+                && (!matches!(ep.kind, EndpointKind::BulkIn | EndpointKind::BulkOut)
+                    || !matches!(speed, PortSpeed::Super | PortSpeed::SuperPlus)
+                    || usable > 255)
+            {
+                return Err(XhciError::CmdFailed(0xFB));
+            }
+            let stream_state = if usable != 0 {
+                Some(alloc_stream_endpoint(usable, self.max_psa_size)?)
+            } else {
+                None
+            };
 
             let tr = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
             let tr_phys = tr.dma_addr().raw();
@@ -5761,15 +5986,27 @@ impl Xhci {
             // = 32 (CSZ=0) or 64 (CSZ=1).
             let cs = self.context_stride();
             let ep_ctx = input_phys + cs * (1 + dci as u64);
-            let ep_d0 = ((params.mult as u32) << 8)
+            let mut ep_d0 = ((params.mult as u32) << 8)
                 | ((params.interval as u32) << 16)
                 | (((params.max_esit_payload >> 16) & 0xff) << 24);
+            if let Some(streams) = &stream_state {
+                ep_d0 |= ep_context_max_pstreams_field(streams.max_pstreams) | streams::EP_CTX_LSA;
+            }
             let ep_d1 = ((params.error_count as u32) << 1)
                 | (ep.kind.ep_type() << 3)
                 | ((params.max_burst as u32) << 8)
                 | ((params.max_packet as u32) << 16);
-            let trdp_lo = (tr_phys as u32) | 1; // DCS=1
-            let trdp_hi = (tr_phys >> 32) as u32;
+            // A streamed endpoint's TR Dequeue Pointer references
+            // the Primary Stream Context Array itself, with no
+            // DCS bit (Linux `xhci_setup_streams_ep_input_ctx`
+            // writes the bare array DMA address); a plain endpoint
+            // references its transfer ring with DCS=1.
+            let dequeue_ptr = match &stream_state {
+                Some(streams) => streams.psa.dma_addr().raw(),
+                None => tr_phys | 1,
+            };
+            let trdp_lo = dequeue_ptr as u32;
+            let trdp_hi = (dequeue_ptr >> 32) as u32;
             // Average TRB length — spec recommends `max_packet / 2`
             // for bulk; 8 for control. We use 8 as a safe default
             // for everything except isoch.
@@ -5808,6 +6045,7 @@ impl Xhci {
             tr.sync(0, tr.len());
             new_eps.push(EndpointState {
                 bulk: bulk_owner::State::new(),
+                streams: stream_state,
                 isoch: bulk_owner::IsochPool::new(),
                 isoch_bufs,
                 dci,
@@ -5977,7 +6215,11 @@ impl Xhci {
                     .and_then(Option::as_ref)
                 {
                     None => true,
-                    Some(ep) => ep.bulk.active() || ep.isoch.active(),
+                    Some(ep) => {
+                        ep.bulk.active()
+                            || ep.isoch.active()
+                            || ep.streams.as_ref().is_some_and(StreamEndpoint::active)
+                    }
                 }
             });
             if device.control.active() || device.endpoint_configuration || busy {
@@ -6123,7 +6365,9 @@ impl Xhci {
             .get_mut(dci_ep_index(dci)?)
             .and_then(Option::as_mut)
             .ok_or(XhciError::CmdFailed(0xFA))?;
-        if ep.bulk.active() {
+        if ep.bulk.active() || ep.streams.is_some() {
+            // A streamed endpoint's ring is its stream array; the
+            // plain ring is never rung (#833).
             return Err(XhciError::NotReady);
         }
         enqueue_normal_on(&ep.tr, &mut ep.pcs, &mut ep.enq, phys, len);
@@ -6283,6 +6527,7 @@ impl Xhci {
                         generation,
                         slot: slot_id,
                         dci,
+                        stream: 0,
                     },
                     direction,
                     length,
@@ -6485,6 +6730,14 @@ impl Xhci {
     /// `interrupt` posts the same Normal TD on an interrupt endpoint: xHCI
     /// moves bulk and interrupt data with identical TRBs (§4.11.2.2), so an
     /// interrupt URB gets the bulk receipt's exact completion and stop.
+    ///
+    /// `stream` is the xHCI stream ID for a streamed bulk endpoint
+    /// (#833): 0 posts on the plain endpoint ring and is refused on
+    /// a streamed endpoint, whose ring is its stream array; a
+    /// nonzero ID posts on that stream's ring, stages in that
+    /// stream's DMA page, and rings the doorbell with the stream
+    /// ID. One TD per stream may be in flight; distinct streams
+    /// proceed concurrently.
     #[allow(clippy::too_many_arguments)]
     fn begin_bulk(
         &self,
@@ -6496,6 +6749,7 @@ impl Xhci {
         data: &[u8],
         interrupt: bool,
         new_urb: bool,
+        stream: u32,
     ) -> Result<BulkToken, XhciError> {
         if !(2..=31).contains(&dci)
             || length > 4096
@@ -6530,42 +6784,108 @@ impl Xhci {
             if ep.kind != expected {
                 return Err(XhciError::CmdFailed(0xF8));
             }
-            let EndpointState {
-                bulk,
-                tr,
-                dma_buf,
-                pcs,
-                enq,
-                ..
-            } = ep;
-            bulk.begin(
-                bulk_owner::Endpoint {
-                    generation,
-                    slot: slot_id,
-                    dci,
-                },
-                direction,
-                length,
-                || {
-                    // SAFETY: the ownership claim is recorded before this closure;
-                    // a single endpoint owns this page, and length is <= 4096.
-                    unsafe {
-                        if direction == BulkDirection::In {
-                            core::ptr::write_bytes(dma_buf.cpu_mut_ptr::<u8>(), 0, length);
-                        } else {
-                            core::ptr::copy_nonoverlapping(
-                                data.as_ptr(),
-                                dma_buf.cpu_mut_ptr::<u8>(),
-                                length,
-                            );
+            if stream == 0 {
+                if ep.streams.is_some() {
+                    return Err(XhciError::NotReady);
+                }
+                let EndpointState {
+                    bulk,
+                    tr,
+                    dma_buf,
+                    pcs,
+                    enq,
+                    ..
+                } = ep;
+                bulk.begin(
+                    bulk_owner::Endpoint {
+                        generation,
+                        slot: slot_id,
+                        dci,
+                        stream: 0,
+                    },
+                    direction,
+                    length,
+                    || {
+                        // SAFETY: the ownership claim is recorded before this closure;
+                        // a single endpoint owns this page, and length is <= 4096.
+                        unsafe {
+                            if direction == BulkDirection::In {
+                                core::ptr::write_bytes(dma_buf.cpu_mut_ptr::<u8>(), 0, length);
+                            } else {
+                                core::ptr::copy_nonoverlapping(
+                                    data.as_ptr(),
+                                    dma_buf.cpu_mut_ptr::<u8>(),
+                                    length,
+                                );
+                            }
                         }
-                    }
-                    dma_buf.sync(0, length);
-                    device_dma_barrier();
-                    enqueue_normal_on(tr, pcs, enq, dma_buf.dma_addr().raw(), length as u32)
-                },
-            )
-            .map_err(bulk_error)?
+                        dma_buf.sync(0, length);
+                        device_dma_barrier();
+                        enqueue_normal_on(tr, pcs, enq, dma_buf.dma_addr().raw(), length as u32)
+                    },
+                )
+                .map_err(bulk_error)?
+            } else {
+                if interrupt {
+                    return Err(XhciError::CmdFailed(0xF8));
+                }
+                let streams = ep.streams.as_mut().ok_or(XhciError::CmdFailed(0xFA))?;
+                if stream > streams.usable {
+                    return Err(XhciError::CmdFailed(0xF9));
+                }
+                let StreamEndpoint {
+                    owners,
+                    rings,
+                    dma_bufs,
+                    pcs,
+                    enq,
+                    ..
+                } = streams;
+                let idx = stream as usize;
+                let ring = &rings[idx];
+                let dma_buf = &dma_bufs[idx];
+                let pcs = &mut pcs[idx];
+                let enq = &mut enq[idx];
+                owners
+                    .begin_on(
+                        stream,
+                        bulk_owner::Endpoint {
+                            generation,
+                            slot: slot_id,
+                            dci,
+                            stream,
+                        },
+                        direction,
+                        length,
+                        || {
+                            // SAFETY: the stream's ownership claim is
+                            // recorded before this closure; this
+                            // stream alone owns its page, and length
+                            // is <= 4096.
+                            unsafe {
+                                if direction == BulkDirection::In {
+                                    core::ptr::write_bytes(dma_buf.cpu_mut_ptr::<u8>(), 0, length);
+                                } else {
+                                    core::ptr::copy_nonoverlapping(
+                                        data.as_ptr(),
+                                        dma_buf.cpu_mut_ptr::<u8>(),
+                                        length,
+                                    );
+                                }
+                            }
+                            dma_buf.sync(0, length);
+                            device_dma_barrier();
+                            enqueue_normal_on(
+                                ring,
+                                pcs,
+                                enq,
+                                dma_buf.dma_addr().raw(),
+                                length as u32,
+                            )
+                        },
+                    )
+                    .map_err(bulk_error)?
+            }
         };
         {
             let devices = self.devices.lock();
@@ -6578,10 +6898,19 @@ impl Xhci {
                 .get(usize::from(dci - 2))
                 .and_then(Option::as_ref)
                 .ok_or(XhciError::CmdFailed(0xFA))?;
-            ep.bulk
-                .validate(device.generation, &token)
-                .map_err(bulk_error)?;
-            self.ring_slot_doorbell(slot_id, u32::from(dci));
+            if stream == 0 {
+                ep.bulk
+                    .validate(device.generation, &token)
+                    .map_err(bulk_error)?;
+            } else {
+                ep.streams
+                    .as_ref()
+                    .ok_or(XhciError::CmdFailed(0xFA))?
+                    .owners
+                    .validate(device.generation, &token)
+                    .map_err(bulk_error)?;
+            }
+            self.ring_slot_doorbell_stream(slot_id, u32::from(dci), stream);
         }
         if new_urb {
             crate::usb_sysfs_ext::count_urb(self.id, slot_id);
@@ -6604,7 +6933,7 @@ impl Xhci {
         interrupt: bool,
     ) -> Result<BulkToken, XhciError> {
         self.begin_bulk(
-            slot_id, dci, generation, direction, length, data, interrupt, false,
+            slot_id, dci, generation, direction, length, data, interrupt, false, 0,
         )
     }
 
@@ -6625,6 +6954,7 @@ impl Xhci {
             &[],
             false,
             true,
+            0,
         )
     }
 
@@ -6647,6 +6977,7 @@ impl Xhci {
             &[],
             true,
             true,
+            0,
         )
     }
 
@@ -6668,6 +6999,7 @@ impl Xhci {
             data,
             true,
             true,
+            0,
         )
     }
 
@@ -6722,7 +7054,78 @@ impl Xhci {
             data,
             false,
             true,
+            0,
         )
+    }
+
+    /// Submit a bulk-IN TD on stream `stream` of a streamed bulk
+    /// endpoint (#833 UAS status/data pipes; the stream ID is the
+    /// UAS tag). Polled with [`Self::poll_bulk_in`], cancelled with
+    /// [`Self::stop_bulk`] — the token carries its stream, so the
+    /// plain poll/stop paths route to the stream's owner.
+    pub fn begin_bulk_stream_in(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        generation: u64,
+        stream: u32,
+        length: usize,
+    ) -> Result<BulkToken, XhciError> {
+        self.begin_bulk(
+            slot_id,
+            dci,
+            generation,
+            BulkDirection::In,
+            length,
+            &[],
+            false,
+            true,
+            stream,
+        )
+    }
+
+    /// Submit a bulk-OUT TD on stream `stream` of a streamed bulk
+    /// endpoint (#833 UAS data-out pipe), the mirror of
+    /// [`Self::begin_bulk_stream_in`].
+    pub fn begin_bulk_stream_out(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        generation: u64,
+        stream: u32,
+        data: &[u8],
+    ) -> Result<BulkToken, XhciError> {
+        self.begin_bulk(
+            slot_id,
+            dci,
+            generation,
+            BulkDirection::Out,
+            data.len(),
+            data,
+            false,
+            true,
+            stream,
+        )
+    }
+
+    /// Stream geometry of endpoint `dci` of `slot_id` at
+    /// `generation`: `(usable, entries, max_pstreams)`, or `None`
+    /// when the endpoint is not configured with streams.
+    pub fn endpoint_stream_info(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        dci: u8,
+    ) -> Option<(u32, u32, u8)> {
+        let devices = self.devices.lock();
+        let device = devices.get(usize::from(slot_id))?.as_ref()?;
+        if device.generation != generation {
+            return None;
+        }
+        let ep = device.eps.get(dci_ep_index(dci).ok()?)?.as_ref()?;
+        ep.streams
+            .as_ref()
+            .map(|streams| (streams.usable, streams.entries, streams.max_pstreams))
     }
 
     /// Explicit cancellation of a retained bulk TD. A successful return
@@ -6743,9 +7146,18 @@ impl Xhci {
             .get(usize::from(token.endpoint() - 2))
             .and_then(Option::as_ref)
             .ok_or(XhciError::CmdFailed(0xFA))?;
-        ep.bulk
-            .validate(device.generation, token)
-            .map_err(bulk_error)
+        if token.stream() == 0 {
+            ep.bulk
+                .validate(device.generation, token)
+                .map_err(bulk_error)
+        } else {
+            ep.streams
+                .as_ref()
+                .ok_or(XhciError::CmdFailed(0xFA))?
+                .owners
+                .validate(device.generation, token)
+                .map_err(bulk_error)
+        }
     }
 
     fn complete_bulk(
@@ -6764,23 +7176,50 @@ impl Xhci {
             .get_mut(usize::from(token.endpoint() - 2))
             .and_then(Option::as_mut)
             .ok_or(XhciError::CmdFailed(0xFA))?;
-        let EndpointState { bulk, dma_buf, .. } = ep;
-        bulk.complete(device.generation, token, event, |length| {
-            if let Some(out) = out {
-                dma_buf.sync(0, token.length());
-                device_dma_barrier();
-                // SAFETY: the exact terminal event retires device writes;
-                // caller capacity is checked before removing any event.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        dma_buf.cpu_ptr::<u8>(),
-                        out.as_mut_ptr(),
-                        length,
-                    );
+        if token.stream() == 0 {
+            let EndpointState { bulk, dma_buf, .. } = ep;
+            bulk.complete(device.generation, token, event, |length| {
+                if let Some(out) = out {
+                    dma_buf.sync(0, token.length());
+                    device_dma_barrier();
+                    // SAFETY: the exact terminal event retires device writes;
+                    // caller capacity is checked before removing any event.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            dma_buf.cpu_ptr::<u8>(),
+                            out.as_mut_ptr(),
+                            length,
+                        );
+                    }
                 }
-            }
-        })
-        .map_err(bulk_error)
+            })
+            .map_err(bulk_error)
+        } else {
+            let streams = ep.streams.as_mut().ok_or(XhciError::CmdFailed(0xFA))?;
+            let StreamEndpoint {
+                owners, dma_bufs, ..
+            } = streams;
+            let dma_buf = &dma_bufs[token.stream() as usize];
+            owners
+                .complete(device.generation, token, event, |length| {
+                    if let Some(out) = out {
+                        dma_buf.sync(0, token.length());
+                        device_dma_barrier();
+                        // SAFETY: the exact terminal event retires
+                        // device writes to this stream's page;
+                        // caller capacity is checked before
+                        // removing any event.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                dma_buf.cpu_ptr::<u8>(),
+                                out.as_mut_ptr(),
+                                length,
+                            );
+                        }
+                    }
+                })
+                .map_err(bulk_error)
+        }
     }
 
     fn poll_bulk(
@@ -7072,6 +7511,7 @@ impl Xhci {
             || ep.kind != kind
             || ep.bulk.active()
             || ep.isoch.active()
+            || ep.streams.is_some()
         {
             return Err(XhciError::NotReady);
         }
@@ -7338,6 +7778,90 @@ fn dci_ep_index(dci: u8) -> Result<usize, XhciError> {
     } else {
         Err(XhciError::CmdFailed(0xF9))
     }
+}
+
+/// Plant the Link TRB closing a fresh transfer ring: slot
+/// `CTRL_TR_TRBS-1` points back to slot 0 with TC=1 and cycle 0
+/// (the producer's pcs starts at 1; crossing the link toggles
+/// both sides in lockstep — see `enqueue_normal_on`).
+fn plant_link_trb(tr: &DmaBuffer) {
+    let tr_phys = tr.dma_addr().raw();
+    let link_off = ((CTRL_TR_TRBS - 1) * 16) as u64;
+    let link_d3 = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC;
+    // SAFETY: identity-mapped DMA, offset in the ring page.
+    unsafe {
+        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(link_off), tr_phys as u32);
+        core::ptr::write_volatile(
+            tr.cpu_mut_ptr_at::<u32>(link_off + 4),
+            (tr_phys >> 32) as u32,
+        );
+        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(link_off + 8), 0);
+        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(link_off + 12), link_d3);
+    }
+}
+
+/// Allocate one bulk endpoint's stream state (#833): the Primary
+/// Stream Context Array plus a transfer ring and DMA page per
+/// stream ID. Stream contexts for usable IDs point at their rings
+/// with SCT_FOR_TRB + DCS (Linux `xhci_alloc_stream_info`); the
+/// reserved ID 0 and IDs past `usable` stay zeroed so the
+/// controller errors on them instead of waiting on an empty ring.
+/// Refused (`CmdFailed(0xFB)`) when `usable` cannot be planned
+/// against the controller's MaxPSASize — before anything is
+/// published, so the caller falls back cleanly.
+fn alloc_stream_endpoint(usable: u32, max_psa_size: u8) -> Result<StreamEndpoint, XhciError> {
+    let plan =
+        streams::plan_stream_alloc(usable, max_psa_size).ok_or(XhciError::CmdFailed(0xFB))?;
+    let entries = plan.entries;
+    // The array is `entries * 16` bytes; allocate a whole page so
+    // the base keeps the 64-byte alignment stream contexts want
+    // and the tail stays zeroed.
+    let psa = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+    // SAFETY: identity-mapped DMA; fresh 4 KiB page.
+    unsafe {
+        core::ptr::write_bytes(psa.cpu_mut_ptr::<u8>(), 0, 4096);
+    }
+    let mut rings = alloc::vec::Vec::with_capacity(entries as usize);
+    let mut dma_bufs = alloc::vec::Vec::with_capacity(entries as usize);
+    for stream in 0..entries {
+        let ring = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        // SAFETY: identity-mapped DMA; fresh 4 KiB page.
+        unsafe {
+            core::ptr::write_bytes(ring.cpu_mut_ptr::<u8>(), 0, 4096);
+        }
+        plant_link_trb(&ring);
+        ring.sync(0, ring.len());
+        if stream >= 1 && stream <= usable {
+            let entry = streams::stream_ctx_entry(ring.dma_addr().raw(), true)
+                .ok_or(XhciError::CmdFailed(0xFB))?;
+            let off = u64::from(stream) * streams::STREAM_CTX_BYTES as u64;
+            // SAFETY: `stream < entries <= 256`, so the 16-byte
+            // entry lies inside the array page.
+            unsafe {
+                for (i, word) in entry.iter().enumerate() {
+                    core::ptr::write_volatile(
+                        psa.cpu_mut_ptr_at::<u32>(off + (i * 4) as u64),
+                        *word,
+                    );
+                }
+            }
+        }
+        rings.push(ring);
+        dma_bufs.push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?);
+    }
+    psa.sync(0, psa.len());
+    device_dma_barrier();
+    Ok(StreamEndpoint {
+        max_pstreams: plan.max_pstreams,
+        entries,
+        usable,
+        psa,
+        owners: bulk_owner::StreamPool::new(entries),
+        rings,
+        dma_bufs,
+        pcs: alloc::vec![1; entries as usize],
+        enq: alloc::vec![0; entries as usize],
+    })
 }
 
 fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, len: u32) -> u64 {
