@@ -1818,8 +1818,8 @@ impl Xhci {
         // is non-zero.
         // SAFETY: same.
         let p2 = unsafe { mmio.read32(0x08) }; // HCSPARAMS2
-        let max_scratch_hi = ((p2 >> 21) & 0x1F) as u32;
-        let max_scratch_lo = ((p2 >> 27) & 0x1F) as u32;
+        let max_scratch_hi = (p2 >> 21) & 0x1F;
+        let max_scratch_lo = (p2 >> 27) & 0x1F;
         let max_scratch = (max_scratch_hi << 5) | max_scratch_lo;
         let mut scratch_pages: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::new();
         let scratch = if max_scratch > 0 {
