@@ -703,6 +703,15 @@ own scope. Outside all scopes the PC is zero and user state is absent. Generic
 soft masking still suppresses registered handlers, wakers and fire counts;
 local clockevent service remains independent of that mask.
 
+
+aarch64 ACPI GIC probe (#3222): `aarch64::gic::probe_acpi` installs
+the MADT-described GIC (GICD version/base, GICR range or boot-GICC
+frame on v3, boot-GICC CPU interface on v2) when discovery
+published a usable controller; `None` leaves the devicetree
+`probe` as the wholesale fallback. `aarch64::timer_ppi()` is the
+live generic-timer PPI — GTDT-described on ACPI boots via
+`set_timer_ppi_from_gtdt`, else the architectural 30.
+
 ## 4. Invariants & safety properties
 
 - Every IRQ has exactly one `target` at any time.

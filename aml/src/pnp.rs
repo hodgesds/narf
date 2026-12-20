@@ -96,6 +96,83 @@ pub fn pnp_devices(id: &str) -> Vec<PnpDevice> {
     out
 }
 
+/// One ACPI device's firmware-declared resources, for the
+/// non-PnP-shaped IDs ARM firmware uses (`ARMH0011` PL011,
+/// `ARMH0002` PL061, ...): 4-letter vendor + 4-digit IDs that
+/// [`pnp_devices`] deliberately never returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpiDevice {
+    /// Full namespace path (e.g. `\_SB.UAR0`).
+    pub path: String,
+    /// MMIO base from the first memory descriptor in `_CRS`
+    /// (`Memory32Fixed` base, or an `AddressSpace` memory window's
+    /// minimum), `None` when `_CRS` carries none.
+    pub mmio_base: Option<u64>,
+    /// First GSI from an `ExtendedIrq` descriptor, `None` when
+    /// `_CRS` carries none.
+    pub gsi: Option<u32>,
+}
+
+/// Find every present device whose `_HID` or a `_CID` equals `id`
+/// (case-insensitive, whole-string — ACPI IDs are not PnP IDs and
+/// carry no wildcard rule) and decode its `_CRS` MMIO base + GSI.
+/// This is the AML device-discovery query the aarch64 ACPI boot
+/// path binds ARMH* devices through (#3222, full AML in one
+/// programme): Linux `acpi_device` matching by `_HID`/`_CID`
+/// (`acpi_match_device_ids`), `_STA` present-bit filtered exactly
+/// as [`pnp_devices`]. Empty when the namespace is not built.
+pub fn acpi_devices(id: &str) -> Vec<AcpiDevice> {
+    let mut out = Vec::new();
+    for path in crate::list_all_device_paths() {
+        let ids = crate::device_hid(&path)
+            .into_iter()
+            .chain(crate::device_cids(&path));
+        if !ids.into_iter().any(|own| own.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        if !device_present(&path) {
+            continue;
+        }
+        let items = crate::prt_crs::evaluate_crs_for(&path).unwrap_or_default();
+        out.push(AcpiDevice {
+            path,
+            mmio_base: mmio_base_of(&items),
+            gsi: gsi_of(&items),
+        });
+    }
+    out
+}
+
+fn mmio_base_of(items: &[ResourceItem]) -> Option<u64> {
+    for item in items {
+        match item {
+            ResourceItem::Memory32Fixed { base, .. } if *base != 0 => {
+                return Some(u64::from(*base));
+            }
+            // AddressSpace kind 0 = memory (ACPI 6.5 §6.4.3.5).
+            ResourceItem::AddressSpace32 { kind: 0, min, .. } if *min != 0 => {
+                return Some(u64::from(*min));
+            }
+            ResourceItem::AddressSpace64 { kind: 0, min, .. } if *min != 0 => {
+                return Some(*min);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn gsi_of(items: &[ResourceItem]) -> Option<u32> {
+    for item in items {
+        if let ResourceItem::ExtendedIrq { gsis, .. } = item {
+            if let Some(&gsi) = gsis.first() {
+                return Some(gsi);
+            }
+        }
+    }
+    None
+}
+
 /// The device's PnP ID list, as Linux `pnpacpi_add_device` builds
 /// it: every `_HID` / `_CID` entry that is shaped like a PnP ID
 /// ([`is_pnp_id`]), `_HID` first, duplicates dropped. Empty when the

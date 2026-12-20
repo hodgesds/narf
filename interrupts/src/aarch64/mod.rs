@@ -13,8 +13,33 @@ pub use gic::init_bsp;
 pub use timer::{on_timer_tick, start_timer, stop_timer, timer_ticks};
 
 /// aarch64 generic-timer PPI (private-peripheral IRQ). INTID 30 is the
-/// standard EL1 physical-timer entry across GICv2/GICv3 and QEMU virt.
+/// standard EL1 physical-timer entry across GICv2/GICv3 and QEMU virt;
+/// on the ACPI boot path the GTDT's non-secure EL1 timer interrupt
+/// replaces it before the GIC is initialised (#3222 P2), as Linux
+/// `arch_timer_acpi_init` takes the GTDT GSIV over the DT default.
 pub const TIMER_PPI: u32 = 30;
+
+static TIMER_PPI_LIVE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(TIMER_PPI);
+
+/// The timer PPI in effect: GTDT-described on ACPI boots, else 30.
+#[inline]
+pub fn timer_ppi() -> u32 {
+    TIMER_PPI_LIVE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Adopt the GTDT non-secure EL1 timer interrupt. Only a PPI-range
+/// INTID (16..32) is honoured; anything else keeps the default —
+/// a GTDT naming an SPI for the EL1 timer is broken firmware, and
+/// guessing would mask the tick. BSP, before `gic::init_bsp`.
+pub fn set_timer_ppi_from_gtdt(gsiv: u32) -> bool {
+    if (16..32).contains(&gsiv) {
+        TIMER_PPI_LIVE.store(gsiv, core::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
 
 /// INTID the CPU interface returns when nothing is pending (both
 /// versions). The trap path must not EOI it.

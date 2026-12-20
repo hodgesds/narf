@@ -88,7 +88,35 @@ pub fn enumerate_acpi_uarts() {
             PNP_COM_ID
         );
     }
+    register_aml_pl011s();
     register_spcr_uart();
+}
+
+/// AML device discovery for the ARM PL011 (`ARMH0011`, #3222):
+/// on an ACPI-booted aarch64 machine the DSDT describes the UART
+/// as an AML device with an MMIO `_CRS` window + GSI, not as a
+/// PNP0501 I/O port. Register each present one (the registry
+/// dedupes by base, so the SPCR registration after this and any
+/// DT registration of the same port stay single). Clock 0: AML
+/// states no UARTCLK here and none is invented.
+pub fn register_aml_pl011s() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::fmt::Write as _;
+        for dev in narf_aml::pnp::acpi_devices("ARMH0011") {
+            let Some(base) = dev.mmio_base else {
+                continue;
+            };
+            if crate::pl011::register_pl011(base, 0, 115_200, "acpi-armh0011") {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  serial-acpi: ARMH0011 PL011 at {base:#x} gsi={:?} ({})",
+                    dev.gsi,
+                    dev.path
+                );
+            }
+        }
+    }
 }
 
 /// SPCR interface types NARF can drive (ACPI DBG2 subtype space,
