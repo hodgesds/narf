@@ -31,7 +31,12 @@ fn join<const PCIE: bool>(station: &mut Station<Mock<PCIE>>, akm: u8) -> Result<
     let req = request(
         AP,
         6,
-        SecurityConfig::External(ExternalSecurity::default()),
+        // An RSNE in the CONNECT elements is a protected association
+        // (nl80211 classification); privacy follows the request.
+        SecurityConfig::External(ExternalSecurity {
+            privacy: true,
+            ..ExternalSecurity::default()
+        }),
         supplicant_rsne(akm),
     );
     ready(station.associate(req)).unwrap_or(Err(Error::Timeout))
@@ -190,4 +195,98 @@ fn smoke_fullmac_host_supplicant_connect_keys_and_authorization() -> TestResult 
 kernel_test_in!(
     "drivers/wireless/cyw43439/external",
     smoke_fullmac_host_supplicant_connect_keys_and_authorization
+);
+
+/// WPS enrollee carriage (#2987): an unprotected external association to
+/// a WPA2 registrar BSS installs the CONNECT WPS element (221 /
+/// `00:50:f2` / 4, hostap `wps_build_assoc_req_ie` shape with the PBC
+/// Device Password ID) in firmware under `BRCMF_VNDR_IE_ASSOCREQ_FLAG`
+/// before the join, as Linux `brcmf_cfg80211_connect` does; the next
+/// CONNECT replaces the saved set, and a vendor set the firmware cannot
+/// express is refused before any device write.
+fn wps_enrollee() -> Result<(), &'static str> {
+    const WPS: [u8; 22] = [
+        221, 20, 0x00, 0x50, 0xf2, 4, 0x10, 0x4a, 0x00, 0x01, 0x20, 0x10, 0x3a, 0x00, 0x01, 0x01,
+        0x10, 0x12, 0x00, 0x02, 0x00, 0x04,
+    ];
+    let record = |command: &[u8; 4], element: &[u8]| {
+        let mut out = command.to_vec();
+        out.extend_from_slice(&[1, 0, 0, 0, 0x20, 0, 0, 0]);
+        out.extend_from_slice(element);
+        out
+    };
+    let mut station = init_station::<false>(Firmware::new())?;
+    cache(
+        &mut station,
+        AP,
+        6,
+        BssSecurity::Wpa2,
+        &rsne(narf_wireless::rsn::AKM_PSK, 0),
+    );
+    let enrollee = |ie: Vec<u8>| {
+        request(
+            AP,
+            6,
+            SecurityConfig::External(ExternalSecurity::default()),
+            ie,
+        )
+    };
+    let start = station.runtime.fw.log.len();
+    ready(station.associate(enrollee(WPS.to_vec())))
+        .ok_or("pended")?
+        .map_err(|_| "WPS enrollee join to a protected registrar refused")?;
+    let log = &station.runtime.fw.log[start..];
+    let install = log
+        .iter()
+        .position(|c| c.iovar() == Some(b"vndr_ie".as_slice()))
+        .ok_or("WPS element not installed in firmware")?;
+    let join = log
+        .iter()
+        .position(|c| c.command == 26)
+        .ok_or("join absent")?;
+    if install > join || log[install].value() != record(b"add\0", &WPS) {
+        return Err("assoc-request vndr_ie record differs from Linux brcmf_vndr_ie");
+    }
+    if station.external_port() != Some(false) {
+        return Err("enrollee control port not retained closed");
+    }
+    ready(station.disconnect())
+        .ok_or("pended")?
+        .map_err(|_| "disconnect")?;
+    // The next CONNECT replaces the saved set: no vendor elements, so
+    // the WPS element is deleted rather than carried into a later join.
+    let start = station.runtime.fw.log.len();
+    ready(station.associate(enrollee(Vec::new())))
+        .ok_or("pended")?
+        .map_err(|_| "second enrollee join")?;
+    let sets: Vec<Vec<u8>> = station.runtime.fw.log[start..]
+        .iter()
+        .filter(|c| c.iovar() == Some(b"vndr_ie".as_slice()))
+        .map(|c| c.value().to_vec())
+        .collect();
+    if sets != [record(b"del\0", &WPS)] {
+        return Err("saved assoc-request set not replaced on the next CONNECT");
+    }
+    ready(station.disconnect())
+        .ok_or("pended")?
+        .map_err(|_| "disconnect")?;
+    // Six vendor elements exceed VNDR_IE_PARSE_LIMIT: refused, no writes.
+    let mut six = Vec::new();
+    for _ in 0..6 {
+        six.extend_from_slice(&WPS);
+    }
+    let before = station.runtime.fw.log.len();
+    if ready(station.associate(enrollee(six))) != Some(Err(Error::Unsupported))
+        || station.runtime.fw.log.len() != before
+    {
+        return Err("inexpressible vendor set reached firmware");
+    }
+    Ok(())
+}
+fn smoke_fullmac_wps_enrollee_assoc_ie_carriage() -> TestResult {
+    wps_enrollee().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/external",
+    smoke_fullmac_wps_enrollee_assoc_ie_carriage
 );

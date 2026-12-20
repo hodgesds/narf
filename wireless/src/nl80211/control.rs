@@ -406,6 +406,11 @@ enum Akm {
     Sae,
     /// Any protected BSS (the supplicant chose the AKM).
     Rsn,
+    /// Any BSS, protected or not: the WPS enrollee's open association
+    /// to a registrar whose BSS is normally WPA2-protected (Linux
+    /// `nl80211_connect` matches `IEEE80211_PRIVACY_ANY` when the
+    /// CONNECT privacy bit is off).
+    Any,
 }
 
 impl Credential {
@@ -414,9 +419,10 @@ impl Credential {
             Credential::Open => Akm::Open,
             Credential::Psk(_) => Akm::Psk,
             Credential::Sae(_) => Akm::Sae,
-            // An unprotected external association (WPS enrollee) joins
-            // an open BSS; a protected one never does.
-            Credential::External(e) if !e.privacy => Akm::Open,
+            // An unprotected external association (WPS enrollee)
+            // open-associates to the registrar's BSS, which is
+            // normally protected; privacy is not a BSS filter here.
+            Credential::External(e) if !e.privacy => Akm::Any,
             Credential::External(_) => Akm::Rsn,
         }
     }
@@ -5179,6 +5185,7 @@ fn select_bss<'a>(
                     ),
                     Akm::Sae => matches!(b.security, crate::scan::BssSecurity::Wpa3),
                     Akm::Rsn => !matches!(b.security, crate::scan::BssSecurity::Open),
+                    Akm::Any => true,
                 }
         })
         .max_by_key(|b| b.rssi)
