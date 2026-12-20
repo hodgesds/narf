@@ -3718,6 +3718,11 @@ pub fn module_netif_set_link_layer(owner: u64, token: u64, ifindex: u32, layer: 
 struct MonitorToken {
     handle: u64,
     owner: u64,
+    /// The module probe device token the capture was begun against.
+    dev: u64,
+    /// The module monitor injection callback, once registered for this
+    /// capture generation (`module_netif_monitor_enable_tx`).
+    tx: Option<ModuleTxCtxFn>,
     token: narf_net::iface::MonitorRxToken,
 }
 
@@ -3768,6 +3773,8 @@ pub fn module_netif_monitor_begin(owner: u64, token: u64, ifindex: u32) -> Resul
     MONITOR_TOKENS.lock().push(MonitorToken {
         handle,
         owner,
+        dev: token,
+        tx: None,
         token: rx_token,
     });
     Ok(handle)
@@ -3826,6 +3833,88 @@ pub fn module_netif_monitor_end(owner: u64, dev: u64, token: u64) -> i32 {
     };
     let _ = narf_net::iface::end_monitor_rx(rx_token);
     0
+}
+
+/// The `narf_net` injection hook for a module monitor capture: the cookie
+/// is the capture handle, so a retired generation hook finds no token
+/// (or a token with no callback) and drops the frame, exactly as the
+/// built-in hook drops a stale cookie. The frame reaches module text only
+/// through the transmit call gate, which pins the live module and enters
+/// its effective domain; no lock is held across that call.
+fn module_monitor_tx_trampoline(cookie: u64, frame: &[u8]) -> Result<(), ()> {
+    let (owner, dev, callback) = {
+        let g = MONITOR_TOKENS.lock();
+        match g.iter().find(|t| t.handle == cookie) {
+            Some(entry) => (entry.owner, entry.dev, entry.tx.ok_or(())?),
+            None => return Err(()),
+        }
+    };
+    if !DEVICE_CTXS
+        .lock()
+        .iter()
+        .any(|ctx| ctx.owner == owner && ctx.token == dev)
+    {
+        return Err(());
+    }
+    let rc = call_module_tx(
+        owner,
+        ModuleTxCallback::WithDevice(callback),
+        dev,
+        frame,
+        narf_net::TxMeta::plain(),
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Register the module monitor injection callback for the capture
+/// generation `token` names: radiotap transmits on the monitor netdev
+/// (`ieee80211_monitor_start_xmit`) reach `callback(dev, frame, len)`
+/// through the transmit call gate for exactly that generation - DOWN,
+/// mode, namespace, rebind or `module_netif_monitor_end` retire it with
+/// the capture, and a fresh capture starts with no hook. This is the
+/// module counterpart of the built-in `narf_net::iface::enable_monitor_tx`.
+/// `-19` when the device, handle or owner is unknown or the handle was
+/// begun against another device; `-16` when the generation is no longer
+/// current (not admin-UP radiotap with carrier).
+pub fn module_netif_monitor_enable_tx(
+    owner: u64,
+    dev: u64,
+    token: u64,
+    callback: ModuleTxCtxFn,
+) -> i32 {
+    if !DEVICE_CTXS
+        .lock()
+        .iter()
+        .any(|ctx| ctx.owner == owner && ctx.token == dev)
+    {
+        return -19;
+    }
+    let rx_token = {
+        let mut g = MONITOR_TOKENS.lock();
+        match g
+            .iter_mut()
+            .find(|t| t.handle == token && t.owner == owner && t.dev == dev)
+        {
+            Some(entry) => {
+                entry.tx = Some(callback);
+                entry.token
+            }
+            None => return -19,
+        }
+    };
+    if narf_net::iface::enable_monitor_tx(rx_token, token, module_monitor_tx_trampoline) {
+        0
+    } else {
+        let mut g = MONITOR_TOKENS.lock();
+        if let Some(entry) = g.iter_mut().find(|t| t.handle == token && t.owner == owner) {
+            entry.tx = None;
+        }
+        -16
+    }
 }
 
 fn module_probe_trampoline(
@@ -4531,6 +4620,56 @@ fn smoke_module_netif_monitor_token_generation_fence() -> narf_kernel_test::Test
     {
         cleanup(&name);
         return TestResult::Fail("monitor publication or foreign/stale handle checks");
+    }
+    // Injection: no hook drops radiotap transmits; registering the
+    // module callback for this generation delivers them through the tx
+    // call gate, and a foreign owner/device cannot register.
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static INJECTED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn inject_cb(dev: u64, frame: *const u8, len: usize) -> i32 {
+            if dev != 0x1_2261 || frame.is_null() || len != 42 {
+                return -22;
+            }
+            INJECTED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        fn gate(
+            owner: u64,
+            callback: ModuleTxCallback,
+            dev: u64,
+            frame: &[u8],
+            _: narf_net::TxMeta,
+        ) -> i32 {
+            if owner != 0x1_2260 {
+                return -19;
+            }
+            match callback {
+                ModuleTxCallback::WithDevice(f) => f(dev, frame.as_ptr(), frame.len()),
+                _ => -22,
+            }
+        }
+        let Some(dev) = narf_net::iface::lookup(&name) else {
+            cleanup(&name);
+            return TestResult::Fail("monitor injection snapshot");
+        };
+        if dev.xmit(&frame).is_ok()
+            || module_netif_monitor_enable_tx(owner + 1, token, handle, inject_cb) != -19
+            || module_netif_monitor_enable_tx(owner, token + 1, handle, inject_cb) != -19
+            || module_netif_monitor_enable_tx(owner, token, handle + 1000, inject_cb) != -19
+            || module_netif_monitor_enable_tx(owner, token, handle, inject_cb) != 0
+        {
+            cleanup(&name);
+            return TestResult::Fail("monitor injection registration checks");
+        }
+        let saved_gate = MODULE_TX_CALL_GATE.swap(gate as usize, Ordering::AcqRel);
+        INJECTED.store(0, Ordering::Relaxed);
+        let delivered = dev.xmit(&frame).is_ok() && INJECTED.load(Ordering::Relaxed) == 1;
+        MODULE_TX_CALL_GATE.store(saved_gate, Ordering::Release);
+        if !delivered {
+            cleanup(&name);
+            return TestResult::Fail("monitor injection did not reach the module callback");
+        }
     }
     // Rebind: DOWN, back to Ethernet — the generation bump retires the token.
     narf_net::iface::set_link_state(&name, false);

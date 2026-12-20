@@ -114,8 +114,9 @@ module`, `src/iwlwifi/module/`). The module claims every PCI ID of the
 built-in table and runs the same transport, firmware and Gen2/Gen3 station
 code: firmware boot, scan, association with the in-driver supplicant, the
 data path and link loss. It takes its regulatory domain from the kernel
-through the `narf_wireless_regdomain` KABI. AP, P2P, monitor injection
-(capture is carried, receive-only), scheduled
+through the `narf_wireless_regdomain` KABI. Monitor capture and
+injection are carried (§3.112/§3.113, through the KABI monitor-TX hook
+`narf_netif_monitor_enable_tx`). AP, P2P, scheduled
 scan, MLO further links, roaming, WoWLAN/D3, system PM and BIOS SAR/PPAG
 are built-in only.
 
@@ -6082,7 +6083,8 @@ Gating: the validated legacy station/PHY tuple (`ap_gen2_wire::Adapter`),
 PHY_CONTEXT v1/v2, queue config v3 and rates v2; `WirelessModes::MONITOR`
 is advertised only then. 6 GHz does not exist on these parts.
 
-**Not covered.** As in §3.110 (injection is §3.112), plus `iwlwifi.ko`.
+**Not covered.** As in §3.110 (injection is §3.112/§3.113, carried in
+`iwlwifi.ko` through the KABI monitor-TX hook).
 Tests (`drivers/wireless/iwlwifi/monitor`, unexecuted):
 `smoke_iwl_mvm_monitor_snif_station_layout`,
 `smoke_iwl_mvm_monitor_span_matches_ctrl_pos`.
@@ -6194,16 +6196,31 @@ which on 5 GHz selects a CCK index); a VHT NSS is encoded as the 0-based
 field (Linux passes the 1-based count to `u32_encode_bits`, swapping one and
 two streams); the management antenna is not toggled on failed TX status.
 
+**iwlwifi.ko.** The module carries the same injection: the KABI
+`narf_netif_monitor_enable_tx` registers the module callback for the
+capture generation the kernel token names (the bus trampoline enters
+module text through the transmit call gate; DOWN/mode/namespace/rebind
+retire it with the generation, a fresh capture starts receive-only).
+The Gen3 module listener installs the same emission program
+(`Session::start_listener` with the policy source and TX chains) and
+buffers into the shared `monitor_session::InjectQueue`, drained by the
+service step through the same `drain_injection`/`enqueue_injected`
+publication. A refused emission program or hook leaves the listener
+receive-only.
+
 **Not covered.** Gen2 (API77) injection is §3.113. 6 GHz
 injection, injected-frame TX status and its antenna toggle, A-MSDU
 injection (`OFFLD_AMSDU`), the per-frame retry count, mac80211's
-local-address vif selection, the `iwlwifi.ko` module, and per-subchannel
+local-address vif selection, and per-subchannel
 re-validation after start (the program re-checks the primary). Tests
 (unexecuted): `net/monitor` `monitor_injection_needs_the_current_generation_hook`;
+`bus` `smoke_module_netif_monitor_token_generation_fence` (injection
+registration, foreign-owner refusal and gate delivery);
 `wireless/monitor` `smoke_monitor_parse_tx_legacy_flags`,
 `smoke_monitor_parse_tx_ht_vht`, `smoke_monitor_parse_tx_iterator_namespaces`;
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_inject_legacy_rates`,
-`smoke_iwl_monitor_inject_ht_vht_rates`.
+`smoke_iwl_monitor_inject_ht_vht_rates`,
+`smoke_iwlwifi_ko_monitor_inject_queue_generation_fence`.
 
 
 ### 3.84 AP/GO key suites: GCMP-128/256 and BIP-GMAC-128/256
@@ -6387,8 +6404,15 @@ Gen2/Gen3 hosts; a static registry maps them to the netdev) and the pump
 drains up to 32 buffered frames per step onto the sniffer queue with the
 §3.112 `Injector` (rate format v2) and `iwl_tx_cmd_v9`.
 
+**iwlwifi.ko.** The Gen2 module listener starts with the same power
+source (`monitor_power_source`: Linux by default, the signed tag11
+program under `signed-tx-qualification`, absence receive-only), builds
+the same `Injector` from the NVM TX chains and rate format, registers
+the KABI monitor-TX hook for the capture generation, and drains the
+shared injection queue onto the sniffer queue in its service step.
+
 **Not covered.** As in §3.112 (TX status and antenna toggle, A-MSDU,
-retry count, vif selection) plus `iwlwifi.ko`; the program re-checks the
+retry count, vif selection); the program re-checks the
 firmware MCC flags of the primary only after start. Test (unexecuted):
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_mvm_monitor_injection_power_role`.
 

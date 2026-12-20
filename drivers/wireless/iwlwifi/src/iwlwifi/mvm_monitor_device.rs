@@ -418,7 +418,8 @@ impl Device {
             };
             frames.extend(frame);
         }
-        let injected = super::super::monitor_session::drain_injection(&self.monitor, hw, session);
+        let injected =
+            super::super::monitor_session::drain_injection(&self.monitor.inject_queue, hw, session);
         drop(state);
         if injected.is_err() {
             self.monitor.refused.store(true, Ordering::Release);

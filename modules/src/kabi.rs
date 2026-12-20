@@ -3065,6 +3065,31 @@ kernel_abi! {
         narf_bus::module_netif_monitor_end(owner, dev, token)
     }
 
+    /// Register this module monitor injection callback for the capture
+    /// generation `token` names (`ieee80211_monitor_start_xmit`): radiotap
+    /// transmits on the monitor netdev reach `callback(dev, frame, len)`
+    /// through the transmit call gate, which pins the live module and
+    /// enters its effective domain. The hook is bound to that generation
+    /// only - DOWN, mode, namespace, rebind or `narf_netif_monitor_end`
+    /// retire it, and a fresh capture starts receive-only. `-19` when the
+    /// device/handle/owner is unknown, `-16` when the generation is no
+    /// longer current, `-22` for a null callback.
+    ///
+    /// # Safety
+    /// `callback` is 0 or the address of an `extern "C" fn(u64, *const u8,
+    /// usize) -> i32` in the calling module text, which stays mapped
+    /// until the capture ends or the device context is retired.
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
+    fn narf_netif_monitor_enable_tx(dev: u64, token: u64, callback: usize) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the caller promises the documented C callback address.
+        let callback: narf_bus::ModuleTxCtxFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_netif_monitor_enable_tx(owner, dev, token, callback)
+    }
+
     /// Open a versioned permanent wireless host on this module's existing
     /// probe device. No Rust object, MMIO mapping or firmware pointer crosses
     /// the boundary. `out_session` receives a never-reused, owner-scoped id.
@@ -6345,6 +6370,7 @@ fn smoke_kabi_netif_exports_require_cap() -> TestResult {
         "narf_netif_monitor_begin",
         "narf_netif_monitor_frame",
         "narf_netif_monitor_end",
+        "narf_netif_monitor_enable_tx",
         "narf_wireless_open",
         "narf_wireless_open_with_event",
         "narf_wireless_submit",
