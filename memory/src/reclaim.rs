@@ -2953,11 +2953,13 @@ pub enum ReclaimOutcome {
     /// page is considered handed off. See `crate::pager` for the
     /// trait contract.
     ///
-    /// Wave C ships with the *seam*: the loop logs the page-out
-    /// result for diagnostics but does **not** yet free the frame
-    /// or maintain a `(owner, phys) → SwapSlot` side-table. Full
-    /// integration (frame-free on success + side-table for
-    /// `page_in` discovery) is a Wave C+1 follow-up.
+    /// The loop does **not** free the frame or maintain a
+    /// `(owner, phys) → SwapSlot` side-table: without reverse
+    /// mappings it cannot retire the owner's translations or tell
+    /// the owner where the bytes went, so freeing would be a
+    /// use-after-free. A slot minted by a real pager is therefore
+    /// discarded immediately rather than leaked, and the page
+    /// stays tracked for a later sweep.
     ///
     /// The **live**, batched swap path now lives in `crate::swap` plus
     /// `AddressSpace::swap_out_reclaim_plan`: it writes a selected run in one
@@ -3650,7 +3652,16 @@ fn reclaim_from_shard(node: usize, n: usize, partition: Option<(usize, usize)>) 
                 reclaim_fn(phys)
             };
             if outcome == ReclaimOutcome::DeferToPager {
-                let _ = crate::pager::page_out_via_installed(phys, flags);
+                // No rmap side-table exists for this seam, so the
+                // frame cannot be freed and the owner cannot be
+                // handed the slot. Discard a minted slot instead of
+                // leaking the pager's backing copy; the page stays
+                // tracked and a later sweep retries. Live eviction
+                // with ownership transfer is the `crate::swap`
+                // AddressSpace executor, not this per-phys seam.
+                if let Ok(slot) = crate::pager::page_out_via_installed(phys, flags) {
+                    crate::pager::discard_via_installed(slot);
+                }
             }
             *out = Some((handle, outcome));
         }

@@ -13423,7 +13423,7 @@ fn smoke_pluggable_pager() -> TestResult {
         current_pager_name, install_pager, NoopPager, Pager, PagerAuthority, PagerError, ZpoolPager,
     };
     use crate::reclaim::PageFlags;
-    use crate::PhysAddr;
+    use crate::{alloc_frame_anywhere, free_frame, PhysAddr, PhysFrame};
     use narf_capabilities::{Cap, Grant};
 
     // Default after boot: NoopPager.
@@ -13431,37 +13431,108 @@ fn smoke_pluggable_pager() -> TestResult {
         return TestResult::Fail("default pager is not 'noop'");
     }
 
-    let cap: Cap<PagerAuthority, Grant> = Cap::<PagerAuthority, Grant>::bootstrap();
+    // Real ZpoolPager round-trip on a directly held instance with a
+    // one-page capacity bound.
+    let pager = ZpoolPager::with_capacity_pages(1);
+    let frame = match alloc_frame_anywhere() {
+        Ok(frame) => frame,
+        Err(_) => return TestResult::Skip("frame allocator drained"),
+    };
+    let phys = frame.start_address();
+    // SAFETY: `frame` is exclusively owned here; `kernel_mut_ptr`
+    // yields a mapping valid for a 4 KiB write.
+    let page = unsafe { &mut *phys.kernel_mut_ptr::<[u8; 4096]>() };
+    for (i, byte) in page.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(7).wrapping_add(1);
+    }
+    let slot = match pager.page_out(phys, PageFlags::empty()) {
+        Ok(slot) => slot,
+        Err(_) => {
+            free_frame(frame);
+            return TestResult::Fail("ZpoolPager page_out failed");
+        }
+    };
+    // Capacity bound, LOCKED, and misaligned refusals.
+    if pager.page_out(phys, PageFlags::empty()) != Err(PagerError::NoBacking) {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager did not enforce its capacity bound");
+    }
+    if pager.page_out(phys, PageFlags::LOCKED) != Err(PagerError::BadFlags) {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager did not reject LOCKED with BadFlags");
+    }
+    if pager.page_out(PhysAddr::new(phys.raw() + 1), PageFlags::empty())
+        != Err(PagerError::BadAddress)
+    {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager did not reject a misaligned address");
+    }
+    let stats = pager.stats();
+    if stats.stored_pages != 1 || stats.capacity_pages != Some(1) || stats.page_outs != 1 {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager stats do not reflect the stored page");
+    }
+    // The caller may free the original frame once page-out succeeds;
+    // page-in must still reproduce the bytes in a fresh frame.
+    free_frame(frame);
+    let restored = match pager.page_in(slot) {
+        Ok(restored) => restored,
+        Err(_) => return TestResult::Fail("ZpoolPager page_in failed"),
+    };
+    // SAFETY: `restored` is the fresh frame `page_in` handed us and
+    // is exclusively owned here until the `free_frame` below.
+    let restored_page = unsafe { &*restored.kernel_ptr::<[u8; 4096]>() };
+    let bytes_ok = restored_page
+        .iter()
+        .enumerate()
+        .all(|(i, byte)| *byte == (i as u8).wrapping_mul(7).wrapping_add(1));
+    free_frame(PhysFrame::new(restored));
+    if !bytes_ok {
+        return TestResult::Fail("ZpoolPager page_in bytes differ from page_out bytes");
+    }
+    // A paged-in slot is gone, and discarding it is idempotent.
+    if pager.page_in(slot) != Err(PagerError::SlotNotFound) {
+        return TestResult::Fail("ZpoolPager paged in the same slot twice");
+    }
+    pager.discard(slot);
 
-    // Swap to the (stub) ZpoolPager. Dispatch witness: name flips.
-    if install_pager(&cap, ZpoolPager).is_err() {
+    // Discard path: a discarded slot cannot be paged in and its
+    // backing is released.
+    let frame = match alloc_frame_anywhere() {
+        Ok(frame) => frame,
+        Err(_) => return TestResult::Skip("frame allocator drained"),
+    };
+    let phys = frame.start_address();
+    // SAFETY: `frame` is exclusively owned here.
+    unsafe { &mut *phys.kernel_mut_ptr::<[u8; 4096]>() }.fill(0xA5);
+    let slot = match pager.page_out(phys, PageFlags::empty()) {
+        Ok(slot) => slot,
+        Err(_) => {
+            free_frame(frame);
+            return TestResult::Fail("ZpoolPager second page_out failed");
+        }
+    };
+    free_frame(frame);
+    pager.discard(slot);
+    if pager.page_in(slot) != Err(PagerError::SlotNotFound) {
+        return TestResult::Fail("ZpoolPager paged in a discarded slot");
+    }
+    let stats = pager.stats();
+    if stats.stored_pages != 0 || stats.page_outs != 2 || stats.page_ins != 1 || stats.discards != 1
+    {
+        return TestResult::Fail("ZpoolPager final stats are wrong");
+    }
+
+    // Installed dispatch witness: name flips to the real pager and
+    // back to the default.
+    let cap: Cap<PagerAuthority, Grant> = Cap::<PagerAuthority, Grant>::bootstrap();
+    if install_pager(&cap, ZpoolPager::new()).is_err() {
         return TestResult::Fail("install_pager(zpool) failed");
     }
     if current_pager_name() != Some("zpool") {
         let _ = install_pager(&cap, NoopPager);
         return TestResult::Fail("install didn't flip current_pager_name to zpool");
     }
-
-    // ZpoolPager ships as a stub for Wave C — `page_out` must
-    // return `Err(NoBacking)`, proving trait dispatch reached the
-    // alternative impl (and not the noop fallback, which would
-    // have returned the same error but via a different vtable —
-    // hence the name check above).
-    let res = ZpoolPager.page_out(PhysAddr::new(0x4000), PageFlags::empty());
-    if res != Err(PagerError::NoBacking) {
-        let _ = install_pager(&cap, NoopPager);
-        return TestResult::Fail("ZpoolPager stub did not return NoBacking");
-    }
-
-    // LOCKED flag must short-circuit to BadFlags (real impl will
-    // need this invariant; the stub honours it pre-emptively).
-    let res_locked = ZpoolPager.page_out(PhysAddr::new(0x4000), PageFlags::LOCKED);
-    if res_locked != Err(PagerError::BadFlags) {
-        let _ = install_pager(&cap, NoopPager);
-        return TestResult::Fail("ZpoolPager did not reject LOCKED with BadFlags");
-    }
-
-    // Restore default before next smoke.
     if install_pager(&cap, NoopPager).is_err() {
         return TestResult::Fail("could not reinstall NoopPager for cleanup");
     }
