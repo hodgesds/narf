@@ -610,7 +610,7 @@ fn dispatch_module_probe(device: &Arc<USBDevice>, vid: u16, pid: u16, config: &[
     if snapshot.is_empty() {
         return false;
     }
-    let token = module_usb_token(device.controller().id(), device.slot_id());
+    let token = module_usb_token(device.controller_id(), device.slot_id());
     for (owner, name, probe) in snapshot {
         // The context the module's datapath calls resolve against exists
         // before its probe runs, and only for this owner.

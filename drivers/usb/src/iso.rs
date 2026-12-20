@@ -2,18 +2,16 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Isochronous-transfer skeleton.
+//! Isochronous-transfer wrapper.
 //!
 //! Isochronous transfers are the fixed-cadence streaming mode used by
 //! UVC webcams, USB audio (UAC1/2/3), and certain DECT phone dongles.
 //! xHCI implements them with a stream of Isoch TRBs on a Transfer
 //! Ring, each tagged with a Frame ID (or SIA = "Start Isoch ASAP").
 //!
-//! NARF's UVC and UAC drivers consume the lower-level
-//! [`Xhci::isoch_in`] / [`Xhci::isoch_out`] today; this module exists
-//! as the eventual class-driver-facing wrapper. For now it carries
-//! constant definitions and a stub helper that delegates to the
-//! controller-level API.
+//! Delegates to [`USBDevice::isoch_in`] / [`USBDevice::isoch_out`],
+//! which route to xHCI or the legacy EHCI/OHCI/UHCI schedules
+//! (#749) depending on the device's controller.
 
 #![allow(dead_code)]
 
@@ -27,16 +25,10 @@ pub const TRB_SIA: u32 = 1 << 31;
 
 /// Issue an isochronous OUT transfer (typically UAC audio playback).
 pub async fn isoch_out(dev: &USBDevice, ep_addr: u8, data: &[u8]) -> Result<usize, UsbError> {
-    dev.controller()
-        .isoch_out(dev.slot_id(), dci_for(ep_addr), data)
-        .await
-        .map_err(UsbError::from_xhci)
+    dev.isoch_out(dci_for(ep_addr), data).await
 }
 
 /// Issue an isochronous IN transfer (typically UVC video capture).
 pub async fn isoch_in(dev: &USBDevice, ep_addr: u8, out: &mut [u8]) -> Result<usize, UsbError> {
-    dev.controller()
-        .isoch_in(dev.slot_id(), dci_for(ep_addr), out)
-        .await
-        .map_err(UsbError::from_xhci)
+    dev.isoch_in(dci_for(ep_addr), out).await
 }

@@ -685,10 +685,7 @@ fn transfer(
                 if busy {
                     return Err(EBUSY);
                 }
-                ctx.device
-                    .controller()
-                    .arm_interrupt_out(ctx.device.slot_id(), dci, data)
-                    .map_err(|e| errno(UsbError::from_xhci(e)))?;
+                ctx.device.arm_interrupt_out(dci, data).map_err(errno)?;
                 Pending::InterruptOut { dci, len }
             }
             EndpointKind::IsochOut => return Err(EOPNOTSUPP),
@@ -775,16 +772,11 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
                 Err(e) => Some((errno(e), 0, Vec::new())),
             }
         }
-        Pending::InterruptOut { dci, len } => {
-            match device
-                .controller()
-                .poll_interrupt_out(device.slot_id(), *dci, *len as u32)
-            {
-                Ok(Some(n)) => Some((0, n, Vec::new())),
-                Ok(None) => None,
-                Err(e) => Some((errno(UsbError::from_xhci(e)), 0, Vec::new())),
-            }
-        }
+        Pending::InterruptOut { dci, len } => match device.poll_interrupt_out(*dci, *len as u32) {
+            Ok(Some(n)) => Some((0, n, Vec::new())),
+            Ok(None) => None,
+            Err(e) => Some((errno(e), 0, Vec::new())),
+        },
         Pending::Future | Pending::Stopping => None,
     }
 }
