@@ -49,6 +49,7 @@ impl<R: Fullmac> Station<R> {
             power_save,
             operation,
             probe_ies,
+            assoc_ies,
             ac_priority,
             wowl,
             wowl_armed,
@@ -80,6 +81,7 @@ impl<R: Fullmac> Station<R> {
                 power_save,
                 operation,
                 probe_ies,
+                assoc_ies,
                 ac_priority,
                 wowl,
                 wowl_armed,
@@ -120,6 +122,7 @@ impl<R: Fullmac> Station<R> {
             power_save: false,
             operation: false,
             probe_ies: Vec::new(),
+            assoc_ies: Vec::new(),
             ac_priority: wmm::DEFAULT_AC_PRIORITY,
             // Linux arms WoWL only on the primary interface.
             wowl: None,

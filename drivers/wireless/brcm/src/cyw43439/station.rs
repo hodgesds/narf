@@ -57,6 +57,10 @@ pub struct Station<R: Fullmac> {
     operation: bool,
     /// Probe Request vendor elements currently installed in firmware.
     probe_ies: Vec<u8>,
+    /// Association Request vendor elements currently installed in
+    /// firmware (`BRCMF_VNDR_IE_ASSOCREQ_FLAG`; the WPS element rides
+    /// here). Replaced by the next CONNECT, as Linux's saved set is.
+    assoc_ies: Vec<u8>,
     /// Negotiated firmware WMM rank map for the authorized peer.
     ac_priority: [u8; 8],
     /// Firmware WoWL features (`wowl::probe`); `None` without bus wake.
@@ -227,6 +231,7 @@ impl<R: Fullmac> Station<R> {
             power_save: false,
             operation: false,
             probe_ies: Vec::new(),
+            assoc_ies: Vec::new(),
             ac_priority: wmm::DEFAULT_AC_PRIORITY,
             wowl,
             wowl_armed: None,
@@ -637,6 +642,10 @@ impl<R: Fullmac> Station<R> {
             protection.required(),
             host_supplicant,
         )?;
+        // The CONNECT vendor elements (WPS included) firmware must carry
+        // in the Association Request; refused here, before any write, if
+        // the firmware `vndr_ie` set cannot express them.
+        let assoc_ies = probe_ies::parse_assoc(&request.ie)?;
         let mut ht = self
             .phy
             .as_ref()
@@ -752,6 +761,16 @@ impl<R: Fullmac> Station<R> {
                 pmk[..2].copy_from_slice(&32u16.to_le_bytes());
                 pmk[4..36].copy_from_slice(psk);
                 self.tx_command(grant, 268, &pmk[..]).await?;
+            }
+            // Linux brcmf_cfg80211_connect installs the CONNECT vendor
+            // elements for the Association Request before the join; a
+            // refused update fails the join (and poisons the lifecycle
+            // below) rather than associating without the WPS element.
+            if let Some(update) =
+                probe_ies::update_flag(&self.assoc_ies, &assoc_ies, probe_ies::ASSOCREQ_FLAG)
+            {
+                self.tx_var(grant, "vndr_ie", &update).await?;
+                self.assoc_ies = assoc_ies.clone();
             }
             let mut join = [0; 50];
             join[..4].copy_from_slice(&(request.ssid.len() as u32).to_le_bytes());
