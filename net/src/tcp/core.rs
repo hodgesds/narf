@@ -5606,11 +5606,13 @@ fn unsend(t: &mut Tcb, marked: &Marked) {
 }
 
 /// The connection's transmit-queue binding, made from the first frame it
-/// sends: the driver maps the flow to a queue once (`ndo_select_queue`) and
-/// the connection keeps it, so its waits and its byte account are on the
+/// sends: `netdev_pick_tx` (XPS, else the driver's `ndo_select_queue`)
+/// maps the flow to a queue once and the connection keeps it
+/// (`sk_tx_queue_set`), so its waits and its byte account are on the
 /// queue its frames actually use.
 fn tx_binding(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    ifindex: u32,
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
 ) -> Option<TxBinding> {
@@ -5621,7 +5623,7 @@ fn tx_binding(
         }
         tcb_skb_info(&t)
     };
-    let queue = driver.tx_select_queue_skb(frame, info);
+    let queue = crate::xps::netdev_pick_tx(ifindex, driver, frame, info);
     let state = driver.tx_queue(queue)?;
     let mut t = arc.lock();
     let id = t.id;
@@ -5676,7 +5678,7 @@ fn send_data_queued(
         csum_off,
         urgent_ptr,
     );
-    let bind = tx_binding(arc, driver, frame.bytes());
+    let bind = tx_binding(arc, egress.dev.ifindex, driver, frame.bytes());
     let result = emit_tcb_frame_on(
         arc,
         &egress.dev,

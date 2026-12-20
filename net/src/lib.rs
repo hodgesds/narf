@@ -203,6 +203,7 @@ pub mod watchdog;
 pub mod wireguard;
 pub mod ws;
 pub mod xfrm;
+pub mod xps;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
     AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
@@ -263,6 +264,8 @@ mod vlan_tests;
 mod watchdog_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod xdp_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod xps_tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;

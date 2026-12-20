@@ -1713,6 +1713,7 @@ pub fn unregister(name: &str) -> bool {
         // state of the device's RX queues goes with it.
         if let Some(old) = old.as_ref() {
             crate::rps::remove_device(old.ifindex);
+            crate::xps::netdev_xps_release(old.ifindex);
             crate::macsec::netdev_unregister(old);
         }
         crate::ipv4::remove_interface_binding(name);
@@ -3050,7 +3051,12 @@ impl NetIfaceSnapshot {
         let selected = match self.tx_backpressure.as_ref() {
             Some(driver) => {
                 let probe = crate::rss::flow_probe_ipv4(src, dst, proto, src_port, dst_port);
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
+                pools.acquire_pool_on(usize::from(crate::xps::netdev_pick_tx(
+                    self.ifindex,
+                    driver.as_ref(),
+                    &probe,
+                    info,
+                )))?
             }
             None => pools.acquire_ipv4_flow(src, dst, src_port, dst_port)?,
         };
@@ -3078,7 +3084,12 @@ impl NetIfaceSnapshot {
                     src_port,
                     dst_port,
                 );
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
+                pools.acquire_pool_on(usize::from(crate::xps::netdev_pick_tx(
+                    self.ifindex,
+                    driver.as_ref(),
+                    &probe,
+                    info,
+                )))?
             }
             None => pools.acquire_pool()?,
         };
@@ -3479,7 +3490,7 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
-        let q = driver.tx_select_queue_skb(skb.bytes(), info);
+        let q = crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), skb.bytes(), info);
         let Some(txq) = driver.tx_queue(q) else {
             // No such queue: the hooks pick their own.
             return self.hook_xmit(skb, meta, protocol, origin.get());
@@ -3703,7 +3714,7 @@ impl NetIfaceSnapshot {
         info: TxSkbInfo,
     ) -> Result<(), ()> {
         let len = skb.bytes().len();
-        let q = driver.tx_select_queue_skb(skb.bytes(), info);
+        let q = crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), skb.bytes(), info);
         let result = match driver.tx_queue(q) {
             Some(txq) if txq.is_stopped() => {
                 if let TxSkb::Owned(frame) = skb {
@@ -3888,12 +3899,13 @@ impl NetIfaceSnapshot {
     pub(crate) fn tx_buf(&self, len: usize, probe: &[u8], info: TxSkbInfo) -> TxBuf {
         if self.zero_copy_tx() {
             if let Some(pools) = self.tx_pools.as_ref() {
-                let selected = match self.tx_backpressure.as_ref() {
-                    Some(driver) => {
-                        pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(probe, info)))
-                    }
-                    None => pools.acquire_pool(),
-                };
+                let selected =
+                    match self.tx_backpressure.as_ref() {
+                        Some(driver) => pools.acquire_pool_on(usize::from(
+                            crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), probe, info),
+                        )),
+                        None => pools.acquire_pool(),
+                    };
                 if let Some(mut f) = selected.and_then(|sel| self.tx_acquire_from_pool(len, sel)) {
                     f.payload_mut().fill(0);
                     return TxBuf::Pool(f);
