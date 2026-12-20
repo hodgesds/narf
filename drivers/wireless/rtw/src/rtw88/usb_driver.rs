@@ -208,7 +208,7 @@ pub(super) fn probe(
     {
         let mut bound = BOUND.lock();
         if bound.iter().any(|b| {
-            b.device.controller().id() == device.controller().id()
+            b.device.controller_id() == device.controller_id()
                 && b.device.slot_id() == device.slot_id()
         }) {
             return Ok(());
@@ -243,9 +243,10 @@ fn unbind(controller: u8, slot_id: u8) -> Result<(), ()> {
     let bound = {
         let mut all = BOUND.lock();
         // Slot ids are per xHCI controller.
-        let Some(index) = all.iter().position(|b| {
-            b.device.controller().id() == controller && b.device.slot_id() == slot_id
-        }) else {
+        let Some(index) = all
+            .iter()
+            .position(|b| b.device.controller_id() == controller && b.device.slot_id() == slot_id)
+        else {
             return Ok(());
         };
         all.swap_remove(index)

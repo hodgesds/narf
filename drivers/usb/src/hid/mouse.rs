@@ -203,6 +203,36 @@ impl BootMouse {
         })
     }
 
+    /// Bind a boot mouse whose endpoint the caller already
+    /// configured and armed (legacy EHCI/OHCI/UHCI supervisor,
+    /// which pumps reports through `translate_report` itself).
+    pub(crate) fn from_configured_endpoint(
+        slot_id: u8,
+        interface_num: u8,
+        interrupt_in_ep: u8,
+        hub_port: Option<(u8, u8)>,
+        vid: u16,
+        pid: u16,
+    ) -> Self {
+        let mut caps = boot_mouse_evdev_caps();
+        caps.set_identity(
+            "USB Boot Mouse",
+            "usb-legacy/input0",
+            "",
+            narf_input::evdev::InputId::new(narf_input::evdev::bus::USB, vid, pid, 0),
+        );
+        let (evdev_id, evdev_node) = ROUTER.register_device(caps);
+        Self {
+            slot_id,
+            interrupt_in_ep,
+            interface_num,
+            hub_port,
+            last_buttons: 0,
+            evdev_id,
+            evdev_node,
+        }
+    }
+
     /// Unregister this mouse's DeviceNode from the evdev ROUTER.
     /// Call when the device is detached / unplugged so
     /// `/dev/input/event<N>` disappears.

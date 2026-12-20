@@ -236,7 +236,7 @@ fn smoke_module_datapath_control_request_lifecycle() -> TestResult {
             None => return TestResult::Skip("no USB slot in this VM"),
         },
     };
-    let token = module_usb_token(device.controller().id(), device.slot_id());
+    let token = module_usb_token(device.controller_id(), device.slot_id());
     // Keep the device's real binding: this context lives beside it under a
     // test owner, and EP0 control transfers are serialised per slot.
     if !super::__open_for_test(OWNER, token, Arc::new(device), &CONFIG) {

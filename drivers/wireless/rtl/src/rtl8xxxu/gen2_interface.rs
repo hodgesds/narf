@@ -704,7 +704,7 @@ pub async fn attach(
         .map_err(|_| gen2_radio::Error::State)?;
     #[cfg(feature = "builtin")]
     {
-        *ACTIVE_IDENTITY.lock() = Some((usb.controller().id(), usb.slot_id()));
+        *ACTIVE_IDENTITY.lock() = Some((usb.controller_id(), usb.slot_id()));
     }
     let _bound = firmware.clone();
     let mut radio = Radio::new(firmware, UsbIo::new(usb), grant)?;

@@ -816,7 +816,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let mut g = AX_DEVICES.lock();
         let idx = g.len();
         g.push(AxDevice {
-            controller: device.controller().id(),
+            controller: device.controller_id(),
             slot_id: device.slot_id(),
             mac,
             bulk_in_dci,

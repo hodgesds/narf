@@ -2293,9 +2293,14 @@ pub fn probe(
         let total = u16::from_le_bytes([buf[2], buf[3]]) as usize;
         let mut full = vec![0u8; total];
         if device.get_config_descriptor(0, &mut full).await.is_ok() {
-            let c = device.controller();
+            // The xpad binder/pump are xHCI-typed; on a legacy
+            // controller leave the device addressed but unbound
+            // rather than failing the class probe.
+            let Some(c) = device.controller().cloned() else {
+                return;
+            };
             let _ = crate::xpad::try_bind_xpad_already_addressed(
-                c,
+                &c,
                 device.slot_id(),
                 &full,
                 device.vendor_id(),

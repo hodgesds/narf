@@ -357,9 +357,7 @@ impl IoRegs {
 // scaffolding lives here so a board with a discrete UHCI block
 // (an Intel ICH-family chipset, a PCIe USB-1.1 expansion card)
 // still gets a log line. Live bring-up — outb/inb against the
-// USBCMD/PORTSC ports, frame-list management — is not
-// implemented yet (#749). The probe declines with
-// `ProbeError::NotForThisDriver` before touching hardware.
+// USBCMD/PORTSC ports, frame-list management — is in `crate::legacy` (#749).
 
 /// PCI base class for "Serial Bus Controllers".
 const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
@@ -368,45 +366,16 @@ const PCI_SUBCLASS_USB: u8 = 0x03;
 /// PCI prog-if for UHCI under USB.
 const PCI_PROGIF_UHCI: u8 = 0x00;
 
-/// The refusal `probe` returns for every matching device (issue
-/// #749). Split out so a fixture can pin it without minting a
-/// device cap: declining with `NotForThisDriver` returns the
-/// device to the candidate list (bus spec §9.3); any other error
-/// would end the attempts for it.
-const fn refusal() -> narf_bus::ProbeError {
-    narf_bus::ProbeError::NotForThisDriver
-}
-
-/// Decline the device without touching it.
-///
-/// NOT YET IMPLEMENTED (issue #749): the UHCI codecs in this
-/// module are register/descriptor models only — there is no live
-/// schedule walking, port handling, or transfer execution yet.
-/// The previous probe enabled MEM/IO space + bus-master, mapped
-/// or read the BAR, logged, and returned
-/// `ProbeError::Other("not implemented")`, which both touched
-/// hardware this driver will not drive and ended claimant
-/// attempts for the device. Declining with `NotForThisDriver`
-/// before any PCI command/BAR access is the honest absence; a
-/// future live driver (or a companion-controller claimant) can
-/// still bind.
+/// Live probe: delegate to the shared legacy host-controller
+/// driver, which validates class/prog-if, claims ownership,
+/// programs schedules and starts the controller (#749).
+/// Non-matching functions decline with
+/// `ProbeError::NotForThisDriver` inside `legacy::probe`.
 pub fn probe(
     device: narf_bus::BusDevice,
-    _cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
 ) -> Result<(), narf_bus::ProbeError> {
-    let class = ((device.id.class >> 16) & 0xFF) as u8;
-    let subclass = ((device.id.class >> 8) & 0xFF) as u8;
-    let prog_if = (device.id.class & 0xFF) as u8;
-    if class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB && prog_if == PCI_PROGIF_UHCI {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  uhci: {:04x}:{:04x} present but not implemented (#749); declining",
-            device.id.vendor,
-            device.id.device
-        );
-    }
-    Err(refusal())
+    crate::legacy::probe(crate::legacy::Kind::Uhci, device, cap)
 }
 
 pub fn register_pci_driver() {
@@ -422,17 +391,17 @@ pub fn register_pci_driver() {
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
-mod uhci_refusal_tests {
+mod uhci_live_probe_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::*;
 
-    fn smoke_uhci_probe_declines_without_binding() -> TestResult {
+    fn smoke_uhci_probe_is_live() -> TestResult {
         if PCI_PROGIF_UHCI != 0x00 {
             return TestResult::Fail("uhci prog-if drift");
         }
-        if !matches!(refusal(), narf_bus::ProbeError::NotForThisDriver) {
-            return TestResult::Fail("uhci probe must decline with NotForThisDriver");
+        if crate::legacy::Kind::Uhci.prog_if() != PCI_PROGIF_UHCI {
+            return TestResult::Fail("uhci legacy kind prog-if drift");
         }
         // I/O block decode (#749): 16-bit register widths, FRNUM
         // masking, both PORTSC slots, short window is None.
@@ -462,10 +431,7 @@ mod uhci_refusal_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers/usb/uhci",
-        smoke_uhci_probe_declines_without_binding
-    );
+    kernel_test_in!("drivers/usb/uhci", smoke_uhci_probe_is_live);
 }
 
 // ── Checked frame-list pointer (#749) ────────────────────────────

@@ -50,6 +50,7 @@ pub mod hub;
 pub mod intr;
 pub mod iso;
 pub mod lan95xx;
+pub mod legacy;
 pub mod module_datapath;
 pub mod module_video;
 pub mod msc;
@@ -285,12 +286,11 @@ pub fn register_initcalls() {
         xhci::register_pci_driver();
         InitResult::Ok
     });
-    // EHCI / OHCI / UHCI structural binding — Stage-0 probe paths
-    // that map BARs + log + return ProbeError::Other("not
-    // implemented"). Renoir / Phoenix don't carry these silicon
-    // blocks (everything's xHCI) but the registrations let
-    // expansion cards / desktop boards / future SoCs get a
-    // recognised log line instead of an "unbound device" trace.
+    // EHCI / OHCI / UHCI live host controllers (#749): PCI
+    // probe brings the controller up (ownership hand-off,
+    // schedules, run); the Late supervisor below enumerates
+    // its ports. Companion routing: EHCI releases full/low
+    // root ports to a bound OHCI/UHCI companion.
     narf_init::register(Stage::Subsys, "ehci", || {
         ehci::register_pci_driver();
         InitResult::Ok
@@ -345,8 +345,13 @@ pub fn register_initcalls() {
     // spawning a forever-sleeping supervisor task on systems
     // without USB 3.0.
     narf_init::register(Stage::Late, "usb-hid-supervisor", || {
+        let legacy = start_legacy_supervisors();
         if !xhci::is_probed() {
-            return InitResult::NotPresent;
+            return if legacy > 0 {
+                InitResult::Ok
+            } else {
+                InitResult::NotPresent
+            };
         }
         start_supervisors();
         InitResult::Ok
@@ -490,6 +495,23 @@ fn start_supervisors() {
 /// [`start_supervisors`].
 fn spawn_supervisor_for(controller: alloc::sync::Arc<xhci::Xhci>) {
     narf_scheduler::spawn_stackful(supervisor(controller));
+}
+
+/// Start one supervisor per bound legacy (EHCI/OHCI/UHCI)
+/// controller and arrange for a late-bound one to get its
+/// own, even on legacy-only systems with no xHCI. Returns
+/// how many were already bound.
+fn start_legacy_supervisors() -> usize {
+    let bound = legacy::on_controller_bound(spawn_legacy_supervisor_for);
+    let n = bound.len();
+    for controller in bound {
+        narf_scheduler::spawn_stackful(legacy::supervisor(controller));
+    }
+    n
+}
+
+fn spawn_legacy_supervisor_for(controller: alloc::sync::Arc<legacy::LegacyController>) {
+    narf_scheduler::spawn_stackful(legacy::supervisor(controller));
 }
 
 /// NIC wake-watch (#1256): resume parked NIC ports that

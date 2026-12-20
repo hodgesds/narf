@@ -642,11 +642,7 @@ impl OperationalRegs {
 // USB-2.0 expansion cards, so the structural binding lands here to
 // keep the dispatcher uniform across host-controller types.
 //
-// Full bring-up (async schedule, periodic schedule, port reset,
-// transfer execution) is not implemented yet (#749). The probe
-// declines with `ProbeError::NotForThisDriver` before touching
-// hardware, so the bus walker can offer the device to another
-// claimant.
+// Live bring-up is in `crate::legacy` (#749).
 
 /// PCI base class for "Serial Bus Controllers" (USB lives here).
 const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
@@ -655,45 +651,16 @@ const PCI_SUBCLASS_USB: u8 = 0x03;
 /// PCI prog-if for EHCI under USB (USB 2.0 host).
 const PCI_PROGIF_EHCI: u8 = 0x20;
 
-/// The refusal `probe` returns for every matching device (issue
-/// #749). Split out so a fixture can pin it without minting a
-/// device cap: declining with `NotForThisDriver` returns the
-/// device to the candidate list (bus spec §9.3); any other error
-/// would end the attempts for it.
-const fn refusal() -> narf_bus::ProbeError {
-    narf_bus::ProbeError::NotForThisDriver
-}
-
-/// Decline the device without touching it.
-///
-/// NOT YET IMPLEMENTED (issue #749): the EHCI codecs in this
-/// module are register/descriptor models only — there is no live
-/// schedule walking, port handling, or transfer execution yet.
-/// The previous probe enabled MEM/IO space + bus-master, mapped
-/// or read the BAR, logged, and returned
-/// `ProbeError::Other("not implemented")`, which both touched
-/// hardware this driver will not drive and ended claimant
-/// attempts for the device. Declining with `NotForThisDriver`
-/// before any PCI command/BAR access is the honest absence; a
-/// future live driver (or a companion-controller claimant) can
-/// still bind.
+/// Live probe: delegate to the shared legacy host-controller
+/// driver, which validates class/prog-if, claims ownership,
+/// programs schedules and starts the controller (#749).
+/// Non-matching functions decline with
+/// `ProbeError::NotForThisDriver` inside `legacy::probe`.
 pub fn probe(
     device: narf_bus::BusDevice,
-    _cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
 ) -> Result<(), narf_bus::ProbeError> {
-    let class = ((device.id.class >> 16) & 0xFF) as u8;
-    let subclass = ((device.id.class >> 8) & 0xFF) as u8;
-    let prog_if = (device.id.class & 0xFF) as u8;
-    if class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB && prog_if == PCI_PROGIF_EHCI {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  ehci: {:04x}:{:04x} present but not implemented (#749); declining",
-            device.id.vendor,
-            device.id.device
-        );
-    }
-    Err(refusal())
+    crate::legacy::probe(crate::legacy::Kind::Ehci, device, cap)
 }
 
 pub fn register_pci_driver() {
@@ -709,17 +676,17 @@ pub fn register_pci_driver() {
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
-mod ehci_refusal_tests {
+mod ehci_live_probe_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::*;
 
-    fn smoke_ehci_probe_declines_without_binding() -> TestResult {
+    fn smoke_ehci_probe_is_live() -> TestResult {
         if PCI_PROGIF_EHCI != 0x20 {
             return TestResult::Fail("ehci prog-if drift");
         }
-        if !matches!(refusal(), narf_bus::ProbeError::NotForThisDriver) {
-            return TestResult::Fail("ehci probe must decline with NotForThisDriver");
+        if crate::legacy::Kind::Ehci.prog_if() != PCI_PROGIF_EHCI {
+            return TestResult::Fail("ehci legacy kind prog-if drift");
         }
         // Operational decode (#749): registers land at CAPLENGTH,
         // PORTSC after CONFIGFLAG; a short window is None.
@@ -752,10 +719,7 @@ mod ehci_refusal_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers/usb/ehci",
-        smoke_ehci_probe_declines_without_binding
-    );
+    kernel_test_in!("drivers/usb/ehci", smoke_ehci_probe_is_live);
 }
 
 // ── Periodic frame-list link pointer (EHCI §3.7) ────────────────

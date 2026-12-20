@@ -370,7 +370,7 @@ fn rtl8xxxu_unbind(controller: u8, slot_id: u8) -> Result<(), ()> {
         devices
             .iter()
             .position(|entry| {
-                entry.device.controller().id() == controller && entry.device.slot_id() == slot_id
+                entry.device.controller_id() == controller && entry.device.slot_id() == slot_id
             })
             .map(|index| devices.swap_remove(index))
     };

@@ -142,6 +142,36 @@ also consult upstream Linux GPL sources.
 
 ## 3. Public interface
 
+- Legacy host controllers (EHCI prog-if `0x20`, OHCI `0x10`,
+  UHCI `0x00` under PCI class `0c03`) are live drivers
+  (`legacy` module, #749), not structural stubs: probe claims
+  ownership (EHCI EECP/USBLEGSUP hand-off, OHCI ownership
+  request, UHCI legacy-support release), programs async +
+  periodic schedules (EHCI async ring / periodic frame list
+  with iTD/siTD and split transactions behind a high-speed hub
+  TT; OHCI control/bulk ED lists + HCCA interrupt table; UHCI
+  frame list with isochronous TD chain, interrupt and async
+  skeleton QHs), runs the controller, and a per-controller
+  supervisor enumerates root and hub downstream ports
+  (debounce, reset, address assignment, descriptors,
+  `SET_CONFIGURATION`, endpoint configuration), pumps boot
+  keyboard/mouse reports, and offers other devices to the
+  class-driver registry. EHCI root ports that train
+  full/low-speed are released to a companion OHCI/UHCI via
+  `PORTSC.PortOwner`; with no companion they are logged and
+  left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
+  BAR); other architectures decline its probe.
+  `USBDevice` is the unified class-driver handle across xHCI
+  and legacy controllers: `controller_id()` is in one space
+  (xHCI ids below `xhci::MAX_CONTROLLERS`, legacy ids above
+  it), `controller()` returns the xHCI handle only for xHCI
+  devices, and control/bulk/interrupt/isochronous transfers,
+  endpoint configure/drop, halt recovery and descriptor reads
+  route by backend. Legacy slot ids are USB addresses, one
+  transfer may be outstanding per endpoint (isochronous
+  pipeline depth 1, unlike xHCI), and stale handles fail
+  closed by generation after disconnect.
+
 - Multiple xHCI controllers: every controller that probes is brought up and
   retained as `xhci<N>` (`Xhci::id() == N`, probe order, at most
   `xhci::MAX_CONTROLLERS`); a controller whose bring-up fails logs its error
