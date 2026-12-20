@@ -14,13 +14,18 @@
 //!
 //! Unknown parameters are EINVAL, as `vfs_parse_fs_param` reports them.
 //!
+//! Acted on beyond ownership: `time_offset=`, `discard` (freed clusters
+//! are discarded), `errors=` (continue / panic / remount-ro on a critical
+//! I/O error), `keep_last_dots` (trailing dots/spaces in new names),
+//! `zero_size_dir` (directories report size 0), and `allow_utime=` is
+//! recorded (the VFS `set_times` hook carries no caller identity to check
+//! it against).
+//!
 //! LINUX-GAP: `iocharset=` (NARF decodes exFAT's UTF-16 names to UTF-8 with
-//! no NLS table), `errors=`, `discard`/`nodiscard`, `keep_last_dots`,
-//! `zero_size_dir`, `allow_utime=`, and the deprecated `utf8`/`debug`/
-//! `namecase=`/`codepage=` are accepted and not acted on — Linux accepts
-//! each, so refusing them would break a legitimate mount line, and the
-//! machinery they steer (NLS tables, discard, the dot-stripping name rules)
-//! does not exist here.
+//! no NLS table) and the deprecated `utf8`/`debug`/`namecase=`/`codepage=`
+//! are accepted and not acted on — Linux accepts each, so refusing them
+//! would break a legitimate mount line, and the machinery they steer (NLS
+//! tables) does not exist here.
 
 use narf_filesystem::fsopts::{self, Opt, OwnerOpts};
 use narf_filesystem::FsError;
@@ -29,6 +34,16 @@ use narf_filesystem::FsError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExfatOpts {
     pub owners: OwnerOpts,
+    /// `discard`: discard freed clusters to the device.
+    pub discard: bool,
+    /// `errors=`: critical-error policy.
+    pub errors: ErrorsPolicy,
+    /// `keep_last_dots`: allow trailing dots/spaces in created names.
+    pub keep_last_dots: bool,
+    /// `zero_size_dir`: directories report `st_size` 0.
+    pub zero_size_dir: bool,
+    /// `allow_utime=`: recorded; see module docs.
+    pub allow_utime: u16,
     /// `sys_tz` / `time_offset=`: minutes to ADD to an on-disk timestamp
     /// that carries no UTC offset of its own.
     pub tz_offset_min: i16,
@@ -39,6 +54,11 @@ impl ExfatOpts {
     pub fn defaults(uid: u32, gid: u32, umask: u16) -> Self {
         Self {
             owners: OwnerOpts::from_mount(uid, gid, umask),
+            discard: false,
+            errors: ErrorsPolicy::Continue,
+            keep_last_dots: false,
+            zero_size_dir: false,
+            allow_utime: 0,
             tz_offset_min: 0,
         }
     }
@@ -74,6 +94,15 @@ impl ExfatOpts {
 
 const ERRORS: &[&str] = &["continue", "panic", "remount-ro"];
 
+/// `errors=` (`exfat_sb_info::options.errors`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ErrorsPolicy {
+    #[default]
+    Continue,
+    Panic,
+    RemountRo,
+}
+
 /// `exfat_parse_param` over the parameters the generic layer did not consume.
 pub fn parse(options: &str, uid: u32, gid: u32, umask: u16) -> Result<ExfatOpts, FsError> {
     let mut opts = ExfatOpts::defaults(uid, gid, umask);
@@ -101,14 +130,39 @@ fn apply(opts: &mut ExfatOpts, opt: Opt<'_>) -> Result<(), FsError> {
             opts.tz_offset_min = minutes as i16;
         }
         "sys_tz" => fsopts::flag_only(opt.value)?,
-        // Accepted, not modelled — see the module LINUX-GAP.
         "allow_utime" => {
-            let _ = fsopts::uint_value(opt.value, 8)?;
+            opts.allow_utime = fsopts::uint_value(opt.value, 8)? as u16;
         }
         "iocharset" => fsopts::string_value(opt.value)?,
-        "errors" => fsopts::enum_value(opt.value, ERRORS)?,
-        "discard" | "nodiscard" | "keep_last_dots" | "zero_size_dir" | "nozero_size_dir"
-        | "utf8" | "debug" => fsopts::flag_only(opt.value)?,
+        "errors" => {
+            opts.errors = match fsopts::enum_value(opt.value, ERRORS)? {
+                "panic" => ErrorsPolicy::Panic,
+                "remount-ro" => ErrorsPolicy::RemountRo,
+                _ => ErrorsPolicy::Continue,
+            };
+        }
+        "discard" => {
+            fsopts::flag_only(opt.value)?;
+            opts.discard = true;
+        }
+        "nodiscard" => {
+            fsopts::flag_only(opt.value)?;
+            opts.discard = false;
+        }
+        "keep_last_dots" => {
+            fsopts::flag_only(opt.value)?;
+            opts.keep_last_dots = true;
+        }
+        "zero_size_dir" => {
+            fsopts::flag_only(opt.value)?;
+            opts.zero_size_dir = true;
+        }
+        "nozero_size_dir" => {
+            fsopts::flag_only(opt.value)?;
+            opts.zero_size_dir = false;
+        }
+        // Accepted, not modelled — see the module LINUX-GAP.
+        "utf8" | "debug" => fsopts::flag_only(opt.value)?,
         "namecase" | "codepage" => {
             let _ = fsopts::uint_value(opt.value, 0)?;
         }

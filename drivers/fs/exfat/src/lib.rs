@@ -27,17 +27,17 @@
 //! - Microsoft 2019 announcement opening the exFAT specification and
 //!   patents for implementation.
 //!
-//! Scope: read-only mount + directory walk + file read on the
-//! consumption side. Write scaffolding lands in this commit —
-//! `volume.rs` exposes `write_sector` / `write_cluster` /
-//! `alloc_clusters` / `free_chain` (§7.1 bitmap allocator) and
-//! `write_fat_entry`; `dir.rs` exposes §6.3.3 `set_checksum` /
-//! `finalize_set_checksum` / `verify_set_checksum`; `upcase.rs`
-//! exposes §7.2.3 `upcase_checksum`. The directory-entry edit path
-//! (creating a §7.4 / §7.6 / §7.7 entry group, updating cluster
-//! counts on its enclosing primary, and walking the parent
-//! cluster chain for a free slot) is deferred — see the FileOps
-//! `write` / `truncate` and DirOps mutator stubs in `node.rs`.
+//! Scope: mount + directory walk + file read/write, truncate,
+//! fallocate, create/mkdir/unlink/rmdir/rename (same-directory,
+//! cross-directory, `RENAME_NOREPLACE`, `RENAME_EXCHANGE`),
+//! set-times and the READ_ONLY attribute bit. `volume.rs` carries
+//! the §7.1 bitmap allocator, FAT edits, the mount-time writable
+//! verdict (dirty / TexFAT / checksum failures mount read-only),
+//! `VolumeDirty` stamping, and the publish-order barriers;
+//! `node.rs` carries the §7.4 / §7.6 / §7.7 entry-group edit
+//! path. Symlinks, hard links, device nodes, xattrs, and
+//! tmpfiles have no exFAT on-disk form and stay `Unsupported`,
+//! as on Linux.
 
 #![no_std]
 
