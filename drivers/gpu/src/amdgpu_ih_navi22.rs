@@ -1911,14 +1911,17 @@ async fn prove(
     interrupts: u64,
 ) -> Result<Proof, Error> {
     let deadline = narf_time::Deadline::after_ms(100);
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
     loop {
         if let Some(iv) = waiter.try_next().map_err(Error::Closed)? {
             // linux-lit: 0x0fff_ffff=SDMA_PKT_TRAP_INT_CONTEXT_int_context_mask
             if iv.ring_id == 0 && iv.src_data[0] & 0x0fff_ffff == context {
                 // Allow the MSI write a further 10 ms to be observed.
                 let late = narf_time::Deadline::after_ms(10);
+                let mut late_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(10);
                 while hub.interrupts.load(Ordering::Acquire) == interrupts
                     && hub.vector().is_some()
+                    && !late_cap.tripped()
                     && !late.expired()
                 {
                     delay(500).await;
@@ -1930,7 +1933,7 @@ async fn prove(
             }
             continue;
         }
-        if deadline.expired() {
+        if poll_cap.tripped() || deadline.expired() {
             return Err(Error::Timeout);
         }
         delay(1000).await;

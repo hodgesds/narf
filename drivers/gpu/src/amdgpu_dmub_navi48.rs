@@ -322,6 +322,7 @@ impl<I: Io> Engine<I> {
                 Ok(())
             })?;
             let deadline = narf_time::Deadline::after_ms(1000);
+            let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(1000);
             loop {
                 if self.access(|io| {
                     Ok(read(io, base, GPINT)? == STOP & !(1 << 28)
@@ -330,7 +331,7 @@ impl<I: Io> Engine<I> {
                 })? {
                     break;
                 }
-                if deadline.expired() {
+                if poll_cap.tripped() || deadline.expired() {
                     return Err(Error::StopTimeout);
                 }
                 tick().await;
@@ -509,6 +510,7 @@ impl<I: Io> Engine<I> {
             Ok(())
         })?;
         let deadline = narf_time::Deadline::after_ms(1000);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(1000);
         loop {
             let status = self.access(|io| {
                 let status = read(io, l.dcn, STATUS)?;
@@ -523,7 +525,7 @@ impl<I: Io> Engine<I> {
                     capabilities: None,
                 });
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::BootTimeout);
             }
             tick().await;
@@ -1246,11 +1248,12 @@ impl<I: Io> Engine<I> {
             Ok(())
         })?;
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             if self.access(|io| read(io, base, INBOX0_ACK))? != 0 {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::CommandTimeout);
             }
             tick().await;

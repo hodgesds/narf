@@ -4,11 +4,13 @@
 
 //! Per-family poll caps (issue #963).
 //!
-//! Roughly seventy async poll loops remain bounded only by
-//! modelled-clock deadlines; four families have already hung
-//! CI. This module pins the cap for each sighted family from
-//! its production deadline, so wiring a cap into a wait loop
-//! is a lookup, not a fresh guess per site.
+//! Census record for the sighted families: production
+//! deadline and CI-hang history per family. The caps
+//! themselves are wired through
+//! `fixture_poll_budget::FixturePollCap` beside each
+//! remaining deadline-only loop (and `wait_poll_limit`
+//! hooks where a fixture model supplies its own), sized
+//! from the same production deadlines this table pins.
 
 /// A wait family with deadline-only polls.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -2,13 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Fixture poll budget (issue #879).
+//! Fixture poll budget (issues #879, #963).
 //!
 //! The dcn401 family panicked on one arch and busy-hung on
 //! the other: waits bounded only by a modelled-clock deadline
 //! spin forever when TCG time does not advance as the fixture
 //! expects. The fix shape is a dual bound — poll count and
 //! deadline, whichever trips first. This is that decision.
+//!
+//! [`FixturePollCap`] is the drop-in form for the remaining
+//! deadline-only loops (#963 census): loops with an `Io`
+//! fixture hook keep their per-model `wait_poll_limit`, and
+//! every other loop — orchestrator yield/delay waits with no
+//! hook at all — carries this cap beside its deadline, so a
+//! cap trip takes exactly the deadline-expiry path.
 
 /// Dual bound for one fixture wait.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -77,6 +84,56 @@ impl PollWait {
     }
 }
 
+/// Poll-count bound carried beside a modelled-clock deadline.
+///
+/// Active only under `kernel-test`: production waits keep
+/// their deadline behaviour unchanged (`remaining` is `None`
+/// and [`FixturePollCap::tripped`] never fires), while a
+/// fixture wait whose modelled clock does not advance fails
+/// through its ordinary timeout path after a bounded number
+/// of polls instead of hanging CI. The cap is the deadline
+/// expressed in polls at a nominal 10 us poll interval,
+/// clamped by [`PollBudget::for_timeout`] to 16..=100_000:
+/// far above the 8..=32 polls healthy read-driven models
+/// complete in, far below an unbounded crawl.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FixturePollCap {
+    remaining: Option<u32>,
+}
+
+impl FixturePollCap {
+    /// Cap for a wait whose deadline is `deadline_ms` out.
+    pub fn for_deadline_ms(deadline_ms: u64) -> Self {
+        let max_polls = PollBudget::for_timeout(deadline_ms, 10).max_polls;
+        Self {
+            remaining: if cfg!(feature = "kernel-test") {
+                Some(max_polls)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Cap for a wait whose deadline is `deadline_us` out.
+    pub fn for_deadline_us(deadline_us: u64) -> Self {
+        Self::for_deadline_ms(deadline_us.div_ceil(1000))
+    }
+
+    /// One poll iteration. Returns true once the cap trips;
+    /// the caller treats that exactly like deadline expiry.
+    /// Always false outside `kernel-test`.
+    pub fn tripped(&mut self) -> bool {
+        match &mut self.remaining {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                *left == 0
+            }
+            None => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +163,30 @@ mod tests {
         assert_eq!(wait.step(budget, false, 49), PollStep::Continue);
         assert_eq!(wait.step(budget, false, 50), PollStep::DeadlineTripped);
         assert_eq!(wait.step(budget, true, 999), PollStep::Ready);
+    }
+
+    #[test]
+    fn fixture_cap_trips_after_budget() {
+        // Direct construction: the cfg gate in for_deadline_ms
+        // is off in host tests, the countdown is what matters.
+        let mut cap = FixturePollCap { remaining: Some(3) };
+        assert!(!cap.tripped());
+        assert!(!cap.tripped());
+        assert!(cap.tripped());
+        assert!(cap.tripped());
+        let mut uncapped = FixturePollCap { remaining: None };
+        for _ in 0..1000 {
+            assert!(!uncapped.tripped());
+        }
+    }
+
+    #[test]
+    fn fixture_cap_sizing() {
+        // 100 ms at a nominal 10 us poll = 10_000 polls; the
+        // 2.1 s GFX12/MES deadlines clamp to the 100_000 cap.
+        assert_eq!(PollBudget::for_timeout(100, 10).max_polls, 10_000);
+        assert_eq!(PollBudget::for_timeout(2100, 10).max_polls, 100_000);
+        assert_eq!(PollBudget::for_timeout(1, 10).max_polls, 100);
     }
 
     #[test]

@@ -19,8 +19,14 @@ impl DrmFence for Completion {
     fn wait(&self, timeout_ms: u64) -> bool {
         let deadline =
             narf_time::monotonic_ns().saturating_add(timeout_ms.saturating_mul(1_000_000));
+        // Iteration ceiling (#963): synchronous wait sleeping
+        // 100 us per iteration; only fires if the clock does
+        // not advance as modelled.
+        let ceiling = crate::fixture_deadline::ceiling_for_ms(timeout_ms, 100);
+        let mut iterations = 0u64;
         while !self.is_signalled() {
-            if narf_time::monotonic_ns() >= deadline {
+            iterations += 1;
+            if iterations >= ceiling || narf_time::monotonic_ns() >= deadline {
                 return false;
             }
             narf_scheduler::block_on_spin(narf_time::SleepUntil::new(
