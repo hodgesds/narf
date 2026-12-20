@@ -589,7 +589,7 @@ pub fn unix_ns_to_exfat(ns: u64) -> (u32, u8) {
     let centis = if sec == MAX_SEC && ns / NS > MAX_SEC {
         0
     } else {
-        ((ns % NS) / 10_000_000) as u64
+        (ns % NS) / 10_000_000
     };
     // Civil-from-days (Howard Hinnant's algorithm), days since epoch.
     let days = (sec / 86_400) as i64;

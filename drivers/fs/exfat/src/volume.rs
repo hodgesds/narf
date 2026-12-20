@@ -799,13 +799,14 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                     .await?;
                     upcase = Some((table, ok));
                 }
-                if bitmap.is_some() && upcase.is_some() {
-                    let (table, ok) = upcase.unwrap();
-                    return Ok(RootMetadata {
-                        upcase: table,
-                        upcase_checksum_ok: ok,
-                        bitmap,
-                    });
+                if bitmap.is_some() {
+                    if let Some((table, ok)) = upcase {
+                        return Ok(RootMetadata {
+                            upcase: table,
+                            upcase_checksum_ok: ok,
+                            bitmap,
+                        });
+                    }
                 }
             }
 

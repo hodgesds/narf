@@ -1289,7 +1289,7 @@ fn smoke_exfat_write_path_round_trip() -> TestResult {
     let mut buf = [0u8; 16];
     match poll_once(sub.lookup_async("inner.txt")) {
         Some(Ok(f)) => match poll_once(f.read(0, &mut buf)) {
-            Some(Ok(n)) if &buf[..n.min(100)] == &data[..n.min(100)] => {}
+            Some(Ok(n)) if buf[..n.min(100)] == data[..n.min(100)] => {}
             _ => return TestResult::Fail("replaced file does not hold the source bytes"),
         },
         _ => return TestResult::Fail("lookup after replacing rename failed"),
