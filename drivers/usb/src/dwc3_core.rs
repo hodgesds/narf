@@ -70,6 +70,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -587,9 +588,12 @@ pub const fn physical_ep(addr: u8) -> u8 {
 
 /// Byte queue backing the CDC-ACM serial surface. Bounded;
 /// overflow drops newest and counts, never blocks the caller.
+/// The buffer is heap-backed: two inline 4 KiB queues made
+/// `Udc` (and therefore `dt_probe`'s stack frame, 8872 bytes)
+/// exceed the 8192-byte frame budget.
 #[derive(Debug)]
 pub struct ByteQueue {
-    buf: [u8; 4096],
+    buf: Box<[u8]>,
     head: usize,
     len: usize,
     /// Bytes dropped on overflow.
@@ -604,9 +608,9 @@ impl Default for ByteQueue {
 
 impl ByteQueue {
     /// Empty queue.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            buf: [0; 4096],
+            buf: alloc::vec![0u8; 4096].into_boxed_slice(),
             head: 0,
             len: 0,
             dropped: 0,
