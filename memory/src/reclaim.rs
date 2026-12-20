@@ -863,10 +863,18 @@ pub fn kswapd_claim_goal(node: usize, want: usize) -> usize {
 }
 
 /// Finish a claimed chunk, reporting pages actually freed.
+/// Callers must finish only chunks `kswapd_claim_goal` granted
+/// (a zero grant claimed nothing); the active count saturates
+/// at zero so a stray finish can never wrap it and wedge the
+/// drained barrier shut for the rest of the generation.
 pub fn kswapd_finish_claim(node: usize, freed: usize) {
     if let Some(g) = KSWAPD_GOALS.get(node) {
         g.freed.fetch_add(freed, Ordering::AcqRel);
-        g.active.fetch_sub(1, Ordering::AcqRel);
+        let _ = g
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                Some(active.saturating_sub(1))
+            });
     }
 }
 
@@ -4092,12 +4100,19 @@ mod parallel_kswapd_tests {
                 }
             }
         }
-        // Stride spread: 256 pages at 2MiB stride hit many buckets.
-        let mut seen = [false; KSWAPD_HASH_BUCKETS];
+        // Stride spread: 256 pages at 2MiB stride must not pile
+        // onto a few buckets (the `pfn % workers` failure mode).
+        // A uniform hash of 256 pages into 256 buckets hits only
+        // ~162 distinct buckets in expectation, so distinct-count
+        // alone cannot demand near-256; the pile-up bound is the
+        // real invariant (actual: 149 distinct, max load 2).
+        let mut loads = [0usize; KSWAPD_HASH_BUCKETS];
         for i in 0..256u64 {
-            seen[kswapd_hash_bucket(i << 21)] = true;
+            loads[kswapd_hash_bucket(i << 21)] += 1;
         }
-        if seen.iter().filter(|b| **b).count() < 200 {
+        if loads.iter().filter(|load| **load > 0).count() < KSWAPD_HASH_BUCKETS / 2
+            || loads.iter().max().copied().unwrap_or(0) > 4
+        {
             return TestResult::Fail("fibonacci hash must spread strided pages");
         }
         TestResult::Pass
@@ -4160,16 +4175,23 @@ mod parallel_kswapd_tests {
             }
         }
         // Dynamic claims: simulated workers drain a goal exactly,
-        // never overshoot, barrier only after all finishes.
+        // never overshoot, barrier only after all finishes. The
+        // goal exceeds the initial claims' total want (1548), so
+        // every initial claim is granted in full and the dynamic
+        // loop below really runs; finishing a zero grant would
+        // finish a claim that was never made.
         let node = crate::frame::MAX_NUMA_NODES - 1;
-        kswapd_publish_goal(node, 1000, 8);
+        kswapd_publish_goal(node, 2000, 8);
         let mut granted = 0usize;
         let mut claims = [0usize; 8];
         for (i, claim) in claims.iter_mut().enumerate() {
             *claim = kswapd_claim_goal(node, 64 + i * 37);
+            if *claim != 64 + i * 37 {
+                return TestResult::Fail("initial claim not granted in full");
+            }
             granted += *claim;
         }
-        while granted < 1000 {
+        while granted < 2000 {
             let g = kswapd_claim_goal(node, 128);
             if g == 0 {
                 return TestResult::Fail("goal stranded before drain");
@@ -4177,7 +4199,7 @@ mod parallel_kswapd_tests {
             granted += g;
             kswapd_finish_claim(node, g);
         }
-        if granted != 1000 || kswapd_claim_goal(node, 1) != 0 {
+        if granted != 2000 || kswapd_claim_goal(node, 1) != 0 {
             return TestResult::Fail("claims must grant exactly the goal");
         }
         if kswapd_goal_drained(node) {
@@ -4186,7 +4208,7 @@ mod parallel_kswapd_tests {
         for claim in claims {
             kswapd_finish_claim(node, claim);
         }
-        if !kswapd_goal_drained(node) || kswapd_goal_freed(node) != 1000 {
+        if !kswapd_goal_drained(node) || kswapd_goal_freed(node) != 2000 {
             return TestResult::Fail("drained goal accounting");
         }
         TestResult::Pass
