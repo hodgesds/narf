@@ -511,6 +511,18 @@ pub fn a4(arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> SyscallArgs 
     }
 }
 
+/// Six-argument form — `sendto(2)`/`recvfrom(2)` and friends.
+pub fn a5(arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> SyscallArgs {
+    SyscallArgs {
+        arg0,
+        arg1,
+        arg2,
+        arg3,
+        arg4,
+        arg5,
+    }
+}
+
 pub fn call_open(path_ptr: u64, flags: u64) -> Option<i64> {
     #[cfg(target_arch = "x86_64")]
     {
