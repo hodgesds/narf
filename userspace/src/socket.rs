@@ -57,7 +57,10 @@ mod tstamp;
 mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
-pub use can::{AF_CAN, CAN_NPROTO, CAN_RAW, SOL_CAN_RAW};
+pub use can::{
+    AF_CAN, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO, CAN_RAW, SOL_CAN_BCM, SOL_CAN_ISOTP,
+    SOL_CAN_J1939, SOL_CAN_RAW,
+};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use pfkey::{AF_KEY, PF_KEY_V2};
@@ -6437,7 +6440,7 @@ impl SocketFile {
         if self.domain == AF_KEY {
             return self.dispatch_pfkey(op);
         }
-        // PF_CAN: `raw_ops` (bind/send/recv/options).
+        // PF_CAN: the CAN_RAW/BCM/ISO-TP/J1939 proto_ops.
         if self.domain == AF_CAN {
             return self.dispatch_can(op);
         }
