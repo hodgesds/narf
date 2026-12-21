@@ -26,6 +26,7 @@ pub(super) const IFTYPE_AP: u32 = 3;
 pub(super) const IFTYPE_P2P_CLIENT: u32 = 8;
 pub(super) const IFTYPE_P2P_GO: u32 = 9;
 pub(super) const IFTYPE_P2P_DEVICE: u32 = 10;
+pub(super) const IFTYPE_MONITOR: u32 = 6;
 
 /// One firmware vdev's role, chosen once at VDEV_CREATE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub(super) enum Role {
     P2pDevice,
     P2pClient,
     P2pGo,
+    Monitor,
 }
 
 impl Role {
@@ -44,6 +46,8 @@ impl Role {
         match self {
             Self::Ap | Self::P2pGo => 1,
             Self::Station | Self::P2pDevice | Self::P2pClient => 2,
+            // `WMI_VDEV_TYPE_MONITOR` (mac.c monitor vif setup).
+            Self::Monitor => 4,
         }
     }
     /// The wire subtype. `wmi.c::ath10k_wmi_op_get_vdev_subtype` (MAIN,
@@ -54,7 +58,7 @@ impl Role {
     /// proxy/mesh subtypes (not modelled) differ between dialects.
     pub(super) fn subtype(self) -> u32 {
         match self {
-            Self::Station | Self::Ap => 0,
+            Self::Station | Self::Ap | Self::Monitor => 0,
             Self::P2pDevice => 1,
             Self::P2pClient => 2,
             Self::P2pGo => 3,
@@ -67,6 +71,7 @@ impl Role {
             Self::P2pDevice => IFTYPE_P2P_DEVICE,
             Self::P2pClient => IFTYPE_P2P_CLIENT,
             Self::P2pGo => IFTYPE_P2P_GO,
+            Self::Monitor => IFTYPE_MONITOR,
         }
     }
     pub(super) fn from_iftype(iftype: u32) -> Option<Self> {
@@ -76,6 +81,7 @@ impl Role {
             IFTYPE_P2P_DEVICE => Self::P2pDevice,
             IFTYPE_P2P_CLIENT => Self::P2pClient,
             IFTYPE_P2P_GO => Self::P2pGo,
+            IFTYPE_MONITOR => Self::Monitor,
             _ => return None,
         })
     }

@@ -75,6 +75,21 @@ impl Wire {
         if beacon == 0 || dtim == 0 {
             return Err(Error::Malformed);
         }
+        self.start_vdev(vdev, permission, beacon, dtim)
+    }
+    /// `WMI_VDEV_START_REQUEST` for the monitor vdev
+    /// (`mac.c::ath10k_monitor_vdev_start`): the monitor channel
+    /// context, no beacon interval or DTIM (no BSS is joined).
+    pub fn start_monitor(self, vdev: u8, permission: &Permission) -> Result<Vec<u8>, Error> {
+        self.start_vdev(vdev, permission, 0, 0)
+    }
+    fn start_vdev(
+        self,
+        vdev: u8,
+        permission: &Permission,
+        beacon: u16,
+        dtim: u8,
+    ) -> Result<Vec<u8>, Error> {
         let tlv = self.dialect == Dialect::Tlv;
         let mut out = packet(self.station_ids().2, if tlv { 108 } else { 128 })?;
         let (at, chan) = if tlv {
@@ -132,6 +147,30 @@ impl Wire {
         put(&mut out, at, u32::from(vdev));
         out[at + 4..at + 10].copy_from_slice(&bssid);
         put(&mut out, at + 12, kind); // Linux DEFAULT0 versus BSS1.
+        Ok(out)
+    }
+    /// `WMI_VDEV_UP` of the monitor vdev
+    /// (`mac.c::ath10k_monitor_vdev_start`): own address, AID 0.
+    pub fn up_monitor(self, vdev: u8, mac: [u8; 6]) -> Result<Vec<u8>, Error> {
+        if mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(Error::Malformed);
+        }
+        let tlv = self.dialect == Dialect::Tlv;
+        let command = match self.dialect {
+            Dialect::Main | Dialect::Tlv => 0x5005,
+            Dialect::TenOne => 0x9015,
+            Dialect::TenTwo | Dialect::TenTwoFour => 0x9014,
+            Dialect::TenFour => 0x9017,
+        };
+        let mut out = packet(command, 16 + usize::from(tlv) * 4)?;
+        let at = if tlv {
+            header(&mut out, 92, 16);
+            8
+        } else {
+            4
+        };
+        put(&mut out, at, u32::from(vdev));
+        out[at + 8..at + 14].copy_from_slice(&mac);
         Ok(out)
     }
     pub fn start_response_id(self) -> u32 {

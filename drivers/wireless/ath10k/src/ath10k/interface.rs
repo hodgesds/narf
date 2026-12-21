@@ -24,6 +24,8 @@ use wmi_runtime::receive_permission;
 mod ap;
 #[cfg(any(test, feature = "kernel-test"))]
 pub(in crate::ath10k) use ap::Operation as ApOperation;
+#[path = "interface_monitor.rs"]
+mod monitor;
 #[path = "interface_offchannel.rs"]
 mod offchannel;
 #[path = "interface_p2p_client.rs"]
@@ -179,6 +181,12 @@ pub(super) struct Device<T: Hif + HostMemory + HttMemory> {
     combinations: wmi_runtime::CombinationFacts,
     /// DEL_INTERFACE accepted; the worker retires the client vdev.
     deleting: AtomicBool,
+    /// Retained monitor channel, selected while down (mode 6).
+    monitor_channel: IrqSafeSpinLock<Option<narf_wireless::monitor::Channel>>,
+    /// The AF_PACKET capture generation of the started monitor vdev.
+    monitor_token: IrqSafeSpinLock<Option<narf_net::iface::MonitorRxToken>>,
+    /// Capture failed on this UP period; do not retry until DOWN.
+    monitor_refused: AtomicBool,
 }
 impl<T: Hif + HostMemory + HttMemory> core::fmt::Debug for Device<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -204,6 +212,7 @@ impl Drop for Attempt<'_> {
 }
 impl<T: Hif + HostMemory + HttMemory + Send + 'static> HostClose for Device<T> {
     fn close(&self) {
+        self.close_monitor_capture();
         self.management_subscriptions.invalidate();
         let wdev = { self.p2p_wdev.lock().take() };
         if let Some(wdev) = wdev {
@@ -333,6 +342,9 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             wiphy: name_wiphy_id(name),
             combinations: features.combinations,
             deleting: AtomicBool::new(false),
+            monitor_channel: IrqSafeSpinLock::new(None),
+            monitor_token: IrqSafeSpinLock::new(None),
+            monitor_refused: AtomicBool::new(false),
         }
     }
     /// The wiphy advertises P2P (and the home netdev offers its virtual
@@ -488,6 +500,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
     }
     pub(super) fn enqueue(&self, bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
         if self.closed.load(Ordering::Acquire)
+            || self.monitor_mode()
             || !self.up.load(Ordering::Acquire)
             || !(if self.mode.load(Ordering::Acquire) == 3 {
                 ap::ethernet(bytes)
@@ -840,6 +853,13 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         }
     }
     pub(super) fn drain(&self) -> bool {
+        if self.monitor_mode() {
+            // Capture is serviced by the async worker
+            // (`service_monitor`); the sync drain never publishes
+            // monitor frames into station ingress.
+            self.kick();
+            return false;
+        }
         if self.mode.load(Ordering::Acquire) == 3 {
             return self.ap_drain();
         }
@@ -1602,6 +1622,7 @@ fn publish_with_mac(
                 // the P2P client slot are that netdev's worker's to deliver.
                 p2p_client::kick_for(&worker.radio);
                 p2p_go::kick_for(&worker.radio);
+                worker.service_monitor().await;
                 let progressed = worker.drain();
                 let _ = worker.flush_management().await;
                 let _ = worker.apply_power_save().await;
@@ -1768,6 +1789,15 @@ impl WirelessNetIface for Native {
             };
         }
         self.ap_set_iftype(mode)
+    }
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        Device::monitor_validate_flags(self, flags)
+    }
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        Device::monitor_set_channel(self, channel)
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_generation()
@@ -1973,6 +2003,9 @@ impl WirelessNetIface for Native {
         iftype: u32,
         mac: Option<[u8; 6]>,
     ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+        if self.monitor_mode() {
+            return Err(WirelessError::Busy);
+        }
         if iftype == p2p_go::IFTYPE {
             return self.new_p2p_go(name, iftype, mac);
         }
@@ -2030,7 +2063,7 @@ impl WirelessNetIface for Native {
         frequency: u32,
         duration: u32,
     ) -> Result<(), WirelessError> {
-        if self.client || self.go {
+        if self.client || self.go || self.monitor_mode() {
             return Err(WirelessError::NotSupported);
         }
         self.start_offchannel(authority, cookie, frequency, duration)
@@ -2052,7 +2085,7 @@ impl WirelessNetIface for Native {
         cookie: u64,
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
-        if self.client || self.go {
+        if self.client || self.go || self.monitor_mode() {
             return Err(WirelessError::NotSupported);
         }
         self.transmit_offchannel(authority, cookie, request).await
@@ -2137,6 +2170,11 @@ impl WirelessNetIface for Native {
                     WirelessModes::P2P
                 } else {
                     WirelessModes::empty()
+                }
+                | if !self.client && !self.go {
+                    WirelessModes::MONITOR
+                } else {
+                    WirelessModes::empty()
                 },
             hw_caps: HwCaps {
                 ht_supported: self.mode.load(Ordering::Acquire) == 2
@@ -2196,7 +2234,6 @@ pub enum Ath10kMonitorAdmission {
 }
 
 /// Decide a monitor set_iftype request.
-#[allow(dead_code)] // wired by the set_iftype slice under #2981
 pub fn ath10k_monitor_admission(
     capable: bool,
     interface_up: bool,

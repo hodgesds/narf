@@ -44,6 +44,7 @@ mod host_power;
 mod ht;
 mod hw_keys;
 mod mlme;
+pub(in crate::ath10k) mod monitor;
 mod nwifi;
 pub(in crate::ath10k) mod offchannel;
 // The P2P client netdev role (iftype 8) binds the vdev owner next.
@@ -355,6 +356,8 @@ pub(super) struct Radio<T> {
     /// `ath10k_wmi_adaptive_qcs(ar, true)` was sent at start (TLV service
     /// ADAPTIVE_OCS): firmware schedules two channels across vdevs.
     adaptive_qcs: bool,
+    /// The monitor vdev (`monitor.rs`), if created.
+    monitor: Option<alloc::boxed::Box<monitor::Monitor>>,
 }
 impl<T: Hif + HostMemory + HttMemory> Radio<T> {
     pub(in crate::ath10k) fn configured_channels(&self) -> &[u16] {
@@ -406,6 +409,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             management_completed: None,
             coexistence_epoch: alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(0)),
             adaptive_qcs: false,
+            monitor: None,
         }
     }
     /// Select station hardware key offload (Linux `cryptmode=0`) before the
