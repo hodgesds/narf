@@ -1260,8 +1260,7 @@ fn relocate_dtb(
         dtb,
         dtb.checked_add(dtb_size).ok_or(LoadError::Arithmetic)?,
         dest,
-        dest.checked_add(dtb_size as u64)
-            .ok_or(LoadError::Arithmetic)?
+        dest.checked_add(dtb_size).ok_or(LoadError::Arithmetic)?
     );
     Ok(dest as usize)
 }
