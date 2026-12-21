@@ -825,6 +825,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
         ));
     }
     // Worst-path ceiling ratchet, same directory.
+    let mut ceiling_mismatch = false;
     let ceiling_list = list.with_file_name("frame-worst-path.txt");
     if let Ok(text) = std::fs::read_to_string(&ceiling_list) {
         let ceilings = parse_worst_path_ceilings(&text)?;
@@ -833,16 +834,22 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
                 "  worst direct-call path {path_bytes} bytes has no {arch} \
                  ceiling in frame-worst-path.txt"
             )),
-            Some(ceiling) if path_bytes > *ceiling => problems.push(format!(
-                "  worst direct-call path {path_bytes} bytes exceeds the {arch} \
-                 ceiling {ceiling} (frame-worst-path.txt): shrink the path, \
-                 do not raise the ceiling without review"
-            )),
-            Some(ceiling) if path_bytes < *ceiling => problems.push(format!(
-                "  worst direct-call path {path_bytes} bytes is under the {arch} \
-                 ceiling {ceiling}: lower frame-worst-path.txt to {path_bytes} \
-                 (the ceiling only shrinks)"
-            )),
+            Some(ceiling) if path_bytes > *ceiling => {
+                ceiling_mismatch = true;
+                problems.push(format!(
+                    "  worst direct-call path {path_bytes} bytes exceeds the {arch} \
+                     ceiling {ceiling} (frame-worst-path.txt): shrink the path, \
+                     do not raise the ceiling without review"
+                ));
+            }
+            Some(ceiling) if path_bytes < *ceiling => {
+                ceiling_mismatch = true;
+                problems.push(format!(
+                    "  worst direct-call path {path_bytes} bytes is under the {arch} \
+                     ceiling {ceiling}: lower frame-worst-path.txt to {path_bytes} \
+                     (the ceiling only shrinks)"
+                ));
+            }
             _ => {}
         }
     }
@@ -850,6 +857,11 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
         for (name, count) in &recursive_groups {
             println!("  self-recursive: {name} ({count} instantiation(s))");
         }
+    }
+    // On a ceiling mismatch the path itself is the diagnosis (which
+    // frame grew, or the exact new ceiling after a shrink), so print
+    // it without needing a report-mode rebuild.
+    if report || ceiling_mismatch {
         for name in &path {
             println!(
                 "  path {:>7}  {}",
