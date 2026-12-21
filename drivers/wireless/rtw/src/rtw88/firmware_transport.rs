@@ -1081,6 +1081,37 @@ impl<I: Io> Owner<I> {
             .poll(&mut self.io)
             .await
     }
+    pub(super) fn station_monitor_active(&self) -> bool {
+        self.station
+            .as_deref()
+            .is_some_and(super::station::State::monitor_active)
+    }
+    pub(super) async fn station_monitor_start(
+        &mut self,
+        channel: u8,
+    ) -> Result<(), super::station::Error> {
+        self.station
+            .as_deref_mut()
+            .ok_or(super::station::Error::State)?
+            .monitor_start(&mut self.io, channel)
+            .await
+    }
+    pub(super) async fn station_monitor_stop(&mut self) -> Result<(), super::station::Error> {
+        self.station
+            .as_deref_mut()
+            .ok_or(super::station::Error::State)?
+            .monitor_stop(&mut self.io)
+            .await
+    }
+    pub(super) async fn station_monitor_poll(
+        &mut self,
+    ) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, super::station::Error> {
+        self.station
+            .as_deref_mut()
+            .ok_or(super::station::Error::State)?
+            .monitor_poll(&mut self.io)
+            .await
+    }
     pub(super) async fn station_send(&mut self, frame: &[u8]) -> Result<(), super::station::Error> {
         self.station
             .as_deref_mut()

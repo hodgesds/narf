@@ -350,40 +350,77 @@ kernel_test_in!(
     smoke_rtw88_power_save_interface_follows_lps_capability
 );
 
-fn smoke_rtw88_monitor_capture_gate() -> TestResult {
-    // Issue #2979: capture only active/on-channel/in-generation.
-    use narf_wireless::monitor::{Encoding, RxStatus};
-    let frame = [0x08u8; 24];
-    let status = RxStatus::new(
-        2412,
-        Encoding::Legacy {
-            bitrate_100kbps: Some(10),
-            erp_g: false,
-        },
-    );
-    let mut gate = MonitorCapture::default();
-    if gate.capture(&frame, &status, 0).is_some() {
-        return TestResult::Fail("inactive monitor must not capture");
+/// Issue #2979: the built-in shell advertises MONITOR beside
+/// STATION, validates only the passive flag profile, refuses
+/// role/channel changes it cannot honor, and the station filter
+/// transform + radiotap encode publish raw frames (multi-frame)
+/// with only the measured frequency claimed.
+fn smoke_rtw88_monitor_mode_advertise_flags_and_capture_encode() -> TestResult {
+    let device = shell();
+    let modes = device.get_wireless_info().modes;
+    if !modes.contains(narf_wireless::iface::WirelessModes::STATION)
+        || !modes.contains(narf_wireless::iface::WirelessModes::MONITOR)
+        || device.current_iftype() != IFTYPE_STATION
+    {
+        return TestResult::Fail("built-in shell does not advertise station+monitor");
     }
-    gate.start(2412, 7);
-    if gate.capture(&frame, &status, 6).is_some() {
-        return TestResult::Fail("stale generation must not capture");
+    // Passive profile: CONTROL | OTHER_BSS; ACTIVE/FCSFAIL refused.
+    if device.validate_monitor_flags(0).is_err()
+        || device.validate_monitor_flags((1 << 3) | (1 << 4)).is_err()
+        || device.validate_monitor_flags(1 << 0).is_ok()
+        || device.validate_monitor_flags(1 << 1).is_ok()
+        || device.validate_monitor_flags(1 << 5).is_ok()
+    {
+        return TestResult::Fail("monitor flags are not the passive profile");
     }
-    let wrong = RxStatus::new(5180, status.encoding);
-    if gate.capture(&frame, &wrong, 7).is_some() {
-        return TestResult::Fail("wrong channel must not capture");
+    // Role/channel refusals on an unadmitted shell: no capture
+    // is invented before the station owner exists.
+    if device.set_iftype(3) != Err(WirelessError::NotSupported)
+        || device.set_iftype(IFTYPE_STATION).is_err()
+        || device.set_iftype(IFTYPE_MONITOR) != Err(WirelessError::Busy)
+        || device.current_iftype() != IFTYPE_STATION
+    {
+        return TestResult::Fail("set_iftype refusal changed the role");
     }
-    match gate.capture(&frame, &status, 7) {
-        Some(bytes) if bytes.len() > frame.len() && bytes.ends_with(&frame) => {}
-        _ => return TestResult::Fail("on-channel capture must radiotap-encode"),
+    let channel = narf_wireless::monitor::Channel {
+        frequency_mhz: 2412,
+        width: 1,
+        center1_mhz: 2412,
+        center2_mhz: 0,
+    };
+    if device.set_monitor_channel(channel) != Err(WirelessError::NotSupported) {
+        return TestResult::Fail("monitor channel accepted in station mode");
     }
-    if gate.inject(&frame).is_some() {
-        return TestResult::Fail("monitor injection must be refused");
+    // Linux rtw_ops_configure_filter transform on the golden
+    // station RCR: AAP/AM/AB set, CBSSID bits cleared, the
+    // append/HTC/AICV bits preserved exactly.
+    let golden = 0xf400_220eu32;
+    let monitor = super::super::station::monitor_rcr(golden);
+    if monitor & 0b1111 != 0b1111
+        || monitor & ((1 << 6) | (1 << 7)) != 0
+        || monitor & !0b1111_1111 != golden & !0b1111_1111
+    {
+        return TestResult::Fail("monitor RCR differs from configure_filter");
     }
-    gate.stop();
-    if gate.capture(&frame, &status, 7).is_some() {
-        return TestResult::Fail("stopped monitor must not capture");
+    // Multi-frame passive capture encode: raw MPDUs preserved
+    // byte-for-byte behind radiotap on the capture primary; a
+    // runt frame and an untunable channel publish nothing.
+    let beacon = [0x80u8; 36];
+    let data = [0x08u8; 64];
+    for frame in [&beacon[..], &data[..]] {
+        match super::super::station::monitor_encode(frame, 1) {
+            Some(bytes) if bytes.len() > frame.len() && bytes.ends_with(frame) => {}
+            _ => return TestResult::Fail("captured frame not radiotap-preserved"),
+        }
+    }
+    if super::super::station::monitor_encode(&[0x80u8; 10], 1).is_some()
+        || super::super::station::monitor_encode(&beacon, 0).is_some()
+    {
+        return TestResult::Fail("runt or untunable capture published");
     }
     TestResult::Pass
 }
-kernel_test_in!("drivers/wireless/rtw88", smoke_rtw88_monitor_capture_gate);
+kernel_test_in!(
+    "drivers/wireless/rtw88",
+    smoke_rtw88_monitor_mode_advertise_flags_and_capture_encode
+);
