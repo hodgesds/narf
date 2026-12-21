@@ -53,7 +53,7 @@ use crate::rtw88::platform::{
     narf_scheduler, narf_time,
 };
 #[cfg_attr(feature = "module", allow(unused_imports))]
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 #[cfg(feature = "builtin")]
 use narf_drivers_usb::{
     class_registry::{UsbClassMatch, UsbProbeError},
@@ -496,7 +496,7 @@ async fn attach(device: Arc<USBDevice>, did: u16) -> Result<(), Error> {
         entry.origin = Some(origin);
     }
     let name = narf_net::iface::reserve_name("wlan%d");
-    let generation = Generation::publish(&device, None, name, factory, backend)?;
+    let generation = Generation::publish(&device, None, name, factory, Box::new(backend))?;
     // `pci.rs::probe`'s bound-driver record (no PCI IDs on USB).
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from(if did == 0xb822 {
@@ -533,7 +533,9 @@ pub(super) struct Generation {
     factory: Factory,
     /// The backend moves into the lifecycle on the first attempt whose
     /// firmware image is registered; until then it stays here, unclaimed.
-    pending: IrqSafeSpinLock<Option<Backend>>,
+    /// Boxed: by value it put `publish`'s frame over the 8192-byte
+    /// budget (the argument slot plus this struct's return slot).
+    pending: IrqSafeSpinLock<Option<Box<Backend>>>,
 }
 #[cfg(feature = "builtin")]
 impl Generation {
@@ -546,7 +548,7 @@ impl Generation {
         old: Option<&Arc<Station>>,
         name: &'static str,
         factory: Factory,
-        backend: Backend,
+        backend: Box<Backend>,
     ) -> Result<Self, Error> {
         let (vendor, product) = (device.vendor_id(), device.product_id());
         let did = match factory {
@@ -698,7 +700,7 @@ pub(super) async fn provision(
     lifecycle: &Lifecycle<Backend>,
     station: &Station,
     factory: &Factory,
-    pending: &IrqSafeSpinLock<Option<Backend>>,
+    pending: &IrqSafeSpinLock<Option<Box<Backend>>>,
 ) -> Result<(), Error> {
     let factory = match factory {
         Factory::C21(f) => f,
@@ -711,7 +713,13 @@ pub(super) async fn provision(
         match lifecycle.status().stage {
             Stage::Detected => {
                 lifecycle
-                    .initialize_registered(|| pending.lock().take().ok_or(Error::State))
+                    .initialize_registered(|| {
+                        pending
+                            .lock()
+                            .take()
+                            .map(|backend| *backend)
+                            .ok_or(Error::State)
+                    })
                     .await?;
             }
             Stage::Ready => {
@@ -749,7 +757,7 @@ async fn provision8822b(
     lifecycle: &Lifecycle<Backend>,
     station: &Station,
     factory: &Factory8822b,
-    pending: &IrqSafeSpinLock<Option<Backend>>,
+    pending: &IrqSafeSpinLock<Option<Box<Backend>>>,
 ) -> Result<(), Error> {
     loop {
         if station.closed() {
@@ -758,7 +766,13 @@ async fn provision8822b(
         match lifecycle.status().stage {
             Stage::Detected => {
                 lifecycle
-                    .initialize_registered(|| pending.lock().take().ok_or(Error::State))
+                    .initialize_registered(|| {
+                        pending
+                            .lock()
+                            .take()
+                            .map(|backend| *backend)
+                            .ok_or(Error::State)
+                    })
                     .await?;
             }
             Stage::Ready => {
