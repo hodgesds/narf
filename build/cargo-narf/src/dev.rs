@@ -7770,7 +7770,18 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
             // #4035 census extended the allowlist with arch-scoped
             // aarch64 entries.
             if features.contains("kernel-test") {
-                frame_budget::check(&elf, &root.join("build/frame-budget.txt"), true)?;
+                // The native-ring / user-mode-e2e shard builds inline
+                // differently from the canonical kernel-test image;
+                // the frame lists scope entries and ceilings to the
+                // variant they were censused in (frame_budget.rs).
+                let variant = if features.split(',').any(|f| f == "native-ring") {
+                    Some("native-ring")
+                } else if features.split(',').any(|f| f == "user-mode-e2e") {
+                    Some("user-mode-e2e")
+                } else {
+                    None
+                };
+                frame_budget::check(&elf, &root.join("build/frame-budget.txt"), true, variant)?;
             }
         }
     }
