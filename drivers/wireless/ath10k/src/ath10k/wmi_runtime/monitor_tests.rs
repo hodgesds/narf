@@ -131,7 +131,7 @@ fn smoke_ath10k_monitor_vdev_codecs() -> TestResult {
         Dialect::TenFour,
         Dialect::Tlv,
     ] {
-        let wire = Wire::new(dialect);
+        let wire = wire::Wire::new(dialect);
         let tlv = dialect == Dialect::Tlv;
         let at = if tlv { 8 } else { 4 };
         let Ok(create) = p2p::Vdev::new(3, p2p::Role::Monitor).create(&wire, OWN) else {
