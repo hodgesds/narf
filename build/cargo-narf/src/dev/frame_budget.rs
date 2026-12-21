@@ -524,7 +524,7 @@ fn parse_allowlist(text: &str, file: &str) -> Result<Vec<AllowEntry>> {
 }
 
 /// Entries from `allowed` that apply to this arch, by name.
-fn applicable<'a>(allowed: &'a [AllowEntry], machine: u16) -> BTreeMap<&'a str, &'a AllowEntry> {
+fn applicable(allowed: &[AllowEntry], machine: u16) -> BTreeMap<&str, &AllowEntry> {
     allowed
         .iter()
         .filter(|e| e.scope.applies_to(machine))
