@@ -11,22 +11,32 @@ repository.workspace   = true
 name = "narf_drivers_fs_fat"
 path = "src/lib.rs"
 
+[features]
+default = ["builtin"]
+builtin = ["dep:narf-lib", "dep:narf-arch", "dep:narf-drivers", "dep:narf-driver-runtime", "dep:narf-capabilities", "dep:narf-memory", "dep:narf-block", "dep:narf-filesystem", "dep:narf-io", "dep:narf-time", "dep:narf-init", "dep:narf-scheduler", "dep:narf-console", "dep:narf-boot", "dep:narf-kernel-test"]
+# Loadable `vfat.ko` (read-only intermediate): no kernel crates;
+# registers through the `narf_fs_*` KSYMTAB exports (#3978).
+module = []
+# Built-in present but unregistered: the `.ko` owns `vfat`.
+module-only = []
+
 [dependencies]
-narf-lib          = { path = "../../../lib" }
-narf-arch         = { path = "../../../arch" }
-narf-drivers      = { path = "../../" }
-narf-driver-runtime = { path = "../../runtime" }
-narf-capabilities = { path = "../../../capabilities" }
-narf-memory       = { path = "../../../memory" }
-narf-block        = { path = "../../../block" }
-narf-filesystem   = { path = "../../../filesystem" }
-narf-io           = { path = "../../../io" }
-narf-time         = { path = "../../../time" }
-narf-init         = { path = "../../../init" }
-narf-scheduler    = { path = "../../../scheduler" }
-narf-console      = { path = "../../../console" }
-narf-boot         = { path = "../../../boot" }
-narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-lib          = { optional = true, path = "../../../lib" }
+narf-arch         = { optional = true, path = "../../../arch" }
+narf-drivers      = { optional = true, path = "../../" }
+narf-driver-runtime = { optional = true, path = "../../runtime" }
+narf-capabilities = { optional = true, path = "../../../capabilities" }
+narf-memory       = { optional = true, path = "../../../memory" }
+narf-block        = { optional = true, path = "../../../block" }
+narf-filesystem   = { optional = true, path = "../../../filesystem" }
+narf-io           = { optional = true, path = "../../../io" }
+narf-time         = { optional = true, path = "../../../time" }
+narf-init         = { optional = true, path = "../../../init" }
+narf-scheduler    = { optional = true, path = "../../../scheduler" }
+narf-console      = { optional = true, path = "../../../console" }
+narf-boot         = { optional = true, path = "../../../boot" }
+narf-kernel-test  = { optional = true, path = "../../../verification/kernel-test" }
 
 [lints]
 workspace = true

@@ -30,25 +30,74 @@
 
 #![no_std]
 
+#[cfg(feature = "builtin")]
 extern crate alloc;
 
+use narf_driver_macros::narf_driver;
+
+#[cfg(feature = "builtin")]
 pub mod bootlog;
+/// Pure BPB decoder: shared by both builds.
 pub mod bpb;
+/// Pure directory-entry decoder: shared by both builds.
 pub mod dir;
+/// Pure FAT-entry decoder: shared by both builds.
 pub mod fat;
+#[cfg(feature = "builtin")]
 mod fatent;
+#[cfg(feature = "builtin")]
 pub mod fsinfo;
+#[cfg(feature = "builtin")]
 pub mod mount_opts;
+#[cfg(feature = "builtin")]
 pub mod node;
+#[cfg(feature = "builtin")]
 pub mod volume;
 
+#[cfg(feature = "module")]
+mod module_probe;
+
+#[cfg(feature = "builtin")]
 mod tests;
 
+narf_driver! {
+    name: "vfat",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-or-later",
+        author: "narf",
+        description: "FAT filesystem (read-only module, node ops)",
+        target_domain: "block",
+        required_caps: "FilesystemDriver:Write",
+    },
+    register: do_register => i32,
+    exit: module_probe::exit,
+}
+
+#[cfg(feature = "builtin")]
+fn do_register() -> i32 {
+    register_fstypes();
+    0
+}
+
+/// Module: claim `vfat` through `narf_fs_register2` (read-only
+/// intermediate); `-EBUSY` against the built-in type is the
+/// load verdict.
+#[cfg(feature = "module")]
+fn do_register() -> i32 {
+    module_probe::register()
+}
+
+#[cfg(feature = "builtin")]
 use alloc::sync::Arc;
 
+#[cfg(feature = "builtin")]
 use narf_block::BlockDevice;
+#[cfg(feature = "builtin")]
 use narf_capabilities::{Cap, Grant, Write};
+#[cfg(feature = "builtin")]
 use narf_filesystem::{registry, DirOps, FsError, FsInstance, MountPoint};
+#[cfg(feature = "builtin")]
 use narf_lib::id::DomainId;
 
 /// Mount a FAT volume sitting on `device` and register it with the
@@ -64,6 +113,7 @@ use narf_lib::id::DomainId;
 ///   an error before the mount could read enough sectors.
 /// - `FsError::PermissionDenied` — `authority` is revoked or the
 ///   path is already mounted (mapped through from `VfsRegistry`).
+#[cfg(feature = "builtin")]
 pub async fn mount_fat<B: BlockDevice + 'static>(
     authority: &Cap<MountPoint, Grant>,
     path: &str,
@@ -78,8 +128,10 @@ pub async fn mount_fat<B: BlockDevice + 'static>(
 /// `root` / `name` through; the inner Arc keeps the volume alive
 /// for as long as the VFS holds the mount, and any `Cap<MountPoint,_>`
 /// derived dentry retains a path back to the live volume.
+#[cfg(feature = "builtin")]
 struct FatMount<B: BlockDevice + 'static>(Arc<volume::FatVolume<B>>);
 
+#[cfg(feature = "builtin")]
 impl<B: BlockDevice + 'static> FsInstance for FatMount<B> {
     fn root(&self) -> Arc<dyn DirOps> {
         self.0.root()
@@ -121,8 +173,12 @@ pub enum FatVersion {
 // Shape mirrors `narf_drivers_fs_ext2::ext_factory` — keep them
 // aligned so the root-mount integration path stays uniform.
 
+#[cfg(feature = "builtin")]
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // Under `module-only` no root factory and no type name: root
+    // mounts are never module candidates (#3978).
+    #[cfg(not(feature = "module-only"))]
     narf_init::register(Stage::Subsys, "fat-fs-factory", || {
         narf_filesystem::root_mount::register_fs_factory(
             narf_block::fs_detect::FsType::Fat,
@@ -140,6 +196,7 @@ pub fn register_initcalls() {
 ///
 /// Errors bubble up unchanged so the root-mount walker can log the
 /// reason and try the next candidate device.
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn fat_factory(dev: Arc<dyn narf_block::BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
     use narf_block::SyncBlock;
 
@@ -158,15 +215,22 @@ fn fat_factory(dev: Arc<dyn narf_block::BlockDeviceSync>) -> Result<Arc<dyn FsIn
 /// Context-aware (`register_block_fstype_ctx`): FAT's ownership and
 /// permission model is the mount options plus the mounting task's uid, gid
 /// and umask, and the source+data constructor shape cannot see the latter.
+#[cfg(feature = "builtin")]
 pub fn register_fstypes() {
     // Linux registers `vfat` (and `msdos`); the other names are NARF
     // aliases mount(2) accepts but /proc/filesystems does not list.
-    narf_filesystem::register_block_fstype_ctx("vfat", build_named);
-    narf_filesystem::register_block_fstype_alias_ctx("fat", build_named);
-    narf_filesystem::register_block_fstype_alias_ctx("fat16", build_named);
-    narf_filesystem::register_block_fstype_alias_ctx("fat32", build_named);
+    // A no-op under `module-only`: the names stay free for a loaded
+    // `vfat.ko` (#3978).
+    #[cfg(not(feature = "module-only"))]
+    {
+        narf_filesystem::register_block_fstype_ctx("vfat", build_named);
+        narf_filesystem::register_block_fstype_alias_ctx("fat", build_named);
+        narf_filesystem::register_block_fstype_alias_ctx("fat16", build_named);
+        narf_filesystem::register_block_fstype_alias_ctx("fat32", build_named);
+    }
 }
 
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
 ) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
