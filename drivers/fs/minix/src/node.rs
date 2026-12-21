@@ -11,7 +11,9 @@
 //!   V2/V3 inode + triple-indirect.
 //!
 //! Write paths (`create`, `mkdir`, `unlink`, `rmdir`, `write`,
-//! `truncate`, `symlink`, `rename`) trace to Linux
+//! `truncate`, `symlink`, `rename`/`rename_to` with replacement and
+//! cross-directory moves, hard `link`/`link_to`, `mknod`, and the
+//! `chmod`/`chown`/`utimens` metadata hooks) trace to Linux
 //! `fs/minix/{namei.c,bitmap.c,inode.c}`. The on-disk format is
 //! identical to mkfs.minix's V3 output (see `tests::build_minix3_image`).
 //!
@@ -96,14 +98,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             size: inode.size as u64,
             blocks: (inode.size as u64).div_ceil(block_size),
             mode: Mode {
-                file_type: if inode.is_dir() {
-                    FileType::Dir
-                } else if inode.is_symlink() {
-                    FileType::Symlink
-                } else {
-                    FileType::File
-                },
-                perms: inode.mode & 0o777,
+                file_type: Self::file_type_of(inode),
+                perms: inode.mode & 0o7777,
             },
             // `Stat` carries monotonic cycles; encode the wall-clock ns
             // (the raw on-disk SECONDS used to go in unconverted). The
@@ -118,11 +114,12 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
         let inode = self.inode.get();
         narf_filesystem::InodeAttrs {
+            nlink: inode.map_or(0, |i| u32::from(i.nlinks)),
             dev: self.volume.dev,
             atime_ns: inode.map_or(0, |i| i.atime_ns()),
             ctime_ns: inode.map_or(0, |i| i.ctime_ns()),
             mtime_ns: inode.map_or(0, |i| i.mtime_ns()),
-            ..Default::default()
+            tracked: inode.is_some(),
         }
     }
 
@@ -138,6 +135,94 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             .into_iter()
             .map(|e| (e.name, e.ino as u32))
             .collect())
+    }
+
+    /// The VFS file type of an on-disk inode. MINIX stores the full
+    /// POSIX `S_IF*` set in `i_mode`; device/FIFO/socket inodes a
+    /// peer (or `mknod` here) created must not stat as regular
+    /// files.
+    fn file_type_of(inode: &Inode) -> FileType {
+        match inode.mode & mode::IFMT {
+            mode::IFDIR => FileType::Dir,
+            mode::IFLNK => FileType::Symlink,
+            mode::IFCHR => FileType::Special,
+            mode::IFBLK => FileType::Block,
+            mode::IFIFO => FileType::Fifo,
+            mode::IFSOCK => FileType::Socket,
+            _ => FileType::File,
+        }
+    }
+
+    /// Current wall-clock seconds for `i_ctime` updates, clamped to
+    /// the on-disk u32 (0 before the clock is calibrated), as ext2's
+    /// `now_secs`.
+    fn now_secs() -> u32 {
+        let wall = narf_time::now_wall();
+        if wall.secs <= 0 {
+            0
+        } else {
+            wall.secs.min(u32::MAX as i64) as u32
+        }
+    }
+
+    /// Whether directory `ino` holds anything besides `.`/`..`.
+    async fn dir_is_empty(&self, inode: &Inode) -> Result<bool, FsError> {
+        let bytes = self.volume.read_dir_bytes(inode).await?;
+        let entries = super::dir::DirEntry::decode_all(self.volume.sb.name_len, &bytes);
+        Ok(entries.iter().all(|e| e.name == "." || e.name == ".."))
+    }
+
+    /// Drop one link from `ino`: persist the decremented count, or
+    /// release the zones and the inode itself when it reaches zero
+    /// (the `unlink` victim path, shared by rename replacement).
+    /// A replaced directory arrives with `nlinks == 2` (its name and
+    /// its `.`); `extra` accounts for the `.` so the count reaches
+    /// zero exactly when the last name goes.
+    async fn drop_link(&self, ino: u32, extra: u16) -> Result<(), FsError> {
+        let mut victim = self.volume.read_inode(ino).await?;
+        victim.nlinks = victim.nlinks.saturating_sub(1 + extra);
+        if victim.nlinks == 0 {
+            self.volume.bump_cache_generation(ino);
+            // Device inodes carry rdev in zone[0], not a data zone;
+            // truncating one would free a zone number that is
+            // really a device number.
+            let ifmt = victim.mode & mode::IFMT;
+            if ifmt != mode::IFCHR && ifmt != mode::IFBLK {
+                self.volume.truncate_inode(&mut victim).await?;
+            }
+            self.volume.free_inode(ino).await?;
+        } else {
+            self.volume.write_inode(ino, &victim).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse moving directory `moved_ino` into itself or one of
+    /// its own descendants: walk `..` from `new_parent` to the
+    /// root (whose `..` is itself). Linux's VFS checks ancestry
+    /// before `minix_rename`, but the filesystem must not build a
+    /// cycle if it is reached directly.
+    async fn check_not_own_subtree(&self, moved_ino: u32, new_parent: u32) -> Result<(), FsError> {
+        let mut cur = new_parent;
+        for _ in 0..1024 {
+            if cur == moved_ino {
+                return Err(FsError::InvalidPath);
+            }
+            let inode = self.volume.read_inode(cur).await?;
+            let bytes = self.volume.read_dir_bytes(&inode).await?;
+            let Some(off) = find_entry(self.volume.sb.name_len, &bytes, "..") else {
+                return Ok(());
+            };
+            let Some(entry) = MxDirEntry::decode(self.volume.sb.name_len, &bytes, off) else {
+                return Ok(());
+            };
+            let parent = u32::from(entry.ino);
+            if parent == cur {
+                return Ok(());
+            }
+            cur = parent;
+        }
+        Err(FsError::InvalidPath)
     }
 
     /// Append (or fill the first empty slot of) a directory entry
@@ -188,6 +273,416 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
         Ok(())
     }
+    /// Place `ino` under `name` in a directory body already in
+    /// memory: reuse the first free slot or extend the body. The
+    /// caller writes the body back.
+    fn place_entry(&self, bytes: &mut Vec<u8>, ino: u32, name: &str) {
+        let nl = self.volume.sb.name_len;
+        let entry_sz = nl.entry_size();
+        let entry = MxDirEntry {
+            ino: ino as u16,
+            name: String::from(name),
+        };
+        let mut off = 0usize;
+        while off + entry_sz <= bytes.len() {
+            if bytes[off] == 0 && bytes[off + 1] == 0 {
+                entry.encode(nl, bytes, off);
+                return;
+            }
+            off += entry_sz;
+        }
+        let start = bytes.len();
+        bytes.resize(start + entry_sz, 0);
+        entry.encode(nl, bytes, start);
+    }
+
+    /// `minix_rename`: move `old_name` from this directory to
+    /// `new_name` in directory `new_parent` (same volume), with
+    /// Linux replacement semantics and `renameat2` flags
+    /// (`RENAME_NOREPLACE` / `RENAME_EXCHANGE`; `RENAME_WHITEOUT`
+    /// is refused, as on ext2). A replaced victim loses its link
+    /// (an empty directory only, when the moved entry is a
+    /// directory); a moved directory's `..` and both parents' link
+    /// counts are rebalanced on a cross-directory move.
+    async fn rename_entry(
+        &self,
+        old_name: &str,
+        new_parent: u32,
+        new_name: &str,
+        flags: u32,
+    ) -> Result<(), FsError> {
+        const RENAME_NOREPLACE: u32 = 1;
+        const RENAME_EXCHANGE: u32 = 2;
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 {
+            return Err(FsError::Unsupported);
+        }
+        if flags == RENAME_NOREPLACE | RENAME_EXCHANGE {
+            return Err(FsError::InvalidData);
+        }
+        for name in [old_name, new_name] {
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                return Err(FsError::InvalidPath);
+            }
+            if name.len() > self.volume.sb.name_len.bytes() {
+                return Err(FsError::InvalidPath);
+            }
+        }
+        let nl = self.volume.sb.name_len;
+        let same_dir = new_parent == self.ino;
+        if same_dir && old_name == new_name {
+            return Ok(());
+        }
+        let mut old_dir = self.ensure_inode().await?;
+        if !old_dir.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        let mut old_bytes = self.volume.read_dir_bytes(&old_dir).await?;
+        let old_off = find_entry(nl, &old_bytes, old_name).ok_or(FsError::NotFound)?;
+        let moved_ino = u32::from(
+            MxDirEntry::decode(nl, &old_bytes, old_off)
+                .ok_or(FsError::NotFound)?
+                .ino,
+        );
+        let moved = self.volume.read_inode(moved_ino).await?;
+
+        let mut new_dir = if same_dir {
+            old_dir
+        } else {
+            self.volume.read_inode(new_parent).await?
+        };
+        if !new_dir.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        let mut new_bytes = if same_dir {
+            Vec::new()
+        } else {
+            self.volume.read_dir_bytes(&new_dir).await?
+        };
+        let target_bytes: &[u8] = if same_dir { &old_bytes } else { &new_bytes };
+        let victim_off = find_entry(nl, target_bytes, new_name);
+        let victim_ino = victim_off
+            .and_then(|off| MxDirEntry::decode(nl, target_bytes, off).map(|e| u32::from(e.ino)));
+
+        if flags & RENAME_EXCHANGE != 0 {
+            let victim_ino = victim_ino.ok_or(FsError::NotFound)?;
+            if victim_ino == moved_ino {
+                return Ok(());
+            }
+            let victim = self.volume.read_inode(victim_ino).await?;
+            if moved.is_dir() && !same_dir {
+                self.check_not_own_subtree(moved_ino, new_parent).await?;
+            }
+            if victim.is_dir() && !same_dir {
+                self.check_not_own_subtree(victim_ino, self.ino).await?;
+            }
+            // Swap the two slots' inode numbers; names stay put.
+            let victim_off = victim_off.ok_or(FsError::NotFound)?;
+            if same_dir {
+                MxDirEntry {
+                    ino: victim_ino as u16,
+                    name: String::from(old_name),
+                }
+                .encode(nl, &mut old_bytes, old_off);
+                MxDirEntry {
+                    ino: moved_ino as u16,
+                    name: String::from(new_name),
+                }
+                .encode(nl, &mut old_bytes, victim_off);
+                self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
+                self.volume.write_inode(self.ino, &old_dir).await?;
+                self.inode.store(old_dir);
+            } else {
+                MxDirEntry {
+                    ino: victim_ino as u16,
+                    name: String::from(old_name),
+                }
+                .encode(nl, &mut old_bytes, old_off);
+                MxDirEntry {
+                    ino: moved_ino as u16,
+                    name: String::from(new_name),
+                }
+                .encode(nl, &mut new_bytes, victim_off);
+                self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
+                self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
+                self.volume.write_inode(self.ino, &old_dir).await?;
+                self.volume.write_inode(new_parent, &new_dir).await?;
+                self.inode.store(old_dir);
+                // Each exchanged directory's `..` now names its new
+                // parent; parent link counts are unchanged (each
+                // parent trades one `..` for another only when both
+                // entries are directories — a directory exchanged
+                // with a file moves one `..` between parents).
+                if moved.is_dir() {
+                    self.repoint_dotdot(moved_ino, new_parent).await?;
+                    if !victim.is_dir() {
+                        self.adjust_dir_nlinks(self.ino, -1).await?;
+                        self.adjust_dir_nlinks(new_parent, 1).await?;
+                    }
+                }
+                if victim.is_dir() {
+                    self.repoint_dotdot(victim_ino, self.ino).await?;
+                    if !moved.is_dir() {
+                        self.adjust_dir_nlinks(new_parent, -1).await?;
+                        self.adjust_dir_nlinks(self.ino, 1).await?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(victim_ino) = victim_ino {
+            if victim_ino == moved_ino {
+                // Two names for one inode: rename is a no-op and
+                // both names survive (Linux `vfs_rename`).
+                return Ok(());
+            }
+            if flags & RENAME_NOREPLACE != 0 {
+                return Err(FsError::AlreadyExists);
+            }
+            let victim = self.volume.read_inode(victim_ino).await?;
+            if moved.is_dir() != victim.is_dir() {
+                return Err(FsError::InvalidPath);
+            }
+            if victim.is_dir() && !self.dir_is_empty(&victim).await? {
+                return Err(FsError::Busy);
+            }
+        }
+        if moved.is_dir() && !same_dir {
+            self.check_not_own_subtree(moved_ino, new_parent).await?;
+        }
+
+        // Directory bodies first: the new name exists before the
+        // old one goes, so a crash mid-rename leaves the entry
+        // reachable under at least one name.
+        if same_dir {
+            match victim_off {
+                Some(off) => MxDirEntry {
+                    ino: moved_ino as u16,
+                    name: String::from(new_name),
+                }
+                .encode(nl, &mut old_bytes, off),
+                None => self.place_entry(&mut old_bytes, moved_ino, new_name),
+            }
+            clear_entry(nl, &mut old_bytes, old_off);
+            self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
+            self.volume.write_inode(self.ino, &old_dir).await?;
+            self.inode.store(old_dir);
+        } else {
+            match victim_off {
+                Some(off) => MxDirEntry {
+                    ino: moved_ino as u16,
+                    name: String::from(new_name),
+                }
+                .encode(nl, &mut new_bytes, off),
+                None => self.place_entry(&mut new_bytes, moved_ino, new_name),
+            }
+            self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
+            clear_entry(nl, &mut old_bytes, old_off);
+            self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
+            if moved.is_dir() {
+                self.repoint_dotdot(moved_ino, new_parent).await?;
+                old_dir.nlinks = old_dir.nlinks.saturating_sub(1);
+                new_dir.nlinks = new_dir.nlinks.saturating_add(1);
+            }
+            self.volume.write_inode(self.ino, &old_dir).await?;
+            self.volume.write_inode(new_parent, &new_dir).await?;
+            self.inode.store(old_dir);
+        }
+        if let Some(victim_ino) = victim_ino {
+            let victim = self.volume.read_inode(victim_ino).await?;
+            if victim.is_dir() {
+                // The victim's `.` was its second link; its `..`
+                // also held the target parent's count up.
+                self.drop_link(victim_ino, 1).await?;
+                self.adjust_dir_nlinks(new_parent, -1).await?;
+            } else {
+                self.drop_link(victim_ino, 0).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Point directory `ino`'s `..` entry at `parent`.
+    async fn repoint_dotdot(&self, ino: u32, parent: u32) -> Result<(), FsError> {
+        let mut inode = self.volume.read_inode(ino).await?;
+        let mut bytes = self.volume.read_dir_bytes(&inode).await?;
+        let nl = self.volume.sb.name_len;
+        if let Some(off) = find_entry(nl, &bytes, "..") {
+            MxDirEntry {
+                ino: parent as u16,
+                name: String::from(".."),
+            }
+            .encode(nl, &mut bytes, off);
+            self.volume.write_file(&mut inode, 0, &bytes).await?;
+            self.volume.write_inode(ino, &inode).await?;
+        }
+        Ok(())
+    }
+
+    /// Add `delta` to a directory's link count and persist it.
+    async fn adjust_dir_nlinks(&self, ino: u32, delta: i32) -> Result<(), FsError> {
+        let mut inode = self.volume.read_inode(ino).await?;
+        inode.nlinks = if delta >= 0 {
+            inode.nlinks.saturating_add(delta as u16)
+        } else {
+            inode.nlinks.saturating_sub((-delta) as u16)
+        };
+        self.volume.write_inode(ino, &inode).await
+    }
+
+    /// `minix_link`: give the inode named `old_name` here a second
+    /// name `new_name` in directory `new_parent` (same volume).
+    /// Directories cannot be hard-linked (`EPERM`).
+    async fn hardlink_into(
+        &self,
+        old_name: &str,
+        new_parent: u32,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        for name in [old_name, new_name] {
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                return Err(FsError::InvalidPath);
+            }
+        }
+        if new_name.len() > self.volume.sb.name_len.bytes() {
+            return Err(FsError::InvalidPath);
+        }
+        let nl = self.volume.sb.name_len;
+        let old_dir = self.ensure_inode().await?;
+        let old_bytes = self.volume.read_dir_bytes(&old_dir).await?;
+        let old_off = find_entry(nl, &old_bytes, old_name).ok_or(FsError::NotFound)?;
+        let target_ino = u32::from(
+            MxDirEntry::decode(nl, &old_bytes, old_off)
+                .ok_or(FsError::NotFound)?
+                .ino,
+        );
+        let mut target = self.volume.read_inode(target_ino).await?;
+        if target.is_dir() {
+            return Err(FsError::OperationNotPermitted);
+        }
+        let mut new_dir = if new_parent == self.ino {
+            old_dir
+        } else {
+            self.volume.read_inode(new_parent).await?
+        };
+        if !new_dir.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        let mut new_bytes = if new_parent == self.ino {
+            old_bytes
+        } else {
+            self.volume.read_dir_bytes(&new_dir).await?
+        };
+        if find_entry(nl, &new_bytes, new_name).is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        // Count first, then name it: a crash between leaves an
+        // unreferenced link count, never a name pointing at an
+        // inode a later unlink could free under it.
+        target.nlinks = target.nlinks.checked_add(1).ok_or(FsError::Busy)?;
+        self.volume.write_inode(target_ino, &target).await?;
+        self.place_entry(&mut new_bytes, target_ino, new_name);
+        self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
+        self.volume.write_inode(new_parent, &new_dir).await?;
+        if new_parent == self.ino {
+            self.inode.store(new_dir);
+        }
+        Ok(())
+    }
+
+    /// `minix_setattr` ownership half: persist uid/gid, killing
+    /// setuid/setgid on non-directories as Linux chown does, and
+    /// stamp `i_ctime`. MINIX ids are 16-bit (V1 gid is 8-bit);
+    /// an id the format cannot hold is refused rather than
+    /// truncated into a different owner.
+    async fn apply_owners(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        let gid_max = if self.volume.sb.version == super::MinixVersion::V1 {
+            u32::from(u8::MAX)
+        } else {
+            u32::from(u16::MAX)
+        };
+        if uid > u32::from(u16::MAX) || gid > gid_max {
+            return Err(FsError::InvalidData);
+        }
+        let mut inode = self.ensure_inode().await?;
+        inode.uid = uid as u16;
+        inode.gid = gid as u16;
+        if !inode.is_dir() {
+            inode.mode &= !0o6000;
+        }
+        inode.ctime = Self::now_secs();
+        self.volume.write_inode(self.ino, &inode).await?;
+        self.inode.store(inode);
+        Ok(())
+    }
+
+    /// `minix_setattr` mode half: replace the low 12 bits, keep
+    /// the type bits, stamp `i_ctime`.
+    async fn apply_perms(&self, perms: u16) -> Result<(), FsError> {
+        let mut inode = self.ensure_inode().await?;
+        inode.mode = (inode.mode & mode::IFMT) | (perms & 0o7777);
+        inode.ctime = Self::now_secs();
+        self.volume.write_inode(self.ino, &inode).await?;
+        self.inode.store(inode);
+        Ok(())
+    }
+
+    /// `utimensat` on a whole-second format: store atime/mtime
+    /// truncated to seconds (V1's single `i_time` takes the mtime,
+    /// as `minix_V1_iget` reports it for all three), stamp ctime.
+    async fn apply_times(
+        &self,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> Result<(), FsError> {
+        let secs = |ns: u64| (ns / 1_000_000_000).min(u64::from(u32::MAX)) as u32;
+        let mut inode = self.ensure_inode().await?;
+        if let Some(ns) = atime_ns {
+            inode.atime = secs(ns);
+        }
+        if let Some(ns) = mtime_ns {
+            inode.mtime = secs(ns);
+        }
+        inode.ctime = Self::now_secs();
+        self.volume.write_inode(self.ino, &inode).await?;
+        self.inode.store(inode);
+        Ok(())
+    }
+
+    /// Create a special inode (device/FIFO/socket) named `name`:
+    /// the shared body of `mknod` and pathname-socket creation.
+    async fn create_special(
+        &self,
+        name: &str,
+        ifmt: u16,
+        perms: u16,
+        rdev: u32,
+    ) -> Result<Arc<dyn FileOps>, FsError> {
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(FsError::InvalidPath);
+        }
+        let mut dir_inode = self.ensure_inode().await?;
+        if !dir_inode.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
+        if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        let new_ino = self.volume.alloc_inode().await?;
+        let inode = Inode::new_special(ifmt, perms, rdev, dir_inode.mtime);
+        self.volume.write_inode(new_ino, &inode).await?;
+        self.volume.bump_cache_generation(new_ino);
+        self.append_dir_entry(&mut dir_inode, &mut bytes, new_ino as u16, name)
+            .await?;
+        self.volume.write_inode(self.ino, &dir_inode).await?;
+        self.inode.store(dir_inode);
+        Ok(Arc::new(MinixNode::new_with_inode(
+            self.volume.clone(),
+            new_ino,
+            inode,
+        )) as Arc<dyn FileOps>)
+    }
 }
 
 impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
@@ -202,6 +697,33 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
             // Not read yet: the stat path reads the inode first, so this is
             // only reachable for a node nothing has looked at.
             None => (0, 0),
+        }
+    }
+
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.apply_owners(uid, gid).await })
+    }
+
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.apply_perms(perms).await })
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.apply_times(atime_ns, mtime_ns).await })
+    }
+
+    /// `st_rdev` for a device inode: `i_zone[0]` (see
+    /// `Inode::new_special`).
+    fn rdev(&self) -> u64 {
+        match self.inode.get() {
+            Some(inode) if matches!(inode.mode & mode::IFMT, mode::IFCHR | mode::IFBLK) => {
+                u64::from(inode.zones[0])
+            }
+            _ => 0,
         }
     }
 
@@ -374,6 +896,14 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         }
     }
 
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.apply_perms(perms).await })
+    }
+
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.apply_owners(uid, gid).await })
+    }
+
     /// `st_ino`: the on-disk inode number, as Linux's `minix_iget` uses it
     /// (the root is `MINIX_ROOT_INO` = 1).
     fn ino(&self) -> u64 {
@@ -486,13 +1016,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
                 // inode to learn it. (MINIX does NOT store the type
                 // in the directory entry, unlike ext4.)
                 let child = self.volume.read_inode(ino).await?;
-                let ft = if child.is_dir() {
-                    FileType::Dir
-                } else if child.is_symlink() {
-                    FileType::Symlink
-                } else {
-                    FileType::File
-                };
+                let ft = Self::file_type_of(&child);
                 out.push((name, ft));
             }
             Ok(out)
@@ -533,13 +1057,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
                 };
                 // MINIX keeps no type in the entry; the inode has it.
                 let child = self.volume.read_inode(entry.ino as u32).await?;
-                let file_type = if child.is_dir() {
-                    FileType::Dir
-                } else if child.is_symlink() {
-                    FileType::Symlink
-                } else {
-                    FileType::File
-                };
+                let file_type = Self::file_type_of(&child);
                 out.push(narf_filesystem::ReaddirEntry {
                     name: entry.name,
                     file_type,
@@ -661,7 +1179,12 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
                 // cache pages no longer describe what a read through
                 // that node would return.
                 self.volume.bump_cache_generation(entry.ino as u32);
-                self.volume.truncate_inode(&mut victim).await?;
+                // Device inodes carry rdev in zone[0] (see
+                // `drop_link`); never truncate those.
+                let ifmt = victim.mode & mode::IFMT;
+                if ifmt != mode::IFCHR && ifmt != mode::IFBLK {
+                    self.volume.truncate_inode(&mut victim).await?;
+                }
                 self.volume.free_inode(entry.ino as u32).await?;
             } else {
                 self.volume.write_inode(entry.ino as u32, &victim).await?;
@@ -749,40 +1272,83 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
-            if old_name.is_empty()
-                || new_name.is_empty()
-                || old_name == "."
-                || old_name == ".."
-                || new_name == "."
-                || new_name == ".."
-            {
-                return Err(FsError::InvalidPath);
+            self.rename_entry(old_name, self.ino, new_name, 0).await
+        })
+    }
+
+    /// Cross-directory `renameat2` on this volume. A target
+    /// directory of another filesystem is refused (the VFS answers
+    /// EXDEV before here); identity is the volume pointer plus
+    /// inode number `dcache_identity` already publishes.
+    fn rename_to<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        flags: u32,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let (volume_id, _, new_parent) = new_dir.dcache_identity();
+            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+                return Err(FsError::CrossDevice);
             }
-            let mut dir_inode = self.ensure_inode().await?;
-            let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
-            let old_off =
-                find_entry(self.volume.sb.name_len, &bytes, old_name).ok_or(FsError::NotFound)?;
-            let old_entry = MxDirEntry::decode(self.volume.sb.name_len, &bytes, old_off)
-                .ok_or(FsError::NotFound)?;
-            // Refuse if new_name already exists. Linux replaces, but
-            // we keep semantics simple.
-            if find_entry(self.volume.sb.name_len, &bytes, new_name).is_some() {
-                return Err(FsError::Busy);
+            let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
+            let _old_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
+            let _new_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
+            self.rename_entry(old_name, new_parent, new_name, flags)
+                .await
+        })
+    }
+
+    fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[new_name]);
+            self.hardlink_into(old_name, self.ino, new_name).await
+        })
+    }
+
+    fn link_to<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let (volume_id, _, new_parent) = new_dir.dcache_identity();
+            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+                return Err(FsError::CrossDevice);
             }
-            // Length check on the new name.
-            if new_name.len() > self.volume.sb.name_len.bytes() {
-                return Err(FsError::InvalidPath);
-            }
-            // Overwrite old slot's name in place — same inode number.
-            let new_entry = MxDirEntry {
-                ino: old_entry.ino,
-                name: alloc::string::String::from(new_name),
+            let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
+            let _path_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
+            self.hardlink_into(old_name, new_parent, new_name).await
+        })
+    }
+
+    /// `minix_mknod`: character/block device and FIFO inodes, the
+    /// device number in `i_zone[0]`.
+    fn mknod<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            let (ifmt, perms) = match file_type {
+                FileType::Special => (mode::IFCHR, 0o644),
+                FileType::Block => (mode::IFBLK, 0o644),
+                FileType::Fifo => (mode::IFIFO, 0o644),
+                _ => return Err(FsError::InvalidData),
             };
-            new_entry.encode(self.volume.sb.name_len, &mut bytes, old_off);
-            self.volume.write_file(&mut dir_inode, 0, &bytes).await?;
-            self.volume.write_inode(self.ino, &dir_inode).await?;
-            self.inode.store(dir_inode);
-            Ok(())
+            let rdev = u32::try_from(rdev).map_err(|_| FsError::InvalidData)?;
+            self.create_special(name, ifmt, perms, rdev).await
+        })
+    }
+
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            self.create_special(name, mode::IFSOCK, perms, 0).await
         })
     }
 }

@@ -37,6 +37,7 @@ pub mod mode {
     pub const IFCHR: u16 = 0o020000;
     pub const IFBLK: u16 = 0o060000;
     pub const IFIFO: u16 = 0o010000;
+    pub const IFSOCK: u16 = 0o140000;
 }
 
 /// Decoded inode (version-agnostic).
@@ -243,6 +244,28 @@ impl Inode {
     /// Build a fresh symlink inode. Body is the textual target,
     /// written via `write_file` (MINIX inlines short symlinks in
     /// `zones[0]` but treating them as regular files works too).
+    /// A special inode for `mknod` / `mkfifo` / a bound Unix socket:
+    /// character/block device, FIFO or socket. Linux `minix_mknod`
+    /// stores the device number in `i_zone[0]` (`init_special_inode`
+    /// -> `inode->i_rdev`, written back by `minix_write_inode` as
+    /// `raw_inode->i_zone[0] = cpu_to_*(old_encode_dev(inode->i_rdev))`),
+    /// so `zones[0]` carries `rdev` here and no data zones exist.
+    pub fn new_special(ifmt: u16, mode_bits: u16, rdev: u32, mtime: u32) -> Self {
+        let mut zones = [0u32; 10];
+        zones[0] = rdev;
+        Self {
+            mode: ifmt | (mode_bits & 0o7777),
+            nlinks: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            mtime,
+            atime: mtime,
+            ctime: mtime,
+            zones,
+        }
+    }
+
     pub fn new_symlink(mtime: u32) -> Self {
         Self {
             mode: mode::IFLNK | 0o777,
