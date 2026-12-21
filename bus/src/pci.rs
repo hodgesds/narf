@@ -65,6 +65,27 @@ pub enum PciError {
     BadOffset,
     /// A function disappeared or did not latch the required parked/D0 state.
     NotReady,
+    /// Bus mastering refused: identity DMA would run under
+    /// IOMMU translation inherited from the previous kernel
+    /// (#4268). Per-domain mode reprograms the units and
+    /// lifts the refusal; translated-by-default is #1286.
+    StaleTranslation,
+}
+
+/// Refuse a bus-master grant while inherited IOMMU
+/// translation is recorded (#4268): parking `BUS_MASTER` at
+/// enumeration is only half the contract if the first driver
+/// to probe re-enables mastering under tables pointing at
+/// the previous kernel's memory. Every bus path that sets
+/// `BUS_MASTER` — endpoint `set_command`, bridge forwarding,
+/// config restore — passes through here first. Memory/IO
+/// decode and INTx changes are not DMA and stay allowed, so
+/// a driver can still identify and reset the function.
+fn refuse_stale_mastering(bits: u16) -> Result<(), PciError> {
+    if bits & cmd::BUS_MASTER != 0 && narf_io::iommu::bus_mastering_refused() {
+        return Err(PciError::StaleTranslation);
+    }
+    Ok(())
 }
 
 impl From<narf_capabilities::CapError> for PciError {
@@ -186,6 +207,7 @@ pub(crate) fn set_command_uncounted(device: &BusDevice, bits: u16) -> Result<u16
 }
 
 fn set_command_current(device: &BusDevice, bits: u16) -> Result<u16, PciError> {
+    refuse_stale_mastering(bits)?;
     let cfg = pcie_cfg_phys(device)?;
     // SAFETY: same window, inside the caller's current Write invocation.
     let old = unsafe { cfg_read16(cfg, COMMAND_OFFSET) };
@@ -285,6 +307,10 @@ pub fn enable_upstream_bridges(device: &BusDevice) -> usize {
 /// Resolve the complete path before any mutation, then enable root first.
 /// Memory-only endpoint setup must not grant bridge or endpoint mastering.
 fn enable_upstream_bridges_for(device: &BusDevice, bits: u16) -> Result<usize, PciError> {
+    // Bridge mastering forwards endpoint DMA/MSI upstream;
+    // granting it under stale translation is the same
+    // exposure as the endpoint grant (#4268).
+    refuse_stale_mastering(bits)?;
     let registered = crate::registry::devices();
     let mut path = alloc::vec::Vec::new();
     let mut current = *device;
@@ -1049,6 +1075,10 @@ pub fn restore_config(
     saved: &SavedPciConfig,
 ) -> Result<(), PciError> {
     cap.check_live()?;
+    // A snapshot taken with mastering on must not re-arm DMA
+    // under inherited translation (#4268); refuse before any
+    // write so the function stays parked, not half-restored.
+    refuse_stale_mastering(saved.command)?;
     let cfg = pcie_cfg_phys(device)?;
     // SAFETY: cfg-space writes within the type-0 header; the device
     // is in D0 (woken by the platform) but not yet command-enabled.
