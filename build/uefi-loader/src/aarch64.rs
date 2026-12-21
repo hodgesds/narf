@@ -1454,7 +1454,7 @@ fn synthesize_dtb(ranges: &[(u64, u64)], buf: &mut [u8]) -> Result<usize, LoadEr
     // The strings block must start 4-byte aligned (the kernel
     // parser refuses a misaligned block); pad after `FDT_END`,
     // inside the struct block's stated size.
-    while cursor.pos % 4 != 0 {
+    while !cursor.pos.is_multiple_of(4) {
         cursor.put_bytes(&[0])?;
     }
     let struct_size = cursor.pos - STRUCT_OFFSET;
@@ -1529,7 +1529,7 @@ impl DtbCursor<'_> {
     fn put_name(&mut self, name: &str) -> Result<(), LoadError> {
         self.put_bytes(name.as_bytes())?;
         self.put_bytes(&[0])?;
-        while self.pos % 4 != 0 {
+        while !self.pos.is_multiple_of(4) {
             self.put_bytes(&[0])?;
         }
         Ok(())
@@ -1553,7 +1553,7 @@ impl DtbCursor<'_> {
     fn prop(&mut self, name_offset: u32, value: &[u8]) -> Result<(), LoadError> {
         self.prop_header(name_offset, value.len())?;
         self.put_bytes(value)?;
-        while self.pos % 4 != 0 {
+        while !self.pos.is_multiple_of(4) {
             self.put_bytes(&[0])?;
         }
         Ok(())
