@@ -259,6 +259,30 @@ pub fn identity_dma_honesty() -> IdentityDmaHonesty {
     inherited_translation().honesty(mode())
 }
 
+impl InheritedTranslation {
+    /// Whether bus mastering must be refused under `mode`
+    /// (#4268): identity mode over a unit the previous owner
+    /// left translating, or one whose state could not be read,
+    /// means a re-enabled bus master DMAs through tables this
+    /// kernel does not own. Fail closed until per-domain mode
+    /// reprograms the units. A record that never ran (no
+    /// audit on this path, e.g. SMMUv3 identity) is not a
+    /// refusal: it is the pre-existing `Unknown` honesty
+    /// verdict, not evidence of stale tables.
+    pub const fn mastering_refused(&self, mode: IommuMode) -> bool {
+        matches!(mode, IommuMode::Identity)
+            && self.recorded
+            && (self.units_translating != 0 || self.units_unreadable != 0)
+    }
+}
+
+/// Whether the bus must refuse a bus-master grant right now
+/// (#4268). The consumer of [`identity_dma_honesty`]'s record:
+/// `narf_bus::pci` gates every `BUS_MASTER` enable on this.
+pub fn bus_mastering_refused() -> bool {
+    inherited_translation().mastering_refused(mode())
+}
+
 /// Probe the platform for an IOMMU. Reads ACPI tables (which
 /// must already be parsed via `narf_acpi::parse_dmar` /
 /// `parse_ivrs`), inspects the first reported unit, and sets up

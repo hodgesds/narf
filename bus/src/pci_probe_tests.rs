@@ -193,6 +193,46 @@ kernel_test_in!(
     pci_park_inherited_interrupts_disables_msi_and_msix
 );
 
+fn pci_mastering_refused_only_under_recorded_stale_translation() -> TestResult {
+    use narf_io::iommu::{InheritedTranslation, IommuMode};
+    let stale = InheritedTranslation {
+        recorded: true,
+        units_seen: 1,
+        units_translating: 1,
+        units_unreadable: 0,
+    };
+    let unreadable = InheritedTranslation {
+        recorded: true,
+        units_seen: 0,
+        units_translating: 0,
+        units_unreadable: 1,
+    };
+    let clean = InheritedTranslation {
+        recorded: true,
+        units_seen: 1,
+        units_translating: 0,
+        units_unreadable: 0,
+    };
+    let unrecorded = InheritedTranslation::default();
+    // Identity over inherited/unreadable translation fails
+    // closed; verified passthrough, no audit record, and the
+    // modes that reprogram or lack units do not refuse.
+    if !stale.mastering_refused(IommuMode::Identity)
+        || !unreadable.mastering_refused(IommuMode::Identity)
+        || clean.mastering_refused(IommuMode::Identity)
+        || unrecorded.mastering_refused(IommuMode::Identity)
+        || stale.mastering_refused(IommuMode::PerDomain)
+        || stale.mastering_refused(IommuMode::Disabled)
+    {
+        return TestResult::Fail("stale-translation mastering verdict drifted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/pci-probe",
+    pci_mastering_refused_only_under_recorded_stale_translation
+);
+
 fn bridge_fixture(
     cfg: &FakeWindow,
     segment: u16,

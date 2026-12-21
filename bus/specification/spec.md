@@ -273,6 +273,12 @@ discovery, and `prepare_memory_probe` parks both again at probe.
 endpoint memory decode or bus mastering. A memory-only probe can read BAR
 registers while the endpoint's bus mastering stays parked. Restoring a
 saved Command follows the same ordering after restoring the BARs.
+Every bus-master grant (`set_command`, bridge forwarding, saved-Command
+restore) is refused with `PciError::StaleTranslation` while identity DMA
+would run under IOMMU translation inherited from the previous kernel
+(#4268, `narf_io::iommu::bus_mastering_refused`); decode/INTx changes
+stay allowed so drivers can identify and reset the function, and
+per-domain mode lifts the refusal by reprogramming the units.
 
 `module_pci_prepare_probe(owner, token)` exposes that initial preparation to
 the caller's fresh module context; existing BAR/DMA/MSI-X/poller/interface
