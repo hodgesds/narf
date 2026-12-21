@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The transmit-queue files over `narf_net::txq` / `narf_net::dql`:
-//! `/sys/class/net/<dev>/queues/tx-<n>/byte_queue_limits/*` (Linux
-//! `net/core/net-sysfs.c` `bql_show_*` / `bql_set_*`) and
+//! The transmit-queue files over `narf_net::txq` / `narf_net::dql` /
+//! `narf_net::xps`: `/sys/class/net/<dev>/queues/tx-<n>/`
+//! `byte_queue_limits/*` (Linux `net/core/net-sysfs.c` `bql_show_*` /
+//! `bql_set_*`), the queue's `xps_cpus` / `xps_rxqs` / `tx_maxrate`
+//! (`show_xps_map` / `store_xps_map`, `tx_maxrate_show` /
+//! `tx_maxrate_store`), and
 //! `/proc/sys/net/core/{dev_weight,dev_weight_rx_bias,dev_weight_tx_bias}`
 //! (`proc_do_dev_weight`).
 
@@ -40,7 +43,22 @@ fn msecs_to_jiffies(ms: u32) -> u64 {
     narf_scheduler::narf_time::timer::msecs_to_jiffies(u64::from(ms))
 }
 
+/// `CAP_NET_ADMIN`.
+const CAP_NET_ADMIN: u32 = 12;
+
 fn tx_queue_show(dev: &str, queue: u16, attr: &str) -> String {
+    if matches!(attr, "xps_cpus" | "xps_rxqs" | "tx_maxrate") {
+        let Some(ifindex) = narf_net::iface::ifindex_of(dev) else {
+            return String::new();
+        };
+        return match attr {
+            "xps_cpus" => narf_net::xps::show_xps_cpus(ifindex, queue),
+            "xps_rxqs" => {
+                narf_net::xps::show_xps_rxqs(ifindex, queue, narf_net::rps::real_num_rx_queues(dev))
+            }
+            _ => narf_net::xps::show_tx_maxrate(ifindex, queue),
+        };
+    }
     let Some(q) = txq_of(dev, queue) else {
         return String::new();
     };
@@ -58,8 +76,41 @@ fn tx_queue_show(dev: &str, queue: u16, attr: &str) -> String {
     }
 }
 
+/// `store_xps_map` / `tx_maxrate_store`: both start with `if
+/// (!capable(CAP_NET_ADMIN)) return -EPERM;`. `tx_maxrate` goes to
+/// the driver first (`netdev_set_tx_maxrate` →
+/// `ndo_set_tx_maxrate`); only a rate it accepts is stored.
+fn xps_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> {
+    if !crate::handlers::capable(CAP_NET_ADMIN) {
+        return Err(1);
+    }
+    let iface = narf_net::iface::lookup(dev).ok_or(19)?;
+    let text = core::str::from_utf8(data).map_err(|_| 22)?;
+    match attr {
+        "xps_cpus" => narf_net::xps::store_xps_cpus(iface.ifindex, queue, text),
+        "xps_rxqs" => narf_net::xps::store_xps_rxqs(
+            iface.ifindex,
+            queue,
+            narf_net::rps::real_num_rx_queues(dev),
+            text,
+        ),
+        "tx_maxrate" => {
+            let rate = narf_net::xps::parse_tx_maxrate(text)?;
+            if let Some(driver) = iface.tx_backpressure() {
+                driver.tx_set_maxrate(queue, rate)?;
+            }
+            narf_net::xps::set_tx_maxrate(iface.ifindex, queue, rate);
+            Ok(())
+        }
+        _ => Err(22),
+    }
+}
+
 /// `bql_set_*`. Linux checks no capability here: the files are 0644.
 fn tx_queue_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> {
+    if matches!(attr, "xps_cpus" | "xps_rxqs" | "tx_maxrate") {
+        return xps_store(dev, queue, attr, data);
+    }
     let q = txq_of(dev, queue).ok_or(19)?;
     let text = core::str::from_utf8(data).map_err(|_| 22)?;
     let d = q.dql();

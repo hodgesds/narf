@@ -86,7 +86,7 @@ pub fn reciprocal_scale(val: u32, ep_ro: u32) -> u32 {
 }
 
 /// `nr_cpu_ids`.
-fn nr_cpu_ids() -> u32 {
+pub(crate) fn nr_cpu_ids() -> u32 {
     narf_lib::smp::cpu_count().clamp(1, MAX_CPUS as u32)
 }
 
@@ -332,7 +332,7 @@ pub fn real_num_rx_queues(dev: &str) -> u16 {
 }
 
 /// `bitmap_parse` into a CPU mask of `nbits` bits.
-fn bitmap_parse(s: &str, nbits: u32) -> Result<CpuMask, i32> {
+pub(crate) fn bitmap_parse(s: &str, nbits: u32) -> Result<CpuMask, i32> {
     let s = s.split('\n').next().unwrap_or("");
     let chunks: Vec<&str> = s.split(',').collect();
     let max_chunks = nbits.div_ceil(32) as usize;
@@ -370,7 +370,13 @@ fn bitmap_parse(s: &str, nbits: u32) -> Result<CpuMask, i32> {
 /// `"%*pb\n"` of a CPU mask over `nr_cpu_ids` bits: hex digits, a comma
 /// every 32 bits.
 fn bitmap_print(mask: &CpuMask) -> String {
-    alloc::format!("{}\n", mask.hex(nr_cpu_ids() as usize))
+    bitmap_print_n(mask, nr_cpu_ids())
+}
+
+/// `"%*pb\n"` of a bitmap over `nbits` bits (the `xps_rxqs` form,
+/// whose width is the RX queue count, not `nr_cpu_ids`).
+pub(crate) fn bitmap_print_n(mask: &CpuMask, nbits: u32) -> String {
+    alloc::format!("{}\n", mask.hex(nbits as usize))
 }
 
 /// `show_rps_map` for `queues/rx-<queue>/rps_cpus` of device `ifindex`.
@@ -453,7 +459,7 @@ pub fn store_rps_flow_cnt(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32
 }
 
 /// `kstrtoul(s, 0, &v)` with the trailing newline sysfs leaves.
-fn kstrtoul(s: &str) -> Result<u64, i32> {
+pub(crate) fn kstrtoul(s: &str) -> Result<u64, i32> {
     let s = s.strip_suffix('\n').unwrap_or(s);
     let s = s.strip_prefix('+').unwrap_or(s);
     let (digits, radix) = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {

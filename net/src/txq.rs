@@ -178,6 +178,23 @@ pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
     fn tx_uses_picked_queue(&self) -> bool {
         false
     }
+    /// Whether XPS may steer a frame of `priority` onto queue `q`: a
+    /// driver with traffic classes (`netdev_set_tc_queue`) confines a
+    /// priority to its class's queue range, and `__get_xps_queue_idx`
+    /// refuses a queue outside it, falling back to the hash. The
+    /// default (no classes) allows every queue.
+    fn tx_queue_valid_for_priority(&self, q: u16, priority: u32) -> bool {
+        let _ = (q, priority);
+        true
+    }
+    /// `ndo_set_tx_maxrate`: program queue `q`'s hardware rate limit
+    /// of `mbps` Mbit/s (0 = unlimited), or refuse with the positive
+    /// Linux errno. The default driver has no rate limiter, so the
+    /// value is only stored (`txq->tx_maxrate`), as on Linux.
+    fn tx_set_maxrate(&self, q: u16, mbps: u32) -> Result<(), i32> {
+        let _ = (q, mbps);
+        Ok(())
+    }
 }
 
 /// The skb fields queue selection reads besides the frame.

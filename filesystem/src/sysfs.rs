@@ -2440,11 +2440,13 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
     }
 }
 
-/// The network stack's `queues/tx-<n>/byte_queue_limits/` attributes (Linux
-/// `net-sysfs.c` `dql_group`: `hold_time`, `inflight`, `limit`, `limit_max`,
-/// `limit_min`, `stall_cnt`, `stall_max`, `stall_thrs`): the device's TX queue
-/// count and show / store by `(device, queue, attribute)`; a store returns
-/// the positive Linux errno.
+/// The network stack's `queues/tx-<n>/` attributes (Linux
+/// `net-sysfs.c`: the `dql_group` under `byte_queue_limits/` —
+/// `hold_time`, `inflight`, `limit`, `limit_max`, `limit_min`,
+/// `stall_cnt`, `stall_max`, `stall_thrs` — and the queue's own
+/// `xps_cpus`, `xps_rxqs` and `tx_maxrate`): the device's TX queue
+/// count and show / store by `(device, queue, attribute)`; a store
+/// returns the positive Linux errno.
 #[derive(Clone, Copy, Debug)]
 pub struct NetTxQueueHooks {
     pub count: fn(&str) -> u16,
@@ -2463,9 +2465,13 @@ pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
     }
 }
 
-/// `netdev_queue_add_kobject` → `sysfs_create_group(kobj, &dql_group)` for
-/// each TX queue of `name` under `kobj`: `stall_cnt` and `inflight` are
-/// read-only (0444), the rest 0644.
+/// `netdev_queue_add_kobject` for each TX queue of `name` under
+/// `kobj`: `sysfs_create_group(kobj, &dql_group)` under
+/// `byte_queue_limits/` (`stall_cnt` and `inflight` read-only 0444,
+/// the rest 0644) and the queue's `xps_cpus` / `xps_rxqs` /
+/// `tx_maxrate` (0644, `tx_queue_default_groups`). The `tx-<n>`
+/// directories at or past the count are removed (a channel change
+/// lowered it), as `netdev_queue_update_kobjects` removes them.
 fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
         return;
@@ -2475,8 +2481,29 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
         return;
     }
     let queues = get_or_create_child(kobj, "queues");
+    for child in queues.child_names() {
+        let stale = child
+            .strip_prefix("tx-")
+            .and_then(|n| n.parse::<u16>().ok())
+            .is_some_and(|n| n >= count);
+        if stale {
+            queues.remove_child(&child);
+        }
+    }
     for q in 0..count {
         let tx = get_or_create_child(&queues, &format!("tx-{q}"));
+        for attr in ["xps_cpus", "xps_rxqs", "tx_maxrate"] {
+            let show_name = String::from(name);
+            let store_name = String::from(name);
+            kobject_add_writable_attr(
+                &tx,
+                attr,
+                move || (hooks.show)(&show_name, q, attr),
+                move |data: &[u8]| {
+                    (hooks.store)(&store_name, q, attr, data).map_err(net_rx_queue_errno)
+                },
+            );
+        }
         let bql = get_or_create_child(&tx, "byte_queue_limits");
         for (attr, writable) in [
             ("hold_time", true),

@@ -120,6 +120,16 @@ pub mod txq {
         fn tx_uses_picked_queue(&self) -> bool {
             false
         }
+        /// As built in: XPS may steer within the priority's traffic class.
+        fn tx_queue_valid_for_priority(&self, q: u16, priority: u32) -> bool {
+            let _ = (q, priority);
+            true
+        }
+        /// As built in: `ndo_set_tx_maxrate` (default stores only).
+        fn tx_set_maxrate(&self, q: u16, mbps: u32) -> Result<(), i32> {
+            let _ = (q, mbps);
+            Ok(())
+        }
     }
 
     /// The skb fields queue selection reads besides the frame.

@@ -951,6 +951,14 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 old_rx,
                 crate::rps::real_num_rx_queues(name),
             );
+            // And `netif_set_real_num_tx_queues`: XPS maps and rate
+            // limits of dropped TX queues go with them.
+            if let Some(dev) = crate::iface::lookup(name) {
+                let tx = dev
+                    .tx_backpressure()
+                    .map_or(0, |driver| driver.tx_queue_count());
+                crate::xps::netif_set_real_num_tx_queues(dev.ifindex, tx);
+            }
             Ok(())
         }
         0x13 => driver.set_pauseparam(Pause {
