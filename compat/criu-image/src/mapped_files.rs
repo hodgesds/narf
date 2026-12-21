@@ -27,16 +27,19 @@
 //! - **Deleted-but-open**: a file unlinked while mapped/open has no
 //!   path to reopen; CRIU carries its contents in a ghost image.
 //!   Reopening the recorded path would resurrect a *different*
-//!   inode (or fail). Ghost-backed VMAs therefore refuse by name
-//!   in this slice — ghost materialisation (recreate unlinked,
-//!   then map) is the named remainder — and are never silently
-//!   path-reopened. The ghost head is decoded and its payload
-//!   accounted so that remainder starts from validated input.
+//!   inode (or fail). [`plan_mapped_files`] therefore refuses
+//!   ghost-backed VMAs by name; they pass only through the seam
+//!   wiring (`restore::extend_with_mapped_files_sockets_and_seams`),
+//!   where the ghost payload carried here is materialised
+//!   unlinked by [`crate::mapped_exec`] and the recorded path
+//!   is opened by no operation.
 //! - **External files** (`ext = true`, state held outside the
 //!   image) refuse by name, like EXT fds.
 //!
-//! This module still restores nothing: it decodes and plans, and
-//! every refusal is decidable before any tree is built.
+//! This module decodes and plans; execution (open, identity
+//! verification, map, populate, ghost materialisation, unwind)
+//! is [`crate::mapped_exec`]. Every refusal here is decidable
+//! before any tree is built.
 //!
 //! Format grounding: upstream CRIU `images/regfile.proto`
 //! (`reg_file_entry { id = 1, flags = 2, pos = 3, fown = 5,
@@ -97,6 +100,12 @@ pub struct RegFileEntry {
     /// State held outside the image (external file).
     pub ext: bool,
     pub mode: Option<u32>,
+    /// Recorded ELF build-id words (`build_id`, repeated
+    /// uint32: the build-id bytes memcpy'd into a zero-padded
+    /// word array upstream), empty when not recorded. The
+    /// executor verifies it against the reopened file's
+    /// `NT_GNU_BUILD_ID` note before mapping.
+    pub build_id: Vec<u32>,
 }
 
 /// Decode `reg-files.img`.
@@ -110,6 +119,7 @@ pub fn parse_reg_files(bytes: &[u8]) -> Result<Vec<RegFileEntry>> {
         let mut wire = Wire::new(entry);
         let (mut id, mut flags, mut pos, mut name) = (None, None, None, None);
         let (mut mnt_id, mut size, mut ext, mut mode) = (None, None, false, None);
+        let mut build_id: Vec<u32> = Vec::new();
         let mut seen_fown = false;
         while let Some((field, value)) = wire.next()? {
             match field {
@@ -135,22 +145,21 @@ pub fn parse_reg_files(bytes: &[u8]) -> Result<Vec<RegFileEntry>> {
                 9 => ext = as_bool("reg_file_entry", field, value)?,
                 10 => mode = Some(as_u32("reg_file_entry", field, value)?),
                 // 11 build_id (repeated uint32, packed or not):
-                // wire shape validated so a malformed identity
-                // claim refuses here; comparing it against the
-                // reopened file is an executor remainder (#4261).
+                // carried for executor identity verification
+                // against the reopened file (#4261).
                 11 => match value {
                     Value::Varint(v) => {
-                        u32::try_from(v).map_err(|_| Refusal::BadWire {
+                        build_id.push(u32::try_from(v).map_err(|_| Refusal::BadWire {
                             reason: "reg_file_entry build_id word overflows",
-                        })?;
+                        })?);
                     }
                     Value::Bytes(packed) => {
                         let mut inner = Wire::new(packed);
                         while inner.at < packed.len() {
                             let v = inner.varint()?;
-                            u32::try_from(v).map_err(|_| Refusal::BadWire {
+                            build_id.push(u32::try_from(v).map_err(|_| Refusal::BadWire {
                                 reason: "reg_file_entry build_id word overflows",
-                            })?;
+                            })?);
                         }
                     }
                     _ => {
@@ -196,6 +205,7 @@ pub fn parse_reg_files(bytes: &[u8]) -> Result<Vec<RegFileEntry>> {
             size,
             ext,
             mode,
+            build_id,
         };
         if out.iter().any(|e: &RegFileEntry| e.id == entry.id) {
             return Err(invalid(alloc::format!(
@@ -221,6 +231,12 @@ pub struct GhostFile {
     pub symlnk_target: Option<String>,
     /// Bytes of file content following the entry in the image.
     pub payload_len: u64,
+    /// The deleted file's contents, carried so the executor
+    /// can materialise it unlinked without reopening the
+    /// recorded path. `payload.len() == payload_len` for any
+    /// ghost `parse_ghost_file` returns; the seam planner
+    /// re-checks it for hand-built ghosts.
+    pub payload: Vec<u8>,
 }
 
 /// Decode one `ghost-file-<id>.img`: common+ghost magics, one
@@ -300,6 +316,7 @@ pub fn parse_ghost_file(bytes: &[u8]) -> Result<GhostFile> {
         size,
         symlnk_target,
         payload_len,
+        payload: bytes[entry_end..].to_vec(),
     };
     // A ghost is the contents of a deleted-but-open regular
     // file. A symlink target or a non-regular mode is a
@@ -372,8 +389,25 @@ pub struct MappedVma {
     pub backing: VmaBacking,
     /// Resolved path for file-backed VMAs.
     pub path: Option<String>,
-    /// Byte offset into the file (`pgoff * PAGE_SIZE`); 0 for anon.
+    /// Byte offset into the file (`pgoff * PAGE_SIZE`); for
+    /// anon-shared, the offset into the shared object; 0 for
+    /// anon-private/kernel-provided.
     pub file_offset: u64,
+    /// Recorded `PROT_*` bits; the executor maps writable
+    /// only long enough to populate, then protects to this.
+    pub prot: u32,
+    /// Recorded `MAP_*` bits from `vma_entry.flags`.
+    pub flags: u32,
+    /// Recorded reg-file size, when the dumper stored it.
+    /// The executor refuses a reopened file whose size
+    /// disagrees (replaced/truncated since the dump).
+    pub file_size: Option<u64>,
+    /// Recorded reg-file mode, when stored; verified the
+    /// same way as `file_size`.
+    pub file_mode: Option<u32>,
+    /// Recorded ELF build-id words; empty when the image
+    /// recorded none. Verified by the executor before mapping.
+    pub build_id: Vec<u32>,
 }
 
 /// VMAs that must share one mapping object: same file id mapped
@@ -412,6 +446,11 @@ pub fn plan_mapped_files(
                 backing: VmaBacking::KernelProvided,
                 path: None,
                 file_offset: 0,
+                prot: vma.prot,
+                flags: vma.flags,
+                file_size: None,
+                file_mode: None,
+                build_id: Vec::new(),
             });
             continue;
         }
@@ -463,6 +502,22 @@ pub fn plan_mapped_files(
                     vma.end
                 )));
             }
+            // Anon-shared `pgoff` is the offset into the
+            // shared object: two VMAs of one shmid at
+            // different pgoffs must not collapse onto offset
+            // 0. Anon-private maps at offset 0 by definition.
+            let file_offset = if expect_shared {
+                vma.pgoff.checked_mul(PAGE_SIZE).ok_or_else(|| {
+                    invalid(alloc::format!(
+                        "anon-shared VMA [{:#x}, {:#x}) pgoff {} overflows a byte offset",
+                        vma.start,
+                        vma.end,
+                        vma.pgoff
+                    ))
+                })?
+            } else {
+                0
+            };
             vmas.push(MappedVma {
                 start: vma.start,
                 end: vma.end,
@@ -472,7 +527,12 @@ pub fn plan_mapped_files(
                     VmaBacking::AnonPrivate
                 },
                 path: None,
-                file_offset: 0,
+                file_offset,
+                prot: vma.prot,
+                flags: vma.flags,
+                file_size: None,
+                file_mode: None,
+                build_id: Vec::new(),
             });
             continue;
         }
@@ -571,6 +631,11 @@ pub fn plan_mapped_files(
             },
             path: Some(reg.name.clone()),
             file_offset,
+            prot: vma.prot,
+            flags: vma.flags,
+            file_size: reg.size,
+            file_mode: reg.mode,
+            build_id: reg.build_id.clone(),
         });
     }
 

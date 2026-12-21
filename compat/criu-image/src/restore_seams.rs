@@ -49,10 +49,12 @@
 //!   kill-child remains the backstop, this is the tidy path
 //!   that leaves no bound pathname or leaked temp fd behind.
 //!
-//! Nothing here opens, maps, binds or writes. The production
-//! backend executes these operations behind
-//! [`crate::executor::RestoreBackend`]; until it lands and a
-//! real `criu dump` fixture resumes, no restore claim is made.
+//! Nothing here opens, maps, binds or writes: this module
+//! plans. [`crate::mapped_exec`] executes the mapped-file
+//! operations against a real OS binding; socket operations
+//! remain the socket executor's (#4262), and no process
+//! resume is claimed until the #4157 backend and a real
+//! `criu dump` fixture land.
 
 extern crate alloc;
 
@@ -281,6 +283,13 @@ fn validate_ghost(file_id: u32, ghost: &GhostFile, caller: CallerIds) -> Result<
             caller.gid
         )));
     }
+    if ghost.payload.len() as u64 != ghost.payload_len {
+        return Err(invalid(alloc::format!(
+            "ghost file id {file_id} records {} payload bytes but carries {};              materialisation would restore a short deleted file",
+            ghost.payload_len,
+            ghost.payload.len()
+        )));
+    }
     if let Some(size) = ghost.size {
         if size != ghost.payload_len {
             return Err(invalid(alloc::format!(
@@ -418,12 +427,17 @@ pub fn plan_seams(
                 }
                 let temp_fd = temps.alloc()?;
                 anon_temps.push((shmid, temp_fd));
+                // The object must cover every VMA's window
+                // into it, not the sum of windows: VMAs at
+                // the same offset share pages, VMAs at
+                // disjoint offsets extend the object.
                 let total_len = mapped
                     .vmas
                     .iter()
                     .filter(|v| v.backing == VmaBacking::AnonShared { shmid })
-                    .map(|v| v.end - v.start)
-                    .sum();
+                    .map(|v| v.file_offset + (v.end - v.start))
+                    .max()
+                    .unwrap_or(0);
                 ops.push(SeamOp::CreateAnonShared {
                     shmid,
                     temp_fd,
@@ -593,6 +607,7 @@ mod tests {
             size: Some(8192),
             symlnk_target: None,
             payload_len: 8192,
+            payload: alloc::vec![0u8; 8192],
         }
     }
 
@@ -616,6 +631,11 @@ mod tests {
                         backing: VmaBacking::FileShared { file_id: 5 },
                         path: Some(String::from("/deleted/app.dat")),
                         file_offset: 0,
+                        prot: 3,
+                        flags: 1,
+                        file_size: None,
+                        file_mode: None,
+                        build_id: Vec::new(),
                     },
                     MappedVma {
                         start: 0x20000,
@@ -623,6 +643,11 @@ mod tests {
                         backing: VmaBacking::FileShared { file_id: 5 },
                         path: Some(String::from("/deleted/app.dat")),
                         file_offset: 0,
+                        prot: 3,
+                        flags: 1,
+                        file_size: None,
+                        file_mode: None,
+                        build_id: Vec::new(),
                     },
                     MappedVma {
                         start: 0x30000,
@@ -630,6 +655,11 @@ mod tests {
                         backing: VmaBacking::FilePrivate { file_id: 6 },
                         path: Some(String::from("/usr/lib/libc.so")),
                         file_offset: 0,
+                        prot: 3,
+                        flags: 1,
+                        file_size: None,
+                        file_mode: None,
+                        build_id: Vec::new(),
                     },
                     MappedVma {
                         start: 0x40000,
@@ -637,6 +667,11 @@ mod tests {
                         backing: VmaBacking::AnonShared { shmid: 9 },
                         path: None,
                         file_offset: 0,
+                        prot: 3,
+                        flags: 1,
+                        file_size: None,
+                        file_mode: None,
+                        build_id: Vec::new(),
                     },
                 ],
                 shared_groups: vec![SharedGroup {

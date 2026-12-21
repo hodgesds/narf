@@ -397,6 +397,16 @@ pub(crate) fn check_mapped_plan(plan: &MappedFilePlan) -> Result<(), &'static st
         if vma.file_offset % 4096 != 0 {
             return Err("file VMA offset is not page-aligned");
         }
+        if vma.prot & !0x7 != 0 {
+            return Err("VMA prot carries bits outside PROT_READ/WRITE/EXEC");
+        }
+        if matches!(
+            vma.backing,
+            VmaBacking::AnonPrivate | VmaBacking::KernelProvided
+        ) && vma.file_offset != 0
+        {
+            return Err("anon-private/kernel-provided VMA carries a file offset");
+        }
         match vma.backing {
             VmaBacking::FilePrivate { .. } | VmaBacking::FileShared { .. } => match &vma.path {
                 Some(path) if path.starts_with('/') => {}
@@ -422,8 +432,13 @@ pub(crate) fn check_mapped_plan(plan: &MappedFilePlan) -> Result<(), &'static st
                 VmaBacking::FilePrivate { file_id } | VmaBacking::FileShared { file_id } => file_id,
                 _ => continue,
             };
-            if a_id == b_id && a.path != b.path {
-                return Err("one file id resolves to two different paths");
+            if a_id == b_id
+                && (a.path != b.path
+                    || a.file_size != b.file_size
+                    || a.file_mode != b.file_mode
+                    || a.build_id != b.build_id)
+            {
+                return Err("one file id resolves to two different paths or identities");
             }
         }
     }

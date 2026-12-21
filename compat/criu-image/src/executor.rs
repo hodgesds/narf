@@ -14,8 +14,9 @@
 //! [`crate::restore::extend_with_mapped_files_and_sockets`]
 //! and re-validated here, so a hand-built plan cannot open
 //! files after mapping, create a socket on a stdio fd, or
-//! split a shared group across two objects. The production
-//! seams are the next sub-slice; they
+//! split a shared group across two objects. The mapped-file
+//! seams execute for real in [`crate::mapped_exec`]; the
+//! remaining production seams (fork/stdio/signals/resume)
 //! plug in behind [`RestoreBackend`] without changing the
 //! contract enforced here:
 //!
@@ -51,7 +52,7 @@ use crate::sockets::PlannedSocket;
 use crate::FdType;
 
 /// The OS seams a slice-1 restore needs, in plan order. The
-/// production backend (next sub-slice) forks a stopped child
+/// production backend forks a stopped child
 /// with the caller's own creds, recreates stdio, maps the
 /// validated VMAs, populates the validated pages, installs
 /// signal state, and finally hands the child to the restorer
@@ -279,7 +280,7 @@ fn validate(plan: &RestorePlan) -> Result<(), MalformedPlan> {
 /// temp closes in reverse allocation order after the maps,
 /// then socket creates in fd order naming exactly the
 /// planned sockets.
-fn validate_seams(plan: &RestorePlan) -> Result<(), MalformedPlan> {
+pub(crate) fn validate_seams(plan: &RestorePlan) -> Result<(), MalformedPlan> {
     if plan.seams.is_empty() {
         return Ok(());
     }
