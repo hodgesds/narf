@@ -115,7 +115,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
     }
     /// `SET_INTERFACE`: the GO netdev keeps iftype 9 (a change would be
     /// `ieee80211_if_change_type`, not offered); the managed netdev switches
-    /// between station and AP.
+    /// between station, AP and monitor (down-only, issue #2981).
     pub(in crate::ath10k) fn ap_set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
         if self.go {
             return if mode == 9 {
@@ -127,8 +127,18 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         self.ap_set_mode(mode)
     }
     pub(in crate::ath10k) fn ap_set_mode(&self, mode: u32) -> Result<(), WirelessError> {
-        if !matches!(mode, 2 | 3) || mode == 3 && !self.ap_capable {
+        if !matches!(mode, 2 | 3 | 6) || mode == 3 && !self.ap_capable {
             return Err(WirelessError::NotSupported);
+        }
+        if mode == 6
+            && super::ath10k_monitor_admission(
+                !self.client && !self.go,
+                self.up.load(Ordering::Acquire)
+                    || narf_net::iface::lookup(&self.name).is_some_and(|s| s.link_up),
+                0,
+            ) != super::Ath10kMonitorAdmission::Allow
+        {
+            return Err(WirelessError::Busy);
         }
         let _lease = self.radio_control.try_reserve()?;
         if self.closed.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire) {
@@ -148,7 +158,12 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             || radio.scan_in_progress()
             || radio.roc_active()
             || radio.prepared_peer().is_some()
+            || radio.monitor_exists()
             || (mode == 3 && (radio.p2p_client_vdev().is_some() || radio.ap_is_go()))
+            || (mode == 6
+                && (radio.p2p_client_vdev().is_some()
+                    || radio.ap_is_go()
+                    || radio.p2p_device_vdev().is_some()))
         {
             return Err(WirelessError::Busy);
         }
@@ -163,6 +178,19 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         if self.mode.load(Ordering::Acquire) == mode as u8 {
             return Ok(());
         }
+        // The monitor netdev carries radiotap, not Ethernet; close
+        // any capture generation before the representation moves.
+        self.close_monitor_capture();
+        narf_net::iface::set_link_layer(
+            &self.name,
+            if mode == 6 {
+                narf_net::iface::LinkLayer::Ieee80211Radiotap
+            } else {
+                narf_net::iface::LinkLayer::Ethernet
+            },
+        )
+        .map_err(|_| WirelessError::Busy)?;
+        self.monitor_refused.store(false, Ordering::Release);
         let next = self
             .mode_generation
             .load(Ordering::Acquire)
