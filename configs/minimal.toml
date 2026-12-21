@@ -74,3 +74,9 @@ blk = "n"
 [drivers.gpu]
 amdgpu = "n"
 intel = "n"
+
+[drivers.fs]
+minix = "n"
+iso9660 = "n"
+fat = "n"
+exfat = "n"

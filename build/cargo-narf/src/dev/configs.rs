@@ -368,6 +368,20 @@ pub const VIRTIO_KEYS: &[&str] = &["blk"];
 /// stay built in either way (named remainder on #3976).
 pub const GPU_KEYS: &[&str] = &["amdgpu", "intel"];
 
+/// Per-driver keys of `[drivers.fs]`: the dual-build filesystem
+/// crates whose `.ko` serves paths over `narf_fs_register2`
+/// (#3978). Frame links each crate unconditionally; its
+/// `module-only` feature suppresses the built-in type
+/// registration (fat's root factory included — root mounts are
+/// never module candidates), so `"n"`/`"m"` translate to the
+/// frame `fs-*-no-builtin` forwarding features (the bluetooth
+/// shape). fat/exfat `.ko`s are read-only intermediates until
+/// the phase-2b mutation table; minix likewise registers
+/// read-only; iso9660 is read-only by design. ext4 has no key:
+/// its `"m"` timing/root call is owed (#3978); squashfs/udf/
+/// btrfs have no path-serving `.ko` yet.
+pub const FS_KEYS: &[&str] = &["minix", "iso9660", "fat", "exfat"];
+
 /// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
 /// crates under `drivers/usb/` (#4080 remainder item 1). Every
 /// leaf's `.ko` is real and CI build-module covers all eleven;
@@ -409,7 +423,7 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (53 of 60: 15 net + 4 storage + `intel_npu`
+/// Valid `"m"` keys (57 of 66: 15 net + 4 storage + `intel_npu` + 4 fs
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
 /// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
@@ -622,6 +636,10 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("thunderbolt", "nhi", "narf-drivers-thunderbolt"),
     ("video", "uvcvideo", "narf-drivers-video-uvcvideo"),
     ("virtio", "blk", "narf-drivers-virtio-blk"),
+    ("fs", "minix", "narf-drivers-fs-minix"),
+    ("fs", "iso9660", "narf-drivers-fs-iso9660"),
+    ("fs", "fat", "narf-drivers-fs-fat"),
+    ("fs", "exfat", "narf-drivers-fs-exfat"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -711,6 +729,8 @@ pub struct DriverConfig {
     pub virtio: BTreeMap<&'static str, Selection>,
     /// `[drivers.gpu]`, one entry per key in [`GPU_KEYS`].
     pub gpu: BTreeMap<&'static str, Selection>,
+    /// `[drivers.fs]`, one entry per key in [`FS_KEYS`].
+    pub fs: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -737,6 +757,7 @@ impl DriverConfig {
             video: VIDEO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             virtio: VIRTIO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             gpu: GPU_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            fs: FS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -841,6 +862,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "video" => (VIDEO_KEYS, &mut config.video),
                 "virtio" => (VIRTIO_KEYS, &mut config.virtio),
                 "gpu" => (GPU_KEYS, &mut config.gpu),
+                "fs" => (FS_KEYS, &mut config.fs),
                 other => {
                     bail!(
                         "unknown table in {}: [drivers.{other}] has no selection surface yet",
@@ -977,6 +999,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("video", &config.video),
         ("virtio", &config.virtio),
         ("gpu", &config.gpu),
+        ("fs", &config.fs),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -1126,6 +1149,14 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     }
     if config.gpu["intel"] != Selection::Yes {
         features.push("intel-gpu-no-builtin".to_string());
+    }
+    // Filesystems: linked unconditionally (bluetooth shape);
+    // "n"/"m" suppress the built-in type registration so the
+    // .ko can claim the name, "m" also staging it (#3978).
+    for (key, selection) in &config.fs {
+        if *selection != Selection::Yes {
+            features.push(format!("fs-{key}-no-builtin"));
+        }
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1292,7 +1323,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 12] = [
+        let groups: [(&str, &[&str]); 13] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1305,6 +1336,7 @@ mod tests {
             ("video", VIDEO_KEYS),
             ("virtio", VIRTIO_KEYS),
             ("gpu", GPU_KEYS),
+            ("fs", FS_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1322,8 +1354,8 @@ mod tests {
         }
         // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
-        // 1 video + 1 virtio + 2 gpu.
-        assert_eq!(expressed, 62);
+        // 1 video + 1 virtio + 2 gpu + 4 fs.
+        assert_eq!(expressed, 66);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1386,6 +1418,9 @@ mod tests {
         expected.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
         expected.push("amdgpu-no-builtin".to_string());
         expected.push("intel-gpu-no-builtin".to_string());
+        let mut fs: Vec<&str> = FS_KEYS.to_vec();
+        fs.sort_unstable();
+        expected.extend(fs.iter().map(|key| format!("fs-{key}-no-builtin")));
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -1447,6 +1482,10 @@ mod tests {
             "narf-drivers-virtio/virtio-blk-module-only".to_string(),
             "amdgpu-no-builtin".to_string(),
             "intel-gpu-no-builtin".to_string(),
+            "fs-minix-no-builtin".to_string(),
+            "fs-iso9660-no-builtin".to_string(),
+            "fs-fat-no-builtin".to_string(),
+            "fs-exfat-no-builtin".to_string(),
         ];
         expected.extend(WIRELESS_KEYS.iter().map(|key| {
             format!(
@@ -1745,6 +1784,7 @@ mod tests {
                 ("thunderbolt", "nhi") => "thunderbolt-nhi-no-builtin".to_string(),
                 ("video", "uvcvideo") => "narf-drivers-usb/uvc-module-only".to_string(),
                 ("virtio", "blk") => "narf-drivers-virtio/virtio-blk-module-only".to_string(),
+                ("fs", key) => format!("fs-{key}-no-builtin"),
                 _ => format!("narf-drivers-{group}/{key}"),
             };
             // Accel/bluetooth/thunderbolt/video/virtio "m" keys DO emit their no-builtin
@@ -1753,7 +1793,7 @@ mod tests {
             // emit no built-in feature at all.
             if matches!(
                 group,
-                "accel" | "bluetooth" | "thunderbolt" | "video" | "virtio"
+                "accel" | "bluetooth" | "thunderbolt" | "video" | "virtio" | "fs"
             ) {
                 assert!(
                     resolved.features.contains(&builtin),
@@ -2282,6 +2322,7 @@ mod tests {
             ("thunderbolt", "nhi") => "drivers/thunderbolt".to_string(),
             ("video", "uvcvideo") => "drivers/video/uvcvideo".to_string(),
             ("virtio", "blk") => "drivers/virtio/blk".to_string(),
+            ("fs", key) => format!("drivers/fs/{key}"),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
@@ -2673,7 +2714,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=40", "-eq 68"] {
+        for check in ["x86_64) want=28", "aarch64) want=44", "-eq 72"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

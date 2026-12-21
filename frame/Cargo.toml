@@ -155,6 +155,15 @@ thunderbolt-nhi-no-builtin = ["narf-drivers-thunderbolt/module-only"]
 # refused in configs.rs until the GPU datapath KABI lands.
 amdgpu-no-builtin = ["narf-drivers-gpu/amdgpu-module-only"]
 intel-gpu-no-builtin = ["narf-drivers-gpu/intel-module-only"]
+# [drivers.fs] minix/iso9660/fat/exfat = "m"/"n": suppress the
+# built-in type registration so a loaded .ko owns the name
+# (#3978). fat/exfat .kos are the labelled read-only
+# intermediates; root/ESP factory registration is suppressed
+# with the type, never handed to a module.
+fs-minix-no-builtin = ["narf-drivers-fs-minix/module-only"]
+fs-iso9660-no-builtin = ["narf-drivers-fs-iso9660/module-only"]
+fs-fat-no-builtin = ["narf-drivers-fs-fat/module-only"]
+fs-exfat-no-builtin = ["narf-drivers-fs-exfat/module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]
