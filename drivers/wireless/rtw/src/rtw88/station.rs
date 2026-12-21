@@ -30,6 +30,34 @@ const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
 /// (commit 82dc3c63); never raise this above 64. (Caps audit
 /// `~/workspace/queue/wifi-caps-gbps-audit-2026-12-05.md`.)
 pub(super) const RX_POLL_BUDGET: usize = 64;
+/// Linux rtw88 reg.h `REG_RCR`.
+const REG_RCR: u16 = 0x0608;
+/// Linux rtw88 reg.h `REG_RXFLTMAP1`.
+const REG_RXFLTMAP1: u16 = 0x06a2;
+/// The monitor receive-control word: Linux
+/// `rtw_ops_configure_filter` for `FIF_OTHER_BSS |
+/// FIF_BCN_PRBRESP_PROMISC | FIF_ALLMULTI` — set `BIT_AAP`
+/// (BIT(0)), `BIT_AM` (BIT(2)) and `BIT_AB` (BIT(3)); clear
+/// `BIT_CBSSID_DATA` (BIT(6)) and `BIT_CBSSID_BCN` (BIT(7)).
+/// Every other bit (FCS/MIC/ICV/PHY-status append, HTC, AICV)
+/// is the station's own and is preserved.
+pub(super) fn monitor_rcr(rcr: u32) -> u32 {
+    (rcr | (1 << 0) | (1 << 2) | (1 << 3)) & !((1 << 6) | (1 << 7))
+}
+/// Radiotap-encode one raw captured MPDU for `channel`, or
+/// `None` for a frame the shared encoder refuses. Only the
+/// operating frequency is claimed; no signal value is invented.
+pub(super) fn monitor_encode(frame: &[u8], channel: u8) -> Option<Vec<u8>> {
+    let frequency_mhz = u32::from(super::channel_policy::any_frequency(channel)?);
+    narf_wireless::monitor::encode(
+        frame,
+        narf_wireless::monitor::Metadata {
+            frequency_mhz,
+            signal_dbm: None,
+        },
+    )
+    .ok()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -188,6 +216,10 @@ pub(super) struct State {
     power_tracking: Option<Box<super::tracking8821c::Tracker>>,
     /// Committed operating primary (`channel_policy`); 1 is the base.
     channel: u8,
+    /// Monitor capture filter as found (`REG_RCR`, `REG_RXFLTMAP1`),
+    /// saved by `monitor_start` and restored exactly by
+    /// `monitor_stop`; `Some` is the capture-active state.
+    monitor_saved: Option<(u32, u16)>,
     /// Primary on which the last RF calibration (IQK) completed. Initial
     /// preparation calibrated channel 1; any other retune clears it, like
     /// Linux `rtw_set_channel` setting `need_rfk`.
@@ -388,6 +420,7 @@ impl State {
             tracking: Tracking::default(),
             power_tracking: None,
             channel: 1,
+            monitor_saved: None,
             rfk_channel: Some(1),
             retuning: false,
             ht40: None,
@@ -1071,6 +1104,9 @@ impl State {
         self.mu_group = super::bf::MuGroup::default();
         self.witness.clear();
         self.witness_scan = None;
+        // The owner is stopping; a fresh generation reprograms the
+        // MAC filter from its init table, so no restore is owed here.
+        self.monitor_saved = None;
         let _ = io.station_passive_tx(None);
         if self.prepared {
             io.packet_stop()?;
@@ -1982,6 +2018,131 @@ impl State {
             Ok(Vec::new())
         }
     }
+    /// Monitor capture is programmed (promiscuous filter saved).
+    pub(super) fn monitor_active(&self) -> bool {
+        self.monitor_saved.is_some()
+    }
+    /// Start passive monitor capture on `channel`
+    /// (`NL80211_IFTYPE_MONITOR`, issue #2979): retune through the
+    /// signed-grant owner exactly as a scan dwell does, then open
+    /// the receive filter the way Linux `rtw_ops_configure_filter`
+    /// does for mac80211's monitor flags — `FIF_OTHER_BSS` sets
+    /// `BIT_AAP`, `FIF_BCN_PRBRESP_PROMISC` clears
+    /// `BIT_CBSSID_BCN | BIT_CBSSID_DATA`, `FIF_ALLMULTI` sets
+    /// `BIT_AM | BIT_AB`, and `FIF_CONTROL` writes
+    /// `REG_RXFLTMAP1 = 0xffff` (reg.h: `REG_RCR` 0x0608,
+    /// `BIT_AAP` BIT(0), `BIT_AM` BIT(2), `BIT_AB` BIT(3),
+    /// `BIT_CBSSID_DATA` BIT(6), `BIT_CBSSID_BCN` BIT(7),
+    /// `REG_RXFLTMAP1` 0x06a2). The found filter is saved first
+    /// and restored exactly by [`State::monitor_stop`]. Refused
+    /// unless passive and unassociated; no TX path opens.
+    pub(super) async fn monitor_start(
+        &mut self,
+        io: &mut impl Io,
+        channel: u8,
+    ) -> Result<(), Error> {
+        if self.monitor_saved.is_some() {
+            return if channel == self.channel {
+                Ok(())
+            } else {
+                Err(Error::State)
+            };
+        }
+        if self.phase() != Phase::Passive
+            || self.peer.is_some()
+            || self.pending.is_some()
+            || !self.data_pending.is_empty()
+            || !super::channel_policy::tunable(channel)
+        {
+            return Err(Error::State);
+        }
+        io.station_allowed()?;
+        self.retune(io, channel, false).await?;
+        let admission = self.admission.clone();
+        let saved = firmware_transport::enclosed(|op| admission.run(op), async {
+            let rcr = io.read32(REG_RCR).await?;
+            let rxfltmap1 = io.read16(REG_RXFLTMAP1).await?;
+            io.write32(REG_RCR, monitor_rcr(rcr)).await?;
+            io.write16(REG_RXFLTMAP1, 0xffff).await?;
+            if io.read32(REG_RCR).await? != monitor_rcr(rcr)
+                || io.read16(REG_RXFLTMAP1).await? != 0xffff
+            {
+                return Err(firmware_transport::Error::State);
+            }
+            Ok((rcr, rxfltmap1))
+        })
+        .await?;
+        self.monitor_saved = Some(saved);
+        Ok(())
+    }
+    /// Stop monitor capture: restore the exact filter
+    /// `monitor_start` found, so station service never resumes
+    /// promiscuous or deaf. A failed restore keeps the saved
+    /// state and the caller fails the shell closed.
+    pub(super) async fn monitor_stop(&mut self, io: &mut impl Io) -> Result<(), Error> {
+        let Some((rcr, rxfltmap1)) = self.monitor_saved else {
+            return Ok(());
+        };
+        let admission = self.admission.clone();
+        firmware_transport::enclosed(|op| admission.run(op), async {
+            io.write32(REG_RCR, rcr).await?;
+            io.write16(REG_RXFLTMAP1, rxfltmap1).await?;
+            if io.read32(REG_RCR).await? != rcr || io.read16(REG_RXFLTMAP1).await? != rxfltmap1 {
+                return Err(firmware_transport::Error::State);
+            }
+            Ok(())
+        })
+        .await?;
+        self.monitor_saved = None;
+        Ok(())
+    }
+    /// One monitor capture turn: drain raw MPDUs from the packet
+    /// core and radiotap-encode each with only the measured
+    /// operating frequency (this profile exposes no calibrated
+    /// per-frame dBm, as `cache` records). Frames divert here
+    /// before any station cache, peer, security or Ethernet
+    /// ingress; C2H bodies are retired, a TX receipt in monitor
+    /// is a state error (injection is refused, so none is owed).
+    pub(super) async fn monitor_poll(&mut self, io: &mut impl Io) -> Result<Vec<Vec<u8>>, Error> {
+        if self.monitor_saved.is_none() || self.phase() != Phase::Passive {
+            return Err(Error::State);
+        }
+        let admission = self.admission.clone();
+        let channel = self.channel;
+        let result = crate::rtw88::firmware_transport::enclosed(|op| admission.run(op), async {
+            Ok(self.monitor_drain(io, channel))
+        })
+        .await
+        .map_err(Error::Native)
+        .and_then(|result| result);
+        if result.is_err() && !self.admission.teardown_pending() {
+            self.fail(io);
+        }
+        result
+    }
+    fn monitor_drain(&mut self, io: &mut impl Io, channel: u8) -> Result<Vec<Vec<u8>>, Error> {
+        io.station_allowed()?;
+        let mut frames = Vec::new();
+        for _ in 0..RX_POLL_BUDGET {
+            let step = io.packet_poll()?;
+            if step.receipt.is_some() {
+                return Err(Error::State);
+            }
+            if let Some(frame) = step.frame {
+                // A frame the PHY reports off the capture primary
+                // never publishes on it.
+                if frame.phy.is_none_or(|p| p.on_channel(channel)) {
+                    if let Some(bytes) = monitor_encode(frame.bytes(), channel) {
+                        frames.push(bytes);
+                    }
+                }
+            }
+            if !step.consumed_rx {
+                break;
+            }
+        }
+        Ok(frames)
+    }
     /// mac80211 software scan on the retained channel: each Probe Request
     /// is published and retired (DMA consumption, no ACK) before the next,
     /// then the dwell runs from the last retirement. Empty `probes` is the
@@ -2006,7 +2167,7 @@ impl State {
         {
             return Err(Error::Profile);
         }
-        if self.phase() != Phase::Passive {
+        if self.phase() != Phase::Passive || self.monitor_saved.is_some() {
             return Err(Error::State);
         }
         let source = address.unwrap_or(self.own);
@@ -2479,7 +2640,7 @@ impl State {
         pmk: Option<Zeroizing<[u8; 32]>>,
         ies: &[u8],
     ) -> Result<(), Error> {
-        if self.phase() != Phase::Passive {
+        if self.phase() != Phase::Passive || self.monitor_saved.is_some() {
             return Err(Error::State);
         }
         // The HT program writes the TX paths coexistence 1SS holds; Linux

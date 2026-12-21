@@ -38,51 +38,16 @@ fn lps_due(enabled: bool, tx: u32, rx: u32) -> bool {
     enabled && tx <= LPS_THRESHOLD && rx <= LPS_THRESHOLD
 }
 
-/// Monitor capture gate (issue #2979): the capture half the
-/// channel admission already anticipates. Started down-only
-/// on a selected channel under a capture generation;
-/// `capture` radiotap-encodes through the shared
-/// `narf_wireless::monitor::encode_rx` only while active,
-/// on-channel and in-generation, so a frame from a previous
-/// monitor session or another channel can never publish.
-/// Injection is refused: Linux rtw88 has no driver
-/// monitor-TX path (`rtw_ops_add_interface` refuses a
-/// monitor vif; mac80211 adds the mode).
-#[allow(dead_code)] // wired by the set_iftype slice under #2979
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct MonitorCapture {
-    generation: u64,
-    channel_mhz: Option<u32>,
-}
-
-#[allow(dead_code)]
-impl MonitorCapture {
-    pub(super) fn start(&mut self, channel_mhz: u32, generation: u64) {
-        self.channel_mhz = Some(channel_mhz);
-        self.generation = generation;
-    }
-
-    pub(super) fn stop(&mut self) {
-        self.channel_mhz = None;
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    pub(super) fn capture(
-        &self,
-        frame: &[u8],
-        status: &narf_wireless::monitor::RxStatus,
-        generation: u64,
-    ) -> Option<Vec<u8>> {
-        if self.channel_mhz != Some(status.frequency_mhz) || generation != self.generation {
-            return None;
-        }
-        narf_wireless::monitor::encode_rx(frame, status).ok()
-    }
-
-    pub(super) fn inject(&self, _frame: &[u8]) -> Option<()> {
-        None
-    }
-}
+/// `NL80211_IFTYPE_STATION` / `NL80211_IFTYPE_MONITOR`.
+pub(super) const IFTYPE_STATION: u32 = 2;
+pub(super) const IFTYPE_MONITOR: u32 = 6;
+/// `NL80211_MNTR_FLAG_CONTROL | NL80211_MNTR_FLAG_OTHER_BSS`: the
+/// passive capture profile (issue #2979). ACTIVE (injection),
+/// FCSFAIL, PLCPFAIL, COOK_FRAMES and SKIP_TX are refused rather
+/// than silently weakened; Linux rtw88 has no driver monitor-TX
+/// path to mirror (`rtw_ops_add_interface` refuses a monitor vif,
+/// mac80211 adds the mode and capture rides the normal RX path).
+const MONITOR_FLAGS_SUPPORTED: u32 = (1 << 3) | (1 << 4);
 const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 struct Rings {
@@ -156,6 +121,17 @@ pub(super) struct Device<I: Io> {
     ps_rx: AtomicU32,
     /// Next LPS watchdog period (environment ms).
     ps_next: AtomicU64,
+    /// Current nl80211 role (`IFTYPE_STATION` / `IFTYPE_MONITOR`),
+    /// switched down-only by `set_iftype`.
+    mode: AtomicU32,
+    /// Selected monitor primary (channel number), retained while
+    /// down; capture starts on administrative UP.
+    monitor_channel: IrqSafeSpinLock<Option<u8>>,
+    /// The AF_PACKET capture generation, while capture runs.
+    #[cfg(feature = "builtin")]
+    monitor_token: IrqSafeSpinLock<Option<narf_net::iface::MonitorRxToken>>,
+    /// Capture failed on this UP period; do not retry until DOWN.
+    monitor_refused: AtomicBool,
 }
 impl<I: Io> core::fmt::Debug for Device<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -182,6 +158,7 @@ impl Drop for Attempt<'_> {
 }
 impl<I: Io + 'static> Close for Device<I> {
     fn close(&self) {
+        self.close_capture();
         self.admission.close();
         self.clear_receive();
         self.link(None, false);
@@ -247,6 +224,11 @@ impl<I: Io + 'static> Device<I> {
             wowlan: IrqSafeSpinLock::new(None),
             wow_armed: AtomicBool::new(false),
             wakeup: IrqSafeSpinLock::new(None),
+            mode: AtomicU32::new(IFTYPE_STATION),
+            monitor_channel: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            monitor_token: IrqSafeSpinLock::new(None),
+            monitor_refused: AtomicBool::new(false),
         }
     }
     /// The retained WoW configuration, carried across a cold system resume
@@ -348,6 +330,17 @@ impl<I: Io + 'static> Device<I> {
     }
     pub(super) fn closed(&self) -> bool {
         self.admission.closed()
+    }
+    pub(super) fn monitor_mode(&self) -> u32 {
+        self.mode.load(Ordering::Acquire)
+    }
+    /// End the AF_PACKET capture generation, if any. Frames from
+    /// a previous monitor session can never publish after this.
+    fn close_capture(&self) {
+        #[cfg(feature = "builtin")]
+        if let Some(token) = self.monitor_token.lock().take() {
+            narf_net::iface::end_monitor_rx(token);
+        }
     }
     pub(super) fn cancel_control(&self) {
         self.close();
@@ -462,7 +455,10 @@ impl<I: Io + 'static> Device<I> {
     /// Linux `rtw_watch_dog_work`: one dynamic-mechanism period under the
     /// retained owner mutex. A failed period closes the shell.
     pub(super) async fn watchdog(&self) -> bool {
-        if self.closed() || !self.admitted.load(Ordering::Acquire) {
+        if self.closed()
+            || !self.admitted.load(Ordering::Acquire)
+            || self.monitor_mode() == IFTYPE_MONITOR
+        {
             return false;
         }
         let ran = match self.lifecycle.watchdog().await {
@@ -647,6 +643,7 @@ impl<I: Io + 'static> Device<I> {
     pub(super) fn enqueue(&self, bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
         if !self.admitted.load(Ordering::Acquire)
             || self.closed()
+            || self.monitor_mode() == IFTYPE_MONITOR
             || !self.up.load(Ordering::Acquire)
             || !self.port.load(Ordering::Acquire)
             || !station::admitted(bytes, self.local)
@@ -725,6 +722,10 @@ impl<I: Io + 'static> Device<I> {
     /// shell locks are only ever `try_lock`ed, so a turn never waits on
     /// another task.
     async fn step(&self) -> Vec<(Vec<u8>, super::publication::Publication)> {
+        if self.monitor_mode() == IFTYPE_MONITOR {
+            self.monitor_service().await;
+            return Vec::new();
+        }
         let Some(mut storage) = self.lifecycle.retained.try_lock() else {
             return Vec::new();
         };
@@ -743,6 +744,19 @@ impl<I: Io + 'static> Device<I> {
             return Vec::new();
         }
         if !self.admitted.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        // A capture that ended by mode switch before the worker
+        // observed DOWN still owes the exact station filter
+        // restore before any station service resumes.
+        if owner.station_monitor_active() {
+            if settle::<I, _>(owner.station_monitor_stop()).await.is_err() {
+                rings.clear();
+                self.close();
+                if !self.admission.teardown_pending() {
+                    let _ = owner.station_stop();
+                }
+            }
             return Vec::new();
         }
         let result: Result<Vec<(Vec<u8>, super::publication::Publication)>, Error> = async {
@@ -861,6 +875,129 @@ impl<I: Io + 'static> Device<I> {
             }
         }
     }
+    /// Restore the station receive filter if capture left the
+    /// promiscuous one programmed. Failure fails the shell
+    /// closed rather than resuming station service promiscuous.
+    async fn restore_monitor_filter(&self) {
+        let Some(mut storage) = self.lifecycle.retained.try_lock() else {
+            return;
+        };
+        let Some(owner) = storage.as_mut() else {
+            return;
+        };
+        if owner.station_monitor_active()
+            && settle::<I, _>(owner.station_monitor_stop()).await.is_err()
+        {
+            self.close();
+            if !self.admission.teardown_pending() {
+                let _ = owner.station_stop();
+            }
+        }
+    }
+    /// Monitor capture service for one worker pass (built-in
+    /// only; the module has no wiphy and never advertises the
+    /// mode). Follows administrative UP/DOWN exactly: DOWN, a
+    /// mode switch or closure ends the AF_PACKET generation and
+    /// restores the station filter; UP programs the promiscuous
+    /// filter on the selected channel first and only then begins
+    /// the generation, so no frame publishes before capture is
+    /// actually programmed, and none publishes to Ethernet/IP
+    /// ingress or the station RX epoch.
+    #[cfg(feature = "builtin")]
+    async fn monitor_service(&self) {
+        if self.closed() || !self.admitted.load(Ordering::Acquire) {
+            self.close_capture();
+            return;
+        }
+        let entry = narf_net::iface::lookup(&self.name);
+        let want = entry.as_ref().is_some_and(|entry| {
+            entry.link_up
+                && entry.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
+                && entry.mac == self.local
+        });
+        if !want {
+            self.close_capture();
+            self.monitor_refused.store(false, Ordering::Release);
+            self.restore_monitor_filter().await;
+            return;
+        }
+        if self.monitor_refused.load(Ordering::Acquire) {
+            return;
+        }
+        let entry = entry.unwrap();
+        if self.monitor_token.lock().is_none() {
+            let started = async {
+                let mut storage = self
+                    .lifecycle
+                    .retained
+                    .try_lock()
+                    .ok_or(WirelessError::Busy)?;
+                let owner = storage.as_mut().ok_or(WirelessError::Busy)?;
+                let channel =
+                    (*self.monitor_channel.lock()).unwrap_or_else(|| owner.station_channel());
+                settle::<I, _>(owner.station_monitor_start(channel))
+                    .await
+                    .map_err(error)
+            }
+            .await;
+            match started {
+                Ok(()) => match narf_net::iface::begin_monitor_rx(&entry) {
+                    Some(token) => *self.monitor_token.lock() = Some(token),
+                    None => {
+                        self.monitor_refused.store(true, Ordering::Release);
+                        self.restore_monitor_filter().await;
+                        narf_net::iface::set_link_state(&self.name, false);
+                        return;
+                    }
+                },
+                Err(WirelessError::Busy) => return,
+                Err(_) => {
+                    self.monitor_refused.store(true, Ordering::Release);
+                    self.restore_monitor_filter().await;
+                    narf_net::iface::set_link_state(&self.name, false);
+                    return;
+                }
+            }
+        }
+        let frames = async {
+            let mut storage = self
+                .lifecycle
+                .retained
+                .try_lock()
+                .ok_or(WirelessError::Busy)?;
+            let owner = storage.as_mut().ok_or(WirelessError::Busy)?;
+            settle::<I, _>(owner.station_monitor_poll())
+                .await
+                .map_err(error)
+        }
+        .await;
+        let frames = match frames {
+            Ok(frames) => frames,
+            Err(WirelessError::Busy) => return,
+            Err(_) => {
+                self.close_capture();
+                self.monitor_refused.store(true, Ordering::Release);
+                self.restore_monitor_filter().await;
+                narf_net::iface::set_link_state(&self.name, false);
+                return;
+            }
+        };
+        // Owner/ring guards are gone before raw socket delivery.
+        if let Some(token) = *self.monitor_token.lock() {
+            if self.closed() || self.monitor_mode() != IFTYPE_MONITOR {
+                self.close_capture();
+                return;
+            }
+            for frame in &frames {
+                if !narf_net::iface::on_monitor_frame_from(token, frame) {
+                    self.close_capture();
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "builtin"))]
+    async fn monitor_service(&self) {}
     pub(super) fn drain(&self) -> bool {
         if !I::SYNCHRONOUS {
             return false;
@@ -1165,7 +1302,15 @@ impl<I: Io + 'static> WirelessNetIface for Device<I> {
                 }
                 bands
             },
-            modes: WirelessModes::STATION,
+            // Built-in only: the module build has no wiphy and
+            // its netdev bridge carries no monitor surface, so
+            // it never advertises the mode.
+            modes: WirelessModes::STATION
+                | if cfg!(feature = "builtin") {
+                    WirelessModes::MONITOR
+                } else {
+                    WirelessModes::empty()
+                },
             hw_caps: HwCaps {
                 ht_supported: self.ht_capability.lock().is_some()
                     || self.band5_capability.lock().is_some(),
@@ -1197,7 +1342,113 @@ impl<I: Io + 'static> WirelessNetIface for Device<I> {
             _ => None,
         }
     }
+    fn current_iftype(&self) -> u32 {
+        self.monitor_mode()
+    }
+    /// Down-only role switch (`NL80211_CMD_SET_INTERFACE`,
+    /// issue #2979). Refused while administratively UP,
+    /// associated, or before the station owner is admitted;
+    /// the link layer moves with the mode (radiotap in monitor,
+    /// Ethernet in station). Leaving monitor restores the exact
+    /// station RX filter in the worker before station service.
+    fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        if !matches!(mode, IFTYPE_STATION | IFTYPE_MONITOR) {
+            return Err(WirelessError::NotSupported);
+        }
+        #[cfg(not(feature = "builtin"))]
+        if mode == IFTYPE_MONITOR {
+            return Err(WirelessError::NotSupported);
+        }
+        if mode == self.monitor_mode() {
+            return Ok(());
+        }
+        if self.closed() || self.withdrawn() || !self.admitted.load(Ordering::Acquire) {
+            return Err(WirelessError::Busy);
+        }
+        #[cfg(feature = "builtin")]
+        if narf_net::iface::lookup(&self.name).is_some_and(|entry| entry.link_up || entry.carrier) {
+            return Err(WirelessError::Busy);
+        }
+        {
+            let mut storage = self
+                .lifecycle
+                .retained
+                .try_lock()
+                .ok_or(WirelessError::Busy)?;
+            let owner = storage.as_mut().ok_or(WirelessError::Busy)?;
+            if owner.station_phase() != Some(station::Phase::Passive)
+                || owner.station_peer().is_some()
+            {
+                return Err(WirelessError::Busy);
+            }
+        }
+        // Close any capture generation before the representation
+        // moves, so no stale frame publishes in the new role.
+        self.close_capture();
+        #[cfg(feature = "builtin")]
+        narf_net::iface::set_link_layer(
+            &self.name,
+            if mode == IFTYPE_MONITOR {
+                narf_net::iface::LinkLayer::Ieee80211Radiotap
+            } else {
+                narf_net::iface::LinkLayer::Ethernet
+            },
+        )
+        .map_err(|_| WirelessError::Busy)?;
+        self.mode.store(mode, Ordering::Release);
+        self.monitor_refused.store(false, Ordering::Release);
+        self.clear_receive();
+        if let Some(mut rings) = self.rings.try_lock() {
+            rings.clear();
+        }
+        Ok(())
+    }
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        if flags & !MONITOR_FLAGS_SUPPORTED == 0 {
+            Ok(())
+        } else {
+            Err(WirelessError::NotSupported)
+        }
+    }
+    /// Retain a receive-only monitor channel while down. Only a
+    /// 20MHz primary this radio already admits (channel 1 or a
+    /// provisioned signed-grant primary); wider geometries and
+    /// unadmitted primaries are refused, never narrowed. The
+    /// retune itself happens on administrative UP through the
+    /// same signed-grant owner as a scan dwell.
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        if self.monitor_mode() != IFTYPE_MONITOR {
+            return Err(WirelessError::NotSupported);
+        }
+        #[cfg(feature = "builtin")]
+        if narf_net::iface::lookup(&self.name).is_some_and(|entry| entry.link_up) {
+            return Err(WirelessError::Busy);
+        }
+        if !matches!(channel.width, 0 | 1)
+            || channel.center1_mhz != channel.frequency_mhz
+            || channel.center2_mhz != 0
+        {
+            return Err(WirelessError::NotSupported);
+        }
+        let primary = self
+            .admitted_channels()
+            .into_iter()
+            .find(|c| {
+                super::channel_policy::any_frequency(*c as u8)
+                    .is_some_and(|f| u32::from(f) == channel.frequency_mhz)
+            })
+            .ok_or(WirelessError::NotSupported)?;
+        *self.monitor_channel.lock() = Some(primary as u8);
+        self.monitor_refused.store(false, Ordering::Release);
+        Ok(())
+    }
     async fn scan(&self, request: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
+        if self.monitor_mode() == IFTYPE_MONITOR {
+            return Err(WirelessError::NotSupported);
+        }
         let mut plan = super::scan::plan(&request, self.local)?;
         let admitted = self.admitted_channels();
         if plan
@@ -1264,6 +1515,9 @@ impl<I: Io + 'static> WirelessNetIface for Device<I> {
             .collect())
     }
     async fn associate(&self, request: AssociateRequest) -> Result<(), WirelessError> {
+        if self.monitor_mode() == IFTYPE_MONITOR {
+            return Err(WirelessError::NotSupported);
+        }
         self.control_ready()?;
         if !self.admitted_channels().contains(&request.channel)
             || super::channel_policy::any_frequency(request.channel as u8).map(u32::from)
@@ -1317,6 +1571,11 @@ impl<I: Io + 'static> WirelessNetIface for Device<I> {
         result.map_err(error)
     }
     async fn disassociate(&self) -> Result<(), WirelessError> {
+        if self.monitor_mode() == IFTYPE_MONITOR {
+            // Nothing is associated in monitor; capture follows
+            // administrative DOWN, not a disconnect.
+            return Ok(());
+        }
         let _disconnect = self
             .admission
             .begin_disconnect()
@@ -1336,6 +1595,9 @@ impl<I: Io + 'static> WirelessNetIface for Device<I> {
         result
     }
     async fn set_config(&self, config: WirelessConfig) -> Result<(), WirelessError> {
+        if self.monitor_mode() == IFTYPE_MONITOR {
+            return Err(WirelessError::NotSupported);
+        }
         self.control_ready()?;
         if config.channel != 1 || config.tx_power_dbm.is_some() {
             return Err(WirelessError::NotSupported);
@@ -1495,31 +1757,3 @@ impl<I: Io + 'static> Interface for Registered<I> {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "interface_tests.rs"]
 mod tests;
-
-/// Monitor advertisement decision (issue #2979): Linux
-/// rtw88 does not itself advertise MONITOR (mac80211 adds
-/// it), so NARF advertises the mode only once the capture
-/// gate can actually publish; advertising earlier would
-/// offer a mode whose frames go nowhere. A station
-/// association does not block advertisement, only capture
-/// readiness gates it.
-#[allow(dead_code)] // wired by the set_iftype slice under #2979
-pub fn rtw88_monitor_advertise(capture_ready: bool) -> bool {
-    capture_ready
-}
-
-#[cfg(any(test, feature = "kernel-test"))]
-mod flood2_2979_tests {
-    use super::*;
-    use narf_kernel_test::{kernel_test_in, TestResult};
-
-    fn smoke_rtw88_monitor_advertise() -> TestResult {
-        if rtw88_monitor_advertise(true) == rtw88_monitor_advertise(false)
-            || !rtw88_monitor_advertise(true)
-        {
-            return TestResult::Fail("advertise exactly when capture is ready");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("drivers/wireless/rtw88", smoke_rtw88_monitor_advertise);
-}

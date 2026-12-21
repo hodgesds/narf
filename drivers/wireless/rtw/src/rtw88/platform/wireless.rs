@@ -123,6 +123,25 @@ pub trait WirelessNetIface: Interface {
     async fn associate(&self, req: AssociateRequest) -> Result<(), WirelessError>;
     async fn disassociate(&self) -> Result<(), WirelessError>;
     async fn set_config(&self, cfg: WirelessConfig) -> Result<(), WirelessError>;
+    /// The kernel trait's monitor defaults (issue #2979): station role,
+    /// no role switch, no monitor flags or channel. The shell overrides
+    /// all four; the module never advertises MONITOR, so its overrides
+    /// refuse there.
+    fn current_iftype(&self) -> u32 {
+        2
+    }
+    fn set_iftype(&self, _iftype: u32) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+    fn validate_monitor_flags(&self, _flags: u32) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+    fn set_monitor_channel(
+        &self,
+        _channel: ::narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
 }
 
 /// nl80211 notifications, delivered as `WIFI` host reports.
