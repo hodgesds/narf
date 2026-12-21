@@ -22,7 +22,7 @@ fn pci_probe_parks_inherited_dma_and_preserves_config() -> TestResult {
     let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
     if pci::prepare_memory_probe(&cap, &device) != Ok(Some(PciPowerState::D0))
         || cfg.read32(0x04) != 0x0010_0401
-        || cfg.read32(0x84) != 0xa55a_0100
+        || cfg.read32(0x84) != 0xa55a_0000 // PME_Enable parked; upper word kept.
         || cfg.read32(0x10) != 0xdf10_0000
         || pci::prepare_memory_probe(&cap, &device) != Ok(Some(PciPowerState::D0))
     {
@@ -55,7 +55,7 @@ fn pci_probe_d3_exit_waits_and_restores_bars_without_mastering() -> TestResult {
     if result != Ok(Some(PciPowerState::D3Hot))
         || narf_time::wall::monotonic_ns().saturating_sub(started) < 10_000_000
         || cfg.read16(0x04) != 0x0400
-        || cfg.read32(0x84) != 0xa55a_0100
+        || cfg.read32(0x84) != 0xa55a_0000 // PME_Enable parked; upper word kept.
         || cfg.read32(0x10) != 0x3030_000c
         || cfg.read32(0x14) != 0xfc
         || cfg.read32(0x30) != 0xdf00_0000
