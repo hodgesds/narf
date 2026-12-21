@@ -154,7 +154,7 @@ def main():
         run("cargo", "narf", "build", "efi-image", "--prebuilt", kernel, "--initramfs", archive,
             "--cmdline", command, "--output", efi, cwd=ROOT)
 
-        def boot_case(name, version, interaction):
+        def boot_session(name, version, interaction, overlay=None, defer_pass=False):
             disk = disks[version]["disk"]
             before = hashlib.sha256(disk.read_bytes()).hexdigest()
             log_path = report_dir / f"{name}.log"
@@ -168,9 +168,10 @@ def main():
                     "-drive", f"if=none,id=luks-root,format=raw,snapshot=on,file={disk}",
                     "-device", "virtio-blk-pci,drive=luks-root,disable-legacy=on,disable-modern=off",
                     "-serial", "stdio", "-display", "none", "-monitor", "none", "-no-reboot", "-nic", "none"]
-            overlay = work / f"{name}.qcow2"
-            if interaction == "write":
+            if interaction == "write" and overlay is None:
+                overlay = work / f"{name}.qcow2"
                 run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", disk, overlay)
+            if overlay is not None:
                 qemu[qemu.index(f"if=none,id=luks-root,format=raw,snapshot=on,file={disk}")] = \
                     f"if=none,id=luks-root,format=qcow2,file={overlay}"
             process = subprocess.Popen(qemu, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -220,12 +221,23 @@ def main():
                     expect(b"narf>")
                     send(b"cat /luks-proof\r")
                     expect(PROOF)
-                    if interaction == "write":
+                    if interaction in ("write", "replay"):
                         expect(b"narf>")
+                        if interaction == "replay":
+                            # The mount must have replayed the fsync
+                            # tree-log: the proof is readable before
+                            # anything commits it.
+                            send(b"cat /luks-rw-proof\r")
+                            expect(b"NARF-LUKS-PERSISTED")
+                            expect(b"narf>")
                         # boot-init mounts its baked coreutils over /bin;
                         # execute this fixture from the selected root itself.
+                        # Write boot: creates and fsyncs the proof. Replay
+                        # boot: the proof exists, so it syncs instead,
+                        # committing the replayed state.
                         send(b"/narf-luks-write\r")
-                        expect(b"NARF-LUKS-RW-SYNCED")
+                        expect(b"NARF-LUKS-RW-SYNCED" if interaction == "write"
+                               else b"NARF-LUKS-SYNCED")
                 if PASS in received or b"wrong-passphrase" in received:
                     raise RuntimeError("credential echoed or logged")
                 if interaction in ("cancel", "timeout") and b"login:" in received:
@@ -243,67 +255,85 @@ def main():
                 log_path.write_bytes(received)
             if hashlib.sha256(disk.read_bytes()).hexdigest() != before:
                 raise RuntimeError("root-ro test changed its source disk")
-            if interaction == "write":
-                changed = work / "changed.img"
-                run("qemu-img", "convert", "-O", "raw", overlay, changed)
-                decrypted = work / "persisted.btrfs"
-                with changed.open("rb") as source, decrypted.open("wb") as output:
-                    source.seek(1024**2 + disks[version]["offset"])
-                    for sector in range(plain_btrfs.stat().st_size // 512):
-                        block = source.read(512)
-                        decryptor = Cipher(algorithms.AES(disks[version]["key"]), modes.XTS(sector.to_bytes(16, "little"))).decryptor()
-                        output.write(decryptor.update(block) + decryptor.finalize())
-                run("btrfs", "check", "--readonly", decrypted)
-                # The guest's fsync makes the proof durable the way Linux
-                # btrfs does: a tree-log named by the committed
-                # superblock's log_root, replayed at the next mount — not
-                # a transaction commit. `btrfs restore` extracts the
-                # committed tree only and never replays the log (replay
-                # writes), so restoring straight after the kill measures
-                # the last commit, not fsync durability, and the proof
-                # file is absent however correct the fsync was. Judge the
-                # log as Linux would instead, mirroring the log-oracle
-                # scenario in verification/btrfs-host: the log must name
-                # the committed generation + 1, and a writable
-                # `btrfs check` — Linux opening the image writable —
-                # must replay it, clear it, and advance the generation.
-                # Only then does restore see the fsynced file. A log_root
-                # of zero means a commit already covered the fsync (the
-                # commit timer, or a log fallback); restore must then
-                # hold the proof with no replay. Either way, an fsync
-                # that left neither a log nor a commit fails here.
-                before = log_super(decrypted)
-                if before["log_root"]:
-                    if before["log_root_transid"] != before["generation"] + 1:
-                        raise RuntimeError(
-                            f"fsync log names transid {before['log_root_transid']}, "
-                            f"want committed generation {before['generation']} + 1")
-                    run("btrfs", "check", decrypted)
-                    after = log_super(decrypted)
-                    if after["log_root"] or after["log_root_transid"]:
-                        raise RuntimeError(f"Linux log replay left the log set: {after}")
-                    if after["generation"] != before["generation"] + 1:
-                        raise RuntimeError(
-                            f"Linux log replay advanced the generation to "
-                            f"{after['generation']}, want {before['generation'] + 1}")
-                    run("btrfs", "check", "--readonly", decrypted)
-                restored = work / "restored"
-                restored.mkdir()
-                run("btrfs", "restore", decrypted, restored)
-                proof = restored / "luks-rw-proof"
-                if not proof.is_file() or proof.read_bytes() != b"NARF-LUKS-PERSISTED\n":
-                    raise RuntimeError(
-                        "fsynced encrypted-root data did not survive host "
-                        f"decryption and log replay (superblock before replay: {before})")
-            case["passed"] = True
+            if not defer_pass:
+                case["passed"] = True
+                (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+                print(f"native LUKS {name}: passed", flush=True)
+            return overlay, case
+
+        def decrypt_overlay(version, overlay, stem):
+            changed = work / f"{stem}.img"
+            run("qemu-img", "convert", "-O", "raw", overlay, changed)
+            decrypted = work / f"{stem}.btrfs"
+            with changed.open("rb") as source, decrypted.open("wb") as output:
+                source.seek(1024**2 + disks[version]["offset"])
+                for sector in range(plain_btrfs.stat().st_size // 512):
+                    block = source.read(512)
+                    decryptor = Cipher(algorithms.AES(disks[version]["key"]), modes.XTS(sector.to_bytes(16, "little"))).decryptor()
+                    output.write(decryptor.update(block) + decryptor.finalize())
+            return decrypted
+
+        def boot_write_case():
+            # The guest's fsync makes the proof durable the way Linux
+            # btrfs does: a tree-log named by the committed superblock's
+            # log_root, replayed at the next mount — not a transaction
+            # commit. Only a mount replays that log. `btrfs restore`
+            # extracts the committed tree only, and `btrfs check` never
+            # replays either: it is read-only by default (its log phase
+            # validates the log tree in place), and even `--repair`
+            # opens the filesystem partial and commits past the log
+            # without replaying it. So Linux userspace judges the log
+            # before replay — a read-only check must pass, log phase
+            # included, and the log must name the committed generation
+            # + 1 — and a second guest boot is the mount that replays
+            # it: the proof must read back in the guest, the fixture's
+            # sync must commit the replayed state (log cleared,
+            # generation advanced), and only then must Linux check and
+            # restore hold the proof. A log_root of zero after the
+            # first boot means a commit already covered the fsync (the
+            # commit timer, or a log fallback); the second boot and
+            # the restore must still hold the proof. Either way, an
+            # fsync that left neither a log nor a commit fails here.
+            # Mirrors the log-oracle scenario in verification/btrfs-host.
+            overlay, write_case = boot_session(
+                "luks2-btrfs-write", "luks2-rw", "write", defer_pass=True)
+            decrypted = decrypt_overlay("luks2-rw", overlay, "persisted")
+            run("btrfs", "check", "--readonly", decrypted)
+            before = log_super(decrypted)
+            if before["log_root"] and before["log_root_transid"] != before["generation"] + 1:
+                raise RuntimeError(
+                    f"fsync log names transid {before['log_root_transid']}, "
+                    f"want committed generation {before['generation']} + 1")
+            overlay, replay_case = boot_session(
+                "luks2-btrfs-replay", "luks2-rw", "replay",
+                overlay=overlay, defer_pass=True)
+            decrypted = decrypt_overlay("luks2-rw", overlay, "replayed")
+            after = log_super(decrypted)
+            if after["log_root"] or after["log_root_transid"]:
+                raise RuntimeError(f"replay boot left the log set: {after}")
+            if before["log_root"] and after["generation"] <= before["generation"]:
+                raise RuntimeError(
+                    f"replay boot left the generation at {after['generation']}, "
+                    f"want past {before['generation']}")
+            run("btrfs", "check", "--readonly", decrypted)
+            restored = work / "restored"
+            restored.mkdir()
+            run("btrfs", "restore", decrypted, restored)
+            proof = restored / "luks-rw-proof"
+            if not proof.is_file() or proof.read_bytes() != b"NARF-LUKS-PERSISTED\n":
+                raise RuntimeError(
+                    "fsynced encrypted-root data did not survive host "
+                    f"decryption and log replay (superblock before replay: {before})")
+            for case in (write_case, replay_case):
+                case["passed"] = True
+                print(f"native LUKS {case['name']}: passed", flush=True)
             (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-            print(f"native LUKS {name}: passed", flush=True)
 
         if args.case == "all":
-            boot_case("luks1-unlock", "luks1", "unlock")
-            boot_case("luks2-retry", "luks2", "retry")
-            boot_case("luks2-cancel", "luks2", "cancel")
-            boot_case("luks1-timeout", "luks1", "timeout")
+            boot_session("luks1-unlock", "luks1", "unlock")
+            boot_session("luks2-retry", "luks2", "retry")
+            boot_session("luks2-cancel", "luks2", "cancel")
+            boot_session("luks1-timeout", "luks1", "timeout")
         plain_btrfs = work / "plain.btrfs"
         with plain_btrfs.open("wb") as output:
             output.truncate(128 * 1024**2)
@@ -311,7 +341,7 @@ def main():
         disks["luks2-rw"] = make_disk(work, "luks2", plain_btrfs)
         run("cargo", "narf", "build", "efi-image", "--prebuilt", kernel, "--initramfs", archive,
             "--cmdline", command.replace("narf.disks=root-ro", "narf.disks=root-rw") + " rootflags=subvolid=5", "--output", efi, cwd=ROOT)
-        boot_case("luks2-btrfs-write", "luks2-rw", "write")
+        boot_write_case()
 
 
 if __name__ == "__main__":

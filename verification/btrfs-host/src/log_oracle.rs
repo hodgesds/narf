@@ -10,10 +10,14 @@
 //! free-space-tree fixture and stops without committing, so the image
 //! carries a pending log; Linux userspace then judges it on a copy:
 //! the superblock's `log_root_transid` must be the committed generation
-//! plus one (the rule Linux recovery reads the log-root tree with), a
-//! writable `btrfs check` must replay the log, and the file must come
-//! back — through `btrfs restore` and through a NARF remount of what
-//! Linux replayed — as it was fsynced, with the log gone.
+//! plus one (the rule Linux recovery reads the log-root tree with), and
+//! a read-only `btrfs check` must pass, log phase included. Only a
+//! mount replays a tree-log — `btrfs check` is read-only by default and
+//! never replays, and `btrfs restore` extracts the committed tree only
+//! — and this harness mounts nothing on the host, so the replay is a
+//! NARF remount: the file must read back as it was fsynced, a sync must
+//! commit the replayed state (log gone, generation advanced), and
+//! Linux check and restore must then hold the same content.
 //!
 //! The reverse direction — NARF replaying a log Linux wrote — needs a
 //! Linux-written log fixture, which only a loop mount can produce
@@ -131,48 +135,52 @@ pub fn run(args: &Args) -> Result<String, String> {
             before.log_root_transid, before.generation
         ));
     }
-    // Linux replays the log (writable check) and the file comes back as
-    // fsynced, with the log gone.
-    linux::check_writable(&snap)?;
+    // Linux judges the pending log in place: a read-only check walks
+    // the log tree as one of its phases and must find it sound.
+    linux::check(&snap, false).map_err(|e| format!("pending log: {e}"))?;
+    // The replay is a NARF remount — the only mount this harness has.
+    // The file must read back as fsynced, and a sync must commit the
+    // replayed state so Linux can judge the committed tree.
+    let fs = mount(&snap)?;
+    let root = fs.root();
+    let replayed = block_on(narf::file_at(&root, "oracle.bin"))
+        .map_err(|e| format!("remount lookup: {e:?}"))?;
+    let got = block_on(narf::read_all(&replayed)).map_err(|e| format!("remount read: {e:?}"))?;
+    drop(replayed);
+    if got != fsynced {
+        return Err("NARF remount read oracle.bin differently than fsynced".into());
+    }
+    block_on(root.syncfs()).map_err(|e| format!("remount syncfs: {e:?}"))?;
+    drop(root);
+    drop(fs);
+    narf::reset();
     let after = linux::log_super(&snap)?;
     if after.log_root != 0 || after.log_root_transid != 0 {
         return Err(format!(
-            "Linux replay left the log set: log_root {} log_root_transid {}",
+            "replay remount left the log set: log_root {} log_root_transid {}",
             after.log_root, after.log_root_transid
         ));
     }
-    if after.generation != before.generation + 1 {
+    if after.generation <= before.generation {
         return Err(format!(
-            "Linux replay advanced the generation to {}, want {}",
-            after.generation,
-            before.generation + 1
+            "replay remount left the generation at {}, want past {}",
+            after.generation, before.generation
         ));
     }
+    linux::check(&snap, false).map_err(|e| format!("after replay remount: {e}"))?;
     let restored = linux::restore(&snap, 5, &dir.join("restore"))?;
     match restored.get("oracle.bin") {
         Some(Flat::File { data, .. }) if data.as_slice() == fsynced.as_slice() => {}
         Some(Flat::File { .. }) => {
-            return Err("Linux replay gave oracle.bin the wrong content".into());
+            return Err("restore after replay gave oracle.bin the wrong content".into());
         }
-        _ => return Err("Linux replay lost oracle.bin".into()),
+        _ => return Err("restore after replay lost oracle.bin".into()),
     }
-    // And NARF mounts what Linux replayed and reads the same file.
-    let fs = mount(&snap)?;
-    let replayed = block_on(narf::file_at(&fs.root(), "oracle.bin"))
-        .map_err(|e| format!("remount lookup: {e:?}"))?;
-    let got = block_on(narf::read_all(&replayed)).map_err(|e| format!("remount read: {e:?}"))?;
-    drop(replayed);
-    drop(fs);
-    narf::reset();
-    if got != fsynced {
-        return Err("NARF remount read oracle.bin differently from Linux".into());
-    }
-    linux::check(&snap, false).map_err(|e| format!("after NARF remount: {e}"))?;
     if !args.keep {
         let _ = std::fs::remove_dir_all(&dir);
     }
     Ok(format!(
-        "log-oracle: OK\n    NARF fsync left a log (generation {} transid {}); Linux check replayed it to generation {} and restore read oracle.bin as fsynced; NARF remount agrees",
+        "log-oracle: OK\n    NARF fsync left a log (generation {} transid {}); Linux check judged it sound, NARF remount replayed it to generation {} and restore read oracle.bin as fsynced",
         before.generation, before.log_root_transid, after.generation
     ))
 }

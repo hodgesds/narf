@@ -37,10 +37,11 @@ cuts with the states each step boundary leaves, on filesystems with and
 without `no-holes`; and a directory orphan as Linux `rmdir` leaves one,
 evicted by the next mount) and `log-oracle` (Linux's verdict on a
 tree-log NARF wrote: NARF fsyncs a committed file and stops without
-committing, so the image carries a pending log; Linux userspace must
-replay it — a writable `btrfs check` — and the file must come back
-through `btrfs restore` and a NARF remount as it was fsynced, with the
-log gone and its transid the committed generation plus one). Every commit is audited against the
+committing, so the image carries a pending log whose transid is the
+committed generation plus one; a read-only `btrfs check` must judge
+the log sound in place — check never replays, only a mount does — and
+a NARF remount must replay it, read the file back as fsynced, and
+commit it away for Linux check and restore to hold). Every commit is audited against the
 on-disk free-space tree (in `scale`, every commit of its second workload
 pass), and the run reports the most any commit allocated beyond its batch's
 reservation. `scale` takes a few minutes and about 2 GiB of disk at the
