@@ -175,7 +175,9 @@ pub enum FatVersion {
 
 #[cfg(feature = "builtin")]
 pub fn register_initcalls() {
-    use narf_init::{InitResult, Stage};
+    #[cfg(not(feature = "module-only"))]
+    use narf_init::InitResult;
+    use narf_init::Stage;
     // Under `module-only` no root factory and no type name: root
     // mounts are never module candidates (#3978).
     #[cfg(not(feature = "module-only"))]
@@ -196,7 +198,7 @@ pub fn register_initcalls() {
 ///
 /// Errors bubble up unchanged so the root-mount walker can log the
 /// reason and try the next candidate device.
-#[cfg(all(feature = "builtin", not(feature = "module-only")))]
+#[cfg(feature = "builtin")]
 fn fat_factory(dev: Arc<dyn narf_block::BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
     use narf_block::SyncBlock;
 
