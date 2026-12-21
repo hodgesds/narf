@@ -41,26 +41,73 @@
 
 #![no_std]
 
+#[cfg(feature = "builtin")]
 extern crate alloc;
 
+use narf_driver_macros::narf_driver;
+
+/// Pure boot-sector decoder: shared by both builds.
 pub mod boot;
+/// Pure directory-entry decoder: shared by both builds.
 pub mod dir;
+/// Pure FAT-entry decoder: shared by both builds.
 pub mod fat;
+#[cfg(feature = "builtin")]
 pub mod mount_opts;
+#[cfg(feature = "builtin")]
 pub mod node;
+#[cfg(feature = "builtin")]
 pub mod upcase;
+#[cfg(feature = "builtin")]
 pub mod volume;
 
+#[cfg(feature = "module")]
+mod module_probe;
+
+#[cfg(feature = "builtin")]
 mod tests;
+
+narf_driver! {
+    name: "exfat",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-or-later",
+        author: "narf",
+        description: "exFAT filesystem (read-only module, node ops)",
+        target_domain: "block",
+        required_caps: "FilesystemDriver:Write",
+    },
+    register: do_register => i32,
+    exit: module_probe::exit,
+}
+
+#[cfg(feature = "builtin")]
+fn do_register() -> i32 {
+    register_fstypes();
+    0
+}
+
+/// Module: claim `exfat` through `narf_fs_register2` (read-only
+/// intermediate); `-EBUSY` against the built-in type is the
+/// load verdict.
+#[cfg(feature = "module")]
+fn do_register() -> i32 {
+    module_probe::register()
+}
 
 /// Register the named mount constructor without probing a device.
 ///
 /// Context-aware: exFAT's ownership and permission model is the mount
 /// options plus the mounting task's uid, gid and umask (see `mount_opts`).
+#[cfg(feature = "builtin")]
 pub fn register_fstypes() {
+    // A no-op under `module-only`: the name stays free for a
+    // loaded `exfat.ko` (#3978).
+    #[cfg(not(feature = "module-only"))]
     narf_filesystem::register_block_fstype_ctx("exfat", build_named);
 }
 
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
 ) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
