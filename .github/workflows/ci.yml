@@ -1820,7 +1820,7 @@ jobs:
   #   hangs), the step cap now also fits the build.
   # - native-ring: skipped on a module-only diff, which is narrowed
   #   to the `modules/e2e` fixtures; the kernel these subsystems
-  #   test is unchanged by it. Guest cap stays 1200s.
+  #   test is unchanged by it. Guest cap right-sized to 600s (below).
   # - user-mode: runs the tests the `user-mode-e2e` feature gates.
   #   The clippy pass in `clippy-kernel` proves they COMPILE on both
   #   arches; this proves they pass, and it is the only CI step that
@@ -1838,7 +1838,8 @@ jobs:
   #   built at all, so they are a pre-existing gap rather than
   #   something this shard introduced. Widening the scope means
   #   fixing those first; leaving them outside it keeps this shard
-  #   honest instead of red-by-default. Guest cap stays 1200s.
+  #   honest instead of red-by-default. Guest cap right-sized to 600s
+  #   (below).
   # (Three jobs rather than one shard matrix: a job-level `if` is
   # evaluated before matrix expansion, so per-shard gates cannot
   # read the matrix context there -- each shard keeps its own job
@@ -1923,10 +1924,16 @@ jobs:
         uses: ./.github/actions/setup-qemu
 
       - name: cargo narf test test — native ring opt-in
-        # Build (~40m) + guest cap (1200s) + fixture staging.
+        # Build (~40m) + guest cap (600s) + fixture staging. The
+        # scoped guest run measured ~33s on x86_64 in run 50716848438;
+        # 600s is the same right-sized cap as the other scoped shards,
+        # so the aarch64 kernel-test-image no-serial early-boot hang
+        # (main-wide: every aarch64 group/config/gpu boot in that run,
+        # and same-base #5052 shard-15) fails in 10m, not 20m. That
+        # hang is not shard-specific and is not fixed here.
         timeout-minutes: 70
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "1200"
+          XTASK_QEMU_TIMEOUT_SECS: "600"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features native-ring \
             --subsystem abi,scheduler,userspace/authority --kernel-tests-only
@@ -1969,10 +1976,14 @@ jobs:
         uses: ./.github/actions/setup-qemu
 
       - name: cargo narf test test — user-mode e2e harnesses
-        # Build (~40m) + guest cap (1200s) + fixture staging.
+        # Build (~40m) + guest cap (600s) + fixture staging. The
+        # scoped guest run measured ~73s on x86_64 in run 50716848438
+        # (~13s aarch64 TCG locally, census above); 600s matches the
+        # other scoped shards and halves the burn of the main-wide
+        # aarch64 no-serial early-boot hang noted on native-ring.
         timeout-minutes: 70
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "1200"
+          XTASK_QEMU_TIMEOUT_SECS: "600"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features user-mode-e2e \
             --subsystem verification,userspace --kernel-tests-only
