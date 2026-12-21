@@ -129,21 +129,6 @@ pub fn log_super(img: &Path) -> Result<LogSuper, String> {
     })
 }
 
-/// `btrfs check` without `--readonly`: Linux opens the image writable and
-/// replays a pending tree-log, then checks the replayed state. Run only on
-/// a copy: the replay commits and the log is gone afterwards.
-pub fn check_writable(img: &Path) -> Result<(), String> {
-    let mut c = btrfs();
-    c.arg("check")
-        .arg(img)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    wait_check(
-        c.spawn().map_err(|e| format!("spawn btrfs check: {e}"))?,
-        "writable (log replay)",
-    )
-}
-
 /// A subvolume from the root tree: id, its parent subvolume and its name.
 #[derive(Clone, Debug)]
 pub struct SubvolInfo {
