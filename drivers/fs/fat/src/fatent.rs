@@ -566,18 +566,16 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
                 return Ok(());
             }
             st.fsinfo_dirty = false;
-            // Only a count established on this mount is exact. An
-            // FSInfo hint adjusted by allocations since mount can
-            // perpetuate a stale wrong count forever (#3687); write
-            // FATGEN's 0xFFFFFFFF "unknown" instead.
-            (
-                if st.free_valid {
-                    st.free_clusters
-                } else {
-                    Some(u32::MAX)
-                },
-                st.prev_free,
-            )
+            // Linux `fat_clusters_flush` writes `sbi->free_clusters`
+            // as kept: seeded from FSInfo's hint at mount (when it
+            // passed `fat_fill_super`'s range check) and adjusted by
+            // every allocation and free since, or -1 when the hint
+            // was unusable, which lands on disk as FATGEN's
+            // 0xFFFFFFFF "unknown". Writing "unknown" for a merely
+            // unrecounted hint threw away a count the allocator had
+            // kept exact relative to the hint, and every sync then
+            // reported the volume's free space as unknown.
+            (Some(st.free_clusters.unwrap_or(u32::MAX)), st.prev_free)
         };
         let result = self.patch_fsinfo(lba, free, next).await;
         if result.is_err() {
@@ -643,6 +641,12 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         for copy in 0..copies {
             self.write_sector_raw(lba + copy * fat_sz, &bytes).await?;
         }
+        // The patched cached sector is now on every copy, so it is
+        // clean: leaving it dirty made the next FAT write-back
+        // rewrite the same sector to every copy again (an overwrite
+        // with no allocation issued four FAT writes). A sector
+        // changed again in the meantime stays dirty.
+        self.fat.lock().await.cache.mark_clean_if(lba, &bytes);
         Ok(())
     }
 

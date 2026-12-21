@@ -190,12 +190,13 @@ pub struct FatVolume<B: BlockDevice> {
     /// bits) or when the first FAT sector could not be read
     /// at mount.
     mount_volume_state: Option<VolumeState>,
-    /// The clean-shutdown bit has been cleared for writes since
-    /// the last successful sync (#3687 write-back): the first
-    /// write after a sync clears it on disk before the write
-    /// lands, a successful sync sets it again. A hard poweroff
-    /// between therefore leaves the bit clear and a checker
-    /// knows to run, as Linux `fat_set_state` arranges.
+    /// The clean-shutdown bit has been cleared since the last
+    /// successful sync (#3687 write-back): a writable mount
+    /// clears it (`fat_fill_super`), the first write after a
+    /// sync clears it again before the write lands, and a
+    /// successful sync sets it. A hard poweroff between
+    /// therefore leaves the bit clear and a checker knows to
+    /// run, as Linux `fat_set_state` arranges.
     pub(crate) state_dirty: AtomicBool,
     /// A critical I/O error was seen on this mount: persisted
     /// into FAT[1]'s hard-error bit at the next state write.
@@ -486,7 +487,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             fsinfo.map(|info: FsInfo| (info.free_count, info.nxt_free)),
         );
 
-        Ok(Arc::new_cyclic(|self_weak| FatVolume {
+        let volume = Arc::new_cyclic(|self_weak| FatVolume {
             device,
             bpb,
             fat32_ext,
@@ -507,7 +508,17 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             entry_locators: IrqSafeSpinLock::new(BTreeMap::new()),
-        }))
+        });
+        // Linux `fat_fill_super` marks a writable volume dirty at
+        // mount (`fat_set_state(sb, 1, 0)`); `fat_put_super` and
+        // sync set it clean again. Clearing the bit only on the
+        // first write instead put two FAT writes (both copies)
+        // inside an overwrite that allocated nothing, where Linux
+        // issues none. Best effort, as the bits are advisory: a
+        // failed clear leaves `state_dirty` clear, so the first
+        // write retries it before landing.
+        let _ = volume.mark_state_dirty().await;
+        Ok(volume)
     }
 
     /// The map key for the file whose directory entry sits at
@@ -741,11 +752,12 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         Ok(())
     }
 
-    /// First write since the last successful sync: clear FAT[1]'s
-    /// clean-shutdown bit on disk before the write lands (#3687),
-    /// so a hard poweroff from here leaves the volume marked
-    /// dirty for a checker. Later writes are already covered.
-    /// FAT12 and read-only devices have no bit to maintain.
+    /// Clear FAT[1]'s clean-shutdown bit on disk (#3687): at
+    /// mount, and again on the first write since the last
+    /// successful sync, before that write lands, so a hard
+    /// poweroff from here leaves the volume marked dirty for a
+    /// checker. Later writes are already covered. FAT12 and
+    /// read-only devices have no bit to maintain.
     pub(crate) async fn mark_state_dirty(&self) -> Result<(), FsError> {
         if self.version == FatVersion::Fat12 || self.device.is_read_only() {
             return Ok(());
