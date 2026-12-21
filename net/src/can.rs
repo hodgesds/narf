@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for portions of this file:
-// - include/uapi/linux/can.h, include/uapi/linux/can/raw.h
-//   (GPL-2.0-or-later with Linux-syscall-note): frame layouts,
-//   sockaddr_can, CAN_RAW option numbering.
-// - net/can/af_can.c, net/can/raw.c (GPL-2.0-or-later):
-//   PF_CAN/CAN_RAW bind, filter, loopback and error-frame
-//   delivery semantics.
+// - include/uapi/linux/can.h, include/uapi/linux/can/raw.h,
+//   include/uapi/linux/can/bcm.h, include/uapi/linux/can/isotp.h,
+//   include/uapi/linux/can/j1939.h (GPL-2.0-or-later with
+//   Linux-syscall-note): frame layouts, sockaddr_can, and the
+//   CAN_RAW / BCM / ISO-TP / J1939 option numbering.
+// - net/can/af_can.c, net/can/raw.c, net/can/bcm.c,
+//   net/can/isotp.c, net/can/j1939/ (GPL-2.0-or-later):
+//   PF_CAN protocol selection, bind/connect, filter, loopback,
+//   error-frame, broadcast-manager, ISO 15765-2 transport and
+//   SAE J1939 (addressing, TP/ETP) delivery semantics.
 // - drivers/net/can/dev.c (GPL-2.0-or-later): the CAN netdev
 //   model (ARPHRD_CAN, MTU 16/72, carrier follows bus state).
-// Modified for NARF. Attribution updated 2026-12-19.
+// Modified for NARF. Attribution updated 2026-12-20.
 // Linux kernel credits: see LICENSES.md.
 
-//! CAN bus framework + `PF_CAN`/`CAN_RAW` socket surface
-//! (issue #1060).
+//! CAN bus framework + the whole `PF_CAN` socket surface:
+//! `CAN_RAW`, `CAN_BCM`, `CAN_ISOTP` and `CAN_J1939` (the
+//! protocols Linux registers; `CAN_TP16`/`CAN_TP20`/`CAN_MCNET`
+//! are reserved numbers with no registered protocol, so
+//! `can_create` refuses them `-EPROTONOSUPPORT`).
 //!
 //! The frame/filter/timing codecs landed earlier in
 //! `narf-drivers-net-core`; this module is the live layer they
@@ -36,7 +43,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -45,8 +52,33 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub const AF_CAN: u16 = 29;
 /// `CAN_RAW`, the raw protocol `socket(PF_CAN, SOCK_RAW, CAN_RAW)`.
 pub const CAN_RAW: u32 = 1;
+/// `CAN_BCM`, the broadcast manager (`SOCK_DGRAM`).
+pub const CAN_BCM: u32 = 2;
+/// Reserved protocol numbers with no registered Linux
+/// protocol; `can_create` refuses them `-EPROTONOSUPPORT`.
+pub const CAN_TP16: u32 = 3;
+pub const CAN_TP20: u32 = 4;
+pub const CAN_MCNET: u32 = 5;
+/// `CAN_ISOTP`, ISO 15765-2 transport (`SOCK_DGRAM`).
+pub const CAN_ISOTP: u32 = 6;
+/// `CAN_J1939`, SAE J1939 (`SOCK_DGRAM`).
+pub const CAN_J1939: u32 = 7;
+/// `CAN_NPROTO`: protocol numbers at or above this are
+/// `-EINVAL` in `can_create`.
+pub const CAN_NPROTO: u32 = 8;
+/// `SOL_CAN_BASE` (include/uapi/asm-generic/socket.h); each
+/// protocol's option level is `SOL_CAN_BASE + protocol`.
+pub const SOL_CAN_BASE: u32 = 100;
 /// `SOL_CAN_RAW` (include/uapi/linux/can/raw.h).
-pub const SOL_CAN_RAW: u32 = 101;
+pub const SOL_CAN_RAW: u32 = SOL_CAN_BASE + CAN_RAW;
+/// `SOL_CAN_BCM`.
+pub const SOL_CAN_BCM: u32 = SOL_CAN_BASE + CAN_BCM;
+/// `SOL_CAN_ISOTP`.
+pub const SOL_CAN_ISOTP: u32 = SOL_CAN_BASE + CAN_ISOTP;
+/// `SOL_CAN_J1939`.
+pub const SOL_CAN_J1939: u32 = SOL_CAN_BASE + CAN_J1939;
+/// `NO_CAN_ID`: an unset ISO-TP rx/tx identifier.
+pub const NO_CAN_ID: u32 = 0xffff_ffff;
 /// `ARPHRD_CAN` (include/uapi/linux/if_arp.h).
 pub const ARPHRD_CAN: u16 = 280;
 /// `sizeof(struct sockaddr_can)`.
@@ -110,6 +142,16 @@ pub mod errno {
     pub const ENOBUFS: i32 = 105;
     pub const ENETDOWN: i32 = 100;
     pub const EMSGSIZE: i32 = 90;
+    pub const EPERM: i32 = 1;
+    pub const EACCES: i32 = 13;
+    pub const EPROTO: i32 = 71;
+    pub const EADDRINUSE: i32 = 98;
+    pub const EADDRNOTAVAIL: i32 = 99;
+    pub const EISCONN: i32 = 106;
+    pub const ENOTCONN: i32 = 107;
+    pub const ETIMEDOUT: i32 = 110;
+    pub const ECONNREFUSED: i32 = 111;
+    pub const EDESTADDRREQ: i32 = 89;
 }
 
 /// Poll bits of the readiness cell.
@@ -573,16 +615,2865 @@ pub fn report_state(ifindex: u32, state: CanState) {
     deliver_error(ifindex, class, [0; CAN_MAX_DLEN]);
 }
 
+// ── Protocol addresses and option state ──────────────────────────
+
+/// The `sockaddr_can` union, decoded: `tp.rx_id`/`tp.tx_id`
+/// for ISO-TP, `j1939.name`/`j1939.pgn`/`j1939.addr` for
+/// J1939, and the interface index every protocol carries.
+/// The syscall layer owns the wire layout; this is the
+/// decoded form the protocols work in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CanAddr {
+    pub ifindex: u32,
+    pub rx_id: u32,
+    pub tx_id: u32,
+    pub name: u64,
+    pub pgn: u32,
+    pub addr: u8,
+}
+
+impl Default for CanAddr {
+    fn default() -> Self {
+        Self {
+            ifindex: 0,
+            rx_id: NO_CAN_ID,
+            tx_id: NO_CAN_ID,
+            name: j1939::NO_NAME,
+            pgn: j1939::NO_PGN,
+            addr: j1939::NO_ADDR,
+        }
+    }
+}
+
+/// One queued receive message: the payload a `recvmsg`
+/// returns plus the address it reports. For `CAN_RAW` the
+/// payload is the packed `can_frame`/`canfd_frame`; for BCM
+/// a `bcm_msg_head` plus frames; for ISO-TP/J1939 the
+/// reassembled transport payload.
+#[derive(Clone, Debug)]
+struct CanMessage {
+    data: Vec<u8>,
+    addr: CanAddr,
+}
+
+/// BCM opcodes and flags (include/uapi/linux/can/bcm.h).
+pub mod bcm {
+    pub const TX_SETUP: u32 = 1;
+    pub const TX_DELETE: u32 = 2;
+    pub const TX_READ: u32 = 3;
+    pub const TX_SEND: u32 = 4;
+    pub const RX_SETUP: u32 = 5;
+    pub const RX_DELETE: u32 = 6;
+    pub const RX_READ: u32 = 7;
+    pub const TX_STATUS: u32 = 8;
+    pub const TX_EXPIRED: u32 = 9;
+    pub const RX_STATUS: u32 = 10;
+    pub const RX_TIMEOUT: u32 = 11;
+    pub const RX_CHANGED: u32 = 12;
+
+    pub const SETTIMER: u32 = 0x0001;
+    pub const STARTTIMER: u32 = 0x0002;
+    pub const TX_COUNTEVT: u32 = 0x0004;
+    pub const TX_ANNOUNCE: u32 = 0x0008;
+    pub const TX_CP_CAN_ID: u32 = 0x0010;
+    pub const RX_FILTER_ID: u32 = 0x0020;
+    pub const RX_CHECK_DLC: u32 = 0x0040;
+    pub const RX_NO_AUTOTIMER: u32 = 0x0080;
+    pub const RX_ANNOUNCE_RESUME: u32 = 0x0100;
+    pub const TX_RESET_MULTI_IDX: u32 = 0x0200;
+    pub const RX_RTR_FRAME: u32 = 0x0400;
+    pub const CAN_FD_FRAME: u32 = 0x0800;
+
+    /// `sizeof(struct bcm_msg_head)` on the 64-bit ABIs NARF
+    /// runs: three `__u32`, padding, two `bcm_timeval`
+    /// (two `long` each), `can_id`, `nframes`.
+    pub const MSG_HEAD_LEN: usize = 56;
+}
+
+/// ISO-TP option numbers and flags
+/// (include/uapi/linux/can/isotp.h).
+pub mod isotp {
+    pub const OPTS: u32 = 1;
+    pub const RECV_FC: u32 = 2;
+    pub const TX_STMIN: u32 = 3;
+    pub const RX_STMIN: u32 = 4;
+    pub const LL_OPTS: u32 = 5;
+
+    pub const LISTEN_MODE: u32 = 0x0001;
+    pub const EXTEND_ADDR: u32 = 0x0002;
+    pub const TX_PADDING: u32 = 0x0004;
+    pub const RX_PADDING: u32 = 0x0008;
+    pub const CHK_PAD_LEN: u32 = 0x0010;
+    pub const CHK_PAD_DATA: u32 = 0x0020;
+    pub const HALF_DUPLEX: u32 = 0x0040;
+    pub const FORCE_TXSTMIN: u32 = 0x0080;
+    pub const FORCE_RXSTMIN: u32 = 0x0100;
+    pub const RX_EXT_ADDR: u32 = 0x0200;
+    pub const WAIT_TX_DONE: u32 = 0x0400;
+    pub const SF_BROADCAST: u32 = 0x0800;
+    pub const CF_BROADCAST: u32 = 0x1000;
+    /// Every defined flag bit.
+    pub const FLAG_MASK: u32 = 0x1fff;
+}
+
+/// `struct can_isotp_options`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IsotpOptions {
+    pub flags: u32,
+    pub frame_txtime: u32,
+    pub ext_address: u8,
+    pub txpad_content: u8,
+    pub rxpad_content: u8,
+    pub rx_ext_address: u8,
+}
+
+impl Default for IsotpOptions {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            frame_txtime: 0,
+            ext_address: 0,
+            txpad_content: 0xcc,
+            rxpad_content: 0xcc,
+            rx_ext_address: 0,
+        }
+    }
+}
+
+/// `struct can_isotp_fc_options`: the flow-control frame
+/// this socket sends as a receiver.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IsotpFcOptions {
+    pub bs: u8,
+    pub stmin: u8,
+    pub wftmax: u8,
+}
+
+/// `struct can_isotp_ll_options`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IsotpLlOptions {
+    pub mtu: u8,
+    pub tx_dl: u8,
+    pub tx_flags: u8,
+}
+
+impl Default for IsotpLlOptions {
+    fn default() -> Self {
+        Self {
+            mtu: CAN_MTU as u8,
+            tx_dl: CAN_MAX_DLEN as u8,
+            tx_flags: 0,
+        }
+    }
+}
+
+/// J1939 constants and option numbers
+/// (include/uapi/linux/can/j1939.h).
+pub mod j1939 {
+    pub const NO_NAME: u64 = 0;
+    pub const NO_ADDR: u8 = 0xff;
+    pub const IDLE_ADDR: u8 = 0xfe;
+    pub const NO_PGN: u32 = 0x4_0000;
+    pub const PGN_MAX: u32 = 0x3_ffff;
+    pub const PGN_PDU1_MAX: u32 = 0x3_ef00;
+    pub const PGN_REQUEST: u32 = 0x0_ea00;
+    pub const PGN_ADDRESS_CLAIMED: u32 = 0x0_ee00;
+    pub const PGN_ADDRESS_COMMANDED: u32 = 0x0_fed8;
+    pub const PGN_TP_CM: u32 = 0x0_ec00;
+    pub const PGN_TP_DT: u32 = 0x0_eb00;
+    pub const PGN_ETP_CM: u32 = 0x0_c800;
+    pub const PGN_ETP_DT: u32 = 0x0_c700;
+    /// Default send priority (`J1939_PRIO_DEFAULT` is not a
+    /// UAPI constant; Linux's socket default is 6).
+    pub const PRIO_DEFAULT: u8 = 6;
+    pub const PRIO_MAX: u8 = 7;
+
+    pub const SO_FILTER: u32 = 1;
+    pub const SO_PROMISC: u32 = 2;
+    pub const SO_SEND_PRIO: u32 = 3;
+    pub const SO_ERRQUEUE: u32 = 4;
+    /// `sizeof(struct j1939_filter)`.
+    pub const FILTER_LEN: usize = 32;
+}
+
+/// `struct j1939_filter`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct J1939Filter {
+    pub name: u64,
+    pub name_mask: u64,
+    pub pgn: u32,
+    pub pgn_mask: u32,
+    pub addr: u8,
+    pub addr_mask: u8,
+}
+
+/// Monotonic nanoseconds, the clock every protocol timer
+/// here runs on.
+pub fn monotonic_ns() -> u64 {
+    narf_scheduler::narf_time::monotonic_ns()
+}
+
+fn now_ns() -> u64 {
+    monotonic_ns()
+}
+
+/// A frame a protocol state machine wants on the wire:
+/// `(ifindex, frame, origin socket id)`. State machines
+/// collect these under their socket lock and the caller
+/// transmits them after dropping it, so a local peer's
+/// response (ISO-TP flow control, a J1939 CTS) never
+/// re-enters a held lock.
+type TxAction = (u32, CanFrame, Option<u64>);
+
+/// Transmit one frame to a device and loop it back to local
+/// sockets, as `can_send` does. The shared tail of every
+/// protocol's send path.
+fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result<(), i32> {
+    frame.validate_tx()?;
+    let (device, fd_capable, up) = {
+        let devices = DEVICES.lock();
+        let entry = devices
+            .iter()
+            .find(|e| e.ifindex == ifindex)
+            .ok_or(errno::ENXIO)?;
+        (entry.device.clone(), entry.fd_capable, entry.up)
+    };
+    if frame.is_fd() && !fd_capable {
+        return Err(errno::EMSGSIZE);
+    }
+    if !up {
+        return Err(errno::ENETDOWN);
+    }
+    match device.transmit(frame) {
+        Ok(()) => {
+            {
+                let mut devices = DEVICES.lock();
+                if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
+                    entry.stats.tx_frames += 1;
+                    entry.stats.tx_bytes += frame.len as u64;
+                }
+            }
+            deliver_rx(ifindex, frame, origin);
+            Ok(())
+        }
+        Err(e) => {
+            let mut devices = DEVICES.lock();
+            if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
+                entry.stats.tx_errors += 1;
+            }
+            Err(e)
+        }
+    }
+}
+
+static PENDING_TX: IrqSafeSpinLock<VecDeque<TxAction>> = IrqSafeSpinLock::new(VecDeque::new());
+static TX_DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Queue protocol response frames and drain the queue
+/// iteratively. A response that provokes another response
+/// (flow control answering consecutive frames answering
+/// flow control, over a whole local transfer) extends the
+/// queue instead of the call stack.
+fn queue_tx_actions(actions: Vec<TxAction>) {
+    if actions.is_empty() {
+        return;
+    }
+    PENDING_TX.lock().extend(actions);
+    loop {
+        if TX_DRAINING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        loop {
+            let next = PENDING_TX.lock().pop_front();
+            let Some((ifindex, frame, origin)) = next else {
+                break;
+            };
+            // A response frame that cannot go out (device
+            // down, FIFO full) is dropped; the peer's
+            // protocol timer is what recovers, as in Linux.
+            let _ = transmit_frame(ifindex, &frame, origin);
+        }
+        TX_DRAINING.store(false, Ordering::Release);
+        if PENDING_TX.lock().is_empty() {
+            return;
+        }
+    }
+}
+
+// The protocol timer: one delayed work item ticking every
+// socket with an armed deadline (BCM cyclic TX / RX
+// timeout and throttle, ISO-TP separation and flow-control
+// timeouts, J1939 TP/ETP pacing and timeouts, address
+// claim validation). Armed on demand, disarmed when no
+// socket has a deadline.
+static TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+static CAN_TIMER_WORK: narf_scheduler::workqueue::DelayedWork =
+    narf_scheduler::workqueue::DelayedWork::new_in_domain(
+        narf_scheduler::workqueue::WorkFn::Sync(can_timer_fn),
+        true,
+        narf_lib::id::DomainId::DRIVER_0,
+    );
+
+fn can_timer_fn(_: narf_scheduler::workqueue::WorkRef) {
+    TIMER_ARMED.store(false, Ordering::Release);
+    tick(now_ns());
+}
+
+fn arm_timer() {
+    if TIMER_ARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let delay = narf_scheduler::narf_time::timer::ns_to_jiffies(1_000_000).max(1);
+    // SAFETY: the delayed work is a static.
+    unsafe {
+        narf_scheduler::workqueue::queue_delayed_work(
+            narf_scheduler::workqueue::system_power_efficient_wq(),
+            &CAN_TIMER_WORK,
+            delay,
+        )
+    };
+}
+
+/// Drive every protocol timer to `now` (monotonic ns):
+/// fire due BCM transmissions and receive timeouts, ISO-TP
+/// pacing and timeouts, J1939 transport pacing, timeouts
+/// and address-claim validation. The timer work item calls
+/// this; fixtures call it directly with a synthetic clock.
+pub fn tick(now: u64) {
+    let mut actions = Vec::new();
+    let mut any_timer = false;
+    for sock in live_socks() {
+        actions.extend(sock.tick(now));
+        any_timer |= sock.has_timer();
+    }
+    // Address claims validate on the same tick.
+    validate_claims(now);
+    queue_tx_actions(actions);
+    if any_timer {
+        arm_timer();
+    }
+}
+
+// ── CAN_BCM: the broadcast manager ───────────────────────────────
+
+struct BcmTxTask {
+    can_id: u32,
+    flags: u32,
+    count: u32,
+    ival1_ns: u64,
+    ival2_ns: u64,
+    frames: Vec<CanFrame>,
+    fd: bool,
+    idx: usize,
+    emitted: u32,
+    deadline: Option<u64>,
+}
+
+struct BcmRxTask {
+    can_id: u32,
+    flags: u32,
+    ival1_ns: u64,
+    ival2_ns: u64,
+    frames: Vec<CanFrame>,
+    fd: bool,
+    last: Vec<Option<CanFrame>>,
+    timeout_deadline: Option<u64>,
+    timed_out: bool,
+    last_changed_ns: u64,
+    throttle_pending: Option<CanFrame>,
+}
+
+#[derive(Default)]
+struct BcmState {
+    connected_ifindex: Option<u32>,
+    tx: Vec<BcmTxTask>,
+    rx: Vec<BcmRxTask>,
+}
+
+struct BcmHead {
+    opcode: u32,
+    flags: u32,
+    count: u32,
+    ival1_ns: u64,
+    ival2_ns: u64,
+    can_id: u32,
+    nframes: u32,
+}
+
+fn bcm_timeval_ns(buf: &[u8], offset: usize) -> Result<u64, i32> {
+    let sec = i64::from_ne_bytes(
+        buf[offset..offset + 8]
+            .try_into()
+            .map_err(|_| errno::EINVAL)?,
+    );
+    let usec = i64::from_ne_bytes(
+        buf[offset + 8..offset + 16]
+            .try_into()
+            .map_err(|_| errno::EINVAL)?,
+    );
+    if sec < 0 || !(0..1_000_000).contains(&usec) {
+        return Err(errno::EINVAL);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((usec as u64) * 1_000))
+}
+
+fn bcm_parse(buf: &[u8]) -> Result<(BcmHead, Vec<CanFrame>), i32> {
+    if buf.len() < bcm::MSG_HEAD_LEN {
+        return Err(errno::EINVAL);
+    }
+    let u32_at = |offset: usize| {
+        u32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ])
+    };
+    let head = BcmHead {
+        opcode: u32_at(0),
+        flags: u32_at(4),
+        count: u32_at(8),
+        ival1_ns: bcm_timeval_ns(buf, 16)?,
+        ival2_ns: bcm_timeval_ns(buf, 32)?,
+        can_id: u32_at(48),
+        nframes: u32_at(52),
+    };
+    if head.nframes > 257 {
+        return Err(errno::EINVAL);
+    }
+    let fd = head.flags & bcm::CAN_FD_FRAME != 0;
+    let frame_len = if fd {
+        CANFD_MTU as usize
+    } else {
+        CAN_MTU as usize
+    };
+    if buf.len() != bcm::MSG_HEAD_LEN + head.nframes as usize * frame_len {
+        return Err(errno::EINVAL);
+    }
+    let mut frames = Vec::with_capacity(head.nframes as usize);
+    for i in 0..head.nframes as usize {
+        let start = bcm::MSG_HEAD_LEN + i * frame_len;
+        frames.push(CanFrame::unpack(&buf[start..start + frame_len])?);
+    }
+    Ok((head, frames))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bcm_build(
+    opcode: u32,
+    flags: u32,
+    count: u32,
+    ival1_ns: u64,
+    ival2_ns: u64,
+    can_id: u32,
+    frames: &[CanFrame],
+    fd: bool,
+) -> Vec<u8> {
+    let mut buf = alloc::vec![0u8; bcm::MSG_HEAD_LEN];
+    let put_u32 = |buf: &mut [u8], offset: usize, value: u32| {
+        buf[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+    };
+    put_u32(&mut buf, 0, opcode);
+    put_u32(&mut buf, 4, flags);
+    put_u32(&mut buf, 8, count);
+    for (offset, ival) in [(16usize, ival1_ns), (32usize, ival2_ns)] {
+        buf[offset..offset + 8].copy_from_slice(&((ival / 1_000_000_000) as i64).to_ne_bytes());
+        buf[offset + 8..offset + 16]
+            .copy_from_slice(&(((ival % 1_000_000_000) / 1_000) as i64).to_ne_bytes());
+    }
+    put_u32(&mut buf, 48, can_id);
+    put_u32(&mut buf, 52, frames.len() as u32);
+    for frame in frames {
+        if fd {
+            let mut frame = *frame;
+            frame.flags |= CANFD_FDF;
+            buf.extend_from_slice(&frame.pack());
+        } else {
+            buf.extend_from_slice(&frame.pack());
+        }
+    }
+    buf
+}
+
+fn bcm_message(data: Vec<u8>, ifindex: u32) -> CanMessage {
+    CanMessage {
+        data,
+        addr: CanAddr {
+            ifindex,
+            ..CanAddr::default()
+        },
+    }
+}
+
+/// Schedule a BCM TX task after `emitted` frames of the
+/// count phase have gone out at `now`; returns whether the
+/// count phase just expired.
+fn bcm_tx_schedule(task: &mut BcmTxTask, now: u64) -> bool {
+    if task.count > 0 && task.emitted < task.count {
+        task.deadline = Some(now.saturating_add(task.ival1_ns));
+        false
+    } else if task.count > 0 && task.emitted == task.count {
+        task.deadline = (task.ival2_ns > 0).then(|| now.saturating_add(task.ival2_ns));
+        true
+    } else {
+        task.deadline = (task.ival2_ns > 0).then(|| now.saturating_add(task.ival2_ns));
+        false
+    }
+}
+
+fn bcm_tx_next_frame(task: &mut BcmTxTask) -> Option<CanFrame> {
+    if task.frames.is_empty() {
+        return None;
+    }
+    let frame = task.frames[task.idx % task.frames.len()];
+    task.idx = (task.idx + 1) % task.frames.len();
+    Some(frame)
+}
+
+impl CanSock {
+    fn bcm_send(&self, buf: &[u8]) -> Result<usize, i32> {
+        let (head, mut frames) = bcm_parse(buf)?;
+        let now = now_ns();
+        let mut messages: Vec<CanMessage> = Vec::new();
+        let mut direct: Vec<CanFrame> = Vec::new();
+        let ifindex;
+        {
+            let mut inner = self.inner.lock();
+            if inner.released {
+                return Err(errno::ENOTCONN);
+            }
+            let ProtoState::Bcm(state) = &mut inner.proto else {
+                return Err(errno::EINVAL);
+            };
+            let Some(connected) = state.connected_ifindex else {
+                return Err(errno::ENOTCONN);
+            };
+            ifindex = connected;
+            let fd = head.flags & bcm::CAN_FD_FRAME != 0;
+            match head.opcode {
+                bcm::TX_SETUP => {
+                    if frames.is_empty() || frames.len() > 256 {
+                        return Err(errno::EINVAL);
+                    }
+                    if head.flags & bcm::TX_CP_CAN_ID != 0 {
+                        for frame in &mut frames {
+                            frame.can_id = head.can_id;
+                        }
+                    }
+                    for frame in &frames {
+                        frame.validate_tx()?;
+                    }
+                    let existing = state.tx.iter().position(|t| t.can_id == head.can_id);
+                    let changed = existing
+                        .map(|i| state.tx[i].frames != frames)
+                        .unwrap_or(true);
+                    let mut task = match existing {
+                        Some(i) => state.tx.remove(i),
+                        None => BcmTxTask {
+                            can_id: head.can_id,
+                            flags: 0,
+                            count: 0,
+                            ival1_ns: 0,
+                            ival2_ns: 0,
+                            frames: Vec::new(),
+                            fd,
+                            idx: 0,
+                            emitted: 0,
+                            deadline: None,
+                        },
+                    };
+                    task.flags = head.flags;
+                    task.frames = frames;
+                    task.fd = fd;
+                    if head.flags & bcm::SETTIMER != 0 {
+                        task.count = head.count;
+                        task.ival1_ns = head.ival1_ns;
+                        task.ival2_ns = head.ival2_ns;
+                    }
+                    if head.flags & bcm::TX_RESET_MULTI_IDX != 0 {
+                        task.idx = 0;
+                    }
+                    if head.flags & bcm::STARTTIMER != 0 {
+                        task.emitted = 0;
+                        if let Some(frame) = bcm_tx_next_frame(&mut task) {
+                            direct.push(frame);
+                            task.emitted = 1;
+                            if bcm_tx_schedule(&mut task, now) && task.flags & bcm::TX_COUNTEVT != 0
+                            {
+                                messages.push(bcm_message(
+                                    bcm_build(
+                                        bcm::TX_EXPIRED,
+                                        task.flags & bcm::CAN_FD_FRAME,
+                                        0,
+                                        task.ival1_ns,
+                                        task.ival2_ns,
+                                        task.can_id,
+                                        &direct,
+                                        task.fd,
+                                    ),
+                                    ifindex,
+                                ));
+                            }
+                        }
+                    } else if head.flags & bcm::TX_ANNOUNCE != 0 && changed {
+                        if let Some(frame) = bcm_tx_next_frame(&mut task) {
+                            direct.push(frame);
+                        }
+                    }
+                    state.tx.push(task);
+                }
+                bcm::TX_DELETE => {
+                    let before = state.tx.len();
+                    state.tx.retain(|t| t.can_id != head.can_id);
+                    if state.tx.len() == before {
+                        return Err(errno::EINVAL);
+                    }
+                }
+                bcm::TX_READ => {
+                    let Some(task) = state.tx.iter().find(|t| t.can_id == head.can_id) else {
+                        return Err(errno::EINVAL);
+                    };
+                    messages.push(bcm_message(
+                        bcm_build(
+                            bcm::TX_STATUS,
+                            task.flags,
+                            task.count.saturating_sub(task.emitted),
+                            task.ival1_ns,
+                            task.ival2_ns,
+                            task.can_id,
+                            &task.frames,
+                            task.fd,
+                        ),
+                        ifindex,
+                    ));
+                }
+                bcm::TX_SEND => {
+                    if frames.len() != 1 {
+                        return Err(errno::EINVAL);
+                    }
+                    if head.flags & bcm::TX_CP_CAN_ID != 0 {
+                        frames[0].can_id = head.can_id;
+                    }
+                    frames[0].validate_tx()?;
+                    direct.push(frames[0]);
+                }
+                bcm::RX_SETUP => {
+                    if head.flags & bcm::RX_FILTER_ID == 0 && frames.is_empty() {
+                        return Err(errno::EINVAL);
+                    }
+                    let existing = state.rx.iter().position(|t| t.can_id == head.can_id);
+                    let mut task = match existing {
+                        Some(i) => state.rx.remove(i),
+                        None => BcmRxTask {
+                            can_id: head.can_id,
+                            flags: 0,
+                            ival1_ns: 0,
+                            ival2_ns: 0,
+                            frames: Vec::new(),
+                            fd,
+                            last: Vec::new(),
+                            timeout_deadline: None,
+                            timed_out: false,
+                            last_changed_ns: 0,
+                            throttle_pending: None,
+                        },
+                    };
+                    task.flags = head.flags;
+                    task.fd = fd;
+                    if task.frames != frames {
+                        task.last = alloc::vec![None; frames.len().max(1)];
+                        task.throttle_pending = None;
+                    }
+                    task.frames = frames;
+                    if head.flags & bcm::SETTIMER != 0 {
+                        task.ival1_ns = head.ival1_ns;
+                        task.ival2_ns = head.ival2_ns;
+                    }
+                    if head.flags & bcm::STARTTIMER != 0 && task.ival1_ns > 0 {
+                        task.timeout_deadline = Some(now.saturating_add(task.ival1_ns));
+                        task.timed_out = false;
+                    }
+                    state.rx.push(task);
+                }
+                bcm::RX_DELETE => {
+                    let before = state.rx.len();
+                    state.rx.retain(|t| t.can_id != head.can_id);
+                    if state.rx.len() == before {
+                        return Err(errno::EINVAL);
+                    }
+                }
+                bcm::RX_READ => {
+                    let Some(task) = state.rx.iter().find(|t| t.can_id == head.can_id) else {
+                        return Err(errno::EINVAL);
+                    };
+                    messages.push(bcm_message(
+                        bcm_build(
+                            bcm::RX_STATUS,
+                            task.flags,
+                            0,
+                            task.ival1_ns,
+                            task.ival2_ns,
+                            task.can_id,
+                            &task.frames,
+                            task.fd,
+                        ),
+                        ifindex,
+                    ));
+                }
+                _ => return Err(errno::EINVAL),
+            }
+            for message in messages {
+                enqueue_locked(&mut inner, message);
+            }
+        }
+        self.wake_readers();
+        let mut result = Ok(buf.len());
+        for frame in direct {
+            if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id)) {
+                // TX_SEND reports the failure; a cyclic task
+                // stays armed and its timer retries.
+                if head.opcode == bcm::TX_SEND {
+                    result = Err(e);
+                }
+            }
+        }
+        arm_timer();
+        result
+    }
+}
+
+/// Offer one received frame to a BCM socket's subscriptions.
+/// Returns queued messages for the caller to enqueue.
+fn bcm_offer(state: &mut BcmState, ifindex: u32, frame: &CanFrame, now: u64) -> Vec<CanMessage> {
+    let mut messages = Vec::new();
+    let Some(connected) = state.connected_ifindex else {
+        return messages;
+    };
+    if connected != 0 && connected != ifindex {
+        return messages;
+    }
+    for task in &mut state.rx {
+        if task.can_id != frame.can_id || task.fd != frame.is_fd() {
+            continue;
+        }
+        if frame.is_rtr() && task.flags & bcm::RX_RTR_FRAME == 0 {
+            continue;
+        }
+        let resumed = task.timed_out;
+        if task.ival1_ns > 0
+            && (task.flags & bcm::RX_NO_AUTOTIMER == 0 || task.timeout_deadline.is_some())
+        {
+            task.timeout_deadline = Some(now.saturating_add(task.ival1_ns));
+        }
+        task.timed_out = false;
+        // Content comparison: RX_FILTER_ID reports every
+        // frame; one filter frame is a data mask; several
+        // are a multiplex mask plus per-mux data masks.
+        let (index, changed) = if task.flags & bcm::RX_FILTER_ID != 0 || task.frames.is_empty() {
+            (0, true)
+        } else if task.frames.len() == 1 {
+            let mask = task.frames[0].data;
+            let changed = match task.last.first().copied().flatten() {
+                None => true,
+                Some(last) => {
+                    (0..CANFD_MAX_DLEN).any(|i| frame.data[i] & mask[i] != last.data[i] & mask[i])
+                        || (task.flags & bcm::RX_CHECK_DLC != 0 && frame.len != last.len)
+                }
+            };
+            (0, changed)
+        } else {
+            let mux_mask = task.frames[0].data;
+            let found = (1..task.frames.len()).find(|&i| {
+                (0..CAN_MAX_DLEN)
+                    .all(|b| frame.data[b] & mux_mask[b] == task.frames[i].data[b] & mux_mask[b])
+            });
+            match found {
+                None => continue,
+                Some(i) => {
+                    let mask = task.frames[i].data;
+                    let changed = match task.last.get(i).copied().flatten() {
+                        None => true,
+                        Some(last) => {
+                            (0..CANFD_MAX_DLEN)
+                                .any(|b| frame.data[b] & mask[b] != last.data[b] & mask[b])
+                                || (task.flags & bcm::RX_CHECK_DLC != 0 && frame.len != last.len)
+                        }
+                    };
+                    (i, changed)
+                }
+            }
+        };
+        if task.last.len() <= index {
+            task.last.resize(index + 1, None);
+        }
+        task.last[index] = Some(*frame);
+        let announce = changed || (resumed && task.flags & bcm::RX_ANNOUNCE_RESUME != 0);
+        if !announce {
+            continue;
+        }
+        if task.ival2_ns > 0
+            && task.last_changed_ns != 0
+            && now < task.last_changed_ns.saturating_add(task.ival2_ns)
+        {
+            // Throttled: the newest content is reported when
+            // the throttle interval expires (bcm tick).
+            task.throttle_pending = Some(*frame);
+            continue;
+        }
+        task.last_changed_ns = now;
+        task.throttle_pending = None;
+        messages.push(bcm_message(
+            bcm_build(
+                bcm::RX_CHANGED,
+                if task.fd { bcm::CAN_FD_FRAME } else { 0 },
+                0,
+                0,
+                0,
+                task.can_id,
+                &[*frame],
+                task.fd,
+            ),
+            ifindex,
+        ));
+    }
+    messages
+}
+
+fn bcm_tick(state: &mut BcmState, now: u64, origin: u64) -> (Vec<TxAction>, Vec<CanMessage>) {
+    let mut actions = Vec::new();
+    let mut messages = Vec::new();
+    let Some(ifindex) = state.connected_ifindex else {
+        return (actions, messages);
+    };
+    for task in &mut state.tx {
+        let mut guard = 0;
+        while task.deadline.is_some_and(|d| d <= now) && guard < 256 {
+            guard += 1;
+            let Some(frame) = bcm_tx_next_frame(task) else {
+                task.deadline = None;
+                break;
+            };
+            actions.push((ifindex, frame, Some(origin)));
+            if task.count > 0 && task.emitted < task.count {
+                task.emitted += 1;
+            }
+            let expired = bcm_tx_schedule(task, now);
+            if expired && task.flags & bcm::TX_COUNTEVT != 0 {
+                messages.push(bcm_message(
+                    bcm_build(
+                        bcm::TX_EXPIRED,
+                        task.flags & bcm::CAN_FD_FRAME,
+                        0,
+                        task.ival1_ns,
+                        task.ival2_ns,
+                        task.can_id,
+                        &[frame],
+                        task.fd,
+                    ),
+                    ifindex,
+                ));
+            }
+            if task.deadline.is_some_and(|d| d <= now) && task.ival1_ns == 0 && task.ival2_ns == 0 {
+                task.deadline = None;
+            }
+        }
+        // A task that fell far behind resynchronises to now
+        // instead of bursting to catch up.
+        if task.deadline.is_some_and(|d| d <= now) {
+            let interval = if task.count > 0 && task.emitted < task.count {
+                task.ival1_ns
+            } else {
+                task.ival2_ns
+            };
+            task.deadline = (interval > 0).then(|| now.saturating_add(interval));
+        }
+    }
+    for task in &mut state.rx {
+        if task
+            .timeout_deadline
+            .is_some_and(|d| d <= now && !task.timed_out)
+        {
+            task.timed_out = true;
+            task.timeout_deadline = None;
+            let last: Vec<CanFrame> = task.last.iter().filter_map(|f| *f).take(1).collect();
+            messages.push(bcm_message(
+                bcm_build(
+                    bcm::RX_TIMEOUT,
+                    if task.fd { bcm::CAN_FD_FRAME } else { 0 },
+                    0,
+                    task.ival1_ns,
+                    task.ival2_ns,
+                    task.can_id,
+                    &last,
+                    task.fd,
+                ),
+                ifindex,
+            ));
+        }
+        if let Some(frame) = task.throttle_pending {
+            if task.last_changed_ns == 0
+                || now >= task.last_changed_ns.saturating_add(task.ival2_ns)
+            {
+                task.throttle_pending = None;
+                task.last_changed_ns = now;
+                messages.push(bcm_message(
+                    bcm_build(
+                        bcm::RX_CHANGED,
+                        if task.fd { bcm::CAN_FD_FRAME } else { 0 },
+                        0,
+                        0,
+                        0,
+                        task.can_id,
+                        &[frame],
+                        task.fd,
+                    ),
+                    ifindex,
+                ));
+            }
+        }
+    }
+    (actions, messages)
+}
+
+fn bcm_has_timer(state: &BcmState) -> bool {
+    state.tx.iter().any(|t| t.deadline.is_some())
+        || state
+            .rx
+            .iter()
+            .any(|t| t.timeout_deadline.is_some() || t.throttle_pending.is_some())
+}
+
+// ── CAN_ISOTP: ISO 15765-2 transport ─────────────────────────────
+
+/// Flow-control / consecutive-frame timeout (`N_Bs`/`N_Cr`
+/// in ISO 15765-2; Linux uses one second).
+const ISOTP_TIMEOUT_NS: u64 = 1_000_000_000;
+/// Allocation bound for one ISO-TP payload. The wire format
+/// (FD escape length) admits far more; Linux bounds it by
+/// socket buffer allocation failure instead.
+const ISOTP_MAX_PAYLOAD: usize = 0x00ff_ffff;
+
+struct IsotpTx {
+    data: Vec<u8>,
+    offset: usize,
+    seq: u8,
+    block_remaining: Option<u32>,
+    stmin_ns: u64,
+    wait_fc: bool,
+    deadline: Option<u64>,
+}
+
+struct IsotpRx {
+    data: Vec<u8>,
+    total: usize,
+    seq: u8,
+    since_fc: u32,
+    last_cf_ns: u64,
+    deadline: Option<u64>,
+}
+
+#[derive(Default)]
+struct IsotpState {
+    bound: Option<CanAddr>,
+    opts: IsotpOptions,
+    fc: IsotpFcOptions,
+    ll: IsotpLlOptions,
+    tx_stmin_us: u32,
+    rx_stmin_us: u32,
+    tx: Option<IsotpTx>,
+    rx: Option<IsotpRx>,
+}
+
+impl IsotpState {
+    fn ext_len(&self) -> usize {
+        usize::from(self.opts.flags & isotp::EXTEND_ADDR != 0)
+    }
+
+    fn is_fd(&self) -> bool {
+        self.ll.mtu == CANFD_MTU as u8
+    }
+
+    /// Build one link-layer frame carrying `pci_and_data`
+    /// (extended-address byte already included by caller
+    /// position 0 when enabled), padded per TX_PADDING.
+    fn frame(&self, can_id: u32, pci_and_data: &[u8]) -> CanFrame {
+        let mut data = [0u8; CANFD_MAX_DLEN];
+        let mut len = pci_and_data.len().min(CANFD_MAX_DLEN);
+        data[..len].copy_from_slice(&pci_and_data[..len]);
+        if self.opts.flags & isotp::TX_PADDING != 0 && len < self.ll.tx_dl as usize {
+            for byte in &mut data[len..self.ll.tx_dl as usize] {
+                *byte = self.opts.txpad_content;
+            }
+            len = self.ll.tx_dl as usize;
+        }
+        CanFrame {
+            can_id,
+            len: len as u8,
+            flags: if self.is_fd() {
+                CANFD_FDF | self.ll.tx_flags
+            } else {
+                0
+            },
+            data,
+        }
+    }
+
+    fn fc_frame(&self, status: u8) -> Option<CanFrame> {
+        let bound = self.bound?;
+        if bound.tx_id == NO_CAN_ID || self.opts.flags & isotp::LISTEN_MODE != 0 {
+            return None;
+        }
+        let mut pci = alloc::vec![0u8; self.ext_len()];
+        if self.ext_len() == 1 {
+            pci[0] = self.opts.ext_address;
+        }
+        pci.extend_from_slice(&[0x30 | status, self.fc.bs, self.fc.stmin]);
+        Some(self.frame(bound.tx_id, &pci))
+    }
+}
+
+fn isotp_stmin_ns(stmin: u8) -> u64 {
+    match stmin {
+        0x00..=0x7f => stmin as u64 * 1_000_000,
+        0xf1..=0xf9 => (stmin as u64 - 0xf0) * 100_000,
+        _ => 0,
+    }
+}
+
+/// Send as many consecutive frames as block size and
+/// separation time allow at `now`.
+fn isotp_tx_pump(state: &mut IsotpState, now: u64) -> Vec<CanFrame> {
+    let mut frames = Vec::new();
+    let Some(bound) = state.bound else {
+        return frames;
+    };
+    let ext = state.ext_len();
+    let ext_address = state.opts.ext_address;
+    let capacity = (state.ll.tx_dl as usize).saturating_sub(1 + ext);
+    loop {
+        let pci = {
+            let Some(tx) = &mut state.tx else {
+                break;
+            };
+            if tx.wait_fc || tx.offset >= tx.data.len() {
+                break;
+            }
+            if tx.block_remaining == Some(0) {
+                tx.wait_fc = true;
+                tx.deadline = Some(now.saturating_add(ISOTP_TIMEOUT_NS));
+                break;
+            }
+            if !frames.is_empty() && tx.stmin_ns > 0 {
+                tx.deadline = Some(now.saturating_add(tx.stmin_ns));
+                break;
+            }
+            let take = capacity.min(tx.data.len() - tx.offset);
+            let mut pci = alloc::vec![0u8; ext];
+            if ext == 1 {
+                pci[0] = ext_address;
+            }
+            pci.push(0x20 | (tx.seq & 0x0f));
+            pci.extend_from_slice(&tx.data[tx.offset..tx.offset + take]);
+            tx.offset += take;
+            tx.seq = (tx.seq + 1) & 0x0f;
+            if let Some(block) = &mut tx.block_remaining {
+                *block = block.saturating_sub(1);
+            }
+            pci
+        };
+        frames.push(state.frame(bound.tx_id, &pci));
+        if state
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.offset >= tx.data.len())
+        {
+            state.tx = None;
+            break;
+        }
+    }
+    frames
+}
+
+impl CanSock {
+    fn isotp_send(&self, buf: &[u8]) -> Result<usize, i32> {
+        if buf.is_empty() || buf.len() > ISOTP_MAX_PAYLOAD {
+            return Err(errno::EMSGSIZE);
+        }
+        let now = now_ns();
+        let (ifindex, mut direct) = {
+            let mut inner = self.inner.lock();
+            if inner.released {
+                return Err(errno::ENOTCONN);
+            }
+            let ProtoState::Isotp(state) = &mut inner.proto else {
+                return Err(errno::EINVAL);
+            };
+            let Some(bound) = state.bound else {
+                return Err(errno::ENOTCONN);
+            };
+            if bound.tx_id == NO_CAN_ID {
+                return Err(errno::ENOTCONN);
+            }
+            if !state.is_fd() && buf.len() > 4095 {
+                return Err(errno::EMSGSIZE);
+            }
+            if state.tx.is_some() {
+                return Err(errno::EAGAIN);
+            }
+            if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.rx.is_some() {
+                return Err(errno::EBUSY);
+            }
+            let ext = state.ext_len();
+            let tx_dl = state.ll.tx_dl as usize;
+            let mut pci = alloc::vec![0u8; ext];
+            if ext == 1 {
+                pci[0] = state.opts.ext_address;
+            }
+            // Single frame: classic PCI length, or the FD
+            // escape form (PCI 0x00, length byte) above 7.
+            let sf_capacity = if state.is_fd() && buf.len() > 7 {
+                tx_dl.saturating_sub(2 + ext)
+            } else {
+                tx_dl.saturating_sub(1 + ext).min(7)
+            };
+            if buf.len() <= sf_capacity {
+                if state.is_fd() && buf.len() > 7 {
+                    pci.extend_from_slice(&[0x00, buf.len() as u8]);
+                } else {
+                    pci.push(buf.len() as u8);
+                }
+                pci.extend_from_slice(buf);
+                (bound.ifindex, alloc::vec![state.frame(bound.tx_id, &pci)])
+            } else {
+                if state.opts.flags & isotp::SF_BROADCAST != 0 {
+                    return Err(errno::EMSGSIZE);
+                }
+                if buf.len() > 4095 {
+                    pci.extend_from_slice(&[0x10, 0x00]);
+                    pci.extend_from_slice(&(buf.len() as u32).to_be_bytes());
+                } else {
+                    pci.push(0x10 | ((buf.len() >> 8) as u8 & 0x0f));
+                    pci.push((buf.len() & 0xff) as u8);
+                }
+                let header = pci.len();
+                let take = tx_dl.saturating_sub(header).min(buf.len());
+                pci.extend_from_slice(&buf[..take]);
+                let ff = state.frame(bound.tx_id, &pci);
+                let cf_broadcast = state.opts.flags & isotp::CF_BROADCAST != 0;
+                state.tx = Some(IsotpTx {
+                    data: buf.to_vec(),
+                    offset: take,
+                    seq: 1,
+                    block_remaining: None,
+                    stmin_ns: 0,
+                    wait_fc: !cf_broadcast,
+                    deadline: (!cf_broadcast).then(|| now.saturating_add(ISOTP_TIMEOUT_NS)),
+                });
+                let mut frames = alloc::vec![ff];
+                if cf_broadcast {
+                    frames.extend(isotp_tx_pump(state, now));
+                }
+                (bound.ifindex, frames)
+            }
+        };
+        for frame in direct.drain(..) {
+            if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id)) {
+                let mut inner = self.inner.lock();
+                if let ProtoState::Isotp(state) = &mut inner.proto {
+                    state.tx = None;
+                }
+                return Err(e);
+            }
+        }
+        self.wake_readers();
+        arm_timer();
+        Ok(buf.len())
+    }
+}
+
+/// Offer one received frame to an ISO-TP socket. Returns
+/// response frames and completed messages.
+fn isotp_offer(
+    state: &mut IsotpState,
+    ifindex: u32,
+    frame: &CanFrame,
+    now: u64,
+) -> (Vec<TxAction>, Vec<CanMessage>, Option<i32>) {
+    let mut actions = Vec::new();
+    let mut messages = Vec::new();
+    let mut pending_error = None;
+    let Some(bound) = state.bound else {
+        return (actions, messages, pending_error);
+    };
+    if bound.ifindex != 0 && bound.ifindex != ifindex {
+        return (actions, messages, pending_error);
+    }
+    if frame.can_id != bound.rx_id || frame.is_fd() != state.is_fd() || frame.is_rtr() {
+        return (actions, messages, pending_error);
+    }
+    let ext = state.ext_len();
+    if ext == 1 {
+        let want = if state.opts.flags & isotp::RX_EXT_ADDR != 0 {
+            state.opts.rx_ext_address
+        } else {
+            state.opts.ext_address
+        };
+        if frame.len == 0 || frame.data[0] != want {
+            return (actions, messages, pending_error);
+        }
+    }
+    if frame.len as usize <= ext {
+        return (actions, messages, pending_error);
+    }
+    if state.opts.flags & (isotp::RX_PADDING | isotp::CHK_PAD_LEN) != 0
+        && (frame.len as usize) < state.ll.tx_dl as usize
+    {
+        return (actions, messages, pending_error);
+    }
+    let pci = frame.data[ext];
+    let payload = &frame.data[ext + 1..frame.len as usize];
+    match pci >> 4 {
+        0 => {
+            // Single frame (with FD escape length).
+            let (len, data) = if pci & 0x0f == 0 {
+                if payload.is_empty() {
+                    return (actions, messages, pending_error);
+                }
+                (payload[0] as usize, &payload[1..])
+            } else {
+                (pci as usize & 0x0f, payload)
+            };
+            if len == 0 || len > data.len() {
+                return (actions, messages, pending_error);
+            }
+            if state.opts.flags & isotp::CHK_PAD_DATA != 0 {
+                let pad_start = ext + 1 + usize::from(pci & 0x0f == 0) + len;
+                if frame.data[pad_start..frame.len as usize]
+                    .iter()
+                    .any(|b| *b != state.opts.rxpad_content)
+                {
+                    return (actions, messages, pending_error);
+                }
+            }
+            if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.tx.is_some() {
+                return (actions, messages, pending_error);
+            }
+            messages.push(CanMessage {
+                data: data[..len].to_vec(),
+                addr: bound,
+            });
+        }
+        1 => {
+            // First frame.
+            if state.opts.flags & isotp::SF_BROADCAST != 0 {
+                return (actions, messages, pending_error);
+            }
+            if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.tx.is_some() {
+                return (actions, messages, pending_error);
+            }
+            let (total, data) = if pci & 0x0f == 0 && payload.first() == Some(&0) {
+                if payload.len() < 5 {
+                    return (actions, messages, pending_error);
+                }
+                (
+                    u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize,
+                    &payload[5..],
+                )
+            } else {
+                if payload.is_empty() {
+                    return (actions, messages, pending_error);
+                }
+                (
+                    ((pci as usize & 0x0f) << 8) | payload[0] as usize,
+                    &payload[1..],
+                )
+            };
+            if total == 0 || total > ISOTP_MAX_PAYLOAD || data.len() > total {
+                if let Some(fc) = state.fc_frame(2) {
+                    actions.push((ifindex, fc, None));
+                }
+                return (actions, messages, pending_error);
+            }
+            state.rx = Some(IsotpRx {
+                data: data.to_vec(),
+                total,
+                seq: 1,
+                since_fc: 0,
+                last_cf_ns: now,
+                deadline: Some(now.saturating_add(ISOTP_TIMEOUT_NS)),
+            });
+            if state.opts.flags & isotp::CF_BROADCAST == 0 {
+                if let Some(fc) = state.fc_frame(0) {
+                    actions.push((ifindex, fc, None));
+                }
+            }
+        }
+        2 => {
+            // Consecutive frame.
+            let Some(rx) = &mut state.rx else {
+                return (actions, messages, pending_error);
+            };
+            if pci & 0x0f != rx.seq {
+                state.rx = None;
+                pending_error = Some(errno::EPROTO);
+                return (actions, messages, pending_error);
+            }
+            if state.opts.flags & isotp::FORCE_RXSTMIN != 0
+                && now
+                    < rx.last_cf_ns
+                        .saturating_add(state.rx_stmin_us as u64 * 1_000)
+            {
+                return (actions, messages, pending_error);
+            }
+            let take = payload.len().min(rx.total - rx.data.len());
+            rx.data.extend_from_slice(&payload[..take]);
+            rx.seq = (rx.seq + 1) & 0x0f;
+            rx.since_fc += 1;
+            rx.last_cf_ns = now;
+            rx.deadline = Some(now.saturating_add(ISOTP_TIMEOUT_NS));
+            if rx.data.len() >= rx.total {
+                let rx = state.rx.take().expect("rx checked above");
+                messages.push(CanMessage {
+                    data: rx.data,
+                    addr: bound,
+                });
+            } else if state.fc.bs > 0
+                && rx.since_fc >= state.fc.bs as u32
+                && state.opts.flags & isotp::CF_BROADCAST == 0
+            {
+                if let Some(rx) = &mut state.rx {
+                    rx.since_fc = 0;
+                }
+                if let Some(fc) = state.fc_frame(0) {
+                    actions.push((ifindex, fc, None));
+                }
+            }
+        }
+        3 => {
+            // Flow control for our transmission.
+            if payload.len() < 2 {
+                return (actions, messages, pending_error);
+            }
+            match pci & 0x0f {
+                0 => {
+                    let bs = payload[0];
+                    let stmin_ns = if state.opts.flags & isotp::FORCE_TXSTMIN != 0 {
+                        state.tx_stmin_us as u64 * 1_000
+                    } else {
+                        isotp_stmin_ns(payload[1])
+                    };
+                    if let Some(tx) = &mut state.tx {
+                        tx.wait_fc = false;
+                        tx.block_remaining = (bs > 0).then_some(bs as u32);
+                        tx.stmin_ns = stmin_ns;
+                        tx.deadline = None;
+                    }
+                    for frame in isotp_tx_pump(state, now) {
+                        actions.push((ifindex, frame, None));
+                    }
+                }
+                1 => {
+                    // Wait: extend the flow-control deadline.
+                    if let Some(tx) = &mut state.tx {
+                        tx.deadline = Some(now.saturating_add(ISOTP_TIMEOUT_NS));
+                    }
+                }
+                2 => {
+                    state.tx = None;
+                    pending_error = Some(errno::ECONNREFUSED);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    (actions, messages, pending_error)
+}
+
+fn isotp_tick(state: &mut IsotpState, now: u64, origin: u64) -> (Vec<TxAction>, Option<i32>) {
+    let mut actions = Vec::new();
+    let mut pending_error = None;
+    if let Some(bound) = state.bound {
+        let tx_due = state
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.deadline.is_some_and(|d| d <= now));
+        if tx_due {
+            if state.tx.as_ref().is_some_and(|tx| tx.wait_fc) {
+                state.tx = None;
+                pending_error = Some(errno::ETIMEDOUT);
+            } else {
+                if let Some(tx) = &mut state.tx {
+                    tx.deadline = None;
+                }
+                for frame in isotp_tx_pump(state, now) {
+                    actions.push((bound.ifindex, frame, Some(origin)));
+                }
+            }
+        }
+    }
+    if state
+        .rx
+        .as_ref()
+        .is_some_and(|rx| rx.deadline.is_some_and(|d| d <= now))
+    {
+        state.rx = None;
+        pending_error = Some(errno::ETIMEDOUT);
+    }
+    (actions, pending_error)
+}
+
+fn isotp_has_timer(state: &IsotpState) -> bool {
+    state.tx.as_ref().is_some_and(|tx| tx.deadline.is_some())
+        || state.rx.as_ref().is_some_and(|rx| rx.deadline.is_some())
+}
+
+// ── CAN_J1939: SAE J1939 ─────────────────────────────────────────
+
+/// J1939 transport timeout (T2/T3 in J1939-21 are 1250 ms).
+const J1939_TP_TIMEOUT_NS: u64 = 1_250_000_000;
+/// BAM inter-packet delay (J1939-21: 50 ms).
+const J1939_BAM_DELAY_NS: u64 = 50_000_000;
+/// Address-claim validation delay (J1939-81: 250 ms).
+const J1939_CLAIM_DELAY_NS: u64 = 250_000_000;
+/// Packets granted per CTS. Linux grants a bounded block;
+/// the sender must wait for the next CTS either way.
+const J1939_CTS_BLOCK: u8 = 16;
+
+struct J1939TxSession {
+    pgn: u32,
+    dest_addr: u8,
+    src_addr: u8,
+    data: Vec<u8>,
+    /// Next packet index to send, 1-based.
+    next_packet: u32,
+    block_start: u32,
+    block_remaining: Option<u32>,
+    etp: bool,
+    bam: bool,
+    deadline: Option<u64>,
+}
+
+struct J1939RxSession {
+    pgn: u32,
+    src_addr: u8,
+    src_name: u64,
+    dest_addr: u8,
+    total: usize,
+    data: Vec<u8>,
+    /// Next packet index expected, 1-based.
+    next_packet: u32,
+    block_start: u32,
+    since_cts: u32,
+    etp: bool,
+    bam: bool,
+    deadline: Option<u64>,
+}
+
+struct J1939State {
+    bound: Option<CanAddr>,
+    peer: Option<CanAddr>,
+    promisc: bool,
+    filters: Vec<J1939Filter>,
+    prio: u8,
+    errqueue: bool,
+    broadcast: bool,
+    tx: Option<J1939TxSession>,
+    rx: Vec<J1939RxSession>,
+}
+
+impl Default for J1939State {
+    fn default() -> Self {
+        Self {
+            bound: None,
+            peer: None,
+            promisc: false,
+            filters: Vec::new(),
+            prio: j1939::PRIO_DEFAULT,
+            errqueue: false,
+            broadcast: false,
+            tx: None,
+            rx: Vec::new(),
+        }
+    }
+}
+
+struct J1939Claim {
+    ifindex: u32,
+    name: u64,
+    addr: u8,
+    valid: bool,
+    deadline: Option<u64>,
+    owner: Option<u64>,
+    needs_reclaim: bool,
+}
+
+static J1939_CLAIMS: IrqSafeSpinLock<Vec<J1939Claim>> = IrqSafeSpinLock::new(Vec::new());
+
+fn j1939_claimed_addr(ifindex: u32, name: u64) -> Option<u8> {
+    J1939_CLAIMS
+        .lock()
+        .iter()
+        .find(|c| c.ifindex == ifindex && c.name == name && c.valid)
+        .map(|c| c.addr)
+}
+
+fn j1939_name_for_addr(ifindex: u32, addr: u8) -> u64 {
+    J1939_CLAIMS
+        .lock()
+        .iter()
+        .find(|c| c.ifindex == ifindex && c.addr == addr && c.valid)
+        .map_or(j1939::NO_NAME, |c| c.name)
+}
+
+/// Record an address claim. The lower NAME wins a contested
+/// address (J1939-81 arbitration); a local claim that wins
+/// is marked for re-transmission by the tick.
+fn j1939_register_claim(
+    ifindex: u32,
+    name: u64,
+    addr: u8,
+    valid: bool,
+    deadline: Option<u64>,
+    owner: Option<u64>,
+) {
+    let mut claims = J1939_CLAIMS.lock();
+    if let Some(existing) = claims
+        .iter_mut()
+        .find(|c| c.ifindex == ifindex && c.addr == addr && c.name != name)
+    {
+        if existing.name < name {
+            if existing.owner.is_some() {
+                existing.needs_reclaim = true;
+            }
+            return;
+        }
+        // The new claim wins; the old NAME loses the address.
+        claims.retain(|c| !(c.ifindex == ifindex && c.addr == addr));
+    }
+    claims.retain(|c| !(c.ifindex == ifindex && c.name == name));
+    claims.push(J1939Claim {
+        ifindex,
+        name,
+        addr,
+        valid,
+        deadline,
+        owner,
+        needs_reclaim: false,
+    });
+}
+
+fn validate_claims(now: u64) {
+    let mut actions = Vec::new();
+    {
+        let mut claims = J1939_CLAIMS.lock();
+        for claim in &mut *claims {
+            if claim.deadline.is_some_and(|d| d <= now) {
+                claim.valid = true;
+                claim.deadline = None;
+            }
+            if claim.needs_reclaim {
+                claim.needs_reclaim = false;
+                claim.valid = false;
+                claim.deadline = Some(now.saturating_add(J1939_CLAIM_DELAY_NS));
+                let mut data = [0u8; CANFD_MAX_DLEN];
+                data[..8].copy_from_slice(&claim.name.to_le_bytes());
+                actions.push((
+                    claim.ifindex,
+                    CanFrame {
+                        can_id: j1939_can_id(
+                            j1939::PRIO_DEFAULT,
+                            j1939::PGN_ADDRESS_CLAIMED,
+                            j1939::NO_ADDR,
+                            claim.addr,
+                        ),
+                        len: 8,
+                        flags: 0,
+                        data,
+                    },
+                    claim.owner,
+                ));
+            }
+        }
+    }
+    queue_tx_actions(actions);
+}
+
+fn j1939_is_pdu1(pgn: u32) -> bool {
+    (pgn >> 8) & 0xff < 240
+}
+
+fn j1939_can_id(prio: u8, pgn: u32, dest_addr: u8, src_addr: u8) -> u32 {
+    let pf = (pgn >> 8) & 0xff;
+    let ps = if pf < 240 {
+        dest_addr as u32
+    } else {
+        pgn & 0xff
+    };
+    CAN_EFF_FLAG
+        | ((prio as u32 & 0x7) << 26)
+        | (((pgn >> 16) & 0x3) << 24)
+        | (pf << 16)
+        | (ps << 8)
+        | src_addr as u32
+}
+
+fn j1939_decode(frame: &CanFrame) -> Option<(u8, u32, u8, u8)> {
+    if !frame.is_extended() || frame.is_rtr() || frame.is_error() {
+        return None;
+    }
+    let id = frame.can_id & CAN_EFF_MASK;
+    let prio = ((id >> 26) & 0x7) as u8;
+    let pf = (id >> 16) & 0xff;
+    let ps = ((id >> 8) & 0xff) as u8;
+    let src = (id & 0xff) as u8;
+    let dp = (id >> 24) & 0x3;
+    if pf < 240 {
+        Some((prio, (dp << 16) | (pf << 8), ps, src))
+    } else {
+        Some((
+            prio,
+            (dp << 16) | (pf << 8) | ps as u32,
+            j1939::NO_ADDR,
+            src,
+        ))
+    }
+}
+
+fn j1939_frame(prio: u8, pgn: u32, dest: u8, src: u8, payload: &[u8]) -> CanFrame {
+    let mut data = [0u8; CANFD_MAX_DLEN];
+    let len = payload.len().min(CAN_MAX_DLEN);
+    data[..len].copy_from_slice(&payload[..len]);
+    CanFrame {
+        can_id: j1939_can_id(prio, pgn, dest, src),
+        len: len as u8,
+        flags: 0,
+        data,
+    }
+}
+
+fn j1939_packets(total: usize) -> u32 {
+    total.div_ceil(7) as u32
+}
+
+impl J1939State {
+    fn local_addr(&self, ifindex: u32) -> Option<u8> {
+        let bound = self.bound?;
+        if bound.name != j1939::NO_NAME {
+            j1939_claimed_addr(ifindex, bound.name)
+        } else if bound.addr != j1939::NO_ADDR {
+            Some(bound.addr)
+        } else {
+            None
+        }
+    }
+
+    fn accepts(&self, ifindex: u32, pgn: u32, src_addr: u8, dest_addr: u8) -> bool {
+        let src_name = j1939_name_for_addr(ifindex, src_addr);
+        let dest_name = if dest_addr == j1939::NO_ADDR {
+            j1939::NO_NAME
+        } else {
+            j1939_name_for_addr(ifindex, dest_addr)
+        };
+        if !self.filters.is_empty()
+            && !self.filters.iter().any(|f| {
+                src_name & f.name_mask == f.name & f.name_mask
+                    && pgn & f.pgn_mask == f.pgn & f.pgn_mask
+                    && src_addr & f.addr_mask == f.addr & f.addr_mask
+            })
+        {
+            return false;
+        }
+        if self.promisc {
+            return true;
+        }
+        if dest_addr == j1939::NO_ADDR && !self.broadcast {
+            return false;
+        }
+        if let Some(bound) = self.bound {
+            if bound.pgn != j1939::NO_PGN && bound.pgn != pgn {
+                return false;
+            }
+            if dest_addr != j1939::NO_ADDR {
+                if bound.name != j1939::NO_NAME {
+                    if dest_name != bound.name && self.local_addr(ifindex) != Some(dest_addr) {
+                        return false;
+                    }
+                } else if bound.addr != j1939::NO_ADDR && bound.addr != dest_addr {
+                    return false;
+                }
+            }
+        }
+        if let Some(peer) = self.peer {
+            if peer.name != j1939::NO_NAME && peer.name != src_name {
+                return false;
+            }
+            if peer.name == j1939::NO_NAME && peer.addr != j1939::NO_ADDR && peer.addr != src_addr {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl CanSock {
+    fn j1939_send(&self, buf: &[u8], addr: Option<CanAddr>) -> Result<usize, i32> {
+        let now = now_ns();
+        let (ifindex, frame, session_started) = {
+            let mut inner = self.inner.lock();
+            if inner.released {
+                return Err(errno::ENOTCONN);
+            }
+            let ProtoState::J1939(state) = &mut inner.proto else {
+                return Err(errno::EINVAL);
+            };
+            let Some(bound) = state.bound else {
+                return Err(errno::ENOTCONN);
+            };
+            let dest = addr.or(state.peer).ok_or(errno::EDESTADDRREQ)?;
+            let pgn = if dest.pgn != j1939::NO_PGN {
+                dest.pgn
+            } else if let Some(peer) = state.peer {
+                peer.pgn
+            } else {
+                j1939::NO_PGN
+            };
+            if pgn == j1939::NO_PGN || pgn > j1939::PGN_MAX {
+                return Err(errno::EINVAL);
+            }
+            if j1939_is_pdu1(pgn) && pgn & 0xff != 0 {
+                return Err(errno::EINVAL);
+            }
+            let dest_addr = if dest.name != j1939::NO_NAME {
+                j1939_claimed_addr(bound.ifindex, dest.name).ok_or(errno::EADDRNOTAVAIL)?
+            } else {
+                dest.addr
+            };
+            if !j1939_is_pdu1(pgn) && dest_addr != j1939::NO_ADDR {
+                return Err(errno::EINVAL);
+            }
+            if dest_addr == j1939::NO_ADDR && !state.broadcast {
+                return Err(errno::EACCES);
+            }
+            // Address claiming is the one send allowed from
+            // an unvalidated NAME, using the bind address.
+            if pgn == j1939::PGN_ADDRESS_CLAIMED {
+                if buf.len() != 8
+                    || u64::from_le_bytes(buf.try_into().map_err(|_| errno::EINVAL)?) != bound.name
+                    || bound.name == j1939::NO_NAME
+                {
+                    return Err(errno::EPROTO);
+                }
+                if bound.addr == j1939::NO_ADDR {
+                    return Err(errno::EADDRNOTAVAIL);
+                }
+                let frame = j1939_frame(j1939::PRIO_DEFAULT, pgn, j1939::NO_ADDR, bound.addr, buf);
+                if bound.addr != j1939::IDLE_ADDR {
+                    j1939_register_claim(
+                        bound.ifindex,
+                        bound.name,
+                        bound.addr,
+                        false,
+                        Some(now.saturating_add(J1939_CLAIM_DELAY_NS)),
+                        Some(self.id),
+                    );
+                } else {
+                    J1939_CLAIMS
+                        .lock()
+                        .retain(|c| !(c.ifindex == bound.ifindex && c.name == bound.name));
+                }
+                (bound.ifindex, frame, false)
+            } else {
+                let src_addr = state
+                    .local_addr(bound.ifindex)
+                    .ok_or(errno::EADDRNOTAVAIL)?;
+                if buf.len() <= CAN_MAX_DLEN {
+                    let frame = j1939_frame(state.prio, pgn, dest_addr, src_addr, buf);
+                    if state.errqueue {
+                        enqueue_err_locked(
+                            &mut inner,
+                            CanMessage {
+                                data: buf.to_vec(),
+                                addr: CanAddr {
+                                    ifindex: bound.ifindex,
+                                    name: bound.name,
+                                    pgn,
+                                    addr: src_addr,
+                                    ..CanAddr::default()
+                                },
+                            },
+                        );
+                    }
+                    (bound.ifindex, frame, false)
+                } else {
+                    if state.tx.is_some() {
+                        return Err(errno::EAGAIN);
+                    }
+                    let bam = dest_addr == j1939::NO_ADDR;
+                    let etp = buf.len() > 255 * 7;
+                    if bam && etp {
+                        return Err(errno::EMSGSIZE);
+                    }
+                    if buf.len() > ISOTP_MAX_PAYLOAD {
+                        return Err(errno::EMSGSIZE);
+                    }
+                    let packets = j1939_packets(buf.len());
+                    let cm = if etp {
+                        let mut payload = alloc::vec![0x14u8];
+                        payload.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+                        payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
+                        j1939_frame(state.prio, j1939::PGN_ETP_CM, dest_addr, src_addr, &payload)
+                    } else if bam {
+                        let mut payload = alloc::vec![0x20u8];
+                        payload.extend_from_slice(&(buf.len() as u16).to_le_bytes());
+                        payload.push(packets as u8);
+                        payload.push(0xff);
+                        payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
+                        j1939_frame(
+                            state.prio,
+                            j1939::PGN_TP_CM,
+                            j1939::NO_ADDR,
+                            src_addr,
+                            &payload,
+                        )
+                    } else {
+                        let mut payload = alloc::vec![0x10u8];
+                        payload.extend_from_slice(&(buf.len() as u16).to_le_bytes());
+                        payload.push(packets as u8);
+                        payload.push(0xff);
+                        payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
+                        j1939_frame(state.prio, j1939::PGN_TP_CM, dest_addr, src_addr, &payload)
+                    };
+                    state.tx = Some(J1939TxSession {
+                        pgn,
+                        dest_addr,
+                        src_addr,
+                        data: buf.to_vec(),
+                        next_packet: 1,
+                        block_start: 1,
+                        block_remaining: None,
+                        etp,
+                        bam,
+                        deadline: Some(now.saturating_add(if bam {
+                            J1939_BAM_DELAY_NS
+                        } else {
+                            J1939_TP_TIMEOUT_NS
+                        })),
+                    });
+                    (bound.ifindex, cm, true)
+                }
+            }
+        };
+        if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id)) {
+            if session_started {
+                let mut inner = self.inner.lock();
+                if let ProtoState::J1939(state) = &mut inner.proto {
+                    state.tx = None;
+                }
+            }
+            return Err(e);
+        }
+        self.wake_readers();
+        arm_timer();
+        Ok(buf.len())
+    }
+}
+
+/// Data-transfer frames for the granted block of a TX
+/// session. ETP blocks are preceded by a DPO frame naming
+/// the packet offset.
+fn j1939_tx_pump(state: &mut J1939State, now: u64) -> Vec<CanFrame> {
+    let mut frames = Vec::new();
+    let prio = state.prio;
+    let Some(tx) = &mut state.tx else {
+        return frames;
+    };
+    if tx.etp && tx.block_remaining.is_some_and(|b| b > 0) {
+        let mut payload = alloc::vec![0x16u8, tx.block_remaining.unwrap_or(0) as u8];
+        payload.extend_from_slice(&(tx.next_packet - 1).to_le_bytes()[..3]);
+        payload.extend_from_slice(&tx.pgn.to_le_bytes()[..3]);
+        frames.push(j1939_frame(
+            prio,
+            j1939::PGN_ETP_CM,
+            tx.dest_addr,
+            tx.src_addr,
+            &payload,
+        ));
+    }
+    loop {
+        let Some(tx) = &mut state.tx else {
+            break;
+        };
+        let packets = j1939_packets(tx.data.len());
+        if tx.next_packet > packets {
+            break;
+        }
+        if tx.bam {
+            // One DT per BAM interval; the tick re-arms.
+            tx.deadline = Some(now.saturating_add(J1939_BAM_DELAY_NS));
+            if !frames.is_empty() {
+                break;
+            }
+        } else {
+            match tx.block_remaining {
+                Some(0) | None => {
+                    tx.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        let start = (tx.next_packet as usize - 1) * 7;
+        let end = (start + 7).min(tx.data.len());
+        let wire_seq = if tx.etp {
+            tx.next_packet - tx.block_start + 1
+        } else {
+            tx.next_packet
+        };
+        let mut payload = alloc::vec![wire_seq as u8];
+        payload.extend_from_slice(&tx.data[start..end]);
+        while payload.len() < 8 {
+            payload.push(0xff);
+        }
+        let dt_pgn = if tx.etp {
+            j1939::PGN_ETP_DT
+        } else {
+            j1939::PGN_TP_DT
+        };
+        frames.push(j1939_frame(
+            prio,
+            dt_pgn,
+            tx.dest_addr,
+            tx.src_addr,
+            &payload,
+        ));
+        let tx = state.tx.as_mut().expect("tx checked above");
+        tx.next_packet += 1;
+        if let Some(block) = &mut tx.block_remaining {
+            *block = block.saturating_sub(1);
+        }
+        if tx.next_packet > packets {
+            if tx.bam {
+                // BAM has no acknowledgement; completion is
+                // the last DT leaving.
+                let tx = state.tx.take().expect("tx checked above");
+                let _ = tx;
+            } else {
+                tx.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
+            }
+            break;
+        }
+        if tx.bam {
+            break;
+        }
+    }
+    frames
+}
+
+type J1939Offer = (Vec<TxAction>, Vec<CanMessage>, Vec<CanMessage>, Option<i32>);
+
+fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64) -> J1939Offer {
+    let mut actions = Vec::new();
+    let mut messages = Vec::new();
+    let mut err_messages = Vec::new();
+    let mut pending_error = None;
+    let Some(bound) = state.bound else {
+        return (actions, messages, err_messages, pending_error);
+    };
+    if bound.ifindex != ifindex {
+        return (actions, messages, err_messages, pending_error);
+    }
+    let Some((prio, pgn, dest_addr, src_addr)) = j1939_decode(frame) else {
+        return (actions, messages, err_messages, pending_error);
+    };
+    let payload = frame.payload();
+    let src_name = j1939_name_for_addr(ifindex, src_addr);
+    let local = state.local_addr(ifindex);
+
+    // Address claims update the NAME/address registry for
+    // every socket, then deliver like any other PGN.
+    if pgn == j1939::PGN_ADDRESS_CLAIMED && payload.len() == 8 && src_addr != j1939::IDLE_ADDR {
+        let name = u64::from_le_bytes(payload.try_into().expect("8 bytes checked"));
+        // Our own claim looped back to a local socket is
+        // not bus validation: a pending local claim stays
+        // pending until its 250 ms silence expires.
+        let local_pending = J1939_CLAIMS.lock().iter().any(|c| {
+            c.ifindex == ifindex && c.name == name && c.addr == src_addr && c.owner.is_some()
+        });
+        if name != j1939::NO_NAME && !local_pending {
+            j1939_register_claim(ifindex, name, src_addr, true, None, None);
+        }
+    }
+
+    match pgn {
+        j1939::PGN_TP_CM | j1939::PGN_ETP_CM => {
+            let etp = pgn == j1939::PGN_ETP_CM;
+            if payload.is_empty() {
+                return (actions, messages, err_messages, pending_error);
+            }
+            let control = payload[0];
+            let cm_pgn = if payload.len() >= 8 {
+                u32::from_le_bytes([payload[5], payload[6], payload[7], 0])
+            } else {
+                j1939::NO_PGN
+            };
+            match control {
+                // RTS (TP 0x10, ETP 0x14) and BAM (0x20).
+                0x10 | 0x14 | 0x20 => {
+                    let bam = control == 0x20;
+                    if !bam && local != Some(dest_addr) {
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    if cm_pgn > j1939::PGN_MAX
+                        || !state.accepts(ifindex, cm_pgn, src_addr, dest_addr)
+                    {
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    let total = if etp {
+                        if payload.len() < 8 {
+                            return (actions, messages, err_messages, pending_error);
+                        }
+                        u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]])
+                            as usize
+                    } else {
+                        if payload.len() < 8 {
+                            return (actions, messages, err_messages, pending_error);
+                        }
+                        u16::from_le_bytes([payload[1], payload[2]]) as usize
+                    };
+                    if total <= CAN_MAX_DLEN || total > ISOTP_MAX_PAYLOAD {
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    state
+                        .rx
+                        .retain(|s| !(s.src_addr == src_addr && s.pgn == cm_pgn));
+                    state.rx.push(J1939RxSession {
+                        pgn: cm_pgn,
+                        src_addr,
+                        src_name,
+                        dest_addr,
+                        total,
+                        data: Vec::new(),
+                        next_packet: 1,
+                        block_start: 1,
+                        since_cts: 0,
+                        etp,
+                        bam,
+                        deadline: Some(now.saturating_add(J1939_TP_TIMEOUT_NS)),
+                    });
+                    if !bam {
+                        let dest = local.expect("unicast checked above");
+                        let cts = if etp {
+                            let mut payload = alloc::vec![0x15u8, J1939_CTS_BLOCK, 0xff, 0xff];
+                            payload.push(0xff);
+                            payload.extend_from_slice(&cm_pgn.to_le_bytes()[..3]);
+                            j1939_frame(state.prio, j1939::PGN_ETP_CM, src_addr, dest, &payload)
+                        } else {
+                            let mut payload = alloc::vec![0x11u8, J1939_CTS_BLOCK, 1, 0xff, 0xff];
+                            payload.extend_from_slice(&cm_pgn.to_le_bytes()[..3]);
+                            j1939_frame(state.prio, j1939::PGN_TP_CM, src_addr, dest, &payload)
+                        };
+                        actions.push((ifindex, cts, None));
+                    }
+                }
+                // CTS (TP 0x11, ETP 0x15).
+                0x11 | 0x15 => {
+                    if local != Some(dest_addr) || payload.len() < 8 {
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    if let Some(tx) = &mut state.tx {
+                        if tx.pgn == cm_pgn && tx.dest_addr == src_addr {
+                            tx.block_remaining = Some(payload[1] as u32);
+                            if !etp {
+                                tx.next_packet = payload[2] as u32;
+                            }
+                            tx.block_start = tx.next_packet;
+                            tx.deadline = None;
+                        }
+                    }
+                    for frame in j1939_tx_pump(state, now) {
+                        actions.push((ifindex, frame, None));
+                    }
+                }
+                // ETP DPO (0x16): packet offset for the DTs
+                // that follow.
+                0x16 => {
+                    if payload.len() < 8 {
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    let offset = u32::from_le_bytes([payload[2], payload[3], payload[4], 0]);
+                    if let Some(session) = state
+                        .rx
+                        .iter_mut()
+                        .find(|s| s.src_addr == src_addr && s.pgn == cm_pgn && s.etp)
+                    {
+                        session.next_packet = offset + 1;
+                        session.block_start = session.next_packet;
+                        session.since_cts = 0;
+                        session.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
+                    }
+                }
+                // End of message acknowledgement (TP 0x13,
+                // ETP 0x17).
+                0x13 | 0x17 => {
+                    if let Some(tx) = state
+                        .tx
+                        .take_if(|tx| tx.pgn == cm_pgn && tx.dest_addr == src_addr)
+                    {
+                        if state.errqueue {
+                            err_messages.push(CanMessage {
+                                data: tx.data,
+                                addr: CanAddr {
+                                    ifindex,
+                                    name: bound.name,
+                                    pgn: tx.pgn,
+                                    addr: tx.src_addr,
+                                    ..CanAddr::default()
+                                },
+                            });
+                        }
+                    }
+                }
+                // Abort (0xff).
+                0xff => {
+                    state
+                        .rx
+                        .retain(|s| !(s.src_addr == src_addr && s.pgn == cm_pgn));
+                    if state
+                        .tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.pgn == cm_pgn && tx.dest_addr == src_addr)
+                    {
+                        state.tx = None;
+                        pending_error = Some(errno::ECONNREFUSED);
+                    }
+                }
+                _ => {}
+            }
+            return (actions, messages, err_messages, pending_error);
+        }
+        j1939::PGN_TP_DT | j1939::PGN_ETP_DT => {
+            let etp = pgn == j1939::PGN_ETP_DT;
+            if payload.is_empty() {
+                return (actions, messages, err_messages, pending_error);
+            }
+            let seq = payload[0] as u32;
+            let Some(index) = state.rx.iter().position(|s| {
+                s.src_addr == src_addr && s.etp == etp && (s.bam || local == Some(s.dest_addr))
+            }) else {
+                return (actions, messages, err_messages, pending_error);
+            };
+            let session = &mut state.rx[index];
+            // TP sequence numbers are absolute; ETP sequence
+            // numbers restart within each DPO block, which
+            // next_packet already tracks absolutely, so the
+            // wire byte is compared modulo the block grant.
+            let expected_wire = if etp {
+                (session.next_packet - session.block_start + 1) as u8
+            } else {
+                session.next_packet as u8
+            };
+            if seq as u8 != expected_wire {
+                let session = state.rx.remove(index);
+                if !session.bam {
+                    if let Some(dest) = local {
+                        let mut payload = alloc::vec![0xffu8, 1, 0xff, 0xff, 0xff];
+                        payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+                        actions.push((
+                            ifindex,
+                            j1939_frame(
+                                state.prio,
+                                if etp {
+                                    j1939::PGN_ETP_CM
+                                } else {
+                                    j1939::PGN_TP_CM
+                                },
+                                src_addr,
+                                dest,
+                                &payload,
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                pending_error = Some(errno::EPROTO);
+                return (actions, messages, err_messages, pending_error);
+            }
+            let take = (payload.len() - 1).min(session.total - session.data.len());
+            session.data.extend_from_slice(&payload[1..1 + take]);
+            session.next_packet += 1;
+            session.since_cts += 1;
+            session.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
+            if session.data.len() >= session.total {
+                let session = state.rx.remove(index);
+                messages.push(CanMessage {
+                    data: session.data,
+                    addr: CanAddr {
+                        ifindex,
+                        name: session.src_name,
+                        pgn: session.pgn,
+                        addr: src_addr,
+                        ..CanAddr::default()
+                    },
+                });
+                if !session.bam {
+                    if let Some(dest) = local {
+                        let ack = if etp {
+                            let mut payload = alloc::vec![0x17u8];
+                            payload.extend_from_slice(&(session.total as u32).to_le_bytes());
+                            payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+                            j1939_frame(state.prio, j1939::PGN_ETP_CM, src_addr, dest, &payload)
+                        } else {
+                            let mut payload = alloc::vec![0x13u8];
+                            payload.extend_from_slice(&(session.total as u16).to_le_bytes());
+                            payload.push(j1939_packets(session.total) as u8);
+                            payload.push(0xff);
+                            payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+                            j1939_frame(state.prio, j1939::PGN_TP_CM, src_addr, dest, &payload)
+                        };
+                        actions.push((ifindex, ack, None));
+                    }
+                }
+            } else if !session.bam && session.since_cts >= J1939_CTS_BLOCK as u32 {
+                session.since_cts = 0;
+                session.block_start = session.next_packet;
+                if let Some(dest) = local {
+                    let cts = if etp {
+                        let mut payload = alloc::vec![0x15u8, J1939_CTS_BLOCK, 0xff, 0xff, 0xff];
+                        payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+                        j1939_frame(state.prio, j1939::PGN_ETP_CM, src_addr, dest, &payload)
+                    } else {
+                        let mut payload = alloc::vec![
+                            0x11u8,
+                            J1939_CTS_BLOCK,
+                            session.next_packet as u8,
+                            0xff,
+                            0xff,
+                        ];
+                        payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+                        j1939_frame(state.prio, j1939::PGN_TP_CM, src_addr, dest, &payload)
+                    };
+                    actions.push((ifindex, cts, None));
+                }
+            }
+            return (actions, messages, err_messages, pending_error);
+        }
+        _ => {}
+    }
+
+    if state.accepts(ifindex, pgn, src_addr, dest_addr) {
+        let _ = prio;
+        messages.push(CanMessage {
+            data: payload.to_vec(),
+            addr: CanAddr {
+                ifindex,
+                name: src_name,
+                pgn,
+                addr: src_addr,
+                ..CanAddr::default()
+            },
+        });
+    }
+    (actions, messages, err_messages, pending_error)
+}
+
+fn j1939_tick(state: &mut J1939State, now: u64, origin: u64) -> (Vec<TxAction>, Option<i32>) {
+    let mut actions = Vec::new();
+    let mut pending_error = None;
+    let Some(bound) = state.bound else {
+        return (actions, pending_error);
+    };
+    if state
+        .tx
+        .as_ref()
+        .is_some_and(|tx| tx.deadline.is_some_and(|d| d <= now))
+    {
+        if state.tx.as_ref().is_some_and(|tx| tx.bam) {
+            for frame in j1939_tx_pump(state, now) {
+                actions.push((bound.ifindex, frame, Some(origin)));
+            }
+        } else {
+            let tx = state.tx.take().expect("tx checked above");
+            pending_error = Some(errno::ETIMEDOUT);
+            let mut payload = alloc::vec![0xffu8, 3, 0xff, 0xff, 0xff];
+            payload.extend_from_slice(&tx.pgn.to_le_bytes()[..3]);
+            actions.push((
+                bound.ifindex,
+                j1939_frame(
+                    state.prio,
+                    if tx.etp {
+                        j1939::PGN_ETP_CM
+                    } else {
+                        j1939::PGN_TP_CM
+                    },
+                    tx.dest_addr,
+                    tx.src_addr,
+                    &payload,
+                ),
+                Some(origin),
+            ));
+        }
+    }
+    let local = state.local_addr(bound.ifindex);
+    let mut i = 0;
+    while i < state.rx.len() {
+        if state.rx[i].deadline.is_some_and(|d| d <= now) {
+            let session = state.rx.remove(i);
+            if !session.bam {
+                if let Some(dest) = local {
+                    let mut payload = alloc::vec![0xffu8, 3, 0xff, 0xff, 0xff];
+                    payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+                    actions.push((
+                        bound.ifindex,
+                        j1939_frame(
+                            state.prio,
+                            if session.etp {
+                                j1939::PGN_ETP_CM
+                            } else {
+                                j1939::PGN_TP_CM
+                            },
+                            session.src_addr,
+                            dest,
+                            &payload,
+                        ),
+                        Some(origin),
+                    ));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (actions, pending_error)
+}
+
+fn j1939_has_timer(state: &J1939State) -> bool {
+    state.tx.as_ref().is_some_and(|tx| tx.deadline.is_some())
+        || state.rx.iter().any(|s| s.deadline.is_some())
+}
+
+// ── Socket core ──────────────────────────────────────────────────
+
+enum ProtoState {
+    Raw,
+    Bcm(BcmState),
+    Isotp(IsotpState),
+    J1939(J1939State),
+}
+
+impl ProtoState {
+    fn new(protocol: u32) -> Self {
+        match protocol {
+            CAN_BCM => Self::Bcm(BcmState::default()),
+            CAN_ISOTP => Self::Isotp(IsotpState::default()),
+            CAN_J1939 => Self::J1939(J1939State::default()),
+            _ => Self::Raw,
+        }
+    }
+}
+
+fn enqueue_locked(inner: &mut SockInner, message: CanMessage) -> bool {
+    let charge = message.data.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
+    if inner.rmem + charge > inner.rcvbuf {
+        return false;
+    }
+    inner.rmem += charge;
+    inner.queue.push_back(message);
+    true
+}
+
+fn enqueue_err_locked(inner: &mut SockInner, message: CanMessage) {
+    // The error queue is bounded by the same receive buffer
+    // accounting in Linux; a full queue drops the report.
+    if inner.err_queue.len() < 16 {
+        inner.err_queue.push_back(message);
+    }
+}
+
+impl CanSock {
+    pub fn protocol(&self) -> u32 {
+        self.protocol
+    }
+
+    fn wake_readers(&self) {
+        let mask = self.poll_mask();
+        self.readiness
+            .set(mask, !mask & (POLL_IN | POLL_OUT | POLL_ERR));
+    }
+
+    fn has_timer(&self) -> bool {
+        let inner = self.inner.lock();
+        if inner.released {
+            return false;
+        }
+        match &inner.proto {
+            ProtoState::Raw => false,
+            ProtoState::Bcm(state) => bcm_has_timer(state),
+            ProtoState::Isotp(state) => isotp_has_timer(state),
+            ProtoState::J1939(state) => j1939_has_timer(state),
+        }
+    }
+
+    fn tick(&self, now: u64) -> Vec<TxAction> {
+        let (actions, queued) = {
+            let mut inner = self.inner.lock();
+            if inner.released {
+                return Vec::new();
+            }
+            let (actions, messages, err_messages, pending_error) = match &mut inner.proto {
+                ProtoState::Raw => (Vec::new(), Vec::new(), Vec::new(), None),
+                ProtoState::Bcm(state) => {
+                    let (actions, messages) = bcm_tick(state, now, self.id);
+                    (actions, messages, Vec::new(), None)
+                }
+                ProtoState::Isotp(state) => {
+                    let (actions, pending_error) = isotp_tick(state, now, self.id);
+                    (actions, Vec::new(), Vec::new(), pending_error)
+                }
+                ProtoState::J1939(state) => {
+                    let (actions, pending_error) = j1939_tick(state, now, self.id);
+                    (actions, Vec::new(), Vec::new(), pending_error)
+                }
+            };
+            let mut queued = false;
+            for message in messages {
+                queued |= enqueue_locked(&mut inner, message);
+            }
+            for message in err_messages {
+                enqueue_err_locked(&mut inner, message);
+                queued = true;
+            }
+            if pending_error.is_some() {
+                inner.pending_error = pending_error;
+                queued = true;
+            }
+            (actions, queued)
+        };
+        if queued || !actions.is_empty() {
+            self.wake_readers();
+        }
+        actions
+    }
+
+    /// `bind` for every protocol: `CAN_RAW` and `CAN_ISOTP`
+    /// and `CAN_J1939` bind; `CAN_BCM` is `sock_no_bind`
+    /// (it connects instead).
+    pub fn bind_addr(&self, addr: CanAddr) -> Result<(), i32> {
+        match self.protocol {
+            CAN_RAW => self.bind(addr.ifindex),
+            CAN_BCM => Err(errno::EOPNOTSUPP),
+            CAN_ISOTP => {
+                if addr.ifindex != 0 && (self.net_ns_id != 0 || device_info(addr.ifindex).is_none())
+                {
+                    return Err(errno::ENODEV);
+                }
+                let sanitize = |id: u32| -> u32 {
+                    if id == NO_CAN_ID {
+                        NO_CAN_ID
+                    } else if id & CAN_EFF_FLAG != 0 {
+                        id & (CAN_EFF_FLAG | CAN_EFF_MASK)
+                    } else {
+                        id & CAN_SFF_MASK
+                    }
+                };
+                let rx_id = sanitize(addr.rx_id);
+                let tx_id = sanitize(addr.tx_id);
+                let mut inner = self.inner.lock();
+                let ProtoState::Isotp(state) = &mut inner.proto else {
+                    return Err(errno::EINVAL);
+                };
+                if state.bound.is_some() {
+                    return Err(errno::EINVAL);
+                }
+                let broadcast = state.opts.flags & (isotp::SF_BROADCAST | isotp::CF_BROADCAST) != 0;
+                if !broadcast && (rx_id == NO_CAN_ID || tx_id == NO_CAN_ID) {
+                    return Err(errno::EINVAL);
+                }
+                if tx_id == NO_CAN_ID {
+                    return Err(errno::EINVAL);
+                }
+                if rx_id == tx_id && state.opts.flags & isotp::SF_BROADCAST == 0 {
+                    return Err(errno::EINVAL);
+                }
+                if state.is_fd() {
+                    if let Some(info) = device_info(addr.ifindex) {
+                        if !info.fd_capable {
+                            return Err(errno::EINVAL);
+                        }
+                    }
+                }
+                state.bound = Some(CanAddr {
+                    ifindex: addr.ifindex,
+                    rx_id,
+                    tx_id,
+                    ..CanAddr::default()
+                });
+                inner.bound_ifindex = addr.ifindex;
+                Ok(())
+            }
+            CAN_J1939 => {
+                if addr.ifindex == 0 || self.net_ns_id != 0 || device_info(addr.ifindex).is_none() {
+                    return Err(errno::ENODEV);
+                }
+                if addr.pgn != j1939::NO_PGN
+                    && (addr.pgn > j1939::PGN_MAX
+                        || (j1939_is_pdu1(addr.pgn) && addr.pgn & 0xff != 0))
+                {
+                    return Err(errno::EINVAL);
+                }
+                let mut inner = self.inner.lock();
+                let ProtoState::J1939(state) = &mut inner.proto else {
+                    return Err(errno::EINVAL);
+                };
+                // Re-binding is the address-claim restart
+                // path in Linux, so it replaces the local
+                // address and keeps peer/filters.
+                state.bound = Some(addr);
+                inner.bound_ifindex = addr.ifindex;
+                Ok(())
+            }
+            _ => Err(errno::EINVAL),
+        }
+    }
+
+    /// `connect` for every protocol: `CAN_BCM` connects to
+    /// an interface, `CAN_J1939` sets the default peer;
+    /// `CAN_RAW`/`CAN_ISOTP` are `sock_no_connect`.
+    pub fn connect_addr(&self, addr: CanAddr) -> Result<(), i32> {
+        match self.protocol {
+            CAN_BCM => {
+                if addr.ifindex != 0 && (self.net_ns_id != 0 || device_info(addr.ifindex).is_none())
+                {
+                    return Err(errno::ENODEV);
+                }
+                let mut inner = self.inner.lock();
+                let ProtoState::Bcm(state) = &mut inner.proto else {
+                    return Err(errno::EINVAL);
+                };
+                state.connected_ifindex = Some(addr.ifindex);
+                inner.bound_ifindex = addr.ifindex;
+                Ok(())
+            }
+            CAN_J1939 => {
+                if addr.pgn != j1939::NO_PGN
+                    && (addr.pgn > j1939::PGN_MAX
+                        || (j1939_is_pdu1(addr.pgn) && addr.pgn & 0xff != 0))
+                {
+                    return Err(errno::EINVAL);
+                }
+                let mut inner = self.inner.lock();
+                let ProtoState::J1939(state) = &mut inner.proto else {
+                    return Err(errno::EINVAL);
+                };
+                if let Some(bound) = state.bound {
+                    if addr.ifindex != 0 && addr.ifindex != bound.ifindex {
+                        return Err(errno::EINVAL);
+                    }
+                }
+                state.peer = Some(addr);
+                Ok(())
+            }
+            _ => Err(errno::EOPNOTSUPP),
+        }
+    }
+
+    /// `can_getname` for the local address.
+    pub fn local_addr(&self) -> CanAddr {
+        let inner = self.inner.lock();
+        match &inner.proto {
+            ProtoState::Raw => CanAddr {
+                ifindex: inner.bound_ifindex,
+                ..CanAddr::default()
+            },
+            ProtoState::Bcm(state) => CanAddr {
+                ifindex: state.connected_ifindex.unwrap_or(0),
+                ..CanAddr::default()
+            },
+            ProtoState::Isotp(state) => state.bound.unwrap_or_default(),
+            ProtoState::J1939(state) => {
+                let mut addr = state.bound.unwrap_or_default();
+                if addr.name != j1939::NO_NAME {
+                    if let Some(claimed) = j1939_claimed_addr(addr.ifindex, addr.name) {
+                        addr.addr = claimed;
+                    }
+                }
+                addr
+            }
+        }
+    }
+
+    /// `can_getname` for the peer address.
+    pub fn peer_addr(&self) -> Result<CanAddr, i32> {
+        let inner = self.inner.lock();
+        match &inner.proto {
+            ProtoState::Bcm(state) => state
+                .connected_ifindex
+                .map(|ifindex| CanAddr {
+                    ifindex,
+                    ..CanAddr::default()
+                })
+                .ok_or(errno::ENOTCONN),
+            ProtoState::J1939(state) => state.peer.ok_or(errno::ENOTCONN),
+            _ => Err(errno::EOPNOTSUPP),
+        }
+    }
+
+    /// `sendmsg` for every protocol.
+    pub fn send_msg(&self, buf: &[u8], addr: Option<CanAddr>) -> Result<usize, i32> {
+        match self.protocol {
+            CAN_RAW => self.send(buf, addr.map(|a| a.ifindex)),
+            CAN_BCM => self.bcm_send(buf),
+            CAN_ISOTP => self.isotp_send(buf),
+            CAN_J1939 => self.j1939_send(buf, addr),
+            _ => Err(errno::EINVAL),
+        }
+    }
+
+    /// `recvmsg` for every protocol: `(copied, full_len,
+    /// peer address)`. With `errqueue`, drains the
+    /// `MSG_ERRQUEUE` reports instead of the receive queue.
+    pub fn recv_msg(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        errqueue: bool,
+    ) -> Result<(usize, usize, CanAddr), i32> {
+        let result = {
+            let mut inner = self.inner.lock();
+            let queue = if errqueue {
+                &mut inner.err_queue
+            } else {
+                &mut inner.queue
+            };
+            let Some(message) = queue.front().cloned() else {
+                if !errqueue {
+                    if let Some(error) = inner.pending_error.take() {
+                        return Err(error);
+                    }
+                }
+                return Err(errno::EAGAIN);
+            };
+            if !peek {
+                queue.pop_front();
+                if !errqueue {
+                    inner.rmem = inner.rmem.saturating_sub(
+                        message.data.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD,
+                    );
+                }
+            }
+            let copied = message.data.len().min(buf.len());
+            buf[..copied].copy_from_slice(&message.data[..copied]);
+            (copied, message.data.len(), message.addr)
+        };
+        self.wake_readers();
+        Ok(result)
+    }
+
+    pub fn set_broadcast(&self, value: bool) {
+        let mut inner = self.inner.lock();
+        inner.broadcast = value;
+        if let ProtoState::J1939(state) = &mut inner.proto {
+            state.broadcast = value;
+        }
+    }
+
+    pub fn broadcast(&self) -> bool {
+        self.inner.lock().broadcast
+    }
+
+    // ISO-TP options. Linux requires them before bind
+    // (`-EISCONN` afterwards).
+    pub fn isotp_options(&self) -> Option<IsotpOptions> {
+        match &self.inner.lock().proto {
+            ProtoState::Isotp(state) => Some(state.opts),
+            _ => None,
+        }
+    }
+
+    pub fn set_isotp_options(&self, opts: IsotpOptions) -> Result<(), i32> {
+        if opts.flags & !isotp::FLAG_MASK != 0
+            || (opts.flags & isotp::SF_BROADCAST != 0 && opts.flags & isotp::CF_BROADCAST != 0)
+        {
+            return Err(errno::EINVAL);
+        }
+        let mut inner = self.inner.lock();
+        let ProtoState::Isotp(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        if state.bound.is_some() {
+            return Err(errno::EISCONN);
+        }
+        state.opts = opts;
+        Ok(())
+    }
+
+    pub fn isotp_fc_options(&self) -> Option<IsotpFcOptions> {
+        match &self.inner.lock().proto {
+            ProtoState::Isotp(state) => Some(state.fc),
+            _ => None,
+        }
+    }
+
+    pub fn set_isotp_fc_options(&self, fc: IsotpFcOptions) -> Result<(), i32> {
+        let mut inner = self.inner.lock();
+        let ProtoState::Isotp(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        if state.bound.is_some() {
+            return Err(errno::EISCONN);
+        }
+        state.fc = fc;
+        Ok(())
+    }
+
+    pub fn isotp_ll_options(&self) -> Option<IsotpLlOptions> {
+        match &self.inner.lock().proto {
+            ProtoState::Isotp(state) => Some(state.ll),
+            _ => None,
+        }
+    }
+
+    pub fn set_isotp_ll_options(&self, ll: IsotpLlOptions) -> Result<(), i32> {
+        if ll.mtu != CAN_MTU as u8 && ll.mtu != CANFD_MTU as u8 {
+            return Err(errno::EINVAL);
+        }
+        if !matches!(ll.tx_dl, 8 | 12 | 16 | 20 | 24 | 32 | 48 | 64) {
+            return Err(errno::EINVAL);
+        }
+        if ll.mtu == CAN_MTU as u8 && (ll.tx_dl > CAN_MAX_DLEN as u8 || ll.tx_flags != 0) {
+            return Err(errno::EINVAL);
+        }
+        if ll.tx_flags & !(CANFD_BRS | CANFD_ESI | CANFD_FDF) != 0 {
+            return Err(errno::EINVAL);
+        }
+        let mut inner = self.inner.lock();
+        let ProtoState::Isotp(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        if state.bound.is_some() {
+            return Err(errno::EISCONN);
+        }
+        state.ll = ll;
+        Ok(())
+    }
+
+    /// `(tx_stmin_us, rx_stmin_us)`.
+    pub fn isotp_stmin(&self) -> Option<(u32, u32)> {
+        match &self.inner.lock().proto {
+            ProtoState::Isotp(state) => Some((state.tx_stmin_us, state.rx_stmin_us)),
+            _ => None,
+        }
+    }
+
+    pub fn set_isotp_stmin(&self, tx: bool, us: u32) -> Result<(), i32> {
+        if us > 1_000_000 {
+            return Err(errno::EINVAL);
+        }
+        let mut inner = self.inner.lock();
+        let ProtoState::Isotp(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        if state.bound.is_some() {
+            return Err(errno::EISCONN);
+        }
+        if tx {
+            state.tx_stmin_us = us;
+        } else {
+            state.rx_stmin_us = us;
+        }
+        Ok(())
+    }
+
+    // J1939 options.
+    pub fn j1939_filters(&self) -> Option<Vec<J1939Filter>> {
+        match &self.inner.lock().proto {
+            ProtoState::J1939(state) => Some(state.filters.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn set_j1939_filters(&self, filters: Vec<J1939Filter>) -> Result<(), i32> {
+        let mut inner = self.inner.lock();
+        let ProtoState::J1939(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        state.filters = filters;
+        Ok(())
+    }
+
+    pub fn j1939_promisc(&self) -> Option<bool> {
+        match &self.inner.lock().proto {
+            ProtoState::J1939(state) => Some(state.promisc),
+            _ => None,
+        }
+    }
+
+    pub fn set_j1939_promisc(&self, value: bool) -> Result<(), i32> {
+        let mut inner = self.inner.lock();
+        let ProtoState::J1939(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        state.promisc = value;
+        Ok(())
+    }
+
+    pub fn j1939_prio(&self) -> Option<u8> {
+        match &self.inner.lock().proto {
+            ProtoState::J1939(state) => Some(state.prio),
+            _ => None,
+        }
+    }
+
+    pub fn set_j1939_prio(&self, prio: u8) -> Result<(), i32> {
+        if prio > j1939::PRIO_MAX {
+            return Err(errno::EINVAL);
+        }
+        let mut inner = self.inner.lock();
+        let ProtoState::J1939(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        state.prio = prio;
+        Ok(())
+    }
+
+    pub fn j1939_errqueue(&self) -> Option<bool> {
+        match &self.inner.lock().proto {
+            ProtoState::J1939(state) => Some(state.errqueue),
+            _ => None,
+        }
+    }
+
+    pub fn set_j1939_errqueue(&self, value: bool) -> Result<(), i32> {
+        let mut inner = self.inner.lock();
+        let ProtoState::J1939(state) = &mut inner.proto else {
+            return Err(errno::ENOPROTOOPT);
+        };
+        state.errqueue = value;
+        Ok(())
+    }
+}
+
 // ── Sockets ──────────────────────────────────────────────────────
 
 struct SockInner {
     bound_ifindex: u32,
+    /// `CAN_RAW` receive registration happens at bind in
+    /// Linux (`can_rx_register` in `raw_bind`); an unbound
+    /// raw socket receives nothing, while bound-to-0
+    /// receives from every device.
+    raw_bound: bool,
     options: CanSocketOptions,
     filters: Vec<CanFilter>,
-    queue: VecDeque<(CanFrame, u32)>,
+    queue: VecDeque<CanMessage>,
+    err_queue: VecDeque<CanMessage>,
     rmem: usize,
     rcvbuf: usize,
     released: bool,
+    broadcast: bool,
+    pending_error: Option<i32>,
+    proto: ProtoState,
 }
 
 /// A `PF_CAN`/`CAN_RAW` socket (`struct can_sock` +
@@ -590,6 +3481,7 @@ struct SockInner {
 pub struct CanSock {
     id: u64,
     net_ns_id: u64,
+    protocol: u32,
     inner: IrqSafeSpinLock<SockInner>,
     readiness: Readiness,
 }
@@ -598,6 +3490,7 @@ impl core::fmt::Debug for CanSock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CanSock")
             .field("id", &self.id)
+            .field("protocol", &self.protocol)
             .field("net_ns_id", &self.net_ns_id)
             .finish_non_exhaustive()
     }
@@ -613,20 +3506,30 @@ fn live_socks() -> Vec<Arc<CanSock>> {
 }
 
 impl CanSock {
-    /// `can_create` + `raw_create` past the syscall layer's
-    /// checks: unbound, loopback on, one accept-all filter.
+    /// `can_create` plus the protocol's create: unbound,
+    /// loopback on, one accept-all filter for `CAN_RAW`.
     pub fn create(net_ns_id: u64, rcvbuf: usize) -> Arc<Self> {
+        Self::create_proto(net_ns_id, rcvbuf, CAN_RAW)
+    }
+
+    pub fn create_proto(net_ns_id: u64, rcvbuf: usize, protocol: u32) -> Arc<Self> {
         let sock = Arc::new(Self {
             id: NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed),
             net_ns_id,
+            protocol,
             inner: IrqSafeSpinLock::new(SockInner {
                 bound_ifindex: 0,
+                raw_bound: false,
                 options: CanSocketOptions::default(),
                 filters: alloc::vec![CanFilter::ALL],
                 queue: VecDeque::new(),
+                err_queue: VecDeque::new(),
                 rmem: 0,
                 rcvbuf,
                 released: false,
+                broadcast: false,
+                pending_error: None,
+                proto: ProtoState::new(protocol),
             }),
             readiness: Readiness::new(POLL_OUT),
         });
@@ -640,9 +3543,20 @@ impl CanSock {
 
     pub fn poll_mask(&self) -> u32 {
         let inner = self.inner.lock();
-        let mut mask = POLL_OUT;
+        let mut mask = 0;
+        let tx_busy = match &inner.proto {
+            ProtoState::Isotp(state) => state.tx.is_some(),
+            ProtoState::J1939(state) => state.tx.is_some(),
+            _ => false,
+        };
+        if !tx_busy {
+            mask |= POLL_OUT;
+        }
         if !inner.queue.is_empty() {
             mask |= POLL_IN;
+        }
+        if inner.pending_error.is_some() || !inner.err_queue.is_empty() {
+            mask |= POLL_ERR;
         }
         mask
     }
@@ -653,7 +3567,7 @@ impl CanSock {
             .lock()
             .queue
             .front()
-            .map_or(0, |(frame, _)| frame.pack().len())
+            .map_or(0, |message| message.data.len())
     }
 
     pub fn bound_ifindex(&self) -> u32 {
@@ -675,7 +3589,9 @@ impl CanSock {
         if ifindex != 0 && (self.net_ns_id != 0 || device_info(ifindex).is_none()) {
             return Err(errno::ENODEV);
         }
-        self.inner.lock().bound_ifindex = ifindex;
+        let mut inner = self.inner.lock();
+        inner.bound_ifindex = ifindex;
+        inner.raw_bound = true;
         Ok(())
     }
 
@@ -760,133 +3676,163 @@ impl CanSock {
         if frame.is_fd() && !options.fd_frames {
             return Err(errno::EINVAL);
         }
-        let (device, fd_capable, up) = {
-            let devices = DEVICES.lock();
-            let entry = devices
-                .iter()
-                .find(|e| e.ifindex == ifindex)
-                .ok_or(errno::ENXIO)?;
-            (entry.device.clone(), entry.fd_capable, entry.up)
-        };
+        let fd_capable = device_info(ifindex).ok_or(errno::ENXIO)?.fd_capable;
         if frame.is_fd() && !fd_capable {
             return Err(errno::EMSGSIZE);
         }
-        if !up {
-            return Err(errno::ENETDOWN);
-        }
-        match device.transmit(&frame) {
-            Ok(()) => {
-                {
-                    let mut devices = DEVICES.lock();
-                    if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
-                        entry.stats.tx_frames += 1;
-                        entry.stats.tx_bytes += frame.len as u64;
-                    }
-                }
-                deliver_rx(ifindex, &frame, Some(self.id));
-                Ok(buf.len())
-            }
-            Err(e) => {
-                let mut devices = DEVICES.lock();
-                if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
-                    entry.stats.tx_errors += 1;
-                }
-                Err(e)
-            }
-        }
+        transmit_frame(ifindex, &frame, Some(self.id))?;
+        Ok(buf.len())
     }
 
     /// Dequeue one received frame: `(copied, full_len,
-    /// ifindex)`. `peek` leaves it queued.
+    /// ifindex)`. `peek` leaves it queued. The `CAN_RAW`
+    /// shape of [`Self::recv_msg`].
     pub fn recv(&self, buf: &mut [u8], peek: bool) -> Result<(usize, usize, u32), i32> {
-        let (frame, ifindex) = {
-            let mut inner = self.inner.lock();
-            let Some((frame, ifindex)) = inner.queue.front().copied() else {
-                return Err(errno::EAGAIN);
-            };
-            if !peek {
-                inner.queue.pop_front();
-                inner.rmem = inner
-                    .rmem
-                    .saturating_sub(frame.pack().len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD);
-                if inner.queue.is_empty() {
-                    self.readiness.set(0, POLL_IN);
-                }
-            }
-            (frame, ifindex)
-        };
-        let packed = frame.pack();
-        let copied = packed.len().min(buf.len());
-        buf[..copied].copy_from_slice(&packed[..copied]);
-        Ok((copied, packed.len(), ifindex))
+        let (copied, full_len, addr) = self.recv_msg(buf, peek, false)?;
+        Ok((copied, full_len, addr.ifindex))
     }
 
-    /// Queue one frame if this socket's binding, filters and
-    /// loopback options admit it. `origin` is the sending
-    /// socket's id for locally transmitted frames, `None`
-    /// for wire reception.
+    /// Queue one frame if this socket's protocol admits
+    /// it. `origin` is the sending socket's id for locally
+    /// transmitted frames, `None` for wire reception.
+    /// Protocol responses (flow control, CTS, …) are
+    /// transmitted after the socket lock drops.
     fn offer(&self, ifindex: u32, frame: &CanFrame, origin: Option<u64>) {
         if self.net_ns_id != 0 {
             return;
         }
-        let mut inner = self.inner.lock();
-        if inner.released {
+        // A transport socket never receives its own frames;
+        // BCM subscriptions do see local transmissions, and
+        // CAN_RAW decides by its loopback options below.
+        if origin == Some(self.id) && matches!(self.protocol, CAN_ISOTP | CAN_J1939) {
             return;
         }
-        if inner.bound_ifindex != 0 && inner.bound_ifindex != ifindex {
-            return;
-        }
-        if frame.is_error() {
-            let class = frame.error_class().unwrap_or(0);
-            if inner.options.err_filter & class == 0 {
+        let now = now_ns();
+        let (mut actions, queued) = {
+            let mut inner = self.inner.lock();
+            if inner.released {
                 return;
             }
-        } else {
-            match origin {
-                Some(id) if id == self.id => {
-                    if !inner.options.loopback || !inner.options.recv_own_msgs {
-                        return;
+            let (actions, messages, err_messages, pending_error) = match &mut inner.proto {
+                ProtoState::Raw => {
+                    let mut messages = Vec::new();
+                    if inner.raw_bound
+                        && (inner.bound_ifindex == 0 || inner.bound_ifindex == ifindex)
+                    {
+                        let admit = if frame.is_error() {
+                            let class = frame.error_class().unwrap_or(0);
+                            inner.options.err_filter & class != 0
+                        } else {
+                            let loopback_ok = match origin {
+                                Some(id) if id == self.id => {
+                                    inner.options.loopback && inner.options.recv_own_msgs
+                                }
+                                Some(_) => inner.options.loopback,
+                                None => true,
+                            };
+                            let fd_ok = !frame.is_fd() || inner.options.fd_frames;
+                            let matched = if inner.options.join_filters {
+                                !inner.filters.is_empty()
+                                    && inner.filters.iter().all(|f| f.matches(frame.can_id))
+                            } else {
+                                inner.filters.iter().any(|f| f.matches(frame.can_id))
+                            };
+                            loopback_ok && fd_ok && matched
+                        };
+                        if admit {
+                            messages.push(CanMessage {
+                                data: frame.pack(),
+                                addr: CanAddr {
+                                    ifindex,
+                                    ..CanAddr::default()
+                                },
+                            });
+                        }
+                    }
+                    (Vec::new(), messages, Vec::new(), None)
+                }
+                ProtoState::Bcm(state) => {
+                    if frame.is_error() {
+                        (Vec::new(), Vec::new(), Vec::new(), None)
+                    } else {
+                        (
+                            Vec::new(),
+                            bcm_offer(state, ifindex, frame, now),
+                            Vec::new(),
+                            None,
+                        )
                     }
                 }
-                Some(_) => {
-                    if !inner.options.loopback {
-                        return;
-                    }
+                ProtoState::Isotp(state) => {
+                    let (actions, messages, pending_error) =
+                        isotp_offer(state, ifindex, frame, now);
+                    (actions, messages, Vec::new(), pending_error)
                 }
-                None => {}
-            }
-            // FD frames reach only sockets that opted in.
-            if frame.is_fd() && !inner.options.fd_frames {
-                return;
-            }
-            let matched = if inner.options.join_filters {
-                !inner.filters.is_empty() && inner.filters.iter().all(|f| f.matches(frame.can_id))
-            } else {
-                inner.filters.iter().any(|f| f.matches(frame.can_id))
+                ProtoState::J1939(state) => j1939_offer(state, ifindex, frame, now),
             };
-            if !matched {
-                return;
+            let mut queued = false;
+            for message in messages {
+                queued |= enqueue_locked(&mut inner, message);
+            }
+            for message in err_messages {
+                enqueue_err_locked(&mut inner, message);
+                queued = true;
+            }
+            if pending_error.is_some() {
+                inner.pending_error = pending_error;
+                queued = true;
+            }
+            (actions, queued)
+        };
+        for action in &mut actions {
+            if action.2.is_none() {
+                action.2 = Some(self.id);
             }
         }
-        let charge = frame.pack().len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
-        if inner.rmem + charge > inner.rcvbuf {
-            return;
+        if queued || !actions.is_empty() {
+            self.wake_readers();
         }
-        inner.rmem += charge;
-        inner.queue.push_back((*frame, ifindex));
-        drop(inner);
-        self.readiness.set(POLL_IN, 0);
+        queue_tx_actions(actions);
+        if self.has_timer() {
+            arm_timer();
+        }
     }
 
-    /// `raw_release`: leave the fan-out set.
+    /// Protocol release: leave the fan-out set, cancel
+    /// tasks and sessions. A validated J1939 NAME/address
+    /// assignment outlives the socket, as in Linux.
     pub fn release(&self) {
         {
             let mut inner = self.inner.lock();
             inner.released = true;
             inner.queue.clear();
+            inner.err_queue.clear();
             inner.rmem = 0;
+            inner.pending_error = None;
+            match &mut inner.proto {
+                ProtoState::Raw => {}
+                ProtoState::Bcm(state) => {
+                    state.tx.clear();
+                    state.rx.clear();
+                    state.connected_ifindex = None;
+                }
+                ProtoState::Isotp(state) => {
+                    state.tx = None;
+                    state.rx = None;
+                    state.bound = None;
+                }
+                ProtoState::J1939(state) => {
+                    state.tx = None;
+                    state.rx.clear();
+                }
+            }
         }
-        self.readiness.set(0, POLL_IN);
+        J1939_CLAIMS.lock().iter_mut().for_each(|claim| {
+            if claim.owner == Some(self.id) {
+                claim.owner = None;
+            }
+        });
+        self.readiness.set(0, POLL_IN | POLL_ERR);
         SOCKS
             .lock()
             .retain(|w| w.upgrade().is_some_and(|sock| !core::ptr::eq(&*sock, self)));
@@ -1055,6 +4001,393 @@ mod tests {
 
         tx.release();
         rx.release();
+        assert!(unregister_device(&name));
+    }
+    fn up_device() -> (String, u32, StdArc<FakeDevice>) {
+        let device = StdArc::new(FakeDevice::default());
+        let (name, ifindex) =
+            register_device("can%d", "fake_can", true, device.clone()).expect("register");
+        assert!(crate::iface::set_link_state(&name, true));
+        (name, ifindex, device)
+    }
+
+    /// Blocking-recv shape for fixtures: a local peer's
+    /// response may complete on another thread's drain, so
+    /// spin (driving the timer) until the message lands.
+    fn recv_eventually(sock: &CanSock, buf: &mut [u8]) -> (usize, usize, CanAddr) {
+        for _ in 0..10_000_000 {
+            match sock.recv_msg(buf, false, false) {
+                Ok(result) => return result,
+                Err(errno::EAGAIN) => {
+                    tick(now_ns());
+                    core::hint::spin_loop();
+                }
+                Err(e) => panic!("recv failed: {e}"),
+            }
+        }
+        panic!("recv timed out");
+    }
+
+    fn wait_tx_idle(sock: &CanSock) {
+        for _ in 0..10_000_000 {
+            if sock.poll_mask() & POLL_OUT != 0 {
+                return;
+            }
+            tick(now_ns());
+            core::hint::spin_loop();
+        }
+        panic!("tx never went idle");
+    }
+
+    fn bcm_msg(
+        opcode: u32,
+        flags: u32,
+        count: u32,
+        ival1_ns: u64,
+        ival2_ns: u64,
+        can_id: u32,
+        frames: &[CanFrame],
+    ) -> Vec<u8> {
+        bcm_build(
+            opcode, flags, count, ival1_ns, ival2_ns, can_id, frames, false,
+        )
+    }
+
+    #[test]
+    fn bcm_cyclic_content_filter_and_timeout() {
+        let (name, ifindex, device) = up_device();
+        let tx = CanSock::create_proto(0, 1 << 20, CAN_BCM);
+        let rx = CanSock::create_proto(0, 1 << 20, CAN_BCM);
+        // BCM connects; it does not bind.
+        assert_eq!(
+            tx.bind_addr(CanAddr {
+                ifindex,
+                ..CanAddr::default()
+            }),
+            Err(errno::EOPNOTSUPP)
+        );
+        for sock in [&tx, &rx] {
+            sock.connect_addr(CanAddr {
+                ifindex,
+                ..CanAddr::default()
+            })
+            .expect("connect");
+        }
+        // RX content filter: every data byte is relevant,
+        // 100 ms absence is a timeout.
+        let mut mask = CanFrame {
+            can_id: 0x42,
+            len: 8,
+            flags: 0,
+            data: [0; CANFD_MAX_DLEN],
+        };
+        mask.data[..8].fill(0xff);
+        rx.send_msg(
+            &bcm_msg(
+                bcm::RX_SETUP,
+                bcm::SETTIMER,
+                0,
+                100_000_000,
+                0,
+                0x42,
+                &[mask],
+            ),
+            None,
+        )
+        .expect("rx setup");
+
+        let frame = CanFrame::unpack(&classic(0x42, &[1, 2, 3])).expect("frame");
+        tx.send_msg(
+            &bcm_msg(
+                bcm::TX_SETUP,
+                bcm::SETTIMER | bcm::STARTTIMER | bcm::TX_COUNTEVT,
+                2,
+                10_000_000,
+                0,
+                0x42,
+                &[frame],
+            ),
+            None,
+        )
+        .expect("tx setup");
+        let mut buf = [0u8; 512];
+        let (n, _, addr) = recv_eventually(&rx, &mut buf);
+        assert_eq!(addr.ifindex, ifindex);
+        let (head, frames) = bcm_parse(&buf[..n]).expect("bcm head");
+        assert_eq!(head.opcode, bcm::RX_CHANGED);
+        assert_eq!(frames[0].payload(), &[1, 2, 3]);
+
+        // The count phase finishes on the tick: a second,
+        // unchanged frame (no RX_CHANGED) and TX_EXPIRED.
+        // The second cyclic frame may complete on another
+        // thread's drain; wait for it on the wire, then
+        // confirm it produced no RX_CHANGED.
+        for _ in 0..10_000_000 {
+            if device.sent.lock().len() >= 2 {
+                break;
+            }
+            tick(now_ns());
+            core::hint::spin_loop();
+        }
+        assert_eq!(device.sent.lock().len(), 2);
+        assert_eq!(rx.recv_msg(&mut buf, false, false), Err(errno::EAGAIN));
+        let (n, _, _) = recv_eventually(&tx, &mut buf);
+        assert_eq!(
+            bcm_parse(&buf[..n]).expect("head").0.opcode,
+            bcm::TX_EXPIRED
+        );
+
+        // Changed content reports again; absence times out.
+        let frame = CanFrame::unpack(&classic(0x42, &[9])).expect("frame");
+        tx.send_msg(&bcm_msg(bcm::TX_SEND, 0, 0, 0, 0, 0x42, &[frame]), None)
+            .expect("tx send");
+        let (n, _, _) = recv_eventually(&rx, &mut buf);
+        assert_eq!(bcm_parse(&buf[..n]).expect("head").1[0].payload(), &[9]);
+        let (n, _, _) = recv_eventually(&rx, &mut buf);
+        assert_eq!(
+            bcm_parse(&buf[..n]).expect("head").0.opcode,
+            bcm::RX_TIMEOUT
+        );
+
+        // Read/delete round-trip.
+        tx.send_msg(&bcm_msg(bcm::TX_READ, 0, 0, 0, 0, 0x42, &[]), None)
+            .expect("tx read");
+        let (n, _, _) = recv_eventually(&tx, &mut buf);
+        assert_eq!(bcm_parse(&buf[..n]).expect("head").0.opcode, bcm::TX_STATUS);
+        tx.send_msg(&bcm_msg(bcm::TX_DELETE, 0, 0, 0, 0, 0x42, &[]), None)
+            .expect("tx delete");
+        assert_eq!(
+            tx.send_msg(&bcm_msg(bcm::TX_DELETE, 0, 0, 0, 0, 0x42, &[]), None),
+            Err(errno::EINVAL)
+        );
+        tx.release();
+        rx.release();
+        assert!(unregister_device(&name));
+    }
+
+    #[test]
+    fn isotp_single_and_segmented_transfer() {
+        let (name, ifindex, _device) = up_device();
+        let a = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        let b = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        a.bind_addr(CanAddr {
+            ifindex,
+            rx_id: 0x124,
+            tx_id: 0x123,
+            ..CanAddr::default()
+        })
+        .expect("bind a");
+        b.bind_addr(CanAddr {
+            ifindex,
+            rx_id: 0x123,
+            tx_id: 0x124,
+            ..CanAddr::default()
+        })
+        .expect("bind b");
+        // Options are pre-bind only.
+        assert_eq!(
+            a.set_isotp_options(IsotpOptions::default()),
+            Err(errno::EISCONN)
+        );
+
+        a.send_msg(b"hello", None).expect("sf send");
+        let mut buf = [0u8; 8192];
+        let (n, full, addr) = recv_eventually(&b, &mut buf);
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(full, 5);
+        assert_eq!(addr.rx_id, 0x123);
+
+        // Segmented: FF, FC, CFs and block flow control
+        // complete synchronously between local sockets.
+        let payload: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        a.send_msg(&payload, None).expect("segmented send");
+        let (n, full, _) = recv_eventually(&b, &mut buf);
+        assert_eq!(full, payload.len());
+        assert_eq!(&buf[..n], &payload[..]);
+        wait_tx_idle(&a);
+
+        // FD link layer with escape single frame + segmented.
+        let c = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        let d = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        for sock in [&c, &d] {
+            sock.set_isotp_ll_options(IsotpLlOptions {
+                mtu: CANFD_MTU as u8,
+                tx_dl: 64,
+                tx_flags: CANFD_BRS,
+            })
+            .expect("ll opts");
+        }
+        c.bind_addr(CanAddr {
+            ifindex,
+            rx_id: 0x322,
+            tx_id: 0x321,
+            ..CanAddr::default()
+        })
+        .expect("bind c");
+        d.bind_addr(CanAddr {
+            ifindex,
+            rx_id: 0x321,
+            tx_id: 0x322,
+            ..CanAddr::default()
+        })
+        .expect("bind d");
+        let payload: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
+        c.send_msg(&payload, None).expect("fd send");
+        let (n, full, _) = recv_eventually(&d, &mut buf);
+        assert_eq!(full, payload.len());
+        assert_eq!(&buf[..n], &payload[..]);
+
+        a.release();
+        b.release();
+        c.release();
+        d.release();
+        assert!(unregister_device(&name));
+    }
+
+    #[test]
+    fn j1939_static_tp_bam_etp_and_address_claim() {
+        let (name, ifindex, _device) = up_device();
+        let a = CanSock::create_proto(0, 1 << 20, CAN_J1939);
+        let b = CanSock::create_proto(0, 1 << 20, CAN_J1939);
+        for (sock, addr) in [(&a, 0x20u8), (&b, 0x21u8)] {
+            sock.bind_addr(CanAddr {
+                ifindex,
+                addr,
+                ..CanAddr::default()
+            })
+            .expect("bind");
+            sock.set_broadcast(true);
+        }
+        let mut buf = [0u8; 8192];
+
+        // Unicast TP: RTS/CTS/DT/EndAck between local sockets.
+        let payload: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+        a.send_msg(
+            &payload,
+            Some(CanAddr {
+                ifindex,
+                pgn: 0x12300,
+                addr: 0x21,
+                ..CanAddr::default()
+            }),
+        )
+        .expect("tp send");
+        let (n, full, addr) = recv_eventually(&b, &mut buf);
+        assert_eq!((full, addr.pgn, addr.addr), (100, 0x12300, 0x20));
+        assert_eq!(&buf[..n], &payload[..]);
+        wait_tx_idle(&a);
+
+        // ETP above the TP size limit.
+        let payload: Vec<u8> = (0..2000u32).map(|i| (i % 253) as u8).collect();
+        a.send_msg(
+            &payload,
+            Some(CanAddr {
+                ifindex,
+                pgn: 0x12300,
+                addr: 0x21,
+                ..CanAddr::default()
+            }),
+        )
+        .expect("etp send");
+        let (n, full, _) = recv_eventually(&b, &mut buf);
+        assert_eq!(full, payload.len());
+        assert_eq!(&buf[..n], &payload[..]);
+
+        wait_tx_idle(&a);
+
+        // BAM broadcast, paced by the tick.
+        let payload = alloc::vec![0x5au8; 20];
+        a.send_msg(
+            &payload,
+            Some(CanAddr {
+                ifindex,
+                pgn: 0xfef1,
+                addr: j1939::NO_ADDR,
+                ..CanAddr::default()
+            }),
+        )
+        .expect("bam send");
+        let (n, full, addr) = recv_eventually(&b, &mut buf);
+        assert_eq!((full, addr.pgn), (20, 0xfef1));
+        assert_eq!(&buf[..n], &payload[..]);
+
+        // Address claim: validate after 250 ms, then a
+        // socket bound by NAME alone sends from the claimed
+        // address.
+        let claimer = CanSock::create_proto(0, 1 << 20, CAN_J1939);
+        claimer
+            .bind_addr(CanAddr {
+                ifindex,
+                name: 0x1234_5678,
+                addr: 0x30,
+                ..CanAddr::default()
+            })
+            .expect("bind claimer");
+        claimer.set_broadcast(true);
+        assert_eq!(
+            claimer.send_msg(
+                &0x9999u64.to_le_bytes(),
+                Some(CanAddr {
+                    ifindex,
+                    pgn: j1939::PGN_ADDRESS_CLAIMED,
+                    addr: j1939::NO_ADDR,
+                    ..CanAddr::default()
+                }),
+            ),
+            Err(errno::EPROTO)
+        );
+        claimer
+            .send_msg(
+                &0x1234_5678u64.to_le_bytes(),
+                Some(CanAddr {
+                    ifindex,
+                    pgn: j1939::PGN_ADDRESS_CLAIMED,
+                    addr: j1939::NO_ADDR,
+                    ..CanAddr::default()
+                }),
+            )
+            .expect("claim");
+        // The claim itself is delivered to broadcast peers.
+        let _ = b.recv_msg(&mut buf, false, false);
+        // Validation lands 250 ms after the claim.
+        for _ in 0..10_000_000 {
+            if claimer.local_addr().addr == 0x30
+                && j1939_claimed_addr(ifindex, 0x1234_5678) == Some(0x30)
+            {
+                break;
+            }
+            tick(now_ns());
+            core::hint::spin_loop();
+        }
+        assert_eq!(j1939_claimed_addr(ifindex, 0x1234_5678), Some(0x30));
+        let by_name = CanSock::create_proto(0, 1 << 20, CAN_J1939);
+        by_name
+            .bind_addr(CanAddr {
+                ifindex,
+                name: 0x1234_5678,
+                addr: j1939::IDLE_ADDR,
+                ..CanAddr::default()
+            })
+            .expect("bind by name");
+        by_name
+            .send_msg(
+                b"named",
+                Some(CanAddr {
+                    ifindex,
+                    pgn: 0x12300,
+                    addr: 0x21,
+                    ..CanAddr::default()
+                }),
+            )
+            .expect("send by name");
+        let (n, _, addr) = recv_eventually(&b, &mut buf);
+        assert_eq!(&buf[..n], b"named");
+        assert_eq!(addr.addr, 0x30);
+
+        a.release();
+        b.release();
+        claimer.release();
+        by_name.release();
         assert!(unregister_device(&name));
     }
 }

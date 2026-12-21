@@ -3124,12 +3124,20 @@ configured nominal/data bitrates (`can::set_bitrate`, refused while
 up), and carrier follows administrative state and bus-off
 (`can::report_state`). Received frames enter via `can::deliver_rx`
 and controller error events via `can::deliver_error`. The socket
-surface is `PF_CAN`/`CAN_RAW` only (`can_create` errnos for other
-protocols): bind by `sockaddr_can` ifindex (0 = all devices),
-frame-sized send/recv (`can_frame` 16 B, `canfd_frame` 72 B), and
-`SOL_CAN_RAW` options — receive filters (join-filters optional),
-error filter, loopback, receive-own, FD frames — with Linux
-delivery semantics. The in-tree controller is Bosch M_CAN
+surface is the whole registered `PF_CAN` family (`can_create`
+errnos for the reserved TP16/TP20/MCNET numbers): `CAN_RAW`
+(bind by `sockaddr_can` ifindex, 0 = all devices; frame-sized
+send/recv, `can_frame` 16 B / `canfd_frame` 72 B; `SOL_CAN_RAW`
+filters, error filter, loopback, receive-own, FD frames),
+`CAN_BCM` (connect, cyclic TX tasks with count/interval phases,
+RX content/mux filters with throttle and absence timeout),
+`CAN_ISOTP` (ISO 15765-2 single/first/consecutive/flow-control
+frames, classic and FD link layers, extended addressing,
+padding, broadcast modes, `SOL_CAN_ISOTP` options) and
+`CAN_J1939` (static and NAME-claimed addressing, bind/connect/
+filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
+options), all with Linux delivery semantics and one shared
+protocol timer (`can::tick`). The in-tree controller is Bosch M_CAN
 (`drivers/net/src/m_can.rs`, DT `bosch,m_can`).
 
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)

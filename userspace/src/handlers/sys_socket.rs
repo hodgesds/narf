@@ -76,8 +76,8 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         sock.init_pfkey();
     }
     if domain == crate::socket::AF_CAN {
-        // raw_create joins the CAN framework's fan-out in the
-        // creator's network namespace.
+        // The protocol create joins the CAN framework's
+        // fan-out in the creator's network namespace.
         sock.init_can();
     }
     if domain == crate::socket::AF_NETLINK {
@@ -191,9 +191,9 @@ pub(super) fn validate_socket_create(
     use crate::socket::{
         AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_CAN, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET,
         AF_UNIX, AF_VSOCK, AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP,
-        BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, CAN_NPROTO, CAN_RAW, IPPROTO_DCCP, IPPROTO_ICMP,
-        IPPROTO_MPTCP, IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP, PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET,
-        SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+        BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO,
+        CAN_RAW, IPPROTO_DCCP, IPPROTO_ICMP, IPPROTO_MPTCP, IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP,
+        PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
     const SOCK_MAX: u32 = 11; // SOCK_PACKET + 1, include/linux/net.h
@@ -300,21 +300,25 @@ pub(super) fn validate_socket_create(
             Ok((domain, kind, PF_KEY_V2))
         }
         AF_CAN => {
-            // `can_create`: protocol at or above CAN_NPROTO is
-            // -EINVAL; an unregistered protocol (BCM, ISOTP,
-            // J1939, protocol 0) is -EPROTONOSUPPORT — only
-            // CAN_RAW is implemented. `raw_create` then
-            // requires SOCK_RAW.
-            if protocol >= CAN_NPROTO {
+            // `can_create`: protocol at or above CAN_NPROTO
+            // is -EINVAL; a reserved protocol with no
+            // registered implementation (TP16, TP20, MCNET,
+            // protocol 0) is -EPROTONOSUPPORT. The
+            // registered protocols then check their type:
+            // `raw_create` requires SOCK_RAW, the BCM /
+            // ISO-TP / J1939 creates require SOCK_DGRAM.
+            if !(0..CAN_NPROTO as i32).contains(&protocol) {
                 return Err(EINVAL);
             }
-            if protocol != CAN_RAW as i32 {
-                return Err(EPROTONOSUPPORT);
-            }
-            if kind != SOCK_RAW {
+            let want_kind = match protocol as u32 {
+                CAN_RAW => SOCK_RAW,
+                CAN_BCM | CAN_ISOTP | CAN_J1939 => SOCK_DGRAM,
+                _ => return Err(EPROTONOSUPPORT),
+            };
+            if kind != want_kind {
                 return Err(ESOCKTNOSUPPORT);
             }
-            Ok((domain, kind, CAN_RAW))
+            Ok((domain, kind, protocol as u32))
         }
         AF_PACKET => {
             // packet_create checks authority before type, and treats protocol
