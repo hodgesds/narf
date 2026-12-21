@@ -7375,7 +7375,6 @@ mod config_module_tests {
                 ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
                 ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
                 ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
-        ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");

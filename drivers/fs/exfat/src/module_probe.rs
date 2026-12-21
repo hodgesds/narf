@@ -159,7 +159,10 @@ fn mint_node(instance: u64, cluster: u32, size: u64, flags: u32) -> Option<u64> 
         {
             continue;
         }
-        let generation = node.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let generation = node
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         node.instance.store(instance, Ordering::Release);
         node.cluster.store(cluster, Ordering::Release);
         node.size.store(size, Ordering::Release);
@@ -420,19 +423,26 @@ extern "C" fn mount(
         {
             continue;
         }
-        let generation = slot.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let generation = slot
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         slot.dev.store(dev, Ordering::Release);
         slot.lba_size.store(lba_size, Ordering::Release);
-        slot.bytes_per_sector.store(boot.bytes_per_sector(), Ordering::Release);
-        slot.cluster_bytes.store(boot.bytes_per_cluster(), Ordering::Release);
+        slot.bytes_per_sector
+            .store(boot.bytes_per_sector(), Ordering::Release);
+        slot.cluster_bytes
+            .store(boot.bytes_per_cluster(), Ordering::Release);
         // Active FAT (VolumeFlags bit 0) when TexFAT carries two.
         let active = u32::from(boot.volume_flags & 1);
         slot.fat_offset.store(
             boot.fat_offset + active.min(u32::from(boot.number_of_fats) - 1) * boot.fat_length,
             Ordering::Release,
         );
-        slot.heap_offset.store(boot.cluster_heap_offset, Ordering::Release);
-        slot.cluster_count.store(boot.cluster_count, Ordering::Release);
+        slot.heap_offset
+            .store(boot.cluster_heap_offset, Ordering::Release);
+        slot.cluster_count
+            .store(boot.cluster_count, Ordering::Release);
         slot.root_cluster
             .store(boot.first_cluster_of_root_directory, Ordering::Release);
         slot.bitmap_cluster.store(0, Ordering::Release);
@@ -473,9 +483,11 @@ fn scan_root_bitmap(slot: &Slot) -> Result<(), i32> {
             }
             if raw[0] == entry_type::ALLOCATION_BITMAP {
                 // SAFETY: packed bitmap entry layout (§7.1).
-                let entry: AllocationBitmapEntry =
-                    unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const AllocationBitmapEntry) };
-                slot.bitmap_cluster.store(entry.first_cluster, Ordering::Release);
+                let entry: AllocationBitmapEntry = unsafe {
+                    core::ptr::read_unaligned(raw.as_ptr() as *const AllocationBitmapEntry)
+                };
+                slot.bitmap_cluster
+                    .store(entry.first_cluster, Ordering::Release);
                 slot.bitmap_len.store(entry.data_length, Ordering::Release);
                 return Ok(());
             }
@@ -569,7 +581,16 @@ extern "C" fn statfs(instance: u64, out: *mut u64) -> i32 {
         free = free.min(blocks);
     }
     let cluster_bytes = u64::from(slot.cluster_bytes.load(Ordering::Acquire));
-    let slots: [u64; 8] = [cluster_bytes, blocks, free, free, 0, 0, 255 * 6, cluster_bytes];
+    let slots: [u64; 8] = [
+        cluster_bytes,
+        blocks,
+        free,
+        free,
+        0,
+        0,
+        255 * 6,
+        cluster_bytes,
+    ];
     // SAFETY: eight writable slots.
     unsafe { core::ptr::copy_nonoverlapping(slots.as_ptr(), out, slots.len()) };
     0
@@ -761,7 +782,9 @@ fn scan_dir(
                 u32::from(unit)
             };
             let mut buf = [0u8; 4];
-            let encoded = char::from_u32(ch).unwrap_or('\u{FFFD}').encode_utf8(&mut buf);
+            let encoded = char::from_u32(ch)
+                .unwrap_or('\u{FFFD}')
+                .encode_utf8(&mut buf);
             let take = encoded.len().min(255 - n);
             out.name[n..n + take].copy_from_slice(&encoded.as_bytes()[..take]);
             n += take;
@@ -819,7 +842,13 @@ extern "C" fn lookup(
         return EINVAL;
     };
     let (cluster, size, is_dir, no_fat_chain, attr_ro) = if parent == 0 && name_len == 0 {
-        (slot.root_cluster.load(Ordering::Acquire), 0, true, false, false)
+        (
+            slot.root_cluster.load(Ordering::Acquire),
+            0,
+            true,
+            false,
+            false,
+        )
     } else {
         if name_len == 0 || name_len > 255 {
             return EINVAL;

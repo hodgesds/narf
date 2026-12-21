@@ -138,16 +138,10 @@ fn lookup_slot(instance: u64) -> Option<&'static Slot> {
 
 /// Handle: cluster (28 bits) | is_dir | size (32 bits).
 fn encode_node(cluster: u32, size: u32, is_dir: bool) -> u64 {
-    (u64::from(cluster & 0x0FFF_FFFF) << 36)
-        | if is_dir { 1 << 35 } else { 0 }
-        | u64::from(size)
+    (u64::from(cluster & 0x0FFF_FFFF) << 36) | if is_dir { 1 << 35 } else { 0 } | u64::from(size)
 }
 fn decode_node(node: u64) -> (u32, u32, bool) {
-    (
-        (node >> 36) as u32,
-        node as u32,
-        node & (1 << 35) != 0,
-    )
+    ((node >> 36) as u32, node as u32, node & (1 << 35) != 0)
 }
 
 pub fn register() -> i32 {
@@ -391,9 +385,7 @@ extern "C" fn mount(
     }
     let fat32_ext = if bpb.fat_sz_16 == 0 {
         // SAFETY: FAT32 ext BPB at offset 36 (FATGEN §3).
-        Some(unsafe {
-            core::ptr::read_unaligned(sector.as_ptr().add(36) as *const Fat32ExtBpb)
-        })
+        Some(unsafe { core::ptr::read_unaligned(sector.as_ptr().add(36) as *const Fat32ExtBpb) })
     } else {
         None
     };
@@ -418,7 +410,9 @@ extern "C" fn mount(
         .as_ref()
         .and_then(|ext| ext.active_fat(bpb.num_fats))
         .unwrap_or(0);
-    let root_cluster = fat32_ext.as_ref().map_or(0, |ext| ext.root_clus & 0x0FFF_FFFF);
+    let root_cluster = fat32_ext
+        .as_ref()
+        .map_or(0, |ext| ext.root_clus & 0x0FFF_FFFF);
     if version == FatVersion::Fat32 && root_cluster < 2 {
         return fail(EINVAL);
     }
@@ -430,7 +424,10 @@ extern "C" fn mount(
         {
             continue;
         }
-        let generation = slot.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let generation = slot
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         slot.dev.store(dev, Ordering::Release);
         slot.lba_size.store(lba_size, Ordering::Release);
         slot.version.store(
@@ -442,12 +439,16 @@ extern "C" fn mount(
             Ordering::Release,
         );
         slot.bytes_per_sec.store(bytes_per_sec, Ordering::Release);
-        slot.sec_per_clus.store(u32::from(bpb.sec_per_clus), Ordering::Release);
-        slot.fat_start
-            .store(u32::from(bpb.rsvd_sec_cnt) + active * fat_sz, Ordering::Release);
+        slot.sec_per_clus
+            .store(u32::from(bpb.sec_per_clus), Ordering::Release);
+        slot.fat_start.store(
+            u32::from(bpb.rsvd_sec_cnt) + active * fat_sz,
+            Ordering::Release,
+        );
         slot.first_data.store(first_data, Ordering::Release);
         slot.root_cluster.store(root_cluster, Ordering::Release);
-        slot.root_entries.store(u32::from(bpb.root_ent_cnt), Ordering::Release);
+        slot.root_entries
+            .store(u32::from(bpb.root_ent_cnt), Ordering::Release);
         slot.total_clusters.store(total_clusters, Ordering::Release);
         slot.uid.store(opts.uid, Ordering::Release);
         slot.gid.store(opts.gid, Ordering::Release);
@@ -586,7 +587,11 @@ struct Entry {
 /// Scan a directory (cluster chain, or cluster 0 = the FAT12/16
 /// fixed root region) in on-disk order. LFN runs reassemble with
 /// the built-in checksum rule; volume-id entries are skipped.
-fn scan_dir(slot: &Slot, dir_cluster: u32, mut visit: impl FnMut(&Entry) -> bool) -> Result<(), i32> {
+fn scan_dir(
+    slot: &Slot,
+    dir_cluster: u32,
+    mut visit: impl FnMut(&Entry) -> bool,
+) -> Result<(), i32> {
     let bps = u64::from(slot.bytes_per_sec.load(Ordering::Acquire));
     let mut lfn = [0u16; 256];
     let mut lfn_len = 0usize;
@@ -598,7 +603,10 @@ fn scan_dir(slot: &Slot, dir_cluster: u32, mut visit: impl FnMut(&Entry) -> bool
         let (start, bytes) = if cluster == 0 {
             let root_start = u64::from(slot.first_data.load(Ordering::Acquire)) * bps
                 - u64::from(slot.root_entries.load(Ordering::Acquire)) * 32;
-            (root_start, u64::from(slot.root_entries.load(Ordering::Acquire)) * 32)
+            (
+                root_start,
+                u64::from(slot.root_entries.load(Ordering::Acquire)) * 32,
+            )
         } else {
             if cluster < 2 || cluster >= slot.total_clusters.load(Ordering::Acquire) + 2 {
                 return Err(EIO);
@@ -665,15 +673,16 @@ fn scan_dir(slot: &Slot, dir_cluster: u32, mut visit: impl FnMut(&Entry) -> bool
                         && (0xDC00..0xE000).contains(&lfn[i + 1])
                     {
                         i += 1;
-                        0x10000 + ((u32::from(unit) - 0xD800) << 10)
-                            + (u32::from(lfn[i]) - 0xDC00)
+                        0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(lfn[i]) - 0xDC00)
                     } else if (0xD800..0xE000).contains(&unit) {
                         0xFFFD
                     } else {
                         u32::from(unit)
                     };
                     let mut buf = [0u8; 4];
-                    let encoded = char::from_u32(ch).unwrap_or('\u{FFFD}').encode_utf8(&mut buf);
+                    let encoded = char::from_u32(ch)
+                        .unwrap_or('\u{FFFD}')
+                        .encode_utf8(&mut buf);
                     let take = encoded.len().min(255 - n);
                     out.name[n..n + take].copy_from_slice(&encoded.as_bytes()[..take]);
                     n += take;

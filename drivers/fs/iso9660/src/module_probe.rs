@@ -192,9 +192,9 @@ fn parse_opts(options: &[u8]) -> Option<Opts> {
         };
         match key {
             b"ro" | b"rw" | b"sync" | b"async" | b"dirsync" | b"nodirsync" | b"lazytime"
-            | b"nolazytime" | b"mand" | b"nomand" | b"silent" | b"loud" | b"source"
-            | b"norock" | b"nojoliet" | b"unhide" | b"hide" | b"showassoc" | b"cruft"
-            | b"utf8" | b"overriderockperm" | b"nocompress" => {
+            | b"nolazytime" | b"mand" | b"nomand" | b"silent" | b"loud" | b"source" | b"norock"
+            | b"nojoliet" | b"unhide" | b"hide" | b"showassoc" | b"cruft" | b"utf8"
+            | b"overriderockperm" | b"nocompress" => {
                 if value.is_some() && !matches!(key, b"source") {
                     return None;
                 }
@@ -332,7 +332,12 @@ extern "C" fn mount(
         let mut done = 0usize;
         while done < SECTOR_SIZE {
             let mut buf = [0u8; 4096];
-            let within = match read_covering(dev, lba_size, sector * SECTOR_SIZE as u64 + done as u64, &mut buf) {
+            let within = match read_covering(
+                dev,
+                lba_size,
+                sector * SECTOR_SIZE as u64 + done as u64,
+                &mut buf,
+            ) {
                 Ok(w) => w,
                 Err(rc) => return fail(rc),
             };
@@ -348,9 +353,7 @@ extern "C" fn mount(
                 // SAFETY: PVD is `repr(C, packed)`, exactly one
                 // sector, layout matches §8.4.
                 pvd = Some(unsafe {
-                    core::ptr::read_unaligned(
-                        sector_buf.as_ptr() as *const PrimaryVolumeDescriptor,
-                    )
+                    core::ptr::read_unaligned(sector_buf.as_ptr() as *const PrimaryVolumeDescriptor)
                 });
             }
             vd_type::TERMINATOR => break,
@@ -376,15 +379,20 @@ extern "C" fn mount(
         {
             continue;
         }
-        let generation = slot.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let generation = slot
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         slot.dev.store(dev, Ordering::Release);
         slot.lba_size.store(lba_size, Ordering::Release);
         slot.root_extent.store(
             root.extent_lba_le() + u32::from(root.extended_attribute_record_length),
             Ordering::Release,
         );
-        slot.root_len.store(root.data_length_le(), Ordering::Release);
-        slot.vol_blocks.store(pvd.volume_space_size_le(), Ordering::Release);
+        slot.root_len
+            .store(root.data_length_le(), Ordering::Release);
+        slot.vol_blocks
+            .store(pvd.volume_space_size_le(), Ordering::Release);
         slot.uid.store(opts.uid, Ordering::Release);
         slot.gid.store(opts.gid, Ordering::Release);
         slot.fmode.store(opts.fmode, Ordering::Release);
@@ -614,7 +622,11 @@ extern "C" fn lookup(
             let entry_name = &entry.name[..entry.name_len];
             if entry_name.eq_ignore_ascii_case(name) {
                 if let Some(node) = entry_node(entry) {
-                    found = Some((node, entry.record.is_directory(), entry.record.data_length_le()));
+                    found = Some((
+                        node,
+                        entry.record.is_directory(),
+                        entry.record.data_length_le(),
+                    ));
                 }
                 return false;
             }
