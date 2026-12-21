@@ -28,7 +28,9 @@
 //! - `power<i>_label`  — power label
 //! - `humidity<i>_input` — relative humidity in milli-percent
 //! - `humidity<i>_label` — humidity label
-//! - `update_interval` — milliseconds between hardware reads (stub 1000)
+//! - `update_interval` — milliseconds between hardware reads, only
+//!   for devices that publish one ([`HwmonDevice::update_interval_mode`]),
+//!   read-only or writable as the device says
 //!
 //! ## Thresholds, alarms and enable
 //!
@@ -278,9 +280,31 @@ fn populate_one_device(
         kobject_add_attr(&kobj, "name", move || format!("{}\n", dev2.name()));
     }
 
-    // `update_interval` — stub 1000 ms (live calibration deferred).
-    // Linux: hwmon_dev_attr_update_interval (drivers/hwmon/hwmon.c:438).
-    kobject_add_attr(&kobj, "update_interval", || "1000\n".into());
+    // `update_interval` — only where the chip has the feature
+    // (Linux `HWMON_C_UPDATE_INTERVAL`; every hwmon entry except
+    // `name` is optional and created only if the chip has it).
+    // Shows read live and render empty on a failed read; stores
+    // parse with `kstrtol` and pass the driver's errno through,
+    // exactly as the temperature attributes below.
+    if let Some(mode) = dev.update_interval_mode() {
+        let dev_show = dev.clone();
+        let show = move || match dev_show.read_update_interval_ms() {
+            Some(ms) => format!("{}\n", ms),
+            None => String::new(),
+        };
+        match mode {
+            crate::AttrMode::ReadOnly => kobject_add_attr(&kobj, "update_interval", show),
+            crate::AttrMode::ReadWrite => {
+                let dev_store = dev.clone();
+                kobject_add_writable_attr(&kobj, "update_interval", show, move |buf| {
+                    let value = kstrtol(buf)?;
+                    dev_store
+                        .write_update_interval_ms(value)
+                        .map_err(hwmon_error_to_fs)
+                });
+            }
+        }
+    }
 
     // Sort labels into buckets.
     let labels = dev.list_labels();

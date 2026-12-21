@@ -247,6 +247,21 @@ fn smoke_ina226_bind_voltage_only() -> TestResult {
         if k.attr_show("curr1_input").is_some() || k.attr_show("power1_input").is_some() {
             return Err("uncalibrated ina226 must not publish curr/power");
         }
+        // update_interval: probe's avg=1 config reports 2 ms;
+        // storing 35 ms programs AVG field 2 (16 averages) and
+        // preserves the rest of the config register; a negative
+        // store is refused and changes nothing.
+        if k.attr_show("update_interval").as_deref() != Some("2\n")
+            || k.attr_store("update_interval", b"35\n") != Some(Ok(()))
+            || k.attr_show("update_interval").as_deref() != Some("35\n")
+            || bus.word(0x40, ina226::REG_CONFIG)
+                != ina226::config::DEFAULT | (2 << ina226::config::AVG_SHIFT)
+            || k.attr_store("update_interval", b"-5\n") != Some(Err(FsError::InvalidData))
+            || bus.word(0x40, ina226::REG_CONFIG)
+                != ina226::config::DEFAULT | (2 << ina226::config::AVG_SHIFT)
+        {
+            return Err("ina226 update_interval must program the AVG field");
+        }
         Ok(())
     })();
     teardown();
@@ -329,6 +344,21 @@ fn smoke_sht3x_bind_and_sysfs() -> TestResult {
             || k.attr_show("temp1_label").is_some()
         {
             return Err("sht3x sysfs attributes differ from Linux sht3x.c");
+        }
+        // update_interval: single-shot (0) at bind; storing an
+        // unsupported 300 ms programs the next faster periodic
+        // rate (250 ms) and reads keep answering from fetch;
+        // storing 0 breaks back to single-shot.
+        if k.attr_show("update_interval").as_deref() != Some("0\n")
+            || k.attr_store("update_interval", b"300\n") != Some(Ok(()))
+            || k.attr_show("update_interval").as_deref() != Some("250\n")
+            || k.attr_show("temp1_input").as_deref() != Some("25000\n")
+            || k.attr_store("update_interval", b"0\n") != Some(Ok(()))
+            || k.attr_show("update_interval").as_deref() != Some("0\n")
+            || k.attr_show("temp1_input").as_deref() != Some("25000\n")
+            || k.attr_store("update_interval", b"-1\n") != Some(Err(FsError::InvalidData))
+        {
+            return Err("sht3x update_interval must switch periodic mode");
         }
         Ok(())
     })();

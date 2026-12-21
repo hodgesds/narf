@@ -1091,27 +1091,107 @@ kernel_test_in!(
     smoke_bridge_nct6779d_five_fan_inputs
 );
 
-/// `update_interval` attr exists and returns "1000\n".
+/// Fake device with a writable `update_interval` (the ina226 /
+/// sht3x shape): the store records the programmed interval and
+/// the show reports it back.
+#[derive(Debug)]
+struct FakeIntervalDevice {
+    interval_ms: core::sync::atomic::AtomicU32,
+}
+
+impl crate::HwmonDevice for FakeIntervalDevice {
+    fn name(&self) -> &str {
+        "fakeinterval"
+    }
+
+    fn read_temp(&self, _label: &str) -> Option<i32> {
+        Some(25_000)
+    }
+
+    fn read_fan(&self, _label: &str) -> Option<u32> {
+        None
+    }
+
+    fn read_voltage(&self, _label: &str) -> Option<i32> {
+        None
+    }
+
+    fn set_fan(&self, _label: &str, _level: u8) -> bool {
+        false
+    }
+
+    fn update_interval_mode(&self) -> Option<crate::AttrMode> {
+        Some(crate::AttrMode::ReadWrite)
+    }
+
+    fn read_update_interval_ms(&self) -> Option<u32> {
+        Some(self.interval_ms.load(core::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn write_update_interval_ms(&self, value: i64) -> Result<(), crate::HwmonError> {
+        let ms = u32::try_from(value).map_err(|_| crate::HwmonError::InvalidValue)?;
+        self.interval_ms
+            .store(ms, core::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn list_labels(&self) -> alloc::vec::Vec<&str> {
+        alloc::vec!["temp1"]
+    }
+}
+
+/// `update_interval` exists only where the chip has the feature:
+/// coretemp (no variable update rate in Linux) publishes none —
+/// never the old stub "1000\n" — while a device that provides
+/// one gets a live, writable attribute whose store reaches the
+/// driver and whose show reports what was programmed.
 fn smoke_bridge_update_interval_attr() -> TestResult {
     use crate::coretemp::Coretemp;
     use alloc::sync::Arc;
     narf_filesystem::sysfs::__reset_for_test();
     crate::registry::__reset_devices_for_test();
     crate::registry::register_device(Arc::new(Coretemp::new(105, 0)));
+    crate::registry::register_device(Arc::new(FakeIntervalDevice {
+        interval_ms: core::sync::atomic::AtomicU32::new(250),
+    }));
     crate::sysfs_bridge::populate_hwmon_class();
-    let kobj = match narf_filesystem::sysfs::sysfs_root()
+    let class_hwmon = match narf_filesystem::sysfs::sysfs_root()
         .get_child("class")
         .and_then(|c| c.get_child("hwmon"))
-        .and_then(|h| h.get_child("hwmon0"))
     {
+        Some(k) => k,
+        None => return TestResult::Fail("/sys/class/hwmon not found"),
+    };
+    let coretemp = match class_hwmon.get_child("hwmon0") {
         Some(k) => k,
         None => return TestResult::Fail("hwmon0 not found"),
     };
-    match kobj.attr_show("update_interval") {
-        Some(s) if s == "1000\n" => TestResult::Pass,
-        Some(_) => TestResult::Fail("update_interval did not return '1000\\n'"),
-        None => TestResult::Fail("update_interval attr missing"),
+    if coretemp.attr_show("update_interval").is_some() {
+        return TestResult::Fail("coretemp must not publish update_interval");
     }
+    let fake = match class_hwmon.get_child("hwmon1") {
+        Some(k) => k,
+        None => return TestResult::Fail("hwmon1 not found"),
+    };
+    if fake.attr_show("update_interval").as_deref() != Some("250\n") {
+        return TestResult::Fail("update_interval did not render the device interval");
+    }
+    if fake.attr_store("update_interval", b"500\n") != Some(Ok(()))
+        || fake.attr_show("update_interval").as_deref() != Some("500\n")
+    {
+        return TestResult::Fail("update_interval store did not reach the device");
+    }
+    // kstrtol junk and a driver-refused negative both fail the
+    // store and leave the programmed interval alone.
+    if fake.attr_store("update_interval", b"junk\n")
+        != Some(Err(narf_filesystem::FsError::InvalidData))
+        || fake.attr_store("update_interval", b"-1\n")
+            != Some(Err(narf_filesystem::FsError::InvalidData))
+        || fake.attr_show("update_interval").as_deref() != Some("500\n")
+    {
+        return TestResult::Fail("update_interval accepted an invalid store");
+    }
+    TestResult::Pass
 }
 kernel_test_in!("drivers/hwmon/bridge", smoke_bridge_update_interval_attr);
 

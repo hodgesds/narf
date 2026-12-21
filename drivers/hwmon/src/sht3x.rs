@@ -22,13 +22,22 @@
 //! Every read is CRC-checked; a bad CRC is a failed read, never a
 //! fabricated value. Single-shot high-repeatability with clock
 //! stretching (0x2C06) is the measurement Linux issues per read.
+//!
+//! `update_interval` (Linux `sht3x.c`) switches the part to
+//! periodic measurement: 0 is single-shot, otherwise the next
+//! faster of 2000/1000/500/250/100 ms is programmed with the
+//! high-repeatability periodic command and reads fetch the
+//! latest result (0xE000) instead of triggering a conversion;
+//! returning to 0 sends Break (0x3093).
 
 extern crate alloc;
 
+use crate::{AttrMode, HwmonError};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_console::Writer;
 use narf_drivers_i2c::client::I2cClient;
@@ -50,6 +59,38 @@ pub const CMD_SOFT_RESET: u16 = 0x30A2;
 /// Heater enable / disable.
 pub const CMD_HEATER_ON: u16 = 0x306D;
 pub const CMD_HEATER_OFF: u16 = 0x3066;
+/// Fetch the latest periodic-mode result.
+pub const CMD_FETCH_DATA: u16 = 0xE000;
+/// Break: stop periodic measurement, back to single-shot.
+pub const CMD_BREAK: u16 = 0x3093;
+
+/// Periodic measurement modes, slowest first: the
+/// `update_interval` in milliseconds and the high-repeatability
+/// command that programs it (Linux `sht3x.c`
+/// `mode_to_update_interval` / `periodic_measure_commands_hpm`).
+pub const PERIODIC_MODES: [(u32, u16); 5] = [
+    (2000, 0x2032), // 0.5 measurements per second
+    (1000, 0x2130), // 1 per second
+    (500, 0x2236),  // 2 per second
+    (250, 0x2334),  // 4 per second
+    (100, 0x2737),  // 10 per second
+];
+
+/// The periodic mode a requested `update_interval` programs:
+/// `None` for 0 (single-shot), otherwise the next faster
+/// supported interval — a request above the slowest mode takes
+/// the slowest, one below the fastest takes the fastest
+/// (Linux `sht3x_set_update_interval`).
+pub fn periodic_mode(requested_ms: u32) -> Option<(u32, u16)> {
+    if requested_ms == 0 {
+        return None;
+    }
+    PERIODIC_MODES
+        .iter()
+        .copied()
+        .find(|&(ms, _)| ms <= requested_ms)
+        .or_else(|| PERIODIC_MODES.last().copied())
+}
 
 /// Chip names Linux `sht3x.c` binds (`sht3x_id`).
 pub const CHIPS: &[&str] = &["sht3x", "sht30", "sht31", "sht35"];
@@ -127,14 +168,32 @@ pub struct Sht3x {
     bus: Arc<dyn I2cBus>,
     addr: u8,
     name: &'static str,
+    /// Programmed `update_interval` in milliseconds; 0 is
+    /// single-shot (the power-on state probe leaves the part
+    /// in).
+    update_interval_ms: AtomicU32,
 }
 
 impl Sht3x {
-    /// Issue a single-shot measurement and decode it. Clock
-    /// stretching holds SCL until the conversion is ready, so one
-    /// combined write+read transfer is the whole transaction.
+    /// Send one 16-bit command with no reply.
+    async fn command(&self, command: u16) -> Result<(), I2cError> {
+        let cmd = command.to_be_bytes();
+        self.bus
+            .transfer(self.addr, &mut [I2cOp::Write(&cmd)])
+            .await
+    }
+
+    /// Issue a measurement and decode it: single-shot with
+    /// clock stretching (one combined write+read transfer is
+    /// the whole transaction), or, in periodic mode, fetch the
+    /// latest result the part measured on its own.
     async fn measure(&self) -> Result<Measurement, I2cError> {
-        let cmd = CMD_MEASURE.to_be_bytes();
+        let command = if self.update_interval_ms.load(Ordering::Acquire) == 0 {
+            CMD_MEASURE
+        } else {
+            CMD_FETCH_DATA
+        };
+        let cmd = command.to_be_bytes();
         let mut buf = [0u8; 6];
         self.bus
             .transfer(self.addr, &mut [I2cOp::Write(&cmd), I2cOp::Read(&mut buf)])
@@ -183,6 +242,59 @@ impl crate::HwmonDevice for Sht3x {
         false
     }
 
+    /// Linux `sht3x.c` publishes a writable `update_interval`:
+    /// 0 single-shot, otherwise periodic measurement.
+    fn update_interval_mode(&self) -> Option<AttrMode> {
+        Some(AttrMode::ReadWrite)
+    }
+
+    fn read_update_interval_ms(&self) -> Option<u32> {
+        Some(self.update_interval_ms.load(Ordering::Acquire))
+    }
+
+    fn write_update_interval_ms(&self, value: i64) -> Result<(), HwmonError> {
+        let requested_ms = u32::try_from(value).map_err(|_| HwmonError::InvalidValue)?;
+        let (interval_ms, command) = match periodic_mode(requested_ms) {
+            Some(mode) => mode,
+            None => (0, CMD_BREAK),
+        };
+        if interval_ms == self.update_interval_ms.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Leaving periodic mode for single-shot, or moving
+        // between periodic rates, starts from Break: the part
+        // only accepts a new periodic command after it (Linux
+        // `sht3x_set_update_interval` sends break first whenever
+        // periodic mode was active).
+        let was_periodic = self.update_interval_ms.load(Ordering::Acquire) != 0;
+        narf_filesystem::wait_sync(async {
+            if was_periodic {
+                self.command(CMD_BREAK).await?;
+                // The part is single-shot from here, even if
+                // programming the new periodic rate then fails.
+                self.update_interval_ms.store(0, Ordering::Release);
+            }
+            if interval_ms != 0 {
+                self.command(command).await?;
+            }
+            Ok::<(), I2cError>(())
+        })
+        .map_err(|e| match e {
+            I2cError::Nack => HwmonError::NoResponse,
+            I2cError::Timeout => HwmonError::Timeout,
+            I2cError::Busy => HwmonError::Busy,
+            I2cError::ArbLost => HwmonError::Again,
+            I2cError::InvalidArgs => HwmonError::InvalidValue,
+            I2cError::Abort(_)
+            | I2cError::BadHardware
+            | I2cError::Unsupported
+            | I2cError::Protocol => HwmonError::Io,
+        })?;
+        self.update_interval_ms
+            .store(interval_ms, Ordering::Release);
+        Ok(())
+    }
+
     fn list_labels(&self) -> Vec<&str> {
         vec!["temp1", "humidity1"]
     }
@@ -204,6 +316,7 @@ pub async fn probe(client: &I2cClient) -> Result<Sht3x, ProbeError> {
         bus,
         addr: client.addr(),
         name,
+        update_interval_ms: AtomicU32::new(0),
     };
     dev.measure().await?;
     Ok(dev)
@@ -292,4 +405,25 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/hwmon/sht3x", smoke_sht3x_codec);
+
+    fn smoke_sht3x_update_interval_modes() -> TestResult {
+        // 0 is single-shot; exact rates program themselves;
+        // anything else takes the next faster supported
+        // interval, clamped at both ends (Linux sht3x.c).
+        if periodic_mode(0).is_some()
+            || periodic_mode(2000) != Some((2000, 0x2032))
+            || periodic_mode(1000) != Some((1000, 0x2130))
+            || periodic_mode(500) != Some((500, 0x2236))
+            || periodic_mode(250) != Some((250, 0x2334))
+            || periodic_mode(100) != Some((100, 0x2737))
+            || periodic_mode(1500) != Some((1000, 0x2130))
+            || periodic_mode(300) != Some((250, 0x2334))
+            || periodic_mode(60_000) != Some((2000, 0x2032))
+            || periodic_mode(1) != Some((100, 0x2737))
+        {
+            return TestResult::Fail("sht3x periodic_mode mapping wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/hwmon/sht3x", smoke_sht3x_update_interval_modes);
 }
