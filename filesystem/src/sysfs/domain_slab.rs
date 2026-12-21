@@ -270,7 +270,17 @@ fn smoke_sysfs_domain_slab_attrs() -> narf_kernel_test::TestResult {
         }
     }
     // Limit write/read round-trip incl. suffix + max, then restore.
+    // The watermark must be cleared first: the default watermark
+    // (1 MiB) exceeds the 64K limit written below, and `set_limit`
+    // rightly refuses a limit below the watermark in force — so
+    // without this the very first store fails on a fresh domain.
+    // Save and restore both attrs (limit first, then watermark, so
+    // the restored watermark never exceeds the restored limit).
     let before = sub.attr_show("limit_bytes").unwrap_or_default();
+    let before_watermark = sub.attr_show("watermark_bytes").unwrap_or_default();
+    if sub.attr_store("watermark_bytes", b"0") != Some(Ok(())) {
+        return TestResult::Fail("watermark_bytes clear failed");
+    }
     if sub.attr_store("limit_bytes", b"64K\n") != Some(Ok(()))
         || sub.attr_show("limit_bytes").as_deref() != Some("65536\n")
         || sub.attr_store("watermark_bytes", b"128K") != Some(Err(FsError::InvalidData))
@@ -279,9 +289,12 @@ fn smoke_sysfs_domain_slab_attrs() -> narf_kernel_test::TestResult {
         || sub.attr_show("limit_bytes").as_deref() != Some("max\n")
     {
         let _ = sub.attr_store("limit_bytes", before.trim().as_bytes());
+        let _ = sub.attr_store("watermark_bytes", before_watermark.trim().as_bytes());
         return TestResult::Fail("limit_bytes store/show semantics wrong");
     }
-    if sub.attr_store("limit_bytes", before.trim().as_bytes()) != Some(Ok(())) {
+    if sub.attr_store("limit_bytes", before.trim().as_bytes()) != Some(Ok(()))
+        || sub.attr_store("watermark_bytes", before_watermark.trim().as_bytes()) != Some(Ok(()))
+    {
         return TestResult::Fail("limit_bytes restore failed");
     }
     if dir.attr_show("enabled").is_none() || dir.attr_show("total_footprint_bytes").is_none() {

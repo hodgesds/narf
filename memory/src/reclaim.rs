@@ -552,14 +552,18 @@ pub fn zone_alloc_breaches_reserve(zone: Zone, order: u8) -> bool {
 /// would leave its free pages at or below `min(Dma32) + reserve`.
 /// A true 32-bit request (no Normal leg) is never blocked by this —
 /// see [`zone_alloc_breaches_reserve`]: the reserve is the DMA32
-/// consumers' to use. `false` while watermarks are unset and when the
-/// Dma32 zone is degenerate (see above).
+/// consumers' to use. `false` while watermarks are unset. Unlike
+/// [`zone_alloc_breaches_reserve`] there is deliberately no degenerate
+/// guard here: when `min + reserve` covers the whole Dma32 zone the
+/// wide-mask request still has its Normal leg to take, so blocking the
+/// Dma32 leg costs it nothing — while letting it through would spend
+/// the very frames the reserve exists to keep for DMA32 consumers
+/// (the config-shard shape, where Dma32 is mostly free and an inflated
+/// reserve therefore covers the zone). True 32-bit requests are
+/// unaffected either way: they never consult this gate.
 pub fn dma32_leg_blocked_by_reserve(order: u8) -> bool {
     let min = watermark_min_zone(Zone::Dma32);
     if min == 0 {
-        return false;
-    }
-    if min + lowmem_reserve_pages() >= crate::frame::zone_total(Zone::Dma32) as u64 {
         return false;
     }
     reserve_headroom(Zone::Dma32) <= (1usize << order)

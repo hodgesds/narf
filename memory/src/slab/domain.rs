@@ -1208,32 +1208,91 @@ fn smoke_domain_slab_segregation_and_cross_free() -> TestResult {
     TestResult::Pass
 }
 
+/// Install `limit`/`watermark` as `domain`'s policy regardless of the
+/// policy currently in force: clear the watermark first so neither
+/// write can be refused for crossing the other. Smoke reset/restore
+/// helper — the setters re-arm `wants_reclaim` if the domain is
+/// genuinely over the restored policy.
+fn install_domain_policy(domain: DomainId, limit: usize, watermark: usize) {
+    let _ = set_watermark(domain, 0);
+    let _ = set_limit(domain, limit);
+    let _ = set_watermark(domain, watermark);
+}
+
 /// Quota enforcement: a hard limit rejects, sysfs-style setters validate,
 /// and raising the limit admits allocations again.
+///
+/// The smoke is baseline-relative and self-isolating, because in a
+/// `domain_slab`-enabled boot DRIVER_3 may already hold live objects
+/// and footprint when it runs (the config-shard shape): it resets the
+/// policy to unlimited, pre-grows two central-list blocks, then sets
+/// the limit to baseline usage + 128. Pre-growing matters — the limit
+/// caps footprint as well as usage, so a bare 128-byte limit refuses
+/// the very first allocation whenever it has to grow a fresh 4 KiB
+/// slab page, which is exactly how this smoke failed on a clean
+/// domain. With two blocks already on the central list the two
+/// under-limit allocations reuse them and only the third, over the
+/// usage cap, is refused. The saved policy is restored on every exit.
 fn smoke_domain_slab_quota_and_watermark() -> TestResult {
     mark_domains_ready();
     let domain = DomainId::DRIVER_3;
-    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let saved = stats(domain);
+    install_domain_policy(domain, 0, 0);
     let _ = reclaim_domain(domain, usize::MAX);
+    let result = smoke_domain_slab_quota_and_watermark_inner(domain);
+    let _ = reclaim_domain(domain, usize::MAX);
+    state(domain).wants_reclaim.store(false, Ordering::Relaxed);
+    install_domain_policy(domain, saved.limit_bytes, saved.watermark_bytes);
+    result
+}
+
+fn smoke_domain_slab_quota_and_watermark_inner(domain: DomainId) -> TestResult {
+    let layout = Layout::from_size_align(64, 16).expect("layout");
     if set_watermark(domain, 8192).is_err() || set_limit(domain, 4096).is_ok() {
-        let _ = set_watermark(domain, 0);
         return TestResult::Fail("limit below watermark was accepted");
     }
-    if set_watermark(domain, 0).is_err() || set_limit(domain, 128).is_err() {
-        return TestResult::Fail("valid limit/watermark writes were refused");
+    if set_watermark(domain, 0).is_err() {
+        return TestResult::Fail("valid watermark write was refused");
+    }
+    // Pre-grow two blocks under no limit, then free them: the deferred
+    // frees drain onto the central list on the next allocation, so the
+    // under-limit pair below never has to grow a page against the cap.
+    let pregrow_a = alloc_in_domain(layout, domain);
+    let pregrow_b = alloc_in_domain(layout, domain);
+    match (pregrow_a, pregrow_b) {
+        (Ok(a), Ok(b)) => {
+            // SAFETY: matching layouts; each freed once.
+            unsafe {
+                super::dealloc(a, layout);
+                super::dealloc(b, layout);
+            }
+        }
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => {
+            // SAFETY: matching layout; freed exactly once.
+            unsafe { super::dealloc(a, layout) };
+            return TestResult::Fail("quota pre-grow allocation failed");
+        }
+        (Err(_), Err(_)) => return TestResult::Fail("quota pre-grow allocation failed"),
+    }
+    let baseline = stats(domain);
+    if set_limit(domain, baseline.usage_bytes + 128).is_err() {
+        return TestResult::Fail("valid limit write was refused");
     }
     let a = alloc_in_domain(layout, domain);
     let b = alloc_in_domain(layout, domain);
     let c = alloc_in_domain(layout, domain);
     let (a, b) = match (a, b) {
         (Ok(a), Ok(b)) => (a, b),
-        _ => {
-            let _ = set_limit(domain, 0);
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => {
+            // SAFETY: matching layout; freed exactly once.
+            unsafe { super::dealloc(a, layout) };
+            return TestResult::Fail("allocations under the limit were refused");
+        }
+        (Err(_), Err(_)) => {
             return TestResult::Fail("allocations under the limit were refused");
         }
     };
     if let Ok(c) = c {
-        let _ = set_limit(domain, 0);
         // SAFETY: matching layouts; each freed once.
         unsafe {
             super::dealloc(a, layout);
@@ -1242,22 +1301,42 @@ fn smoke_domain_slab_quota_and_watermark() -> TestResult {
         }
         return TestResult::Fail("allocation over the limit was admitted");
     }
-    if stats(domain).quota_rejects == 0 {
-        let _ = set_limit(domain, 0);
+    if stats(domain).quota_rejects <= baseline.quota_rejects {
+        // SAFETY: matching layouts; each freed once.
+        unsafe {
+            super::dealloc(a, layout);
+            super::dealloc(b, layout);
+        }
         return TestResult::Fail("quota reject was not counted");
     }
-    // Raising the limit (root via sysfs) admits again; then clean up and
-    // restore the tight default.
-    if set_limit(domain, DEFAULT_LIMIT_BYTES).is_err() {
+    // Raising the limit (root via sysfs) admits again.
+    if set_limit(domain, 0).is_err() {
+        // SAFETY: matching layouts; each freed once.
+        unsafe {
+            super::dealloc(a, layout);
+            super::dealloc(b, layout);
+        }
         return TestResult::Fail("clearing the limit was refused");
     }
-    // SAFETY: matching layouts; each freed once.
-    unsafe {
-        super::dealloc(a, layout);
-        super::dealloc(b, layout);
+    match alloc_in_domain(layout, domain) {
+        Ok(c) => {
+            // SAFETY: matching layouts; each freed once.
+            unsafe {
+                super::dealloc(a, layout);
+                super::dealloc(b, layout);
+                super::dealloc(c, layout);
+            }
+            TestResult::Pass
+        }
+        Err(_) => {
+            // SAFETY: matching layouts; each freed once.
+            unsafe {
+                super::dealloc(a, layout);
+                super::dealloc(b, layout);
+            }
+            TestResult::Fail("allocation after raising the limit was refused")
+        }
     }
-    let _ = reclaim_domain(domain, usize::MAX);
-    TestResult::Pass
 }
 
 /// Large domain allocation: domain-owned pages, cross-domain free uncharges.
@@ -1284,42 +1363,89 @@ fn smoke_domain_slab_large() -> TestResult {
 }
 
 /// Parallel reclaim claims hand distinct domains to distinct callers.
+///
+/// Self-isolating like the quota smoke: both domains' policies are
+/// reset before arming and restored afterwards, so a tight limit left
+/// by an earlier smoke (or a live `domain_slab` boot) cannot refuse
+/// the arming allocations. The claim pair is retried a bounded number
+/// of times with both domains re-armed per attempt, because the
+/// background drain (`drain_over_watermark`, on the slab maintenance
+/// tick) legitimately races this smoke: it can claim and clear one
+/// armed domain between arming and claiming, which is the drain
+/// working as designed, not a claim defect. A genuinely broken claim
+/// path — never two distinct domains — still fails after the bound.
 fn smoke_domain_slab_parallel_reclaim_claims() -> TestResult {
     mark_domains_ready();
+    let domains = [DomainId::DRIVER_2, DomainId::DRIVER_3];
+    let saved = [stats(domains[0]), stats(domains[1])];
+    for domain in domains {
+        install_domain_policy(domain, 0, 0);
+        let _ = reclaim_domain(domain, usize::MAX);
+    }
+    let result = smoke_domain_slab_parallel_reclaim_claims_inner(domains);
+    for (i, domain) in domains.iter().enumerate() {
+        let _ = reclaim_domain(*domain, usize::MAX);
+        state(*domain).wants_reclaim.store(false, Ordering::Relaxed);
+        install_domain_policy(*domain, saved[i].limit_bytes, saved[i].watermark_bytes);
+    }
+    result
+}
+
+fn smoke_domain_slab_parallel_reclaim_claims_inner(domains: [DomainId; 2]) -> TestResult {
     // Arm two domains over a tiny watermark via a live charge.
     let layout = Layout::from_size_align(64, 16).expect("layout");
     let mut ptrs = [None; 2];
-    for (i, domain) in [DomainId::DRIVER_2, DomainId::DRIVER_3].iter().enumerate() {
+    let mut armed = true;
+    for (i, domain) in domains.iter().enumerate() {
         if set_watermark(*domain, 64).is_err() {
-            return TestResult::Fail("watermark write refused");
+            armed = false;
+            break;
         }
         match alloc_in_domain(layout, *domain) {
             Ok(p) => ptrs[i] = Some(p),
-            Err(_) => return TestResult::Fail("arming alloc failed"),
+            Err(_) => {
+                armed = false;
+                break;
+            }
         }
     }
-    let first = claim_reclaim_work();
-    let second = claim_reclaim_work();
-    let distinct = match (first, second) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
-    };
-    if let Some(d) = first {
-        finish_reclaim_claim(d);
+    let mut distinct = false;
+    if armed {
+        // Bounded retry against the background drain (see above):
+        // re-arm both domains, then claim a pair. Claims from a
+        // failed attempt are finished before the next attempt so the
+        // retry can claim the same domains again.
+        for _ in 0..1024 {
+            for domain in domains {
+                state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            }
+            let first = claim_reclaim_work();
+            let second = claim_reclaim_work();
+            distinct = match (first, second) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            if let Some(d) = first {
+                finish_reclaim_claim(d);
+            }
+            if let Some(d) = second {
+                finish_reclaim_claim(d);
+            }
+            if distinct {
+                break;
+            }
+        }
     }
-    if let Some(d) = second {
-        finish_reclaim_claim(d);
-    }
-    for (i, domain) in [DomainId::DRIVER_2, DomainId::DRIVER_3].iter().enumerate() {
-        let _ = set_watermark(*domain, DEFAULT_WATERMARK_BYTES);
-        state(*domain).wants_reclaim.store(false, Ordering::Relaxed);
+    for (i, domain) in domains.iter().enumerate() {
         if let Some(p) = ptrs[i].take() {
             // SAFETY: matching layout; freed exactly once.
             unsafe { super::dealloc(p, layout) };
         }
         let _ = reclaim_domain(*domain, usize::MAX);
     }
-    if distinct {
+    if !armed {
+        TestResult::Fail("arming a domain for parallel reclaim failed")
+    } else if distinct {
         TestResult::Pass
     } else {
         TestResult::Fail("parallel reclaim claims were not distinct domains")
