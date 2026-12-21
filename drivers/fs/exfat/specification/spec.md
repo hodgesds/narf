@@ -2,7 +2,7 @@
 
 ## 1. Purpose & scope
 
-The existing exFAT volume and node implementation; directory mutation remains limited as described in the driver README.
+The exFAT volume and node implementation, including the write path described in the driver README.
 
 ## 2. Assumptions
 
@@ -14,14 +14,27 @@ and namespace policy.
 `register_fstypes()` registers `exfat` in the shared named-mount registry.
 It performs no device I/O. The constructor resolves a registered block source,
 validates options and returns an unattached `Arc<dyn FsInstance>`.
-Both legacy mount and fsconfig use this constructor. Existing volume/node APIs
-are described in the [driver README](../README.md) and their Rust documentation.
+Both legacy mount and fsconfig use this constructor. The mounted instance
+serves lookup/enumerate/read plus write, truncate, fallocate,
+create/mkdir/unlink/rmdir, rename/rename_to, set-times, and set-perms
+through the VFS `FileOps`/`DirOps` surface, subject to the mount-time
+writable verdict (dirty, TexFAT, boot/up-case checksum failure, missing
+allocation bitmap, or a read-only device mounts read-only). Existing
+volume/node APIs are described in the [driver README](../README.md) and
+their Rust documentation.
 
 ## 4. Invariants
 
 Filesystem constructors execute without the registry lock held. Missing
 sources return `FsError::NotFound`; failed construction publishes no mount.
 Device ownership remains pinned by the returned filesystem instance.
+Mutations serialise on the volume write lock and follow the publish
+ordering in `volume::write_barrier`: zeroed clusters flushed before
+bitmap/FAT publication, data flushed before the publishing entry group,
+tombstone flushed before cluster freeing. The first mutation stamps
+`VolumeDirty` in both boot sectors before touching anything else; `sync`
+clears it after a flush. Every content mutation bumps the entry's
+page-cache generation before the bytes move.
 
 ## 5. Architecture notes
 
@@ -38,5 +51,7 @@ Stage 4: persistent filesystem compatibility.
 
 ## 8. Open questions
 
-The named mount path retains the implementation's existing format and option
-limits; registration does not add support for further on-disk features.
+TexFAT (two FATs) is refused at mount rather than modelled. Symlinks,
+hard links, device nodes, xattrs, and tmpfiles have no exFAT on-disk
+form. `iocharset=` and the deprecated name-case options are accepted
+and not acted on (names decode as UTF-8).

@@ -25,12 +25,20 @@ case-insensitive-but-case-preserving name comparison. `node` is the bridge to
 the VFS, presenting mounted files and directories as VFS nodes with the
 file-read and directory-walk operations.
 
-The consumption side — mount, directory walk, and file read — is the working
-path. Write support is partially scaffolded: the allocation, checksum, and
-FAT-mutation primitives exist in `volume`/`dir`/`upcase`, but the full
-directory-entry edit path (creating a new entry group, updating the enclosing
-primary's cluster counts, and scanning the parent cluster chain for a free
-slot) is not yet wired into the VFS mutator operations.
+Mount, directory walk, file read, and the full write path are working:
+`write`/`truncate`/`fallocate`, `create`/`mkdir`/`unlink`/`rmdir`, rename
+within and across directories (including `RENAME_NOREPLACE` and
+`RENAME_EXCHANGE`), set-times, and the READ_ONLY attribute bit. Mutations
+run under a volume write lock with power-loss publish ordering — new
+clusters are zeroed and flushed before the bitmap/FAT publish them, data
+is flushed before the entry group that makes it reachable, and a group is
+tombstoned and flushed before its clusters are freed, so a cut leaks
+clusters rather than dangling a name. The first mutation stamps
+`VolumeDirty` in both boot sectors; `sync` clears it and restamps
+`PercentInUse`. A volume that mounts dirty, fails its boot-region or
+up-case checksum, lacks an allocation bitmap, or sits on a read-only
+device mounts read-only. Symlinks, hard links, device nodes, xattrs, and
+tmpfiles have no exFAT on-disk form and are refused, as on Linux.
 
 Every layout detail, magic value, and algorithm traces to the public Microsoft
 exFAT specification (opened for implementation in 2019) and the OSDev Wiki

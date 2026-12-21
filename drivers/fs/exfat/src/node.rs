@@ -8,17 +8,33 @@
 //! entry + §7.6 stream extension + §7.7 file-name slots into one
 //! logical "file"; `lookup_async` / `lookup_dir_async` /
 //! `enumerate_async` all share the scanner. `read` honours the
-//! §7.6.5 `NoFatChain` flag for contiguous extents.
+//! §7.6.5 `NoFatChain` flag for contiguous extents and the
+//! §7.6.9 `ValidDataLength` bound (bytes past it read as zero).
 //!
-//! Write operations on the node layer are intentionally deferred:
-//! `volume.rs` ships the §7.1 bitmap allocator + cluster R/W +
-//! FAT-entry edit + §6.3.3 SetChecksum + §7.2.3 up-case checksum
-//! (the foundation), but the directory-entry edit path — building
-//! a §7.4 primary + §7.6 stream + §7.7 name-fragment group and
-//! splicing it into the parent's cluster chain — is multi-thousand
-//! lines on top of the allocator and lands in a follow-up. Until
-//! then `write` / `truncate` / `create` / `mkdir` / etc. continue
-//! to return `FsError::Unsupported` from the trait default.
+//! Write support (`write` / `truncate` / `fallocate` / `create` /
+//! `mkdir` / `unlink` / `rmdir` / `rename` / `rename_to` /
+//! `set_times` / `set_perms`) runs under the volume write lock and
+//! follows the publish ordering recorded in
+//! `volume::write_barrier`: new clusters are zeroed and flushed
+//! before the bitmap/FAT publish them, data is flushed before the
+//! entry group that makes it reachable, and a group is tombstoned
+//! and flushed before its clusters are freed. A power cut leaks
+//! clusters; it never leaves a name pointing at freed or stale
+//! space. Extending a `NoFatChain` stream converts it to a FAT
+//! chain (the FAT entries for the existing extent are written and
+//! flushed before the flag clears in the entry group). Directory
+//! growth appends zeroed clusters and restamps the directory's
+//! own stream length. Every content mutation bumps the entry's
+//! page-cache generation before the bytes move (#681).
+//!
+//! A node remembers its entry group by parent directory and slot
+//! index and re-reads that group under the write lock before
+//! operating, so two opens of one file stay coherent and a node
+//! whose entry was unlinked or replaced fails instead of writing
+//! into a reused slot. Unlink frees the chain immediately (there
+//! is no last-close hook to defer to), so an already-open node of
+//! an unlinked file reports `NotFound` on its next operation
+//! rather than following freed clusters.
 //!
 //! References:
 //! - exFAT file system specification (Microsoft, 2019),
@@ -39,10 +55,11 @@ use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mo
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::dir::{
-    entry_type, file_attr, name_hash, stream_flags, verify_set_checksum, ExfatTimes,
-    FileDirectoryEntry, FileNameEntry, StreamExtensionEntry, DIR_ENTRY_SIZE,
+    entry_type, file_attr, finalize_set_checksum, name_hash, stream_flags, unix_ns_to_exfat,
+    verify_set_checksum, ExfatTimes, FileDirectoryEntry, FileNameEntry, StreamExtensionEntry,
+    DIR_ENTRY_SIZE, EXFAT_TZ_VALID,
 };
-use super::fat::FatEntry;
+use super::fat;
 use super::volume::ExfatVolume;
 
 /// One reassembled directory entry: the primary file entry plus
@@ -55,6 +72,11 @@ pub struct ExfatDirent {
     /// Volume-wide index of the primary (§7.4) entry's 32-byte slot:
     /// `lba * entries_per_sector + slot`. See [`ExfatNode::ino`].
     pub slot_pos: u64,
+    /// Slot index of the primary entry within its parent directory
+    /// stream — where a mutation re-reads the group.
+    pub entry_index: u32,
+    /// First cluster of the parent directory.
+    pub parent_first_cluster: u32,
 }
 
 impl ExfatDirent {
@@ -64,15 +86,36 @@ impl ExfatDirent {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct ExfatNodeState {
     pub first_cluster: u32,
+    /// §7.6.12 DataLength: file size (allocated length for a
+    /// fallocated file), directory stream length for a directory.
     pub data_length: u64,
+    /// §7.6.9 ValidDataLength: bytes that hold real data.
+    pub valid_data_length: u64,
     pub no_fat_chain: bool,
     pub stat: Stat,
     /// Exact atime/mtime (ctime = mtime) from the file entry, or the
     /// mount time for the root.
     pub times: ExfatTimes,
+    /// §7.4.4 FileAttributes as last read/written.
+    pub attrs: u16,
+    /// Slot index of this node's entry group in its parent
+    /// directory; `None` for the root, which has no entry.
+    pub entry_index: Option<u32>,
+    /// Parent directory stream identity, for re-reading the group.
+    pub parent_first_cluster: u32,
+    pub parent_no_fat_chain: bool,
+    pub parent_data_length: u64,
+    /// The entry's name as stored, for verifying the group a
+    /// mutation is about to touch is still this file.
+    pub name_utf16: Vec<u16>,
+    /// §7.4 create timestamp as stored; a reused slot holding a
+    /// same-named new file almost surely differs here.
+    pub create_timestamp: u32,
+    /// Set when a refresh finds the entry gone or replaced.
+    pub deleted: bool,
 }
 
 /// One node in the exFAT VFS surface — either the root directory
@@ -90,6 +133,10 @@ pub struct ExfatNode<B: BlockDevice> {
     /// the same on every lookup, and never 0 or 1 (the boot region
     /// precedes the cluster heap).
     ino: u64,
+    /// First clusters of this directory and its ancestors (root
+    /// first), for refusing to rename a directory into its own
+    /// subtree — exFAT directories carry no `..` entry to walk.
+    ancestors: Vec<u32>,
     /// The volume's shared `MAP_SHARED` identity anchor for this
     /// file's entry slot position, minted on first use (see
     /// `ExfatVolume::mmap_anchor`). Every node of the same file
@@ -99,6 +146,15 @@ pub struct ExfatNode<B: BlockDevice> {
 }
 
 const EXFAT_ROOT_INO: u64 = 1;
+const MAX_DIR_SLOTS: u32 = 1 << 20;
+
+fn io_err() -> FsError {
+    FsError::Io(narf_block::BlockError::IOError)
+}
+
+fn now_ns() -> u64 {
+    narf_time::now_wall().as_nanos().max(0) as u64
+}
 
 impl<B: BlockDevice + 'static> ExfatNode<B> {
     /// Construct the root node from the volume's
@@ -110,9 +166,11 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         Self {
             volume,
             ino: EXFAT_ROOT_INO,
+            ancestors: vec![first_cluster],
             state: IrqSafeSpinLock::new(ExfatNodeState {
                 first_cluster,
                 data_length: 0,
+                valid_data_length: 0,
                 no_fat_chain: false,
                 stat: Stat {
                     size: 0,
@@ -128,21 +186,91 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
                     mtime_cycles: narf_time::ns_to_cycles(times.mtime_ns),
                 },
                 times,
+                attrs: file_attr::DIRECTORY,
+                entry_index: None,
+                parent_first_cluster: 0,
+                parent_no_fat_chain: false,
+                parent_data_length: 0,
+                name_utf16: Vec::new(),
+                create_timestamp: 0,
+                deleted: false,
             }),
             mmap_anchor: narf_lib::sync::OnceLock::new(),
         }
     }
 
-    /// Construct a child node from a reassembled dirent.
-    pub fn from_dirent(volume: Arc<ExfatVolume<B>>, dirent: &ExfatDirent) -> Self {
-        let bps = volume.bytes_per_sector as u64;
+    /// Construct a child node from a reassembled dirent. `parent`
+    /// supplies the parent stream identity and ancestor chain.
+    fn from_dirent(parent: &Self, dirent: &ExfatDirent) -> Self {
+        let volume = parent.volume.clone();
+        let mut ancestors = parent.ancestors.clone();
+        if dirent.is_directory() && dirent.stream.first_cluster >= 2 {
+            ancestors.push(dirent.stream.first_cluster);
+        }
+        let (parent_no_fat_chain, parent_data_length) = {
+            let g = parent.state.lock();
+            (g.no_fat_chain, g.data_length)
+        };
+        let node = Self {
+            volume,
+            ino: dirent.slot_pos,
+            ancestors,
+            state: IrqSafeSpinLock::new(ExfatNodeState {
+                first_cluster: dirent.stream.first_cluster,
+                data_length: dirent.stream.data_length,
+                valid_data_length: dirent.stream.valid_data_length,
+                no_fat_chain: (dirent.stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN)
+                    != 0,
+                stat: Stat {
+                    size: 0,
+                    blocks: 0,
+                    mode: Mode {
+                        file_type: FileType::File,
+                        perms: 0,
+                    },
+                    mtime_cycles: 0,
+                },
+                times: ExfatTimes::default(),
+                attrs: dirent.file.file_attributes,
+                entry_index: Some(dirent.entry_index),
+                parent_first_cluster: dirent.parent_first_cluster,
+                parent_no_fat_chain,
+                parent_data_length,
+                name_utf16: dirent.name_utf16.clone(),
+                create_timestamp: dirent.file.create_timestamp,
+                deleted: false,
+            }),
+            mmap_anchor: narf_lib::sync::OnceLock::new(),
+        };
+        node.apply_dirent(dirent);
+        node
+    }
+
+    /// Fold a freshly read dirent into this node's state (stat,
+    /// times, stream fields). The caller holds the write lock or
+    /// the node is not yet published.
+    fn apply_dirent(&self, dirent: &ExfatDirent) {
+        let bps = u64::from(self.volume.bytes_per_sector);
         let stream = dirent.stream;
-        let times = ExfatTimes::from_entry(&dirent.file, volume.tz_offset_min);
-        let stat = Stat {
-            size: stream.data_length,
+        let times = ExfatTimes::from_entry(&dirent.file, self.volume.tz_offset_min);
+        let is_dir = dirent.is_directory();
+        let size = if is_dir && self.volume.opts.zero_size_dir {
+            0
+        } else {
+            stream.data_length
+        };
+        let mut g = self.state.lock();
+        g.first_cluster = stream.first_cluster;
+        g.data_length = stream.data_length;
+        g.valid_data_length = stream.valid_data_length;
+        g.no_fat_chain = (stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN) != 0;
+        g.attrs = dirent.file.file_attributes;
+        g.times = times;
+        g.stat = Stat {
+            size,
             blocks: stream.data_length.div_ceil(bps),
             mode: Mode {
-                file_type: if dirent.is_directory() {
+                file_type: if is_dir {
                     FileType::Dir
                 } else {
                     FileType::File
@@ -150,29 +278,15 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
                 // `exfat_fill_inode`: `exfat_make_mode(sbi, info->attr,
                 // 0777)`. The flat 0666/0444 this replaces ignored every
                 // mask and umask the mount was given.
-                perms: volume.opts.make_mode(
+                perms: self.volume.opts.make_mode(
                     dirent.file.file_attributes & file_attr::READ_ONLY != 0,
-                    dirent.is_directory(),
+                    is_dir,
                 ),
             },
             mtime_cycles: narf_time::ns_to_cycles(times.mtime_ns),
         };
-        Self {
-            volume,
-            ino: dirent.slot_pos,
-            state: IrqSafeSpinLock::new(ExfatNodeState {
-                first_cluster: stream.first_cluster,
-                data_length: stream.data_length,
-                no_fat_chain: (stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN) != 0,
-                stat,
-                times,
-            }),
-            mmap_anchor: narf_lib::sync::OnceLock::new(),
-        }
     }
-}
 
-impl<B: BlockDevice + 'static> ExfatNode<B> {
     /// Device plus exact times; ctime is mtime, as `exfat_fill_inode` sets.
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
         let t = self.state.lock().times;
@@ -184,281 +298,1336 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             ..Default::default()
         }
     }
+
+    fn is_dir(&self) -> bool {
+        self.state.lock().stat.mode.file_type == FileType::Dir
+    }
 }
 
 // ── Byte-layout helpers — mirror the FAT driver's pattern ───────────
 
-fn read_file_entry(buf: &[u8], offset: usize) -> FileDirectoryEntry {
-    debug_assert!(offset + DIR_ENTRY_SIZE <= buf.len());
-    // SAFETY: §7.4 — 32-byte packed primary entry. The byte slice
-    // was just read off disk into a heap buffer we own; the type
-    // byte at `buf[offset]` was already confirmed to be 0x85 by
-    // the caller.
+fn read_file_entry(slot: &[u8; DIR_ENTRY_SIZE]) -> FileDirectoryEntry {
+    // SAFETY: §7.4 — 32-byte packed primary entry in a heap buffer
+    // we own; the type byte was confirmed by the caller.
     // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe { core::ptr::read_unaligned(buf.as_ptr().add(offset) as *const FileDirectoryEntry) }
+    unsafe { core::ptr::read_unaligned(slot.as_ptr() as *const FileDirectoryEntry) }
 }
 
-fn read_stream_entry(buf: &[u8], offset: usize) -> StreamExtensionEntry {
-    debug_assert!(offset + DIR_ENTRY_SIZE <= buf.len());
+fn read_stream_entry(slot: &[u8; DIR_ENTRY_SIZE]) -> StreamExtensionEntry {
     // SAFETY: §7.6 — 32-byte packed stream extension entry; same
     // packed-layout argument as `read_file_entry`.
     // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe { core::ptr::read_unaligned(buf.as_ptr().add(offset) as *const StreamExtensionEntry) }
+    unsafe { core::ptr::read_unaligned(slot.as_ptr() as *const StreamExtensionEntry) }
 }
 
-fn read_filename_entry(buf: &[u8], offset: usize) -> FileNameEntry {
-    debug_assert!(offset + DIR_ENTRY_SIZE <= buf.len());
+fn read_filename_entry(slot: &[u8; DIR_ENTRY_SIZE]) -> FileNameEntry {
     // SAFETY: §7.7 — 32-byte packed file-name entry; same packed-
     // layout argument as `read_file_entry`.
     // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe { core::ptr::read_unaligned(buf.as_ptr().add(offset) as *const FileNameEntry) }
+    unsafe { core::ptr::read_unaligned(slot.as_ptr() as *const FileNameEntry) }
 }
 
-// ── Directory scanner ──────────────────────────────────────────────
-
-/// Reads one 32-byte slot at a time from a directory cluster
-/// chain, reassembling §7.4/§7.6/§7.7 groups. Bounded by a
-/// safety cap on total slots scanned to defang corrupt FATs.
-struct DirectoryScanner<B: BlockDevice> {
-    volume: Arc<ExfatVolume<B>>,
-    current_cluster: u32,
-    sector_in_cluster: u32,
-    entry_in_sector: u32,
-    sector: Option<(u64, Vec<u8>)>,
-    finished: bool,
-    slots_scanned: u32,
+/// One validated entry group inside a directory slot stream.
+struct ParsedGroup {
+    index: u32,
+    slots: u32,
+    file: FileDirectoryEntry,
+    stream: StreamExtensionEntry,
+    name_utf16: Vec<u16>,
 }
 
-const MAX_DIR_SLOTS: u32 = 1 << 20; // ≥1M entries — defends against pathological loops.
+impl ParsedGroup {
+    fn is_directory(&self) -> bool {
+        self.file.file_attributes & file_attr::DIRECTORY != 0
+    }
+}
 
-impl<B: BlockDevice + 'static> DirectoryScanner<B> {
-    fn new(volume: Arc<ExfatVolume<B>>, first_cluster: u32) -> Self {
-        Self {
-            volume,
-            current_cluster: first_cluster,
-            sector_in_cluster: 0,
-            entry_in_sector: 0,
-            sector: None,
-            finished: false,
-            slots_scanned: 0,
+/// Validate and reassemble every file group in a directory's slot
+/// stream. Torn or structurally impossible groups (bad secondary
+/// count, missing stream/name slots, lengths or first cluster out
+/// of range, SetChecksum mismatch — #3687) are skipped, never
+/// surfaced as files pointing at the wrong chain.
+fn parse_groups(slots: &[[u8; DIR_ENTRY_SIZE]], cluster_count: u32) -> Vec<ParsedGroup> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < slots.len() {
+        let etype = slots[i][0];
+        if etype == entry_type::END_OF_DIRECTORY {
+            break;
+        }
+        if etype != entry_type::FILE {
+            i += 1;
+            continue;
+        }
+        let file = read_file_entry(&slots[i]);
+        let secondary = u32::from(file.secondary_count);
+        let total = 1 + secondary as usize;
+        if secondary < 2 || i + total > slots.len() {
+            i += 1;
+            continue;
+        }
+        if slots[i + 1][0] != entry_type::STREAM_EXTENSION {
+            i += 1;
+            continue;
+        }
+        let stream = read_stream_entry(&slots[i + 1]);
+        let name_length = usize::from(stream.name_length);
+        let expected_secondaries = 1 + (name_length as u32).div_ceil(15);
+        let cluster_ok = stream.data_length == 0
+            || (stream.first_cluster >= 2 && stream.first_cluster <= cluster_count + 1);
+        let mut group: Vec<u8> = Vec::with_capacity(total * DIR_ENTRY_SIZE);
+        for slot in &slots[i..i + total] {
+            group.extend_from_slice(slot);
+        }
+        let mut name_utf16: Vec<u16> = Vec::with_capacity(name_length);
+        let mut names_ok = true;
+        for s in 0..(secondary as usize - 1) {
+            let slot = &slots[i + 2 + s];
+            if slot[0] != entry_type::FILE_NAME {
+                names_ok = false;
+                break;
+            }
+            let entry = read_filename_entry(slot);
+            let take = name_length.saturating_sub(name_utf16.len()).min(15);
+            let file_name = entry.file_name;
+            name_utf16.extend_from_slice(&file_name[..take]);
+        }
+        if secondary != expected_secondaries
+            || !names_ok
+            || name_utf16.len() != name_length
+            || stream.valid_data_length > stream.data_length
+            || !cluster_ok
+            || !verify_set_checksum(&group)
+        {
+            i += 1;
+            continue;
+        }
+        out.push(ParsedGroup {
+            index: i as u32,
+            slots: total as u32,
+            file,
+            stream,
+            name_utf16,
+        });
+        i += total;
+    }
+    out
+}
+
+/// Build a complete entry group (§7.4 + §7.6 + §7.7) with its
+/// SetChecksum finalised, ready to splice into a directory.
+#[allow(clippy::too_many_arguments)]
+fn build_group(
+    upcase: &super::upcase::UpcaseTable,
+    name_utf16: &[u16],
+    attrs: u16,
+    first_cluster: u32,
+    data_length: u64,
+    valid_data_length: u64,
+    no_fat_chain: bool,
+    create_ns: u64,
+    modified_ns: u64,
+    accessed_ns: u64,
+) -> Vec<u8> {
+    let name_slots = name_utf16.len().div_ceil(15);
+    let mut group = vec![0u8; (2 + name_slots) * DIR_ENTRY_SIZE];
+    group[0] = entry_type::FILE;
+    group[1] = (1 + name_slots) as u8;
+    group[4..6].copy_from_slice(&attrs.to_le_bytes());
+    let (create_ts, create_cs) = unix_ns_to_exfat(create_ns);
+    let (mod_ts, mod_cs) = unix_ns_to_exfat(modified_ns);
+    let (acc_ts, _) = unix_ns_to_exfat(accessed_ns);
+    group[8..12].copy_from_slice(&create_ts.to_le_bytes());
+    group[12..16].copy_from_slice(&mod_ts.to_le_bytes());
+    group[16..20].copy_from_slice(&acc_ts.to_le_bytes());
+    group[20] = create_cs;
+    group[21] = mod_cs;
+    group[22] = EXFAT_TZ_VALID;
+    group[23] = EXFAT_TZ_VALID;
+    group[24] = EXFAT_TZ_VALID;
+
+    let stream_off = DIR_ENTRY_SIZE;
+    group[stream_off] = entry_type::STREAM_EXTENSION;
+    group[stream_off + 1] = stream_flags::ALLOCATION_POSSIBLE
+        | if no_fat_chain {
+            stream_flags::NO_FAT_CHAIN
+        } else {
+            0
+        };
+    group[stream_off + 3] = name_utf16.len() as u8;
+    let hash = name_hash(&upcase.upcase(name_utf16));
+    group[stream_off + 4..stream_off + 6].copy_from_slice(&hash.to_le_bytes());
+    group[stream_off + 8..stream_off + 16].copy_from_slice(&valid_data_length.to_le_bytes());
+    group[stream_off + 20..stream_off + 24].copy_from_slice(&first_cluster.to_le_bytes());
+    group[stream_off + 24..stream_off + 32].copy_from_slice(&data_length.to_le_bytes());
+
+    for (slot, chunk) in name_utf16.chunks(15).enumerate() {
+        let off = (2 + slot) * DIR_ENTRY_SIZE;
+        group[off] = entry_type::FILE_NAME;
+        for (j, &cu) in chunk.iter().enumerate() {
+            group[off + 2 + j * 2..off + 4 + j * 2].copy_from_slice(&cu.to_le_bytes());
         }
     }
+    finalize_set_checksum(&mut group);
+    group
+}
 
-    fn current_lba(&self) -> u64 {
-        self.volume.first_sector_of_cluster(self.current_cluster) + self.sector_in_cluster as u64
+/// Validate a name for creation/rename the way Linux exFAT does:
+/// 1..=255 UTF-16 units, none of the reserved characters, no
+/// control characters, not `.`/`..`, and no trailing dot or space
+/// unless the mount set `keep_last_dots`.
+fn validate_name(name: &str, keep_last_dots: bool) -> Result<Vec<u16>, FsError> {
+    let utf16: Vec<u16> = name.encode_utf16().collect();
+    if utf16.is_empty() {
+        return Err(FsError::InvalidData);
+    }
+    if utf16.len() > 255 {
+        return Err(FsError::NameTooLong);
+    }
+    if name == "." || name == ".." {
+        return Err(FsError::InvalidData);
+    }
+    for &cu in &utf16 {
+        if cu < 0x20
+            || matches!(
+                cu,
+                0x22 | 0x2A | 0x2F | 0x3A | 0x3C | 0x3E | 0x3F | 0x5C | 0x7C
+            )
+        {
+            return Err(FsError::InvalidData);
+        }
+    }
+    if !keep_last_dots && (name.ends_with('.') || name.ends_with(' ')) {
+        return Err(FsError::InvalidData);
+    }
+    Ok(utf16)
+}
+
+// ── Directory slot stream I/O ───────────────────────────────────────
+
+impl<B: BlockDevice + 'static> ExfatNode<B> {
+    fn slots_per_cluster(&self) -> u32 {
+        self.volume.bytes_per_cluster / DIR_ENTRY_SIZE as u32
     }
 
-    async fn ensure_sector_loaded(&mut self, lba: u64) -> Result<(), FsError> {
+    /// Volume-wide slot position (`st_ino` space) of slot `index`
+    /// in a directory occupying `clusters`.
+    fn slot_pos(&self, clusters: &[u32], index: u32) -> u64 {
+        let spc = self.slots_per_cluster();
+        let cluster = clusters[(index / spc) as usize];
+        let within = index % spc;
+        let entries_per_sector = u64::from(self.volume.bytes_per_sector) / DIR_ENTRY_SIZE as u64;
+        let lba =
+            self.volume.first_sector_of_cluster(cluster) + u64::from(within) / entries_per_sector;
+        lba * entries_per_sector + u64::from(within) % entries_per_sector
+    }
+
+    /// Read a directory's whole slot stream. Bounded by
+    /// `MAX_DIR_SLOTS` against corrupt chains.
+    async fn read_dir_slots(
+        &self,
+        first_cluster: u32,
+        no_fat_chain: bool,
+        data_length: u64,
+    ) -> Result<(Vec<u32>, Vec<[u8; DIR_ENTRY_SIZE]>), FsError> {
+        let clusters = self
+            .volume
+            .chain_clusters(first_cluster, no_fat_chain, data_length)
+            .await?;
+        let total_slots = (clusters.len() as u32)
+            .checked_mul(self.slots_per_cluster())
+            .filter(|&n| n <= MAX_DIR_SLOTS)
+            .ok_or_else(io_err)?;
+        let mut slots = vec![[0u8; DIR_ENTRY_SIZE]; total_slots as usize];
         let lbs = self.volume.bytes_per_sector as usize;
-        let need_load = !matches!(self.sector, Some((cached, _)) if cached == lba);
-        if need_load {
-            let mut buf = vec![0u8; lbs];
-            self.volume.read_sector(lba, &mut buf).await?;
-            self.sector = Some((lba, buf));
+        let mut sector = vec![0u8; lbs];
+        for (ci, &cluster) in clusters.iter().enumerate() {
+            let base_lba = self.volume.first_sector_of_cluster(cluster);
+            for s in 0..self.volume.sectors_per_cluster {
+                self.volume
+                    .read_sector(base_lba + u64::from(s), &mut sector)
+                    .await?;
+                let first_slot =
+                    ci * self.slots_per_cluster() as usize + s as usize * (lbs / DIR_ENTRY_SIZE);
+                for (j, chunk) in sector.chunks_exact(DIR_ENTRY_SIZE).enumerate() {
+                    slots[first_slot + j].copy_from_slice(chunk);
+                }
+            }
+        }
+        Ok((clusters, slots))
+    }
+
+    /// Write raw bytes over consecutive slots starting at `index`,
+    /// read-modify-writing each sector touched so neighbouring
+    /// groups in the sector survive.
+    async fn write_dir_bytes(
+        &self,
+        clusters: &[u32],
+        index: u32,
+        bytes: &[u8],
+    ) -> Result<(), FsError> {
+        let lbs = self.volume.bytes_per_sector as usize;
+        let entries_per_sector = (lbs / DIR_ENTRY_SIZE) as u32;
+        let spc = self.slots_per_cluster();
+        let mut done = 0usize;
+        let mut slot = index;
+        while done < bytes.len() {
+            let cluster = clusters[(slot / spc) as usize];
+            let within = slot % spc;
+            let lba = self.volume.first_sector_of_cluster(cluster)
+                + u64::from(within / entries_per_sector);
+            let off = (within % entries_per_sector) as usize * DIR_ENTRY_SIZE;
+            let n = (bytes.len() - done).min(lbs - off);
+            let mut sector = vec![0u8; lbs];
+            self.volume.read_sector(lba, &mut sector).await?;
+            sector[off..off + n].copy_from_slice(&bytes[done..done + n]);
+            self.volume.write_sector(lba, &sector).await?;
+            done += n;
+            slot += (n / DIR_ENTRY_SIZE) as u32;
         }
         Ok(())
     }
 
-    /// Pull the next file group (FileEntry + Stream + Name slots),
-    /// or `None` if the scan is exhausted.
-    async fn next(&mut self) -> Result<Option<ExfatDirent>, FsError> {
-        if self.finished {
-            return Ok(None);
-        }
-        loop {
-            let lba = self.current_lba();
-            self.ensure_sector_loaded(lba).await?;
-            let lbs = self.volume.bytes_per_sector as usize;
-            let entries_per_sector = (lbs / DIR_ENTRY_SIZE) as u32;
+    /// This node's own directory slot stream (for a directory node).
+    async fn own_dir_slots(&self) -> Result<(Vec<u32>, Vec<[u8; DIR_ENTRY_SIZE]>), FsError> {
+        let (first, no_fat, len) = {
+            let g = self.state.lock();
+            (g.first_cluster, g.no_fat_chain, g.data_length)
+        };
+        self.read_dir_slots(first, no_fat, len).await
+    }
 
-            while self.entry_in_sector < entries_per_sector {
-                if self.slots_scanned >= MAX_DIR_SLOTS {
-                    self.finished = true;
-                    return Ok(None);
-                }
-                self.slots_scanned += 1;
+    fn groups_in(&self, slots: &[[u8; DIR_ENTRY_SIZE]]) -> Vec<ParsedGroup> {
+        parse_groups(slots, self.volume.boot.cluster_count)
+    }
 
-                let off = (self.entry_in_sector as usize) * DIR_ENTRY_SIZE;
-                let etype = self.sector.as_ref().unwrap().1[off];
+    fn find_group<'a>(
+        &self,
+        groups: &'a [ParsedGroup],
+        name_utf16: &[u16],
+    ) -> Option<&'a ParsedGroup> {
+        let needle = self.volume.upcase.upcase(name_utf16);
+        let hash = name_hash(&needle);
+        groups.iter().find(|g| {
+            g.stream.name_hash == hash
+                && self
+                    .volume
+                    .upcase
+                    .equal_ignoring_case(&self.volume.upcase.upcase(&g.name_utf16), &needle)
+        })
+    }
 
-                if etype == entry_type::END_OF_DIRECTORY {
-                    self.finished = true;
-                    return Ok(None);
-                }
-                if !super::dir::is_in_use(etype) {
-                    // Tombstoned slot — skip without resetting any
-                    // group reassembly (we always start fresh on
-                    // each 0x85, so there's nothing to reset).
-                    self.entry_in_sector += 1;
-                    continue;
-                }
-                if etype == entry_type::FILE {
-                    // Found the start of a group. Read the primary,
-                    // then the stream extension, then the name
-                    // slots (count derived from
-                    // `secondary_count` − 1).
-                    let file = read_file_entry(&self.sector.as_ref().unwrap().1, off);
-                    // Raw group bytes for SetChecksum verification
-                    // (#3687): a torn entry set (new primary, old
-                    // secondaries) must never surface as a file
-                    // pointing at the wrong chain/length.
-                    let mut group: Vec<u8> = Vec::new();
-                    group.extend_from_slice(
-                        &self.sector.as_ref().unwrap().1[off..off + DIR_ENTRY_SIZE],
-                    );
-                    let slot_pos =
-                        lba * u64::from(entries_per_sector) + u64::from(self.entry_in_sector);
-                    let secondary_count = file.secondary_count as u32;
-                    self.entry_in_sector += 1;
-                    if secondary_count < 2 {
-                        // Spec demands ≥1 stream + ≥1 name; if the
-                        // count is bogus, skip this entry.
-                        continue;
-                    }
-
-                    // Stream extension follows the primary.
-                    let (stream_lba, stream_off) = self.locate_next_slot(lba).await?;
-                    self.ensure_sector_loaded(stream_lba).await?;
-                    let stream_etype = self.sector.as_ref().unwrap().1[stream_off];
-                    if stream_etype != entry_type::STREAM_EXTENSION {
-                        continue;
-                    }
-                    group.extend_from_slice(
-                        &self.sector.as_ref().unwrap().1[stream_off..stream_off + DIR_ENTRY_SIZE],
-                    );
-                    let stream = read_stream_entry(&self.sector.as_ref().unwrap().1, stream_off);
-                    self.advance_one_slot();
-                    let name_slot_count = secondary_count - 1;
-                    let name_length = stream.name_length as usize;
-
-                    // Reassemble the UTF-16 name across the
-                    // following 0xC1 slots; spec §7.7 says the
-                    // total slot count is exactly
-                    // ceil(name_length / 15).
-                    let mut name_utf16: Vec<u16> = Vec::with_capacity(name_length);
-                    let mut remaining = name_length;
-                    let mut slots_consumed: u32 = 0;
-                    while slots_consumed < name_slot_count && remaining > 0 {
-                        let (n_lba, n_off) = self.locate_next_slot(lba).await?;
-                        self.ensure_sector_loaded(n_lba).await?;
-                        let nt = self.sector.as_ref().unwrap().1[n_off];
-                        if nt != entry_type::FILE_NAME {
-                            break;
-                        }
-                        group.extend_from_slice(
-                            &self.sector.as_ref().unwrap().1[n_off..n_off + DIR_ENTRY_SIZE],
-                        );
-                        let n_entry = read_filename_entry(&self.sector.as_ref().unwrap().1, n_off);
-                        let take = remaining.min(15);
-                        let n = n_entry.file_name;
-                        for &cu in &n[..take] {
-                            name_utf16.push(cu);
-                        }
-                        remaining -= take;
-                        slots_consumed += 1;
-                        self.advance_one_slot();
-                    }
-                    self.slots_scanned += slots_consumed;
-
-                    // Validate the whole set before surfacing it
-                    // (#3687): exact secondary count for the name
-                    // length, all name slots present, lengths and
-                    // first cluster in range, SetChecksum exact.
-                    let expected_secondaries = 1 + (name_length as u32).div_ceil(15);
-                    let cluster_ok = stream.data_length == 0
-                        || (stream.first_cluster >= 2
-                            && stream.first_cluster <= self.volume.boot.cluster_count + 1);
-                    if secondary_count != expected_secondaries
-                        || slots_consumed != name_slot_count
-                        || remaining != 0
-                        || stream.valid_data_length > stream.data_length
-                        || !cluster_ok
-                        || !verify_set_checksum(&group)
-                    {
-                        continue;
-                    }
-
-                    return Ok(Some(ExfatDirent {
-                        file,
-                        stream,
-                        name_utf16,
-                        slot_pos,
-                    }));
-                }
-
-                // Other primary types (Bitmap, Up-case, Volume
-                // Label, etc.) are not surfaced by the directory
-                // walk — they're metadata for the volume itself.
-                self.entry_in_sector += 1;
-            }
-
-            // Sector exhausted — advance to next sector / cluster.
-            self.entry_in_sector = 0;
-            self.sector_in_cluster += 1;
-            if self.sector_in_cluster >= self.volume.sectors_per_cluster {
-                self.sector_in_cluster = 0;
-                match self.volume.next_cluster(self.current_cluster).await? {
-                    FatEntry::Next(n) => self.current_cluster = n,
-                    _ => {
-                        self.finished = true;
-                        return Ok(None);
-                    }
-                }
-            }
-            self.sector = None;
+    fn dirent_of(
+        &self,
+        clusters: &[u32],
+        parent_first_cluster: u32,
+        group: &ParsedGroup,
+    ) -> ExfatDirent {
+        ExfatDirent {
+            file: group.file,
+            stream: group.stream,
+            name_utf16: group.name_utf16.clone(),
+            slot_pos: self.slot_pos(clusters, group.index),
+            entry_index: group.index,
+            parent_first_cluster,
         }
     }
 
-    /// Compute the (LBA, byte-offset) of the slot AFTER the cursor
-    /// without advancing the cursor. Used to peek the next slot
-    /// while reassembling a group.
-    async fn locate_next_slot(&self, _current_lba: u64) -> Result<(u64, usize), FsError> {
-        let lbs = self.volume.bytes_per_sector as usize;
-        let entries_per_sector = (lbs / DIR_ENTRY_SIZE) as u32;
-        if self.entry_in_sector < entries_per_sector {
-            // Same sector.
-            Ok((
-                self.current_lba(),
-                (self.entry_in_sector as usize) * DIR_ENTRY_SIZE,
-            ))
-        } else {
-            // Crossed a sector boundary mid-group.
-            let next_sector_in_cluster = self.sector_in_cluster + 1;
-            if next_sector_in_cluster < self.volume.sectors_per_cluster {
-                let lba = self.volume.first_sector_of_cluster(self.current_cluster)
-                    + next_sector_in_cluster as u64;
-                Ok((lba, 0))
+    /// Re-read this node's entry group from its parent directory
+    /// and fold it into state. A group that is gone, renamed, or
+    /// replaced marks the node deleted and fails `NotFound`, so a
+    /// stale open never operates on a reused slot. The root just
+    /// restamps its stream length from its chain. Caller holds
+    /// the write lock.
+    async fn refresh_locked(&self) -> Result<(), FsError> {
+        let (entry_index, parent_first, parent_no_fat, parent_len, name, create_ts) = {
+            let g = self.state.lock();
+            if g.deleted {
+                return Err(FsError::NotFound);
+            }
+            (
+                g.entry_index,
+                g.parent_first_cluster,
+                g.parent_no_fat_chain,
+                g.parent_data_length,
+                g.name_utf16.clone(),
+                g.create_timestamp,
+            )
+        };
+        let Some(entry_index) = entry_index else {
+            let first = self.state.lock().first_cluster;
+            let clusters = self.volume.chain_clusters(first, false, 0).await?;
+            let mut g = self.state.lock();
+            g.data_length = clusters.len() as u64 * u64::from(self.volume.bytes_per_cluster);
+            g.valid_data_length = g.data_length;
+            return Ok(());
+        };
+        let (clusters, slots) = self
+            .read_dir_slots(parent_first, parent_no_fat, parent_len)
+            .await?;
+        let groups = self.groups_in(&slots);
+        let group = groups.iter().find(|g| g.index == entry_index);
+        let group = match group {
+            Some(g)
+                if self.volume.upcase.equal_ignoring_case(
+                    &self.volume.upcase.upcase(&g.name_utf16),
+                    &self.volume.upcase.upcase(&name),
+                ) && (create_ts == 0 || g.file.create_timestamp == create_ts) =>
+            {
+                g
+            }
+            _ => {
+                self.state.lock().deleted = true;
+                return Err(FsError::NotFound);
+            }
+        };
+        let dirent = self.dirent_of(&clusters, parent_first, group);
+        self.apply_dirent(&dirent);
+        Ok(())
+    }
+
+    /// Rewrite this node's entry group in its parent directory
+    /// from current state, optionally restamping mtime/atime, and
+    /// flush the directory. This is the publish step: callers
+    /// flush data and allocation metadata first.
+    async fn publish_entry_locked(&self, touch_mtime: bool) -> Result<(), FsError> {
+        let (entry_index, parent_first, parent_no_fat, parent_len) = {
+            let g = self.state.lock();
+            (
+                g.entry_index,
+                g.parent_first_cluster,
+                g.parent_no_fat_chain,
+                g.parent_data_length,
+            )
+        };
+        let Some(entry_index) = entry_index else {
+            return Ok(()); // root: no entry to publish
+        };
+        let (clusters, slots) = self
+            .read_dir_slots(parent_first, parent_no_fat, parent_len)
+            .await?;
+        let groups = self.groups_in(&slots);
+        let group = groups
+            .iter()
+            .find(|g| g.index == entry_index)
+            .ok_or(FsError::NotFound)?;
+        let mut bytes: Vec<u8> = Vec::with_capacity(group.slots as usize * DIR_ENTRY_SIZE);
+        for slot in &slots[group.index as usize..(group.index + group.slots) as usize] {
+            bytes.extend_from_slice(slot);
+        }
+        let (attrs, first, data_len, valid_len, no_fat) = {
+            let g = self.state.lock();
+            (
+                g.attrs,
+                g.first_cluster,
+                g.data_length,
+                g.valid_data_length,
+                g.no_fat_chain,
+            )
+        };
+        bytes[4..6].copy_from_slice(&attrs.to_le_bytes());
+        if touch_mtime {
+            let now = now_ns();
+            let (ts, cs) = unix_ns_to_exfat(now);
+            bytes[12..16].copy_from_slice(&ts.to_le_bytes());
+            bytes[16..20].copy_from_slice(&ts.to_le_bytes());
+            bytes[21] = cs;
+            bytes[23] = EXFAT_TZ_VALID;
+            bytes[24] = EXFAT_TZ_VALID;
+            let mut g = self.state.lock();
+            g.times.mtime_ns = now - now % 10_000_000;
+            g.times.atime_ns = g.times.mtime_ns;
+            g.stat.mtime_cycles = narf_time::ns_to_cycles(g.times.mtime_ns);
+        }
+        let stream_off = DIR_ENTRY_SIZE;
+        bytes[stream_off + 1] = stream_flags::ALLOCATION_POSSIBLE
+            | if no_fat {
+                stream_flags::NO_FAT_CHAIN
             } else {
-                // Crossed a cluster boundary mid-group. Walk the
-                // FAT for the next cluster.
-                match self.volume.next_cluster(self.current_cluster).await? {
-                    FatEntry::Next(n) => {
-                        let lba = self.volume.first_sector_of_cluster(n);
-                        Ok((lba, 0))
-                    }
-                    _ => Err(FsError::Io(narf_block::BlockError::IOError)),
-                }
-            }
+                0
+            };
+        bytes[stream_off + 8..stream_off + 16].copy_from_slice(&valid_len.to_le_bytes());
+        bytes[stream_off + 20..stream_off + 24].copy_from_slice(&first.to_le_bytes());
+        bytes[stream_off + 24..stream_off + 32].copy_from_slice(&data_len.to_le_bytes());
+        finalize_set_checksum(&mut bytes);
+        self.write_dir_bytes(&clusters, entry_index, &bytes).await?;
+        self.volume.sync_flush().await
+    }
+
+    /// Restamp this directory's own mtime after a child is created,
+    /// removed, or renamed (Linux updates the parent on each).
+    async fn touch_dir_locked(&self) {
+        if self.state.lock().entry_index.is_some() {
+            let _ = self.publish_entry_locked(true).await;
         }
     }
 
-    /// Bump the cursor by one 32-byte slot, crossing sector /
-    /// cluster boundaries as required.
-    fn advance_one_slot(&mut self) {
-        let lbs = self.volume.bytes_per_sector as usize;
-        let entries_per_sector = (lbs / DIR_ENTRY_SIZE) as u32;
-        self.entry_in_sector += 1;
-        if self.entry_in_sector >= entries_per_sector {
-            self.entry_in_sector = 0;
-            self.sector_in_cluster += 1;
-            if self.sector_in_cluster >= self.volume.sectors_per_cluster {
-                self.sector_in_cluster = 0;
-                // Cluster-walk happens lazily on the next loop
-                // iteration in `next()`; clear the cached sector
-                // so we re-load.
-            }
-            self.sector = None;
+    /// Convert a `NoFatChain` extent to a FAT chain in place:
+    /// write the FAT links for the existing clusters and flush.
+    /// The caller clears the flag by publishing the entry after.
+    async fn convert_no_fat_chain_locked(&self, clusters: &[u32]) -> Result<(), FsError> {
+        for (i, &cluster) in clusters.iter().enumerate() {
+            let value = if i + 1 == clusters.len() {
+                fat::FAT_END_OF_CHAIN
+            } else {
+                clusters[i + 1]
+            };
+            self.volume.write_fat_entry(cluster, value).await?;
         }
+        self.volume.sync_flush().await
+    }
+
+    /// Ensure this node's stream has at least `needed` clusters,
+    /// allocating (zeroed, flushed, bitmap/FAT published) and
+    /// linking any shortfall. Returns the full cluster list.
+    /// State's `first_cluster`/`no_fat_chain` are updated; the
+    /// entry group is *not* published — the caller writes data,
+    /// flushes, then publishes.
+    async fn extend_chain_locked(&self, needed: u32) -> Result<Vec<u32>, FsError> {
+        let (first, no_fat, data_len) = {
+            let g = self.state.lock();
+            (g.first_cluster, g.no_fat_chain, g.data_length)
+        };
+        let mut clusters = if first >= 2 {
+            self.volume.chain_clusters(first, no_fat, data_len).await?
+        } else {
+            Vec::new()
+        };
+        if (clusters.len() as u32) >= needed {
+            return Ok(clusters);
+        }
+        let shortfall = needed - clusters.len() as u32;
+        let new_clusters = self.volume.alloc_cluster_list(shortfall).await?;
+        if clusters.is_empty() {
+            self.state.lock().first_cluster = new_clusters[0];
+        } else {
+            if no_fat {
+                self.convert_no_fat_chain_locked(&clusters).await?;
+            }
+            let last = *clusters.last().unwrap();
+            self.volume.write_fat_entry(last, new_clusters[0]).await?;
+            self.volume.sync_flush().await?;
+        }
+        {
+            let mut g = self.state.lock();
+            g.no_fat_chain = false;
+        }
+        clusters.extend_from_slice(&new_clusters);
+        Ok(clusters)
+    }
+
+    /// Free every cluster of this node's stream past `keep`
+    /// clusters. The caller has already published the shrunken
+    /// entry (or tombstoned it) and flushed, so a cut here leaks
+    /// rather than dangles.
+    async fn free_tail_locked(
+        &self,
+        keep: u32,
+        first: u32,
+        no_fat: bool,
+        data_len: u64,
+    ) -> Result<(), FsError> {
+        if first < 2 {
+            return Ok(());
+        }
+        let clusters = self.volume.chain_clusters(first, no_fat, data_len).await?;
+        if (clusters.len() as u32) <= keep {
+            return Ok(());
+        }
+        let tail: Vec<u32> = clusters[keep as usize..].to_vec();
+        if keep > 0 && !no_fat {
+            // Cut the retained chain before freeing the tail.
+            self.volume
+                .write_fat_entry(clusters[keep as usize - 1], fat::FAT_END_OF_CHAIN)
+                .await?;
+            self.volume.sync_flush().await?;
+        }
+        self.volume.free_cluster_list(&tail).await
+    }
+
+    /// Write `buf` at `offset` into the stream occupying
+    /// `clusters`, sector read-modify-write. Returns bytes landed.
+    async fn write_stream_locked(
+        &self,
+        clusters: &[u32],
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<usize, FsError> {
+        let lbs = u64::from(self.volume.bytes_per_sector);
+        let bpc = u64::from(self.volume.bytes_per_cluster);
+        let mut written = 0usize;
+        while written < buf.len() {
+            let pos = offset + written as u64;
+            let cluster = clusters[(pos / bpc) as usize];
+            let within = pos % bpc;
+            let lba = self.volume.first_sector_of_cluster(cluster) + within / lbs;
+            let off = (within % lbs) as usize;
+            let n = (buf.len() - written).min(lbs as usize - off);
+            let mut sector = vec![0u8; lbs as usize];
+            if n < lbs as usize {
+                self.volume.read_sector(lba, &mut sector).await?;
+            }
+            sector[off..off + n].copy_from_slice(&buf[written..written + n]);
+            self.volume.write_sector(lba, &sector).await?;
+            written += n;
+        }
+        Ok(written)
+    }
+
+    /// Zero `[start, end)` of the stream occupying `clusters`.
+    async fn zero_stream_locked(
+        &self,
+        clusters: &[u32],
+        start: u64,
+        end: u64,
+    ) -> Result<(), FsError> {
+        if end <= start {
+            return Ok(());
+        }
+        let zeros = vec![0u8; self.volume.bytes_per_sector as usize];
+        let mut pos = start;
+        while pos < end {
+            let n = ((end - pos) as usize).min(zeros.len());
+            self.write_stream_locked(clusters, pos, &zeros[..n]).await?;
+            pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Grow this directory by `extra` zeroed clusters, linking
+    /// them into its chain and restamping its own stream length.
+    async fn grow_dir_locked(&self, extra: u32) -> Result<(), FsError> {
+        let (first, no_fat, data_len) = {
+            let g = self.state.lock();
+            (g.first_cluster, g.no_fat_chain, g.data_length)
+        };
+        let existing = self.volume.chain_clusters(first, no_fat, data_len).await?;
+        let needed = existing.len() as u32 + extra;
+        let clusters = self.extend_chain_locked(needed).await?;
+        {
+            let mut g = self.state.lock();
+            g.data_length = clusters.len() as u64 * u64::from(self.volume.bytes_per_cluster);
+            g.valid_data_length = g.data_length;
+            if g.entry_index.is_some() && !self.volume.opts.zero_size_dir {
+                g.stat.size = g.data_length;
+            }
+        }
+        self.publish_entry_locked(false).await
+    }
+
+    /// Find a run of `needed` free slots in this directory,
+    /// growing it until one fits. A run that reaches the end of
+    /// the stream must also leave room for the end-of-directory
+    /// terminator slot after the group.
+    async fn dir_capacity_locked(
+        &self,
+        needed: u32,
+    ) -> Result<(Vec<u32>, Vec<[u8; DIR_ENTRY_SIZE]>, u32), FsError> {
+        loop {
+            let (clusters, slots) = self.own_dir_slots().await?;
+            let mut run_start: Option<u32> = None;
+            let mut run_len: u32 = 0;
+            let mut found: Option<u32> = None;
+            for (i, slot) in slots.iter().enumerate() {
+                let etype = slot[0];
+                let free =
+                    etype == entry_type::END_OF_DIRECTORY || (etype & entry_type::IN_USE_MASK) == 0;
+                if free {
+                    if run_start.is_none() {
+                        run_start = Some(i as u32);
+                        run_len = 0;
+                    }
+                    run_len += 1;
+                    let reaches_end = i + 1 == slots.len();
+                    if run_len >= needed && (!reaches_end || run_len > needed) {
+                        found = run_start;
+                        break;
+                    }
+                } else {
+                    run_start = None;
+                    run_len = 0;
+                }
+            }
+            if let Some(index) = found {
+                return Ok((clusters, slots, index));
+            }
+            // Grow by enough clusters to hold the group plus its
+            // terminator, then rescan.
+            let spc = self.slots_per_cluster();
+            let extra = (needed + 1).div_ceil(spc).max(1);
+            self.grow_dir_locked(extra).await?;
+        }
+    }
+
+    /// Splice a built group into this directory at `index`,
+    /// writing the end-of-directory terminator after it when the
+    /// following slot is free, then flush.
+    async fn splice_group_locked(
+        &self,
+        clusters: &[u32],
+        slots: &[[u8; DIR_ENTRY_SIZE]],
+        index: u32,
+        group: &[u8],
+    ) -> Result<(), FsError> {
+        let _ = slots;
+        self.write_dir_bytes(clusters, index, group).await?;
+        // No terminator write: capacity reserved a slot past the
+        // group when the free run reached the stream end, and that
+        // slot is already the 0x00 terminator; writing one over a
+        // tombstone slot mid-stream would hide later entries.
+        self.volume.sync_flush().await
+    }
+
+    /// Tombstone the group at `index` (clear every InUse bit) and
+    /// flush, so the name is durably gone before its clusters are
+    /// freed.
+    async fn tombstone_group_locked(
+        &self,
+        clusters: &[u32],
+        slots: &[[u8; DIR_ENTRY_SIZE]],
+        index: u32,
+        count: u32,
+    ) -> Result<(), FsError> {
+        let mut bytes: Vec<u8> = Vec::with_capacity(count as usize * DIR_ENTRY_SIZE);
+        for slot in &slots[index as usize..(index + count) as usize] {
+            let mut copy = *slot;
+            copy[0] &= !entry_type::IN_USE_MASK;
+            if copy[0] == 0 {
+                copy[0] = 0x05; // deleted file entry type, not the terminator
+            }
+            bytes.extend_from_slice(&copy);
+        }
+        self.write_dir_bytes(clusters, index, &bytes).await?;
+        self.volume.sync_flush().await
+    }
+}
+
+// ── File mutation ───────────────────────────────────────────────────
+
+impl<B: BlockDevice + 'static> ExfatNode<B> {
+    async fn write_locked(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        self.refresh_locked().await?;
+        if self.is_dir() {
+            return Err(FsError::IsADirectory);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.volume.ensure_writable().await?;
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(FsError::FileTooLarge)?;
+        let bpc = u64::from(self.volume.bytes_per_cluster);
+        let needed = end.div_ceil(bpc) as u32;
+        // Bump before the bytes move (#681).
+        self.volume.bump_cache_generation(self.ino);
+        let (old_data, old_valid) = {
+            let g = self.state.lock();
+            (g.data_length, g.valid_data_length)
+        };
+        let clusters = self.extend_chain_locked(needed).await?;
+        // Zero any gap between the old valid end and this write so
+        // stale cluster bytes never become file content.
+        if offset > old_valid {
+            self.zero_stream_locked(&clusters, old_valid, offset)
+                .await?;
+        }
+        let written = match self.write_stream_locked(&clusters, offset, buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                // Publish the (possibly new) head and the zeroed
+                // gap before reporting the error, so allocated
+                // clusters are never orphaned from the entry.
+                {
+                    let mut g = self.state.lock();
+                    if offset > old_valid {
+                        g.data_length = g.data_length.max(offset);
+                        g.valid_data_length = g.valid_data_length.max(offset);
+                        g.stat.size = g.data_length;
+                    }
+                }
+                let _ = self.publish_entry_locked(true).await;
+                return Err(e);
+            }
+        };
+        self.volume.sync_flush().await?;
+        {
+            let mut g = self.state.lock();
+            g.data_length = old_data.max(end);
+            g.valid_data_length = old_valid.max(end);
+            g.attrs |= file_attr::ARCHIVE;
+            g.stat.size = g.data_length;
+            g.stat.blocks = g
+                .data_length
+                .div_ceil(u64::from(self.volume.bytes_per_sector));
+        }
+        self.publish_entry_locked(true).await?;
+        Ok(written)
+    }
+
+    async fn truncate_locked(&self, len: u64) -> Result<(), FsError> {
+        self.refresh_locked().await?;
+        if self.is_dir() {
+            return Err(FsError::IsADirectory);
+        }
+        self.volume.ensure_writable().await?;
+        self.volume.bump_cache_generation(self.ino);
+        let (old_data, old_valid, old_head, old_no_fat) = {
+            let g = self.state.lock();
+            (
+                g.data_length,
+                g.valid_data_length,
+                g.first_cluster,
+                g.no_fat_chain,
+            )
+        };
+        let bpc = u64::from(self.volume.bytes_per_cluster);
+        if len < old_data {
+            // Publish the shrunken entry and flush before freeing
+            // any cluster it used to reference.
+            {
+                let mut g = self.state.lock();
+                g.data_length = len;
+                g.valid_data_length = len;
+                if len == 0 {
+                    g.first_cluster = 0;
+                    g.no_fat_chain = false;
+                }
+                g.stat.size = len;
+                g.stat.blocks = len.div_ceil(u64::from(self.volume.bytes_per_sector));
+            }
+            self.publish_entry_locked(true).await?;
+            let keep = len.div_ceil(bpc) as u32;
+            self.free_tail_locked(keep, old_head, old_no_fat, old_data)
+                .await?;
+            return Ok(());
+        }
+        if len > old_data {
+            let needed = len.div_ceil(bpc) as u32;
+            let clusters = self.extend_chain_locked(needed).await?;
+            self.zero_stream_locked(&clusters, old_valid, len).await?;
+            self.volume.sync_flush().await?;
+            {
+                let mut g = self.state.lock();
+                g.data_length = len;
+                g.valid_data_length = len;
+                g.attrs |= file_attr::ARCHIVE;
+                g.stat.size = len;
+                g.stat.blocks = len.div_ceil(u64::from(self.volume.bytes_per_sector));
+            }
+            self.publish_entry_locked(true).await?;
+            return Ok(());
+        }
+        // Same size: Linux still restamps mtime/ctime.
+        self.publish_entry_locked(true).await
+    }
+
+    async fn fallocate_locked(&self, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
+        // FALLOC_FL_KEEP_SIZE is the only mode exFAT models; punch
+        // hole / collapse / insert range have no on-disk form.
+        const KEEP_SIZE: u32 = 0x01;
+        if mode & !KEEP_SIZE != 0 {
+            return Err(FsError::Unsupported);
+        }
+        if len == 0 {
+            return Err(FsError::InvalidData);
+        }
+        self.refresh_locked().await?;
+        if self.is_dir() {
+            return Err(FsError::IsADirectory);
+        }
+        self.volume.ensure_writable().await?;
+        self.volume.bump_cache_generation(self.ino);
+        let end = offset.checked_add(len).ok_or(FsError::FileTooLarge)?;
+        let bpc = u64::from(self.volume.bytes_per_cluster);
+        let needed = end.div_ceil(bpc) as u32;
+        let clusters = self.extend_chain_locked(needed).await?;
+        let (old_data, old_valid) = {
+            let g = self.state.lock();
+            (g.data_length, g.valid_data_length)
+        };
+        if mode & KEEP_SIZE == 0 && end > old_data {
+            self.zero_stream_locked(&clusters, old_valid, end).await?;
+        }
+        self.volume.sync_flush().await?;
+        {
+            let mut g = self.state.lock();
+            // DataLength is the allocated length; ValidDataLength
+            // only grows when the size itself grows.
+            g.data_length = old_data.max(end);
+            if mode & KEEP_SIZE == 0 {
+                g.valid_data_length = old_valid.max(end);
+            }
+            g.stat.size = g.data_length;
+            g.stat.blocks = g
+                .data_length
+                .div_ceil(u64::from(self.volume.bytes_per_sector));
+        }
+        self.publish_entry_locked(true).await
+    }
+
+    async fn set_times_locked(
+        &self,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> Result<(), FsError> {
+        self.refresh_locked().await?;
+        if self.state.lock().entry_index.is_none() {
+            return Ok(()); // root times are the mount time
+        }
+        self.volume.ensure_writable().await?;
+        let (entry_index, parent_first, parent_no_fat, parent_len) = {
+            let g = self.state.lock();
+            (
+                g.entry_index.unwrap(),
+                g.parent_first_cluster,
+                g.parent_no_fat_chain,
+                g.parent_data_length,
+            )
+        };
+        let (clusters, slots) = self
+            .read_dir_slots(parent_first, parent_no_fat, parent_len)
+            .await?;
+        let groups = self.groups_in(&slots);
+        let group = groups
+            .iter()
+            .find(|g| g.index == entry_index)
+            .ok_or(FsError::NotFound)?;
+        let mut bytes: Vec<u8> = Vec::with_capacity(group.slots as usize * DIR_ENTRY_SIZE);
+        for slot in &slots[group.index as usize..(group.index + group.slots) as usize] {
+            bytes.extend_from_slice(slot);
+        }
+        if let Some(mtime) = mtime_ns {
+            let (ts, cs) = unix_ns_to_exfat(mtime);
+            bytes[12..16].copy_from_slice(&ts.to_le_bytes());
+            bytes[21] = cs;
+            bytes[23] = EXFAT_TZ_VALID;
+        }
+        if let Some(atime) = atime_ns {
+            let (ts, _) = unix_ns_to_exfat(atime);
+            bytes[16..20].copy_from_slice(&ts.to_le_bytes());
+            bytes[24] = EXFAT_TZ_VALID;
+        }
+        finalize_set_checksum(&mut bytes);
+        self.write_dir_bytes(&clusters, entry_index, &bytes).await?;
+        self.volume.sync_flush().await?;
+        let mut g = self.state.lock();
+        if let Some(mtime) = mtime_ns {
+            g.times.mtime_ns = mtime - mtime % 10_000_000;
+            g.stat.mtime_cycles = narf_time::ns_to_cycles(g.times.mtime_ns);
+        }
+        if let Some(atime) = atime_ns {
+            g.times.atime_ns = atime - atime % 2_000_000_000;
+        }
+        Ok(())
+    }
+
+    async fn set_perms_locked(&self, perms: u16) -> Result<(), FsError> {
+        self.refresh_locked().await?;
+        if self.state.lock().entry_index.is_none() {
+            return Ok(());
+        }
+        self.volume.ensure_writable().await?;
+        {
+            let mut g = self.state.lock();
+            // exFAT stores one bit of mode: READ_ONLY. Linux
+            // `exfat_setattr` sets it when no write bit survives.
+            if perms & 0o222 == 0 {
+                g.attrs |= file_attr::READ_ONLY;
+            } else {
+                g.attrs &= !file_attr::READ_ONLY;
+            }
+            let is_dir = g.stat.mode.file_type == FileType::Dir;
+            g.stat.mode.perms = self
+                .volume
+                .opts
+                .make_mode(g.attrs & file_attr::READ_ONLY != 0, is_dir);
+        }
+        self.publish_entry_locked(false).await
+    }
+}
+
+// ── Directory mutation ──────────────────────────────────────────────
+
+impl<B: BlockDevice + 'static> ExfatNode<B> {
+    async fn create_locked(&self, name: &str, is_dir: bool) -> Result<ExfatDirent, FsError> {
+        let name_utf16 = validate_name(name, self.volume.opts.keep_last_dots)?;
+        self.refresh_locked().await?;
+        if !self.is_dir() {
+            return Err(FsError::InvalidData);
+        }
+        self.volume.ensure_writable().await?;
+        let (_clusters, slots) = self.own_dir_slots().await?;
+        let groups = self.groups_in(&slots);
+        if self.find_group(&groups, &name_utf16).is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        // A directory's first cluster is allocated, zeroed, and
+        // published in bitmap/FAT before its dirent exists.
+        let (first_cluster, data_length, attrs) = if is_dir {
+            let allocated = self.volume.alloc_cluster_list(1).await?;
+            (
+                allocated[0],
+                u64::from(self.volume.bytes_per_cluster),
+                file_attr::DIRECTORY,
+            )
+        } else {
+            (0, 0, file_attr::ARCHIVE)
+        };
+        let now = now_ns();
+        let group = build_group(
+            &self.volume.upcase,
+            &name_utf16,
+            attrs,
+            first_cluster,
+            data_length,
+            data_length,
+            false,
+            now,
+            now,
+            now,
+        );
+        let needed = (group.len() / DIR_ENTRY_SIZE) as u32;
+        let (clusters, slots, index) = match self.dir_capacity_locked(needed).await {
+            Ok(v) => v,
+            Err(e) => {
+                if first_cluster >= 2 {
+                    let _ = self.volume.free_cluster_list(&[first_cluster]).await;
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = self
+            .splice_group_locked(&clusters, &slots, index, &group)
+            .await
+        {
+            if first_cluster >= 2 {
+                let _ = self.volume.free_cluster_list(&[first_cluster]).await;
+            }
+            return Err(e);
+        }
+        let slot_pos = self.slot_pos(&clusters, index);
+        self.volume.bump_cache_generation(slot_pos);
+        self.touch_dir_locked().await;
+        let file = read_file_entry(group[..DIR_ENTRY_SIZE].try_into().unwrap());
+        let stream = read_stream_entry(
+            group[DIR_ENTRY_SIZE..2 * DIR_ENTRY_SIZE]
+                .try_into()
+                .unwrap(),
+        );
+        Ok(ExfatDirent {
+            file,
+            stream,
+            name_utf16,
+            slot_pos,
+            entry_index: index,
+            parent_first_cluster: self.state.lock().first_cluster,
+        })
+    }
+
+    async fn unlink_locked(&self, name: &str, want_dir: bool) -> Result<(), FsError> {
+        let name_utf16: Vec<u16> = name.encode_utf16().collect();
+        self.refresh_locked().await?;
+        self.volume.ensure_writable().await?;
+        let (clusters, slots) = self.own_dir_slots().await?;
+        let groups = self.groups_in(&slots);
+        let group = self
+            .find_group(&groups, &name_utf16)
+            .ok_or(FsError::NotFound)?;
+        if want_dir && !group.is_directory() {
+            return Err(FsError::InvalidData); // ENOTDIR
+        }
+        if !want_dir && group.is_directory() {
+            return Err(FsError::IsADirectory);
+        }
+        let (index, count, first, no_fat, data_len, slot_pos) = (
+            group.index,
+            group.slots,
+            group.stream.first_cluster,
+            group.stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN != 0,
+            group.stream.data_length,
+            self.slot_pos(&clusters, group.index),
+        );
+        if want_dir {
+            // Refuse a non-empty directory before touching it.
+            let (_c, child_slots) = self.read_dir_slots(first, no_fat, data_len).await?;
+            if !self.groups_in(&child_slots).is_empty() {
+                return Err(FsError::Busy); // ENOTEMPTY
+            }
+        }
+        self.volume.bump_cache_generation(slot_pos);
+        // Tombstone and flush first; only then free the chain.
+        self.tombstone_group_locked(&clusters, &slots, index, count)
+            .await?;
+        if first >= 2 {
+            let chain = self.volume.chain_clusters(first, no_fat, data_len).await?;
+            self.volume.free_cluster_list(&chain).await?;
+        }
+        self.touch_dir_locked().await;
+        Ok(())
+    }
+
+    async fn rename_locked(
+        &self,
+        old_name: &str,
+        dest_dir: &Self,
+        new_name: &str,
+        flags: u32,
+    ) -> Result<(), FsError> {
+        const RENAME_NOREPLACE: u32 = 1;
+        const RENAME_EXCHANGE: u32 = 2;
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0
+            || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
+        {
+            return Err(FsError::InvalidData);
+        }
+        let old_utf16: Vec<u16> = old_name.encode_utf16().collect();
+        let new_utf16 = validate_name(new_name, self.volume.opts.keep_last_dots)?;
+        self.refresh_locked().await?;
+        if !core::ptr::eq(self, dest_dir) {
+            dest_dir.refresh_locked().await?;
+        }
+        self.volume.ensure_writable().await?;
+
+        let (src_clusters, src_slots) = self.own_dir_slots().await?;
+        let src_groups = self.groups_in(&src_slots);
+        let src = self
+            .find_group(&src_groups, &old_utf16)
+            .ok_or(FsError::NotFound)?;
+        // Read each first cluster in its own statement: a spinlock
+        // guard temporary lives to the end of the full expression,
+        // so locking both sides of one comparison self-deadlocks
+        // when `dest_dir` is this same node (same-directory rename).
+        let src_first_cluster_of_dir = self.state.lock().first_cluster;
+        let dst_first_cluster_of_dir = dest_dir.state.lock().first_cluster;
+        let same_dir = src_first_cluster_of_dir == dst_first_cluster_of_dir;
+        let (dst_clusters, dst_slots) = if same_dir {
+            (src_clusters.clone(), src_slots.clone())
+        } else {
+            dest_dir.own_dir_slots().await?
+        };
+        let dst_groups = self.groups_in(&dst_slots);
+        let dst = self.find_group(&dst_groups, &new_utf16);
+
+        // Renaming onto itself (possibly a case-only change).
+        if same_dir {
+            if let Some(dst) = dst {
+                if dst.index == src.index {
+                    if src.name_utf16 == new_utf16 || flags == RENAME_EXCHANGE {
+                        return Ok(());
+                    }
+                    // Case-only: rewrite the group in place.
+                    let now = now_ns();
+                    let _ = now;
+                    let group = build_group(
+                        &self.volume.upcase,
+                        &new_utf16,
+                        src.file.file_attributes,
+                        src.stream.first_cluster,
+                        src.stream.data_length,
+                        src.stream.valid_data_length,
+                        src.stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN != 0,
+                        ExfatTimes::from_entry(&src.file, self.volume.tz_offset_min).mtime_ns,
+                        ExfatTimes::from_entry(&src.file, self.volume.tz_offset_min).mtime_ns,
+                        ExfatTimes::from_entry(&src.file, self.volume.tz_offset_min).atime_ns,
+                    );
+                    // Preserve the original create timestamp bytes.
+                    let mut group = group;
+                    group[8..12].copy_from_slice(&src.file.create_timestamp.to_le_bytes());
+                    group[20] = src.file.create_10ms_increment;
+                    group[22] = src.file.create_utc_offset;
+                    finalize_set_checksum(&mut group);
+                    self.write_dir_bytes(&src_clusters, src.index, &group)
+                        .await?;
+                    self.volume.sync_flush().await?;
+                    return Ok(());
+                }
+            }
+        }
+
+        if flags & RENAME_NOREPLACE != 0 && dst.is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        // A directory may not move into its own subtree.
+        let src_first_cluster = src.stream.first_cluster;
+        if src.is_directory() && dest_dir.ancestors.contains(&src_first_cluster) {
+            return Err(FsError::InvalidData);
+        }
+
+        if flags == RENAME_EXCHANGE {
+            let dst = dst.ok_or(FsError::NotFound)?;
+            return self
+                .rename_exchange_locked(
+                    dest_dir,
+                    &src_clusters,
+                    &src_slots,
+                    src,
+                    &dst_clusters,
+                    &dst_slots,
+                    dst,
+                    same_dir,
+                )
+                .await;
+        }
+
+        if let Some(dst) = dst {
+            // Type rules: file onto file, dir onto empty dir.
+            if src.is_directory() && !dst.is_directory() {
+                return Err(FsError::InvalidData); // ENOTDIR
+            }
+            if !src.is_directory() && dst.is_directory() {
+                return Err(FsError::IsADirectory);
+            }
+            if dst.is_directory() {
+                let (_c, child_slots) = self
+                    .read_dir_slots(
+                        dst.stream.first_cluster,
+                        dst.stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN != 0,
+                        dst.stream.data_length,
+                    )
+                    .await?;
+                if !self.groups_in(&child_slots).is_empty() {
+                    return Err(FsError::Busy); // ENOTEMPTY
+                }
+            }
+        }
+
+        // Publish the new group first, then tombstone the source
+        // (and the replaced destination): a cut duplicates a name
+        // rather than losing the file.
+        let src_snapshot = (
+            src.index,
+            src.slots,
+            src.file,
+            src.stream,
+            self.slot_pos(&src_clusters, src.index),
+        );
+        let dst_snapshot = dst.map(|d| {
+            (
+                d.index,
+                d.slots,
+                d.stream.first_cluster,
+                d.stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN != 0,
+                d.stream.data_length,
+                self.slot_pos(&dst_clusters, d.index),
+            )
+        });
+        let times = ExfatTimes::from_entry(&src_snapshot.2, self.volume.tz_offset_min);
+        let mut group = build_group(
+            &self.volume.upcase,
+            &new_utf16,
+            src_snapshot.2.file_attributes,
+            src_snapshot.3.first_cluster,
+            src_snapshot.3.data_length,
+            src_snapshot.3.valid_data_length,
+            src_snapshot.3.general_secondary_flags & stream_flags::NO_FAT_CHAIN != 0,
+            times.mtime_ns,
+            times.mtime_ns,
+            times.atime_ns,
+        );
+        group[8..12].copy_from_slice(&src_snapshot.2.create_timestamp.to_le_bytes());
+        group[20] = src_snapshot.2.create_10ms_increment;
+        group[22] = src_snapshot.2.create_utc_offset;
+        finalize_set_checksum(&mut group);
+        let needed = (group.len() / DIR_ENTRY_SIZE) as u32;
+        let (dst_clusters, dst_slots, index) = dest_dir.dir_capacity_locked(needed).await?;
+        dest_dir
+            .splice_group_locked(&dst_clusters, &dst_slots, index, &group)
+            .await?;
+        let new_slot_pos = dest_dir.slot_pos(&dst_clusters, index);
+        self.volume.bump_cache_generation(src_snapshot.4);
+        self.volume.bump_cache_generation(new_slot_pos);
+
+        // Tombstone the replaced destination, then the source.
+        // Re-read the destination slots: capacity growth may have
+        // moved nothing, but the splice changed the stream.
+        if let Some((d_index, d_slots, d_first, d_no_fat, d_len, d_pos)) = dst_snapshot {
+            let (clusters, slots) = dest_dir.own_dir_slots().await?;
+            dest_dir
+                .tombstone_group_locked(&clusters, &slots, d_index, d_slots)
+                .await?;
+            self.volume.bump_cache_generation(d_pos);
+            if d_first >= 2 {
+                let chain = self.volume.chain_clusters(d_first, d_no_fat, d_len).await?;
+                self.volume.free_cluster_list(&chain).await?;
+            }
+        }
+        let (src_clusters, src_slots) = self.own_dir_slots().await?;
+        self.tombstone_group_locked(&src_clusters, &src_slots, src_snapshot.0, src_snapshot.1)
+            .await?;
+        self.touch_dir_locked().await;
+        if !same_dir {
+            dest_dir.touch_dir_locked().await;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rename_exchange_locked(
+        &self,
+        dest_dir: &Self,
+        src_clusters: &[u32],
+        src_slots: &[[u8; DIR_ENTRY_SIZE]],
+        src: &ParsedGroup,
+        dst_clusters: &[u32],
+        dst_slots: &[[u8; DIR_ENTRY_SIZE]],
+        dst: &ParsedGroup,
+        same_dir: bool,
+    ) -> Result<(), FsError> {
+        // Build each side's group under the other's name, publish
+        // both, then tombstone both originals.
+        let make = |group: &ParsedGroup, name: &[u16]| {
+            let times = ExfatTimes::from_entry(&group.file, self.volume.tz_offset_min);
+            let mut bytes = build_group(
+                &self.volume.upcase,
+                name,
+                group.file.file_attributes,
+                group.stream.first_cluster,
+                group.stream.data_length,
+                group.stream.valid_data_length,
+                group.stream.general_secondary_flags & stream_flags::NO_FAT_CHAIN != 0,
+                times.mtime_ns,
+                times.mtime_ns,
+                times.atime_ns,
+            );
+            bytes[8..12].copy_from_slice(&group.file.create_timestamp.to_le_bytes());
+            bytes[20] = group.file.create_10ms_increment;
+            bytes[22] = group.file.create_utc_offset;
+            finalize_set_checksum(&mut bytes);
+            bytes
+        };
+        let src_as_dst = make(src, &dst.name_utf16.clone());
+        let dst_as_src = make(dst, &src.name_utf16.clone());
+        let (src_index, src_count) = (src.index, src.slots);
+        let (dst_index, dst_count) = (dst.index, dst.slots);
+        let src_pos = self.slot_pos(src_clusters, src_index);
+        let dst_pos = dest_dir.slot_pos(dst_clusters, dst_index);
+        let _ = (src_slots, dst_slots);
+
+        let needed = (src_as_dst.len() / DIR_ENTRY_SIZE) as u32;
+        let (clusters, slots, index) = dest_dir.dir_capacity_locked(needed).await?;
+        dest_dir
+            .splice_group_locked(&clusters, &slots, index, &src_as_dst)
+            .await?;
+        let needed = (dst_as_src.len() / DIR_ENTRY_SIZE) as u32;
+        let (clusters, slots, index) = self.dir_capacity_locked(needed).await?;
+        self.splice_group_locked(&clusters, &slots, index, &dst_as_src)
+            .await?;
+        self.volume.bump_cache_generation(src_pos);
+        self.volume.bump_cache_generation(dst_pos);
+
+        let (clusters, slots) = dest_dir.own_dir_slots().await?;
+        dest_dir
+            .tombstone_group_locked(&clusters, &slots, dst_index, dst_count)
+            .await?;
+        let (clusters, slots) = self.own_dir_slots().await?;
+        self.tombstone_group_locked(&clusters, &slots, src_index, src_count)
+            .await?;
+        self.touch_dir_locked().await;
+        if !same_dir {
+            dest_dir.touch_dir_locked().await;
+        }
+        Ok(())
     }
 }
 
@@ -466,11 +1635,17 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
 
 impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            self.volume.sync().await
+        })
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            self.volume.sync().await
+        })
     }
 
     /// `exfat_fill_inode`: `inode->i_uid = sbi->options.fs_uid; i_gid =
@@ -479,6 +1654,46 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     /// `uid=1000` mount unusable by the user who mounted it.
     fn owners(&self) -> (u32, u32) {
         (self.volume.opts.owners.uid, self.volume.opts.owners.gid)
+    }
+
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            // exFAT stores no owners; Linux `exfat_setattr` refuses
+            // a chown that would change them (EPERM).
+            if (uid, gid) == (self.volume.opts.owners.uid, self.volume.opts.owners.gid) {
+                Ok(())
+            } else {
+                Err(FsError::OperationNotPermitted)
+            }
+        })
+    }
+
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.set_perms_locked(perms).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.set_times_locked(atime_ns, mtime_ns).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
+    fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.fallocate_locked(mode, offset, len).await;
+            self.volume.mutation_result(result)
+        })
     }
 
     fn ino(&self) -> u64 {
@@ -498,37 +1713,54 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let (start_cluster, no_fat_chain, data_length) = {
+            let _guard = self.volume.write_lock.lock().await;
+            self.refresh_locked().await?;
+            let (start_cluster, no_fat_chain, data_length, valid_length) = {
                 let g = self.state.lock();
-                (g.first_cluster, g.no_fat_chain, g.data_length)
+                (
+                    g.first_cluster,
+                    g.no_fat_chain,
+                    g.data_length,
+                    g.valid_data_length,
+                )
             };
             if start_cluster < 2 || data_length == 0 || offset >= data_length {
                 return Ok(0);
             }
-            self.volume
-                .read_chain(start_cluster, no_fat_chain, data_length, offset, buf)
-                .await
+            let want = (buf.len() as u64).min(data_length - offset) as usize;
+            // Bytes past ValidDataLength are allocated but not
+            // valid (fallocate KEEP_SIZE): they read as zero.
+            let valid_want = if offset < valid_length {
+                want.min((valid_length - offset) as usize)
+            } else {
+                0
+            };
+            let mut got = 0usize;
+            if valid_want > 0 {
+                got = self
+                    .volume
+                    .read_chain(
+                        start_cluster,
+                        no_fat_chain,
+                        valid_length,
+                        offset,
+                        &mut buf[..valid_want],
+                    )
+                    .await?;
+            }
+            if got < want {
+                buf[got..want].fill(0);
+            }
+            Ok(want)
         })
     }
 
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // Bitmap allocator + SetChecksum recompute land in
-        // `volume.rs` / `dir.rs` (see `alloc_clusters`,
-        // `set_checksum`). The remaining piece — finding the parent
-        // directory's entry group for this file, recomputing its
-        // §7.4.3 SetChecksum after editing DataLength, and walking
-        // the FAT to extend the chain — is deferred to follow-up.
-        //
-        // TRIPWIRE (#681): the page-cache generation below is
-        // constant only because this stub (and `truncate`, and the
-        // absence of create/unlink/rename) makes exFAT content
-        // immutable. Implementing this method MUST first call
-        // `self.volume.bump_writable_epoch()` before the first
-        // mutation — and grow per-file generation bumps — or
-        // retained pages go silently stale. The
-        // `smoke_exfat_cache_generation_constant_until_writable`
-        // test fails the day this returns `Ok`, as a reminder.
-        Box::pin(async move { Err(FsError::Unsupported) })
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.write_locked(offset, buf).await;
+            self.volume.mutation_result(result)
+        })
     }
 
     fn stat(&self) -> Stat {
@@ -536,22 +1768,21 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
         g.stat
     }
 
-    fn truncate<'a>(&'a self, _len: u64) -> FsFuture<'a, ()> {
-        // TRIPWIRE (#681): see `write` — a working truncate is a
-        // mutation and must bump the writable epoch (then per-file
-        // generations) before it lands.
-        Box::pin(async move { Err(FsError::Unsupported) })
+    fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.truncate_locked(len).await;
+            self.volume.mutation_result(result)
+        })
     }
 
-    /// Generic-fallback mmap opt-in (#681): this file's bytes cannot
-    /// change within the mount *today* — `write`/`truncate` above
-    /// return `Unsupported` and the crate has no create/unlink/
-    /// rename at all — so the volume assigns this entry's generation
-    /// once and it never moves. A node for the same file minted by a
-    /// later lookup therefore reports the same generation, and pages
-    /// retained through one open are reusable through any other.
-    /// The value folds in the volume's writable epoch, the tripwire
-    /// that keeps this constant honest if write support lands.
+    /// Generic-fallback mmap opt-in (#681): the generation is the
+    /// volume's tick for this entry's slot position, bumped ahead
+    /// of every content mutation (write, truncate, fallocate,
+    /// unlink, rename, slot reuse) and folded with the writable
+    /// epoch bumped on the mount's first mutation. A node for the
+    /// same file minted by a later lookup reports the same value
+    /// until a mutation moves it for every open at once.
     fn mmap_cache_generation(&self) -> Option<u64> {
         Some(self.volume.cache_generation(self.ino))
     }
@@ -570,11 +1801,17 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
 
 impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            self.volume.sync().await
+        })
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            self.volume.sync().await
+        })
     }
 
     /// The directory's own `exfat_make_mode(..., 0777)` — `dmask`, not the
@@ -583,9 +1820,27 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         self.state.lock().stat.mode.perms
     }
 
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.set_perms_locked(perms).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
     /// As [`FileOps::owners`]: the mount's ids.
     fn dir_owners(&self) -> (u32, u32) {
         (self.volume.opts.owners.uid, self.volume.opts.owners.gid)
+    }
+
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if (uid, gid) == (self.volume.opts.owners.uid, self.volume.opts.owners.gid) {
+                Ok(())
+            } else {
+                Err(FsError::OperationNotPermitted)
+            }
+        })
     }
 
     fn ino(&self) -> u64 {
@@ -628,28 +1883,18 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            self.refresh_locked().await?;
             let needle_utf16: Vec<u16> = name.encode_utf16().collect();
-            let needle_upcased = self.volume.upcase.upcase(&needle_utf16);
-            let needle_hash = name_hash(&needle_upcased);
-
-            let first_cluster = { self.state.lock().first_cluster };
-            let mut scanner = DirectoryScanner::new(self.volume.clone(), first_cluster);
-            while let Some(d) = scanner.next().await? {
-                let stream_hash = d.stream.name_hash;
-                if stream_hash != needle_hash {
-                    continue;
-                }
-                let cand_upcased = self.volume.upcase.upcase(&d.name_utf16);
-                if self
-                    .volume
-                    .upcase
-                    .equal_ignoring_case(&cand_upcased, &needle_upcased)
-                {
-                    let node = ExfatNode::from_dirent(self.volume.clone(), &d);
-                    return Ok(Arc::new(node) as Arc<dyn FileOps>);
-                }
-            }
-            Err(FsError::NotFound)
+            let (clusters, slots) = self.own_dir_slots().await?;
+            let groups = self.groups_in(&slots);
+            let group = self
+                .find_group(&groups, &needle_utf16)
+                .ok_or(FsError::NotFound)?;
+            let parent_first = self.state.lock().first_cluster;
+            let dirent = self.dirent_of(&clusters, parent_first, group);
+            let node = ExfatNode::from_dirent(self, &dirent);
+            Ok(Arc::new(node) as Arc<dyn FileOps>)
         })
     }
 
@@ -659,31 +1904,19 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            self.refresh_locked().await?;
             let needle_utf16: Vec<u16> = name.encode_utf16().collect();
-            let needle_upcased = self.volume.upcase.upcase(&needle_utf16);
-            let needle_hash = name_hash(&needle_upcased);
-
-            let first_cluster = { self.state.lock().first_cluster };
-            let mut scanner = DirectoryScanner::new(self.volume.clone(), first_cluster);
-            while let Some(d) = scanner.next().await? {
-                if !d.is_directory() {
-                    continue;
-                }
-                let stream_hash = d.stream.name_hash;
-                if stream_hash != needle_hash {
-                    continue;
-                }
-                let cand_upcased = self.volume.upcase.upcase(&d.name_utf16);
-                if self
-                    .volume
-                    .upcase
-                    .equal_ignoring_case(&cand_upcased, &needle_upcased)
-                {
-                    let node = ExfatNode::from_dirent(self.volume.clone(), &d);
-                    return Ok(Arc::new(node) as Arc<dyn DirOps>);
-                }
-            }
-            Err(FsError::NotFound)
+            let (clusters, slots) = self.own_dir_slots().await?;
+            let groups = self.groups_in(&slots);
+            let group = self
+                .find_group(&groups, &needle_utf16)
+                .filter(|g| g.is_directory())
+                .ok_or(FsError::NotFound)?;
+            let parent_first = self.state.lock().first_cluster;
+            let dirent = self.dirent_of(&clusters, parent_first, group);
+            let node = ExfatNode::from_dirent(self, &dirent);
+            Ok(Arc::new(node) as Arc<dyn DirOps>)
         })
     }
 
@@ -701,29 +1934,99 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
-            let first_cluster = { self.state.lock().first_cluster };
-            let mut scanner = DirectoryScanner::new(self.volume.clone(), first_cluster);
-            let mut out = Vec::new();
-            let mut count = 0;
-            while let Some(d) = scanner.next().await? {
-                if count >= cursor {
-                    let ft = if d.is_directory() {
-                        FileType::Dir
-                    } else {
-                        FileType::File
-                    };
-                    out.push((String::from_utf16_lossy(&d.name_utf16), ft));
-                    if out.len() >= max {
-                        break;
-                    }
-                }
-                count += 1;
-            }
+            let _guard = self.volume.write_lock.lock().await;
+            self.refresh_locked().await?;
+            let (_clusters, slots) = self.own_dir_slots().await?;
+            let groups = self.groups_in(&slots);
+            let out = groups
+                .iter()
+                .skip(cursor)
+                .take(max)
+                .map(|g| {
+                    (
+                        String::from_utf16_lossy(&g.name_utf16),
+                        if g.is_directory() {
+                            FileType::Dir
+                        } else {
+                            FileType::File
+                        },
+                    )
+                })
+                .collect();
             Ok(out)
         })
     }
 
-    // Write paths — all `Unsupported` until the bitmap allocator
-    // lands. The default trait impls would already return
-    // `Unsupported`; we leave them defaulted rather than override.
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.create_locked(name, false).await;
+            let dirent = self.volume.mutation_result(result)?;
+            let node = ExfatNode::from_dirent(self, &dirent);
+            Ok(Arc::new(node) as Arc<dyn FileOps>)
+        })
+    }
+
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.create_locked(name, true).await;
+            let dirent = self.volume.mutation_result(result)?;
+            let node = ExfatNode::from_dirent(self, &dirent);
+            Ok(Arc::new(node) as Arc<dyn DirOps>)
+        })
+    }
+
+    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.unlink_locked(name, false).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
+    fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.unlink_locked(name, true).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
+    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.rename_locked(old_name, self, new_name, 0).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
+    fn rename_to<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        flags: u32,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let dest = new_dir
+                .as_any()
+                .and_then(|any| any.downcast_ref::<ExfatNode<B>>())
+                .ok_or(FsError::CrossDevice)?;
+            if !Arc::ptr_eq(&self.volume, &dest.volume) {
+                return Err(FsError::CrossDevice);
+            }
+            let _guard = self.volume.write_lock.lock().await;
+            let result = self.rename_locked(old_name, dest, new_name, flags).await;
+            self.volume.mutation_result(result)
+        })
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
+    // No symlink/hard-link/mknod/tmpfile: exFAT has no on-disk form
+    // for any of them (Linux exFAT likewise refuses), so the trait
+    // defaults (`Unsupported`) stand.
 }

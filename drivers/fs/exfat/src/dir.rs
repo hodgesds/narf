@@ -81,8 +81,8 @@ pub struct FileDirectoryEntry {
     pub entry_type: u8,
     /// §7.4.2 — count of secondary entries (1 stream + N filename).
     pub secondary_count: u8,
-    /// §7.4.3 — set checksum over all 32-byte entries in the group
-    /// (we don't verify on read; flagged TODO for write).
+    /// §7.4.3 — set checksum over all 32-byte entries in the group;
+    /// verified on scan and recomputed on every group edit.
     pub set_checksum: u16,
     pub file_attributes: u16,
     pub reserved1: u16,
@@ -264,8 +264,8 @@ pub struct UpcaseTableEntry {
     pub entry_type: u8,
     pub reserved1: [u8; 3],
     /// §7.2.3 — table_checksum, computed over the bytes of the
-    /// up-case table per §7.2.3. We load and use the table; the
-    /// CRC verification is a TODO for write-path landing.
+    /// up-case table per §7.2.3; verified at mount, and a mismatch
+    /// keeps the volume read-only (name hashes would be unreliable).
     pub table_checksum: u32,
     pub reserved2: [u8; 12],
     pub first_cluster: u32,
@@ -571,5 +571,70 @@ mod wave3_exfat_entryset_tests {
         set[0][2] = 0xAA;
         set[0][3] = 0xBB;
         assert_eq!(exfat_entry_set_checksum(&set[..3]), before);
+    }
+}
+
+/// Encode wall-clock nanoseconds since the epoch as an exFAT
+/// timestamp (§7.4.8) plus its 10 ms increment, in UTC (the caller
+/// stamps the UTC-offset byte `EXFAT_TZ_VALID | 0`). Values before
+/// 1980-01-01 clamp to the epoch of the format; values past
+/// 2107-12-31 clamp to its last representable instant, as Linux's
+/// `exfat_set_entry_time` clamps to the timestamp range.
+pub fn unix_ns_to_exfat(ns: u64) -> (u32, u8) {
+    const NS: u64 = 1_000_000_000;
+    // 1980-01-01T00:00:00Z and 2107-12-31T23:59:59Z in Unix seconds.
+    const MIN_SEC: u64 = 315_532_800;
+    const MAX_SEC: u64 = 4_354_819_199;
+    let sec = (ns / NS).clamp(MIN_SEC, MAX_SEC);
+    let centis = if sec == MAX_SEC && ns / NS > MAX_SEC {
+        0
+    } else {
+        (ns % NS) / 10_000_000
+    };
+    // Civil-from-days (Howard Hinnant's algorithm), days since epoch.
+    let days = (sec / 86_400) as i64;
+    let secs_of_day = sec % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let date = (((year - 1980) as u32) << 9) | ((month as u32) << 5) | day as u32;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec2 = secs_of_day % 60;
+    // The 10 ms field counts from the even second the timestamp
+    // stores: an odd second contributes 100 centiseconds.
+    let time_cs = (sec2 % 2) * 100 + centis;
+    let time = ((hour as u32) << 11) | ((min as u32) << 5) | ((sec2 / 2) as u32);
+    ((date << 16) | time, time_cs as u8)
+}
+
+#[cfg(test)]
+mod timestamp_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encode_round_trips_through_decode() {
+        for ns in [
+            315_532_800_000_000_000u64,
+            1_700_000_000_570_000_000,
+            951_827_696_990_000_000,
+            4_354_819_199_000_000_000,
+        ] {
+            let (ts, cs) = unix_ns_to_exfat(ns);
+            assert_eq!(exfat_time_to_unix_ns(EXFAT_TZ_VALID, ts, cs, 0), ns);
+        }
+        // Before the format epoch: clamps to 1980-01-01.
+        let (ts, cs) = unix_ns_to_exfat(0);
+        assert_eq!(
+            exfat_time_to_unix_ns(EXFAT_TZ_VALID, ts, cs, 0),
+            315_532_800_000_000_000
+        );
     }
 }

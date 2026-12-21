@@ -368,6 +368,7 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
     // which case lookup of "hello.txt" would never collide with
     // the on-disk "HELLO.TXT" hash.
     let upcase_stream_len: u32 = (0x80 * 2) + 4;
+    let upcase_table_checksum: u32;
     {
         let upcase_lba = (CLUSTER_HEAP_OFFSET + (UPCASE_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
         let s = lba_off(&mut img, upcase_lba);
@@ -384,6 +385,7 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
         let off = 0x80 * 2;
         s[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
         s[off + 2..off + 4].copy_from_slice(&((0x10000 - 0x80) as u16).to_le_bytes());
+        upcase_table_checksum = crate::upcase::upcase_checksum(&s[..upcase_stream_len as usize]);
     }
 
     // ── Allocation bitmap (§7.1): mark clusters 2..=5 in-use ─────
@@ -415,8 +417,8 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
         // §7.2 Up-case Table entry (32 bytes).
         let uc = &mut s[32..64];
         uc[0] = entry_type::UPCASE_TABLE;
-        // §7.2.3 TableChecksum at offset 4..=7 — we don't verify
-        // it on read, so leave as zero.
+        // §7.2.3 TableChecksum at offset 4..=7, verified at mount.
+        write_le_u32(uc, 4, upcase_table_checksum);
         write_le_u32(uc, 20, UPCASE_CLUSTER);
         write_le_u64(uc, 24, upcase_stream_len as u64);
 
@@ -430,7 +432,8 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
         let fe = &mut s[64..96];
         fe[0] = entry_type::FILE;
         fe[1] = secondary_count;
-        // SetChecksum (§7.4.3) — we don't verify on read.
+        // SetChecksum (§7.4.3) is finalised below once the whole
+        // group is written; the scanner verifies it.
         write_le_u16(fe, 2, 0);
         // FileAttributes — Archive bit (regular file).
         write_le_u16(fe, 4, file_attr::ARCHIVE);
@@ -474,6 +477,8 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
         }
         // Anything after the last name slot remains 0x00 → that's
         // the END_OF_DIRECTORY sentinel, which is what we want.
+        let group_len = (2 + name_slots as usize) * DIR_ENTRY_SIZE;
+        crate::dir::finalize_set_checksum(&mut s[64..64 + group_len]);
     }
 
     // ── File data ─────────────────────────────────────────────────
@@ -481,6 +486,30 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
         let file_lba = (CLUSTER_HEAP_OFFSET + (FILE_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
         let s = lba_off(&mut img, file_lba);
         s[..file_data.len()].copy_from_slice(file_data);
+    }
+
+    // ── Boot-region checksum (§3.4) + backup boot region ─────────
+    // Checksum over sectors 0..11 excluding VolumeFlags (106..108)
+    // and PercentInUse (112) of sector 0, repeated through sector
+    // 11; sectors 12..24 are the backup copy.
+    {
+        let mut checksum: u32 = 0;
+        for lba in 0..11usize {
+            for i in 0..LBS {
+                if lba == 0 && (i == 106 || i == 107 || i == 112) {
+                    continue;
+                }
+                let b = img[lba * LBS + i];
+                checksum = ((checksum & 1) << 31)
+                    .wrapping_add(checksum >> 1)
+                    .wrapping_add(u32::from(b));
+            }
+        }
+        for chunk in img[11 * LBS..12 * LBS].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&checksum.to_le_bytes());
+        }
+        let (main, backup) = img.split_at_mut(12 * LBS);
+        backup[..12 * LBS].copy_from_slice(&main[..12 * LBS]);
     }
 
     img
@@ -846,8 +875,16 @@ fn exfat_file_entry(img: &mut [u8]) -> &mut [u8] {
 }
 
 /// Write create / modified / accessed timestamp, 10 ms and UTC-offset
-/// fields (§7.4.4-§7.4.10: offsets 8, 12, 16, 20, 21, 22, 23, 24).
-fn put_exfat_times(fe: &mut [u8], crt: (u32, u8, u8), modif: (u32, u8, u8), acc: (u32, u8)) {
+/// fields (§7.4.4-§7.4.10: offsets 8, 12, 16, 20, 21, 22, 23, 24) into
+/// the image's file entry, then refinalise the entry set's §6.3.3
+/// SetChecksum — the fixture is built with a valid checksum and the
+/// scanner verifies it, so mutating the entry (times, attributes)
+/// without recomputing it makes the entry invisible to lookup.
+fn put_exfat_times(img: &mut [u8], crt: (u32, u8, u8), modif: (u32, u8, u8), acc: (u32, u8)) {
+    let root_lba =
+        (CLUSTER_HEAP_OFFSET + (ROOT_DIRECTORY_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
+    let root = lba_off(img, root_lba);
+    let fe = &mut root[64..96];
     write_le_u32(fe, 8, crt.0);
     write_le_u32(fe, 12, modif.0);
     write_le_u32(fe, 16, acc.0);
@@ -856,6 +893,8 @@ fn put_exfat_times(fe: &mut [u8], crt: (u32, u8, u8), modif: (u32, u8, u8), acc:
     fe[22] = crt.2;
     fe[23] = modif.2;
     fe[24] = acc.1;
+    let group_len = (1 + root[65] as usize) * DIR_ENTRY_SIZE;
+    crate::dir::finalize_set_checksum(&mut root[64..64 + group_len]);
 }
 
 /// A file reports LastModified exactly — 10 ms increment and UTC offset
@@ -870,7 +909,7 @@ fn smoke_exfat_file_reports_exact_times() -> TestResult {
 
     let mut img = build_exfat_image("HELLO.TXT", b"hi\n");
     put_exfat_times(
-        exfat_file_entry(&mut img),
+        &mut img,
         (exfat_ts(2000, 2, 29, 12, 34, 56), 199, 0x80 | 0x3F),
         // 2023-11-14 22:13:20 at UTC+2 (0x08 × 15 min) + 570 ms.
         (exfat_ts(2023, 11, 14, 22, 13, 20), 57, 0x80 | 0x08),
@@ -915,16 +954,13 @@ fn smoke_exfat_dir_reports_mtime() -> TestResult {
     use crate::volume::ExfatVolume;
 
     let mut img = build_exfat_image("SUB", b"");
-    {
-        let fe = exfat_file_entry(&mut img);
-        write_le_u16(fe, 4, file_attr::DIRECTORY);
-        put_exfat_times(
-            fe,
-            (0, 0, 0),
-            (exfat_ts(2000, 2, 29, 12, 34, 56), 0, 0x80),
-            (exfat_ts(2000, 2, 29, 0, 0, 0), 0x80),
-        );
-    }
+    write_le_u16(exfat_file_entry(&mut img), 4, file_attr::DIRECTORY);
+    put_exfat_times(
+        &mut img,
+        (0, 0, 0),
+        (exfat_ts(2000, 2, 29, 12, 34, 56), 0, 0x80),
+        (exfat_ts(2000, 2, 29, 0, 0, 0), 0x80),
+    );
     let device = RamBlockDevice::from_image(LBS as u32, img);
     let before = narf_time::now_wall().as_nanos().max(0) as u64;
     let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
@@ -1004,15 +1040,13 @@ fn smoke_exfat_time_decode_edges() -> TestResult {
 }
 kernel_test_in!("drivers/fs/exfat", smoke_exfat_time_decode_edges);
 
-/// Page-cache generation + writable-epoch tripwire (#681): exFAT
-/// mutations all return `Unsupported` today, so a file's generation
-/// is constant across opens — and the moment any mutation succeeds
-/// this test fails, forcing the writable-epoch design (see
-/// `ExfatVolume::bump_writable_epoch`) to be wired in with the
-/// write support instead of letting a stale constant through.
-fn smoke_exfat_cache_generation_constant_until_writable() -> TestResult {
+/// Page-cache generation under write support (#681): a write and
+/// a truncate each bump the file's generation for every open at
+/// once, reads do not move it, and the written bytes are what a
+/// fresh lookup reads back.
+fn smoke_exfat_cache_generation_bumps_on_write() -> TestResult {
     use narf_block::ram::RamBlockDevice;
-    use narf_filesystem::{FsError, FsInstance};
+    use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;
 
     use crate::volume::ExfatVolume;
@@ -1024,71 +1058,369 @@ fn smoke_exfat_cache_generation_constant_until_writable() -> TestResult {
         Some(Ok(v)) => v,
         _ => return TestResult::Fail("ExfatVolume::mount failed"),
     };
+    if !volume.writable {
+        return TestResult::Fail("fixture volume must mount writable");
+    }
     let root = volume.root();
     let file = match poll_once(root.lookup_async("hello.txt")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("lookup hello.txt failed"),
     };
-
-    // TRIPWIRE: the constant generation is sound only while every
-    // mutation is refused. If a future change makes either of these
-    // succeed, the generation must become dynamic in the same
-    // change — this test failing is the alarm.
-    match poll_once(file.write(0, b"x")) {
-        Some(Err(FsError::Unsupported)) => {}
-        _ => return TestResult::Fail("write must be Unsupported while generation is constant"),
-    }
-    match poll_once(file.truncate(0)) {
-        Some(Err(FsError::Unsupported)) => {}
-        _ => return TestResult::Fail("truncate must be Unsupported while generation is constant"),
-    }
-
-    let g0 = match file.mmap_cache_generation() {
-        Some(g) => g,
-        None => return TestResult::Fail("regular file reports no cache generation"),
-    };
-    let id0 = file.mmap_backing_identity();
-
-    // A second lookup is a second node object for the same file;
-    // the values must agree or cross-open retention cannot work.
     let reopened = match poll_once(root.lookup_async("hello.txt")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("second lookup failed"),
     };
+    let g0 = match file.mmap_cache_generation() {
+        Some(g) => g,
+        None => return TestResult::Fail("regular file reports no cache generation"),
+    };
     if reopened.mmap_cache_generation() != Some(g0) {
         return TestResult::Fail("two opens of one file disagree on generation");
     }
+    let id0 = file.mmap_backing_identity();
     if reopened.mmap_backing_identity() != id0 {
         return TestResult::Fail("two opens of one file disagree on backing identity");
     }
 
-    // A different key (the root directory's slot position) draws a
-    // different generation from the same volume.
-    if volume.cache_generation(1) == g0 {
-        return TestResult::Fail("root key and file key share a generation");
+    // Write through one open: generation moves for both, identity
+    // stays, and the other open reads the new bytes.
+    match poll_once(file.write(0, b"HELLO")) {
+        Some(Ok(5)) => {}
+        _ => return TestResult::Fail("write to exFAT file failed"),
     }
-
-    // The writable epoch: bumping it (the future write path's
-    // mandatory first step) changes every file's generation at
-    // once, while identities stay put.
-    volume.bump_writable_epoch();
     let g1 = match file.mmap_cache_generation() {
         Some(g) => g,
-        None => return TestResult::Fail("generation vanished after epoch bump"),
+        None => return TestResult::Fail("generation vanished after write"),
     };
     if g1 == g0 {
-        return TestResult::Fail("writable-epoch bump did not change the generation");
+        return TestResult::Fail("write did not bump the generation");
     }
     if reopened.mmap_cache_generation() != Some(g1) {
-        return TestResult::Fail("second open disagrees after epoch bump");
+        return TestResult::Fail("second open disagrees after write");
     }
     if file.mmap_backing_identity() != id0 {
-        return TestResult::Fail("epoch bump moved the backing identity");
+        return TestResult::Fail("write moved the backing identity");
+    }
+    let mut buf = [0u8; 32];
+    match poll_once(reopened.read(0, &mut buf)) {
+        Some(Ok(n)) if &buf[..n] == b"HELLO exfat\n" => {}
+        _ => return TestResult::Fail("second open did not read the written bytes"),
+    }
+    if file.mmap_cache_generation() != Some(g1) {
+        return TestResult::Fail("a read moved the generation");
+    }
+
+    // Truncate bumps again.
+    match poll_once(file.truncate(5)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("truncate failed"),
+    }
+    match file.mmap_cache_generation() {
+        Some(g) if g != g1 => {}
+        _ => return TestResult::Fail("truncate did not bump the generation"),
+    }
+    if reopened.stat().size != payload.len() as u64 {
+        // Stat is the node's last-known snapshot; a fresh lookup
+        // sees the truncated size.
+        return TestResult::Fail("stale stat snapshot changed unexpectedly");
+    }
+    match poll_once(root.lookup_async("HELLO.TXT")) {
+        Some(Ok(f)) if f.stat().size == 5 => {}
+        _ => return TestResult::Fail("fresh lookup does not see truncated size"),
     }
     TestResult::Pass
 }
 
 kernel_test_in!(
     "drivers/fs/exfat",
-    smoke_exfat_cache_generation_constant_until_writable
+    smoke_exfat_cache_generation_bumps_on_write
+);
+
+// ── Write path end-to-end ───────────────────────────────────────────
+
+/// The whole write area against the RAM image: create/write across
+/// clusters, gap writes, truncate shrink/grow, mkdir + nested
+/// create, rename (same dir, cross dir, replace, NOREPLACE,
+/// EXCHANGE), unlink/rmdir rules, set-times/set-perms, fallocate
+/// KEEP_SIZE, root-directory growth, and persistence across a
+/// remount of the snapshot (which also proves `sync` left the
+/// volume clean enough to mount writable again).
+fn smoke_exfat_write_path_round_trip() -> TestResult {
+    use alloc::sync::Arc;
+
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::ExfatVolume;
+
+    let img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    let device = RamBlockDevice::from_image(LBS as u32, img);
+    let volume = match poll_once(ExfatVolume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+
+    // Create + write spanning several 512-byte clusters, with a
+    // name long enough to need two name slots.
+    let file = match poll_once(root.create("a-longer-file-name.bin")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create failed"),
+    };
+    match poll_once(root.create("A-LONGER-FILE-NAME.BIN")) {
+        Some(Err(FsError::AlreadyExists)) => {}
+        _ => return TestResult::Fail("create of existing (case-insensitive) must fail"),
+    }
+    match poll_once(root.create("bad:name")) {
+        Some(Err(FsError::InvalidData)) => {}
+        _ => return TestResult::Fail("create with reserved character must fail"),
+    }
+    let data: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
+    match poll_once(file.write(0, &data)) {
+        Some(Ok(1500)) => {}
+        _ => return TestResult::Fail("multi-cluster write failed"),
+    }
+    // Gap write past EOF zero-fills the hole.
+    match poll_once(file.write(2000, b"tail")) {
+        Some(Ok(4)) => {}
+        _ => return TestResult::Fail("gap write failed"),
+    }
+    let mut buf = alloc::vec![0u8; 2004];
+    match poll_once(file.read(0, &mut buf)) {
+        Some(Ok(2004))
+            if buf[..1500] == data[..]
+                && buf[1500..2000].iter().all(|&b| b == 0)
+                && &buf[2000..] == b"tail" => {}
+        _ => return TestResult::Fail("readback after gap write mismatch"),
+    }
+    // Truncate shrink, then grow back (zero-filled).
+    match poll_once(file.truncate(100)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("truncate shrink failed"),
+    }
+    match poll_once(file.truncate(600)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("truncate grow failed"),
+    }
+    let mut buf = alloc::vec![0u8; 600];
+    match poll_once(file.read(0, &mut buf)) {
+        Some(Ok(600)) if buf[..100] == data[..100] && buf[100..].iter().all(|&b| b == 0) => {}
+        _ => return TestResult::Fail("truncate grow did not zero-fill"),
+    }
+    // fallocate KEEP_SIZE: allocated length grows, valid bytes do
+    // not; the tail reads as zero.
+    match poll_once(file.fallocate(0x01, 0, 4096)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("fallocate KEEP_SIZE failed"),
+    }
+    if file.stat().size != 4096 {
+        return TestResult::Fail("fallocate did not grow DataLength");
+    }
+    let mut buf = alloc::vec![0u8; 4096];
+    match poll_once(file.read(0, &mut buf)) {
+        Some(Ok(4096)) if buf[600..].iter().all(|&b| b == 0) => {}
+        _ => return TestResult::Fail("fallocated tail does not read as zero"),
+    }
+    match poll_once(file.truncate(600)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("truncate after fallocate failed"),
+    }
+
+    // set-times and set-perms (READ_ONLY bit) round-trip.
+    let when = 1_700_000_000_000_000_000u64;
+    match poll_once(file.set_times_async(Some(when), Some(when))) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("set_times failed"),
+    }
+    if file.inode_attrs().mtime_ns != when {
+        return TestResult::Fail("set_times mtime not reported");
+    }
+    match poll_once(file.set_perms(0o444)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("set_perms failed"),
+    }
+    if file.stat().mode.perms & 0o222 != 0 {
+        return TestResult::Fail("READ_ONLY bit did not clear write perms");
+    }
+    match poll_once(file.set_perms(0o644)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("set_perms restore failed"),
+    }
+
+    // mkdir + nested create; rmdir refuses while non-empty.
+    let sub = match poll_once(root.mkdir("sub")) {
+        Some(Ok(d)) => d,
+        _ => return TestResult::Fail("mkdir failed"),
+    };
+    let inner = match poll_once(sub.create("inner.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("nested create failed"),
+    };
+    match poll_once(inner.write(0, b"inner")) {
+        Some(Ok(5)) => {}
+        _ => return TestResult::Fail("nested write failed"),
+    }
+    match poll_once(root.rmdir("sub")) {
+        Some(Err(FsError::Busy)) => {}
+        _ => return TestResult::Fail("rmdir of non-empty directory must fail"),
+    }
+    match poll_once(root.unlink("sub")) {
+        Some(Err(FsError::IsADirectory)) => {}
+        _ => return TestResult::Fail("unlink of directory must fail"),
+    }
+
+    // Rename within the root, then across directories.
+    match poll_once(root.rename("a-longer-file-name.bin", "renamed.bin")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("rename within directory failed"),
+    }
+    match poll_once(root.lookup_async("a-longer-file-name.bin")) {
+        Some(Err(FsError::NotFound)) => {}
+        _ => return TestResult::Fail("old name survived rename"),
+    }
+    match poll_once(root.rename_to("renamed.bin", sub.as_ref(), "moved.bin", 0)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("cross-directory rename failed"),
+    }
+    // NOREPLACE refuses an existing destination; plain rename
+    // replaces it.
+    match poll_once(sub.rename_to("moved.bin", sub.as_ref(), "inner.txt", 1)) {
+        Some(Err(FsError::AlreadyExists)) => {}
+        _ => return TestResult::Fail("RENAME_NOREPLACE must refuse existing destination"),
+    }
+    match poll_once(sub.rename("moved.bin", "inner.txt")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("rename replacing destination failed"),
+    }
+    let mut buf = [0u8; 16];
+    match poll_once(sub.lookup_async("inner.txt")) {
+        Some(Ok(f)) => match poll_once(f.read(0, &mut buf)) {
+            Some(Ok(n)) if buf[..n.min(100)] == data[..n.min(100)] => {}
+            _ => return TestResult::Fail("replaced file does not hold the source bytes"),
+        },
+        _ => return TestResult::Fail("lookup after replacing rename failed"),
+    }
+    // EXCHANGE swaps two names.
+    let other = match poll_once(sub.create("other.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create for exchange failed"),
+    };
+    match poll_once(other.write(0, b"other")) {
+        Some(Ok(5)) => {}
+        _ => return TestResult::Fail("write for exchange failed"),
+    }
+    match poll_once(sub.rename_to("inner.txt", sub.as_ref(), "other.txt", 2)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("RENAME_EXCHANGE failed"),
+    }
+    let mut buf = [0u8; 8];
+    match poll_once(sub.lookup_async("inner.txt")) {
+        Some(Ok(f)) => match poll_once(f.read(0, &mut buf)) {
+            Some(Ok(5)) if &buf[..5] == b"other" => {}
+            _ => return TestResult::Fail("exchange did not swap contents (inner)"),
+        },
+        _ => return TestResult::Fail("lookup after exchange failed"),
+    }
+
+    // Root-directory growth: the root cluster holds 16 slots and
+    // is nearly full; creating many files must append clusters.
+    for i in 0..20 {
+        let name = alloc::format!("grow-{i}.txt");
+        match poll_once(root.create(&name)) {
+            Some(Ok(_)) => {}
+            _ => return TestResult::Fail("create during directory growth failed"),
+        }
+    }
+    match poll_once(root.enumerate_async(0, 64)) {
+        Some(Ok(entries)) if entries.len() >= 22 => {}
+        _ => return TestResult::Fail("grown root directory does not enumerate"),
+    }
+    for i in 0..20 {
+        let name = alloc::format!("grow-{i}.txt");
+        match poll_once(root.unlink(&name)) {
+            Some(Ok(())) => {}
+            _ => return TestResult::Fail("unlink after directory growth failed"),
+        }
+    }
+
+    // Unlink frees the name; rmdir then succeeds once empty.
+    match poll_once(sub.unlink("inner.txt")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("unlink inner failed"),
+    }
+    match poll_once(sub.unlink("other.txt")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("unlink other failed"),
+    }
+    match poll_once(root.rmdir("sub")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("rmdir of empty directory failed"),
+    }
+
+    // Sync leaves the volume clean: a remount of the snapshot is
+    // writable and sees the surviving file.
+    match poll_once(file.fsync(false)) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("fsync failed"),
+    }
+    let snapshot = device.snapshot();
+    if snapshot[106] & 0x02 != 0 || snapshot[12 * LBS + 106] & 0x02 != 0 {
+        return TestResult::Fail("sync did not clear VolumeDirty in both boot sectors");
+    }
+    let device2 = RamBlockDevice::from_image(LBS as u32, snapshot);
+    let volume2 = match poll_once(ExfatVolume::mount(device2, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("remount failed"),
+    };
+    if !volume2.writable {
+        return TestResult::Fail("remounted volume is not writable");
+    }
+    let root2 = volume2.root();
+    match poll_once(root2.lookup_async("hello.txt")) {
+        Some(Ok(f)) if f.stat().size == 12 => {}
+        _ => return TestResult::Fail("remount lost the original file"),
+    }
+    match poll_once(root2.lookup_async("sub")) {
+        Some(Err(FsError::NotFound)) => {}
+        _ => return TestResult::Fail("remount resurrected the removed directory"),
+    }
+    let _ = Arc::clone(&device);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/exfat", smoke_exfat_write_path_round_trip);
+
+/// A dirty volume mounts read-only: reads work, mutations refuse
+/// with `ReadOnly`, and the dirty bit is left for fsck.
+fn smoke_exfat_dirty_volume_mounts_read_only() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::ExfatVolume;
+
+    let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    img[106] |= 0x02; // VolumeDirty (excluded from boot checksum)
+    let device = RamBlockDevice::from_image(LBS as u32, img);
+    let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("dirty mount failed"),
+    };
+    if volume.writable {
+        return TestResult::Fail("dirty volume must not mount writable");
+    }
+    let root = volume.root();
+    match poll_once(root.lookup_async("hello.txt")) {
+        Some(Ok(_)) => {}
+        _ => return TestResult::Fail("dirty volume must still read"),
+    }
+    match poll_once(root.create("nope.txt")) {
+        Some(Err(FsError::ReadOnly)) => {}
+        _ => return TestResult::Fail("create on dirty volume must be ReadOnly"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/exfat",
+    smoke_exfat_dirty_volume_mounts_read_only
 );
