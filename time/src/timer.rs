@@ -398,10 +398,29 @@ pub fn timers_prepare_cpu(cpu: usize) {
         next_expiry: AtomicU64::new(u64::MAX),
         nr_expired: AtomicU64::new(0),
     };
-    let fresh = Box::into_raw(Box::new(CpuTimerBases {
-        bases: [mk(BASE_LOCAL), mk(BASE_GLOBAL), mk(BASE_DEF)],
-        softirq_raised: AtomicBool::new(false),
-    }));
+    // Initialise in the heap allocation, one base at a time:
+    // `Box::new(CpuTimerBases { .. })` builds all three bases
+    // (3 x 576 bucket pointers) as a stack temporary first, which
+    // busts the 8 KiB frame budget on its own (#4035).
+    let mut slot = Box::<CpuTimerBases>::new_uninit();
+    let raw = slot.as_mut_ptr();
+    // SAFETY: `raw` points at a fresh allocation sized for
+    // CpuTimerBases; each field is written exactly once below and
+    // nothing reads the allocation until assume_init.
+    unsafe {
+        for (i, index) in [BASE_LOCAL, BASE_GLOBAL, BASE_DEF].into_iter().enumerate() {
+            ptr::write(
+                ptr::addr_of_mut!((*raw).bases).cast::<TimerBase>().add(i),
+                mk(index),
+            );
+        }
+        ptr::write(
+            ptr::addr_of_mut!((*raw).softirq_raised),
+            AtomicBool::new(false),
+        );
+    }
+    // SAFETY: every field was initialised by the writes above.
+    let fresh = Box::into_raw(unsafe { slot.assume_init() });
     if CPU_TIMER_BASES[cpu]
         .compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

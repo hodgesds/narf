@@ -63,6 +63,3 @@ aarch64 narf_drivers_gpu::amdgpu_vcn_navi48::av1_encode_proof::<impl narf_driver
 aarch64 narf_drivers_wireless_iwlwifi::iwlwifi::device::ap::<impl narf_drivers_wireless_iwlwifi::iwlwifi::device::Device>::ap_control::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future (aarch64 frame only)
 aarch64 narf_drivers_gpu::amdgpu_vcn_navi48::Vcn::prove_av1_10::{{closure}} # GPU VCN proof async closure state machine held by value across awaits (aarch64 frame only)
 aarch64 narf_drivers_gpu::amdgpu_vcn_navi48::Vcn::prove_av1::{{closure}} # GPU VCN proof async closure state machine held by value across awaits (aarch64 frame only)
-narf_memory::compress::lz4_encode # compression workspace kept on stack by design; bounded, no recursion through it
-narf_time::timer::timers_prepare_cpu # per-CPU timer bring-up cold path
-aarch64 narf_memory::asid_alloc::allocator_init # allocator reset builds the 16-bit ASID bitmap state by value (aarch64 frame only)
