@@ -10,6 +10,7 @@
 <$u5b$A$u5d$ as core::slice::cmp::SlicePartialEq<B>>::equal # nested slice comparison; depth is slice nesting in the element type
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::clone::Clone>::clone::clone_subtree # B-tree structure recursion; depth is tree height, O(log n) in entry count
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count
+aarch64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count (aarch64 instantiation only)
 <alloc::vec::Vec<T,A> as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 <core::pin::Pin<P> as core::future::future::Future>::poll # pinned future combinator nesting fixed by the future type; depth is compile-time combinator depth
 <narf_aml::NameValue as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth

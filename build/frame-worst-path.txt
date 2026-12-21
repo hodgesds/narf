@@ -5,10 +5,11 @@
 # path over the ceiling fails as a regression, a path under it fails
 # until the ceiling is lowered to match. The target is the 64 KiB
 # task stack (16 KiB IRQ); the census path is the ath11k bring-up
-# chain (Pin poll -> wlfw_bring_up -> pci_start closure ->
+# chain (Pin poll / mhi_task -> HeapFuture poll -> register_pci ->
 # register_pci_netdev -> netdev unregister -> scheduler wake ->
 # address-space teardown -> printk/panic tail), dominated by the
-# pci_start async closure frame. Census: kernel-test images at
-# 662b5dbd (#4035).
-x86_64 91800 # census ceiling; shrink the ath11k pci_start closure frame to lower it
-aarch64 83648 # census ceiling; shrink the ath11k pci_start closure frame to lower it
+# ath11k bring-up closure frames. Census: kernel-test images at
+# 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
+# and heap-building its sub-futures (ci 50838322944).
+x86_64 87344 # census ceiling; shrink the ath11k bring-up closure frames to lower it
+aarch64 79008 # census ceiling; shrink the ath11k bring-up closure frames to lower it
