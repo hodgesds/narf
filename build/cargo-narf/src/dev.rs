@@ -1907,6 +1907,39 @@ fn validate_board(arch: Arch, board: Board, native: bool, kasan: bool) -> Result
     Ok(())
 }
 
+/// Cargo target directory for one kernel/module build variant.
+///
+/// The generic, non-KASAN build keeps the historical
+/// `target/` layout: packaging scripts, CI artifact uploads, and
+/// the LUKS step all name `target/<triple>/<profile>/narf-frame`
+/// directly. Variants that change `CARGO_ENCODED_RUSTFLAGS`
+/// without changing the triple or profile — the raspi4b `-lse`
+/// baseline and the KASAN sanitizer flags — get their own target
+/// directory instead of sharing that one.
+///
+/// Sharing is not free: cargo stores every variant's rlibs at the
+/// same `target/<triple>/<profile>/deps/lib<crate>.rlib` paths,
+/// so building variant B overwrites variant A's outputs and the
+/// next A build finds its fingerprint outputs newer than the
+/// fingerprint and recompiles the whole graph. In the boot-smoke
+/// CI job that made the aarch64 `iso-boot` leg (generic, after
+/// the raspi4b leg) recompile 306 crates in 23m where the same
+/// leg on x86_64 — no intervening board flip — recompiled only
+/// the 188-crate feature subtree its extra `boot-init` feature
+/// pulls in. A per-variant directory keeps each variant's
+/// artifacts intact across the flip, so a leg only ever pays
+/// for the crates its own feature set actually changes.
+fn variant_target_dir(root: &Path, board: Board, kasan: bool) -> PathBuf {
+    if kasan {
+        root.join("target").join("kasan")
+    } else {
+        match board {
+            Board::Generic => root.join("target"),
+            Board::Raspi4b => root.join("target").join("board-raspi4b"),
+        }
+    }
+}
+
 fn virtio_gpu_device_arg(backend: GpuBackend) -> String {
     let driver = match backend {
         GpuBackend::Auto => unreachable!("auto GPU backend must be resolved before QEMU args"),
@@ -5588,6 +5621,10 @@ SECTIONS
 fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
     validate_board(args.arch, args.board, false, false)?;
     let triple = args.arch.triple();
+    // Board rustflags variant: keep its rlibs out of the generic
+    // target dir so alternating generic/raspi4b module builds do
+    // not thrash each other's artifacts (see `variant_target_dir`).
+    let target_dir = variant_target_dir(root, args.board, false);
     let package_manifest = args
         .manifest_path
         .clone()
@@ -5623,7 +5660,7 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
         .arg("-p")
         .arg(&args.package)
         .arg("--target-dir")
-        .arg(root.join("target"))
+        .arg(&target_dir)
         .arg("--release")
         .arg("--target")
         .arg(triple)
@@ -5651,7 +5688,7 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
         bail!("cargo rustc -p {} failed", args.package);
     }
 
-    let out_dir = root.join("target").join(triple).join("release");
+    let out_dir = target_dir.join(triple).join("release");
     let archive = out_dir.join(format!("lib{stem}.a"));
     if !archive.exists() {
         bail!(
@@ -7127,6 +7164,29 @@ mod board_profile_tests {
     }
 
     #[test]
+    fn variant_target_dirs_isolate_rustflags_variants() {
+        let root = Path::new("/narf");
+        // The generic build keeps the historical layout external
+        // consumers name directly.
+        assert_eq!(
+            variant_target_dir(root, Board::Generic, false),
+            Path::new("/narf/target")
+        );
+        // Rustflags variants must not share it: alternating
+        // generic/raspi4b (or KASAN) builds in one target dir
+        // overwrite each other's rlibs and force a whole-graph
+        // recompile on every flip back.
+        assert_eq!(
+            variant_target_dir(root, Board::Raspi4b, false),
+            Path::new("/narf/target/board-raspi4b")
+        );
+        assert_eq!(
+            variant_target_dir(root, Board::Generic, true),
+            Path::new("/narf/target/kasan")
+        );
+    }
+
+    #[test]
     fn board_cli_parsing_defaults_generic() {
         let plain = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64"]);
         assert_eq!(plain.board, Board::Generic);
@@ -7507,6 +7567,11 @@ mod config_module_tests {
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     validate_board(args.arch, args.board, args.native, args.kasan)?;
+    // Rustflags variants (raspi4b board, KASAN) build into their
+    // own target dir so they cannot evict the generic build's
+    // artifacts — or be evicted by it — between CI legs. See
+    // `variant_target_dir`.
+    let target_dir = variant_target_dir(root, args.board, args.kasan);
     validate_native(args, std::env::consts::ARCH)?;
     if args.native {
         println!(
@@ -7533,7 +7598,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     cmd.arg("-p")
         .arg(&args.package)
         .arg("--target-dir")
-        .arg(root.join("target"))
+        .arg(&target_dir)
         .arg("--target")
         .arg(args.arch.triple())
         .arg("-Z")
@@ -7654,7 +7719,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     } else {
         "release"
     };
-    let out = root.join("target").join(args.arch.triple()).join(profile);
+    let out = target_dir.join(args.arch.triple()).join(profile);
 
     // KASLR: fill the relocation table reserved by the linker script.
     //
