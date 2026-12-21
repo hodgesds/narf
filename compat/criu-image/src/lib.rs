@@ -3,10 +3,13 @@
 //! Decision (issue #4054 lean 1/2/3): a CRIU-compatible subset, parsed on
 //! the userspace/restorer side, restore-first. This crate parses,
 //! classifies, plans, and sequences the single-static-process restore
-//! ([`executor`]) and builds the restorer blob's sigreturn frame
-//! ([`restorer`]); the OS seams behind the executor's backend trait
-//! (fork/map/populate, blob mapping) are the next sub-slice, so it
-//! still restores nothing by itself.
+//! ([`executor`]), executes the mapped-file seams against a real
+//! OS binding ([`mapped_exec`]: open/identity-verify/map/populate,
+//! ghost materialisation, shared write-through vs file-private COW
+//! overlay, unwind), and builds the restorer blob's sigreturn frame
+//! ([`restorer`]). Fork/stdio/signals/resume integration is the
+//! remaining #4157 backend, so the crate alone still resumes no
+//! process by itself.
 //!
 //! Format grounding: upstream CRIU `criu/include/magic.h`,
 //! `criu/image.c` (`img_check_magic`/`img_write_magic`), and
@@ -39,6 +42,7 @@ extern crate alloc;
 pub mod checkpoint_plan;
 pub mod criu_refusals;
 pub mod executor;
+pub mod mapped_exec;
 pub mod mapped_files;
 pub mod mm_core;
 pub mod pagemap;

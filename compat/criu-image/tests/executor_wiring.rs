@@ -63,6 +63,11 @@ fn mapped() -> MappedFilePlan {
                 backing: VmaBacking::FileShared { file_id: 7 },
                 path: Some("/srv/data.bin".into()),
                 file_offset: 0,
+                prot: 3,
+                flags: 0,
+                file_size: None,
+                file_mode: None,
+                build_id: Vec::new(),
             },
             MappedVma {
                 start: 0x2000,
@@ -70,6 +75,11 @@ fn mapped() -> MappedFilePlan {
                 backing: VmaBacking::FileShared { file_id: 7 },
                 path: Some("/srv/data.bin".into()),
                 file_offset: 0x1000,
+                prot: 3,
+                flags: 0,
+                file_size: None,
+                file_mode: None,
+                build_id: Vec::new(),
             },
             MappedVma {
                 start: 0x3000,
@@ -77,6 +87,11 @@ fn mapped() -> MappedFilePlan {
                 backing: VmaBacking::FilePrivate { file_id: 8 },
                 path: Some("/usr/lib/libx.so".into()),
                 file_offset: 0,
+                prot: 3,
+                flags: 0,
+                file_size: None,
+                file_mode: None,
+                build_id: Vec::new(),
             },
             MappedVma {
                 start: 0x4000,
@@ -84,6 +99,11 @@ fn mapped() -> MappedFilePlan {
                 backing: VmaBacking::AnonPrivate,
                 path: None,
                 file_offset: 0,
+                prot: 3,
+                flags: 0,
+                file_size: None,
+                file_mode: None,
+                build_id: Vec::new(),
             },
         ],
         shared_groups: vec![SharedGroup {
@@ -334,6 +354,7 @@ fn seam_wiring_plans_ghost_unlinked_and_executor_revalidates() {
         size: Some(8192),
         symlnk_target: None,
         payload_len: 8192,
+        payload: vec![0u8; 8192],
     };
     let caller = CallerIds {
         uid: 1000,

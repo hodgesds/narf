@@ -1,6 +1,6 @@
 [package]
 name = "narf-criu-image"
-description = "CRIU image-format parser (pinned subset) for checkpoint/restore translation; userspace-side, no restore yet."
+description = "CRIU image-format parser (pinned subset) for checkpoint/restore translation; userspace-side, mapped-file execution included."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
