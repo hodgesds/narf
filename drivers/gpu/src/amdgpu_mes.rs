@@ -1153,6 +1153,7 @@ impl MesQueue {
             }))
             .map_err(|_| MesError::Revoked)??;
         let deadline = narf_time::Deadline::after_ms(2100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(2100);
         loop {
             let result = authority
                 .invoke(QueueOp(|| {
@@ -1175,7 +1176,7 @@ impl MesQueue {
                     Err(MesError::Rejected)
                 };
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(MesError::Timeout);
             }
             narf_scheduler::yield_now().await;

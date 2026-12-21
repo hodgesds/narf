@@ -407,7 +407,16 @@ impl DmaFence for FenceChain {
     }
     fn wait(&self, timeout_ns: u64) -> bool {
         let deadline = narf_time::monotonic_ns().saturating_add(timeout_ns);
+        // Iteration ceiling (#963): each round delegates to a
+        // pending fence's wait; bound the rounds so a clock
+        // that does not advance cannot wedge the executor.
+        let ceiling = crate::fixture_deadline::ceiling_for_ms(timeout_ns.div_ceil(1_000_000), 50);
+        let mut iterations = 0u64;
         loop {
+            iterations += 1;
+            if iterations >= ceiling {
+                return self.is_signalled();
+            }
             if self.is_signalled() {
                 return true;
             }

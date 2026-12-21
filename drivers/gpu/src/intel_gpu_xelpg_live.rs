@@ -296,6 +296,12 @@ pub(crate) fn evade_then<R>(
         line < min || line > max
     };
     let deadline = narf_time::Deadline::after_ms(1);
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(1);
+    // Sample ceiling for the synchronous evasion spin (#963):
+    // a modelled clock that never advances must not wedge the
+    // executor; 1 ms of MMIO samples is orders of magnitude
+    // below this bound on healthy hardware.
+    let mut samples = 0u64;
     let mut critical = Some(critical);
     loop {
         let sampled = narf_lib::sync::without_interrupts(|| {
@@ -303,7 +309,7 @@ pub(crate) fn evade_then<R>(
             if dsl == u32::MAX || !io.display_access_ok() {
                 return Err(ResourceError::NoDevice);
             }
-            if outside(dsl) || deadline.expired() {
+            if outside(dsl) || poll_cap.tripped() || deadline.expired() {
                 Ok(critical.take().map(|f| f()))
             } else {
                 Ok(None)
@@ -316,8 +322,9 @@ pub(crate) fn evade_then<R>(
         // local interrupts enabled), then sample again, masked.
         narf_scheduler::responsive_spin_until(
             || {
+                samples += 1;
                 let dsl = io.read32(pipe_reg(PIPEDSL, pipe));
-                dsl == u32::MAX || !io.display_access_ok() || outside(dsl)
+                samples >= 1_000_000 || dsl == u32::MAX || !io.display_access_ok() || outside(dsl)
             },
             deadline,
         );

@@ -391,6 +391,7 @@ impl<I: Io> Engine<I> {
                 self.access(|io| io.write(regs.gpint, STOP))?;
             }
             let deadline = narf_time::Deadline::after_ms(100);
+            let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
             loop {
                 let finished = |io: &mut I| {
                     io.read(regs.gpint) == 2 << 16
@@ -401,7 +402,8 @@ impl<I: Io> Engine<I> {
                     finished(&mut self.io)
                 } else {
                     self.access(finished)?
-                }) || deadline.expired()
+                }) || poll_cap.tripped()
+                    || deadline.expired()
                 {
                     break;
                 }
@@ -409,6 +411,7 @@ impl<I: Io> Engine<I> {
             }
         }
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             let reset = if cleanup {
                 force_reset(regs, &mut self.io)
@@ -424,7 +427,7 @@ impl<I: Io> Engine<I> {
                 }
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::StopTimeout);
             }
             tick().await;
@@ -520,6 +523,7 @@ impl<I: Io> Engine<I> {
     async fn wait_for_auto_load(&mut self) -> Result<(), Error> {
         let regs = self.regs;
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             if self.access(|io| {
                 let status = io.read(regs.status);
@@ -530,7 +534,7 @@ impl<I: Io> Engine<I> {
             })? {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::BootTimeout);
             }
             tick().await;
@@ -871,12 +875,14 @@ pub(crate) async unsafe fn retire_inherited_phoenix(
     if enabled & ENABLE != 0 {
         retired.access(|io| io.write(regs.gpint, STOP))?;
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             if retired.access(|io| {
                 io.read(regs.gpint) == 2 << 16
                     && io.read(regs.stop_reply) == 0xdeaddead
                     && io.read(regs.cntl) & (1 << 20) != 0
-            })? || deadline.expired()
+            })? || poll_cap.tripped()
+                || deadline.expired()
             {
                 break;
             }
@@ -884,12 +890,13 @@ pub(crate) async unsafe fn retire_inherited_phoenix(
         }
     }
     let deadline = narf_time::Deadline::after_ms(100);
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
     loop {
         if retired.access(|io| force_reset(regs, io))? {
             retired.verify(gpu)?;
             return Ok(retired);
         }
-        if deadline.expired() {
+        if poll_cap.tripped() || deadline.expired() {
             return Err(Error::StopTimeout);
         }
         narf_scheduler::yield_now().await;

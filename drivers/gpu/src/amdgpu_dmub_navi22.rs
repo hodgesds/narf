@@ -329,6 +329,7 @@ impl<I: Io> Engine<I> {
             })?;
             let running = control & ENABLE != 0;
             let deadline = narf_time::Deadline::after_ms(100);
+            let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
             #[cfg(feature = "kernel-test")]
             let mut polls = self.io.wait_poll_limit();
             while !self.access(|io| {
@@ -354,7 +355,7 @@ impl<I: Io> Engine<I> {
                     narf_scheduler::yield_now().await;
                     continue;
                 }
-                if deadline.expired() {
+                if poll_cap.tripped() || deadline.expired() {
                     use core::fmt::Write;
                     let _ = writeln!(
                         narf_console::Writer,
@@ -620,6 +621,7 @@ impl<I: Io> Engine<I> {
             Ok(())
         })?;
         let deadline = narf_time::Deadline::after_ms(1000);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(1000);
         #[cfg(feature = "kernel-test")]
         let mut polls = self.io.wait_poll_limit();
         loop {
@@ -647,7 +649,7 @@ impl<I: Io> Engine<I> {
                 narf_scheduler::yield_now().await;
                 continue;
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::BootTimeout);
             }
             tick().await;
@@ -712,15 +714,29 @@ impl<I: Io> Engine<I> {
         let result = (|| {
             let posted = self.post(&request)?;
             let deadline = narf_time::Deadline::after_us(VBIOS_WAIT_US);
+            let mut poll_cap =
+                crate::fixture_poll_budget::FixturePollCap::for_deadline_us(VBIOS_WAIT_US);
             loop {
                 if self.consumed(&request, posted)?.is_some() {
                     return Ok(());
                 }
-                if deadline.expired() {
+                if poll_cap.tripped() || deadline.expired() {
                     return Err(Error::CommandTimeout);
                 }
                 let poll = narf_time::Deadline::after_us(1);
+                // Iteration ceiling (#963): a modelled clock
+                // that never advances must not wedge the
+                // executor thread in this synchronous udelay.
+                let mut spins = 0u64;
                 while !poll.expired() {
+                    spins += 1;
+                    if spins
+                        >= crate::fixture_deadline::iteration_ceiling(
+                            crate::fixture_deadline::SyncWait::DmubVbios,
+                        )
+                    {
+                        break;
+                    }
                     core::hint::spin_loop();
                 }
             }

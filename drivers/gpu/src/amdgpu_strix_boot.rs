@@ -249,11 +249,12 @@ impl GcPower<'_> {
     /// reads; the RLC's safe-mode transition is not instantaneous.
     async fn poll_safe_mode_clear(&mut self, safe_mode: u64) -> Result<(), ()> {
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             if self.read(safe_mode)? & 0x1 == 0 {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(());
             }
             narf_scheduler::yield_now().await;
@@ -1003,6 +1004,8 @@ impl StrixColdBoot {
             .set_self_interrupt(true)
             .map_err(Error::Interrupts)?;
         let deadline = narf_time::Deadline::after_ms(INTERRUPT_TEST_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(INTERRUPT_TEST_DEADLINE_MS);
         let mut seen = false;
         let mut result = Ok(());
         loop {
@@ -1018,7 +1021,7 @@ impl StrixColdBoot {
                     break;
                 }
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 break;
             }
             narf_scheduler::yield_now().await;
@@ -1242,6 +1245,8 @@ impl StrixColdBoot {
         // The fence must complete AND the scratch register must hold
         // `RING_TEST_EXPECT`.
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(IB_DEADLINE_MS);
         loop {
             if self.gfx.fence_completed(&fence) {
                 let v = self.access(|io| read(io, scratch_byte))?;
@@ -1249,7 +1254,7 @@ impl StrixColdBoot {
                     break;
                 }
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -1270,6 +1275,8 @@ impl StrixColdBoot {
         // is the coordinator's own.
         unsafe { self.compute.commit(&bar2) };
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(IB_DEADLINE_MS);
         loop {
             if self.compute.fence_completed(&cfence) {
                 let v = self.access(|io| read(io, scratch_byte))?;
@@ -1277,7 +1284,7 @@ impl StrixColdBoot {
                     break;
                 }
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -1304,11 +1311,13 @@ impl StrixColdBoot {
         // SAFETY: the doorbell region is this GPU's BAR2.
         unsafe { self.sdma.ring.ring_doorbell(&bar2) };
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(IB_DEADLINE_MS);
         loop {
             if self.sdma.fence_observed() >= seq {
                 break;
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;

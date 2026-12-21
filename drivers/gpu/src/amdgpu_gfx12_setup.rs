@@ -292,12 +292,13 @@ impl<I: Io> Engine<I> {
         self.state = State::Settling;
         self.io.delay().await;
         let deadline = narf_time::Deadline::after_us(2_100_000);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_us(2_100_000);
         loop {
             let status = self.access(|io| checked(io.read(l.gc + 0xf40 * 4)))?;
             if status == 0 {
                 break;
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Timeout);
             }
             self.io.delay().await;

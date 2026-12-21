@@ -685,15 +685,28 @@ pub fn dispatch_sync(
         return None;
     }
     let started = narf_time::monotonic_ns();
+    // Iteration ceilings (#963): synchronous 15 s wait
+    // spinning 50 us per round; the ceilings only fire if
+    // the clock does not advance as modelled.
+    let ceiling = crate::fixture_deadline::ceiling_for_ms(15_000, 50);
+    let mut iterations = 0u64;
     loop {
         match step(nr, arg, table, timeline, None, started) {
             Done(result) => return Some(result),
             Pending { .. } => {
-                if narf_time::monotonic_ns() >= started.saturating_add(15_000_000_000) {
+                iterations += 1;
+                if iterations >= ceiling
+                    || narf_time::monotonic_ns() >= started.saturating_add(15_000_000_000)
+                {
                     return Some(errno(ETIME));
                 }
                 let until = narf_time::monotonic_ns().saturating_add(50_000);
+                let mut spins = 0u64;
                 while narf_time::monotonic_ns() < until {
+                    spins += 1;
+                    if spins >= 1_000_000 {
+                        break;
+                    }
                     core::hint::spin_loop();
                 }
             }

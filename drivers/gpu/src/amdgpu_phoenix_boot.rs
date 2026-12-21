@@ -319,11 +319,12 @@ impl GcPower<'_> {
     /// reads; the RLC's safe-mode transition is not instantaneous.
     async fn poll_safe_mode_clear(&mut self, safe_mode: u64) -> Result<(), ()> {
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             if self.read(safe_mode)? & 0x1 == 0 {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(());
             }
             narf_scheduler::yield_now().await;
@@ -1724,6 +1725,8 @@ impl PhoenixColdBoot {
         // Drain every old IV before creating this test's work. Timer updates
         // cannot generate an SDMA trap; require the real source and fence.
         let deadline = narf_time::Deadline::after_ms(INTERRUPT_TEST_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(INTERRUPT_TEST_DEADLINE_MS);
         loop {
             let batch = self.ih.drain().map_err(Error::Interrupts)?;
             if batch.lost {
@@ -1732,7 +1735,7 @@ impl PhoenixColdBoot {
             if !batch.pending {
                 break;
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -1777,6 +1780,8 @@ impl PhoenixColdBoot {
             }))
             .map_err(|_| Error::Revoked)??;
         let deadline = narf_time::Deadline::after_ms(INTERRUPT_TEST_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(INTERRUPT_TEST_DEADLINE_MS);
         let mut trap = false;
         loop {
             let batch = self.ih.drain().map_err(Error::Interrupts)?;
@@ -1801,7 +1806,7 @@ impl PhoenixColdBoot {
             if trap && done {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -1856,8 +1861,9 @@ impl PhoenixColdBoot {
         settle.delay(50);
         self.apply_sequence(&settle)?;
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         while self.access(|io| read(io, u64::from(gc0 + 0xf40 * 4)))? != 0 {
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -1961,12 +1967,13 @@ impl PhoenixColdBoot {
         }
         .map_err(Error::Mes)?;
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             let observed = self.access(|io| read(io, scratch))?;
             if observed == gfx::RING_TEST_EXPECT {
                 break;
             }
-            if observed != gfx::RING_TEST_SEED || deadline.expired() {
+            if observed != gfx::RING_TEST_SEED || poll_cap.tripped() || deadline.expired() {
                 return Err(Error::KiqRing { observed });
             }
             narf_scheduler::yield_now().await;
@@ -2072,12 +2079,13 @@ impl PhoenixColdBoot {
             }))
             .map_err(|_| Error::Revoked)??;
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         loop {
             let observed = self.access(|io| read(io, scratch))?;
             if observed == gfx::RING_TEST_EXPECT {
                 break;
             }
-            if observed != gfx::RING_TEST_SEED || deadline.expired() {
+            if observed != gfx::RING_TEST_SEED || poll_cap.tripped() || deadline.expired() {
                 return Err(Error::GfxRing { observed });
             }
             narf_scheduler::yield_now().await;
@@ -2136,6 +2144,8 @@ impl PhoenixColdBoot {
         // The fence must complete AND the scratch register must hold
         // `RING_TEST_EXPECT`.
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(IB_DEADLINE_MS);
         loop {
             if authority
                 .invoke(Op(|| {
@@ -2148,7 +2158,7 @@ impl PhoenixColdBoot {
                     break;
                 }
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -2175,6 +2185,8 @@ impl PhoenixColdBoot {
             .map_err(|_| Error::Revoked)??;
 
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(IB_DEADLINE_MS);
         loop {
             if authority
                 .invoke(Op(|| {
@@ -2189,7 +2201,7 @@ impl PhoenixColdBoot {
                     break;
                 }
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
@@ -2226,6 +2238,8 @@ impl PhoenixColdBoot {
             }))
             .map_err(|_| Error::Revoked)??;
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
+        let mut poll_cap =
+            crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(IB_DEADLINE_MS);
         loop {
             if authority
                 .invoke(Op(|| self.sdma.fence_observed() == seq))
@@ -2233,7 +2247,7 @@ impl PhoenixColdBoot {
             {
                 break;
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
