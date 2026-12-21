@@ -7697,16 +7697,13 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
             }
             // Stack-frame budget on the image the merge gates test: every
             // function's compiler-reported frame within 8 KiB unless
-            // allowlisted with a reason, and the list only shrinks
-            // (frame_budget.rs). Enforced on x86_64, whose allowlist
-            // census exists; aarch64 reports until its census is taken
-            // and the list extended, then flips to enforce.
+            // allowlisted with a reason, the recursion census, and the
+            // worst-path ceiling; every list only shrinks
+            // (frame_budget.rs). Enforced on both arches since the
+            // #4035 census extended the allowlist with arch-scoped
+            // aarch64 entries.
             if features.contains("kernel-test") {
-                frame_budget::check(
-                    &elf,
-                    &root.join("build/frame-budget.txt"),
-                    matches!(args.arch, Arch::X86_64),
-                )?;
+                frame_budget::check(&elf, &root.join("build/frame-budget.txt"), true)?;
             }
         }
     }

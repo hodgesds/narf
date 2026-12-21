@@ -24,32 +24,54 @@
 //! Every non-test function must fit [`BUDGET`]. Exceptions are listed
 //! in `build/frame-budget.txt` as `<function> # <reason>` — a reason,
 //! never a size: sizes are the compiler's to report, and a stale size
-//! in the list is exactly the churn this design removes. The list may
-//! only shrink: an unlisted function over the budget, or a listed one
-//! that now fits, fails the build (see [`check`]). A listed function
-//! absent from this build (arch/feature variance) is a note.
-//! `NARF_FRAME_BUDGET_REPORT=1` prints the over-budget set to help
-//! author an allowlist entry; it does not write the list.
+//! in the list is exactly the churn this design removes. An entry may
+//! be scoped to one arch (`aarch64 <function> # <reason>`): a frame
+//! that only exceeds the budget on one arch must not be listed for
+//! the other, where it fits and the entry would be stale. The list
+//! may only shrink: an unlisted function over the budget, or a listed
+//! one that now fits, fails the build (see [`check`]). A listed
+//! function absent from this build (arch/feature variance) is a
+//! note. `NARF_FRAME_BUDGET_REPORT=1` prints the over-budget set to
+//! help author an allowlist entry; it does not write the list.
+//!
+//! Function identity matters. Legacy mangling encodes a generic
+//! function's parameters by name only (`HeapFuture<F>`, `Pin<P>`,
+//! `Arc<T, A>`), so the demangled form collapses every
+//! monomorphization into one name. That is the right key for the
+//! frame allowlist (the largest instantiation is the one that must
+//! be justified), and the wrong key for the call graph: the union
+//! graph over all instantiations invents self-recursion that no
+//! single instantiation performs and a worst path through unrelated
+//! instantiations (measured at the #4035 census: a 251 KiB phantom
+//! path and an 11k-function SCC on aarch64, versus 83,648 bytes and
+//! a 62-function largest SCC with exact symbols). The call graph
+//! therefore keys on the mangled symbol — one monomorphization —
+//! and demangles only for display and for grouping the recursion
+//! census, where a group is listed only if at least one of its
+//! instantiations truly calls itself.
 //!
 //! Two further layers ride on the same image data:
 //!
-//! * **Recursion / worst-path estimate.** `--emit-relocs` is already
+//! * **Recursion / worst-path ratchet.** `--emit-relocs` is already
 //!   on every kernel link, so direct-call relocations give a static
-//!   call graph for free. [`check`] reports direct self-recursion and
+//!   call graph for free. [`check`] finds direct self-recursion and
 //!   the longest acyclic call path by summed frame bytes, with the
 //!   verdict against the 16 KiB IRQ and 64 KiB task stacks. Indirect
-//!   calls and async poll chains are invisible to it, so the number
-//!   is a floor, not a bound — but a floor that already exceeds a
-//!   stack size is a bug found before hardware finds it. The
-//!   recursion ratchet (#4035) enforces once its census file
-//!   (`build/frame-recursion.txt`, same `<function> # <reason>`
-//!   form, reason = the bounded-depth argument) exists beside the
-//!   frame allowlist: an unlisted self-recursive function fails, and
-//!   a listed function present in the build but no longer recursive
-//!   fails until its entry is removed, so that list only shrinks
-//!   too. Until the census is taken from a kernel-test build
-//!   (`NARF_FRAME_BUDGET_REPORT=1` lists the recursive set) the
-//!   layer stays report-only rather than ratcheting blind.
+//!   calls and async poll chains are invisible to it, so the path is
+//!   a floor, not a bound — but a floor that already exceeds a stack
+//!   size is a bug found before hardware finds it. Both layers
+//!   ratchet (#4035 census, taken from kernel-test images on both
+//!   arches): `build/frame-recursion.txt` lists every demangled
+//!   function group with a truly self-recursive instantiation and
+//!   its bounded-depth reason (arch-scoped where only one arch's
+//!   instantiations recurse), and `build/frame-worst-path.txt`
+//!   records the per-arch worst-path ceiling. An unlisted recursive
+//!   group, a listed group that no longer recurses, or a worst path
+//!   off its ceiling in either direction fails the build: growth is
+//!   a regression to justify, shrinkage lowers the ceiling in the
+//!   same change, so neither list can quietly grow. The ceiling is
+//!   an interim budget until the path fits the 64 KiB task stack;
+//!   the verdict line keeps saying so until it does.
 //! * **alloca ban.** A dynamic stack allocation has no static frame
 //!   size, so it would silently escape this gate. Any `alloca` symbol
 //!   in the image fails the check outright; there is no allowlist.
@@ -157,9 +179,24 @@ fn is_call_reloc(machine: u16, r_type: u32) -> bool {
 }
 
 struct Image {
+    /// ELF `e_machine` (62 = x86_64, 183 = aarch64).
+    machine: u16,
+    /// Largest frame per demangled name (the allowlist key).
     frames: BTreeMap<String, u64>,
+    /// Frame per mangled symbol (the call-graph key).
+    raw_frames: BTreeMap<String, u64>,
+    /// Demangled symbol names (alloca ban).
     symbols: BTreeSet<String>,
+    /// Direct-call edges between mangled symbols.
     calls: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn arch_name(machine: u16) -> &'static str {
+    match machine {
+        62 => "x86_64",
+        183 => "aarch64",
+        _ => "unknown",
+    }
 }
 
 /// Parse one `.stack_sizes` section body: `(u64 address, ULEB128
@@ -253,6 +290,7 @@ fn read_image(elf: &Path) -> Result<Image> {
 
     let mut by_addr: HashMap<u64, String> = HashMap::new();
     let mut symbols = BTreeSet::new();
+    let mut test_symbols: BTreeSet<String> = BTreeSet::new();
     let mut ranges: Vec<(u64, u64, String)> = Vec::new();
     let mut sym_names: Vec<String> = Vec::new();
     // Symbol index -> section address for STT_SECTION symbols: calls
@@ -266,7 +304,7 @@ fn read_image(elf: &Path) -> Result<Image> {
         let entsize = if sec.entsize == 0 { 24 } else { sec.entsize };
         for sym in (sec.offset..sec.offset + sec.size).step_by(entsize) {
             let idx = (sym - sec.offset) / entsize;
-            let name = demangle(&cstr(strs, u32_at(&b, sym) as usize));
+            let name = cstr(strs, u32_at(&b, sym) as usize);
             if sym_names.len() <= idx {
                 sym_names.resize(idx + 1, String::new());
                 sym_section_addr.resize(idx + 1, None);
@@ -280,7 +318,11 @@ fn read_image(elf: &Path) -> Result<Image> {
             if name.is_empty() {
                 continue;
             }
-            symbols.insert(name.clone());
+            let readable = demangle(&name);
+            if is_test(&readable) {
+                test_symbols.insert(name.clone());
+            }
+            symbols.insert(readable);
             if b[sym + 4] & 0xF == STT_FUNC {
                 let value = u64_at(&b, sym + 8);
                 let fsize = u64_at(&b, sym + 16);
@@ -308,6 +350,7 @@ fn read_image(elf: &Path) -> Result<Image> {
     };
 
     let mut frames: BTreeMap<String, u64> = BTreeMap::new();
+    let mut raw_frames: BTreeMap<String, u64> = BTreeMap::new();
     let mut stack_size_sections = 0;
     for sec in sections
         .iter()
@@ -319,10 +362,12 @@ fn read_image(elf: &Path) -> Result<Image> {
             let Some(name) = by_addr.get(&addr) else {
                 continue;
             };
-            if is_test(name) {
+            if test_symbols.contains(name) {
                 continue;
             }
-            let entry = frames.entry(name.clone()).or_insert(0);
+            let raw_entry = raw_frames.entry(name.clone()).or_insert(0);
+            *raw_entry = (*raw_entry).max(size);
+            let entry = frames.entry(demangle(name)).or_insert(0);
             *entry = (*entry).max(size);
         }
     }
@@ -375,7 +420,7 @@ fn read_image(elf: &Path) -> Result<Image> {
             let Some(caller) = containing(r_offset) else {
                 continue;
             };
-            if is_test(caller) || is_test(&callee) {
+            if test_symbols.contains(caller) || test_symbols.contains(&callee) {
                 continue;
             }
             calls.entry(caller.to_string()).or_default().insert(callee);
@@ -383,7 +428,9 @@ fn read_image(elf: &Path) -> Result<Image> {
     }
 
     Ok(Image {
+        machine,
         frames,
+        raw_frames,
         symbols,
         calls,
     })
@@ -399,36 +446,129 @@ fn is_generic_shim(name: &str) -> bool {
         || name.starts_with("<&")
 }
 
-/// Parse the allowlist: `<function> # <reason>` per line. A reason is
-/// mandatory and a leading size is rejected — the list records *why*
-/// a frame may exceed the budget, never how big it currently is.
-fn parse_allowlist(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut allowed = BTreeMap::new();
+/// Arch an allowlist entry applies to. An unscoped entry applies to
+/// both arches and must be over budget (or recursive) on both; a
+/// scoped entry (`aarch64 <function> # <reason>`) is judged only on
+/// that arch, because the same function fitting on the other arch
+/// would otherwise make the shared entry stale there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchScope {
+    Both,
+    X86_64,
+    Aarch64,
+}
+
+impl ArchScope {
+    fn applies_to(self, machine: u16) -> bool {
+        match self {
+            ArchScope::Both => true,
+            ArchScope::X86_64 => machine == 62,
+            ArchScope::Aarch64 => machine == 183,
+        }
+    }
+    fn overlaps(self, other: ArchScope) -> bool {
+        self == ArchScope::Both || other == ArchScope::Both || self == other
+    }
+}
+
+struct AllowEntry {
+    name: String,
+    reason: String,
+    scope: ArchScope,
+}
+
+/// Parse an allowlist: `[<arch> ]<function> # <reason>` per line. A
+/// reason is mandatory and a leading size is rejected — the list
+/// records *why* a frame may exceed the budget (or why recursion
+/// depth is bounded), never how big it currently is. `file` names
+/// the list in error messages.
+fn parse_allowlist(text: &str, file: &str) -> Result<Vec<AllowEntry>> {
+    let mut allowed: Vec<AllowEntry> = Vec::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let (name, reason) = line
             .split_once('#')
-            .with_context(|| format!("frame-budget.txt: no `# <reason>` in {line:?}"))?;
+            .with_context(|| format!("{file}: no `# <reason>` in {line:?}"))?;
         let (name, reason) = (name.trim(), reason.trim());
+        let (scope, name) = if let Some(rest) = name.strip_prefix("x86_64 ") {
+            (ArchScope::X86_64, rest.trim())
+        } else if let Some(rest) = name.strip_prefix("aarch64 ") {
+            (ArchScope::Aarch64, rest.trim())
+        } else {
+            (ArchScope::Both, name)
+        };
         if name.is_empty() || reason.is_empty() {
-            bail!("frame-budget.txt: malformed line {line:?}");
+            bail!("{file}: malformed line {line:?}");
         }
         if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             bail!(
-                "frame-budget.txt: {line:?} starts with a size; entries are \
-                 `<function> # <reason>` — sizes come from the compiler"
+                "{file}: {line:?} starts with a size; entries are \
+                 `[<arch> ]<function> # <reason>` — sizes come from the compiler"
             );
         }
         if allowed
-            .insert(name.to_string(), reason.to_string())
-            .is_some()
+            .iter()
+            .any(|e| e.name == name && e.scope.overlaps(scope))
         {
-            bail!("frame-budget.txt: duplicate entry for {name}");
+            bail!("{file}: duplicate or overlapping entry for {name}");
         }
+        allowed.push(AllowEntry {
+            name: name.to_string(),
+            reason: reason.to_string(),
+            scope,
+        });
     }
     Ok(allowed)
+}
+
+/// Entries from `allowed` that apply to this arch, by name.
+fn applicable(allowed: &[AllowEntry], machine: u16) -> BTreeMap<&str, &AllowEntry> {
+    allowed
+        .iter()
+        .filter(|e| e.scope.applies_to(machine))
+        .map(|e| (e.name.as_str(), e))
+        .collect()
+}
+
+/// Parse the worst-path ceiling file: `<arch> <bytes> # <reason>`
+/// per line, one entry per arch. Unlike the allowlists this list
+/// does record a size — the ceiling is the ratchet itself — and it
+/// may only shrink: a path under the ceiling fails until the
+/// ceiling is lowered to match, a path over it fails as a
+/// regression.
+fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<String, u64>> {
+    let mut ceilings = BTreeMap::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (head, reason) = line
+            .split_once('#')
+            .with_context(|| format!("frame-worst-path.txt: no `# <reason>` in {line:?}"))?;
+        let mut fields = head.split_whitespace();
+        let (arch, bytes) = match (fields.next(), fields.next(), fields.next()) {
+            (Some(arch), Some(bytes), None) => (arch, bytes),
+            _ => bail!("frame-worst-path.txt: malformed line {line:?}"),
+        };
+        if arch != "x86_64" && arch != "aarch64" {
+            bail!("frame-worst-path.txt: unknown arch {arch:?} in {line:?}");
+        }
+        if reason.trim().is_empty() {
+            bail!("frame-worst-path.txt: no reason in {line:?}");
+        }
+        let bytes: u64 = bytes
+            .parse()
+            .with_context(|| format!("frame-worst-path.txt: bad byte count in {line:?}"))?;
+        if bytes == 0 {
+            bail!("frame-worst-path.txt: zero ceiling in {line:?}");
+        }
+        if ceilings.insert(arch.to_string(), bytes).is_some() {
+            bail!("frame-worst-path.txt: duplicate entry for {arch}");
+        }
+    }
+    Ok(ceilings)
 }
 
 /// Longest acyclic direct-call path by summed frame bytes. Iterative
@@ -494,27 +634,30 @@ fn worst_path(
 }
 
 /// Recursion-ratchet problems (#4035): unlisted self-recursive
-/// functions, plus listed functions that are present in this build
-/// but no longer self-recursive (remove the entry; the list only
-/// shrinks). A listed function absent from this build is arch /
-/// feature variance, not a problem — the same rule as the frame
-/// allowlist.
+/// function groups, plus listed groups present in this build but
+/// with no self-recursive instantiation (remove the entry; the list
+/// only shrinks). `recursive` maps a demangled group to how many of
+/// its instantiations call themselves exactly; `present` is every
+/// demangled name with a frame in this build. A listed group absent
+/// from this build is arch / feature variance, not a problem — the
+/// same rule as the frame allowlist, with arch-scoped entries for
+/// groups that only recurse on one arch.
 fn recursion_problems(
-    recursive: &BTreeSet<&str>,
-    allowed: &BTreeMap<String, String>,
-    frames: &BTreeMap<String, u64>,
+    recursive: &BTreeMap<String, usize>,
+    allowed: &BTreeMap<&str, &AllowEntry>,
+    present: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    for name in recursive {
-        if !allowed.contains_key(*name) {
+    for (name, count) in recursive {
+        if !allowed.contains_key(name.as_str()) {
             problems.push(format!(
-                "  {name}  (directly self-recursive, unlisted; \
+                "  {name}  ({count} self-recursive instantiation(s), unlisted; \
                  add a bounded-depth reason to frame-recursion.txt)"
             ));
         }
     }
     for name in allowed.keys() {
-        if frames.contains_key(name) && !recursive.contains(name.as_str()) {
+        if present.contains(*name) && !recursive.contains_key(*name) {
             problems.push(format!(
                 "  {name}  (listed but no longer self-recursive: \
                  remove the entry)"
@@ -524,14 +667,19 @@ fn recursion_problems(
     problems
 }
 
-/// Check `elf` against the budget and the allowlist at `list`.
+/// Check `elf` against the budget and the allowlist at `list`, plus
+/// the recursion census and worst-path ceiling beside it.
 ///
-/// With `enforce`, fails on an unlisted function over the budget and
-/// on a listed function that now fits (remove the entry; the list
-/// only shrinks). Without it (aarch64, census not yet taken) the same
-/// findings print as a report. Either way an `alloca` symbol fails.
+/// With `enforce`, fails on an unlisted function over the budget, a
+/// listed function that now fits, an unlisted self-recursive group,
+/// a listed group that no longer recurses, and a worst path off its
+/// ceiling in either direction (remove entries / lower the ceiling;
+/// the lists only shrink). Without it the same findings print as a
+/// report. Either way an `alloca` symbol fails. Both arches enforce
+/// since the #4035 census; `enforce` remains for report-only runs.
 pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
     let image = read_image(elf)?;
+    let arch = arch_name(image.machine);
 
     let allocas: Vec<&String> = image
         .symbols
@@ -553,6 +701,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
         );
     }
 
+    let present: BTreeSet<String> = image.frames.keys().cloned().collect();
     let (shims, frames): (BTreeMap<String, u64>, BTreeMap<String, u64>) = image
         .frames
         .into_iter()
@@ -567,7 +716,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
         let mut sorted: Vec<_> = over.iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         println!(
-            "cargo narf: frame budget report: {} function(s) over {BUDGET} bytes:",
+            "cargo narf: frame budget report ({arch}): {} function(s) over {BUDGET} bytes:",
             sorted.len()
         );
         for (name, size) in sorted {
@@ -576,17 +725,21 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
     }
 
     let text = std::fs::read_to_string(list).unwrap_or_default();
-    let allowed = parse_allowlist(&text)?;
+    let allowed_entries = parse_allowlist(&text, "frame-budget.txt")?;
+    let allowed = applicable(&allowed_entries, image.machine);
     let mut problems = Vec::new();
     let mut notes = Vec::new();
     for (name, size) in &over {
-        if !allowed.contains_key(*name) {
+        if !allowed.contains_key(name.as_str()) {
             problems.push(format!("  {size:>7}  {name}  (new; budget {BUDGET})"));
         }
     }
-    for name in allowed.keys() {
-        match frames.get(name) {
-            None => notes.push(format!("  {name}  (not in this build)")),
+    for (name, entry) in &allowed {
+        match frames.get(*name) {
+            None => notes.push(format!(
+                "  {name}  (not in this build; listed: {})",
+                entry.reason
+            )),
             Some(size) if *size <= BUDGET => problems.push(format!(
                 "  {size:>7}  {name}  (now fits the budget: remove the entry)"
             )),
@@ -613,29 +766,40 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
         );
     }
 
-    let self_recursive: Vec<&String> = image
-        .calls
-        .iter()
-        .filter(|(caller, callees)| callees.contains(*caller))
-        .map(|(caller, _)| caller)
-        .collect();
-    let (path_bytes, path) = worst_path(&frames, &image.calls);
+    // Direct self-recursion, exact-symbol first: a demangled group
+    // counts only when one of its instantiations calls itself, not
+    // when two instantiations of the same generic call each other.
+    let mut recursive_groups: BTreeMap<String, usize> = BTreeMap::new();
+    for (caller, callees) in &image.calls {
+        if callees.contains(caller) {
+            *recursive_groups.entry(demangle(caller)).or_insert(0) += 1;
+        }
+    }
+    let recursive_instantiations: usize = recursive_groups.values().sum();
+    let (path_bytes, path) = worst_path(&image.raw_frames, &image.calls);
     println!(
-        "cargo narf: frame budget: {} function(s) over {BUDGET} bytes, {} listed; \
-         {} directly self-recursive; worst direct-call path >= {path_bytes} bytes{}",
+        "cargo narf: frame budget ({arch}): {} function(s) over {BUDGET} bytes, {} listed; \
+         {} self-recursive group(s) ({} instantiation(s)); \
+         worst direct-call path >= {path_bytes} bytes{}",
         over.len(),
         allowed.len(),
-        self_recursive.len(),
+        recursive_groups.len(),
+        recursive_instantiations,
         if path.is_empty() {
             String::new()
         } else {
-            format!(" ({} frames deep, head: {})", path.len(), path[0])
+            format!(
+                " ({} frames deep, head: {})",
+                path.len(),
+                demangle(&path[0])
+            )
         }
     );
     // Worst-path verdict against the stacks it would run on: a
     // floor over the 16 KiB IRQ stack must never be reachable from
     // IRQ context, and a floor over the 64 KiB task stack is a bug
-    // on any stack. Report-only until the census sets a budget.
+    // on any stack. The ceiling file ratchets the floor down to
+    // the task-stack budget; until it fits, this line says so.
     if path_bytes > 64 * 1024 {
         println!(
             "cargo narf: frame budget: worst direct-call path floor \
@@ -648,22 +812,61 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
              (task-stack only)"
         );
     }
-    // Recursion ratchet: enforced only once the census file exists
-    // beside the frame allowlist (see module docs).
+    // Recursion ratchet: the census file beside the frame allowlist
+    // (see module docs). Absent file = layer not yet censused.
     let recursion_list = list.with_file_name("frame-recursion.txt");
     if let Ok(text) = std::fs::read_to_string(&recursion_list) {
-        let allowed_recursion = parse_allowlist(&text)?;
-        let recursive: BTreeSet<&str> = self_recursive.iter().map(|name| name.as_str()).collect();
-        problems.extend(recursion_problems(&recursive, &allowed_recursion, &frames));
+        let entries = parse_allowlist(&text, "frame-recursion.txt")?;
+        let allowed_recursion = applicable(&entries, image.machine);
+        problems.extend(recursion_problems(
+            &recursive_groups,
+            &allowed_recursion,
+            &present,
+        ));
+    }
+    // Worst-path ceiling ratchet, same directory.
+    let mut ceiling_mismatch = false;
+    let ceiling_list = list.with_file_name("frame-worst-path.txt");
+    if let Ok(text) = std::fs::read_to_string(&ceiling_list) {
+        let ceilings = parse_worst_path_ceilings(&text)?;
+        match ceilings.get(arch) {
+            None => problems.push(format!(
+                "  worst direct-call path {path_bytes} bytes has no {arch} \
+                 ceiling in frame-worst-path.txt"
+            )),
+            Some(ceiling) if path_bytes > *ceiling => {
+                ceiling_mismatch = true;
+                problems.push(format!(
+                    "  worst direct-call path {path_bytes} bytes exceeds the {arch} \
+                     ceiling {ceiling} (frame-worst-path.txt): shrink the path, \
+                     do not raise the ceiling without review"
+                ));
+            }
+            Some(ceiling) if path_bytes < *ceiling => {
+                ceiling_mismatch = true;
+                problems.push(format!(
+                    "  worst direct-call path {path_bytes} bytes is under the {arch} \
+                     ceiling {ceiling}: lower frame-worst-path.txt to {path_bytes} \
+                     (the ceiling only shrinks)"
+                ));
+            }
+            _ => {}
+        }
     }
     if report {
-        for name in &self_recursive {
-            println!("  self-recursive: {name}");
+        for (name, count) in &recursive_groups {
+            println!("  self-recursive: {name} ({count} instantiation(s))");
         }
+    }
+    // On a ceiling mismatch the path itself is the diagnosis (which
+    // frame grew, or the exact new ceiling after a shrink), so print
+    // it without needing a report-mode rebuild.
+    if report || ceiling_mismatch {
         for name in &path {
             println!(
-                "  path {:>7}  {name}",
-                frames.get(name).copied().unwrap_or(0)
+                "  path {:>7}  {}",
+                image.raw_frames.get(name).copied().unwrap_or(0),
+                demangle(name)
             );
         }
     }
@@ -671,16 +874,17 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
     if !problems.is_empty() {
         if enforce {
             bail!(
-                "kernel stack-frame budget ({BUDGET} bytes) — {} problem(s):\n{}\n\
+                "kernel stack-frame budget ({BUDGET} bytes, {arch}) — {} problem(s):\n{}\n\
                  Move large locals and futures to the heap (Box), or add an \
-                 entry with a reason to {} — it may only shrink.",
+                 entry with a reason to {} / frame-recursion.txt — they may \
+                 only shrink.",
                 problems.len(),
                 problems.join("\n"),
                 list.display()
             );
         }
         println!(
-            "cargo narf: frame budget: {} problem(s) (report-only on this arch):\n{}",
+            "cargo narf: frame budget: {} problem(s) (report-only):\n{}",
             problems.len(),
             problems.join("\n")
         );
@@ -690,7 +894,10 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_allowlist, parse_stack_sizes, recursion_problems, worst_path};
+    use super::{
+        applicable, parse_allowlist, parse_stack_sizes, parse_worst_path_ceilings,
+        recursion_problems, worst_path, ArchScope,
+    };
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
@@ -718,35 +925,74 @@ mod tests {
 
     #[test]
     fn allowlist_requires_reason_not_size() {
-        let ok = parse_allowlist("# header\na::b # cold bring-up path\n").unwrap();
-        assert_eq!(ok["a::b"], "cold bring-up path");
-        assert!(parse_allowlist("a::b\n").is_err());
-        assert!(parse_allowlist("a::b #\n").is_err());
-        assert!(parse_allowlist("29816 a::b # old registry form\n").is_err());
-        assert!(parse_allowlist("a::b # one\na::b # two\n").is_err());
+        let ok = parse_allowlist("# header\na::b # cold bring-up path\n", "f.txt").unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "a::b");
+        assert_eq!(ok[0].reason, "cold bring-up path");
+        assert_eq!(ok[0].scope, ArchScope::Both);
+        assert!(parse_allowlist("a::b\n", "f.txt").is_err());
+        assert!(parse_allowlist("a::b #\n", "f.txt").is_err());
+        assert!(parse_allowlist("29816 a::b # old registry form\n", "f.txt").is_err());
+        assert!(parse_allowlist("a::b # one\na::b # two\n", "f.txt").is_err());
+    }
+
+    #[test]
+    fn allowlist_arch_scope() {
+        let entries = parse_allowlist(
+            "a::both # over on both\naarch64 a::arm # over only on aarch64\n\
+             x86_64 a::arm # recurses only on x86_64\n",
+            "f.txt",
+        )
+        .unwrap();
+        // Same name scoped to disjoint arches is two entries; an
+        // unscoped entry overlapping a scoped one is ambiguous.
+        assert_eq!(entries.len(), 3);
+        assert!(parse_allowlist("a::b # both\naarch64 a::b # arm\n", "f.txt").is_err());
+        let arm = applicable(&entries, 183);
+        assert!(arm.contains_key("a::both") && arm.contains_key("a::arm"));
+        assert_eq!(arm["a::arm"].reason, "over only on aarch64");
+        let x86 = applicable(&entries, 62);
+        assert_eq!(x86["a::arm"].reason, "recurses only on x86_64");
     }
 
     #[test]
     fn recursion_ratchet_only_shrinks() {
-        let frames: BTreeMap<String, u64> =
-            [("a::rec".to_string(), 64), ("b::flat".to_string(), 64)]
-                .into_iter()
-                .collect();
-        let recursive: BTreeSet<&str> = ["a::rec"].into_iter().collect();
+        let present: BTreeSet<String> = ["a::rec".to_string(), "b::flat".to_string()]
+            .into_iter()
+            .collect();
+        let recursive: BTreeMap<String, usize> = [("a::rec".to_string(), 3)].into_iter().collect();
         // Unlisted recursion is a problem.
         let none = BTreeMap::new();
-        assert_eq!(recursion_problems(&recursive, &none, &frames).len(), 1);
+        assert_eq!(recursion_problems(&recursive, &none, &present).len(), 1);
         // Listed with a bounded-depth reason: clean.
-        let listed = parse_allowlist("a::rec # depth bounded by tree height\n").unwrap();
-        assert!(recursion_problems(&recursive, &listed, &frames).is_empty());
+        let listed = parse_allowlist("a::rec # depth bounded by tree height\n", "f.txt").unwrap();
+        let listed = applicable(&listed, 62);
+        assert!(recursion_problems(&recursive, &listed, &present).is_empty());
         // Listed but no longer recursive (and present): remove it.
-        let stale = parse_allowlist("b::flat # was recursive\n").unwrap();
-        let problems = recursion_problems(&recursive, &stale, &frames);
+        let stale = parse_allowlist("b::flat # was recursive\n", "f.txt").unwrap();
+        let stale = applicable(&stale, 62);
+        let problems = recursion_problems(&recursive, &stale, &present);
         assert_eq!(problems.len(), 2);
         // Listed but absent from this build: arch variance, clean
         // apart from the unlisted recursion itself.
-        let absent = parse_allowlist("c::other_arch # bounded\n").unwrap();
-        assert_eq!(recursion_problems(&recursive, &absent, &frames).len(), 1);
+        let absent = parse_allowlist("c::other_arch # bounded\n", "f.txt").unwrap();
+        let absent = applicable(&absent, 62);
+        assert_eq!(recursion_problems(&recursive, &absent, &present).len(), 1);
+    }
+
+    #[test]
+    fn worst_path_ceiling_parsing() {
+        let ceilings = parse_worst_path_ceilings(
+            "# census\nx86_64 91800 # ath11k bring-up path\n\
+                                       aarch64 83648 # same path, arm frames\n",
+        )
+        .unwrap();
+        assert_eq!(ceilings["x86_64"], 91800);
+        assert_eq!(ceilings["aarch64"], 83648);
+        assert!(parse_worst_path_ceilings("x86_64 1\n").is_err());
+        assert!(parse_worst_path_ceilings("riscv64 1 # nope\n").is_err());
+        assert!(parse_worst_path_ceilings("x86_64 0 # zero\n").is_err());
+        assert!(parse_worst_path_ceilings("x86_64 1 # a\nx86_64 2 # b\n").is_err());
     }
 
     #[test]

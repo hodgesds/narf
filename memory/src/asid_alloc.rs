@@ -158,7 +158,13 @@ fn reset_all_state() {
     reset_domain_state();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        *PROCESS_CONTEXTS.lock() = ProcessContextState::new();
+        // Reset in place: assigning a fresh ProcessContextState
+        // builds its 8 KiB aarch64 bitmap (1024 words) as a stack
+        // temporary first, which alone busts the frame budget.
+        let mut contexts = PROCESS_CONTEXTS.lock();
+        contexts.used.fill(0);
+        contexts.cursor = PROCESS_CONTEXT_FIRST;
+        drop(contexts);
         PROCESS_CONTEXT_GENERATION.store(1, Ordering::Release);
     }
 }

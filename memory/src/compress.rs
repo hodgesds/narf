@@ -23,7 +23,7 @@
 //!    a one-pass hash-chain matcher is sufficient.
 //!
 //! Limitations vs. the reference encoder:
-//!  - 4096-entry hash table (12-bit index). Smaller working set than
+//!  - 2048-entry hash table (11-bit index). Smaller working set than
 //!    `LZ4HC`; ratio is closer to fast-mode LZ4.
 //!  - No cross-block dictionary, no acceleration parameter.
 //!  - No safety against adversarial input that could blow the
@@ -56,8 +56,12 @@ pub const fn lz4_max_compressed_len(input_len: usize) -> usize {
 
 // ── Encoder ────────────────────────────────────────────────────────
 
-/// 12-bit hash table size; one `u16` offset per slot. 8 KiB on stack.
-const HASH_LOG: u32 = 12;
+/// 11-bit hash table size; one `u16` offset per slot. 4 KiB on
+/// stack — half the 8 KiB kernel frame budget, leaving the rest of
+/// the frame for the encoder loop. (12 bits put the table alone at
+/// the budget; the frame gate allowlisted this function until the
+/// table shrank, #4035.)
+const HASH_LOG: u32 = 11;
 const HASH_SIZE: usize = 1 << HASH_LOG;
 const HASH_MASK: u32 = (HASH_SIZE as u32) - 1;
 
@@ -68,7 +72,7 @@ const MFLIMIT: usize = 12;
 const LAST_LITERALS: usize = 5;
 const MIN_MATCH: usize = 4;
 
-/// 4-byte FNV-ish hash → 12-bit slot. Cheap, well-distributed for
+/// 4-byte FNV-ish hash → 11-bit slot. Cheap, well-distributed for
 /// the typical 4 KiB page payloads we feed the zpool.
 #[inline]
 fn hash4(seq: u32) -> u32 {

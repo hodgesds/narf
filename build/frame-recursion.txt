@@ -1,0 +1,103 @@
+# Directly self-recursive function groups allowed in the kernel image
+# (build/cargo-narf/src/dev/frame_budget.rs, exact-symbol call graph).
+# Format: [<arch> ]<function> # <bounded-depth reason>. A group is
+# listed only when at least one monomorphization truly calls itself;
+# generic instantiations calling each other do not count. Arch-scoped
+# entries recurse only on that arch. This list may only shrink: remove
+# an entry when its group no longer recurses (the gate fails until you
+# do). Census with NARF_FRAME_BUDGET_REPORT=1 on a kernel-test build.
+# Census: kernel-test images at 662b5dbd, both arches (#4035).
+<$u5b$A$u5d$ as core::slice::cmp::SlicePartialEq<B>>::equal # nested slice comparison; depth is slice nesting in the element type
+<alloc::collections::btree::map::BTreeMap<K,V,A> as core::clone::Clone>::clone::clone_subtree # B-tree structure recursion; depth is tree height, O(log n) in entry count
+<alloc::collections::btree::map::BTreeMap<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count
+x86_64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count
+<alloc::vec::Vec<T,A> as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
+<core::pin::Pin<P> as core::future::future::Future>::poll # pinned future combinator nesting fixed by the future type; depth is compile-time combinator depth
+<narf_aml::NameValue as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+<narf_aml::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+aarch64 <narf_aml::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
+<narf_ctap2::cbor::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+<narf_ctap2::cbor::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
+<narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+<narf_drivers_wireless_ath10k::ath10k::firmware_source::Step<T> as narf_capabilities::CapOp<narf_firmware::FirmwareBlob,narf_capabilities::Read>>::execute # firmware source step chain; depth is the source fallback chain length
+<narf_drivers_wireless_rtw::rtw88::ht::Request as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+x86_64 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
+<narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
+alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values
+blake3::compress_subtree_wide # BLAKE3 subtree hashing; depth is the chunk tree height, O(log n) in input length
+x86_64 core::clone::Clone::clone # clone glue for a recursive type; depth is the value nesting depth
+core::ptr::drop_in_place<alloc::boxed::Box<narf_drivers_wireless_rtw::rtw88::ht::Request>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+x86_64 core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<alloc::string::String,serde_json::value::Value>> # B-tree structure recursion; depth is tree height, O(log n) in entry count
+core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+aarch64 core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::cbor::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+aarch64 core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::fixture_token::FVal>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<alloc::vec::Vec<narf_drivers_qcom_soc::fixtures::Node>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<alloc::vec::Vec<narf_modules::kabi_pci_firmware_abi::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+aarch64 core::ptr::drop_in_place<alloc::vec::Vec<serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<core::option::Option<alloc::boxed::Box<narf_net::wireguard::allowedips::Node<16_usize>>>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<core::option::Option<alloc::boxed::Box<narf_net::wireguard::allowedips::Node<4_usize>>>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<core::pin::Pin<alloc::boxed::Box<narf_drivers_wireless_rtw::rtw88::station::tx::<impl narf_drivers_wireless_rtw::rtw88::station::State>::send_batch_inner<narf_drivers_wireless_rtw::rtw88::usb_firmware::Backend<narf_drivers_wireless_rtl_usb::UsbControl,narf_drivers_wireless_rtl_usb::UsbIo>>::{{closure}}>>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<narf_drivers_fs_btrfs::volume::BtrfsVolume<narf_block::registry::SyncBlock>::exclusive<core::result::Result<$LP$$RP$,narf_filesystem::FsError>,core::pin::Pin<alloc::boxed::Box<narf_drivers_fs_btrfs::write::grow_add_chunk<narf_block::registry::SyncBlock>::{{closure}}>>>::{{closure}}> # btrfs write async state machine re-poll; depth is the chunk/subvolume retry nesting
+core::ptr::drop_in_place<narf_drivers_thunderbolt::xdomain::PropDir> # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
+core::ptr::drop_in_place<narf_drivers_wireless_iwlwifi::iwlwifi::security::Session> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<narf_drivers_wireless_rtw::rtw88::station::State::send_inner<narf_drivers_wireless_rtw::rtw88::reserved_page::Backend<narf_drivers_wireless_rtw::rtw88::pci_firmware::Native,narf_drivers_wireless_rtw::rtw88::pci_firmware::Coherent>>::{{closure}}> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<narf_wireless::association::JoinPlan> # drop glue for nested owned values; depth is the nesting depth of the contained type
+aarch64 core::ptr::drop_in_place<serde_json::value::Value> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::slice::sort::shared::pivot::median3_rec # core sort pivot selection on shrinking ranges; depth O(log n)
+core::slice::sort::stable::quicksort::quicksort # core stable sort partition recursion; smaller side recursed, depth O(log n)
+core::slice::sort::unstable::quicksort::quicksort # core unstable sort (pdqsort) partition recursion; depth O(log n), introsort-capped
+core::str::iter::SplitInternal<P>::next_back # skips empty trailing split segments by recursion; depth is the run of empty segments
+narf_aml::eval::objects::Object::name_snapshot_at # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::eval::objects::Object::snapshot_at # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::eval::objects::Object::snapshot_with_named_references_at # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::load::skip_arg # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::oregion::write_field # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::skip_predicate_term_arg # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_crypto::api::generic_of # crypto template instantiation nesting; depth is the registered template chain length
+narf_ctap2::cbor::Reader::item # CBOR nesting, hard-capped by MAX_DEPTH=16 in the decoder
+narf_ctap2::cbor::encode_into # CBOR value nesting; values are decoder-produced under MAX_DEPTH=16 or locally built
+narf_ctap2::fixture_token::fenc # fixture CBOR encoding; depth is the fixture value nesting
+narf_drivers_audio_hda::hda_codec::trace_step # HDA codec widget graph trace; depth is widget path length
+narf_drivers_audio_hda::hda_codec::trace_step_to # HDA codec widget graph trace; depth is widget path length
+narf_drivers_fs_btrfs::write::chunk_alloc::alloc_chunk::{{closure}} # btrfs write async state machine re-poll; depth is the chunk/subvolume retry nesting
+narf_drivers_fs_btrfs::write::ensure_private_subvol::{{closure}} # btrfs write async state machine re-poll; depth is the chunk/subvolume retry nesting
+narf_drivers_gpu::amdgpu_gc11_gating::Seq<I>::rd # GPU register sequence read chain; depth is the sequence nesting
+narf_drivers_gpu::amdgpu_navi48_boot::modeset::admit_selection_candidates_with::search # modeset candidate search backtracking; depth is the candidate count
+aarch64 narf_drivers_gpu::amdgpu_rdna2_gating::Seq<I>::rd # GPU register sequence read chain; depth is the sequence nesting
+narf_drivers_gpu::amdgpu_rdna2_gmc::vm::stop_tables # GPU VM page-table teardown; depth is page-table level count
+narf_drivers_gpu::intel_gpu_ppgtt::Ppgtt::free_subtree # GPU PPGTT subtree free; depth is page-table level count
+narf_drivers_gpu::intel_gpu_scanout::View::footprint # scanout view tree footprint; depth is view nesting
+narf_drivers_nvme::imp::mq::IoQueue::poll_cmd # NVMe completion poll re-entry on queue refill; depth is the refill chain
+narf_drivers_storage_mtd::partitions::del_partitions # MTD partition list teardown; depth is the partition chain length
+narf_drivers_thunderbolt::xdomain::format_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
+narf_drivers_thunderbolt::xdomain::parse_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
+narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
+narf_drivers_wireless_ath10k::ath10k::firmware_source::walk # firmware source step chain; depth is the source fallback chain length
+narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan
+narf_drivers_wireless_iwlwifi::iwlwifi::sc_security::Profile::negotiate # security profile negotiation fallback chain; depth is the profile candidate count
+aarch64 narf_filesystem::cgroupfs::memcg_member_pids::collect # cgroup tree walk; depth is cgroup nesting
+aarch64 narf_filesystem::cgroupfs::memcg_member_pids::find # cgroup tree walk; depth is cgroup nesting
+narf_filesystem::sysfs::coldplug_walk # device-tree coldplug walk; depth is device nesting
+narf_graphics::console::FbConsole::write_byte # console escape-sequence handling re-entry; depth is the escape nesting in one write
+narf_memory::address_space::region_index::RegionIndex<V>::build_balanced_sorted_range # balanced region-index tree recursion; depth is tree height, O(log n) in region count
+narf_memory::address_space::region_index::RegionIndex<V>::remove_index # balanced region-index tree recursion; depth is tree height, O(log n) in region count
+narf_memory::address_space::region_index::RegionIndex<V>::visit_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
+narf_memory::address_space::region_index::RegionIndex<V>::visit_range_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
+x86_64 narf_modules::kabi_pci_firmware::encode::budget # firmware value encoding budget; depth is value nesting
+narf_modules::kabi_platform::decode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_modules::kabi_platform::encode_aml_result::count_nodes # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_modules::kabi_platform::encoded_aml_len::nodes::{{closure}} # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_net::skmsg::drain # sockmap redirect drain, hard-capped by MAX_REDIRECT_DEPTH
+narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; depth bounded by address key length (32/128 bits)
+narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology
+narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU
+narf_time::timerqueue::check # red-black timer tree validation; depth is tree height, O(log n)
+narf_userspace::handlers::stat_ino_path_dir_aware_depth # pathname component walk with explicit depth parameter; depth is path component count
+narf_userspace::handlers::unix_path_final_node_exists_depth # pathname component walk with explicit depth parameter; depth is path component count
+narf_userspace::handlers::unix_socket_path_key_depth # pathname component walk with explicit depth parameter; depth is path component count
+narf_wifi_fixtures::ap_rsn::SaeAp::step # SAE fixture state-machine step re-entry; depth is the fixture exchange round count
+narf_wireless::association::JoinPlan::cancel # join-plan tree cancellation; depth is plan nesting
+serde_json::value::de::<impl serde_core::de::Deserializer for serde_json::map::Map<alloc::string::String,serde_json::value::Value>>::deserialize_any # serde_json value nesting under its default recursion limit
+serde_json::value::de::visit_array # serde_json value nesting under its default recursion limit
