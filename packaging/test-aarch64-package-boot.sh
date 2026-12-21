@@ -56,11 +56,14 @@ trap 'rm -rf "$tmp"' EXIT
 # tree `cargo narf build iso-boot` leaves in target/ is named after the
 # guest size it was dumped for (target/qemu-virt-1024M.dtb under CI's
 # NARF_QEMU_MEM_MB), not this test's 512 MiB, so dump our own.
-# NARF_AARCH64_ACPI=1 boots the ACPI variant (#3222 P6): AAVMF
-# publishes ACPI tables (acpi=on) alongside the DTB, and the boot
-# must consume them live — MADT GIC probe, GICC SMP discovery,
-# FADT PSCI conduit, AML namespace — asserted on the log below.
-# The default leg stays acpi=off, the DT-only coverage.
+# NARF_AARCH64_ACPI=1 boots the ACPI variant (#3222 P6): with
+# acpi=on, AAVMF publishes ACPI tables and no DTB configuration
+# table at all (ACPI and DT are mutually exclusive on
+# ArmVirtQemu), so the loader synthesizes the minimal DTB the
+# kernel entry ABI requires and the boot must consume ACPI
+# live — MADT GIC probe, GICC SMP discovery, FADT PSCI conduit,
+# AML namespace — asserted on the log below. The default leg
+# stays acpi=off, the DT-only coverage.
 acpi_mode=${NARF_AARCH64_ACPI:-0}
 if [[ $acpi_mode == 1 ]]; then
     machine="virt,gic-version=3,mte=on,highmem-ecam=off,acpi=on"

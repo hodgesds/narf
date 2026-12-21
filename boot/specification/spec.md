@@ -377,7 +377,13 @@ the boot console when the boot page tables map it Device.
   the complete kernel before parsing its ELF header. A missing binding or
   mismatch is fatal. It then validates and loads the kernel ELF64 `PT_LOAD`
   segments at their physical addresses, exits Boot Services, and enters the
-  same Linux-compatible ABI.
+  same Linux-compatible ABI. ACPI-only firmware publishes no DTB
+  configuration table (ACPI and DT are mutually exclusive on
+  ArmVirtQemu-class firmware), so when an ACPI table is present without a
+  DTB the loader synthesizes a minimal DTB — `/memory` from the EFI memory
+  map's usable-after-ExitBootServices ranges, merged, plus an empty
+  `/chosen` for the EFI handoff — and boots through it; neither table is
+  fatal (`MissingDtb`).
 - Entry: physical address `0x4008_0000`, MMU off, X0 = DTB physical
   address (Linux/U-Boot ABI).
 - Memory map + reserved regions from the FDT `/memory` and

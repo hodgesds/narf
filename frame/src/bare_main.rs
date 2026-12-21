@@ -3563,6 +3563,87 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     capable,
                 );
             }
+            // aarch64 ACPI consumption (#3222): the shared ACPI
+            // parse block above sits inside the x86_64 arm, so on
+            // this arch only the early MADT/GIC discovery ever ran
+            // — FADT was never parsed (PSCI conduit selection below
+            // fell back to the DT/default source, `method=Default`)
+            // and the AML namespace was never built. Parse the
+            // ARM-relevant tables here, before the MMU handoff:
+            // the boot identity window and the 4 GiB early ceiling
+            // still bound the table-window check, exactly as for
+            // the early MADT parse, whereas after
+            // `release_early_ceiling` the aarch64 window ends at
+            // the top of usable RAM and tables in ACPI-reclaim
+            // memory above it would be refused. Absence/refusal
+            // leaves the DT description authoritative, as early.
+            #[cfg(target_arch = "aarch64")]
+            if let Some(p) = info.acpi_rsdp_phys {
+                // SAFETY: RSDP from the EFI configuration table the
+                // loader handed over; table chain identity-mapped
+                // and window-checked inside each parser.
+                match unsafe { narf_acpi::parse_fadt_pm(p) } {
+                    Ok(pm) => {
+                        let _ = writeln!(
+                            console::Writer,
+                            "  acpi: FADT PM parsed (ARM_BOOT_ARCH {:#x})",
+                            pm.arm_boot_arch
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: FADT PM parse skipped: {e:?}");
+                    }
+                }
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_acpi::parse_pptt(p) } {
+                    Ok(n) => {
+                        let _ =
+                            writeln!(console::Writer, "  acpi: PPTT parsed, {n} topology node(s)");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: PPTT parse skipped: {e:?}");
+                    }
+                }
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_acpi::parse_iort(p) } {
+                    Ok(n) => {
+                        let _ = writeln!(console::Writer, "  acpi: IORT parsed, {n} node(s)");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: IORT parse skipped: {e:?}");
+                    }
+                }
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_acpi::parse_mcfg(p) } {
+                    Ok(base) => {
+                        let _ = writeln!(console::Writer, "  acpi: MCFG ECAM base {base:#x}");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: MCFG parse skipped: {e:?}");
+                    }
+                }
+                let _ = writeln!(console::Writer, "  aml: parsing namespace...");
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_aml::parse_namespace(p) } {
+                    Ok(n) => {
+                        let mut devs = 0u32;
+                        narf_aml::for_each_device(|_| {
+                            devs += 1;
+                        });
+                        let _ = writeln!(
+                            console::Writer,
+                            "  aml: namespace built, {n} nodes ({devs} devices)"
+                        );
+                        // Snapshot — later tests that mutate the
+                        // live namespace can still consult the
+                        // boot-time numbers.
+                        narf_aml::capture_boot_snapshot();
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  aml: namespace parse failed: {e:?}");
+                    }
+                }
+            }
             #[cfg(target_arch = "aarch64")]
             {
                 let _ = writeln!(console::Writer, "  mmu: handoff...");
