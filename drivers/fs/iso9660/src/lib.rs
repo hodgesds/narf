@@ -34,16 +34,56 @@
 
 #![no_std]
 
+#[cfg(feature = "builtin")]
 extern crate alloc;
 
+use narf_driver_macros::narf_driver;
+
+/// Pure descriptor decoder: shared by both builds.
 pub mod descriptor;
+/// Pure directory-record decoder: shared by both builds.
 pub mod dir;
+#[cfg(feature = "builtin")]
 pub mod node;
+#[cfg(feature = "builtin")]
 pub mod volume;
 
+#[cfg(feature = "builtin")]
 pub mod mount_opts;
 
+#[cfg(feature = "module")]
+mod module_probe;
+
+#[cfg(feature = "builtin")]
 mod tests;
+
+narf_driver! {
+    name: "iso9660",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-or-later",
+        author: "narf",
+        description: "ISO 9660 filesystem (read-only module, node ops)",
+        target_domain: "block",
+        required_caps: "FilesystemDriver:Write",
+    },
+    register: do_register => i32,
+    exit: module_probe::exit,
+}
+
+#[cfg(feature = "builtin")]
+fn do_register() -> i32 {
+    register_fstypes();
+    0
+}
+
+/// Module: claim the `iso9660` type through `narf_fs_register2`;
+/// `-EBUSY` against a kernel still registering the built-in type
+/// is the load verdict.
+#[cfg(feature = "module")]
+fn do_register() -> i32 {
+    module_probe::register()
+}
 
 /// ISO 9660 logical block size — fixed at 2048 bytes by ECMA-119
 /// §6.1.2 ("Logical Sector"). The standard allows 512/1024 only as
@@ -55,10 +95,15 @@ mod tests;
 pub const SECTOR_SIZE: usize = 2048;
 
 /// Register the named mount constructor without probing a device.
+/// A no-op under `module-only`: the name stays free for a loaded
+/// `iso9660.ko` (#3978).
+#[cfg(feature = "builtin")]
 pub fn register_fstypes() {
+    #[cfg(not(feature = "module-only"))]
     narf_filesystem::register_block_fstype("iso9660", build_named);
 }
 
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn build_named(
     source: &str,
     options: &str,

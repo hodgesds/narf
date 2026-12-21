@@ -109,3 +109,9 @@ blk = "y"
 [drivers.gpu]
 amdgpu = "y"
 intel = "y"
+
+[drivers.fs]
+minix = "y"
+iso9660 = "y"
+fat = "y"
+exfat = "y"

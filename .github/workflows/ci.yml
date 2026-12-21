@@ -505,6 +505,9 @@ jobs:
             narf-drivers-platform-samsung-hotkey \
             narf-drivers-platform-thinkpad-hkey \
             narf-drivers-fs-minix \
+            narf-drivers-fs-iso9660 \
+            narf-drivers-fs-fat \
+            narf-drivers-fs-exfat \
             narf-drivers-storage-vmd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
