@@ -88,7 +88,7 @@ env:
 # and fixture staging), aggregate 75m (only the phase-2 divergence
 # path builds), config shards 75m (prebuilt-image guards only; the
 # three own-build feature variants moved to the parallel
-# kernel-test-variant-shards matrix, 75m/job -- a variant build is a
+# kernel-test-shard-* jobs, 75m/job -- a variant build is a
 # full frame recompile, ~35-40m on GHA, so the old serial job's
 # 15-20m step caps killed native-ring/user-mode/apic-gapped during
 # compilation, before QEMU ever launched), kernel-test-gpu 45m
@@ -1616,7 +1616,7 @@ jobs:
   #
   # The apic-gapped, native-ring and user-mode shards build their
   # own feature variants -- a full frame recompile each -- so they
-  # live in kernel-test-variant-shards below, one matrix job per
+  # live in the kernel-test-shard-* jobs below, one job per
   # shard in parallel, instead of serially inside this job's cap.
   kernel-test-shards:
     name: kernel-test (config shards) / ${{ matrix.arch }}
@@ -1783,7 +1783,7 @@ jobs:
 
 
 
-  # Own-build feature-variant shards, one matrix job per shard.
+  # Own-build feature-variant shards, one job per shard.
   #
   # These three guards cannot boot the shared prebuilt image: each
   # builds a different feature variant (apic-gapped: default
@@ -1794,7 +1794,7 @@ jobs:
   # killed it (both arches, repeatedly; QEMU never launched, so the
   # shard produced no signal at all). Serially inside the 90m
   # config-shards job the three builds alone exceeded the job cap.
-  # As parallel matrix jobs each shard gets a cap sized for
+  # As parallel jobs each shard gets a cap sized for
   # build + scoped guest run, a failure in one cannot skip the
   # others, and the wall clock is one build, not three.
   #
@@ -1839,49 +1839,62 @@ jobs:
   #   something this shard introduced. Widening the scope means
   #   fixing those first; leaving them outside it keeps this shard
   #   honest instead of red-by-default. Guest cap stays 1200s.
-  kernel-test-variant-shards:
-    name: kernel-test (config shards) / ${{ matrix.arch }} / ${{ matrix.shard }}
+  # (Three jobs rather than one shard matrix: a job-level `if` is
+  # evaluated before matrix expansion, so per-shard gates cannot
+  # read the matrix context there -- each shard keeps its own job
+  # and its exact original gate.)
+  kernel-test-shard-apic-gapped:
+    name: kernel-test (config shards) / x86_64 / apic-gapped
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && contains(needs.changes.outputs.clippy_arches, matrix.arch) && ((matrix.shard == 'apic-gapped' && needs.changes.outputs.run_xapic == 'true') || (matrix.shard == 'native-ring' && needs.changes.outputs.module_only != 'true') || (matrix.shard == 'user-mode' && needs.changes.outputs.run_user_mode == 'true')) }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_xapic == 'true' && contains(needs.changes.outputs.clippy_arches, 'x86_64') }}
     runs-on: ubuntu-latest
-    # Setup + one variant build (36-40m measured for the same-size
-    # kernel-test build) + scoped guest run (capped at 1200s) +
-    # cold-cache slack.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        uses: ./.github/actions/setup-qemu
+
+      - name: cargo narf test test — APIC-ID-gapped SMP topology
+        # Build (~40m) + guest cap (600s) + fixture staging.
+        timeout-minutes: 70
+        env:
+          XTASK_QEMU_TIMEOUT_SECS: "600"
+          NARF_QEMU_SMP: "6,sockets=2,cores=3"
+        run: |
+          cargo narf test test --arch=x86_64 --kernel-tests-only \
+            --subsystem interrupts,scheduler/bridge,drivers/nvme/mq
+
+  kernel-test-shard-native-ring:
+    name: kernel-test (config shards) / ${{ matrix.arch }} / native-ring
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.module_only != 'true' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            shard: apic-gapped
-            features: ""
-            subsystem: interrupts,scheduler/bridge,drivers/nvme/mq
-            qemu_timeout: "600"
-            smp: "6,sockets=2,cores=3"
-          - arch: x86_64
-            shard: native-ring
-            features: native-ring
-            subsystem: abi,scheduler,userspace/authority
-            qemu_timeout: "1200"
-            smp: ""
-          - arch: aarch64
-            shard: native-ring
-            features: native-ring
-            subsystem: abi,scheduler,userspace/authority
-            qemu_timeout: "1200"
-            smp: ""
-          - arch: x86_64
-            shard: user-mode
-            features: user-mode-e2e
-            subsystem: verification,userspace
-            qemu_timeout: "1200"
-            smp: ""
-          - arch: aarch64
-            shard: user-mode
-            features: user-mode-e2e
-            subsystem: verification,userspace
-            qemu_timeout: "1200"
-            smp: ""
+        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -1909,24 +1922,60 @@ jobs:
         if: matrix.arch == 'x86_64'
         uses: ./.github/actions/setup-qemu
 
-      - name: cargo narf test test — ${{ matrix.shard }}
-        # Build (~40m) + guest cap (<=1200s) + fixture staging.
+      - name: cargo narf test test — native ring opt-in
+        # Build (~40m) + guest cap (1200s) + fixture staging.
         timeout-minutes: 70
         env:
-          XTASK_QEMU_TIMEOUT_SECS: ${{ matrix.qemu_timeout }}
-          SHARD_FEATURES: ${{ matrix.features }}
-          SHARD_SUBSYSTEM: ${{ matrix.subsystem }}
-          SHARD_SMP: ${{ matrix.smp }}
+          XTASK_QEMU_TIMEOUT_SECS: "1200"
         run: |
-          args=(--arch=${{ matrix.arch }} --kernel-tests-only \
-            --subsystem "$SHARD_SUBSYSTEM")
-          if [ -n "$SHARD_FEATURES" ]; then
-            args+=(--features "$SHARD_FEATURES")
-          fi
-          if [ -n "$SHARD_SMP" ]; then
-            export NARF_QEMU_SMP="$SHARD_SMP"
-          fi
-          cargo narf test test "${args[@]}"
+          cargo narf test test --arch=${{ matrix.arch }} --features native-ring \
+            --subsystem abi,scheduler,userspace/authority --kernel-tests-only
+
+  kernel-test-shard-user-mode:
+    name: kernel-test (config shards) / ${{ matrix.arch }} / user-mode
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_user_mode == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        if: matrix.arch == 'x86_64'
+        uses: ./.github/actions/setup-qemu
+
+      - name: cargo narf test test — user-mode e2e harnesses
+        # Build (~40m) + guest cap (1200s) + fixture staging.
+        timeout-minutes: 70
+        env:
+          XTASK_QEMU_TIMEOUT_SECS: "1200"
+        run: |
+          cargo narf test test --arch=${{ matrix.arch }} --features user-mode-e2e \
+            --subsystem verification,userspace --kernel-tests-only
 
   # ── GPU kernel tests, split out of the primary kernel-test job ──────
   # The `drivers/gpu` fixtures (DCN / VCN / navi register-model suites,
