@@ -392,7 +392,16 @@ pub fn timers_prepare_cpu(cpu: usize) {
     // zeroed `WheelInner` (empty pending map and bucket vectors).
     // The writes below set every field whose initial value is
     // non-zero before the allocation is published.
-    let mut boxed = unsafe { Box::<CpuTimerBases>::new_zeroed().assume_init() };
+    // (`Box::new_zeroed` needs the unstable `new_zeroed_alloc`
+    // feature, so zero the uninitialised allocation by hand.)
+    let mut boxed = Box::<CpuTimerBases>::new_uninit();
+    // SAFETY: `boxed` is a fresh, uniquely owned allocation of
+    // exactly one `CpuTimerBases`; zeroing it yields the valid
+    // value described above.
+    let mut boxed = unsafe {
+        ptr::write_bytes(boxed.as_mut_ptr(), 0, 1);
+        boxed.assume_init()
+    };
     for (i, index) in [BASE_LOCAL, BASE_GLOBAL, BASE_DEF].into_iter().enumerate() {
         let base = &mut boxed.bases[i];
         base.cpu = cpu as u32;
