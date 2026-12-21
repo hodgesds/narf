@@ -9123,6 +9123,21 @@ fn in_nested_round(cpu: usize) -> bool {
     NESTED_ROUND_DEPTH[cpu.min(narf_lib::percpu::MAX_CPUS - 1)].load(Ordering::Acquire) != 0
 }
 
+/// Kernel-test-only first-poll trace budget (boot CPU only). The
+/// core-group guest hangs deterministically inside the first
+/// `poll_one_round` a test drives, before any clockevent/timer-pump
+/// setup, with no serial output naming the task being polled. A
+/// bounded print-before-poll trace under the opt-in `kernel-test`
+/// feature identifies that task from CI serial alone; production
+/// builds compile it out entirely.
+#[cfg(feature = "kernel-test")]
+static FIRST_POLL_TRACE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "kernel-test")]
+fn first_poll_trace(cpu: usize) -> bool {
+    cpu == 0 && FIRST_POLL_TRACE.fetch_add(1, Ordering::Relaxed) < 512
+}
+
 pub fn poll_one_round() -> usize {
     let cpu = narf_lib::percpu::current_cpu();
     let cpu = if cpu < narf_lib::percpu::MAX_CPUS {
@@ -9147,6 +9162,10 @@ pub fn poll_one_round() -> usize {
         }
     };
     let mut ready_this_round = 0usize;
+    #[cfg(feature = "kernel-test")]
+    if round_len > 0 && first_poll_trace(cpu) {
+        narf_console::klog!("[first-poll] round cpu={cpu} round_len={round_len}");
+    }
 
     for _ in 0..round_len {
         // A wake during the preceding poll must be visible to this selection,
@@ -9243,7 +9262,25 @@ pub fn poll_one_round() -> usize {
         current_task_slot().store(slot.id.raw(), Ordering::Release);
         // No `*active_user_as_slot().lock() = ...` here because kernel
         // tasks have `addr_space.is_none()` (we filtered above).
+        #[cfg(feature = "kernel-test")]
+        if first_poll_trace(cpu) {
+            narf_console::klog!(
+                "[first-poll] poll id={} origin={} site={}:{}",
+                slot.id.raw(),
+                slot.origin,
+                slot.site.file(),
+                slot.site.line()
+            );
+        }
         let poll_result = poll_with_domain(&mut slot, &mut ctx);
+        #[cfg(feature = "kernel-test")]
+        if first_poll_trace(cpu) {
+            narf_console::klog!(
+                "[first-poll] done id={} ready={}",
+                slot.id.raw(),
+                matches!(poll_result, Poll::Ready(()))
+            );
+        }
         let borrowed = budget_dispatch.is_some_and(|view| {
             clear_budget_window(cpu) || view.eligibility == BudgetEligibility::Borrowable
         });
