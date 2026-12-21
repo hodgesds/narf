@@ -1,0 +1,14 @@
+# Worst direct-call path ceiling per arch, in summed frame bytes
+# (build/cargo-narf/src/dev/frame_budget.rs, exact-symbol call graph).
+# Format: <arch> <bytes> # <reason>. This is the one frame list that
+# records a size: the ceiling is the ratchet. It may only shrink — a
+# path over the ceiling fails as a regression, a path under it fails
+# until the ceiling is lowered to match. The target is the 64 KiB
+# task stack (16 KiB IRQ); the census path is the ath11k bring-up
+# chain (Pin poll -> wlfw_bring_up -> pci_start closure ->
+# register_pci_netdev -> netdev unregister -> scheduler wake ->
+# address-space teardown -> printk/panic tail), dominated by the
+# pci_start async closure frame. Census: kernel-test images at
+# 662b5dbd (#4035).
+x86_64 91800 # census ceiling; shrink the ath11k pci_start closure frame to lower it
+aarch64 83648 # census ceiling; shrink the ath11k pci_start closure frame to lower it

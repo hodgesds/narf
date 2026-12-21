@@ -1326,8 +1326,9 @@ jobs:
       # group jobs boot the identical image the serial job built.
       # The build also runs the stack-frame budget gate
       # (build/cargo-narf/src/dev/frame_budget.rs): compiler
-      # .stack_sizes data vs build/frame-budget.txt, enforced on
-      # x86_64, report-only on aarch64 until its census lands.
+      # .stack_sizes data vs build/frame-budget.txt, the recursion
+      # census and the worst-path ceiling, enforced on both arches
+      # since the #4035 census.
       - name: Build kernel-test image (${{ matrix.arch }})
         run: |
           cargo narf build build --arch=${{ matrix.arch }} \
