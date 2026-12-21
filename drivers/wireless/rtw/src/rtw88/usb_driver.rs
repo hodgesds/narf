@@ -553,32 +553,9 @@ impl Generation {
             Factory::C21(_) => 0xc821,
             Factory::B22(_) => 0xb822,
         };
-        let lifecycle: Arc<Lifecycle<Backend>> =
-            Arc::new(Lifecycle::new(did).on(super::phy8821c::Interface::Usb { vendor, product }));
-        let station = Arc::new(Station::new(
-            name,
-            factory.mac(),
-            lifecycle.clone(),
-            Arc::new(super::station::NativeEnvironment),
-        ));
+        let (lifecycle, station) = Self::new_shell(did, vendor, product, name, factory.mac());
         interface::publish(station.clone()).map_err(|_| Error::State)?;
-        let installed = {
-            let mut all = BOUND.lock();
-            match all.iter_mut().find(|b| Arc::ptr_eq(&b.device, device)) {
-                Some(entry)
-                    if match (old, entry.station.as_ref()) {
-                        (None, None) => true,
-                        (Some(old), Some(current)) => Arc::ptr_eq(old, current),
-                        _ => false,
-                    } =>
-                {
-                    entry.station = Some(station.clone());
-                    entry.lifecycle = Some(lifecycle.clone());
-                    true
-                }
-                _ => false,
-            }
-        };
+        let installed = Self::install(device, old, &station, &lifecycle);
         if !installed {
             station.withdraw();
             return Err(Error::Cancelled);
@@ -590,6 +567,53 @@ impl Generation {
             factory,
             pending: IrqSafeSpinLock::new(Some(backend)),
         })
+    }
+    /// Fresh lifecycle + shell for `publish`, out of line: constructing
+    /// both by value in `publish` put its frame over the 8192-byte
+    /// budget once the shell grew the monitor state (issue #2979).
+    #[inline(never)]
+    fn new_shell(
+        did: u16,
+        vendor: u16,
+        product: u16,
+        name: &'static str,
+        mac: [u8; 6],
+    ) -> (Arc<Lifecycle<Backend>>, Arc<Station>) {
+        let lifecycle: Arc<Lifecycle<Backend>> =
+            Arc::new(Lifecycle::new(did).on(super::phy8821c::Interface::Usb { vendor, product }));
+        let station = Arc::new(Station::new(
+            name,
+            mac,
+            lifecycle.clone(),
+            Arc::new(super::station::NativeEnvironment),
+        ));
+        (lifecycle, station)
+    }
+    /// Make the fresh shell the slot's generation iff the slot is still
+    /// bound to `old`'s generation. Out of line for the same frame
+    /// budget as `new_shell`.
+    #[inline(never)]
+    fn install(
+        device: &Arc<USBDevice>,
+        old: Option<&Arc<Station>>,
+        station: &Arc<Station>,
+        lifecycle: &Arc<Lifecycle<Backend>>,
+    ) -> bool {
+        let mut all = BOUND.lock();
+        match all.iter_mut().find(|b| Arc::ptr_eq(&b.device, device)) {
+            Some(entry)
+                if match (old, entry.station.as_ref()) {
+                    (None, None) => true,
+                    (Some(old), Some(current)) => Arc::ptr_eq(old, current),
+                    _ => false,
+                } =>
+            {
+                entry.station = Some(station.clone());
+                entry.lifecycle = Some(lifecycle.clone());
+                true
+            }
+            _ => false,
+        }
     }
     /// This generation is still the slot's current one.
     pub(super) fn current(&self) -> bool {
