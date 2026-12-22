@@ -2218,7 +2218,13 @@ fn open_impl_reserved(
             status_flags: open_status_flags,
         });
         match new_fd {
-            Some(fd) => ctx.set_return(SyscallReturn::ok(fd as u64)),
+            Some(fd) => {
+                let again = fd::with_table(task, |table| table.description(fd)).flatten();
+                if let Some(again) = again {
+                    crate::fd::names::bind_again(&again, &description);
+                }
+                ctx.set_return(SyscallReturn::ok(fd as u64));
+            }
             None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
         }
         return;
@@ -3788,6 +3794,9 @@ fn fanotify_landlock(
 /// Resolve `abs` and install a fresh read fd for open_by_handle_at. `Err` is a
 /// positive errno.
 fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
+    // Without symlinks, as the descriptor is to have it for a name.
+    let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
+    let abs = abs.as_str();
     let ops = fanotify_resolve_object(abs).ok_or(ESTALE)?;
     // `do_open_by_handle_at` opens through `path_openat`, with its
     // `security_file_open`.
@@ -5756,6 +5765,9 @@ fn landlock_link_fd(
         if !is_there {
             return Err(EACCES);
         }
+    } else if !crate::landlock::is_at(&*old_dir, &old.path, node) {
+        // Another file, or none, has the name by now.
+        return Err(EACCES);
     }
     crate::landlock::path_refer(
         task,

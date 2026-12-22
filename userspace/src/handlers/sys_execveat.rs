@@ -62,7 +62,9 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
-        if let Some(p) = fd_path_for_task(task, dirfd as u32) {
+        // The name of a file that no path leads to does not start with a slash.
+        let path = fd_path_for_task(task, dirfd as u32).filter(|path| path.starts_with('/'));
+        if let Some(p) = path {
             do_execve_resolved(ctx, p, a.arg2, a.arg3, None);
             return;
         }

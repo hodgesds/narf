@@ -3289,6 +3289,10 @@ impl narf_filesystem::FileOps for DirFdFile {
         self.dir.ino()
     }
 
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.dir.inode_key()
+    }
+
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         // `st_dev` (and nlink/atime/ctime) too: `(st_dev, st_ino)` names
         // the inode, and a path stat of the directory reports the

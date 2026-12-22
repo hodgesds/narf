@@ -274,8 +274,11 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+        // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
-            t.get(number as u32).map(|entry| entry.ops.clone())
+            let flags = t.status_flags(number as u32)?;
+            let entry = t.get(number as u32)?;
+            (flags & crate::fd::O_PATH == 0).then(|| entry.ops.clone())
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)
@@ -1260,6 +1263,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `CLASS(fd, f)(fd)`: an `O_PATH` file is not open here. Nobody has checked
+    // what it may be used for.
+    if status_flags & crate::fd::O_PATH != 0 {
+        ctx.set_return(errno_ret(EBADF));
+        return;
+    }
     // `security_file_ioctl` -> `hook_file_ioctl_common`.
     if no_device_ioctl && !crate::landlock::device_ioctl_always_allowed(cmd) {
         ctx.set_return(errno_ret(EACCES));
@@ -1678,11 +1687,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         if let Some(pty_id) = master_id.or(slave_id) {
             match cmd {
                 TIOCSCTTY => {
-                    // O_PATH has no tty file_operations on Linux.
-                    if status_flags & crate::fd::O_PATH != 0 {
-                        ctx.set_return(errno_ret(EBADF));
-                        return;
-                    }
                     let readable = status_flags & crate::fd::O_ACCMODE != crate::fd::O_WRONLY;
                     let result = ops.tty_acquire_controlling(arg, readable);
                     let rc = match result {

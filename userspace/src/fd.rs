@@ -1846,6 +1846,10 @@ pub fn __test_reset_tty() {
 }
 
 impl FileOps for ConsoleFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     /// init's fds 0/1/2 are, on Linux, `console_on_rootfs`'s open of
     /// `/dev/console` (TTYAUX_MAJOR 5, minor 1): report that node's
     /// `st_rdev` and devfs inode so `ttyname`, which matches `/proc/self/fd/N`

@@ -204,6 +204,20 @@ pub(crate) fn bind_unlinked(
     insert(key, Arc::downgrade(file));
 }
 
+/// `file` was opened again through a descriptor of `source`, which has lost its
+/// name: it is, or was, in the same place.
+pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescription) {
+    file.hold_mount(source.mount_reference());
+    let Some(name) = source.name().filter(|name| name.deleted) else {
+        return;
+    };
+    let key = (!name.orphan).then(|| deleted_key(&name.path));
+    *file.name.lock() = Some(name);
+    if let Some(key) = key {
+        insert(key, Arc::downgrade(file));
+    }
+}
+
 /// `__fput`: the last reference to `file` is gone. Returns the name it had.
 pub(super) fn unbind(file: &OpenFileDescription) -> Option<FileName> {
     let name = file.name.lock().take()?;

@@ -232,10 +232,7 @@ fn file_nodes(path: &str, file: &dyn FileOps) -> Option<Vec<Node>> {
     let walked = walk(parent_of(path))?;
     let (dentry, mount) = walked.above.first()?;
     let dir = dentry.directory()?;
-    let there = match dir.lookup(name) {
-        Some(there) => there,
-        None => poll_io_to_completion(dir.lookup_async(name))?.ok()?,
-    };
+    let there = entry(&*dir, name)?;
     if !same_inode(Found::File(&*there), found) {
         return None;
     }
@@ -281,10 +278,22 @@ pub(super) fn nodes_of_deleted(
 pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<Arc<dyn FileOps>> {
     let walked = walk(parent_of(path))?;
     let dir = walked.above.first()?.0.directory()?;
-    let name = last_of(path);
-    let there = match dir.lookup(name) {
-        Some(there) => there,
-        None => poll_io_to_completion(dir.lookup_async(name))?.ok()?,
-    };
-    (there.ino() == file.ino()).then_some(there)
+    let there = entry(&*dir, last_of(path))?;
+    // The next pseudoterminal gets the number of a closed one.
+    let is_other_tty = matches!((there.tty_id(), file.tty_id()), (Some(a), Some(b)) if a != b);
+    (there.ino() == file.ino() && !is_other_tty).then_some(there)
+}
+
+fn entry(dir: &dyn DirOps, name: &str) -> Option<Arc<dyn FileOps>> {
+    match dir.lookup(name) {
+        Some(there) => Some(there),
+        None => poll_io_to_completion(dir.lookup_async(name))?.ok(),
+    }
+}
+
+/// Whether the entry `name` of `dir` is the open file `file`.
+pub(super) fn is_at(dir: &dyn DirOps, name: &str, file: &dyn FileOps) -> bool {
+    let file = Found::File(file);
+    key_of(file).ino != 0
+        && entry(dir, name).is_some_and(|there| same_inode(Found::File(&*there), file))
 }

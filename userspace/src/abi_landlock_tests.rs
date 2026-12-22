@@ -588,6 +588,7 @@ kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_reopen_nameless);
 fn smoke_abi_landlock_reopen_without_path() -> TestResult {
     with_tree(|| {
         const OPEN_TREE_CLONE: u64 = 1;
+        const AT_EMPTY_PATH: u64 = 0x1000;
         let by_handle = |path: &str| {
             let name = c(path);
             let mut handle = [0u8; 64];
@@ -630,12 +631,35 @@ fn smoke_abi_landlock_reopen_without_path() -> TestResult {
         }
         expect(reopen(file, O_RDONLY), 0, "to read it again")?;
         expect(reopen(file, O_RDWR), EACCES, "to write it")?;
-        expect(unlink("/ll/a/f", 0), 0, "unlink")?;
+        // The name that a descriptor has is no proof of where the file is.
+        let old = c("");
+        let link_as = |new: &str| {
+            let new = c(new);
+            let (old, new) = (old.as_ptr() as u64, new.as_ptr() as u64);
+            sys(
+                Syscall::Linkat,
+                a4(file as u64, old, AT_FDCWD, new, AT_EMPTY_PATH),
+            )
+        };
+        expect(rename("/ll/a/f", "/ll/a/g"), 0, "rename")?;
+        expect(link_as("/ll/a/h"), 0, "a link to the file by its new name")?;
+        expect(unlink("/ll/a/g", 0), 0, "unlink")?;
         expect(reopen(file, O_RDONLY), 0, "to read it without a name")?;
+        // The copy knows its place too.
+        let copy = open_with(&format!("/proc/self/fd/{file}"), O_RDONLY);
+        if copy < 0 {
+            return Err("to open it once more");
+        }
+        expect(reopen(copy, O_RDONLY), 0, "to read the copy again")?;
+        expect(reopen(copy, O_RDWR), EACCES, "to write the copy")?;
         expect(reopen(file, O_RDWR), EACCES, "to write it without a name")?;
 
         // A detached mount is an `O_PATH` descriptor.
         expect(list(shown), EBADF, "getdents64 of a detached mount")?;
+        // Nothing was checked when that was opened, so it is good for nothing.
+        let null = open_with("/dev/null", O_PATH);
+        let ioctl = sys(Syscall::Ioctl, a2(null as u64, 0x5401, 0));
+        expect(ioctl, EBADF, "ioctl of an O_PATH descriptor")?;
         expect(reopen(shown, O_RDONLY), 0, "an allowed directory")?;
         expect(reopen(hidden, O_RDONLY), EACCES, "a hidden directory")
     })

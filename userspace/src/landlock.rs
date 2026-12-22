@@ -382,8 +382,8 @@ pub(crate) fn tmpfile_open(
 /// A file that was removed, or that never had a name, still has the directory it
 /// was in (`d_parent`), and the rights that come from there. Only files that are
 /// in no directory (`is_nouser_or_private`) are free: pipes, sockets, anonymous
-/// memory and namespaces. A file or directory that is none of these and does not
-/// say where it is gets no right that the domain handles.
+/// memory and namespaces. A file that is none of these and does not say where it
+/// is gets no right that the domain handles.
 pub(crate) fn reopen(
     task: u64,
     description: &crate::fd::OpenFileDescription,
@@ -399,12 +399,12 @@ pub(crate) fn reopen(
     if ops.mount_object_id().is_some() {
         return detached_open(task, ops);
     }
-    let kind = ops.stat().mode.file_type;
-    // The console that the first process starts with.
-    if description.name().is_none() && !matches!(kind, FileType::File | FileType::Dir) {
+    // The console that the first process starts with, which nobody opened.
+    let is_console = |file: &dyn core::any::Any| file.is::<crate::fd::ConsoleFile>();
+    if description.name().is_none() && ops.as_any().is_some_and(is_console) {
         return Ok(0);
     }
-    open_rights(&domain, kind, open, || {
+    open_rights(&domain, ops.stat().mode.file_type, open, || {
         path::nodes_of_deleted(description, ops)
     })
 }
@@ -447,6 +447,12 @@ pub(crate) fn detached_open(task: u64, mount: &dyn FileOps) -> Result<u32, i64> 
             Found::Dir(&*root)
         )])
     })
+}
+
+/// Whether the last name of `path` is still the open file `file` in `dir`, the
+/// directory of that path.
+pub(crate) fn is_at(dir: &dyn DirOps, path: &str, file: &dyn FileOps) -> bool {
+    path::is_at(dir, path::last_of(path), file)
 }
 
 /// Whether an open file is on a mount that no path leads to, whatever name it
