@@ -14955,12 +14955,16 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 child_visible_pid,
             );
         }
-        // cgroup-namespace inheritance, and CLONE_NEWCGROUP → the child
-        // gets a fresh cgroup-ns rooted at its current cgroup.
+        // cgroup-namespace inheritance (by ProcessId too), and
+        // CLONE_NEWCGROUP → the child gets a fresh cgroup-ns rooted at its
+        // current cgroup.
         #[cfg(all(feature = "cgroup", feature = "container"))]
         {
             const CLONE_NEWCGROUP: u64 = 0x0200_0000;
-            narf_filesystem::cgroupfs::fork_inherit_ns(parent_pid, child_visible_pid);
+            narf_filesystem::cgroupfs::fork_inherit_ns(
+                task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+                child_visible_pid,
+            );
             if flags & CLONE_NEWCGROUP != 0 {
                 // `copy_cgroup_ns(flags, user_ns, ...)` gets the same
                 // `user_ns` as every other constructor in

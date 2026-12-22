@@ -1435,6 +1435,8 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             // and leaves the context as it is. It reads the caller's
             // namespaces, so not under the lock either. What it was asked
             // about is what gets built, whatever takes the name meanwhile.
+            // Linux settles the namespaces at `fsopen`; here the constructor
+            // uses the caller's, so those are the ones to ask about.
             crate::handlers::mount_types::register_mount_types();
             let name = with_contexts(|m| {
                 let c = m.get(&id)?;

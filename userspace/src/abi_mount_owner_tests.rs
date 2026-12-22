@@ -62,7 +62,11 @@ fn unshare(flags: u64) -> Result<(), &'static str> {
 /// own, with the fixture registered.
 fn as_namespace_owner(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
-        root_mount_points(&["/abi-mount-owner"]);
+        root_mount_points(&[
+            "/abi-mount-owner",
+            "/abi-mount-owner-a",
+            "/abi-mount-owner-b",
+        ]);
         narf_filesystem::register_fs_type(FileSystemType::new("abi-mount-owner-fs", build_fixture));
         BUILDS.store(0, Ordering::Relaxed);
         let result = (|| {
@@ -129,10 +133,13 @@ kernel_test_in!(
 fn smoke_abi_mount_owner_types_for_user_namespaces() -> TestResult {
     as_namespace_owner(|| {
         for (fs_type, data) in [
-            (c"tmpfs", c""),
-            (c"ramfs", c""),
             (c"devpts", c"newinstance"),
-            (c"overlay", c"lowerdir=/abi-mount-owner"),
+            (c"ramfs", c""),
+            (c"tmpfs", c""),
+            (
+                c"overlay",
+                c"lowerdir=/abi-mount-owner-a:/abi-mount-owner-b",
+            ),
         ] {
             if mount(fs_type, data) != Some(0) {
                 return Err("a type made for user namespaces was refused to a namespace's owner");

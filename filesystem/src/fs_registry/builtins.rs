@@ -51,6 +51,8 @@ fn cgroup(_r: &MountRequest<'_>) -> Built {
     }
 }
 
+// The owners are those of Linux 7.0, where bpf (since 6.9) and binfmt_misc
+// (since 6.7) have FS_USERNS_MOUNT too.
 pub(super) fn types() -> Vec<FileSystemType> {
     let mut types = alloc::vec![
         FileSystemType::new("tmpfs", tmpfs).owned_by(MountOwner::User),
