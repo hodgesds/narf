@@ -158,7 +158,7 @@ fn smoke_virtio_scsi_pci_live_report_luns() -> TestResult {
             let _ = resp;
             TestResult::Pass
         }
-        Some(Err(_)) => TestResult::Fail("submit_cmd returned err"),
+        Some(Err(_)) => TestResult::Fail("REPORT LUNS got no answer"),
         None => TestResult::Skip("controller missing"),
     }
 }

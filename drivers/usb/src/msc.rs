@@ -302,6 +302,11 @@ pub trait BotTransport {
         slot_id: u8,
         dci: u8,
     ) -> impl Future<Output = Result<(), MscError>>;
+    /// The bytes that the last bulk transfer on `dci` had moved
+    /// when the device stalled it.
+    fn stalled_after(&self, _slot_id: u8, _dci: u8) -> usize {
+        0
+    }
     /// Resume this device's hub port if the supervisor has
     /// idle-suspended it (#840). Production delegates to
     /// `attach::resume_port`; fixtures have no hub topology and
@@ -344,15 +349,22 @@ pub trait BotTransport {
     }
 }
 
+/// How long one transfer of the block layer's may take.
+const TRANSFER_MS: u64 = 250;
+
 impl BotTransport for Xhci {
+    // As the plain transfers of `Xhci`, but one that times out leaves its
+    // endpoint, or no recovery could use it again.
     async fn bulk_in(&self, slot_id: u8, dci: u8, out: &mut [u8]) -> Result<usize, MscError> {
-        self.bulk_in(slot_id, dci, out)
+        let deadline = narf_time::Deadline::after_ms(TRANSFER_MS);
+        self.bulk_in_by(slot_id, dci, out, deadline)
             .await
             .map_err(MscError::Xhci)
     }
 
     async fn bulk_out(&self, slot_id: u8, dci: u8, data: &[u8]) -> Result<usize, MscError> {
-        self.bulk_out(slot_id, dci, data)
+        let deadline = narf_time::Deadline::after_ms(TRANSFER_MS);
+        self.bulk_out_by(slot_id, dci, data, deadline)
             .await
             .map_err(MscError::Xhci)
     }
@@ -419,6 +431,10 @@ impl BotTransport for Xhci {
         self.restart_endpoint(slot_id, generation, dci)
             .await
             .map_err(MscError::Xhci)
+    }
+
+    fn stalled_after(&self, slot_id: u8, dci: u8) -> usize {
+        self.stalled_after(slot_id, dci)
     }
 
     async fn resume_hub_port(&self, hub_port: Option<(u8, u8)>) {
@@ -684,7 +700,7 @@ const XHCI_CC_STALL: u8 = 6;
 /// fact drives the whole recovery shape (#830): a stall is
 /// cleared in-exchange and the conversation continues, where
 /// other transport errors end the command.
-fn is_stall(err: &MscError) -> bool {
+pub(crate) fn is_stall(err: &MscError) -> bool {
     matches!(
         err,
         MscError::Xhci(xhci::XhciError::CmdFailed(XHCI_CC_STALL))
@@ -692,13 +708,31 @@ fn is_stall(err: &MscError) -> bool {
 }
 
 /// `scsi_host_status` for an exchange that came to no status.
+/// The device sent more than it was asked for (Babble Detected Error).
+fn is_babble(err: &MscError) -> bool {
+    matches!(err, MscError::Xhci(xhci::XhciError::CmdFailed(3)))
+}
+
+/// The slot is gone, or its transport has been given up.
+fn is_gone(err: &MscError) -> bool {
+    matches!(err, MscError::Xhci(xhci::XhciError::CmdFailed(0xFD)))
+}
+
 fn host_status_of(err: &MscError) -> u8 {
     match err {
         MscError::Xhci(xhci::XhciError::CmdTimeout) => host_status::DID_TIME_OUT,
-        // The slot is gone, or its transport has been given up.
-        MscError::Xhci(xhci::XhciError::CmdFailed(0xFD)) => host_status::DID_NO_CONNECT,
+        err if is_gone(err) => host_status::DID_NO_CONNECT,
         _ => host_status::DID_ERROR,
     }
+}
+
+/// How a bulk-only exchange went.
+struct Exchange {
+    csw: CswFields,
+    /// Bytes of the data that moved.
+    moved: usize,
+    /// The device sent more than it was asked for.
+    babble: bool,
 }
 
 /// What was learned of how a device behaves (`us->fflags`).
@@ -715,6 +749,18 @@ impl DeviceWays {
     const UNKNOWN_SENSE: u8 = 0;
     const LONG_SENSE: u8 = 1;
     const SHORT_SENSE: u8 = 2;
+
+    /// Note how much sense data it has, unless that is known; false if so.
+    fn learn(&self, sense: u8) -> bool {
+        self.sense
+            .compare_exchange(
+                Self::UNKNOWN_SENSE,
+                sense,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
 
     /// A device that says it is newer than SPC-2 gives all of its sense data.
     fn know_version(&self, info: &ScsiInfo) {
@@ -860,15 +906,16 @@ impl MscDevice {
     /// host and device toggles restart together. Both steps are
     /// best-effort — recovery code runs when the device is
     /// already misbehaving, and the transfer that follows is the
-    /// verdict on whether the pipe is usable again.
-    async fn clear_endpoint_halt<T: BotTransport>(&self, t: &T, pipe: BotPipe) {
+    /// verdict on whether the pipe is usable again. Returns whether
+    /// both went well.
+    async fn clear_endpoint_halt<T: BotTransport>(&self, t: &T, pipe: BotPipe) -> bool {
         let (dci, ep_addr) = match pipe {
             // DCI of IN endpoint n is 2n+1; of OUT endpoint n, 2n.
             BotPipe::In => (self.bulk_in, 0x80 | ((self.bulk_in - 1) / 2)),
             BotPipe::Out => (self.bulk_out, self.bulk_out / 2),
         };
-        let _ = t.reset_halted_endpoint(self.slot_id, dci).await;
-        let _ = t
+        let host = t.reset_halted_endpoint(self.slot_id, dci).await;
+        let device = t
             .control_out(
                 self.slot_id,
                 crate::control::RT_RECIP_ENDPOINT,
@@ -878,6 +925,7 @@ impl MscDevice {
                 &[],
             )
             .await;
+        host.is_ok() && device.is_ok()
     }
 
     /// Reset Recovery (§5.3): the Mass Storage Reset class
@@ -885,9 +933,10 @@ impl MscDevice {
     /// spec's prescribed answer to a Phase Error — and to a CSW
     /// so desynchronised it cannot be parsed, which is a phase
     /// desync by another name. Best-effort throughout, like
-    /// [`Self::clear_endpoint_halt`].
-    async fn reset_recovery<T: BotTransport>(&self, t: &T) {
-        let _ = t
+    /// [`Self::clear_endpoint_halt`]. Returns whether all of it
+    /// went well.
+    async fn reset_recovery<T: BotTransport>(&self, t: &T) -> bool {
+        let reset = t
             .control_out(
                 self.slot_id,
                 crate::control::RT_TYPE_CLASS | crate::control::RT_RECIP_INTERFACE,
@@ -897,8 +946,9 @@ impl MscDevice {
                 &[],
             )
             .await;
-        self.clear_endpoint_halt(t, BotPipe::In).await;
-        self.clear_endpoint_halt(t, BotPipe::Out).await;
+        let inward = self.clear_endpoint_halt(t, BotPipe::In).await;
+        let outward = self.clear_endpoint_halt(t, BotPipe::Out).await;
+        reset.is_ok() && inward && outward
     }
 
     /// One raw BOT exchange with no data stage: CBW, then CSW.
@@ -1197,21 +1247,23 @@ impl MscDevice {
                         .ok_or(MscError::BadCsw)
                 }
                 Ok(_) => return Err(MscError::BadCsw),
-                Err(e) if is_stall(&e) => self.clear_endpoint_halt(t, BotPipe::In).await,
+                Err(e) if is_stall(&e) => {
+                    self.clear_endpoint_halt(t, BotPipe::In).await;
+                }
                 Err(e) => return Err(e),
             }
         }
         Err(MscError::BadCsw)
     }
 
-    /// One BOT exchange as it went: the CSW, and the bytes that moved.
+    /// One BOT exchange, as it went.
     async fn bot_exchange<T: BotTransport>(
         &self,
         t: &T,
         cb: &[u8],
         data: &mut ScsiData<'_>,
         deadline: narf_time::Deadline,
-    ) -> Result<(CswFields, usize), MscError> {
+    ) -> Result<Exchange, MscError> {
         /// What one transfer of the data stage carries.
         const STEP: usize = 4096;
         t.resume_hub_port(self.hub_port).await;
@@ -1231,6 +1283,7 @@ impl MscDevice {
             Err(e) => return Err(e),
         };
         let mut moved = 0;
+        let mut babble = false;
         while more {
             let end = len.min(moved + STEP);
             let step = match data {
@@ -1246,28 +1299,37 @@ impl MscDevice {
             };
             match step {
                 Ok(n) => {
-                    if let (ScsiData::In(to), BOT_CSW_LEN) = (&*data, n) {
+                    if let (ScsiData::In(to), 0, BOT_CSW_LEN) = (&mut *data, moved, n) {
                         // Some devices leave the data stage out.
-                        if let Some(csw) = decode_csw(&to[moved..moved + n]) {
-                            if csw.tag == tag {
-                                return Ok((csw, moved));
-                            }
+                        if let Some(csw) = decode_csw(&to[..n]).filter(|csw| csw.tag == tag) {
+                            to[..n].fill(0);
+                            return Ok(Exchange { csw, moved, babble });
                         }
                     }
                     more = moved + n == end && end < len;
                     moved += n;
                 }
                 Err(e) if is_stall(&e) => {
-                    let pipe = if is_in { BotPipe::In } else { BotPipe::Out };
+                    let (pipe, dci) = if is_in {
+                        (BotPipe::In, self.bulk_in)
+                    } else {
+                        (BotPipe::Out, self.bulk_out)
+                    };
+                    moved += t.stalled_after(self.slot_id, dci).min(end - moved);
                     self.clear_endpoint_halt(t, pipe).await;
                     more = false;
+                }
+                Err(e) if is_in && is_babble(&e) => {
+                    // There is a CSW all the same (`USB_STOR_XFER_LONG`).
+                    self.clear_endpoint_halt(t, BotPipe::In).await;
+                    (moved, babble, more) = (end, true, false);
                 }
                 Err(e) => return Err(e),
             }
         }
         let csw = self.read_csw_by(t, tag, deadline).await?;
         t.note_hub_activity(self.hub_port);
-        Ok((csw, moved))
+        Ok(Exchange { csw, moved, babble })
     }
 
     /// Send one command for someone who looks at the status and the sense
@@ -1304,15 +1366,18 @@ impl MscDevice {
             return ScsiResult::host(host_status::DID_ABORT, left(0));
         }
         let deadline = narf_time::Deadline::after_ms(timeout_ms.into());
-        let (csw, moved) = match self.bot_exchange(t, cb, &mut data, deadline).await {
-            Ok((csw, moved)) if csw.status <= 1 => (csw, moved),
-            Ok((_, moved)) => {
+        let exchange = self.bot_exchange(t, cb, &mut data, deadline).await;
+        let Exchange { csw, moved, babble } = match exchange {
+            Ok(exchange) if exchange.csw.status <= 1 => exchange,
+            Ok(exchange) => {
                 // A phase error.
                 self.reset_recovery(t).await;
-                return ScsiResult::host(host_status::DID_ERROR, left(moved));
+                return ScsiResult::host(host_status::DID_ERROR, left(exchange.moved));
             }
             Err(e) => {
-                self.reset_recovery(t).await;
+                if !is_gone(&e) {
+                    self.reset_recovery(t).await;
+                }
                 return ScsiResult::host(host_status_of(&e), left(0));
             }
         };
@@ -1330,7 +1395,19 @@ impl MscDevice {
             false => csw.residue.min(len as u32),
         };
         let resid = left(moved).max(residue);
+        // After an ATA PASS-THROUGH the sense data tell how it went.
+        let ata = matches!(cb[0], 0x85 | 0xa1);
+        if csw.status == 0 && babble {
+            // `usb_stor_sense_invalidCDB`.
+            let mut r = ScsiResult::check(false, 5, 0x24, 0);
+            r.resid = resid;
+            return r;
+        }
         if csw.status == 0 {
+            if ata && cb[2] & 0x20 == 0 {
+                // A bridge that knows this has long sense data.
+                ways.learn(DeviceWays::LONG_SENSE);
+            }
             return ScsiResult::good(resid);
         }
         const SHORT: usize = 18;
@@ -1346,9 +1423,9 @@ impl MscDevice {
                 .bot_exchange(t, &request, &mut ScsiData::In(&mut sense[..want]), deadline)
                 .await;
             match answer {
-                Ok((csw, got)) if csw.status == 0 && got != 0 => break got,
+                Ok(it) if it.csw.status == 0 && it.moved != 0 => break it.moved,
                 // It may not know that much: ask as every host does.
-                Ok((csw, _)) if csw.status == 1 && want > SHORT => {
+                Ok(it) if it.csw.status == 1 && want > SHORT => {
                     ways.sense.store(DeviceWays::SHORT_SENSE, Ordering::Relaxed);
                     want = SHORT;
                 }
@@ -1360,10 +1437,11 @@ impl MscDevice {
         };
         if want == SHORT
             && usize::from(sense[7]) > SHORT - 8
-            && ways.sense.load(Ordering::Relaxed) == DeviceWays::UNKNOWN_SENSE
+            && sense[0] & 0x7c == 0x70
+            && ways.learn(DeviceWays::LONG_SENSE)
         {
-            // There is more, which it gives from now on.
-            ways.sense.store(DeviceWays::LONG_SENSE, Ordering::Relaxed);
+            // There is more, which it gives from now on. This is what came.
+            sense[7] = (SHORT - 8) as u8;
         }
         let mut r = ScsiResult::device(
             narf_block::scsi::STATUS_CHECK_CONDITION,
@@ -1371,9 +1449,9 @@ impl MscDevice {
             &sense[..got],
         );
         let empty = |s: scsi_device::SenseHeader| (s.key, s.asc, s.ascq) == (0, 0, 0);
-        // After an ATA PASS-THROUGH they tell how it went.
-        let ata = matches!(cb[0], 0x85 | 0xa1);
-        if !ata && r.sense_header().is_some_and(empty) && sense[2] & 0xe0 == 0 {
+        // Filemark, or a block of another length.
+        const FM_ILI: u8 = 0xa0;
+        if !ata && r.sense_header().is_none_or(empty) && sense[2] & FM_ILI == 0 {
             // It failed and does not say why: an unspecified hardware error.
             r.status = narf_block::scsi::STATUS_GOOD;
             r.host = host_status::DID_ERROR;
@@ -2292,8 +2370,18 @@ impl ScsiTransport for UsbMscBlockDevice {
         let Ok((xhci, dev)) = self.transport_snapshot() else {
             return ScsiResult::host(host_status::DID_NO_CONNECT, len);
         };
-        let Some(claim) = io_claim(&dev) else {
-            return ScsiResult::host(host_status::DID_BUS_BUSY, len);
+        let claim = match dev.uas {
+            Some(_) => None,
+            None => {
+                // Block requests that wait get their turn between two of these.
+                let_waiters_in(dev.controller, dev.slot_id);
+                let patience = MSC_IO_CLAIM_MS.max(timeout_ms.into());
+                let claim = MscIoClaim::acquire(dev.controller, dev.slot_id, patience);
+                if claim.is_none() {
+                    return ScsiResult::host(host_status::DID_BUS_BUSY, len);
+                }
+                claim
+            }
         };
         let mut told = narf_time::Deadline::after_ms(0);
         patient_bridge(
@@ -2308,6 +2396,10 @@ impl ScsiTransport for UsbMscBlockDevice {
                     BotTransport::note_hub_activity(&*xhci, dev.hub_port);
                     told = narf_time::Deadline::after_ms(1_000);
                 }
+                // Others on this CPU may be waiting for one of these without
+                // letting go of it.
+                !xhci.slot_is_changing(dev.slot_id)
+                    && !dev.uas.as_ref().is_some_and(|shared| shared.pipes_taken())
             },
         )
     }
@@ -2316,7 +2408,14 @@ impl ScsiTransport for UsbMscBlockDevice {
         match self.transport_snapshot() {
             // One transfer for each command.
             Ok((_, dev)) if dev.uas.is_some() => 4096,
-            // `max_sectors` of usb-storage's host.
+            // `max_sectors` of usb-storage's host, and `slave_configure`.
+            Ok((xhci, dev))
+                if xhci
+                    .device_info(dev.slot_id)
+                    .is_some_and(|(_, speed, _)| speed as u8 >= PortSpeed::Super as u8) =>
+            {
+                2048 * 512
+            }
             _ => 240 * 512,
         }
     }
@@ -2325,16 +2424,17 @@ impl ScsiTransport for UsbMscBlockDevice {
         let (ResetScope::Device, Ok((xhci, dev))) = (scope, self.transport_snapshot()) else {
             return false;
         };
-        let Some(_claim) = io_claim(&dev) else {
+        let Some(claim) = io_claim(&dev) else {
             return false;
         };
+        if let Some(claim) = &claim {
+            // The device may take its time over each step.
+            claim.hold_long();
+        }
         sync_bridge(async {
             match &dev.uas {
                 Some(shared) => xhci.uas_reset(shared, dev.lun).await,
-                None => {
-                    dev.reset_recovery(&*xhci).await;
-                    true
-                }
+                None => dev.reset_recovery(&*xhci).await,
             }
         })
     }
@@ -2962,17 +3062,17 @@ fn sync_bridge<F: core::future::Future>(fut: F) -> F::Output {
 }
 
 /// [`sync_bridge`] for a user's command, which may take as long as the user
-/// says: other tasks run while it does. `before` runs before each look.
-fn patient_bridge<F: core::future::Future>(fut: F, mut before: impl FnMut()) -> F::Output {
+/// says: other tasks run while it does. `between` runs after each look, and
+/// says whether they may run now.
+fn patient_bridge<F: core::future::Future>(fut: F, mut between: impl FnMut() -> bool) -> F::Output {
     use core::task::{Context, Poll, Waker};
     let mut fut = core::pin::pin!(fut);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
-        before();
         if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
             return out;
         }
-        if !narf_scheduler::cooperative_yield() {
+        if !between() || !narf_scheduler::cooperative_yield() {
             // Nothing to give way to, as in a task that binds a device.
             let mut again = false;
             narf_scheduler::responsive_spin_until(
@@ -2998,8 +3098,12 @@ static MSC_IO_BUSY: [AtomicBool; MSC_IO_SLOTS] = [const { AtomicBool::new(false)
 /// While the holder sends a user's command, which may take as long as the user
 /// said: the CPU its task is on, and 1. Such a holder lets other tasks run.
 static MSC_IO_LONG: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
+/// How many wait for the interface, not counting the senders of users'
+/// commands.
+static MSC_IO_WAITING: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
 /// A holder can be preempted mid-exchange; each of its xHCI waits is bounded
-/// at 250 ms, so a claim that takes longer than this is a dead holder.
+/// at 250 ms (a recovery takes longer, and marks itself in [`MSC_IO_LONG`]), so
+/// a claim that takes longer than this is a dead holder.
 const MSC_IO_CLAIM_MS: u64 = 2_000;
 
 struct MscIoClaim(Option<usize>);
@@ -3016,13 +3120,46 @@ fn has_long_command(controller: u8, slot_id: u8) -> bool {
         .is_some_and(|holder| holder.load(Ordering::Acquire) != 0)
 }
 
+/// One of [`MSC_IO_WAITING`].
+struct Waiting(usize);
+
+impl Waiting {
+    fn new(controller: u8, slot_id: u8) -> Option<Self> {
+        let idx = usize::from(controller) * 256 + usize::from(slot_id);
+        MSC_IO_WAITING.get(idx)?.fetch_add(1, Ordering::AcqRel);
+        Some(Self(idx))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        MSC_IO_WAITING[self.0].fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Give those who wait for the interface a moment to take it.
+fn let_waiters_in(controller: u8, slot_id: u8) {
+    let idx = usize::from(controller) * 256 + usize::from(slot_id);
+    let Some(waiting) = MSC_IO_WAITING.get(idx) else {
+        return;
+    };
+    let moment = narf_time::Deadline::after_ms(5);
+    while waiting.load(Ordering::Acquire) != 0 && !moment.expired() {
+        if !narf_scheduler::cooperative_yield() {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 impl MscIoClaim {
-    fn acquire(controller: u8, slot_id: u8) -> Option<Self> {
+    /// Wait for the interface, `patience_ms` at most from when nobody has it
+    /// for a user's command.
+    fn acquire(controller: u8, slot_id: u8, patience_ms: u64) -> Option<Self> {
         let idx = usize::from(controller) * 256 + usize::from(slot_id);
         let Some(busy) = MSC_IO_BUSY.get(idx) else {
             return Some(Self(None));
         };
-        let mut deadline = narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+        let mut deadline = narf_time::Deadline::after_ms(patience_ms);
         loop {
             if busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -3036,7 +3173,7 @@ impl MscIoClaim {
             // `held_back`, and do not get here meanwhile.)
             let holder = MSC_IO_LONG[idx].load(Ordering::Acquire);
             if holder != 0 && (yielded || holder != cpu_mark()) {
-                deadline = narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+                deadline = narf_time::Deadline::after_ms(patience_ms);
             }
             if deadline.expired() {
                 return None;
@@ -3071,7 +3208,8 @@ fn io_claim(dev: &MscDevice) -> Option<Option<MscIoClaim>> {
     if dev.uas.is_some() {
         Some(None)
     } else {
-        MscIoClaim::acquire(dev.controller, dev.slot_id).map(Some)
+        let _waiting = Waiting::new(dev.controller, dev.slot_id);
+        MscIoClaim::acquire(dev.controller, dev.slot_id, MSC_IO_CLAIM_MS).map(Some)
     }
 }
 
@@ -3128,7 +3266,9 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         if !has_long_command(controller, slot_id) {
             return None;
         }
+        let waiting = Waiting::new(controller, slot_id);
         Some(alloc::boxed::Box::pin(async move {
+            let _waiting = waiting;
             while has_long_command(controller, slot_id) {
                 narf_time::sleep_ms(1).await;
             }
@@ -3322,6 +3462,7 @@ mod block_tests {
             lba_size: 512,
             capacity: u64::MAX,
             cmd16: false,
+            ways: DeviceWays::default(),
         };
         // The first LBA fits WRITE(10), but the final one does not. Refuse
         // the whole request before looking up transport or taking a claim.

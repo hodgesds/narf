@@ -373,7 +373,7 @@ All driver code is derived strictly from the references below.
   `satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
   SENSE/SELECT, READ/WRITE/VERIFY, SYNCHRONIZE CACHE, START STOP UNIT, ATA
   PASS-THROUGH 12 and 16), an ATAPI drive by PACKET. Their commands take the port as the
-  block layer's do, in turn. Not translated: zoned disks, command duration
+  block layer's do, in turn. A command moves 128 KiB at most. Not translated: zoned disks, command duration
   limits, NCQ, SECURITY PROTOCOL IN/OUT; WRITE SAME is refused to `SG_IO`, as
   in Linux.
 - **SDHCI** (`sdhci`): full controller bring-up — software reset,

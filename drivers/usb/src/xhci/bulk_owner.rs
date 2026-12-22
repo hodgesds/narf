@@ -112,13 +112,19 @@ struct Pending {
 pub(super) struct State {
     next: u64,
     pending: Option<Pending>,
+    /// Bytes that the last TD had moved when the device stalled it.
+    stalled_after: usize,
 }
 impl State {
     pub const fn new() -> Self {
         Self {
             next: 1,
             pending: None,
+            stalled_after: 0,
         }
+    }
+    pub fn stalled_after(&self) -> usize {
+        self.stalled_after
     }
     pub fn active(&self) -> bool {
         self.pending.is_some()
@@ -193,6 +199,7 @@ impl State {
         if self.active() {
             return Err(Error::Busy);
         }
+        self.stalled_after = 0;
         let Endpoint {
             generation,
             slot,
@@ -409,6 +416,13 @@ impl State {
         let code = (event[2] >> 24) as u8;
         if code != 1 && !(code == 13 && token.direction == Direction::In) {
             self.pending.as_mut().unwrap().poisoned = true;
+            const STALL: u8 = 6;
+            if code == STALL {
+                // What came before the STALL counts.
+                let residue = (event[2] & 0xff_ffff) as usize;
+                self.stalled_after = token.length.saturating_sub(residue);
+                consume(self.stalled_after);
+            }
             return Err(Error::Completion(code));
         }
         let residue = (event[2] & 0xff_ffff) as usize;

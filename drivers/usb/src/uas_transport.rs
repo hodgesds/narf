@@ -60,6 +60,8 @@ pub struct Outstanding {
     /// A task-management abort has been issued for this tag;
     /// its completion arrives as a Response IU, not Sense.
     pub aborting: bool,
+    /// The Command IU went out, or is about to.
+    pub sent: bool,
     /// A logical unit reset has ended the task at the device,
     /// which says nothing more of it.
     pub reset: bool,
@@ -105,8 +107,8 @@ pub struct UasTransport {
     state: TransportState,
     depth_cap: u32,
     outstanding: [Option<Outstanding>; MAX_TAGS as usize],
-    /// The reset that a drain is for is done: the last outstanding
-    /// command to go ends the drain.
+    /// The reset that a drain is for is done: the last command the
+    /// device was sent before it ends the drain when it goes.
     reset_done: bool,
 }
 
@@ -192,6 +194,7 @@ impl UasTransport {
             direction,
             data_remaining: data_len,
             aborting: false,
+            sent: false,
             reset: false,
         });
         Ok(tag)
@@ -287,10 +290,10 @@ impl UasTransport {
 
     /// The device has confirmed the reset of `lun` that the drain is
     /// for: its tasks are gone, and the transport runs again as
-    /// soon as no command is outstanding.
+    /// soon as no command that was sent is outstanding.
     pub fn finish_reset(&mut self, lun: u8) {
         for cmd in self.outstanding.iter_mut().flatten() {
-            cmd.reset |= cmd.lun == lun;
+            cmd.reset |= cmd.sent && cmd.lun == lun;
         }
         self.reset_done = true;
         self.settle();
@@ -304,8 +307,33 @@ impl UasTransport {
             .any(|cmd| cmd.tag == tag && cmd.reset)
     }
 
+    /// The device refused what the drain is for, and nothing has
+    /// changed there.
+    pub fn cancel_drain(&mut self) {
+        if self.state == TransportState::Draining {
+            self.state = TransportState::Running;
+        }
+    }
+
+    /// Whether the Command IU of `tag` may go out now. A drain
+    /// holds it back, so that the device gets it after the
+    /// management function that the drain is for.
+    pub fn send(&mut self, tag: u32) -> bool {
+        if self.state != TransportState::Running {
+            return false;
+        }
+        if let Some(cmd) = self.find_mut(tag) {
+            cmd.sent = true;
+        }
+        true
+    }
+
     fn settle(&mut self) {
-        if self.reset_done && self.end_drain() {
+        if self.reset_done
+            && self.state == TransportState::Draining
+            && !self.outstanding.iter().flatten().any(|cmd| cmd.sent)
+        {
+            self.state = TransportState::Running;
             self.reset_done = false;
         }
     }
@@ -485,12 +513,13 @@ pub trait UasPipes {
     /// Poll an OUT TD.
     fn poll_out(&self, token: &Self::Token) -> Result<Option<usize>, MscError>;
     /// Send one IU on the command pipe (no stream) and wait for
-    /// it to land. Serialised by the caller.
+    /// it to land, until `deadline`. Serialised by the caller.
     fn command_out(
         &self,
         slot_id: u8,
         dci: u8,
         iu: &[u8],
+        deadline: narf_time::Deadline,
     ) -> impl Future<Output = Result<usize, MscError>>;
     /// Cancel a posted TD (Stop Endpoint + Set TR Dequeue on
     /// production; sibling streams resume).
@@ -549,10 +578,22 @@ impl UasPipes for Xhci {
     fn poll_out(&self, token: &BulkToken) -> Result<Option<usize>, MscError> {
         self.poll_bulk_out(token).map_err(MscError::Xhci)
     }
-    async fn command_out(&self, slot_id: u8, dci: u8, iu: &[u8]) -> Result<usize, MscError> {
-        self.bulk_out(slot_id, dci, iu)
-            .await
-            .map_err(MscError::Xhci)
+    async fn command_out(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        iu: &[u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, MscError> {
+        loop {
+            match self.bulk_out_by(slot_id, dci, iu, deadline).await {
+                // Nothing went out: the slot is taken for a moment.
+                Err(xhci::XhciError::NotReady) if !deadline.expired() => {
+                    narf_scheduler::yield_now().await;
+                }
+                result => return result.map_err(MscError::Xhci),
+            }
+        }
     }
     async fn stop_td(&self, token: &BulkToken) -> Result<(), MscError> {
         self.retire_bulk(token).await.map_err(MscError::Xhci)
@@ -616,6 +657,15 @@ pub struct UasShared {
     /// Task-management serialisation: one TMF at a time, so the
     /// reserved tag is never double-issued.
     tmf_busy: core::sync::atomic::AtomicBool,
+}
+
+impl UasShared {
+    /// Whether someone has the command pipe or the reserved tag, for which
+    /// others may be waiting without letting go of their CPU.
+    pub fn pipes_taken(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        self.command_busy.load(Ordering::Acquire) || self.tmf_busy.load(Ordering::Acquire)
+    }
 }
 
 impl UasShared {
@@ -801,6 +851,40 @@ pub async fn uas_command<P: UasPipes>(
     result
 }
 
+/// How long the device may take to accept an IU on the command pipe, which
+/// others wait for.
+const COMMAND_PIPE_MS: u64 = 5_000;
+
+/// Post a transfer, once the slot is not taken for commands about one of its
+/// endpoints: stopping one stream's transfer takes it for a moment.
+async fn post<T>(
+    deadline: narf_time::Deadline,
+    mut begin: impl FnMut() -> Result<T, MscError>,
+) -> Result<T, MscError> {
+    loop {
+        match begin() {
+            Err(MscError::Xhci(xhci::XhciError::NotReady)) if !deadline.expired() => {
+                narf_scheduler::yield_now().await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// What to make of a transfer that failed. One that is stale was dropped with
+/// others' when its endpoint was reset, unless the device is gone: the command
+/// is to be sent again.
+fn failure_of(shared: &UasShared, error: MscError) -> MscError {
+    match error {
+        MscError::Xhci(xhci::XhciError::CmdFailed(0xFD))
+            if shared.state() != TransportState::Dead =>
+        {
+            MscError::CswStatus(1)
+        }
+        error => error,
+    }
+}
+
 async fn exchange_admitted<P: UasPipes>(
     pipes: &P,
     shared: &UasShared,
@@ -815,7 +899,8 @@ async fn exchange_admitted<P: UasPipes>(
     // Post the status TD first: a device may answer the Command
     // IU immediately, and an unposted status stream would stall
     // the very IU that completes the command.
-    let mut status_token = match pipes.begin_status(slot, status_dci, tag, STATUS_IU_BUF) {
+    let begin_status = || pipes.begin_status(slot, status_dci, tag, STATUS_IU_BUF);
+    let mut status_token = match post(deadline, begin_status).await {
         Ok(token) => Some(token),
         Err(e) => {
             shared.core.lock().complete_response(tag);
@@ -824,7 +909,11 @@ async fn exchange_admitted<P: UasPipes>(
     };
     let mut data_token = match data {
         UasData::None => None,
-        UasData::In(buf) => match pipes.begin_data_in(slot, data_in_dci, tag, buf.len()) {
+        UasData::In(buf) => match post(deadline, || {
+            pipes.begin_data_in(slot, data_in_dci, tag, buf.len())
+        })
+        .await
+        {
             Ok(token) => Some(token),
             Err(e) => {
                 if let Some(token) = status_token.take() {
@@ -834,7 +923,11 @@ async fn exchange_admitted<P: UasPipes>(
                 return Err(e);
             }
         },
-        UasData::Out(buf) => match pipes.begin_data_out(slot, data_out_dci, tag, buf) {
+        UasData::Out(buf) => match post(deadline, || {
+            pipes.begin_data_out(slot, data_out_dci, tag, buf)
+        })
+        .await
+        {
             Ok(token) => Some(token),
             Err(e) => {
                 if let Some(token) = status_token.take() {
@@ -855,10 +948,24 @@ async fn exchange_admitted<P: UasPipes>(
         }
     };
     let send = async {
-        let _claim = claim(&shared.command_busy, deadline)
-            .await
-            .ok_or(MscError::Xhci(xhci::XhciError::CmdTimeout))?;
-        pipes.command_out(slot, cmd_dci, &iu[..iu_len]).await
+        loop {
+            let pipe = claim(&shared.command_busy, deadline)
+                .await
+                .ok_or(MscError::Xhci(xhci::XhciError::CmdTimeout))?;
+            if shared.core.lock().send(tag) {
+                let limit = narf_time::Deadline::after_ms(COMMAND_PIPE_MS).min(deadline);
+                return pipes.command_out(slot, cmd_dci, &iu[..iu_len], limit).await;
+            }
+            drop(pipe);
+            if shared.state() == TransportState::Dead {
+                // The loop below sees to it.
+                return Ok(0);
+            }
+            if deadline.expired() {
+                return Err(MscError::Xhci(xhci::XhciError::CmdTimeout));
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
     .await;
     if let Err(e) = send {
@@ -900,7 +1007,7 @@ async fn exchange_admitted<P: UasPipes>(
                             {
                                 // Device is moving to the data
                                 // phase; re-post for the Sense IU.
-                                match pipes.begin_status(slot, status_dci, tag, STATUS_IU_BUF) {
+                                match post(deadline, begin_status).await {
                                     Ok(token) => status_token = Some(token),
                                     Err(e) => {
                                         abort_tag(
@@ -953,6 +1060,10 @@ async fn exchange_admitted<P: UasPipes>(
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        let e = failure_of(shared, e);
+                        if crate::msc::is_stall(&e) {
+                            let _ = pipes.reset_pipe(slot, status_dci).await;
+                        }
                         abort_tag(pipes, shared, lun, tag, &mut status_token, &mut data_token)
                             .await;
                         return Err(e);
@@ -975,6 +1086,14 @@ async fn exchange_admitted<P: UasPipes>(
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        let e = failure_of(shared, e);
+                        if crate::msc::is_stall(&e) {
+                            let dci = match data {
+                                UasData::Out(_) => data_out_dci,
+                                _ => data_in_dci,
+                            };
+                            let _ = pipes.reset_pipe(slot, dci).await;
+                        }
                         abort_tag(pipes, shared, lun, tag, &mut status_token, &mut data_token)
                             .await;
                         return Err(e);
@@ -1032,7 +1151,7 @@ async fn abort_tag<P: UasPipes>(
     data_token: &mut Option<P::Token>,
 ) {
     let _ = shared.core.lock().begin_abort(tag);
-    let tmf_ok = task_mgmt(pipes, shared, lun, uas::TMF_ABORT_TASK, tag).await;
+    let tmf = task_mgmt(pipes, shared, lun, uas::TMF_ABORT_TASK, tag).await;
     if let Some(token) = status_token.take() {
         let _ = pipes.stop_td(&token).await;
     }
@@ -1040,11 +1159,11 @@ async fn abort_tag<P: UasPipes>(
         let _ = pipes.stop_td(&token).await;
     }
     shared.core.lock().complete_response(tag);
-    if !tmf_ok {
+    if tmf != Managed::Done {
         // The device would not confirm the abort: drain the LUN.
         shared.core.lock().begin_drain();
-        let reset_ok = task_mgmt(pipes, shared, lun, uas::TMF_LOGICAL_UNIT_RESET, 0).await;
-        if reset_ok {
+        let tmf = task_mgmt(pipes, shared, lun, uas::TMF_LOGICAL_UNIT_RESET, 0).await;
+        if tmf == Managed::Done {
             // Other tags may still be outstanding; the drain
             // ends when they complete or abort in turn. If the
             // queue is already empty this reopens admission.
@@ -1055,25 +1174,35 @@ async fn abort_tag<P: UasPipes>(
     }
 }
 
+/// What became of a task-management function.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Managed {
+    /// The device confirmed completion.
+    Done,
+    /// The device refused it, or it was never sent: nothing has changed.
+    Refused,
+    /// No proper answer.
+    Lost,
+}
+
 /// Issue one task-management function on the reserved tag and
-/// wait for its Response IU. Returns whether the device
-/// confirmed completion.
+/// wait for its Response IU.
 async fn task_mgmt<P: UasPipes>(
     pipes: &P,
     shared: &UasShared,
     lun: u8,
     function: u8,
     task_tag: u32,
-) -> bool {
+) -> Managed {
     let deadline = narf_time::Deadline::after_ms(2_000);
     let Some(_tmf_claim) = claim(&shared.tmf_busy, deadline).await else {
-        return false;
+        return Managed::Refused;
     };
     let [cmd_dci, status_dci, _, _] = shared.dcis;
     let tmf_tag = shared.tmf_tag();
-    let Ok(status_token) = pipes.begin_status(shared.slot_id, status_dci, tmf_tag, STATUS_IU_BUF)
-    else {
-        return false;
+    let begin_status = || pipes.begin_status(shared.slot_id, status_dci, tmf_tag, STATUS_IU_BUF);
+    let Ok(status_token) = post(deadline, begin_status).await else {
+        return Managed::Refused;
     };
     let mut iu = [0u8; 16];
     let Some(iu_len) = uas::encode_task_mgmt_iu(
@@ -1084,19 +1213,21 @@ async fn task_mgmt<P: UasPipes>(
         &mut iu,
     ) else {
         let _ = pipes.stop_td(&status_token).await;
-        return false;
+        return Managed::Refused;
     };
     let sent = async {
-        let _claim = claim(&shared.command_busy, deadline).await?;
+        let Some(_claim) = claim(&shared.command_busy, deadline).await else {
+            return Err(Managed::Refused);
+        };
         pipes
-            .command_out(shared.slot_id, cmd_dci, &iu[..iu_len])
+            .command_out(shared.slot_id, cmd_dci, &iu[..iu_len], deadline)
             .await
-            .ok()
+            .map_err(|_| Managed::Lost)
     }
     .await;
-    if sent.is_none() {
+    if let Err(outcome) = sent {
         let _ = pipes.stop_td(&status_token).await;
-        return false;
+        return outcome;
     }
     let mut buf = [0u8; STATUS_IU_BUF];
     loop {
@@ -1106,40 +1237,46 @@ async fn task_mgmt<P: UasPipes>(
                     Some(StatusIu::Response { tag, response_code })
                         if u32::from(tag) == tmf_tag =>
                     {
-                        uas::classify_tmf_response(response_code) == Some(uas::TmfOutcome::Complete)
+                        match uas::classify_tmf_response(response_code) {
+                            Some(uas::TmfOutcome::Complete) => Managed::Done,
+                            _ => Managed::Refused,
+                        }
                     }
-                    _ => false,
+                    _ => Managed::Lost,
                 };
             }
             Ok(None) => {
                 if deadline.expired() {
                     let _ = pipes.stop_td(&status_token).await;
-                    return false;
+                    return Managed::Lost;
                 }
                 narf_scheduler::yield_now().await;
             }
-            Err(_) => return false,
+            Err(_) => return Managed::Lost,
         }
     }
 }
 
 /// LOGICAL UNIT RESET through the TMF path, for bind-time
 /// recovery and explicit reset requests. Drains admission while
-/// it runs.
+/// it runs. A device that refuses it goes on as before.
 pub async fn uas_logical_unit_reset<P: UasPipes>(
     pipes: &P,
     shared: &UasShared,
     lun: u8,
 ) -> Result<(), MscError> {
     shared.core.lock().begin_drain();
-    let ok = task_mgmt(pipes, shared, lun, uas::TMF_LOGICAL_UNIT_RESET, 0).await;
-    if ok {
-        shared.core.lock().finish_reset(lun);
-        Ok(())
-    } else {
-        shared.teardown();
-        Err(MscError::CswStatus(2))
+    match task_mgmt(pipes, shared, lun, uas::TMF_LOGICAL_UNIT_RESET, 0).await {
+        Managed::Done => {
+            shared.core.lock().finish_reset(lun);
+            return Ok(());
+        }
+        Managed::Refused => shared.core.lock().cancel_drain(),
+        Managed::Lost => {
+            shared.teardown();
+        }
     }
+    Err(MscError::CswStatus(2))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -1431,7 +1568,13 @@ mod tests {
             }
             Ok(None)
         }
-        async fn command_out(&self, _slot: u8, _dci: u8, iu: &[u8]) -> Result<usize, MscError> {
+        async fn command_out(
+            &self,
+            _slot: u8,
+            _dci: u8,
+            iu: &[u8],
+            _deadline: narf_time::Deadline,
+        ) -> Result<usize, MscError> {
             let mut st = self.state.lock();
             let tag = u16::from_be_bytes([iu[2], iu[3]]);
             match iu[0] {
@@ -1662,12 +1805,19 @@ mod tests {
     /// the unit that was reset is over, and the transport runs again when
     /// both are gone.
     fn reset_with_commands_outstanding() -> Result<(), &'static str> {
-        let mut uas = UasTransport::new(4).ok_or("four streams")?;
+        let mut uas = UasTransport::new(8).ok_or("eight streams")?;
         let ours = uas.admit(0, DataDirection::In, 512).map_err(|_| "admit")?;
         let other = uas.admit(1, DataDirection::In, 512).map_err(|_| "admit")?;
+        let late = uas.admit(0, DataDirection::In, 512).map_err(|_| "admit")?;
+        if !uas.send(ours) || !uas.send(other) {
+            return Err("nothing holds a command back");
+        }
         uas.begin_drain();
+        if uas.send(late) {
+            return Err("a drain holds commands back");
+        }
         uas.finish_reset(0);
-        if !uas.was_reset(ours) || uas.was_reset(other) {
+        if !uas.was_reset(ours) || uas.was_reset(other) || uas.was_reset(late) {
             return Err("a reset ends the tasks of its unit");
         }
         uas.complete_response(ours);
@@ -1676,7 +1826,16 @@ mod tests {
         }
         uas.complete_sense(other, STATUS_GOOD);
         if uas.state() != TransportState::Running {
-            return Err("the last command must end the drain");
+            return Err("the last command that was sent must end the drain");
+        }
+        if !uas.send(late) {
+            return Err("a command that was held back goes out after the drain");
+        }
+        // A refused reset changes nothing.
+        uas.begin_drain();
+        uas.cancel_drain();
+        if uas.was_reset(late) || uas.state() != TransportState::Running {
+            return Err("a refused reset");
         }
         Ok(())
     }

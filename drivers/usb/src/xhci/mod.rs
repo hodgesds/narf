@@ -3086,6 +3086,20 @@ impl Xhci {
         }
     }
 
+    /// Queue a Configure Endpoint command, once nobody else is queueing one.
+    /// On an error it was not queued, and its Input Context is the caller's.
+    async fn submit_configuration(&self, input: u64, dword3: u32) -> Result<u64, XhciError> {
+        let patience = narf_time::Deadline::after_ms(250);
+        loop {
+            match self.submit_command_record(input as u32, (input >> 32) as u32, 0, dword3) {
+                Err(XhciError::NotReady) if !patience.expired() => {
+                    narf_scheduler::yield_now().await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Enqueue a 4-dword TRB at the command ring's enqueue pointer
     /// with the current cycle bit, then ring the command doorbell.
     /// `dword3_no_cycle` must already include the TRB Type field
@@ -4138,11 +4152,45 @@ impl Xhci {
         };
 
         // Reset Endpoint, then prove Stopped from the readback.
-        <Self as bulk_stop::Bus>::command(
+        let reset = <Self as bulk_stop::Bus>::command(
             self,
             Self::endpoint_command_words(TRB_TYPE_RESET_ENDPOINT_CMD, slot_id, dci, 0),
         )
-        .await?;
+        .await;
+        if let Err(error) = reset {
+            // Context State Error: it was not halted, and nothing was done.
+            if matches!(error, XhciError::CmdFailed(19)) {
+                let mut devices = self.devices.lock();
+                if let Some(device) = devices
+                    .get_mut(usize::from(slot_id))
+                    .and_then(Option::as_mut)
+                    .filter(|device| device.generation == generation)
+                {
+                    let ep = match dci {
+                        1 => None,
+                        _ => device
+                            .eps
+                            .get_mut(usize::from(dci - 2))
+                            .and_then(Option::as_mut),
+                    };
+                    match (&claim, ep) {
+                        (Claim::Bulk(Some(identity)), Some(ep)) => {
+                            let _ = ep.bulk.cancel_stop(*identity);
+                        }
+                        (Claim::Streams(identities), Some(ep)) => {
+                            if let Some(streams) = ep.streams.as_mut() {
+                                for identity in identities {
+                                    let _ = streams.owners.cancel_stop(*identity);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    device.endpoint_configuration = false;
+                }
+            }
+            return Err(error);
+        }
         let (state, _) = self.endpoint_context_snapshot(slot_id, generation, dci)?;
         if state != 3 {
             return Err(XhciError::CmdFailed(0xf8));
@@ -6160,10 +6208,9 @@ impl Xhci {
         // its Input Context or endpoint rings. Keep them retained until
         // an exact terminal completion permits adoption into the slot.
         let mut retained = bulk_owner::CommandDma::new((input, new_eps));
+        let command_trb = self.submit_configuration(input_phys, dword3).await?;
         retained.publish();
         claim.published = true;
-        let command_trb =
-            self.submit_command_record(input_phys as u32, (input_phys >> 32) as u32, 0, dword3)?;
         let ev = self
             .await_command_event(command_trb, |event| {
                 bulk_owner::command_matches(event, slot_id, command_trb)
@@ -6323,10 +6370,9 @@ impl Xhci {
         input.sync(0, input.len());
         device_dma_barrier();
         let mut retained = bulk_owner::CommandDma::new(input);
+        let command_trb = self.submit_configuration(input_phys, dword3).await?;
         retained.publish();
         claim.published = true;
-        let command_trb =
-            self.submit_command_record(input_phys as u32, (input_phys >> 32) as u32, 0, dword3)?;
         let ev = self
             .await_command_event(command_trb, |event| {
                 bulk_owner::command_matches(event, slot_id, command_trb)
@@ -7036,12 +7082,37 @@ impl Xhci {
     /// stopped it, and [`Self::reset_endpoint`] must run before it moves
     /// data again.
     pub fn endpoint_halted(&self, slot_id: u8, generation: u64, dci: u8) -> bool {
+        self.endpoint_state(slot_id, generation, dci) == Some(2)
+    }
+
+    /// The EP State of an endpoint (xHCI 1.2 Table 6-8).
+    fn endpoint_state(&self, slot_id: u8, generation: u64, dci: u8) -> Option<u8> {
         let devices = self.devices.lock();
         devices
             .get(usize::from(slot_id))
             .and_then(Option::as_ref)
             .filter(|device| device.generation == generation && (1..=31).contains(&dci))
-            .is_some_and(|device| self.read_endpoint_context(device, dci).0 == 2)
+            .map(|device| self.read_endpoint_context(device, dci).0)
+    }
+
+    /// Whether commands about the endpoints of a slot are under way, for
+    /// which transfers on it wait.
+    pub(crate) fn slot_is_changing(&self, slot_id: u8) -> bool {
+        self.devices
+            .lock()
+            .get(usize::from(slot_id))
+            .and_then(Option::as_ref)
+            .is_some_and(|device| device.endpoint_configuration)
+    }
+
+    /// The bytes that a bulk transfer had moved when the device stalled it.
+    pub(crate) fn stalled_after(&self, slot_id: u8, dci: u8) -> usize {
+        self.devices
+            .lock()
+            .get(usize::from(slot_id))
+            .and_then(Option::as_ref)
+            .and_then(|device| device.eps.get(dci_ep_index(dci).ok()?)?.as_ref())
+            .map_or(0, |ep| ep.bulk.stalled_after())
     }
 
     /// Have an endpoint start over at DATA0, as the device does after
@@ -7238,8 +7309,12 @@ impl Xhci {
     /// ([`Self::stop_bulk`]) or has halted ([`Self::reset_endpoint`]). Waits
     /// for others' use of the slot.
     pub async fn retire_bulk(&self, token: &BulkToken) -> Result<(), XhciError> {
+        const STOPPED: u8 = 3;
         let (slot, generation, dci) = (token.slot(), token.generation(), token.endpoint());
         let patience = narf_time::Deadline::after_ms(2_000);
+        // A controller may take some time to say Running after the doorbell
+        // (`xhci_handle_cmd_stop_ep`).
+        let starting = narf_time::Deadline::after_ms(100);
         loop {
             let halted = self.endpoint_halted(slot, generation, dci);
             let result = if halted {
@@ -7251,7 +7326,10 @@ impl Xhci {
                 Err(error)
                     if !patience.expired()
                         && (matches!(error, XhciError::NotReady)
-                            || self.endpoint_halted(slot, generation, dci) != halted) =>
+                            || self.endpoint_halted(slot, generation, dci) != halted
+                            || (!starting.expired()
+                                && self.endpoint_state(slot, generation, dci)
+                                    == Some(STOPPED))) =>
                 {
                     narf_scheduler::yield_now().await;
                 }

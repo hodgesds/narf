@@ -1787,7 +1787,7 @@ the USB download itself remains a target-silicon gate.
   unpublishing. Each LUN, on UAS or BOT, is also a SCSI logical unit
   (`narf_block::scsi_device`) for `/dev/sg*` and `SG_IO`: a command of
   the caller's with the caller's timeout, of 4 KiB at most on UAS and
-  120 KiB on BOT, where block I/O waits for its end.
+  120 KiB (1 MiB at SuperSpeed) on BOT, where block I/O waits for its end.
   Fixture-validated against an independent device-side
   model of the IU conversation; real-enclosure validation is
   hardware-gated.

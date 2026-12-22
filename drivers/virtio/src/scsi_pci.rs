@@ -16,7 +16,7 @@
 //! [`narf_block::scsi_device`], for `/dev/sg*`. LINUX-GAP: none becomes a
 //! block device, as there is no `sd` over this driver yet.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
 
 extern crate alloc;
 
@@ -34,7 +34,6 @@ use crate::pci::{
     VirtioRegion, CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -74,8 +73,7 @@ const MAX_TRANSFER: usize = 128 * 1024;
 /// One extra command queue beyond cmdq[0].
 pub struct ScsiCmdQueue {
     q: IrqSafeSpinLock<Option<Virtqueue>>,
-    /// One command at a time.
-    gate: AtomicBool,
+    waits: IrqSafeSpinLock<Waits>,
     _buf: DmaBuffer,
     notify_off: u16,
     idx: u16,
@@ -97,9 +95,8 @@ pub struct VirtioScsiPci {
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     eventq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmdq: IrqSafeSpinLock<Option<Virtqueue>>,
-    cmd_gate: AtomicBool,
-    /// One task-management function at a time.
-    ctrl_gate: AtomicBool,
+    cmd_waits: IrqSafeSpinLock<Waits>,
+    ctrl_waits: IrqSafeSpinLock<Waits>,
     dma: DmaDevice,
     next_id: AtomicU64,
     extra_cmdqs: alloc::vec::Vec<ScsiCmdQueue>,
@@ -205,7 +202,7 @@ impl VirtioScsiPci {
             q.set_event_idx(event_idx);
             extra_cmdqs.push(ScsiCmdQueue {
                 q: IrqSafeSpinLock::new(Some(q)),
-                gate: AtomicBool::new(false),
+                waits: IrqSafeSpinLock::new(Waits::default()),
                 _buf: buf,
                 notify_off: nof,
                 idx,
@@ -240,8 +237,8 @@ impl VirtioScsiPci {
             ctrlq: IrqSafeSpinLock::new(Some(ctrlq)),
             eventq: IrqSafeSpinLock::new(Some(eventq)),
             cmdq: IrqSafeSpinLock::new(Some(cmdq)),
-            cmd_gate: AtomicBool::new(false),
-            ctrl_gate: AtomicBool::new(false),
+            cmd_waits: IrqSafeSpinLock::new(Waits::default()),
+            ctrl_waits: IrqSafeSpinLock::new(Waits::default()),
             dma,
             next_id: AtomicU64::new(1),
             extra_cmdqs,
@@ -422,19 +419,15 @@ impl VirtioScsiPci {
 
         // Round-robin across command queues (#4106).
         let sel = self.next_cmdq.fetch_add(1, Ordering::Relaxed) % self.cmd_queue_count();
-        let (queue, gate, notify_off, idx) = if sel == 0 {
-            (&self.cmdq, &self.cmd_gate, self.cmd_notify_off, CMDQ0_IDX)
+        let (queue, waits, notify_off, idx) = if sel == 0 {
+            (&self.cmdq, &self.cmd_waits, self.cmd_notify_off, CMDQ0_IDX)
         } else {
             let e = &self.extra_cmdqs[sel - 1];
-            (&e.q, &e.gate, e.notify_off, e.idx)
+            (&e.q, &e.waits, e.notify_off, e.idx)
         };
-        let _gate = ReqGate::acquire(gate);
-        let head = {
-            let mut g = queue.lock();
-            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
-            q.add_buffer(&chain)
-                .ok_or(VirtioPciError::AddBufferFailed)?
-        };
+        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        let deadline = narf_time::Deadline::after_ms(timeout.into());
+        let head = send(queue, waits, &chain, deadline)?;
         compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
@@ -443,12 +436,11 @@ impl VirtioScsiPci {
                 idx,
             );
         }
-        let ended_by = |ms: u64| ended_by(queue, head, ms);
-        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
-        if !ended_by(timeout.into()) {
+        if !ended_by(queue, waits, head, deadline) {
             // `virtscsi_abort`.
             let _ = self.submit_tmf(wire::VIRTIO_SCSI_T_TMF_ABORT_TASK, target, lun, id);
-            if !ended_by(1_000) {
+            let moment = narf_time::Deadline::after_ms(1_000);
+            if !ended_by(queue, waits, head, moment) && !give_up(queue, waits, head) {
                 // The device may still write there.
                 core::mem::forget(buf);
             }
@@ -508,21 +500,20 @@ impl VirtioScsiPci {
                 next: 0,
             },
         ];
-        let _gate = ReqGate::acquire(&self.ctrl_gate);
-        let head = {
-            let mut g = self.ctrlq.lock();
-            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
-            q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
-        };
+        let (queue, waits) = (&self.ctrlq, &self.ctrl_waits);
+        let deadline = narf_time::Deadline::after_ms(1_000);
+        let head = send(queue, waits, &descs, deadline)?;
         let off = (self.ctrl_notify_off as u64) * (self.notify_off_multiplier as u64);
         compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, CTRLQ_IDX);
         }
-        if !ended_by(&self.ctrlq, head, 1_000) {
-            // The device may still write there.
-            core::mem::forget(buf);
+        if !ended_by(queue, waits, head, deadline) {
+            if !give_up(queue, waits, head) {
+                // The device may still write there.
+                core::mem::forget(buf);
+            }
             return Err(VirtioPciError::CompletionTimeout);
         }
         // SAFETY: the device has given the buffer back.
@@ -553,26 +544,104 @@ impl VirtioScsiPci {
     }
 }
 
-/// Wait until the device has given chain `head` of `queue` back, `ms` at most.
-/// Other tasks run meanwhile: a command may take as long as its sender said.
-fn ended_by(queue: &IrqSafeSpinLock<Option<Virtqueue>>, head: u16, ms: u64) -> bool {
-    let ended = || {
-        let mut g = queue.lock();
-        let Some(q) = g.as_mut() else { return false };
-        while let Some((used, _)) = q.poll_used() {
-            // Another one is a command that was given up.
-            q.free_chain(used);
-            if used == u32::from(head) {
-                return true;
+/// The chains of a queue that somebody waits for, a bit for each head. A
+/// queue has 128 descriptors at most. Taken inside the queue's lock.
+#[derive(Debug, Default)]
+struct Waits {
+    /// With the device.
+    awaited: u128,
+    /// Given back, and not yet seen by who waits.
+    ended: u128,
+}
+
+type Queue = IrqSafeSpinLock<Option<Virtqueue>>;
+
+/// Take what the device has given back off the queue.
+fn collect(q: &mut Virtqueue, waits: &mut Waits) {
+    while let Some((head, _)) = q.poll_used() {
+        let bit = 1u128.checked_shl(head).unwrap_or(0);
+        if waits.awaited & bit != 0 {
+            // Whoever waits frees it, so that its number stays taken.
+            waits.awaited &= !bit;
+            waits.ended |= bit;
+        } else {
+            // One that was given up.
+            q.free_chain(head);
+        }
+    }
+}
+
+/// Put a chain on the queue, once there is room; its head. The device is still
+/// to be told.
+fn send(
+    queue: &Queue,
+    waits: &IrqSafeSpinLock<Waits>,
+    chain: &[VirtqDesc],
+    deadline: narf_time::Deadline,
+) -> Result<u16, VirtioPciError> {
+    loop {
+        {
+            let mut g = queue.lock();
+            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
+            let mut waits = waits.lock();
+            collect(q, &mut waits);
+            if let Some(head) = q.add_buffer(chain) {
+                waits.awaited |= 1 << head;
+                return Ok(head);
             }
         }
-        false
-    };
-    let deadline = narf_time::Deadline::after_ms(ms);
+        if deadline.expired() {
+            return Err(VirtioPciError::AddBufferFailed);
+        }
+        if !narf_scheduler::cooperative_yield() {
+            let step = narf_time::Deadline::after_ms(1);
+            narf_scheduler::responsive_spin_until(|| false, step);
+        }
+    }
+}
+
+/// Whether the device has given chain `head` back, which is then free.
+fn has_ended(queue: &Queue, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
+    let mut g = queue.lock();
+    let Some(q) = g.as_mut() else { return false };
+    let mut waits = waits.lock();
+    collect(q, &mut waits);
+    let ended = waits.ended & (1 << head) != 0;
+    if ended {
+        waits.ended &= !(1 << head);
+        q.free_chain(head.into());
+    }
+    ended
+}
+
+/// Wait for chain `head` no longer. Returns whether it has ended after all.
+fn give_up(queue: &Queue, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
+    let mut g = queue.lock();
+    let Some(q) = g.as_mut() else { return false };
+    let mut waits = waits.lock();
+    collect(q, &mut waits);
+    let bit = 1u128 << head;
+    let ended = waits.ended & bit != 0;
+    if ended {
+        q.free_chain(head.into());
+    }
+    waits.awaited &= !bit;
+    waits.ended &= !bit;
+    ended
+}
+
+/// Wait until the device has given chain `head` back, until `deadline` at most.
+/// Other tasks run meanwhile: a command may take as long as its sender said.
+fn ended_by(
+    queue: &Queue,
+    waits: &IrqSafeSpinLock<Waits>,
+    head: u16,
+    deadline: narf_time::Deadline,
+) -> bool {
     loop {
         // One that ends right now has ended.
         let late = deadline.expired();
-        if ended() {
+        if has_ended(queue, waits, head) {
             return true;
         }
         if late {
@@ -581,7 +650,7 @@ fn ended_by(queue: &IrqSafeSpinLock<Option<Virtqueue>>, head: u16, ms: u64) -> b
         if !narf_scheduler::cooperative_yield() {
             // Nothing to give way to: at boot, for one.
             let step = narf_time::Deadline::after_ms(1);
-            if narf_scheduler::responsive_spin_until(ended, step) {
+            if narf_scheduler::responsive_spin_until(|| has_ended(queue, waits, head), step) {
                 return true;
             }
         }
