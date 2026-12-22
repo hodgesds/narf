@@ -1920,9 +1920,10 @@ through a translation like libata's), USB storage and virtio-scsi.
 - **read, write.** They go through `FileOps::user_io`, since a request
   points to other memory of the caller's. Both the `sg_io_hdr` and the older
   `sg_header` interface. At most 16 requests in a file (`EDOM`), 1 before it
-  uses `sg_io_hdr` or `SG_SET_COMMAND_Q`. A command runs on the `sg`
-  workqueue; its data are copied in the `write` and in the `read`. Only a
-  caller with the opener's user and `CAP_SYS_RAWIO` may do either (`EPERM`).
+  uses `sg_io_hdr` or `SG_SET_COMMAND_Q`. A command runs in a task of its own,
+  one at a time for each device; its data are copied in the `write` and in the
+  `read`. Both need the credential that opened the file (`EPERM`), so that a
+  descriptor cannot be used on the memory of a program with more privilege.
 - **SG_IO on a block device.** The same command, answered at once, on a
   disk that is a SCSI logical unit, with the other ioctls of `scsi_ioctl()`.
   On a partition they need `CAP_SYS_RAWIO` (else `ENOTTY`).

@@ -621,9 +621,8 @@ pub(crate) fn dematerialize_scsi(info: &ScsiInfo) {
         format!("target{}:{}:{}", info.host_no, info.channel, info.id),
         info.name(),
     );
-    let Some(parent) = lookup(&devices_dir(), &info.sysfs_parent) else {
-        return;
-    };
+    // Its directory may have gone already, with a controller that is reset.
+    let parent = lookup(&devices_dir(), &info.sysfs_parent);
     let bus = get_root()
         .get_child("bus")
         .and_then(|b| b.get_child("scsi"));
@@ -642,21 +641,26 @@ pub(crate) fn dematerialize_scsi(info: &ScsiInfo) {
         .filter(|d| d.info().host_no == info.host_no)
         .map(|d| (d.info().channel, d.info().id))
         .collect();
-    let host_dir = parent.get_child(&host);
+    let host_dir = parent.as_ref().and_then(|p| p.get_child(&host));
+    let shared = others.contains(&(info.channel, info.id));
+    if !shared {
+        unlink(&target);
+    }
     if let Some(host_dir) = &host_dir {
-        if others.contains(&(info.channel, info.id)) {
+        if shared {
             if let Some(target) = host_dir.get_child(&target) {
                 target.remove_child(&name);
             }
         } else {
-            unlink(&target);
             host_dir.remove_child(&target);
         }
     }
     if others.is_empty() {
         unlink(&host);
         class_register("scsi_host").remove_symlink(&host);
-        parent.remove_child(&host);
+        if let Some(parent) = &parent {
+            parent.remove_child(&host);
+        }
     }
 }
 

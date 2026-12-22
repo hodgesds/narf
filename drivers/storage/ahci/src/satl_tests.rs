@@ -13,7 +13,7 @@ use narf_block::scsi_device::{host_status, ScsiData, ScsiResult, ScsiTransport};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::satl::{AtaFailure, AtaPort, Atapi, Satl, Taskfile};
+use crate::satl::{AtaEnd, AtaFailure, AtaPort, Atapi, Satl, Taskfile};
 
 /// Status and error registers after a command that ended well.
 const READY: Taskfile = Taskfile {
@@ -50,18 +50,32 @@ impl AtaPort for FakePort {
         tf: &Taskfile,
         data: ScsiData<'_>,
         _timeout_ms: u32,
-    ) -> Result<(Taskfile, usize), AtaFailure> {
+    ) -> Result<AtaEnd, AtaFailure> {
         let mut state = self.0.lock();
         let sent = match &data {
             ScsiData::Out(bytes) => bytes.to_vec(),
             _ => Vec::new(),
         };
         state.issued.push((*tf, sent));
-        let end = state.ends.pop().unwrap_or(Ok(READY))?;
+        let mut after = state.ends.pop().unwrap_or(Ok(READY))?;
+        let failed = after.command & 1 != 0;
+        if tf.pio && matches!(data, ScsiData::In(_)) && !failed {
+            // The status that some controllers give after PIO data.
+            after.command |= 0x08;
+        }
         let moved = match data {
-            _ if end.command & 1 != 0 => 0,
+            _ if failed => 0,
             ScsiData::In(to) if tf.command == 0xec => {
                 to.copy_from_slice(&state.id);
+                to.len()
+            }
+            ScsiData::In(to) if tf.packet.is_some_and(|p| p[0] == 0x03) => {
+                // MEDIUM NOT PRESENT.
+                to[..14].copy_from_slice(&[0x70, 0, 2, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x3a, 0]);
+                to.len()
+            }
+            ScsiData::In(to) if tf.packet.is_some_and(|p| p[0] == 0x12) => {
+                to.fill(0);
                 to.len()
             }
             ScsiData::In(to) => {
@@ -70,7 +84,11 @@ impl AtaPort for FakePort {
             }
             other => other.len(),
         };
-        Ok((end, moved))
+        Ok(AtaEnd {
+            after,
+            moved,
+            failed,
+        })
     }
 
     fn max_transfer(&self) -> u32 {
@@ -98,8 +116,8 @@ fn identity() -> [u8; 512] {
     set(61, 0x0fff);
     set(80, 0x01f0);
     // Flush, and 48-bit commands with one of their own.
-    set(82, 1 << 12 | 1 << 5);
-    set(83, 0x4000 | 1 << 13 | 1 << 10);
+    set(82, 1 << 5);
+    set(83, 0x4000 | 1 << 13 | 1 << 12 | 1 << 10);
     set(85, 1 << 5 | 1 << 6);
     set(87, 0x4000);
     let sectors = (1u64 << 28) + 1000;
@@ -331,7 +349,7 @@ fn smoke_satl_ata_pass_through() -> TestResult {
         "ATA PASS THROUGH INFORMATION AVAILABLE"
     );
     check!(
-        r.sense[7] == 14 && r.sense[8..10] == [9, 12] && r.sense[21] == 0x50,
+        r.sense[7] == 14 && r.sense[8..10] == [9, 12] && r.sense[21] == 0x58,
         "ATA Status Return descriptor"
     );
     // `smartctl`: SMART RETURN STATUS of a disk that is about to fail.
@@ -442,6 +460,10 @@ fn smoke_atapi_packets() -> TestResult {
             && tf.packet.is_some_and(|p| p[..6] == [0x12, 0, 0, 0, 36, 0]),
         "INQUIRY by PIO"
     );
+    check!(
+        data[2..4] == [0x05, 0x32],
+        "a version for a drive that says none"
+    );
     let mut sector = [0u8; 2048];
     let r = drive.execute(
         &[0x28, 0, 0, 0, 0, 16, 0, 0, 1, 0],
@@ -462,7 +484,10 @@ fn smoke_atapi_packets() -> TestResult {
     let r = drive.execute(&[0; 6], ScsiData::None, 0);
     let (tf, _) = port.last();
     check!(
-        r.status == 2 && r.sense_len == 96 && tf.packet.is_some_and(|p| p[0] == 3),
+        r.status == 2
+            && r.sense_len == 18
+            && key_of(&r) == Some((2, 0x3a, 0))
+            && tf.packet.is_some_and(|p| p[0] == 3),
         "REQUEST SENSE after a failure"
     );
     let count = port.count();

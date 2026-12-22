@@ -108,8 +108,19 @@ impl ScsiResult {
         r.status = status;
         let len = sense.len().min(SENSE_SIZE);
         r.sense[..len].copy_from_slice(&sense[..len]);
-        r.sense_len = len as u8;
+        r.count_sense();
         r
+    }
+
+    /// `scsi_io_completion_nz_result`: as many bytes of sense data as they say
+    /// they are, and none with GOOD.
+    fn count_sense(&mut self) {
+        self.sense_len = match SenseHeader::parse(&self.sense) {
+            Some(_) if self.status != scsi::STATUS_GOOD => {
+                (8 + usize::from(self.sense[7])).min(SENSE_SIZE) as u8
+            }
+            _ => 0,
+        };
     }
 
     /// `scsi_build_sense`: CHECK CONDITION with sense data in descriptor or
@@ -117,8 +128,6 @@ impl ScsiResult {
     pub fn check(descriptor: bool, key: u8, asc: u8, ascq: u8) -> Self {
         let mut r = Self::good(0);
         r.status = STATUS_CHECK_CONDITION;
-        // As in Linux, where the whole buffer counts.
-        r.sense_len = SENSE_SIZE as u8;
         if descriptor {
             r.sense[0] = 0x72;
             r.sense[1] = key;
@@ -131,6 +140,7 @@ impl ScsiResult {
             r.sense[12] = asc;
             r.sense[13] = ascq;
         }
+        r.count_sense();
         r
     }
 
@@ -173,6 +183,7 @@ impl ScsiResult {
             }
             _ => {}
         }
+        self.count_sense();
     }
 
     /// `scsi_set_sense_field_pointer`: the byte, and bit if there is one,
@@ -199,6 +210,7 @@ impl ScsiResult {
             }
             _ => {}
         }
+        self.count_sense();
     }
 
     /// Say what the ATA registers held after a pass-through command
@@ -241,6 +253,7 @@ impl ScsiResult {
             }
             self.sense[9..12].copy_from_slice(&low[1..]);
         }
+        self.count_sense();
     }
 
     /// The command did what it was asked to.
@@ -334,6 +347,8 @@ pub struct ScsiInfo {
     pub removable: bool,
     /// INQUIRY's version byte (`scsi_level`).
     pub version: u8,
+    /// Its response data format.
+    pub response_format: u8,
     pub vendor: [u8; 8],
     pub product: [u8; 16],
     pub revision: [u8; 4],
@@ -363,6 +378,7 @@ impl ScsiInfo {
         self.kind = data[0] & 0x1f;
         self.removable = data[1] & 0x80 != 0;
         self.version = data[2];
+        self.response_format = data[3] & 0xf;
         self.vendor.copy_from_slice(&data[8..16]);
         self.product.copy_from_slice(&data[16..32]);
         self.revision.copy_from_slice(&data[32..36]);
@@ -370,8 +386,8 @@ impl ScsiInfo {
 
     /// `sdev->scsi_level`: the version, with room for SCSI-1 with CCS at 2.
     pub fn scsi_level(&self) -> u8 {
-        let version = self.version & 0x7;
-        if version >= 2 {
+        let version = self.version & 0xf;
+        if version >= 2 || (version == 1 && self.response_format == 1) {
             version + 1
         } else {
             version
@@ -549,18 +565,24 @@ pub fn changes_nothing(kind: u8, cdb: &[u8]) -> bool {
         // As in `command_allowed`, without READ BUFFER (some of its modes are
         // the vendor's), READ LONG and MAINTENANCE IN's SEND KEY.
         0x00 | 0x03 | 0x08 | 0x28 | 0xa8 | 0x88 | 0x37 | 0x25 => true,
-        0x12 | 0x1a | 0x5a | 0x1b | 0x2f | 0x8f | 0xa0 | 0x9e | 0x1c => true,
+        0x12 | 0x1a | 0x5a | 0x1b | 0x2f | 0x8f | 0xa0 | 0x1c => true,
+        // SERVICE ACTION IN(16): READ CAPACITY, READ LONG, GET LBA STATUS and
+        // REPORT REFERRALS. Others take elements of the disk away.
+        0x9e => matches!(at(1) & 0x1f, 0x10..=0x13),
         0xbe | 0xb9 | 0x51 | 0xad | 0x44 | 0x52 | 0x42 | 0x43 | 0x46 | 0x23 | 0x4a | 0xac => cd,
-        // SEEK, ZBC IN.
-        0x2b | 0x95 => true,
+        // SEEK.
+        0x2b => true,
+        // ZBC IN: REPORT ZONES. Others activate zones.
+        0x95 => at(1) & 0x1f == 0,
         // LOG SENSE that does not save parameters.
         0x4d => at(1) & 1 == 0,
-        // REPORT SUPPORTED OPERATION CODES and the other reports.
-        0xa3 => !cd && at(1) & 0x1f != 0,
+        // MAINTENANCE IN: the REPORT commands of SPC, identifying information
+        // to timestamp. A CD drive takes a key there.
+        0xa3 => !cd && matches!(at(1) & 0x1f, 0x05 | 0x0a..=0x0f),
         // SYNCHRONIZE CACHE(10, 16), PREVENT ALLOW MEDIUM REMOVAL.
         0x35 | 0x91 | 0x1e => true,
-        // ATA PASS-THROUGH(12), if it is not a BLANK, and (16).
-        0xa1 => ata_changes_nothing(at(1), at(2), at(3), at(9)),
+        // ATA PASS-THROUGH(12), which is BLANK to a CD drive, and (16).
+        0xa1 => !cd && ata_changes_nothing(at(1), at(2), at(3), at(9)),
         0x85 => ata_changes_nothing(at(1), at(2), at(4), at(14)),
         _ => false,
     }

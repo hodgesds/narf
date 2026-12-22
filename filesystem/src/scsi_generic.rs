@@ -15,8 +15,8 @@
 //!
 //! A command is sent with `write(2)` and its answer fetched with `read(2)`,
 //! up to [`SG_MAX_QUEUE`] at a time in each open file, or both at once with
-//! `SG_IO`. A command that was written runs on a workqueue, one at a time for
-//! each device. Its data go to or from the caller's memory in the `write` and
+//! `SG_IO`. A command that was written runs in a task, one at a time for each
+//! device. Its data go to or from the caller's memory in the `write` and
 //! the `read`, never while it runs.
 //!
 //! LINUX-GAPs:
@@ -26,8 +26,10 @@
 //!   `SG_FLAG_DIRECT_IO` has no effect, as with Linux's `allow_dio=0`.
 //! - No `fasync` (`SIGPOLL`), no `BLKTRACE*` ioctls, no `/proc/scsi/sg`.
 //! - `readv(2)` and `writev(2)` are `EINVAL`.
-//! - `sg_check_file_access` compares the caller's filesystem user and raw
-//!   I/O privilege with the opener's, where Linux compares credentials.
+//! - An `open(2)` that waits for `O_EXCL` when the device goes gives `ENOENT`,
+//!   as it looks the path up again, not `ENODEV`.
+//! - A command is polled for. It gives way to other tasks meanwhile, but the
+//!   CPU is not idle while a drive spins up.
 //! - An answer in the old format does not also overwrite the data that were
 //!   written, when a command had both.
 
@@ -37,15 +39,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_block::scsi_device::{self, host_status, Change, ScsiData, ScsiDevice, ScsiResult};
 use narf_lib::errno::{
     EAGAIN, EBUSY, EDOM, EFAULT, EINVAL, EIO, EMSGSIZE, ENODEV, ENOMEM, ENOSYS, EPERM,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct, Workqueue};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::scsi_ioctl::{
     masked_status, refused, scsi_ioctl, zeroed, Answer, SgIoHdr, UserPieces, DRIVER_SENSE,
@@ -101,6 +101,10 @@ const SG_GET_KEEP_ORPHAN: u32 = 0x2288;
 const SG_GET_ACCESS_COUNT: u32 = 0x2289;
 const SG_GET_TRANSFORM: u32 = 0x2205;
 const BLKSECTGET: u32 = 0x1267;
+/// The block size of the filesystem of `/dev`. Its number is also that of
+/// `SCSI_IOCTL_TEST_UNIT_READY`, which nobody gets to for that reason.
+pub(crate) const FIGETBSZ: u32 = 2;
+pub(crate) const BLOCK_SIZE_OF_DEV: i32 = 4096;
 
 const O_ACCMODE: u32 = 3;
 const O_RDONLY: u32 = 0;
@@ -185,25 +189,8 @@ struct SgFile {
     node: Arc<SgNode>,
     /// Opened with `O_RDWR`.
     read_write: bool,
-    opener: Opener,
     state: IrqSafeSpinLock<FileState>,
     readiness: Readiness,
-}
-
-/// Who opened a file, for `sg_check_file_access`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Opener {
-    fsuid: Option<u32>,
-    raw_io: bool,
-}
-
-impl Opener {
-    fn of(ctx: &dyn IoctlContext) -> Self {
-        Self {
-            fsuid: ctx.fsuid(),
-            raw_io: ctx.capable(CAP_SYS_RAWIO),
-        }
-    }
 }
 
 /// `sg_poll`.
@@ -332,7 +319,7 @@ impl SgFile {
             }
             if let Some(data) = written {
                 command.data = data;
-            } else if header.dxferp == 0 {
+            } else if header.dxferp == 0 && header.iovec_count == 0 {
                 // They stay in the kernel.
                 command.data = zeroed(len)?;
             } else {
@@ -750,9 +737,13 @@ impl SgFile {
                 present()?;
                 scsi_ioctl(device, cmd, arg, ctx.writable(), ctx)
             }
+            FIGETBSZ => put(BLOCK_SIZE_OF_DEV),
             // Not known to be harmless.
             _ if !self.read_write => Err(EPERM),
-            _ => scsi_ioctl(device, cmd, arg, ctx.writable(), ctx),
+            _ => {
+                present()?;
+                scsi_ioctl(device, cmd, arg, ctx.writable(), ctx)
+            }
         }
     }
 
@@ -775,14 +766,6 @@ impl SgFile {
         }
         table
     }
-
-    fn check_opener(&self, ctx: &dyn IoctlContext) -> Result<(), i64> {
-        if Opener::of(ctx) == self.opener {
-            Ok(())
-        } else {
-            Err(EPERM)
-        }
-    }
 }
 
 /// CHECK CONDITION, or sense data without it.
@@ -797,7 +780,6 @@ fn reserved_size(wanted: u32, most: u32) -> u32 {
 
 impl UserIo for Arc<SgFile> {
     fn read_user(&self, at: u64, count: usize, ctx: &dyn IoctlContext) -> Answer {
-        self.check_opener(ctx)?;
         let mut pack_id = -1;
         if self.state.lock().force_pack_id && count >= OLD_HDR_LEN {
             // `get_sg_io_pack_id`: a negative `reply_len` is a new header.
@@ -821,7 +803,6 @@ impl UserIo for Arc<SgFile> {
     }
 
     fn write_user(&self, at: u64, count: usize, ctx: &dyn IoctlContext) -> Answer {
-        self.check_opener(ctx)?;
         if self.node.device.is_gone() {
             return Err(ENODEV);
         }
@@ -858,7 +839,7 @@ struct Job {
     command: Command,
 }
 
-/// The jobs of a device, and whether [`run_jobs`] is at them.
+/// The jobs of a device, and whether a task is at them ([`run_jobs`]).
 struct Jobs {
     queue: VecDeque<Job>,
     running: bool,
@@ -879,6 +860,8 @@ const ACL_XATTR: &str = "system.posix_acl_access";
 struct OpenState {
     files: Vec<Arc<SgFile>>,
     exclusive: bool,
+    /// The device is gone (`detaching`), and sysfs knows.
+    detached: bool,
 }
 
 /// `struct sg_device`.
@@ -888,31 +871,19 @@ struct SgNode {
     open: IrqSafeSpinLock<OpenState>,
     jobs: IrqSafeSpinLock<Jobs>,
     meta: IrqSafeSpinLock<NodeMeta>,
+    /// Its class device, once it is there.
+    kobject: IrqSafeSpinLock<Option<Arc<Kobject>>>,
 }
 
 /// `sg_index_idr`. A minor is free again once its device is gone and nobody
 /// has it open any more.
 static NODES: IrqSafeSpinLock<Vec<Arc<SgNode>>> = IrqSafeSpinLock::new(Vec::new());
 
-/// A [`WorkStruct`] that runs the jobs of a node, and frees itself.
-#[repr(C)]
-struct JobWork {
-    /// First, so that a pointer to it is one to the whole.
-    work: WorkStruct,
-    node: Arc<SgNode>,
-}
-
-fn job_queue() -> &'static Workqueue {
-    static QUEUE: OnceLock<&'static Workqueue> = OnceLock::new();
-    QUEUE.get_or_init(|| {
-        workqueue::alloc_workqueue("sg", workqueue::WQ_UNBOUND, workqueue::WQ_DFL_ACTIVE)
-    })
-}
-
-fn run_jobs(work: WorkRef) {
-    // SAFETY: only `queue_job` makes a work with this function: the first
-    // field of a leaked `JobWork`, which is queued once.
-    let node = unsafe { Box::from_raw(work.as_ptr().cast_mut().cast::<JobWork>()) }.node;
+/// Carry out what is queued for a device, in a task of its own: a command may
+/// take minutes, and the drivers let other tasks run while they wait only
+/// where there is a stack to leave. The task is not preempted, as it may have
+/// a driver's request gate.
+async fn run_jobs(node: Arc<SgNode>) {
     loop {
         let job = {
             let mut jobs = node.jobs.lock();
@@ -930,6 +901,8 @@ fn run_jobs(work: WorkRef) {
         };
         let result = command.run(&node.device);
         file.finish(id, command, &result);
+        drop(file);
+        narf_scheduler::yield_now().await;
     }
 }
 
@@ -945,12 +918,13 @@ impl SgNode {
             !core::mem::replace(&mut jobs.running, true)
         };
         if start {
-            let work = Box::leak(Box::new(JobWork {
-                work: WorkStruct::new(WorkFn::Sync(run_jobs)),
-                node: self.clone(),
-            }));
-            // SAFETY: leaked, and freed by its own function only.
-            unsafe { workqueue::queue_work(job_queue(), &work.work) };
+            narf_scheduler::spawn_stackful_with_options(
+                run_jobs(self.clone()),
+                narf_scheduler::StackfulOptions {
+                    no_preempt: true,
+                    ..Default::default()
+                },
+            );
         }
     }
 
@@ -963,7 +937,7 @@ impl SgNode {
     }
 
     /// `sg_open`. `WouldBlock` says to try again.
-    fn open(self: &Arc<Self>, flags: u32, ctx: &dyn IoctlContext) -> Result<OpenSg, FsError> {
+    fn open(self: &Arc<Self>, flags: u32) -> Result<OpenSg, FsError> {
         let exclusive = flags & O_EXCL != 0;
         if exclusive && flags & O_ACCMODE == O_RDONLY {
             return Err(FsError::OperationNotPermitted);
@@ -975,7 +949,6 @@ impl SgNode {
         let file = Arc::new(SgFile {
             node: self.clone(),
             read_write: flags & O_ACCMODE == O_RDWR,
-            opener: Opener::of(ctx),
             state: IrqSafeSpinLock::new(FileState {
                 requests: Vec::new(),
                 next_id: 0,
@@ -989,6 +962,9 @@ impl SgNode {
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
         });
         let mut open = self.open.lock();
+        if open.detached {
+            return Err(FsError::NoDevice);
+        }
         let busy = if exclusive {
             !open.files.is_empty()
         } else {
@@ -1015,20 +991,25 @@ impl SgNode {
             let mut open = self.open.lock();
             open.files.retain(|f| !Arc::ptr_eq(f, file));
             open.exclusive = false;
-            open.files.is_empty()
+            // `detach` sees to it otherwise.
+            open.files.is_empty() && open.detached
         };
         // Answers that nobody fetched.
         file.update(|state| {
             state.requests.retain(|r| r.progress == Progress::Active);
         });
-        if unused && self.device.is_gone() {
+        if unused {
             forget(self);
         }
     }
 
     /// `sg_remove_device`: whoever waits has to look again.
     fn detach(&self) {
-        let files = self.open.lock().files.clone();
+        let files = {
+            let mut open = self.open.lock();
+            open.detached = true;
+            open.files.clone()
+        };
         for file in &files {
             file.update(|_| {});
         }
@@ -1100,9 +1081,9 @@ impl FileOps for OpenSg {
     fn open_with(
         &self,
         flags: u32,
-        context: &dyn IoctlContext,
+        _context: &dyn IoctlContext,
     ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        let open = self.node.open(flags, context)?;
+        let open = self.node.open(flags)?;
         Ok(Some(Arc::new(open)))
     }
 
@@ -1261,7 +1242,7 @@ fn build_sysfs(node: &SgNode) -> Arc<Kobject> {
     sg
 }
 
-fn remove_sysfs(node: &SgNode) {
+fn remove_sysfs(node: &SgNode, sg: &Kobject) {
     let name = node.name();
     let info = node.device.info();
     class_register(CLASS).remove_symlink(&name);
@@ -1271,14 +1252,13 @@ fn remove_sysfs(node: &SgNode) {
     {
         chars.remove_symlink(&format!("{SCSI_GENERIC_MAJOR}:{}", node.minor));
     }
+    // Its parent's directory may be gone before it.
+    kobject_emit_uevent(sg, UeventAction::Remove);
     let parent = block_host::scsi_kobject(info).or_else(|| {
         let devices = get_root().get_child("devices")?;
         devices.get_child("virtual")
     });
     if let Some(glue) = parent.as_ref().and_then(|p| p.get_child(CLASS)) {
-        if let Some(sg) = glue.get_child(&name) {
-            kobject_emit_uevent(&sg, UeventAction::Remove);
-        }
         glue.remove_child(&name);
     }
     if let Some(parent) = parent {
@@ -1305,6 +1285,7 @@ fn attach(device: &Arc<ScsiDevice>) {
             open: IrqSafeSpinLock::new(OpenState {
                 files: Vec::new(),
                 exclusive: false,
+                detached: false,
             }),
             jobs: IrqSafeSpinLock::new(Jobs {
                 queue: VecDeque::new(),
@@ -1317,12 +1298,27 @@ fn attach(device: &Arc<ScsiDevice>) {
                 perms: 0o600,
                 access_acl: None,
             }),
+            kobject: IrqSafeSpinLock::new(None),
         });
         nodes.push(node.clone());
         node
     };
     let sg = build_sysfs(&node);
+    *node.kobject.lock() = Some(sg.clone());
     kobject_emit_uevent(&sg, UeventAction::Add);
+    if device.is_gone() {
+        // It went while this was at it, and the hook may have found no node.
+        take_away(&node);
+    }
+}
+
+/// `sg_remove_device`. Once for each node.
+fn take_away(node: &SgNode) {
+    let Some(sg) = node.kobject.lock().take() else {
+        return;
+    };
+    remove_sysfs(node, &sg);
+    node.detach();
 }
 
 fn device_changed(device: &Arc<ScsiDevice>, change: Change) {
@@ -1337,8 +1333,7 @@ fn device_changed(device: &Arc<ScsiDevice>, change: Change) {
                     .cloned()
             };
             if let Some(node) = node {
-                remove_sysfs(&node);
-                node.detach();
+                take_away(&node);
             }
         }
     }

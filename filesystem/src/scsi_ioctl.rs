@@ -24,6 +24,7 @@ use narf_block::scsi_device::{
 };
 use narf_lib::errno::{EACCES, EFAULT, EINVAL, EIO, EMSGSIZE, ENOMEM, ENOTTY, ENXIO, EPERM, EROFS};
 
+use crate::scsi_generic::{BLOCK_SIZE_OF_DEV, FIGETBSZ};
 use crate::IoctlContext;
 
 /// What an ioctl returns: a value, or an errno.
@@ -38,7 +39,6 @@ pub const SG_GET_VERSION_NUM: u32 = 0x2282;
 pub const SG_SCSI_RESET: u32 = 0x2284;
 pub const SG_IO: u32 = 0x2285;
 pub const SCSI_IOCTL_SEND_COMMAND: u32 = 1;
-pub const SCSI_IOCTL_TEST_UNIT_READY: u32 = 2;
 pub const SCSI_IOCTL_START_UNIT: u32 = 5;
 pub const SCSI_IOCTL_STOP_UNIT: u32 = 6;
 pub const CDROMEJECT: u32 = 0x5309;
@@ -456,19 +456,15 @@ fn execute_retrying(
             timeout_ms,
         );
         attempt += 1;
+        // `scsi_noretry_cmd` has a passed-through command that the device
+        // refused with CHECK CONDITION stay refused: a write may have been
+        // done in part.
         let again = match result.host {
-            host_status::DID_OK => match result.sense_header() {
-                _ if matches!(
-                    result.status,
-                    scsi::STATUS_BUSY | scsi::STATUS_TASK_SET_FULL
-                ) =>
-                {
-                    true
-                }
-                // ABORTED COMMAND, and NOT READY that is becoming ready.
-                Some(sense) => sense.key == 0xb || (sense.key, sense.asc, sense.ascq) == (2, 4, 1),
-                None => false,
-            },
+            host_status::DID_OK => matches!(
+                result.status,
+                scsi::STATUS_BUSY | scsi::STATUS_TASK_SET_FULL | scsi::STATUS_TASK_ABORTED
+            ),
+            host_status::DID_ERROR => result.status != scsi::STATUS_RESERVATION_CONFLICT,
             host_status::DID_BUS_BUSY
             | host_status::DID_PARITY
             | host_status::DID_SOFT_ERROR
@@ -519,21 +515,6 @@ fn set_medium_removal(device: &ScsiDevice, prevent: bool) -> Answer {
         device.locked.store(prevent, Ordering::Relaxed);
     }
     Ok(answer)
-}
-
-/// `scsi_test_unit_ready`.
-fn test_unit_ready(device: &ScsiDevice) -> Answer {
-    let mut attempts = NORMAL_RETRIES;
-    loop {
-        let result = execute_retrying(device, &[0; 6], &mut [], false, NORMAL_TIMEOUT_MS, 1);
-        attempts -= 1;
-        let attention = result
-            .sense_header()
-            .is_some_and(|s| s.key == scsi::SENSE_KEY_UNIT_ATTENTION);
-        if result.is_good() || !attention || attempts == 0 {
-            return Ok(result_word(&result));
-        }
-    }
 }
 
 /// `sg_scsi_ioctl`: `struct scsi_ioctl_command`, the lengths of the data to
@@ -627,7 +608,7 @@ pub(crate) fn is_scsi_ioctl(cmd: u32) -> bool {
             | SG_IO
             | SG_SCSI_RESET
             | SCSI_IOCTL_SEND_COMMAND
-            | SCSI_IOCTL_TEST_UNIT_READY
+            | FIGETBSZ
             | SCSI_IOCTL_START_UNIT
             | SCSI_IOCTL_STOP_UNIT
             | CDROM_SEND_PACKET
@@ -681,7 +662,7 @@ pub(crate) fn scsi_ioctl(
         CDROMEJECT => start_stop(device, 2),
         SCSI_IOCTL_START_UNIT => start_stop(device, 1),
         SCSI_IOCTL_STOP_UNIT => start_stop(device, 0),
-        SCSI_IOCTL_TEST_UNIT_READY => test_unit_ready(device),
+        FIGETBSZ => put_int(ctx, arg, BLOCK_SIZE_OF_DEV),
         SCSI_IOCTL_DOORLOCK => set_medium_removal(device, true),
         SCSI_IOCTL_DOORUNLOCK => set_medium_removal(device, false),
         SCSI_IOCTL_GET_IDLUN => {
@@ -736,10 +717,11 @@ pub(crate) fn block_ioctl(
     if !is_scsi_ioctl(cmd) {
         return None;
     }
-    let parent = narf_block::block_devices()
+    let disk = narf_block::block_devices()
         .into_iter()
-        .find(|d| d.name == name)?
-        .parent;
+        .find(|d| d.name == name)?;
+    // A device that is stacked on the whole disk has a parent too.
+    let parent = disk.partno.and(disk.parent);
     let device = scsi_device::of_disk(parent.unwrap_or(name))?;
     if parent.is_some() && !ctx.capable(CAP_SYS_RAWIO) {
         // It would reach past the partition.

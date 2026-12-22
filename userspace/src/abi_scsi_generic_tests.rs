@@ -221,6 +221,19 @@ fn smoke_sg_through_syscalls() -> TestResult {
         if !matches!(again, Some(0..)) {
             return Err("open after the O_EXCL file is closed");
         }
+        // A task with another credential than the opener's, as a set-user-ID
+        // program has one, gets nothing done with the descriptor.
+        let Some(fd @ 0..) = fixture.open(O_RDWR | O_NONBLOCK) else {
+            return Err("a third open");
+        };
+        drop_to_unprivileged_uid()?;
+        let mut raw = [0u8; SG_IO_HDR_LEN];
+        let read = read(fd as u32, &mut raw);
+        let written = write(fd as u32, &raw);
+        close(fd as u32);
+        if (read, written) != (Some(EPERM), Some(EPERM)) {
+            return Err("read and write with another credential than the opener's");
+        }
         Ok(())
     })
 }

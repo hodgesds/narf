@@ -93,6 +93,11 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
 
     if endpoint.ops.sync_io() {
         if let Some(io) = endpoint.ops.user_io() {
+            // `sg_check_file_access`.
+            if !endpoint.description.opener().is_some_and(|c| c.is_current(task)) {
+                ctx.set_return(errno_ret(EPERM));
+                return;
+            }
             let context = handler_sys_ioctl::DeviceIoctlContext::new(endpoint.status_flags);
             match io.write_user(user_ptr, count, &context) {
                 Ok(written) => ctx.set_return(SyscallReturn::ok(written)),

@@ -40,6 +40,7 @@ fn smoke_scsi_sense_data() -> TestResult {
         r.sense[..18] == [0x70, 0, 5, 0, 0, 0, 0, 18, 0, 0, 0, 0, 0x24, 0, 0, 0xce, 0, 2],
         "field pointer, fixed format"
     );
+    check!(r.sense_len == 26, "as long as the sense data say");
     let mut r = ScsiResult::check(true, 5, 0x26, 0);
     r.set_field(4, None, false);
     check!(
@@ -79,6 +80,7 @@ fn smoke_scsi_sense_data() -> TestResult {
             ascq,
         })
     };
+    check!(r.sense_len == 28, "two descriptors are 20 bytes");
     check!(
         header(&r.sense) == is(0x72, 3, 0x11, 4),
         "descriptor format, read"
@@ -157,12 +159,25 @@ fn smoke_scsi_command_lists() -> TestResult {
             && !changes_nothing(DISK, &[0x4d, 1])
             && changes_nothing(DISK, &[0xa3, 0x0c])
             && !changes_nothing(DISK, &[0xa3, 0])
+            && !changes_nothing(DISK, &[0xa3, 0x1f])
             && !changes_nothing(DISK, &[0xa1, 0x11])
             && !changes_nothing(DISK, &[0x2a])
             && !changes_nothing(DISK, &[0xc1])
             && !changes_nothing(DISK, &[]),
         "commands that change something at times"
     );
+    // READ CAPACITY(16) and REMOVE ELEMENT AND TRUNCATE, REPORT ZONES and
+    // ZONE ACTIVATE.
+    check!(
+        changes_nothing(DISK, &[0x9e, 0x10])
+            && !changes_nothing(DISK, &[0x9e, 0x18])
+            && changes_nothing(DISK, &[0x95, 0])
+            && !changes_nothing(DISK, &[0x95, 8]),
+        "service actions"
+    );
+    // BLANK, made up to look like an IDENTIFY DEVICE in ATA PASS-THROUGH(12).
+    let blank = [0xa1, 1, 8, 0, 0, 0, 0, 0, 0, 0xec, 0, 0];
+    check!(!changes_nothing(CD, &blank), "BLANK");
     // UNMAP and READ SUBCHANNEL, ERASE(12) and GET PERFORMANCE.
     for opcode in [0x42, 0xac] {
         check!(

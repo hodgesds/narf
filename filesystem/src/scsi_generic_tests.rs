@@ -198,7 +198,6 @@ fn now<F: Future>(f: F) -> Option<F::Output> {
 /// A caller with some memory, from [`BASE`] on.
 struct User {
     bytes: IrqSafeSpinLock<Vec<u8>>,
-    fsuid: u32,
     raw_io: bool,
     writable: bool,
 }
@@ -215,7 +214,6 @@ impl User {
     fn new(raw_io: bool, writable: bool) -> Self {
         Self {
             bytes: IrqSafeSpinLock::new(alloc::vec![0; 0x4000]),
-            fsuid: 1000,
             raw_io,
             writable,
         }
@@ -285,10 +283,6 @@ impl IoctlContext for User {
 
     fn capable(&self, _cap: u32) -> bool {
         self.raw_io
-    }
-
-    fn fsuid(&self) -> Option<u32> {
-        Some(self.fsuid)
     }
 }
 
@@ -507,7 +501,7 @@ fn sg_io_on_both() -> Outcome {
                 "CHECK CONDITION"
             );
             check!(
-                done.sb_len_wr >= 18
+                done.sb_len_wr == 18
                     && user.get(SENSE, 13)[2] == 2
                     && user.get(SENSE, 13)[12] == 0x3a,
                 "sense data"
@@ -525,6 +519,9 @@ fn sg_io_on_both() -> Outcome {
                 sg_io(&file, hdr, &user) == Err(EFAULT),
                 "a bad command pointer"
             );
+            let mut hdr = user.request(&READ, FROM_DEV, 512);
+            (hdr.dxferp, hdr.iovec_count) = (0, 1);
+            check!(sg_io(&file, hdr, &user) == Err(EFAULT), "pieces at NULL");
             let mut hdr = user.request(&READ, FROM_DEV, 512);
             hdr.dxferp = 0x10;
             check!(
@@ -594,15 +591,6 @@ fn who_may_send_what() -> Outcome {
     check!(
         write == Err(EROFS) && vendor == Err(EROFS) && untouched && read.is_ok(),
         "a protected disk"
-    );
-    // A file that somebody else opened.
-    let mut other = User::new(true, true);
-    other.fsuid = 0;
-    let io = user_io(&file)?;
-    check!(
-        io.read_user(BASE, 88, &other) == Err(EPERM)
-            && io.write_user(BASE, 88, &other) == Err(EPERM),
-        "read and write by others than the opener"
     );
     Ok(())
 }
@@ -804,6 +792,7 @@ fn other_ioctls() -> Outcome {
         "struct scsi_idlun"
     );
     check!(get(0x5386) == Ok(host as i32), "SCSI_IOCTL_GET_BUS_NUMBER");
+    check!(get(2) == Ok(4096), "FIGETBSZ");
     // How far a reset goes: device, target, and the bus, which does it.
     check!(set(0x2284, 1) == Ok(()), "SG_SCSI_RESET");
     check!(

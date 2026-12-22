@@ -1180,7 +1180,9 @@ pub trait RemoteMm: Send + Sync + core::fmt::Debug {
 /// memory of the caller's, like `/dev/sg*`: it gets the caller's buffer as it
 /// is, and the memory through `context`. Both return a count, or an errno;
 /// `EAGAIN` from `read_user` has a blocking caller wait for `POLL_IN` or
-/// `POLL_HUP` and read again.
+/// `POLL_HUP` and read again. Only a caller with the credential that opened the
+/// file gets here: one that was handed the descriptor is refused with `EPERM`,
+/// or it could be made to name memory of a program with more privilege.
 pub trait UserIo {
     fn read_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
     fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
