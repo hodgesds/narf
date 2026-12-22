@@ -146,6 +146,19 @@ if that comes first. A write to a hardware `eventN` may
 hold `EV_LED`, `EV_SND` and `EV_FF` records the device declares and the
 `SYN_REPORT` behind them, nothing else.
 
+`/dev/input/jsN` (13:N), `/dev/input/mouseN` (13:(32+N)) and
+`/dev/input/mice` (13:63) follow `drivers/input/joydev.c` and `mousedev.c`
+(`filesystem/src/devfs_input/legacy.rs`). `mice` is always there; the others
+come and go with their devices, and with them their sysfs nodes beside
+`eventN`, their class and `/sys/dev/char` links, their `-joystick` and
+`-mouse` aliases and their `ADD` and `REMOVE` notifications. Numbers are used
+again, so owner and mode (root, 0600 at first) belong to the device and a
+looked-up node opens whichever device has its number then. A joystick read
+below 8 bytes is `EINVAL`, one of exactly 12 the state in the 0.x layout, any
+other whole events; an unknown request is `EINVAL`. A mouse has no requests
+(`ENOTTY`). `/dev/psaux` is not there, as in a Linux without
+`CONFIG_INPUT_MOUSEDEV_PSAUX`.
+
 `/dev/uinput` follows `drivers/input/misc/uinput.c`. An open describes one
 device (`UI_SET_*BIT`, `UI_DEV_SETUP`, `UI_ABS_SETUP`, or a written `struct
 uinput_user_dev`), `UI_DEV_CREATE` registers it, and `UI_DEV_DESTROY` or the

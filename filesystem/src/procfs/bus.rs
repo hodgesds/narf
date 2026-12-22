@@ -25,8 +25,8 @@
 //! us through a function-pointer hook installed by `narf_drivers_usb` at
 //! boot, identical to the hook pattern used in `procfs/net.rs`.
 //!
-//! For input, `narf_input::evdev::snapshot_devices()` is a public API we
-//! added to the already-in-deps crate — no hook needed.
+//! For input, `narf_input::evdev::ROUTER` has every device, in a crate that
+//! is a dependency already — no hook needed.
 
 extern crate alloc;
 
@@ -313,7 +313,7 @@ impl ProcFile for UsbDevicesFile {
 /// Multi-line input device listing.
 ///
 /// Format mirrors `drivers/input/input.c::input_proc_devices_show`.
-/// Capability bitmaps come from `narf_input::evdev::snapshot_devices()`.
+/// Capability bitmaps come from `narf_input::evdev::ROUTER`.
 ///
 /// ```text
 /// I: Bus=0000 Vendor=0000 Product=0000 Version=0000
@@ -321,7 +321,7 @@ impl ProcFile for UsbDevicesFile {
 /// P: Phys=
 /// S: Sysfs=/devices/virtual/input/input0
 /// U: Uniq=
-/// H: Handlers=kbd event0
+/// H: Handlers=kbd mouse0 event0 js0
 /// B: PROP=0
 /// B: EV=3
 /// B: KEY=<hex-words>
@@ -359,12 +359,11 @@ fn render_bitmap(words: &[u64]) -> String {
 impl ProcFile for InputDevicesFile {
     fn read(&self) -> Vec<u8> {
         use core::fmt::Write as _;
-        let snaps = evdev::snapshot_devices();
         let mut out = String::new();
 
-        for snap in &snaps {
-            let id_num = snap.id.0.saturating_sub(1);
-            let caps = &snap.caps;
+        for node in evdev::ROUTER.nodes() {
+            let id_num = node.id.0.saturating_sub(1);
+            let caps = node.current_caps();
 
             let _ = writeln!(
                 out,
@@ -376,13 +375,21 @@ impl ProcFile for InputDevicesFile {
             let _ = writeln!(out, "S: Sysfs=/devices/platform/narf-input/input{id_num}");
             let _ = writeln!(out, "U: Uniq={}", caps.uniq);
 
-            // H: always include evdev eventN; also kbd when EV_KEY is set.
+            // H: always include evdev eventN; also kbd when EV_KEY is set,
+            // and mouseN and jsN for a device that has them.
             let ev_key_bit = 1u32 << (evdev::EventType::Key as u16);
+            let _ = write!(out, "H: Handlers=");
             if (caps.evbit & ev_key_bit) != 0 {
-                let _ = writeln!(out, "H: Handlers=kbd event{id_num}");
-            } else {
-                let _ = writeln!(out, "H: Handlers=event{id_num}");
+                let _ = write!(out, "kbd ");
             }
+            if let Some(mouse) = node.mouse() {
+                let _ = write!(out, "mouse{} ", mouse.number());
+            }
+            let _ = write!(out, "event{id_num}");
+            if let Some(joystick) = node.joystick() {
+                let _ = write!(out, " js{}", joystick.number());
+            }
+            let _ = writeln!(out);
 
             let _ = writeln!(out, "B: PROP={}", render_bitmap(&caps.propbit.words));
             let _ = writeln!(out, "B: EV={:x}", caps.evbit);
@@ -405,7 +412,8 @@ impl ProcFile for InputDevicesFile {
 
 /// Static list of evdev handler registrations.
 ///
-/// Linux registers: sysrq (minor 64), kbd, mousedev (minor 32), evdev (minor 64).
+/// Linux registers: sysrq (minor 64), kbd, mousedev (minor 32), evdev (minor 64)
+/// and joydev (minor 0).
 /// NARF mirrors this static list.
 ///
 /// ```text
@@ -413,6 +421,7 @@ impl ProcFile for InputDevicesFile {
 /// N: Number=1 Name=kbd
 /// N: Number=2 Name=mousedev Minor=32
 /// N: Number=3 Name=evdev Minor=64
+/// N: Number=4 Name=joydev Minor=0
 /// ```
 #[derive(Debug)]
 struct InputHandlersFile;
@@ -425,6 +434,7 @@ impl ProcFile for InputHandlersFile {
             ("kbd", None),
             ("mousedev", Some(32)),
             ("evdev", Some(64)),
+            ("joydev", Some(0)),
         ];
         let mut out = String::new();
         for (i, &(name, minor)) in HANDLERS.iter().enumerate() {

@@ -40,10 +40,13 @@
 //!   event0   ← DeviceId(1), bound to ROUTER
 //!   event1   ← DeviceId(2)
 //!   ...
+//!   js0      ← the first device that is a joystick
+//!   mouse0   ← the first that points at something
+//!   mice     ← all of those
 //! ```
 //!
-//! `/dev/input/mice` (multiplexed mouse) is deferred to a later wave.
-//! The `EVIOC*` ioctls are in [`evdev_ioctl`], `/dev/uinput` in [`uinput`].
+//! The `EVIOC*` ioctls are in [`evdev_ioctl`], `js*`, `mouse*` and `mice` in
+//! [`legacy`], `/dev/uinput` in [`uinput`].
 
 extern crate alloc;
 
@@ -64,31 +67,52 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext
 
 mod evdev_ioctl;
 pub(crate) mod evdev_tests;
+pub(crate) mod legacy;
+mod legacy_tests;
 mod uinput;
 pub(crate) mod uinput_tests;
 
 pub use uinput::UinputControlFile;
 
-/// Owner and permission bits of one evdev node.
+use legacy::LegacyNode;
+
+/// Owner and permission bits of one `/dev/input` node.
 #[derive(Clone, Copy)]
-struct EvdevNodeMeta {
+struct NodeMeta {
     uid: u32,
     gid: u32,
     perms: u16,
 }
 
-impl EvdevNodeMeta {
-    /// Linux `drivers/input/evdev.c` creates event nodes root-owned at 0660;
-    /// udev assigns the `input` group afterwards.
-    const DEFAULT: Self = Self {
-        uid: 0,
-        gid: 0,
-        perms: 0o660,
-    };
+/// Which node a [`NodeMeta`] is of. All but `mice` are named by their
+/// device, since `jsN` and `mouseN` may be another's later on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKey {
+    Event(DeviceId),
+    Joystick(DeviceId),
+    Mouse(DeviceId),
+    Mice,
 }
 
-/// Per-event-node ownership and permissions, keyed by event number. A node
-/// absent from the table carries [`EvdevNodeMeta::DEFAULT`].
+impl NodeKey {
+    /// Linux `drivers/input/evdev.c` creates event nodes root-owned at 0660;
+    /// udev assigns the `input` group afterwards. The other nodes have
+    /// devtmpfs's own 0600 until then.
+    fn default_meta(self) -> NodeMeta {
+        let perms = match self {
+            Self::Event(_) => 0o660,
+            Self::Joystick(_) | Self::Mouse(_) | Self::Mice => 0o600,
+        };
+        NodeMeta {
+            uid: 0,
+            gid: 0,
+            perms,
+        }
+    }
+}
+
+/// Per-node ownership and permissions. A node absent from the table carries
+/// [`NodeKey::default_meta`].
 ///
 /// This CANNOT live on `InputEventFile`: every `open("/dev/input/eventN")`
 /// builds a fresh one (see the type's docs), so a chown recorded on the
@@ -113,27 +137,26 @@ impl EvdevNodeMeta {
 /// device ids monotonically and never recycles them, so a replugged device
 /// gets a fresh node rather than inheriting the previous occupant's uid/gid —
 /// an invariant pinned by `smoke_evdev_device_ids_are_never_recycled`.
-static EVDEV_NODE_META: IrqSafeSpinLock<Vec<(u32, EvdevNodeMeta)>> =
+static EVDEV_NODE_META: IrqSafeSpinLock<Vec<(NodeKey, NodeMeta)>> =
     IrqSafeSpinLock::new(Vec::new());
 
-fn evdev_meta(event_num: u32) -> EvdevNodeMeta {
+fn node_meta(node: NodeKey) -> NodeMeta {
     EVDEV_NODE_META
         .lock()
         .iter()
-        .find(|(n, _)| *n == event_num)
-        .map(|(_, meta)| *meta)
-        .unwrap_or(EvdevNodeMeta::DEFAULT)
+        .find(|(key, _)| *key == node)
+        .map_or_else(|| node.default_meta(), |(_, meta)| *meta)
 }
 
-fn evdev_meta_update(event_num: u32, f: impl FnOnce(&mut EvdevNodeMeta)) {
+fn node_meta_update(node: NodeKey, f: impl FnOnce(&mut NodeMeta)) {
     let mut table = EVDEV_NODE_META.lock();
-    if let Some(entry) = table.iter_mut().find(|(n, _)| *n == event_num) {
+    if let Some(entry) = table.iter_mut().find(|(key, _)| *key == node) {
         f(&mut entry.1);
         return;
     }
-    let mut meta = EvdevNodeMeta::DEFAULT;
+    let mut meta = node.default_meta();
     f(&mut meta);
-    table.push((event_num, meta));
+    table.push((node, meta));
 }
 
 // ── Event-record sizes ────────────────────────────────────────────────────────
@@ -492,7 +515,7 @@ impl FileOps for InputEventFile {
     ///
     /// Ref: Linux `drivers/input/evdev.c` — evdev uses major 13.
     fn stat(&self) -> Stat {
-        let meta = evdev_meta(self.event_num);
+        let meta = node_meta(NodeKey::Event(self.device_id));
         Stat {
             size: 0,
             blocks: 0,
@@ -508,7 +531,7 @@ impl FileOps for InputEventFile {
     }
 
     fn owners(&self) -> (u32, u32) {
-        let meta = evdev_meta(self.event_num);
+        let meta = node_meta(NodeKey::Event(self.device_id));
         (meta.uid, meta.gid)
     }
 
@@ -516,7 +539,7 @@ impl FileOps for InputEventFile {
     /// [`EVDEV_NODE_META`] so it survives this fd's close and is visible to
     /// the compositor's later open.
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        evdev_meta_update(self.event_num, |meta| {
+        node_meta_update(NodeKey::Event(self.device_id), |meta| {
             meta.uid = uid;
             meta.gid = gid;
         });
@@ -526,7 +549,9 @@ impl FileOps for InputEventFile {
     /// `chmod` — udev's `MODE="0660"`. Masked to the permission bits;
     /// the file type is fixed by the node.
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        evdev_meta_update(self.event_num, |meta| meta.perms = perms & 0o7777);
+        node_meta_update(NodeKey::Event(self.device_id), |meta| {
+            meta.perms = perms & 0o7777;
+        });
         Box::pin(async { Ok(()) })
     }
 
@@ -603,6 +628,7 @@ impl Drop for InputEventFile {
 ///
 /// `lookup("eventN")` maps to `DeviceId(N+1)` and creates a fresh
 /// `InputEventFile` bound to that id if the device is still alive.
+/// `jsN`, `mouseN` and `mice` are [`legacy::LegacyInputFile`]s.
 ///
 /// Device kind defaults to `Hardware`; the `UserDevice` path is wired
 /// separately when a uinput device is created (future work — for now
@@ -714,8 +740,8 @@ pub(crate) fn __reset_input_links_for_test() {
 }
 
 /// One `/dev/input/by-id` or `/dev/input/by-path` directory. Entries
-/// are symlinks to `../eventN`, regenerated from the live router on
-/// every lookup/enumeration so replug + removal stay consistent.
+/// are symlinks to `../eventN` and the like, regenerated from the live
+/// router on every lookup/enumeration so replug + removal stay consistent.
 /// Also supports dynamic symlink creation and unlinking by udev.
 #[derive(Debug)]
 struct DevInputAliasDir {
@@ -730,11 +756,29 @@ impl DevInputAliasDir {
         }
     }
 
-    fn entries(&self) -> Vec<(String, DeviceId)> {
-        narf_input::evdev::snapshot_devices()
-            .iter()
-            .filter_map(|snap| input_alias_name(self.kind, &snap.caps).map(|name| (name, snap.id)))
-            .collect()
+    /// The generated aliases, each with the name of its node.
+    ///
+    /// udev's `60-persistent-input.rules` gives the nodes beside `eventN`
+    /// the same name without `event-`.
+    fn entries(&self) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        for node in ROUTER.nodes() {
+            let caps = node.current_caps();
+            let Some(alias) = input_alias_name(self.kind, &caps) else {
+                continue;
+            };
+            let class = alias_class_suffix(&caps);
+            if let Some(class) = class.strip_prefix("-event-") {
+                let stem = alias.strip_suffix(class).unwrap_or(&alias);
+                let stem = stem.strip_suffix("event-").unwrap_or(stem);
+                for legacy in LegacyNode::of(&node) {
+                    entries.push((alloc::format!("{stem}{class}"), legacy.name()));
+                }
+            }
+            let event = alloc::format!("event{}", node.id.0.saturating_sub(1));
+            entries.push((alias, event));
+        }
+        entries
     }
 }
 
@@ -750,11 +794,10 @@ impl DirOps for DevInputAliasDir {
         if let Some(file) = crate::devfs::dynamic_lookup_file(self.dynamic_map(), name) {
             return Some(file);
         }
-        let (_, id) = self.entries().into_iter().find(|(n, _)| n == name)?;
-        let event_n = id.0.saturating_sub(1);
+        let (_, node) = self.entries().into_iter().find(|(n, _)| n == name)?;
         Some(crate::devfs::symlink_file(
             name,
-            alloc::format!("../event{}", event_n),
+            alloc::format!("../{node}"),
         ))
     }
 
@@ -810,7 +853,9 @@ impl DirOps for DevInputDir {
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         // Accept "eventN" where N is the 0-based device index.
-        let n_str = name.strip_prefix("event")?;
+        let Some(n_str) = name.strip_prefix("event") else {
+            return LegacyNode::lookup(name).map(|file| Arc::new(file) as Arc<dyn FileOps>);
+        };
         let n: u32 = n_str.parse().ok()?;
         let device_id = DeviceId(n.checked_add(1)?);
         let file = InputEventFile::prototype(device_id, DeviceKind::Hardware)?;
@@ -847,10 +892,14 @@ impl DirOps for DevInputDir {
         let mut entries: Vec<(String, FileType)> = alloc::vec![
             (String::from("by-id"), FileType::Dir),
             (String::from("by-path"), FileType::Dir),
+            (LegacyNode::Mice.name(), FileType::Special),
         ];
-        for id in ROUTER.device_ids() {
-            let n = id.0.saturating_sub(1);
+        for node in ROUTER.nodes() {
+            let n = node.id.0.saturating_sub(1);
             entries.push((alloc::format!("event{}", n), FileType::Special));
+            for legacy in LegacyNode::of(&node) {
+                entries.push((legacy.name(), FileType::Special));
+            }
         }
         entries.into_iter().skip(cursor).take(max).collect()
     }

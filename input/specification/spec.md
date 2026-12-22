@@ -126,8 +126,8 @@ All code is derived strictly from the references below.
   console as well; the physical release that follows reports `MSC_SCAN`
   alone. A producer that looks the code up itself calls
   `DeviceNode::settle_press` after a press, for a remap in between.
-  `DeviceNode::current_caps`, and with it `Router::caps` and
-  `snapshot_devices`, include those changes and the axis ranges
+  `DeviceNode::current_caps`, and with it `Router::caps`, include those
+  changes and the axis ranges
   `DeviceNode::set_abs` (`EVIOCSABS`) set; `DeviceNode::caps` stays as
   registered. Scancodes are Linux's: for i8042 the set-1 make code, `| 0x80`
   behind an `0xE0` prefix, in a dense 512-entry table (atkbd); for HID
@@ -155,6 +155,23 @@ All code is derived strictly from the references below.
   for uploads and erases only, and to stop an effect being erased. The same
   sink hears of each reader that opens and closes the device
   (`OutputSink::client_opened` / `client_closed`, Linux `input_dev::open`).
+- `joydev` and `mousedev`: a device that Linux's `joydev_match` or
+  `mousedev_ids` accepts gets a `Joydev` or a `Mousedev`
+  (`DeviceNode::joystick` / `mouse`) at registration, with the lowest free
+  number of 16 or 31. The number is free again once the `Removed` observer
+  has run. LINUX-GAP: a device past the last number gets none. Both hear
+  every event of the device that it declares and that changes something, and
+  none while an evdev client holds the grab. Nothing is followed while nobody
+  has them open; the first open reads the axes afresh. Opens count as the
+  device's (`OutputSink::client_opened`).
+  - `JoystickReader` is one open of a joystick: `struct js_event` records,
+    one `JS_EVENT_INIT` per button and axis first and again after falling 64
+    events behind, axes scaled by their `struct js_corr`, and the maps and
+    corrections the `JSIOC*` requests change, which are the device's.
+  - `MouseReader` is one open of a mouse, or of all of them (`open_mice`),
+    with its own PS/2, IntelliMouse or Explorer emulation. A read is at most
+    one packet or answer. `mice` opens every device while it is open itself,
+    later ones as they are registered, and never hangs up.
 - `evdev` input filter: `DeviceNode::dispatch_change` is `dispatch` with the
   rules of Linux `input_event`: a key, switch, LED or axis that already has
   the value reported is left out (an MT axis compared in its slot, and
