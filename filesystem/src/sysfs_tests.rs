@@ -483,6 +483,23 @@ fn smoke_sysfs_gamepad_tagged_id_input_joystick() -> TestResult {
     if !uevent.contains("ID_INPUT_KEYBOARD=1") || uevent.contains("ID_INPUT_JOYSTICK") {
         return TestResult::Fail("a keyboard with every key is no joystick");
     }
+
+    // Pedals: two axes and nothing else.
+    let mut pedals = DeviceCaps::new();
+    pedals.add_abs_info(abs::ABS_GAS, AxisInfo::default());
+    pedals.add_abs_info(abs::ABS_BRAKE, AxisInfo::default());
+    if !crate::sysfs::evdev_caps_uevent(&pedals).contains("ID_INPUT_JOYSTICK=1") {
+        return TestResult::Fail("pedals not tagged ID_INPUT_JOYSTICK");
+    }
+    // A pad's motion sensors: six axes and no key.
+    let mut motion = DeviceCaps::new();
+    for axis in abs::ABS_X..=abs::ABS_RZ {
+        motion.add_abs_info(axis, AxisInfo::default());
+    }
+    let uevent = crate::sysfs::evdev_caps_uevent(&motion);
+    if !uevent.contains("ID_INPUT_ACCELEROMETER=1") || uevent.contains("ID_INPUT_JOYSTICK") {
+        return TestResult::Fail("motion sensors not tagged ID_INPUT_ACCELEROMETER");
+    }
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_sysfs_gamepad_tagged_id_input_joystick);

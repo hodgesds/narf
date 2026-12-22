@@ -21,17 +21,28 @@
 //! LINUX-GAPs:
 //! - no battery strength, no wheel resolution multiplier (it stays at 1, the
 //!   device's default) and no force feedback through the PID page;
-//! - a touch pad's button type is not asked for, and a touch screen is not
-//!   told its input mode;
-//! - a tablet decoded by fields (a Digitizer application, or a pen without
-//!   report ids) reports its switches as they are: no tool change on Invert
+//! - no autorepeat events (`EV_REP`), which the input core does not make;
+//! - touch devices are read as I2C-HID reads them. There are as many fingers
+//!   as one report has places for, a touch screen's frame is one report, a
+//!   touch pad's buttons follow the Win8 rule whatever its class, and
+//!   `ABS_MT_TOOL_TYPE`, a hovering class's `ABS_MT_DISTANCE` and a pen's
+//!   `BTN_TOOL_RUBBER` are declared whether the descriptor has them or not.
+//!   There is no `MSC_TIMESTAMP`, `ABS_MT_ORIENTATION` or `ABS_DISTANCE`;
+//! - a touch device is not asked for its contact maximum or button type, nor
+//!   told its input mode (a touch screen) or its latency and switch modes;
+//! - a node for each report and application of a touch device, also for the
+//!   mouse that Linux leaves out with a touch screen older than Win8;
+//! - a tablet decoded by fields (a Digitizer application, or a pen or touch
+//!   pad without report ids) reports its switches as they are: no tool change on Invert
 //!   or Eraser, and no `BTN_TOUCH` from pressure alone;
 //! - a field of more than 32 bits, which Linux cuts to 32, is not read;
 //! - collections count by nesting, not by type: the outermost is the
 //!   application, the innermost the physical one;
 //! - each usage of a D-pad field is mapped, where Linux maps the first;
+//! - at most 127 steps of volume knobs are taken from one report;
 //! - the parser takes some descriptors that Linux refuses (Report ID 0, an
-//!   unclosed collection, a maximum below the minimum).
+//!   unclosed collection, a maximum below the minimum), and refuses more than
+//!   16 nested collections and items of the reserved type.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -88,6 +99,7 @@ const TELEPHONY: u16 = 0x0b;
 const CONSUMER: u16 = 0x0c;
 const DIGITIZER: u16 = 0x0d;
 const PHYSICAL_INTERFACE: u16 = 0x0f;
+const TIP_SWITCH: (u16, u16) = (DIGITIZER, 0x42);
 const BATTERY: u16 = 0x85;
 const CAMERA: u16 = 0x90;
 const HP_VENDOR: u16 = 0xff7f;
@@ -161,6 +173,7 @@ fn physical(field: &Field) -> u32 {
 /// values." Usages in excess are declared all the same.
 fn usages(field: &Field) -> Vec<u32> {
     let mut list: Vec<u32> = field
+        .as_linux
         .usage_ranges
         .iter()
         .flat_map(|&(page, first, last)| (first..=last).map(move |id| full(page, id)))
@@ -178,9 +191,9 @@ fn usages(field: &Field) -> Vec<u32> {
 /// `hidinput_calc_abs_res`: units per millimetre of a position, per radian
 /// of an angle.
 fn resolution(field: &Field, axis: u16) -> i32 {
-    let (min, max) = field.logical_range;
+    let (min, max) = field.as_linux.logical_range;
     let mut logical = i64::from(max) - i64::from(min);
-    let (min, max) = field.physical_range;
+    let (min, max) = field.as_linux.physical_range;
     let mut physical = i64::from(max) - i64::from(min);
     if logical <= 0 || physical <= 0 {
         return 0;
@@ -356,7 +369,7 @@ impl Draft {
                     None => Target::Nothing,
                 }
             }
-            // Battery strength; run time to empty and charging of a battery.
+            // Battery strength; the charge of a battery, and whether it is charging.
             DEVICE_CONTROLS if id == 0x20 => Target::Nothing,
             BATTERY if matches!(id, 0x44 | 0x65) => Target::Nothing,
             // Undefined, force feedback, custom, and the vendor pages of
@@ -497,7 +510,7 @@ impl Draft {
 
     /// `map_abs_clear`, and the axis's range.
     fn abs(&mut self, field: &Field, code: u16) -> Target {
-        let (min, max) = field.logical_range;
+        let (min, max) = field.as_linux.logical_range;
         // "(b - a) >> 8, (b - a) >> 4"
         let range = i64::from(max) - i64::from(min);
         let (fuzz, flat) = match application(field) {
@@ -809,10 +822,12 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
                 })
                 .collect();
             let mut layout = Field {
-                logical_max: field.logical_range.1,
+                logical_max: field.as_linux.logical_range.1,
                 ..field.clone()
             };
-            if usages.iter().any(|usage| usage.hid == RADIO_BUTTON) {
+            if application(field) == GD_WIRELESS_RADIO
+                && usages.iter().any(|usage| usage.hid == RADIO_BUTTON)
+            {
                 // "We need to simulate the btn release"
                 layout.flags.insert(FieldFlags::RELATIVE);
             }
@@ -947,16 +962,59 @@ fn identity(info: &HidInfo, name: &str) -> DeviceCaps {
     caps
 }
 
+/// Most elements of an item that [`elements`] looks at one by one.
+const MAX_SPLIT: u32 = 64;
+
+/// A variable field as one field for each element, with its one usage and
+/// the ranges as Linux reads them, which is what the decoders of touch
+/// devices and pens take. Tip Switch goes first, since a contact begins
+/// there. Any other field stays whole.
+fn elements(field: &Field) -> Vec<Field> {
+    let hids = usages(field);
+    if !field.flags.contains(FieldFlags::VARIABLE)
+        || field.flags.contains(FieldFlags::CONSTANT)
+        || hids.is_empty()
+        || field.report_count > MAX_SPLIT
+    {
+        return vec![field.clone()];
+    }
+    let mut split: Vec<Field> = hids
+        .iter()
+        .zip(0..field.report_count)
+        .map(|(&hid, at)| {
+            let (page, id) = ((hid >> 16) as u16, hid as u16);
+            Field {
+                usage_page: page,
+                usages: vec![(page, id)],
+                usage_min: None,
+                usage_max: None,
+                logical_max: field.as_linux.logical_range.1,
+                physical_max: field.as_linux.physical_range.1,
+                report_count: 1,
+                bit_offset: field.bit_offset + at * field.report_size,
+                ..field.clone()
+            }
+        })
+        .collect();
+    split.sort_by_key(|field| field.usages[0] != TIP_SWITCH);
+    split
+}
+
 /// `parsed` as far as one application's input report goes. The detectors
 /// look through all fields, and another report's are not to be mistaken for
 /// these. Features stay, since a touch pad's mode may be an application of
 /// its own.
 fn only(parsed: &ReportDescriptor, id: u8, wanted: u32) -> ReportDescriptor {
-    let fields = parsed.fields.iter().filter(|field| {
-        field.kind != FieldKind::Input || (field.report_id == id && application(field) == wanted)
-    });
+    let mut fields = Vec::new();
+    for field in &parsed.fields {
+        if field.kind != FieldKind::Input {
+            fields.push(field.clone());
+        } else if field.report_id == id && application(field) == wanted {
+            fields.extend(elements(field));
+        }
+    }
     ReportDescriptor {
-        fields: fields.cloned().collect(),
+        fields,
         has_report_ids: parsed.has_report_ids,
         top_level_apps: vec![((wanted >> 16) as u16, wanted as u16)],
         collections: Vec::new(),
@@ -984,7 +1042,6 @@ const Y_AXES: [u16; 2] = [abs::ABS_Y, abs::ABS_MT_POSITION_Y];
 
 /// What hid-multitouch binds, and pens: the decoder of the input report that
 /// begins with `first`, and its node's capabilities.
-#[inline(never)]
 fn touch_decoder(
     hid: &Arc<HidDevice>,
     parsed: &ReportDescriptor,
@@ -992,63 +1049,95 @@ fn touch_decoder(
     first: &Field,
 ) -> Option<(Decoder, DeviceCaps)> {
     let info = hid.info();
-    let id = first.report_id;
     let application = application(first);
-    if !matches!(
-        application,
-        DG_PEN | DG_STYLUS | DG_TOUCHSCREEN | DG_TOUCHPAD
-    ) {
-        return None;
-    }
-    let alone = only(parsed, id, application);
-    let named = identity(info, &node_name(info, parsed, application));
-    if matches!(application, DG_PEN | DG_STYLUS) {
-        // The decoder takes the first byte for the id, so there has to be one.
-        let profile = pen::detect(&alone).filter(|_| id != 0)?;
-        let mut caps = build_pen_caps(&profile, &named);
-        set_resolution(&mut caps, &X_AXES, Some(&profile.fields.x.field));
-        set_resolution(&mut caps, &Y_AXES, Some(&profile.fields.y.field));
-        let decoder = Decoder::Pen(Box::new((profile, PenPumpState::default())));
-        return Some((decoder, caps));
-    }
-    if !group.is_multitouch() {
-        return None;
-    }
+    // The decoders of pens and touch pads take the first byte for the id, so
+    // there has to be one.
+    let numbered = first.report_id != 0;
+    let decoder = match application {
+        DG_PEN | DG_STYLUS if numbered => pen_decoder,
+        DG_TOUCHPAD if numbered && group.is_multitouch() => touchpad_decoder,
+        DG_TOUCHSCREEN if group.is_multitouch() => touchscreen_decoder,
+        _ => return None,
+    };
     let fallback = if group == HidGroup::MultitouchWin8 {
         MtClass::Win8
     } else {
         MtClass::Default
     };
-    let class = mt_class_for_device(info.vendor as u16, info.product as u16, fallback);
-    let quirks = |confidence| {
-        quirks_with_confidence(lookup_class(class).quirks, class.is_win8_ptp(), confidence)
+    // `mt_input_configured`: "we do not set suffix = "Touchscreen""
+    let name = if application == DG_TOUCHSCREEN {
+        info.name.clone()
+    } else {
+        node_name(info, parsed, application)
     };
-    if application == DG_TOUCHPAD {
-        // As for a pen.
-        let profile = ptp::detect(&alone).filter(|_| id != 0)?;
-        let mut caps = build_ptp_caps(&profile, &named, ButtonType::Unknown);
-        let contact = profile.contacts.first();
-        set_resolution(&mut caps, &X_AXES, contact.and_then(|c| c.x.as_ref()));
-        set_resolution(&mut caps, &Y_AXES, contact.and_then(|c| c.y.as_ref()));
-        let quirks = quirks(profile.contacts.iter().any(|c| c.confidence.is_some()));
+    decoder(&Touch {
+        hid,
+        report: only(parsed, first.report_id, application),
+        named: identity(info, &name),
+        class: mt_class_for_device(info.vendor as u16, info.product as u16, fallback),
+    })
+}
+
+/// A report that one of the three below may take.
+struct Touch<'a> {
+    hid: &'a Arc<HidDevice>,
+    report: ReportDescriptor,
+    named: DeviceCaps,
+    class: MtClass,
+}
+
+impl Touch<'_> {
+    /// The quirks of its class, and the axis that goes with them.
+    fn quirks(&self, confidence: bool, caps: &mut DeviceCaps) -> MtQuirks {
+        let quirks = quirks_with_confidence(
+            lookup_class(self.class).quirks,
+            self.class.is_win8_ptp(),
+            confidence,
+        );
         if quirks.contains(MtQuirks::HOVERING) {
-            add_mt_distance_axis(&mut caps);
+            add_mt_distance_axis(caps);
         }
-        if let Some(mode) = ptp::build_mode_feature_report(&profile, MODE_TOUCHPAD) {
-            set_feature(hid.clone(), mode);
-        }
-        let state = PtpPumpState::new(profile.contacts_max, quirks);
-        return Some((Decoder::Touchpad(Box::new((profile, state))), caps));
+        quirks
     }
-    let profile = touchscreen::detect(&alone)?;
-    let mut caps = build_touchscreen_caps(&profile, &named);
-    let contact = profile.contacts.first();
+}
+
+// Each on its own, since the profiles are large.
+
+#[inline(never)]
+fn pen_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
+    let state = Box::new((pen::detect(&touch.report)?, PenPumpState::default()));
+    let fields = &state.0.fields;
+    let mut caps = build_pen_caps(&state.0, &touch.named);
+    set_resolution(&mut caps, &X_AXES, Some(&fields.x.field));
+    set_resolution(&mut caps, &Y_AXES, Some(&fields.y.field));
+    Some((Decoder::Pen(state), caps))
+}
+
+#[inline(never)]
+fn touchpad_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
+    let profile = ptp::detect(&touch.report)?;
+    let mut caps = build_ptp_caps(&profile, &touch.named, ButtonType::Unknown);
+    let contacts = &profile.contacts;
+    let contact = contacts.first();
     set_resolution(&mut caps, &X_AXES, contact.and_then(|c| c.x.as_ref()));
     set_resolution(&mut caps, &Y_AXES, contact.and_then(|c| c.y.as_ref()));
-    let quirks = quirks(profile.contacts.iter().any(|c| c.confidence.is_some()));
-    if quirks.contains(MtQuirks::HOVERING) {
-        add_mt_distance_axis(&mut caps);
+    let quirks = touch.quirks(contacts.iter().any(|c| c.confidence.is_some()), &mut caps);
+    if let Some(mode) = ptp::build_mode_feature_report(&profile, MODE_TOUCHPAD) {
+        set_feature(touch.hid.clone(), mode);
     }
+    let state = PtpPumpState::new(profile.contacts_max, quirks);
+    Some((Decoder::Touchpad(Box::new((profile, state))), caps))
+}
+
+#[inline(never)]
+fn touchscreen_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
+    let profile = touchscreen::detect(&touch.report)?;
+    let mut caps = build_touchscreen_caps(&profile, &touch.named);
+    let contacts = &profile.contacts;
+    let contact = contacts.first();
+    set_resolution(&mut caps, &X_AXES, contact.and_then(|c| c.x.as_ref()));
+    set_resolution(&mut caps, &Y_AXES, contact.and_then(|c| c.y.as_ref()));
+    let quirks = touch.quirks(contacts.iter().any(|c| c.confidence.is_some()), &mut caps);
     let state = TouchPumpState::new(quirks);
     Some((Decoder::Touchscreen(Box::new((profile, state))), caps))
 }
@@ -1297,11 +1386,7 @@ impl Frame<'_> {
     fn key(&mut self, layout: &Field, hid: u32, default: u16, pressed: bool) {
         let code = self.node.keycode_for(hid, default);
         if code == key::KEY_RESERVED {
-            // Mapped to nothing: the scancode alone, to find it by. A usage
-            // that never was a key does not say even that.
-            if pressed && default != key::KEY_RESERVED {
-                self.emit(EventType::Msc, msc::MSC_SCAN, hid as i32);
-            }
+            // Mapped to nothing, or never a key.
             return;
         }
         if self.node.is_key_down(code) == pressed {
@@ -1471,7 +1556,12 @@ impl HidGeneric {
             }
             Decoder::Touchscreen(touch) => {
                 let (profile, state) = touch.as_mut();
-                if let Ok(decoded) = touchscreen::decode_input(profile, &data) {
+                if let Ok(mut decoded) = touchscreen::decode_input(profile, &data) {
+                    if profile.contact_count.is_none() {
+                        // `mt_post_parse`: with no count to go by, every
+                        // contact is looked at, also the lifted ones.
+                        decoded.contact_count = decoded.contacts.len().min(255) as u8;
+                    }
                     pump_touchscreen_frame_to_evdev(profile, state, &decoded, Some(node));
                 }
             }

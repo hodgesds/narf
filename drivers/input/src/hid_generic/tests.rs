@@ -511,6 +511,40 @@ fn smoke_hid_generic_touchscreen() -> TestResult {
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_touchscreen);
 
+/// A finger with its switches in one item and its coordinates in another,
+/// 16 bits unsigned, and no contact count.
+fn smoke_hid_generic_packed_touchscreen() -> TestResult {
+    run(|| {
+        let rig = Rig::new(vec![
+            0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x09, 0x22, 0xa1, 0x02, 0x09, 0x32, 0x09, 0x42,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+            0x09, 0x51, 0x25, 0x0f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
+            0x09, 0x31, 0x26, 0xff, 0xff, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0, 0xc0,
+        ]);
+        let client = rig.client(0)?;
+        let axis = client.node().caps.abs_info(abs::ABS_MT_POSITION_Y);
+        check(
+            axis.is_some_and(|axis| (axis.min, axis.max) == (0, 0xffff)),
+            "the range of Y",
+        )?;
+        let events = rig.after(&client, &[0x03, 5, 0x00, 0xff, 0x02, 0x01]);
+        check(
+            events.contains(&(EV_ABS, abs::ABS_MT_POSITION_X, 0xff00))
+                && events.contains(&(EV_ABS, abs::ABS_MT_POSITION_Y, 0x0102)),
+            "a finger goes down",
+        )?;
+        check(
+            rig.after(&client, &[0x00, 5, 0x00, 0xff, 0x02, 0x01])
+                .contains(&(EV_ABS, abs::ABS_MT_TRACKING_ID, -1)),
+            "and lifts",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_packed_touchscreen
+);
+
 fn smoke_hid_generic_no_input() -> TestResult {
     run(|| {
         // A vendor collection of 8 bytes in and out: nothing for evdev.
@@ -544,6 +578,15 @@ fn smoke_hid_generic_odd_descriptors() -> TestResult {
         narf_input::__reset_modifiers_for_test();
         check(rig.wire.0.lock().outputs.is_empty(), "nothing to send")?;
         drop(client);
+
+        // A keyboard whose Usage Page comes after its usage.
+        let mut late = keyboard(None);
+        late[..4].copy_from_slice(&[0x09, 0x06, 0x05, 0x01]);
+        let rig = Rig::new(late);
+        check(
+            rig.nodes.len() == 1 && rig.client(0)?.node().caps.keybit.get(30),
+            "the page counts for the usage before it",
+        )?;
 
         // Game pad buttons 0xff00 to 0xffff.
         let rig = Rig::new(vec![
@@ -633,7 +676,7 @@ fn smoke_hid_generic_touchscreen_with_pen() -> TestResult {
             );
             let (touch_caps, pen_caps) = (&touch.node().caps, &pen.node().caps);
             check(
-                touch_caps.absbit.get(abs::ABS_MT_SLOT) && touch_caps.name == "Rig Touchscreen",
+                touch_caps.absbit.get(abs::ABS_MT_SLOT) && touch_caps.name == "Rig",
                 "the touch screen",
             )?;
             check(

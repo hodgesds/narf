@@ -175,7 +175,7 @@ pub fn detect(d: &ReportDescriptor) -> Option<TouchscreenProfile> {
                     }
                     continue;
                 }
-                u if u == digitizer::TOUCH_VALID => {
+                u if u == digitizer::TOUCH_VALID || u == digitizer::CONFIDENCE => {
                     if let Some(c) = current.as_mut() {
                         c.confidence = Some(f.clone());
                     }

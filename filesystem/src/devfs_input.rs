@@ -450,10 +450,10 @@ impl FileOps for InputEventFile {
     /// write changes no state. Anything else — an `EV_KEY` record above
     /// all, a mixed buffer, a code the device does not declare, any record
     /// for a device with no such outputs, or a malformed length — is
-    /// `PermissionDenied`. A write is ignored while another client holds the
-    /// grab (`input_inject_event`). Accepted records flow through
-    /// `ROUTER.dispatch`, which updates the core's state, plays the effects
-    /// and fires the producer's output hook.
+    /// `PermissionDenied`. Another client's grab does not matter: the
+    /// clients of a device are one `input_handle`. Accepted records flow
+    /// through `ROUTER.dispatch`, which updates the core's state, plays the
+    /// effects and fires the producer's output hook.
     fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
         if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
             return Err(FsError::PermissionDenied);
@@ -481,10 +481,8 @@ impl FileOps for InputEventFile {
             ev.time = narf_time::monotonic_ns();
             events.push(ev);
         }
-        if !self.reader()?.is_grabbed_by_another() {
-            for ev in events {
-                ROUTER.dispatch(self.device_id, ev);
-            }
+        for ev in events {
+            ROUTER.dispatch(self.device_id, ev);
         }
         Ok(buf.len())
     }

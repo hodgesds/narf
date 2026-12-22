@@ -53,6 +53,7 @@
 //! descriptor.
 
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// Error returned by [`parse`].
@@ -182,13 +183,21 @@ pub struct Field {
     /// `Usage` Local item. Empty if the field lives at descriptor
     /// top level.
     pub collection_path: Vec<(u16, u16)>,
-    /// Every usage of the item in the order declared, ranges included:
-    /// page, first and last id. A `Usage Page` that came after the usages
-    /// counts for them (`hid_concatenate_last_usage_page`).
+    /// The item as Linux reads it, where the members above do not.
+    pub as_linux: Box<AsLinux>,
+}
+
+/// What Linux's `hid_parser_main` makes of an item. The members of
+/// [`Field`] stay as the decoders written against them expect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsLinux {
+    /// Every usage in the order declared, ranges included: page, first and
+    /// last id. A `Usage Page` that came after the usages counts for them
+    /// (`hid_concatenate_last_usage_page`).
     pub usage_ranges: Vec<(u16, u16, u16)>,
-    /// Logical Minimum and Maximum as Linux reads them: a maximum is
-    /// unsigned, by the size of its own item, unless the minimum is
-    /// negative. `logical_max` above is always the signed value.
+    /// Logical Minimum and Maximum. The maximum is unsigned, by the size of
+    /// its own item, unless the minimum is negative;
+    /// [`Field::logical_max`] is always the signed value.
     pub logical_range: (i32, i32),
     /// The same for the physical range.
     pub physical_range: (i32, i32),
@@ -298,7 +307,7 @@ struct GlobalState {
     logical_max: i32,
     physical_min: i32,
     physical_max: i32,
-    /// See [`Field::logical_range`].
+    /// See [`AsLinux::logical_range`].
     logical_max_linux: i32,
     physical_max_linux: i32,
     unit: u32,
@@ -316,7 +325,7 @@ struct LocalState {
     ranges: Vec<UsageRange>,
 }
 
-/// See [`Field::usage_ranges`].
+/// See [`AsLinux::usage_ranges`].
 #[derive(Debug)]
 struct UsageRange {
     page: u16,
@@ -327,26 +336,24 @@ struct UsageRange {
 }
 
 impl LocalState {
-    /// `hid_concatenate_last_usage_page`: "The last declared Usage Page
-    /// item applies", to the usages at the end that named none, if it is
-    /// not the one they were read under.
+    /// `hid_concatenate_last_usage_page`: from the last usage back, those
+    /// that named no page get `page`, up to one that has it already.
     fn usage_ranges(&self, page: u16) -> Vec<(u16, u16, u16)> {
-        let read_under = self.ranges.last().map_or(page, |last| last.page);
-        let late = self
+        let mut ranges: Vec<_> = self
             .ranges
             .iter()
-            .rev()
-            .take_while(|r| !r.extended && r.page == read_under)
-            .count();
-        let settled = self.ranges.len() - late;
-        self.ranges
-            .iter()
-            .enumerate()
-            .map(|(at, r)| {
-                let page = if at < settled { r.page } else { page };
-                (page, r.first, r.last)
-            })
-            .collect()
+            .map(|r| (r.page, r.first, r.last))
+            .collect();
+        for (range, declared) in ranges.iter_mut().zip(&self.ranges).rev() {
+            if declared.extended {
+                continue;
+            }
+            if range.0 == page {
+                break;
+            }
+            range.0 = page;
+        }
+        ranges
     }
 }
 
@@ -460,7 +467,10 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         // inspects for group assignment.
                         let kind = CollectionKind::from_byte(raw_u as u8);
                         collections.extend(local.usages.iter().copied());
-                        let usage = first_usage(&local).unwrap_or((global.usage_page, 0));
+                        let usage = local
+                            .usage_ranges(global.usage_page)
+                            .first()
+                            .map_or((global.usage_page, 0), |&(page, id, _)| (page, id));
                         if matches!(kind, CollectionKind::Application)
                             && collection_stack.is_empty()
                         {
@@ -608,10 +618,6 @@ fn decode_unit_exponent(raw: i32) -> i32 {
     }
 }
 
-fn first_usage(local: &LocalState) -> Option<(u16, u16)> {
-    local.usages.first().copied().or(local.usage_min)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_field(
     fields: &mut Vec<Field>,
@@ -665,9 +671,11 @@ fn emit_field(
         report_count: global.report_count,
         bit_offset: cur,
         collection_path: collection_stack.to_vec(),
-        usage_ranges: local.usage_ranges(global.usage_page),
-        logical_range: (global.logical_min, global.logical_max_linux),
-        physical_range: (global.physical_min, global.physical_max_linux),
+        as_linux: Box::new(AsLinux {
+            usage_ranges: local.usage_ranges(global.usage_page),
+            logical_range: (global.logical_min, global.logical_max_linux),
+            physical_range: (global.physical_min, global.physical_max_linux),
+        }),
     });
     Ok(())
 }

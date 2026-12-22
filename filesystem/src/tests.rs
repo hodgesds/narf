@@ -2901,7 +2901,8 @@ kernel_test_in!(
 ///    device must stay impossible); an EV_LED record for a device
 ///    with no LED capability; a mixed buffer (validated whole —
 ///    nothing from it is dispatched); an EV_LED record naming a
-///    code the device does not declare; a lone SYN_REPORT.
+///    code the device does not declare; a SYN_REPORT for a device
+///    that has no LED.
 ///    Accepted: a buffer of declared EV_LED codes on an LED-capable
 ///    device, with the SYN_REPORT that closes them.
 fn smoke_dev_input_write_hardware_denied() -> TestResult {

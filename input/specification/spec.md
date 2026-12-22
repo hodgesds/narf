@@ -124,7 +124,8 @@ All code is derived strictly from the references below.
   producer's own keycode. `set_keycode` moves the device's key bits with the
   table and releases a held key that no row produces any more, for the
   console as well; the physical release that follows reports `MSC_SCAN`
-  alone.
+  alone. A producer that looks the code up itself calls
+  `DeviceNode::settle_press` after a press, for a remap in between.
   `DeviceNode::current_caps`, and with it `Router::caps` and
   `snapshot_devices`, include those changes and the axis ranges
   `DeviceNode::set_abs` (`EVIOCSABS`) set; `DeviceNode::caps` stays as
@@ -137,7 +138,9 @@ All code is derived strictly from the references below.
   `struct ff_device`), given to `Router::register_device_with` in
   `DeviceOutputs`. A slot belongs to the client that uploaded it
   (`Reader::client_id`); only that client may replace or erase it, and any
-  client may play it with an `EV_FF` event. `upload` and `erase` run one at a
+  client may play it with an `EV_FF` event. A client that goes
+  away leaves its effects with `disown`; `flush_closed`, or the next upload,
+  erases them. `upload` and `erase` run one at a
   time per device and may wait on the `FfDriver`; `playback`, `set_gain` and
   `set_autocenter` run with interrupts off and may not. A rumble on a device
   that has only periodic effects is uploaded as a sine. `ff::Memless` is the
@@ -157,14 +160,16 @@ All code is derived strictly from the references below.
   the value reported is left out (an MT axis compared in its slot, and
   `ABS_MT_SLOT` sent only before an axis that goes out), as are
   a relative move of 0 and a `SYN_DROPPED`, and an axis is smoothed by its
-  fuzz. `/dev/uinput`, hid-generic and the gamepad driver report through it; other
-  drivers use `dispatch`, which takes events as they are.
+  fuzz. `/dev/uinput`, hid-generic and the gamepad driver report through it;
+  other drivers use `dispatch`, which takes events as they are, LEDs aside.
 - `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
   `add_led`) advertises `EV_LED` codes. The input core owns the
   per-device LED state (`DeviceNode::led_state`, the bitmap
   `EVIOCGLED` returns, indexed by Linux `EV_LED` code):
   `DeviceNode::dispatch` sets/clears bits for `EV_LED` events and
-  toggles the matching bit on a lock-key (Caps/Num/Scroll) press.
+  toggles the matching bit on a lock-key (Caps/Num/Scroll) press, which
+  clients read as an `EV_LED` event after the key's. An `EV_LED` with the
+  state an LED already has is no event.
   On every change the core invokes the producer's registered LED
   sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
   producer polls `led_state` from its own pump (I2C-HID). evdev

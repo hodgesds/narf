@@ -232,6 +232,9 @@ pub(super) const CONSUMER: &[(u16, u16)] = &[
     (0x1bc, 0x1ae), // KEY_MESSENGER
     (0x1bd, 0x166), // KEY_INFO
     (0x1cb, 0x247), // KEY_ASSISTANT
+    (0x1cc, 0x254), // KEY_ACTION_ON_SELECTION
+    (0x1cd, 0x255), // KEY_CONTEXTUAL_INSERT
+    (0x1ce, 0x256), // KEY_CONTEXTUAL_QUERY
     (0x201, 181),   // KEY_NEW
     (0x202, 134),   // KEY_OPEN
     (0x203, 206),   // KEY_CLOSE

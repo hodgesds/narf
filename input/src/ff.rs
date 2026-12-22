@@ -665,11 +665,13 @@ impl Mixer {
         if value > 0 {
             state.started = true;
             state.count = value;
+            // Not in Linux, where one played again through a delay counts as
+            // playing all the while, and its new start is missed.
+            state.playing = false;
             state.begin(now);
-        } else if state.playing && now >= state.play_at {
+        } else if state.playing {
             state.aborting = true;
         } else {
-            state.playing = false;
             state.started = false;
         }
         let levels = self.play(now);

@@ -95,10 +95,10 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   assigns, issue #2794). `ReportDescriptor::is_numbered(kind)` is
   `report_enum->numbered`; `within_limits(max_report)` checks element
   size, element count and report length against Linux's bounds, before a
-  driver allocates by an untrusted descriptor. `Field::usage_ranges` holds
+  driver allocates by an untrusted descriptor. `Field::as_linux` holds
   every usage and usage range in the order declared, under the page Linux
-  gives them, and `Field::logical_range` / `physical_range` the ranges with
-  a maximum read as unsigned unless the minimum is negative; the older
+  gives them (a collection's usage too), and the logical and physical ranges
+  with a maximum read as unsigned unless the minimum is negative; the older
   `usages`, `usage_min` / `usage_max` and signed maxima stay as they were
   for the decoders written against them.
 - `group::scan_group(descriptor, vendor, product) -> HidGroup` —
