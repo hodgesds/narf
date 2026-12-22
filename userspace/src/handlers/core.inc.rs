@@ -14225,7 +14225,14 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             Ok(()) => true,
             Err(errno) => {
                 #[cfg(feature = "container")]
-                pid_plan.rollback();
+                {
+                    pid_plan.rollback();
+                    // `child_time_ns` gives its own charge back.
+                    crate::ns_ucount::release_for_flags(
+                        read_uidgid(parent_pid).uid,
+                        flags & !crate::time_ns::CLONE_NEWTIME,
+                    );
+                }
                 #[cfg(not(feature = "container"))]
                 crate::release_pid(crate::ProcessId(allocated_linux_id));
                 if let Some(fd) = reserved_pidfd {

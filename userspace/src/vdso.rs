@@ -300,9 +300,13 @@ fn swap_clock_page(
     const VVAR_PERMS: RegionPerms =
         RegionPerms(RegionPerms::READ.0 | RegionPerms::SHARED.0 | RegionPerms::LOCK_EXEMPT.0);
     let is_vvar = |at: u64| {
-        space
-            .lookup(VirtAddr::new(at))
-            .is_some_and(|region| region.perms == VVAR_PERMS && region.backing_at(0) == vvar)
+        space.lookup(VirtAddr::new(at)).is_some_and(|region| {
+            // Its flags can have changed: mprotect(2), and what a tracer
+            // does to follow writes.
+            region.len == 0x1000
+                && region.perms.contains(RegionPerms::SHARED)
+                && region.backing_at(0) == vvar
+        })
     };
     // The page that a program finds first: the vvar page or a namespace's. An
     // IA-32 program has neither, and any program may have unmapped it.
@@ -310,8 +314,8 @@ fn swap_clock_page(
     // LINUX-GAP: one that mremap(2)ed it elsewhere keeps the clocks it had. In
     // a namespace, mremap(2) of the page is -EFAULT.
     //
-    // A program can have changed the namespace's page and its access. Of the
-    // private mappings with LOCK_EXEMPT and COW, it can only make those of files.
+    // A program can have changed the namespace's page and its flags. It has no
+    // other way to a private mapping with LOCK_EXEMPT and COW.
     let is_timens = space
         .lookup(VirtAddr::new(VVAR_VADDR))
         .is_some_and(|region| {
@@ -319,7 +323,6 @@ fn swap_clock_page(
             region.len == 0x1000
                 && region.perms.contains(special)
                 && !region.perms.contains(RegionPerms::SHARED)
-                && !region.perms.contains(RegionPerms::FILE_DEMAND)
         });
     if !is_timens && !is_vvar(VVAR_VADDR) {
         return Ok(());
@@ -633,6 +636,13 @@ mod tests {
                 mapped(space, VVAR_VADDR) == Some((page, TIMENS_PERMS))
                     && mapped(space, TIMENS_VVAR_VADDR) == Some((vvar, shared))
             };
+            // A program may change the access to either page.
+            let protect = |space: &AddressSpace, at: u64, perms: RegionPerms| {
+                space
+                    .mprotect_range(VirtAddr::new(at), 0x1000, perms)
+                    .map_err(|_| "mprotect failed")
+            };
+            protect(&space, VVAR_VADDR, RegionPerms(0))?;
             swap_clock_page(&space, vvar, Some(one)).map_err(|_| "join failed")?;
             if !has(&space, one) || cow::count(one) != 2 {
                 return Err("the namespace's page is not where the vDSO looks");
@@ -642,10 +652,10 @@ mod tests {
             if !has(&child, one) || cow::count(one) != 3 {
                 return Err("a fork does not keep the clock page");
             }
-            child
-                .mprotect_range(VirtAddr::new(VVAR_VADDR), 0x1000, RegionPerms(0))
-                .map_err(|_| "mprotect failed")?;
+            protect(&child, VVAR_VADDR, RegionPerms(0))?;
+            protect(&child, TIMENS_VVAR_VADDR, RegionPerms(0))?;
             swap_clock_page(&child, vvar, Some(two)).map_err(|_| "a second join failed")?;
+            protect(&child, TIMENS_VVAR_VADDR, RegionPerms::READ)?;
             if !has(&child, two) || !has(&space, one) {
                 return Err("a join changed the wrong page");
             }

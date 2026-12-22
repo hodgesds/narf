@@ -298,12 +298,16 @@ fn smoke_abi_timens_offsets_need_cap_sys_time() -> TestResult {
             proc.set_offsets(LINE)? == EPERM,
             "a writer without CAP_SYS_TIME must get -EPERM",
         )?;
-        // Twice, as a shell with several `echo`s does: the file position does
-        // not matter.
+        // Twice, as a shell with several `echo`s does: a write leaves the file
+        // position alone.
         for _ in 0..2 {
             check(
                 write(opened, LINE) == LINE.len() as i64,
                 "it is the opener that needs CAP_SYS_TIME",
+            )?;
+            check(
+                call(Syscall::Lseek.raw(), a2(opened, 0, 1)) == Some(0),
+                "a write to timens_offsets moved the file position",
             )?;
         }
         close(opened);

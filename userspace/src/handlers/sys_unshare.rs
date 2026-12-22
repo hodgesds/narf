@@ -145,6 +145,16 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `create_pid_namespace`: -ENOSPC for a level too many, asked before
+    // anything is counted or made.
+    #[cfg(feature = "container")]
+    if let Err(errno) =
+        crate::pid_ns::clone_pid_levels(current_task_id(), flags & CLONE_NEWPID != 0)
+    {
+        ctx.set_return(errno_ret(errno as i64));
+        return;
+    }
+
     // ucount enforcement (#4120): charge every requested namespace
     // kind against its max_*_namespaces sysctl for the caller's
     // real uid before mutating anything; a refusal is -ENOSPC.

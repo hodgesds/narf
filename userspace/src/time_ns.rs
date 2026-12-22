@@ -84,7 +84,7 @@ mod imp {
     use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, Stat};
-    use narf_lib::errno::ENOMEM;
+    use narf_lib::errno::{EINVAL, ENOMEM};
     use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
     use narf_memory::frame::PhysFrame;
     use narf_memory::{alloc_frame, free_frame, AddressSpace, PhysAddr};
@@ -565,14 +565,10 @@ mod imp {
 
     impl TimensOffsets {
         /// Where the file position `offset` is in Linux, which a write to this
-        /// file leaves alone.
+        /// file leaves alone. Below the last write it is that of a pread(2).
         fn position(&self, offset: u64) -> u64 {
             let written = self.written.load(Ordering::Relaxed);
-            offset.checked_sub(written).unwrap_or_else(|| {
-                // lseek(2) or pread(2) went back.
-                self.written.store(0, Ordering::Relaxed);
-                offset
-            })
+            offset.checked_sub(written).unwrap_or(offset)
         }
 
         /// The namespace that the process's children get
@@ -641,6 +637,21 @@ mod imp {
                 let used = self.store(buf)?;
                 self.written.store(offset + used as u64, Ordering::Relaxed);
                 Ok(used)
+            })
+        }
+        /// `seq_lseek`.
+        fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>> {
+            let from = match whence {
+                0 => 0,
+                1 => self.position(pos),
+                _ => return Some(Err(EINVAL)),
+            };
+            Some(match from.checked_add_signed(offset) {
+                Some(to) => {
+                    self.written.store(0, Ordering::Relaxed);
+                    Ok(to)
+                }
+                None => Err(EINVAL),
             })
         }
         fn stat(&self) -> Stat {
