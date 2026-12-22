@@ -192,6 +192,22 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     let child_as = alloc::sync::Arc::new(child_as);
     narf_memory::ksm::fork(&parent_as, &child_as);
     narf_memory::as_origin::note_arc(&child_as);
+    // `timens_on_fork`: the child goes into the time namespace its parent has
+    // for its children, and its copy of the memory gets that one's clock page.
+    // A vfork child would share the memory, so it stays where its parent is.
+    #[cfg(feature = "container")]
+    let child_time_ns = {
+        const CLONE_VM: u64 = 0x0000_0100;
+        let flags = if vfork { CLONE_VM } else { 0 };
+        let parent = current_task_id();
+        match crate::time_ns::prepare_child(parent, flags, None, 0, &child_as) {
+            Ok(slots) => slots,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    };
 
     // Snapshot the parent's trap frame BEFORE we set the parent's
     // own return value below. The snapshot captures the syscall-
@@ -429,6 +445,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         let parent_task = current_task_id();
         // UTS / NET / IPC namespaces share the parent's Arc.
         crate::namespaces::inherit_into_child(parent_task, child_tid.raw());
+        if let Some(slots) = child_time_ns {
+            crate::time_ns::install(child_tid.raw(), slots);
+        }
     }
     // A forked child joins its parent's cgroup. cgroup membership is keyed by
     // ProcessId (per-process in v2), so the parent must be looked up by its

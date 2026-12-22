@@ -38,6 +38,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::time_ns::{TimeNamespace, CLONE_NEWTIME};
+
 // ── Stable namespace identity (NsId) ─────────────────────────────
 //
 // Every namespace flavour (uts/net/ipc/pid/mount/cgroup/user) carries
@@ -176,8 +178,7 @@ pub fn is_init_ns_id(id: NsId) -> bool {
 /// filtering `listns` by type writes the same constant it would pass to
 /// `unshare`, and there is no second numbering to keep in step.
 pub mod ns_type {
-    /// CLONE_NEWTIME. NARF has no time namespace; named so the mask is
-    /// complete and a filter naming it returns nothing rather than erroring.
+    /// CLONE_NEWTIME.
     pub const TIME: u32 = 1 << 7;
     /// CLONE_NEWNS — the mount namespace, which predates the others.
     pub const MNT: u32 = 1 << 17;
@@ -455,6 +456,7 @@ pub fn init_namespaces() {
     // rather than a leak, and the reason Linux's `init_*_ns` are static.
     register_ns(initial_net_ns(), ns_type::NET, 0);
     crate::pid_ns::register_initial();
+    crate::time_ns::register_initial();
     // MNT's initial namespace lives in `narf-filesystem` (it borrows the
     // global mount registry rather than snapshotting it), but it registers
     // through the same hooks.
@@ -468,7 +470,7 @@ pub fn init_namespaces() {
 /// other, and a flavour that allocated without registering would be invisible
 /// to `listns` in a way nothing would notice until someone went looking for
 /// it.
-fn register_ns<T>(ns: &Arc<T>, ns_type: u32, owner_user_ns: NsId)
+pub(crate) fn register_ns<T>(ns: &Arc<T>, ns_type: u32, owner_user_ns: NsId)
 where
     T: narf_filesystem::NsObject + 'static,
 {
@@ -622,6 +624,7 @@ impl_ns_object!(UtsNamespace, ns_type::UTS);
 impl_ns_object!(NetNamespace, ns_type::NET);
 impl_ns_object!(IpcNamespace, ns_type::IPC);
 impl_ns_object!(UserNamespace, ns_type::USER);
+impl_ns_object!(TimeNamespace, ns_type::TIME);
 
 /// Test hook — empty the tree.
 #[doc(hidden)]
@@ -682,6 +685,10 @@ pub enum NsFlavour {
     Mnt,
     Cgroup,
     User,
+    Time,
+    /// `/proc/<pid>/ns/time_for_children`: a second way to a time namespace,
+    /// the one that the task's next child gets. The fd is an ordinary one.
+    TimeForChildren,
 }
 
 impl NsFlavour {
@@ -695,6 +702,8 @@ impl NsFlavour {
             NsFlavour::Mnt => "mnt",
             NsFlavour::Cgroup => "cgroup",
             NsFlavour::User => "user",
+            // `real_ns_name` of `timens_for_children_operations`.
+            NsFlavour::Time | NsFlavour::TimeForChildren => "time",
         }
     }
 
@@ -717,6 +726,7 @@ impl NsFlavour {
             NsFlavour::Mnt => CLONE_NEWNS,
             NsFlavour::Cgroup => CLONE_NEWCGROUP,
             NsFlavour::User => CLONE_NEWUSER,
+            NsFlavour::Time | NsFlavour::TimeForChildren => CLONE_NEWTIME,
         }
     }
 }
@@ -1326,9 +1336,10 @@ pub fn release_task(task: u64) {
     if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
         map.remove(&task);
     }
+    crate::time_ns::release_task(task);
 }
 
-// ── fork(2)/clone(2) inheritance (UTS / NET / IPC) ────────────────
+// ── fork(2)/clone(2) inheritance (UTS / NET / IPC / time) ─────────
 //
 // Mirrors Linux copy_*ns with no CLONE_NEW* flag: the child SHARES the
 // parent's namespace (an extra Arc ref to the SAME ns), not a fresh
@@ -1346,6 +1357,7 @@ pub fn inherit_into_child(parent: u64, child: u64) {
     if let Some(ns) = ipc_ns_of(parent) {
         setns_ipc(child, ns);
     }
+    crate::time_ns::inherit(parent, child);
 }
 
 // ── User namespace (CLONE_NEWUSER) ───────────────────────────────
@@ -1991,6 +2003,7 @@ pub enum HeldNs {
     #[cfg(feature = "cgroup")]
     Cgroup(Arc<narf_filesystem::cgroupfs::CgroupNamespace>),
     User(Arc<UserNamespace>),
+    Time(Arc<TimeNamespace>),
 }
 
 impl HeldNs {
@@ -2004,6 +2017,7 @@ impl HeldNs {
             #[cfg(feature = "cgroup")]
             HeldNs::Cgroup(_) => NsFlavour::Cgroup,
             HeldNs::User(_) => NsFlavour::User,
+            HeldNs::Time(_) => NsFlavour::Time,
         }
     }
     pub fn id(&self) -> NsId {
@@ -2016,6 +2030,7 @@ impl HeldNs {
             #[cfg(feature = "cgroup")]
             HeldNs::Cgroup(n) => n.id(),
             HeldNs::User(n) => n.id(),
+            HeldNs::Time(n) => n.id(),
         }
     }
 }
@@ -2139,6 +2154,7 @@ pub fn owner_user_ns_of(held: &HeldNs) -> Option<Arc<UserNamespace>> {
         #[cfg(feature = "cgroup")]
         HeldNs::Cgroup(n) => Some(owner_by_ns_id(n.owner().map(|o| o.ns_id()))),
         HeldNs::User(n) => n.parent().cloned(),
+        HeldNs::Time(n) => Some(n.owner_user_ns()),
     }
 }
 
@@ -2167,6 +2183,7 @@ pub fn held_from_ns_object(
         t if t == ns_type::NET => any.downcast::<NetNamespace>().ok().map(HeldNs::Net),
         t if t == ns_type::IPC => any.downcast::<IpcNamespace>().ok().map(HeldNs::Ipc),
         t if t == ns_type::USER => any.downcast::<UserNamespace>().ok().map(HeldNs::User),
+        t if t == ns_type::TIME => any.downcast::<TimeNamespace>().ok().map(HeldNs::Time),
         t if t == ns_type::PID => any
             .downcast::<crate::pid_ns::PidNamespace>()
             .ok()
@@ -2197,6 +2214,7 @@ pub fn task_is_in_namespace(task: u64, held: &HeldNs) -> bool {
         NsFlavour::Ipc => current_ipc_ns(task).map_or(init_ns_id::IPC, |n| n.id()),
         NsFlavour::Pid => crate::pid_ns::ns_of(task).map_or(init_ns_id::PID, |n| n.id()),
         NsFlavour::User => current_user_ns(task).id(),
+        NsFlavour::Time | NsFlavour::TimeForChildren => crate::time_ns::ns_of(task).id(),
         NsFlavour::Mnt | NsFlavour::Cgroup => {
             // Both live in `narf-filesystem` and are bridged by the
             // handlers layer, which owns the per-task tables for them.
@@ -2225,6 +2243,8 @@ pub fn ns_fd_for(task: u64, flavour: NsFlavour) -> Option<Arc<NsFd>> {
             crate::pid_ns::ns_of(task).unwrap_or_else(|| crate::pid_ns::initial_pid_ns().clone()),
         ),
         NsFlavour::User => HeldNs::User(current_user_ns(task)),
+        NsFlavour::Time => HeldNs::Time(crate::time_ns::ns_of(task)),
+        NsFlavour::TimeForChildren => HeldNs::Time(crate::time_ns::ns_for_children_of(task)),
         // Mount and cgroup namespace ownership spans the handlers/filesystem
         // layers; the handlers' namespace_fd_for_task bridge mints those.
         NsFlavour::Mnt | NsFlavour::Cgroup => return None,
@@ -2279,6 +2299,10 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
             // (install_mount_namespace); the caller handles it.
             return false;
         }
+        HeldNs::Time(_) => {
+            // `time_ns::join` can fail; the caller handles it too.
+            return false;
+        }
         #[cfg(feature = "cgroup")]
         HeldNs::Cgroup(n) => {
             narf_filesystem::cgroupfs::install_cgroup_namespace(outer_pid, n.clone());
@@ -2296,6 +2320,7 @@ pub fn __test_reset_all() {
     for shard in &IPC_BY_TASK {
         *shard.namespaces.lock() = None;
     }
+    crate::time_ns::__test_reset();
     crate::cred::update_all(|cred| cred.user_ns = None);
     *GLOBAL_UTS.lock() = None;
     *GLOBAL_IPC.lock() = None;
@@ -2367,20 +2392,14 @@ pub enum UcountVerdict {
     RefuseAtLimit,
     /// Limit is 0: creation disabled for this uid.
     RefuseDisabled,
-    /// Time namespace has no implementation: honest `-EINVAL`
-    /// (CONFIG_TIME_NS=n parity) regardless of the sysctl value.
-    RefuseTimeNsUnimplemented,
 }
 
 pub fn ucount_creation_verdict(
-    kind: NamespaceKind,
+    _kind: NamespaceKind,
     current_count: u64,
     max: u64,
     privileged: bool,
 ) -> UcountVerdict {
-    if kind == NamespaceKind::Time {
-        return UcountVerdict::RefuseTimeNsUnimplemented;
-    }
     if max == 0 && !privileged {
         return UcountVerdict::RefuseDisabled;
     }
@@ -2477,7 +2496,7 @@ mod wave3_ns_ucount_tests {
         );
         assert_eq!(
             ucount_creation_verdict(NamespaceKind::Time, 0, i32::MAX as u64, true),
-            UcountVerdict::RefuseTimeNsUnimplemented
+            UcountVerdict::Admit
         );
     }
 

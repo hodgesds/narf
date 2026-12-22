@@ -244,6 +244,10 @@ fn current_namespace_ids(task: u64) -> alloc::vec::Vec<u64> {
     if let Some(ns) = crate::pid_ns::ns_of(task) {
         v.push(ns.id());
     }
+    let time_ns = crate::time_ns::ns_of(task).id();
+    if !crate::namespaces::is_init_ns_id(time_ns) {
+        v.push(time_ns);
+    }
     if let Some(ns) = current_mount_namespace() {
         v.push(ns.id());
     }
