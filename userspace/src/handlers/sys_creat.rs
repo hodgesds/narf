@@ -28,5 +28,13 @@ pub(crate) fn sys_creat(ctx: &mut dyn TrapContext) {
         }
     };
     const O_CREAT_WRONLY_TRUNC: u64 = 0o100 | 0o1 | 0o1000;
-    open_impl(ctx, path_str, O_CREAT_WRONLY_TRUNC, 0, 0, mode);
+    open_impl(
+        ctx,
+        path_str,
+        WalkStart::default(),
+        O_CREAT_WRONLY_TRUNC,
+        0,
+        0,
+        mode,
+    );
 }
