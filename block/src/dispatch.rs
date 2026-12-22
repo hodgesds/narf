@@ -49,13 +49,13 @@
 //!
 //! A driver's future sends its request to the device when it is first
 //! polled, and only another poll tells that it is done. The stage does both
-//! for the requests that waited in it, so that they reach the device in the
-//! order chosen here and their tags come back though their submitters do not
-//! run: it polls one as it dispatches it, and those the device has completed
-//! whenever it looks for more to dispatch ([`Stage::kick`]), for which a
-//! completion queues work on `kblockd` while requests wait. A request that
-//! found a tag at once (only without a scheduler) is polled by its submitter
-//! alone, and keeps the tag until that or until its future is dropped.
+//! itself, so that requests reach the device in the order chosen here and
+//! their tags come back though their submitters do not run: it polls one as
+//! it dispatches it, and those the driver has woken whenever it looks for more
+//! to dispatch ([`Stage::kick`]), for which a completion queues work on
+//! `kblockd` while requests wait. A driver without an interrupt wakes a
+//! request as it is polled, to be polled again; that is left to the submitter
+//! and to `kblockd`, for nobody here is to wait for it.
 //!
 //! Merging and splitting a data request need its payload as pages: a DMA
 //! buffer is described by its frames, which is only its device address when
@@ -67,11 +67,9 @@
 //!   Linux `REQ_PREFLUSH`): every plug is flushed and the flush is issued
 //!   to the driver only once every write queued in the stage before it
 //!   (plugged, waiting on a tag or in the scheduler) has been dispatched;
-//!   the scheduler lets those go before all others. Requests already
-//!   at the device were submitted before the flush, so the device's flush
-//!   orders against them; the barrier does not wait for them. One that
-//!   found a tag at once counts among them, though it goes to the device
-//!   only when its submitter first polls it.
+//!   the scheduler lets those go before all others. Requests at the device
+//!   are not waited for: a device's flush covers what it has completed, so a
+//!   submitter that wants its write on the medium awaits that first.
 //! * **Completion CPU** (`rq_affinity`) — a request remembers the CPU it
 //!   was submitted on (`rq->mq_ctx->cpu`). NARF finishes a request in the
 //!   submitting task, so the CPU a completion's wake runs that task on is
@@ -88,7 +86,8 @@
 //! latency. A request may take a device tag of any hardware queue, where
 //! Linux binds it to its submitter's. A plugged request is merged with those
 //! of its plug only, not when it goes to the scheduler
-//! (`blk_mq_sched_try_insert_merge`).
+//! (`blk_mq_sched_try_insert_merge`). What waits is dispatched by the CPU
+//! that finds a tag free, not one of its hardware queue's.
 //!
 //! Lock order: `Stage::st` → `Entry::st` → `WakeList::wakers`. No lock is
 //! held across a driver call or a poll.
@@ -106,6 +105,7 @@ use narf_capabilities::{Cap, Read, Write};
 use narf_io::sg::PageList;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
+use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, WorkStruct, Workqueue};
@@ -125,6 +125,9 @@ pub const PLUG_FLUSH_BYTES: u64 = 128 * 1024;
 /// Linux `BLK_MQ_BUDGET_DELAY`: milliseconds until a scheduler that holds
 /// requests back is asked again.
 const RERUN_MS: u64 = 3;
+/// Requests one [`Stage::kick`] dispatches before it leaves the rest to
+/// `kblockd`. Linux goes by the time (`blk_mq_do_dispatch_sched`).
+const RUN_MAX: usize = 256;
 /// `blk_bio_list_merge`'s stop count.
 const MERGE_SCAN: usize = 8;
 
@@ -432,8 +435,6 @@ struct Tag {
     num: u32,
     /// The request came through the scheduler.
     sched: Option<SchedTag>,
-    /// The request waited in the stage and is in [`StageState::running`].
-    entry: bool,
     /// Dispatch what waits once the tag is back.
     kick: bool,
 }
@@ -504,49 +505,6 @@ impl Drop for Inflight {
     }
 }
 
-/// The future of a request that got a tag at submission.
-struct InflightFuture {
-    inflight: Inflight,
-    /// The submitting CPU.
-    cpu: u32,
-    /// The waker the request is polled with while `rq_affinity` is not 1.
-    wake: Option<Arc<CompletionWake>>,
-}
-
-impl Future for InflightFuture {
-    type Output = BlockCompletion;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BlockCompletion> {
-        let this = self.get_mut();
-        if this.inflight.knobs.rq_affinity() == 1 {
-            let done = this.inflight.poll_done(cx);
-            if done.is_ready() {
-                drop(this.inflight.tag.take());
-            }
-            return done;
-        }
-        let knobs = &this.inflight.knobs;
-        let wake = this.wake.get_or_insert_with(|| {
-            Arc::new(CompletionWake {
-                waker: IrqSafeSpinLock::new(None),
-                cpu: this.cpu,
-                knobs: knobs.clone(),
-            })
-        });
-        {
-            let mut w = wake.waker.lock();
-            if !w.as_ref().is_some_and(|old| old.will_wake(cx.waker())) {
-                *w = Some(cx.waker().clone());
-            }
-        }
-        let waker = Waker::from(wake.clone());
-        let done = this.inflight.poll_done(&mut Context::from_waker(&waker));
-        if done.is_ready() {
-            drop(this.inflight.tag.take());
-        }
-        done
-    }
-}
-
 /// Where a completion's wake should run the submitting task
 /// (`blk_mq_complete_need_ipi` with `rq_affinity` 0 / 2): 2 the submitting
 /// CPU while it is online, else the completing CPU; 0 the completing CPU.
@@ -579,35 +537,14 @@ fn complete_wake(waker: &Waker, knobs: &QueueKnobs, submit_cpu: u32) {
     }
 }
 
-/// The waker a request with `rq_affinity` 0 or 2 is polled with: the
-/// device's completion lands here and wakes the submitter per
-/// [`completion_cpu`].
-struct CompletionWake {
-    waker: IrqSafeSpinLock<Option<Waker>>,
-    cpu: u32,
-    knobs: Arc<QueueKnobs>,
-}
-
-impl alloc::task::Wake for CompletionWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        let waker = self.waker.lock().clone();
-        if let Some(waker) = waker {
-            complete_wake(&waker, &self.knobs, self.cpu);
-        }
-    }
-}
-
-// ── queued requests ──────────────────────────────────────────────
+// ── requests in the stage ────────────────────────────────────────
 
 /// The wakers of an entry's parts; also the waker its in-flight request is
 /// polled with, so the device's completion wakes every part (per the
 /// queue's `rq_affinity`, toward the CPU the request was submitted on).
 struct WakeList {
     wakers: IrqSafeSpinLock<Vec<Option<Waker>>>,
-    /// The device has woken this since the request was last polled.
+    /// The driver has woken this since the request was last polled.
     woken: AtomicBool,
     /// The CPU the entry's request was submitted on (a merged submission
     /// completes with the request it joined).
@@ -627,23 +564,19 @@ impl WakeList {
         }
     }
 
-    fn wake_all(&self) {
-        for w in self.wakers.lock().iter().flatten() {
-            w.wake_by_ref();
-        }
-    }
-
-    /// The device completed the request, or can take it now: wake every part
-    /// per `rq_affinity`. Often in an interrupt.
-    fn complete(&self) {
-        self.woken.store(true, Ordering::SeqCst);
-        self.knobs.stage.note_woken();
-        if self.knobs.rq_affinity() == 1 {
-            return self.wake_all();
-        }
+    /// Wake every part per `rq_affinity`.
+    fn wake_parts(&self) {
         for w in self.wakers.lock().iter().flatten() {
             complete_wake(w, &self.knobs, self.cpu);
         }
+    }
+
+    /// The device completed the request, or can take it now. Often in an
+    /// interrupt.
+    fn complete(&self) {
+        self.woken.store(true, Ordering::SeqCst);
+        self.knobs.stage.note_woken();
+        self.wake_parts();
     }
 }
 
@@ -829,11 +762,14 @@ impl Entry {
             let mut st = self.st.lock();
             if !st.parts.iter().any(|p| p.alive) {
                 // Every submitter went away while it waited.
-                st.phase = Phase::Done {
+                let done = Phase::Done {
                     tag: 0,
                     result: Err(BlockError::Cancelled),
                 };
+                let req = core::mem::replace(&mut st.phase, done);
                 drop(st);
+                // Its buffers may go with it.
+                drop(req);
                 self.knobs.stage.wake_flush_waiters();
                 return Some(tag);
             }
@@ -848,18 +784,19 @@ impl Entry {
         let op: Operation = req.op.into();
         let io = self.accounting.start_request(op, req.bytes() as u64);
         let over = self.drive(Inflight::start(&self.inner, req, tag, io, &self.knobs));
-        self.wake.wake_all();
+        self.wake.wake_parts();
         // A flush sequenced behind this entry may now go out.
         self.knobs.stage.wake_flush_waiters();
         over
     }
 
     /// Poll the request at the device, new or taken out of
-    /// [`Phase::Running`], until it waits for the device. If instead it is
-    /// over, its tag comes back.
+    /// [`Phase::Running`]. If it is over, its tag comes back.
     fn drive(&self, mut inflight: Inflight) -> Option<Tag> {
         let waker = Waker::from(self.wake.clone());
-        loop {
+        // Once more if it is woken while it is out here, where nobody else can
+        // poll it.
+        for again in [true, false] {
             self.wake.woken.store(false, Ordering::SeqCst);
             if let Poll::Ready(c) = inflight.poll_done(&mut Context::from_waker(&waker)) {
                 let tag = inflight.tag.take();
@@ -868,7 +805,7 @@ impl Entry {
                     tag: c.tag,
                     result: c.result,
                 };
-                self.wake.wake_all();
+                self.wake.wake_parts();
                 return tag;
             }
             let mut st = self.st.lock();
@@ -885,12 +822,18 @@ impl Entry {
             if !self.wake.woken.load(Ordering::SeqCst) {
                 return None;
             }
-            // Woken while it was out here, where nobody else could poll it.
+            if !again {
+                break;
+            }
             let Phase::Running(slot) = &mut st.phase else {
                 return None;
             };
             inflight = slot.take()?;
         }
+        // It asks for another poll at every one. It gets them from those who
+        // wait for it, in their own time.
+        self.wake.complete();
+        None
     }
 
     /// Poll the request if it is at the device and nobody else does.
@@ -903,7 +846,7 @@ impl Entry {
     }
 }
 
-/// The future of one submission that waited (or was merged).
+/// The future of one submission.
 struct PartFuture {
     entry: Arc<Entry>,
     idx: usize,
@@ -1035,6 +978,21 @@ struct Hctx {
     /// Requests waiting for a tag, the scheduler's if there is one, oldest
     /// first.
     waiting: VecDeque<Arc<Entry>>,
+    /// The requests at the device, by tag (`tags->rqs`).
+    running: Vec<Option<Arc<Entry>>>,
+}
+
+impl Hctx {
+    /// Take a tag of the device for `entry`.
+    fn start(&mut self, entry: &Arc<Entry>) -> u32 {
+        let num = self.tags.take();
+        let at = num as usize;
+        if self.running.len() <= at {
+            self.running.resize(at + 1, None);
+        }
+        self.running[at] = Some(entry.clone());
+        num
+    }
 }
 
 /// One hardware queue's tags, for `/sys/kernel/debug/block/<disk>/hctxN/`.
@@ -1061,9 +1019,6 @@ struct PlugList {
 #[derive(Default)]
 struct StageState {
     hctx: Vec<Hctx>,
-    /// The requests at the device that waited here, by hardware queue and
-    /// tag.
-    running: Vec<(usize, u32, Arc<Entry>)>,
     plugs: Vec<PlugList>,
     /// Flushes waiting for the stage to drain ahead of them.
     flush_waiters: Vec<Waker>,
@@ -1083,18 +1038,14 @@ impl StageState {
     fn pick(&mut self, hctx: usize, all: bool, knobs: &QueueKnobs) -> Option<Picked> {
         let others = if all { self.hctx.len() } else { 0 };
         let mut queues = core::iter::once(hctx).chain(0..others);
-        let picked = if self.sched.is_some() {
+        if self.sched.is_some() {
             let now = narf_time::monotonic_ns() / 1_000_000;
             queues.for_each(|i| self.admit(i, knobs, now));
             self.pick_scheduled(hctx, now, knobs.queue_depth().max(1))
         } else {
             let limit = knobs.nr_requests().max(1);
             queues.find_map(|i| self.pick_fifo(i, limit))
-        };
-        if let Some((entry, hctx, num, _)) = &picked {
-            self.running.push((*hctx, *num, entry.clone()));
         }
-        picked
     }
 
     /// The longest waiting request of `hctx`, if there is a tag for it.
@@ -1104,7 +1055,8 @@ impl StageState {
             return None;
         }
         let entry = h.waiting.pop_front()?;
-        Some((entry, hctx, h.tags.take(), None))
+        let num = h.start(&entry);
+        Some((entry, hctx, num, None))
     }
 
     /// Move requests of `hctx` that wait for a scheduler tag into the
@@ -1126,7 +1078,12 @@ impl StageState {
                 h.waiting.remove(at);
                 continue;
             };
-            let below = if dir == Dir::Read { limit } else { writes };
+            let urgent = entry.urgent.load(Ordering::Relaxed);
+            let below = if dir == Dir::Read || urgent {
+                limit
+            } else {
+                writes
+            };
             if h.sched_tags.lowest() >= below {
                 at += 1;
                 continue;
@@ -1138,7 +1095,6 @@ impl StageState {
                     num: h.sched_tags.take(),
                     prio,
                 };
-                let urgent = entry.urgent.load(Ordering::Relaxed);
                 let req = SchedReq { entry, tag };
                 if urgent {
                     sched.insert_head(req, prio);
@@ -1161,7 +1117,8 @@ impl StageState {
     fn pick_scheduled(&mut self, hctx: usize, now: u64, limit: u32) -> Option<Picked> {
         let free = self.free_tag(hctx, limit)?;
         let SchedReq { entry, tag } = self.sched.as_mut()?.dispatch(now)?;
-        Some((entry, free, self.hctx[free].tags.take(), Some(tag)))
+        let num = self.hctx[free].start(&entry);
+        Some((entry, free, num, Some(tag)))
     }
 
     /// Whether requests wait for a tag or in the scheduler.
@@ -1192,21 +1149,18 @@ impl StageState {
 
 // ── kblockd ──────────────────────────────────────────────────────
 
-/// Linux `kblockd_workqueue`; made with the first request that waits.
+/// Linux `kblockd_workqueue`; made with the first request.
 static KBLOCKD: OnceLock<&'static Workqueue> = OnceLock::new();
-/// `blk_mq_run_work_fn`, for the disks whose [`Stage::run`] is set.
-static RUN: WorkStruct = WorkStruct::new(WorkFn::Sync(run_queues));
+/// `blk_mq_run_work_fn`, for the disks whose [`Stage::run`] is set. One for
+/// each CPU, so that one that is slow to run its own holds up no other.
+static RUN: [WorkStruct; MAX_CPUS] =
+    [const { WorkStruct::new(WorkFn::Sync(run_queues)) }; MAX_CPUS];
 /// The same, later (`blk_mq_delay_run_hw_queues`).
 static RERUN: DelayedWork = DelayedWork::new(WorkFn::Sync(run_queues), false);
-/// The disks that had a request wait.
+/// The disks that had a request.
 static STAGES: IrqSafeSpinLock<Vec<Weak<QueueKnobs>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn run_queues(_: WorkRef) {
-    run_stages();
-}
-
-/// What the work does; a test calls it without the workers.
-pub(crate) fn run_stages() {
     let mut disks = Vec::new();
     {
         let mut stages = STAGES.lock();
@@ -1225,6 +1179,13 @@ pub(crate) fn run_stages() {
     }
 }
 
+/// Take back the work this CPU has queued, which a test that drops the
+/// workers would leave pending for good.
+pub(crate) fn __cancel_work_for_test() {
+    workqueue::cancel_work_sync_blocking(&RUN[narf_lib::percpu::current_cpu()]);
+    workqueue::cancel_delayed_work_sync_blocking(&RERUN);
+}
+
 /// Per-disk software stage. Lives in the disk's [`QueueKnobs`].
 pub(crate) struct Stage {
     st: IrqSafeSpinLock<StageState>,
@@ -1233,8 +1194,7 @@ pub(crate) struct Stage {
     flush_waiting: AtomicUsize,
     /// Requests wait here. Set with the lock held, before a kick.
     backlog: AtomicBool,
-    /// The device has woken a request that waited here
-    /// ([`WakeList::woken`]).
+    /// A driver has woken a request ([`WakeList::woken`]).
     woken: AtomicBool,
     /// [`run_queues`] is to kick this one.
     run: AtomicBool,
@@ -1253,7 +1213,6 @@ impl Stage {
         Self {
             st: IrqSafeSpinLock::new(StageState {
                 hctx: Vec::new(),
-                running: Vec::new(),
                 plugs: Vec::new(),
                 flush_waiters: Vec::new(),
                 sched: None,
@@ -1267,10 +1226,9 @@ impl Stage {
         }
     }
 
-    /// Have [`run_queues`] know this stage, `knobs`'s, before a request
-    /// waits in it.
+    /// Have [`run_queues`] know this stage, `knobs`'s.
     fn list(&self, knobs: &Arc<QueueKnobs>) {
-        if self.listed.load(Ordering::Relaxed) || self.listed.swap(true, Ordering::AcqRel) {
+        if self.listed.load(Ordering::Acquire) {
             return;
         }
         let _ = KBLOCKD.get_or_init(|| {
@@ -1281,22 +1239,29 @@ impl Stage {
             )
         });
         let mut stages = STAGES.lock();
-        stages.retain(|w| w.strong_count() != 0);
-        stages.push(Arc::downgrade(knobs));
+        if !self.listed.load(Ordering::Acquire) {
+            stages.retain(|w| w.strong_count() != 0);
+            stages.push(Arc::downgrade(knobs));
+            self.listed.store(true, Ordering::Release);
+        }
     }
 
-    /// The device has woken a request that waited here. Often in an
-    /// interrupt.
+    /// A driver has woken a request. Often in an interrupt.
     fn note_woken(&self) {
         self.woken.store(true, Ordering::SeqCst);
-        if !self.backlog.load(Ordering::SeqCst) {
-            // The next kick sees it.
-            return;
+        // Without a backlog the next kick sees it.
+        if self.backlog.load(Ordering::SeqCst) {
+            self.kick_soon();
         }
+    }
+
+    /// Have `kblockd` kick this stage.
+    fn kick_soon(&self) {
         self.run.store(true, Ordering::SeqCst);
         if let Some(wq) = KBLOCKD.get() {
+            let work = &RUN[narf_lib::percpu::current_cpu()];
             // SAFETY: the work is a static.
-            unsafe { workqueue::queue_work(wq, &RUN) };
+            unsafe { workqueue::queue_work(wq, work) };
         }
     }
 
@@ -1375,8 +1340,8 @@ impl Stage {
 
     /// `elevator_switch`, `elevator_disable`: give the disk mq-deadline, or
     /// take it away. Linux freezes the queue for it, that is waits for every
-    /// request to finish. Here the ones at the device stay there, since some
-    /// finish only when their submitter looks, and the queued ones move over. `changed` runs under the
+    /// request to finish. Here the ones at the device stay there and the queued
+    /// ones move over. `changed` runs under the
     /// stage's lock.
     pub(crate) fn set_scheduler(&self, on: bool, knobs: &QueueKnobs, changed: impl FnOnce()) {
         let new = on.then(|| Box::new(Deadline::new()));
@@ -1413,21 +1378,14 @@ impl Stage {
         let also = sched.as_ref().map(|t| t.hctx).filter(|h| *h != tag.hctx);
         let entry = {
             let mut st = self.st.lock();
-            if let Some(h) = st.hctx.get_mut(tag.hctx) {
+            let entry = st.hctx.get_mut(tag.hctx).and_then(|h| {
                 h.tags.put(tag.num);
-            }
+                h.running.get_mut(tag.num as usize)?.take()
+            });
             if let Some(sched) = sched {
                 st.put_sched_tag(sched);
             }
-            let at = if tag.entry {
-                let at_device = |(hctx, num, _): &(usize, u32, Arc<Entry>)| {
-                    (*hctx, *num) == (tag.hctx, tag.num)
-                };
-                st.running.iter().position(at_device)
-            } else {
-                None
-            };
-            at.map(|at| st.running.swap_remove(at))
+            entry
         };
         // Perhaps the last reference, and to the knobs: not under their lock.
         drop(entry);
@@ -1441,7 +1399,7 @@ impl Stage {
         }
     }
 
-    /// Finish the requests that the device has completed though their
+    /// Poll the requests that their drivers have woken, though their
     /// submitters have not looked. Returns whether any gave its tag back.
     fn reap(&self) -> bool {
         if !self.woken.swap(false, Ordering::SeqCst) {
@@ -1450,10 +1408,11 @@ impl Stage {
         let woken: Vec<Arc<Entry>> = self
             .st
             .lock()
-            .running
+            .hctx
             .iter()
-            .filter(|(_, _, e)| e.wake.woken.load(Ordering::SeqCst))
-            .map(|(_, _, e)| e.clone())
+            .flat_map(|h| h.running.iter().flatten())
+            .filter(|e| e.wake.woken.load(Ordering::SeqCst))
+            .cloned()
             .collect();
         let mut any = false;
         for tag in woken.iter().filter_map(|e| e.reap()) {
@@ -1477,7 +1436,8 @@ impl Stage {
 
     fn run_queue(&self, hctx: usize, mut all: bool, knobs: &QueueKnobs) {
         all |= self.reap();
-        loop {
+        let mut looked_again = false;
+        for _ in 0..RUN_MAX {
             let (picked, held_back) = {
                 let mut st = self.st.lock();
                 let picked = st.pick(hctx, all, knobs);
@@ -1489,9 +1449,13 @@ impl Stage {
                 (picked, held_back)
             };
             let Some((entry, hctx, num, sched)) = picked else {
-                // Completed since: whoever completed it may have found no
-                // backlog yet.
-                if self.woken.load(Ordering::SeqCst) {
+                // Woken since: whoever did it may have found no backlog yet.
+                // Once, for a driver without an interrupt does it always.
+                if self.woken.load(Ordering::SeqCst) && self.backlog.load(Ordering::SeqCst) {
+                    if looked_again {
+                        return self.kick_soon();
+                    }
+                    looked_again = true;
                     all |= self.reap();
                     continue;
                 }
@@ -1505,7 +1469,6 @@ impl Stage {
                 hctx,
                 num,
                 sched,
-                entry: true,
                 kick: true,
             };
             if let Some(tag) = entry.dispatch(tag) {
@@ -1514,6 +1477,7 @@ impl Stage {
                 all = true;
             }
         }
+        self.kick_soon();
     }
 
     /// Move a plug's requests to their hardware queues and kick them.
@@ -1651,9 +1615,8 @@ impl Stage {
 /// A flush's place behind the stage: resolves once every write that was
 /// plugged, waiting on a tag or in the scheduler when the flush was submitted
 /// has been dispatched to the driver, so the flush command is submitted after
-/// them all. Linux promises less: a flush there covers the writes completed
-/// before it was submitted. In-flight requests need no wait: they reached the
-/// driver before the flush was submitted.
+/// them all. Neither Linux nor a device promises that much: a flush covers the
+/// writes completed before it was submitted, not those at the device.
 pub(crate) struct FlushBarrier {
     knobs: Arc<QueueKnobs>,
     entries: Vec<Arc<Entry>>,
@@ -1984,29 +1947,24 @@ impl Path<'_> {
                 return part(entry, idx);
             }
         }
-        // 3. A free tag, nobody ahead and no scheduler to ask: issue now.
+        let entry = Entry::new(self, hctx, req);
         let scheduled = st.sched.is_some();
         let h = &mut st.hctx[hctx];
+        // 3. A free tag, nobody ahead and no scheduler to ask: issue now.
         if !scheduled && h.waiting.is_empty() && h.tags.busy < knobs.nr_requests().max(1) {
-            let num = h.tags.take();
+            let num = h.start(&entry);
             drop(st);
             let tag = Tag {
                 knobs: knobs.clone(),
                 hctx,
                 num,
                 sched: None,
-                entry: false,
                 kick: true,
             };
-            let io = self.accounting.start_request(op, bytes);
-            return Box::pin(InflightFuture {
-                inflight: Inflight::start(self.inner, req, tag, io, knobs),
-                cpu: cpu as u32,
-                wake: None,
-            });
+            drop(entry.dispatch(tag));
+            return part(entry, 0);
         }
         // 4. Wait for a tag, or for the scheduler to choose it.
-        let entry = Entry::new(self, hctx, req);
         h.waiting.push_back(entry.clone());
         stage.backlog.store(true, Ordering::SeqCst);
         drop(st);

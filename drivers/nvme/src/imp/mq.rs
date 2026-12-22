@@ -552,6 +552,21 @@ impl IoQueue {
         self.free_tag(tag);
     }
 
+    /// A request that waited for a tag here was woken and went on elsewhere:
+    /// pass the wake on if a tag is free.
+    pub(crate) fn pass_wake(&self) {
+        let waiter = {
+            let mut g = self.tags.lock();
+            if g.free.is_empty() {
+                return;
+            }
+            g.waiters.pop_front()
+        };
+        if let Some(w) = waiter {
+            w.wake();
+        }
+    }
+
     fn free_tag(&self, tag: u16) {
         let waiter = {
             let mut g = self.tags.lock();

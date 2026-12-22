@@ -57,6 +57,9 @@ impl Held {
 }
 
 struct HeldFuture {
+    /// Wake at every poll, as a queue without an interrupt does.
+    restless: bool,
+    polls: Arc<AtomicUsize>,
     held: Arc<Held>,
     user_tag: u64,
     /// The request, until it is polled, for a queue that is `lazy`.
@@ -69,6 +72,7 @@ impl Future for HeldFuture {
         if let Some((seen, device)) = self.unsent.take() {
             device.take(seen, &self.held);
         }
+        self.polls.fetch_add(1, Ordering::Relaxed);
         *self.held.waker.lock() = Some(cx.waker().clone());
         if self.held.done.load(Ordering::Acquire) {
             return Poll::Ready(BlockCompletion {
@@ -76,6 +80,9 @@ impl Future for HeldFuture {
                 user_tag: self.user_tag,
                 result: Ok(()),
             });
+        }
+        if self.restless {
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }
@@ -104,6 +111,9 @@ struct FakeQueue {
     hold: AtomicBool,
     /// Take a request only when its future is polled, as real drivers do.
     lazy: AtomicBool,
+    restless: AtomicBool,
+    /// Polls of the requests' futures.
+    polls: Arc<AtomicUsize>,
 }
 
 impl FakeQueue {
@@ -117,6 +127,8 @@ impl FakeQueue {
             frames: IrqSafeSpinLock::new(Vec::new()),
             hold: AtomicBool::new(false),
             lazy: AtomicBool::new(false),
+            restless: AtomicBool::new(false),
+            polls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -132,6 +144,8 @@ impl FakeQueue {
             None
         };
         alloc::boxed::Box::pin(HeldFuture {
+            restless: self.restless.load(Ordering::Relaxed),
+            polls: self.polls.clone(),
             held,
             user_tag,
             unsent,
@@ -349,6 +363,7 @@ fn with_scheduled_disk(
         }
         f(&Rig { q, entry, knobs })
     })();
+    crate::dispatch::__cancel_work_for_test();
     __set_policy_for_test(None);
     crate::registry::__restore_for_test(snap);
     match result {
@@ -1040,8 +1055,7 @@ kernel_test_in!("block/queue-knobs", smoke_block_flush_behind_plug);
 /// A flush waits behind a write waiting on a tag: it is issued only
 /// once that write has been dispatched, and is woken when it is.
 fn smoke_block_flush_behind_tag_wait() -> TestResult {
-    with_disk("kq-flushtag", 4, topo(), |rig| {
-        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
+    with_disk("kq-flushtag", 1, topo(), |rig| {
         rig.q.hold.store(true, Ordering::Relaxed);
         let q = rig.queue().ok_or("no queue")?;
         let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
@@ -1168,7 +1182,7 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
     let Some(task) = PARKER_WAKER.lock().clone() else {
         return TestResult::Fail("the parked task published no waker");
     };
-    let result = with_disk("kq-rqaff", 4, topo(), |rig| {
+    let result = with_disk("kq-rqaff", 1, topo(), |rig| {
         rig.q.hold.store(true, Ordering::Relaxed);
         let q = rig.queue().ok_or("no queue")?;
         let mut owners = Vec::new();
@@ -1201,7 +1215,6 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
         // One tag: request 3 goes out, request 4 waits and is dispatched
         // when 3 completes, then completes on the other CPU.
         rig.knobs.set_rq_affinity(2);
-        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
         let mut first = submit(300)?;
         let mut waiting = submit(400)?;
         rig.q.complete(3);
@@ -1397,12 +1410,17 @@ fn smoke_block_sched_needs_no_submitter() -> TestResult {
             all.submit(BlockOp::Read, lba)?;
         }
         for i in 0..4 {
+            // `kblockd`'s worker is a task of this CPU.
+            for _ in 0..10_000 {
+                if rig.q.queued() > i {
+                    break;
+                }
+                narf_scheduler::poll_one_round();
+            }
             if rig.q.queued() != i + 1 {
-                return Err("a request must be sent when it is dispatched");
+                return Err("a completion must have the next request sent");
             }
             rig.q.complete(i);
-            // In place of `kblockd`'s worker.
-            crate::dispatch::run_stages();
         }
         let read = |lba| Seen::Queued(BlockOp::Read, lba, 8, false);
         if rig.q.seen() != [500, 600, 700, 900].map(read) {
@@ -1419,6 +1437,33 @@ fn smoke_block_sched_needs_no_submitter() -> TestResult {
     })
 }
 kernel_test_in!("block/queue-knobs", smoke_block_sched_needs_no_submitter);
+
+/// A queue without an interrupt wakes a request at each poll: submitting must
+/// not wait for it, with a scheduler or without.
+fn smoke_block_sched_polled_queue() -> TestResult {
+    for scheduler in [Scheduler::MqDeadline, Scheduler::None] {
+        let result = with_scheduled_disk("kq-sched4", 1, topo(), |rig| {
+            rig.knobs.set_scheduler(scheduler);
+            rig.q.restless.store(true, Ordering::Relaxed);
+            let mut all = Submitted::new(rig)?;
+            for lba in [100, 300, 500] {
+                all.submit(BlockOp::Read, lba)?;
+            }
+            if rig.q.polls.load(Ordering::Relaxed) > 64 {
+                return Err("a submission must not wait for the device");
+            }
+            if !all.finish(rig) || rig.q.queued() != 3 {
+                return Err("a polled request did not finish");
+            }
+            Ok(())
+        });
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/queue-knobs", smoke_block_sched_polled_queue);
 
 /// A flush waits for the writes in the scheduler, which go before all else,
 /// and a submission given up leaves it.

@@ -607,10 +607,12 @@ impl QueueKnobs {
     /// device's tags, or [`MAX_SCHED_RQ`] with a scheduler.
     pub fn set_nr_requests(&self, nr: u32) -> Result<(), KnobError> {
         self.stage.update_depth(|| {
-            if nr == self.nr_requests() {
+            let given = nr;
+            let nr = nr.max(BLKDEV_MIN_RQ);
+            // Also what is shown, if a device has fewer tags than that.
+            if [given, nr].contains(&self.nr_requests()) {
                 return Ok(false);
             }
-            let nr = nr.max(BLKDEV_MIN_RQ);
             let most = if self.scheduled.load(Ordering::Relaxed) {
                 MAX_SCHED_RQ.max(self.nr_requests())
             } else {

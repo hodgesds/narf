@@ -1201,9 +1201,8 @@ impl crate::BlockQueue for PolicyQueue {
     }
     /// Forwarded even when writes are refused, as the sync `flush` is.
     /// Sequenced behind the dispatch stage (Linux `REQ_PREFLUSH`): the
-    /// flush reaches the driver only after every request plugged or
-    /// waiting on a tag ahead of it has been dispatched, so it cannot
-    /// overtake queued writes and order nothing.
+    /// flush reaches the driver only after every write queued ahead of it
+    /// has been dispatched.
     fn flush(&self) -> crate::BoxedResult {
         if self.cache_disabled() {
             // `submit_bio_noacct`: an empty flush on a queue without a

@@ -193,7 +193,8 @@ LINUX-GAP: there is no kyber and no BFQ; two queued requests do not merge
 with each other, be it that a third one joined them or that one comes from a
 plug (`blk_mq_sched_try_insert_merge`); a request takes a device tag of any
 hardware queue, not only its submitter's; `/proc/diskstats` counts from the
-dispatch, not from the submission; `async_depth` compares the tag
+dispatch, not from the submission; `async_depth` starts over with the new `nr_requests` when that is stored,
+where 6.8 takes the old, and compares the tag
 number in the whole hardware queue, where Linux 6.8 does so in each word of
 its bitmap; a switch does not wait for the requests at the device. There
 are no zoned disks, so no zone locks.
@@ -684,19 +685,18 @@ queued read and write goes this way, not the synchronous calls nor
 `BlockQueue::discard`, and both tags go back together.
 
 A driver's future sends its request when first polled and is done when
-polled again. The stage does this itself for requests that waited in it: it
-polls one as it dispatches it, so that the device gets them in the order
-chosen, and polls those the device has completed before it looks for the next
-to dispatch. While requests wait, a completion queues that as work on
-`kblockd`, and a scheduler that holds requests back although the device has
+polled again. The stage does this itself: it polls a request as it dispatches
+it, so that the device gets them in the order chosen, and polls those their
+drivers have woken before it looks for the next to dispatch. While requests
+wait, a completion queues that as work on `kblockd`, and a scheduler that holds requests back although the device has
 tags left is asked again after 3 ms (`BLK_MQ_BUDGET_DELAY`). No submitter
 has to run for another's request to go on. A flush is sequenced
 behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and
 the flush command reaches the driver only after every write that was
 plugged, waiting on a tag or in the scheduler ahead of it has been
 dispatched, so a flush cannot overtake queued writes, which the scheduler
-lets go before all else for it (Linux's flush covers completed writes only);
-requests already at the device were
+lets go before all else for it (LINUX-GAP: Linux sends the flush past the
+scheduler, and as there it covers completed writes only); requests already at the device were
 submitted before it. The synchronous guard's `flush` drains the stage the
 same way before forwarding. A declared write-through queue
 (`write_cache = "write through"`) and a device with no real flush keep

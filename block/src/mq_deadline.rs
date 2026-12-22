@@ -204,8 +204,7 @@ struct Place {
 /// `struct deadline_data`, for requests `T`.
 pub(crate) struct Deadline<T> {
     classes: [Class<T>; 3],
-    /// Requests that go before all others (`per_prio->dispatch`, but one list
-    /// ahead of every class).
+    /// Requests that go before all others (`dd->dispatch`).
     head: VecDeque<(Prio, T)>,
     /// The latest time told, in milliseconds.
     clock: u64,
@@ -287,8 +286,9 @@ impl<T> Deadline<T> {
         }
     }
 
-    /// `dd_depth_updated`: `async_depth` is all of a new `nr_requests`. (Linux
-    /// 6.8 calls it before `nr_requests` changes, and gets the old one.)
+    /// `dd_depth_updated`: `async_depth` is all of a new `nr_requests`.
+    /// LINUX-GAP: 6.8 calls it before `nr_requests` changes, and so sets the
+    /// old one.
     pub(crate) fn depth_updated(&mut self) {
         self.async_depth = None;
     }

@@ -553,6 +553,8 @@ pub struct NvmeRequest {
     cur_blocks: u64,
     /// The command in flight, if any.
     cmd: Option<Cmd>,
+    /// The queue that had no tag for the next command.
+    waits_on: Option<Arc<IoQueue>>,
     /// Kernel tag of the last posted command (echoed in the completion).
     last_tag: u64,
     /// Replays after a controller reset.
@@ -618,6 +620,7 @@ impl NvmeRequest {
             done: 0,
             cur_blocks: 0,
             cmd: None,
+            waits_on: None,
             last_tag: 0,
             replays: 0,
             path_retries: 0,
@@ -642,7 +645,14 @@ impl NvmeRequest {
         let Some(q) = pick_queue(&path.queues, &path.queue_map) else {
             return Ok(Err(Stall::NoPath));
         };
+        if let Some(waited) = self.waits_on.take() {
+            // Polled on another CPU than when it found no tag.
+            if !Arc::ptr_eq(&waited, q) {
+                waited.pass_wake();
+            }
+        }
         let Some(tag) = q.try_alloc_tag(Some(cx.waker())) else {
+            self.waits_on = Some(Arc::clone(q));
             return Ok(Err(Stall::NoTag));
         };
         let built = match self.op {
