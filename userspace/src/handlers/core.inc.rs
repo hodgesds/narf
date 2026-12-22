@@ -2739,6 +2739,10 @@ fn open_impl_reserved(
                 let kind = narf_filesystem::FileType::File;
                 crate::landlock::path_make(task, path, parent, kind)
             };
+            // `lookup_open`: without write access to the mount
+            // (`mnt_want_write` in `open_last_lookups`) a name that is not
+            // there cannot be made, and that comes before `may_o_create`.
+            let read_only = mnt_want_write(path).is_err();
             let accessor = current_accessor(task);
             // `open(O_CREAT)` -> `vfs_create` -> `shmem_create` ->
             // `simple_acl_create`. A parent with a default ACL replaces the
@@ -2778,6 +2782,9 @@ fn open_impl_reserved(
                     // `PermissionDenied` is the refusal the create-result
                     // match below already maps to EACCES, which is the
                     // errno `may_create` produces.
+                    if read_only {
+                        return Some(Err(narf_filesystem::FsError::ReadOnly));
+                    }
                     if landlock_create(&*parent).is_err() {
                         return Some(Err(narf_filesystem::FsError::PermissionDenied));
                     }
@@ -2803,6 +2810,9 @@ fn open_impl_reserved(
                 })
                 .or_else(|| {
                     resolve_parent_dir_async(path).map(|(parent, leaf)| {
+                        if read_only {
+                            return Some(Err(narf_filesystem::FsError::ReadOnly));
+                        }
                         if landlock_create(&*parent).is_err() {
                             return Some(Err(narf_filesystem::FsError::PermissionDenied));
                         }
@@ -4379,9 +4389,10 @@ fn mknod_create(
 /// `unlink`/`chmod` on the bound path behave like Linux — wayland, dbus,
 /// and shells all probe the socket path this way.
 ///
-/// `Err` (a positive errno) when a Landlock domain forbids the node, or for a
-/// caller whose ids the mount does not map (`vfs_mknod`'s EOVERFLOW): the bind
-/// then has to fail.
+/// `Err` (a positive errno) when the mount is read-only (`filename_create`'s
+/// EROFS), a Landlock domain forbids the node, or the caller may not make it
+/// in that directory (`vfs_mknod`'s `may_create`: EACCES, or EOVERFLOW for ids
+/// that the mount does not map): the bind then has to fail.
 pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
@@ -4398,8 +4409,10 @@ pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
         // setgid group or fsgid. A root-owned marker makes an unprivileged
         // creator's later chmod fail with EPERM (e.g. Codex daemon startup).
         let task = current_task_id();
+        mnt_want_write(path_ref).map_err(|errno| -errno)?;
         let kind = narf_filesystem::FileType::Socket;
         crate::landlock::path_make(task, path_ref, &*parent, kind)?;
+        may_create_in(&*parent, task).map_err(|errno| -errno)?;
         let mode = (0o777 & !current_umask()) as u16;
         let inherited = inherit_acls_from_parent(&*parent, mode, false);
         if !parent.can_own(inherited.uid, inherited.gid) {

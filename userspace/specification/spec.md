@@ -2545,6 +2545,14 @@ caller must also be the file's opener (`OpenFileDescription::opener`, Linux's
 directory named by `newdirfd` is looked up again by path, so two descriptors
 kept from a mount namespace the caller has left are `EXDEV`; Linux links them. `open(O_TMPFILE)` needs write and search permission on
 its directory and a writable mount.
+Opening a directory other than with `O_PATH` needs read permission on it
+(`dir_read_permitted`: mode, ACL and capabilities; `EACCES`), except for the
+caller's own `/proc/<pid>/fd`. `O_CREAT` of a name that is not there is `EROFS`
+on a read-only mount, before write permission on the directory is asked, and
+an existing file still opens there for reading. `bind(2)` of a pathname
+`AF_UNIX` address makes its node as `mknod(2)` does: `EROFS` on a read-only
+mount, then Landlock, then write and search permission on the directory
+(`EACCES`). A core file is not written to a read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
