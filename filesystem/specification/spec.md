@@ -1681,33 +1681,52 @@ final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory a
 cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
-offline but keeps its id and counters until `memory.current` reaches 0, so
+offline but keeps its id and counters until `memory.current` and
+`memory.swap.current` reach 0, so
 late uncharges reach it and its ancestors exactly as the charges did; the id
 is then released. (Linux reparents the dying cgroup's objcg; ancestor counters
 come out the same.) The older pid-keyed charge/uncharge pair remains for BPF
 maps and zswap payloads, which charge and uncharge from their owner's context.
 
 The memory-controller charge hook is nonblocking in every allocation
-context. Crossing `memory.high` commits the charge and publishes a capped,
-coalesced background-reclaim request. Breaching `memory.max` publishes the
-same non-OOM-authorized reclaim work, bumps the `max` event, and refuses the
-charge. A refused user-page charge queues a memory-cgroup OOM (Linux
-`mem_cgroup_out_of_memory`) that the OOM reaper runs with no allocator or
-address-space lock held: it kills one process of the cgroup's subtree chosen
-by the OOM policy, or, if none is eligible, the task whose charge was refused,
-and bumps `oom`/`oom_kill`. The refused allocation returns `ReservePressure`,
-so a faulting task waits for a reclaim cycle and retries instead of taking
-SIGSEGV; at worst it is the OOM victim. A copy-on-write break of a page the
-task already owns is force-charged past `memory.max` (Linux `__GFP_NOFAIL`).
-Page-cache and tmpfs allocations that are refused fail with `ENOMEM`. The hook
-never invokes shrinkers, waits, or selects an OOM victim inline because its
-caller may hold an IRQ-safe lock that those paths need. Hierarchical current
-counters use atomic reservation with rollback, so concurrent charges cannot
-individually pass a stale max check and overrun the limit. Background reclaim
-is global rather than cgroup-keyed, so a cgroup at `memory.max` is relieved by
-its OOM kill rather than by reclaiming its own pages; per-cgroup LRU reclaim
-and `memory.high` throttling remain follow-up work. `memory.stat` reports the
-whole of `memory.current` as `anon`; file, shmem and kernel are not split out.
+context: its caller may hold an IRQ-safe lock that reclaim or the OOM killer
+needs. Hierarchical counters use atomic reservation with rollback, so concurrent
+charges cannot individually pass a stale max check and overrun the limit.
+
+Breaching `memory.max` bumps the `max` event and refuses the charge. For a user
+page, kswapd then reclaims from the cgroup that refused it and those below it
+(`narf_memory::memcg`), while the faulting task waits and then retries
+(`ReservePressure`). When several rounds in a row free nothing, a memory-cgroup
+OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
+process of the cgroup's subtree chosen by the OOM policy, or, if none is
+eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
+copy-on-write break of a page the task already owns is force-charged past
+`memory.max` (Linux `__GFP_NOFAIL`). A page-cache page that is refused has the
+cgroup drop clean page cache of its own and is charged again. If that fails, and
+for tmpfs pages, a system call fails with `ENOMEM` and a page fault waits as
+above. While a
+killed process is still exiting, for up to two seconds, no other one is killed in
+its cgroups.
+
+Crossing `memory.high` commits the charge, bumps `high` and requests reclaim from
+the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
+`memory.high` below the usage reclaims before the write returns, and
+`memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
+optional `swappiness=`, and is `EAGAIN` when less could be reclaimed
+(`FsError::TryAgain`, which never waits).
+
+Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
+by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
+mapped or dirty file pages stay; dirty ones are written back meanwhile. LINUX-GAP:
+there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
+file I/O by system calls. A refused BPF charge has global reclaim run instead.
+
+A swapped page counts in `memory.swap.current` of the cgroup its frame was
+charged to, and of the ancestors, until its slot is freed. `memory.swap.max`
+keeps what does not fit in memory and counts it as `max` and `fail` in
+`memory.swap.events`; going over `memory.swap.high` counts as `high`. A removed
+cgroup keeps its id until its swapped pages are gone too. zswap is not
+accounted. Limits take a `K`, `M`, `G` or `T` suffix.
 
 `/proc/numastat` exposes live per-node allocation events supplied by
 `memory/`: hit, miss, foreign, interleave-hit, local, and other counters.
@@ -2924,6 +2943,7 @@ pub trait InodeWritebackOps: Send + Sync {
     fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()>;
     fn write_inode<'a>(&'a self, wbc: &'a WritebackControl) -> FsFuture<'a, ()>; // default Ok
     fn note_mapped_store(&self); // default no-op: page_mkwrite times
+    fn refuses_mapped_stores(&self) -> bool; // default false; an active swap file
 }
 
 pub const I_DIRTY_SYNC: u32;      // inode changed; fdatasync need not write it
@@ -4474,6 +4494,95 @@ same way for reading: contents per data node through
 names resolved by hash and cookie, encrypted symlinks, the hidden `c`
 context attribute, the same lookup and open checks, and the fscrypt ioctls
 (`SET_ENCRYPTION_POLICY` is `EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
+
+### 3.19 Swap files and `/proc/swaps` (`filesystem/src/swapfile.rs`)
+
+```rust
+pub fn activate(path: String, file: Arc<dyn FileOps>, mount: Option<Arc<SuperActive>>,
+    options: SwapOnOptions, in_use: impl FnOnce() -> bool) -> Result<(), SwapOnError>;
+pub fn start_deactivation(file: &dyn FileOps) -> Option<u8>;    // swapoff: the swap type
+pub fn finish_deactivation(swap_type: u8) -> Result<(), RemoveSwapError>;
+pub fn any_active() -> bool;
+pub fn is_active(file: &dyn FileOps) -> bool;      // IS_SWAPFILE
+pub fn claimed_with(name: &str) -> Vec<&'static str>; // itself, its disk, its partitions
+pub fn device_is_active(name: &str) -> bool;       // one of those is an area
+pub fn device_holds_area(name: &str) -> bool;      // or holds a swap file
+pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool;
+pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool;
+pub fn totals() -> (u64, u64);                     // si_swapinfo, in pages
+// FileOps
+fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
+fn pin_blocks(&self) -> FsFuture<'_, ()>;
+fn unpin_blocks(&self);
+```
+
+Swap I/O goes to the blocks of the area's device and bypasses the filesystem,
+as on Linux. `activate` syncs the file, reads the `mkswap` header, asks
+`FileOps::bmap` for the block of every page up to the header's `last_page`, and
+keeps the runs. A hole, a page that is not contiguous and page-aligned on the
+device, bad pages in a file's header, an encrypted file, and a filesystem
+without `bmap` and `swap_device` are `EINVAL`. ext2, ext3 and ext4 provide them;
+Btrfs, FAT and tmpfs do not. All that is done once to find out what is no swap
+area, and again with the file pinned. A block node is used whole. A loop device, and
+whatever lies on one, is `EINVAL` too, unlike on Linux: its I/O goes through a
+filesystem that may be waiting for the memory a page-out is to free.
+
+While an area is active its file's blocks belong to the swap code. The system
+call layer therefore refuses, with Linux's errnos, to write, shrink, `fallocate`
+or map it shared and writable (`ETXTBSY`), and to unlink or rename it (`EPERM`).
+Below that check the filesystem and the block node refuse the same changes with
+`FsError::Busy`: ext2 tests the pin under the inode-update lock, so a write that
+passed the check just before the swapon cannot move a block the area has mapped,
+and a store through a mapping made before it is a `SIGBUS`. The file may still
+grow. A read-only remount of its filesystem is `EBUSY`; one of a single mount
+(`MS_BIND`) is not, unlike on Linux, and does not keep `swapoff` from working.
+A device that is an area, or holds a swap file, cannot be opened with `O_EXCL`
+(`EBUSY`; nor can its disk or its partitions). A device that is an area cannot be
+mounted, nor can its disk or its partitions, and a mounted one cannot be
+activated. The mount of a swap file is busy,
+and a lazy unmount leaves its superblock alive until `swapoff`. Two names of one
+inode, or two nodes of one device, are one area.
+
+`/proc/swaps` prints `swap_show`'s lines. Only areas `swapon(2)` activated are
+listed; `/proc/meminfo` and `sysinfo(2)` count every area that has a size, and of
+one that a `swapoff` is emptying only the pages still in it. An open file polls
+`POLLERR | POLLPRI` once after each swapon or swapoff (`swaps_poll`).
+
+### 3.20 zram disks (`filesystem/src/devfs_zram.rs`, `sysfs/zram.rs`)
+
+```rust
+pub fn init(devices: u32);                  // zram.num_devices=, default 1
+pub fn add() -> Result<u32, FsError>;       // hot_add
+pub fn remove(number: u32) -> Result<(), FsError>;   // hot_remove
+```
+
+`/dev/zram<N>` (major 251) is a disk of 4 KiB blocks whose pages are kept
+compressed in RAM (`narf_memory::zram`). It is in the block registry from the
+start, with size 0 until `disksize` is written. `/sys/block/zram<N>/` has the
+driver's attributes with its formats and errors: `disksize`, `initstate`,
+`reset`, `comp_algorithm`, `max_comp_streams`, `mem_limit`, `mem_used_max`,
+`compact`, `idle`, `io_stat`, `mm_stat` and `debug_stat`.
+`/sys/class/zram-control/` has `hot_add` and `hot_remove`. `reset` and
+`hot_remove` are `EBUSY` while the node is open or the device is mounted, an
+active swap area or mapped by device-mapper. Something that only walks the block
+registry also holds a device for a moment, so they wait up to 200 ms before they
+say so.
+
+`devfs_block::device_number` (crate-private) gives the device number that `/dev`,
+sysfs, `/proc/partitions`, `/proc/diskstats`, device-mapper and the io controller
+show for a disk. `/proc/partitions` leaves out a disk of size 0.
+
+A discard frees the pages it covers, and swap frees each page as soon as it no
+longer needs it. The write policy for disks (`narf.disks=`) does not apply.
+
+LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
+kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has
+nothing to compact, so `compact` only checks that the device is configured.
+
+`sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
+does something when it is read, like `hot_add`: its callback runs once for a
+read from the start, and not for a `stat`.
 
 ## 4. Invariants & safety properties
 

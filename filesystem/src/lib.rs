@@ -100,6 +100,7 @@ pub mod devfs_ptp;
 pub mod devfs_pty;
 pub mod devfs_rtc;
 pub(crate) mod devfs_vt;
+pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
 pub mod dynamic_debug;
@@ -137,6 +138,7 @@ pub mod rw_refusal;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
+pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
 pub mod uevent;
@@ -930,6 +932,11 @@ pub enum FsError {
     ///
     /// Maps to POSIX `EAGAIN`/`EWOULDBLOCK`.
     WouldBlock,
+    /// The operation could not be done as asked, and waiting for the file would
+    /// not help: `memory.reclaim` that found too little to free. Maps to
+    /// `EAGAIN` whether the caller blocks or not, unlike
+    /// [`FsError::WouldBlock`].
+    TryAgain,
     /// The device gave up on the work after its timeout: a GPU job that
     /// hung (Linux sets the job fence's error to `-ETIME`). Maps to `ETIME`.
     TimedOut,
@@ -2172,6 +2179,33 @@ pub trait FileOps: Send + Sync {
     fn bmap<'a>(&'a self, _block: u64, _block_size: u32) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
+
+    /// The block device `swapon(2)` is to do its I/O on: the one
+    /// [`Self::bmap`]'s answers count on for a regular file, the device
+    /// itself for a block node. `None`, the default, refuses the file, as a
+    /// filesystem without `swap_activate` and `bmap` does on Linux. A
+    /// filesystem that answers must keep a file's blocks in place unless the
+    /// file is written, resized or removed.
+    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
+    }
+
+    /// The file is becoming a swap area: once this returned, and until
+    /// [`Self::unpin_blocks`], whatever would write to the file or take a
+    /// block from it fails with [`FsError::Busy`], and nothing of the kind is
+    /// still under way (Linux sets `S_SWAPFILE` under `inode_lock`). A store
+    /// to a page of a shared mapping that is not writable yet is refused too.
+    /// The caller keeps the file alive, and syncs it next, which makes the
+    /// writable pages of its mappings read-only. A filesystem that implements
+    /// [`Self::swap_device`] implements this too.
+    fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The file is a swap area no longer. Also called when
+    /// [`Self::pin_blocks`] failed or was not reached. Must not sleep: a
+    /// spinlock is held.
+    fn unpin_blocks(&self) {}
 
     fn setup_mapping<'a>(
         &'a self,
@@ -8017,6 +8051,41 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     // A lazily detached superblock with files still open is in no table.
     all.extend(super_active::active_filesystems());
     dedupe_superblocks(all)
+}
+
+/// The source strings of every mount in every mount namespace: which block
+/// devices are in use. A filesystem whose files outlive its last mount
+/// (`umount -l`) is in no table.
+pub fn mount_sources() -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        let mounts: Vec<_> = registry
+            .inner
+            .lock()
+            .iter()
+            .map(|mount| (mount.fs.clone(), mount.devname.clone()))
+            .collect();
+        for (fs, devname) in mounts {
+            if let Some(source) = fs
+                .show_devname()
+                .or_else(|| devname.as_deref().map(String::from))
+            {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    sources
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.

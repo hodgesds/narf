@@ -508,6 +508,7 @@ async fn oom_reaper_kthread() {
 )))]
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
+    use narf_memory::memcg::MemcgStep;
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
@@ -539,6 +540,25 @@ async fn kswapd_kthread(node: usize) {
         let request_ticket = request.ticket;
         let mut explicit_remaining = requested;
 
+        // Memory cgroups at a limit first: the ticket completed below tells
+        // the task whose charge was refused to try again.
+        let mut requests = narf_memory::memcg::take_requests(node);
+        let mut total_freed = 0usize;
+        loop {
+            let step = requests.step();
+            // The node's own shortage does not wait for them.
+            if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
+                let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
+                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, 0, 1, goal));
+                narf_scheduler::yield_now().await;
+            }
+            match step {
+                MemcgStep::Done => break,
+                MemcgStep::Freed => narf_scheduler::yield_now().await,
+                MemcgStep::Wait(ms) => narf_time::sleep_ms(ms).await,
+            }
+        }
+
         // Batch floor scales with the online CPU count (concurrent allocators);
         // the low-watermark target also tracks the free-memory deficit.
         let cpu_floor =
@@ -549,7 +569,6 @@ async fn kswapd_kthread(node: usize) {
         // kills, so it is safe to run freely under the routine transient dips a
         // fork/vmalloc storm produces.
         let mut pass = 0;
-        let mut total_freed = 0usize;
         let mut zero_progress_passes = 0usize;
         // Once a node crosses low, keep balancing against its actual free-page
         // deficit until high. Gross eviction is not the stop condition because
@@ -2452,6 +2471,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // is SPAWNED later (in `run_async_demo`), once the scheduler's ready
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
+            narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
 
             // The image's placement is NOT printed here.
             //
@@ -5806,6 +5826,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // coldplug then sees `/sys/class/block/vblk0p1/uevent` with
             // DEVTYPE=partition and can satisfy fstab UUID .device units.
             narf_init::register(narf_init::Stage::Late, "sysfs-block-class", || {
+                // `zram_init`: the disks userspace expects to find, of size 0
+                // until it configures them.
+                let zram_disks = narf_boot::args()
+                    .value("zram.num_devices")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1);
+                narf_filesystem::devfs_zram::init(zram_disks);
                 narf_filesystem::sysfs::populate_block_class();
                 // Only the finished block projection is replayable. Earlier
                 // bring-up uevents can predate their completed sysfs object.
@@ -6917,8 +6944,8 @@ fn boot_userspace_init() {
     // reclaim can no longer hold the free pool above the emergency watermark.
     narf_userspace::oom::install();
     // Linux boots without swap until userspace explicitly enables an area.
-    // NARF has no swapon(2) path yet, so the bare `zram` boot flag is the
-    // explicit opt-in for its built-in compressed-RAM backend.
+    // The bare `zram` boot flag is an opt-in for memory's built-in
+    // compressed-RAM backend, for a boot without a swapon(8).
     if narf_boot::args().has_flag("zram") {
         narf_memory::install_default_swap_if_unset();
     }

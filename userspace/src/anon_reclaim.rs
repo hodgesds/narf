@@ -14,6 +14,8 @@
 //! could register a different policy the same way.
 
 use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
+#[cfg(target_arch = "x86_64")]
+use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags};
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
 /// swap out their coldest private-anonymous ranges until the target is met.
@@ -24,14 +26,95 @@ static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 #[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
-        // Node/memcg scope is plumbed but not yet applied: the scan
-        // still walks every aspace (tracker #3822 remainder).
+        // The node scope is plumbed but not yet applied (tracker #3822
+        // remainder).
+        if ctx.memcg != 0 {
+            return reclaim_from_cgroup(ctx);
+        }
         self.reclaim_anon_partitioned(ctx.target_pages, None)
     }
 
     fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
         self.reclaim_anon_partitioned(ctx.target_pages, Some((worker, workers)))
     }
+}
+
+/// Pages of an address space looked at under one hold of its region lock, which
+/// keeps interrupts off.
+#[cfg(target_arch = "x86_64")]
+const CGROUP_SCAN_PAGES: usize = 4096;
+
+/// Take up to `ctx.target_pages` pages back that are charged to the cgroup of
+/// `ctx` or to one below it.
+///
+/// They are mostly those of the cgroup's own processes, which are looked at
+/// first. A process that moved away left its pages charged here, and finding
+/// them means looking through everybody's memory, so that is kept for the last
+/// try.
+#[cfg(target_arch = "x86_64")]
+fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
+    use narf_memory::reclaim::plan_reclaim_ranges;
+    use narf_scheduler::TaskId;
+
+    let memcg = ctx.memcg as u32;
+    let target = ctx.target_pages;
+    let swap = !ctx.flags.contains(ReclaimFlags::NO_SWAP);
+    let last_try = ctx.flags.contains(ReclaimFlags::LAST_TRY);
+    let scan = AnonScan {
+        memcg,
+        used: last_try,
+        max_pages: CGROUP_SCAN_PAGES,
+    };
+    let tasks = crate::task::snapshot_identities();
+    // Address spaces that were looked at, by root and in order: threads share
+    // one.
+    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut freed = 0usize;
+    for members in [true, false] {
+        if !members && !(last_try && swap) {
+            break;
+        }
+        for &(tid, pid) in &tasks {
+            if freed >= target {
+                return freed;
+            }
+            // As in `reclaim_anon_partitioned`.
+            if pid <= 1 || narf_memory::memcg::is_member(pid, memcg) != members {
+                continue;
+            }
+            let Some(aspace) = narf_scheduler::address_space_of_live(TaskId(tid))
+                .and_then(|aspace| aspace.mmget_not_zero())
+            else {
+                continue;
+            };
+            let root = aspace.root.as_u64();
+            let Err(at) = seen.binary_search(&root) else {
+                continue;
+            };
+            seen.insert(at, root);
+            if members {
+                aspace.flush_deferred();
+                freed = freed.saturating_add(aspace.discard_lazyfree_pages(target - freed));
+            }
+            // A part at a time, and all of it once if need be: a second look at
+            // a page would find it unused only because the first one was just now.
+            let mut walk = AnonWalk::default();
+            while swap && freed < target && !walk.done {
+                let wanted = target - freed;
+                let mut candidates = alloc::vec::Vec::new();
+                aspace.collect_anon_reclaim_candidates_in(&mut candidates, wanted, scan, &mut walk);
+                let plan = plan_reclaim_ranges(&candidates, wanted, wanted);
+                if plan.ranges.is_empty() {
+                    continue;
+                }
+                // SAFETY: `aspace` is a live identity-reachable root pinned by
+                // the `Arc`; the executor validates every range against it.
+                let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+                freed = freed.saturating_add(report.swapped_pages);
+            }
+        }
+    }
+    freed
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -134,7 +134,8 @@ pub fn frame::charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(),
 pub fn frame::transfer_frame_memcg(old: PhysAddr, new: PhysAddr);
 /// (feature `cgroup`) Per-page charge seam installed by the cgroupfs memory
 /// controller: charge(pid, bytes, force) -> Result<MemcgId, MemcgId>,
-/// uncharge(MemcgId, bytes), memcg OOM(MemcgId, pid) run by the OOM reaper.
+/// uncharge(MemcgId, bytes), memcg OOM(MemcgId, pid) run by the OOM reaper
+/// once reclaim from the cgroup got nowhere.
 pub fn install_page_charge_hooks(
     charge: fn(u64, u64, bool) -> Result<MemcgId, MemcgId>,
     uncharge: fn(MemcgId, u64),
@@ -469,12 +470,34 @@ pub trait SwapBackend: Send + Sync {
     fn read_batch_into(&self, slots: &[SwapSlot], frames: &[PhysAddr])
         -> Result<(), SwapError>;
     fn discard_batch(&self, slots: &[SwapSlot]);
+    /// The storage of these free slots may be discarded.
+    fn discard_range(&self, base: SwapSlot, slots: u64);
 }
+/// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
+pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
 /// Swap remains disabled until a backend is explicitly installed; pageout
 /// never creates an implicit area. This matches Linux's swapless boot state.
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
-/// Used by frame's explicit `zram` boot option until swapon(2) is available.
+/// Used by frame's explicit `zram` boot option.
 pub fn install_default_swap_if_unset();
+/// zram's table and pool (`memory/src/zram.rs`), without the disk around it:
+/// pages by number, compressed with LZ4 under no lock, looked up and
+/// decompressed under a lock per group of pages. `read` allocates nothing. A
+/// page that repeats a word takes no pool memory; one that compresses to more
+/// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
+/// memory at each write.
+pub struct ZramStore { /* … */ }
+impl ZramStore {
+    pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
+    pub fn read(&self, page: u64, out: &mut [u8; 4096]) -> Result<(), ZramError>;
+    pub fn write(&self, page: u64, data: &[u8; 4096], limit_pages: u64)
+        -> Result<(), ZramError>;
+    pub fn free(&self, page: u64, count: u64);   // discard, or a freed swap slot
+    pub fn stats(&self) -> ZramStats;
+    pub fn reset_max_used(&self);
+    pub fn pages(&self) -> u64;
+}
+pub enum ZramError { OutOfRange, NoMemory, Corrupt }
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
 /// Writes compress into the pool until the accept threshold, then write
 /// through; `writeback_batch` bulk-demotes oldest cached pages to the
@@ -507,6 +530,10 @@ pub unsafe fn swap_out_batch(victims: &[SwapVictim]) -> Result<usize, SwapError>
 pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
 #[cfg(target_arch = "x86_64")]
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
+/// A slot counts the swap entries that name it: fork gives the child its
+/// own entries for the parent's swapped-out pages, and the slot and its
+/// backend copy are released with the last one. A batch may swap out fewer
+/// pages than asked when an area has no contiguous run for all of them.
 /// Bulk is the default unit: a folio is an order-aligned run swapped,
 /// faulted in, or tier-moved whole (chunked only by the batch knob).
 /// Single-page fault-in (`swap_in_pte`) is preserved.
@@ -523,6 +550,19 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
     backend: B, priority: i32, tier: SwapTier, capacity_pages: u64,
 ) -> Option<u8>;
 pub fn swap_area_descs() -> Vec<SwapAreaDesc>;
+/// swapon(2) below the filesystem: install an area with its bad slots and
+/// its discard policy. Page-out fills the area of the highest priority, and
+/// takes areas of equal priority in turn.
+pub struct SwapAreaSpec<'a> { /* backend, priority, tier, capacity_pages,
+                                 bad_slots, discard_clusters */ }
+pub enum ActivateSwapError { TableFull, NoMemory, Empty }
+pub fn activate_swap_area(spec: SwapAreaSpec<'_>) -> Result<u8, ActivateSwapError>;
+/// swapoff(2): stop new pages (`false` if already in that state), read every
+/// page back with `AddressSpace::unuse_swap_area`, then remove the area,
+/// which is refused while a slot is in use or being discarded.
+pub fn set_swap_area_writable(swap_type: u8, writable: bool) -> bool;
+pub fn swap_area_used(swap_type: u8) -> Option<u64>;
+pub fn remove_swap_area(swap_type: u8) -> Result<(), RemoveSwapError>;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn move_swap_batch(
     requests: &[SwapMoveRequest], target_type: u8,
@@ -1067,6 +1107,12 @@ impl AddressSpace {
         &self,
         plan: &ReclaimBatchPlan,
     ) -> SwapBatchReport;
+    /// Read one batch of this address space's pages back from an area, for
+    /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
+    /// passed over, so the caller walks again until the area is empty. A page
+    /// of a PROT_NONE mapping comes back without a leaf.
+    pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
+        -> Result<bool, SwapError>;
     /// Select bounded private-anonymous resident runs with CLOCK ageing.
     /// A region-lock-protected virtual cursor resumes after the last inspected
     /// page and wraps through the address space, so successive bounded passes
@@ -1433,7 +1479,17 @@ impl AddressSpace {
         limit_bytes: u64, bypass_limit: bool,
     ) -> Result<(), AddressSpaceError>;
     /// Run a VMA/external-owner transaction in VMA -> owner lock order.
+    /// It neither waits for swap batches nor keeps them out: without
+    /// `quiesce_swap`, `op` may find a page in transit and refuse the range.
     pub fn with_vma_transaction<R>(&self, op: impl FnOnce() -> R) -> R;
+    /// Waits for the swap batches in flight, sleeping through the hook
+    /// installed with `install_vma_wait_hook`, and keeps new ones out until
+    /// the guard is dropped. System calls take it before the first spinlock
+    /// of munmap, mprotect, mremap and a destructive MAP_FIXED; fork, mlock*
+    /// and MADV_DONTNEED take it themselves. The holder must not page in.
+    pub fn quiesce_swap(&self) -> SwapQuiesced<'_>;
+    /// `va` is swapped out, or on its way to or from swap.
+    pub fn is_page_swapping(&self, va: VirtAddr) -> bool;
     /// Serialize ordinary shared-alias publication and retirement for one
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(
@@ -1585,7 +1641,7 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// region carries the write bit only while `write_enabled(phys)` says so; a
 /// store to a read-only one reaches `cow_split_on_write`, which calls
 /// `write_notify(phys)` instead of copying, and the fault path re-installs
-/// the PTE. Both hooks run under the region lock and must not re-enter this
+/// the PTE, or raises SIGBUS where the hook answers false. Both hooks run under the region lock and must not re-enter this
 /// crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool, write_notify: fn(u64) -> bool);
 impl AddressSpace {
@@ -2130,9 +2186,30 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   uncharges that cgroup. A frame on a buddy free list never carries a record.
   Page migration moves the record to the destination
   (`transfer_frame_memcg`, Linux `mem_cgroup_migrate`); migration destinations
-  are not charged themselves. A refused user charge queues a memcg OOM for the
-  OOM reaper and returns `ReservePressure`; a copy-on-write break is
-  force-charged.
+  are not charged themselves. A refused user charge leaves a request for
+  memory-cgroup reclaim (`memory/src/memcg.rs`) and returns `ReservePressure`;
+  a copy-on-write break is force-charged.
+- Memory-cgroup reclaim runs with no lock held: in the kswapd of the node, which
+  works off a node's requests side by side (`memcg::take_requests`) before it
+  completes the ticket of the refused charge, or in a task that writes a limit
+  (`memcg::ReclaimRounds`). It takes only pages whose recorded cgroup is the one
+  being reclaimed or below it: private anonymous pages through swap, clean
+  unmapped page cache through `memcg::register_file_reclaimer`. The memcg OOM is
+  queued only after several rounds in a row, some milliseconds apart, freed
+  nothing, and does nothing when there is room by then. The last of these rounds
+  also takes pages in active use, and those of processes that left the cgroup.
+  A fault retries at a cgroup's limit (`ReclaimTicket::memcg`) until there is
+  room or its task is killed; `reclaim::retry_at_limit` does the same for pages
+  that the kernel brings in without a fault. Such a wait asks the kswapd for a
+  cycle without a page target, so that it costs other cgroups nothing. A cgroup refused a page-cache page first drops
+  clean page cache of its own, without waiting, and is charged again.
+- Every used swap slot records the memory cgroup charged for it (Linux
+  `swap_cgroup`). The charge is made before the slot is allocated, against the
+  cgroup the frame is charged to, and given back by the one place that frees a
+  slot, `release_slots`; moving a page to another area moves the record. A page
+  read back is charged to the recorded cgroup, or to the current task's when
+  that one is offline. Pages read ahead with it stay swapped out when there is no
+  room for them.
 - Runtime memory online is transactional: overlapping/unmapped ranges are
   rejected before donation, and allocator metadata may not grow while the
   frame lock is held. The free-state words for the new range are installed
@@ -2778,12 +2855,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   any frame is freed; page-in republishes Region ownership before retiring
   slots. A fault on `Evicting` (its swap entry may be committed with the
   write still pending, so its slot is unreadable) or `Loading` neither reads
-  a slot nor maps a page: it returns for a retry until the batch publishes
-  or restores the leaf. A fault on `Swapped`
+  a slot nor maps a page: it waits until the batch publishes or restores the
+  leaf, and fails with `InSwap` where it may not sleep and the batch does not
+  finish soon. A fault on `Swapped`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
-  slots as one backend batch. Shared, COW, file-backed, and locked pages are
-  ineligible until reverse-map/slot-sharing semantics are defined.
+  slots as one backend batch. Fork gives the child a reference to each slot.
+  Shared, file-backed and locked pages, and pages another address space still
+  shares copy-on-write, stay resident.
+- A COW break removes a leaf that still maps the shared frame, and retires its
+  translations, before it drops this owner's reference (`ptep_clear_flush`);
+  `remap_page` or a fault then installs the private copy.
 
 - **Soft-dirty tracking takes write access and nothing else.**
   `clear_refs(SoftDirty)` (x86_64 only, Linux `CONFIG_MEM_SOFT_DIRTY`) first

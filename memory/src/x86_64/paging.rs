@@ -1987,8 +1987,9 @@ unsafe fn detach_empty_kernel_pt(root: PhysAddr, virt: VirtAddr, out: &mut [u64;
     true
 }
 
-/// Detach (but do NOT free) the level-1 PT covering `virt` when it holds no
-/// present leaves: clear its PD entry, unregister it, and push its frame —
+/// Detach (but do NOT free) the level-1 PT covering `virt` when it holds
+/// neither a present leaf nor a swap entry: clear its PD entry, unregister
+/// it, and push its frame —
 /// plus the PD's, when the detach empties the PD too — onto `out`. Returns
 /// true when a PT was detached.
 ///
@@ -2048,7 +2049,10 @@ pub(crate) unsafe fn detach_empty_pt(
     }
     // SAFETY: a present, non-huge PD entry names an identity-reachable PT.
     let pt = unsafe { &*pt_phys.kernel_ptr::<PageTable>() };
-    if pt.entries.iter().any(|e| e.is_present()) {
+    // A non-present leaf that is not zero is a swap entry, and holds the only
+    // reference to its page's contents: this table is in use (Linux
+    // `pte_none`, not `!pte_present`, is what lets a table go).
+    if pt.entries.iter().any(|e| e.raw() != 0) {
         return false;
     }
     pd.entries[idx.pd] = PageTableEntry::EMPTY;
@@ -3247,6 +3251,88 @@ unsafe fn ensure_next_table(
     PageTable::zero_at(phys.kernel_mut_ptr::<PageTable>());
     *slot = PageTableEntry::new(phys, flags);
     Ok(phys)
+}
+
+/// Store software-defined non-present leaves (swap entries) for user pages
+/// that have no leaf yet, building the page tables above them: `fork` copying
+/// a swap entry to the child, and mremap moving one. All of them are stored,
+/// or none: a failure clears the ones already written. Tables that a failed
+/// call built stay, empty, until the address space or a later unmap frees
+/// them.
+///
+/// A page whose leaf is not empty fails the call with
+/// [`MapError::AlreadyMapped`]. No invalidation is needed: a not-present
+/// translation is never cached.
+///
+/// # Safety
+/// `pml4_phys` must be a live, identity-reachable user root, and the caller
+/// must keep every named page's mapping stable (the owning region lock).
+pub(crate) unsafe fn install_nonpresent_leaves(
+    pml4_phys: PhysAddr,
+    leaves: &[(VirtAddr, u64)],
+) -> Result<(), MapError> {
+    let _pt_guard = pt_lock_for(pml4_phys).lock();
+    let mut failure = None;
+    let mut stored = 0usize;
+    for &(virt, raw) in leaves {
+        debug_assert!(raw != 0 && raw & PtFlags::PRESENT.bits() == 0);
+        // SAFETY: forwarded live-root contract, with the root lock held.
+        match unsafe { user_leaf_slot(pml4_phys, virt) } {
+            Ok(slot) if slot.raw() == 0 => *slot = PageTableEntry::from_raw(raw),
+            Ok(_) => {
+                failure = Some(MapError::AlreadyMapped);
+                break;
+            }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+        stored += 1;
+    }
+    let Some(error) = failure else {
+        return Ok(());
+    };
+    for &(virt, _) in &leaves[..stored] {
+        // SAFETY: as above; this call stored the leaf, so its tables exist.
+        if let Ok(slot) = unsafe { user_leaf_slot(pml4_phys, virt) } {
+            *slot = PageTableEntry::EMPTY;
+        }
+    }
+    Err(error)
+}
+
+/// The level-1 slot of user page `virt`, building the tables above it.
+///
+/// # Safety
+/// `pml4_phys` is a live, identity-reachable root whose [`pt_lock_for`] lock
+/// the caller holds for as long as it uses the slot.
+unsafe fn user_leaf_slot<'a>(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+) -> Result<&'a mut PageTableEntry, MapError> {
+    if !is_canonical(virt) {
+        return Err(MapError::NonCanonical);
+    }
+    if virt.raw() & 0xFFF != 0 {
+        return Err(MapError::UnalignedVirt);
+    }
+    let idx = WalkIndices::from_virt(virt);
+    let table_flags = PtFlags::PRESENT | PtFlags::WRITABLE | PtFlags::USER;
+    let mut table = pml4_phys;
+    for index in [idx.pml4, idx.pdpt, idx.pd] {
+        // SAFETY: `table` is the root, or a table a present entry of its
+        // parent names; both are identity-reachable, and the root lock
+        // excludes every other mutator.
+        let entries = unsafe { &mut *table.kernel_mut_ptr::<PageTable>() };
+        let slot = &mut entries.entries[index];
+        // SAFETY: a live slot under the root lock.
+        table = unsafe { ensure_next_table(slot, table_flags)? };
+        promote_intermediate_flags(slot, table_flags);
+    }
+    // SAFETY: as above, for the level-1 table.
+    let leaves = unsafe { &mut *table.kernel_mut_ptr::<PageTable>() };
+    Ok(&mut leaves.entries[idx.pt])
 }
 
 /// Add permissions required by a new descendant leaf to an existing table

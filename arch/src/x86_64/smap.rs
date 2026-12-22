@@ -49,9 +49,9 @@ use crate::x86_64::cr::{read_cr4, write_cr4};
 
 /// Per-CPU marker for the interval where [`copy_user_guarded`] owns the
 /// recoverable-probe slot (and, on SMAP hardware, has EFLAGS.AC set). A page
-/// fault in this interval does not park for reclaim, and a heal that can park
-/// for any other reason runs between [`suspend_guarded_copy`] and
-/// [`resume_guarded_copy`], which carry this state with the task.
+/// fault in this interval can park the task, so its heal runs between
+/// [`suspend_guarded_copy`] and [`resume_guarded_copy`], which carry this state
+/// with the task.
 #[repr(C, align(64))]
 struct GuardedCopyMarker {
     armed: AtomicBool,
@@ -84,9 +84,8 @@ fn guarded_copy_marker() -> &'static GuardedCopyMarker {
 
 /// Whether this CPU is inside [`copy_user_guarded`]'s probe/SMAP window.
 ///
-/// The page-fault handler uses this to select the allocation-only demand-page
-/// path. Reclaim parking is forbidden until the copy disarms the per-CPU probe
-/// and closes its user-access window.
+/// A fault handler that is about to park the task lifts this state off the CPU
+/// first, see [`suspend_guarded_copy`].
 #[doc(hidden)]
 #[inline]
 pub fn guarded_copy_armed() -> bool {
@@ -103,7 +102,8 @@ pub struct SuspendedGuardedCopy {
 
 /// Lift this CPU's guarded-copy state (the armed marker and the probe's
 /// recovery) off the CPU, for a page-fault handler about to run a heal that
-/// can park the task — a file-backed page whose read is still in flight.
+/// can park the task — a file-backed page whose read is still in flight, or
+/// reclaim that has to free a page first.
 /// Returns `None` when no guarded copy is armed here.
 ///
 /// The state is CPU-local because the copy runs with IRQs masked, but a fault

@@ -428,11 +428,25 @@ mod x86_64 {
         // from Region::phys; over a swap entry that would map the frame the
         // batch is about to free.
         // SAFETY: the fixture's live root.
-        if unsafe { race.space.remap_page(va(race.base, 0)) }
-            != Err(AddressSpaceError::NotImplemented)
+        if unsafe { race.space.remap_page(va(race.base, 0)) } != Err(AddressSpaceError::InSwap)
             || !unmapped(&race.space, va(race.base, 0))
         {
             hook_fail("remap_page reinstalled a leaf over an in-flight swap entry");
+        }
+        // SAFETY: the fixture's live root.
+        if unsafe { race.space.materialize() }.is_err() || !unmapped(&race.space, va(race.base, 0))
+        {
+            hook_fail("materialize mapped a frame a swap batch still held");
+        }
+        // SAFETY: the fixture's live root; the refusal must come first, so
+        // the destination is never installed.
+        if unsafe {
+            race.space
+                .repoint_shared_page(va(race.base, 1), race.frames[1], race.frames[0])
+        }
+        .is_ok()
+        {
+            hook_fail("a migration repointed a page a swap batch held");
         }
     }
 
