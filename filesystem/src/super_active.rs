@@ -48,7 +48,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{DirOps, FileOps, FsError, FsInstance, ModuleMountPins};
+use crate::{FsError, FsInstance, HeldInode, ModuleMountPins};
 
 /// One superblock's active state — Linux's `s_active` count is the
 /// `Arc`'s strong count.
@@ -66,22 +66,6 @@ struct Shutdown {
     _module_pins: Option<Arc<ModuleMountPins>>,
     /// The inodes of [`SuperActive::hold_inode`], by the id of their hold.
     held: IrqSafeSpinLock<BTreeMap<u64, HeldInode>>,
-}
-
-/// An inode for [`SuperActive::hold_inode`].
-pub enum HeldInode {
-    Dir(Arc<dyn DirOps>),
-    File(Arc<dyn FileOps>),
-}
-
-impl fmt::Debug for HeldInode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (name, key) = match self {
-            HeldInode::Dir(dir) => ("Dir", dir.inode_key()),
-            HeldInode::File(file) => ("File", file.inode_key()),
-        };
-        f.debug_tuple(name).field(&key).finish()
-    }
 }
 
 /// Keeps an inode of a superblock, and so its number, from being used for
@@ -167,6 +151,11 @@ pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
 }
 
 impl SuperActive {
+    /// Whether this is `fs`'s superblock.
+    pub(crate) fn is_of(&self, fs: &Arc<dyn FsInstance>) -> bool {
+        self.identity == fs.backing_identity()
+    }
+
     /// Linux `sb->s_iflags & SB_I_NOEXEC` of this superblock
     /// ([`crate::super_magic::sb_noexec`]); false once it is shut down.
     pub fn sb_noexec(&self) -> bool {

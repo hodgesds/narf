@@ -78,7 +78,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let mut upperdir: Option<&str> = None;
     let mut workdir: Option<&str> = None;
     let mut valid_options = true;
-    let mut overlay_opts = narf_filesystem::overlayfs::OverlayOpts::default();
+    let mut request = narf_filesystem::overlayfs::OverlayRequest::default();
     for kv in opts.split(',') {
         let kv = kv.trim();
         if let Some(v) = kv.strip_prefix("lowerdir+=") {
@@ -141,26 +141,17 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
             kv,
             // Linux overlay parameters (`fs/overlayfs/super.c`
             // `ovl_parameter_spec`) at the values that select exactly the
-            // behaviour NARF implements: no metacopy, no redirect_dir
-            // (cross-directory rename is EXDEV), no index, no nfs_export
-            // file handles, no xino bits, no uuid xattr. Runtimes pass
-            // these explicitly (docker/podman assemble the full option
-            // string), so refusing them refused the mount, not a feature.
-            "metacopy=off"
-                | "redirect_dir=off"
-                | "redirect_dir=nofollow"
-                | "index=off"
+            // behaviour NARF implements: no index, no nfs_export file
+            // handles, no xino bits, no uuid xattr. Runtimes pass these
+            // explicitly (docker/podman assemble the full option string),
+            // so refusing them refused the mount, not a feature.
+            "index=off"
+                // LINUX-GAP: accepted, but there is no inode index, so
+                // hard-linked lower names are copied up separately.
+                | "index=on"
                 | "nfs_export=off"
                 | "xino=off"
                 | "uuid=off"
-                // Rootless podman mounts with `userxattr` because
-                // `trusted.*` is not writable in a user namespace. The
-                // one semantic it selects that a layer can already
-                // carry — the opaque mark as `user.overlay.opaque`
-                // instead of `trusted.overlay.opaque` — is recognised
-                // on read either way; NARF creates neither form (its
-                // own whiteouts are `.wh.` markers), so accepting the
-                // flag claims no creation behaviour it does not have.
                 // `volatile` (buildkit's overlay mount): Linux
                 // promises no sync durability for the upper layer.
                 // NARF's overlay performs no syncfs/fsync ordering
@@ -172,11 +163,9 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 | "volatile=off"
         ) {
             // Accepted: the value is the implemented behaviour.
-        } else if let Some(opt) = narf_filesystem::overlayfs::parse_overlay_remainder_opt(kv) {
-            // Semantic values (metacopy=on, redirect_dir=on/follow,
-            // index=on, volatile): lookup implements them (#4118),
-            // so accept and thread the option into the mount.
-            overlay_opts.apply(opt);
+        } else if request.parse(kv).is_some() {
+            // redirect_dir, metacopy and userxattr: settled against each
+            // other below, once all of them are known.
         } else if matches!(
             kv,
             // `default_permissions`: permission checks run against
@@ -186,13 +175,11 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
             "default_permissions" | "xino=auto" | "uuid=auto"
         ) {
             // Accepted: the value is the implemented behaviour.
-        } else if kv == "userxattr" {
-            overlay_opts.userxattr = true;
         } else if !kv.is_empty() {
             // Do not silently claim support for overlay features whose
             // persistence/security semantics NARF does not implement
-            // (metacopy=on, redirect_dir=on/follow, index=on,
-            // default_permissions, ...).
+            // (nfs_export=on, verity=on, ...), or a value outside an
+            // option's domain.
             valid_options = false;
             break;
         }
@@ -206,6 +193,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     if upperdir.is_some() != workdir.is_some() {
         return Err(FsError::InvalidData);
     }
+    let overlay_opts = request.resolve(upperdir.is_some(), capable(CAP_SYS_ADMIN))?;
 
     let mut lowers: alloc::vec::Vec<alloc::sync::Arc<dyn narf_filesystem::DirOps>> =
         alloc::vec::Vec::new();

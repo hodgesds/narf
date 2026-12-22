@@ -69,6 +69,13 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `inode_newsize_ok`: an active swap file may not shrink.
+    if len <= endpoint.ops.stat().size {
+        if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID` alongside the
     // size change, for the same reason a write does.
     file_remove_privs(endpoint.ops.as_ref(), task);

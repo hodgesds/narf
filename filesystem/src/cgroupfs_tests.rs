@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
-use crate::{DirOps, FileType, FsInstance};
+use crate::{DirOps, FileType, FsError, FsInstance};
 
 #[cfg(feature = "cgroup-hugetlb")]
 #[path = "cgroupfs_hugetlb_tests.rs"]
@@ -907,12 +907,30 @@ fn smoke_cgroup_memory() -> TestResult {
         {
             return TestResult::Fail("memory.oom.group did not round-trip");
         }
-        // memory.reclaim accepts a well-formed request, rejects junk.
-        if write_attr(cg, "memory.reclaim", b"1048576").is_err() {
+        // memory.reclaim fails when it cannot free as much, and rejects junk.
+        if write_attr(cg, "memory.reclaim", b"0").is_err() {
             return TestResult::Fail("memory.reclaim rejected a valid write");
         }
-        if write_attr(cg, "memory.reclaim", b"lots").is_ok() {
-            return TestResult::Fail("memory.reclaim accepted junk");
+        for text in [&b"1M"[..], b"lots", b"0 swappiness=201", b"0 now"] {
+            if write_attr(cg, "memory.reclaim", text).is_ok() {
+                return TestResult::Fail("memory.reclaim accepted what it must refuse");
+            }
+        }
+        // `WouldBlock` would have a blocking write wait and try for ever.
+        let error = cg
+            .lookup("memory.reclaim")
+            .and_then(|file| poll_once(file.write(0, b"1M")));
+        if error != Some(Err(FsError::TryAgain)) {
+            return TestResult::Fail("memory.reclaim must fail with EAGAIN");
+        }
+        for name in ["memory.min", "memory.low"] {
+            if write_attr(cg, name, b"2K").is_err()
+                || read_attr(cg, name).as_deref() != Some("2048\n")
+                || write_attr(cg, name, b"max").is_err()
+                || read_attr(cg, name).as_deref() != Some("max\n")
+            {
+                return TestResult::Fail("memory.min and memory.low take a size or max");
+            }
         }
         TestResult::Pass
     })
@@ -3700,8 +3718,8 @@ fn smoke_memcg_kernel_allocations_are_not_charged() -> TestResult {
             (heap, frame.is_ok(), block.is_ok(), user_kind)
         });
         let current = read_current(cg);
-        let queued = narf_memory::memcg_oom_requests() > oom_before;
         let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+        let queued = narf_memory::memcg_oom_requests() > oom_before;
         let events = read_attr(cg, "memory.events").unwrap_or_default();
         task_exited(pid);
         let (heap, frame, block, user_kind) = outcome;
@@ -4080,6 +4098,508 @@ fn smoke_memcg_swap_files() -> TestResult {
 }
 #[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_files);
+
+/// Swap is charged at every level up to the first `memory.swap.max` it meets,
+/// what does not fit is counted, and a removed cgroup keeps its id until its
+/// last swapped page is gone.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_swap_charge_hierarchy() -> TestResult {
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_memcg_swapcharge", |parent| {
+        let pid: u64 = 4_200_000_121;
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("could not enable memory in the parent");
+        }
+        let Some(Ok(child)) = poll_once(parent.mkdir("inner")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let fail = |message: &'static str| {
+            task_exited(pid);
+            let _ = poll_once(parent.rmdir("inner"));
+            TestResult::Fail(message)
+        };
+        if attach_pid(&child, pid).is_err()
+            || write_attr(parent, "memory.swap.max", b"12K").is_err()
+            || write_attr(&child, "memory.swap.high", b"4096").is_err()
+        {
+            return fail("could not set the cgroups up");
+        }
+        let Ok(id) = memory::charge_page_for_test(pid, 4096) else {
+            return fail("a page was refused");
+        };
+        memory::uncharge_page_for_test(id, 4096);
+
+        if memory::swap_room_for_test(id) != 3 || memory::charge_swap_for_test(id, 5) != 3 {
+            return fail("the parent's memory.swap.max was not enforced");
+        }
+        if memory::swap_room_for_test(id) != 0 || memory::charge_swap_for_test(id, 1) != 0 {
+            return fail("a full cgroup took more swap");
+        }
+        for cg in [parent, &child] {
+            if read_attr(cg, "memory.swap.current").as_deref() != Some("12288\n")
+                || read_attr(cg, "memory.swap.peak").as_deref() != Some("12288\n")
+                || read_attr(cg, "memory.swap.events").as_deref() != Some("high 1\nmax 3\nfail 3\n")
+            {
+                return fail("a level does not show the swap of the cgroup below");
+            }
+        }
+        memory::uncharge_swap_for_test(id, 1);
+        task_exited(pid);
+        if !matches!(poll_once(parent.rmdir("inner")), Some(Ok(()))) {
+            return TestResult::Fail("rmdir of a cgroup with swapped pages failed");
+        }
+        if read_attr(parent, "memory.swap.current").as_deref() != Some("8192\n") {
+            return TestResult::Fail("the parent lost the swap of the removed cgroup");
+        }
+        memory::uncharge_swap_for_test(id, 2);
+        if read_attr(parent, "memory.swap.current").as_deref() != Some("0\n") {
+            return TestResult::Fail("swap of a removed cgroup stays charged");
+        }
+        // The id is free now: nothing answers to it.
+        if memory::swap_room_for_test(id) != u64::MAX {
+            return TestResult::Fail("the id of a drained cgroup was not released");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_swap_charge_hierarchy
+);
+
+/// Pages move between `memory.current` and `memory.swap.current` of the cgroup
+/// they belong to, whoever swaps them out or in, and `memory.swap.max` keeps
+/// the rest in memory.
+#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+fn smoke_memcg_swap_out_and_in() -> TestResult {
+    use alloc::vec::Vec;
+    use narf_memory::swap::SwapError;
+    use narf_memory::{AddressSpace, Region, RegionPerms, SwapAreaSpec, SwapTier, VirtAddr};
+
+    const BASE: u64 = 0x0000_0080_3600_0000;
+    const PAGES: usize = 4;
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64, swap_type: u8) -> Result<(), &'static str> {
+        let shows = |memory: u64, swap: u64| {
+            read_current(cg) == memory * 4096
+                && read_attr(cg, "memory.swap.current") == Some((swap * 4096).to_string() + "\n")
+        };
+        set_test_pid(pid);
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let mut frames = Vec::new();
+        for page in 0..PAGES {
+            let phys = narf_memory::frame::alloc_user_frame()
+                .map_err(|_| "no frame")?
+                .start_address();
+            // SAFETY: a fresh frame nothing else refers to.
+            unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), page as u8 + 1, 4096) };
+            frames.push(phys);
+        }
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: (PAGES * 4096) as u64,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: frames.into(),
+            })
+            .map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        if !shows(4, 0) {
+            return Err("the resident pages are not charged");
+        }
+
+        // By no task in particular, as kswapd does it.
+        set_test_pid(0);
+        // SAFETY: the fixture's live root and private resident run.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), PAGES) };
+        if out != Ok(2) || !shows(2, 2) {
+            return Err("memory.swap.max did not stop page-out after two pages");
+        }
+        if read_attr(cg, "memory.swap.events").as_deref() != Some("high 0\nmax 2\nfail 2\n") {
+            return Err("the refused pages were not counted");
+        }
+        // A full cgroup is not even scanned.
+        let mut candidates = Vec::new();
+        for _ in 0..2 {
+            space.collect_anon_reclaim_candidates(&mut candidates, PAGES);
+        }
+        if !candidates.is_empty() {
+            return Err("pages of a cgroup without room for swap are candidates");
+        }
+
+        let mut cursor = 0;
+        while space
+            .unuse_swap_area(swap_type, &mut cursor)
+            .map_err(|_| "reading back failed")?
+        {}
+        if !shows(4, 0) {
+            return Err("the pages did not return to their cgroup");
+        }
+        let region = space.lookup(VirtAddr::new(BASE)).ok_or("no region")?;
+        for (page, phys) in region.phys.iter().enumerate() {
+            // SAFETY: a resident frame of the fixture, by its kernel alias.
+            if phys.raw() == 0 || unsafe { phys.kernel_ptr::<u8>().read() } != page as u8 + 1 {
+                return Err("a page came back with other contents");
+            }
+        }
+
+        // With room for one page, the page after it is not read ahead, and with
+        // no room at all the fault waits for reclaim.
+        // SAFETY: as above.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        write_attr(cg, "memory.max", b"12K").map_err(|()| "set memory.max failed")?;
+        set_test_pid(pid);
+        cursor = 0;
+        if out != Ok(2) || space.unuse_swap_area(swap_type, &mut cursor).is_err() || !shows(3, 1) {
+            return Err("a batch with room for one page did not bring one page");
+        }
+        cursor = 0;
+        let refused = space.unuse_swap_area(swap_type, &mut cursor);
+        if !matches!(refused, Err(SwapError::ReclaimPressure(ticket)) if ticket.memcg)
+            || !shows(3, 1)
+        {
+            return Err("a page was read back over memory.max");
+        }
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        set_test_pid(0);
+        cursor = 0;
+        while space
+            .unuse_swap_area(swap_type, &mut cursor)
+            .map_err(|_| "reading back failed")?
+        {}
+        if !shows(4, 0) {
+            return Err("a page was lost at the limit");
+        }
+
+        // What is swapped when the memory goes is uncharged too.
+        // SAFETY: as above.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        if out != Ok(2) || !shows(2, 2) {
+            return Err("the pages were not swapped out again");
+        }
+        drop(space);
+        if !shows(0, 0) {
+            return Err("an address space left a charge behind");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let area = narf_memory::activate_swap_area(SwapAreaSpec {
+        backend: Arc::new(narf_memory::ZramBackend::new()),
+        priority: i32::MAX,
+        tier: SwapTier::CompressedRam,
+        capacity_pages: 64,
+        bad_slots: &[],
+        discard_clusters: false,
+    });
+    let Ok(swap_type) = area else {
+        return TestResult::Fail("no swap area");
+    };
+    let result = with_root_controller("memory", "t_memcg_swapout", |cg| {
+        let pid: u64 = 4_200_000_122;
+        if attach_pid(cg, pid).is_err() || write_attr(cg, "memory.swap.max", b"8K").is_err() {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid, swap_type));
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    if narf_memory::remove_swap_area(swap_type).is_err() {
+        return TestResult::Fail("the swap area is still in use");
+    }
+    result
+}
+#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
+
+/// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
+/// for a cgroup may take, first in first out.
+#[cfg(feature = "cgroup-memory")]
+static MEMCG_TEST_FRAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<narf_memory::PhysFrame>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+#[cfg(feature = "cgroup-memory")]
+struct FrameReclaimer;
+
+#[cfg(feature = "cgroup-memory")]
+impl narf_memory::reclaim::AnonReclaimer for FrameReclaimer {
+    fn reclaim_anon(&self, ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+        let mut freed = 0;
+        while ctx.memcg != 0 && freed < ctx.target_pages {
+            let Some(frame) = MEMCG_TEST_FRAMES.lock().pop() else {
+                break;
+            };
+            narf_memory::frame::free_frame(frame);
+            freed += 1;
+        }
+        freed
+    }
+}
+
+/// A charge refused at `memory.max` has the cgroup reclaimed, and the retry
+/// succeeds without an OOM kill; with nothing to reclaim the OOM killer is
+/// asked. `memory.high`, `memory.max` and `memory.reclaim` reclaim as they are
+/// written.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_reclaim_at_the_limit() -> TestResult {
+    static RECLAIMER: FrameReclaimer = FrameReclaimer;
+
+    fn fill(pages: usize) -> Result<(), &'static str> {
+        for _ in 0..pages {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "a page was refused")?;
+            MEMCG_TEST_FRAMES.lock().push(frame);
+        }
+        Ok(())
+    }
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
+        set_test_pid(pid);
+        write_attr(cg, "memory.max", b"64K").map_err(|()| "set memory.max failed")?;
+        fill(16)?;
+        let ooms = narf_memory::memcg_oom_requests();
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        if narf_memory::memcg_oom_requests() != ooms {
+            return Err("an OOM was queued although there was memory to reclaim");
+        }
+        fill(1)?;
+
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        fill(100)?;
+        let before = read_current(cg);
+        write_attr(cg, "memory.reclaim", b"40K").map_err(|()| "memory.reclaim failed")?;
+        if read_current(cg) + 10 * 4096 != before {
+            return Err("memory.reclaim did not reclaim what was asked for");
+        }
+        write_attr(cg, "memory.high", b"200K").map_err(|()| "set memory.high failed")?;
+        if read_current(cg) > 200 * 1024 {
+            return Err("memory.high did not reclaim");
+        }
+        write_attr(cg, "memory.max", b"40K").map_err(|()| "set memory.max failed")?;
+        if read_current(cg) > 40 * 1024 {
+            return Err("memory.max did not reclaim");
+        }
+
+        // A charge over `memory.high` succeeds and tells the task to wait.
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        write_attr(cg, "memory.high", b"40K").map_err(|()| "set memory.high failed")?;
+        while narf_memory::memcg::take_high_wait().is_some() {}
+        fill(11)?;
+        if narf_memory::memcg::take_high_wait().is_none()
+            || narf_memory::memcg::take_high_wait().is_some()
+        {
+            return Err("a task over memory.high does not wait once");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        if read_current(cg) > 40 * 1024 {
+            return Err("the charge over memory.high had nothing reclaimed");
+        }
+
+        // Nothing left that could go.
+        if write_attr(cg, "memory.reclaim", b"1G").is_ok() || read_current(cg) != 0 {
+            return Err("memory.reclaim must fail once nothing is left");
+        }
+        write_attr(cg, "memory.max", b"0").map_err(|()| "set memory.max failed")?;
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        if narf_memory::memcg_oom_requests() == ooms {
+            return Err("no OOM was queued with nothing to reclaim");
+        }
+        let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::reclaim::register_anon_reclaimer(&RECLAIMER);
+    let result = with_root_controller("memory", "t_memcg_reclaim", |cg| {
+        let pid: u64 = 4_200_000_123;
+        if attach_pid(cg, pid).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid));
+        let left = core::mem::take(&mut *MEMCG_TEST_FRAMES.lock());
+        for frame in left {
+            narf_memory::frame::free_frame(frame);
+        }
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    narf_memory::reclaim::__reset_anon_reclaimer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_reclaim_at_the_limit
+);
+
+/// How many processes [`PickingOomKiller`] took.
+#[cfg(feature = "cgroup-memory")]
+static OOM_PICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Takes the first process it is offered.
+#[cfg(feature = "cgroup-memory")]
+struct PickingOomKiller;
+
+#[cfg(feature = "cgroup-memory")]
+impl narf_memory::oom::OomKiller for PickingOomKiller {
+    fn select_victim(&self) -> Option<narf_memory::oom::OomVictim> {
+        None
+    }
+    fn select_victim_in(&self, pids: &[u64]) -> Option<narf_memory::oom::OomVictim> {
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { narf_memory::AddressSpace::new_for_user() }.ok()?;
+        let pid = *pids.first()?;
+        OOM_PICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(narf_memory::oom::OomVictim {
+            pid,
+            tid: pid,
+            rss_pages: 1,
+            address_space: Arc::new(space),
+            retries_left: 0,
+        })
+    }
+}
+
+/// While the process that the OOM killer took is still exiting, no other one is
+/// killed for the same shortage.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_oom_waits_for_its_victim() -> TestResult {
+    use core::sync::atomic::Ordering;
+    static KILLER: PickingOomKiller = PickingOomKiller;
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::oom::register_oom_killer(&KILLER);
+    OOM_PICKS.store(0, Ordering::Relaxed);
+    let result = with_root_controller("memory", "t_memcg_victim", |cg| {
+        let pids = [4_200_000_125u64, 4_200_000_126];
+        if pids.iter().any(|pid| attach_pid(cg, *pid).is_err())
+            || write_attr(cg, "memory.max", b"0").is_err()
+        {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let short_of_memory = |pid: u64| {
+            set_test_pid(pid);
+            let refused = narf_memory::frame::alloc_user_frame().is_err();
+            let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+            refused
+        };
+        let picks = with_test_pid_provider(|| {
+            let first = short_of_memory(pids[0]) && OOM_PICKS.load(Ordering::Relaxed) == 1;
+            let waited = short_of_memory(pids[1]) && OOM_PICKS.load(Ordering::Relaxed) == 1;
+            // Whichever of the two it was.
+            for pid in pids {
+                task_exited(pid);
+            }
+            let other = 4_200_000_127;
+            let again = attach_pid(cg, other).is_ok()
+                && short_of_memory(other)
+                && OOM_PICKS.load(Ordering::Relaxed) == 2;
+            task_exited(other);
+            (first, waited, again)
+        });
+        match picks {
+            (true, true, true) => TestResult::Pass,
+            (false, ..) => TestResult::Fail("no process was killed at the limit"),
+            (_, false, _) => TestResult::Fail("a second process was killed too early"),
+            _ => TestResult::Fail("no process was killed after the first had exited"),
+        }
+    });
+    let _ = narf_memory::oom::reap_all();
+    narf_memory::oom::__reset_oom_killer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_oom_waits_for_its_victim
+);
+
+/// A task that reads files at its cgroup's limit reuses its own page cache, and
+/// leaves that of others alone.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
+    use crate::page_cache::{register_for_reclaim, CacheFolio, PageCache, PageKey};
+
+    fn insert(cache: &PageCache, inode: u64, pages: u64) -> bool {
+        (0..pages).all(|page_off| {
+            let key = PageKey {
+                fs_id: u32::MAX,
+                inode,
+                page_off,
+            };
+            CacheFolio::alloc_zeroed()
+                .is_some_and(|folio| cache.__insert_folio_for_test(key, folio))
+        })
+    }
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64, cache: &PageCache) -> Result<(), &'static str> {
+        // Not charged to the cgroup.
+        set_test_pid(0);
+        if !insert(cache, 1, 32) {
+            return Err("no page for the cache");
+        }
+        set_test_pid(pid);
+        if !insert(cache, 2, 400) {
+            return Err("reading on at the limit failed");
+        }
+        let events = read_attr(cg, "memory.events").unwrap_or_default();
+        if read_current(cg) > 512 * 1024 || !events.contains("oom 0\n") {
+            return Err("the limit was not kept by reclaim");
+        }
+        let before = read_current(cg);
+        write_attr(cg, "memory.reclaim", b"64K swappiness=0")
+            .map_err(|()| "memory.reclaim found no page cache")?;
+        if read_current(cg) + 64 * 1024 != before {
+            return Err("memory.reclaim did not take 16 pages");
+        }
+        let _ = write_attr(cg, "memory.reclaim", b"1G");
+        if read_current(cg) != 0 || cache.len() != 32 {
+            return Err("reclaim did not take exactly the pages of the cgroup");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let cache = Arc::new(PageCache::new());
+    register_for_reclaim(&cache);
+    with_root_controller("memory", "t_memcg_pagecache", |cg| {
+        let pid: u64 = 4_200_000_124;
+        if attach_pid(cg, pid).is_err() || write_attr(cg, "memory.max", b"512K").is_err() {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid, &cache));
+        cache.clear();
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_page_cache_at_the_limit
+);
 
 /// A cgroup removed while pages are still charged to it stays accountable:
 /// freeing those pages later returns the parent to its baseline, and the

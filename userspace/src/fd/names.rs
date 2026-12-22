@@ -28,7 +28,7 @@
 //! without a trailing slash; a reader's `chroot` is applied when the link is
 //! rendered.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -398,27 +398,42 @@ pub(crate) fn directory_removed(path: &str) {
     }
 }
 
-/// Whether any open file is named `prefix` or something below it — NARF's
-/// stand-in for the per-mount reference count (`mnt_get_count`) that makes
-/// `umount(2)` answer -EBUSY. `prefix` has no trailing slash; `/` covers
-/// everything.
-pub(crate) fn any_under(prefix: &str) -> bool {
-    let live = |files: &Files| files.iter().any(|file| file.strong_count() != 0);
-    if prefix == "/" {
-        return INDEX
-            .iter()
-            .any(|shard| shard.names.lock().values().any(live));
-    }
-    if shard_of(prefix).names.lock().get(prefix).is_some_and(live) {
-        return true;
-    }
-    let below = alloc::format!("{prefix}/");
+/// Whether an open file that names no mount is named `prefix` or something
+/// below it — the rest of what [`any_on_mounts`] answers for `umount(2)`.
+/// `prefix` has no trailing slash; `/` covers everything.
+pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
+    let below = alloc::format!("{}/", prefix.trim_end_matches('/'));
     INDEX.iter().any(|shard| {
-        shard
+        // Dropped outside the shard lock: see `any_on_mounts`.
+        let files: Vec<Arc<OpenFileDescription>> = shard
             .names
             .lock()
-            .range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(below.as_str()))
-            .any(|(_, files)| live(files))
+            .iter()
+            .filter(|(name, _)| ***name == *prefix || name.starts_with(below.as_str()))
+            .flat_map(|(_, files)| files.iter().filter_map(Weak::upgrade))
+            .collect();
+        files
+            .iter()
+            .any(|file| file.name().is_some_and(|name| name.mount_id.is_none()))
+    })
+}
+
+/// Whether a live open file was opened through one of the mounts `ids`.
+pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
+    INDEX.iter().any(|shard| {
+        // A description may be closed by the time it is looked at, and this
+        // reference its last; its drop takes the shard lock.
+        let files: Vec<Arc<OpenFileDescription>> = shard
+            .names
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        files.iter().any(|file| {
+            file.name()
+                .and_then(|name| name.mount_id)
+                .is_some_and(|id| ids.contains(&id))
+        })
     })
 }

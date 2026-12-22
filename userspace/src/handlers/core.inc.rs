@@ -1146,6 +1146,14 @@ pub fn __test_swap_as_for_task_lookup(
     }
 }
 
+/// Test hook: swap the all-spaces lookup, returning the previous one.
+#[doc(hidden)]
+pub fn __test_swap_all_address_spaces_lookup(
+    lookup: Option<AllAsLookupFn>,
+) -> Option<AllAsLookupFn> {
+    core::mem::replace(&mut *ALL_AS_LOOKUP.lock(), lookup)
+}
+
 pub(crate) fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
     (*ALL_AS_LOOKUP.lock())
         .map(|lookup| lookup())
@@ -1517,6 +1525,28 @@ impl narf_filesystem::procfs::ProcFile for NarfMmOrphansFile {
     }
 }
 
+/// Whether the caller may not sleep. A BPF program's load from a user
+/// buffer, for one, faults like this.
+fn in_atomic_context() -> bool {
+    narf_scheduler::stackful::preempt_count() != 0
+        || narf_rcu::reader_nesting() != 0
+        || narf_lib::context::in_irq()
+}
+
+/// `narf_memory`'s wait for a swap batch. Yielding is enough while the batch
+/// only needs its CPU back; one that waits for a disk, or whose task has a
+/// lower real-time priority than this one, needs this task to sleep.
+fn wait_for_swap_batch(attempt: u32) -> bool {
+    const YIELDS: u32 = 16;
+    if in_atomic_context() {
+        return false;
+    }
+    if attempt < YIELDS || narf_scheduler::stackful::current_stackful_waker().is_none() {
+        return cond_resched();
+    }
+    poll_blocking(narf_scheduler::narf_time::sleep_ms(1)).is_some()
+}
+
 /// Linux's killable folio wait: competitors sleep while one fault owns the
 /// page, and SIGKILL can end that sleep without cancelling the owner's I/O.
 fn wait_for_demand_owner(
@@ -1539,7 +1569,7 @@ fn wait_for_demand_owner(
     let _record = narf_scheduler::stackful::record_stack_wait(stack_wait.as_ref());
     // No fallback spin inside an executor poll or an IRQ handler. A synchronous
     // caller without its own stack cannot wait for another task to run.
-    if narf_scheduler::stackful::current_stackful_waker().is_none() {
+    if in_atomic_context() || narf_scheduler::stackful::current_stackful_waker().is_none() {
         return Err(narf_memory::AddressSpaceError::NotImplemented);
     }
     struct SignalWait {
@@ -1599,6 +1629,7 @@ fn proc_net_namespace(
 pub fn init_per_task_state() {
     bootstrap_init();
     narf_memory::address_space::install_demand_page_wait_hook(wait_for_demand_owner);
+    narf_memory::address_space::install_vma_wait_hook(wait_for_swap_batch);
     // Publish the descriptor-allocation bound to the fd table. Until this is
     // installed every table is unbounded, which is what the boot path needs
     // while it seeds stdio into tables whose tasks do not exist yet.
@@ -2593,7 +2624,7 @@ fn open_impl_reserved(
                             Some(file)
                         }
                         Err(error) => {
-                            if error.is_walk_failure() {
+                            if error.stops_lookup() {
                                 walk_failure = Some(error);
                             }
                             None
@@ -2840,7 +2871,8 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::StreamSuspended => 86,
                         narf_filesystem::FsError::NoDeviceAddress => 6,
                         narf_filesystem::FsError::BadFd => 9, // EBADF
-                        narf_filesystem::FsError::WouldBlock => 11, // EAGAIN
+                        narf_filesystem::FsError::WouldBlock
+                        | narf_filesystem::FsError::TryAgain => 11, // EAGAIN
                         narf_filesystem::FsError::TimedOut => 62, // ETIME
                         narf_filesystem::FsError::TransferTimedOut => 110, // ETIMEDOUT
                         narf_filesystem::FsError::OutOfRange => 34, // ERANGE
@@ -2858,6 +2890,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::Canceled => 125, // ECANCELED
                         narf_filesystem::FsError::Interrupted => 4, // EINTR
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
+                        narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
@@ -3102,6 +3135,16 @@ fn open_impl_reserved(
         return;
     }
 
+    // `bdev_open` with `BLK_OPEN_EXCL`: an active swap area holds its device
+    // exclusively. mkswap(8) opens this way.
+    if flags & O_EXCL != 0
+        && ops.stat().mode.file_type == narf_filesystem::FileType::Block
+        && device_holds_swap(ops.as_ref())
+    {
+        ctx.set_return(errno_ret(EBUSY));
+        return;
+    }
+
     // `do_dentry_open` -> `security_file_open`, for a file that this open
     // created as well: being allowed to make files is not being allowed to
     // write to them.
@@ -3165,6 +3208,10 @@ fn open_impl_reserved(
         && ops.stat().mode.file_type == narf_filesystem::FileType::File
         && ops.stat().size != 0
     {
+        if let Err(errno) = swapfile_check(ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         // Excluded from writeback, and followed by the cache invalidation:
         // see `mapped_file::size_change_serialized`.
         let Some(outcome) =
@@ -5026,8 +5073,11 @@ fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -5063,6 +5113,8 @@ fn bind_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::ReadOnly => -EROFS,
         FsError::Busy => -EBUSY,
         FsError::ArgumentListTooLong => -E2BIG,
+        // `count_mounts`: the mount namespace is at `fs.mount-max`.
+        FsError::NoSpace => -ENOSPC,
         // do_loopback's `err = -EINVAL` default: a source that resolves but
         // may not be bound.
         _ => -EINVAL,
@@ -5091,8 +5143,11 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -5137,8 +5192,11 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -5271,7 +5329,7 @@ fn filename_create_check(path: &str, last: LastComponent) -> Result<(), i64> {
         Ok(_) => return Err(-EEXIST),
         // `filename_create`'s lookup failed outright: its error, not a
         // creation over a name nobody could look up.
-        Err(error) if error.is_walk_failure() => return Err(-copy_fs_errno(error)),
+        Err(error) if error.stops_lookup() => return Err(-copy_fs_errno(error)),
         Err(_) => {}
     }
     if last == LastComponent::NormSlash {
@@ -6395,7 +6453,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::BadFileState => 77,
         narf_filesystem::FsError::StreamSuspended => 86,
         narf_filesystem::FsError::NoDeviceAddress => 6,
-        narf_filesystem::FsError::WouldBlock => EAGAIN,
+        narf_filesystem::FsError::WouldBlock | narf_filesystem::FsError::TryAgain => EAGAIN,
         narf_filesystem::FsError::TimedOut => 62, // ETIME
         narf_filesystem::FsError::TransferTimedOut => 110, // ETIMEDOUT
         narf_filesystem::FsError::OutOfRange => 34, // ERANGE
@@ -6414,6 +6472,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
         narf_filesystem::FsError::Interrupted => EINTR,
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
+        narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
         narf_filesystem::FsError::TooManyOpenFiles => EMFILE,
@@ -8634,6 +8693,31 @@ fn immutable_check(flags: u32, write: bool, appending: bool) -> Result<(), i64> 
         return Err(-EPERM);
     }
     Ok(())
+}
+
+/// `generic_write_checks` and the other places that refuse to change an
+/// active swap area, whose blocks belong to the swap code: -ETXTBSY. For a
+/// block device `blkdev_write_iter` has the same test.
+pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    if narf_filesystem::swapfile::is_active(file) {
+        return Err(ETXTBSY);
+    }
+    Ok(())
+}
+
+/// The inode flags `may_delete` looks at. `IS_SWAPFILE` refuses there just
+/// as `IS_IMMUTABLE` does.
+pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
+    let flags = file.inode_flags();
+    // `IS_SWAPFILE` is a flag of the file, or of the block device: not of a
+    // node that names the device.
+    if file.stat().mode.file_type != narf_filesystem::FileType::Block
+        && narf_filesystem::swapfile::is_active(file)
+    {
+        flags | narf_filesystem::FS_IMMUTABLE_FL
+    } else {
+        flags
+    }
 }
 
 /// The `chattr` flags of the inode at `path`, or 0 when nothing there
@@ -12128,6 +12212,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     // it is trimmed, which is how `generic_write_checks` shortening `count`
     // manifests for a vectored write.
     let budget = if is_write {
+        if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         match fsize_check_write(task, off, count, || {
             endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
         }) {
@@ -12597,6 +12685,7 @@ fn mprotect_core(
     prot: u32,
     key: Option<u8>,
 ) -> Result<(), i64> {
+    let _quiesced = as_ref.quiesce_swap();
     crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
         mprotect_unsplit(as_ref, base, len, prot, key)
     })
@@ -13435,7 +13524,22 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     // (or the word crosses a page / doesn't resolve), skip the write but still
     // fire the wake below — the counter bump covers any waiter on this uaddr.
     let root = entry.as_root;
-    if root.as_u64() != 0 {
+    // Linux uses `put_user`: the word's page may be in swap, or still shared
+    // copy-on-write, and only a fault puts either right.
+    let written = root.as_u64() != 0
+        && current_address_space()
+            .filter(|space| space.root == root)
+            .is_some_and(|space| {
+                let access = narf_memory::RemoteAccess {
+                    write: true,
+                    force: false,
+                    expand_stack: None,
+                };
+                let zero = narf_memory::RemoteBuf::Write(&[0u8; 4]);
+                // SAFETY: the exiting task's own live address space.
+                unsafe { space.access_remote(uaddr, zero, access) == 4 }
+            });
+    if root.as_u64() != 0 && !written {
         let page = uaddr & !0xFFFu64;
         let off = uaddr & 0xFFFu64;
         // A 4-byte futex word crossing a page boundary is structurally invalid
@@ -20269,7 +20373,7 @@ pub(crate) fn entry_owner(
 ) -> Option<(u32, u32, u32)> {
     if let Some(file) = dir.lookup(leaf) {
         let (uid, gid) = file.owners();
-        return Some((uid, gid, file.inode_flags()));
+        return Some((uid, gid, may_delete_flags(file.as_ref())));
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
         let (uid, gid) = sub.dir_owners();
@@ -20279,7 +20383,7 @@ pub(crate) fn entry_owner(
         .and_then(|r| r.ok())
         .map(|file| {
             let (uid, gid) = file.owners();
-            (uid, gid, file.inode_flags())
+            (uid, gid, may_delete_flags(file.as_ref()))
         })
 }
 

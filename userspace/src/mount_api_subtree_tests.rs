@@ -16,6 +16,17 @@ fn check(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     }
 }
 
+/// A private mount of `fs` at `path` in a detached tree.
+fn tree_mount(path: &str, fs: Arc<dyn FsInstance>) -> TreeMount {
+    TreeMount {
+        path: String::from(path),
+        fs,
+        flags: 0,
+        devname: None,
+        propagation: MountPropagation::default(),
+    }
+}
+
 fn fixture() -> Result<(MountObject, u64), &'static str> {
     let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("detached-parent"));
     let root = fs.root();
@@ -43,10 +54,12 @@ fn fixture() -> Result<(MountObject, u64), &'static str> {
         MountObject {
             fs,
             descendants: alloc::vec![
-                (String::from("/sub/mounted"), mounted),
-                (String::from("/sibling"), unrelated)
+                tree_mount("/sub/mounted", mounted),
+                tree_mount("/sibling", unrelated),
             ],
+            flags: 0,
             devname: Some(String::from("source-device")),
+            propagation: MountPropagation::default(),
         },
         sub.ino(),
     ))
@@ -61,7 +74,7 @@ fn smoke_detached_clone_reroots_inode_and_descendants() -> TestResult {
         if selected.fs.root().ino() != sub_ino
             || selected.fs.show_root() != "/sub"
             || selected.descendants.len() != 1
-            || selected.descendants[0].0 != "/mounted"
+            || selected.descendants[0].path != "/mounted"
         {
             return Err("detached clone retained its old root or unrelated child mounts");
         }
@@ -157,7 +170,9 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
                 Ok(MountObject {
                     fs: host.clone(),
                     descendants: alloc::vec::Vec::new(),
+                    flags: 0,
                     devname: Some(String::from("caller-device")),
+                    propagation: MountPropagation::default(),
                 })
             })
             .map_err(|_| "absolute link lookup failed")?;

@@ -587,6 +587,13 @@ pub fn aer_isr() {
             crate::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
             _ => continue,
         };
+        // `_OSC`: a root whose firmware kept AER owns these
+        // registers; servicing them here would race firmware-first
+        // handling (Linux registers the AER service only with
+        // `native_aer`).
+        if crate::pci_osc::native_control(d.addr) & crate::pci_osc::control::AER == 0 {
+            continue;
+        }
         // SAFETY: cfg_phys is identity-mapped ECAM from
         // bus enumeration; read of the AER cap ID is read-only.
         // SAFETY: Valid memory or trusted environment

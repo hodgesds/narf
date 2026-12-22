@@ -1296,6 +1296,10 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     /// Cross-directory `renameat2` on this volume. A target
     /// directory of another filesystem is refused (the VFS answers
     /// EXDEV before here); identity is the volume pointer plus

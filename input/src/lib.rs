@@ -1674,8 +1674,12 @@ pub use secret::{
 /// The evdev layer sits between drivers (which call `evdev::ROUTER.dispatch`)
 /// and consumers (which call `evdev::ROUTER.open_reader`).
 pub mod evdev;
+pub mod ff;
 pub mod hid_device;
 pub mod hid_scan;
+pub mod joydev;
+mod minor;
+pub mod mousedev;
 
 /// Userspace synthetic input device (analogous to Linux uinput).
 pub mod uinput;

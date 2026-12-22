@@ -3021,11 +3021,11 @@ kernel_test_in!(
     smoke_abi_fsx2_securityfs_lsm_lists_active_modules
 );
 
-// ── mount: propagation-only change is an accepted no-op ────────────────
+// ── mount: a propagation-only change mounts nothing ────────────────────
 //
 // systemd marks the mount tree private/slave with
-// mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL). NARF's flat mount model
-// has no propagation state, so this succeeds without touching the registry.
+// mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL), which changes the mounts
+// that are there. What the types do is in `abi_propagation_tests`.
 
 fn smoke_abi_fsx2_mount_propagation_noop_pos() -> TestResult {
     with_setup(|| {
@@ -4044,6 +4044,8 @@ kernel_test_in!(
 /// learns the whole set at once from `supported_mask`.
 fn smoke_abi_fsx2_statmount_mask_reports_what_was_written() -> TestResult {
     const STATMOUNT_PROPAGATE_FROM: u64 = 0x04;
+    // No kernel assigns this bit yet.
+    const STATMOUNT_UNKNOWN: u64 = 1 << 62;
     const LSMT_ROOT: u64 = u64::MAX;
     with_memfs("/lsm2", "lsm2", &[("f", b"hi")], || {
         let req = mnt_id_req(32, LSMT_ROOT, 0);
@@ -4057,7 +4059,10 @@ fn smoke_abi_fsx2_statmount_mask_reports_what_was_written() -> TestResult {
         };
         let _ = n;
         // Ask for something NARF cannot supply alongside something it can.
-        let mask = STATMOUNT_MNT_BASIC | STATMOUNT_PROPAGATE_FROM | STATMOUNT_SUPPORTED_MASK;
+        let mask = STATMOUNT_MNT_BASIC
+            | STATMOUNT_PROPAGATE_FROM
+            | STATMOUNT_UNKNOWN
+            | STATMOUNT_SUPPORTED_MASK;
         let sreq = mnt_id_req(32, ids[0], mask);
         let mut buf = [0u8; sm::SIZE];
         if call(
@@ -4073,13 +4078,14 @@ fn smoke_abi_fsx2_statmount_mask_reports_what_was_written() -> TestResult {
             return Err("an unsupported mask bit must not fail the call");
         }
         let got = rd_u64(&buf, sm::OFF_MASK);
-        if got & STATMOUNT_MNT_BASIC == 0 {
+        let supplied = STATMOUNT_MNT_BASIC | STATMOUNT_PROPAGATE_FROM;
+        if got & supplied != supplied {
             return Err("the supported half of the mask was not written");
         }
-        if got & STATMOUNT_PROPAGATE_FROM != 0 {
+        if got & STATMOUNT_UNKNOWN != 0 {
             return Err("statmount claimed to have written a field it cannot supply");
         }
-        if rd_u64(&buf, sm::OFF_SUPPORTED_MASK) & STATMOUNT_PROPAGATE_FROM != 0 {
+        if rd_u64(&buf, sm::OFF_SUPPORTED_MASK) & STATMOUNT_UNKNOWN != 0 {
             return Err("supported_mask advertises a bit that is not in fact supported");
         }
         Ok(())
