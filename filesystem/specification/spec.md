@@ -2031,6 +2031,39 @@ replayed.
   fd's waiters; no `SIGIO`, no `hid_hw_power` on first open, no
   `DRIVER=`.
 
+### 3.3.5 SCSI generic (`/dev/sg<N>`, `SG_IO`; `filesystem/src/{scsi_generic,scsi_ioctl}.rs`)
+
+Linux `drivers/scsi/{sg.c,scsi_ioctl.c}` for every logical unit in
+`narf_block::scsi_device`: SATA disks and ATAPI drives (`drivers/storage/ahci`,
+through a translation like libata's), USB storage and virtio-scsi.
+
+- **Node.** Char major 21, listed in `/proc/devices` as `21 sg`; the lowest
+  free minor, which stays taken until a removed device's last open file is
+  closed. `root:root 0600`. `/sys/class/scsi_generic/sg<N>` and
+  `/sys/dev/char/21:<N>` lead to `<scsi device>/scsi_generic/sg<N>`, and the
+  SCSI device has a `generic` link to it. Uevents `add` and `remove`.
+- **open.** `FileOps::open_with` gives the device the flags. `O_EXCL`
+  with `O_RDONLY` is `EPERM`; a file that others keep from opening is `EBUSY`
+  with `O_NONBLOCK`, else the caller waits and tries again.
+- **read, write.** They go through `FileOps::user_io`, since a request
+  points to other memory of the caller's. Both the `sg_io_hdr` and the older
+  `sg_header` interface. At most 16 requests in a file (`EDOM`), 1 before it
+  uses `sg_io_hdr` or `SG_SET_COMMAND_Q`. A command runs in a task of its own,
+  one at a time for each device; its data are copied in the `write` and in the
+  `read`. Both need the credential that opened the file (`EPERM`), so that a
+  descriptor cannot be used on the memory of a program with more privilege.
+- **SG_IO on a block device.** The same command, answered at once, on a
+  disk that is a SCSI logical unit, with the other ioctls of `scsi_ioctl()`.
+  On a partition they need `CAP_SYS_RAWIO` (else `ENOTTY`).
+- **Who may send what.** `scsi_cmd_allowed`'s list, unless the caller has
+  `CAP_SYS_RAWIO` or, on `/dev/sg*`, has the file open for reading and
+  writing. On top of that a disk that `narf.disks` protects takes no command
+  that might change it, whoever asks: `EROFS`.
+- **Gaps.** No interrupted `SG_IO` and so no orphans, no `mmap(2)`, no
+  `SIGPOLL`, a bad data pointer is `EFAULT` in the `write` also where Linux
+  finds it in the `read`, no `/proc/scsi/sg`, no `readv`/`writev`, no `HDIO_*` ioctls, no
+  32-bit structures. The module heads have the whole list.
+
 ### 3.4 Directory operations
 
 ```rust

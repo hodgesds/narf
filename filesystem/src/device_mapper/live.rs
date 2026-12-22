@@ -426,6 +426,12 @@ impl BlockDeviceSync for LiveDevice {
         }
         self.table()?.devices().iter().find_map(|d| d.held_back())
     }
+    fn is_suspended(&self) -> bool {
+        self.holds_back()
+            || self
+                .table()
+                .is_some_and(|t| t.devices().iter().any(|d| d.is_suspended()))
+    }
     /// The registered devices below account the I/O that reaches them.
     fn accounts_process_io(&self) -> bool {
         true

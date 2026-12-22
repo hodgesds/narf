@@ -27,6 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_block::scsi_device::{self, ScsiInfo};
 use narf_bus::PcieAddr;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -128,8 +129,6 @@ static DISK_HOSTS: IrqSafeSpinLock<BTreeMap<String, DiskHost>> =
 static NEXT_VIRTIO_INDEX: AtomicU32 = AtomicU32::new(0);
 /// Linux `ata_print_id` (first port is `ata1`).
 static NEXT_ATA_PRINT_ID: AtomicU32 = AtomicU32::new(1);
-/// Linux `scsi_host_next_hn` (first host is `host0`).
-static NEXT_SCSI_HOST: AtomicU32 = AtomicU32::new(0);
 
 /// Publish NVMe controller `c` (replacing an earlier record of the same
 /// instance). Its namespaces register with a `DiskIdentity` naming the
@@ -184,7 +183,7 @@ pub fn alloc_virtio_index() -> u32 {
 pub fn alloc_ata_ports(n_ports: u32) -> (u32, u32) {
     (
         NEXT_ATA_PRINT_ID.fetch_add(n_ports, Ordering::Relaxed),
-        NEXT_SCSI_HOST.fetch_add(n_ports, Ordering::Relaxed),
+        scsi_device::alloc_host_numbers(n_ports),
     )
 }
 
@@ -314,7 +313,7 @@ pub(super) fn ensure(devices: &Arc<Kobject>, path: &str) -> Arc<Kobject> {
 /// The symlink text from directory `from` to `target` (both `/sys/...`),
 /// as kernfs writes it (`kernfs_get_target_path`): up from `from` to the
 /// nearest directory that contains `target`'s parent, then down.
-pub(super) fn rel_link(from: &str, target: &str) -> String {
+pub(crate) fn rel_link(from: &str, target: &str) -> String {
     let from: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
     let to: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
     let parent = &to[..to.len().saturating_sub(1)];
@@ -474,6 +473,13 @@ fn materialize_nvme(c: &NvmeController) {
     );
 }
 
+/// Build the directory of a virtio device that is no disk, and return it,
+/// below `/sys/devices` ([`ScsiInfo::sysfs_parent`] of what is on it).
+pub fn publish_virtio_device(v: &VirtioDevice) -> String {
+    materialize_virtio(v);
+    virtio_dir(v)
+}
+
 fn materialize_virtio(v: &VirtioDevice) {
     let devices = devices_dir();
     let pci = ensure(&devices, &pci_path(v.pci));
@@ -532,15 +538,27 @@ fn inquiry_rev(firmware: &str) -> String {
     format!("{}\n", String::from_utf8_lossy(&rev))
 }
 
-fn materialize_ata(a: &AtaDisk) {
-    let devices = devices_dir();
-    let pci = ensure(&devices, &pci_path(a.pci));
-    let h = a.host_no;
+/// Build the port `ata<print_id>` of the controller at `pci`, and return its
+/// directory below `/sys/devices` ([`ScsiInfo::sysfs_parent`] of its device).
+pub fn publish_ata_port(pci: PcieAddr, print_id: u32, port_no: u32) -> String {
+    let dir = pci_path(pci);
+    let pci = ensure(&devices_dir(), &dir);
     // The ata_port transport device has no bus or class: its uevent is
     // filtered (`dev_uevent_filter`), so the file reads empty.
-    let port = device_node(&pci, &format!("ata{}", a.print_id), String::new(), None);
+    let port = device_node(&pci, &format!("ata{print_id}"), String::new(), None);
     let port_class = class_device(&port, "ata_port", &port.name, String::new());
-    const_attr(&port_class, "port_no", format!("{}\n", a.port_no));
+    const_attr(&port_class, "port_no", format!("{port_no}\n"));
+    format!("{dir}/{}", port.name)
+}
+
+/// Build the host, target and device directories of a SCSI device, and return
+/// the last one; `None` if it has no parent to be under.
+pub(crate) fn materialize_scsi(info: &ScsiInfo) -> Option<Arc<Kobject>> {
+    if info.sysfs_parent.is_empty() {
+        return None;
+    }
+    let port = ensure(&devices_dir(), &info.sysfs_parent);
+    let h = info.host_no;
     let host = device_node(
         &port,
         &format!("host{h}"),
@@ -549,29 +567,130 @@ fn materialize_ata(a: &AtaDisk) {
     );
     bus_links(&host, "scsi", None);
     let host_class = class_device(&host, "scsi_host", &host.name, String::new());
-    const_attr(&host_class, "proc_name", format!("{}\n", a.proc_name));
+    const_attr(&host_class, "proc_name", format!("{}\n", info.proc_name));
     let target = device_node(
         &host,
-        &format!("target{h}:0:0"),
+        &format!("target{h}:{}:{}", info.channel, info.id),
         "DEVTYPE=scsi_target\n".to_string(),
         Some("/sys/bus/scsi"),
     );
     bus_links(&target, "scsi", None);
-    // TYPE_DISK; `scsi_bus_uevent` adds the modalias after DRIVER.
-    let sdev = device_node(
-        &target,
-        &format!("{h}:0:0:0"),
-        "DEVTYPE=scsi_device\nDRIVER=sd\nMODALIAS=scsi:t-0x00\n".to_string(),
-        Some("/sys/bus/scsi"),
-    );
-    bus_links(&sdev, "scsi", Some("sd"));
-    const_attr(&sdev, "type", "0\n".to_string());
-    const_attr(&sdev, "vendor", "ATA     \n".to_string());
-    const_attr(&sdev, "model", inquiry_model(&a.model));
-    const_attr(&sdev, "rev", inquiry_rev(&a.firmware));
-    const_attr(&sdev, "modalias", "scsi:t-0x00\n".to_string());
+    let driver = info.disk.is_some().then_some("sd");
+    let modalias = format!("scsi:t-0x{:02x}", info.kind);
+    // `scsi_bus_uevent` adds the modalias after DRIVER.
+    let mut uevent = String::from("DEVTYPE=scsi_device\n");
+    if let Some(driver) = driver {
+        uevent += &format!("DRIVER={driver}\n");
+    }
+    uevent += &format!("MODALIAS={modalias}\n");
+    let sdev = device_node(&target, &info.name(), uevent, Some("/sys/bus/scsi"));
+    bus_links(&sdev, "scsi", driver);
+    let text = |field: &[u8]| format!("{}\n", String::from_utf8_lossy(field));
+    const_attr(&sdev, "type", format!("{}\n", info.kind));
+    const_attr(&sdev, "scsi_level", format!("{}\n", info.scsi_level()));
+    const_attr(&sdev, "vendor", text(&info.vendor));
+    const_attr(&sdev, "model", text(&info.product));
+    const_attr(&sdev, "rev", text(&info.revision));
+    const_attr(&sdev, "modalias", format!("{modalias}\n"));
     const_attr(&sdev, "state", "running\n".to_string());
-    let _ = get_or_create_child(&sdev, "block");
+    Some(sdev)
+}
+
+/// The directory of a SCSI device, if it is there.
+pub(crate) fn scsi_kobject(info: &ScsiInfo) -> Option<Arc<Kobject>> {
+    if info.sysfs_parent.is_empty() {
+        return None;
+    }
+    let (h, c, t) = (info.host_no, info.channel, info.id);
+    let path = format!(
+        "{}/host{h}/target{h}:{c}:{t}/{}",
+        info.sysfs_parent,
+        info.name()
+    );
+    lookup(&devices_dir(), &path)
+}
+
+/// Take a SCSI device's directories away, and its host's with the last device
+/// of it.
+pub(crate) fn dematerialize_scsi(info: &ScsiInfo) {
+    if info.sysfs_parent.is_empty() {
+        return;
+    }
+    let (host, target, name) = (
+        format!("host{}", info.host_no),
+        format!("target{}:{}:{}", info.host_no, info.channel, info.id),
+        info.name(),
+    );
+    // Its directory may have gone already, with a controller that is reset.
+    let parent = lookup(&devices_dir(), &info.sysfs_parent);
+    let bus = get_root()
+        .get_child("bus")
+        .and_then(|b| b.get_child("scsi"));
+    let unlink = |name: &str| {
+        let Some(bus) = &bus else { return };
+        if let Some(devices) = bus.get_child("devices") {
+            devices.remove_symlink(name);
+        }
+        if let Some(sd) = bus.get_child("drivers").and_then(|d| d.get_child("sd")) {
+            sd.remove_symlink(name);
+        }
+    };
+    unlink(&name);
+    let others: Vec<_> = scsi_device::devices()
+        .iter()
+        .filter(|d| d.info().host_no == info.host_no)
+        .map(|d| (d.info().channel, d.info().id))
+        .collect();
+    let host_dir = parent.as_ref().and_then(|p| p.get_child(&host));
+    let shared = others.contains(&(info.channel, info.id));
+    if !shared {
+        unlink(&target);
+    }
+    if let Some(host_dir) = &host_dir {
+        if shared {
+            if let Some(target) = host_dir.get_child(&target) {
+                target.remove_child(&name);
+            }
+        } else {
+            host_dir.remove_child(&target);
+        }
+    }
+    if others.is_empty() {
+        unlink(&host);
+        class_register("scsi_host").remove_symlink(&host);
+        if let Some(parent) = &parent {
+            parent.remove_child(&host);
+        }
+    }
+}
+
+fn materialize_ata(a: &AtaDisk) {
+    let field = |text: String| {
+        let mut out = text.into_bytes();
+        out.pop();
+        out
+    };
+    let mut info = ScsiInfo {
+        host_no: a.host_no,
+        // `ata_scsiop_inq_std`: SPC-3, or what the device says it is.
+        version: 5,
+        vendor: *b"ATA     ",
+        proc_name: a.proc_name,
+        disk: Some(String::new()),
+        sysfs_parent: publish_ata_port(a.pci, a.print_id, a.port_no),
+        ..Default::default()
+    };
+    info.product
+        .iter_mut()
+        .zip(field(inquiry_model(&a.model)))
+        .for_each(|(to, from)| *to = from);
+    info.revision
+        .iter_mut()
+        .zip(field(inquiry_rev(&a.firmware)))
+        .for_each(|(to, from)| *to = from);
+    if let Some(sdev) = materialize_scsi(&info) {
+        let _ = get_or_create_child(&sdev, "block");
+    }
 }
 
 // ── Smoke tests ───────────────────────────────────────────────────────

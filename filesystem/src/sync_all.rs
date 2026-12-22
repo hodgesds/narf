@@ -110,11 +110,7 @@ pub fn flush_block_devices() -> (usize, usize) {
         let Some(dev) = dev.upgrade() else {
             continue;
         };
-        if done.contains(&disk)
-            || dev.is_read_only()
-            || dev.capacity() == 0
-            || dev.held_back().is_some()
-        {
+        if done.contains(&disk) || dev.is_read_only() || dev.capacity() == 0 || dev.is_suspended() {
             continue;
         }
         done.push(disk);

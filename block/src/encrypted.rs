@@ -929,6 +929,9 @@ impl BlockDeviceSync for EncryptedBlockDevice {
     fn held_back(&self) -> Option<crate::registry::HeldBack> {
         self.inner.held_back()
     }
+    fn is_suspended(&self) -> bool {
+        self.inner.is_suspended()
+    }
     fn supports_trim(&self) -> bool {
         self.inner.supports_trim()
     }

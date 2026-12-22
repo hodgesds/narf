@@ -139,7 +139,7 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
     }
 }
 
-struct DeviceIoctlContext {
+pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
@@ -148,6 +148,18 @@ struct DeviceIoctlContext {
     /// `CLOCK_MONOTONIC` re-poll deadline of the park.
     restart_deadline_ns: core::sync::atomic::AtomicU64,
     restart_hint: narf_lib::sync::IrqSafeSpinLock<Option<narf_filesystem::FsFuture<'static, bool>>>,
+}
+
+impl DeviceIoctlContext {
+    /// For the caller's file with the status flags `status_flags`.
+    pub(super) fn new(status_flags: u32) -> Self {
+        Self {
+            nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
+            writable: crate::fd::opened_for_writing(status_flags),
+            restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+            restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
+        }
+    }
 }
 
 impl narf_filesystem::IoctlContext for DeviceIoctlContext {
@@ -2227,12 +2239,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         }
     }
 
-    let ioctl_context = DeviceIoctlContext {
-        nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
-        writable: crate::fd::opened_for_writing(status_flags),
-        restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
-        restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+    let ioctl_context = DeviceIoctlContext::new(status_flags);
     let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
     // An interruptible driver wait (-ERESTARTSYS): park, then re-execute the

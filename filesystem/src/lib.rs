@@ -136,6 +136,8 @@ pub mod root_mount;
 pub mod root_selector;
 pub mod rtc_class;
 pub mod rw_refusal;
+pub mod scsi_generic;
+pub mod scsi_ioctl;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
@@ -162,6 +164,7 @@ mod posix_acl_tests;
 mod procsys_e2e_tests;
 mod propagation_tests;
 mod random_e2e_tests;
+mod scsi_generic_tests;
 mod securityfs_tests;
 mod sysfs_dmi_tests;
 mod sysfs_e2e_tests;
@@ -1216,6 +1219,18 @@ pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     ) -> Result<narf_memory::mmu_notifier::MmuIntervalNotifier, FsError>;
     /// [`narf_memory::AddressSpace::identity`] of the held address space.
     fn identity(&self) -> u64;
+}
+
+/// `read(2)` and `write(2)` of a file whose requests hold pointers to other
+/// memory of the caller's, like `/dev/sg*`: it gets the caller's buffer as it
+/// is, and the memory through `context`. Both return a count, or an errno;
+/// `EAGAIN` from `read_user` has a blocking caller wait for `POLL_IN` or
+/// `POLL_HUP` and read again. Only a caller with the credential that opened the
+/// file gets here: one that was handed the descriptor is refused with `EPERM`,
+/// or it could be made to name memory of a program with more privilege.
+pub trait UserIo {
+    fn read_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
+    fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
@@ -2957,6 +2972,23 @@ pub trait FileOps: Send + Sync {
     /// hook. Procfs uses this to capture namespaces and opener credentials.
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         Ok(self.open_instance())
+    }
+
+    /// [`Self::open_instance_checked`] for a device that looks at the flags
+    /// of the `open(2)` or at who the caller is. `WouldBlock` has the caller
+    /// wait a while and open again.
+    fn open_with(
+        &self,
+        flags: u32,
+        _context: &dyn IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        self.open_instance_checked(flags & 3 != 0)
+    }
+
+    /// The caller's memory is this file's to use in a `read(2)` or `write(2)`
+    /// ([`UserIo`]). Asked for only where [`Self::sync_io`] is true.
+    fn user_io(&self) -> Option<&dyn UserIo> {
+        None
     }
 
     /// If this file is a named-pipe (FIFO) inode — created by

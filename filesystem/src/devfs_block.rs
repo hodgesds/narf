@@ -716,6 +716,12 @@ impl FileOps for BlockFile {
                 }
             }
         }
+        if let Some(name) = self.name.as_deref() {
+            if let Some(answer) = crate::scsi_ioctl::block_ioctl(name, cmd, arg, context) {
+                let result = Ok(crate::scsi_generic::errno_answer(answer));
+                return Box::pin(async move { result });
+            }
+        }
         let result = self.blk_ioctl(cmd, arg, context);
         Box::pin(async move { result })
     }
