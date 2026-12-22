@@ -1747,9 +1747,18 @@ impl BlockDevice for GatedDataRam {
         if matches!(req.op, BlockOp::Write { .. }) && byte >= self.hold_from.load(Ordering::Acquire)
         {
             self.held.store(true, Ordering::Release);
-            // Park until the test releases the gate (it polls this
-            // future again after clearing `hold_from`).
-            core::future::pending::<()>().await;
+            // Park until the test releases the gate: every poll looks at
+            // `hold_from` again, so the write goes ahead once the test
+            // clears it and polls on. (`pending()` never woke at all, and
+            // the test's `run` of the held writeback spun forever.)
+            core::future::poll_fn(|_| {
+                if byte >= self.hold_from.load(Ordering::Acquire) {
+                    core::task::Poll::Pending
+                } else {
+                    core::task::Poll::Ready(())
+                }
+            })
+            .await;
         }
         self.inner.submit(req).await
     }
@@ -1825,14 +1834,32 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
             "the commit checkpointed metadata before its ordered data reached the device",
         );
     }
-    // Release the gate: writeback finishes, then the commit may.
+    // Release the gate: writeback finishes, then the commit may. They are
+    // two tasks: writeback retakes `inode_update_lock` for its next folio
+    // while the commit holds it waiting for the data, so poll both in
+    // turn, as an executor would, rather than one to completion first.
     device.hold_from.store(u64::MAX, Ordering::Release);
-    if run(writeback).is_err() {
-        return TestResult::Fail("writeback failed after the gate opened");
+    let (mut written, mut committed) = (None, None);
+    for _ in 0..1_000_000 {
+        if written.is_none() {
+            written = poll_once(&mut writeback);
+        }
+        if committed.is_none() {
+            committed = poll_once(&mut commit);
+        }
+        if written.is_some() && committed.is_some() {
+            break;
+        }
     }
-    match run(commit) {
-        Ok(()) => {}
-        Err(_) => return TestResult::Fail("commit failed after the data landed"),
+    match written {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return TestResult::Fail("writeback failed after the gate opened"),
+        None => return TestResult::Fail("writeback never finished after the gate opened"),
+    }
+    match committed {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return TestResult::Fail("commit failed after the data landed"),
+        None => return TestResult::Fail("commit never finished after the data landed"),
     }
     if &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] != b"ordered-data" {
         return TestResult::Fail("the ordered data must be on the device after the commit");
