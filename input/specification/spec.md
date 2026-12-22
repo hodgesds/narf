@@ -101,8 +101,10 @@ All code is derived strictly from the references below.
   device exists, and hung up once the device is gone or the client revoked;
   one client's events never wake another. `Reader::read_event` (files) takes
   events of closed frames only, `poll_event` (in-kernel readers) any. A full
-  ring is emptied to `SYN_DROPPED` and the newest event. The grab (`Reader::grab` / `ungrab`) is the device's: while
-  held, only the holder receives events, a second grab is refused even from
+  ring is emptied to `SYN_DROPPED` and the newest event. LINUX-GAP: a
+  producer that never sends `SYN_REPORT` is never read, where Linux closes a
+  frame itself once it holds about as many events as the device can change at
+  a time. The grab (`Reader::grab` / `ungrab`) is the device's: while held, only the holder receives events, a second grab is refused even from
   the holder, and it ends with the holder's `Reader`. Masks
   (`set_mask`, `EVIOCSMASK`) drop event types or codes before they are
   queued; the `SYN_REPORT` of an empty frame is not queued either. `set_clock`
@@ -150,7 +152,8 @@ All code is derived strictly from the references below.
   for uploads and erases only, and to stop an effect being erased.
 - `evdev` input filter: `DeviceNode::dispatch_change` is `dispatch` with the
   rules of Linux `input_event`: a key, switch, LED or axis that already has
-  the value reported is left out (an MT axis compared in its slot), as are
+  the value reported is left out (an MT axis compared in its slot, and
+  `ABS_MT_SLOT` sent only before an axis that goes out), as are
   a relative move of 0 and a `SYN_DROPPED`, and an axis is smoothed by its
   fuzz. `/dev/uinput` and the gamepad driver report through it; other
   drivers use `dispatch`, which takes events as they are.
@@ -163,10 +166,11 @@ All code is derived strictly from the references below.
   On every change the core invokes the producer's registered LED
   sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
   producer polls `led_state` from its own pump (I2C-HID). evdev
-  `write()` on a hardware device accepts *only* a pure `EV_LED`
-  buffer of codes the device declares (validated whole before any
-  dispatch) — the blanket denial of hardware writes otherwise
-  stands, so arbitrary input injection stays impossible. Wire
+  `write()` on a hardware device accepts *only* a buffer of `EV_LED` and
+  `EV_SND` codes the device declares and `EV_FF` events for one with
+  effects, with or without the `SYN_REPORT` that closes them (validated
+  whole before any dispatch) — the blanket denial of hardware writes
+  otherwise stands, so arbitrary input injection stays impossible. Wire
   encodings are producer-local and differ from the core order:
   i8042's Set-LEDs data byte is Scroll/Num/Caps at bits 0/1/2;
   a HID LED Output report follows descriptor usage order.

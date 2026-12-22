@@ -139,10 +139,11 @@ reader. Reads return whole 24-byte `struct input_event` records: `EAGAIN` (or
 a wait on the client's readiness) while the client's queue is empty, `EINVAL`
 below one record, `ENODEV` once the device is gone or the client revoked. The
 `EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request.
-`EVIOCSFF` and `EVIOCRMFF` wait for the device's driver, and each close of the
-descriptor erases the effects the client uploaded (`FileOps::flush`,
-`evdev_flush`). A write to a hardware `eventN` may hold `EV_LED` and `EV_FF`
-records only.
+`EVIOCSFF` and `EVIOCRMFF` wait for the device's driver. The last close of the
+open file erases the effects the client uploaded (`evdev_release`), in a task
+of its own where the driver has to be told. A write to a hardware `eventN` may
+hold `EV_LED`, `EV_SND` and `EV_FF` records the device declares and the
+`SYN_REPORT` behind them, nothing else.
 
 `/dev/uinput` follows `drivers/input/misc/uinput.c`. An open describes one
 device (`UI_SET_*BIT`, `UI_DEV_SETUP`, `UI_ABS_SETUP`, or a written `struct

@@ -967,11 +967,9 @@ const WRITABLE: u32 = POLL_OUT | POLL_WRNORM;
 /// `evdev_poll`: the device is gone or the client revoked.
 const HUNG_UP: u32 = POLL_HUP | POLL_ERR;
 
-/// Slots of MT state kept per device (Linux allocates
-/// `dev->mt->num_slots` from the driver; NARF caps advertised
-/// contacts at 32 — see tracker #3723 — so 32 covers every
-/// node the pumps register).
-pub const MT_STATE_SLOTS: usize = 32;
+/// Most slots a device can have: what `/dev/uinput` allows. (NARF's own
+/// drivers advertise at most 32 contacts, see tracker #3723.)
+pub const MT_SLOTS_MAX: usize = 100;
 /// First MT axis (`ABS_MT_SLOT`); MT axes run to `ABS_MT_TOOL_Y`.
 pub const ABS_MT_FIRST: u16 = 0x2f;
 /// Last MT axis (`ABS_MT_TOOL_Y`), the `EVIOCGMTSLOTS` bound.
@@ -1001,9 +999,10 @@ pub struct DeviceState {
     /// Latest MT axis values per slot, indexed
     /// `[slot][code - ABS_MT_FIRST]`. `ABS_MT_TRACKING_ID`
     /// starts at -1 (no contact), as in Linux.
-    pub mt: [[i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]; MT_STATE_SLOTS],
-    /// Slot selected by the latest `ABS_MT_SLOT` event. May be one past
-    /// those `mt` keeps.
+    /// Empty on a device without `ABS_MT_SLOT`.
+    pub mt: Vec<[i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]>,
+    /// `mt->slot`: the slot MT axes are about. `abs[ABS_MT_SLOT]` is the one
+    /// clients were last told of.
     pub current_slot: usize,
     /// Autorepeat `[delay_ms, period_ms]` (Linux `dev->rep[]`),
     /// read by `EVIOCGREP`, written by `EVIOCSREP` (which Linux
@@ -1011,13 +1010,18 @@ pub struct DeviceState {
     pub rep: [u32; 2],
 }
 
-impl Default for DeviceState {
-    fn default() -> Self {
-        let mut mt = [[0i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]; MT_STATE_SLOTS];
-        let trkid = (crate::abs::ABS_MT_TRACKING_ID - ABS_MT_FIRST) as usize;
-        for slot in mt.iter_mut() {
-            slot[trkid] = -1;
-        }
+impl DeviceState {
+    /// At rest, with the slots `caps` declares.
+    fn new(caps: &DeviceCaps) -> Self {
+        let mut empty = [0i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize];
+        empty[(crate::abs::ABS_MT_TRACKING_ID - ABS_MT_FIRST) as usize] = -1;
+        let slots = if caps.absbit.get(crate::abs::ABS_MT_SLOT) {
+            let last = caps.abs_info(crate::abs::ABS_MT_SLOT).map_or(0, |i| i.max);
+            usize::try_from(last).map_or(1, |last| last.saturating_add(1).min(MT_SLOTS_MAX))
+        } else {
+            0
+        };
+        let mt = alloc::vec![empty; slots];
         Self {
             key: CapBitmap::new(),
             sw: CapBitmap::new(),
@@ -1028,9 +1032,7 @@ impl Default for DeviceState {
             rep: [rep::REP_DEFAULT_DELAY_MS, rep::REP_DEFAULT_PERIOD_MS],
         }
     }
-}
 
-impl DeviceState {
     /// Fold one dispatched event into the state (Linux
     /// `input_handle_event` disposition): key press/repeat
     /// sets, release clears; switch/sound carry absolute
@@ -1082,21 +1084,23 @@ impl DeviceState {
         }
     }
 
-    /// What a new value of `axis` has to differ from: the axis's own, or
-    /// that of the selected slot on a device with `slots`. `None` if every
-    /// value counts, as those of contacts without slots do.
-    fn last_abs(&self, axis: u16, slots: bool) -> Option<i32> {
-        if axis == crate::abs::ABS_MT_SLOT {
-            return i32::try_from(self.current_slot).ok();
-        }
+    /// What a new value of `axis` has to differ from: the axis's own, or for
+    /// an MT axis that of the selected slot. `None` if every value counts, as
+    /// those of contacts without slots do.
+    fn last_abs(&self, axis: u16) -> Option<i32> {
         if !(ABS_MT_FIRST..=ABS_MT_LAST).contains(&axis) {
             return self.abs.get(usize::from(axis)).copied();
         }
-        if !slots {
-            return None;
-        }
         let slot = self.mt.get(self.current_slot)?;
         Some(slot[usize::from(axis - ABS_MT_FIRST)])
+    }
+
+    /// The slot clients have to be told of before an MT axis of the selected
+    /// one.
+    fn untold_slot(&self) -> Option<i32> {
+        let slot = i32::try_from(self.current_slot).ok()?;
+        let told = self.abs[usize::from(crate::abs::ABS_MT_SLOT)];
+        (self.current_slot < self.mt.len() && slot != told).then_some(slot)
     }
 
     /// Per-slot values of MT axis `code` for `slots` slots
@@ -1106,13 +1110,7 @@ impl DeviceState {
             return None;
         }
         let idx = (code - ABS_MT_FIRST) as usize;
-        Some(
-            self.mt
-                .iter()
-                .take(slots.min(MT_STATE_SLOTS))
-                .map(|slot| slot[idx])
-                .collect(),
-        )
+        Some(self.mt.iter().take(slots).map(|slot| slot[idx]).collect())
     }
 }
 
@@ -1290,7 +1288,7 @@ impl DeviceNodeInner {
             backlog: alloc::collections::VecDeque::with_capacity(RING_CAP),
             clients: Vec::new(),
             grab: None,
-            state: DeviceState::default(),
+            state: DeviceState::new(caps),
             keymap: core::mem::take(&mut caps.keymap),
             keybit: caps.keybit.clone(),
             abs_info: caps.abs_info.clone(),
@@ -1713,8 +1711,9 @@ impl DeviceNode {
     /// whether the event went through.
     pub fn dispatch_change(&self, mut ev: EvdevEvent) -> bool {
         let on = ev.value != 0;
+        let mut slot = None;
         let passes = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             match ev.type_ {
                 // SYN_DROPPED is the core's own to say.
                 EventType::Syn => matches!(
@@ -1723,20 +1722,27 @@ impl DeviceNode {
                 ),
                 EventType::Key => ev.value == 2 || g.state.key.get(ev.code) != on,
                 EventType::Rel => on,
+                // Held back until there is something to say about the slot.
+                EventType::Abs if ev.code == crate::abs::ABS_MT_SLOT => {
+                    if let Some(new) = usize::try_from(ev.value)
+                        .ok()
+                        .filter(|new| *new < g.state.mt.len())
+                    {
+                        g.state.current_slot = new;
+                    }
+                    false
+                }
                 EventType::Abs => {
                     let info = g.abs_info.iter().find(|(code, _)| *code == ev.code);
                     let info = info.map(|(_, info)| *info).unwrap_or_default();
-                    let last = g
-                        .state
-                        .last_abs(ev.code, self.caps.absbit.get(crate::abs::ABS_MT_SLOT));
-                    if ev.code == crate::abs::ABS_MT_SLOT {
-                        (0..=info.max).contains(&ev.value) && last != Some(ev.value)
-                    } else if let Some(last) = last {
+                    let last = g.state.last_abs(ev.code);
+                    if let Some(last) = last {
                         ev.value = defuzzed(ev.value, last, info.fuzz);
-                        ev.value != last
-                    } else {
-                        true
                     }
+                    if (ABS_MT_FIRST..=ABS_MT_LAST).contains(&ev.code) {
+                        slot = g.state.untold_slot();
+                    }
+                    last != Some(ev.value)
                 }
                 EventType::Sw => g.state.sw.get(ev.code) != on,
                 EventType::Led => {
@@ -1749,7 +1755,17 @@ impl DeviceNode {
                 EventType::Msc | EventType::Snd | EventType::Ff => true,
             }
         };
-        passes && self.dispatch(ev)
+        if !passes {
+            return false;
+        }
+        if let Some(slot) = slot {
+            self.dispatch(EvdevEvent {
+                code: crate::abs::ABS_MT_SLOT,
+                value: slot,
+                ..ev
+            });
+        }
+        self.dispatch(ev)
     }
 
     /// Mark the device as removed. Future dispatches become no-ops;
@@ -1875,7 +1891,7 @@ impl DeviceNode {
         if keycode > key::KEY_MAX {
             return false;
         }
-        let stuck = {
+        let old = {
             let mut g = self.inner.lock();
             let Some(index) = g.keymap.locate(selector) else {
                 return false;
@@ -1887,30 +1903,44 @@ impl DeviceNode {
             g.keybit.set(keycode);
             // "Make sure KEY_RESERVED did not get enabled."
             g.keybit.clear(key::KEY_RESERVED);
-            (!g.keybit.get(old) && g.state.key.get(old)).then_some(old)
+            old
         };
-        if let Some(code) = stuck {
-            // "Simulate keyup event if keycode is not present in the keymap
-            // anymore", for every handler, the console's too.
+        self.release_unmapped(old);
+        true
+    }
+
+    /// "Simulate keyup event if keycode is not present in the keymap
+    /// anymore" and `code` is down, for every handler, the console's too.
+    fn release_unmapped(&self, code: u16) {
+        {
+            let mut g = self.inner.lock();
+            if g.keybit.get(code) || !g.state.key.get(code) {
+                return;
+            }
+            // Straight to the clients, past the filters of `dispatch`:
+            // nothing else will ever release it.
             let now = narf_time::monotonic_ns();
-            self.dispatch(EvdevEvent {
+            let up = EvdevEvent {
                 time: now,
                 type_: EventType::Key,
                 code,
                 value: 0,
-            });
-            self.dispatch(EvdevEvent {
+            };
+            g.state.note(up);
+            g.push(up);
+            g.push(EvdevEvent {
                 value: 1,
                 ..EvdevEvent::syn_report(now)
             });
-            match crate::KeyCode::from_evdev(code) {
-                crate::KeyCode::Unknown => {}
-                key => {
-                    let _ = crate::push_key(key, false);
-                }
+        }
+        // It may be the Alt or SysRq that is held.
+        self.sysrq.filter(code, 0);
+        match crate::KeyCode::from_evdev(code) {
+            crate::KeyCode::Unknown => {}
+            key => {
+                let _ = crate::push_key(key, false);
             }
         }
-        true
     }
 
     /// The keycode `scancode` produces on this device. `fallback`, the
@@ -2186,8 +2216,9 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        // Closing a descriptor flushes its effects, which can wait; this is
-        // for in-kernel readers and whatever that left behind.
+        // For in-kernel readers and drivers without effect memory. Where the
+        // driver has to be told, whoever drops the reader calls
+        // [`FfDevice::flush`] before.
         if let Some(ff) = self.node.ff() {
             ff.abandon(self.client_id);
         }
@@ -2467,7 +2498,8 @@ pub fn dispatch_key_to_node(node: &DeviceNode, code: u16, pressed: bool) {
 /// out which scancode an unknown key sends.
 pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: bool, scan: u32) {
     let now = narf_time::monotonic_ns();
-    let code = node.keycode_for(scan, code);
+    let fallback = code;
+    let code = node.keycode_for(scan, fallback);
     node.dispatch(EvdevEvent {
         time: now,
         type_: EventType::Msc,
@@ -2483,6 +2515,11 @@ pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: boo
             code,
             value: if pressed { 1 } else { 0 },
         });
+        // Remapped between the lookup and the press: its release will come
+        // under the new code.
+        if pressed && node.keycode_for(scan, fallback) != code {
+            node.release_unmapped(code);
+        }
     }
     node.dispatch(EvdevEvent::syn_report(now));
 }

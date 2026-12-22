@@ -252,6 +252,11 @@ pub trait FfDriver: Send + Sync {
     /// Forget the effect in slot `id`, already stopped.
     fn erase<'a>(&'a self, id: u16) -> FfFuture<'a>;
 
+    /// Whether [`Self::erase`] has anything to do.
+    fn keeps_effects(&self) -> bool {
+        true
+    }
+
     /// Play slot `id` `value` times over; 0 stops it.
     fn playback(&self, id: u16, value: i32);
 
@@ -405,6 +410,18 @@ impl FfDevice {
             // Slots of other clients and empty ones answer an error.
             let _ = self.erase_locked(id as i32, owner).await;
         }
+    }
+
+    /// Whether `owner` has effects the driver keeps, so that a client that
+    /// goes away has to [`Self::flush`] them.
+    pub fn must_flush(&self, owner: u64) -> bool {
+        self.driver.keeps_effects()
+            && self
+                .slots
+                .lock()
+                .iter()
+                .flatten()
+                .any(|slot| slot.owner == owner)
     }
 
     /// Stop `owner`'s effects and free their slots without telling the
@@ -581,6 +598,8 @@ impl EffectState {
 struct Mixer {
     states: Vec<EffectState>,
     gain: u16,
+    /// The levels the motors were last given.
+    sent: (u16, u16),
     /// When the timer has to run it next.
     next_at: Option<u64>,
 }
@@ -590,6 +609,7 @@ impl Mixer {
         Self {
             states: vec![EffectState::IDLE; usize::from(MEMLESS_EFFECTS)],
             gain: 0xffff,
+            sent: (0, 0),
             next_at: None,
         }
     }
@@ -622,7 +642,18 @@ impl Mixer {
         } else {
             state.started = false;
         }
-        self.play(now)
+        let levels = self.play(now);
+        // Not in Linux: an effect that was replaced and then stopped before it
+        // started over left the motors running.
+        if value <= 0
+            && levels.is_none()
+            && self.sent != (0, 0)
+            && !self.states.iter().any(|state| state.playing)
+        {
+            self.sent = (0, 0);
+            return Some(self.sent);
+        }
+        levels
     }
 
     /// `ml_ff_set_gain`.
@@ -665,7 +696,11 @@ impl Mixer {
             }
         }
         self.schedule(now);
-        due.then_some((strong as u16, weak as u16))
+        if !due {
+            return None;
+        }
+        self.sent = (strong as u16, weak as u16);
+        Some(self.sent)
     }
 
     /// `ml_schedule_timer`.
@@ -767,6 +802,10 @@ impl Memless {
 }
 
 impl FfDriver for Memless {
+    fn keeps_effects(&self) -> bool {
+        false
+    }
+
     fn upload<'a>(&'a self, effect: FfEffect, _old: Option<FfEffect>) -> FfFuture<'a> {
         self.run(|mixer, now| {
             mixer.upload(effect.id() as u16, effect, now);

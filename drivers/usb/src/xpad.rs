@@ -1470,7 +1470,8 @@ pub fn xpad360w_process_packet(
     // Presence change — xpad.c:1026–1033
     if data[0] & 0x08 != 0 {
         let present = data[1] & 0x80 != 0;
-        if receiver.update_presence(slot, present) && !present {
+        receiver.update_presence(slot, present);
+        if !present {
             release_everything(node);
         }
         return WirelessResult::PresenceChanged {
@@ -2031,6 +2032,31 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/xpad", smoke_xpad360_decode_buttons);
+
+    /// The sticks and triggers belong to the packet's own frame: a program
+    /// reads them now, not with the next packet.
+    fn smoke_xpad360_sticks_readable_at_once() -> TestResult {
+        use narf_input::evdev::{EventType, ROUTER};
+        let (id, node) = ROUTER.register_device(super::xpad_evdev_caps(XTYPE_XBOX360, 0));
+        let Some(reader) = ROUTER.open_reader(id) else {
+            return TestResult::Fail("no reader for a registered pad");
+        };
+        let mut data = [0u8; 20];
+        data[7] = 0x40; // LX half right
+        xpad360_process_packet(&data, 0, false, &node);
+        let mut stick = None;
+        while let Some(ev) = reader.read_event() {
+            if ev.type_ == EventType::Abs && ev.code == abs::ABS_X {
+                stick = Some(ev.value);
+            }
+        }
+        ROUTER.unregister_device(id);
+        if stick != Some(0x4000) {
+            return TestResult::Fail("the stick waits for the next packet");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpad360_sticks_readable_at_once);
 
     // ── 3. 360 wireless: connect event ───────────────────────────
 

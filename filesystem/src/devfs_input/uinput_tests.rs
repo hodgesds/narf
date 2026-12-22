@@ -6,6 +6,7 @@
 //! implements a device and the client that opened its `eventN`. Request
 //! numbers and layouts are written out from `include/uapi/linux/uinput.h`.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -432,6 +433,14 @@ fn smoke_uinput_reports_changes_only() -> TestResult {
             REPORT,
         ];
         check(through(&both)? == both, "two contacts at one place")?;
+        let resent = [
+            (EV_ABS, ABS_MT_SLOT, 0),
+            (EV_ABS, ABS_MT_POSITION_X, 50),
+            (EV_ABS, ABS_MT_SLOT, 1),
+            (EV_ABS, ABS_MT_POSITION_X, 50),
+            REPORT,
+        ];
+        check(through(&resent)?.is_empty(), "nor do slots alone count")?;
         check(
             through(&[
                 (EV_ABS, ABS_MT_SLOT, 2),
@@ -555,10 +564,17 @@ fn smoke_uinput_force_feedback() -> TestResult {
         )?;
         drop(second);
 
-        // Closing the client's descriptor erases what it uploaded.
-        check(client.file.has_flush(), "a close has work to do")?;
-        let mut close = client.file.flush(0);
-        check(step(&mut close).is_none(), "the close waits")?;
+        // The last close of the client's file erases what it uploaded; one
+        // of several, such as a forked child's, does not.
+        check(!client.file.has_flush(), "a close alone does nothing")?;
+        let Client { mut file, .. } = client;
+        let erased = file.take_effects().ok_or("a release has work to do")?;
+        drop(file);
+        let mut erased: FsFuture<'static, ()> = Box::pin(async move {
+            erased.await;
+            Ok(())
+        });
+        check(step(&mut erased).is_none(), "the erase waits")?;
         let request = daemon.read().map_err(|_| "no erase")?;
         check(
             request.len() == 2
@@ -575,7 +591,7 @@ fn smoke_uinput_force_feedback() -> TestResult {
             daemon.end(uapi::UI_END_FF_ERASE, id, 0) == Ok(0),
             "UI_END_FF_ERASE",
         )?;
-        check(step(&mut close) == Some(Ok(())), "closed")
+        check(step(&mut erased) == Some(Ok(())), "erased")
     })
 }
 kernel_test_in!("filesystem/devfs_input", smoke_uinput_force_feedback);
@@ -732,7 +748,6 @@ fn smoke_evdev_without_force_feedback() -> TestResult {
             client.ioctl(evdev::EVIOCRMFF, 0) == Err(FsError::NotImplemented),
             "EVIOCRMFF is ENOSYS",
         )?;
-        check(!client.file.has_flush(), "a close has nothing to do")?;
         check(
             client.write(&[(EV_FF, 0, 1)]) == Err(FsError::PermissionDenied),
             "nothing to play",

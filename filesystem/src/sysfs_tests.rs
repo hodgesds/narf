@@ -463,6 +463,7 @@ fn smoke_sysfs_gamepad_tagged_id_input_joystick() -> TestResult {
 
     let mut pad = DeviceCaps::new();
     pad.add_key(btn::BTN_SOUTH);
+    pad.add_key(btn::BTN_EAST);
     let buttons_only = crate::sysfs::evdev_caps_uevent(&pad);
     pad.add_abs_info(abs::ABS_X, AxisInfo::default());
     let with_stick = crate::sysfs::evdev_caps_uevent(&pad);

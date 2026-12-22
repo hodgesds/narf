@@ -2848,7 +2848,7 @@ kernel_test_in!(
 );
 
 /// 4. InputEventFile read with 5 events available and a 10-event buffer →
-///    exactly 5 events returned in one call.
+///    exactly those and their SYN_REPORT returned in one call.
 fn smoke_dev_input_read_five_events_in_one_call() -> TestResult {
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::FileOps;
@@ -2884,7 +2884,7 @@ fn smoke_dev_input_read_five_events_in_one_call() -> TestResult {
     ROUTER.unregister_device(id);
 
     match result {
-        Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE * 5 => TestResult::Pass,
+        Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE * 6 => TestResult::Pass,
         Some(Ok(_)) => TestResult::Fail("read returned wrong byte count for 5 events"),
         _ => TestResult::Fail("read failed or returned Pending"),
     }
@@ -2901,8 +2901,9 @@ kernel_test_in!(
 ///    device must stay impossible); an EV_LED record for a device
 ///    with no LED capability; a mixed buffer (validated whole —
 ///    nothing from it is dispatched); an EV_LED record naming a
-///    code the device does not declare. Accepted: a pure EV_LED
-///    buffer of declared codes on an LED-capable device.
+///    code the device does not declare; a lone SYN_REPORT.
+///    Accepted: a buffer of declared EV_LED codes on an LED-capable
+///    device, with the SYN_REPORT that closes them.
 fn smoke_dev_input_write_hardware_denied() -> TestResult {
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::{FileOps, FsError};
@@ -2987,9 +2988,28 @@ fn smoke_dev_input_write_hardware_denied() -> TestResult {
         }
     }
     let state = ROUTER.led_state(id);
-    ROUTER.unregister_device(id);
     if state != Some(1 << led::LED_CAPSL) {
+        ROUTER.unregister_device(id);
         return TestResult::Fail("accepted EV_LED write did not set the LED state");
+    }
+    // What libevdev and libinput write: the LEDs and a SYN_REPORT, which
+    // makes them readable, stamped with the time of the write.
+    let other = InputEventFile::open(id, DeviceKind::Hardware);
+    let mut closed = [0u8; LINUX_INPUT_EVENT_SIZE * 2];
+    closed[..LINUX_INPUT_EVENT_SIZE].copy_from_slice(&record(EventType::Led, led::LED_NUML, 1));
+    let wrote = poll_once_devfs_input(file.write(0, &closed));
+    let mut seen = [0u8; LINUX_INPUT_EVENT_SIZE * 4];
+    let read = other
+        .as_ref()
+        .and_then(|other| poll_once_devfs_input(other.read(0, &mut seen)));
+    ROUTER.unregister_device(id);
+    if !matches!(wrote, Some(Ok(n)) if n == closed.len())
+        || !matches!(read, Some(Ok(n)) if n == closed.len())
+    {
+        return TestResult::Fail("an EV_LED write with its SYN_REPORT reaches other clients");
+    }
+    if seen[16..24] != closed[16..24] || seen[..16] == [0; 16] {
+        return TestResult::Fail("the LED event, with a time");
     }
     TestResult::Pass
 }

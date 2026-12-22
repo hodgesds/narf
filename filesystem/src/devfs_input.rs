@@ -51,10 +51,12 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
 use core::mem;
 
-use narf_input::evdev::{DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER};
-use narf_input::ff::FfDevice;
+use narf_input::evdev::{
+    syn, DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER,
+};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -321,13 +323,20 @@ impl InputEventFile {
         })
     }
 
-    /// This client and the effects it can have uploaded.
-    fn force_feedback(&self) -> Option<(&Reader, &FfDevice)> {
-        let reader = self.reader.as_ref()?;
-        if !reader.is_valid() || reader.is_revoked() {
-            return None;
-        }
-        Some((reader, reader.node().ff()?))
+    /// End this client, if it has effects its driver has to be told to
+    /// erase, and return the telling.
+    fn take_effects(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let reader = self.reader.take_if(|reader| {
+            let id = reader.client_id();
+            reader.is_valid() && reader.node().ff().is_some_and(|ff| ff.must_flush(id))
+        })?;
+        // The client is gone, whatever its effects still wait for.
+        reader.revoke();
+        Some(async move {
+            if let Some(ff) = reader.node().ff() {
+                ff.flush(reader.client_id()).await;
+            }
+        })
     }
 
     fn reader(&self) -> Result<&Reader, FsError> {
@@ -431,13 +440,14 @@ impl FileOps for InputEventFile {
     ///
     /// The buffer must consist solely of `EV_LED` and `EV_SND` records for
     /// LEDs and sounds the device declares, and `EV_FF` records (play or
-    /// stop an effect, set the gain) for a device that has effects. The whole buffer is
-    /// validated before any record is dispatched, so a denied write
-    /// changes no state. Anything else — an `EV_KEY` record above all, a
-    /// mixed buffer, a code the device does not declare, or a malformed
-    /// length — is `PermissionDenied`. Accepted records flow through
-    /// `ROUTER.dispatch`, which updates the core's state, plays the effects
-    /// and fires the producer's output hook.
+    /// stop an effect, set the gain) for a device that has effects, with the
+    /// `SYN_REPORT`s that make them readable to other clients. The whole
+    /// buffer is validated before any record is dispatched, so a denied
+    /// write changes no state. Anything else — an `EV_KEY` record above
+    /// all, a mixed buffer, a code the device does not declare, nothing but
+    /// `SYN_REPORT`s, or a malformed length — is `PermissionDenied`.
+    /// Accepted records flow through `ROUTER.dispatch`, which updates the
+    /// core's state, plays the effects and fires the producer's output hook.
     fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
         if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
             return Err(FsError::PermissionDenied);
@@ -450,6 +460,7 @@ impl FileOps for InputEventFile {
                 EventType::Led => caps.ledbit.get(ev.code),
                 EventType::Snd => caps.sndbit.get(ev.code),
                 EventType::Ff => has_type(&caps, EventType::Ff),
+                EventType::Syn => ev.code == syn::SYN_REPORT,
                 _ => false,
             };
             if !allowed {
@@ -458,6 +469,9 @@ impl FileOps for InputEventFile {
             // `input_inject_event` stamps events itself.
             ev.time = narf_time::monotonic_ns();
             events.push(ev);
+        }
+        if !events.is_empty() && events.iter().all(|ev| ev.type_ == EventType::Syn) {
+            return Err(FsError::PermissionDenied);
         }
         if !self.reader()?.is_grabbed_by_another() {
             for ev in events {
@@ -564,20 +578,16 @@ impl FileOps for InputEventFile {
     ) -> FsFuture<'a, u64> {
         Box::pin(async move { evdev_ioctl::evdev_ioctl(self.reader()?, cmd, arg, context).await })
     }
+}
 
-    /// `evdev_flush`: a client's force-feedback effects go with its
-    /// descriptor.
-    fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some((reader, ff)) = self.force_feedback() {
-                ff.flush(reader.client_id()).await;
-            }
-            Ok(())
-        })
-    }
-
-    fn has_flush(&self) -> bool {
-        self.force_feedback().is_some()
+impl Drop for InputEventFile {
+    /// `evdev_release`: a client's force-feedback effects go with the last
+    /// descriptor of its open file. Linux lets that close wait for the
+    /// driver; here a task sees to it.
+    fn drop(&mut self) {
+        if let Some(erased) = self.take_effects() {
+            narf_scheduler::spawn(erased);
+        }
     }
 }
 

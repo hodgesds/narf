@@ -3265,8 +3265,8 @@ fn fmt_cap_bitmap(words: &[u64]) -> alloc::string::String {
 }
 
 /// udev's `input_id` on a device without mouse buttons: a joystick or
-/// gamepad button makes a joystick, unless the device is a keyboard that
-/// declares every key there is.
+/// gamepad button makes a joystick, unless it is all there is or the device
+/// is a keyboard that declares every key there is.
 pub(crate) fn is_joystick(caps: &narf_input::evdev::DeviceCaps) -> bool {
     /// LEFTCTRL, CAPSLOCK, NUMLOCK, INSERT, MUTE, CALC, FILE, MAIL,
     /// PLAYPAUSE and BRIGHTNESSDOWN.
@@ -3275,9 +3275,12 @@ pub(crate) fn is_joystick(caps: &narf_input::evdev::DeviceCaps) -> bool {
         .iter()
         .filter(|key| caps.keybit.get(**key))
         .count();
-    keyboard_keys < 4
-        && (narf_input::btn::BTN_TRIGGER..narf_input::btn::BTN_TOOL_PEN)
-            .any(|button| caps.keybit.get(button))
+    let buttons = (narf_input::btn::BTN_TRIGGER..narf_input::btn::BTN_TOOL_PEN)
+        .filter(|button| caps.keybit.get(*button))
+        .count();
+    // ABS_RX to ABS_PRESSURE, that is beyond X, Y and Z.
+    let axes = (3..0x18).filter(|axis| caps.absbit.get(*axis)).count();
+    keyboard_keys < 4 && buttons > 0 && buttons + axes >= 2
 }
 
 /// Build the `EV=`/`KEY=`/`REL=`/`ABS=` uevent lines a device's capability

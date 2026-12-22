@@ -250,7 +250,12 @@ fn smoke_ff_memless_timing() -> TestResult {
         check(mixer.next_at.is_none(), "no timer for it")?;
         check(mixer.playback(1, 0, 2500) == Some((0, 0)), "stop")?;
         // Stopping one that is not running says nothing to the hardware.
-        check(mixer.playback(1, 0, 2600).is_none(), "stop twice")
+        check(mixer.playback(1, 0, 2600).is_none(), "stop twice")?;
+
+        // Replaced by one with a delay, and stopped during that.
+        check(mixer.playback(1, 1, 3000) == Some((1, 2)), "endless again")?;
+        mixer.upload(1, with_id(FfEffect::rumble(3, 4, 0, 50), 1), 3010);
+        check(mixer.playback(1, 0, 3020) == Some((0, 0)), "motors off")
     })
 }
 kernel_test_in!("input/ff", smoke_ff_memless_timing);
