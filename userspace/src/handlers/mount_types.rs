@@ -4,7 +4,7 @@
 
 //! Filesystems that require the calling task's namespace or descriptor table.
 use super::*;
-use narf_filesystem::{FileSystemType, FsError, FsInstance, MountRequest};
+use narf_filesystem::{FileSystemType, FsError, FsInstance, MountOwner, MountRequest};
 use narf_lib::sync::Once;
 
 /// Composition point for the Linux ABI's linked filesystem drivers. No
@@ -29,14 +29,21 @@ pub(crate) fn register_mount_types() {
                 crate::resctrl::mount,
             ));
         }
-        narf_filesystem::register_fs_type(FileSystemType::new("overlay", build_overlay));
-        narf_filesystem::register_fs_type(FileSystemType::new("overlayfs", build_overlay).alias());
-        let mut fuse = FileSystemType::new("fuse", build_fuse);
+        narf_filesystem::register_fs_type(
+            FileSystemType::new("overlay", build_overlay).owned_by(MountOwner::User),
+        );
+        narf_filesystem::register_fs_type(
+            FileSystemType::new("overlayfs", build_overlay)
+                .owned_by(MountOwner::User)
+                .alias(),
+        );
+        let mut fuse = FileSystemType::new("fuse", build_fuse).owned_by(MountOwner::User);
         fuse.subtypes = true;
         narf_filesystem::register_fs_type(fuse);
-        narf_filesystem::register_fs_type(FileSystemType::new("mqueue", |_| {
-            Ok(crate::mqueue::mount_current_namespace())
-        }));
+        narf_filesystem::register_fs_type(
+            FileSystemType::new("mqueue", |_| Ok(crate::mqueue::mount_current_namespace()))
+                .owned_by(MountOwner::Ipc),
+        );
     });
 }
 
@@ -66,6 +73,84 @@ fn parse_overlay_lowerdirs(value: &str) -> Option<alloc::vec::Vec<alloc::string:
     }
     layers.push(layer);
     Some(layers)
+}
+
+/// The directory a layer option names.
+struct OverlayLayer {
+    path: alloc::string::String,
+    dir: Arc<dyn narf_filesystem::DirOps>,
+    /// `__mnt_is_readonly` of the mount that `dir` was found on.
+    read_only: bool,
+}
+
+impl OverlayLayer {
+    fn new(
+        path: alloc::string::String,
+        dir: Arc<dyn narf_filesystem::DirOps>,
+        mount: &narf_filesystem::MountLink,
+    ) -> Self {
+        let read_only = mount.flags & narf_filesystem::mnt_flags::READONLY != 0
+            || narf_filesystem::sb_flags::of(&mount.fs) & narf_filesystem::sb_flags::RDONLY != 0;
+        Self {
+            path,
+            dir,
+            read_only,
+        }
+    }
+}
+
+/// The directory at `path`, no link followed, with its mount. Which mount that
+/// is can change at any time, so its flags are looked up by its id.
+fn overlay_layer_at(path: &str) -> Option<OverlayLayer> {
+    let (dir, mount_id) =
+        current_resolve_absolute_with_root_identity(path, |fs, root, rel, (mount_id, _)| {
+            if rel.is_empty() && fs.root_file().is_some() {
+                return None;
+            }
+            let dentry = poll_blocking(narf_filesystem::resolve_directory_dentry_async(root, rel))
+                .and_then(Result::ok)?;
+            Some((dentry.directory()?, mount_id))
+        })
+        .flatten()?;
+    let mount = match current_mount_namespace() {
+        Some(ns) => ns.mount_by_id(mount_id),
+        None => narf_filesystem::registry().mount_by_id(mount_id),
+    }?;
+    Some(OverlayLayer::new(path.into(), dir, &mount))
+}
+
+/// The directory a layer option names, looked up as the mounter
+/// (`ovl_mount_dir`). With `checked` it is the one that the walk reached and
+/// no other: what a path leads to can change between two walks.
+fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
+    let task = current_task_id();
+    let pinned = resolve_dir_from_pin_searchable(task, path).map_err(|errno| {
+        if errno == -EACCES {
+            FsError::PermissionDenied
+        } else {
+            FsError::NotFound
+        }
+    })?;
+    if let Some(resolved) = pinned {
+        if let Some(dir) = (resolved.target_dentry()).and_then(|dentry| dentry.directory()) {
+            return Ok(OverlayLayer::new(resolved.host_path, dir, &resolved.mount));
+        }
+    }
+    // By its path, for a task without a root to walk from.
+    if checked && (root_pin(task).is_some() || initial_fs_path(task).is_some()) {
+        return Err(FsError::NotFound);
+    }
+    let (path, search) = resolve_from_pin_searchable(task, path, WalkStart::default())
+        .map_err(|_| FsError::PermissionDenied)?;
+    // Where the last component is a link, the way it leads is walked too.
+    let followed = match resolve_vfs_symlink_path_searchable(&path, true, search) {
+        Ok(followed) => followed,
+        Err(errno) if errno == -EACCES => return Err(FsError::PermissionDenied),
+        Err(_) => path.clone(),
+    };
+    overlay_layer_at(&followed)
+        .or_else(|| overlay_layer_at(&path))
+        .ok_or(FsError::NotFound)
 }
 
 fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
@@ -198,54 +283,51 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let mut lowers: alloc::vec::Vec<alloc::sync::Arc<dyn narf_filesystem::DirOps>> =
         alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
+    let mounter = super::overlay_cred::current_mounter();
+    let checked = mounter.is_some();
     for lp in &lowerdirs {
-        let abs = resolve_from_pin(current_task_id(), lp.as_str());
-        match resolve_dir_absolute(abs.as_str()) {
-            Some(d) => {
-                resolved_lower_paths.push(abs);
-                lowers.push(d);
-            }
-            None => {
-                return Err(FsError::NotFound);
-            }
-        }
+        let layer = overlay_layer(lp, checked)?;
+        resolved_lower_paths.push(layer.path);
+        lowers.push(layer.dir);
     }
     let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir) {
         (Some(upper_path), Some(work_path)) => {
-            let upper_path = resolve_from_pin(current_task_id(), upper_path);
-            let work_path = resolve_from_pin(current_task_id(), work_path);
+            let upper = overlay_layer(upper_path, checked)?;
+            let work = overlay_layer(work_path, checked)?;
             // Linux requires separate work/upper subtrees. NARF does not
             // yet expose a filesystem identity through DirOps, so the
             // stronger same-superblock check remains an audited gap.
-            if upper_path == work_path
+            if upper.path == work.path
                 || resolved_lower_paths
                     .iter()
-                    .any(|lower| lower == &upper_path || lower == &work_path)
+                    .any(|lower| lower == &upper.path || lower == &work.path)
             {
                 return Err(FsError::InvalidData);
             }
-            let upper = match resolve_dir_absolute(upper_path.as_str()) {
-                Some(dir) => dir,
-                None => {
-                    return Err(FsError::NotFound);
-                }
-            };
-            let work = match resolve_dir_absolute(work_path.as_str()) {
-                Some(dir) => dir,
-                None => {
-                    return Err(FsError::NotFound);
-                }
-            };
-            if !work.enumerate(0, 1).is_empty() {
+            // `ovl_mount_dir_check`: "filesystem on %s is read-only".
+            if upper.read_only || work.read_only {
+                return Err(FsError::InvalidData);
+            }
+            // LINUX-GAP: `ovl_make_workdir` makes its directory in there, and
+            // where the mounter may not, the overlay is mounted read-only.
+            poll_blocking(narf_filesystem::overlay_access::may_modify_dir(
+                mounter.clone(),
+                &*work.dir,
+            ))
+            .unwrap_or(Err(FsError::PermissionDenied))?;
+            if !work.dir.enumerate(0, 1).is_empty() {
                 return Err(FsError::InvalidData);
             }
             alloc::sync::Arc::new(
-                narf_filesystem::OverlayFs::new("overlay", upper, lowers)
-                    .with_options(overlay_opts),
+                narf_filesystem::OverlayFs::new("overlay", upper.dir, lowers)
+                    .with_options(overlay_opts)
+                    .mounted_by(mounter),
             )
         }
         (None, None) => alloc::sync::Arc::new(
-            narf_filesystem::OverlayFs::new_read_only("overlay", lowers).with_options(overlay_opts),
+            narf_filesystem::OverlayFs::new_read_only("overlay", lowers)
+                .with_options(overlay_opts)
+                .mounted_by(mounter),
         ),
         _ => unreachable!(),
     };

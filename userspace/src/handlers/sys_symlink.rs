@@ -148,6 +148,13 @@ pub(crate) fn symlink_absolute(
         Some(Some(Err(narf_filesystem::FsError::PermissionDenied))) => {
             ctx.set_return(errno_ret(EACCES))
         }
+        // The other answers of `may_create`.
+        Some(Some(Err(narf_filesystem::FsError::OperationNotPermitted))) => {
+            ctx.set_return(errno_ret(EPERM))
+        }
+        Some(Some(Err(narf_filesystem::FsError::Overflow))) => {
+            ctx.set_return(errno_ret(EOVERFLOW))
+        }
         Some(Some(Err(narf_filesystem::FsError::Unsupported))) => {
             ctx.set_return(errno_ret(EPERM)) // `if (!dir->i_op->symlink)`
         }

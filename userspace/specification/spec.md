@@ -244,7 +244,7 @@ registry's PCM/control files implement the ALSA ABI; syscall handlers contain
 no sound-card lookup or driver-specific request branches. Device mmap validation
 runs before VMA replacement, and direct mappings atomically retain their backing
 allocation and frames. Device errors propagate instead of selecting a copied
-file fallback. Mapped-file owners enforce device protection limits on mprotect.
+file fallback. A mapping keeps its device's protection limits for mprotect.
 ALSA's EBADFD (77), ENXIO (6), EPIPE (32), ESTRPIPE (86), ENOSPC (28),
 EAGAIN (11), ENOTTY (25) and EFAULT
 (14) remain distinct. PCM EPIPE does not raise the pipe/socket SIGPIPE signal.
@@ -463,7 +463,8 @@ ELF `PT_LOAD` construction follows Linux's BSS split: file-image pages are
 materialized, the unused tail of the final file page is zero-filled, and every
 following full page through `p_memsz` is private anonymous demand-zero memory.
 Untouched BSS therefore consumes neither a frame nor fork-COW ownership, while
-first access observes zeroes with the segment's original permissions.
+first access observes zeroes with the segment's original permissions. A segment
+with a zero `p_memsz` maps nothing.
 
 The stat family (`stat`, `lstat`, `fstat`, `newfstatat`) writes the
 architecture's uapi `struct stat`: the 144-byte x86_64 layout
@@ -490,6 +491,11 @@ lock, invokes the constructor, then publishes success or failure. Competing
 configuration calls see EBUSY while construction is in progress. Both mount
 APIs attach instances through the caller's mount namespace and report shared
 construction errors (including ENOENT for a missing registered block source).
+Beside CAP_SYS_ADMIN over the caller's mount namespace, a new instance takes it
+over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
+a type that is not made for user namespaces is EPERM for anyone but the host's
+administrator, before its constructor runs. A context that `fsconfig` refuses
+this way stays as it was.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final
@@ -616,7 +622,10 @@ file without any execute bit stays not executable. With `default_permissions`
 the VFS goes by the owner and mode that the daemon reports, which it asks for
 again with FUSE_GETATTR when a directory's have expired. The mount listings
 show `user_id`, `group_id`, `default_permissions`, `allow_other` and
-`max_read` as given (`fuse_show_options`). Names
+`max_read` as given (`fuse_show_options`). The overlay adapter looks its layers
+up as the caller (EACCES below a directory that may not be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
+a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),
+and hands the caller's credentials to the overlay. Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs
 transports, return ENODEV and are absent from `/proc/filesystems`.
 
@@ -725,7 +734,7 @@ file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
 file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `noexec` mount. It also clears the mapping's `VM_MAYEXEC`
-(`MappingProvenance::noexec`): `mprotect` refuses `PROT_EXEC` on it with
+(`RegionPerms::NO_MAY_EXEC`): `mprotect` refuses `PROT_EXEC` on it with
 `EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
 such a mapping.
 
@@ -894,8 +903,14 @@ discarding resident private backing. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
 fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
-`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, and a SysV
-segment attached with `SHM_RDONLY` cannot be made writable. `mincore(2)` samples
+`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
+segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a
+file mapping the limits that `do_mmap` and `f_op->mmap` do (no write through a
+shared mapping of a descriptor not open for writing or of a write-sealed memfd,
+no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
+`mmap_shared_max_prot` leaves out). The limits are part of the mapping, go with
+its splits, moves and fork copies, and are asked under the locks the change is
+published under. `mincore(2)` samples
 the complete range under one coherent
 address-space metadata snapshot, reports lazy pages as nonresident and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
@@ -1380,7 +1395,14 @@ per-descriptor-number record exists. `rename`, `renameat2(RENAME_EXCHANGE)`,
 `d_delete`), so a name follows a rename of the file or of a directory above
 it, and a removed or replaced name is marked deleted. `fd::names` keeps the
 reverse map those calls need, every named open file by path, which is also
-what answers `umount(2)`'s busy check.
+what answers `umount(2)`'s busy check. A name goes with the mount the file was
+opened on (`MountView`: the mount's root directory, its superblock and the
+depth of its mountpoint), and those calls change the names for which that mount
+leads to the directory they changed. One path in two mount namespaces is one place when
+both lead to one directory there, over whichever mounts, and two when they do
+not. When a directory above another mount is renamed, the files on that mount
+follow it if the caller has the mount, or its namespace copied it; otherwise
+they keep their path, as the mount itself does.
 
 `/proc/<pid>/fd/<n>` (and `/proc/<pid>/task/<tid>/fd/<n>`, so
 `/proc/thread-self/fd/<n>`) renders the name as `d_path` does: relative to the
@@ -1398,6 +1420,11 @@ names the descriptor of the task that `<pid>` is in the caller's PID namespace
 `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` unless it is the caller's own
 thread group. A `self/fd/` directory opened through a `/proc` fd records that
 own-namespace pid, which is how Chromium's sandbox walks it after chrooting.
+The check is the same for every call that follows the link (`open`, `stat`,
+`statx`, `access`, `chmod`, `chown`, `linkat`, `execve`, `mount`, `move_mount`,
+the calls that go through `user_path_lookup`) and fails with `EACCES`.
+`access(2)` without `AT_EACCESS` asks for the real ids at a path that names the
+link itself.
 Stdin is `O_RDONLY`, stdout/stderr are
 `O_WRONLY`, and sockets/socketpairs are `O_RDWR`; constructors do not rely on
 type-based access-mode exceptions. Sequential transfer syscalls pin these
@@ -1634,7 +1661,8 @@ validation order. `shmat(2)` validates signed ids and address shape first,
 rounds `SHM_RND` addresses to `SHMLBA`, requires a non-null address for
 `SHM_REMAP`, ignores otherwise unknown attach bits, and checks the requested
 read/write/execute permission before mapping. A fixed attach rejects overlap
-with `EINVAL` unless `SHM_REMAP` is present; replacement, registration, and
+with `EINVAL` unless `SHM_REMAP` is present, then an address below the lowest
+one `mmap` gives (`USER_FIXED_FLOOR`) with `EPERM`; replacement, registration, and
 materialization maintain exact rollback and backing-lifetime accounting. Like
 a `MAP_FIXED` `mmap`, `SHM_REMAP` retires the file-mapping owner rows (§3.2)
 of what it replaces in the same VMA transaction, and with them the lifetime
@@ -1922,8 +1950,8 @@ and DR5 read 0 and are `EIO` to write. A breakpoint is checked as
 length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
 write that fails is undone. The breakpoints are the thread's until exec or
 exit, tracer or no, and the scheduler arms them on the CPU that runs it and
-takes them off when it stops; an NMI runs with DR7 clear. A #DB from user mode
-reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
+takes them off when it stops; an NMI and a kernel-mode #DB run with DR7 clear.
+A #DB from user mode reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
 for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
 for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
 instruction pointer. A data breakpoint the kernel hits on a user address is
@@ -2569,6 +2597,15 @@ caller must also be the file's opener (`OpenFileDescription::opener`, Linux's
 directory named by `newdirfd` is looked up again by path, so two descriptors
 kept from a mount namespace the caller has left are `EXDEV`; Linux links them. `open(O_TMPFILE)` needs write and search permission on
 its directory and a writable mount.
+Opening a directory other than with `O_PATH` needs read permission on it
+(`dir_read_permitted`: mode, ACL and capabilities; `EACCES`), except for the
+caller's own `/proc/<pid>/fd`. `O_CREAT` of a name that is not there is `EROFS`
+on a read-only mount, before write permission on the directory is asked, and
+an existing file still opens there for reading. `bind(2)` of a pathname
+`AF_UNIX` address asks for its node what `mknod(2)` does: `EROFS` on a
+read-only mount, then Landlock, then write and search permission on the
+directory (`EACCES`), all before the socket's own `EINVAL` for one that is
+bound already. A core file is not written to a read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -3363,7 +3400,8 @@ and the change. `munmap`, `shmat(SHM_REMAP)`, `mremap`, `mbind` and `mseal`
 check under the VMA transaction they change in, and a destructive `MAP_FIXED`
 `mmap` checks again under the transaction it publishes in, since it prepares
 the new backing between the two. `mprotect` cannot hold the transaction,
-which the address space takes inside each change, so it holds
+which the address space takes inside each change (with the check of
+`RegionPerms::may`), so it holds
 `mapped_file::with_unsplittable_lock` (a per-address-space lock ordered after
 a SysV mapping transaction and before the VMA transaction) from its check to
 its last change; every publication of a `no_split` row (an `mmap` of a file
@@ -4158,9 +4196,13 @@ an address space of its own class (`load_elf_into_at_file` answers
   loader run directly; randomized by the user-image slot) and whether it
   wants `READ_IMPLIES_EXEC` (no PT_GNU_STACK). Fork copies the entry and the
   address-space drop hook removes it. `brk(2)` on an IA-32 address space grows
-  from `start_brk` up to the mmap floor.
+  from `start_brk` up to the mmap floor; an image whose `start_brk` is below
+  the lowest mappable address has no heap, and its break stays where it is.
 - `MAP_FIXED`/`MREMAP_FIXED` in an IA-32 address space may name any address
   from `COMPAT32_MMAP_MIN_ADDR` (64 KiB, Linux's default `mmap_min_addr`).
+- The same floors hold for the address of `shmat(2)` and for every nonempty
+  PT_LOAD of a program or its interpreter at its load address: below them both
+  are `EPERM` (`security_mmap_addr`).
 - `MAP_FIXED`/`MREMAP_FIXED` in a 64-bit address space may name any address
   from `USER_FIXED_FLOOR` (64 KiB, Linux's default `mmap_min_addr`). The floor
   was 512 GiB while PML4[0] carried the kernel low identity map; e9011c1 left
@@ -4814,6 +4856,26 @@ first of several threads to exec, or to end the process, wins: an exec that
 comes second ends its own thread, and a thread killed by an exec exits alone,
 without a status for the process and without taking a signal from the shared
 set. A SIGKILL ends the wait, and the process with it.
+
+Two sleeping locks of the process (`exec_lock`) keep an exec and the
+`ptrace_may_access` checks of others apart, as Linux's `cred_guard_mutex` and
+`exec_update_lock` do. An exec holds the first from before it works out the new
+credential, which depends on who traces the thread, until the new program is in
+place or the exec has failed. `PTRACE_ATTACH`, `PTRACE_SEIZE` and
+`PTRACE_TRACEME` take it (a signal ends their wait, and that of a second exec,
+and the call is restarted: `ERESTARTNOINTR`), and so do the `TSYNC` forms of
+seccomp and Landlock (killable). An exec holds the second one while its
+credential, dumpable flag and address space change, once the other threads are
+gone. `process_vm_readv`/`writev`, `pidfd_getfd`, `perf_event_open` on a task,
+`get_robust_list`, `/proc/<pid>/io` and an open of a `/proc/<pid>/` file on the
+memory of a process share it from the check until they have what they asked for,
+which is then of the program they were checked against (`EINTR` if killed). So a
+thread that waits for its tracer in the middle of an exec does not keep these
+waiting, only an attach.
+`kcmp`, `/proc/<pid>/{stack,syscall,personality}` and the descriptor links
+check again once they have it instead. `PR_SET_DUMPABLE` shares the lock of
+another process that runs in the caller's mm, and leaves one that an exec has
+taken out of it alone.
 
 The process keeps its identity whichever thread calls. Process groups,
 sessions, terminals, the shared pending set, pidfds and parent links hang on

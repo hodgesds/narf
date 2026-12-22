@@ -293,7 +293,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // SAFETY: kernel mode, IRQs masked, global allocator up (heap was
     // promoted to slab before start_aps); runs exactly once per AP.
     //
-    // UNCONDITIONAL: per-CPU GDT/TSS/rsp0 + the four IST stacks, the GS.base
+    // UNCONDITIONAL: per-CPU GDT/TSS/rsp0 + the IST stacks, the GS.base
     // PerCpu pointer, EFER.NXE, and the CR4/SSE/XSAVE parity bits are all
     // hardware per-CPU state required for an AP to take traps/IRQs/IPIs
     // correctly and concurrently with other CPUs — NOT a function of whether

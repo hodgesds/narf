@@ -117,6 +117,12 @@ fn task_of(number: u64) -> Result<u64, FsError> {
     }
 }
 
+/// Whether `task` has not exited and runs in `mm`.
+fn runs_in(task: u64, mm: &Arc<narf_memory::AddressSpace>) -> bool {
+    narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
+        .is_some_and(|space| Arc::ptr_eq(&space, mm))
+}
+
 /// `process_shares_mm` over `for_each_process`, without the process of `task`:
 /// the leaders of the other processes that run in its mm. vfork and
 /// clone(CLONE_VM) make them.
@@ -129,12 +135,7 @@ fn processes_sharing_mm(task: u64) -> Vec<u64> {
     crate::task::for_each_identity(|other, pid| {
         let leader = crate::handlers::pid_to_task_raw(pid) == Some(other);
         // "do not touch kernel threads or the global init"
-        if leader
-            && pid > 1
-            && own != Some(pid)
-            && narf_scheduler::address_space_of_live(narf_scheduler::TaskId(other))
-                .is_some_and(|space| Arc::ptr_eq(&space, mm.arc()))
-        {
+        if leader && pid > 1 && own != Some(pid) && runs_in(other, mm.arc()) {
             sharing.push(other);
         }
         true
@@ -240,13 +241,24 @@ pub(crate) fn dumpable(task: u64) -> bool {
 }
 
 /// `set_dumpable` on the mm of `task`, so for every process that runs in it.
+/// One that leaves it in an exec keeps what the exec decides for its new mm.
 pub(crate) fn set_dumpable(task: u64, dumpable: bool) {
     if self::dumpable(task) == dumpable {
         return;
     }
     set_dumpable_of_image(task, dumpable);
     for other in processes_sharing_mm(task) {
-        set_dumpable_of_image(other, dumpable);
+        if !dumpable {
+            set_dumpable_of_image(other, false);
+            continue;
+        }
+        // Killed: this process will not use it.
+        let Ok(_no_exec) = crate::exec_lock::UpdateGuard::share(other) else {
+            return;
+        };
+        if crate::handlers::task_mm(task).is_some_and(|mm| runs_in(other, mm.arc())) {
+            set_dumpable_of_image(other, true);
+        }
     }
 }
 
@@ -307,6 +319,12 @@ impl ProcTaskOps for TaskOps {
 
     fn mm(&self, task: u64, check: bool) -> Result<MmUser, FsError> {
         let task = task_of(task)?;
+        // `mm_access` holds `exec_update_lock`: the mm is that of the program
+        // that the check is about.
+        let _update = check
+            .then(|| crate::exec_lock::UpdateGuard::share(task))
+            .transpose()
+            .map_err(|_| FsError::Interrupted)?;
         let mm = crate::handlers::task_mm(task).ok_or(FsError::NoSuchProcess)?;
         // `may_access_mm`.
         let allowed = !check

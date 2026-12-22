@@ -25,7 +25,7 @@ const REDIRECT: &str = "trusted.overlay.redirect";
 const RENAME_EXCHANGE: u32 = 2;
 
 /// Every operation on memfs layers completes at the first poll.
-fn now<F: Future>(future: F) -> F::Output {
+pub(crate) fn now<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
     match future
         .as_mut()
@@ -36,14 +36,14 @@ fn now<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn layer(name: &'static str) -> Arc<dyn DirOps> {
+pub(crate) fn layer(name: &'static str) -> Arc<dyn DirOps> {
     let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new(name));
     fs.root()
 }
 
 /// Create `paths` below `root`: a trailing `/` makes a directory, anything
 /// else a file holding its own path.
-fn seed(root: &Arc<dyn DirOps>, paths: &[&str]) {
+pub(crate) fn seed(root: &Arc<dyn DirOps>, paths: &[&str]) {
     for path in paths {
         let (parents, leaf) = match path.trim_end_matches('/').rsplit_once('/') {
             Some((parents, leaf)) => (parents, leaf),
@@ -59,7 +59,7 @@ fn seed(root: &Arc<dyn DirOps>, paths: &[&str]) {
     }
 }
 
-fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub(crate) fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
     let mut dir = Arc::clone(root);
     for name in path.split('/').filter(|name| !name.is_empty()) {
         dir = now(dir.lookup_dir_async(name))?;
@@ -68,13 +68,13 @@ fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError
 }
 
 /// The names in the directory at `path`, joined with commas.
-fn listing(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsError> {
+pub(crate) fn listing(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsError> {
     let entries = now(dir_at(root, path)?.enumerate_async(0, usize::MAX))?;
     let names: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
     Ok(names.join(","))
 }
 
-fn contents(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsError> {
+pub(crate) fn contents(root: &Arc<dyn DirOps>, path: &str) -> Result<String, FsError> {
     let (parents, leaf) = path.rsplit_once('/').unwrap_or(("", path));
     let file = now(dir_at(root, parents)?.lookup_async(leaf))?;
     let mut bytes = [0u8; 64];

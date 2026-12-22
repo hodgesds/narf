@@ -42,7 +42,7 @@ use crate::handlers::{
     current_clone_mount_tree, current_clone_tree_at, current_fs_arc_at, current_mount_devname_at,
     current_mount_flags_exact, current_mount_list, current_mount_tree_on_top,
     current_set_mount_flags, current_share_mount_group, current_task_id, fd_path_for_task,
-    mount_admin, parse_proc_self_fd, path_at_or_under, resolve_at_path, resolve_from_pin,
+    mount_admin, path_at_or_under, proc_fd_magic_target, resolve_at_path, resolve_from_pin,
     stat_path_dir_aware,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
@@ -563,21 +563,22 @@ pub fn build_fs_with_options(
     uid: u32,
     gid: u32,
 ) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
-    build_fs_from_source(fsname, "", options, uid, gid, false)
+    crate::handlers::mount_types::register_mount_types();
+    let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
+        return Ok(None);
+    };
+    build_fs_from_source(&fs_type, fsname, "", options, uid, gid, false).map(Some)
 }
 
 fn build_fs_from_source(
+    fs_type: &narf_filesystem::FileSystemType,
     fsname: &str,
     source: &str,
     options: &str,
     uid: u32,
     gid: u32,
     read_only: bool,
-) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
-    crate::handlers::mount_types::register_mount_types();
-    let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
-        return Ok(None);
-    };
+) -> Result<Arc<dyn FsInstance>, FsError> {
     let source = apply_chroot(source);
     fs_type
         .init(&narf_filesystem::MountRequest {
@@ -590,10 +591,7 @@ fn build_fs_from_source(
             initial_namespace: crate::handlers::current_mount_namespace().is_none(),
             read_only,
         })
-        .map(|fs| {
-            fs.set_user_ns(crate::handlers::ns_owner_for(current_task_id()));
-            Some(fs)
-        })
+        .inspect(|fs| fs.set_user_ns(crate::handlers::ns_owner_for(current_task_id())))
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
@@ -601,7 +599,8 @@ pub(crate) fn mount_error_errno(error: FsError) -> i64 {
     match error {
         FsError::NotFound => ENOENT,
         FsError::Busy => EBUSY,
-        FsError::PermissionDenied | FsError::OperationNotPermitted => EPERM,
+        FsError::PermissionDenied => EACCES,
+        FsError::OperationNotPermitted => EPERM,
         FsError::NoSpace => ENOSPC,
         FsError::Unsupported => EOPNOTSUPP,
         // A writable mount of a write-protected device: libmount retries
@@ -1446,6 +1445,23 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             // Materialize the filesystem named by fsopen. `vfs_cmd_create`:
             // `if (fc->phase != FS_CONTEXT_CREATE_PARAMS) return -EBUSY;`,
             // and a failed `vfs_get_tree` leaves the context FAILED.
+            //
+            // `if (!mount_capable(fc)) return -EPERM;` comes between the two,
+            // and leaves the context as it is. It reads the caller's
+            // namespaces, so not under the lock either. What it was asked
+            // about is what gets built, whatever takes the name meanwhile.
+            // Linux settles the namespaces at `fsopen`; here the constructor
+            // uses the caller's, so those are the ones to ask about.
+            crate::handlers::mount_types::register_mount_types();
+            let name = with_contexts(|m| {
+                let c = m.get(&id)?;
+                (c.phase == CtxPhase::CreateParams).then(|| c.fsname.clone())
+            });
+            let fs_type = name.and_then(|name| narf_filesystem::lookup_fstype(&name));
+            if (fs_type.as_ref()).is_some_and(|fs_type| !crate::handlers::mount_capable(fs_type)) {
+                ctx.set_return(err(EPERM));
+                return;
+            }
             // Claim the context, then release its IRQ-safe lock before the
             // constructor can wait for I/O or consult task namespace state.
             let inputs = with_contexts(|m| {
@@ -1477,7 +1493,11 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            let built = build_fs_from_source(&name, &source, &options, uid, gid, read_only);
+            let built = fs_type
+                .map(|fs_type| {
+                    build_fs_from_source(&fs_type, &name, &source, &options, uid, gid, read_only)
+                })
+                .transpose();
             let r = with_contexts(|m| {
                 let c = m.get_mut(&id)?;
                 c.phase = if matches!(built, Ok(Some(_))) {
@@ -1816,10 +1836,13 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     // attaching it literally below procfs makes the syscall report success
     // while systemd's subsequent /proc/self/mountinfo scan cannot find its
     // `Where=` path.
-    let target_path = parse_proc_self_fd(to_path.as_str())
-        .and_then(|fd| fd_path_for_task(task, fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(to_path);
+    let target_path = match proc_fd_magic_target(task, &to_path) {
+        Ok(target) => target.unwrap_or(to_path),
+        Err(errno) => {
+            ctx.set_return(err(errno));
+            return;
+        }
+    };
     // A relative target resolves against `to_dfd`, as for any *at call.
     let target = match resolve_at_mount_path(task, a.arg2, &target_path) {
         Ok(target) => target,

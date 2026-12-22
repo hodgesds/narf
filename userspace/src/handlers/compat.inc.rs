@@ -2977,6 +2977,7 @@ fn lookup_errno(
             // cycle stops the walk just as a missing component does, but
             // means something quite different.
             Err(error) if error.stops_lookup() => return copy_fs_errno(error),
+            Err(narf_filesystem::FsError::PermissionDenied) => return EACCES,
             Err(narf_filesystem::FsError::SymlinkLoop) => return ELOOP,
             Err(_) => return ENOENT,
         }
@@ -3001,9 +3002,37 @@ fn lookup_errno(
 /// or `/proc/<pid>/fd/N` jumps to: fd N's own file, when it has a filesystem
 /// path. `None` for anything else (the ordinary walk then applies), including
 /// a closed fd or a pathless one (memfd, socket, anon inode).
-fn proc_fd_magic_target(task: u64, user_path: &str) -> Option<alloc::string::String> {
-    let (owner, fd) = proc_fd_link_owner(task, user_path)?;
-    fd_path_for_task(owner, fd).filter(|p| p.starts_with('/'))
+///
+/// `Err(EACCES)` when `task` may not follow the link: see
+/// [`may_follow_proc_fd`].
+pub(crate) fn proc_fd_magic_target(
+    task: u64,
+    user_path: &str,
+) -> Result<Option<alloc::string::String>, i64> {
+    let Some((owner, fd)) = proc_fd_link_owner(task, user_path) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
+        return Err(EACCES);
+    }
+    Ok(linked_fd_path(task, owner, fd))
+}
+
+/// The path, in the view of `task`, of the file that descriptor `fd` of `owner`
+/// names: `owner` may have another root. `None` for a file without a path
+/// there.
+fn linked_fd_path(task: u64, owner: u64, fd: u32) -> Option<alloc::string::String> {
+    if owner == task {
+        return fd_path_for_task(task, fd).filter(|path| path.starts_with('/'));
+    }
+    let name = crate::mqueue::fd_name(owner, fd).filter(|name| !name.deleted)?;
+    visible_path_of(task, &name.path).map(alloc::string::String::from)
+}
+
+/// `proc_pid_get_link`'s `proc_fd_access_allowed`: whether `task` may follow
+/// the links in the `fd` directory of `owner`.
+fn may_follow_proc_fd(task: u64, owner: u64, creds: PtraceCreds) -> bool {
+    owner == task || ptrace_may_access_mode(task, owner, creds)
 }
 
 /// The descriptor a `/proc/self/fd/N`, `/proc/thread-self/fd/N` or
@@ -3041,6 +3070,9 @@ pub(crate) enum ProcFdLanding {
     /// anonymous inode or memfd, or a file whose name was removed: the
     /// object itself.
     Object(alloc::sync::Arc<dyn narf_filesystem::FileOps>),
+    /// Another process's descriptor, which the caller may not reach
+    /// ([`may_follow_proc_fd`]): EACCES.
+    Refused,
 }
 
 /// `user_path` (caller view, absolute, normalised) followed as a proc-fd
@@ -3048,7 +3080,20 @@ pub(crate) enum ProcFdLanding {
 /// descriptor — that is a missing entry of the fd directory, which the
 /// ordinary walk reports as ENOENT just as Linux's lookup does.
 pub(crate) fn proc_fd_landing(task: u64, user_path: &str) -> Option<ProcFdLanding> {
+    proc_fd_landing_as(task, user_path, PtraceCreds::Fs)
+}
+
+/// [`proc_fd_landing`] by the ids that `creds` names: `access(2)` walks with
+/// the real ones.
+pub(crate) fn proc_fd_landing_as(
+    task: u64,
+    user_path: &str,
+    creds: PtraceCreds,
+) -> Option<ProcFdLanding> {
     let (owner, n) = proc_fd_link_owner(task, user_path)?;
+    if !may_follow_proc_fd(task, owner, creds) {
+        return Some(ProcFdLanding::Refused);
+    }
     let (ops, name) = crate::fd::with_table(owner, |table| {
         Some((
             table.get(n)?.ops.clone(),
@@ -3085,20 +3130,20 @@ enum SetattrTarget {
 /// Classify `user_path` (caller view, absolute) as a proc-fd magic link
 /// being followed. `None` for anything else, and for a descriptor the table
 /// does not hold — that is no entry of the directory, and the ordinary walk
-/// reports ENOENT for it as Linux's lookup does.
-fn proc_fd_jump(task: u64, user_path: &str) -> Option<SetattrTarget> {
+/// reports ENOENT for it as Linux's lookup does. `Err(EACCES)` when the caller
+/// may not follow the link.
+fn proc_fd_jump(task: u64, user_path: &str) -> Result<Option<SetattrTarget>, i64> {
     let own = user_path
         .strip_prefix("/proc/self/fd/")
         .or_else(|| user_path.strip_prefix("/proc/thread-self/fd/"));
     match own {
-        Some(n) => {
-            let n = n.parse::<u32>().ok()?;
-            fd::with_table(task, |t| t.get(n).is_some())
-                .unwrap_or(false)
-                .then_some(SetattrTarget::Own(n))
-        }
-        None => proc_fd_magic_target(task, user_path)
-            .map(|target| SetattrTarget::Path(resolve_from_pin(task, &target))),
+        Some(n) => Ok(n
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| fd::with_table(task, |t| t.get(n).is_some()).unwrap_or(false))
+            .map(SetattrTarget::Own)),
+        None => Ok(proc_fd_magic_target(task, user_path)?
+            .map(|target| SetattrTarget::Path(resolve_from_pin(task, &target)))),
     }
 }
 
@@ -3110,8 +3155,13 @@ fn resolve_setattr_at(
 ) -> Result<SetattrTarget, i64> {
     let effective = resolve_at_path(task, dirfd, raw)?;
     let path = resolve_from_pin(task, &effective);
+    // The errnos of this function are negative.
+    let jump = |path: &str| match visible_path_of(task, path) {
+        Some(visible) => proc_fd_jump(task, visible).map_err(|errno| -errno),
+        None => Ok(None),
+    };
     if follow_final {
-        if let Some(jump) = visible_path_of(task, &path).and_then(|p| proc_fd_jump(task, p)) {
+        if let Some(jump) = jump(&path)? {
             return Ok(jump);
         }
     }
@@ -3119,7 +3169,7 @@ fn resolve_setattr_at(
     // Expand it before inode lookup and the target mount's write check.
     let resolved = resolve_vfs_symlink_path_scoped(&path, follow_final)?;
     if follow_final && resolved != path {
-        if let Some(jump) = visible_path_of(task, &resolved).and_then(|p| proc_fd_jump(task, p)) {
+        if let Some(jump) = jump(&resolved)? {
             return Ok(jump);
         }
     }
@@ -3176,7 +3226,7 @@ pub(crate) fn user_path_lookup(
     // /proc/self/fd/N). Re-walking the text followed /etc/localtime to its
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
-        if let Some(target) = proc_fd_magic_target(task, &user_path) {
+        if let Some(target) = proc_fd_magic_target(task, &user_path)? {
             path = resolve_from_pin(task, &target);
             user_path = target;
             follow_final = false;
@@ -3350,7 +3400,14 @@ fn path_walk_failure(path: &str) -> Option<narf_filesystem::FsError> {
             return None;
         }
         match poll_blocking(narf_filesystem::resolve_async_dentry_ext(root, rel, true)) {
-            Some(Err(error)) if error.stops_lookup() => Some(error),
+            // PermissionDenied: a `/proc/<pid>` link that the caller may not
+            // follow.
+            Some(Err(error))
+                if error.stops_lookup()
+                    || error == narf_filesystem::FsError::PermissionDenied =>
+            {
+                Some(error)
+            }
             _ => None,
         }
     })
@@ -3461,6 +3518,7 @@ fn stat_ino_path_dir_aware_depth(
                     found.refused = !ops.admits_caller();
                     Ok(path_stat_of(&*ops))
                 }
+                ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
     }
@@ -3554,7 +3612,12 @@ fn stat_ino_path_dir_aware_depth(
     // error stands.
     let retried = |result: Result<PathStat, narf_filesystem::FsError>| {
         result.map_err(|error| match first {
-            Some(first) if !error.stops_lookup() => first,
+            Some(first)
+                if !error.stops_lookup()
+                    && error != narf_filesystem::FsError::PermissionDenied =>
+            {
+                first
+            }
             _ => error,
         })
     };
@@ -4318,18 +4381,22 @@ fn do_execve_resolved(
     // O_PATH then execve("/proc/self/fd/<N>"). Resolve N to the fd's real
     // filesystem path (on-disk binary) or, failing that, its bytes (memfd).
     if image_override.is_none() {
-        if let Some(n) = parse_proc_self_fd(&path_owned) {
-            let t = current_task_id();
+        let t = current_task_id();
+        if let Some((owner, n)) = proc_fd_link_owner(t, &path_owned) {
+            if !may_follow_proc_fd(t, owner, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             // Only an ABSOLUTE filesystem path is exec'able by re-reading the FS.
             // A pathless/anonymous fd (a memfd — systemd seals its sd-executor
             // into a memfd and fexecve's /proc/self/fd/N — whose recorded "path"
             // is an `anon_inode:` link, never a `/` path) must be exec'd from the
             // fd's own bytes instead.
-            let fs_path = fd_path_string_of(t, n).filter(|p| p.starts_with('/'));
+            let fs_path = linked_fd_path(t, owner, n);
             if let Some(real) = fs_path {
                 path_owned = real;
             } else {
-                match read_fd_image(t, n) {
+                match read_fd_image(t, owner, n) {
                     Ok(image) => image_override = image,
                     Err(errno) => {
                         ctx.set_return(errno_ret(errno));
@@ -4709,6 +4776,15 @@ fn do_execve_resolved(
 
     let task = current_task_id();
 
+    // `prepare_bprm_creds`: whether the program may gain privileges depends on
+    // who traces the thread, and that stays as it is from here until the
+    // program is in place or the exec has failed. Another thread's exec that
+    // came first ends this thread, or fails and lets it go on.
+    let Ok(cred_guard) = crate::exec_lock::CredGuard::lock_interruptible(task) else {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+        return;
+    };
+
     // `bprm_creds_from_file`: the credential this exec will install, from
     // the file actually being mapped — after a `#!` line that is the
     // interpreter, whose set-id bits apply while the script's do not, as in
@@ -4781,6 +4857,11 @@ fn do_execve_resolved(
             ctx.set_return(errno_ret(EACCES));
             return;
         }
+        // `security_mmap_addr` refused one of the image's segments.
+        Err(crate::process::ProcessLoadError::Load(crate::LoadBytesError::BelowMmapMinAddr)) => {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
         Err(_) => {
             // Malformed ELF (bad magic, unsupported class, etc.) → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
@@ -4805,6 +4886,7 @@ fn do_execve_resolved(
     let image = alloc::boxed::Box::new(ExecImage {
         process: new_proc,
         cred: exec_cred,
+        cred_guard,
         argv: cur_argv,
         path: cur_path,
         exe: exe_identity,
@@ -4827,6 +4909,9 @@ fn do_execve_resolved(
 pub(crate) struct ExecImage {
     process: crate::UserProcess,
     cred: ExecCred,
+    /// Held since before `cred` was worked out. If the image runs on the group
+    /// leader's task, that one releases it.
+    cred_guard: crate::exec_lock::CredGuard,
     argv: alloc::vec::Vec<alloc::string::String>,
     /// The binary that is mapped (the interpreter, for a script).
     path: alloc::string::String,
@@ -4907,6 +4992,7 @@ pub(crate) fn exec_commit(
     let ExecImage {
         process: new_proc,
         cred: exec_cred,
+        cred_guard,
         argv: cur_argv,
         path: cur_path,
         exe,
@@ -4971,6 +5057,23 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
+    let inodes =
+        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    // `exec_mmap` takes `exec_update_lock`: from the credential to the address
+    // space, nobody finds one of them new and another one old.
+    let Ok(update) = cred_guard.start_update() else {
+        // Killed, with the old program half gone. This need not return, so
+        // nothing may be left to drop.
+        drop(inodes);
+        drop(argv_refs);
+        drop(new_proc);
+        drop(cur_argv);
+        drop(cur_path);
+        drop(exe);
+        drop(cred_guard);
+        terminate_current_task(ctx, task, 9, false);
+        return;
+    };
     // Point of no return: install the credential. After the close-on-exec
     // sweep, as `begin_new_exec` orders it, so the dumpability change never
     // exposes descriptors that should already be gone.
@@ -4985,7 +5088,8 @@ pub(crate) fn exec_commit(
     }
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &cur_path);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, &cur_path);
+    drop(inodes);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -5019,6 +5123,10 @@ pub(crate) fn exec_commit(
     if let Some(old) = prev_slot_as.as_ref() {
         narf_memory::ksm::execve(old, &new_proc.address_space);
     }
+    // `setup_new_exec`: who asks for access from now on asks about the new
+    // program. Before the tracer is told of the exec, as it may do so then.
+    drop(update);
+    drop(cred_guard);
 
     // Own-stack model: there is no poll trap-back half to apply a staged
     // ExecRequest after a longjmp. Apply the new image inline — activate the new
@@ -5151,8 +5259,17 @@ pub(crate) fn exec_commit(
         // registers the new image starts with.
         #[cfg(target_arch = "aarch64")]
         let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-        // This jump skips the syscall return path and its CPU-time hook.
+        // This jump skips the syscall return path: its CPU-time hook, and the
+        // end of the mark that a call restarted after a wait leaves.
         narf_scheduler::cputime::user_enter();
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the task's own pinned context; atomic store only.
+            unsafe {
+                (*uctx)
+                    .syscall_parked_restarting
+                    .store(false, Ordering::Release);
+            }
+        }
         if traced {
             if let Some(uctx) = crate::user_task::current_user_task() {
                 // SAFETY: the task's own context, which holds the registers
@@ -5462,8 +5579,12 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
 ///
 /// `Err` is the positive errno of a file that the calling `task` may not
 /// execute.
-pub(crate) fn read_fd_image(task: u64, fd: u32) -> Result<Option<ExecOverride>, i64> {
-    let opened = fd::with_table(task, |table| {
+pub(crate) fn read_fd_image(
+    task: u64,
+    owner: u64,
+    fd: u32,
+) -> Result<Option<ExecOverride>, i64> {
+    let opened = fd::with_table(owner, |table| {
         Some((table.get(fd)?.ops.clone(), table.description(fd)?))
     })
     .flatten();
@@ -21969,7 +22090,7 @@ mod handler_sys_mlock2;
 mod handler_sys_mlockall;
 #[path = "sys_mmap.rs"]
 mod handler_sys_mmap;
-pub(crate) use handler_sys_mmap::load_file_demand_page;
+pub(crate) use handler_sys_mmap::{load_file_demand_page, user_fixed_floor};
 #[path = "sys_mount.rs"]
 mod handler_sys_mount;
 #[path = "sys_mount_for_test.rs"]

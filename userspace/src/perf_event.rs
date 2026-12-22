@@ -4681,41 +4681,56 @@ pub(crate) fn address_space_dropped(mm: u64) {
     let _ = mm;
 }
 
+/// The inode number of the file behind each of `mappings`, for [`on_exec`]. It
+/// looks the files up, which may wait for a disk or a server, so an exec does
+/// it before it takes `exec_update_lock`.
+pub(crate) fn exec_image_inodes(
+    task: u64,
+    mappings: &[crate::process::LoadedMapping],
+    program_path: &str,
+) -> Vec<u64> {
+    // No event can request sideband records. Avoid resolving every image
+    // mapping through VFS on the ordinary exec path.
+    if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    mappings
+        .iter()
+        .map(|mapping| {
+            let filename = mapping.filename.as_deref().unwrap_or(program_path);
+            if filename.starts_with('[') {
+                return 0;
+            }
+            let path = crate::handlers::resolve_from_pin(task, filename);
+            narf_filesystem::registry()
+                .resolve_absolute(&path, |fs, rel| {
+                    crate::handlers::poll_blocking(narf_filesystem::resolve_async(fs.root(), rel))
+                })
+                .and_then(|result| result)
+                .and_then(Result::ok)
+                .map_or(0, |ops| ops.ino())
+        })
+        .collect()
+}
+
 /// Apply Linux `enable_on_exec` at the point a task commits a new image.
+/// `inodes` is what [`exec_image_inodes`] found; a mapping that it does not
+/// cover, because the first event is newer, is reported with inode 0.
 ///
 /// Events are owned by the monitoring process but keyed by the target task,
 /// matching the way the upstream perf CLI opens events for its stopped child.
-pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], program_path: &str) {
-    // No event can request enable-on-exec or sideband records. Avoid resolving
-    // every image mapping through VFS on the ordinary exec path.
+pub(crate) fn on_exec(
+    task: u64,
+    mappings: &[crate::process::LoadedMapping],
+    inodes: &[u64],
+    program_path: &str,
+) {
+    // No event can request enable-on-exec or sideband records.
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         return;
     }
     let (pid, tid) = perf_task_identity(task);
     let comm = crate::handlers::proc_comm_of(task);
-    let resolved: Vec<(&crate::process::LoadedMapping, &str, u64)> = mappings
-        .iter()
-        .map(|mapping| {
-            let filename = mapping.filename.as_deref().unwrap_or(program_path);
-            let ino = if filename.starts_with('[') {
-                0
-            } else {
-                let path = crate::handlers::resolve_from_pin(task, filename);
-                narf_filesystem::registry()
-                    .resolve_absolute(&path, |fs, rel| {
-                        crate::handlers::poll_blocking(narf_filesystem::resolve_async(
-                            fs.root(),
-                            rel,
-                        ))
-                    })
-                    .and_then(|result| result)
-                    .and_then(Result::ok)
-                    .map(|ops| ops.ino())
-                    .unwrap_or(0)
-            };
-            (mapping, filename, ino)
-        })
-        .collect();
     let cpu = narf_lib::percpu::current_cpu();
     let mut registry = PERF_EVENT_REGISTRY.lock();
     // perf_event_exec (perf_event_remove_on_exec, perf_event_enable_on_exec)
@@ -4744,17 +4759,17 @@ pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], pro
             return false;
         };
         if event.takes_sideband(task, cpu) {
-            for (loaded, filename, ino) in &resolved {
+            for (index, loaded) in mappings.iter().enumerate() {
                 let mapping = PerfMapping {
                     pid,
                     tid,
                     addr: loaded.addr,
                     len: loaded.len,
                     pgoff: loaded.pgoff,
-                    ino: *ino,
+                    ino: inodes.get(index).copied().unwrap_or(0),
                     prot: loaded.prot,
                     flags: 2, // loader VMAs are MAP_PRIVATE
-                    filename,
+                    filename: loaded.filename.as_deref().unwrap_or(program_path),
                 };
                 let _ = event.mmap_record(&mapping);
             }
@@ -7221,6 +7236,22 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // Linux's `perf_allow_*` return. This sits after the task/group
     // lookups (a missing task is ESRCH first, as in Linux) and before
     // `perf_event_alloc`'s own validation below.
+    //
+    // "We must hold exec_update_lock across this and any potential
+    // perf_install_in_context() call for this new event to serialize against
+    // exec() altering our credentials": until this function returns. EINTR if
+    // killed.
+    let _update = if has_task {
+        match crate::exec_lock::UpdateGuard::share(target_task) {
+            Ok(update) => Some(update),
+            Err(crate::exec_lock::Interrupted) => {
+                ctx.set_return(errno_ret(EINTR));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     if has_task && !crate::handlers::ptrace_may_access(task, target_task) {
         ctx.set_return(errno_ret(EACCES));
         return;

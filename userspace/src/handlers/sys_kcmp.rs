@@ -68,5 +68,11 @@ pub(crate) fn sys_kcmp(ctx: &mut dyn TrapContext) {
     } else {
         2
     };
+    // `exec_update_lock` of both on Linux. Asked again instead: either one may
+    // have started another program since.
+    if !ptrace_may_access(me, t1) || !ptrace_may_access(me, t2) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
     ctx.set_return(SyscallReturn::ok(result));
 }

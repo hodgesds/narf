@@ -711,7 +711,7 @@ jobs:
   # while `run_clippy` is false (cargo-narf is a host crate, so
   # `clippy_crates` is empty) — direct `needs:` would silently skip
   # every test job on exactly that change, including the main oracle.
-  # The aggregator runs under `if: always()` and treats a skipped lint
+  # The aggregator runs under `if: !cancelled()` and treats a skipped lint
   # job as OK while failing on a failed/cancelled one. `fmt` never
   # skips (no `if:`), so it is always a real result.
   #
@@ -732,7 +732,9 @@ jobs:
   lint-gate:
     name: lint gate (fmt + clippy)
     needs: [fmt, clippy-kernel, clippy-host]
-    if: always()
+    # Not `always()`: a cancelled run would still wait for a runner here, and
+    # hold its concurrency group, so the run that replaced it could not start.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

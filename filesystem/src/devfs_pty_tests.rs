@@ -533,7 +533,7 @@ kernel_test_in!("filesystem/pty", smoke_pty_ctrl_c_raises_fg_pgrp_signal);
 // ── Wave-76: ioctls ───────────────────────────────────────────────────────────
 //
 // On the kernel-test path the "user pointer" is just a kernel-owned
-// scratch slot; `copy_in`/`copy_out` reduce to plain ptr ops.
+// scratch slot, which `crate::uaccess` admits in a `kernel-test` build.
 
 fn smoke_pty_master_tiocgptn_returns_index() -> TestResult {
     use crate::devfs_pty::TIOCGPTN;
@@ -551,6 +551,70 @@ fn smoke_pty_master_tiocgptn_returns_index() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_master_tiocgptn_returns_index);
+
+/// Both ends of a pty refuse a pointer outside the user half with `EFAULT`.
+/// A read of the terminal's state leaves the memory behind the pointer alone,
+/// and a write of it leaves the state alone.
+#[cfg(feature = "kernel-test")]
+fn smoke_pty_ioctls_refuse_non_user_pointers() -> TestResult {
+    use crate::devfs_pty::{
+        pts_open_peer, FIONREAD, TCGETS, TCGETS2, TCSETS, TCSETS2, TIOCGPTN, TIOCGWINSZ, TIOCSPGRP,
+        TIOCSPTLCK, TIOCSTI, TIOCSWINSZ,
+    };
+    use crate::uaccess::kernel_test_buffers::{is_kernel_address, StrictUserCopies};
+    __reset_for_test();
+    let master = open_ptmx();
+    let mut unlock = 0i32;
+    let _ = master.ioctl(TIOCSPTLCK, &mut unlock as *mut i32 as usize);
+    // The peer is found by the pty's system-wide id, not its pts index.
+    let id = master.as_pty_master_id().expect("pty master");
+    let Some(Ok(slave)) = pts_open_peer(id) else {
+        return TestResult::Fail("could not open the slave");
+    };
+    let mut memory = alloc::vec![0xA5u8; 256];
+    let arg = memory.as_mut_ptr() as usize;
+    if !is_kernel_address(arg) {
+        return TestResult::Skip("the heap is not in the kernel half here");
+    }
+    let state = || {
+        let (mut termios, mut winsize) = ([0u8; 36], [0u8; 8]);
+        let read = master.ioctl(TCGETS, termios.as_mut_ptr() as usize) == Ok(0)
+            && master.ioctl(TIOCGWINSZ, winsize.as_mut_ptr() as usize) == Ok(0);
+        read.then_some((termios, winsize))
+    };
+    let before = state();
+    if before.is_none() {
+        return TestResult::Fail("could not read the terminal's state");
+    }
+    {
+        let _strict = StrictUserCopies::new();
+        for cmd in [
+            TIOCGPTN, TIOCSPGRP, TIOCGWINSZ, TIOCSWINSZ, TCGETS, TCSETS, TCGETS2, TCSETS2,
+            FIONREAD, TIOCSTI,
+        ] {
+            for bad in [arg, 0] {
+                if master.ioctl(cmd, bad) != Err(FsError::BadAddress) {
+                    return TestResult::Fail("the master did not refuse a bad pointer with EFAULT");
+                }
+                if slave.ioctl(cmd, bad) != Err(FsError::BadAddress) {
+                    return TestResult::Fail("the slave did not refuse a bad pointer with EFAULT");
+                }
+            }
+        }
+        if master.ioctl(TIOCSPTLCK, arg) != Err(FsError::BadAddress) {
+            return TestResult::Fail("TIOCSPTLCK did not refuse a kernel pointer");
+        }
+    }
+    if memory.iter().any(|b| *b != 0xA5) {
+        return TestResult::Fail("a refused ioctl wrote to kernel memory");
+    }
+    if state() != before {
+        return TestResult::Fail("a refused ioctl changed the terminal's state");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("filesystem/pty", smoke_pty_ioctls_refuse_non_user_pointers);
 
 fn smoke_pty_slave_locked_until_tiocsptlck_clear() -> TestResult {
     use crate::devfs_pty::TIOCSPTLCK;

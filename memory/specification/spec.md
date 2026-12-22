@@ -908,7 +908,9 @@ impl RegionPerms {
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
-    /// gives the mapping that access (AddressSpaceError::AccessDenied).
+    /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
+    /// when the mapping is published; asked by mprotect_range under the region
+    /// locks it publishes the change under, ahead of a later hole's Unmapped.
     pub const NO_MAY_WRITE: RegionPerms;
     pub const NO_MAY_EXEC: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
@@ -2099,7 +2101,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   encodes exactly as before memory types existed. Memory-type bits are
   disjoint from the PKS key field (59..=62), NX, USER, WRITABLE and the
   aarch64 AP/GP bits; a type never grants write or execute permission
-  (aarch64 non-cacheable types force UXN|PXN like Linux arm64). User leaves
+  (aarch64 non-cacheable types force UXN|PXN like Linux arm64). Every aarch64
+  user leaf carries PXN: EL1 never executes a user page. User leaves
   never select `ATTR_TAGGED`; a future `PROT_MTE` must refuse non-write-back
   regions as Linux `arch_validate_flags` refuses non-RAM VMAs.
 - Large x86_64 leaves carry their PAT bit at 12 (`protval_4k_2_large`);

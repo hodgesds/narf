@@ -330,7 +330,7 @@ impl FileOps for DevRandom {
             // pool's real state (4096 once seeded, 0 while unseeded).
             0x00 => {
                 // SAFETY: `arg` is the caller's `int*`; write_user_i32
-                // range-checks and SMAP-brackets the store.
+                // range-checks it and survives a fault on it.
                 unsafe {
                     crate::devfs_pty::write_user_i32(
                         arg,
@@ -845,7 +845,9 @@ impl FileOps for DevFb0Proxy {
         }
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        match FB0_NODE.lock().clone() {
+        // The node's user copies may sleep on a fault, so not under the lock.
+        let node = FB0_NODE.lock().clone();
+        match node {
             Some(n) => n.ioctl(cmd, arg),
             None => Err(FsError::Unsupported),
         }
@@ -1615,25 +1617,24 @@ impl FileOps for DevConsole {
         match cmd {
             TCGETS => {
                 let raw = self.port().termios();
-                // SAFETY: `arg` is the user `struct termios *` the ioctl
-                // syscall path validated before dispatch.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 unsafe { write_user_termios(arg, &raw)? };
                 Ok(0)
             }
             TCSETS | TCSETSW | TCSETSF => {
-                // SAFETY: `arg` is the validated user `struct termios *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 let raw = unsafe { read_user_termios(arg)? };
                 self.port().set_termios(raw);
                 Ok(0)
             }
             TCGETS2 => {
                 let raw = self.port().termios();
-                // SAFETY: `arg` is the validated user `struct termios2 *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 unsafe { write_user_termios2(arg, &raw)? };
                 Ok(0)
             }
             TCSETS2 | TCSETSW2 | TCSETSF2 => {
-                // SAFETY: `arg` is the validated user `struct termios2 *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 let raw = unsafe { read_user_termios2(arg)? };
                 self.port().set_termios(raw);
                 Ok(0)
@@ -1646,12 +1647,12 @@ impl FileOps for DevConsole {
                     ws_xpixel: cur.xpixel,
                     ws_ypixel: cur.ypixel,
                 };
-                // SAFETY: `arg` is the validated user `struct winsize *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct winsize *`) itself.
                 unsafe { write_user_winsize(arg, ws)? };
                 Ok(0)
             }
             TIOCSWINSZ => {
-                // SAFETY: `arg` is the validated user `struct winsize *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct winsize *`) itself.
                 let ws = unsafe { read_user_winsize(arg)? };
                 self.port().resize(crate::devfs_pty::WinSize {
                     rows: ws.ws_row,
@@ -1667,12 +1668,12 @@ impl FileOps for DevConsole {
                 // this crate); fd 0's TIOCGPGRP handles that fallback, and
                 // getty sets the fg pgrp explicitly via tcsetpgrp.
                 let pgrp = self.port().fg_pgrp() as i32;
-                // SAFETY: `arg` is the validated user `pid_t *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`pid_t *`) itself.
                 unsafe { write_user_i32(arg, pgrp)? };
                 Ok(0)
             }
             TIOCSPGRP => {
-                // SAFETY: `arg` is the validated user `pid_t *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`pid_t *`) itself.
                 let pgrp = unsafe { read_user_i32(arg)? };
                 if pgrp < 0 {
                     return Err(crate::FsError::InvalidData);
@@ -1697,13 +1698,13 @@ impl FileOps for DevConsole {
             TIOCGSID => {
                 // tcgetsid(3): the tty session's leader sid (visible-pid).
                 let sid = crate::console_tty::tiocgsid() as i32;
-                // SAFETY: `arg` is the validated user `pid_t *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`pid_t *`) itself.
                 unsafe { write_user_i32(arg, sid)? };
                 Ok(0)
             }
             FIONREAD => {
                 let n = self.port().readable_bytes() as i32;
-                // SAFETY: `arg` is the validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }
@@ -1733,7 +1734,7 @@ impl FileOps for DevConsole {
             KDGETMODE => {
                 // `vc->vc_mode`: NARF's console is always in text mode
                 // (`KD_TEXT` = 0) — see KDSETMODE below.
-                // SAFETY: `arg` is the validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, 0)? };
                 Ok(0)
             }
@@ -1742,7 +1743,7 @@ impl FileOps for DevConsole {
                 // `K_XLATE` its comment claimed — so systemd-vconsole-setup
                 // took every VT for one an X server owns ("not in K_XLATE or
                 // K_UNICODE") and never configured the keyboard.
-                // SAFETY: `arg` is the validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, crate::vt::kbd_mode(this_vt) as i32)? };
                 Ok(0)
             }
@@ -1779,7 +1780,7 @@ impl FileOps for DevConsole {
             VT_OPENQRY => {
                 // Lowest free VT the DM will run its session on (or -1 / none).
                 let n = crate::vt::openqry().map(|n| n as i32).unwrap_or(-1);
-                // SAFETY: `arg` is the validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }
@@ -1788,7 +1789,7 @@ impl FileOps for DevConsole {
                 // v_state is a bitmask of in-use VTs; logind only reads
                 // v_active, so a minimal mask (active VT + VT1) is enough.
                 let state = (1u16 << active.min(15)) | 0x0002;
-                // SAFETY: `arg` is the validated user `struct vt_stat *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_stat *`) itself.
                 unsafe { write_user_vt_stat(arg, active, 0, state)? };
                 Ok(0)
             }
@@ -1811,12 +1812,12 @@ impl FileOps for DevConsole {
             }
             VT_GETMODE => {
                 let m = crate::vt::get_mode(this_vt);
-                // SAFETY: `arg` is the validated user `struct vt_mode *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_mode *`) itself.
                 unsafe { write_user_vt_mode(arg, m.mode, m.waitv, m.relsig, m.acqsig, m.frsig)? };
                 Ok(0)
             }
             VT_SETMODE => {
-                // SAFETY: `arg` is the validated user `struct vt_mode *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_mode *`) itself.
                 let (mode, waitv, relsig, acqsig, frsig) = unsafe { read_user_vt_mode(arg)? };
                 crate::vt::set_mode(
                     this_vt,
@@ -3018,6 +3019,65 @@ fn smoke_dev_ttys0_is_the_uart_tty() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_ttys0_is_the_uart_tty);
+
+/// The console and random nodes refuse a pointer outside the user half with
+/// `EFAULT` and leave the memory behind it alone, whichever way the ioctl
+/// copies.
+#[cfg(feature = "kernel-test")]
+fn smoke_dev_ioctls_refuse_non_user_pointers() -> TestResult {
+    use crate::devfs_pty::{TCGETS, TCSETS, TIOCGWINSZ, TIOCSWINSZ, VT_GETMODE, VT_GETSTATE};
+    use crate::uaccess::kernel_test_buffers::{is_kernel_address, StrictUserCopies};
+    const RNDGETENTCNT: u32 = 0x8004_5200;
+    let mut memory = alloc::vec![0xA5u8; 1024];
+    let arg = memory.as_mut_ptr() as usize;
+    if !is_kernel_address(arg) {
+        return TestResult::Skip("the heap is not in the kernel half here");
+    }
+    let dir = DevDir;
+    let cases: &[(&str, &[u32])] = &[
+        ("random", &[RNDGETENTCNT]),
+        ("urandom", &[RNDGETENTCNT]),
+        (
+            "tty1",
+            &[
+                TCGETS,
+                TCSETS,
+                TIOCGWINSZ,
+                TIOCSWINSZ,
+                VT_GETSTATE,
+                VT_GETMODE,
+                crate::devfs_vt::KDGKBTYPE,
+                crate::devfs_vt::KDGKBENT,
+                crate::devfs_vt::KDGKBSENT,
+                crate::devfs_vt::KDGKBDIACR,
+                crate::devfs_vt::KDFONTOP,
+            ],
+        ),
+    ];
+    let _strict = StrictUserCopies::new();
+    for (name, cmds) in cases {
+        let Some(node) = dir.lookup(name) else {
+            return TestResult::Fail("a /dev node is missing");
+        };
+        for cmd in *cmds {
+            if node.ioctl(*cmd, arg) != Err(FsError::BadAddress) {
+                return TestResult::Fail("a kernel pointer was not refused with EFAULT");
+            }
+        }
+        if node.ioctl(cmds[0], 0) != Err(FsError::BadAddress) {
+            return TestResult::Fail("a null pointer was not refused with EFAULT");
+        }
+    }
+    if memory.iter().any(|b| *b != 0xA5) {
+        return TestResult::Fail("a refused ioctl wrote to kernel memory");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "filesystem/devfs",
+    smoke_dev_ioctls_refuse_non_user_pointers
+);
 
 /// Linux devtmpfs keeps char/block identity, `st_rdev`, ownership, mode, and
 /// inode identity on dynamically-created device nodes. It also applies the

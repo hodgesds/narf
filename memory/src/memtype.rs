@@ -230,8 +230,8 @@ pub(crate) fn rebind_leaf_flags(
 }
 
 /// aarch64 form of `rebind_leaf_flags`: `AttrIndx` and the execute-never
-/// bits are recomputed exactly as `user_leaf_flags` derives them (XN when
-/// the region is not executable or the type is not Normal cacheable).
+/// bits are recomputed exactly as `user_leaf_flags` derives them (PXN always,
+/// UXN when the region is not executable or the type is not Normal cacheable).
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn rebind_leaf_flags(
     old: crate::aarch64::paging::PtFlags,
@@ -239,10 +239,9 @@ pub(crate) fn rebind_leaf_flags(
     phys: PhysAddr,
 ) -> crate::aarch64::paging::PtFlags {
     use crate::aarch64::paging::PtFlags;
-    let xn = PtFlags::UXN | PtFlags::PXN;
-    let mut flags = old.without(PtFlags::ATTR_MASK | xn);
+    let mut flags = old.without(PtFlags::ATTR_MASK | PtFlags::UXN) | PtFlags::PXN;
     if !perms.contains(RegionPerms::EXEC) {
-        flags = flags | xn;
+        flags = flags | PtFlags::UXN;
     }
     flags | aarch64_leaf_bits(effective_memory_type(perms, phys))
 }

@@ -85,7 +85,9 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
             // The walk to the parent failed: -ENOENT for a missing
             // component, but -ENOTDIR when one is a file (`mkdir("f/x")`),
             // -EACCES / -ELOOP as `link_path_walk` reports them.
-            ctx.set_return(SyscallReturn::ok((-path_lookup_errno(path_ref, None)) as u64));
+            ctx.set_return(SyscallReturn::ok(
+                (-path_lookup_errno(path_ref, None)) as u64,
+            ));
             return;
         }
     };
@@ -134,9 +136,8 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
                 // `inode_init_owner`: a setgid parent hands its group to the
                 // new directory AND makes the new directory setgid too, which
                 // is what keeps a shared group tree shared all the way down.
-                let owner_result = poll_blocking(
-                    directory.set_dir_owners_async(inherited.uid, inherited.gid),
-                );
+                let owner_result =
+                    poll_blocking(directory.set_dir_owners_async(inherited.uid, inherited.gid));
                 let mode_result = poll_blocking(
                     // `vfs_prepare_mode(.., S_IRWXUGO | S_ISVTX, 0)` masks
                     // the CALLER's mode to rwx + sticky, so a caller cannot
@@ -174,6 +175,7 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
                     let _ = poll_blocking(parent.rmdir(&leaf));
                     let errno = match metadata_error {
                         Some(narf_filesystem::FsError::PermissionDenied) => EACCES,
+                        Some(narf_filesystem::FsError::OperationNotPermitted) => EPERM,
                         Some(narf_filesystem::FsError::ReadOnly) => EROFS,
                         Some(narf_filesystem::FsError::NoSpace) => ENOSPC,
                         Some(narf_filesystem::FsError::QuotaExceeded) => EDQUOT,
@@ -204,41 +206,24 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
         // above); a read-only backing fs → EROFS; anything else keeps a
         // precise errno rather than a bare -1 → EPERM (which aborts busybox
         // `mkdir -p` and systemd's cgroup/hierarchy setup).
-        Some(Err(narf_filesystem::FsError::Busy)) => {
-            ctx.set_return(errno_ret(EEXIST))
-        }
-        Some(Err(narf_filesystem::FsError::ReadOnly)) => {
-            ctx.set_return(errno_ret(EROFS))
-        }
-        Some(Err(narf_filesystem::FsError::NoSpace)) => {
-            ctx.set_return(errno_ret(ENOSPC))
-        }
-        Some(Err(narf_filesystem::FsError::QuotaExceeded)) => {
-            ctx.set_return(errno_ret(EDQUOT))
-        }
+        Some(Err(narf_filesystem::FsError::Busy)) => ctx.set_return(errno_ret(EEXIST)),
+        Some(Err(narf_filesystem::FsError::ReadOnly)) => ctx.set_return(errno_ret(EROFS)),
+        Some(Err(narf_filesystem::FsError::NoSpace)) => ctx.set_return(errno_ret(ENOSPC)),
+        Some(Err(narf_filesystem::FsError::QuotaExceeded)) => ctx.set_return(errno_ret(EDQUOT)),
         // `vfs_mkdir` opens with `may_create_dentry`, whose permission check
         // is `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)` — EACCES,
         // not EPERM, for a parent directory the caller may not write.
-        Some(Err(narf_filesystem::FsError::PermissionDenied)) => {
-            ctx.set_return(errno_ret(EACCES))
-        }
-        Some(Err(narf_filesystem::FsError::NotFound)) => {
-            ctx.set_return(errno_ret(ENOENT))
-        }
-        Some(Err(narf_filesystem::FsError::Io(_))) => {
-            ctx.set_return(errno_ret(EIO))
-        }
+        Some(Err(narf_filesystem::FsError::PermissionDenied)) => ctx.set_return(errno_ret(EACCES)),
+        // `may_create`'s other answer, about a parent that an overlay had to
+        // copy first.
+        Some(Err(narf_filesystem::FsError::Overflow)) => ctx.set_return(errno_ret(EOVERFLOW)),
+        Some(Err(narf_filesystem::FsError::NotFound)) => ctx.set_return(errno_ret(ENOENT)),
+        Some(Err(narf_filesystem::FsError::Io(_))) => ctx.set_return(errno_ret(EIO)),
         // `ext4_mkdir`: the parent is at `EXT4_DIR_LINK_MAX` without
         // `dir_nlink` (EMLINK); a damaged parent (EFSCORRUPTED / EFSBADCRC).
-        Some(Err(narf_filesystem::FsError::TooManyLinks)) => {
-            ctx.set_return(errno_ret(EMLINK))
-        }
-        Some(Err(narf_filesystem::FsError::Corrupted)) => {
-            ctx.set_return(errno_ret(EUCLEAN))
-        }
-        Some(Err(narf_filesystem::FsError::BadChecksum)) => {
-            ctx.set_return(errno_ret(EBADMSG))
-        }
+        Some(Err(narf_filesystem::FsError::TooManyLinks)) => ctx.set_return(errno_ret(EMLINK)),
+        Some(Err(narf_filesystem::FsError::Corrupted)) => ctx.set_return(errno_ret(EUCLEAN)),
+        Some(Err(narf_filesystem::FsError::BadChecksum)) => ctx.set_return(errno_ret(EBADMSG)),
         Some(Err(error @ narf_filesystem::FsError::NotConnected)) => {
             ctx.set_return(errno_ret(copy_fs_errno(error)))
         }

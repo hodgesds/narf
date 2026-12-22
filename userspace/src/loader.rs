@@ -158,6 +158,10 @@ pub enum LoadBytesError {
     /// anyway would put VA outside the slot, which faults fatally on first
     /// touch rather than failing the exec.
     ImageWindowOverflow,
+    /// A `PT_LOAD` segment lies below the lowest address a program may map
+    /// (`mmap_min_addr`). Linux's `elf_map` gets `-EPERM` for it from
+    /// `security_mmap_addr`, as `mmap(2)` does.
+    BelowMmapMinAddr,
     Elf(crate::ElfError),
     Load(LoadError),
     NoFrame,
@@ -367,6 +371,11 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         .segments
         .iter()
         .map(|seg| {
+            // `elf_load` maps nothing for an empty segment, wherever it says
+            // it lies.
+            if seg.mem_size == 0 {
+                return (0, 0);
+            }
             let vaddr = seg.vaddr.wrapping_add(vaddr_bias);
             let in_page = (vaddr & 0xFFF) as usize;
             let memory_pages = ((in_page + seg.mem_size as usize + 0xFFF) >> 12).max(1);
@@ -378,6 +387,21 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
             (file_pages, memory_pages)
         })
         .collect();
+
+    // `security_mmap_addr` of each segment `elf_map` places. The bias is in the
+    // address already, so a PIE's segments at link address 0 are far above
+    // the floor.
+    let floor = crate::handlers::user_fixed_floor(addr_space);
+    if image
+        .segments
+        .iter()
+        .zip(&page_counts)
+        .any(|(seg, &(_, memory_pages))| {
+            memory_pages != 0 && seg.vaddr.wrapping_add(vaddr_bias) & !0xFFF < floor
+        })
+    {
+        return Err(LoadBytesError::BelowMmapMinAddr);
+    }
 
     // Which segments will be demand-paged. Decided BEFORE the allocation loop
     // below, because a demand-paged segment must reserve no frames at all —

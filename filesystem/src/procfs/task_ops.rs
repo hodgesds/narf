@@ -64,7 +64,8 @@ pub trait ProcTaskOps: Sync {
 
     /// The task's mm: `get_task_mm`, or with `check` `mm_access(task,
     /// PTRACE_MODE_READ_FSCREDS)`. [`FsError::NoSuchProcess`] for a task
-    /// without one, [`FsError::PermissionDenied`] if the caller may not.
+    /// without one, [`FsError::PermissionDenied`] if the caller may not,
+    /// [`FsError::Interrupted`] if it was killed while it waited for an exec.
     fn mm(&self, task: u64, check: bool) -> Result<MmUser, FsError>;
 
     /// The children `task` itself created and did not wait for yet, as the
@@ -164,7 +165,10 @@ impl ProcTaskOps for AllowAllOps {
     }
 }
 
-/// `lock_trace`.
+/// `lock_trace`, for what was read of `task` already. Linux keeps an exec away
+/// between the check and the read; here the check comes last. The credential of
+/// a new program is in place before anything of it can be read, so what a caller
+/// may not see of it is refused.
 pub(super) fn may_trace(task: u64) -> Result<(), FsError> {
     if ops()?.may_access(task) {
         Ok(())

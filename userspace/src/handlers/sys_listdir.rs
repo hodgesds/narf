@@ -182,6 +182,10 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
     }
     // Listing a directory takes the right to open it.
     if let Some(dir) = &dir {
+        if !dir_read_permitted(&**dir, current_task_id()) {
+            ctx.set_return(fail(EACCES));
+            return;
+        }
         let open = crate::landlock::OpenFor {
             read: true,
             ..Default::default()

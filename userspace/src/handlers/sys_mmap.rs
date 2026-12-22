@@ -761,9 +761,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     //
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
-    // `VM_MAYWRITE` of a shared file mapping: only a descriptor open for
-    // writing lets the mapping (now, or after an `mprotect`) store to the
-    // file's pages.
+    // Only a descriptor open for writing lets a shared mapping (now, or after
+    // an `mprotect`) store to the file's pages.
     let shared = map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE;
     let fd_writable = file.as_ref().is_some_and(|(_, status_flags)| {
         *status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDWR
@@ -783,7 +782,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 })
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
-            noexec,
             _mount: fd::with_table(current_task_id(), |table| table.description(fd as u32))
                 .flatten()
                 .and_then(|description| description.mount_reference()),
@@ -799,6 +797,23 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let mut perms = perms_of_prot(prot);
     if perms == RegionPerms::EXEC {
         perms = perms.with_pkey(execute_only_pkey(&as_ref));
+    }
+    // `VM_MAYWRITE` and `VM_MAYEXEC`, which every branch below publishes with
+    // the mapping: "if (!(file->f_mode & FMODE_WRITE)) vm_flags &=
+    // ~(VM_MAYWRITE | VM_SHARED);", "if (path_noexec(&file->f_path)) vm_flags
+    // &= ~VM_MAYEXEC;", and what the file's own `f_op->mmap` clears.
+    if let Some((ops, _)) = file.as_ref() {
+        let max_prot = if shared {
+            ops.mmap_shared_max_prot(offset, prot)
+        } else {
+            ops.mmap_max_prot(offset)
+        };
+        if shared && !fd_writable || max_prot & PROT_WRITE == 0 {
+            perms = perms | RegionPerms::NO_MAY_WRITE;
+        }
+        if noexec || max_prot & PROT_EXEC == 0 {
+            perms = perms | RegionPerms::NO_MAY_EXEC;
+        }
     }
     // Only a destructive fixed mapping can close a displaced SysV VMA.
     // Ordinary mmap therefore has no reason to translate task->pid, derive
@@ -2344,8 +2359,9 @@ mod tests {
         let noexec_before_growsdown = invoke(noexec_rw, 5, MAP_PRIVATE | MAP_GROWSDOWN);
         let growsdown = invoke(plain_rw, 1, MAP_PRIVATE | MAP_GROWSDOWN);
         let noexec_read = invoke(noexec_rw, 1, MAP_PRIVATE);
-        let may_exec = crate::mapped_file::protection_allowed(aspace.identity(), BASE, 4096, 5);
-        let may_read = crate::mapped_file::protection_allowed(aspace.identity(), BASE, 4096, 1);
+        let mapped = aspace.perms_covering(VirtAddr::new(BASE), 4096);
+        let may_exec = mapped.is_some_and(|perms| perms.may(RegionPerms::EXEC));
+        let may_write = mapped.is_some_and(|perms| perms.may(RegionPerms::WRITE));
         unmap();
         crate::fd::__test_reset();
         *USER_AS.lock() = None;
@@ -2365,7 +2381,7 @@ mod tests {
         {
             return TestResult::Fail("do_mmap's file checks ran out of Linux's order");
         }
-        if noexec_read != Some(0) || may_exec || !may_read {
+        if noexec_read != Some(0) || may_exec || !may_write {
             return TestResult::Fail("a noexec file mapping kept VM_MAYEXEC");
         }
         TestResult::Pass

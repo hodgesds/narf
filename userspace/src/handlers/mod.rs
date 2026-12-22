@@ -61,6 +61,7 @@ include!("compat.inc.rs");
 include!("sched_policy.inc.rs");
 
 pub(crate) mod mount_types;
+mod overlay_cred;
 pub(crate) mod remote_vm;
 pub use remote_vm::proc_mem_open;
 pub(crate) use remote_vm::{process_vm_transfer, ptrace_access_vm, task_mm};

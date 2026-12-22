@@ -662,8 +662,11 @@ impl Bind {
             }
             // xe_vm_bind_ioctl_validate_bo: XE_COH_NONE on a WB object would
             // let the GPU miss dirty CPU lines (or the CPU miss GPU writes),
-            // and a NO_COMPRESSION object takes no compressed index.
-            if (!entry.coherent && object.cpu_caching_wb())
+            // and a NO_COMPRESSION object takes no compressed index. A
+            // read-only object (an i915 READ_ONLY userptr) binds only
+            // READONLY: Linux's i915 clears its PTE write bit in every VM.
+            if (flags & 1 == 0 && object.is_read_only())
+                || (!entry.coherent && object.cpu_caching_wb())
                 || (entry.compressed && object.no_compression())
                 || object.vm_owner().is_some_and(|owner| owner != vm.identity)
                 || offset
@@ -1059,5 +1062,71 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_xe",
         smoke_xe_vm_bind_decompress_flag_refused
+    );
+
+    /// A read-only object takes no writable GPU page: the Xe VM's tables,
+    /// the fault service's rebind into them and the i915 execbuffer's
+    /// private tables refuse one (EINVAL), and each maps it read-only.
+    fn smoke_batch_tables_map_read_only_objects_read_only() -> TestResult {
+        use crate::intel_gpu_exec::{ExecObject, ExecRequest, ResidentBatch};
+        use narf_memory::address_space::UserPagePin;
+        let platform = GtPlatform::Battlemage;
+        let frame = narf_memory::alloc_frame().unwrap();
+        // SAFETY: this test owns the frame until after the pin drops.
+        let pin = unsafe { UserPagePin::retain_ram(frame.start_address()) };
+        let object = GemObject::from_userptr_pins(alloc::vec![pin], true).unwrap();
+        let mapping = |writable| VmMapping {
+            dumpable: false,
+            object: Some(object.clone()),
+            va: 0x10000,
+            offset: 0,
+            length: 4096,
+            writable,
+            pat: 2,
+        };
+        assert_eq!(
+            ResidentBatch::from_vm(platform, &[mapping(true)], None, false, None).err(),
+            Some(FsError::InvalidData)
+        );
+        let mut batch =
+            ResidentBatch::from_vm(platform, &[mapping(false)], None, false, None).unwrap();
+        batch.set_fault_vm(1, false, &[]);
+        let completion = Arc::new(CompletionFence::new());
+        assert_eq!(
+            batch.fault_map(&[mapping(true)], &completion),
+            Err(FsError::InvalidData)
+        );
+        assert!(batch.fault_map(&[mapping(false)], &completion).is_ok());
+        let request = |writable| ExecRequest {
+            context_id: 0,
+            ring: 0,
+            no_preempt: false,
+            batch_va: 0x10000,
+            batch_len: 4096,
+            objects: alloc::vec![ExecObject {
+                object: object.clone(),
+                va: 0x10000,
+                writable,
+                asynchronous: false,
+                capture: false,
+            }],
+        };
+        assert_eq!(
+            request(true).validate_for_gt(platform),
+            Err(FsError::InvalidData)
+        );
+        assert_eq!(
+            request(true).prepare_for_gt(platform).err(),
+            Some(FsError::InvalidData)
+        );
+        assert_eq!(request(false).validate_for_gt(platform), Ok(()));
+        assert!(request(false).prepare_for_gt(platform).is_ok());
+        drop((batch, object));
+        narf_memory::free_frame(frame);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_xe",
+        smoke_batch_tables_map_read_only_objects_read_only
     );
 }

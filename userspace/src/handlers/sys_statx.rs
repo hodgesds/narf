@@ -244,11 +244,16 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // and stops there (`nd_jump_link`), so an O_PATH|O_NOFOLLOW fd on a
         // symlink describes that symlink. See `proc_fd_magic_target`.
         if follow_final {
-            if let Some(target) =
-                proc_fd_magic_target(task, &resolve_from_pin_user(task, &effective))
-            {
-                path_owned = resolve_from_pin(task, &target);
-                follow_final = false;
+            match proc_fd_magic_target(task, &resolve_from_pin_user(task, &effective)) {
+                Ok(Some(target)) => {
+                    path_owned = resolve_from_pin(task, &target);
+                    follow_final = false;
+                }
+                Ok(None) => {}
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
             }
         }
         // A followed `/proc/<pid>/ns/<flavour>` link describes the nsfs
