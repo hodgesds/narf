@@ -3171,7 +3171,7 @@ fn smoke_abi_ioerrno_linkat_by_fd_needs_a_writable_directory() -> TestResult {
             EACCES,
             "linkat by descriptor into another user's directory was not EACCES",
         )?;
-        if call_open(b"/abi-lfd/root/new\0".as_ptr() as u64, 0) != Some(ENOENT) {
+        if call_open(c"/abi-lfd/root/new".as_ptr() as u64, 0) != Some(ENOENT) {
             return Err("the refused link was made anyway");
         }
         // The name is looked up before the directory's permission is asked.
@@ -3394,7 +3394,7 @@ fn smoke_abi_ioerrno_linkat_by_fd_does_not_revive_a_file() -> TestResult {
         &[("one", b"data"), ("two", b"data")],
         || {
             let open_dir = |flags: u64| match call_open(
-                b"/abi-lnul\0".as_ptr() as u64,
+                c"/abi-lnul".as_ptr() as u64,
                 O_TMPFILE | flags | u64::from(crate::fd::O_RDWR),
             ) {
                 Some(fd) if fd >= 0 => Ok(fd as u64),
@@ -3435,7 +3435,7 @@ fn smoke_abi_ioerrno_linkat_by_fd_does_not_revive_a_file() -> TestResult {
                 "an O_TMPFILE file could not be linked",
             )?;
             expect(
-                call_unlink(b"/abi-lnul/new\0".as_ptr() as u64),
+                call_unlink(c"/abi-lnul/new".as_ptr() as u64),
                 0,
                 "unlink of the O_TMPFILE file's name failed",
             )?;
@@ -3675,6 +3675,210 @@ fn smoke_abi_ioerrno_open_trunc_needs_write_permission() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_ioerrno_open_trunc_needs_write_permission
+);
+
+/// `link_path_walk`: `may_lookup` wants MAY_EXEC on the directory before every
+/// component, so a file behind a directory the task may not search is out of
+/// reach whatever its own mode says, and so is the answer whether it exists.
+/// A walk that starts at a descriptor or at the working directory checks from
+/// there on: what lies above was never walked.
+fn smoke_abi_ioerrno_open_needs_search_permission_on_the_way() -> TestResult {
+    const O_CREAT: u64 = 0o100;
+    const O_DIRECTORY: u64 = 0o200_000;
+    const DAC_READ_SEARCH: u64 = 1 << 2;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-way", "way", &[], || {
+        for (dir, mode) in [
+            (&b"/abi-way/priv\0"[..], 0o700),
+            (&b"/abi-way/priv/shared\0"[..], 0o777),
+            (&b"/abi-way/own\0"[..], 0o755),
+        ] {
+            expect(
+                call_mkdir(dir.as_ptr() as u64, mode),
+                0,
+                "mkdir setup failed",
+            )?;
+        }
+        // Past the umask, so that only the way there refuses.
+        expect(
+            call_chmod(c"/abi-way/priv/shared".as_ptr() as u64, 0o777),
+            0,
+            "chmod setup failed",
+        )?;
+        for file in [
+            &b"/abi-way/priv/f\0"[..],
+            &b"/abi-way/priv/shared/g\0"[..],
+            &b"/abi-way/own/h\0"[..],
+        ] {
+            let fd = open_fd_flags(file, O_CREAT | u64::from(crate::fd::O_RDWR))?;
+            let _ = call(Syscall::Close.raw(), a0(u64::from(fd)));
+            expect(
+                call(
+                    Syscall::Fchmodat.raw(),
+                    a2(AT_FDCWD, file.as_ptr() as u64, 0o666),
+                ),
+                0,
+                "chmod setup failed",
+            )?;
+        }
+        for (target, link) in [
+            (&b"/abi-way/priv/f\0"[..], &b"/abi-way/final\0"[..]),
+            (&b"priv/shared\0"[..], &b"/abi-way/middle\0"[..]),
+            (&b"/abi-way/own/h\0"[..], &b"/abi-way/priv/out\0"[..]),
+        ] {
+            expect(
+                call_symlink(target.as_ptr() as u64, link.as_ptr() as u64),
+                0,
+                "symlink setup failed",
+            )?;
+        }
+        let shared = u64::from(open_fd_flags(b"/abi-way/priv/shared\0", O_DIRECTORY)?);
+        // A descriptor whose name leads somewhere else by now.
+        let swapped = c"/abi-way/swapped".as_ptr() as u64;
+        expect(call_mkdir(swapped, 0o755), 0, "mkdir setup failed")?;
+        let stale = u64::from(open_fd_flags(b"/abi-way/swapped\0", O_DIRECTORY)?);
+        expect(call_rmdir(swapped), 0, "rmdir setup failed")?;
+        expect(
+            call_symlink(c"/abi-way/priv/shared".as_ptr() as u64, swapped),
+            0,
+            "symlink setup failed",
+        )?;
+        let openat = |dirfd: u64, path: &[u8]| {
+            let got = call(Syscall::Openat.raw(), a3(dirfd, path.as_ptr() as u64, 0, 0));
+            if let Some(fd) = got.filter(|&fd| fd >= 0) {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                return Some(0);
+            }
+            got
+        };
+
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        expect(
+            openat(AT_FDCWD, b"/abi-way/own/h\0"),
+            0,
+            "a file behind directories everyone may search could not be opened",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/f\0"),
+            EACCES,
+            "a file in another user's 0700 directory was opened",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/missing\0"),
+            EACCES,
+            "a 0700 directory told another user what it does not hold",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/shared/g\0"),
+            EACCES,
+            "a 0700 directory further up the way was not checked",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/final\0"),
+            EACCES,
+            "a final symlink led into another user's 0700 directory",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/middle/g\0"),
+            EACCES,
+            "a symlink on the way led through another user's 0700 directory",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/out\0"),
+            EACCES,
+            "a symlink in another user's 0700 directory was followed",
+        )?;
+        expect(
+            call_open(
+                c"/abi-way/priv/shared/new".as_ptr() as u64,
+                O_CREAT | u64::from(crate::fd::O_RDWR),
+            ),
+            EACCES,
+            "a file was created behind another user's 0700 directory",
+        )?;
+        let link = |old: &[u8], new: &[u8]| {
+            call(
+                Syscall::Linkat.raw(),
+                a4(
+                    AT_FDCWD,
+                    old.as_ptr() as u64,
+                    AT_FDCWD,
+                    new.as_ptr() as u64,
+                    0,
+                ),
+            )
+        };
+        expect(
+            link(b"/abi-way/priv/f\0", b"/abi-way/priv/shared/l\0"),
+            EACCES,
+            "link took a file from another user's 0700 directory",
+        )?;
+        expect(
+            link(b"/abi-way/own/h\0", b"/abi-way/priv/shared/l\0"),
+            EACCES,
+            "link made a name behind another user's 0700 directory",
+        )?;
+
+        // From a descriptor, and from the working directory.
+        expect(
+            openat(shared, b"g\0"),
+            0,
+            "openat below a descriptor checked the directories above it",
+        )?;
+        expect(
+            openat(shared, b"missing\0"),
+            ENOENT,
+            "a missing name below a descriptor was not ENOENT",
+        )?;
+        expect(
+            openat(shared, b"../f\0"),
+            EACCES,
+            "openat climbed from a descriptor into a 0700 directory",
+        )?;
+        if openat(stale, b"g\0") == Some(0) {
+            return Err("the name of a removed directory led behind a 0700 directory");
+        }
+        let private = c"/abi-way/priv/shared".as_ptr() as u64;
+        expect(
+            call(Syscall::Chdir.raw(), a0(private)),
+            EACCES,
+            "chdir went through another user's 0700 directory",
+        )?;
+        expect(
+            call(Syscall::Fchdir.raw(), a0(shared)),
+            0,
+            "fchdir setup failed",
+        )?;
+        let relative = openat(AT_FDCWD, b"g\0");
+        let absolute = openat(AT_FDCWD, b"/abi-way/priv/shared/g\0");
+        let root = b"/\0";
+        let _ = call(Syscall::Chdir.raw(), a0(root.as_ptr() as u64));
+        expect(
+            relative,
+            0,
+            "open below the working directory checked the directories above it",
+        )?;
+        expect(
+            absolute,
+            EACCES,
+            "an absolute name was not checked because the working directory is there",
+        )?;
+
+        crate::handlers::__test_set_caps(task, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/f\0"),
+            0,
+            "CAP_DAC_READ_SEARCH does not search a directory",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_open_needs_search_permission_on_the_way
 );
 
 /// O_TMPFILE must mint the anonymous inode with the CREATING task's ownership

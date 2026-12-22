@@ -1961,9 +1961,11 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
+/// `start` is where the walk starts: see [`resolve_from_pin_searchable`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
     path_owned_raw: alloc::string::String,
+    start: WalkStart,
     flags: u64,
     mnt_ptr: u64,
     mnt_len: usize,
@@ -2021,6 +2023,7 @@ fn open_impl(
     open_impl_reserved(
         ctx,
         path_owned_raw,
+        start,
         flags,
         mnt_ptr,
         mnt_len,
@@ -2033,9 +2036,11 @@ fn open_impl(
 /// reserved. A proc-fd magic link may re-enter this path with its target;
 /// carrying the reservation prevents a concurrent `CLONE_FILES` sibling from
 /// taking the descriptor number Linux allocated before pathname resolution.
+#[allow(clippy::too_many_arguments)]
 fn open_impl_reserved(
     ctx: &mut dyn TrapContext,
     path_owned_raw: alloc::string::String,
+    start: WalkStart,
     flags: u64,
     mnt_ptr: u64,
     mnt_len: usize,
@@ -2083,10 +2088,19 @@ fn open_impl_reserved(
     // `.`/`..` (absolute-mount form only; the explicit-mount form below
     // keeps its already-relative-to-the-mount path). This is what makes
     // `ls` (which opens ".") and any relative open work from a shell.
-    let path_owned = if mnt_len == 0 {
-        resolve_from_pin(task, &path_owned_raw)
+    //
+    // `link_path_walk` asks for search permission on every directory on the
+    // way, so a file is out of reach behind a directory that is.
+    let (path_owned, search) = if mnt_len == 0 {
+        match resolve_from_pin_searchable(task, &path_owned_raw, start) {
+            Ok(found) => found,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
     } else {
-        path_owned_raw
+        (path_owned_raw, new_search(0, None))
     };
     // Filesystem-local resolution restarts an absolute symlink at the root of
     // the filesystem containing that link. Linux instead restarts at the
@@ -2127,9 +2141,11 @@ fn open_impl_reserved(
         // path it asked the kernel to refuse. Outside one, an unresolvable
         // path keeps the long-standing "use it as written and let the
         // lookup fail" behaviour, which is what the other callers rely on.
-        match resolve_vfs_symlink_path_scoped(&path_owned, follow_final) {
+        // A directory on the link's way that may not be searched is an answer
+        // either way.
+        match resolve_vfs_symlink_path_searchable(&path_owned, follow_final, search) {
             Ok(resolved) => resolved,
-            Err(errno) if current_resolve_scope().is_some() => {
+            Err(errno) if errno == -EACCES || current_resolve_scope().is_some() => {
                 pressure_ns_diag::report("open-scope", errno, &path_owned, flags, None);
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
@@ -2172,7 +2188,9 @@ fn open_impl_reserved(
             return;
         }
         if let Some(target) = fd_path_for_task(owner, n).filter(|p| p.starts_with('/')) {
-            open_impl_reserved(ctx, target, flags, 0, 0, create_mode, reservation);
+            // `nd_jump_link` lands on the file: there is no way to it.
+            let start = WalkStart::at(&target, fd_inode(owner, n));
+            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
             return;
         }
 
@@ -2264,7 +2282,8 @@ fn open_impl_reserved(
             } else {
                 target
             };
-            open_impl_reserved(ctx, target, flags, 0, 0, create_mode, reservation);
+            let start = WalkStart::at(&target, proc_task_link_inode(task, probe));
+            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
             return;
         }
     }
@@ -2283,7 +2302,7 @@ fn open_impl_reserved(
         let errno = if resolve_dir_absolute(parent).is_some() {
             EISDIR
         } else {
-            path_lookup_errno(path, None)
+            searched_lookup_errno(path, None)
         };
         ctx.set_return(errno_ret(errno));
         return;
@@ -2414,7 +2433,7 @@ fn open_impl_reserved(
                 let errno = if stat_path_dir_aware(path).is_some() {
                     ENOTDIR
                 } else {
-                    path_lookup_errno(path, None)
+                    searched_lookup_errno(path, None)
                 };
                 ctx.set_return(errno_ret(errno));
             }
@@ -2823,7 +2842,7 @@ fn open_impl_reserved(
                 // a device error for a caller that merely named a missing
                 // directory.
                 None => {
-                    ctx.set_return(errno_ret(path_lookup_errno(path, None)));
+                    ctx.set_return(errno_ret(searched_lookup_errno(path, None)));
                     return;
                 }
                 Some(None) => {
@@ -2840,7 +2859,7 @@ fn open_impl_reserved(
             // as a fatal EPERM. A non-directory prefix component is
             // -ENOTDIR (`open("/etc/passwd/x")`), as for stat — see
             // `path_lookup_errno`.
-            let errno = path_lookup_errno(path, None);
+            let errno = searched_lookup_errno(path, None);
             pressure_ns_diag::report("open-lookup", errno, path, flags, None);
             ctx.set_return(errno_ret(errno));
             return;
@@ -5524,7 +5543,16 @@ fn cross_dir_rename(old_abs: &str, new_abs: &str) -> u64 {
 /// (cwd-relative allowed). Resolves, enforces same-parent, calls the
 /// parent's `DirOps::link`, and maps `FsError` to the Linux errno the
 /// caller's libc expects.
-fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
+///
+/// `old_start` and `new_start` are where the walks start: see
+/// [`resolve_from_pin_searchable`].
+fn link_impl(
+    ctx: &mut dyn TrapContext,
+    old_raw: &str,
+    old_start: WalkStart,
+    new_raw: &str,
+    new_start: WalkStart,
+) {
     if old_raw.is_empty() || new_raw.is_empty() {
         ctx.set_return(errno_ret(ENOENT)); // -ENOENT
         return;
@@ -5532,8 +5560,13 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     let task = current_task_id();
     let old_last = LastComponent::of(old_raw);
     let new_last = LastComponent::of(new_raw);
-    let old_path = resolve_from_pin(task, old_raw);
-    let new_path = resolve_from_pin(task, new_raw);
+    let old_path = match resolve_from_pin_searchable(task, old_raw, old_start) {
+        Ok((path, _)) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // `do_linkat` resolves the OLD name first (`filename_lookup`, no
     // LOOKUP_FOLLOW), so a missing source is -ENOENT (or the walk's
     // -ENOTDIR) whatever is wrong with the new name. A trailing slash makes
@@ -5541,7 +5574,7 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     let old_is_dir = match namespace_node_kind(&old_path) {
         Ok(is_dir) => is_dir,
         Err(error) => {
-            ctx.set_return(errno_ret(path_lookup_errno(&old_path, Some(error))));
+            ctx.set_return(errno_ret(searched_lookup_errno(&old_path, Some(error))));
             return;
         }
     };
@@ -5549,6 +5582,13 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         ctx.set_return(errno_ret(ENOTDIR));
         return;
     }
+    let new_path = match resolve_from_pin_searchable(task, new_raw, new_start) {
+        Ok((path, _)) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // Then `filename_create(newdfd, new, ..)`: walk errors, EEXIST for an
     // existing name — the backend used to decide that AFTER the read-only
     // and permission checks, and before noticing a missing source — and
@@ -5772,7 +5812,7 @@ fn link_fd_node_impl(
     let Some(dir) = resolve_dir_absolute(dir_path) else {
         // The walk to the target directory failed; say why (ENOENT, or
         // ENOTDIR for a file component) as `link_path_walk` does.
-        return -path_lookup_errno(new_path, None);
+        return -searched_lookup_errno(new_path, None);
     };
     // `vfs_link`: `may_create_dentry(idmap, dir, new_dentry)`, asked of the
     // directory the link is made in rather than of its path a second time.
@@ -20098,11 +20138,32 @@ fn dir_search_permitted(path: &str, task: u64) -> bool {
 /// question doubled their path-walk cost.
 fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
     let (uid, gid) = dir.dir_owners();
-    narf_filesystem::posix_access_ok(
+    let mode = dir.dir_mode();
+    // Every open asks this of every directory on its way, so where the mode
+    // alone decides it does so here: see [`dir_write_permitted`]. The owner is
+    // never subject to an ACL.
+    if current_host_fsuid(task) == uid {
+        if mode & 0o100 != 0 {
+            return true;
+        }
+    } else if mode & 0o011 == 0o011 && dir.access_acl_present() == Some(false) {
+        return true;
+    }
+    let acl = match poll_blocking(narf_filesystem::acl_of_dir(
+        dir,
+        narf_filesystem::AclType::Access,
+    )) {
+        Some(Ok(acl)) => acl,
+        // `check_acl` propagates a decode failure; refusing is the safe
+        // reading of the same rule.
+        Some(Err(_)) => return false,
+        None => None,
+    };
+    if narf_filesystem::posix_access_ok_with_acl(
         narf_filesystem::FileOwner {
             uid,
             gid,
-            perms: dir.dir_mode(),
+            perms: mode,
             is_dir: true,
         },
         &accessor_for_inode(task, uid, gid),
@@ -20111,7 +20172,15 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
             write: false,
             exec: true,
         },
-    )
+        acl.as_ref(),
+    ) {
+        return true;
+    }
+    // `proc_fd_permission`: a process may always search its own `fd`
+    // directory, whoever that belongs to.
+    dir.as_any()
+        .and_then(|any| any.downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>())
+        .is_some_and(|fds| same_thread_group(task, proc_pid_to_tid(fds.thread())))
 }
 
 /// `link_path_walk`'s `may_lookup` (MAY_EXEC) on every directory a walk to
@@ -20120,15 +20189,21 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
 /// was reachable by anyone who could name it. The root itself is not
 /// checked, matching the `path_lookup_errno` walk.
 fn path_ancestors_searchable(path: &str, task: u64) -> bool {
+    path_searchable_below(path, 0, task)
+}
+
+/// [`path_ancestors_searchable`] for a walk that starts `skip` components
+/// into `path`: that directory is searched, and none above it.
+fn path_searchable_below(path: &str, skip: usize, task: u64) -> bool {
     let trimmed = path.trim_end_matches('/');
     let Some((parent, _leaf)) = trimmed.rsplit_once('/') else {
         return true;
     };
     let mut prefix = alloc::string::String::new();
-    for comp in parent.split('/').filter(|c| !c.is_empty()) {
+    for (above, comp) in parent.split('/').filter(|c| !c.is_empty()).enumerate() {
         prefix.push('/');
         prefix.push_str(comp);
-        if !dir_search_permitted(&prefix, task) {
+        if above + 1 >= skip && !dir_search_permitted(&prefix, task) {
             return false;
         }
     }

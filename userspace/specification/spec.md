@@ -2473,6 +2473,16 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
+`open(2)`, `openat(2)`, `openat2(2)`, `link(2)`, `linkat(2)`, `chdir(2)` and
+`chroot(2)` need search permission on every directory their walk looks a name
+up in, symlinks included, and answer `EACCES`
+(`resolve_from_pin_searchable`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. Nothing
+above the directory of `dirfd`, the working directory or the target of a
+`/proc` magic link is checked, since Linux does not walk there; NARF reaches a
+`dirfd` and a magic link's target by name, and leaves the way unchecked only
+when the name leads to the object held. The check is on the walk; `open` and
+`link` then look the resolved path up again.
 `linkat(2)` checks the directory that gains the name alike for a source named
 by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
 name, a read-only mount, a source on another mount, write and search

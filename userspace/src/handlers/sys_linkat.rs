@@ -79,14 +79,20 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
-        let new_eff = match resolve_at_path(task, args.arg2 as i64, &new_raw) {
+        let (new_eff, new_start) = match resolve_at_path_from(task, args.arg2 as i64, &new_raw) {
             Ok(p) => p,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         };
-        let new_abs = resolve_from_pin(task, &new_eff);
+        let new_abs = match resolve_from_pin_searchable(task, &new_eff, new_start) {
+            Ok((path, _)) => path,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        };
         let r = link_fd_node_impl(task, task, src_fd as u32, &new_abs, LastComponent::of(&new_eff));
         ctx.set_return(SyscallReturn::ok(r as u64));
         return;
@@ -102,7 +108,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         }
     }
     // Linux filename_linkat looks up oldpath first, then newpath.
-    let old_eff = match resolve_at_path(task, args.arg0 as i64, &old_raw) {
+    let (old_eff, old_start) = match resolve_at_path_from(task, args.arg0 as i64, &old_raw) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -110,7 +116,13 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         }
     };
     let proc_fd = if flags & AT_SYMLINK_FOLLOW != 0 {
-        parse_proc_fd_magic_link(task, &resolve_from_pin(task, &old_eff))
+        match resolve_from_pin_searchable(task, &old_eff, old_start.clone()) {
+            Ok((path, _)) => parse_proc_fd_magic_link(task, &path),
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
     } else {
         None
     };
@@ -121,7 +133,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    let new_eff = match resolve_at_path(task, args.arg2 as i64, &new_raw) {
+    let (new_eff, new_start) = match resolve_at_path_from(task, args.arg2 as i64, &new_raw) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -151,7 +163,13 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         // back to the ordinary path-based link only if this filesystem
         // can't adopt a foreign node (-EOPNOTSUPP from `link_node`).
         if fd::with_table(owner, |t| t.get(src_fd).is_some()).unwrap_or(false) {
-            let new_abs = resolve_from_pin(task, &new_eff);
+            let new_abs = match resolve_from_pin_searchable(task, &new_eff, new_start.clone()) {
+                Ok((path, _)) => path,
+                Err(errno) => {
+                    ctx.set_return(SyscallReturn::ok(errno as u64));
+                    return;
+                }
+            };
             let r = link_fd_node_impl(task, owner, src_fd, &new_abs, LastComponent::of(&new_eff));
             if r != -EOPNOTSUPP {
                 ctx.set_return(SyscallReturn::ok(r as u64));
@@ -160,5 +178,5 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         }
     }
 
-    link_impl(ctx, &old_eff, &new_eff);
+    link_impl(ctx, &old_eff, old_start, &new_eff, new_start);
 }

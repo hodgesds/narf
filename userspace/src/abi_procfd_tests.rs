@@ -696,6 +696,88 @@ kernel_test_in!(
     smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode
 );
 
+/// `nd_jump_link`: following `/proc/self/fd/N` lands on the open file, so the
+/// directories above it are not searched, and `proc_fd_permission` lets a
+/// process search its own `fd` directory whoever that belongs to.
+fn smoke_abi_procfd_link_does_not_walk_to_the_file() -> TestResult {
+    with_fs(|| {
+        let private = b"/pf/p\0";
+        if call_mkdir(private.as_ptr() as u64, 0o700) != Some(0)
+            || !mkdir("/pf/p/d")
+            || !create("/pf/p/d/f")
+        {
+            return Err("fixture: could not make the private directory");
+        }
+        let file = open("/pf/p/d/f", O_RDONLY, "open failed")?;
+        let dir = open("/pf/p/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::proc_task::set_dumpable_of_image(FAKE_TASK, false);
+        let by_name = open("/pf/p/d/f", O_RDONLY, "refused");
+        let reopened = open(
+            &alloc::format!("/proc/self/fd/{file}"),
+            O_RDONLY,
+            "a file behind a private directory could not be reopened",
+        );
+        let below = open(
+            &alloc::format!("/proc/self/fd/{dir}/f"),
+            O_RDONLY,
+            "a file below an open directory could not be reached through its link",
+        );
+        crate::proc_task::set_dumpable_of_image(FAKE_TASK, true);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        for fd in [Ok(file), Ok(dir), by_name, reopened, below]
+            .into_iter()
+            .flatten()
+        {
+            close(fd);
+        }
+        if by_name.is_ok() {
+            return Err("a file in another user's 0700 directory was opened by name");
+        }
+        reopened.and(below).map(|_| ())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_does_not_walk_to_the_file
+);
+
+/// `proc_pid_get_link` asks `ptrace_may_access` wherever a walk meets the
+/// link, so another process's descriptor is not reached through a symlink to
+/// it either.
+fn smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access() -> TestResult {
+    const DAC_READ_SEARCH: u64 = 1 << 2;
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        fork_process(OTHER);
+        let linked = symlink(&alloc::format!("/proc/{OTHER}/fd/{fd}"), "/pf/ln");
+        let allowed = open("/pf/ln", O_RDONLY, "root could not open through the link");
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        let refused = open("/pf/ln", O_RDONLY, "refused");
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        for fd in [Ok(fd), allowed, refused].into_iter().flatten() {
+            close(fd);
+        }
+        reap_process(OTHER);
+        if !linked {
+            return Err("fixture: symlink failed");
+        }
+        allowed?;
+        if refused.is_ok() {
+            return Err("a symlink reached another process's descriptor without ptrace access");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access
+);
+
 // ─────────────────────── the name follows the file ───────────────────────
 
 /// `d_move`: after `rename(2)` of the file, of its directory, or into another

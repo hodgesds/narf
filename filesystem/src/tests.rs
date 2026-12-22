@@ -8475,6 +8475,7 @@ fn pinned_walk_scoped(
         true,
         scope,
         ns,
+        None,
     ))?
     .ok()
 }
