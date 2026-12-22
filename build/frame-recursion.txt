@@ -21,6 +21,7 @@ aarch64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Dro
 <narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_drivers_wireless_ath10k::ath10k::firmware_source::Step<T> as narf_capabilities::CapOp<narf_firmware::FirmwareBlob,narf_capabilities::Read>>::execute # firmware source step chain; depth is the source fallback chain length
 <narf_drivers_wireless_rtw::rtw88::ht::Request as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+<narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 x86_64 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
 <narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values
@@ -77,8 +78,6 @@ narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-
 narf_drivers_wireless_ath10k::ath10k::firmware_source::walk # firmware source step chain; depth is the source fallback chain length
 narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan
 narf_drivers_wireless_iwlwifi::iwlwifi::sc_security::Profile::negotiate # security profile negotiation fallback chain; depth is the profile candidate count
-aarch64 narf_filesystem::cgroupfs::memcg_member_pids::collect # cgroup tree walk; depth is cgroup nesting
-aarch64 narf_filesystem::cgroupfs::memcg_member_pids::find # cgroup tree walk; depth is cgroup nesting
 narf_filesystem::sysfs::coldplug_walk # device-tree coldplug walk; depth is device nesting
 narf_graphics::console::FbConsole::write_byte # console escape-sequence handling re-entry; depth is the escape nesting in one write
 narf_memory::address_space::region_index::RegionIndex<V>::build_balanced_sorted_range # balanced region-index tree recursion; depth is tree height, O(log n) in region count
