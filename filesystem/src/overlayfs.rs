@@ -1318,7 +1318,13 @@ impl DirOps for OverlayDir {
     fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let upper = self.prepare_create(name).await?;
-            upper.link_node(name, node).await
+            let linked = upper.link_node(name, node).await;
+            // The name stays gone when it could not be given to the node: a
+            // lower file it was hiding must not come back.
+            if linked.is_err() && self.lower_kind_async(name).await.is_some() {
+                self.create_whiteout(upper.as_ref(), name).await?;
+            }
+            linked
         })
     }
 

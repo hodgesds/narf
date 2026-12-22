@@ -83,6 +83,22 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
         }
         return;
     }
+    // `may_decode_fh`: a handle is opened without the walk that would have
+    // checked search permission on the way to the file, so only a caller
+    // holding CAP_DAC_READ_SEARCH in the initial user namespace may use one:
+    //
+    //   if (capable(CAP_DAC_READ_SEARCH))
+    //           return 0;
+    //
+    // Linux goes on to let a caller that is privileged in its own user
+    // namespace, and over the filesystem or the mount namespace there, open
+    // directory handles below `mount_fd`, where decoding finds nothing else. A
+    // NARF handle is a path and is not confined to it, so that relaxation is
+    // not offered.
+    if !task_capable(current_task_id(), CAP_DAC_READ_SEARCH) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
     if htype != NARF_HANDLE_TYPE {
         ctx.set_return(SyscallReturn::ok((-ESTALE) as u64));
         return;

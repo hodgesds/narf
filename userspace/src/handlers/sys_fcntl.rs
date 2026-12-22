@@ -1171,10 +1171,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
             // `if (!(file->f_mode & FMODE_WRITE)) return -EPERM;`: sealing
             // mutates shared state, so a read-only handle may not do it.
             let writable = fd::with_table(task, |t| {
-                t.status_flags(fd).map(|flags| {
-                    flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY
-                        && flags & crate::fd::O_PATH == 0
-                })
+                t.status_flags(fd).map(crate::fd::opened_for_writing)
             })
             .flatten()
             .unwrap_or(false);

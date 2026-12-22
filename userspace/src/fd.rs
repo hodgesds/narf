@@ -150,6 +150,9 @@ pub(crate) struct OpenFileDescription {
     /// The domain that the owner of [`Self::fasync`] is signalled from
     /// (`landlock_file(file)->fown_subject`), if it keeps signals to itself.
     signal_domain: IrqSafeSpinLock<Option<Arc<crate::landlock::Domain>>>,
+    /// Linux's `file::f_cred`: who opened the file. Recorded when the file is
+    /// opened by path; a pipe or a memfd has none.
+    cred: IrqSafeSpinLock<Option<crate::cred::FileCred>>,
     /// The file that an OFD lock or a `flock` was asked for on. Most
     /// descriptions never ask, and then their last close has no locks to drop.
     locked_file: IrqSafeSpinLock<Option<locks::FileKey>>,
@@ -291,6 +294,20 @@ impl OpenFileDescription {
         let previous = core::mem::replace(&mut *self.mount.lock(), active);
         // Released outside the lock: it may be the superblock's last.
         drop(previous);
+    }
+
+    /// `task` opened this file.
+    pub(crate) fn opened_by(&self, task: u64) {
+        let cred = crate::cred::FileCred::of(task);
+        let previous = self.cred.lock().replace(cred);
+        // Released outside the lock: it may be the last reference to a user
+        // namespace.
+        drop(previous);
+    }
+
+    /// The credential this file was opened with, if that was by path.
+    pub(crate) fn opener(&self) -> Option<crate::cred::FileCred> {
+        self.cred.lock().clone()
     }
 
     /// Another reference on the superblock this description holds — what
@@ -498,6 +515,18 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 /// Path-only open description. Unlike the access-mode value 0 (`O_RDONLY`),
 /// an `O_PATH` file has neither Linux `FMODE_READ` nor `FMODE_WRITE`.
 pub const O_PATH: u32 = 0o10000000;
+
+/// `FMODE_READ`, which `OPEN_FMODE` gives `O_RDONLY` and `O_RDWR`. Access
+/// mode 3 opens a file for ioctls: it needs read and write permission and
+/// gives neither. An `O_PATH` file has none either.
+pub(crate) fn opened_for_reading(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_RDONLY | O_RDWR)
+}
+
+/// `FMODE_WRITE`: see [`opened_for_reading`].
+pub(crate) fn opened_for_writing(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_WRONLY | O_RDWR)
+}
 
 /// Settable subset of file status flags per `F_SETFL`. Linux honours
 /// these and silently masks the rest.
@@ -890,6 +919,7 @@ impl FdTable {
             mount: IrqSafeSpinLock::new(None),
             landlock_denied,
             signal_domain: IrqSafeSpinLock::new(None),
+            cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
             dir_stream: narf_filesystem::DirStream::new(),
         })
