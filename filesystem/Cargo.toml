@@ -23,6 +23,7 @@ narf-io           = { path = "../io" }
 narf-scheduler    = { path = "../scheduler" }
 narf-time         = { path = "../time" }
 narf-input        = { path = "../input" }
+narf-hid          = { path = "../hid" }
 narf-bus          = { path = "../bus" }
 narf-console      = { path = "../console" }
 narf-drivers-serial = { path = "../drivers/serial" }

@@ -94,19 +94,111 @@ All code is derived strictly from the references below.
   filesystem installs its observer before taking the initial snapshot;
   devices registered later receive the same sysfs discovery topology and
   udev notifications as devices present at boot.
+- `evdev` clients: each `Router::open_reader` is one client (Linux
+  `struct evdev_client`) with its own event ring, clock, event masks,
+  readiness cell and revoked state. `Reader::readiness` is readable while
+  that ring holds a frame its `SYN_REPORT` has closed, writable while the
+  device exists, and hung up once the device is gone or the client revoked;
+  one client's events never wake another. `Reader::read_event` (files) takes
+  events of closed frames only, `poll_event` (in-kernel readers) any. A full
+  ring is emptied to `SYN_DROPPED` and the newest event. LINUX-GAP: a
+  producer that never sends `SYN_REPORT` is never read, where Linux closes a
+  frame itself once it holds about as many events as the device can change at
+  a time. The grab (`Reader::grab` / `ungrab`) is the device's: while held, only the holder receives events, a second grab is refused even from
+  the holder, and it ends with the holder's `Reader`. Masks
+  (`set_mask`, `EVIOCSMASK`) drop event types or codes before they are
+  queued; the `SYN_REPORT` of an empty frame is not queued either. `set_clock`
+  (`EVIOCSCLOCKID`) restamps later events, and empties a non-empty ring to
+  one `SYN_DROPPED`. `sync_state` returns a state bitmap and removes the
+  queued events it already covers. In-kernel readers start on
+  `CLOCK_MONOTONIC`, `/dev/input/eventN` on `CLOCK_REALTIME`. Dispatch may
+  run in interrupt context, so rings and masks are allocated on the
+  client's side only.
+- `evdev` scancode tables: a producer attaches a `Keymap` (Linux
+  `dev->keycode[]`) with `DeviceCaps::set_keymap`, which also declares the
+  keys it maps. `dispatch_key_with_scan_to_node` reports `MSC_SCAN` and then
+  the keycode the *node's* table has for that scancode, so
+  `DeviceNode::set_keycode` (`EVIOCSKEYCODE`) takes effect at once, for the
+  in-kernel console too (`console_key_for`). A scancode mapped to
+  `KEY_RESERVED` reports `MSC_SCAN` alone; one without a row keeps the
+  producer's own keycode. `set_keycode` moves the device's key bits with the
+  table and releases a held key that no row produces any more, for the
+  console as well; the physical release that follows reports `MSC_SCAN`
+  alone. A producer that looks the code up itself calls
+  `DeviceNode::settle_press` after a press, for a remap in between.
+  `DeviceNode::current_caps`, and with it `Router::caps`, include those
+  changes and the axis ranges
+  `DeviceNode::set_abs` (`EVIOCSABS`) set; `DeviceNode::caps` stays as
+  registered. Scancodes are Linux's: for i8042 the set-1 make code, `| 0x80`
+  behind an `0xE0` prefix, in a dense 512-entry table (atkbd); for HID
+  keyboards over USB and I2C `usage page << 16 | usage`, one row per key
+  usage, those without a keycode as `KEY_UNKNOWN`, up to
+  `Keymap::MAX_ROWS`.
+- `ff` force feedback: `ff::FfDevice` holds a device's effect slots (Linux
+  `struct ff_device`), given to `Router::register_device_with` in
+  `DeviceOutputs`. A slot belongs to the client that uploaded it
+  (`Reader::client_id`); only that client may replace or erase it, and any
+  client may play it with an `EV_FF` event. A client that goes
+  away leaves its effects with `disown`; `flush_closed`, or the next upload,
+  erases them. `upload` and `erase` run one at a
+  time per device and may wait on the `FfDriver`; `playback`, `set_gain` and
+  `set_autocenter` run with interrupts off and may not. A rumble on a device
+  that has only periodic effects is uploaded as a sine. `ff::Memless` is the
+  driver for hardware without effect memory: it applies delay, length,
+  repeat count, envelope and gain, mixes up to 16 effects and calls
+  `RumbleSink::rumble` with the motor levels on every play, stop, gain change
+  and step of an envelope, from the caller of `EV_FF` or from the timer. `FF_CONSTANT` is not offered there.
+- `evdev` output events: `DeviceOutputs::event` receives each LED change of
+  the device and each sound and force-feedback event sent to it as an
+  `EvdevEvent` (Linux `input_dev::event`), beside the bitmap hook below. With
+  it, `EV_FF` events do not reach `ff::FfDevice`, whose driver is then asked
+  for uploads and erases only, and to stop an effect being erased. The same
+  sink hears of each reader that opens and closes the device
+  (`OutputSink::client_opened` / `client_closed`, Linux `input_dev::open`).
+- `joydev` and `mousedev`: a device that Linux's `joydev_match` or
+  `mousedev_ids` accepts gets a `Joydev` or a `Mousedev`
+  (`DeviceNode::joystick` / `mouse`) at registration, with the lowest free
+  number of 16 or 31. The number is free again once the `Removed` observer
+  has run. LINUX-GAP: a device past the last number gets none. Both hear
+  every event of the device that it declares and that changes something, and
+  none while an evdev client holds the grab. Nothing is followed while nobody
+  has them open; the first open reads the axes afresh. Opens count as the
+  device's (`OutputSink::client_opened`, `DeviceNode::is_open`).
+  - `JoystickReader` is one open of a joystick: `struct js_event` records,
+    one `JS_EVENT_INIT` per button and axis first and again after falling 64
+    events behind, axes scaled by their `struct js_corr`, and the maps and
+    corrections the `JSIOC*` requests change, which are the device's.
+  - `MouseReader` is one open of a mouse, or of all of them (`open_mice`),
+    with its own PS/2, IntelliMouse or Explorer emulation. A read is at most
+    one packet or answer. `mice` opens every device while it is open itself,
+    later ones as they are registered, and never hangs up.
+- `evdev` input filter: `DeviceNode::dispatch_change` is `dispatch` with the
+  rules of Linux `input_event`: a key, switch, LED or axis that already has
+  the value reported is left out (an MT axis compared in its slot, and
+  `ABS_MT_SLOT` sent only before an axis that goes out), as are
+  a relative move of 0 and a `SYN_DROPPED`, and an axis is smoothed by its
+  fuzz. `/dev/uinput`, hid-generic and the gamepad driver report through it;
+  other drivers use `dispatch`, which takes events as they are, LEDs aside.
 - `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
   `add_led`) advertises `EV_LED` codes. The input core owns the
   per-device LED state (`DeviceNode::led_state`, the bitmap
   `EVIOCGLED` returns, indexed by Linux `EV_LED` code):
   `DeviceNode::dispatch` sets/clears bits for `EV_LED` events and
-  toggles the matching bit on a lock-key (Caps/Num/Scroll) press.
+  toggles the matching bit on a lock-key (Caps/Num/Scroll) press, which
+  clients read as an `EV_LED` event after the key's. An `EV_LED` with the
+  state an LED already has is no event. LINUX-GAP: the LED event is in the
+  key's own frame, where Linux's keyboard handler sends it in one of its own,
+  and it comes while a client holds the grab too, which Linux's handler never
+  hears of. LINUX-GAP: a HID keyboard key mapped to `KEY_RESERVED` still
+  reports `MSC_SCAN`.
   On every change the core invokes the producer's registered LED
   sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
   producer polls `led_state` from its own pump (I2C-HID). evdev
-  `write()` on a hardware device accepts *only* a pure `EV_LED`
-  buffer of codes the device declares (validated whole before any
-  dispatch) — the blanket denial of hardware writes otherwise
-  stands, so arbitrary input injection stays impossible. Wire
+  `write()` on a hardware device accepts *only* a buffer of `EV_LED` and
+  `EV_SND` codes the device declares and `EV_FF` events for one with
+  effects, with or without the `SYN_REPORT` that closes them (validated
+  whole before any dispatch) — the blanket denial of hardware writes
+  otherwise stands, so arbitrary input injection stays impossible. Wire
   encodings are producer-local and differ from the core order:
   i8042's Set-LEDs data byte is Scroll/Num/Caps at bits 0/1/2;
   a HID LED Output report follows descriptor usage order.
@@ -208,6 +300,12 @@ All code is derived strictly from the references below.
   (`Err(Unsupported)` = no interrupt-OUT path, which makes hidraw fall
   back to SET_REPORT); `raw_request` is `hid_hw_raw_request` with
   `buf[0]` the report ID. `HidIoError` carries the transport errno.
+  `HidDevice::hw_open` / `hw_close` count users (`hid_hw_open`): the first
+  and the last call the transport's `open` / `close`, which default to
+  nothing. A transport without input processing of its own calls
+  `HidDevice::bind`, which offers the device to the driver installed with
+  `set_probe`; a bound `HidDriver` gets every report after the
+  subscribers and is dropped on `unregister`.
   The one change hook (`set_change_hook`, installed by the
   filesystem's hidraw publisher) sees `Added` / `Removed`, with
   devices registered before it replayed; it runs with no registry

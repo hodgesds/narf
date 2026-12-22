@@ -63,6 +63,9 @@
 //! designation prints a second banner naming exactly which device and UUID
 //! is writable.
 //!
+//! A device that keeps its data in RAM only ([`BlockDeviceSync::is_ram_backed`],
+//! zram) is writable under every policy: no disk changes.
+//!
 //! Limits: the guard covers every write that goes through the registry
 //! (filesystems, devfs block nodes, the bootlog). A driver writing through a
 //! private controller handle it never registered is outside this layer;
@@ -900,6 +903,9 @@ pub fn automount_allowed(device_name: &str) -> bool {
 
 /// Whether a write to `device_name` would currently pass its guard.
 pub fn write_allowed(device_name: &str) -> bool {
+    if entry_named(device_name).is_some_and(|entry| entry.dev.is_ram_backed()) {
+        return true;
+    }
     match policy() {
         DiskPolicy::All => true,
         DiskPolicy::BootOnly => {
@@ -1077,7 +1083,7 @@ impl PolicyGuard {
     }
 
     fn permits_write(&self) -> bool {
-        permits_write(self.disk, self.dev, self.write_parent)
+        self.inner.is_ram_backed() || permits_write(self.disk, self.dev, self.write_parent)
     }
 }
 
@@ -1393,6 +1399,12 @@ impl BlockDeviceSync for PolicyGuard {
     /// The device's below.
     fn held_back(&self) -> Option<crate::registry::HeldBack> {
         self.inner.held_back()
+    }
+    fn is_ram_backed(&self) -> bool {
+        self.inner.is_ram_backed()
+    }
+    fn swap_blocks_freed(&self, lba: u64, n_blocks: u64) {
+        self.inner.swap_blocks_freed(lba, n_blocks);
     }
     fn capabilities(&self) -> crate::registry::BlockCaps {
         self.inner.capabilities()

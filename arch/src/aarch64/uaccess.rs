@@ -40,10 +40,9 @@ use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 use crate::aarch64::probe;
 
 /// Per-CPU marker for the interval where [`copy_user_guarded`] owns the
-/// recoverable-probe slot. A data abort in this interval does not park for
-/// reclaim, and a heal that can park for any other reason runs between
-/// [`suspend_guarded_copy`] and [`resume_guarded_copy`], which carry the slot
-/// with the task instead of leaving it on this CPU.
+/// recoverable-probe slot. A data abort in this interval can park the task, so
+/// its heal runs between [`suspend_guarded_copy`] and [`resume_guarded_copy`],
+/// which carry the slot with the task instead of leaving it on this CPU.
 #[repr(C, align(64))]
 struct GuardedCopyMarker {
     armed: AtomicBool,
@@ -87,7 +86,8 @@ pub struct SuspendedGuardedCopy {
 
 /// Lift this CPU's guarded-copy state (the armed marker and the probe's
 /// recovery) off the CPU, for an EL1 abort handler about to run a heal that
-/// can park the task — a file-backed page whose read is still in flight.
+/// can park the task — a file-backed page whose read is still in flight, or
+/// reclaim that has to free a page first.
 /// Returns `None` when no guarded copy is armed here.
 ///
 /// Mirrors `x86_64::smap::suspend_guarded_copy`: the copy masks IRQs, but a

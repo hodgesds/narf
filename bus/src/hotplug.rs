@@ -512,6 +512,13 @@ pub fn hotplug_isr() {
             crate::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
             _ => continue,
         };
+        // `_OSC`: slots under a root whose firmware kept native
+        // hot-plug are firmware's to service (Linux registers pciehp
+        // only with `native_pcie_hotplug`).
+        let native = crate::pci_osc::native_control(d.addr);
+        if native & crate::pci_osc::control::NATIVE_HOTPLUG == 0 {
+            continue;
+        }
         // SAFETY: cfg_phys from ECAM enumeration; cap walker
         // bounded.
         // SAFETY: Valid memory or trusted environment

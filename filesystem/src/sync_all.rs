@@ -92,9 +92,11 @@ pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, us
 /// `(flushed, failed)`.
 pub fn flush_block_devices() -> (usize, usize) {
     // Not held over the flushes: a device someone holds is in use, and
-    // cannot be removed or have its partitions read again.
+    // cannot be removed, reset or have its partitions read again. A disk in
+    // RAM has no cache to flush.
     let devices: Vec<_> = narf_block::block_devices()
         .into_iter()
+        .filter(|entry| !entry.dev.is_ram_backed())
         .map(|entry| (entry.disk, Arc::downgrade(&entry.dev)))
         .collect();
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();

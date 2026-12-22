@@ -46,7 +46,7 @@
 //!
 //! Not wired, deliberately: PME port service (no platform wake
 //! route yet, #1851), INTx fallback for ports without MSI
-//! (declined, stays unbound as before), and threaded deferral of
+//! (declined when a service needs the vector), and threaded deferral of
 //! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
 //! its existing contract specifies; Linux `pciehp` threads it.
 
@@ -107,6 +107,23 @@ pub fn plan_services(
     PortServices { aer, hotplug, dpc }
 }
 
+/// Narrow the hardware plan to what firmware granted through the
+/// root's `_OSC` ([`crate::pci_osc`]), as Linux
+/// `get_port_device_capability` does with the host bridge's
+/// `native_*` flags:
+///
+/// - AER needs `native_aer` (the AER control bit);
+/// - hot-plug needs `native_pcie_hotplug` (the native hot-plug bit);
+/// - DPC needs `native_aer` too, on root and downstream ports alike,
+///   unless `pcie_ports=dpc-native` (reported here as the DPC bit).
+pub fn gate_services(planned: PortServices, control: u32) -> PortServices {
+    use crate::pci_osc::control as osc;
+    let aer = planned.aer && control & osc::AER != 0;
+    let hotplug = planned.hotplug && control & osc::NATIVE_HOTPLUG != 0;
+    let dpc = planned.dpc && control & (osc::AER | osc::DPC) != 0;
+    PortServices { aer, hotplug, dpc }
+}
+
 /// Slot Control bits this driver sets for a slot with no
 /// attention button, MRL sensor or power controller: master
 /// hot-plug interrupt enable + presence-detect-changed enable
@@ -122,7 +139,9 @@ pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRU
 #[derive(Copy, Clone, Debug)]
 pub struct WiredPort {
     pub addr: crate::BusAddr,
-    pub vector: u8,
+    /// The port's MSI vector; `None` when firmware kept every service
+    /// (`_OSC`) and the port is bound for link setup only.
+    pub vector: Option<u8>,
     pub services: PortServices,
     /// ECAM config base + DPC cap offset when the DPC service is
     /// wired, so `port_isr` can service `dpc_isr` per port.
@@ -136,6 +155,11 @@ pub struct WiredPort {
 }
 
 static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Ports that lost at least one service because the root's `_OSC`
+/// left it with firmware or `pcie_ports=compat` turned it off.
+pub static PORT_SERVICES_WITHHELD_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Ports wired so far (diagnostic / fixture surface).
 pub fn wired_ports() -> Vec<WiredPort> {
@@ -324,27 +348,43 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     });
     // SAFETY: as above.
     let dpc_off = unsafe { crate::pcie_dpc::find_dpc_cap_offset(cfg_phys) };
-    let services = plan_services(port_type, aer_off.is_some(), slot_caps, dpc_off.is_some());
-    if !services.any() {
+    let planned = plan_services(port_type, aer_off.is_some(), slot_caps, dpc_off.is_some());
+    if !planned.any() {
         return Err(ProbeError::NotForThisDriver);
     }
-
-    // MSI first: a port without an MSI capability is declined
-    // before any source is enabled (INTx fallback is remainder).
-    let mut msi =
-        crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
-    let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-    narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
-    // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
-    // affinity, so the interrupt core places the vector.
-    // SAFETY: probe owns this function's config space; handler is
-    // installed before delivery is enabled below.
-    let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
-    if programmed.is_err() {
-        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-        let _ = narf_interrupts::vector::free(vector);
-        return Err(ProbeError::BadDevice);
+    // `_OSC` (Linux `negotiate_os_control` → `get_port_device_capability`):
+    // only the services the root's firmware handed over. A port whose
+    // firmware kept them all still binds, so the link retrain, ASPM and
+    // LTR setup below keep running as before (Linux does those in the
+    // PCI core, independent of the port services); it just gets no
+    // vector.
+    let services = gate_services(planned, crate::pci_osc::native_control(device.addr));
+    if services != planned {
+        PORT_SERVICES_WITHHELD_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+
+    // MSI first: a port with services but no MSI capability is
+    // declined before any source is enabled (INTx fallback is
+    // remainder).
+    let wired = if services.any() {
+        let mut msi =
+            crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
+        let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
+        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+        // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
+        // affinity, so the interrupt core places the vector.
+        // SAFETY: probe owns this function's config space; handler is
+        // installed before delivery is enabled below.
+        let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
+        if programmed.is_err() {
+            let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+            let _ = narf_interrupts::vector::free(vector);
+            return Err(ProbeError::BadDevice);
+        }
+        Some((msi, vector))
+    } else {
+        None
+    };
 
     // Clear stale latched status, then enable the sources, then
     // MSI delivery last — no event can fire into a half-wired port.
@@ -398,12 +438,18 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             }
         }
     }
-    // SAFETY: sources enabled, handler installed, message programmed.
-    if unsafe { crate::msi::enable(&msi) }.is_err() {
-        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-        let _ = narf_interrupts::vector::free(vector);
-        return Err(ProbeError::BadDevice);
-    }
+    let vector = match wired {
+        Some((msi, vector)) => {
+            // SAFETY: sources enabled, handler installed, message programmed.
+            if unsafe { crate::msi::enable(&msi) }.is_err() {
+                let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+                let _ = narf_interrupts::vector::free(vector);
+                return Err(ProbeError::BadDevice);
+            }
+            Some(vector)
+        }
+        None => None,
+    };
 
     // Link downgrade detection + one retrain (#1846): record
     // ports training below capability, then give the link a
@@ -467,13 +513,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             .into_iter()
             .filter(|d| matches!(d.addr, crate::BusAddr::Pcie(a) if a.bus == secondary))
             .collect();
-        crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
-        crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
+        // `_OSC`: a root whose negotiation failed keeps the ASPM
+        // configuration firmware left (Linux `no_aspm`), and LTR needs
+        // the root's LTR grant (Linux `native_ltr`).
+        if crate::pci_osc::aspm_allowed(device.addr) {
+            crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
+            crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
+        }
         // LTR (#1848): enable the mechanism on downstream
         // endpoints preserving firmware latency words;
         // program_ltr had no probe-time caller, so LTR
         // never turned on.
-        crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
+        if crate::pci_osc::native_control(device.addr) & crate::pci_osc::control::LTR != 0 {
+            crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
+        }
     }
     WIRED.lock().push(WiredPort {
         addr: device.addr,
@@ -527,6 +580,9 @@ pub fn rescan_wired_slots() -> usize {
 /// specificity; this is the `pcieport` backstop for root and
 /// downstream ports nobody else claims.
 pub fn register_pci_driver() {
+    // `pcie_ports=` applies on every platform, not only where ACPI
+    // negotiated `_OSC`.
+    crate::pci_osc::apply_cmdline_override();
     crate::driver_match::register(PciMatch {
         name: "pcieport",
         kind: MatchKind::ClassFull {
@@ -608,4 +664,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_port", smoke_pcie_port_service_plan);
+
+    fn smoke_pcie_port_osc_gate() -> TestResult {
+        use crate::pci_osc::control as osc;
+        let all = PortServices {
+            aer: true,
+            hotplug: true,
+            dpc: true,
+        };
+        // No negotiation or pcie_ports=native: nothing withheld.
+        if gate_services(all, osc::ALL) != all {
+            return TestResult::Fail("a full grant must keep every service");
+        }
+        // Firmware grants hot-plug, AER and PCIe Capability control
+        // (no DPC bit: NARF doesn't request it).
+        let granted = gate_services(all, osc::NATIVE_HOTPLUG | osc::AER | osc::PCIE_CAPABILITY);
+        if granted != all {
+            return TestResult::Fail("DPC must follow the root's AER grant");
+        }
+        // Firmware keeps AER: DPC goes with it, hot-plug stays.
+        let no_aer = gate_services(all, osc::NATIVE_HOTPLUG | osc::PCIE_CAPABILITY);
+        if no_aer.aer || no_aer.dpc || !no_aer.hotplug {
+            return TestResult::Fail("refused AER must drop AER and DPC, keep hot-plug");
+        }
+        // Firmware keeps hot-plug (QEMU q35 with ACPI PCI hot-plug).
+        let no_hp = gate_services(all, osc::AER | osc::PCIE_CAPABILITY);
+        if !no_hp.aer || no_hp.hotplug || !no_hp.dpc {
+            return TestResult::Fail("refused hot-plug must drop only hot-plug");
+        }
+        // Refusal, error or no _OSC: zero mask, nothing native.
+        if gate_services(all, 0).any() {
+            return TestResult::Fail("a zero grant must withhold every service");
+        }
+        // A downstream switch port has no AER service, but its DPC
+        // still follows the root's AER grant (Linux `native_aer`).
+        let downstream = PortServices {
+            aer: false,
+            hotplug: true,
+            dpc: true,
+        };
+        if !gate_services(downstream, osc::AER).dpc {
+            return TestResult::Fail("downstream DPC must follow the root's AER grant");
+        }
+        if gate_services(downstream, osc::NATIVE_HOTPLUG).dpc {
+            return TestResult::Fail("downstream DPC without AER control must stay off");
+        }
+        // pcie_ports=dpc-native: DPC without AER control.
+        if !gate_services(downstream, osc::DPC).dpc {
+            return TestResult::Fail("dpc-native must allow DPC without AER control");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_osc_gate);
 }

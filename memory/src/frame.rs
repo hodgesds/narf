@@ -2118,6 +2118,16 @@ pub fn online_node_mask() -> u64 {
     ONLINE_NODE_MASK.load(Ordering::Acquire)
 }
 
+/// `node` if it is online, and so has a kswapd, or else the first node that is.
+/// The CPUs of a node without memory have their reclaim done there.
+pub(crate) fn reclaim_node(node: usize) -> usize {
+    match online_node_mask() {
+        0 => 0,
+        mask if node < MAX_NUMA_NODES && mask & (1 << node) != 0 => node,
+        mask => mask.trailing_zeros() as usize,
+    }
+}
+
 pub fn online_node_count() -> u32 {
     let mask = online_node_mask();
     if mask == 0 {
@@ -2181,6 +2191,10 @@ pub enum AllocContext {
     /// fail the fault. Not a general escape hatch — ordinary demand/mmap/brk
     /// faults stay `User` so userspace still cannot drain the reserve.
     UserReserve,
+    /// Like `User`, for a page whose memory-cgroup charge the caller makes
+    /// itself: one read back from swap belongs to the cgroup it was swapped out
+    /// of, not to the current task's.
+    UserUncharged,
 }
 
 impl AllocContext {
@@ -2193,7 +2207,9 @@ impl AllocContext {
     pub fn migrate_type(self) -> buddy::MigrateType {
         match self {
             AllocContext::Kernel => buddy::MigrateType::Unmovable,
-            AllocContext::User | AllocContext::UserReserve => buddy::MigrateType::Movable,
+            AllocContext::User | AllocContext::UserReserve | AllocContext::UserUncharged => {
+                buddy::MigrateType::Movable
+            }
         }
     }
 }
@@ -2235,7 +2251,7 @@ fn reserve_permits_zoned(
     if crate::reclaim::under_low_watermark_node_zone(node, zone) {
         crate::reclaim::wake_kswapd(node);
     }
-    if ctx == AllocContext::User {
+    if matches!(ctx, AllocContext::User | AllocContext::UserUncharged) {
         if !crate::reclaim::zone_user_alloc_would_breach_reserve(zone) {
             return Ok(());
         }
@@ -2351,10 +2367,10 @@ struct UserCharge(u32);
 /// for `__GFP_ACCOUNT` allocations, and nothing here asks for that — so no
 /// kernel allocation, the heap's included, can be refused by a cgroup.
 ///
-/// A refused user charge queues an OOM kill inside the cgroup that hit its
-/// `memory.max` (run by the OOM reaper, with no lock held) and returns
-/// `ReservePressure`, so a faulting task waits for a reclaim cycle and
-/// retries instead of taking SIGSEGV. A copy-on-write break (`UserReserve`)
+/// A refused user charge asks kswapd to reclaim from the cgroup that hit its
+/// `memory.max` ([`crate::memcg`]), which ends in an OOM kill inside that
+/// cgroup when nothing can be reclaimed, and returns `ReservePressure`, so a
+/// faulting task waits for that and retries instead of taking SIGSEGV. A copy-on-write break (`UserReserve`)
 /// is force-charged past the limit, as Linux does for allocations that must
 /// not fail.
 #[cfg(feature = "cgroup")]
@@ -2363,19 +2379,56 @@ fn charge_user_alloc(
     node: usize,
     bytes: u64,
 ) -> Result<UserCharge, FrameAllocError> {
-    if ctx == AllocContext::Kernel {
+    if matches!(ctx, AllocContext::Kernel | AllocContext::UserUncharged) {
         return Ok(UserCharge(0));
     }
     let force = ctx == AllocContext::UserReserve;
     match crate::cgroup_charge::charge_current(bytes, force) {
         Ok((id, _)) => Ok(UserCharge(id)),
-        Err((id, pid)) => {
-            crate::cgroup_charge::request_memcg_oom(id, pid);
-            let node = node.min(MAX_NUMA_NODES - 1);
-            Err(crate::reclaim::request_reclaim_ticket(node, 1, false)
-                .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure))
-        }
+        Err((id, pid)) => Err(memcg_limit_hit(node, id, pid, bytes)),
     }
+}
+
+/// `memory.max` of cgroup `id` refused `bytes` to `pid`: have memory reclaimed
+/// there. The error to return carries the ticket of that.
+#[cfg(feature = "cgroup")]
+fn memcg_limit_hit(node: usize, id: u32, pid: u64, bytes: u64) -> FrameAllocError {
+    crate::memcg::request_limit_reclaim(node, id, pid, bytes.div_ceil(PAGE_SIZE))
+        .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
+}
+
+/// Allocate a page for contents read back from swap. It is charged to memory
+/// cgroup `id`, which it was charged to when it was swapped out (Linux
+/// `mem_cgroup_swapin_charge_folio`), and to the current task's only when `id`
+/// is 0 or offline.
+///
+/// A page that is only read ahead (`needed` clear) does not have its cgroup
+/// reclaimed when that is at its `memory.max`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn alloc_swapped_in(id: u32, needed: bool) -> Result<PhysFrame, FrameAllocError> {
+    let node = current_cpu_node();
+    #[cfg(feature = "cgroup")]
+    let charge = {
+        let pid = crate::cgroup_charge::current_charge_pid().unwrap_or(0);
+        let charged = match crate::cgroup_charge::charge_memcg(id, PAGE_SIZE) {
+            Ok(0) => crate::cgroup_charge::charge_current(PAGE_SIZE, false),
+            Ok(id) => Ok((id, pid)),
+            Err(id) => Err((id, pid)),
+        };
+        match charged {
+            Ok((id, _)) => UserCharge(id),
+            Err((id, pid)) if needed => return Err(memcg_limit_hit(node, id, pid, PAGE_SIZE)),
+            Err(_) => return Err(FrameAllocError::Exhausted),
+        }
+    };
+    #[cfg(not(feature = "cgroup"))]
+    let charge = {
+        let _ = (id, needed);
+        UserCharge(0)
+    };
+    let frame = crate::mempolicy::alloc_frame_policied_uncharged(node);
+    commit_user_charge(charge, &frame, PAGE_SIZE);
+    frame
 }
 
 #[cfg(not(feature = "cgroup"))]
@@ -2415,6 +2468,9 @@ fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocE
 /// free (`free_frame` / `free_pages`) uncharges the same cgroup. A task with
 /// no memory cgroup, and kernel threads, charge nothing. No-op without the
 /// `cgroup` feature.
+///
+/// A cgroup at its limit first gives up clean page cache of its own, if it has
+/// any; that needs no waiting.
 pub fn charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameAllocError> {
     charge_frame_to_current_as(frame, order, false)
 }
@@ -2434,13 +2490,23 @@ fn charge_frame_to_current_as(
     {
         use crate::cgroup_charge::MemcgPageKind;
         let bytes = PAGE_SIZE << order;
-        let charge = charge_user_alloc(AllocContext::User, current_cpu_node(), bytes)?;
         let kind = if shmem {
             MemcgPageKind::Shmem
         } else {
             MemcgPageKind::File
         };
-        record_frame_charge(frame.start_address(), charge.0, kind, bytes);
+        let mut charged = crate::cgroup_charge::charge_current(bytes, false);
+        // Not for tmpfs, whose callers hold the file's lock: a fault there waits
+        // for reclaim instead.
+        if let (Err((id, _)), MemcgPageKind::File) = (charged, kind) {
+            if crate::memcg::reclaim_file_at_limit(id, 1 << order) != 0 {
+                charged = crate::cgroup_charge::charge_current(bytes, false);
+            }
+        }
+        match charged {
+            Ok((id, _)) => record_frame_charge(frame.start_address(), id, kind, bytes),
+            Err((id, pid)) => return Err(memcg_limit_hit(current_cpu_node(), id, pid, bytes)),
+        }
     }
     #[cfg(not(feature = "cgroup"))]
     let _ = (frame, order, shmem);

@@ -108,6 +108,7 @@ use crate::writeback::{
     self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
 };
 use crate::FsError;
+use narf_memory::memcg::FileReclaimed;
 
 // Allocation under `Inner` (see the module docs) is only deadlock-free while
 // the global allocator never runs a shrinker inline. This is a cross-crate
@@ -296,7 +297,30 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
             count: page_cache_shrinker_count,
             scan: page_cache_shrinker_scan,
         });
+        narf_memory::memcg::register_file_reclaimer(page_cache_reclaim_memcg);
     }
+}
+
+/// The page cache's part of memory-cgroup reclaim: shed up to `nr` clean pages
+/// charged to cgroup `memcg` and below. Allocation-free, and does not wait.
+fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
+    let mut total = FileReclaimed::default();
+    let mut index = 0;
+    while total.freed < nr {
+        // One cache at a time, so that interrupts are not held off for all of
+        // them. A cache that comes or goes meanwhile may be missed.
+        let cache = match PAGE_CACHE_REGISTRY.lock().get(index) {
+            Some(cache) => cache.upgrade(),
+            None => break,
+        };
+        index += 1;
+        if let Some(cache) = cache {
+            let from_cache = cache.shrink_memcg(memcg, nr - total.freed, priority);
+            total.freed += from_cache.freed;
+            total.dirty |= from_cache.dirty;
+        }
+    }
+    total
 }
 
 /// Shrinker `count`: total clean, evictable pages across all live caches.
@@ -764,7 +788,8 @@ pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
 /// A store hit a read-only PTE that maps frame `phys` in a writable shared
 /// mapping: dirty the folio and its inode (Linux `page_mkwrite` →
 /// `folio_mark_dirty`). Returns `false` when `phys` is not a tracked page
-/// (see [`mapped_folio_write_enabled`]); after `true` that function answers
+/// (see [`mapped_folio_write_enabled`]) or its file is an active swap area,
+/// whose blocks the cached page no longer describes; after `true` that function answers
 /// `Some(true)` and the fault path installs the PTE writable.
 ///
 /// Called by the memory crate's `write_notify` hook with an address-space
@@ -774,6 +799,9 @@ pub fn mapped_folio_write_fault(phys: u64) -> bool {
     let Some((mapping, page, folio)) = mapped_owner(phys) else {
         return false;
     };
+    if (mapping.host()).is_some_and(|host| host.refuses_mapped_stores()) {
+        return false;
+    }
     mapping.dirty_folio(page, Some(&folio));
     // A store through the mapping changed the file's data without
     // `write(2)`: Linux `page_mkwrite` updates the times. The hook runs
@@ -2065,6 +2093,72 @@ impl PageCache {
             .filter(|slot| Self::evictable(slot, usize::MAX))
             .map(Slot::pages)
             .sum()
+    }
+
+    /// Evict up to `nr` clean pages charged to memory cgroup `memcg` or to one
+    /// below it, in CLOCK order, and return the number evicted and whether there
+    /// were dirty ones.
+    ///
+    /// There is no list per cgroup, so the clock hand passes over the pages of
+    /// others, which it leaves as they are. It passes over a part of the cache
+    /// that grows as `priority` falls to 0, the whole of it, where recent use
+    /// no longer spares a page either. The lock is dropped now and then.
+    pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
+        /// Entries looked at under one hold of the lock.
+        const CHUNK: usize = 512;
+        let mut freed = 0;
+        let mut dirty = false;
+        let mut left = None;
+        while freed < nr && left != Some(0) {
+            let Some(mut guard) = self.inner.try_lock() else {
+                break;
+            };
+            let g = &mut *guard;
+            let scan = left.get_or_insert_with(|| {
+                let len = g.clock.len();
+                (len >> (2 * priority).min(usize::BITS - 1)).max(len.min(8 * CHUNK))
+            });
+            for _ in 0..CHUNK.min(*scan) {
+                *scan -= 1;
+                let Some(key) = g.clock.pop_front() else {
+                    break;
+                };
+                let Some(slot) = g.folios.get_mut(&key) else {
+                    continue; // stale, as in `evict_one_cold_clean`
+                };
+                let SlotState::Resident {
+                    folio,
+                    dirty: to_write,
+                    writeback,
+                    ..
+                } = &slot.state
+                else {
+                    continue;
+                };
+                let within = |folio: &CacheFolio| {
+                    narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
+                };
+                if !dirty && (*to_write || *writeback) {
+                    dirty = within(folio);
+                }
+                let takes = Self::evictable(slot, nr - freed) && within(folio);
+                if takes && slot.referenced && priority != 0 {
+                    slot.referenced = false;
+                } else if takes {
+                    let pages = slot.pages();
+                    g.folios.remove(&key);
+                    g.resident_pages = g.resident_pages.saturating_sub(pages);
+                    Self::evicted(g, key, pages);
+                    freed += pages;
+                    if freed >= nr {
+                        break;
+                    }
+                    continue;
+                }
+                g.clock.push_back(key);
+            }
+        }
+        FileReclaimed { freed, dirty }
     }
 
     /// Evict up to `nr` cold, clean pages in CLOCK order and return the
