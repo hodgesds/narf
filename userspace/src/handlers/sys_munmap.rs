@@ -187,7 +187,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     let as_key = shm_as_key(&as_ref);
     shm_register_as_owner(as_key, lpid);
     let shm_transaction = shm_mapping_transaction(as_key);
-    let _shm_guard = shm_transaction.lock();
+    let shm_guard = shm_transaction.lock();
     let result: Result<(), i64> = as_ref.with_vma_transaction(|| {
         munmap_current_locked(&as_ref, base, len)?;
         // Keep SysV close accounting in the same VMA transaction as the
@@ -195,6 +195,8 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
         shm_record_fixed_punch(as_key, base.as_u64(), base.as_u64() + len, lpid);
         Ok(())
     });
+    // Throttling a writer sleeps.
+    drop(shm_guard);
     drop(quiesced);
     match result {
         Ok(()) => {

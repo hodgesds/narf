@@ -19,7 +19,9 @@ mod x86_64 {
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    use crate::address_space::{AddressSpace, MremapLimits, Region, RegionPerms};
+    use crate::address_space::{
+        AddressSpace, AddressSpaceError, MremapLimits, Region, RegionPerms,
+    };
     use crate::swap::swap_entry_at;
     use crate::{PhysAddr, VirtAddr, ZramBackend};
 
@@ -219,9 +221,9 @@ mod x86_64 {
     }
     kernel_test_in!("memory/swap", smoke_swap_out_after_fork);
 
-    /// A write fault gives a page its private copy first and repoints the leaf
-    /// second. Reclaim between the two leaves the page alone: the leaf still
-    /// maps the shared original.
+    /// A write fault gives a page its private copy first and installs the leaf
+    /// second. Between the two nothing maps the shared original any more, for
+    /// its other owner may free it, and reclaim leaves the page alone.
     fn smoke_swap_skips_unfinished_cow_break() -> TestResult {
         const BASE: u64 = 0x0000_0080_3328_0000;
         run(|| {
@@ -233,9 +235,12 @@ mod x86_64 {
             // SAFETY: the fixture's live root and shared page.
             unsafe { parent.cow_split_on_write(va(BASE, 0)) }
                 .map_err(|_| TestResult::Fail("COW split"))?;
+            // SAFETY: the fixture's live root.
+            let leaf = unsafe { crate::x86_64::paging::translate(parent.root, va(BASE, 0)) };
+            check(leaf.is_none(), "the split left a leaf to the shared frame")?;
             // SAFETY: the fixture's live root and private resident page.
             let done = unsafe { parent.swap_out_private_batch(va(BASE, 0), 1) };
-            check(done == Ok(0), "swapped a page whose leaf is not its own")?;
+            check(done == Ok(0), "swapped a page that has no leaf")?;
             // SAFETY: as above.
             unsafe { parent.remap_page(va(BASE, 0)) }
                 .map_err(|_| TestResult::Fail("remap after the split"))?;
@@ -397,7 +402,7 @@ mod x86_64 {
     // ── VMA operations exclude swap I/O ──────────────────────────────────
 
     /// While swap is quiesced for a VMA operation, reclaim takes nothing from
-    /// the address space and a swap fault is retried instead of started.
+    /// the address space and a swap fault waits; here, where it cannot, it fails.
     fn smoke_swap_waits_for_vma_operation() -> TestResult {
         const BASE: u64 = 0x0000_0080_33F0_0000;
         run(|| {
@@ -412,7 +417,7 @@ mod x86_64 {
                 // SAFETY: the fixture's live root.
                 let fault = unsafe { space.demand_alloc_page(va(BASE, 0)) };
                 check(
-                    fault.is_ok() && swapped(&space, va(BASE, 0)),
+                    fault == Err(AddressSpaceError::InSwap) && swapped(&space, va(BASE, 0)),
                     "a swap-in started inside a VMA operation",
                 )?;
             }

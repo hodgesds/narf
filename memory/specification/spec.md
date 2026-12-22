@@ -2792,12 +2792,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   any frame is freed; page-in republishes Region ownership before retiring
   slots. A fault on `Evicting` (its swap entry may be committed with the
   write still pending, so its slot is unreadable) or `Loading` neither reads
-  a slot nor maps a page: it returns for a retry until the batch publishes
-  or restores the leaf. A fault on `Swapped`
+  a slot nor maps a page: it waits until the batch publishes or restores the
+  leaf, and fails with `InSwap` where it may not sleep and the batch does not
+  finish soon. A fault on `Swapped`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
-  slots as one backend batch. Shared, COW, file-backed, and locked pages are
-  ineligible until reverse-map/slot-sharing semantics are defined.
+  slots as one backend batch. Fork gives the child a reference to each slot.
+  Shared, file-backed and locked pages, and pages another address space still
+  shares copy-on-write, stay resident.
+- A COW break removes a leaf that still maps the shared frame, and retires its
+  translations, before it drops this owner's reference (`ptep_clear_flush`);
+  `remap_page` or a fault then installs the private copy.
 
 - **Soft-dirty tracking takes write access and nothing else.**
   `clear_refs(SoftDirty)` (x86_64 only, Linux `CONFIG_MEM_SOFT_DIRTY`) first

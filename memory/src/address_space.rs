@@ -3669,8 +3669,10 @@ impl AddressSpace {
         hints.pages[index] = page.as_u64();
         hints.len += 1;
         drop(hints);
-        drop(regions);
+        // Before the region lock goes: whoever holds it next takes an absent
+        // leaf for a flushed one, and may free the frame.
         self.flush_region_broadcast(page, 1);
+        drop(regions);
         Ok(true)
     }
 
@@ -10050,8 +10052,7 @@ impl AddressSpace {
     /// authoritative, the PTE can lag it. `cow_split_on_write` repoints
     /// `region.phys[i]` to the fresh private frame, but the PTE is only
     /// rewritten by the SEPARATE `remap_page` (the #PF handler calls both;
-    /// on aarch64 a caller that splits without remapping leaves the PTE
-    /// pointing at the OLD, already-freed frame). Freeing the PTE target there would
+    /// between the two the page has no leaf). Freeing the PTE target there would
     /// double-free the old frame — the root of the "marginal-buddy"
     /// corruption. Freeing `region.phys[i]` frees exactly the frame this
     /// region owns, regardless of PTE drift.
@@ -11115,9 +11116,8 @@ impl AddressSpace {
                     continue;
                 }
                 // A write fault that just gave the page a private copy has
-                // not repointed the leaf yet (`remap_page`): what the leaf
-                // maps is still the shared original. From the record below
-                // on, only this batch changes the leaf.
+                // not installed its leaf yet (`remap_page`). From the record
+                // below on, only this batch changes the leaf.
                 // SAFETY: the region lock keeps this live root's tables.
                 if unsafe { crate::x86_64::paging::translate(self.root, VirtAddr::new(va)) }
                     != Some(phys)
@@ -11417,8 +11417,12 @@ impl AddressSpace {
                     // the kernel's own access has interrupts masked, and the
                     // batch or VMA operation it waits for may need this CPU.
                     SwapInClaim::Busy if wait.pause() => {}
-                    // Not a task. Returning Ok retries the access.
-                    SwapInClaim::Busy => return Ok(()),
+                    // Not a task, or one that may not sleep: the owner of the
+                    // batch may need this very CPU, so do not wait for ever.
+                    // The access fails, as Linux's does with page faults
+                    // disabled.
+                    SwapInClaim::Busy if wait.gave_up() => return Err(AddressSpaceError::InSwap),
+                    SwapInClaim::Busy => {}
                     SwapInClaim::Batch(batch) => {
                         self.load_swapped_pages(&batch)
                             .map_err(|error| match error {
@@ -15448,7 +15452,7 @@ impl AddressSpace {
     /// Find the region containing `vaddr`, allocate a fresh frame,
     /// memcpy the old shared frame's contents into it, replace the
     /// region's per-page phys entry with the new frame,
-    /// `dec_ref` the old frame. On x86_64 a leaf that still maps the old
+    /// `dec_ref` the old frame. A leaf that still maps the old
     /// frame is removed first. The caller is responsible for re-materialising
     /// the affected page in the live page-table tree (a real
     /// page-fault handler would do that on the way back out of
@@ -15632,6 +15636,17 @@ impl AddressSpace {
                         if crate::x86_64::paging::translate(self.root, page_va) == Some(old_phys) {
                             let _ = crate::x86_64::paging::unmap_4kb_local(self.root, page_va);
                             self.flush_region_broadcast(page_va, 1);
+                        }
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let page_va = VirtAddr::new(v);
+                    // SAFETY: live root (caller contract) under its region
+                    // lock; `unmap_4kb` broadcasts the invalidation itself.
+                    unsafe {
+                        if crate::aarch64::paging::translate(self.root, page_va) == Some(old_phys) {
+                            let _ = crate::aarch64::paging::unmap_4kb(self.root, page_va);
                         }
                     }
                 }

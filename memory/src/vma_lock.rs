@@ -158,17 +158,31 @@ impl Drop for SwapQuiesced<'_> {
 pub(super) struct SwapWait<'a> {
     owner: &'a VmaLock,
     attempt: u32,
+    /// Pauses in which the caller could not let anything else run.
+    spins: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl<'a> SwapWait<'a> {
     pub(super) fn new(owner: &'a VmaLock) -> Self {
-        Self { owner, attempt: 0 }
+        Self {
+            owner,
+            attempt: 0,
+            spins: 0,
+        }
+    }
+
+    /// Whether a caller that cannot sleep has waited for long enough.
+    pub(super) fn gave_up(&self) -> bool {
+        self.spins >= NO_TASK_SPINS
     }
 
     /// [`pause`] once. The caller holds no spinlock.
     pub(super) fn pause(&mut self) -> bool {
         let paused = pause(self.attempt);
+        if !paused {
+            self.spins += 1;
+        }
         if self.attempt < STARVED_AFTER {
             self.attempt += 1;
             if self.attempt == STARVED_AFTER {

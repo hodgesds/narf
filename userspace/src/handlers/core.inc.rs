@@ -1517,16 +1517,20 @@ impl narf_filesystem::procfs::ProcFile for NarfMmOrphansFile {
     }
 }
 
+/// Whether the caller may not sleep. A BPF program's load from a user
+/// buffer, for one, faults like this.
+fn in_atomic_context() -> bool {
+    narf_scheduler::stackful::preempt_count() != 0
+        || narf_rcu::reader_nesting() != 0
+        || narf_lib::context::in_irq()
+}
+
 /// `narf_memory`'s wait for a swap batch. Yielding is enough while the batch
 /// only needs its CPU back; one that waits for a disk, or whose task has a
 /// lower real-time priority than this one, needs this task to sleep.
 fn wait_for_swap_batch(attempt: u32) -> bool {
     const YIELDS: u32 = 16;
-    // A BPF program's load of a demand-paged buffer, for one, faults here.
-    if narf_scheduler::stackful::preempt_count() != 0
-        || narf_rcu::reader_nesting() != 0
-        || narf_lib::context::in_irq()
-    {
+    if in_atomic_context() {
         return false;
     }
     if attempt < YIELDS || narf_scheduler::stackful::current_stackful_waker().is_none() {
@@ -1557,7 +1561,7 @@ fn wait_for_demand_owner(
     let _record = narf_scheduler::stackful::record_stack_wait(stack_wait.as_ref());
     // No fallback spin inside an executor poll or an IRQ handler. A synchronous
     // caller without its own stack cannot wait for another task to run.
-    if narf_scheduler::stackful::current_stackful_waker().is_none() {
+    if in_atomic_context() || narf_scheduler::stackful::current_stackful_waker().is_none() {
         return Err(narf_memory::AddressSpaceError::NotImplemented);
     }
     struct SignalWait {
@@ -13109,7 +13113,22 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     // (or the word crosses a page / doesn't resolve), skip the write but still
     // fire the wake below — the counter bump covers any waiter on this uaddr.
     let root = entry.as_root;
-    if root.as_u64() != 0 {
+    // Linux uses `put_user`: the word's page may be in swap, or still shared
+    // copy-on-write, and only a fault puts either right.
+    let written = root.as_u64() != 0
+        && current_address_space()
+            .filter(|space| space.root == root)
+            .is_some_and(|space| {
+                let access = narf_memory::RemoteAccess {
+                    write: true,
+                    force: false,
+                    expand_stack: None,
+                };
+                let zero = narf_memory::RemoteBuf::Write(&[0u8; 4]);
+                // SAFETY: the exiting task's own live address space.
+                unsafe { space.access_remote(uaddr, zero, access) == 4 }
+            });
+    if root.as_u64() != 0 && !written {
         let page = uaddr & !0xFFFu64;
         let off = uaddr & 0xFFFu64;
         // A 4-byte futex word crossing a page boundary is structurally invalid
