@@ -14361,6 +14361,7 @@ async fn msc_fixture_scsi_command(fake: &FakeBot) -> Result<(), &'static str> {
     use narf_block::scsi_device::{host_status, ScsiData};
     let mut devs = fake_attach(fake).await.map_err(|_| "attach failed")?;
     let dev = devs.remove(0);
+    let ways = crate::msc::DeviceWays::default();
     // INQUIRY with more room than there is data.
     let mut data = [0u8; 96];
     let r = dev
@@ -14369,6 +14370,7 @@ async fn msc_fixture_scsi_command(fake: &FakeBot) -> Result<(), &'static str> {
             &[0x12, 0, 0, 0, 96, 0],
             ScsiData::In(&mut data),
             1_000,
+            &ways,
         )
         .await;
     if !r.is_good() || r.resid != 60 || &data[8..12] != b"NARF" {
@@ -14378,7 +14380,7 @@ async fn msc_fixture_scsi_command(fake: &FakeBot) -> Result<(), &'static str> {
     let sectors = [0x5au8; 1024];
     let write = [0x2a, 0, 0, 0, 0, 7, 0, 0, 2, 0];
     let r = dev
-        .scsi_command(fake, &write, ScsiData::Out(&sectors), 1_000)
+        .scsi_command(fake, &write, ScsiData::Out(&sectors), 1_000, &ways)
         .await;
     if !r.is_good() || r.resid != 0 {
         return Err("WRITE(10)");
@@ -14386,7 +14388,7 @@ async fn msc_fixture_scsi_command(fake: &FakeBot) -> Result<(), &'static str> {
     let mut back = [0u8; 1024];
     let read = [0x28, 0, 0, 0, 0, 7, 0, 0, 2, 0];
     let r = dev
-        .scsi_command(fake, &read, ScsiData::In(&mut back), 1_000)
+        .scsi_command(fake, &read, ScsiData::In(&mut back), 1_000, &ways)
         .await;
     if !r.is_good() || back != sectors {
         return Err("READ(10)");
@@ -14395,7 +14397,7 @@ async fn msc_fixture_scsi_command(fake: &FakeBot) -> Result<(), &'static str> {
     let before = fake.stats().cbw_opcode_count(0x28);
     let past = [0x28, 0, 0, 0, 0x10, 0, 0, 0, 1, 0];
     let r = dev
-        .scsi_command(fake, &past, ScsiData::In(&mut back[..512]), 1_000)
+        .scsi_command(fake, &past, ScsiData::In(&mut back[..512]), 1_000, &ways)
         .await;
     let Some(sense) = r.sense_header() else {
         return Err("no sense data with CHECK CONDITION");
@@ -14414,13 +14416,15 @@ async fn msc_fixture_scsi_command(fake: &FakeBot) -> Result<(), &'static str> {
         } else {
             fake.set_corrupt_csw_once();
         }
-        let r = dev.scsi_command(fake, &[0; 6], ScsiData::None, 1_000).await;
+        let r = dev
+            .scsi_command(fake, &[0; 6], ScsiData::None, 1_000, &ways)
+            .await;
         if r.host != host_status::DID_ERROR || fake.stats().bot_resets != resets + 1 {
             return Err("a broken status stage must end in a reset and DID_ERROR");
         }
     }
     let r = dev
-        .scsi_command(fake, &[0; 17], ScsiData::None, 1_000)
+        .scsi_command(fake, &[0; 17], ScsiData::None, 1_000, &ways)
         .await;
     if r.host != host_status::DID_ABORT {
         return Err("a command longer than a CBW holds");

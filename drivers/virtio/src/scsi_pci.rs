@@ -98,7 +98,7 @@ pub struct VirtioScsiPci {
     eventq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmdq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmd_gate: AtomicBool,
-    /// Guards `pool` and the order on the controlq.
+    /// One task-management function at a time.
     ctrl_gate: AtomicBool,
     dma: DmaDevice,
     next_id: AtomicU64,
@@ -111,8 +111,6 @@ pub struct VirtioScsiPci {
     _ctrl_buf: DmaBuffer,
     _event_buf: DmaBuffer,
     _cmd_buf: DmaBuffer,
-    /// Task-management scratch (request at +0, response at +0x800).
-    pool: DmaBuffer,
     ctrl_notify_off: u16,
     cmd_notify_off: u16,
     pub irq_vector: Option<u8>,
@@ -234,8 +232,6 @@ impl VirtioScsiPci {
         unsafe {
             core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
         }
-        let pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         let dev = Self {
             common,
@@ -257,7 +253,6 @@ impl VirtioScsiPci {
             _ctrl_buf: ctrl_buf,
             _event_buf: event_buf,
             _cmd_buf: cmd_buf,
-            pool,
             ctrl_notify_off,
             cmd_notify_off,
             irq_vector: None,
@@ -448,23 +443,7 @@ impl VirtioScsiPci {
                 idx,
             );
         }
-        let ended_by = |ms: u64| {
-            narf_scheduler::responsive_spin_until(
-                || {
-                    let mut g = queue.lock();
-                    let Some(q) = g.as_mut() else { return false };
-                    while let Some((used, _)) = q.poll_used() {
-                        // Another one is a command that was given up.
-                        q.free_chain(used);
-                        if used == u32::from(head) {
-                            return true;
-                        }
-                    }
-                    false
-                },
-                narf_time::Deadline::after_ms(ms),
-            )
-        };
+        let ended_by = |ms: u64| ended_by(queue, head, ms);
         let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
         if !ended_by(timeout.into()) {
             // `virtscsi_abort`.
@@ -501,40 +480,35 @@ impl VirtioScsiPci {
         lun: u16,
         tag: u64,
     ) -> Result<u8, VirtioPciError> {
-        let _gate = ReqGate::acquire(&self.ctrl_gate);
-        let req = encode_tmf_req(subtype, target, lun, tag);
-        let req_size = core::mem::size_of::<VirtioScsiCtrlTmfReq>();
-        let pool_phys = self.pool.dma_addr().raw();
-        let req_phys = pool_phys;
-        let resp_phys = pool_phys + 0x800;
-        // SAFETY: identity-mapped DMA, packed struct.
+        const OFF_RESP: usize = 0x40;
+        const REQ_LEN: usize = core::mem::size_of::<VirtioScsiCtrlTmfReq>();
+        const _: () = assert!(REQ_LEN <= OFF_RESP);
+
+        // A buffer of its own: after a timeout the device still has it.
+        let buf = narf_io::dma_alloc_coherent(&self.dma, OFF_RESP + 1, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::OutOfMemory)?;
+        // SAFETY: a buffer of `OFF_RESP + 1` bytes that no device has been
+        // told of; the packed request is plain bytes.
         unsafe {
-            let src = &req as *const _ as *const u8;
-            for i in 0..req_size {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(req_phys + i as u64).kernel_mut_ptr::<u8>(),
-                    *src.add(i),
-                );
-            }
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(resp_phys).kernel_mut_ptr::<u8>(),
-                0xFF,
-            );
+            buf.cpu_mut_ptr::<VirtioScsiCtrlTmfReq>()
+                .write_unaligned(encode_tmf_req(subtype, target, lun, tag));
+            buf.cpu_mut_ptr::<u8>().add(OFF_RESP).write(0xff);
         }
         let descs = [
             VirtqDesc {
-                addr: req_phys,
-                len: req_size as u32,
+                addr: buf.dma_addr().raw(),
+                len: REQ_LEN as u32,
                 flags: 0,
                 next: 0,
             },
             VirtqDesc {
-                addr: resp_phys,
+                addr: buf.dma_addr_at(OFF_RESP as u64).raw(),
                 len: 1,
                 flags: VIRTQ_DESC_F_WRITE,
                 next: 0,
             },
         ];
+        let _gate = ReqGate::acquire(&self.ctrl_gate);
         let head = {
             let mut g = self.ctrlq.lock();
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
@@ -546,40 +520,13 @@ impl VirtioScsiPci {
         unsafe {
             self.notify.write16(off, CTRLQ_IDX);
         }
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
-        // while waiting for the device to publish a used-ring entry.
-        let mut q_err = false;
-        let done = narf_scheduler::responsive_spin_until(
-            || {
-                let elem = {
-                    let mut g = self.ctrlq.lock();
-                    match g.as_mut() {
-                        Some(q) => q.poll_used(),
-                        None => {
-                            q_err = true;
-                            return true;
-                        }
-                    }
-                };
-                matches!(elem, Some((id, _)) if id == head as u32)
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if q_err {
-            return Err(VirtioPciError::NoQueues);
-        }
-        if !done {
+        if !ended_by(&self.ctrlq, head, 1_000) {
+            // The device may still write there.
+            core::mem::forget(buf);
             return Err(VirtioPciError::CompletionTimeout);
         }
-        // SAFETY: identity-mapped DMA.
-        let response = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(resp_phys).kernel_ptr::<u8>())
-        };
-        let mut g = self.ctrlq.lock();
-        if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
-        }
-        Ok(response)
+        // SAFETY: the device has given the buffer back.
+        Ok(unsafe { buf.cpu_ptr::<u8>().add(OFF_RESP).read_volatile() })
     }
 
     /// Convenience wrapper for REPORT LUNS (SPC-4 §6.33). Allocates
@@ -602,6 +549,41 @@ impl VirtioScsiPci {
         match sectors {
             0 => MAX_TRANSFER as u32,
             n => n.saturating_mul(512).min(MAX_TRANSFER as u32),
+        }
+    }
+}
+
+/// Wait until the device has given chain `head` of `queue` back, `ms` at most.
+/// Other tasks run meanwhile: a command may take as long as its sender said.
+fn ended_by(queue: &IrqSafeSpinLock<Option<Virtqueue>>, head: u16, ms: u64) -> bool {
+    let ended = || {
+        let mut g = queue.lock();
+        let Some(q) = g.as_mut() else { return false };
+        while let Some((used, _)) = q.poll_used() {
+            // Another one is a command that was given up.
+            q.free_chain(used);
+            if used == u32::from(head) {
+                return true;
+            }
+        }
+        false
+    };
+    let deadline = narf_time::Deadline::after_ms(ms);
+    loop {
+        // One that ends right now has ended.
+        let late = deadline.expired();
+        if ended() {
+            return true;
+        }
+        if late {
+            return false;
+        }
+        if !narf_scheduler::cooperative_yield() {
+            // Nothing to give way to: at boot, for one.
+            let step = narf_time::Deadline::after_ms(1);
+            if narf_scheduler::responsive_spin_until(ended, step) {
+                return true;
+            }
         }
     }
 }

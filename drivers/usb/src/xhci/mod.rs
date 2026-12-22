@@ -815,6 +815,8 @@ pub struct EndpointState {
     pub dci: u8,
     pub max_packet: u16,
     pub kind: EndpointKind,
+    /// What it was configured with, to configure it again.
+    config: EndpointConfig,
     /// Transfer ring backing the endpoint. Slots 0..CTRL_TR_TRBS-1
     /// are usable Normal/Setup/Data/Status TRBs; the last slot
     /// (CTRL_TR_TRBS-1) is reserved for a Link TRB pointing back
@@ -6076,6 +6078,7 @@ impl Xhci {
                 dci,
                 max_packet: params.max_packet,
                 kind: ep.kind,
+                config: endpoints[ep_index],
                 tr,
                 dma_buf,
                 pcs: 1,
@@ -7033,8 +7036,79 @@ impl Xhci {
     /// stopped it, and [`Self::reset_endpoint`] must run before it moves
     /// data again.
     pub fn endpoint_halted(&self, slot_id: u8, generation: u64, dci: u8) -> bool {
-        self.endpoint_context_snapshot(slot_id, generation, dci)
-            .is_ok_and(|(state, _)| state == 2)
+        let devices = self.devices.lock();
+        devices
+            .get(usize::from(slot_id))
+            .and_then(Option::as_ref)
+            .filter(|device| device.generation == generation && (1..=31).contains(&dci))
+            .is_some_and(|device| self.read_endpoint_context(device, dci).0 == 2)
+    }
+
+    /// Have an endpoint start over at DATA0, as the device does after
+    /// CLEAR_FEATURE(ENDPOINT_HALT) (`xhci_endpoint_reset`).
+    /// [`Self::reset_endpoint`] does that for a halted one; the controller
+    /// takes no Reset Endpoint for any other, which is dropped and added again.
+    /// Waits for others' use of the slot.
+    pub async fn restart_endpoint(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        dci: u8,
+    ) -> Result<(), XhciError> {
+        let patience = narf_time::Deadline::after_ms(2_000);
+        loop {
+            let result = if self.endpoint_halted(slot_id, generation, dci) {
+                self.reset_endpoint(slot_id, generation, dci).await
+            } else {
+                self.reconfigure_endpoint(slot_id, generation, dci).await
+            };
+            match result {
+                Err(XhciError::NotReady) if !patience.expired() => {
+                    narf_scheduler::yield_now().await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Drop an idle endpoint and add it again.
+    async fn reconfigure_endpoint(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        dci: u8,
+    ) -> Result<(), XhciError> {
+        let config = {
+            let devices = self.devices.lock();
+            let ep = devices
+                .get(usize::from(slot_id))
+                .and_then(Option::as_ref)
+                .filter(|device| device.generation == generation)
+                .ok_or(XhciError::CmdFailed(0xFD))?
+                .eps
+                .get(dci_ep_index(dci)?)
+                .and_then(Option::as_ref)
+                .ok_or(XhciError::CmdFailed(0xFA))?;
+            if ep.streams.is_some() {
+                return Err(XhciError::CmdFailed(0xF8));
+            }
+            ep.config
+        };
+        self.drop_endpoints_generation(slot_id, generation, &[dci])
+            .await?;
+        let patience = narf_time::Deadline::after_ms(2_000);
+        loop {
+            let added = self
+                .configure_endpoints_generation(slot_id, generation, &[config])
+                .await;
+            match added {
+                // It must not stay away because of a control transfer.
+                Err(XhciError::NotReady) if !patience.expired() => {
+                    narf_scheduler::yield_now().await;
+                }
+                added => return added,
+            }
+        }
     }
 
     /// The kind of endpoint `dci` of `slot_id` in its current generation,
@@ -7158,6 +7232,32 @@ impl Xhci {
     /// errors/cancellation keep the endpoint/page and slot claim closed.
     pub async fn stop_bulk(&self, token: &BulkToken) -> Result<(), XhciError> {
         bulk_stop::run(self, token).await
+    }
+
+    /// Take a bulk TD off its endpoint, whether that runs
+    /// ([`Self::stop_bulk`]) or has halted ([`Self::reset_endpoint`]). Waits
+    /// for others' use of the slot.
+    pub async fn retire_bulk(&self, token: &BulkToken) -> Result<(), XhciError> {
+        let (slot, generation, dci) = (token.slot(), token.generation(), token.endpoint());
+        let patience = narf_time::Deadline::after_ms(2_000);
+        loop {
+            let halted = self.endpoint_halted(slot, generation, dci);
+            let result = if halted {
+                self.reset_endpoint(slot, generation, dci).await
+            } else {
+                self.stop_bulk(token).await
+            };
+            match result {
+                Err(error)
+                    if !patience.expired()
+                        && (matches!(error, XhciError::NotReady)
+                            || self.endpoint_halted(slot, generation, dci) != halted) =>
+                {
+                    narf_scheduler::yield_now().await;
+                }
+                result => return result,
+            }
+        }
     }
 
     fn validate_bulk(&self, token: &BulkToken) -> Result<(), XhciError> {
@@ -7337,7 +7437,7 @@ impl Xhci {
                 return Ok(moved);
             }
             if deadline.expired() {
-                self.stop_bulk(token).await?;
+                let _ = self.retire_bulk(token).await;
                 return Err(XhciError::CmdTimeout);
             }
             narf_scheduler::yield_now().await;

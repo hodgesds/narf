@@ -41,7 +41,7 @@ device to the highest-specificity matching probe.
 | `narf-drivers-virtio` (rng)      | 0x1AF4 : 0x1044 | requestq + polled `read_bytes(out)` entropy fetch |
 | `narf-drivers-virtio` (balloon)  | 0x1AF4 : 0x1045 | inflate + deflate queues + `inflate(pfns)` / `deflate(pfns)` polled |
 | `narf-drivers-virtio` (console)  | 0x1AF4 : 0x1043 / 0x1003 | receiveq + transmitq + emerg_wr cfg + write_bytes / read_bytes + MSI-X (receiveq) |
-| `narf-drivers-virtio` (scsi)     | 0x1AF4 : 0x1048 | controlq + eventq + cmdq[0] + submit_cmd + submit_tmf + REPORT LUNS + MSI-X (cmdq[0]) |
+| `narf-drivers-virtio` (scsi)     | 0x1AF4 : 0x1048 | controlq + eventq + cmdq[0] + command + submit_tmf + REPORT LUNS + MSI-X (cmdq[0]) |
 | `narf-drivers-virtio` (9p)       | 0x1AF4 : 0x1009 | requestq + 9P2000.L `tversion` / `tattach` / `twalk` / `tlopen` / `tread` / `tclunk` live ops + MSI-X |
 | `narf-drivers-virtio` (fs)       | 0x1AF4 : 0x105A | hiprio + request[0] + FUSE submit + `fuse_init`/`fuse_lookup`/`fuse_read` + MSI-X (request[0]) |
 | `narf-drivers-virtio` (vsock)    | 0x1AF4 : 0x1053 | rx + tx + event queues + send/recv/drain_events + MSI-X (rx) |

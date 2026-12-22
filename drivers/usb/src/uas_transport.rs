@@ -60,6 +60,9 @@ pub struct Outstanding {
     /// A task-management abort has been issued for this tag;
     /// its completion arrives as a Response IU, not Sense.
     pub aborting: bool,
+    /// A logical unit reset has ended the task at the device,
+    /// which says nothing more of it.
+    pub reset: bool,
 }
 
 /// How a command completed.
@@ -102,6 +105,9 @@ pub struct UasTransport {
     state: TransportState,
     depth_cap: u32,
     outstanding: [Option<Outstanding>; MAX_TAGS as usize],
+    /// The reset that a drain is for is done: the last outstanding
+    /// command to go ends the drain.
+    reset_done: bool,
 }
 
 impl UasTransport {
@@ -117,6 +123,7 @@ impl UasTransport {
             state: TransportState::Running,
             depth_cap: streams.min(MAX_TAGS),
             outstanding: [None; MAX_TAGS as usize],
+            reset_done: false,
         })
     }
 
@@ -185,6 +192,7 @@ impl UasTransport {
             direction,
             data_remaining: data_len,
             aborting: false,
+            reset: false,
         });
         Ok(tag)
     }
@@ -223,6 +231,7 @@ impl UasTransport {
             return Completion::UnknownTag { tag };
         };
         let cmd = self.outstanding[index].take().expect("position found");
+        self.settle();
         if status == STATUS_GOOD {
             Completion::Good {
                 tag,
@@ -262,6 +271,7 @@ impl UasTransport {
             return Completion::UnknownTag { tag };
         };
         let cmd = self.outstanding[index].take().expect("position found");
+        self.settle();
         Completion::TaskManaged { tag, lun: cmd.lun }
     }
 
@@ -269,8 +279,34 @@ impl UasTransport {
     /// new admissions until every outstanding command has
     /// completed or the caller declares the transport dead.
     pub fn begin_drain(&mut self) {
+        self.reset_done = false;
         if self.state == TransportState::Running {
             self.state = TransportState::Draining;
+        }
+    }
+
+    /// The device has confirmed the reset of `lun` that the drain is
+    /// for: its tasks are gone, and the transport runs again as
+    /// soon as no command is outstanding.
+    pub fn finish_reset(&mut self, lun: u8) {
+        for cmd in self.outstanding.iter_mut().flatten() {
+            cmd.reset |= cmd.lun == lun;
+        }
+        self.reset_done = true;
+        self.settle();
+    }
+
+    /// Whether a reset has ended the task of `tag`.
+    pub fn was_reset(&self, tag: u32) -> bool {
+        self.outstanding
+            .iter()
+            .flatten()
+            .any(|cmd| cmd.tag == tag && cmd.reset)
+    }
+
+    fn settle(&mut self) {
+        if self.reset_done && self.end_drain() {
+            self.reset_done = false;
         }
     }
 
@@ -519,7 +555,7 @@ impl UasPipes for Xhci {
             .map_err(MscError::Xhci)
     }
     async fn stop_td(&self, token: &BulkToken) -> Result<(), MscError> {
-        self.stop_bulk(token).await.map_err(MscError::Xhci)
+        self.retire_bulk(token).await.map_err(MscError::Xhci)
     }
     async fn reset_pipe(&self, slot_id: u8, dci: u8) -> Result<(), MscError> {
         let generation = self
@@ -949,12 +985,13 @@ async fn exchange_admitted<P: UasPipes>(
         if moved.is_none() && reply.is_some_and(|r| r.status != STATUS_GOOD) {
             // A command that failed may never get to its data phase:
             // take the transfer back (Linux `uas_stat_cmplt`).
-            if let Some(token) = data_token.take() {
-                if let Err(e) = pipes.stop_td(&token).await {
+            if let Some(token) = &data_token {
+                if let Err(e) = pipes.stop_td(token).await {
                     abort_tag(pipes, shared, lun, tag, &mut status_token, &mut data_token).await;
                     return Err(e);
                 }
             }
+            data_token = None;
             moved = Some(0);
         }
         if let (Some(mut r), Some(n)) = (reply, moved) {
@@ -964,6 +1001,18 @@ async fn exchange_admitted<P: UasPipes>(
             return Ok(r);
         }
         if !progressed {
+            if shared.core.lock().was_reset(tag) {
+                // `uas_zap_pending`. Without sense data it is sent again,
+                // where the UNIT ATTENTION of the reset is found.
+                if let Some(token) = status_token.take() {
+                    let _ = pipes.stop_td(&token).await;
+                }
+                if let Some(token) = data_token.take() {
+                    let _ = pipes.stop_td(&token).await;
+                }
+                shared.core.lock().complete_response(tag);
+                return Err(MscError::CswStatus(1));
+            }
             narf_scheduler::yield_now().await;
         }
     }
@@ -999,7 +1048,7 @@ async fn abort_tag<P: UasPipes>(
             // Other tags may still be outstanding; the drain
             // ends when they complete or abort in turn. If the
             // queue is already empty this reopens admission.
-            shared.core.lock().end_drain();
+            shared.core.lock().finish_reset(lun);
         } else {
             shared.teardown();
         }
@@ -1085,7 +1134,7 @@ pub async fn uas_logical_unit_reset<P: UasPipes>(
     shared.core.lock().begin_drain();
     let ok = task_mgmt(pipes, shared, lun, uas::TMF_LOGICAL_UNIT_RESET, 0).await;
     if ok {
-        shared.core.lock().end_drain();
+        shared.core.lock().finish_reset(lun);
         Ok(())
     } else {
         shared.teardown();
@@ -1609,6 +1658,34 @@ mod tests {
         assert_eq!(shared.state(), TransportState::Running);
     }
 
+    /// A reset with a command outstanding on each of two units: the one of
+    /// the unit that was reset is over, and the transport runs again when
+    /// both are gone.
+    fn reset_with_commands_outstanding() -> Result<(), &'static str> {
+        let mut uas = UasTransport::new(4).ok_or("four streams")?;
+        let ours = uas.admit(0, DataDirection::In, 512).map_err(|_| "admit")?;
+        let other = uas.admit(1, DataDirection::In, 512).map_err(|_| "admit")?;
+        uas.begin_drain();
+        uas.finish_reset(0);
+        if !uas.was_reset(ours) || uas.was_reset(other) {
+            return Err("a reset ends the tasks of its unit");
+        }
+        uas.complete_response(ours);
+        if uas.state() != TransportState::Draining {
+            return Err("a command is still outstanding");
+        }
+        uas.complete_sense(other, STATUS_GOOD);
+        if uas.state() != TransportState::Running {
+            return Err("the last command must end the drain");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_ends_the_drain() {
+        reset_with_commands_outstanding().unwrap();
+    }
+
     #[test]
     fn live_exchange_wrong_tag_aborts_via_tmf() {
         let (fixture, shared) = fixture_shared();
@@ -1653,7 +1730,7 @@ mod tests {
             Ok(512) if out[0..4] == 0x1234u32.to_be_bytes() => {}
             _ => return TestResult::Fail("UAS fixture READ did not complete over streams"),
         }
-        if let Err(e) = failed_read(&fixture, &shared) {
+        if let Err(e) = failed_read(&fixture, &shared).and(reset_with_commands_outstanding()) {
             return TestResult::Fail(e);
         }
         fixture.state.lock().wrong_tag_next = true;

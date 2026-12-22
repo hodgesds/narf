@@ -241,4 +241,32 @@ impl Bus for Xhci {
         }
         Ok(())
     }
+    fn release(&self, plan: &Plan) {
+        let mut devices = self.devices.lock();
+        let Some(d) = devices
+            .get_mut(usize::from(plan.identity.slot))
+            .and_then(Option::as_mut)
+            .filter(|d| d.generation == plan.identity.generation)
+        else {
+            return;
+        };
+        let Some(ep) = d
+            .eps
+            .get_mut(usize::from(plan.identity.dci - 2))
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+        if ep.kind.is_isochronous() {
+            // Nothing recovers a halted one.
+            return;
+        }
+        let released = match ep.streams.as_mut().filter(|_| plan.identity.stream != 0) {
+            Some(streams) => streams.owners.cancel_stop(plan.identity),
+            None => ep.bulk.cancel_stop(plan.identity),
+        };
+        if released.is_ok() {
+            d.endpoint_configuration = false;
+        }
+    }
 }

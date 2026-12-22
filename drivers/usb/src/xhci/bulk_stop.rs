@@ -109,15 +109,27 @@ pub(super) trait Bus: Sync {
     fn context(&self, plan: &Plan) -> Result<Context, Self::Error>;
     fn purge_events(&self, plan: &Plan) -> Result<(), Self::Error>;
     fn commit(&self, plan: Plan) -> Result<(), Self::Error>;
+    /// Give the claim back: no command took effect, and the endpoint still
+    /// holds its TD.
+    fn release(&self, _plan: &Plan) {}
 }
-/// On every cancellation/error the retained bus claim remains closed. This
-/// profile does not recover Halted endpoints or reset a USB device data toggle.
+/// Once a command may have taken effect, every cancellation/error leaves the
+/// retained bus claim closed. This profile does not recover Halted endpoints
+/// or reset a USB device data toggle: their claim is released, for the
+/// recovery that does.
 pub(super) async fn run<B: Bus>(bus: &B, token: &Token) -> Result<(), B::Error> {
     let plan = bus.claim(token)?;
     if bus.context(&plan)?.state != 1 {
+        bus.release(&plan);
         return Err(Error::State.into());
     }
-    bus.command(plan.command(15, 0)).await?;
+    if let Err(error) = bus.command(plan.command(15, 0)).await {
+        if bus.context(&plan).is_ok_and(|now| now.state == 2) {
+            // It halted before the command got there, which is then refused.
+            bus.release(&plan);
+        }
+        return Err(error);
+    }
     plan.check_stopped(bus.context(&plan)?)?;
     bus.command(plan.command(16, plan.target())).await?;
     let context = bus.context(&plan)?;

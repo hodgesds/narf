@@ -74,14 +74,15 @@ pub struct VirtioScsiCmdResp {
 const _: () = assert!(size_of::<VirtioScsiCmdResp>() == 4 + 4 + 2 + 1 + 1 + SENSE_SIZE);
 
 /// Build a SCSI LUN field per SAM-5: byte 0 = bus, byte 1 = target,
-/// bytes 2-3 = LUN (single-level, peripheral addressing 0b00). The
-/// virtio-scsi spec (§5.6.6.1) requires `lun[0] = 1`, then target/LUN.
+/// bytes 2-3 = LUN (single-level, flat space addressing 0b01, as Linux
+/// `virtscsi_init_hdr`). The virtio-scsi spec (§5.6.6.1) requires
+/// `lun[0] = 1`, then target/LUN.
 pub fn build_lun(target: u8, lun: u16) -> [u8; 8] {
     let mut out = [0u8; 8];
     out[0] = 1;
     out[1] = target;
-    // Single-level LUN, 14-bit value (MSB zero = peripheral addressing).
-    out[2] = ((lun >> 8) & 0x3F) as u8;
+    // Without the 0x40 a LUN past 255 would be another bus.
+    out[2] = ((lun >> 8) & 0x3F) as u8 | 0x40;
     out[3] = (lun & 0xFF) as u8;
     out
 }
