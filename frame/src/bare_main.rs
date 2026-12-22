@@ -913,6 +913,63 @@ fn sync_fb_console_to_active_scanout() {
     }
 }
 
+/// `_OSC` for every present ACPI PCI root (Linux `negotiate_os_control`):
+/// ask each root's firmware which PCIe features NARF may take over and
+/// record the answer in `narf_bus::pci_osc`, which the `pcieport`
+/// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
+/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
+/// and DPC with firmware on that root. `pcie_ports=compat` skips the
+/// negotiation and turns the port services off; `native` / `dpc-native`
+/// override firmware, as in Linux.
+fn negotiate_pci_osc() {
+    use narf_aml::pci_osc::OscOutcome;
+    let over = narf_bus::pci_osc::PortsOverride::parse(narf_boot::args().values("pcie_ports"));
+    narf_bus::pci_osc::set_override(over);
+    if over.compat {
+        let _ = writeln!(
+            console::Writer,
+            "  acpi: PCIe port services disabled (pcie_ports=compat); not requesting _OSC control"
+        );
+        return;
+    }
+    let note = if over.native {
+        ", overridden by pcie_ports=native"
+    } else if over.dpc_native {
+        ", except DPC (pcie_ports=dpc-native)"
+    } else {
+        ""
+    };
+    for root in narf_aml::pci_osc::pci_roots() {
+        let Some(osc) = narf_aml::pci_osc::negotiate_root(&root) else {
+            let _ = writeln!(
+                console::Writer,
+                "  acpi: {root}: can't evaluate _SEG or _BBN, root skipped"
+            );
+            continue;
+        };
+        narf_bus::pci_osc::record_root(narf_bus::pci_osc::RootGrant {
+            segment: osc.segment,
+            bus_start: osc.bus_start,
+            bus_end: osc.bus_end,
+            control: osc.outcome.control(),
+            os_controls: matches!(osc.outcome, OscOutcome::Granted(_)),
+        });
+        let _ = match osc.outcome {
+            OscOutcome::Granted(mask) => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: OS controls {mask:#x} (domain {:04x} buses {:02x}-{:02x})",
+                osc.segment,
+                osc.bus_start,
+                osc.bus_end
+            ),
+            other => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: platform retains control of PCIe features ({other:?}){note}"
+            ),
+        };
+    }
+}
+
 /// Parse `stop_at=<stage>` and `safe_mode[=...]` from the structured
 /// kernel command-line ([`narf_boot::args`]). Returns the highest stage
 /// that should run; defaults to `Stage::Late` (run everything). Unknown
@@ -3248,64 +3305,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                         prt_total
                                     );
                                 }
-                                // _OSC (Linux `negotiate_os_control`):
-                                // ask each PCI root's firmware which
-                                // PCIe features NARF may take over,
-                                // before `pcieport` probes at
-                                // Stage::Device. A refusal, an error or
-                                // no _OSC leaves AER, native hot-plug
-                                // and DPC with firmware on that root;
-                                // `pcie_ports=native` / `dpc-native`
-                                // override, as in Linux.
-                                let mut roots: alloc::vec::Vec<alloc::string::String> =
-                                    alloc::vec::Vec::new();
-                                narf_aml::for_each_device(|n| {
-                                    let hid = narf_aml::device_hid(&n.path).unwrap_or_default();
-                                    if hid == "PNP0A03" || hid == "PNP0A08" {
-                                        roots.push(n.path.clone());
-                                    }
-                                });
-                                let ports_override = narf_bus::pci_osc::PortsOverride::parse(
-                                    narf_boot::args().value("pcie_ports"),
-                                );
-                                narf_bus::pci_osc::set_override(ports_override);
-                                let override_note = match ports_override {
-                                    narf_bus::pci_osc::PortsOverride::Native => {
-                                        ", overridden by pcie_ports=native"
-                                    }
-                                    narf_bus::pci_osc::PortsOverride::DpcNative => {
-                                        ", except DPC (pcie_ports=dpc-native)"
-                                    }
-                                    narf_bus::pci_osc::PortsOverride::None => "",
-                                };
-                                for root in &roots {
-                                    let osc = narf_aml::pci_osc::negotiate_root(root);
-                                    narf_bus::pci_osc::record_root(narf_bus::pci_osc::RootGrant {
-                                        segment: osc.segment,
-                                        bus_start: osc.bus_start,
-                                        bus_end: osc.bus_end,
-                                        control: osc.outcome.control(),
-                                    });
-                                    let _ = match osc.outcome {
-                                        narf_aml::pci_osc::OscOutcome::Granted(mask) => writeln!(
-                                            console::Writer,
-                                            "  acpi: {} _OSC: OS controls {:#x} \
-                                             (buses {:02x}-{:02x})",
-                                            root,
-                                            mask,
-                                            osc.bus_start,
-                                            osc.bus_end
-                                        ),
-                                        other => writeln!(
-                                            console::Writer,
-                                            "  acpi: {} _OSC: platform retains control \
-                                             of PCIe features ({:?}){}",
-                                            root,
-                                            other,
-                                            override_note
-                                        ),
-                                    };
-                                }
+                                // _OSC per PCI root, before `pcieport`
+                                // probes at Stage::Device.
+                                negotiate_pci_osc();
                                 // Diagnostic 2: dump first few device
                                 // paths to see what we have.
                                 let mut shown = 0u32;
@@ -3696,6 +3698,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // live namespace can still consult the
                         // boot-time numbers.
                         narf_aml::capture_boot_snapshot();
+                        // _OSC per PCI root, as on x86_64, before
+                        // `pcieport` probes at Stage::Device.
+                        negotiate_pci_osc();
                     }
                     Err(e) => {
                         let _ = writeln!(console::Writer, "  aml: namespace parse failed: {e:?}");

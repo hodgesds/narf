@@ -91,13 +91,30 @@ fn smoke_pci_osc_negotiation_decisions() -> TestResult {
                 return Err("an error bit on the query must fail");
             }
         }
-        let masked_commit = negotiate_with(
-            |q, _, c| Ok((if q { 0 } else { status::CAPABILITIES_MASKED }, c)),
+        // On a commit only an unrecognized UUID fails; masked or
+        // request-error bits leave the returned grant in force
+        // (Linux `acpi_osc_error_check`).
+        for st in [
+            status::CAPABILITIES_MASKED,
+            status::REQUEST_ERROR,
+            status::INVALID_REVISION,
+        ] {
+            let commit_err = negotiate_with(
+                |q, _, c| Ok((if q { 0 } else { st }, c & !control::LTR)),
+                NARF_SUPPORT,
+                all,
+            );
+            if commit_err != OscOutcome::Granted(all & !control::LTR) {
+                return Err("a commit error bit other than UUID must keep the grant");
+            }
+        }
+        let uuid_commit = negotiate_with(
+            |q, _, c| Ok((if q { 0 } else { status::INVALID_UUID }, c)),
             NARF_SUPPORT,
             all,
         );
-        if masked_commit != OscOutcome::Failed {
-            return Err("a masked commit must fail as in acpi_run_osc");
+        if uuid_commit != OscOutcome::Failed {
+            return Err("an unrecognized UUID on the commit must fail");
         }
 
         // A missing method and an evaluation failure.
@@ -132,9 +149,36 @@ fn smoke_pci_osc_negotiation_decisions() -> TestResult {
         }
 
         if !status_ok(true, status::CAPABILITIES_MASKED)
-            || status_ok(false, status::CAPABILITIES_MASKED)
+            || status_ok(true, status::REQUEST_ERROR)
+            || !status_ok(false, status::REQUEST_ERROR | status::CAPABILITIES_MASKED)
+            || status_ok(false, status::INVALID_UUID)
         {
-            return Err("masked is fine on a query only");
+            return Err("status checks drifted from acpi_osc_error_check");
+        }
+
+        // Bus range from _CRS: the last bus descriptor with a length,
+        // ending at min + length - 1 whatever its Max field says.
+        let word =
+            |min: u16, max: u16, length: u16| crate::resource::ResourceItem::AddressSpace16 {
+                kind: 2,
+                flags: 0x0c,
+                type_flags: 0,
+                granularity: 0,
+                min,
+                max,
+                translation: 0,
+                length,
+            };
+        let crs = [
+            word(0, 0xff, 0x40),
+            word(0x80, 0x80, 0),
+            word(0x10, 0x10, 0x20),
+        ];
+        if bus_range_from_crs(&crs) != Some((0x10, 0x2f)) {
+            return Err("bus range must come from the last non-empty descriptor");
+        }
+        if bus_range_from_crs(&[word(0, 0xff, 0)]).is_some() {
+            return Err("a zero-length bus range must not count");
         }
         Ok(())
     })())
@@ -255,7 +299,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
     result((|| {
         crate::__parse_body_for_test(&fixture(), "\\").map_err(|_| "fixture parse")?;
 
-        let r0 = negotiate_root("\\R0__");
+        let r0 = negotiate_root("\\R0__").ok_or("R0 skipped")?;
         if r0.outcome != OscOutcome::Granted(NARF_REQUEST) {
             return Err("R0 must grant the full request");
         }
@@ -263,7 +307,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R0 must take its bus range from _CRS");
         }
 
-        let r1 = negotiate_root("\\R1__");
+        let r1 = negotiate_root("\\R1__").ok_or("R1 skipped")?;
         if r1.outcome != OscOutcome::Granted(NARF_REQUEST & !control::AER) {
             return Err("R1 must grant everything but AER");
         }
@@ -271,11 +315,11 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R1 has no _CRS or _BBN: bus 0 up to 255");
         }
 
-        if negotiate_root("\\R2__").outcome != OscOutcome::Failed {
+        if negotiate_root("\\R2__").ok_or("R2 skipped")?.outcome != OscOutcome::Failed {
             return Err("R2's error bit must fail the negotiation");
         }
 
-        let r3 = negotiate_root("\\R3__");
+        let r3 = negotiate_root("\\R3__").ok_or("R3 skipped")?;
         if r3.outcome != OscOutcome::Absent {
             return Err("R3 has no _OSC");
         }
@@ -283,7 +327,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R3 must fall back to _SEG and _BBN");
         }
 
-        let r4 = negotiate_root("\\R4__");
+        let r4 = negotiate_root("\\R4__").ok_or("R4 skipped")?;
         if r4.outcome != OscOutcome::Refused(NARF_REQUEST & !control::PCIE_CAPABILITY) {
             return Err("R4 must be refused for withholding PCIe Capability control");
         }

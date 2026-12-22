@@ -139,9 +139,7 @@ pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRU
 #[derive(Copy, Clone, Debug)]
 pub struct WiredPort {
     pub addr: crate::BusAddr,
-    /// The port's MSI vector; `None` when firmware kept every
-    /// service and the port is bound for link setup only.
-    pub vector: Option<u8>,
+    pub vector: u8,
     pub services: PortServices,
     /// ECAM config base + DPC cap offset when the DPC service is
     /// wired, so `port_isr` can service `dpc_isr` per port.
@@ -349,39 +347,34 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     // SAFETY: as above.
     let dpc_off = unsafe { crate::pcie_dpc::find_dpc_cap_offset(cfg_phys) };
     let planned = plan_services(port_type, aer_off.is_some(), slot_caps, dpc_off.is_some());
-    if !planned.any() {
-        return Err(ProbeError::NotForThisDriver);
-    }
-    // `_OSC` (Linux `negotiate_os_control`): only the services the
-    // root's firmware handed over. A port whose firmware kept them
-    // all still binds, like Linux `pcieport`, so the link retrain,
-    // ASPM and LTR setup below still runs; it just gets no vector.
+    // `_OSC` (Linux `negotiate_os_control` → `get_port_device_capability`):
+    // only the services the root's firmware handed over. A port left
+    // with none is declined, as a port with no wireable service always
+    // was.
     let services = gate_services(planned, crate::pci_osc::native_control(device.addr));
     if services != planned {
         PORT_SERVICES_WITHHELD_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+    if !services.any() {
+        return Err(ProbeError::NotForThisDriver);
+    }
 
     // MSI first: a port without an MSI capability is declined
     // before any source is enabled (INTx fallback is remainder).
-    let wired = if services.any() {
-        let mut msi =
-            crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
-        let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
-        // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
-        // affinity, so the interrupt core places the vector.
-        // SAFETY: probe owns this function's config space; handler is
-        // installed before delivery is enabled below.
-        let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
-        if programmed.is_err() {
-            let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-            let _ = narf_interrupts::vector::free(vector);
-            return Err(ProbeError::BadDevice);
-        }
-        Some((msi, vector))
-    } else {
-        None
-    };
+    let mut msi =
+        crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
+    let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
+    narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+    // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
+    // affinity, so the interrupt core places the vector.
+    // SAFETY: probe owns this function's config space; handler is
+    // installed before delivery is enabled below.
+    let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
+    if programmed.is_err() {
+        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+        let _ = narf_interrupts::vector::free(vector);
+        return Err(ProbeError::BadDevice);
+    }
 
     // Clear stale latched status, then enable the sources, then
     // MSI delivery last — no event can fire into a half-wired port.
@@ -435,18 +428,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             }
         }
     }
-    let vector = match wired {
-        Some((msi, vector)) => {
-            // SAFETY: sources enabled, handler installed, message programmed.
-            if unsafe { crate::msi::enable(&msi) }.is_err() {
-                let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-                let _ = narf_interrupts::vector::free(vector);
-                return Err(ProbeError::BadDevice);
-            }
-            Some(vector)
-        }
-        None => None,
-    };
+    // SAFETY: sources enabled, handler installed, message programmed.
+    if unsafe { crate::msi::enable(&msi) }.is_err() {
+        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+        let _ = narf_interrupts::vector::free(vector);
+        return Err(ProbeError::BadDevice);
+    }
 
     // Link downgrade detection + one retrain (#1846): record
     // ports training below capability, then give the link a
@@ -510,13 +497,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             .into_iter()
             .filter(|d| matches!(d.addr, crate::BusAddr::Pcie(a) if a.bus == secondary))
             .collect();
-        crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
-        crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
+        // `_OSC`: a root whose negotiation failed keeps the ASPM
+        // configuration firmware left (Linux `no_aspm`), and LTR needs
+        // the root's LTR grant (Linux `native_ltr`).
+        if crate::pci_osc::aspm_allowed(device.addr) {
+            crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
+            crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
+        }
         // LTR (#1848): enable the mechanism on downstream
         // endpoints preserving firmware latency words;
         // program_ltr had no probe-time caller, so LTR
         // never turned on.
-        crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
+        if crate::pci_osc::native_control(device.addr) & crate::pci_osc::control::LTR != 0 {
+            crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
+        }
     }
     WIRED.lock().push(WiredPort {
         addr: device.addr,

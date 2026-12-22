@@ -17,10 +17,12 @@
 //! 3. Commit (query bit clear) with the offered mask. Firmware's returned
 //!    control dword is the grant.
 //!
-//! A query or commit that fails, or that returns an error bit, leaves
-//! firmware in control, as does a root with no `_OSC` at all. A
-//! "capabilities masked" bit is expected on a query and an error on a
-//! commit, as in `acpi_run_osc`.
+//! A query that fails or returns an error bit leaves firmware in
+//! control, as does a root with no `_OSC` at all. On a commit only an
+//! unrecognized UUID fails: firmware has already handed over what it
+//! acknowledged, so the returned control dword stands (Linux
+//! `acpi_osc_error_check`). "Capabilities masked" is expected on a
+//! query.
 //!
 //! This module only negotiates. Recording the grant against the root's
 //! bus range and gating the PCIe port services on it lives in
@@ -89,10 +91,13 @@ pub const NARF_SUPPORT: u32 =
     support::EXT_CONFIG | support::ASPM | support::CLOCK_PM | support::SEGMENTS | support::MSI;
 
 /// What NARF asks to control: the features `pcieport` turns on (native
-/// hot-plug, AER) plus PCIe Capability Structure control, which Linux
-/// always requests. DPC is not requested: Linux asks for it only with EDR,
-/// which NARF lacks, and lets DPC follow the port's AER service.
-pub const NARF_REQUEST: u32 = control::NATIVE_HOTPLUG | control::AER | control::PCIE_CAPABILITY;
+/// hot-plug, AER), LTR (Linux requests it whenever ASPM is built, and
+/// NARF enables LTR on endpoints), and PCIe Capability Structure control,
+/// which Linux always requests. DPC is not requested: Linux asks for it
+/// only with EDR, which NARF lacks, and lets DPC follow the AER grant.
+/// PME is not requested: NARF has no PME port service.
+pub const NARF_REQUEST: u32 =
+    control::NATIVE_HOTPLUG | control::AER | control::PCIE_CAPABILITY | control::LTR;
 
 /// How one root's negotiation ended.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,16 +134,17 @@ pub enum RunError {
     Failed,
 }
 
-/// Check a returned status dword the way `acpi_run_osc` does: UUID,
-/// revision and request errors always fail; "capabilities masked" is
-/// fine on a query and a failure on a commit.
+/// Check a returned status dword the way Linux `acpi_osc_error_check`
+/// does. A query fails on a request, UUID or revision error and ignores
+/// "capabilities masked". A commit fails only on an unrecognized UUID:
+/// the features firmware acknowledged are now the OS's to control.
 pub fn status_ok(query: bool, returned_status: u32) -> bool {
-    let errors = returned_status
-        & (status::REQUEST_ERROR
-            | status::INVALID_UUID
-            | status::INVALID_REVISION
-            | status::CAPABILITIES_MASKED);
-    errors == 0 || (query && errors == status::CAPABILITIES_MASKED)
+    if query {
+        returned_status & (status::REQUEST_ERROR | status::INVALID_UUID | status::INVALID_REVISION)
+            == 0
+    } else {
+        returned_status & status::INVALID_UUID == 0
+    }
 }
 
 /// Upper bound on query rounds. Linux loops until the offer is stable;
@@ -216,14 +222,14 @@ pub fn run_osc(
             Value::Buffer(bytes),
         ],
     )
-    .map_err(|e| match e {
-        AmlError::MethodNotFound => RunError::Absent,
-        _ => RunError::Failed,
-    })?;
+    // The method exists, so any error, even a missing callee inside it,
+    // is a failure rather than an absent `_OSC`.
+    .map_err(|_: AmlError| RunError::Failed)?;
+    // Linux requires a buffer exactly as long as the one passed in.
     let Value::Buffer(out) = value else {
         return Err(RunError::Failed);
     };
-    if out.len() < 12 {
+    if out.len() != 12 {
         return Err(RunError::Failed);
     }
     let dword = |i: usize| u32::from_le_bytes([out[i], out[i + 1], out[i + 2], out[i + 3]]);
@@ -239,65 +245,104 @@ pub struct RootOsc {
     pub outcome: OscOutcome,
 }
 
-fn integer(root: &str, name: &str) -> Option<u64> {
+/// `acpi_evaluate_integer`: `Ok(None)` when the object is absent,
+/// `Err` when it exists but doesn't evaluate to an integer.
+fn integer(root: &str, name: &str) -> Result<Option<u64>, ()> {
     let mut path = String::from(root);
     path.push('.');
     path.push_str(name);
+    if crate::find_node(&path).is_none() {
+        return Ok(None);
+    }
     match crate::eval::evaluate_object(&path, &[]) {
-        Ok(Value::Integer(n)) => Some(n),
-        _ => None,
+        Ok(Value::Integer(n)) => Ok(Some(n)),
+        _ => Err(()),
     }
 }
 
-/// The root's bus-number range: the first bus-number address space in
-/// `_CRS` (Linux `acpi_pci_root_add` → `try_get_root_bridge_busnr`),
-/// else `_BBN` up to 255 (`root->secondary.end = 0xFF`).
-pub fn root_bus_range(root: &str) -> (u8, u8) {
+/// The bus-number range of one decoded `_CRS`, as Linux
+/// `get_root_bridge_busnr_callback`: the last bus-number address space
+/// with a non-zero length, ending at `min + length - 1`.
+pub fn bus_range_from_crs(items: &[ResourceItem]) -> Option<(u8, u8)> {
     const BUS_NUMBER: u8 = 2;
-    if let Ok(items) = crate::prt_crs::evaluate_crs_for(root) {
-        for item in items {
-            let range = match item {
-                ResourceItem::AddressSpace16 { kind, min, max, .. } if kind == BUS_NUMBER => {
-                    Some((u64::from(min), u64::from(max)))
-                }
-                ResourceItem::AddressSpace32 { kind, min, max, .. } if kind == BUS_NUMBER => {
-                    Some((u64::from(min), u64::from(max)))
-                }
-                ResourceItem::AddressSpace64 { kind, min, max, .. }
-                | ResourceItem::ExtendedAddressSpace { kind, min, max, .. }
-                    if kind == BUS_NUMBER =>
-                {
-                    Some((min, max))
-                }
-                _ => None,
-            };
-            if let Some((min, max)) = range {
-                if min <= max && max <= 0xff {
-                    return (min as u8, max as u8);
-                }
+    let mut found = None;
+    for item in items {
+        let range = match *item {
+            ResourceItem::AddressSpace16 {
+                kind, min, length, ..
+            } if kind == BUS_NUMBER => Some((u64::from(min), u64::from(length))),
+            ResourceItem::AddressSpace32 {
+                kind, min, length, ..
+            } if kind == BUS_NUMBER => Some((u64::from(min), u64::from(length))),
+            ResourceItem::AddressSpace64 {
+                kind, min, length, ..
+            }
+            | ResourceItem::ExtendedAddressSpace {
+                kind, min, length, ..
+            } if kind == BUS_NUMBER => Some((min, length)),
+            _ => None,
+        };
+        if let Some((min, length)) = range {
+            if length > 0 && min <= 0xff {
+                let end = min.saturating_add(length - 1).min(0xff);
+                found = Some((min as u8, end as u8));
             }
         }
     }
-    let bbn = integer(root, "_BBN").unwrap_or(0).min(0xff) as u8;
-    (bbn, 0xff)
+    found
+}
+
+/// The root's bus-number range: from `_CRS` (Linux `acpi_pci_root_add`
+/// → `try_get_root_bridge_busnr`), else `_BBN` up to 255
+/// (`root->secondary.end = 0xFF`), `_BBN` defaulting to 0. `Err` when
+/// `_BBN` exists but fails to evaluate.
+pub fn root_bus_range(root: &str) -> Result<(u8, u8), ()> {
+    if let Some(range) = crate::prt_crs::evaluate_crs_for(root)
+        .ok()
+        .and_then(|items| bus_range_from_crs(&items))
+    {
+        return Ok(range);
+    }
+    let bbn = integer(root, "_BBN")?.unwrap_or(0).min(0xff) as u8;
+    Ok((bbn, 0xff))
 }
 
 /// Negotiate `_OSC` for the PCI root at `root` (an absolute namespace
 /// path such as `\_SB.PCI0`) with NARF's support and request masks.
-pub fn negotiate_root(root: &str) -> RootOsc {
-    let segment = integer(root, "_SEG").unwrap_or(0).min(0xffff) as u16;
-    let (bus_start, bus_end) = root_bus_range(root);
+/// `None` when `_SEG` or `_BBN` exists but fails to evaluate, where
+/// Linux refuses to add the root.
+pub fn negotiate_root(root: &str) -> Option<RootOsc> {
+    let segment = integer(root, "_SEG").ok()?.unwrap_or(0).min(0xffff) as u16;
+    let (bus_start, bus_end) = root_bus_range(root).ok()?;
     let outcome = negotiate_with(
         |query, support, control| run_osc(root, query, support, control),
         NARF_SUPPORT,
         NARF_REQUEST,
     );
-    RootOsc {
+    Some(RootOsc {
         segment,
         bus_start,
         bus_end,
         outcome,
-    }
+    })
+}
+
+/// Every present ACPI PCI host bridge: a device whose `_HID` or `_CID`
+/// is `PNP0A03` or `PNP0A08` (so CXL host bridges, `ACPI0016` with a
+/// `PNP0A08` `_CID`, count too) and whose `_STA` reports it present, as
+/// Linux's scan adds only present devices.
+pub fn pci_roots() -> Vec<String> {
+    let is_root = |id: &str| id == "PNP0A03" || id == "PNP0A08";
+    let mut paths = Vec::new();
+    crate::for_each_device(|n| paths.push(n.path.clone()));
+    paths
+        .into_iter()
+        .filter(|path| {
+            crate::device_hid(path).is_some_and(|h| is_root(&h))
+                || crate::device_cids(path).iter().any(|c| is_root(c))
+        })
+        .filter(|path| crate::device_status(path).is_ok_and(|sta| sta & 1 != 0))
+        .collect()
 }
 
 #[cfg(feature = "kernel-test")]
