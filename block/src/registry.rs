@@ -707,6 +707,18 @@ pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>> {
     find_block_device_indexed(name).map(|(_, dev)| dev)
 }
 
+/// Run `f` if nothing but the registry holds the device `name`: no mount, no
+/// swap area, no mapping, no snapshot. `f` runs under the registry lock, so
+/// nobody finds the device before it is done; it must not sleep or call into
+/// the registry. `None` when the device is held or not registered.
+pub fn with_idle_block_device<R>(name: &str, f: impl FnOnce() -> R) -> Option<R> {
+    let registry = REGISTRY.lock();
+    let idle = registry
+        .iter()
+        .any(|entry| entry.name == name && Arc::strong_count(&entry.dev) == 1);
+    idle.then(f)
+}
+
 /// Look up a device by name together with its registration-order index.
 ///
 /// The index is the Linux block-device minor used by `devfs`. Both values are

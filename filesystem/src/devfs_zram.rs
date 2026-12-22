@@ -17,8 +17,8 @@
 //! Linux, and [`ZramFile`] is its node.
 //!
 //! Mounting, `swapon` and mapping a device do not go through an open node, so
-//! a device that is about to lose its store looks for such users itself
-//! ([`ZramDevice::claim`]).
+//! a device that is about to lose its store asks the block registry whether it
+//! has such users ([`ZramDevice::claim`]).
 //!
 //! LINUX-GAP: LZ4 is the only compressor, and there is neither writeback to a
 //! backing device nor recompression: this is a kernel built without
@@ -185,67 +185,55 @@ pub fn remove(number: u32) -> Result<(), FsError> {
     Ok(())
 }
 
-/// How often [`held`] looks, and the milliseconds between two looks.
-const HELD_LOOKS: u32 = 20;
-const HELD_PAUSE_MS: u64 = 10;
-
-/// Whether anything but the registry holds the device called `name`: a mount,
-/// a swap area, a mapping. Open nodes are counted apart
-/// ([`ZramDevice::claim`]). May sleep.
-fn held(name: &str) -> bool {
-    // A snapshot of the registry holds every device while its owner walks it,
-    // which `sync` or a scan for a volume's disks may do I/O in. So one look is
-    // not enough to say yes.
-    (0..HELD_LOOKS).all(|look| {
-        if look != 0 {
-            crate::wait_sync(narf_time::sleep_ms(HELD_PAUSE_MS));
-        }
-        // The registry's reference, and this one.
-        narf_block::find_block_device(name).is_some_and(|dev| Arc::strong_count(&dev) > 2)
-    })
-}
+/// How often [`ZramDevice::claim`] looks, and the milliseconds between looks.
+const CLAIM_LOOKS: u32 = 20;
+const CLAIM_PAUSE_MS: u64 = 10;
 
 impl ZramDevice {
     /// Keep the device from being opened and take its store away, with the
     /// limit and the statistics (`zram_reset_device`), unless something uses
-    /// it.
+    /// it. May sleep.
     fn claim(&self) -> Result<(), FsError> {
-        {
-            let mut state = self.state.lock();
-            if state.opens != 0 || state.claimed {
-                return Err(FsError::Busy);
+        for look in 0..CLAIM_LOOKS {
+            if look != 0 {
+                // A snapshot of the registry holds every device while its owner
+                // walks it, maybe doing I/O. So one look is not enough to say
+                // that the device is mounted, a swap area or mapped.
+                crate::wait_sync(narf_time::sleep_ms(CLAIM_PAUSE_MS));
             }
-            state.claimed = true;
+            let store = {
+                let state = self.state.lock();
+                if state.opens != 0 || state.claimed {
+                    return Err(FsError::Busy);
+                }
+                drop(state);
+                // Nobody finds the device between the look and the claim.
+                narf_block::registry::with_idle_block_device(self.name, || {
+                    let mut state = self.state.lock();
+                    if state.opens != 0 || state.claimed {
+                        return Err(FsError::Busy);
+                    }
+                    state.claimed = true;
+                    state.limit_pages = 0;
+                    state.failed_reads = 0;
+                    state.failed_writes = 0;
+                    Ok(state.store.take())
+                })
+            };
+            let Some(store) = store else {
+                continue;
+            };
+            // Under no lock: this frees every page.
+            drop(store?);
+            if let Some(entry) = narf_block::block_devices()
+                .iter()
+                .find(|entry| entry.name == self.name)
+            {
+                entry.stats.reset();
+            }
+            return Ok(());
         }
-        if held(self.name) {
-            self.state.lock().claimed = false;
-            return Err(FsError::Busy);
-        }
-        // Whoever finds the device from here on sees one of size 0, which can
-        // be neither mounted nor used for swap. Who found it since `held`
-        // looked shows now, and gets the store back.
-        let store = self.state.lock().store.take();
-        if store.is_some() && held(self.name) {
-            let mut state = self.state.lock();
-            state.store = store;
-            state.claimed = false;
-            return Err(FsError::Busy);
-        }
-        {
-            let mut state = self.state.lock();
-            state.limit_pages = 0;
-            state.failed_reads = 0;
-            state.failed_writes = 0;
-        }
-        if let Some(entry) = narf_block::block_devices()
-            .iter()
-            .find(|entry| entry.name == self.name)
-        {
-            entry.stats.reset();
-        }
-        // Under no lock: this frees every page.
-        drop(store);
-        Ok(())
+        Err(FsError::Busy)
     }
 
     /// `reset_store`.
@@ -412,6 +400,7 @@ impl BlockDeviceSync for ZramDevice {
             discard_granularity: PAGE as u32,
             // A page of zeros takes no memory (`ZRAM_SAME`).
             max_write_zeroes_sectors: u32::MAX,
+            stable_writes: true,
             ..BlockTopology::default()
         }
     }

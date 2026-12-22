@@ -20,14 +20,21 @@ use super::{
     sysfs_streq, Kobject,
 };
 use crate::devfs_zram::{self, ZramDevice, ALGORITHM};
-use crate::fsopts::{kstrtoint, kstrtou64};
+use crate::fsopts::kstrtou64;
 use crate::FsError;
 
-fn number(buf: &[u8]) -> Result<u64, FsError> {
-    core::str::from_utf8(buf)
-        .ok()
-        .and_then(|text| kstrtou64(text, 10))
-        .ok_or(FsError::InvalidData)
+/// `kstrtou64`, or a narrower one with a smaller `max`: too large a number is
+/// `ERANGE`.
+fn number(buf: &[u8], max: u64) -> Result<u64, FsError> {
+    let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let digits = text.strip_prefix('+').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(FsError::InvalidData);
+    }
+    kstrtou64(digits, 10)
+        .filter(|number| *number <= max)
+        .ok_or(FsError::OutOfRange)
 }
 
 /// `memparse(buf)`, with whether it found a number at all.
@@ -129,9 +136,12 @@ pub(super) fn add_disk_attrs(kobj: &Kobject, device: &Arc<ZramDevice>) {
     show(kobj, device, "initstate", |device| {
         format!("{}\n", u32::from(device.is_initialized()))
     });
-    store(kobj, device, "reset", |device, buf| match number(buf)? {
-        1..=0xffff => device.reset(),
-        _ => Err(FsError::InvalidData),
+    store(kobj, device, "reset", |device, buf| {
+        // `kstrtou16`.
+        if number(buf, 0xffff)? == 0 {
+            return Err(FsError::InvalidData);
+        }
+        device.reset()
     });
     store(kobj, device, "compact", |device, _| initialized(device));
     store(kobj, device, "mem_limit", |device, buf| {
@@ -143,7 +153,7 @@ pub(super) fn add_disk_attrs(kobj: &Kobject, device: &Arc<ZramDevice>) {
         Ok(())
     });
     store(kobj, device, "mem_used_max", |device, buf| {
-        if number(buf)? != 0 {
+        if number(buf, u64::MAX) != Ok(0) {
             return Err(FsError::InvalidData);
         }
         device.reset_max_used();
@@ -181,12 +191,9 @@ pub(super) fn populate_control_class() {
         devfs_zram::add().map(|number| format!("{number}\n"))
     });
     kobject_add_writable_attr(&class, "hot_remove", String::new, |buf| {
-        let number = core::str::from_utf8(buf)
-            .ok()
-            .and_then(|text| kstrtoint(text, 10))
-            .and_then(|number| u32::try_from(number).ok())
-            .ok_or(FsError::InvalidData)?;
-        devfs_zram::remove(number)
+        // `kstrtoint`, and a negative number is `EINVAL`.
+        let number = number(buf, i32::MAX as u64)?;
+        devfs_zram::remove(number as u32)
     });
     kobject_set_attr_mode(&class, "hot_remove", 0o200);
 }

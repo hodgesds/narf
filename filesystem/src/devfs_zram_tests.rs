@@ -91,6 +91,7 @@ fn smoke_zram_configure_and_reset() -> TestResult {
             ("disksize", "much"),
             ("reset", "0"),
             ("reset", "yes"),
+            ("mem_used_max", "99999999999999999999"),
             ("mem_limit", "none"),
             ("mem_used_max", "1"),
             ("comp_algorithm", "842"),
@@ -104,6 +105,16 @@ fn smoke_zram_configure_and_reset() -> TestResult {
                 "a bad value was accepted",
             )?;
         }
+        check(
+            store(disk, "reset", "65536") == Err(FsError::OutOfRange)
+                && store(disk, "reset", "99999999999999999999") == Err(FsError::OutOfRange),
+            "a number that is too large must be ERANGE",
+        )?;
+        check(
+            disk.get_child("queue")
+                .is_some_and(|queue| show(&queue, "stable_writes") == "1\n"),
+            "zram needs stable writes",
+        )?;
         check(
             store(disk, "comp_algorithm", "lz4\n") == Ok(())
                 && show(disk, "comp_algorithm") == "[lz4] \n",
@@ -125,6 +136,7 @@ fn smoke_zram_configure_and_reset() -> TestResult {
             listed("980"),
             "/proc/partitions does not list the disk under its number",
         )?;
+        #[cfg(feature = "cgroup-io")]
         check(
             crate::cgroupfs::io::unit_dev(&name)
                 == Some((u64::from(ZRAM_MAJOR) << 20) | u64::from(number)),
@@ -295,6 +307,7 @@ fn smoke_zram_control() -> TestResult {
         )?;
         check(
             class.attr_store("hot_remove", b"-1") == Some(Err(FsError::InvalidData))
+                && class.attr_store("hot_remove", b"2147483648") == Some(Err(FsError::OutOfRange))
                 && class.attr_store("hot_remove", b"100000") == Some(Err(FsError::NoDevice)),
             "hot_remove of no device must fail",
         )

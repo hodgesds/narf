@@ -363,6 +363,12 @@ impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
         if written.is_err() {
             // Some of the pages may have been stored. Nobody will free these
             // slots, so a device that keeps pages in RAM hears of it here.
+            {
+                let mut inner = self.inner.lock();
+                for slot in slots {
+                    Self::set_populated(&mut inner, slot.raw(), false);
+                }
+            }
             for page in slots.iter().filter_map(|slot| Self::slot_page(*slot)) {
                 self.dev.page_freed(page * SECTORS_PER_PAGE);
             }
