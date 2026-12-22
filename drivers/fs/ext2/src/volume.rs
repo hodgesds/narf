@@ -42,6 +42,7 @@ use super::journal;
 use super::metadata_csum;
 use super::superblock::{ExtFlavour, Superblock};
 
+pub mod dir_seq;
 mod extent_write;
 mod file_data;
 mod free_list;
@@ -443,6 +444,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `inode_update_lock` per folio; it must not run the commit they are
     /// preparing under the lock (see `lock_inode_updates_locked`).
     prewriting: core::sync::atomic::AtomicUsize,
+    /// Changes to directories' entries, so a lookup or readdir that one
+    /// overlapped reads again (`dir_seq.rs`).
+    dir_changes: dir_seq::DirChanges,
 }
 
 /// Counts a task in [`Ext2Volume::prewrite_ordered`], also when its future
@@ -1059,6 +1063,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             dummy_encryption,
             registration: IrqSafeSpinLock::new(None),
             prewriting: core::sync::atomic::AtomicUsize::new(0),
+            dir_changes: dir_seq::DirChanges::default(),
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;

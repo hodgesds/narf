@@ -14,6 +14,7 @@
 mod check;
 mod concurrency;
 mod dev;
+mod dir_race;
 mod fixture;
 mod host;
 mod model;
@@ -39,7 +40,7 @@ USAGE: narf-ext4-host [OPTIONS]
   --ops N           operations per run (default 1500)
   --scenario LIST   comma-separated subset of: baseline,lifecycle,gate,uninit,
                     htree,extents,replay,crash,reuse,abort,orphan,concurrency,
-                    stall
+                    stall,dirrace
                     (default all)
   --workdir DIR     scratch directory (default target/ext4-host)
   --keep            keep the images of passing runs
@@ -1851,7 +1852,7 @@ fn main() {
     host::init();
     std::fs::create_dir_all(&o.workdir).unwrap();
     type Scenario = fn(&Opts, u64) -> Result<String, String>;
-    let all: [(&str, Scenario); 13] = [
+    let all: [(&str, Scenario); 14] = [
         ("baseline", baseline),
         ("lifecycle", lifecycle),
         ("gate", gate),
@@ -1865,6 +1866,7 @@ fn main() {
         ("orphan", orphan),
         ("concurrency", concurrency::run),
         ("stall", stall::run),
+        ("dirrace", dir_race::run),
     ];
     let mut failed = 0;
     for (name, run) in all {

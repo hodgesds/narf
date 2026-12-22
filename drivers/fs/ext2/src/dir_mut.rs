@@ -763,6 +763,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if name.is_empty() || name.len() > 255 {
             return Err(FsError::InvalidPath);
         }
+        // A leaf split or a new block changes where entries are: readers
+        // of this directory read again (`volume/dir_seq.rs`).
+        let _change = self.dir_change(parent_inode_no);
         // A directory removed while open (`IS_DEADDIR`: `S_DEAD`, which
         // `vfs_rmdir` sets in memory; its node is marked orphaned): ENOENT.
         if self
@@ -864,6 +867,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         parent_inode: &mut Inode,
         name: &[u8],
     ) -> Result<(u32, u8), FsError> {
+        let _change = self.dir_change(parent_inode_no);
         let (phys, mut blockbuf, off, inode, file_type) =
             self.dir_locate(parent_inode_no, parent_inode, name).await?;
         splice::delete_entry(&mut blockbuf, off).map_err(|_| FsError::Corrupted)?;
@@ -883,6 +887,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode_no: u32,
         mode: u16,
     ) -> Result<(), FsError> {
+        let _change = self.dir_change(dir_no);
         let (phys, mut blockbuf, off, _, _) = self.dir_locate(dir_no, dir, name).await?;
         blockbuf[off..off + 4].copy_from_slice(&inode_no.to_le_bytes());
         if self.superblock.feature_incompat & super::superblock::incompat::FILETYPE != 0 {
@@ -1527,6 +1532,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// of the first block, which for an indexed directory is the dx root:
     /// that block carries a `dx_tail` checksum, not a dirent tail.
     async fn set_dotdot(&self, dir_no: u32, parent: u32) -> Result<(), FsError> {
+        let _change = self.dir_change(dir_no);
         let dir = self.authoritative_inode(dir_no).await?;
         let phys = self.map_block(&dir, 0).await?;
         if phys == 0 {

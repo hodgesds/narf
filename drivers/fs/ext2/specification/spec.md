@@ -111,7 +111,16 @@ A device without `BlockFeature::Discard` fails the ioctl with
   batch and the next leaf does not continue a hash, and the end is
   `EXT4_HTREE_EOF_32BIT << 32`, below the VFS's mount positions (Linux's
   64-bit end is `LLONG_MAX`). A leaf split moves records but no hash, so a
-  listing that spans one skips nothing. An unusable root (`ERR_BAD_DX_DIR`)
+  listing that spans one skips nothing. Within one read neither a lookup
+  (`find_entry`) nor a readdir holds a lock (Linux holds the directory's
+  `i_rwsem` shared): every change to a directory's entries (`dir_insert`,
+  `dir_delete`, `dir_setent`, `set_dotdot`) marks it changing while it
+  runs; a read that finds one running waits for it on `inode_update_lock`,
+  a read one overlapped is made again, and the fourth holds that lock
+  (`Ext2Volume::dir_read`, `volume/dir_seq.rs`). A split moves a leaf's
+  upper half to a block past the size the read copied, which it would
+  otherwise miss (`ENOENT`, cached as a negative dentry) or take for an
+  index out of bounds (`EUCLEAN`). An unusable root (`ERR_BAD_DX_DIR`)
   falls back to the linear read. Unlike Linux, a one-block unindexed
   directory on a `dir_index` volume stays linear (`is_dx_dir` hashes it
   too, because `make_indexed_dir` later indexes it, which NARF does not:

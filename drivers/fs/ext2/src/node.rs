@@ -2287,93 +2287,15 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// is read in hash order from hash positions instead, as
     /// `ext4_dx_readdir` reads it: a leaf split moves records, so their
     /// offsets do not last (`Ext2Volume::dx_readdir`).
+    ///
+    /// No lock is held (Linux holds the directory's `i_rwsem` shared): a
+    /// read a change to this directory overlapped is made again
+    /// (`Ext2Volume::dir_read`).
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
-        Box::pin(async move {
-            let inode = self.load_inode().await?;
-            let from = if pos <= DIR_POS_FIRST { 0 } else { pos };
-            let mut out: Vec<ReaddirEntry> = Vec::new();
-            if max == 0 {
-                return Ok(out);
-            }
-            let crypt = self.crypt_state_for(&inode).await?;
-            let encrypted = !matches!(crypt, Crypt::Plain);
-            let mut crypt_error = None;
-            let mut unknown_types = Vec::new();
-            let mut push = |name: &str, ino: u32, ft: u8, next: u64| {
-                let file_type = match ft {
-                    ftype::DIR => FileType::Dir,
-                    ftype::SYMLINK => FileType::Symlink,
-                    ftype::SOCK => FileType::Socket,
-                    ftype::REGULAR => FileType::File,
-                    // Without the filetype feature the record carries only
-                    // the inode number and name length.
-                    ftype::UNKNOWN => {
-                        unknown_types.push((out.len(), ino));
-                        FileType::File
-                    }
-                    _ => FileType::File,
-                };
-                out.push(ReaddirEntry {
-                    name: String::from(name),
-                    file_type,
-                    next,
-                });
-                out.len() < max
-            };
-            let indexed =
-                self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
-            let hashed = if indexed {
-                self.volume
-                    .dx_readdir(self.inode_no, &inode, pos, max, encrypted)
-                    .await?
-            } else {
-                None
-            };
-            match hashed {
-                Some(names) => {
-                    for (name, next) in names {
-                        let shown = match Self::user_name(
-                            &crypt,
-                            &name.name,
-                            (name.hash.hash, name.hash.minor),
-                        ) {
-                            Ok(shown) => shown,
-                            Err(error) => return Err(error),
-                        };
-                        if let Some(shown) = shown {
-                            if !push(&shown, name.inode, name.file_type, next) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                // `ext4_readdir` of an encrypted directory read linearly:
-                // no-key names carry a zero dirhash.
-                None if encrypted => {
-                    self.walk_dir_raw_from(
-                        &inode,
-                        from,
-                        |raw, ino, ft, next| match Self::user_name(&crypt, raw, (0, 0)) {
-                            Ok(Some(shown)) => push(&shown, ino, ft, next),
-                            Ok(None) => true,
-                            Err(error) => {
-                                crypt_error = Some(error);
-                                false
-                            }
-                        },
-                    )
-                    .await?
-                }
-                None => self.walk_dir_from(&inode, from, push).await?,
-            }
-            if let Some(error) = crypt_error {
-                return Err(error);
-            }
-            for (index, ino) in unknown_types {
-                out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
-            }
-            Ok(out)
-        })
+        Box::pin(
+            self.volume
+                .dir_read(self.inode_no, move || self.readdir_once(pos, max)),
+        )
     }
 
     fn dir_mode(&self) -> u16 {
@@ -2640,6 +2562,94 @@ const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
 
 impl<B: BlockDevice + 'static> Ext2Node<B> {
+    /// [`DirOps::readdir_async`], once, whatever changes meanwhile.
+    async fn readdir_once(&self, pos: u64, max: usize) -> Result<Vec<ReaddirEntry>, FsError> {
+        let inode = self.load_inode().await?;
+        #[cfg(feature = "test-hooks")]
+        crate::volume::dir_seq::test_hooks::dir_read_pause_point(self.inode_no).await;
+        let from = if pos <= DIR_POS_FIRST { 0 } else { pos };
+        let mut out: Vec<ReaddirEntry> = Vec::new();
+        if max == 0 {
+            return Ok(out);
+        }
+        let crypt = self.crypt_state_for(&inode).await?;
+        let encrypted = !matches!(crypt, Crypt::Plain);
+        let mut crypt_error = None;
+        let mut unknown_types = Vec::new();
+        let mut push = |name: &str, ino: u32, ft: u8, next: u64| {
+            let file_type = match ft {
+                ftype::DIR => FileType::Dir,
+                ftype::SYMLINK => FileType::Symlink,
+                ftype::SOCK => FileType::Socket,
+                ftype::REGULAR => FileType::File,
+                // Without the filetype feature the record carries only
+                // the inode number and name length.
+                ftype::UNKNOWN => {
+                    unknown_types.push((out.len(), ino));
+                    FileType::File
+                }
+                _ => FileType::File,
+            };
+            out.push(ReaddirEntry {
+                name: String::from(name),
+                file_type,
+                next,
+            });
+            out.len() < max
+        };
+        let indexed =
+            self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
+        let hashed = if indexed {
+            self.volume
+                .dx_readdir(self.inode_no, &inode, pos, max, encrypted)
+                .await?
+        } else {
+            None
+        };
+        match hashed {
+            Some(names) => {
+                for (name, next) in names {
+                    let shown = match Self::user_name(
+                        &crypt,
+                        &name.name,
+                        (name.hash.hash, name.hash.minor),
+                    ) {
+                        Ok(shown) => shown,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(shown) = shown {
+                        if !push(&shown, name.inode, name.file_type, next) {
+                            break;
+                        }
+                    }
+                }
+            }
+            // `ext4_readdir` of an encrypted directory read linearly:
+            // no-key names carry a zero dirhash.
+            None if encrypted => {
+                self.walk_dir_raw_from(&inode, from, |raw, ino, ft, next| {
+                    match Self::user_name(&crypt, raw, (0, 0)) {
+                        Ok(Some(shown)) => push(&shown, ino, ft, next),
+                        Ok(None) => true,
+                        Err(error) => {
+                            crypt_error = Some(error);
+                            false
+                        }
+                    }
+                })
+                .await?
+            }
+            None => self.walk_dir_from(&inode, from, push).await?,
+        }
+        if let Some(error) = crypt_error {
+            return Err(error);
+        }
+        for (index, ino) in unknown_types {
+            out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
+        }
+        Ok(out)
+    }
+
     async fn xattr_get(&self, name: &str) -> Result<Vec<u8>, FsError> {
         use super::volume::xattr;
         let (index, suffix) = xattr::split_name(name).ok_or(FsError::Unsupported)?;

@@ -6644,6 +6644,94 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_icache_one_node_per_inode);
 
+/// Directory reads take no lock and check afterwards that no change to the
+/// directory overlapped them (`volume/dir_seq.rs`; Linux keeps them apart
+/// with the directory's `i_rwsem`). A read stamp is refused while a change
+/// runs and goes stale once one ran; a change to another directory leaves
+/// it alone. A lookup that finds a change running waits for it on
+/// `inode_update_lock`, which the change holds, then finds the name. The
+/// host harness's `dirrace` scenario races real leaf splits against
+/// lookups and readdir.
+fn smoke_ext4_dir_read_retries_overlapped_changes() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::testing;
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, testing::hard_link_image(b"one inode"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let dir = crate::EXT2_ROOT_INO;
+    let Some(stamp) = volume.dir_read_stamp(dir) else {
+        return TestResult::Fail("an idle directory must give a read stamp");
+    };
+    if !volume.dir_read_unchanged(dir, stamp) {
+        return TestResult::Fail("a read no change overlapped must pass its check");
+    }
+    {
+        let _other = volume.dir_change(dir + 1);
+        if volume.dir_read_stamp(dir).is_none() || !volume.dir_read_unchanged(dir, stamp) {
+            return TestResult::Fail(
+                "a change to another directory must not fail this one's reads",
+            );
+        }
+    }
+    {
+        let _change = volume.dir_change(dir);
+        if volume.dir_read_stamp(dir).is_some() {
+            return TestResult::Fail("no read may be stamped while its directory is changing");
+        }
+        if volume.dir_read_unchanged(dir, stamp) {
+            return TestResult::Fail("a read a running change overlapped must fail its check");
+        }
+    }
+    if volume.dir_read_unchanged(dir, stamp) {
+        return TestResult::Fail("a read a finished change overlapped must fail its check");
+    }
+    if volume.dir_read_stamp(dir).is_none() {
+        return TestResult::Fail("a directory must be readable once its change has ended");
+    }
+
+    let root = volume.root();
+    let Some(update) = poll_once(volume.inode_update_lock.lock()) else {
+        return TestResult::Fail("the idle volume's update lock was held");
+    };
+    let change = volume.dir_change(dir);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut lookup = root.lookup_async("data");
+    for _ in 0..4 {
+        if lookup.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail(
+                "a lookup must wait for a running change on inode_update_lock",
+            );
+        }
+    }
+    drop(change);
+    drop(update);
+    let mut found = None;
+    for _ in 0..1000 {
+        if let Poll::Ready(r) = lookup.as_mut().poll(&mut cx) {
+            found = Some(r);
+            break;
+        }
+    }
+    match found {
+        Some(Ok(node)) if node.ino() == u64::from(testing::FILE_INO) => TestResult::Pass,
+        Some(Ok(_)) => TestResult::Fail("the locked lookup found the wrong inode"),
+        Some(Err(_)) => TestResult::Fail("the locked lookup failed"),
+        None => TestResult::Fail("the lookup never finished once the change let go of the lock"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_dir_read_retries_overlapped_changes
+);
+
 /// `write(2)` updates the cached page in place (Linux
 /// `generic_perform_write` copies into the page-cache folio) and dirties
 /// it for writeback: a read after the write is served from the same
