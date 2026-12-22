@@ -50,6 +50,10 @@ env:
   # Kernel-test and boot-smoke still capture serial for marker parsing, but
   # relay it live so a long guest run has visible forward progress in Actions.
   XTASK_QEMU_SERIAL_TEE: "1"
+  # Fail a kernel-test guest that stops printing, even with QEMU at 100%
+  # CPU. The longest silence of a passing smoke is about 5 min (btrfs), so
+  # this is twice that; steps with a shorter cap of their own hit that first.
+  XTASK_QEMU_SILENCE_SECS: "600"
 
 # ── Test tiers (trackers #3794/#3806) ─────────────────────────────
 # Daniel, 2026-12-14: "sometimes the jobs time out and we may not
@@ -61,9 +65,9 @@ env:
 #   pull_request      lint (fmt + clippy, both arches) + host tests +
 #                     kernel tests of the changed crates and their
 #                     direct dependents + one plain boot + the jobs
-#                     whose own crates changed. x86_64 boots always;
-#                     aarch64 boots join for architecture-specific
-#                     code. Tests further along the dependency graph
+#                     whose own crates changed. x86_64 boots; aarch64
+#                     joins for architecture-specific code, and
+#                     boots alone for a diff inside its directories. Tests further along the dependency graph
 #                     run on main. musl linux-compat is excluded
 #                     (31/31 timeouts in the #3806 sample);
 #                     KASAN/stress/task87 skip.
@@ -149,6 +153,8 @@ jobs:
       run_user_mode: ${{ steps.affected.outputs.run_user_mode }}
       run_boot_smoke: ${{ steps.affected.outputs.run_boot_smoke }}
       run_firmware_boot: ${{ steps.affected.outputs.run_firmware_boot }}
+      run_encrypted_root: ${{ steps.affected.outputs.run_encrypted_root }}
+      run_absent_nvme: ${{ steps.affected.outputs.run_absent_nvme }}
       run_release_smoke: ${{ steps.affected.outputs.run_release_smoke }}
       run_build_module: ${{ steps.affected.outputs.run_build_module }}
       run_native_ring: ${{ steps.affected.outputs.run_native_ring }}
@@ -233,6 +239,16 @@ jobs:
           RUN_MUSL: ${{ steps.affected.outputs.run_musl_demo }}
           RUN_NET: ${{ steps.affected.outputs.run_net_smoke }}
           RUN_FIRMWARE_BOOT: ${{ steps.affected.outputs.run_firmware_boot }}
+          RUN_ENCRYPTED_ROOT: ${{ steps.affected.outputs.run_encrypted_root }}
+          RUN_ABSENT_NVME: ${{ steps.affected.outputs.run_absent_nvme }}
+          RUN_BTRFS_HOST: ${{ steps.affected.outputs.run_btrfs_host }}
+          RUN_PACKAGING: ${{ steps.affected.outputs.run_packaging }}
+          RUN_UEFI: ${{ steps.affected.outputs.run_uefi }}
+          RUN_FEATURE_MATRIX: ${{ steps.affected.outputs.run_feature_matrix }}
+          RUN_VIRTIO_MMIO: ${{ steps.affected.outputs.run_virtio_mmio }}
+          RUN_LARGE_MEMORY: ${{ steps.affected.outputs.run_large_memory }}
+          RUN_XAPIC: ${{ steps.affected.outputs.run_xapic }}
+          RUN_SECOND_NIC: ${{ steps.affected.outputs.run_second_nic }}
           RUN_RELEASE_SMOKE: ${{ steps.affected.outputs.run_release_smoke }}
           RUN_BUILD_MODULE: ${{ steps.affected.outputs.run_build_module }}
           RUN_NATIVE_RING: ${{ steps.affected.outputs.run_native_ring }}
@@ -240,7 +256,7 @@ jobs:
           TEST_ARCHES: ${{ steps.affected.outputs.test_arches }}
           MODULE_CRATES: ${{ steps.affected.outputs.module_crates }}
           SUBSYSTEMS: ${{ steps.affected.outputs.subsystems }}
-          GROUPS: ${{ steps.groups.outputs.groups }}
+          TEST_GROUPS: ${{ steps.groups.outputs.groups }}
         run: |
           set -uo pipefail
           case "$CI_EVENT" in
@@ -265,10 +281,20 @@ jobs:
             gate "build-module" "$RUN_BUILD_MODULE"
             gate "boot-smoke" "$RUN_BOOT_SMOKE"
             gate "boot-smoke firmware/packaging legs" "$RUN_FIRMWARE_BOOT"
+            gate "boot-smoke encrypted root" "$RUN_ENCRYPTED_ROOT"
+            gate "boot-smoke without an NVMe controller" "$RUN_ABSENT_NVME"
             gate "release-config boot-smoke" "$RUN_RELEASE_SMOKE"
+            gate "packaging" "$RUN_PACKAGING"
+            gate "uefi-loader" "$RUN_UEFI"
+            gate "btrfs-host" "$RUN_BTRFS_HOST"
+            gate "feature-check" "$RUN_FEATURE_MATRIX"
             gate "kernel-test" "$RUN_KERNEL_TEST"
             gate "kernel-test native-ring shard" "$RUN_NATIVE_RING"
             gate "kernel-test user-mode shard" "$RUN_USER_MODE"
+            gate "xAPIC boot + apic-gapped shard" "$RUN_XAPIC"
+            gate "kernel-test large-memory shard" "$RUN_LARGE_MEMORY"
+            gate "kernel-test second-NIC shard" "$RUN_SECOND_NIC"
+            gate "kernel-test virtio-mmio shard (aarch64)" "$RUN_VIRTIO_MMIO"
             gate "kernel-test (gpu)" "$RUN_GPU"
             gate "musl-demo" "$RUN_MUSL"
             gate "net-smoke" "$RUN_NET"
@@ -284,8 +310,8 @@ jobs:
             echo ""
             echo "kernel-test subsystems: ${SUBSYSTEMS:-<full suite>}"
             echo ""
-            echo "kernel-test groups: $GROUPS"
-            if [ "$RUN_KERNEL_TEST" = "true" ] && [ "$GROUPS" = "[]" ]; then
+            echo "kernel-test groups: $TEST_GROUPS"
+            if [ "$RUN_KERNEL_TEST" = "true" ] && [ "$TEST_GROUPS" = "[]" ]; then
               echo ""
               echo "Primary kernel-test groups are SKIPPED: every affected tag is excluded to the GPU job. That is not a primary kernel-test pass."
             fi
@@ -758,7 +784,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86_64 always; aarch64 for code that can behave differently there.
+        # x86_64, plus aarch64 for code that can behave differently there.
         arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
     steps:
       - uses: actions/checkout@v5
@@ -805,7 +831,8 @@ jobs:
       # linked, loaded and packaged, and most of them rebuild the kernel in
       # another configuration (this leg measured 85-88 min, 20 of them the
       # plain boot). A PR runs them when it touches the boot path,
-      # packaging or NVMe; main and the scheduled runs always do.
+      # or packaging (the no-NVMe and
+      # encrypted-root boots also follow those drivers); main and the scheduled runs always do.
       #
       # Keep the debug link gate separate from which packages need linting.
       - name: cargo narf build build (debug / ${{ matrix.arch }})
@@ -845,7 +872,7 @@ jobs:
         run: cargo narf build efi-image --smoke --occupy-link-range
 
       - name: NVMe supervisor without a controller
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_firmware_boot == 'true'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_absent_nvme == 'true'
         run: cargo narf test test --arch=x86_64 --hw-profile=minimal --subsystem drivers/nvme
 
       - name: Native-package UEFI boot (GRUB -> native NARF EFI)
@@ -878,7 +905,7 @@ jobs:
         run: packaging/test-secure-boot.sh
 
       - name: Native encrypted root (cryptsetup LUKS1/LUKS2)
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_firmware_boot == 'true'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_encrypted_root == 'true'
         run: |
           cargo narf build efi-image
           python3 packaging/test-native-luks.py \
@@ -1344,8 +1371,8 @@ jobs:
   # links the whole kernel; only execution is filtered, exactly as
   # the serial --split job did. Groups come from
   # `cargo narf ci kernel-test-groups` (compute-affected job):
-  # Mode A one job per affected tag (<=16), sharded above that,
-  # the 9-group fixed partition on full runs. GPU fixtures stay
+  # up to 12 affected tags boot tag by tag, four to a job; more run
+  # the whole fixed groups they touch, all nine on full runs. GPU fixtures stay
   # excluded here and run in kernel-test-gpu on the same artifact.
   kernel-test-build:
     name: kernel-test build / ${{ matrix.arch }}
@@ -1451,10 +1478,6 @@ jobs:
         env:
           XTASK_QEMU_TIMEOUT_SECS: "2400"
           XTASK_QEMU_GROUP_TIMEOUT_SECS: "900"
-          # Kill a guest that stops printing, even with QEMU at 100% CPU.
-          # The slowest single smoke is 307 s of silence (btrfs metadata
-          # reserve), so this is about twice that.
-          XTASK_QEMU_SILENCE_SECS: "600"
           XTASK_BOOT_SMOKE_TIMEOUT_SECS: "1200"
           GROUP_LABEL: ${{ matrix.group.label }}
           GROUP_SUBSYSTEMS: ${{ matrix.group.subsystems }}
@@ -1514,10 +1537,9 @@ jobs:
   # results (a missing group result is a failure, never a pass),
   # runs the btrfs postflight on the uploaded image, and preserves
   # phase 2 on the divergence where kernel-test runs but the
-  # standalone boot-smoke job does not (a change to the embedded
-  # userspace images): there the aggregate boots the production
-  # image itself. A module-only change cannot alter that image, so
-  # it boots none. When boot-smoke does run, phase 2 is
+  # standalone boot-smoke job does not: there the aggregate boots
+  # the production image itself. A module-only change cannot alter
+  # that image, so it boots none. When boot-smoke does run, phase 2 is
   # named SKIPPED here rather than silently dropped.
   kernel-test-aggregate:
     name: kernel-test (${{ matrix.arch }})

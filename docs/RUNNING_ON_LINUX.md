@@ -678,7 +678,8 @@ while QEMU is idle, one that has not printed its first byte within
 `XTASK_QEMU_FIRST_OUTPUT_SECS` (default 120 seconds),
 or that reports a kernel panic/fault and does not exit within 10 seconds,
 and names the last serial line, which is the last smoke that finished. For a live debug session, attach gdb with
-`NARF_QEMU_EXTRA="-gdb tcp::1234 -S"`.
+`NARF_QEMU_EXTRA="-gdb tcp::1234 -S"`; under `cargo narf test test`, also set
+`XTASK_QEMU_FIRST_OUTPUT_SECS=0` so the paused guest is not taken for a hung one.
 
 ---
 

@@ -315,11 +315,15 @@ kernel IPC. CI checks both native-ring feature configurations.
   the changed packages alone, by the tables at the top of
   `build/cargo-narf/src/dev/affected.rs`. `build-module` builds the `.ko`s whose
   own build compiles a changed package. `test_arches` is what the QEMU jobs
-  boot: x86_64, plus aarch64 when a changed file is under an `aarch64` path,
-  contains `target_arch`, or belongs to a boot, trap or paging package; a diff
-  confined to one architecture's directories boots that one. Changes to the
-  frame ratchet, this planner, the clippy driver or `configs/` run the build
-  gates on both architectures and the `frame` tests. A `Cargo.lock` change that
+  boot: x86_64, plus aarch64 when a changed file contains `target_arch`, is
+  declared under it, is named for an Arm platform or belongs to a boot, trap or
+  paging package, or when a selected job has legs only aarch64 runs; a diff
+  confined to one architecture's directories boots that one. A file that another
+  package compiles through `#[path]` or `include*!` counts as a change to that
+  package too. A driver with a `.ko` fixture runs its `modules/e2e` tests
+  whenever its module build changes. Changes to the frame ratchet or `configs/`
+  run the build gates on both architectures and the `frame` tests; changes to
+  this planner or the clippy driver run the host tests and lints. A `Cargo.lock` change that
   leaves every external package alone adds nothing to the plan; any other one
   is infrastructure. PRs use their head
   and base SHAs; pushes compare the event's before/after SHAs directly, including force pushes. Nightly, manual,

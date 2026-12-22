@@ -9061,6 +9061,11 @@ mod kernel_test_split_tests {
             .flat_map(|g| g.subsystems.split(','))
             .collect();
         assert_eq!(kept, tags);
+
+        // btrfs never shares a job: a later boot would replace its image.
+        let groups = ci_kernel_test_groups(Some("bpf,drivers/fs/btrfs,frame"), None).unwrap();
+        let jobs: Vec<&str> = groups.iter().map(|g| g.subsystems.as_str()).collect();
+        assert_eq!(jobs, ["drivers/fs/btrfs", "bpf,frame"]);
     }
 
     #[test]
@@ -9576,8 +9581,11 @@ struct CiKernelTestGroup {
 const CI_KERNEL_TEST_TAG_MODE_MAX: usize = 12;
 /// Tags per job in tag mode. Each job boots once per tag (`--split`), so
 /// this trades runner slots (the repository runs 20 jobs at once) against
-/// the serial boots one job pays; four slow groups still fit its timeout.
+/// the serial boots one job pays. Four healthy boots take a few minutes; a
+/// job whose boots all hang runs into its own timeout and fails there.
 const CI_KERNEL_TEST_SHARD_TAGS: usize = 4;
+/// The tests that write the disk image `ci btrfs-postflight` checks.
+const BTRFS_SUBSYSTEM: &str = "drivers/fs/btrfs";
 /// Per-boot filter budget: each group boot passes one include entry
 /// (split mode) plus the exclude list on its own kernel cmdline, so
 /// no single boot's filter may exceed the affected planner's
@@ -9629,7 +9637,15 @@ fn ci_kernel_test_groups(
             })
             .collect();
         if kept.len() <= CI_KERNEL_TEST_TAG_MODE_MAX {
-            kept.chunks(CI_KERNEL_TEST_SHARD_TAGS)
+            // The btrfs postflight checks the disk image its job's last boot
+            // left behind, so btrfs tests get a job to themselves.
+            let (btrfs, rest): (Vec<String>, Vec<String>) = kept.into_iter().partition(|tag| {
+                subsystem_prefix_selected(tag, BTRFS_SUBSYSTEM)
+                    || subsystem_prefix_selected(BTRFS_SUBSYSTEM, tag)
+            });
+            btrfs
+                .chunks(1)
+                .chain(rest.chunks(CI_KERNEL_TEST_SHARD_TAGS))
                 .enumerate()
                 .map(|(idx, chunk)| GroupSpec {
                     label: match chunk {
@@ -19455,7 +19471,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
                 std::env::var("CI_BUILD_MODULE_CRATES").ok().as_deref(),
             )? {
                 println!(
-                    "cargo narf build build-module: skipping {} (not changed by this module-only diff)",
+                    "cargo narf build build-module: skipping {} (its .ko compiles nothing this diff changed)",
                     args.package
                 );
                 return Ok(());
