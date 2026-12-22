@@ -4545,11 +4545,8 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
             info.sig_caught,
         ),
     );
-    // Capability sets — NARF runs everything with full capabilities (no
-    // capability model yet), so the bounding/effective/permitted/inheritable
-    // masks all read as the full 41-bit set. systemd's capability probe
-    // (CapBnd/CapEff) parses these hex bitmaps; an all-set value is the
-    // "unconfined" answer it expects for PID 1.
+    // Capability sets, from the task's credential. systemd's capability probe
+    // (CapBnd/CapEff) parses these hex bitmaps.
     for (label, set) in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
         .iter()
         .zip(info.caps.iter())
