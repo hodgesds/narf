@@ -108,6 +108,8 @@ struct RenameSide {
     node: Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
     /// Directory-shaped child.
     subdir: Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>>,
+    /// Why the lookup of the leaf failed, when that does not say it is free.
+    failed: Option<narf_filesystem::FsError>,
 }
 
 impl RenameSide {
@@ -139,16 +141,17 @@ fn probe_rename_side(path: &str) -> Option<RenameSide> {
         // Sync lookup first (memfs and the synthetic FSes answer it);
         // the async form covers block-backed filesystems whose sync
         // lookup is stubbed. Mirrors `entry_owner`'s probe order.
+        let mut failed = None;
         let node = parent
             .lookup(leaf)
-            .or_else(|| poll_blocking(parent.lookup_async(leaf)).and_then(|r| r.ok()));
+            .or_else(|| probed(poll_blocking(parent.lookup_async(leaf)), &mut failed));
         let node_is_dir_marker = node.as_ref().is_some_and(|n| {
             n.stat().mode.file_type == narf_filesystem::FileType::Dir
         });
         let subdir = if node.is_none() || node_is_dir_marker {
             parent
                 .lookup_dir(leaf)
-                .or_else(|| poll_blocking(parent.lookup_dir_async(leaf)).and_then(|r| r.ok()))
+                .or_else(|| probed(poll_blocking(parent.lookup_dir_async(leaf)), &mut failed))
         } else {
             None
         };
@@ -157,8 +160,26 @@ fn probe_rename_side(path: &str) -> Option<RenameSide> {
             parent,
             node,
             subdir,
+            failed,
         }
     })
+}
+
+/// What a lookup found; an error that says nothing about the name goes to
+/// `failed`.
+fn probed<T>(
+    result: Option<Result<T, narf_filesystem::FsError>>,
+    failed: &mut Option<narf_filesystem::FsError>,
+) -> Option<T> {
+    match result? {
+        Ok(found) => Some(found),
+        Err(error) => {
+            if error.stops_lookup() {
+                *failed = Some(error);
+            }
+            None
+        }
+    }
 }
 
 /// `filename_parentat` for one rename side: the parent directory's PATH
@@ -263,6 +284,12 @@ fn rename_impl(
     // A rename writes BOTH directories; they share a mount (checked above).
     if let Err(errno) = mnt_want_write(old_path).and_then(|()| mnt_want_write(new_path)) {
         return errno;
+    }
+    // `do_renameat2`: `lookup_one_qstr_excl`'s ERR_PTR, for either name.
+    for side in [&old_side, &new_side] {
+        if let Some(error) = side.failed.filter(|_| !side.exists()) {
+            return rename_errno(error) as i64;
+        }
     }
     let Some(old_is_dir) = rename_side_kind(old_path, &old_side) else {
         return -ENOENT;

@@ -4905,6 +4905,8 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
@@ -4951,6 +4953,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).

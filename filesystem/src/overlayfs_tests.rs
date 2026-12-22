@@ -19,10 +19,7 @@ use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::overlayfs::{OverlayOpts, OverlayRequest, WHITEOUT_PREFIX};
-use crate::{
-    BlockError, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, MemFs,
-    OverlayFs,
-};
+use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, MemFs, OverlayFs};
 
 const REDIRECT: &str = "trusted.overlay.redirect";
 const RENAME_EXCHANGE: u32 = 2;
@@ -564,8 +561,10 @@ struct Faulty {
     inner: Arc<dyn DirOps>,
     /// Creating a visible name is `NoSpace`.
     full: AtomicBool,
-    /// Every lookup is an I/O error.
+    /// Every lookup fails as one of a FUSE mount whose daemon has died.
     broken: AtomicBool,
+    /// An asynchronous lookup has to be polled twice.
+    slow: AtomicBool,
     created: AtomicUsize,
 }
 
@@ -575,15 +574,28 @@ impl Faulty {
             inner,
             full: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             created: AtomicUsize::new(0),
         })
     }
 
     fn check(&self) -> Result<(), FsError> {
         if self.broken.load(Ordering::Relaxed) {
-            return Err(FsError::Io(BlockError::IOError));
+            return Err(FsError::NotConnected);
         }
         Ok(())
+    }
+
+    async fn wait(&self) {
+        let mut waited = !self.slow.load(Ordering::Relaxed);
+        core::future::poll_fn(|_| {
+            if core::mem::replace(&mut waited, true) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
@@ -603,11 +615,17 @@ impl DirOps for Faulty {
     }
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { self.try_lookup(name) })
+        Box::pin(async move {
+            self.wait().await;
+            self.try_lookup(name)
+        })
     }
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move { self.try_lookup_dir(name) })
+        Box::pin(async move {
+            self.wait().await;
+            self.try_lookup_dir(name)
+        })
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -701,3 +719,66 @@ fn smoke_overlay_whiteout_beside_dir_is_opaque() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_overlay_whiteout_beside_dir_is_opaque);
+
+/// A lookup that a copy-up overtakes finds the copy, and leaves nothing behind
+/// that would show the old data to later ones.
+fn smoke_overlay_lookup_overtaken_by_copy_up() -> TestResult {
+    let (lower_dir, upper) = (layer("ovl-lower"), layer("ovl-upper"));
+    seed(&lower_dir, &["f"]);
+    let lower = Faulty::new(lower_dir);
+    let lower_layer: Arc<dyn DirOps> = lower.clone();
+    let root = overlay(&upper, core::slice::from_ref(&lower_layer), "");
+
+    lower.slow.store(true, Ordering::Relaxed);
+    let mut lookup = root.lookup_async("f");
+    let first = lookup
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    check!(
+        first.is_pending(),
+        "the lookup did not reach the lower layer"
+    );
+    lower.slow.store(false, Ordering::Relaxed);
+    check!(
+        now(root.lookup_async("f")).is_ok_and(|file| now(file.write(0, b"new")).is_ok()),
+        "writing to a lower file failed"
+    );
+
+    let mut bytes = [0u8; 8];
+    let held = now(lookup);
+    check!(
+        held.as_ref()
+            .is_ok_and(|file| now(file.read(0, &mut bytes)) == Ok(3) && &bytes[..3] == b"new"),
+        "a lookup that began before the copy-up shows the old data"
+    );
+    check!(
+        contents(&root, "f").as_deref() == Ok("new"),
+        "a later lookup shows the old data"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_lookup_overtaken_by_copy_up);
+
+/// Nothing can be moved to, linked or made in a directory that was removed.
+fn smoke_overlay_removed_dir_takes_nothing() -> TestResult {
+    let (lower, upper) = (layer("ovr-lower"), layer("ovr-upper"));
+    seed(&lower, &["f", "d/"]);
+    seed(&upper, &["e/"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    for name in ["d", "e"] {
+        let dir = dir_at(&root, name).expect("directory");
+        check!(now(root.rmdir(name)).is_ok(), "rmdir failed");
+        check!(
+            now(root.rename_to("f", dir.as_ref(), "f", 0)) == Err(FsError::NotFound)
+                && now(root.link_to("f", dir.as_ref(), "f")) == Err(FsError::NotFound)
+                && now(dir.create("f")).err() == Some(FsError::NotFound),
+            "a removed directory took a file"
+        );
+        check!(
+            contents(&root, "f").as_deref() == Ok("f"),
+            "the file was lost"
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_removed_dir_takes_nothing);

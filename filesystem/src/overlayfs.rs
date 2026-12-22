@@ -18,7 +18,7 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
@@ -73,27 +73,44 @@ fn is_opaque(dir: &dyn DirOps) -> bool {
 // forms, or the layer's files are missing from the overlay (an ext4 home's
 // `~/.config` vanished, black-screening the Plasma session).
 
-// Layer probes for the lookup paths. A layer whose lookup could not be
-// carried out (EIO, a killed caller's EINTR, ENOMEM) fails the overlay
-// lookup with that error, as `ovl_lookup_single` does, rather than reading
-// as "absent in this layer": that would let a lower name show through a
-// whiteout, or hide an existing name, and the VFS would cache the miss.
-// Any other error keeps reading as absence, as before.
+// Layer probes. As in `ovl_lookup_single` only an error that says there is no
+// such entry reads as absence: any other (EIO, a killed caller's EINTR, a dead
+// FUSE daemon) would let a lower name show through a whiteout, or make a
+// directory look empty, and the VFS would cache the miss.
 
 fn probe<T>(result: Result<T, FsError>) -> Result<Option<T>, FsError> {
     match result {
         Ok(found) => Ok(Some(found)),
-        Err(error) if error.stops_lookup() => Err(error),
-        Err(_) => Ok(None),
+        Err(
+            FsError::NotFound
+            | FsError::NameTooLong
+            // The name is something else.
+            | FsError::InvalidPath
+            | FsError::IsADirectory
+            // The filesystem has no such lookup.
+            | FsError::Unsupported
+            | FsError::NotImplemented
+            | FsError::OperationNotSupported,
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`probe`] for a synchronous lookup, which is `Unsupported` where only the
+/// asynchronous one can answer.
+fn probe_now<T>(result: Result<T, FsError>) -> Result<Option<T>, FsError> {
+    match result {
+        Err(FsError::Unsupported) => Err(FsError::Unsupported),
+        result => probe(result),
     }
 }
 
 fn probe_file(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-    probe(dir.try_lookup(name))
+    probe_now(dir.try_lookup(name))
 }
 
 fn probe_dir(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn DirOps>>, FsError> {
-    probe(dir.try_lookup_dir(name))
+    probe_now(dir.try_lookup_dir(name))
 }
 
 fn probe_whiteout(dir: &dyn DirOps, name: &str) -> Result<bool, FsError> {
@@ -184,13 +201,14 @@ struct OverlayMount {
     upper: Option<Arc<dyn DirOps>>,
     /// The lower layers' roots, where a [`Redirect::FromRoot`] starts.
     root_lowers: Vec<Layer>,
-    /// Held while a directory is copied up or a name is renamed, removed or
-    /// made a directory, so none of them sees an [`UpperDir`]'s place in the
-    /// tree change under it.
+    /// Held while a directory is copied up or a name is created, renamed or
+    /// removed, so none of them sees a name, or an [`UpperDir`]'s place in the
+    /// tree, change under it.
     layout: Mutex<()>,
     /// Odd while names change ([`Changing`]). A lookup reads several layers,
     /// so one that saw this change in between starts again: what it found may
-    /// be half of a rename.
+    /// be half of a rename. A finished copy-up counts as a change as well: a
+    /// lookup that missed the copy must not take the lower one for current.
     changes: AtomicU64,
     /// Numbers the names of copies that are to have none.
     unnamed: AtomicU64,
@@ -209,6 +227,13 @@ impl OverlayMount {
     fn changing(&self) -> Changing<'_> {
         self.changes.fetch_add(1, Ordering::AcqRel);
         Changing(self)
+    }
+
+    /// Have the lookups under way start again, as something was copied up. Its
+    /// `UpperDir` or `OverlayFile` knows the copy and is still held, so a
+    /// lookup that starts from here on finds one or the other.
+    fn copied(&self) {
+        self.changes.fetch_add(2, Ordering::AcqRel);
     }
 
     /// The change counter, once no change is under way.
@@ -366,10 +391,10 @@ impl UpperDir {
         self: &Arc<Self>,
         name: &str,
         lower: Arc<dyn FileOps>,
-        seen: Option<u64>,
+        seen: u64,
     ) -> Option<Arc<OverlayFile>> {
         let mut files = self.files.lock();
-        if !self.mount.unchanged(seen) {
+        if !self.mount.unchanged(Some(seen)) {
             return None;
         }
         if let Some(known) = files.get(name).and_then(Weak::upgrade) {
@@ -492,11 +517,11 @@ impl UpperDir {
                 cursor = parent;
             };
 
-            for (slot, name) in missing.into_iter().rev() {
-                let created = match parent_dir.mkdir(&name).await {
+            for (slot, name) in missing.iter().rev() {
+                let created = match parent_dir.mkdir(name).await {
                     Ok(dir) => dir,
                     Err(FsError::Busy) => parent_dir
-                        .lookup_dir_async(&name)
+                        .lookup_dir_async(name)
                         .await
                         .map_err(|_| FsError::Busy)?,
                     Err(error) => return Err(error),
@@ -507,6 +532,7 @@ impl UpperDir {
                     created.set_dir_owners_async(uid, gid).await?;
                 }
                 parent_dir = slot.publish(created);
+                self.mount.copied();
             }
             Ok(parent_dir)
         })
@@ -840,6 +866,16 @@ struct OverlayDir {
     mount: Arc<OverlayMount>,
 }
 
+/// A free name something is about to be made at. No name changes meanwhile.
+struct NewName<'a> {
+    /// Set where a whiteout is involved. Without one a lookup finds nothing,
+    /// or what was made, and need not wait.
+    changing: Option<Changing<'a>>,
+    _layout: MutexGuard<'a, ()>,
+    /// The upper directory to make it in.
+    upper: Arc<dyn DirOps>,
+}
+
 struct ChildLayers {
     upper: Option<Arc<dyn DirOps>>,
     /// The redirect on `upper`.
@@ -1034,10 +1070,20 @@ impl OverlayDir {
         }
     }
 
-    async fn create_whiteout(&self, upper: &dyn DirOps, name: &str) -> Result<(), FsError> {
+    /// Whether there was none yet, so that undoing this means removing it.
+    async fn create_whiteout(&self, upper: &dyn DirOps, name: &str) -> Result<bool, FsError> {
         match upper.create(&whiteout_name(name)).await {
-            Ok(_) | Err(FsError::Busy) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(FsError::Busy) => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Wait for a copy-up of `name` under way. For an operation about to take
+    /// `layout`, which every lookup may wait for, and wait for the copy then.
+    async fn finish_copy_up(&self, name: &str) {
+        if let Some(file) = self.upper.known_file(name) {
+            drop(file.copying.lock().await);
         }
     }
 
@@ -1091,7 +1137,7 @@ impl OverlayDir {
         &self,
         name: &str,
         found: Result<Option<FoundFile>, FsError>,
-        seen: Option<u64>,
+        seen: u64,
     ) -> Option<Result<Arc<dyn FileOps>, FsError>> {
         let file = match found {
             // An upper file that a copy-up has yet to finish: the lower one is
@@ -1107,14 +1153,19 @@ impl OverlayDir {
             Ok(None) => Err(FsError::NotFound),
             Err(error) => Err(error),
         };
-        self.mount.unchanged(seen).then_some(file)
+        self.mount.unchanged(Some(seen)).then_some(file)
     }
 
     /// [`DirOps::lookup_async`] for a caller that holds the mount's `layout`.
     async fn lookup_locked(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
-        let found = self.find_file(name).await;
-        self.adopt_file(name, found, None)
-            .unwrap_or(Err(FsError::NotFound))
+        loop {
+            // Only copies of files can finish meanwhile, one each.
+            let seen = self.mount.changes.load(Ordering::Acquire);
+            let found = self.find_file(name).await;
+            if let Some(file) = self.adopt_file(name, found, seen) {
+                return file;
+            }
+        }
     }
 
     /// Copy up `file`, a lookup's result in this mount.
@@ -1342,8 +1393,14 @@ impl OverlayDir {
             }
         }
 
+        // A copy-up of the file being replaced must not put it back.
+        destination.finish_copy_up(new_name).await;
+
         let _layout = self.mount.layout.lock().await;
         let _changing = self.mount.changing();
+        if self.upper.is_removed() || destination.upper.is_removed() {
+            return Err(FsError::NotFound);
+        }
         let source = self.entry(old_name).await?.ok_or(FsError::NotFound)?;
         let target = destination.entry(new_name).await?;
         if !self.can_move(&source)
@@ -1421,7 +1478,7 @@ impl OverlayDir {
         if let Entry::Dir(dir) = &source {
             dir.settle_for_move(destination, samedir).await?;
         }
-        // A copy-up of the file being replaced must not put it back.
+        // Nor may one that started since.
         let replaced = destination.upper.known_file(new_name);
         let _copying = match &replaced {
             Some(file) => Some(file.copying.lock().await),
@@ -1431,11 +1488,10 @@ impl OverlayDir {
         // whiteout first gives the same outcome at every point in between:
         // the entry beside it is what lookup finds until it has moved, and
         // the lower one never shows through.
-        let uncovers_lower = self.lower_positive(old_name).await;
-        if uncovers_lower {
-            self.create_whiteout(source_upper.as_ref(), old_name)
+        let marked = self.lower_positive(old_name).await
+            && self
+                .create_whiteout(source_upper.as_ref(), old_name)
                 .await?;
-        }
         let emptied = match &source {
             Entry::Dir(_) => {
                 destination
@@ -1454,7 +1510,7 @@ impl OverlayDir {
             }
         };
         if let Err(error) = renamed {
-            if uncovers_lower {
+            if marked {
                 let _ = source_upper.unlink(&whiteout_name(old_name)).await;
             }
             // The target stays, and as empty as it was.
@@ -1512,32 +1568,84 @@ impl OverlayDir {
         cleared
     }
 
-    /// The upper directory to create `name` in, once the name is known to be
-    /// free. A whiteout of a lower entry stays until the new one is there
-    /// ([`OverlayDir::drop_marker`]), so a create that fails does not bring
-    /// that entry back (`ovl_create_over_whiteout`).
-    async fn prepare_create(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    /// Get ready to make something at `name`, once that is known to be free. A
+    /// whiteout of a lower entry stays until the new one is there
+    /// ([`OverlayDir::created`]), so a create that fails does not bring that
+    /// entry back (`ovl_create_over_whiteout`).
+    async fn new_name(&self, name: &str) -> Result<NewName<'_>, FsError> {
         if !valid_visible_name(name) {
             return Err(FsError::InvalidPath);
         }
+        let layout = self.mount.layout.lock().await;
         if self.upper.is_removed() {
             return Err(FsError::NotFound);
         }
-        // Async probes: a block-backed lower's existing entry must block a
-        // conflicting create (a sync probe would miss it and let the create
-        // shadow the lower).
-        if self.exists(name).await? {
+        if self.entry(name).await?.is_some() {
             return Err(FsError::Busy);
         }
-        let upper = self.upper.ensure().await?;
-        self.free_name(upper.as_ref(), name).await?;
-        Ok(upper)
+        let upper = self.upper.ensure_locked().await?;
+        // Nothing but a whiteout is left at a name that is free.
+        let special = probe_file_async(upper.as_ref(), name).await?.is_some();
+        let hidden = special || probe_whiteout_async(upper.as_ref(), name).await?;
+        let changing = hidden.then(|| self.mount.changing());
+        if special {
+            self.free_name(upper.as_ref(), name).await?;
+        }
+        Ok(NewName {
+            changing,
+            _layout: layout,
+            upper,
+        })
+    }
+
+    /// Something was made at `name`, which `at` is for.
+    async fn created(&self, at: NewName<'_>, name: &str) {
+        if at.changing.is_some() {
+            self.drop_marker(at.upper.as_ref(), name).await;
+        }
+    }
+
+    /// `ovl_link`.
+    async fn link_entry(
+        &self,
+        old_name: &str,
+        destination: &OverlayDir,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        // The data is copied before anything is locked, as for a rename.
+        if self.lookup_dir_async(old_name).await.is_ok() {
+            return Err(FsError::InvalidPath);
+        }
+        if self.is_metacopy(old_name).await {
+            return Err(FsError::CrossDevice);
+        }
+        let source = self.lookup_async(old_name).await?;
+        self.copy_up_file(source.as_ref()).await?;
+
+        let at = destination.new_name(new_name).await?;
+        let source = self.entry(old_name).await?.ok_or(FsError::NotFound)?;
+        if matches!(source, Entry::Dir(_)) {
+            return Err(FsError::InvalidPath);
+        }
+        let source_upper = self.upper.ensure_locked().await?;
+        self.copy_up_entry(&source).await?;
+        if Arc::ptr_eq(&self.upper, &destination.upper) {
+            source_upper.link(old_name, new_name).await?;
+        } else {
+            source_upper
+                .link_to(old_name, at.upper.as_ref(), new_name)
+                .await?;
+        }
+        destination.created(at, new_name).await;
+        Ok(())
     }
 
     async fn remove_entry(&self, name: &str, directory: bool) -> Result<(), FsError> {
         if !valid_visible_name(name) {
             return Err(FsError::InvalidPath);
         }
+        // A copy-up of the file must not put it back.
+        self.finish_copy_up(name).await;
         let _layout = self.mount.layout.lock().await;
         let _changing = self.mount.changing();
         match self.entry(name).await?.ok_or(FsError::NotFound)? {
@@ -1550,7 +1658,7 @@ impl OverlayDir {
             }
             Entry::File(_) => {}
         }
-        // A copy-up of the file must not put it back.
+        // Nor may one that started since.
         let removed = self.upper.known_file(name);
         let _copying = match &removed {
             Some(file) => Some(file.copying.lock().await),
@@ -1559,13 +1667,11 @@ impl OverlayDir {
 
         // The whiteout goes first, so the lower entry never shows through: the
         // upper one beside it is what lookup finds until it is gone.
-        let uncovers_lower = self.lower_positive(name).await;
+        let covers_lower = self.lower_positive(name).await;
         let upper = self.upper.ensure_locked().await?;
-        if uncovers_lower {
-            self.create_whiteout(upper.as_ref(), name).await?;
-        }
+        let marked = covers_lower && self.create_whiteout(upper.as_ref(), name).await?;
         if let Err(error) = self.remove_upper(upper.as_ref(), name, directory).await {
-            if uncovers_lower {
+            if marked {
                 let _ = upper.unlink(&whiteout_name(name)).await;
             }
             return Err(error);
@@ -1631,7 +1737,12 @@ impl DirOps for OverlayDir {
         let seen = self.mount.changes.load(Ordering::Acquire);
         if seen % 2 == 0 {
             let found = self.find_file_sync(name);
-            if let Some(file) = self.adopt_file(name, found, Some(seen)) {
+            // The caller has to ask again asynchronously, as it would the
+            // layer itself.
+            if matches!(found, Err(FsError::Unsupported)) {
+                return Err(FsError::Unsupported);
+            }
+            if let Some(file) = self.adopt_file(name, found, seen) {
                 return file;
             }
         }
@@ -1646,7 +1757,7 @@ impl DirOps for OverlayDir {
             for _ in 0..UNLOCKED_LOOKUPS {
                 let seen = self.mount.settled().await;
                 let found = self.find_file(name).await;
-                if let Some(file) = self.adopt_file(name, found, Some(seen)) {
+                if let Some(file) = self.adopt_file(name, found, seen) {
                     return file;
                 }
             }
@@ -1872,18 +1983,18 @@ impl DirOps for OverlayDir {
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let upper = self.prepare_create(name).await?;
-            let created = upper.create(name).await?;
-            self.drop_marker(upper.as_ref(), name).await;
+            let at = self.new_name(name).await?;
+            let created = at.upper.create(name).await?;
+            self.created(at, name).await;
             Ok(created)
         })
     }
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let upper = self.prepare_create(name).await?;
-            let created = upper.create_socket(name, perms).await?;
-            self.drop_marker(upper.as_ref(), name).await;
+            let at = self.new_name(name).await?;
+            let created = at.upper.create_socket(name, perms).await?;
+            self.created(at, name).await;
             Ok(created)
         })
     }
@@ -1896,11 +2007,12 @@ impl DirOps for OverlayDir {
         gid: u32,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let upper = self.prepare_create(name).await?;
-            let created = upper
+            let at = self.new_name(name).await?;
+            let created = at
+                .upper
                 .create_socket_with_attrs(name, perms, uid, gid)
                 .await?;
-            self.drop_marker(upper.as_ref(), name).await;
+            self.created(at, name).await;
             Ok(created)
         })
     }
@@ -1912,9 +2024,9 @@ impl DirOps for OverlayDir {
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let upper = self.prepare_create(name).await?;
-            let created = upper.mknod(name, file_type, rdev).await?;
-            self.drop_marker(upper.as_ref(), name).await;
+            let at = self.new_name(name).await?;
+            let created = at.upper.mknod(name, file_type, rdev).await?;
+            self.created(at, name).await;
             Ok(created)
         })
     }
@@ -1957,9 +2069,9 @@ impl DirOps for OverlayDir {
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let upper = self.prepare_create(name).await?;
-            let created = upper.symlink(name, target).await?;
-            self.drop_marker(upper.as_ref(), name).await;
+            let at = self.new_name(name).await?;
+            let created = at.upper.symlink(name, target).await?;
+            self.created(at, name).await;
             Ok(created)
         })
     }
@@ -1987,20 +2099,7 @@ impl DirOps for OverlayDir {
     }
 
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            if self.lookup_dir_async(old_name).await.is_ok() {
-                return Err(FsError::InvalidPath);
-            }
-            if self.is_metacopy(old_name).await {
-                return Err(FsError::CrossDevice);
-            }
-            let source = self.lookup_async(old_name).await?;
-            self.copy_up_file(source.as_ref()).await?;
-            let upper = self.prepare_create(new_name).await?;
-            upper.link(old_name, new_name).await?;
-            self.drop_marker(upper.as_ref(), new_name).await;
-            Ok(())
-        })
+        Box::pin(self.link_entry(old_name, self, new_name))
     }
 
     fn link_to<'a>(
@@ -2015,23 +2114,7 @@ impl DirOps for OverlayDir {
                 .and_then(|any| any.downcast_ref::<OverlayDir>())
                 .filter(|dir| Arc::ptr_eq(&self.mount, &dir.mount))
                 .ok_or(FsError::CrossDevice)?;
-            if self.lookup_dir_async(old_name).await.is_ok() {
-                return Err(FsError::InvalidPath);
-            }
-            if self.is_metacopy(old_name).await {
-                return Err(FsError::CrossDevice);
-            }
-            let source = self.lookup_async(old_name).await?;
-            self.copy_up_file(source.as_ref()).await?;
-            let source_upper = self.upper.ensure().await?;
-            let destination_upper = destination.prepare_create(new_name).await?;
-            source_upper
-                .link_to(old_name, destination_upper.as_ref(), new_name)
-                .await?;
-            destination
-                .drop_marker(destination_upper.as_ref(), new_name)
-                .await;
-            Ok(())
+            self.link_entry(old_name, destination, new_name).await
         })
     }
 
@@ -2041,9 +2124,9 @@ impl DirOps for OverlayDir {
 
     fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            let upper = self.prepare_create(name).await?;
-            upper.link_node(name, node).await?;
-            self.drop_marker(upper.as_ref(), name).await;
+            let at = self.new_name(name).await?;
+            at.upper.link_node(name, node).await?;
+            self.created(at, name).await;
             Ok(())
         })
     }
@@ -2182,12 +2265,17 @@ impl OverlayFile {
                     let Some(upper) = dir.get() else {
                         continue;
                     };
-                    self.copy_to(upper.as_ref(), &name).await?
+                    self.copy_to(upper.as_ref(), &name).await
                 }
-                None => self.copy_unnamed().await?,
+                None => self.copy_unnamed().await,
             };
-            *self.upper_file.lock() = Some(Arc::clone(&copied));
-            return Ok(copied);
+            if let Ok(copied) = &copied {
+                *self.upper_file.lock() = Some(Arc::clone(copied));
+            }
+            // Also when it failed: a lookup may have found the beginning of
+            // the copy, which is gone.
+            self.mount.copied();
+            return copied;
         }
     }
 

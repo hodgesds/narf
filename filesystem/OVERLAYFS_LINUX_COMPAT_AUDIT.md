@@ -135,7 +135,8 @@ These are explicit gaps, not silently accepted features.
   (`OverlayFile`), and a lookup that meets an unfinished one gets the lower
   file. But the copy is written at the file's final name, where Linux prepares
   it in the workdir and renames it into place, so a crash in the middle leaves
-  a truncated upper file.
+  a truncated upper file, and so can a kill where the upper filesystem's own
+  unlink can be killed.
 - **Copy-file-range and mmap write faults:** the current VFS does not tell the
   overlay wrapper whether a mapping is writable, and optimized
   `copy_file_range_to` cannot safely downcast arbitrary overlay endpoints.
