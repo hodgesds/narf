@@ -1295,6 +1295,8 @@ struct DeviceNodeInner {
     abs_info: Vec<(u16, crate::AxisInfo)>,
     /// The frame has something in it for the handlers beside evdev.
     frame_has_news: bool,
+    /// Opens of those handlers.
+    handler_opens: u32,
 }
 
 impl DeviceNodeInner {
@@ -1308,6 +1310,7 @@ impl DeviceNodeInner {
             keybit: caps.keybit.clone(),
             abs_info: caps.abs_info.clone(),
             frame_has_news: false,
+            handler_opens: 0,
         }
     }
 
@@ -1344,7 +1347,8 @@ impl DeviceNodeInner {
             }
             client.pass(ev);
         }
-        if !open {
+        // What someone has read as a mouse is no news to the next reader.
+        if !open && self.handler_opens == 0 {
             Self::push_ring(&mut self.backlog, ev);
         }
     }
@@ -1416,8 +1420,6 @@ pub struct DeviceNode {
     /// consumer (no logind), which is when the kernel falls back to an
     /// orderly power-off itself.
     readers: AtomicU32,
-    /// Opens of the handlers beside evdev.
-    handler_opens: AtomicU32,
     /// Alt / SysRq held on THIS keyboard — Linux keeps them in the per-handle
     /// `struct sysrq_state`, so a modifier held on one keyboard never arms
     /// another.
@@ -1555,7 +1557,6 @@ impl DeviceNode {
             push_count: AtomicU32::new(0),
             drop_count: AtomicU32::new(0),
             readers: AtomicU32::new(0),
-            handler_opens: AtomicU32::new(0),
             sysrq: SysrqState::new(),
             leds: AtomicU16::new(0),
             led_sink: IrqSafeSpinLock::new(None),
@@ -1584,14 +1585,14 @@ impl DeviceNode {
     /// `input_open_device` and `input_close_device`, for the handlers beside
     /// evdev.
     pub(crate) fn handler_opened(&self) {
-        self.handler_opens.fetch_add(1, Ordering::AcqRel);
+        self.inner.lock().handler_opens += 1;
         if let Some(output) = &self.outputs.event {
             output.client_opened();
         }
     }
 
     pub(crate) fn handler_closed(&self) {
-        self.handler_opens.fetch_sub(1, Ordering::AcqRel);
+        self.inner.lock().handler_opens -= 1;
         if let Some(output) = &self.outputs.event {
             output.client_closed();
         }
@@ -1963,7 +1964,7 @@ impl DeviceNode {
     /// Whether anyone at all follows the device: a [`Reader`], or an open
     /// `jsN`, `mouseN` or `mice` (`dev->users`).
     pub fn is_open(&self) -> bool {
-        self.reader_count() != 0 || self.handler_opens.load(Ordering::Acquire) != 0
+        self.reader_count() != 0 || self.inner.lock().handler_opens != 0
     }
 
     /// Allocate a client ring for a new Reader and return its

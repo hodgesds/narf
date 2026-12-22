@@ -223,16 +223,16 @@ fn smoke_mousedev_touchpad() -> TestResult {
             packets(&file) == [vec![0x28, 20, (-10i8) as u8]],
             "movement over two frames",
         )?;
+        // X as it was, which some drivers send with every Y, is no movement
+        // however far it came two frames ago, and a frame of it none at all.
+        pad.frame_at(start + 25 * MS, &[(Abs, ABS_X, 180)]);
+        check(packets(&file).is_empty(), "no news")?;
         // 43 steps are 10 and 3/4, and the 1/4 left over makes it 11.
         pad.frame_at(start + 30 * MS, &[(Abs, ABS_Y, 243)]);
         check(
             packets(&file) == [vec![0x28, 0, (-11i8) as u8]],
             "and what was too small to tell before",
         )?;
-        // X as it was, which some drivers send with every Y, and a frame
-        // of nothing.
-        pad.frame_at(start + 40 * MS, &[(Abs, ABS_X, 180)]);
-        check(packets(&file).is_empty(), "no news")?;
         pad.frame_at(start + 300 * MS, &[(Key, btn::BTN_TOUCH, 0)]);
         check(packets(&file).is_empty(), "lifted after a while")?;
 
@@ -291,6 +291,11 @@ fn smoke_mousedev_mice() -> TestResult {
             mice.is_valid() && mice.readiness().mask() == WRITABLE,
             "mice itself stays",
         )?;
+
+        // What mice read is not left over for evdev.
+        let evdev = first.router.open_reader(first.id).ok_or("evdev")?;
+        check(evdev.poll_event().is_none(), "no old events for evdev")?;
+        drop(evdev);
 
         let alone = first.open()?;
         first.frame(&[(Rel, rel::REL_Y, 1)]);
