@@ -177,8 +177,10 @@ fn smoke_intel_pinctrl_trigger_programming() -> TestResult {
                 return Err("PADCFG0 trigger programming drifted from Linux");
             }
         }
-        if padcfg0_for_irq(old, cfg(true, 2)).is_some() {
-            return Err("level ActiveBoth must be refused");
+        // Level ActiveBoth reads as active-low, as gpiolib-acpi.
+        if padcfg0_for_irq(old, cfg(true, 2)) != Some(base | PADCFG0_RXEVCFG_LEVEL | PADCFG0_RXINV)
+        {
+            return Err("level ActiveBoth must program as level active-low");
         }
         Ok(())
     })())
@@ -191,17 +193,17 @@ const WINDOW: usize = 0x1000;
 const PADBAR: u32 = 0x400;
 
 struct Fake {
-    windows: Vec<&'static mut [u32]>,
+    windows: Vec<*mut u32>,
 }
 
 impl Fake {
-    fn new() -> Self {
+    fn new(revision: u32) -> Self {
         let mut windows = Vec::new();
         for _ in TGLLP_SOC_DATA.communities {
             let w: &'static mut [u32] = Box::leak(alloc::vec![0u32; WINDOW / 4].into_boxed_slice());
-            w[0] = 0x94 << 16; // REVID: debounce registers, 16-byte pads
+            w[0] = revision << 16; // REVID
             w[3] = PADBAR;
-            windows.push(w);
+            windows.push(w.as_mut_ptr());
         }
         Self { windows }
     }
@@ -209,19 +211,18 @@ impl Fake {
         self.windows
             .iter()
             // SAFETY: each window is a leaked RAM buffer of WINDOW bytes.
-            .map(|w| unsafe { probe_regs(w.as_ptr() as u64, WINDOW as u64) })
+            .map(|&w| unsafe { probe_regs(w as u64, WINDOW as u64) })
             .collect()
     }
     fn get(&self, community: usize, off: usize) -> u32 {
-        // SAFETY: in-bounds read of the leaked buffer.
-        unsafe { core::ptr::read_volatile(self.windows[community].as_ptr().add(off / 4)) }
+        // SAFETY: in-bounds read of the leaked buffer; only raw
+        // pointers to it exist.
+        unsafe { core::ptr::read_volatile(self.windows[community].add(off / 4)) }
     }
     fn set(&self, community: usize, off: usize, v: u32) {
-        // SAFETY: in-bounds write of the leaked buffer; the controller
-        // under test only touches it through the same raw pointer.
-        unsafe {
-            core::ptr::write_volatile(self.windows[community].as_ptr().cast_mut().add(off / 4), v)
-        }
+        // SAFETY: in-bounds write of the leaked buffer; only raw
+        // pointers to it exist.
+        unsafe { core::ptr::write_volatile(self.windows[community].add(off / 4), v) }
     }
 }
 
@@ -237,7 +238,7 @@ fn other_pin(_gpio: u16) {}
 fn smoke_intel_pinctrl_interrupt_path() -> TestResult {
     FIRED.store(0, Ordering::SeqCst);
     LAST.store(u32::MAX, Ordering::SeqCst);
-    let fake = Fake::new();
+    let fake = Fake::new(0x94);
     let regs = fake.regs();
     if regs.iter().any(|r| r.is_none_or(|r| r.stride != 16)) {
         return TestResult::Fail("REVID 0x94 must probe with 16-byte pads");
@@ -352,7 +353,98 @@ fn smoke_intel_pinctrl_interrupt_path() -> TestResult {
         if ctrl.pin_count() != 360 {
             return Err("pin_count must span the GPIO numbers");
         }
+
+        // An edge rearm leaves a latched edge alone.
+        fake.set(0, is, 1 << 0);
+        ctrl.rearm_irq(0).map_err(|_| "edge rearm failed")?;
+        if fake.get(0, is) != 1 << 0 {
+            return Err("an edge rearm must not clear a latched edge");
+        }
+        fake.set(0, is, 0);
+
+        // A pending enable in a group with no GPIO numbers (HVCMOS,
+        // community 2 register 2) is masked and acked, never dispatched.
+        let c2 = TGLLP_SOC_DATA.communities[2];
+        let (is2, ie2) = (usize::from(c2.is_offset) + 8, usize::from(c2.ie_offset) + 8);
+        fake.set(2, ie2, 1 << 3);
+        fake.set(2, is2, 1 << 3);
+        let before = FIRED.load(Ordering::SeqCst);
+        ctrl.dispatch_irq();
+        if FIRED.load(Ordering::SeqCst) != before || fake.get(2, ie2) != 0 {
+            return Err("a non-GPIO pad's interrupt must be masked, not dispatched");
+        }
         Ok(())
     })())
 }
 kernel_test_in!("drivers-gpio", smoke_intel_pinctrl_interrupt_path);
+
+fn smoke_intel_pinctrl_ownership_and_direction() -> TestResult {
+    let c0 = TGLLP_SOC_DATA.communities[0];
+    let (padown, hostown) = (
+        usize::from(c0.padown_offset),
+        usize::from(c0.hostown_offset),
+    );
+    let edge = GpioIrqConfig {
+        level_triggered: false,
+        polarity: 0,
+    };
+    result((|| {
+        // 4-bit PAD_OWN (REVID < 0x110): GPIO 34 = GPP_T bit 2, group
+        // padown_num 4 (GPP_B's 26 pads take four registers), nibble 2.
+        let fake = Fake::new(0x94);
+        let ctrl = IntelPinctrl::new(String::from("\\GPI0"), &TGLLP_SOC_DATA, fake.regs());
+        fake.set(0, hostown + 4, 1 << 2);
+        fake.set(0, padown + 4 * 4, 0x1 << 8);
+        if ctrl.register_irq(34, GpioPull::Default, edge, on_pin) != Err(GpioError::Unsupported) {
+            return Err("a pad another agent owns must be refused");
+        }
+        fake.set(0, padown + 4 * 4, 0);
+        ctrl.register_irq(34, GpioPull::Default, edge, on_pin)
+            .map_err(|_| "a host-owned pad must be accepted")?;
+
+        // 3-bit PAD_OWN (REVID >= 0x110): one dword per pad.
+        let fake = Fake::new(0x110);
+        let ctrl = IntelPinctrl::new(String::from("\\GPI0"), &TGLLP_SOC_DATA, fake.regs());
+        fake.set(0, hostown + 4, 1 << 2);
+        fake.set(0, padown + 28 * 4, 0x2);
+        if ctrl.register_irq(34, GpioPull::Default, edge, on_pin) != Err(GpioError::Unsupported) {
+            return Err("3-bit PAD_OWN must be read per pad");
+        }
+
+        // Direction: an input pad refuses writes and reads RXSTATE, an
+        // output pad drives TXSTATE and reads it back.
+        let fake = Fake::new(0x94);
+        let ctrl = IntelPinctrl::new(String::from("\\GPI0"), &TGLLP_SOC_DATA, fake.regs());
+        let pad0 = PADBAR as usize;
+        fake.set(0, pad0, PADCFG0_GPIOTXDIS | PADCFG0_GPIORXSTATE);
+        if ctrl.set_pin(0, true) != Err(GpioError::WrongDirection) {
+            return Err("a write to an input pad must be refused");
+        }
+        if fake.get(0, pad0) & PADCFG0_GPIOTXDIS == 0 || ctrl.read_pin(0) != Ok(true) {
+            return Err("an input pad must stay an input and read RXSTATE");
+        }
+        fake.set(0, pad0, PADCFG0_GPIORXSTATE);
+        ctrl.set_pin(0, false).map_err(|_| "output write failed")?;
+        if ctrl.read_pin(0) != Ok(false) || fake.get(0, pad0) & PADCFG0_GPIOTXSTATE != 0 {
+            return Err("an output pad must read back its TX state");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("drivers-gpio", smoke_intel_pinctrl_ownership_and_direction);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_intel_pinctrl_ioapic_flags() -> TestResult {
+    use narf_acpi::ioapic::{POLARITY_HIGH, POLARITY_LOW, TRIGGER_EDGE, TRIGGER_LEVEL};
+    // Interrupt(ResourceConsumer, Level, ActiveLow, Shared): 0x0d.
+    if ioapic_flags(0x0d) != POLARITY_LOW | TRIGGER_LEVEL {
+        return TestResult::Fail("level active-low must map to LEVEL | LOW");
+    }
+    // Interrupt(ResourceConsumer, Edge, ActiveHigh, Exclusive): 0x03.
+    if ioapic_flags(0x03) != POLARITY_HIGH | TRIGGER_EDGE {
+        return TestResult::Fail("edge active-high must map to EDGE | HIGH");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("drivers-gpio", smoke_intel_pinctrl_ioapic_flags);

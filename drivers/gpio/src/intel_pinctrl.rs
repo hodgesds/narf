@@ -23,8 +23,13 @@
 //! - interrupt status and enable at `GPI_IS` / `GPI_IE` plus the pad
 //!   group's register number (`intel_gpio_irq_ack`, `_mask_unmask`),
 //!   with the bit the pad's offset inside its group;
-//! - a pad left in ACPI mode (`HOSTSW_OWN` clear) can't interrupt the
-//!   OS, so requesting its interrupt fails (`intel_gpio_irq_type`);
+//! - a pad another agent owns (`PAD_OWN`, three bits per pad from REVID
+//!   0x110) is refused (`intel_pad_owned_by_host`), and a pad left in
+//!   ACPI mode (`HOSTSW_OWN` clear) can't interrupt the OS, so
+//!   requesting its interrupt fails (`intel_gpio_irq_type`);
+//! - reads return the driven value for an output pad and the input
+//!   value otherwise, and writes to an input pad are refused
+//!   (`intel_gpio_get` / `intel_gpio_set`);
 //! - trigger programming as `intel_gpio_irq_type`: falling edge is the
 //!   edge setting plus `RXINV`, both edges its own setting;
 //! - level pins are masked when they fire and unmasked by `rearm_irq`
@@ -41,6 +46,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use narf_interrupts::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -58,6 +64,8 @@ pub struct IntelPadGroup {
     pub size: u8,
     /// First ACPI GPIO number of the group; `None` = not a GPIO.
     pub gpio_base: Option<u16>,
+    /// First `PAD_OWN` register of the group (Linux `padown_num`).
+    pub padown_num: u8,
 }
 
 /// One community (Linux `struct intel_community`).
@@ -67,6 +75,8 @@ pub struct IntelCommunityDesc {
     pub barno: u8,
     pub pin_base: u16,
     pub npins: u16,
+    /// `PAD_OWN` offset; 0 = no pad-ownership registers.
+    pub padown_offset: u16,
     /// `HOSTSW_OWN` offset; 0 = no host-ownership registers.
     pub hostown_offset: u16,
     pub is_offset: u16,
@@ -146,6 +156,8 @@ const REG_PADBAR: u64 = 0x00c;
 /// Linux: `revision >= 0x092` adds `PINCTRL_FEATURE_DEBOUNCE`, which
 /// makes each pad four registers instead of two.
 const REVID_DEBOUNCE: u16 = 0x92;
+/// Linux: `revision >= 0x110` adds `PINCTRL_FEATURE_3BIT_PAD_OWN`.
+const REVID_3BIT_PAD_OWN: u16 = 0x110;
 
 const PADCFG0_GPIOTXSTATE: u32 = 1 << 0;
 const PADCFG0_GPIORXSTATE: u32 = 1 << 1;
@@ -169,14 +181,16 @@ const PADCFG1_TERM_DOWN_20K: u32 = 0b100 << 10;
 /// `PADCFG0` for an interrupt input, as `intel_gpio_set_gpio_mode`
 /// followed by `intel_gpio_irq_type`: GPIO mode, RX on and TX off, no
 /// SCI/SMI/NMI/IOxAPIC routing, then the trigger. Polarity follows
-/// [`GpioIrqConfig`]: 0 high/rising, 1 low/falling, 2 both edges.
+/// [`GpioIrqConfig`]: 0 high/rising, 1 low/falling, 2 both edges (or
+/// low, for a level pin).
 pub fn padcfg0_for_irq(old: u32, irq: GpioIrqConfig) -> Option<u32> {
     let mut v = old & !PADCFG0_PMODE_MASK;
     v = (v & !PADCFG0_GPIORXDIS) | PADCFG0_GPIOTXDIS;
     v &= !(PADCFG0_GPIROUTIOXAPIC | PADCFG0_GPIROUTSCI | PADCFG0_GPIROUTSMI | PADCFG0_GPIROUTNMI);
     let (rxevcfg, rxinv) = match (irq.level_triggered, irq.polarity) {
         (true, 0) => (PADCFG0_RXEVCFG_LEVEL, false),
-        (true, 1) => (PADCFG0_RXEVCFG_LEVEL, true),
+        // Level ActiveBoth: gpiolib-acpi treats it as active-low.
+        (true, 1 | 2) => (PADCFG0_RXEVCFG_LEVEL, true),
         (false, 0) => (PADCFG0_RXEVCFG_EDGE, false),
         (false, 1) => (PADCFG0_RXEVCFG_EDGE, true),
         (false, 2) => (PADCFG0_RXEVCFG_EDGE_BOTH, false),
@@ -200,6 +214,8 @@ pub struct CommunityRegs {
     pub padbar: u32,
     /// Pad register stride: 16 with debounce registers, else 8.
     pub stride: u64,
+    /// REVID revision field.
+    pub revision: u16,
 }
 
 /// Probe a community window: REVID and PADBAR (Linux
@@ -223,16 +239,14 @@ pub unsafe fn probe_regs(base: u64, mmio_len: u64) -> Option<CommunityRegs> {
     if padbar < 0x10 || u64::from(padbar) >= mmio_len {
         return None;
     }
-    let stride = if (revid >> 16) as u16 >= REVID_DEBOUNCE {
-        16
-    } else {
-        8
-    };
+    let revision = (revid >> 16) as u16;
+    let stride = if revision >= REVID_DEBOUNCE { 16 } else { 8 };
     Some(CommunityRegs {
         base,
         mmio_len,
         padbar,
         stride,
+        revision,
     })
 }
 
@@ -309,6 +323,34 @@ impl IntelPinctrl {
         self.group_reg(pad, self.soc.communities[pad.community].is_offset)
     }
 
+    /// Linux `intel_pad_owned_by_host`: no other agent (ISH, CSME, ...)
+    /// owns the pad.
+    fn owned_by_host(&self, pad: PadRef) -> bool {
+        let c = self.soc.communities[pad.community];
+        if c.padown_offset == 0 {
+            return true;
+        }
+        let Some(r) = self.community_regs(pad.community) else {
+            return false;
+        };
+        let padown = u64::from(c.padown_offset);
+        let (off, mask) = if r.revision >= REVID_3BIT_PAD_OWN {
+            (padown + u64::from(pad.padno) * 4, 0x7)
+        } else {
+            let g = c.groups[pad.group];
+            let gpp = u64::from(pad.bit / 8);
+            (
+                padown + u64::from(g.padown_num) * 4 + gpp * 4,
+                0xf << (u32::from(pad.bit % 8) * 4),
+            )
+        };
+        let Some(addr) = self.reg(pad.community, off) else {
+            return false;
+        };
+        // SAFETY: `reg` bounded the dword to the community window.
+        unsafe { narf_arch::mmio::read32(addr) & mask == 0 }
+    }
+
     /// Linux `intel_pad_acpi_mode`: the pad's interrupt goes to the
     /// ACPI GPE path, not to `GPI_IS`.
     fn acpi_mode(&self, pad: PadRef) -> bool {
@@ -328,6 +370,16 @@ impl IntelPinctrl {
         let pad = self.soc.gpio_to_pad(gpio).ok_or(GpioError::InvalidPin)?;
         if self.community_regs(pad.community).is_none() {
             return Err(GpioError::InvalidPin);
+        }
+        Ok(pad)
+    }
+
+    /// [`Self::pad`] for a request: the pad must also be the host's
+    /// (Linux `intel_gpio_request_enable`).
+    fn owned_pad(&self, gpio: u16) -> Result<PadRef, GpioError> {
+        let pad = self.pad(gpio)?;
+        if !self.owned_by_host(pad) {
+            return Err(GpioError::Unsupported);
         }
         Ok(pad)
     }
@@ -377,9 +429,6 @@ impl IntelPinctrl {
         let mut handled = IrqStatus::None;
         for (ci, c) in self.soc.communities.iter().enumerate() {
             for g in c.groups {
-                let Some(gpio_base) = g.gpio_base else {
-                    continue;
-                };
                 let ie = self.reg(ci, u64::from(c.ie_offset) + u64::from(g.reg_num) * 4);
                 let is = self.reg(ci, u64::from(c.is_offset) + u64::from(g.reg_num) * 4);
                 let (Some(ie), Some(is)) = (ie, is) else {
@@ -396,8 +445,11 @@ impl IntelPinctrl {
                 while pending != 0 {
                     let bit = pending.trailing_zeros();
                     pending &= pending - 1;
-                    let gpio = gpio_base + bit as u16;
-                    let entry = self.handlers.lock().get(&gpio).copied();
+                    // A pad group without GPIO numbers has no handler;
+                    // an enable firmware left there is masked like an
+                    // unclaimed pin so it can't hold the line.
+                    let gpio = g.gpio_base.map(|b| b + bit as u16);
+                    let entry = gpio.and_then(|gpio| self.handlers.lock().get(&gpio).copied());
                     {
                         let _g = self.lock.lock();
                         // SAFETY: as above.
@@ -410,7 +462,7 @@ impl IntelPinctrl {
                             narf_arch::mmio::write32(is, 1 << bit);
                         }
                     }
-                    if let Some(h) = entry {
+                    if let (Some(h), Some(gpio)) = (entry, gpio) {
                         (h.handler)(gpio);
                         handled = IrqStatus::Handled;
                     }
@@ -435,23 +487,32 @@ impl GpioController for IntelPinctrl {
         let addr = self.padcfg(pad, 0).ok_or(GpioError::InvalidPin)?;
         // SAFETY: PADCFG0 bounded to the community window by `reg`.
         let v = unsafe { narf_arch::mmio::read32(addr) };
-        Ok(v & PADCFG0_GPIORXSTATE != 0)
+        // Linux `intel_gpio_get`: an output reads back what it drives.
+        if v & PADCFG0_GPIOTXDIS == 0 {
+            Ok(v & PADCFG0_GPIOTXSTATE != 0)
+        } else {
+            Ok(v & PADCFG0_GPIORXSTATE != 0)
+        }
     }
 
     fn set_pin(&self, gpio: u16, value: bool) -> Result<(), GpioError> {
-        let pad = self.pad(gpio)?;
+        let pad = self.owned_pad(gpio)?;
         let addr = self.padcfg(pad, 0).ok_or(GpioError::InvalidPin)?;
         let _g = self.lock.lock();
         // SAFETY: PADCFG0 bounded to the community window by `reg`.
         unsafe {
             let v = narf_arch::mmio::read32(addr);
+            // Linux `intel_gpio_set` only sets the TX state; it never
+            // turns an input pad into a driven output.
+            if v & PADCFG0_GPIOTXDIS != 0 {
+                return Err(GpioError::WrongDirection);
+            }
             let v = if value {
                 v | PADCFG0_GPIOTXSTATE
             } else {
                 v & !PADCFG0_GPIOTXSTATE
             };
-            // Drive the output, as the per-community driver does.
-            narf_arch::mmio::write32(addr, v & !PADCFG0_GPIOTXDIS);
+            narf_arch::mmio::write32(addr, v);
         }
         Ok(())
     }
@@ -463,7 +524,7 @@ impl GpioController for IntelPinctrl {
         irq: GpioIrqConfig,
         handler: GpioIrqHandler,
     ) -> Result<(), GpioError> {
-        let pad = self.pad(gpio)?;
+        let pad = self.owned_pad(gpio)?;
         if let Some(existing) = self.handlers.lock().get(&gpio) {
             return if core::ptr::fn_addr_eq(existing.handler, handler) {
                 Ok(())
@@ -513,19 +574,24 @@ impl GpioController for IntelPinctrl {
 
     fn rearm_irq(&self, gpio: u16) -> Result<(), GpioError> {
         let pad = self.pad(gpio)?;
-        if !self.handlers.lock().contains_key(&gpio) {
+        let Some(h) = self.handlers.lock().get(&gpio).copied() else {
             return Err(GpioError::InvalidPin);
+        };
+        // Edge pins are never masked on dispatch; re-enabling would
+        // clear a latched edge that hasn't been dispatched yet.
+        if h.level {
+            self.set_ie(pad, true);
         }
-        self.set_ie(pad, true);
         Ok(())
     }
 
     fn irq_vector(&self) -> Option<u8> {
         let me = self as *const IntelPinctrl;
-        VECTORS
-            .lock()
-            .iter()
-            .find_map(|(vector, ctrl)| core::ptr::eq(Arc::as_ptr(ctrl), me).then_some(*vector))
+        SLOTS.iter().find_map(|slot| {
+            let ctrl = slot.ctrl.load(Ordering::Acquire);
+            (!ctrl.is_null() && core::ptr::eq(ctrl, me))
+                .then(|| slot.vector.load(Ordering::Acquire))
+        })
     }
 
     fn unregister_irq(&self, gpio: u16) {
@@ -538,14 +604,32 @@ impl GpioController for IntelPinctrl {
 
 // ── Probe ──────────────────────────────────────────────────────────
 
-/// Controllers by the interrupt vector their shared line is routed to.
-static VECTORS: IrqSafeSpinLock<Vec<(u8, Arc<IntelPinctrl>)>> = IrqSafeSpinLock::new(Vec::new());
+/// Most Intel GPIO devices with a routed interrupt line.
+const MAX_ROUTED: usize = 4;
+
+/// A routed controller: lock-free, so the interrupt path never waits
+/// on task context and consumer handlers never run under a lock.
+struct RoutedSlot {
+    /// Leaked `Arc<IntelPinctrl>` (`Arc::into_raw`), null = free.
+    ctrl: AtomicPtr<IntelPinctrl>,
+    vector: AtomicU8,
+}
+
+static SLOTS: [RoutedSlot; MAX_ROUTED] = [const {
+    RoutedSlot {
+        ctrl: AtomicPtr::new(core::ptr::null_mut()),
+        vector: AtomicU8::new(0),
+    }
+}; MAX_ROUTED];
 
 /// Probe the Intel GPIO device at `path` with the SoC table `soc`:
 /// map each community from its `_CRS` memory resource, register one
 /// controller under the ACPI path and route its interrupt. Returns 1
 /// when a controller was registered.
 pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
+    if narf_aml::device_status(path).is_ok_and(|sta| sta & 1 == 0) {
+        return 0;
+    }
     let Some(res) = crate::intel_pch::decode_ctrl_crs(path) else {
         let _ = writeln!(
             narf_console::Writer,
@@ -553,9 +637,12 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
         );
         return 0;
     };
+    // Linux numbers the device's memory resources (`barno`) without
+    // the empty ones.
+    let windows: Vec<_> = res.communities.iter().filter(|w| w.mmio_len > 0).collect();
     let mut regs = Vec::with_capacity(soc.communities.len());
     for c in soc.communities {
-        let Some(w) = res.communities.get(usize::from(c.barno)) else {
+        let Some(w) = windows.get(usize::from(c.barno)) else {
             regs.push(None);
             continue;
         };
@@ -602,45 +689,80 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
         soc.gpio_count()
     );
     if let Some(gsi) = res.gsi {
-        route_gsi(gsi, res.irq_flags, ctrl);
+        route_gsi(path, gsi, res.irq_flags, ctrl);
     }
     1
 }
 
+/// IOAPIC flags from an ACPI Extended Interrupt descriptor's flags
+/// byte: bit 1 = edge-triggered, bit 2 = active-low (ACPICA `rsirq.c`).
 #[cfg(target_arch = "x86_64")]
-fn route_gsi(gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
-    let Ok(vector) = narf_interrupts::vector::alloc() else {
-        return;
-    };
-    let polarity = if flags & (1 << 1) != 0 {
+pub(crate) fn ioapic_flags(acpi_flags: u8) -> u32 {
+    let polarity = if acpi_flags & (1 << 2) != 0 {
         narf_acpi::ioapic::POLARITY_LOW
     } else {
         narf_acpi::ioapic::POLARITY_HIGH
     };
-    let trigger = if flags & (1 << 2) != 0 {
-        narf_acpi::ioapic::TRIGGER_LEVEL
-    } else {
+    let trigger = if acpi_flags & (1 << 1) != 0 {
         narf_acpi::ioapic::TRIGGER_EDGE
+    } else {
+        narf_acpi::ioapic::TRIGGER_LEVEL
     };
-    VECTORS.lock().push((vector, ctrl));
+    polarity | trigger
+}
+
+#[cfg(target_arch = "x86_64")]
+fn route_gsi(path: &str, gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
+    let Some(slot) = SLOTS
+        .iter()
+        .find(|s| s.ctrl.load(Ordering::Acquire).is_null())
+    else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path}: more than {MAX_ROUTED} routed controllers"
+        );
+        return;
+    };
+    let Ok(vector) = narf_interrupts::vector::alloc() else {
+        return;
+    };
+    slot.vector.store(vector, Ordering::Release);
+    let raw = Arc::into_raw(ctrl).cast_mut();
+    slot.ctrl.store(raw, Ordering::Release);
     narf_interrupts::install_handler_named(vector, "intel-pinctrl", u64::from(vector), on_vector);
     // SAFETY: `vector` is freshly allocated and its handler installed
     // above, before the GSI is routed and unmasked.
-    unsafe {
-        narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, polarity | trigger);
+    let routed =
+        unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags(flags)) };
+    if !routed {
+        let _ = narf_interrupts::remove_handler(vector, "intel-pinctrl", u64::from(vector));
+        let _ = narf_interrupts::vector::free(vector);
+        slot.ctrl.store(core::ptr::null_mut(), Ordering::Release);
+        // SAFETY: `raw` came from `Arc::into_raw` above and was taken
+        // back out of the slot, which the handler no longer reaches.
+        drop(unsafe { Arc::from_raw(raw) });
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path}: GSI {gsi} routing failed"
+        );
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn route_gsi(_gsi: u32, _flags: u8, _ctrl: Arc<IntelPinctrl>) {}
+fn route_gsi(_path: &str, _gsi: u32, _flags: u8, _ctrl: Arc<IntelPinctrl>) {}
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn on_vector(cookie: u64) -> IrqStatus {
-    // IRQ context: no allocation. The lock is IRQ-safe and only taken
-    // briefly from task context (probe, `irq_vector`).
+    // IRQ context: no allocation, no locks.
     let mut handled = IrqStatus::None;
-    for (vector, ctrl) in VECTORS.lock().iter() {
-        if u64::from(*vector) == cookie && ctrl.dispatch_irq() == IrqStatus::Handled {
+    for slot in &SLOTS {
+        let ctrl = slot.ctrl.load(Ordering::Acquire);
+        if ctrl.is_null() || u64::from(slot.vector.load(Ordering::Acquire)) != cookie {
+            continue;
+        }
+        // SAFETY: a non-null slot holds a leaked `Arc` that is never
+        // released while the slot is reachable.
+        if unsafe { &*ctrl }.dispatch_irq() == IrqStatus::Handled {
             handled = IrqStatus::Handled;
         }
     }

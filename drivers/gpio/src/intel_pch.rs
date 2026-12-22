@@ -647,16 +647,8 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
         Err(_) => return,
     };
 
-    let polarity = if flags & (1 << 1) != 0 {
-        narf_acpi::ioapic::POLARITY_LOW
-    } else {
-        narf_acpi::ioapic::POLARITY_HIGH
-    };
-    let trigger = if flags & (1 << 2) != 0 {
-        narf_acpi::ioapic::TRIGGER_LEVEL
-    } else {
-        narf_acpi::ioapic::TRIGGER_EDGE
-    };
+    // ACPI Extended Interrupt flags: bit 1 = edge, bit 2 = active-low.
+    let ioapic_flags = crate::intel_pinctrl::ioapic_flags(flags);
 
     // Leak the controller list for the static ISR.
     let ctrls_static: &'static [Arc<IntelPchGpio>] =
@@ -678,7 +670,7 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
     // for the decoded `_CRS` ExtendedIrq flags.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, polarity | trigger);
+        narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags);
     }
 }
 
