@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! MediaTek USB Bluetooth firmware setup (MT7921 / MT7922).
+//! MediaTek USB Bluetooth firmware setup (MT7663 / MT7668, MT7921 /
+//! MT7922 / MT7925).
 //!
 //! MT792x controllers boot a ROM patcher: the host downloads the
 //! `BT_RAM_CODE_MT*_hdr.bin` image section by section with WMT
@@ -47,6 +48,18 @@
 //! generic HCI commands. Chip and ROM identity come from vendor register
 //! reads, rather than being inferred solely from a USB product alias.
 //!
+//! MT7663 and MT7668 (the Bluetooth half of the MT7615E, MT7663 and
+//! MT7668 Wi-Fi combos) predate the RAM-code format: Linux
+//! `btmtk_usb_setup` asks the ROM by WMT SEMAPHORE whether a patch is
+//! already in, and if not powers on data RAM (FUNC_CTRL flag 3),
+//! sends `mediatek/mt76[63|68]pr2h.bin` past its 30-byte header as
+//! ≤ 250-byte PATCH_DWNLD chunks (flag 1 first, 2 middle, 3 last) and
+//! activates it with WMT RST flag 4. It then polls FUNC_CTRL flag 4
+//! until the function is no longer starting (status 0x420), enables
+//! it unless it is already on (0x404), and sets the low-power mode with
+//! HCI vendor command 0xFC7A. MT7663 identifies itself in register
+//! 0x80000008, read before the chip-id register.
+//!
 //! The pure helpers (`parse_ram_code`, `section_chunks`,
 //! `wmt_params`, `parse_wmt_event`, `patch_action`) carry the
 //! conversation fixtures; the async glue is a thin loop over them.
@@ -69,6 +82,23 @@ const OP_WMT: u16 = 0xFC6F;
 const EVT_WMT: u8 = 0xE4;
 /// WMT op: patch download.
 const WMT_PATCH_DWNLD: u8 = 0x01;
+/// WMT op: reset, activating a downloaded legacy patch (flag 4).
+const WMT_RST: u8 = 0x07;
+/// WMT op: semaphore; flag 1 asks whether a legacy patch is in.
+const WMT_SEMAPHORE: u8 = 0x17;
+/// Legacy patch file header skipped before the download.
+const LEGACY_PATCH_HEADER: usize = 30;
+/// FUNC_CTRL query status: the Bluetooth function is on.
+const FUNC_ON_DONE: u16 = 0x404;
+/// FUNC_CTRL query status: the function is still starting.
+const FUNC_ON_PROGRESS: u16 = 0x420;
+/// FUNC_CTRL query polls while starting: every 2 ms for up to 5 s.
+const FUNC_QUERY_POLLS: usize = 2_500;
+/// HCI vendor command setting the legacy parts' low-power mode.
+const OP_TCI_SLEEP: u16 = 0xFC7A;
+/// `struct btmtk_tci_sleep`: mode 5, duration and host duration 0x640
+/// (LE), no host wakeup pin, no time compensation.
+const TCI_SLEEP_PARAMS: [u8; 7] = [0x05, 0x40, 0x06, 0x40, 0x06, 0x00, 0x00];
 /// WMT direction byte for host → device commands.
 const WMT_DIR_COMMAND: u8 = 0x01;
 /// WMT direction byte for device → host events.
@@ -335,9 +365,16 @@ impl MtkUsb for NativeUsb<'_> {
     }
 }
 
+/// Send one WMT command and return the flag byte of its event.
+async fn wmt_sync(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<u8, MtkError> {
+    let params = wmt_event(io, op, flag, data).await?;
+    Ok(params[4])
+}
+
 /// USB WMT replies arrive over EP0. Empty replies are normal while the ROM
 /// prepares an event; Linux waits 500us before resubmitting this request.
-async fn wmt_sync(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<u8, MtkError> {
+/// Returns the WMT event's parameters, `[dir, op, dlen LE16, flag, ...]`.
+async fn wmt_event(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<Vec<u8>, MtkError> {
     if data.len() > CHUNK_MAX {
         return Err(MtkError::WmtEvent);
     }
@@ -374,12 +411,11 @@ async fn wmt_sync(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<u8,
             if event.code != EVT_WMT {
                 return Err(MtkError::WmtEvent);
             }
-            let (event_op, event_flag) =
-                parse_wmt_event(&event.params).ok_or(MtkError::WmtEvent)?;
+            let (event_op, _flag) = parse_wmt_event(&event.params).ok_or(MtkError::WmtEvent)?;
             if event_op != op {
                 return Err(MtkError::WmtEvent);
             }
-            return Ok(event_flag);
+            return Ok(event.params);
         }
         if deadline.expired() {
             return Err(MtkError::Transport(BtUsbError::EventTimeout));
@@ -434,15 +470,38 @@ pub(crate) fn firmware_name(chip: u32, version: u32, flavor: u32) -> Result<Stri
         (version & 0xff) + 1
     ))
 }
-pub(crate) async fn read_identity(io: &impl MtkUsb, product: u16) -> Result<String, MtkError> {
+/// The firmware a controller takes, by format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MtkFirmware {
+    /// MT7663 / MT7668: a legacy patch file for `legacy_setup`.
+    Legacy(&'static str),
+    /// MT792x: a sectioned RAM-code image for `download_and_enable`.
+    RamCode(String),
+}
+
+/// Legacy patch file for a chip id, Linux `FIRMWARE_MT7663` /
+/// `FIRMWARE_MT7668`.
+pub(crate) fn legacy_firmware(chip: u32) -> Option<&'static str> {
+    match chip {
+        0x7663 => Some("mediatek/mt7663pr2h.bin"),
+        0x7668 => Some("mediatek/mt7668pr2h.bin"),
+        _ => None,
+    }
+}
+
+pub(crate) async fn read_identity(io: &impl MtkUsb, product: u16) -> Result<MtkFirmware, MtkError> {
     // Linux btmtk trusts the chip-id register (0x70010200), not the
     // USB PID: OEM MT7922 modules enumerate under module-vendor PIDs
     // (issue #3748). A PID we know pins the expected chip (a mismatch
     // is a misbound device); an unknown PID is accepted only when the
-    // register reports a chip firmware_name supports.
+    // register reports a chip this loader supports. MT7663 answers in
+    // 0x80000008 instead, which Linux reads first.
     let expected = device_id(product).map(u32::from);
-    let chip = read_register(io, 0x70010200).await?;
-    if expected.is_none() && !matches!(chip, 0x7922 | 0x7925 | 0x7961) {
+    let mut chip = read_register(io, 0x80000008).await?;
+    if chip != 0x7663 {
+        chip = read_register(io, 0x70010200).await?;
+    }
+    if expected.is_none() && !matches!(chip, 0x7663 | 0x7668 | 0x7922 | 0x7925 | 0x7961) {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
@@ -458,6 +517,14 @@ pub(crate) async fn read_identity(io: &impl MtkUsb, product: u16) -> Result<Stri
         );
         return Err(MtkError::UnsupportedDevice);
     }
+    if let Some(name) = legacy_firmware(chip) {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  btusb-mtk: chip {chip:#x} -> {name}"
+        );
+        return Ok(MtkFirmware::Legacy(name));
+    }
     let version = read_register(io, 0x80021004).await?;
     let flavor = read_register(io, 0x70010020).await?;
     let name = firmware_name(chip, version, flavor)?;
@@ -468,7 +535,77 @@ pub(crate) async fn read_identity(io: &impl MtkUsb, product: u16) -> Result<Stri
             "  btusb-mtk: chip {chip:#x} ver {version:#x} flavor {flavor:#x} -> {name}"
         );
     }
-    Ok(name)
+    Ok(MtkFirmware::RamCode(name))
+}
+
+/// Split a legacy patch body (the file past its 30-byte header) into
+/// WMT PATCH_DWNLD chunks with Linux `btmtk_setup_firmware`'s flags:
+/// 3 on the last chunk, 2 on the others after the first, 1 on the
+/// first — so a single-chunk patch is flag 3.
+pub(crate) fn legacy_chunks(body: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let n = core::cmp::min(CHUNK_MAX, body.len() - pos);
+        let flag = if pos + n >= body.len() {
+            3
+        } else if pos > 0 {
+            2
+        } else {
+            1
+        };
+        out.push((flag, &body[pos..pos + n]));
+        pos += n;
+    }
+    out
+}
+
+/// The legacy (MT7663 / MT7668) setup over WMT, up to and including
+/// enabling the Bluetooth function (`btmtk_usb_setup`'s legacy arm).
+/// `patch` is the firmware file, needed only when the ROM reports no
+/// patch yet.
+pub(crate) async fn legacy_setup(io: &impl MtkUsb, patch: Option<&[u8]>) -> Result<(), MtkError> {
+    // SEMAPHORE flag 2 is "patch not downloaded" (the patch states
+    // are inverted for this op).
+    if wmt_sync(io, WMT_SEMAPHORE, 1, &[]).await? == 2 {
+        let file = patch.ok_or(MtkError::FirmwareUnavailable)?;
+        if file.len() < LEGACY_PATCH_HEADER {
+            return Err(MtkError::FirmwareInvalid);
+        }
+        // Power on the data RAM the patch relies on.
+        wmt_sync(io, WMT_FUNC_CTRL, 3, &[1]).await?;
+        for (flag, chunk) in legacy_chunks(&file[LEGACY_PATCH_HEADER..]) {
+            wmt_sync(io, WMT_PATCH_DWNLD, flag, chunk).await?;
+        }
+        wmt_sync(io, WMT_RST, 4, &[]).await?;
+        // Linux waits 10-12 ms for the activation.
+        io.delay_us(12_000).await;
+    }
+
+    // Wait while the function is starting, then turn it on unless it
+    // already is. `struct btmtk_hci_wmt_evt_funcc` carries a BE16
+    // status after the WMT header.
+    let mut status = FUNC_ON_PROGRESS;
+    for poll in 0..FUNC_QUERY_POLLS {
+        let event = wmt_event(io, WMT_FUNC_CTRL, 4, &[0]).await?;
+        status = match event.get(5..7) {
+            Some(bytes) => u16::from_be_bytes([bytes[0], bytes[1]]),
+            None => 0,
+        };
+        if status != FUNC_ON_PROGRESS {
+            break;
+        }
+        if poll + 1 < FUNC_QUERY_POLLS {
+            io.delay_us(2_000).await;
+        }
+    }
+    if status == FUNC_ON_PROGRESS {
+        return Err(MtkError::Transport(BtUsbError::EventTimeout));
+    }
+    if status != FUNC_ON_DONE {
+        wmt_sync(io, WMT_FUNC_CTRL, 0, &[1]).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn download_and_enable(io: &impl MtkUsb, image: &[u8]) -> Result<(), MtkError> {
@@ -538,13 +675,19 @@ pub(crate) async fn setup_mediatek(
     };
     // Name the failing phase: the transport error alone does not say
     // which setup step timed out (#2406).
-    let name = read_identity(&io, product_id).await.inspect_err(|error| {
+    let firmware = read_identity(&io, product_id).await.inspect_err(|error| {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
             "  btusb-mtk: identity phase failed: {error:?}"
         );
     })?;
+    let name = match firmware {
+        MtkFirmware::Legacy(name) => {
+            return setup_legacy(&io, name, xhci, slot_id, interface, event_dci).await;
+        }
+        MtkFirmware::RamCode(name) => name,
+    };
     let cap = btusb::firmware_cap(&name)
         .or_else(|| {
             if product_id == 0x3604 || name.contains("7925") {
@@ -575,6 +718,43 @@ pub(crate) async fn setup_mediatek(
     // WMT status/complete events may also be queued on the ordinary event
     // endpoint. Consume them before the generic HCI Reset conversation.
     btusb::drain_pending_events(xhci, slot_id, event_dci, 50).await;
+    Ok(())
+}
+
+/// MT7663 / MT7668: patch over WMT if the ROM has none, enable the
+/// function, then set the low-power mode with an ordinary HCI command.
+async fn setup_legacy(
+    io: &NativeUsb<'_>,
+    name: &str,
+    xhci: &Xhci,
+    slot_id: u8,
+    interface: u8,
+    event_dci: u8,
+) -> Result<(), MtkError> {
+    let cap = btusb::firmware_cap(name);
+    let view = match &cap {
+        Some(cap) => Some(narf_firmware::view_of(cap).map_err(|_| MtkError::FirmwareUnavailable)?),
+        None => None,
+    };
+    legacy_setup(io, view.as_ref().map(|view| view.bytes))
+        .await
+        .inspect_err(|error| {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  btusb-mtk: legacy patch/enable phase failed ({name}): {error:?}"
+            );
+        })?;
+    btusb::drain_pending_events(xhci, slot_id, event_dci, 50).await;
+    btusb::send_command_and_await_complete(
+        xhci,
+        slot_id,
+        interface,
+        event_dci,
+        OP_TCI_SLEEP,
+        &TCI_SLEEP_PARAMS,
+    )
+    .await?;
     Ok(())
 }
 

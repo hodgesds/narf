@@ -312,6 +312,12 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
     usb_id(0x0e8d, 0x0608, Quirk::MediaTek),
     usb_id(0x13d3, 0x3564, Quirk::MediaTek),
     usb_id(0x13d3, 0x3567, Quirk::MediaTek),
+    // Linux v6.18 MT7615E / MT7663 / MT7668 rows (BTUSB_MEDIATEK),
+    // loaded from the legacy mt76x8pr2h.bin patch files.
+    usb_id(0x13d3, 0x3560, Quirk::MediaTek),
+    usb_id(0x043e, 0x310c, Quirk::MediaTek),
+    usb_id(0x04ca, 0x3801, Quirk::MediaTek),
+    usb_id(0x043e, 0x3109, Quirk::MediaTek),
     // Linux v6.18 MT7922A / MT7925 OEM rows (BTUSB_MEDIATEK).
     usb_id(0x13d3, 0x3633, Quirk::MediaTek),
     usb_id(0x0489, 0xe14e, Quirk::MediaTek),
