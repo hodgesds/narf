@@ -18,11 +18,11 @@
 //! Everything here is a data structure under its owner's lock
 //! ([`crate::dispatch`]) and told the time, in milliseconds.
 //!
-//! LINUX-GAP: two queued requests that become adjacent when a third is merged
-//! into one of them are not merged with each other. There are no zoned disks,
-//! so no zone locking.
+//! LINUX-GAP: two queued requests are not merged with each other, neither when
+//! a third that is merged into one makes them adjacent nor when one is inserted
+//! next to the other. There are no zoned disks, so no zone locking.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 mod tests;
@@ -204,6 +204,11 @@ struct Place {
 /// `struct deadline_data`, for requests `T`.
 pub(crate) struct Deadline<T> {
     classes: [Class<T>; 3],
+    /// Requests that go before all others (`per_prio->dispatch`, but one list
+    /// ahead of every class).
+    head: VecDeque<(Prio, T)>,
+    /// The latest time told, in milliseconds.
+    clock: u64,
     last_dir: Dir,
     batching: u32,
     starved: u32,
@@ -238,6 +243,8 @@ impl<T> Deadline<T> {
     pub(crate) fn new() -> Self {
         Self {
             classes: [Class::default(), Class::default(), Class::default()],
+            head: VecDeque::new(),
+            clock: 0,
             last_dir: Dir::Write,
             batching: 0,
             starved: 0,
@@ -280,7 +287,8 @@ impl<T> Deadline<T> {
         }
     }
 
-    /// `dd_depth_updated`: `async_depth` is all of a new `nr_requests`.
+    /// `dd_depth_updated`: `async_depth` is all of a new `nr_requests`. (Linux
+    /// 6.8 calls it before `nr_requests` changes, and gets the old one.)
     pub(crate) fn depth_updated(&mut self) {
         self.async_depth = None;
     }
@@ -304,6 +312,7 @@ impl<T> Deadline<T> {
 
     /// `dd_insert_request`: queue `item`, which starts at `sector`.
     pub(crate) fn insert(&mut self, item: T, prio: Prio, dir: Dir, sector: u64, now: u64) {
+        let now = self.advance(now);
         let expire = match dir {
             Dir::Read => self.read_expire,
             Dir::Write => self.write_expire,
@@ -311,7 +320,7 @@ impl<T> Deadline<T> {
         let seq = self.arrivals;
         self.arrivals += 1;
         let key = (sector, seq);
-        self.classes[prio as usize].stats.inserted += 1;
+        self.count_in(prio);
         let queue = self.queue(prio, dir);
         queue.sorted.insert(key, item);
         queue.fifo.insert(
@@ -325,6 +334,48 @@ impl<T> Deadline<T> {
         if self.last_merge.is_none() {
             self.last_merge = Some(Place { prio, dir, key });
         }
+    }
+
+    /// The clocks of two CPUs may differ by a little; a request must not come
+    /// later than now.
+    fn advance(&mut self, now: u64) -> u64 {
+        self.clock = self.clock.max(now);
+        self.clock
+    }
+
+    fn count_in(&mut self, prio: Prio) {
+        let stats = &mut self.classes[prio as usize].stats;
+        stats.inserted = stats.inserted.wrapping_add(1);
+    }
+
+    fn count_out(&mut self, prio: Prio) {
+        let stats = &mut self.classes[prio as usize].stats;
+        stats.dispatched = stats.dispatched.wrapping_add(1);
+    }
+
+    /// `dd_insert_request` at the head: `item` goes before all others.
+    pub(crate) fn insert_head(&mut self, item: T, prio: Prio) {
+        self.count_in(prio);
+        self.head.push_back((prio, item));
+    }
+
+    /// Have the writes queued go before all else, by class and sector.
+    pub(crate) fn expedite_writes(&mut self) {
+        if self.last_merge.is_some_and(|p| p.dir == Dir::Write) {
+            self.last_merge = None;
+        }
+        for prio in PRIOS {
+            let queue = self.queue(prio, Dir::Write);
+            queue.fifo.clear();
+            let sorted = core::mem::take(&mut queue.sorted);
+            self.head
+                .extend(sorted.into_values().map(|item| (prio, item)));
+        }
+    }
+
+    /// No request is queued.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
     }
 
     /// `elv_merge`: merge a submission of `sectors` ones at `sector` into a
@@ -447,13 +498,18 @@ impl<T> Deadline<T> {
         let item = self.take(place)?;
         // `dd_start_request`.
         self.queue(prio, place.dir).latest = key.0;
-        self.classes[prio as usize].stats.dispatched += 1;
+        self.count_out(prio);
         Some(item)
     }
 
     /// `dd_dispatch_request`: the request to go to the device next. The owner
     /// calls [`Self::completed`] when it is done.
     pub(crate) fn dispatch(&mut self, now: u64) -> Option<T> {
+        let now = self.advance(now);
+        if let Some((prio, item)) = self.head.pop_front() {
+            self.count_out(prio);
+            return Some(item);
+        }
         // `dd_dispatch_prio_aged_requests`.
         let busy = self.classes.iter().filter(|c| c.queued() != 0).count();
         if let Some(latest) = now
@@ -486,6 +542,11 @@ impl<T> Deadline<T> {
 
     /// Withdraw the request `is` tells, which then is [`Self::completed`].
     pub(crate) fn withdraw(&mut self, is: impl Fn(&T) -> bool) -> Option<T> {
+        if let Some(at) = self.head.iter().position(|(_, item)| is(item)) {
+            let (prio, item) = self.head.remove(at)?;
+            self.count_out(prio);
+            return Some(item);
+        }
         let place = PRIOS.into_iter().find_map(|prio| {
             [Dir::Read, Dir::Write].into_iter().find_map(|dir| {
                 let queue = &self.classes[prio as usize].queues[dir as usize];
@@ -498,19 +559,18 @@ impl<T> Deadline<T> {
             })
         })?;
         // As one that went out and is done.
-        self.classes[place.prio as usize].stats.dispatched += 1;
+        self.count_out(place.prio);
         self.take(place)
     }
 
     /// The requests queued.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.classes
-            .iter()
-            .flat_map(|c| &c.queues)
-            .flat_map(|q| q.sorted.values())
+        let queues = self.classes.iter().flat_map(|c| &c.queues);
+        let head = self.head.iter().map(|(_, item)| item);
+        head.chain(queues.flat_map(|q| q.sorted.values()))
     }
 
-    /// The requests queued, in the order they came.
+    /// The requests queued, in the order they came but for those at the head.
     pub(crate) fn into_requests(self) -> Vec<T> {
         let mut all: Vec<(u64, T)> = self
             .classes
@@ -520,6 +580,7 @@ impl<T> Deadline<T> {
             .map(|((_, seq), item)| (seq, item))
             .collect();
         all.sort_by_key(|(seq, _)| *seq);
-        all.into_iter().map(|(_, item)| item).collect()
+        let head = self.head.into_iter().map(|(_, item)| item);
+        head.chain(all.into_iter().map(|(_, item)| item)).collect()
     }
 }

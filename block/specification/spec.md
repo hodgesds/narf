@@ -189,8 +189,11 @@ one hardware queue starts with mq-deadline and one with several without.
 them. A change of scheduler moves the queued requests over in order of
 arrival. `QosHint` is a hint to the driver and does not enter into this.
 
-LINUX-GAP: there is no kyber and no BFQ; two queued requests that become
-adjacent by a merge with a third stay two; `async_depth` compares the tag
+LINUX-GAP: there is no kyber and no BFQ; two queued requests do not merge
+with each other, be it that a third one joined them or that one comes from a
+plug (`blk_mq_sched_try_insert_merge`); a request takes a device tag of any
+hardware queue, not only its submitter's; `/proc/diskstats` counts from the
+dispatch, not from the submission; `async_depth` compares the tag
 number in the whole hardware queue, where Linux 6.8 does so in each word of
 its bitmap; a switch does not wait for the requests at the device. There
 are no zoned disks, so no zone locks.
@@ -677,11 +680,23 @@ which are in use for blk-mq debugfs (filesystem §3). With the scheduler
 (§3.3) a submission instead waits for one of its hardware queue's
 `nr_requests` scheduler tags, then in the scheduler, until a device tag
 (`device_tags()`) of any hardware queue is free and it is chosen; every
-request goes this way, and both tags go back together. A flush is sequenced
+queued read and write goes this way, not the synchronous calls nor
+`BlockQueue::discard`, and both tags go back together.
+
+A driver's future sends its request when first polled and is done when
+polled again. The stage does this itself for requests that waited in it: it
+polls one as it dispatches it, so that the device gets them in the order
+chosen, and polls those the device has completed before it looks for the next
+to dispatch. While requests wait, a completion queues that as work on
+`kblockd`, and a scheduler that holds requests back although the device has
+tags left is asked again after 3 ms (`BLK_MQ_BUDGET_DELAY`). No submitter
+has to run for another's request to go on. A flush is sequenced
 behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and
-the flush command reaches the driver only after every request that was
-plugged or waiting on a tag ahead of it has been dispatched, so a flush
-cannot overtake queued writes; requests already at the device were
+the flush command reaches the driver only after every write that was
+plugged, waiting on a tag or in the scheduler ahead of it has been
+dispatched, so a flush cannot overtake queued writes, which the scheduler
+lets go before all else for it (Linux's flush covers completed writes only);
+requests already at the device were
 submitted before it. The synchronous guard's `flush` drains the stage the
 same way before forwarding. A declared write-through queue
 (`write_cache = "write through"`) and a device with no real flush keep

@@ -26,7 +26,7 @@
 //!   no per-CPU software queues);
 //! * `sched/` while the scheduler is mq-deadline
 //!   (`deadline_queue_debugfs_attrs`): `batching`, `starved`,
-//!   `async_depth`, `dispatch` (empty: nothing is inserted at the head),
+//!   `async_depth`, `dispatch` (empty: its requests are not listed),
 //!   `owned_by_driver`, `queued`.
 //!
 //! LINUX-GAP: `hctx<N>/busy` and the scheduler's `*_fifo_list` and

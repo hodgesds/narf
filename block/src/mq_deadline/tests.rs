@@ -183,6 +183,36 @@ fn smoke_mq_deadline_merges() -> TestResult {
 }
 kernel_test_in!("block/mq-deadline", smoke_mq_deadline_merges);
 
+/// Writes a flush waits for go before all else, whatever their class.
+fn smoke_mq_deadline_expedited_writes() -> TestResult {
+    let mut dd = Deadline::new();
+    add(&mut dd, Dir::Write, &[30, 10], 0);
+    add(&mut dd, Dir::Read, &[5], 0);
+    dd.insert(1, Prio::Idle, Dir::Write, 1, 0);
+    dd.expedite_writes();
+    dd.insert_head(99, Prio::Idle);
+    check!(
+        dd.state().queued == [0, 3, 2] && dd.iter().count() == 5,
+        "still queued"
+    );
+    check!(
+        dd.withdraw(|r| *r == 30) == Some(30) && !dd.is_empty(),
+        "withdraw one at the head"
+    );
+    dd.completed(Prio::BestEffort);
+    let order: Vec<u64> = core::iter::from_fn(|| dd.dispatch(0)).collect();
+    check!(
+        order == [10, 1, 99, 5],
+        "the writes first, by class and sector"
+    );
+    check!(
+        dd.is_empty() && dd.state().owned_by_driver == [0, 2, 2],
+        "all at the device"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("block/mq-deadline", smoke_mq_deadline_expedited_writes);
+
 fn smoke_mq_deadline_withdraw_and_tunables() -> TestResult {
     let mut dd = Deadline::new();
     add(&mut dd, Dir::Write, &[50, 10], 0);

@@ -606,20 +606,22 @@ impl QueueKnobs {
     /// `queue_requests_store`: `BLKDEV_MIN_RQ` at least, and at most the
     /// device's tags, or [`MAX_SCHED_RQ`] with a scheduler.
     pub fn set_nr_requests(&self, nr: u32) -> Result<(), KnobError> {
-        if nr == self.nr_requests() {
-            return Ok(());
-        }
-        let nr = nr.max(BLKDEV_MIN_RQ);
-        let most = if self.scheduled.load(Ordering::Relaxed) {
-            MAX_SCHED_RQ.max(self.nr_requests())
-        } else {
-            self.queue_depth()
-        };
-        if nr > most {
-            return Err(KnobError::Invalid);
-        }
-        self.nr_requests.store(nr, Ordering::Relaxed);
-        self.stage.depth_updated();
+        self.stage.update_depth(|| {
+            if nr == self.nr_requests() {
+                return Ok(false);
+            }
+            let nr = nr.max(BLKDEV_MIN_RQ);
+            let most = if self.scheduled.load(Ordering::Relaxed) {
+                MAX_SCHED_RQ.max(self.nr_requests())
+            } else {
+                self.queue_depth()
+            };
+            if nr > most {
+                return Err(KnobError::Invalid);
+            }
+            self.nr_requests.store(nr, Ordering::Relaxed);
+            Ok(true)
+        })?;
         // A larger depth lets waiting requests go now.
         self.stage.kick_all(self);
         Ok(())
