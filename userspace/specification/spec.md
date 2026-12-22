@@ -413,6 +413,15 @@ falls back to the `io_submit`/`io_getevents` syscall path. The input/output
 `aio_context_t` word must be zero on entry, is nonzero on success, and the
 context page is removed by `io_destroy(2)` or address-space teardown.
 
+An iocb names its file as the positional system calls do (`fget`): an `O_PATH`
+descriptor is not open, PREAD/PREADV need a descriptor opened for reading and
+PWRITE/PWRITEV one opened for writing, and the transfer is the body `pread64`,
+`pwrite64`, `preadv` and `pwritev` run, with its `rw_verify_area` offset rule,
+`RLIMIT_FSIZE`, seal and swap-file checks. FSYNC/FDSYNC are `fsync(2)` and
+`fdatasync(2)`. `aio_resfd` must be an eventfd (`-EINVAL` otherwise, `-EBADF`
+when it is not open); a request that names it or its file wrongly does no I/O.
+These errors are reported in the request's `io_event.res`.
+
 `uname(2)` presents the Linux compatibility identity: `sysname` is `Linux`,
 while the NARF build identity remains visible in the release and version
 fields. This lets Linux services select their normal code paths without
@@ -3479,10 +3488,10 @@ whoever's job that is.
   so the bytes join each overlapped page and its snapshot together and file,
   page and snapshot agree on the last writer. The wait for the lock is
   killable like the write itself; a killed write finishes, lock and report
-  included, in the background. The out-of-lock transfers — `copy_file_range`
-  fallback, `sendfile`/`splice` sink, the AIO `io_submit` PWRITE/PWRITEV and
-  eventfd-resfd helpers — fold their bytes in afterwards with a stamp taken
-  before the write: the bytes join the snapshot unless a batch held or wrote
+  included, in the background. An AIO `io_submit` PWRITE/PWRITEV is the same
+  operation. The out-of-lock transfers — the `copy_file_range` fallback and
+  the `sendfile`/`splice` sink — fold their bytes in afterwards with a stamp
+  taken before the write: the bytes join the snapshot unless a batch held or wrote
   the page after the stamp, in which case the page is left dirty and is
   written again; and while such a write is in flight, a batch that completes
   does not settle a page it wrote (call it clean, list it for reuse, free it)
@@ -3504,7 +3513,7 @@ whoever's job that is.
   file reference under them — an entry that may hold a file's last
   reference is parked and dropped at the next point that holds no lock
   (`munmap`, teardown, the flusher, every sync).
-- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, the AIO PREAD helper, a
+- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, kernel AIO reads, a
   private file fault, an eager private mapping and the `execve` image reads
   take, for every cached page in range, the bytes that differ from its
   snapshot, so they see a `MAP_SHARED` store that has not been written back.
@@ -3563,7 +3572,7 @@ whoever's job that is.
 - A background write error is reported to the first `fsync`/`msync` caller of
   the file, not once to every open file description (`errseq_t` keeps a
   cursor per `struct file`).
-- The out-of-lock write paths (AIO, `copy_file_range` fallback,
+- The out-of-lock write paths (`copy_file_range` fallback,
   `sendfile`/`splice` sink) are not ordered against a batch, a truncate or a
   hole punch of the same file. Their bytes are never lost (a racing batch's
   older image is rewritten by the next pass), but the file may hold the

@@ -12429,6 +12429,36 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
         return;
     }
 
+    let rwf = if v2 { a.arg5 } else { 0 };
+    let total = match transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf) {
+        Ok(total) => total,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    // Dropbehind is best effort: the transfer already happened and is what
+    // the caller is told about.
+    if dontcache && total != 0 {
+        let _ = poll_blocking(endpoint.ops.drop_behind(pos, total as u64));
+    }
+    ctx.set_return(SyscallReturn::ok(total as u64));
+}
+
+/// The transfer of `vfs_readv`/`vfs_writev` at the caller's own position:
+/// `count` bytes, the length of `iovecs`, through a descriptor whose access
+/// mode and `rw_verify_area` the caller has checked. An `io_submit(2)` PREADV
+/// or PWRITEV is the same transfer, so it runs here too. The result is the
+/// bytes moved or a positive errno.
+fn transfer_iovecs_at(
+    task: u64,
+    endpoint: &CopyFdEndpoint,
+    iovecs: &[ImportedRwIovec],
+    count: usize,
+    pos: u64,
+    is_write: bool,
+    rwf: u64,
+) -> Result<usize, i64> {
     // Bounded staging, as in readv/writev: `import_rw_iovecs` caps the whole
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
@@ -12441,25 +12471,16 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     // it is trimmed, which is how `generic_write_checks` shortening `count`
     // manifests for a vectored write.
     let budget = if is_write {
-        if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-        match fsize_check_write(task, off, count, || {
+        swapfile_check(endpoint.ops.as_ref())?;
+        fsize_check_write(task, off, count, || {
             endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
-        }) {
-            Ok(c) => c,
-            Err(errno) => {
-                ctx.set_return(SyscallReturn::ok((-errno) as u64));
-                return;
-            }
-        }
+        })?
     } else {
         count
     };
     let mut pending: alloc::vec::Vec<ImportedRwIovec> = alloc::vec::Vec::new();
     let mut staged = 0usize;
-    'stage: for iovec in &iovecs {
+    'stage: for iovec in iovecs {
         let mut remaining = *iovec;
         while remaining.len != 0 {
             if staged >= budget {
@@ -12485,8 +12506,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                 Ok(payload) => payload,
                 Err(errno) => {
                     if total == 0 {
-                        ctx.set_return(SyscallReturn::ok((-(errno as i64)) as u64));
-                        return;
+                        return Err(errno as i64);
                     }
                     break;
                 }
@@ -12497,13 +12517,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                 endpoint.description.status_flags(),
             )
             .with_sb_flags(endpoint.description.sb_flags())
-            .with_rwf(if v2 { a.arg5 } else { 0 });
+            .with_rwf(rwf);
             match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
-                Err(crate::killable_wait::Killed) => {
-                    ctx.set_return(errno_ret(EINTR));
-                    return;
-                }
+                Err(crate::killable_wait::Killed) => return Err(EINTR),
             }
         } else {
             let mut staging = alloc::vec![0u8; iovec.len];
@@ -12516,10 +12533,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                 endpoint.read_options(),
             ) {
                 Ok(read) => read.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
-                Err(crate::killable_wait::Killed) => {
-                    ctx.set_return(errno_ret(EINTR));
-                    return;
-                }
+                Err(crate::killable_wait::Killed) => return Err(EINTR),
             };
             match read {
                 Ok(n) if n <= staging.len() => {
@@ -12529,8 +12543,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                         Ok(()) => Ok(n),
                         Err(errno) => {
                             if total == 0 {
-                                ctx.set_return(SyscallReturn::ok((-(errno as i64)) as u64));
-                                return;
+                                return Err(errno as i64);
                             }
                             break;
                         }
@@ -12552,27 +12565,23 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             // bug; Linux's iterators can never exceed the iov length.
             Ok(_) => {
                 if total == 0 {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
+                    return Err(EINVAL);
                 }
                 break;
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
+                return Err(EAGAIN);
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 raise_signal_pending(task, 13); // SIGPIPE even after a prefix
                 if total == 0 {
-                    ctx.set_return(errno_ret(EPIPE));
-                    return;
+                    return Err(EPIPE);
                 }
                 break;
             }
             Err(error) => {
                 if total == 0 {
-                    ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64));
-                    return;
+                    return Err(copy_fs_errno(error));
                 }
                 break;
             }
@@ -12580,14 +12589,9 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     }
 
     if is_write && total != 0 {
-        crate::mqueue::notify_modify_fd(task, fd);
+        crate::mqueue::notify_modify_description(&endpoint.description);
     }
-    // Dropbehind is best effort: the transfer already happened and is what
-    // the caller is told about.
-    if dontcache && total != 0 {
-        let _ = poll_blocking(endpoint.ops.drop_behind(pos, total as u64));
-    }
-    ctx.set_return(SyscallReturn::ok(total as u64));
+    Ok(total)
 }
 
 // ── FB syscalls ────────────────────────────────────────────────────

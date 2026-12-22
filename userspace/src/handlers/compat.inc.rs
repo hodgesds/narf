@@ -20883,11 +20883,13 @@ pub(crate) fn aio_test_nr() -> u64 {
 
 mod aio {
     use super::{
-        copy_from_user, copy_to_user, current_address_space, current_task_id, fd, poll_blocking,
-        validate_user_range, SyscallReturn, TrapContext, MMAP_CURSOR,
+        copy_from_user, copy_to_user, current_address_space, current_task_id, validate_user_range,
+        SyscallReturn, TrapContext, MMAP_CURSOR,
     };
     use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use narf_filesystem::FileOps;
     use narf_lib::sync::IrqSafeSpinLock;
 
     // ── errno constants (negated on return, Linux convention) ────────
@@ -21212,221 +21214,122 @@ mod aio {
         ctx.set_return(SyscallReturn::ok(EINVAL as u64));
     }
 
-    /// Positioned read: resolve `fd`, read `len` bytes at `offset` into a
-    /// kernel buffer, then copy them to the user `buf`. Reuses the same
-    /// fd-resolution + `FileOps::read` path as `sys_pread64`. Returns
-    /// bytes read or -errno.
-    fn do_pread(tid: u64, fd_no: u32, buf: u64, len: usize, offset: u64) -> i64 {
-        if len == 0 {
-            return 0;
-        }
-        if validate_user_range(buf, len).is_err() {
-            return EFAULT;
-        }
-        if !fd::with_table(tid, |t| t.get(fd_no).is_some()).unwrap_or(false) {
-            return EBADF;
-        }
-        let mut kbuf = alloc::vec![0u8; len];
-        // Clone the ops out from under the fd-table lock, then run the BLOCKING
-        // read outside it. `poll_blocking` parks/yields, and `FileOps::read`
-        // on a /proc node re-enters `with_table` — holding this non-reentrant
-        // IrqSafeSpinLock (IF=0) across either self-deadlocks (e.g. aio PREAD of
-        // /proc/self/fd/N) or parks a CPU with the lock held. See the stat-family
-        // fix in the same class.
-        let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
-        let outcome = ops.map(|ops| {
-            let epoch = crate::mapped_file::read_epoch();
-            let read = poll_blocking(ops.read(offset, &mut kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
-                .ok();
-            // As `read(2)`: a `MAP_SHARED` store not written back yet is
-            // part of the file.
-            if let Some(n) = read {
-                let n = n.min(kbuf.len());
-                crate::mapped_file::overlay_dirty(&ops, offset, &mut kbuf[..n], epoch);
-            }
-            read
-        });
-        match outcome {
-            Some(Some(n)) => {
-                // SAFETY: `buf` range-validated above; copy_to_user brackets it.
-                if unsafe { copy_to_user(buf, &kbuf[..n]) }.is_err() {
-                    EFAULT
-                } else {
-                    n as i64
-                }
-            }
-            _ => EINVAL,
-        }
-    }
-
-    /// Positioned write: reuses the `sys_pwrite64` fd-resolution +
-    /// `FileOps::write` path. Returns bytes written or -errno.
-    fn do_pwrite(tid: u64, fd_no: u32, buf: u64, len: usize, offset: u64) -> i64 {
-        if len == 0 {
-            return 0;
-        }
-        // SAFETY: single-threaded syscall; AS active. copy_from_user_vec
-        // range-validates + brackets the read of the user source buffer.
-        let kbuf = match unsafe { super::copy_from_user_vec(buf, len) } {
-            Ok(b) => b,
-            Err(_) => return EFAULT,
-        };
-        if !fd::with_table(tid, |t| t.get(fd_no).is_some()).unwrap_or(false) {
-            return EBADF;
-        }
-        // Clone ops out, then run the blocking write outside the lock — same
-        // non-reentrant / park-with-lock-held hazard as do_pread.
-        let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
-        if let Some(Err(errno)) = ops.as_ref().map(|ops| super::swapfile_check(ops.as_ref())) {
-            return -errno;
-        }
-        let stamp = crate::mapped_file::write_stamp();
-        let outcome = ops.as_ref().map(|ops| {
-            poll_blocking(ops.write(offset, &kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
-                .ok()
-        });
-        // This helper is the write(2) path for AIO PWRITE/PWRITEV: keep
-        // any live generic-fallback MAP_SHARED page of this file coherent
-        // with the write (mapped_file::note_file_written, #676) exactly as
-        // sys_write/sys_pwrite64 do.
-        if let (Some(ops), Some(Some(n))) = (&ops, &outcome) {
-            if *n != 0 && *n <= kbuf.len() {
-                crate::mapped_file::note_file_written(ops, offset, &kbuf[..*n], stamp);
-            }
-        }
-        match outcome {
-            Some(Some(n)) => n as i64,
-            _ => EINVAL,
-        }
-    }
-
-    /// Vectored positioned read/write over a user iovec array. Mirrors the
-    /// `preadv_pwritev` loop but drives it off explicit args (the AIO iocb
-    /// carries the iovec base in `aio_buf` and the count in `aio_nbytes`).
-    fn do_preadv_pwritev(
+    /// `aio_read` and `aio_write` (fs/aio.c): one PREAD, PWRITE, PREADV or
+    /// PWRITEV. The access mode, the user range, `rw_verify_area`, the file
+    /// size limit and the transfer itself are those of `pread64`, `pwrite64`,
+    /// `preadv` and `pwritev`. Returns bytes moved or -errno.
+    ///
+    /// Unlike those calls Linux has no FMODE_PREAD test here: a stream moves
+    /// its next bytes. A stream that is not ready is -EAGAIN, blocking
+    /// descriptor or not, because this backend cannot leave a request in
+    /// flight.
+    fn do_rw(
         tid: u64,
-        fd_no: u32,
-        iov_ptr: u64,
-        iovcnt: usize,
-        mut off: u64,
+        file: &super::CopyFdEndpoint,
+        iocb: &Iocb,
         is_write: bool,
+        vectored: bool,
     ) -> i64 {
-        const IOV_MAX: usize = 1024;
-        if iovcnt > IOV_MAX {
+        let permitted = if is_write {
+            file.writable()
+        } else {
+            file.readable()
+        };
+        if !permitted {
+            return EBADF;
+        }
+        // `if (unlikely(!file->f_op->read_iter)) return -EINVAL;`: a
+        // directory has none, and neither has any file whose positions are
+        // addresses (FOP_UNSIGNED_OFFSET).
+        if file.ops.as_dir().is_some() || file.ops.unsigned_offsets() {
             return EINVAL;
         }
-        if iovcnt == 0 {
-            return 0;
-        }
-        if !fd::with_table(tid, |t| t.get(fd_no).is_some()).unwrap_or(false) {
-            return EBADF;
-        }
-        // SAFETY: single-threaded syscall; copy_from_user_vec validates
-        // + brackets the iovec array (16 bytes each).
-        let iov_buf = match unsafe { super::copy_from_user_vec(iov_ptr, iovcnt.saturating_mul(16)) }
-        {
-            Ok(b) => b,
-            Err(_) => return EFAULT,
+        let (buf, len) = (iocb.aio_buf, iocb.aio_nbytes as usize);
+        let offset = iocb.aio_offset as u64;
+        let moved = match (vectored, is_write) {
+            (true, _) => rw_iovecs(tid, file, buf, len, offset, is_write),
+            (false, true) => super::handler_sys_pwrite64::write_at(tid, file, buf, len, offset),
+            (false, false) => super::handler_sys_pread64::read_at(file, buf, len, offset),
         };
-        let mut total: usize = 0;
-        for i in 0..iovcnt {
-            let o = i * 16;
-            let base = u64::from_le_bytes(iov_buf[o..o + 8].try_into().unwrap());
-            let len = u64::from_le_bytes(iov_buf[o + 8..o + 16].try_into().unwrap()) as usize;
-            if len == 0 {
-                continue;
-            }
-            let done = if is_write {
-                do_pwrite(tid, fd_no, base, len, off)
-            } else {
-                do_pread(tid, fd_no, base, len, off)
-            };
-            if done < 0 {
-                if total == 0 {
-                    return done;
-                }
-                break;
-            }
-            let n = done as usize;
-            total = total.saturating_add(n);
-            off = off.saturating_add(n as u64);
-            if n < len {
-                break; // short transfer / EOF
-            }
+        match moved {
+            Ok(moved) => moved as i64,
+            Err(errno) => -errno,
         }
-        total as i64
     }
 
-    /// If the iocb requested eventfd completion notification
-    /// (`IOCB_FLAG_RESFD`), bump the `aio_resfd` eventfd by 1 by writing an
-    /// 8-byte counter increment through its `FileOps::write` — the same
-    /// path a userspace `write(efd, &1u64, 8)` takes. Silently ignored if
-    /// the fd isn't open.
-    fn signal_resfd(tid: u64, iocb: &Iocb) {
-        if iocb.aio_flags & IOCB_FLAG_RESFD == 0 {
-            return;
+    /// The vectored half of [`do_rw`]: `aio_buf` carries the iovec array and
+    /// `aio_nbytes` its length. The error is a positive errno, as in the
+    /// bodies it shares with `preadv` and `pwritev`.
+    fn rw_iovecs(
+        tid: u64,
+        file: &super::CopyFdEndpoint,
+        iov_ptr: u64,
+        iovcnt: usize,
+        offset: u64,
+        is_write: bool,
+    ) -> Result<usize, i64> {
+        let iovecs = super::import_rw_iovecs(iov_ptr, iovcnt).map_err(|errno| errno as i64)?;
+        let count: usize = iovecs.iter().map(|iov| iov.len).sum();
+        super::rw_verify_area_file(file.ops.as_ref(), offset, count)?;
+        if count == 0 {
+            return Ok(0);
         }
-        let one = 1u64.to_le_bytes();
-        // Clone ops out, then write outside the lock — aio_resfd is any
-        // caller-supplied fd, so the blocking write must not run with the
-        // fd-table lock held (see do_pread).
-        let ops = fd::with_table(tid, |t| t.get(iocb.aio_resfd).map(|e| e.ops.clone())).flatten();
-        if let Some(ops) = ops {
-            let stamp = crate::mapped_file::write_stamp_for(ops.as_ref());
-            if let Some(Ok(n)) = poll_blocking(ops.write(0, &one)) {
-                // Same write(2)-family fold-in as do_pwrite (#676); a no-op
-                // unless the resfd's file has fallback-cached pages.
-                if n != 0 && n <= one.len() {
-                    crate::mapped_file::note_file_written(&ops, 0, &one[..n], stamp);
-                }
-            }
+        super::transfer_iovecs_at(tid, file, &iovecs, count, offset, is_write, 0)
+    }
+
+    /// `eventfd_ctx_fdget(aio_resfd)`: only an eventfd can be told of a
+    /// completion. -EBADF for a descriptor that is not open, -EINVAL for one
+    /// that is anything else.
+    fn completion_eventfd(tid: u64, fd_no: u32) -> Result<Arc<dyn FileOps>, i64> {
+        let file = super::copy_fd_endpoint(tid, fd_no).ok_or(EBADF)?;
+        let is_eventfd = file
+            .ops
+            .as_any()
+            .is_some_and(|any| any.is::<crate::io_mux::EventFd>());
+        if is_eventfd {
+            Ok(file.ops)
+        } else {
+            Err(EINVAL)
         }
     }
 
     /// Execute one decoded iocb synchronously; return its `res` (bytes or
-    /// -errno). NOOP/FSYNC/FDSYNC succeed (in-memory FS has nothing to
-    /// flush; the fd is still validated for FSYNC/FDSYNC).
+    /// -errno).
+    ///
+    /// `__io_submit_one`: the file is taken first (`fget`, to which an
+    /// `O_PATH` descriptor is not open) and the eventfd second, and a request
+    /// that names either wrongly does nothing. Both are held for the whole
+    /// request, whatever another thread does to the descriptor numbers.
     fn execute_iocb(tid: u64, iocb: &Iocb) -> i64 {
+        let file = super::copy_fd_endpoint(tid, iocb.aio_fildes);
+        let resfd = (iocb.aio_flags & IOCB_FLAG_RESFD != 0)
+            .then(|| completion_eventfd(tid, iocb.aio_resfd));
+        let res = match (&file, &resfd) {
+            (None, _) if iocb.aio_lio_opcode != IOCB_CMD_NOOP => EBADF,
+            (_, Some(Err(errno))) => *errno,
+            // NOOP: nothing to do, and no file to do it to.
+            (None, _) => 0,
+            (Some(file), _) => run_iocb(tid, file, iocb),
+        };
+        // `eventfd_signal(iocb->ki_eventfd)` when the completion is posted.
+        if let Some(Ok(eventfd)) = &resfd {
+            eventfd.signal_eventfd();
+        }
+        res
+    }
+
+    /// The opcode switch of `__io_submit_one`, on an open file.
+    fn run_iocb(tid: u64, file: &super::CopyFdEndpoint, iocb: &Iocb) -> i64 {
         match iocb.aio_lio_opcode {
-            IOCB_CMD_PREAD => do_pread(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-            ),
-            IOCB_CMD_PWRITE => do_pwrite(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-            ),
-            IOCB_CMD_PREADV => do_preadv_pwritev(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-                false,
-            ),
-            IOCB_CMD_PWRITEV => do_preadv_pwritev(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-                true,
-            ),
+            IOCB_CMD_PREAD => do_rw(tid, file, iocb, false, false),
+            IOCB_CMD_PWRITE => do_rw(tid, file, iocb, true, false),
+            IOCB_CMD_PREADV => do_rw(tid, file, iocb, false, true),
+            IOCB_CMD_PWRITEV => do_rw(tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
-                // In-memory FS: nothing to flush. Success for a valid fd,
-                // -EBADF otherwise (matches sys_fsync).
-                if fd::with_table(tid, |t| t.get(iocb.aio_fildes).is_some()).unwrap_or(false) {
-                    0
-                } else {
-                    EBADF
+                let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
+                match super::handler_sys_fsync::sync_file(&file.ops, data_only) {
+                    Ok(()) => 0,
+                    Err(errno) => -errno,
                 }
             }
             IOCB_CMD_NOOP => 0,
@@ -21489,7 +21392,6 @@ mod aio {
             // Execute synchronously; a bad fd is NOT a syscall error — it
             // surfaces as io_event.res = -EBADF.
             let res = execute_iocb(tid, &iocb);
-            signal_resfd(tid, &iocb);
 
             pending.push(Completion {
                 data: iocb.aio_data,
