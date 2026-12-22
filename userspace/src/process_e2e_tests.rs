@@ -4674,9 +4674,8 @@ fn smoke_wave65_clone_child_cleartid_wakes_on_exit() -> TestResult {
     // The child_tid uaddr lives on the test stack — this is what
     // pthread_join would normally watch. It stays in kernel-stack
     // memory throughout because the smoke doesn't really ride the
-    // user AS; the exit observer's `paging::translate(root, page)`
-    // won't resolve a kernel-stack address through `parent_as`'s
-    // page tables, so the *(uaddr)=0 write will silently no-op.
+    // user AS; the exit observer finds no mapping of `parent_as` at
+    // a kernel-stack address, so the *(uaddr)=0 write will silently no-op.
     // But the futex_bump_counter side fires regardless, which is
     // what we assert here.
     let mut clear_tid_word: u32 = 0xDEAD_BEEF;

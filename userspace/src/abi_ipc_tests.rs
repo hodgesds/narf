@@ -4598,6 +4598,47 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_address_modes_and_remap
 );
 
+/// `do_shmat` maps a segment attached with SHM_RDONLY from a file that is open
+/// for reading, so `mprotect` cannot make the attachment writable.
+fn smoke_abi_ipc_shmat_rdonly_stays_read_only() -> TestResult {
+    const PROT_READ: u64 = 1;
+    const PROT_READ_WRITE: u64 = 3;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = |flags| {
+                call(Syscall::Shmat.raw(), a2(id, 0, flags))
+                    .filter(|base| *base > 0)
+                    .ok_or("setup: shmat failed")
+            };
+            let protect =
+                |base: i64, prot| call(Syscall::MProtect.raw(), a2(base as u64, 4096, prot));
+            let read_only = attach(SHM_RDONLY)?;
+            let writable = attach(0)?;
+            let verdicts = (
+                protect(read_only, PROT_READ_WRITE),
+                protect(read_only, PROT_READ),
+                protect(writable, PROT_READ),
+                protect(writable, PROT_READ_WRITE),
+            );
+            for base in [read_only, writable] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base as u64));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if verdicts != (Some(EACCES), Some(0), Some(0), Some(0)) {
+                return Err("mprotect does not go by how a segment was attached");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shmat_rdonly_stays_read_only
+);
+
 fn smoke_abi_ipc_mremap_fixed_detaches_destination_shm() -> TestResult {
     with_setup(|| {
         with_ipc_shm_as(|as_ref| {

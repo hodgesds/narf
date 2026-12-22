@@ -907,6 +907,11 @@ impl RegionPerms {
     pub const FILE_DEMAND: RegionPerms;
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
+    /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
+    /// gives the mapping that access (AddressSpaceError::AccessDenied).
+    pub const NO_MAY_WRITE: RegionPerms;
+    pub const NO_MAY_EXEC: RegionPerms;
+    pub const fn may(self, prot: RegionPerms) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
     /// Provenance for growable user-stack fragments.

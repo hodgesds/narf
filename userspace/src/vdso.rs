@@ -74,6 +74,16 @@ pub(crate) const VDSO_CODE_PERMS: RegionPerms = RegionPerms(
         | RegionPerms::LOCK_EXEMPT.0,
 );
 
+/// The vvar page's: every process has the same frame, so none may write to it.
+/// Linux's `[vvar]` has VM_READ and VM_MAYREAD only.
+const VVAR_PERMS: RegionPerms = RegionPerms(
+    RegionPerms::READ.0
+        | RegionPerms::SHARED.0
+        | RegionPerms::LOCK_EXEMPT.0
+        | RegionPerms::NO_MAY_WRITE.0
+        | RegionPerms::NO_MAY_EXEC.0,
+);
+
 // vvar field byte offsets (must match `struct vvar` in data/vdso/vdso.c).
 const VVAR_SEQ: usize = 0; // u32
 const VVAR_CPNS: usize = 4; // u32
@@ -197,7 +207,7 @@ pub fn map_into(addr_space: &AddressSpace) -> Option<u64> {
         .map_region(Region {
             base: VirtAddr::new(VVAR_VADDR),
             len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT,
+            perms: VVAR_PERMS,
             phys: alloc::vec![img.vvar_frame].into(),
         })
         .ok()?;
@@ -245,13 +255,18 @@ const TIMENS_VVAR_VADDR: u64 = VDSO_MAP_BASE - 0x1000;
 
 /// How a time namespace's page is mapped: private, so that each mapping holds
 /// a reference to it, and COW, so that nobody writes to the page the others
-/// read, whatever a debugger or mprotect(2) does.
+/// read, whatever a debugger does.
 ///
-/// LINUX-GAP: `[vvar]` is VM_PFNMAP without VM_MAYWRITE. A debugger can read
-/// this page here, and change it for its tracee alone.
+/// LINUX-GAP: `[vvar]` is VM_PFNMAP. A debugger can read this page here, and
+/// change it for its tracee alone.
 #[cfg(feature = "container")]
-const TIMENS_PERMS: RegionPerms =
-    RegionPerms(RegionPerms::READ.0 | RegionPerms::COW.0 | RegionPerms::LOCK_EXEMPT.0);
+const TIMENS_PERMS: RegionPerms = RegionPerms(
+    RegionPerms::READ.0
+        | RegionPerms::COW.0
+        | RegionPerms::LOCK_EXEMPT.0
+        | RegionPerms::NO_MAY_WRITE.0
+        | RegionPerms::NO_MAY_EXEC.0,
+);
 
 /// Make `page` an unwritten page for a time namespace.
 #[cfg(feature = "container")]
@@ -297,8 +312,6 @@ fn swap_clock_page(
     vvar: PhysAddr,
     page: Option<PhysAddr>,
 ) -> Result<(), AddressSpaceError> {
-    const VVAR_PERMS: RegionPerms =
-        RegionPerms(RegionPerms::READ.0 | RegionPerms::SHARED.0 | RegionPerms::LOCK_EXEMPT.0);
     let is_vvar = |at: u64| {
         space.lookup(VirtAddr::new(at)).is_some_and(|region| {
             // Its flags can have changed: mprotect(2), and what a tracer
@@ -618,7 +631,6 @@ mod tests {
         let run = || -> Result<(), &'static str> {
             // SAFETY: paging is live in a kernel test.
             let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
-            let shared = RegionPerms::READ | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT;
             // An IA-32 program has no vvar page, and gets none.
             swap_clock_page(&space, vvar, Some(one)).map_err(|_| "join without a vDSO failed")?;
             if mapped(&space, VVAR_VADDR).is_some() || mapped(&space, TIMENS_VVAR_VADDR).is_some() {
@@ -628,13 +640,13 @@ mod tests {
                 .map_region(Region {
                     base: VirtAddr::new(VVAR_VADDR),
                     len: 0x1000,
-                    perms: shared,
+                    perms: VVAR_PERMS,
                     phys: alloc::vec![vvar].into(),
                 })
                 .map_err(|_| "the vvar page cannot be mapped")?;
             let has = |space: &AddressSpace, page: PhysAddr| {
                 mapped(space, VVAR_VADDR) == Some((page, TIMENS_PERMS))
-                    && mapped(space, TIMENS_VVAR_VADDR) == Some((vvar, shared))
+                    && mapped(space, TIMENS_VVAR_VADDR) == Some((vvar, VVAR_PERMS))
             };
             // A program may change the access to either page.
             let protect = |space: &AddressSpace, at: u64, perms: RegionPerms| {
@@ -660,7 +672,7 @@ mod tests {
                 return Err("a join changed the wrong page");
             }
             swap_clock_page(&space, vvar, None).map_err(|_| "the way back failed")?;
-            if mapped(&space, VVAR_VADDR) != Some((vvar, shared)) {
+            if mapped(&space, VVAR_VADDR) != Some((vvar, VVAR_PERMS)) {
                 return Err("the vvar page is not back");
             }
             Ok(())
@@ -685,4 +697,126 @@ mod tests {
     }
     #[cfg(feature = "container")]
     kernel_test_in!("vdso/timens", smoke_vdso_join_time_ns_swaps_the_clock_page);
+
+    /// `mprotect_fixup`'s VM_MAYWRITE and VM_MAYEXEC test: no program can make
+    /// the page that all of them read the time from writable, not by way of a
+    /// larger range, another address or a child either. Nor does the exit of a
+    /// thread whose child-tid word is said to be there, or outside user memory:
+    /// `mm_release` clears it with `put_user`.
+    fn smoke_vdso_vvar_stays_read_only() -> TestResult {
+        use crate::abi_test_support::{a0, a2, a4, call, install_test_address_space, with_setup};
+        use crate::errno::wire::EACCES;
+        use crate::syscall::Syscall;
+        use narf_memory::{RemoteAccess, RemoteBuf};
+        const PROT_NONE: u64 = 0;
+        const PROT_READ: u64 = 1;
+        const PROT_WRITE: u64 = 2;
+        const PROT_EXEC: u64 = 4;
+        const MREMAP_MAYMOVE_FIXED: u64 = 3;
+        const ELSEWHERE: u64 = AddressSpace::USER_FIXED_FLOOR + 0x40_0000;
+        let Ok(vvar) = alloc_frame() else {
+            return TestResult::Fail("no frame for a scratch vvar page");
+        };
+        zero_frame(vvar.start_address());
+        let map = |space: &AddressSpace, at: u64, perms, phys: Vec<PhysAddr>| {
+            let region = Region {
+                base: VirtAddr::new(at),
+                len: 0x1000,
+                perms,
+                phys: phys.into(),
+            };
+            space.map_region(region).map_err(|_| "map_region failed")
+        };
+        let protect = |at: u64, len: u64, prot| call(Syscall::MProtect.raw(), a2(at, len, prot));
+        let verdict = with_setup(|| {
+            install_test_address_space()?;
+            let space = crate::handlers::current_address_space().ok_or("no address space")?;
+            map(
+                &space,
+                VVAR_VADDR,
+                VVAR_PERMS,
+                alloc::vec![vvar.start_address()],
+            )?;
+            // An ordinary mapping of the program's, right below.
+            let private = RegionPerms::READ | RegionPerms::WRITE;
+            map(
+                &space,
+                VVAR_VADDR - 0x1000,
+                private,
+                alloc::vec![PhysAddr::new(0)],
+            )?;
+            // SAFETY: `space` is a live user address space.
+            unsafe { space.materialize() }.map_err(|_| "materialize failed")?;
+            let exit_with = |word: u64| {
+                let _ = call(Syscall::SetTidAddress.raw(), a0(word));
+                let me = crate::handlers::current_task_id();
+                crate::handlers::fire_clear_child_tid_on_exit(me, me);
+            };
+            let mut own = 0xa5a5_a5a5_u32;
+            let own = &raw mut own;
+            exit_with(own as u64);
+            // SAFETY: a local variable.
+            if unsafe { own.read_volatile() } != 0xa5a5_a5a5 {
+                return Err("a thread's exit wrote outside user memory");
+            }
+            for (word, cleared) in [(VVAR_VADDR + 16, false), (VVAR_VADDR - 0x1000, true)] {
+                let mut now = [0xa5; 4];
+                let access = RemoteAccess {
+                    write: true,
+                    force: false,
+                    expand_stack: None,
+                };
+                if cleared {
+                    // SAFETY: as above.
+                    unsafe { space.access_remote(word, RemoteBuf::Write(&now), access) };
+                } else {
+                    // SAFETY: this test's own frame, in the direct map.
+                    unsafe { *vvar.start_address().kernel_mut_ptr::<[u8; 32]>() = [0xa5; 32] };
+                }
+                exit_with(word);
+                if cleared {
+                    let read = RemoteAccess {
+                        write: false,
+                        ..access
+                    };
+                    // SAFETY: as above.
+                    unsafe { space.access_remote(word, RemoteBuf::Read(&mut now), read) };
+                } else {
+                    // SAFETY: as above.
+                    let page = unsafe { *vvar.start_address().kernel_ptr::<[u8; 32]>() };
+                    now.copy_from_slice(&page[16..20]);
+                }
+                if now != [if cleared { 0 } else { 0xa5 }; 4] {
+                    return Err("a thread's exit does not go by what it may write");
+                }
+            }
+            for prot in [PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC] {
+                if protect(VVAR_VADDR, 0x1000, prot) != Some(EACCES)
+                    || protect(VVAR_VADDR - 0x1000, 0x2000, prot) != Some(EACCES)
+                {
+                    return Err("the vvar page was made writable or executable");
+                }
+            }
+            if protect(VVAR_VADDR, 0x1000, PROT_NONE) != Some(0)
+                || protect(VVAR_VADDR, 0x1000, PROT_READ) != Some(0)
+            {
+                return Err("a program may take the vvar page away from itself");
+            }
+            // SAFETY: paging is live in a kernel test.
+            let child = unsafe { space.clone_for_fork() }.map_err(|_| "fork failed")?;
+            if child.lookup(VirtAddr::new(VVAR_VADDR)).map(|r| r.perms) != Some(VVAR_PERMS) {
+                return Err("a child's vvar page has other permissions");
+            }
+            let args = a4(VVAR_VADDR, 0x1000, 0x1000, MREMAP_MAYMOVE_FIXED, ELSEWHERE);
+            if call(Syscall::Mremap.raw(), args) != Some(ELSEWHERE as i64)
+                || protect(ELSEWHERE, 0x1000, PROT_READ | PROT_WRITE) != Some(EACCES)
+            {
+                return Err("a moved vvar page was made writable");
+            }
+            Ok(())
+        });
+        narf_memory::free_frame(vvar);
+        verdict
+    }
+    kernel_test_in!("vdso/protection", smoke_vdso_vvar_stays_read_only);
 }

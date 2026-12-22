@@ -27,7 +27,7 @@
 //! freshly-built `SyscallTable` so kernels that want the common
 //! set don't each have to wire every slot.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
