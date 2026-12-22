@@ -4085,6 +4085,14 @@ fn do_execve_resolved(
         if stat.mode.file_type != narf_filesystem::FileType::File {
             return Err(-EACCES);
         }
+        // `security_file_open` for a file opened with `__FMODE_EXEC`.
+        let open = crate::landlock::OpenFor {
+            read: true,
+            write: false,
+            exec: true,
+        };
+        let image = crate::landlock::Found::File(&*ops);
+        crate::landlock::file_open(current_task_id(), &ep, image, open).map_err(|errno| -errno)?;
         // `do_open_execat` opens the image through `->open`, so the
         // directory it was found in checks it as an open would
         // (`fscrypt_file_open`: EPERM for a file not of an encrypted
@@ -6114,7 +6122,7 @@ where
 // Linux fs/exec.c::do_open_execat retains the file's selected f_path;
 // local reference HEAD b90c984d615e8ce2af96f5b1411a962d83fed2ad. Select
 // the root, inode lookup context and mount facts from one routing snapshot.
-fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
+pub(crate) fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
@@ -6146,25 +6154,6 @@ where
         ns.resolve_parent_absolute(path, f)
     } else {
         narf_filesystem::registry().resolve_parent_absolute(path, f)
-    }
-}
-
-/// Namespace-aware `resolve_two_parents_absolute` — the cross-DIRECTORY
-/// rename counterpart of [`current_resolve_parent_absolute`].
-pub(crate) fn current_resolve_two_parents_absolute<R, F>(a: &str, b: &str, f: F) -> Option<R>
-where
-    F: FnOnce(
-        &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-    ) -> R,
-{
-    if let Some(ns) = current_mount_namespace() {
-        ns.resolve_two_parents_absolute(a, b, f)
-    } else {
-        narf_filesystem::registry().resolve_two_parents_absolute(a, b, f)
     }
 }
 
@@ -13147,13 +13136,17 @@ pub(crate) fn check_kill_permission(sender: u64, signum: u32, target: u64) -> Re
     if signum > 64 {
         return Err(EINVAL);
     }
-    if same_thread_group(sender, target) || kill_ok_by_cred(sender, target) {
+    if same_thread_group(sender, target) {
         return Ok(());
+    }
+    if kill_ok_by_cred(sender, target) {
+        // `security_task_kill`.
+        return crate::landlock::may_signal(sender, target);
     }
     // A shell continues the jobs of its session, whoever they run as.
     let session = |task| read_sid(process_state_key(task));
     if signum == SIGCONT && session(sender) == session(target) {
-        return Ok(());
+        return crate::landlock::may_signal(sender, target);
     }
     // One that was released meanwhile has no credentials to compare.
     if !signal_target_exists(target) {
@@ -21774,6 +21767,7 @@ mod handler_sys_umount2;
 mod handler_sys_umount2_for_test;
 #[path = "sys_uname.rs"]
 mod handler_sys_uname;
+use handler_sys_rename::{probe_rename_side, RenameSide};
 pub(crate) use handler_sys_uname::UTS_RELEASE;
 #[path = "sys_unlink.rs"]
 mod handler_sys_unlink;

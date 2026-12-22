@@ -1217,7 +1217,9 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             });
             let result = match inputs {
                 Some(Ok((fs, sb_flags, sb_mask, options))) => {
-                    let result = reconfigure_super(&fs, sb_flags, sb_mask, &options);
+                    // `security_sb_remount` comes first.
+                    let result = crate::landlock::change_mounts(task)
+                        .and_then(|()| reconfigure_super(&fs, sb_flags, sb_mask, &options));
                     with_contexts(|m| {
                         let context = m.get_mut(&id)?;
                         match result {
@@ -1533,7 +1535,9 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            if let Err(errno) = require_mountpoint(&source) {
+            // `vfs_move_mount` -> `security_move_mount`.
+            let allowed = crate::landlock::change_mounts(task);
+            if let Err(errno) = allowed.and_then(|()| require_mountpoint(&source)) {
                 ctx.set_return(err(errno));
                 return;
             }
@@ -1565,6 +1569,10 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    if let Err(errno) = crate::landlock::change_mounts(task) {
+        ctx.set_return(err(errno));
+        return;
+    }
     if current_mount_arc_with_source(&auth, &target, mount.fs, 0, mount.devname.as_deref()).is_err()
     {
         ctx.set_return(err(EBUSY));

@@ -102,10 +102,8 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let fd = fanotify_open_object(current_task_id(), &path);
-    if fd < 0 {
-        ctx.set_return(SyscallReturn::ok((-ESTALE) as u64));
-        return;
-    }
-    ctx.set_return(SyscallReturn::ok(fd as u64));
+    ctx.set_return(match fanotify_open_object(current_task_id(), &path) {
+        Ok(fd) => SyscallReturn::ok(u64::from(fd)),
+        Err(errno) => errno_ret(errno),
+    });
 }

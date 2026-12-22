@@ -111,6 +111,11 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    // `security_path_truncate`.
+    if let Err(errno) = crate::landlock::path_truncate(task, &path, &*ops) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // `notify_change` -> `inode_newsize_ok`: RLIMIT_FSIZE bounds a truncate
     // that GROWS the file. Ahead of `file_remove_privs` for the same reason
     // the write path is — a resize refused with -EFBIG must not strip the

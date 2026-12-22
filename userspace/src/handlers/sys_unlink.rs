@@ -100,6 +100,11 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             // used to pay two walks plus the unlink itself. A victim
             // that does not resolve has no flags to enforce, exactly as
             // the old probe's `unwrap_or(0)` answered.
+            // `security_path_unlink`, ahead of `vfs_unlink`'s `may_delete`.
+            if let Err(errno) = crate::landlock::path_remove(task, path, &*parent, false) {
+                refused = Some(-errno);
+                return (false, None);
+            }
             if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
                 refused = Some(-EPERM);
                 return (false, None);

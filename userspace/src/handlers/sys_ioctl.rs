@@ -1245,16 +1245,26 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // before invoking the FileOps::ioctl body (which may take
     // device-internal locks of its own).
     let entry = fd::with_table(task, |t| {
-        t.get(fd)
-            .map(|e| (e.ops.clone(), t.status_flags(fd).unwrap_or(e.status_flags)))
+        let no_device_ioctl = t
+            .description(fd)
+            .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
+        t.get(fd).map(|e| {
+            let status_flags = t.status_flags(fd).unwrap_or(e.status_flags);
+            (e.ops.clone(), status_flags, no_device_ioctl)
+        })
     });
-    let (ops, status_flags) = match entry {
+    let (ops, status_flags, no_device_ioctl) = match entry {
         Some(Some(entry)) => entry,
         _ => {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
     };
+    // `security_file_ioctl` -> `hook_file_ioctl_common`.
+    if no_device_ioctl && !crate::landlock::device_ioctl_always_allowed(cmd) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     if cmd == 0x541B {
         if let Some(fifo) = ops
             .as_any()
@@ -1829,9 +1839,32 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // exactly as open(2) would — `do_dentry_open` drops O_CREAT/O_EXCL/
         // O_NOCTTY/O_TRUNC, and O_CLOEXEC is not a file status flag.
         let open_flags = arg as u32;
-        let new_fd = fd::install(
-            task,
-            fd::FdEntry {
+        let peer_path = pty_peer_path(task, fd, idx);
+        // `dentry_open` has the `security_file_open` of any open.
+        let access = open_flags & fd::O_ACCMODE;
+        let open_for = crate::landlock::OpenFor {
+            read: access == 0 || access == 2,
+            write: access == 1 || access == 2,
+            exec: false,
+        };
+        let allowed = match &peer_path {
+            Some(path) => {
+                let file = crate::landlock::Found::File(&*ops_dyn);
+                crate::landlock::file_open(task, path, file, open_for)
+            }
+            None if crate::landlock::restricts_files(task) => Err(EACCES),
+            None => Ok(0),
+        };
+        let landlock_denied = match allowed {
+            Ok(denied) => denied,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+        let new_fd = fd::reserve(task).and_then(|mut reservation| {
+            reservation.deny_landlock(landlock_denied);
+            reservation.install(fd::FdEntry {
                 ops: ops_dyn,
                 offset: 0,
                 flags: if open_flags & fd::O_CLOEXEC != 0 {
@@ -1840,8 +1873,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     0
                 },
                 status_flags: open_flags & (fd::O_ACCMODE | fd::O_SETFL_MASK),
-            },
-        );
+            })
+        });
         match new_fd {
             Some(f) => {
                 // `ptm_open_peer` opens `{devpts_mntget(master), slave
@@ -1850,7 +1883,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 // `openpty` gets its slave this way and `ttyname` resolves it
                 // through that link; without a path sshd dies with "openpty
                 // returns device for which ttyname fails".
-                if let Some(path) = pty_peer_path(task, fd, idx) {
+                if let Some(path) = peer_path {
                     let mount_id = current_mount_id_at(&path);
                     crate::mqueue::register_fd_path_owned(task, f, path, mount_id);
                 }

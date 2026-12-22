@@ -90,6 +90,7 @@ The defaults you are most likely to override:
 | Method | Default | When to override |
 | --- | --- | --- |
 | `ino(&self) -> u64` | `0` | stable on-disk inode numbers |
+| `inode_key(&self) -> InodeKey` | `ino()` alone | filesystems with several inode number spaces |
 | `stat_async` / `statx_async` | sync stat / `Unsupported` | disk or remote metadata |
 | `truncate` | `Unsupported` | resizable files |
 | `fsync` / `syncfs` | success | durability barriers |
@@ -100,7 +101,7 @@ The defaults you are most likely to override:
 | `rdev(&self) -> u64` | `0` | char/block device major:minor |
 
 The remaining defaults (`owners`, `set_owners`, `set_perms`, `tty_*`,
-`pidfd_target_pid`, `mq_queue_id`, `inotify_instance`, `landlock_ruleset`,
+`pidfd_target_pid`, `mq_queue_id`, `inotify_instance`,
 `as_any`, …) are integration hooks for specific kernel
 subsystems and default to a safe no-op, `None`, or `Unsupported`; a plain
 filesystem ignores them. Check the trait itself before implementing a driver:

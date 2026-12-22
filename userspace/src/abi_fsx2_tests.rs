@@ -2069,11 +2069,10 @@ kernel_test_in!(
 
 /// Cross-DIRECTORY rename must resolve in the caller's mount namespace too.
 ///
-/// `cross_dir_rename` takes a different path from the same-directory case —
-/// `resolve_two_parents_absolute`, whose same-mount check IS the EXDEV test —
-/// so it needed its own namespace-aware twin and its own test. Leaving it on
-/// the global registry would have kept exactly the udev-class bug alive for
-/// any rename that moves a name between two directories.
+/// `cross_dir_rename` takes a different path from the same-directory case, so
+/// it has its own test. Resolved in the global registry it would have kept
+/// exactly the udev-class bug alive for any rename that moves a name between
+/// two directories.
 fn smoke_abi_fsx2_cross_dir_rename_in_private_mount_namespace() -> TestResult {
     with_setup(|| {
         const CLONE_NEWNS: u64 = 0x0002_0000;

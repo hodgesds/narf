@@ -897,8 +897,7 @@ pub(crate) fn fd_name(task: u64, fd: u32) -> Option<crate::fd::names::FileName> 
 }
 
 /// The absolute path of the file behind `fd`: where it is now or, once its
-/// name has been removed, where it last was. Used by `landlock_add_rule` to
-/// turn a `parent_fd` back into a path, and by the `*at` syscalls.
+/// name has been removed, where it last was. Used by the `*at` syscalls.
 pub(crate) fn fd_path(task: u64, fd: u32) -> Option<String> {
     fd_name(task, fd).map(|name| String::from(&*name.path))
 }
