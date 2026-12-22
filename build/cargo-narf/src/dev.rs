@@ -6792,14 +6792,16 @@ mod narf_versions_tests {
         // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister))
         // plus the virtio transport exports
         // (narf_virtio_register_driver, narf_virtio_mmio_bound_count)
-        // and this PR's monitor-TX export
-        // (narf_netif_monitor_enable_tx).
+        // and the monitor-TX export (narf_netif_monitor_enable_tx),
+        // plus the uvcvideo control relay and frame-interval exports
+        // (narf_usb_video_ctrl_request, narf_usb_video_ctrl_done,
+        // narf_usb_video_interval).
         // The hash folds the whole `kernel_abi!`
         // table, so any export add/remove/signature change moves it —
         // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xaa9e_33db
+            0x08e6_3d73
         );
     }
 
