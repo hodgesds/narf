@@ -2702,7 +2702,7 @@ kernel_test_in!(
     smoke_dev_input_dispatch_wakes_only_its_durable_poller
 );
 
-/// `EVDEV_NODE_META` keys ownership by event number and never removes
+/// `EVDEV_NODE_META` keys an `eventN` by its device id and never removes
 /// entries. That is only safe because `ROUTER.register_device` allocates ids
 /// monotonically (`next_id += 1`) and never recycles them after an
 /// unregister — so a replugged device gets a FRESH node rather than

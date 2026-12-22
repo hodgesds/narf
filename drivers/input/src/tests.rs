@@ -12748,7 +12748,8 @@ fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
         100,
         2,
     );
-    if dev.pump_ptp(&f) != 1 {
+    // The contact, `BTN_TOUCH`, `BTN_TOOL_FINGER` and the frame's end.
+    if dev.pump_ptp(&f) != 4 {
         return TestResult::Fail("duplicate contact in one frame must emit once");
     }
     let t = match pop_touch() {
@@ -12768,9 +12769,10 @@ fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
         110,
         2,
     );
+    // The contact and the frame's end: no button lets go.
     let emitted = dev.pump_ptp(&f);
     let moved = pop_touch().is_some_and(|t| t.state == TouchState::Move);
-    if emitted != 1 || !moved || pop_touch().is_some() {
+    if emitted != 2 || !moved || pop_touch().is_some() {
         return TestResult::Fail("a lifted duplicate must not lift the finger");
     }
     TestResult::Pass
