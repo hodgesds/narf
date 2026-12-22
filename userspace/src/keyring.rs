@@ -365,8 +365,8 @@ fn keyctl(operation: u32, [a, b, c, d]: [u64; 4], compat: bool) -> Result<i64, i
         KEYCTL_INSTANTIATE => {
             let data = match b {
                 b if b != 0 && c != 0 => {
-                    // `import_ubuf`, which looks at no more than it would read.
-                    let len = (c as usize).min(MAX_PAYLOAD + 1);
+                    // `import_ubuf`, which takes no more than `MAX_RW_COUNT`.
+                    let len = (c as usize).min(i32::MAX as usize & !(PAGE_SIZE - 1));
                     crate::handlers::validate_rw_user_range(b, len)
                         .map_err(|errno| errno as i64)?;
                     alloc::vec![(b, len)]

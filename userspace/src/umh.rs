@@ -64,9 +64,10 @@ static LOADING: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
 static LOADING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// While this lives, the calling task resolves paths as the kernel does: in
-/// the initial mount namespace and from its root. Linux loads a helper on a
-/// kworker. Here whoever caused it does that, and must not be able to put a
-/// program of its own in the helper's place by mounts or a root of its own.
+/// the initial mount namespace and from its root, and a task that it makes gets
+/// nothing from it. Linux loads a helper on a kworker. Here whoever caused it
+/// does that, and must not be able to put a program of its own in the helper's
+/// place by mounts or a root of its own.
 struct WalkAsKernel(u64);
 
 impl WalkAsKernel {
@@ -206,6 +207,7 @@ fn prepare_quietly(
     pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
     limit_core: bool,
 ) -> Result<PreparedHelper, i32> {
+    let _kernel = WalkAsKernel::new();
     let root = init_root();
     let process = load_helper(argv, envp, root.as_deref())?;
     let pid = process.pid;
@@ -225,6 +227,7 @@ fn prepare_quietly(
     #[cfg(feature = "cgroup")]
     narf_filesystem::cgroupfs::attach_to_root(pid.raw());
     crate::handlers::set_proc_argv(tid.raw(), argv);
+    crate::handlers::set_proc_environ(tid.raw(), envp);
     let comm = argv[0].rsplit('/').next().unwrap_or(argv[0]);
     crate::handlers::set_proc_comm(tid.raw(), comm);
     if stdin.is_some() || pidfd.is_some() {

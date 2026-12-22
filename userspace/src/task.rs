@@ -327,9 +327,12 @@ impl Task {
             poll_files: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             select_park: narf_lib::sync::IrqSafeSpinLock::new(None),
         });
+        // The kernel is the creator of a helper, and not the task that caused it.
+        let creator = Some(crate::handlers::current_task_id())
+            .filter(|&creator| !crate::umh::walks_as_kernel(creator));
         #[cfg(target_arch = "x86_64")]
         if narf_scheduler::cache_allocation::active() {
-            if let Some(parent) = task_get(crate::handlers::current_task_id()) {
+            if let Some(parent) = creator.and_then(task_get) {
                 let inherited = parent.resctrl_inherit.load(Ordering::Acquire);
                 t.cputime
                     .cache_allocation
@@ -339,7 +342,7 @@ impl Task {
         }
         // copy_process: the child inherits the creator's timer slack, and its
         // default (`PR_SET_TIMERSLACK(0)`) becomes the creator's current one.
-        if let Some(parent) = crate::user_task::current_user_task() {
+        if let Some(parent) = creator.and_then(|_| crate::user_task::current_user_task()) {
             // SAFETY: `current_user_task` names the running task's live,
             // poller-pinned ctx; only atomics are read.
             let slack = unsafe { (*parent).timer_slack() };
@@ -351,9 +354,9 @@ impl Task {
         // copy_process: the child inherits the creator's speculation-control
         // state, so a task that disabled Speculative Store Bypass cannot shed
         // that by forking. Set before the task is registered or runnable.
-        if let Some(flags) = with_task_ref(crate::handlers::current_task_id(), |parent| {
-            parent.spec_flags.load(Ordering::Acquire)
-        }) {
+        let spec_flags =
+            |creator| with_task_ref(creator, |parent| parent.spec_flags.load(Ordering::Acquire));
+        if let Some(flags) = creator.and_then(spec_flags) {
             crate::speculation::inherit(&t, flags);
         }
         task_registry_shard(tid).tasks.lock().insert(tid, t.clone());

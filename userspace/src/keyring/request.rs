@@ -314,10 +314,14 @@ pub(super) fn reject(
     into: Option<&Arc<Key>>,
     authority: Option<&Arc<Key>>,
 ) -> Result<(), i64> {
+    // Ahead of the errors of a link, and again once nobody else can seal it.
     if into.is_some_and(|ring| ring.body.lock().sealed) {
         return Err(EPERM);
     }
     let edit = into.map(|ring| ring::begin(ring, &key.index)).transpose();
+    if let Ok(Some(edit)) = &edit {
+        edit.check_seal()?;
+    }
     key.reject(&mut key.body.lock(), timeout, error)?;
     let linked = edit.map(|edit| edit.map(|edit| edit.finish(key.clone())));
     let linked = linked.map(drop);

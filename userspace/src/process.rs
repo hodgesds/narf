@@ -1074,8 +1074,13 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // The proc tables are task-keyed while this loader is process-keyed; a
     // boot-time process has no mapping yet and deliberately falls back to
     // its PID, whereas execve resolves the already-running task id here.
+    // A helper that the kernel starts has none yet either, and its PID can be
+    // the id of another task by now (`umh::prepare_quietly` does the rest).
+    let is_helper = crate::umh::walks_as_kernel(crate::handlers::current_task_id());
     let task = crate::handlers::proc_pid_to_tid(pid.raw());
-    crate::handlers::set_proc_environ(task, envp);
+    if !is_helper {
+        crate::handlers::set_proc_environ(task, envp);
+    }
     let proc_auxv: alloc::vec::Vec<(u64, u64)> = final_aux
         .iter()
         // init_sysv_stack stops at an explicit caller-supplied AT_NULL, so
@@ -1085,7 +1090,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .map(aux_pair)
         .map(|(tag, value)| (u64::from(tag), value))
         .collect();
-    crate::handlers::set_proc_auxv_pairs(task, &proc_auxv);
+    if !is_helper {
+        crate::handlers::set_proc_auxv_pairs(task, &proc_auxv);
+    }
 
     Ok(UserProcess {
         pid,
