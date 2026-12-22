@@ -17443,8 +17443,11 @@ impl AddressSpace {
             // The page moved on since the scan, or a VMA operation has the
             // address space.
             Ok(SwapInClaim::Resident | SwapInClaim::Busy) => {}
-            // A page under a guard marker, or whose region the claim refuses,
-            // cannot be read back through a fault either.
+            // It was marked as a guard, or unmapped, since the scan: whoever
+            // did that is about to drop its slot.
+            Err(AddressSpaceError::GuardPage | AddressSpaceError::Unmapped) => {}
+            // A page whose region the claim refuses cannot be read back
+            // through a fault either.
             Err(_) => return Err(crate::swap::SwapError::MapFailed),
         }
         Ok(true)

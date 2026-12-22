@@ -13,10 +13,13 @@
 //! bypasses the filesystem. The blocks must therefore stay where they are:
 //! while an area is active [`is_active`] answers for its file, and the VFS
 //! refuses to write, resize, unlink, rename or map it shared-writable
-//! (`IS_SWAPFILE`).
+//! (`IS_SWAPFILE`). A caller that does not go through the VFS checks, or that
+//! passed them just before the area was activated, is refused by the
+//! filesystem itself, which [`FileOps::pin_blocks`] told.
 //!
-//! A filesystem takes part by implementing [`FileOps::bmap`] and
-//! [`FileOps::swap_device`]; on any other, `swapon` is `EINVAL`.
+//! A filesystem takes part by implementing [`FileOps::bmap`],
+//! [`FileOps::swap_device`] and [`FileOps::pin_blocks`]; on any other,
+//! `swapon` is `EINVAL`.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -26,13 +29,13 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_block::BlockDeviceSync;
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::swap::SwapTier;
+use narf_memory::swap::{RemoveSwapError, SwapTier};
 use narf_memory::swap_block::{
     parse_swap_header, BlockSwapBackend, SwapBlockIo, SwapHeaderError, SWAP_SECTOR_SIZE,
 };
 use narf_memory::ActivateSwapError;
 
-use crate::{FileOps, FileType, FsError};
+use crate::{FileOps, FileType, FsError, SuperActive};
 
 const PAGE: usize = 4096;
 const SECTORS_PER_PAGE: u64 = (PAGE / SWAP_SECTOR_SIZE) as u64;
@@ -74,19 +77,32 @@ pub struct SwapOnOptions {
 /// What an area lives on: which file, or which device whatever node names it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Backing {
-    Device(u64),
-    File { dev: u64, ino: u64 },
+    /// The address of the registered device. A device number would not do: a
+    /// node's follows the device's place in the registry, which changes when
+    /// another one is unplugged. The area holds the device, so no other can
+    /// have its address meanwhile.
+    Device(usize),
+    File {
+        dev: u64,
+        ino: u64,
+    },
+}
+
+/// What tells two devices apart, whatever they were looked up by.
+fn device_key(device: &Arc<dyn BlockDeviceSync>) -> usize {
+    Arc::as_ptr(device).cast::<()>() as usize
 }
 
 impl Backing {
-    fn of(file: &dyn FileOps) -> Self {
+    /// `None` for a node whose device cannot hold an area.
+    fn of(file: &dyn FileOps) -> Option<Self> {
         if file.stat().mode.file_type == FileType::Block {
-            Backing::Device(file.rdev())
+            Some(Backing::Device(device_key(&file.swap_device()?)))
         } else {
-            Backing::File {
+            Some(Backing::File {
                 dev: file.inode_attrs().dev,
                 ino: file.ino(),
-            }
+            })
         }
     }
 }
@@ -97,8 +113,13 @@ struct Area {
     path: String,
     /// `None` until `narf_memory` has the area.
     swap_type: Option<u8>,
-    /// Keeps the file, and with it the mount, alive.
-    _file: Arc<dyn FileOps>,
+    /// Keeps the inode in memory, and with it what `pin_blocks` left there.
+    file: Arc<dyn FileOps>,
+    /// The device the I/O goes to.
+    device: Arc<dyn BlockDeviceSync>,
+    /// Keeps the superblock of a swap file alive on a mount that is detached
+    /// lazily (`si->swap_file->f_path.mnt`).
+    _mount: Option<Arc<SuperActive>>,
 }
 
 static AREAS: IrqSafeSpinLock<Vec<Area>> = IrqSafeSpinLock::new(Vec::new());
@@ -119,30 +140,55 @@ fn note_change() {
     CHANGE_WAIT.wake(crate::POLL_PRI | crate::POLL_ERR | crate::POLL_IN);
 }
 
+/// Whether any area is active, or about to be.
+pub fn any_active() -> bool {
+    AREA_COUNT.load(Ordering::Acquire) != 0
+}
+
 /// `IS_SWAPFILE`: whether `file` is an active swap area, or its device is.
 pub fn is_active(file: &dyn FileOps) -> bool {
-    if AREA_COUNT.load(Ordering::Acquire) == 0 {
+    if !any_active() {
         return false;
     }
-    let backing = Backing::of(file);
+    let Some(backing) = Backing::of(file) else {
+        return false;
+    };
     AREAS.lock().iter().any(|area| area.backing == backing)
 }
 
 /// Whether the registered block device `name` is an active swap area: a
 /// filesystem on it must not be mounted.
 pub fn device_is_active(name: &str) -> bool {
-    AREA_COUNT.load(Ordering::Acquire) != 0
+    any_active()
         && crate::devfs_block::lookup_block_file(name).is_some_and(|file| is_active(file.as_ref()))
 }
 
-/// The swap type of the active area on `file`.
-pub fn swap_type_of(file: &dyn FileOps) -> Option<u8> {
-    let backing = Backing::of(file);
-    let areas = AREAS.lock();
-    areas
+/// Whether an area does its I/O on the registered block device `name`: the
+/// device is one, or holds the filesystem of a swap file.
+pub fn device_holds_area(name: &str) -> bool {
+    if !any_active() {
+        return false;
+    }
+    let Some(device) = crate::devfs_block::lookup_block_file(name)
+        .and_then(|file| file.swap_device())
+        .map(|device| device_key(&device))
+    else {
+        return false;
+    };
+    AREAS
+        .lock()
         .iter()
-        .find(|area| area.backing == backing)
-        .and_then(|area| area.swap_type)
+        .any(|area| device_key(&area.device) == device)
+}
+
+/// Whether `which` holds for the path of an active swap file on the
+/// filesystem with device number `dev`. An open file holds its mount, so such
+/// a mount is busy.
+pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool {
+    any_active()
+        && AREAS.lock().iter().any(|area| {
+            matches!(area.backing, Backing::File { dev: on, .. } if on == dev) && which(&area.path)
+        })
 }
 
 /// An entry of [`AREAS`] that goes away again unless it is completed.
@@ -152,8 +198,13 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn new(path: String, file: Arc<dyn FileOps>) -> Result<Self, SwapOnError> {
-        let backing = Backing::of(file.as_ref());
+    fn new(
+        path: String,
+        file: Arc<dyn FileOps>,
+        mount: Option<Arc<SuperActive>>,
+    ) -> Result<Self, SwapOnError> {
+        let device = file.swap_device().ok_or(SwapOnError::Invalid)?;
+        let backing = Backing::of(file.as_ref()).ok_or(SwapOnError::Invalid)?;
         let mut areas = AREAS.lock();
         if areas.iter().any(|area| area.backing == backing) {
             return Err(SwapOnError::Busy);
@@ -163,7 +214,9 @@ impl Reservation {
             backing,
             path,
             swap_type: None,
-            _file: file,
+            file,
+            device,
+            _mount: mount,
         });
         AREA_COUNT.store(areas.len(), Ordering::Release);
         Ok(Self {
@@ -184,24 +237,23 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.keep {
-            forget(|area| area.backing == self.backing);
+            let area = take_area(&mut AREAS.lock(), |area| area.backing == self.backing);
+            drop(area);
         }
     }
 }
 
-/// Take the area `which` picks out of [`AREAS`]. Its file may be the last
-/// reference to a filesystem, so it is dropped after the lock.
-fn forget(which: impl Fn(&Area) -> bool) {
-    let removed = {
-        let mut areas = AREAS.lock();
-        let removed = areas
-            .iter()
-            .position(which)
-            .map(|index| areas.remove(index));
-        AREA_COUNT.store(areas.len(), Ordering::Release);
-        removed
-    };
-    drop(removed);
+/// Take the area `which` picks out of `areas` and let its file change again.
+/// The area may be the last reference to a filesystem, so the caller drops it
+/// after the lock.
+#[must_use]
+fn take_area(areas: &mut Vec<Area>, which: impl Fn(&Area) -> bool) -> Option<Area> {
+    let index = areas.iter().position(which)?;
+    // Before the entry goes: after that, the next swapon may pin the file.
+    areas[index].file.unpin_blocks();
+    let area = areas.remove(index);
+    AREA_COUNT.store(areas.len(), Ordering::Release);
+    Some(area)
 }
 
 /// Consecutive pages of an area that are consecutive on its device.
@@ -259,11 +311,13 @@ impl SwapDevice {
     }
 
     /// Call `op(lba, blocks, bytes)` for each piece of the `len` bytes at
-    /// `sector` that one request can cover; `bytes` is relative to the start.
+    /// `sector` that is contiguous on the device and at most `limit` pages
+    /// long; `bytes` is relative to the start.
     fn for_each_piece(
         &self,
         sector: u64,
         len: usize,
+        limit: u64,
         mut op: impl FnMut(u64, u64, core::ops::Range<usize>) -> Result<(), ()>,
     ) -> Result<(), ()> {
         if !sector.is_multiple_of(SECTORS_PER_PAGE) || !len.is_multiple_of(PAGE) {
@@ -281,9 +335,7 @@ impl SwapDevice {
         while page < end {
             let extent = self.extents.get(index).ok_or(())?;
             let skip = page - extent.first_page;
-            let pages = (extent.pages - skip)
-                .min(end - page)
-                .min(MAX_TRANSFER_PAGES);
+            let pages = (extent.pages - skip).min(end - page).min(limit);
             let bytes = pages as usize * PAGE;
             op(
                 extent.lba + skip * self.blocks_per_page,
@@ -306,7 +358,7 @@ impl SwapBlockIo for SwapDevice {
     }
 
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
-        self.for_each_piece(lba, buf.len(), |lba, blocks, bytes| {
+        self.for_each_piece(lba, buf.len(), MAX_TRANSFER_PAGES, |lba, blocks, bytes| {
             self.dev
                 .read(lba, blocks as u16, &mut buf[bytes])
                 .map_err(|_| ())
@@ -314,7 +366,7 @@ impl SwapBlockIo for SwapDevice {
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), ()> {
-        self.for_each_piece(lba, buf.len(), |lba, blocks, bytes| {
+        self.for_each_piece(lba, buf.len(), MAX_TRANSFER_PAGES, |lba, blocks, bytes| {
             self.dev
                 .write(lba, blocks as u16, &buf[bytes])
                 .map_err(|_| ())
@@ -326,8 +378,9 @@ impl SwapBlockIo for SwapDevice {
             return;
         }
         let bytes = sectors as usize * SWAP_SECTOR_SIZE;
-        // A discard that fails costs nothing but the hint.
-        let _ = self.for_each_piece(lba, bytes, |lba, blocks, _| {
+        // It moves no data, so one covers a whole extent. A discard that fails
+        // costs nothing but the hint.
+        let _ = self.for_each_piece(lba, bytes, u64::MAX, |lba, blocks, _| {
             self.dev.trim(lba, blocks).map_err(|_| ())
         });
     }
@@ -369,7 +422,10 @@ fn header_error(error: SwapHeaderError) -> SwapOnError {
 }
 
 /// The device blocks of a swap file, up to the last page its header names.
-async fn open_file(file: &dyn FileOps) -> Result<SwapDevice, SwapOnError> {
+async fn open_file(
+    file: &dyn FileOps,
+    dev: Arc<dyn BlockDeviceSync>,
+) -> Result<SwapDevice, SwapOnError> {
     if file.inode_flags() & crate::fscrypt::FS_ENCRYPT_FL != 0 {
         return Err(SwapOnError::Invalid);
     }
@@ -381,7 +437,6 @@ async fn open_file(file: &dyn FileOps) -> Result<SwapDevice, SwapOnError> {
             n => have += n,
         }
     }
-    let dev = file.swap_device().ok_or(SwapOnError::Invalid)?;
     let page: &[u8; PAGE] = page
         .as_slice()
         .try_into()
@@ -396,8 +451,8 @@ async fn open_file(file: &dyn FileOps) -> Result<SwapDevice, SwapOnError> {
 }
 
 /// The whole of a block device.
-fn open_device(file: &dyn FileOps) -> Result<SwapDevice, SwapOnError> {
-    let mut device = SwapDevice::new(file.swap_device().ok_or(SwapOnError::Invalid)?)?;
+fn open_device(dev: Arc<dyn BlockDeviceSync>) -> Result<SwapDevice, SwapOnError> {
+    let mut device = SwapDevice::new(dev)?;
     let pages = device.dev.capacity() / device.blocks_per_page;
     device.push(0, pages)?;
     Ok(device)
@@ -405,16 +460,26 @@ fn open_device(file: &dyn FileOps) -> Result<SwapDevice, SwapOnError> {
 
 /// Start swapping to `file`, which the caller opened for reading and writing
 /// at `path`. A regular file must hold an area `mkswap` made, without holes,
-/// on a filesystem that supports it. The caller has checked that a block
-/// device is not mounted. Sleeps.
+/// on a filesystem that supports it; `mount` is the reference its mount holds.
+/// `in_use` answers whether something else, like a mounted filesystem, uses a
+/// block device; it is asked once a mount of the device is refused. Sleeps.
 pub fn activate(
     path: String,
     file: Arc<dyn FileOps>,
+    mount: Option<Arc<SuperActive>>,
     options: SwapOnOptions,
+    in_use: impl FnOnce() -> bool,
 ) -> Result<(), SwapOnError> {
     // From here on the VFS leaves the file's blocks in place.
-    let reservation = Reservation::new(path, file.clone())?;
+    let reservation = Reservation::new(path, file.clone(), mount)?;
+    let dev = file.swap_device().ok_or(SwapOnError::Invalid)?;
+    if in_use() {
+        return Err(SwapOnError::Busy);
+    }
     let device = crate::fs_registry::mount_wait(async {
+        // And here a write that passed the check before that is over, and any
+        // other one is refused.
+        file.pin_blocks().await?;
         // What `mkswap` wrote, and the allocation of the blocks, may still be
         // in memory only.
         match file.fsync(false).await {
@@ -422,8 +487,8 @@ pub fn activate(
             Err(error) => return Err(error.into()),
         }
         match file.stat().mode.file_type {
-            FileType::Block => open_device(file.as_ref()),
-            FileType::File => open_file(file.as_ref()).await,
+            FileType::Block => open_device(dev),
+            FileType::File => open_file(file.as_ref(), dev).await,
             _ => Err(SwapOnError::Invalid),
         }
     })?;
@@ -457,10 +522,35 @@ pub fn activate(
     Ok(())
 }
 
-/// The end of a swapoff: `narf_memory` no longer has the area `swap_type`.
-pub fn deactivated(swap_type: u8) {
-    forget(|area| area.swap_type == Some(swap_type));
+/// The start of a swapoff: no new pages go to the area on `file`, whose swap
+/// type is returned. `None` when it is not an active area, or another swapoff
+/// has it already.
+pub fn start_deactivation(file: &dyn FileOps) -> Option<u8> {
+    let backing = Backing::of(file)?;
+    // Under the lock, or the type could be another area's by now.
+    let areas = AREAS.lock();
+    let swap_type = areas
+        .iter()
+        .find(|area| area.backing == backing)?
+        .swap_type?;
+    narf_memory::set_swap_area_writable(swap_type, false).then_some(swap_type)
+}
+
+/// The end of a swapoff that emptied the area `swap_type`.
+pub fn finish_deactivation(swap_type: u8) -> Result<(), RemoveSwapError> {
+    let removed = {
+        let mut areas = AREAS.lock();
+        // Both under the lock: once `narf_memory` lets go of the type, the
+        // next swapon may get it.
+        match narf_memory::remove_swap_area(swap_type) {
+            Ok(()) | Err(RemoveSwapError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        take_area(&mut areas, |area| area.swap_type == Some(swap_type))
+    };
+    drop(removed);
     note_change();
+    Ok(())
 }
 
 /// One line of `/proc/swaps`.
@@ -494,13 +584,18 @@ pub(crate) fn rows() -> Vec<SwapRow> {
 }
 
 /// `si_swapinfo`: total and free swap, in pages. An area without a size does
-/// not count.
+/// not count, and of one that a swapoff is emptying only what it still holds,
+/// as free: each such page is about to need memory instead.
 pub fn totals() -> (u64, u64) {
     let (mut total, mut used) = (0, 0);
     for area in narf_memory::swap_area_descs() {
-        if let Some(pages) = area.capacity_pages {
-            total += pages;
-            used += area.resident;
+        match area.capacity_pages {
+            Some(pages) if area.writable => {
+                total += pages;
+                used += area.resident;
+            }
+            Some(_) => total += area.resident,
+            None => {}
         }
     }
     (total, total - used.min(total))
@@ -643,10 +738,11 @@ mod tests {
             return TestResult::Fail("one extent does not fit");
         }
         let mut pieces = Vec::new();
-        let done = device.for_each_piece(8, 600 * PAGE, |lba, blocks, bytes| {
-            pieces.push((lba, blocks, bytes.len()));
-            Ok(())
-        });
+        let done =
+            device.for_each_piece(8, 600 * PAGE, MAX_TRANSFER_PAGES, |lba, blocks, bytes| {
+                pieces.push((lba, blocks, bytes.len()));
+                Ok(())
+            });
         let full = MAX_TRANSFER_PAGES;
         let expected = [
             (8, 8 * full, full as usize * PAGE),

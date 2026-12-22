@@ -1093,6 +1093,8 @@ pub struct SwapAreaDesc {
     pub pages_in: u64,
     /// Pages migrated into this area by bulk tier moves.
     pub pages_moved_in: u64,
+    /// New pages may go there; false while a swapoff empties it.
+    pub writable: bool,
 }
 
 /// One swap area: a backing store, its own slot allocator, a priority, and
@@ -1510,6 +1512,7 @@ pub fn swap_area_descs() -> Vec<SwapAreaDesc> {
                 pages_out: area.pages_out,
                 pages_in: area.pages_in,
                 pages_moved_in: area.pages_moved_in,
+                writable: area.writable,
             });
         }
     }

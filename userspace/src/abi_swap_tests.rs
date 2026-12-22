@@ -135,6 +135,39 @@ fn pwrite(fd: i64, byte: u8, offset: u64) -> i64 {
     .unwrap_or(i64::MIN)
 }
 
+/// The result of an asynchronous `pwrite` of 16 bytes at 0.
+fn aio_pwrite(fd: i64) -> Result<i64, &'static str> {
+    const IOCB_CMD_PWRITE: u16 = 1;
+    let data = [0u8; 16];
+    let mut iocb = [0u8; 64];
+    iocb[16..18].copy_from_slice(&IOCB_CMD_PWRITE.to_le_bytes());
+    iocb[20..24].copy_from_slice(&(fd as u32).to_le_bytes());
+    iocb[24..32].copy_from_slice(&(data.as_ptr() as u64).to_le_bytes());
+    iocb[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+    let list = [iocb.as_ptr() as u64];
+    let mut context = 0u64;
+    let made = call(
+        Syscall::IoSetup.raw(),
+        a1(1, &mut context as *mut u64 as u64),
+    );
+    check(made == Some(0), "io_setup failed")?;
+    let mut event = [0u8; 32];
+    let submitted = call(
+        Syscall::IoSubmit.raw(),
+        a2(context, 1, list.as_ptr() as u64),
+    );
+    let reaped = call(
+        Syscall::IoGetevents.raw(),
+        a3(context, 1, 1, event.as_mut_ptr() as u64),
+    );
+    let _ = call(Syscall::IoDestroy.raw(), a0(context));
+    check(
+        submitted == Some(1) && reaped == Some(1),
+        "the asynchronous write did not complete",
+    )?;
+    Ok(i64::from_le_bytes(event[16..24].try_into().unwrap()))
+}
+
 fn proc_swaps() -> Result<String, &'static str> {
     let fd = open("/proc/swaps", 0);
     if fd < 0 {
@@ -318,6 +351,18 @@ fn smoke_abi_swap_partition_round_trip() -> TestResult {
                     == 3,
                 "the pages are not on the disk",
             )?;
+            // A signal that is blocked does not interrupt it.
+            const SIG_SETMASK: u64 = 2;
+            const SIGUSR1: u32 = 10;
+            let blocked = 1u64 << (SIGUSR1 - 1);
+            check(
+                call(
+                    Syscall::Sigprocmask.raw(),
+                    a3(SIG_SETMASK, &blocked as *const u64 as u64, 0, 8),
+                ) == Some(0)
+                    && crate::handlers::__test_queue_signal(FAKE_TASK, SIGUSR1, 0, 0, 0).is_some(),
+                "cannot queue a blocked signal",
+            )?;
             check(swapoff(device) == 0, "swapoff failed")?;
             for (page, byte) in [0x51, 0x52, 0x53].into_iter().enumerate() {
                 check(
@@ -377,10 +422,27 @@ fn smoke_abi_swap_partition_is_claimed() -> TestResult {
         let fd = open(device, O_RDWR);
         check(fd >= 0, "an ordinary open of an active area failed")?;
         let write = pwrite(fd, 0, 0);
+        let aio = aio_pwrite(fd);
         close(fd);
         check(
-            write == ETXTBSY,
+            write == ETXTBSY && aio == Ok(ETXTBSY),
             "a write to an active area must be ETXTBSY",
+        )?;
+        let target = cstr("/abi-swap-claimed");
+        let (source, kind) = (cstr(device), cstr("ext2"));
+        let mounted = call(
+            Syscall::Mount.raw(),
+            a4(
+                source.as_ptr() as u64,
+                target.as_ptr() as u64,
+                kind.as_ptr() as u64,
+                0,
+                0,
+            ),
+        );
+        check(
+            mounted == Some(EBUSY),
+            "a mount of an active area must be EBUSY",
         )?;
         check(swapoff(device) == 0, "swapoff failed")?;
         disk.data.lock()[PAGE - 1] = b'1';
@@ -472,10 +534,29 @@ fn smoke_abi_swap_file_on_ext2() -> TestResult {
             let fd = open(&file, O_RDWR);
             check(fd >= 0, "an ordinary open of an active swap file failed")?;
             let write = pwrite(fd, 0, 0);
+            let aio = aio_pwrite(fd);
             close(fd);
             check(
-                write == ETXTBSY,
+                write == ETXTBSY && aio == Ok(ETXTBSY),
                 "a write to an active swap file must be ETXTBSY",
+            )?;
+            // Without the VFS's own check the filesystem refuses.
+            let ops = crate::handlers::resolve_file_absolute_ext(&file, true)
+                .ok_or("cannot look the file up")?;
+            check(
+                crate::handlers::poll_blocking(ops.write(0, &[0; 16]))
+                    == Some(Err(narf_filesystem::FsError::Busy))
+                    && crate::handlers::poll_blocking(ops.truncate(0))
+                        == Some(Err(narf_filesystem::FsError::Busy)),
+                "the filesystem changed an active swap file",
+            )?;
+            check(
+                path_call(Syscall::Umount2, TARGET, 0) == EBUSY,
+                "umount under an active swap file must be EBUSY",
+            )?;
+            check(
+                open(device, O_RDWR | O_EXCL) == EBUSY,
+                "O_EXCL of the device under a swap file must be EBUSY",
             )?;
             with_pages(BASE, &[0x61, 0x62], |space| {
                 // SAFETY: the fixture's live root and private resident run.

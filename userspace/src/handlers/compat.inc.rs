@@ -2383,7 +2383,7 @@ fn resolve_dir_dentry_absolute(
 /// Resolve a path to its file-shaped node in the current task's mount
 /// namespace. `follow_final` mirrors Linux's `LOOKUP_FOLLOW` choice for the
 /// chmod/chown families.
-fn resolve_file_absolute_ext(
+pub(crate) fn resolve_file_absolute_ext(
     path: &str,
     follow_final: bool,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
@@ -20788,6 +20788,9 @@ mod aio {
         // Clone ops out, then run the blocking write outside the lock — same
         // non-reentrant / park-with-lock-held hazard as do_pread.
         let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
+        if let Some(Err(errno)) = ops.as_ref().map(|ops| super::swapfile_check(ops.as_ref())) {
+            return errno;
+        }
         let stamp = crate::mapped_file::write_stamp();
         let outcome = ops.as_ref().map(|ops| {
             poll_blocking(ops.write(offset, &kbuf))
@@ -22110,7 +22113,7 @@ pub(crate) use {
     handler_sys_socketpair::sys_socketpair,
     handler_sys_splice::sys_splice,
     handler_sys_statfs::sys_statfs,
-    handler_sys_swapon::{sys_swapoff, sys_swapon},
+    handler_sys_swapon::{device_holds_swap, sys_swapoff, sys_swapon},
     handler_sys_symlink::{symlink_absolute, sys_symlink},
     handler_sys_symlinkat::sys_symlinkat,
     handler_sys_sync::sys_sync,

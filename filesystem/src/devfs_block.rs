@@ -289,6 +289,11 @@ impl BlockFile {
                 {
                     return Err(FsError::InvalidData);
                 }
+                // `truncate_bdev_range`: an active swap area holds its device
+                // exclusively.
+                if crate::swapfile::is_active(self) {
+                    return Err(FsError::Busy);
+                }
                 if cmd == BLKZEROOUT {
                     // Write zeroes over the range in bounded chunks.
                     let zeroes = alloc::vec![0u8; 64 * 1024];
@@ -416,6 +421,10 @@ impl BlockFile {
     fn write_sync(&self, offset: u64, src: &[u8]) -> Result<usize, FsError> {
         if src.is_empty() {
             return Ok(0);
+        }
+        // For whoever comes past the VFS's own check (`blkdev_write_iter`).
+        if crate::swapfile::is_active(self) {
+            return Err(FsError::Busy);
         }
         let bs = self.block_size as u64;
         let capacity = self.byte_capacity();

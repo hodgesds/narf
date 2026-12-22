@@ -471,6 +471,11 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
         self.block.discard_batch(slots);
     }
 
+    fn discard_range(&self, base: SwapSlot, slots: u64) {
+        // Slots nothing uses have no copy in the pool.
+        self.block.discard_range(base, slots);
+    }
+
     fn reclaimable_pages(&self) -> usize {
         let inner = self.inner.lock();
         if inner.config.shrinker_enabled {

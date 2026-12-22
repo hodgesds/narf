@@ -1000,8 +1000,8 @@ fn grub_image_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
     Ok(usb_image::with_display_console(line))
 }
 
-/// zram-generator's documented opt-out. NARF has no zram block device (and
-/// no `swapon`), so the swap units the distro's zram-generator writes wait
+/// zram-generator's documented opt-out. NARF has no zram block device,
+/// so the swap units the distro's zram-generator writes wait
 /// for a `/dev/zram0` that can never appear and time out 90 s into every
 /// boot ("Timed out waiting for device /dev/zram0"), exactly as on a Linux
 /// kernel built without zram. An installed-root boot tells the generator to

@@ -3114,7 +3114,7 @@ fn open_impl_reserved(
     // exclusively. mkswap(8) opens this way.
     if flags & O_EXCL != 0
         && ops.stat().mode.file_type == narf_filesystem::FileType::Block
-        && narf_filesystem::swapfile::is_active(ops.as_ref())
+        && device_holds_swap(ops.as_ref())
     {
         ctx.set_return(errno_ret(EBUSY));
         return;
@@ -8349,7 +8349,11 @@ pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), 
 /// as `IS_IMMUTABLE` does.
 pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
     let flags = file.inode_flags();
-    if narf_filesystem::swapfile::is_active(file) {
+    // `IS_SWAPFILE` is a flag of the file, or of the block device: not of a
+    // node that names the device.
+    if file.stat().mode.file_type != narf_filesystem::FileType::Block
+        && narf_filesystem::swapfile::is_active(file)
+    {
         flags | narf_filesystem::FS_IMMUTABLE_FL
     } else {
         flags

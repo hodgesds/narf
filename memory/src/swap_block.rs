@@ -66,8 +66,9 @@ const OFF_NR_BADPAGES: usize = 1032;
 const OFF_UUID: usize = 1036;
 const OFF_VOLUME: usize = 1052;
 const OFF_BADPAGES: usize = 1536;
-/// Bad-page entries that fit in the header page.
-pub const MAX_BADPAGES: usize = (ZPAGE_SIZE - OFF_BADPAGES) / 4;
+/// Bad-page entries that fit in the header page, up to the signature
+/// (`MAX_SWAP_BADPAGES`).
+pub const MAX_BADPAGES: usize = (ZPAGE_SIZE - SWAP_SIGNATURE.len() - OFF_BADPAGES) / 4;
 
 /// Synchronous sector I/O for a swap device. Implementations are
 /// the block layer's adapter over a real device; reads/writes

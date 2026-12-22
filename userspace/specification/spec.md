@@ -4408,12 +4408,13 @@ yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
 `CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
 then the open of the path for reading and writing. The default priority is -1
 for every area, as in current Linux (older releases count down from -2), and
-areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area once and freed clusters later;
-`_ONCE` and `_PAGES` select one of the two.
+areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
+once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
 `swapoff(path)` stops new pages, then reads every page back into the address
-spaces that own it. A pending signal (`EINTR`) or a lack of memory (`ENOMEM`)
-puts the area back into use. The pages of a process that exits meanwhile are
+spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
+(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
+Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
 dropped with it.
 
 ## 4. Invariants & safety properties

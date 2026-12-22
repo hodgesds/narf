@@ -2175,6 +2175,21 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// The file is becoming a swap area: once this returned, and until
+    /// [`Self::unpin_blocks`], whatever would write to the file or change
+    /// which blocks it has fails with [`FsError::Busy`], and nothing of the
+    /// kind is still under way (Linux sets `S_SWAPFILE` under `inode_lock`).
+    /// The caller keeps the file alive. A filesystem that implements
+    /// [`Self::swap_device`] implements this too.
+    fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The file is a swap area no longer. Also called when
+    /// [`Self::pin_blocks`] failed or was not reached. Must not sleep: a
+    /// spinlock is held.
+    fn unpin_blocks(&self) {}
+
     fn setup_mapping<'a>(
         &'a self,
         _file_offset: u64,

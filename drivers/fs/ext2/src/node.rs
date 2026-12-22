@@ -99,6 +99,10 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
     orphaned: core::sync::atomic::AtomicBool,
+    /// An active swap area (Linux `S_SWAPFILE`): neither its data nor its
+    /// block map may change. Set under the volume's inode-update lock, which
+    /// every such change holds.
+    swapfile: core::sync::atomic::AtomicBool,
     /// An encrypted inode's key once unlocked (`i_crypt_info`); `None`
     /// while locked or for an unencrypted inode. See [`fscrypt`].
     crypt: IrqSafeSpinLock<Option<Arc<narf_filesystem::fscrypt::InodeKey>>>,
@@ -139,6 +143,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 wb,
                 ordered: core::sync::atomic::AtomicBool::new(false),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
+                swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
                 state: IrqSafeSpinLock::new(Ext2NodeState {
                     inode_no,
@@ -533,6 +538,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.write_back_dirty(first_page, end_page).await?;
         narf_filesystem::unmap_mapping_range(self, first_page * page)?;
         let _update = self.volume.lock_inode_updates().await?;
+        self.check_not_swapfile()?;
         let inode_no = self.state.lock().inode_no;
         // The cached inode is authoritative: an allocating write on a
         // non-journaled volume leaves it ahead of disk until writeback,
@@ -570,6 +576,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.write_back_dirty(first_page, end_page).await?;
         narf_filesystem::unmap_mapping_range(self, first_page * page)?;
         let _update = self.volume.lock_inode_updates().await?;
+        self.check_not_swapfile()?;
         let inode_no = self.state.lock().inode_no;
         let mut inode = self.load_inode().await?;
         if !self.volume.extent_mapped(&inode) {
@@ -680,6 +687,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.write_back_dirty(start_page, u64::MAX).await?;
         narf_filesystem::unmap_mapping_range(self, start_page * page)?;
         let _update = self.volume.lock_inode_updates().await?;
+        self.check_not_swapfile()?;
         let mut inode = self.load_inode().await?;
         let new_size = validate(&self.volume, &inode)?;
         self.write_back_dirty_locked(start_page, u64::MAX).await?;
@@ -1036,9 +1044,19 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Ok(())
     }
 
+    /// Refuse to change the data or the block map of an active swap area. The
+    /// caller holds the inode-update lock.
+    fn check_not_swapfile(&self) -> Result<(), FsError> {
+        if self.swapfile.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(FsError::Busy);
+        }
+        Ok(())
+    }
+
     /// One run of `write(2)`: see [`FileOps::write`].
     async fn write_run(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         let _update = self.volume.lock_inode_updates().await?;
+        self.check_not_swapfile()?;
         // The data is only cached here; a volume that writes nothing must
         // refuse it now, not when writeback finds it cannot write.
         if self.volume.is_read_only() {
@@ -1593,6 +1611,20 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         self.volume.device.sync_device()
     }
 
+    fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let _update = self.volume.lock_inode_updates().await?;
+            self.swapfile
+                .store(true, core::sync::atomic::Ordering::Release);
+            Ok(())
+        })
+    }
+
+    fn unpin_blocks(&self) {
+        self.swapfile
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
     /// `ext4_fallocate`. The VFS checks (`vfs_fallocate`: argument ranges,
     /// mode combinations, fd mode, file type, immutable/append-only) are the
     /// syscall layer's; what reaches here is a valid request.
@@ -1624,6 +1656,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             }
             let end = offset.checked_add(len).ok_or(FsError::InvalidData)?;
             let _update = self.volume.lock_inode_updates().await?;
+            self.check_not_swapfile()?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
             if inode.is_dir() || inode.is_socket() {
@@ -1687,6 +1720,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 }
                 drop(guard);
             };
+            self.check_not_swapfile()?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
             if inode.is_dir() || inode.is_socket() {
