@@ -63,6 +63,7 @@ pub mod elf;
 pub mod ephemeral_port;
 pub mod epoll;
 pub mod errno;
+mod exec_lock;
 pub mod fd;
 mod file_caps;
 mod futex_pi;

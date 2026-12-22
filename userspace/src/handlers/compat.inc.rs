@@ -4673,6 +4673,15 @@ fn do_execve_resolved(
 
     let task = current_task_id();
 
+    // `prepare_bprm_creds`: whether the program may gain privileges depends on
+    // who traces the thread, and that stays as it is from here until the
+    // program is in place or the exec has failed. Another thread's exec that
+    // came first ends this thread, or fails and lets it go on.
+    let Ok(cred_guard) = crate::exec_lock::CredGuard::lock_interruptible(task) else {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+        return;
+    };
+
     // `bprm_creds_from_file`: the credential this exec will install, from
     // the file actually being mapped — after a `#!` line that is the
     // interpreter, whose set-id bits apply while the script's do not, as in
@@ -4769,6 +4778,7 @@ fn do_execve_resolved(
     let image = alloc::boxed::Box::new(ExecImage {
         process: new_proc,
         cred: exec_cred,
+        cred_guard,
         argv: cur_argv,
         path: cur_path,
         exe: exe_identity,
@@ -4791,6 +4801,9 @@ fn do_execve_resolved(
 pub(crate) struct ExecImage {
     process: crate::UserProcess,
     cred: ExecCred,
+    /// Held since before `cred` was worked out. If the image runs on the group
+    /// leader's task, that one releases it.
+    cred_guard: crate::exec_lock::CredGuard,
     argv: alloc::vec::Vec<alloc::string::String>,
     /// The binary that is mapped (the interpreter, for a script).
     path: alloc::string::String,
@@ -4871,6 +4884,7 @@ pub(crate) fn exec_commit(
     let ExecImage {
         process: new_proc,
         cred: exec_cred,
+        cred_guard,
         argv: cur_argv,
         path: cur_path,
         exe,
@@ -4935,6 +4949,23 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
+    let inodes =
+        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    // `exec_mmap` takes `exec_update_lock`: from the credential to the address
+    // space, nobody finds one of them new and another one old.
+    let Ok(update) = cred_guard.start_update() else {
+        // Killed, with the old program half gone. This need not return, so
+        // nothing may be left to drop.
+        drop(inodes);
+        drop(argv_refs);
+        drop(new_proc);
+        drop(cur_argv);
+        drop(cur_path);
+        drop(exe);
+        drop(cred_guard);
+        terminate_current_task(ctx, task, 9, false);
+        return;
+    };
     // Point of no return: install the credential. After the close-on-exec
     // sweep, as `begin_new_exec` orders it, so the dumpability change never
     // exposes descriptors that should already be gone.
@@ -4949,7 +4980,8 @@ pub(crate) fn exec_commit(
     }
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &cur_path);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, &cur_path);
+    drop(inodes);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -4983,6 +5015,10 @@ pub(crate) fn exec_commit(
     if let Some(old) = prev_slot_as.as_ref() {
         narf_memory::ksm::execve(old, &new_proc.address_space);
     }
+    // `setup_new_exec`: who asks for access from now on asks about the new
+    // program. Before the tracer is told of the exec, as it may do so then.
+    drop(update);
+    drop(cred_guard);
 
     // Own-stack model: there is no poll trap-back half to apply a staged
     // ExecRequest after a longjmp. Apply the new image inline — activate the new
@@ -5115,8 +5151,17 @@ pub(crate) fn exec_commit(
         // registers the new image starts with.
         #[cfg(target_arch = "aarch64")]
         let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-        // This jump skips the syscall return path and its CPU-time hook.
+        // This jump skips the syscall return path: its CPU-time hook, and the
+        // end of the mark that a call restarted after a wait leaves.
         narf_scheduler::cputime::user_enter();
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the task's own pinned context; atomic store only.
+            unsafe {
+                (*uctx)
+                    .syscall_parked_restarting
+                    .store(false, Ordering::Release);
+            }
+        }
         if traced {
             if let Some(uctx) = crate::user_task::current_user_task() {
                 // SAFETY: the task's own context, which holds the registers

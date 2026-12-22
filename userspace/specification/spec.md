@@ -4799,6 +4799,26 @@ comes second ends its own thread, and a thread killed by an exec exits alone,
 without a status for the process and without taking a signal from the shared
 set. A SIGKILL ends the wait, and the process with it.
 
+Two sleeping locks of the process (`exec_lock`) keep an exec and the
+`ptrace_may_access` checks of others apart, as Linux's `cred_guard_mutex` and
+`exec_update_lock` do. An exec holds the first from before it works out the new
+credential, which depends on who traces the thread, until the new program is in
+place or the exec has failed. `PTRACE_ATTACH`, `PTRACE_SEIZE` and
+`PTRACE_TRACEME` take it (a signal ends their wait, and that of a second exec,
+and the call is restarted: `ERESTARTNOINTR`), and so do the `TSYNC` forms of
+seccomp and Landlock (killable). An exec holds the second one while its
+credential, dumpable flag and address space change, once the other threads are
+gone. `process_vm_readv`/`writev`, `pidfd_getfd`, `perf_event_open` on a task,
+`get_robust_list`, `/proc/<pid>/io` and an open of a `/proc/<pid>/` file on the
+memory of a process share it from the check until they have what they asked for,
+which is then of the program they were checked against (`EINTR` if killed). So a
+thread that waits for its tracer in the middle of an exec does not keep these
+waiting, only an attach.
+`kcmp`, `/proc/<pid>/{stack,syscall,personality}` and the descriptor links
+check again once they have it instead. `PR_SET_DUMPABLE` shares the lock of
+another process that runs in the caller's mm, and leaves one that an exec has
+taken out of it alone.
+
 The process keeps its identity whichever thread calls. Process groups,
 sessions, terminals, the shared pending set, pidfds and parent links hang on
 the TaskId of the group leader, so the new image always runs on the leader's

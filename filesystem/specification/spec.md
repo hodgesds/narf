@@ -4692,7 +4692,8 @@ Who may look is Linux's: `maps`, `smaps`, `smaps_rollup`, `numa_maps`,
 file stays with that mm: after an exec it is empty. A task without an mm, such as
 a kernel thread or a zombie, has empty `maps`, `smaps` and `numa_maps`, and the
 others do not open (`ESRCH`). `syscall`, `stack` and
-`personality` ask at the read (`EPERM`). `stat` and `wchan` leave out addresses
+`personality` ask at the read (`EPERM`), after they looked at the task, so that
+nothing of a program that an exec started in between gets out. `stat` and `wchan` leave out addresses
 for who may not trace the task. `pagemap` shows frame numbers, and `stack`
 anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).

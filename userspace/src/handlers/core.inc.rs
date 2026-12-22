@@ -2236,6 +2236,11 @@ fn open_impl_reserved(
         if let Some(target) = fd_path_for_task(owner, n).filter(|p| p.starts_with('/')) {
             // `nd_jump_link` lands on the file: there is no way to it.
             let start = WalkStart::at(&target, fd_inode(owner, n));
+            // Asked again with the file in hand, as below.
+            if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
             return;
         }
@@ -2272,6 +2277,12 @@ fn open_impl_reserved(
                     return;
                 }
             }
+        }
+        // Asked again with the file in hand: `owner` may have started another
+        // program since, and the file may be one of that.
+        if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+            ctx.set_return(errno_ret(EACCES));
+            return;
         }
         // An `O_PATH` open has no `security_file_open`.
         if flags & crate::fd::O_PATH as u64 == 0 {
@@ -6081,6 +6092,12 @@ fn link_fd_node_impl(
     let Some((node, description)) = source else {
         return -EBADF;
     };
+    // The caller asked before it looked up the new name. Again with the file in
+    // hand: `owner` may have started another program since, and the file may be
+    // one of that.
+    if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+        return -EACCES;
+    }
     if let Err(errno) = filename_create_check(new_path, new_last) {
         return errno;
     }
@@ -11574,6 +11591,9 @@ impl narf_filesystem::procfs::IoSource for ProcIoTarget {
     fn snapshot(&self) -> Result<narf_filesystem::procfs::ProcessIo, narf_filesystem::FsError> {
         use narf_filesystem::FsError;
         let task = self.live_task().ok_or(FsError::NoSuchProcess)?;
+        // `do_io_accounting` holds `exec_update_lock`.
+        let _update =
+            crate::exec_lock::UpdateGuard::share(task.tid).map_err(|_| FsError::Interrupted)?;
         if !ptrace_may_access_mode(current_task_id(), task.tid, PtraceCreds::Fs) {
             return Err(FsError::PermissionDenied);
         }
