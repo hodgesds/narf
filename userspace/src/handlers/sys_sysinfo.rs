@@ -5,20 +5,22 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// `sysinfo(struct sysinfo*)` — fill the uptime (from the monotonic
-/// clock, and as the caller's time namespace has it) and RAM totals (from the frame allocator). Swap, loads, and
-/// the high-memory fields stay zero; mem_unit is 1 (bytes).
+/// `sysinfo(struct sysinfo*)`: the uptime (CLOCK_BOOTTIME as the caller's time
+/// namespace has it), the load averages and the RAM totals (from the frame
+/// allocator). Swap and the high-memory fields stay zero; mem_unit is 1 (bytes).
 pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     let buf = ctx.args().arg0;
     if buf == 0 {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    // `timens_add_boottime(&tp); info->uptime = tp.tv_sec + ...`.
-    let (uptime_secs, _) = crate::time_ns::timespec_of(crate::time_ns::shifted(
+    // `ktime_get_boottime_ts64(&tp); timens_add_boottime(&tp);
+    // info->uptime = tp.tv_sec + (tp.tv_nsec ? 1 : 0);`
+    let (secs, nanos) = crate::time_ns::timespec_of(crate::time_ns::shifted(
         narf_scheduler::narf_time::hrtimer::ClockId::Boottime,
-        narf_scheduler::narf_time::monotonic_ns(),
+        narf_scheduler::narf_time::boottime_ns(),
     ));
+    let uptime_secs = secs + i64::from(nanos != 0);
     let stats = narf_memory::frame_stats();
     let total_bytes = (stats.total as u64).saturating_mul(4096);
     let free_bytes = (stats.free as u64).saturating_mul(4096);

@@ -261,7 +261,7 @@ impl Clock {
     /// The absolute time `value` that a program set the timer to, in ns on this
     /// clock as the kernel has it (`timens_ktime_to_host`). Never 0, which
     /// would stop the timer.
-    fn from_program(&self, value: u64) -> u64 {
+    fn host_expiry(&self, value: u64) -> u64 {
         match self {
             Self::Hrtimer(clock, _) => crate::time_ns::ktime_to_host(*clock, value).max(1),
             Self::Cpu(_) => value,
@@ -1566,7 +1566,7 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
             0 // disarm
         } else if flags & (TIMER_ABSTIME as i32) != 0 {
             entry.clock.set_absolute(true);
-            entry.clock.from_program(value_ns)
+            entry.clock.host_expiry(value_ns)
         } else {
             entry.clock.set_absolute(false);
             let now = entry.clock.now().unwrap_or(now);

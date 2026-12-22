@@ -81,7 +81,7 @@ mod imp {
     use alloc::string::String;
     use alloc::sync::Arc;
     use core::fmt::Write as _;
-    use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, Stat};
     use narf_lib::errno::ENOMEM;
@@ -396,10 +396,15 @@ mod imp {
         install(task, slots);
     }
 
-    /// A namespace for `unshare(CLONE_NEWTIME)` in `task`.
-    pub(crate) fn unshared(task: u64, uid: u32) -> Result<Arc<TimeNamespace>, i64> {
+    /// A namespace for `unshare(CLONE_NEWTIME)` in `task`, as
+    /// [`TimeNamespace::clone_from`] makes it.
+    pub(crate) fn unshared(
+        task: u64,
+        owner: Option<Arc<UserNamespace>>,
+        uid: u32,
+    ) -> Result<Arc<TimeNamespace>, i64> {
         let from = slots_of(task).and_then(|slots| slots.for_children);
-        TimeNamespace::clone_from(from.as_ref(), crate::namespaces::user_ns_of(task), uid)
+        TimeNamespace::clone_from(from.as_ref(), owner, uid)
     }
 
     /// The part of `copy_namespaces` that can fail, before the child exists:
@@ -448,9 +453,25 @@ mod imp {
     /// `current_is_single_threaded`, for the current task `task`: it is the
     /// only thread, and nobody else runs in the same memory.
     pub(crate) fn single_threaded(task: u64) -> bool {
-        handlers::thread_group_empty(task)
-            && handlers::current_address_space()
-                .is_none_or(|space| space.scheduler_user_tasks() <= 1)
+        if !handlers::thread_group_empty(task) {
+            return false;
+        }
+        let Some(space) = handlers::current_address_space() else {
+            return true;
+        };
+        if space.scheduler_user_tasks() <= 1 {
+            return true;
+        }
+        // The count also has those that only look at the memory, such as a
+        // reader of `/proc/<pid>/mem`.
+        let mut shared = false;
+        crate::task::for_each_identity(|other, _| {
+            shared = other != task
+                && handlers::address_space_of_task(other)
+                    .is_some_and(|theirs| theirs.identity() == space.identity());
+            !shared
+        });
+        !shared
     }
 
     /// The rest of `timens_install`, after its checks, and `commit_nsset`: the
@@ -519,6 +540,9 @@ mod imp {
         ino: u64,
         owners: (u32, u32),
         opener: OpenerCred,
+        /// Where the last write(2) left the file position. Linux's does not
+        /// move it.
+        written: AtomicU64,
     }
 
     /// Open `/proc/<pid>/timens_offsets`, with the inode number and the owners
@@ -529,6 +553,7 @@ mod imp {
             ino,
             owners,
             opener: OpenerCred::current(),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -539,6 +564,17 @@ mod imp {
     }
 
     impl TimensOffsets {
+        /// Where the file position `offset` is in Linux, which a write to this
+        /// file leaves alone.
+        fn position(&self, offset: u64) -> u64 {
+            let written = self.written.load(Ordering::Relaxed);
+            offset.checked_sub(written).unwrap_or_else(|| {
+                // lseek(2) or pread(2) went back.
+                self.written.store(0, Ordering::Relaxed);
+                offset
+            })
+        }
+
         /// The namespace that the process's children get
         /// (`timens_for_children_get`): -ESRCH without a process, `None` for
         /// one that has exited (`exit_task_namespaces`).
@@ -589,7 +625,7 @@ mod imp {
         fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
             Box::pin(async move {
                 let text = self.show()?;
-                let start = usize::try_from(offset)
+                let start = usize::try_from(self.position(offset))
                     .unwrap_or(usize::MAX)
                     .min(text.len());
                 let count = buf.len().min(text.len() - start);
@@ -599,10 +635,12 @@ mod imp {
         }
         fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
             Box::pin(async move {
-                if offset != 0 || buf.len() >= 4096 {
+                if self.position(offset) != 0 || buf.len() >= 4096 {
                     return Err(FsError::InvalidData);
                 }
-                self.store(buf)
+                let used = self.store(buf)?;
+                self.written.store(offset + used as u64, Ordering::Relaxed);
+                Ok(used)
             })
         }
         fn stat(&self) -> Stat {
@@ -624,21 +662,21 @@ mod imp {
     /// `sscanf`'s way over a line.
     struct Scan<'a>(&'a [u8]);
 
+    /// `isspace`.
+    fn is_space(b: &u8) -> bool {
+        matches!(b, b' ' | b'\t'..=b'\r')
+    }
+
     impl<'a> Scan<'a> {
         fn skip_spaces(&mut self) {
-            let spaces = self.0.iter().take_while(|b| b.is_ascii_whitespace());
+            let spaces = self.0.iter().take_while(|b| is_space(b));
             self.0 = &self.0[spaces.count()..];
         }
 
         /// `%<max>s`.
         fn word(&mut self, max: usize) -> Option<&'a [u8]> {
             self.skip_spaces();
-            let len = self
-                .0
-                .iter()
-                .take(max)
-                .take_while(|b| !b.is_ascii_whitespace())
-                .count();
+            let len = self.0.iter().take(max).take_while(|b| !is_space(b)).count();
             let (word, rest) = self.0.split_at(len);
             self.0 = rest;
             (len != 0).then_some(word)

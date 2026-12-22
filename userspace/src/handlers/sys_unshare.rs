@@ -127,6 +127,24 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `if (!ns_capable(user_ns, CAP_SYS_ADMIN)) return -EPERM;`, where `user_ns`
+    // is the caller's or the one that CLONE_NEWUSER makes. In that one, the
+    // caller holds every capability, so there is nothing to ask. That is how
+    // `unshare(CLONE_NEWUSER | CLONE_NEWUTS)`, what every rootless container
+    // runtime issues at startup, works for an ordinary user.
+    const NS_NEEDS_SYS_ADMIN: u64 = CLONE_NEWNS
+        | CLONE_NEWUTS
+        | CLONE_NEWIPC
+        | CLONE_NEWNET
+        | CLONE_NEWPID
+        | CLONE_NEWCGROUP
+        | CLONE_NEWTIME;
+    let new_user_ns = cfg!(feature = "container") && flags & CLONE_NEWUSER != 0;
+    if flags & NS_NEEDS_SYS_ADMIN != 0 && !new_user_ns && !capable_in_own_ns(CAP_SYS_ADMIN) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
+
     // ucount enforcement (#4120): charge every requested namespace
     // kind against its max_*_namespaces sysctl for the caller's
     // real uid before mutating anything; a refusal is -ENOSPC.
@@ -138,67 +156,43 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
 
     let mut any = false;
 
-    // `ksys_unshare` builds the new credential BEFORE the capability check
-    // for the other namespaces:
-    //
-    //     err = unshare_userns(unshare_flags, &new_cred);
-    //     ...
-    //     err = unshare_nsproxy_namespaces(unshare_flags, &new_nsproxy,
-    //                                      new_cred, new_fs);
-    //
-    // and that check reads `user_ns = new_cred ? new_cred->user_ns :
-    // current_user_ns()`. The order is the whole mechanism: CLONE_NEWUSER
-    // grants a full capability set bound to the new namespace, and the
-    // CAP_SYS_ADMIN test for CLONE_NEWUTS|NEWNS|… is then asked against THAT
-    // namespace. Checking first, with the old credentials, is why
-    // `unshare(CLONE_NEWUSER | CLONE_NEWUTS)` — what every rootless container
-    // runtime issues at startup — came back -EPERM for an ordinary user.
+    // `ksys_unshare` makes the new credential first (`unshare_userns`), then the
+    // other namespaces, which that credential's user namespace owns
+    // (`unshare_nsproxy_namespaces`), and puts all in place at the end. Here,
+    // what can fail is made before the credential is in place.
     #[cfg(feature = "container")]
-    if flags & crate::namespaces::CLONE_NEWUSER != 0 {
+    let time_ns = {
         let task = current_task_id();
+        let ids = read_uidgid(task);
         // Linux preserves all kernel-global IDs and supplementary groups.
         // An empty map makes their userspace representation overflow IDs.
-        let ids = read_uidgid(task);
-        let ns = crate::namespaces::new_child_user_ns(task, ids.euid, ids.egid);
-        // `set_cred_user_ns`: full permitted/effective/bounding, empty
-        // inheritable/ambient — worth everything inside the new namespace and
-        // nothing outside it, because `capable()` is host-scoped.
-        set_cred_user_ns(task, ns);
-        any = true;
-    }
-
-    const NS_NEEDS_SYS_ADMIN: u64 = CLONE_NEWNS
-        | CLONE_NEWUTS
-        | CLONE_NEWIPC
-        | CLONE_NEWNET
-        | CLONE_NEWPID
-        | CLONE_NEWCGROUP
-        | CLONE_NEWTIME;
-    // `if (!ns_capable(user_ns, CAP_SYS_ADMIN)) return -EPERM;` — against the
-    // caller's user namespace, which the block above may just have replaced.
-    if flags & NS_NEEDS_SYS_ADMIN != 0 && !capable_in_own_ns(CAP_SYS_ADMIN) {
-        // CLONE_NEWUSER cannot end up here, so nothing has been made.
-        #[cfg(feature = "container")]
-        crate::ns_ucount::release_for_flags(read_uidgid(current_task_id()).uid, flags);
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
-
-    // `copy_time_ns`: the namespace for the children to come. The caller's own
-    // clocks stay as they are. It can fail, so it is made before anything else
-    // is changed.
-    #[cfg(feature = "container")]
-    let time_ns = if flags & CLONE_NEWTIME != 0 {
-        let task = current_task_id();
-        match crate::time_ns::unshared(task, read_uidgid(task).uid) {
-            Ok(ns) => Some(ns),
-            Err(errno) => {
-                ctx.set_return(errno_ret(errno));
-                return;
+        let user_ns =
+            new_user_ns.then(|| crate::namespaces::new_child_user_ns(task, ids.euid, ids.egid));
+        // `copy_time_ns`: the namespace for the children to come. The caller's
+        // own clocks stay as they are.
+        let time_ns = if flags & CLONE_NEWTIME != 0 {
+            let owner = user_ns
+                .clone()
+                .or_else(|| crate::namespaces::user_ns_of(task));
+            match crate::time_ns::unshared(task, owner, ids.uid) {
+                Ok(ns) => Some(ns),
+                Err(errno) => {
+                    crate::ns_ucount::release_for_flags(ids.uid, flags & !CLONE_NEWTIME);
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
             }
+        } else {
+            None
+        };
+        if let Some(ns) = user_ns {
+            // `set_cred_user_ns`: full permitted/effective/bounding, empty
+            // inheritable/ambient — worth everything inside the new namespace
+            // and nothing outside it, because `capable()` is host-scoped.
+            set_cred_user_ns(task, ns);
+            any = true;
         }
-    } else {
-        None
+        time_ns
     };
 
     // `unshare_fs`: CLONE_FS — and CLONE_NEWNS / CLONE_NEWUSER, which
@@ -233,8 +227,8 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
     #[cfg(feature = "container")]
     {
         let task = current_task_id();
-        // CLONE_NEWUSER was applied above, before the CAP_SYS_ADMIN gate —
-        // these unshares are authorised by the credential it installed.
+        // CLONE_NEWUSER was applied above: the user namespace of the credential
+        // it installed owns these.
         if flags & crate::namespaces::CLONE_NEWUTS != 0 {
             crate::namespaces::unshare_uts(task);
             any = true;

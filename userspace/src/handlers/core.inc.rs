@@ -14124,6 +14124,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 table.release_reserved(&[fd]);
             });
         }
+        pid_plan.rollback();
         ctx.set_return(errno_ret(28)); // ENOSPC
         return;
     }
@@ -14148,6 +14149,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                     table.release_reserved(&[fd]);
                 });
             }
+            pid_plan.rollback();
+            // The time namespace has given its own charge back.
+            crate::ns_ucount::release_for_flags(
+                read_uidgid(parent_pid).uid,
+                flags & !crate::time_ns::CLONE_NEWTIME,
+            );
             ctx.set_return(errno_ret(errno));
             return;
         }

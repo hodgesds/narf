@@ -8575,7 +8575,7 @@ pub fn __test_signal_bucket_index(task: u64) -> usize {
 // * `proc_stat_usage` — `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`;
 // * `account_reaped_child` — the `wait_task_zombie` fold.
 
-/// Task creation timestamp (monotonic ns) — /proc/[pid]/stat field 22
+/// Task creation timestamp (`start_boottime`, in ns) — /proc/[pid]/stat field 22
 /// (starttime, in USER_HZ ticks since boot). Recorded by
 /// `Task::new_registered`, swept with the other per-task tables.
 static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
@@ -8583,7 +8583,7 @@ static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>
 
 /// Record `tid`'s creation time. Called from `Task::new_registered`.
 pub(crate) fn record_task_start_ns(tid: u64) {
-    let now = narf_scheduler::narf_time::monotonic_ns();
+    let now = narf_scheduler::narf_time::boottime_ns();
     let mut g = TASK_START_NS.lock();
     g.get_or_insert_with(BTreeMap::new)
         .entry(tid)

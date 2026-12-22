@@ -2032,7 +2032,8 @@ zero or above half of `KTIME_MAX`. For the vDSO, a namespace has a page of its
 own (`vdso::join_time_ns`): `seq` is 1 for good, a mark is at 72 and the offsets
 are at 80 (monotonic) and 88 (boottime). It is mapped where the vvar page
 otherwise is, and the vvar page then lies one page below. `mremap` of the vvar
-page beforehand keeps a program's vDSO on the clocks it had.
+page beforehand keeps a program's vDSO on the clocks it had, and is `EFAULT` for
+the namespace's page.
 A periodic timer's expiry does not restart it, so that a program asking for a
 period shorter than the interrupt takes cannot hold a CPU there. A timerfd
 restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or

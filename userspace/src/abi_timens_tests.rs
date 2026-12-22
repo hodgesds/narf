@@ -113,7 +113,7 @@ fn with_proc(body: impl FnOnce(&Proc) -> Result<(), &'static str>) -> TestResult
 fn clock(id: u64) -> Result<i64, &'static str> {
     let mut time = [0i64; 2];
     match call(
-        Syscall::ClockGettime.raw(),
+        Syscall::ClockGetTime.raw(),
         a1(id, time.as_mut_ptr() as u64),
     ) {
         Some(0) => Ok(time[0] * SECOND + time[1]),
@@ -160,7 +160,7 @@ fn ids(task: u64) -> (u64, u64) {
 /// the caller's clocks alone, its offsets can be set until a task is in it, and
 /// a task that joins it has all clocks moved but the wall clock.
 fn smoke_abi_timens_unshare_set_and_join() -> TestResult {
-    with_proc(|proc| {
+    let body = |proc: &Proc| {
         const INITIAL: &str = "monotonic           0         0\nboottime            0         0\n";
         check(
             proc.offsets()? == INITIAL,
@@ -237,7 +237,9 @@ fn smoke_abi_timens_unshare_set_and_join() -> TestResult {
             near(clock(CLOCK_MONOTONIC)?, before[1]),
             "the clock did not go back",
         )
-    })
+    };
+    // CLOCK_BOOTTIME_ALARM needs a clock that can wake the machine.
+    crate::abi_alarm_clock_tests::with_rtc(true, || with_proc(body))
 }
 kernel_test_in!("syscall_abi/timens", smoke_abi_timens_unshare_set_and_join);
 
@@ -296,10 +298,14 @@ fn smoke_abi_timens_offsets_need_cap_sys_time() -> TestResult {
             proc.set_offsets(LINE)? == EPERM,
             "a writer without CAP_SYS_TIME must get -EPERM",
         )?;
-        check(
-            write(opened, LINE) == LINE.len() as i64,
-            "it is the opener that needs CAP_SYS_TIME",
-        )?;
+        // Twice, as a shell with several `echo`s does: the file position does
+        // not matter.
+        for _ in 0..2 {
+            check(
+                write(opened, LINE) == LINE.len() as i64,
+                "it is the opener that needs CAP_SYS_TIME",
+            )?;
+        }
         close(opened);
 
         // In a user namespace of its own, anyone may have one.
@@ -327,6 +333,16 @@ kernel_test_in!(
     smoke_abi_timens_offsets_need_cap_sys_time
 );
 
+/// `address_space_of_task`, for a test in which [`FAKE_TASK`]'s memory is
+/// another task's too.
+fn sharer_as_lookup(task: u64) -> Option<alloc::sync::Arc<narf_memory::AddressSpace>> {
+    match task {
+        SHARER => crate::handlers::current_address_space(),
+        _ => None,
+    }
+}
+const SHARER: u64 = FAKE_TASK + 2;
+
 /// `timens_install`: -EUSERS while someone else runs in the caller's memory,
 /// before -EPERM without CAP_SYS_ADMIN.
 fn smoke_abi_timens_setns_errors() -> TestResult {
@@ -341,11 +357,20 @@ fn smoke_abi_timens_setns_errors() -> TestResult {
         __test_set_caps(FAKE_TASK, 0, 0);
         let space = crate::handlers::current_address_space().ok_or("no address space")?;
         space.scheduler_attach_user_task();
+        let looked_at = setns(fd);
+        let _ = crate::task::Task::new_registered(SHARER, SHARER);
+        let lookup = crate::handlers::__test_swap_as_for_task_lookup(Some(sharer_as_lookup));
         let shared = setns(fd);
+        crate::handlers::__test_swap_as_for_task_lookup(lookup);
+        let _ = crate::task::release_task(SHARER);
         let _ = space.scheduler_detach_user_task();
         check(
             shared == Some(EUSERS),
             "setns with the memory shared must be -EUSERS",
+        )?;
+        check(
+            looked_at == Some(EPERM),
+            "someone who looks at the caller's memory does not share it",
         )?;
         check(
             setns(fd) == Some(EPERM),
@@ -660,6 +685,17 @@ fn smoke_abi_timens_children_enter() -> TestResult {
             ids(FAKE_TASK) == (INITIAL, INITIAL),
             "clone3(CLONE_NEWTIME) changed the parent's namespace",
         )?;
+        __test_set_caps(FAKE_TASK, 0, 0);
+        check(
+            clone3(CLONE_NEWTIME) == Some(EPERM),
+            "clone3(CLONE_NEWTIME) without CAP_SYS_ADMIN must be -EPERM",
+        )?;
+        let (own, for_children) = ids_of_child(clone3(CLONE_NEWUSER | CLONE_NEWTIME))?;
+        check(
+            own != INITIAL && own == for_children,
+            "clone3(CLONE_NEWUSER | CLONE_NEWTIME) must need no privilege",
+        )?;
+        __test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
         check(
             ids_of_child(clone3(0))? == (INITIAL, INITIAL),
             "a child of the initial namespace is elsewhere",

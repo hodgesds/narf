@@ -1321,7 +1321,7 @@ pub fn install_time_ns_hooks(offsets_open: TimensOffsetsOpenFn, boottime_offset:
 /// (`timens_add_boottime`).
 fn seen_uptime_ns() -> u64 {
     let offset = TIME_NS_HOOKS.get().map_or(0, |(_, offset)| offset());
-    narf_time::monotonic_ns().saturating_add_signed(offset)
+    narf_time::boottime_ns().saturating_add_signed(offset)
 }
 
 /// Wire the namespace procfs hooks. Called once at boot when the full

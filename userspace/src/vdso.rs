@@ -307,10 +307,20 @@ fn swap_clock_page(
     // The page that a program finds first: the vvar page or a namespace's. An
     // IA-32 program has neither, and any program may have unmapped it.
     //
-    // LINUX-GAP: one that mremap(2)ed it elsewhere keeps the clocks it had.
+    // LINUX-GAP: one that mremap(2)ed it elsewhere keeps the clocks it had. In
+    // a namespace, mremap(2) of the page is -EFAULT.
+    //
+    // A program can have changed the namespace's page and its access. Of the
+    // private mappings with LOCK_EXEMPT and COW, it can only make those of files.
     let is_timens = space
         .lookup(VirtAddr::new(VVAR_VADDR))
-        .is_some_and(|region| region.perms == TIMENS_PERMS && region.len == 0x1000);
+        .is_some_and(|region| {
+            let special = RegionPerms(RegionPerms::COW.0 | RegionPerms::LOCK_EXEMPT.0);
+            region.len == 0x1000
+                && region.perms.contains(special)
+                && !region.perms.contains(RegionPerms::SHARED)
+                && !region.perms.contains(RegionPerms::FILE_DEMAND)
+        });
     if !is_timens && !is_vvar(VVAR_VADDR) {
         return Ok(());
     }
@@ -632,6 +642,9 @@ mod tests {
             if !has(&child, one) || cow::count(one) != 3 {
                 return Err("a fork does not keep the clock page");
             }
+            child
+                .mprotect_range(VirtAddr::new(VVAR_VADDR), 0x1000, RegionPerms(0))
+                .map_err(|_| "mprotect failed")?;
             swap_clock_page(&child, vvar, Some(two)).map_err(|_| "a second join failed")?;
             if !has(&child, two) || !has(&space, one) {
                 return Err("a join changed the wrong page");
