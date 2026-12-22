@@ -54,6 +54,7 @@ pub mod queue;
 pub mod ram;
 pub mod registry;
 pub mod scsi;
+pub mod scsi_device;
 pub mod sealed_blob;
 pub mod sg;
 pub mod stats;
@@ -62,6 +63,7 @@ pub mod volume_key_slot;
 
 mod e2e_tests;
 mod knobs_tests;
+mod scsi_device_tests;
 mod tests;
 
 pub use deadline::{DeadlineScheduler, Lane, STARVE_BOUND};
