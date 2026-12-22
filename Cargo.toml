@@ -116,6 +116,7 @@ members = [
     "drivers/storage",
     "drivers/storage/core",
     "drivers/storage/ahci",
+    "drivers/storage/ata_piix",
     "drivers/storage/megaraid",
     "drivers/storage/mpt3sas",
     "drivers/storage/mtd",

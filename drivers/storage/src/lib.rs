@@ -21,6 +21,8 @@ extern crate alloc;
 // Per-driver module re-exports (optional deps selected by same-named features).
 #[cfg(feature = "ahci")]
 pub use narf_drivers_storage_ahci::ahci;
+#[cfg(feature = "ata_piix")]
+pub use narf_drivers_storage_ata_piix as ata_piix;
 #[cfg(feature = "megaraid")]
 pub use narf_drivers_storage_megaraid::megaraid;
 #[cfg(feature = "mpt3sas")]
@@ -46,6 +48,7 @@ pub use narf_drivers_storage_core::*;
 // gate on all driver features. `default` enables them all.
 #[cfg(all(
     feature = "ahci",
+    feature = "ata_piix",
     feature = "megaraid",
     feature = "mpt3sas",
     feature = "pvscsi",
@@ -59,6 +62,7 @@ mod e2e_tests;
 mod scsi_tests;
 #[cfg(all(
     feature = "ahci",
+    feature = "ata_piix",
     feature = "megaraid",
     feature = "mpt3sas",
     feature = "pvscsi",
@@ -83,6 +87,8 @@ mod tests;
 pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     #[cfg(feature = "ahci")]
     "ahci",
+    #[cfg(feature = "ata_piix")]
+    "ata_piix",
     #[cfg(feature = "megaraid")]
     "megaraid",
     #[cfg(feature = "smartpqi")]
@@ -97,7 +103,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "rtsx",
     #[cfg(feature = "pvscsi")]
     "pvscsi-monitor",
-    #[cfg(feature = "pvscsi")]
+    #[cfg(any(feature = "ata_piix", feature = "pvscsi"))]
     "scsi-media-monitor",
     #[cfg(feature = "rtsx")]
     "rtsx-card-poll",
@@ -120,6 +126,7 @@ pub fn register_initcalls() {
     narf_drivers_storage_mtd::spi_drivers::register_spi_drivers();
     #[cfg(any(
         feature = "ahci",
+        feature = "ata_piix",
         feature = "megaraid",
         feature = "mpt3sas",
         feature = "pvscsi",
@@ -136,6 +143,11 @@ pub fn register_initcalls() {
     #[cfg(feature = "ahci")]
     narf_init::register(Stage::Subsys, "ahci", || {
         narf_drivers_storage_ahci::register();
+        InitResult::Ok
+    });
+    #[cfg(feature = "ata_piix")]
+    narf_init::register(Stage::Subsys, "ata_piix", || {
+        narf_drivers_storage_ata_piix::register();
         InitResult::Ok
     });
     #[cfg(feature = "megaraid")]
@@ -180,9 +192,15 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     // CD-ROM drives report a changed medium only when asked.
-    #[cfg(feature = "pvscsi")]
+    #[cfg(any(feature = "ata_piix", feature = "pvscsi"))]
     narf_init::register(Stage::Late, "scsi-media-monitor", || {
-        if !narf_drivers_storage_pvscsi::is_probed() {
+        #[cfg(feature = "ata_piix")]
+        let probed = narf_drivers_storage_ata_piix::is_probed();
+        #[cfg(not(feature = "ata_piix"))]
+        let probed = false;
+        #[cfg(feature = "pvscsi")]
+        let probed = probed || narf_drivers_storage_pvscsi::is_probed();
+        if !probed {
             return InitResult::NotPresent;
         }
         scsi_disk::spawn_media_monitor();

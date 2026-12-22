@@ -42,6 +42,7 @@ vmxnet3 = "y"
 
 [drivers.storage]
 ahci = "y"
+ata_piix = "y"
 megaraid = "y"
 mpt3sas = "y"
 pvscsi = "y"

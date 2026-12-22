@@ -25,6 +25,9 @@ device itself, and per-driver crates depend on it (the
   exclusion for a synchronous transfer spins on a per-device
   `AtomicBool` without masking interrupts, instead of holding the
   driver's global spinlock across the whole device round-trip.
+- `src/ata_id.rs` — decoders for IDENTIFY DEVICE data (size, model, features,
+  topology, cache and TRIM support) and the payloads and command choices that
+  follow from it; shared by `ahci` and `ata_piix`.
 - `src/scsi_cmd.rs` — SCSI commands as a host sees them (`ScsiCmd`,
   `ScsiResult`), CDB builders, parsers for the capacity, mode, VPD and sense
   data a disk returns, and the retry decision for each outcome. Derived from
@@ -38,5 +41,7 @@ device itself, and per-driver crates depend on it (the
   fail and the registry has new ones.
 - `src/scsi_unit.rs` — the units of such a host as SCSI devices for `/dev/sg*`
   and `SG_IO` (`narf_block::scsi_device`).
+- `src/satl.rs` — libata's SCSI translation, which makes ATA disks SCSI devices
+  too; shared by `ahci` and `ata_piix`.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)

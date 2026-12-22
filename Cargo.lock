@@ -2766,6 +2766,7 @@ dependencies = [
  "narf-driver-macros",
  "narf-drivers",
  "narf-drivers-storage-ahci",
+ "narf-drivers-storage-ata-piix",
  "narf-drivers-storage-core",
  "narf-drivers-storage-megaraid",
  "narf-drivers-storage-mpt3sas",
@@ -2801,6 +2802,30 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-storage-core",
  "narf-filesystem",
+ "narf-interrupts",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-power",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-ata-piix"
+version = "7.0.0"
+dependencies = [
+ "narf-acpi",
+ "narf-arch",
+ "narf-block",
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers",
+ "narf-drivers-storage-core",
+ "narf-filesystem",
+ "narf-firmware-smbios",
  "narf-interrupts",
  "narf-io",
  "narf-kernel-test",

@@ -558,8 +558,10 @@ pub fn capture() {
 // `goodix-berlin-dt-late` and `bluetooth-h4-boot`. Total is now 387.
 // DELTA (2026-12-22, PVSCSI): Subsys gains `pvscsi` (after `mpt3sas`,
 // its registration order in `drivers/storage/src/lib.rs`), Late gains
-// `pvscsi-monitor` and `scsi-media-monitor` (before `rtsx-card-poll`).
-// Derived from the registration sites.
+// `pvscsi-monitor` (before `rtsx-card-poll`). Derived from the
+// registration sites.
+// DELTA (2026-12-22, ata_piix): Subsys gains `ata_piix` (after `ahci`),
+// Late gains `scsi-media-monitor` (after `pvscsi-monitor`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -653,6 +655,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bcm2835-i2c-dt",
         "piix4-smbus",
         "ahci",
+        "ata_piix",
         "megaraid",
         "smartpqi",
         "mpt3sas",
@@ -1030,7 +1033,7 @@ const NET_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Names the storage facade registers when frame's
-/// `drivers-storage` group is selected: seven Subsys registrations,
+/// `drivers-storage` group is selected: eight Subsys registrations,
 /// the Late PVSCSI, SCSI media, RTSX card-detect and two SDHCI monitors,
 /// and the Device-stage VMD registration, from
 /// `narf_drivers_storage::register_initcalls`. Same maintenance
@@ -1043,6 +1046,7 @@ const NET_GROUP_NAMES: &[&str] = &[
 /// tables must agree.)
 const STORAGE_GROUP_NAMES: &[&str] = &[
     "ahci",
+    "ata_piix",
     "megaraid",
     "smartpqi",
     "mpt3sas",

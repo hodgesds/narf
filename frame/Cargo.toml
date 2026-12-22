@@ -326,6 +326,7 @@ default = [
     "narf-drivers-net/tg3",
     "narf-drivers-net/vmxnet3",
     "narf-drivers-storage/ahci",
+    "narf-drivers-storage/ata_piix",
     "narf-drivers-storage/megaraid",
     "narf-drivers-storage/mpt3sas",
     "narf-drivers-storage/rtsx",

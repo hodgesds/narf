@@ -98,11 +98,19 @@ All driver code is derived strictly from the references below.
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only (and not
-  the SCSI layer and PVSCSI below).
+  ata_piix, the SCSI layer and PVSCSI below).
 - **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
   **`mtd/mtd-physmap.yaml`** bindings.
 
-### SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI
+### ata_piix and SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI
+
+- **Linux v6.8** `drivers/ata/ata_piix.c`, `libata-core.c`,
+  `libata-eh.c`, `libata-sff.c`, `libata-scsi.c`, `include/linux/ata.h`
+  (GPL-2.0-or-later): credited derived work — timing tables, port maps,
+  taskfile and bus-master protocols, transfer-mode selection, quirks and
+  error recovery.
+- **T13 ATA/ATAPI-7**, **SFF-8038i** — IDENTIFY words, taskfile protocols
+  and the bus-master register layout.
 
 - **Linux v6.8** `drivers/scsi/scsi_lib.c`, `drivers/scsi/scsi_error.c`,
   `drivers/scsi/sd.c`, `include/scsi/scsi_proto.h` (GPL-2.0): credited
@@ -150,6 +158,22 @@ All driver code is derived strictly from the references below.
   host sends them with `execute_long()`, which lets other tasks run however
   long the command may take, and offers `reset()` for `SG_SCSI_RESET`. A
   command moves 512 KiB at most.
+- **ATA disks as SCSI units** (`core::satl`): libata's SCSI translation over an
+  `AtaPort`, shared by `ahci` and `ata_piix`.
+- **IDENTIFY decoders** (`core::ata_id`): size, strings, topology, features,
+  TRIM payload and the flush choice, shared by `ahci` (which re-exports
+  them) and `ata_piix`.
+- **ata_piix** (x86_64): every function of Linux's `piix_pci_tbl` in native,
+  legacy or mixed mode; PIO, multiword and Ultra DMA timing per drive, cable
+  detection and laptop overrides, SATA port maps and SIDPR presence; one
+  command per channel, completed by interrupt (INTx, or ISA IRQ 14/15) with
+  a poll for lost ones; ATA read, write, flush, TRIM and packet commands;
+  timeouts, channel reset, retry with slow-down, and the check that the
+  device behind a reset channel is still the same; suspend, resume and
+  shutdown. Its disks are SCSI units through `satl` (commands of 64 KiB at
+  most, by PIO on a disk without DMA) and its packet devices by PACKET. The
+  write cache is reported as it is, also after a user switched it, and a disk
+  put to sleep is reset when next used. Built in only.
 - **PVSCSI** (`pvscsi`): request/completion/message rings, 256 or 1024
   queued commands of up to 128 segments, request-kick coalescing where
   the device offers it, MSI-X / MSI / INTx with a polled fallback,
@@ -422,7 +446,7 @@ All driver code is derived strictly from the references below.
   `AhciError::AhciEnableFailed`.
   Every ATA disk and every ATAPI drive is also a SCSI logical unit
   (`narf_block::scsi_device`), for `/dev/sg*` and `SG_IO`: an ATA disk through
-  `satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
+  `core::satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
   SENSE/SELECT, READ/WRITE/VERIFY, SYNCHRONIZE CACHE, START STOP UNIT, ATA
   PASS-THROUGH 12 and 16), an ATAPI drive by PACKET. Their commands take the port as the
   block layer's do, in turn. A command moves 128 KiB at most. Not translated: zoned disks, command duration
@@ -523,6 +547,8 @@ All driver code is derived strictly from the references below.
   smoke tests independent of MMIO.
 
 ### Out of scope (deferred)
+- ata_piix: the 82450NX host-bridge errata, 4 KiB-sector PIO blocks
+  (`READ MULTIPLE`), hot-plug of SATA drives.
 - SCSI disk layer: LUNs other than 0, peripheral types other than
   disks and CD-ROMs, CD writing, tray control and audio, protection information (T10 PI), persistent
   reservations, zoned devices. `megaraid`,

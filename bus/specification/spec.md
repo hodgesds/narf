@@ -466,6 +466,12 @@ Writes one dword with the same offset rules. It exists for state that
 capability control words and extended capabilities such as Resizable
 BAR. Callers write zero into RW1C status halves sharing the dword.
 
+`pci::{read_config8, read_config16, write_config8, write_config16}` take
+the same arguments and do one access of their own width, for registers
+defined as a byte or a word: the neighbours are not rewritten, and a device
+that decodes the width (the i6300ESB watchdog) sees the one it expects.
+`offset` must be aligned to the width.
+
 ```rust
 pub const pci::PM_D3HOT_DELAY_MS: u64 = 10;
 pub enum pci::PciPowerState { D0, D1, D2, D3Hot }
