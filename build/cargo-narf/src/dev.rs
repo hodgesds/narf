@@ -6050,11 +6050,11 @@ pub(crate) fn driver_module_fixture_tests(package: &str) -> &'static [&'static s
         .map_or(&[MODULE_E2E_SUBSYSTEM], |(_, tests)| tests)
 }
 
-/// CI's module-only filter for `build build-module`: `CI_BUILD_MODULE_CRATES`
-/// is `cargo narf ci affected`'s `module_crates` output, a JSON array of
-/// the crates a module-only diff changed, or empty on every other run. The
-/// `build-module` job builds a fixed list of `.ko`s; with the filter set it
-/// builds only the ones the diff touched. Unset, empty or `[]` builds
+/// CI's filter for `build build-module`: `CI_BUILD_MODULE_CRATES` is
+/// `cargo narf ci affected`'s `module_crates` output, a JSON array of the
+/// crates whose `.ko` compiles something the diff changed. The
+/// `build-module` job walks a fixed list of `.ko`s; with the filter set it
+/// builds only the ones named. Unset, empty or `[]` builds
 /// everything, so a missing output can only over-build.
 fn ci_build_module_selected(package: &str, filter: Option<&str>) -> Result<bool> {
     let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) else {
@@ -8047,6 +8047,52 @@ fn kernel_test_idle_secs() -> u64 {
         .unwrap_or(300)
 }
 
+/// How long the guest may take to print its first byte, however busy QEMU
+/// is. The kernel prints its banner within seconds of launch on every CI
+/// leg (at most 7 s measured), so a guest still silent after two minutes
+/// died before console init: a faulting early boot loops at 100% CPU and
+/// the idle check above never fires. `0` disables the check.
+fn kernel_test_first_output_secs() -> u64 {
+    std::env::var("XTASK_QEMU_FIRST_OUTPUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(120)
+}
+
+/// How long the guest may print nothing after that, however busy QEMU is.
+/// Off by default, because a loaded developer machine can stretch a
+/// compute-heavy smoke; CI sets it from measured per-test times.
+fn kernel_test_silence_secs() -> u64 {
+    std::env::var("XTASK_QEMU_SILENCE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Kill reason for a guest that is silent past the caps above, or `None`.
+/// `printed` is whether the guest has written anything since launch.
+fn silence_kill_reason(
+    printed: bool,
+    serial_silence: Duration,
+    first_output_secs: u64,
+    silence_secs: u64,
+) -> Option<String> {
+    let past = |cap: u64| cap != 0 && serial_silence >= Duration::from_secs(cap);
+    if !printed && past(first_output_secs) {
+        Some(format!(
+            "printed nothing in the first {first_output_secs}s (hung before console init; \
+             XTASK_QEMU_FIRST_OUTPUT_SECS adjusts)"
+        ))
+    } else if printed && past(silence_secs) {
+        Some(format!(
+            "printed nothing for {silence_secs}s (kernel hang; \
+             XTASK_QEMU_SILENCE_SECS adjusts)"
+        ))
+    } else {
+        None
+    }
+}
+
 const QEMU_CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const QEMU_CPU_ACTIVITY_WINDOW: Duration = Duration::from_secs(5);
 const QEMU_CPU_MIN_ACTIVITY_WINDOW: Duration = Duration::from_secs(1);
@@ -8240,8 +8286,8 @@ fn idle_kill_reason(idle_secs: u64, cpu_activity: Option<CpuActivityObservation>
 #[cfg(test)]
 mod qemu_liveness_tests {
     use super::{
-        format_cpu_activity, liveness_decision, parse_process_cpu_ticks, CpuActivityObservation,
-        LivenessDecision, LivenessObservation,
+        format_cpu_activity, liveness_decision, parse_process_cpu_ticks, silence_kill_reason,
+        CpuActivityObservation, LivenessDecision, LivenessObservation,
     };
     use std::time::Duration;
 
@@ -8316,6 +8362,21 @@ mod qemu_liveness_tests {
             decision(IDLE_TIMEOUT, cpu(Duration::from_secs(1), 10)),
             LivenessDecision::Alive
         );
+    }
+
+    #[test]
+    fn silence_caps_apply_to_a_cpu_busy_guest() {
+        let secs = Duration::from_secs;
+        let kill = |printed, silence| silence_kill_reason(printed, secs(silence), 120, 420);
+        // Never printed: the short first-output cap decides.
+        assert_eq!(kill(false, 119), None);
+        assert!(kill(false, 120).is_some_and(|r| r.contains("console init")));
+        // Printing guest: a slow smoke is fine up to the silence cap.
+        assert_eq!(kill(true, 419), None);
+        assert!(kill(true, 420).is_some());
+        // Zero turns either cap off.
+        assert_eq!(silence_kill_reason(false, secs(9_999), 0, 0), None);
+        assert_eq!(silence_kill_reason(true, secs(9_999), 120, 0), None);
     }
 
     #[test]
@@ -8666,6 +8727,8 @@ fn run_boot(
 
     let secs = timeout_secs;
     let idle_secs = kernel_test_idle_secs();
+    let first_output_secs = kernel_test_first_output_secs();
+    let silence_secs = kernel_test_silence_secs();
     // A panicked kernel may halt without QEMU exiting; allow the dump to
     // drain, then stop waiting.
     const PANIC_GRACE: Duration = Duration::from_secs(10);
@@ -8677,9 +8740,10 @@ fn run_boot(
             break status;
         }
         let now = std::time::Instant::now();
+        let last_output_ms = progress.last_output_ms.load(Ordering::Acquire);
         let silent_ms = (now - started)
             .as_millis()
-            .saturating_sub(u128::from(progress.last_output_ms.load(Ordering::Acquire)));
+            .saturating_sub(u128::from(last_output_ms));
         let serial_silence = Duration::from_millis(u64::try_from(silent_ms).unwrap_or(u64::MAX));
         let cpu_activity = cpu_liveness.observe(now);
         if progress.panicked.load(Ordering::Acquire) && panic_seen_at.is_none() {
@@ -8695,6 +8759,18 @@ fn run_boot(
             }) == LivenessDecision::KillForIdleness
         {
             Some(idle_kill_reason(idle_secs, cpu_activity))
+        } else if let Some(reason) = gate_exit
+            .then(|| {
+                silence_kill_reason(
+                    last_output_ms != 0,
+                    serial_silence,
+                    first_output_secs,
+                    silence_secs,
+                )
+            })
+            .flatten()
+        {
+            Some(reason)
         } else if panic_seen_at.is_some_and(|at| now - at >= PANIC_GRACE) {
             Some("reported a kernel panic/fault and did not exit".to_string())
         } else {
@@ -8885,7 +8961,7 @@ mod kernel_test_split_tests {
     use super::{
         ci_kernel_test_groups, dedupe_subsystem_prefixes, full_suite_groups, group_selects,
         interpret_boot, parse_partial_boot_results, split_filter_list, Arch, BootOutcome,
-        GroupVerdict,
+        GroupSpec, GroupVerdict,
     };
 
     #[test]
@@ -8966,16 +9042,29 @@ mod kernel_test_split_tests {
     }
 
     #[test]
-    fn ci_groups_small_selection_is_one_group_per_tag() {
-        let groups =
-            ci_kernel_test_groups(Some("drivers/wireless/iwlwifi,frame"), Some("drivers/gpu"))
-                .unwrap();
+    fn ci_groups_small_selection_boots_its_own_tags() {
+        let groups = ci_kernel_test_groups(Some("frame"), Some("drivers/gpu")).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "frame");
+        assert_eq!(groups[0].slug, "0-frame");
+
+        // A few tags share a job, in order, none lost or repeated.
+        let tags = ["drivers/wireless/iwlwifi", "frame", "wireless", "abi", "io"];
+        let groups = ci_kernel_test_groups(Some(&tags.join(",")), Some("drivers/gpu")).unwrap();
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].label, "drivers/wireless/iwlwifi");
-        assert_eq!(groups[0].slug, "0-drivers-wireless-iwlwifi");
-        assert_eq!(groups[0].subsystems, "drivers/wireless/iwlwifi");
-        assert_eq!(groups[0].exclude, "drivers/gpu");
-        assert_eq!(groups[1].label, "frame");
+        assert_eq!(groups[0].label, "shard-1");
+        assert_eq!(groups[1].label, "io");
+        assert!(groups.iter().all(|g| g.exclude == "drivers/gpu"));
+        let kept: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.subsystems.split(','))
+            .collect();
+        assert_eq!(kept, tags);
+
+        // btrfs never shares a job: a later boot would replace its image.
+        let groups = ci_kernel_test_groups(Some("bpf,drivers/fs/btrfs,frame"), None).unwrap();
+        let jobs: Vec<&str> = groups.iter().map(|g| g.subsystems.as_str()).collect();
+        assert_eq!(jobs, ["drivers/fs/btrfs", "bpf,frame"]);
     }
 
     #[test]
@@ -8989,25 +9078,64 @@ mod kernel_test_split_tests {
         assert!(groups.is_empty());
         // A parent of the exclusion is kept; the exclusion still
         // applies inside its boot.
+        // It spans several fixed groups, so it runs as those.
         let groups = ci_kernel_test_groups(Some("drivers"), Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].exclude, "drivers/gpu");
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        for want in ["btrfs", "drivers-rest", "drivers-wireless"] {
+            assert!(labels.contains(&want), "{labels:?}");
+        }
+        assert!(!labels.contains(&"core") && !labels.contains(&"bpf"));
+        assert!(groups
+            .iter()
+            .all(|g| g.exclude.split(',').any(|e| e == "drivers/gpu")));
     }
 
     #[test]
-    fn ci_groups_large_selection_shards_without_losing_tags() {
-        let tags: Vec<String> = (0..40).map(|i| format!("subsystem{i}")).collect();
+    fn ci_groups_wide_selection_runs_the_whole_groups_it_touches() {
+        // Thirteen tags across two fixed groups (`net` and `bpf`), plus a
+        // GPU tag that belongs to the GPU job.
+        let mut tags: Vec<String> = (0..12).map(|i| format!("net/case{i}")).collect();
+        tags.push("bpf/verifier".into());
+        tags.push("drivers/gpu/dcn".into());
         let groups = ci_kernel_test_groups(Some(&tags.join(",")), Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 10);
-        let kept: Vec<&str> = groups
-            .iter()
-            .flat_map(|g| g.subsystems.split(','))
-            .collect();
-        assert_eq!(kept.len(), tags.len());
-        for (want, got) in tags.iter().zip(kept.iter()) {
-            assert_eq!(want, got);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.contains(&"net") && labels.contains(&"bpf"));
+
+        // Every selected tag is run by some group, wherever it lives: one
+        // tag per fixed group, one in `core`, and one parent entry that
+        // spans several groups.
+        let mut wide = tags.clone();
+        for extra in ["scheduler", "frame/smp", "userspace/exec", "drivers"] {
+            wide.push(extra.into());
         }
-        assert_eq!(groups[0].label, "shard-1");
+        let groups = ci_kernel_test_groups(Some(&wide.join(",")), Some("drivers/gpu")).unwrap();
+        for tag in wide.iter().filter(|t| !t.starts_with("drivers/gpu")) {
+            let covered = groups.iter().any(|g| {
+                let spec = GroupSpec {
+                    label: String::new(),
+                    include: split_filter_list(Some(&g.subsystems)),
+                    exclude: split_filter_list(Some(&g.exclude)),
+                };
+                group_selects(&spec, tag)
+            });
+            // `drivers` itself is split between groups; its parts are what
+            // must be there.
+            assert!(covered || tag == "drivers", "{tag} not covered");
+        }
+        for part in ["drivers/usb", "drivers/fs/btrfs", "drivers/wireless/mt76"] {
+            assert!(
+                groups.iter().any(|g| group_selects(
+                    &GroupSpec {
+                        label: String::new(),
+                        include: split_filter_list(Some(&g.subsystems)),
+                        exclude: split_filter_list(Some(&g.exclude)),
+                    },
+                    part
+                )),
+                "{part} not covered"
+            );
+        }
     }
 
     #[test]
@@ -9392,6 +9520,23 @@ fn group_selects(group: &GroupSpec, subsystem: &str) -> bool {
             .any(|w| subsystem_prefix_selected(subsystem, w))
 }
 
+/// Whether `group` can run any test that the filter entry `tag` selects:
+/// one of them lies in the other's subtree, and the group does not exclude
+/// the entry outright. Errs towards true, since an extra group only adds
+/// tests.
+fn group_touches(group: &GroupSpec, tag: &str) -> bool {
+    let included = group.include.is_empty()
+        || group
+            .include
+            .iter()
+            .any(|w| subsystem_prefix_selected(tag, w) || subsystem_prefix_selected(w, tag));
+    included
+        && !group
+            .exclude
+            .iter()
+            .any(|w| subsystem_prefix_selected(tag, w))
+}
+
 /// Split a validated comma-separated filter value into its entries.
 fn split_filter_list(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or("")
@@ -9434,17 +9579,19 @@ struct CiKernelTestGroup {
     exclude: String,
 }
 
-/// Small affected selections fan out one job per tag (Mode A in the
-/// 2026-12-08 fan-out scope); above this many deduped tags the
-/// selection is sharded instead, so a cross-cutting change cannot
-/// mint an unbounded matrix.
-const CI_KERNEL_TEST_MODE_A_MAX: usize = 16;
-/// Tags per shard above the Mode A threshold. Each shard job boots
-/// once per tag (`--split`), so this bounds the serial boots a
-/// shard pays; four keeps a shard of slow groups inside the group
-/// job timeout while still fanning a 136-tag closure out to 34
-/// jobs per arch.
+/// Up to this many deduped tags an affected selection boots tag by tag.
+/// Above it the selection runs the fixed full-suite groups it touches
+/// instead: a boot costs ~25 s and a job ~2 min of setup before any test
+/// runs, and the whole nine-group suite is nine jobs, so a wide selection
+/// is cheaper as whole groups than as dozens of single-tag boots.
+const CI_KERNEL_TEST_TAG_MODE_MAX: usize = 12;
+/// Tags per job in tag mode. Each job boots once per tag (`--split`), so
+/// this trades runner slots (the repository runs 20 jobs at once) against
+/// the serial boots one job pays. Four healthy boots take a few minutes; a
+/// job whose boots all hang runs into its own timeout and fails there.
 const CI_KERNEL_TEST_SHARD_TAGS: usize = 4;
+/// The tests that write the disk image `ci btrfs-postflight` checks.
+const BTRFS_SUBSYSTEM: &str = "drivers/fs/btrfs";
 /// Per-boot filter budget: each group boot passes one include entry
 /// (split mode) plus the exclude list on its own kernel cmdline, so
 /// no single boot's filter may exceed the affected planner's
@@ -9471,8 +9618,9 @@ fn ci_group_slug(label: &str) -> String {
 /// wrapper only prints the JSON. Coverage contract: the union of
 /// the groups' selections is exactly the caller's selection minus
 /// the exclusions — full runs reuse `full_suite_groups` (the same
-/// partition `--split` boots locally), affected runs keep every
-/// deduped tag that is not fully excluded, in order.
+/// partition `--split` boots locally), small affected runs keep every
+/// deduped tag that is not fully excluded, in order. A wide affected
+/// run boots whole groups, so it covers at least its selection.
 fn ci_kernel_test_groups(
     subsystems: Option<&str>,
     exclude_subsystem: Option<&str>,
@@ -9494,22 +9642,39 @@ fn ci_kernel_test_groups(
                     .any(|excluded| subsystem_prefix_selected(entry, excluded))
             })
             .collect();
-        if kept.len() <= CI_KERNEL_TEST_MODE_A_MAX {
-            kept.into_iter()
-                .map(|entry| GroupSpec {
-                    label: entry.clone(),
-                    include: vec![entry],
+        // A tag above a fixed group (`drivers`) holds several groups' worth of
+        // tests, more than one boot's time limit is sized for.
+        let spans_groups = kept.iter().any(|tag| {
+            FULL_SUITE_GROUPS.iter().any(|(_, include, _)| {
+                include
+                    .iter()
+                    .any(|w| *w != tag.as_str() && subsystem_prefix_selected(w, tag))
+            })
+        });
+        if kept.len() <= CI_KERNEL_TEST_TAG_MODE_MAX && !spans_groups {
+            // The btrfs postflight checks the disk image its job's last boot
+            // left behind, so btrfs tests get a job to themselves.
+            let (btrfs, rest): (Vec<String>, Vec<String>) = kept.into_iter().partition(|tag| {
+                subsystem_prefix_selected(tag, BTRFS_SUBSYSTEM)
+                    || subsystem_prefix_selected(BTRFS_SUBSYSTEM, tag)
+            });
+            btrfs
+                .chunks(1)
+                .chain(rest.chunks(CI_KERNEL_TEST_SHARD_TAGS))
+                .enumerate()
+                .map(|(idx, chunk)| GroupSpec {
+                    label: match chunk {
+                        [tag] => tag.clone(),
+                        _ => format!("shard-{}", idx + 1),
+                    },
+                    include: chunk.to_vec(),
                     exclude: caller_exclude.clone(),
                 })
                 .collect()
         } else {
-            kept.chunks(CI_KERNEL_TEST_SHARD_TAGS)
-                .enumerate()
-                .map(|(idx, chunk)| GroupSpec {
-                    label: format!("shard-{}", idx + 1),
-                    include: chunk.to_vec(),
-                    exclude: caller_exclude.clone(),
-                })
+            full_suite_groups(&caller_exclude)
+                .into_iter()
+                .filter(|group| kept.iter().any(|tag| group_touches(group, tag)))
                 .collect()
         }
     };
@@ -19321,7 +19486,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
                 std::env::var("CI_BUILD_MODULE_CRATES").ok().as_deref(),
             )? {
                 println!(
-                    "cargo narf build build-module: skipping {} (not changed by this module-only diff)",
+                    "cargo narf build build-module: skipping {} (its .ko compiles nothing this diff changed)",
                     args.package
                 );
                 return Ok(());
