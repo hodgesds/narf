@@ -2254,23 +2254,12 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(ENOENT));
             return;
         };
-        // A file whose name is gone is still an inode with a mode, on a
-        // mount: `may_open` and `mnt_want_write` ask about it as about any
-        // other, and holding it open for reading is not leave to write it.
-        if let Some(name) = source.name() {
-            if name.deleted && flags & u64::from(crate::fd::O_PATH) == 0 {
-                let may_write = want_w || flags & 0o1000 != 0;
-                let mut allowed = may_open_inode(task, &*ops, want_r, may_write);
-                if allowed.is_ok() && (opens_w || flags & 0o1000 != 0) {
-                    allowed = mnt_want_write(&name.path).map_err(|errno| -errno);
-                }
-                if allowed.is_ok() && inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
-                    allowed = Err(EPERM);
-                }
-                if let Err(errno) = allowed {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
+        // A file with no name, or whose name is gone, is still an inode with a
+        // mode, on a mount.
+        if flags & u64::from(crate::fd::O_PATH) == 0 {
+            if let Err(errno) = may_reopen(task, &*ops, &source, flags) {
+                ctx.set_return(errno_ret(errno));
+                return;
             }
         }
         // An `O_PATH` open has no `security_file_open`.
@@ -3451,6 +3440,77 @@ fn inode_flags_refuse_open(
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
 }
 
+/// `may_open` and `mnt_want_write` for the open file `source` that is opened
+/// again through its descriptor when no path leads to it: its name is gone, or
+/// it never had one. Its inode, its mount and the device controller are asked
+/// as on any other open, because holding a file open for reading is not leave
+/// to write it. Files that are in no directory (pipes, sockets, anonymous
+/// memory and inodes) have nothing to ask. Errors are POSITIVE errnos.
+fn may_reopen(
+    task: u64,
+    ops: &dyn narf_filesystem::FileOps,
+    source: &crate::fd::OpenFileDescription,
+    flags: u64,
+) -> Result<(), i64> {
+    use narf_filesystem::FileType;
+    const O_TRUNC: u64 = 0o1000;
+    let name = source.name();
+    let removed = name.as_ref().is_some_and(|name| name.deleted);
+    let kind = ops.stat().mode.file_type;
+    let stored = matches!(kind, FileType::File | FileType::Dir);
+    // A device number tells a device node from the objects that only the
+    // kernel makes.
+    let device = matches!(kind, FileType::Block | FileType::Special) && ops.rdev() != 0;
+    if !removed && (!(stored || device) || crate::landlock::is_internal(ops)) {
+        return Ok(());
+    }
+    // As in `open_impl_reserved`: mode 3 asks for both and opens for neither.
+    let access_mode = flags & 0o3;
+    let (want_r, want_w) = (access_mode != 1, access_mode != 0);
+    let truncates = flags & O_TRUNC != 0;
+    let may_write = want_w || truncates;
+    if kind == FileType::Dir && may_write {
+        return Err(EISDIR);
+    }
+    may_open_inode(task, ops, want_r, may_write)?;
+    if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
+        if let Some(name) = &name {
+            mnt_want_write(&name.path).map_err(|errno| -errno)?;
+        }
+        // `sb_permission`: a read-only superblock.
+        let superblock = source.mount_reference();
+        if superblock.is_some_and(|sb| sb.sb_flags() & narf_filesystem::sb_flags::RDONLY != 0) {
+            return Err(EROFS);
+        }
+    }
+    if device {
+        let mnt = name
+            .as_ref()
+            .map_or(0, |name| current_mount_flags_at(&name.path));
+        if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
+            return Err(EACCES);
+        }
+        #[cfg(feature = "cgroup")]
+        {
+            let dev_type = if kind == FileType::Block {
+                crate::cgroup_bpf::DEVCG_DEV_BLOCK
+            } else {
+                crate::cgroup_bpf::DEVCG_DEV_CHAR
+            };
+            let access = u32::from(want_r) * crate::cgroup_bpf::DEVCG_ACC_READ
+                + u32::from(may_write) * crate::cgroup_bpf::DEVCG_ACC_WRITE;
+            let (major, minor) = crate::cgroup_bpf::decode_dev(ops.rdev());
+            let pid = task_to_pid_raw(task).unwrap_or(task);
+            crate::cgroup_bpf::check_dev_permission(pid, dev_type, major, minor, access)
+                .map_err(|errno| -errno)?;
+        }
+    }
+    if inode_flags_refuse_open(ops, flags, want_w, may_write) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
 /// Open a named pipe (FIFO), applying the fifo(7) peer-rendezvous rules.
 ///
 /// `access_mode` is the low-2-bit O_RDONLY/O_WRONLY/O_RDWR selector; `shared`
@@ -3796,15 +3856,17 @@ fn fanotify_read_to_user(
     let events = crate::mqueue::fanotify_drain(gid, cap);
     let mut resolved = alloc::vec::Vec::with_capacity(events.len());
     let mut fd_count = 0usize;
-    for (path, mask, pid) in events {
-        // `create_fd` opens the object as the reader (`dentry_open`), who may
-        // not be allowed to: the event then comes without a descriptor.
-        let opened = fanotify_resolve_object(&path).and_then(|ops| {
-            let denied = fanotify_landlock(task, &path, &*ops).ok()?;
-            Some((ops, denied))
+    for event in events {
+        // `create_fd` opens the marked object itself as the reader
+        // (`dentry_open`), who may not be allowed to: the event then comes
+        // without a descriptor, as it does in a group that reports none.
+        let object = event.object.as_ref().and_then(|object| object.open());
+        let opened = object.and_then(|(ops, superblock)| {
+            let denied = fanotify_landlock(task, &event.path, &*ops).ok()?;
+            Some((ops, superblock, denied))
         });
         fd_count += usize::from(opened.is_some());
-        resolved.push((opened, mask, pid));
+        resolved.push((opened, event.mask, event.pid));
     }
     // Reserving the batch is `get_unused_fd_flags` repeated: if the task's
     // RLIMIT_NOFILE cannot cover every object in this drain, the read fails
@@ -3820,14 +3882,16 @@ fn fanotify_read_to_user(
     }
     let mut reserved_iter = reserved.iter().copied();
     let mut installs = alloc::vec::Vec::with_capacity(fd_count);
+    let mut mounts = alloc::vec::Vec::with_capacity(fd_count);
     let mut staging =
         alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
     for (opened, mask, pid) in resolved {
         let fd = match opened {
-            Some((ops, denied)) => {
+            Some((ops, superblock, denied)) => {
                 let fd = reserved_iter
                     .next()
                     .expect("one reservation per resolved fanotify object");
+                mounts.push((fd, superblock));
                 installs.push((fd, ops, denied));
                 fd as i32
             }
@@ -3853,7 +3917,15 @@ fn fanotify_read_to_user(
                 (fd, entry, denied)
             })
             .collect();
-        table.install_reserved_batch(entries)
+        let installed = table.install_reserved_batch(entries);
+        if installed {
+            for (fd, superblock) in mounts {
+                if let Some(description) = table.description(fd) {
+                    description.hold_mount(Some(superblock));
+                }
+            }
+        }
+        installed
     });
     if installed != Some(true) {
         let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
@@ -3862,6 +3934,7 @@ fn fanotify_read_to_user(
     // LINUX-GAP: these descriptors do not say which file they are
     // (`file->f_path`). With a name they would make events of their own, which
     // `FMODE_NONOTIFY` prevents in Linux, so Landlock lets nobody open one again.
+    // Everyone else is asked for the inode's own permissions (`may_reopen`).
     Ok(staging.len())
 }
 
@@ -3906,15 +3979,8 @@ fn validate_fanotify_copy_range(ptr: u64, len: usize) -> Result<(), u64> {
     Err(EFAULT as u64)
 }
 
-fn fanotify_resolve_object(abs: &str) -> Option<Arc<dyn narf_filesystem::FileOps>> {
-    let root_rel = narf_filesystem::registry()
-        .resolve_absolute(abs, |fs, rel| (fs.root(), alloc::string::String::from(rel)));
-    let (root, rel) = root_rel?;
-    poll_blocking(narf_filesystem::resolve_async(root, &rel))?.ok()
-}
-
-/// `security_file_open` for an object of [`fanotify_resolve_object`] that `task`
-/// is to read: which optional rights the open file does not get.
+/// `security_file_open` for an object that `task` is to read by an event's
+/// descriptor or a file handle: which optional rights the open file does not get.
 fn fanotify_landlock(
     task: u64,
     abs: &str,

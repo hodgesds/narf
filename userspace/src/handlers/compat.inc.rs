@@ -3216,6 +3216,47 @@ pub(crate) fn looked_up_permission(
     )
 }
 
+/// `path_permission(&file->f_path, mask)` on a file that is already found:
+/// what [`looked_up_permission`] asks of a path. Errors are POSITIVE errnos.
+pub(crate) fn open_file_permission(
+    task: u64,
+    file: &dyn narf_filesystem::FileOps,
+    request: narf_filesystem::AccessRequest,
+) -> Result<(), i64> {
+    let mode = file.stat().mode;
+    let (uid, gid) = file.owners();
+    let is_dir = mode.file_type == narf_filesystem::FileType::Dir;
+    node_permission(task, Some(file), mode.perms, uid, gid, is_dir, request)
+}
+
+/// The object that [`user_path_lookup`] found, as an open file of it would
+/// hold it, and the superblock it is on: the two halves of a `struct path`.
+/// Looked up in the mount namespace of the calling `task`; `None` if the path
+/// leads nowhere any more.
+pub(crate) fn looked_up_object(
+    task: u64,
+    found: &LookedUpPath,
+    follow: bool,
+) -> Option<(
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    alloc::sync::Arc<narf_filesystem::SuperActive>,
+)> {
+    let path = resolve_vfs_symlink_path(&found.path, follow)?;
+    let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+        if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
+            alloc::sync::Arc::new(DirFdFile {
+                dir: resolve_dir_absolute(&path)?,
+            })
+        } else {
+            resolve_file_absolute_ext(&path, false)?
+        };
+    let (_mount_id, _is_root, superblock) = mount_namespace_of(task).map_or_else(
+        || narf_filesystem::registry().mount_reference_at(&path),
+        |ns| ns.mount_reference_at(&path),
+    )?;
+    Some((file, superblock))
+}
+
 /// Linux's `NAME_MAX` — the longest single pathname component.
 const NAME_MAX: usize = 255;
 

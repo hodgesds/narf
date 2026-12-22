@@ -24,7 +24,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -1639,9 +1639,12 @@ pub fn sys_inotify_rm_watch(ctx: &mut dyn TrapContext) {
 // that each carry an OPEN fd to the affected object (the default
 // FAN_CLASS_NOTIF behaviour). Marks live on absolute paths; when fs_notify
 // fires, every group with a matching inode mark queues an event. At read
-// time we resolve the stored path, install a fresh fd in the reading
-// task's table, and hand its number back in the metadata — the reader
-// owns and must close it, exactly as on Linux.
+// time we install a fresh fd for the marked object in the reading task's
+// table, and hand its number back in the metadata — the reader owns and
+// must close it, exactly as on Linux. The object is the one that was marked,
+// found once in the marker's mount namespace; no path is looked up again.
+// Only a group of a privileged caller that asked for neither file ids nor
+// mount ids gets descriptors; every other group's events say FAN_NOFD.
 //
 // The event mask bits we deliver (FAN_MODIFY/FAN_CLOSE_WRITE/FAN_OPEN/
 // FAN_MOVED_*/FAN_CREATE/FAN_DELETE) are numerically equal to the matching
@@ -1687,11 +1690,67 @@ const FANOTIFY_MARK_FLAGS: u64 = 0x0000_07ff;
 pub(crate) const FAN_EVENT_METADATA_LEN: usize = 24;
 const FANOTIFY_METADATA_VERSION: u8 = 3;
 
+/// The object of an inode mark: what an event's descriptor refers to.
+///
+/// The inode is held on its superblock, as `fsnotify_add_mark` holds it, so
+/// the mark goes on meaning this object whatever its path leads to later. The
+/// hold does not keep the superblock active: after an unmount
+/// (`fsnotify_sb_delete`) there is nothing left to open. Never dropped under
+/// the `FANOTIFY` lock, because it may be the inode's last reference.
+pub(crate) struct FanObject {
+    file: Weak<dyn FileOps>,
+    superblock: Weak<narf_filesystem::SuperActive>,
+    _hold: narf_filesystem::InodeHold,
+}
+
+impl FanObject {
+    /// `None` for anything but a regular file or a directory: a device or a
+    /// FIFO needs an open of its own, which an event does not make.
+    fn new(
+        file: &Arc<dyn FileOps>,
+        superblock: &Arc<narf_filesystem::SuperActive>,
+    ) -> Option<Arc<Self>> {
+        use narf_filesystem::FileType;
+        if !matches!(file.stat().mode.file_type, FileType::File | FileType::Dir) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            file: Arc::downgrade(file),
+            superblock: Arc::downgrade(superblock),
+            _hold: superblock.hold_inode(narf_filesystem::HeldInode::File(Arc::clone(file))),
+        }))
+    }
+
+    /// The object and the superblock that a file open on it keeps active.
+    pub(crate) fn open(&self) -> Option<(Arc<dyn FileOps>, Arc<narf_filesystem::SuperActive>)> {
+        Some((self.file.upgrade()?, self.superblock.upgrade()?))
+    }
+}
+
+/// An inode mark: the events it asks for, and the object their descriptors
+/// refer to, in a group that hands out descriptors.
+struct FanMark {
+    mask: u64,
+    object: Option<Arc<FanObject>>,
+}
+
+/// One queued event.
+pub(crate) struct FanEvent {
+    pub(crate) path: String,
+    pub(crate) mask: u64,
+    /// The task that caused it.
+    pub(crate) pid: i32,
+    pub(crate) object: Option<Arc<FanObject>>,
+}
+
 struct FanGroup {
-    /// Absolute path → mark mask (inode marks only).
-    marks: BTreeMap<String, u64>,
-    /// Queued events: (affected path, event mask, causing pid).
-    events: VecDeque<(String, u64, i32)>,
+    /// Whether events carry a descriptor of the object. Linux gives none to a
+    /// group that reports file ids or mount ids, and an unprivileged caller
+    /// can make no other kind (`FANOTIFY_UNPRIV`).
+    reports_fd: bool,
+    /// Absolute path → mark (inode marks only).
+    marks: BTreeMap<String, FanMark>,
+    events: VecDeque<FanEvent>,
     /// The group's notification wait queue (`fanotify_poll`): waiters register
     /// and then compute readiness from `events`; `fanotify_dispatch` wakes it
     /// after queueing. No cached level (see `InotifyState::readiness`). Behind
@@ -1791,10 +1850,15 @@ fn fanotify_dispatch(abs_path: &str, mask: u64) {
     let woken = with_fanotify(|m| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
         for group in m.values_mut() {
-            if let Some(&mark_mask) = group.marks.get(abs_path) {
-                let hit = mark_mask & mask;
+            if let Some(mark) = group.marks.get(abs_path) {
+                let hit = mark.mask & mask;
                 if hit != 0 {
-                    group.events.push_back((String::from(abs_path), hit, pid));
+                    group.events.push_back(FanEvent {
+                        path: String::from(abs_path),
+                        mask: hit,
+                        pid,
+                        object: mark.object.clone(),
+                    });
                     woken.push(group.readiness.clone());
                 }
             }
@@ -1961,10 +2025,10 @@ impl FileOps for FanotifyFile {
     }
 }
 
-/// Pop up to `max` queued events from a fanotify group as
-/// `(path, mask, pid)` tuples, WITHOUT opening fds — the caller
-/// (`sys_read`) installs the per-event fds once the fd-table lock is free.
-pub(crate) fn fanotify_drain(group_id: u64, max: usize) -> Vec<(String, u64, i32)> {
+/// Pop up to `max` queued events from a fanotify group, WITHOUT opening
+/// fds — the caller (`sys_read`) installs the per-event fds once the
+/// fd-table lock is free.
+pub(crate) fn fanotify_drain(group_id: u64, max: usize) -> Vec<FanEvent> {
     let mut out = Vec::new();
     with_fanotify(|m| {
         if let Some(g) = m.get_mut(&group_id) {
@@ -2027,8 +2091,11 @@ pub(crate) fn build_fan_metadata(mask: u64, fd: i32, pid: i32) -> [u8; FAN_EVENT
 /// ```
 ///
 /// Every flag combination used to be accepted, including from an
-/// unprivileged caller. (The group itself still delivers fd-style events
-/// whatever FAN_REPORT_* asked for — a LINUX-GAP outside errno parity.)
+/// unprivileged caller.
+///
+/// LINUX-GAP: a group that asked for `FAN_REPORT_*` gets events with
+/// `FAN_NOFD`, as on Linux, but without the information records that name the
+/// object.
 pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
     let flags = ctx.args().arg0 as u32 as u64;
     let event_f_flags = ctx.args().arg1 as u32 as u64;
@@ -2062,6 +2129,7 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
         m.insert(
             id,
             FanGroup {
+                reports_fd: flags & (FANOTIFY_FID_BITS | FAN_REPORT_MNT) == 0,
                 marks: BTreeMap::new(),
                 events: VecDeque::new(),
                 // Fresh group: no events queued, never writable → mask 0.
@@ -2103,7 +2171,8 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
 ///   CLASS(fd, f)(fanotify_fd);  if (fd_empty(f)) return -EBADF;
 ///   if (fd_file(f)->f_op != &fanotify_fops)     return -EINVAL;
 ///   fanotify_find_path(): pathname NULL -> dfd itself (-EBADF, ONLYDIR -ENOTDIR),
-///                         else user_path_at(dfd, pathname, ...) + MAY_READ
+///                         else user_path_at(dfd, pathname, ...);
+///                         either way path_permission(path, MAY_READ)
 ///   fanotify_remove_mark(): no such mark -> -ENOENT
 /// ```
 ///
@@ -2148,38 +2217,61 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
         // NARF keeps inode marks only; a mount/filesystem flush has none
         // of its kind to remove.
         if flags & FANOTIFY_MARK_TYPE_BITS == 0 {
-            with_fanotify(|m| {
-                if let Some(g) = m.get_mut(&id) {
-                    for path in g.marks.keys() {
-                        watched_path_remove(path);
-                    }
-                    g.marks.clear();
+            let flushed = with_fanotify(|m| {
+                let g = m.get_mut(&id)?;
+                for path in g.marks.keys() {
+                    watched_path_remove(path);
                 }
+                Some(core::mem::take(&mut g.marks))
             });
+            // Off the lock: the marks hold inodes.
+            drop(flushed);
         }
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
     let only_dir = flags & FAN_MARK_ONLYDIR != 0;
+    let may_read = narf_filesystem::AccessRequest {
+        read: true,
+        write: false,
+        exec: false,
+    };
+    // A descriptor's object is taken here, once, so that it is what the caller
+    // named and was allowed to read.
+    let wants_object =
+        cmd == FAN_MARK_ADD && with_fanotify(|m| m.get(&id).is_some_and(|group| group.reports_fd));
+    let mut object = None;
     let path = if a.arg4 == 0 {
-        // A NULL pathname marks the object `dfd` itself refers to.
-        let is_dir = if dirfd < 0 {
-            None
-        } else {
-            fd::with_table(task, |t| {
-                t.get(dirfd as u32).map(|e| e.ops.as_dir().is_some())
-            })
-            .flatten()
-        };
-        let Some(is_dir) = is_dir else {
+        // A NULL pathname marks the object `dfd` itself refers to. `fdget`
+        // does not see an `O_PATH` descriptor.
+        let target = u32::try_from(dirfd)
+            .ok()
+            .and_then(|dirfd| fd::lookup(task, dirfd))
+            .filter(|file| file.description.status_flags() & fd::O_PATH == 0);
+        let Some(target) = target else {
             ctx.set_return(err(EBADF));
             return;
         };
-        if only_dir && !is_dir {
+        if only_dir && target.ops.as_dir().is_none() {
             ctx.set_return(err(ENOTDIR));
             return;
         }
-        fd_path(task, dirfd as u32)
+        let name = target.description.name().filter(|name| !name.deleted);
+        if name.is_some() {
+            if let Err(errno) =
+                crate::handlers::open_file_permission(task, target.ops.as_ref(), may_read)
+            {
+                ctx.set_return(err(errno));
+                return;
+            }
+            if wants_object {
+                object = target
+                    .description
+                    .mount_reference()
+                    .and_then(|superblock| FanObject::new(&target.ops, &superblock));
+            }
+        }
+        name.map(|name| String::from(&*name.path))
     } else {
         let raw = match copy_user_cstr_checked(a.arg4, 4096) {
             Ok(p) => p,
@@ -2196,18 +2288,16 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        if let Err(errno) = crate::handlers::looked_up_permission(
-            task,
-            &found,
-            follow,
-            narf_filesystem::AccessRequest {
-                read: true,
-                write: false,
-                exec: false,
-            },
-        ) {
+        if let Err(errno) = crate::handlers::looked_up_permission(task, &found, follow, may_read) {
             ctx.set_return(err(errno));
             return;
+        }
+        if wants_object {
+            object = crate::handlers::looked_up_object(task, &found, follow)
+                .filter(|(file, _)| {
+                    crate::handlers::open_file_permission(task, file.as_ref(), may_read).is_ok()
+                })
+                .and_then(|(file, superblock)| FanObject::new(&file, &superblock));
         }
         Some(found.user_path)
     };
@@ -2217,29 +2307,33 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     };
+    // `Ok` carries what the mark no longer holds, to be dropped off the lock.
     let r = with_fanotify(|m| {
         let g = m.get_mut(&id)?;
         if cmd == FAN_MARK_ADD {
-            let e = g.marks.entry(path).or_insert_with_key(|path| {
+            let mark = g.marks.entry(path).or_insert_with_key(|path| {
                 watched_path_add(path);
-                0
+                FanMark {
+                    mask: 0,
+                    object: None,
+                }
             });
-            *e |= mask;
-            Some(Ok(()))
-        } else if let Some(cur) = g.marks.get_mut(&path) {
-            *cur &= !mask;
-            if *cur == 0 {
-                g.marks.remove(&path);
-                watched_path_remove(&path);
+            mark.mask |= mask;
+            Some(Ok(core::mem::replace(&mut mark.object, object.take())))
+        } else if let Some(mark) = g.marks.get_mut(&path) {
+            mark.mask &= !mask;
+            if mark.mask != 0 {
+                return Some(Ok(None));
             }
-            Some(Ok(()))
+            watched_path_remove(&path);
+            Some(Ok(g.marks.remove(&path).and_then(|mark| mark.object)))
         } else {
             // `fanotify_remove_mark`: no mark on this object -> -ENOENT.
             Some(Err(ENOENT))
         }
     });
     match r {
-        Some(Ok(())) => ctx.set_return(SyscallReturn::ok(0)),
+        Some(Ok(_released)) => ctx.set_return(SyscallReturn::ok(0)),
         Some(Err(errno)) => ctx.set_return(err(errno)),
         None => ctx.set_return(err(EBADF)),
     }

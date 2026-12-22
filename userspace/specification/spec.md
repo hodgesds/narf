@@ -1349,6 +1349,15 @@ allocating a payload staging vector. Fanotify removes a selected event on a copy
 reserves its object-fd numbers invisibly and publishes those fds only after the
 complete metadata copy succeeds; EFAULT therefore cannot leak an object fd.
 
+A fanotify event's descriptor is of the object that was marked, taken when
+`fanotify_mark` found it in the caller's mount namespace and allowed it to be
+read; no path is looked up again. A mark holds that inode without keeping its
+superblock active, so an unmount goes ahead and later events of the mark carry
+no descriptor. Only regular files and directories get one. A group made with
+`FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
+make, always reads `FAN_NOFD`; the information records Linux appends are not
+implemented.
+
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
 and `SCM_RIGHTS` alias that object, while `FD_CLOEXEC` remains per descriptor;
@@ -2566,7 +2575,10 @@ relaxation for a caller privileged over the mount is not offered.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
 open permission and flag handling, while anonymous descriptors retain a live
-reference to their object. `O_NOFOLLOW` preserves the final devtmpfs link and
+reference to their object. A regular file, directory or device node whose name
+is gone, or that never had one, is reopened as an object too, and is asked for
+its inode permissions, a writable mount, the device controller and its inode
+flags like any other open. `O_NOFOLLOW` preserves the final devtmpfs link and
 `RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`.
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
