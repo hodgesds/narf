@@ -3054,6 +3054,876 @@ kernel_test_in!(
     smoke_abi_ioerrno_linkat_across_filesystems_is_exdev
 );
 
+/// `linkat(fd, "", AT_FDCWD, new, AT_EMPTY_PATH)`.
+fn link_fd(fd: u64, new: &[u8]) -> Option<i64> {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let empty = b"\0";
+    call(
+        Syscall::Linkat.raw(),
+        a4(
+            fd,
+            empty.as_ptr() as u64,
+            AT_FDCWD,
+            new.as_ptr() as u64,
+            AT_EMPTY_PATH,
+        ),
+    )
+}
+
+/// `linkat(AT_FDCWD, "/proc/self/fd/<fd>", AT_FDCWD, new, AT_SYMLINK_FOLLOW)`.
+fn link_magic(fd: u64, new: &[u8]) -> Option<i64> {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    let magic = alloc::format!("/proc/self/fd/{fd}\0");
+    call(
+        Syscall::Linkat.raw(),
+        a4(
+            AT_FDCWD,
+            magic.as_ptr() as u64,
+            AT_FDCWD,
+            new.as_ptr() as u64,
+            AT_SYMLINK_FOLLOW,
+        ),
+    )
+}
+
+/// Both forms of `linkat` that name the source by descriptor, which must
+/// agree. A link either of them makes is removed again.
+fn link_fd_both_ways(fd: u64, new: &[u8]) -> Result<Option<i64>, &'static str> {
+    let mut answers = [None; 2];
+    for (answer, link) in answers
+        .iter_mut()
+        .zip([link_fd as fn(u64, &[u8]) -> Option<i64>, link_magic])
+    {
+        *answer = link(fd, new);
+        if *answer == Some(0) && call_unlink(new.as_ptr() as u64) != Some(0) {
+            return Err("could not remove the name linkat by descriptor made");
+        }
+    }
+    if answers[0] != answers[1] {
+        return Err("linkat by AT_EMPTY_PATH and by /proc/self/fd/N disagree");
+    }
+    Ok(answers[0])
+}
+
+/// A link made from a descriptor needs what any other new name needs: write
+/// and search permission on the directory that gains it.
+///
+/// `fs/namei.c::vfs_link` asks `may_create_dentry(idmap, dir, new_dentry)`
+/// whichever way `filename_linkat` found the source, and `vfs_tmpfile` asks
+/// `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)` before it creates an
+/// inode there. The task owns `/abi-lfd/own` and not `/abi-lfd/root`, so the
+/// same descriptor has to be refused in one and accepted in the other.
+fn smoke_abi_ioerrno_linkat_by_fd_needs_a_writable_directory() -> TestResult {
+    const O_TMPFILE: u64 = 0o20_000_000 | 0o200_000;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-lfd", "lfd", &[("f", b"data")], || {
+        let root_dir = b"/abi-lfd/root\0";
+        let own_dir = b"/abi-lfd/own\0";
+        for dir in [&root_dir[..], &own_dir[..]] {
+            expect(
+                call_mkdir(dir.as_ptr() as u64, 0o755),
+                0,
+                "mkdir setup failed",
+            )?;
+        }
+        expect(
+            call(
+                Syscall::Fchownat.raw(),
+                a4(
+                    AT_FDCWD,
+                    own_dir.as_ptr() as u64,
+                    u64::from(UID),
+                    u64::from(UID),
+                    0,
+                ),
+            ),
+            0,
+            "chown setup failed",
+        )?;
+        let taken = open_fd_flags(
+            b"/abi-lfd/root/taken\0",
+            u64::from(crate::fd::O_RDWR) | 0o100,
+        )?;
+        let _ = call(Syscall::Close.raw(), a0(u64::from(taken)));
+        let handed_over = u64::from(open_fd_flags(b"/abi-lfd/f\0", 0)?);
+
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        let named = u64::from(open_fd_flags(b"/abi-lfd/f\0", 0)?);
+
+        // `path_init` under LOOKUP_LINKAT_EMPTY: a file somebody else opened
+        // is no source for AT_EMPTY_PATH, whatever the directory allows. The
+        // magic link has no such rule.
+        expect(
+            link_fd(handed_over, b"/abi-lfd/own/new\0"),
+            ENOENT,
+            "linkat(AT_EMPTY_PATH) took a file another credential opened",
+        )?;
+        expect(
+            link_magic(handed_over, b"/abi-lfd/own/kept\0"),
+            0,
+            "linkat through /proc/self/fd refused a file another credential opened",
+        )?;
+
+        expect(
+            link_fd_both_ways(named, b"/abi-lfd/root/new\0")?,
+            EACCES,
+            "linkat by descriptor into another user's directory was not EACCES",
+        )?;
+        if call_open(c"/abi-lfd/root/new".as_ptr() as u64, 0) != Some(ENOENT) {
+            return Err("the refused link was made anyway");
+        }
+        // The name is looked up before the directory's permission is asked.
+        expect(
+            link_fd_both_ways(named, b"/abi-lfd/root/taken\0")?,
+            EEXIST,
+            "linkat by descriptor onto an existing name was not EEXIST",
+        )?;
+        expect(
+            link_fd_both_ways(named, b"/abi-lfd/own/new\0")?,
+            0,
+            "linkat by descriptor into the caller's own directory failed",
+        )?;
+        expect(
+            link_fd_both_ways(named, b"/abi-lfd/own/slash/\0")?,
+            ENOENT,
+            "linkat by descriptor to a new name with a trailing slash was not ENOENT",
+        )?;
+
+        let tmpfile = |dir: &[u8]| {
+            call(
+                Syscall::Openat.raw(),
+                a3(
+                    AT_FDCWD,
+                    dir.as_ptr() as u64,
+                    O_TMPFILE | u64::from(crate::fd::O_RDWR),
+                    0o600,
+                ),
+            )
+        };
+        expect(
+            tmpfile(root_dir),
+            EACCES,
+            "O_TMPFILE in another user's directory was not EACCES",
+        )?;
+        // A fresh file for each form: once an unnamed file has been linked it
+        // is an ordinary one.
+        for (link, name) in [
+            (
+                link_fd as fn(u64, &[u8]) -> Option<i64>,
+                &b"/abi-lfd/own/tmp1\0"[..],
+            ),
+            (link_magic, &b"/abi-lfd/own/tmp2\0"[..]),
+        ] {
+            let unnamed = match tmpfile(own_dir) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("O_TMPFILE in the caller's own directory failed"),
+            };
+            expect(
+                link(unnamed, b"/abi-lfd/root/tmp\0"),
+                EACCES,
+                "an O_TMPFILE file was not refused by another user's directory",
+            )?;
+            expect(
+                link(unnamed, name),
+                0,
+                "an O_TMPFILE file could not be named in the caller's own directory",
+            )?;
+        }
+        // CAP_DAC_READ_SEARCH lifts the rule about the opener.
+        const DAC_READ_SEARCH: u64 = 1 << 2;
+        crate::handlers::__test_set_caps(task, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        expect(
+            link_fd(handed_over, b"/abi-lfd/own/new\0"),
+            0,
+            "CAP_DAC_READ_SEARCH did not let linkat take a file handed over",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_linkat_by_fd_needs_a_writable_directory
+);
+
+/// `vfs_link` refuses an immutable or append-only file and a directory with
+/// EPERM, for root too and whichever way the source is named.
+fn smoke_abi_ioerrno_linkat_by_fd_refuses_immutable_and_directory() -> TestResult {
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+    with_memfs(
+        "/abi-lim",
+        "lim",
+        &[("fixed", b"data"), ("log", b"data")],
+        || {
+            for (path, mut flag) in [
+                (&b"/abi-lim/fixed\0"[..], narf_filesystem::FS_IMMUTABLE_FL),
+                (&b"/abi-lim/log\0"[..], narf_filesystem::FS_APPEND_FL),
+            ] {
+                let fd = u64::from(open_fd_flags(path, 0)?);
+                expect(
+                    link_fd_both_ways(fd, b"/abi-lim/new\0")?,
+                    0,
+                    "linkat by descriptor failed before the inode flag was set",
+                )?;
+                expect(
+                    call(
+                        Syscall::Ioctl.raw(),
+                        a2(fd, FS_IOC_SETFLAGS, &mut flag as *mut u32 as u64),
+                    ),
+                    0,
+                    "FS_IOC_SETFLAGS failed",
+                )?;
+                expect(
+                    link_fd_both_ways(fd, b"/abi-lim/new\0")?,
+                    EPERM,
+                    "linkat by descriptor of an immutable or append-only file was not EPERM",
+                )?;
+            }
+            let dir = u64::from(open_fd_flags(b"/abi-lim\0", 0)?);
+            expect(
+                link_fd_both_ways(dir, b"/abi-lim/new\0")?,
+                EPERM,
+                "linkat by descriptor of a directory was not EPERM",
+            )
+        },
+    )
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_linkat_by_fd_refuses_immutable_and_directory
+);
+
+/// The mount decides before the directory does: `filename_create` takes
+/// `mnt_want_write` (EROFS), and `filename_linkat` compares the two mounts
+/// (EXDEV) even when both show the same filesystem.
+fn smoke_abi_ioerrno_linkat_by_fd_respects_the_mount() -> TestResult {
+    const MS_RDONLY: u64 = 1;
+    const MS_REMOUNT: u64 = 1 << 5;
+    const MS_BIND: u64 = 1 << 12;
+    with_setup(|| {
+        let fs = b"tmpfs\0";
+        let base = b"/abi-lmnt\0";
+        let sub = b"/abi-lmnt/sub\0";
+        let bound = b"/abi-lmnt-bind\0";
+        let mount = |source: &[u8], target: &[u8], flags: u64| {
+            call(
+                Syscall::Mount.raw(),
+                SyscallArgs {
+                    arg0: source.as_ptr() as u64,
+                    arg1: target.as_ptr() as u64,
+                    arg2: fs.as_ptr() as u64,
+                    arg3: flags,
+                    ..Default::default()
+                },
+            )
+        };
+        expect(mount(fs, base, 0), 0, "tmpfs setup mount failed")?;
+        let opened = core::cell::Cell::new(None);
+        let outcome = (|| {
+            expect(
+                call_mkdir(sub.as_ptr() as u64, 0o755),
+                0,
+                "mkdir setup failed",
+            )?;
+            let created =
+                open_fd_flags(b"/abi-lmnt/sub/f\0", u64::from(crate::fd::O_RDWR) | 0o100)?;
+            let _ = call(Syscall::Close.raw(), a0(u64::from(created)));
+            let fd = u64::from(open_fd_flags(b"/abi-lmnt/sub/f\0", 0)?);
+            opened.set(Some(fd));
+            expect(mount(sub, bound, MS_BIND), 0, "bind mount setup failed")?;
+            let across = link_fd_both_ways(fd, b"/abi-lmnt-bind/new\0");
+            let _ = call(Syscall::Umount2.raw(), a1(bound.as_ptr() as u64, 0));
+            expect(
+                across?,
+                EXDEV,
+                "linkat by descriptor through another mount of the filesystem was not EXDEV",
+            )?;
+            expect(
+                link_fd_both_ways(fd, b"/abi-lmnt/sub/new\0")?,
+                0,
+                "linkat by descriptor within the mount failed",
+            )?;
+            expect(
+                mount(fs, base, MS_REMOUNT | MS_RDONLY),
+                0,
+                "remount,ro failed",
+            )?;
+            expect(
+                link_fd_both_ways(fd, b"/abi-lmnt/sub/new\0")?,
+                EROFS,
+                "linkat by descriptor on a read-only mount was not EROFS",
+            )?;
+            expect(
+                call(
+                    Syscall::Openat.raw(),
+                    a3(
+                        AT_FDCWD,
+                        sub.as_ptr() as u64,
+                        0o20_000_000 | 0o200_000 | u64::from(crate::fd::O_RDWR),
+                        0o600,
+                    ),
+                ),
+                EROFS,
+                "O_TMPFILE on a read-only mount was not EROFS",
+            )
+        })();
+        // An open file keeps the mount busy.
+        if let Some(fd) = opened.get() {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        let _ = call(Syscall::Umount2.raw(), a1(base.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_linkat_by_fd_respects_the_mount
+);
+
+/// `vfs_link`: "Make sure we don't allow creating hardlink to an unlinked
+/// file". Only an `O_TMPFILE` inode that never had a name may be given one,
+/// and `O_EXCL` says not even that.
+fn smoke_abi_ioerrno_linkat_by_fd_does_not_revive_a_file() -> TestResult {
+    const O_TMPFILE: u64 = 0o20_000_000 | 0o200_000;
+    const O_EXCL: u64 = 0o200;
+    with_memfs(
+        "/abi-lnul",
+        "lnul",
+        &[("one", b"data"), ("two", b"data")],
+        || {
+            let open_dir = |flags: u64| match call_open(
+                c"/abi-lnul".as_ptr() as u64,
+                O_TMPFILE | flags | u64::from(crate::fd::O_RDWR),
+            ) {
+                Some(fd) if fd >= 0 => Ok(fd as u64),
+                _ => Err("open(O_TMPFILE) failed"),
+            };
+            let gone = u64::from(open_fd_flags(b"/abi-lnul/one\0", 0)?);
+            let kept = u64::from(open_fd_flags(b"/abi-lnul/two\0", 0)?);
+            expect(
+                link_fd(kept, b"/abi-lnul/three\0"),
+                0,
+                "a second link by descriptor failed",
+            )?;
+            for path in [&b"/abi-lnul/one\0"[..], &b"/abi-lnul/two\0"[..]] {
+                expect(call_unlink(path.as_ptr() as u64), 0, "unlink setup failed")?;
+            }
+            expect(
+                link_fd_both_ways(gone, b"/abi-lnul/new\0")?,
+                ENOENT,
+                "linkat by descriptor gave an unlinked file a new name",
+            )?;
+            expect(
+                link_fd_both_ways(kept, b"/abi-lnul/new\0")?,
+                0,
+                "a file with another name left could not be linked by descriptor",
+            )?;
+
+            let exclusive = open_dir(O_EXCL)?;
+            expect(
+                link_fd_both_ways(exclusive, b"/abi-lnul/new\0")?,
+                ENOENT,
+                "an O_TMPFILE|O_EXCL file could be linked",
+            )?;
+
+            let unnamed = open_dir(0)?;
+            expect(
+                link_fd(unnamed, b"/abi-lnul/new\0"),
+                0,
+                "an O_TMPFILE file could not be linked",
+            )?;
+            expect(
+                call_unlink(c"/abi-lnul/new".as_ptr() as u64),
+                0,
+                "unlink of the O_TMPFILE file's name failed",
+            )?;
+            expect(
+                link_fd_both_ways(unnamed, b"/abi-lnul/new\0")?,
+                ENOENT,
+                "an O_TMPFILE file could be linked again after losing its name",
+            )?;
+
+            // Reopened through its magic link it is the same file on the same
+            // mount.
+            let unnamed = open_dir(0)?;
+            let link = alloc::format!("/proc/self/fd/{unnamed}\0");
+            let again = u64::from(open_fd_flags(
+                link.as_bytes(),
+                u64::from(crate::fd::O_RDWR),
+            )?);
+            expect(
+                link_fd(again, b"/abi-lnul/new\0"),
+                0,
+                "a reopened O_TMPFILE file could not be linked",
+            )
+        },
+    )
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_linkat_by_fd_does_not_revive_a_file
+);
+
+/// `link` by path makes the link in the caller's mount namespace, where its
+/// checks looked, and never in the initial one.
+fn smoke_abi_ioerrno_link_stays_in_the_mount_namespace() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    with_memfs("/abi-lns", "lns", &[], || {
+        let dir = b"/abi-lns/d\0";
+        let sub = b"/abi-lns/d/sub\0";
+        let source = b"/abi-lns/d/source\0";
+        let make = || {
+            expect(
+                call_mkdir(sub.as_ptr() as u64, 0o755),
+                0,
+                "mkdir setup failed",
+            )?;
+            let fd = open_fd_flags(source, u64::from(crate::fd::O_RDWR) | 0o100)?;
+            let _ = call(Syscall::Close.raw(), a0(u64::from(fd)));
+            Ok::<(), &'static str>(())
+        };
+        let link = |new: &[u8]| {
+            call(
+                Syscall::Linkat.raw(),
+                a4(
+                    AT_FDCWD,
+                    source.as_ptr() as u64,
+                    AT_FDCWD,
+                    new.as_ptr() as u64,
+                    0,
+                ),
+            )
+        };
+        expect(
+            call_mkdir(dir.as_ptr() as u64, 0o755),
+            0,
+            "mkdir setup failed",
+        )?;
+        // The same names exist below the mount the namespace puts on top.
+        make()?;
+        expect(
+            call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)),
+            0,
+            "unshare(CLONE_NEWNS) failed",
+        )?;
+        let result = (|| {
+            let ns = crate::handlers::current_mount_namespace()
+                .ok_or("unshare did not install a mount namespace")?;
+            let auth = narf_filesystem::bootstrap_mount_authority();
+            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
+                alloc::sync::Arc::new(MemFs::with_seeds("lns-private", &[]));
+            if ns.mount_arc(&auth, "/abi-lns/d", fs).is_err() {
+                return Err("the private mount failed");
+            }
+            make()?;
+            for new in [&b"/abi-lns/d/same\0"[..], &b"/abi-lns/d/sub/other\0"[..]] {
+                expect(link(new), 0, "link in a private mount namespace failed")?;
+                if call_open(new.as_ptr() as u64, 0).is_none_or(|fd| fd < 0) {
+                    return Err("the link is not in the caller's mount namespace");
+                }
+            }
+            Ok(())
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        result?;
+        for new in [&b"/abi-lns/d/same\0"[..], &b"/abi-lns/d/sub/other\0"[..]] {
+            expect(
+                call_open(new.as_ptr() as u64, 0),
+                ENOENT,
+                "link in a private mount namespace made the link in the initial one",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_link_stays_in_the_mount_namespace
+);
+
+/// `open_by_handle_at` opens a file without the walk that would have checked
+/// search permission on the way to it, so `may_decode_fh` wants
+/// CAP_DAC_READ_SEARCH in the initial user namespace, before it decodes the
+/// handle and after `handle_to_path` has checked the header.
+fn smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search() -> TestResult {
+    const DAC_OVERRIDE: u64 = 1 << 1;
+    const DAC_READ_SEARCH: u64 = 1 << 2;
+    with_memfs("/abi-fhcap", "fhcap", &[("f", b"hi")], || {
+        let path = b"/abi-fhcap/f\0";
+        let mut handle = [0u8; 64];
+        handle[..4].copy_from_slice(&56u32.to_ne_bytes());
+        let mut mount_id = 0i32;
+        expect(
+            call(
+                Syscall::NameToHandleAt.raw(),
+                a4(
+                    AT_FDCWD,
+                    path.as_ptr() as u64,
+                    handle.as_mut_ptr() as u64,
+                    &mut mount_id as *mut i32 as u64,
+                    0,
+                ),
+            ),
+            0,
+            "name_to_handle_at setup failed",
+        )?;
+        let open = |handle: &[u8]| {
+            call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(AT_FDCWD, handle.as_ptr() as u64, 0),
+            )
+        };
+        let task = crate::handlers::current_task_id();
+        // CAP_DAC_OVERRIDE is a different capability and does not stand in.
+        for caps in [0, DAC_OVERRIDE] {
+            crate::handlers::__test_set_caps(task, caps, caps);
+            expect(
+                open(&handle),
+                EPERM,
+                "open_by_handle_at without CAP_DAC_READ_SEARCH was not EPERM",
+            )?;
+        }
+        // A handle of an unknown type is not decoded to find that out, and a
+        // malformed header is still the first thing refused.
+        let mut other = handle;
+        other[4..8].copy_from_slice(&0x1234i32.to_ne_bytes());
+        expect(
+            open(&other),
+            EPERM,
+            "an unprivileged caller learned whether a handle decodes",
+        )?;
+        other[..4].copy_from_slice(&0u32.to_ne_bytes());
+        expect(
+            open(&other),
+            EINVAL,
+            "a zero-length handle was not EINVAL before the capability check",
+        )?;
+        crate::handlers::__test_set_caps(task, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        match open(&handle) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("open_by_handle_at with CAP_DAC_READ_SEARCH failed"),
+        }
+        // The capability `unshare(CLONE_NEWUSER)` hands out is held over the
+        // new namespace only.
+        #[cfg(feature = "container")]
+        {
+            const CLONE_NEWUSER: u64 = 0x1000_0000;
+            expect(
+                call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER)),
+                0,
+                "unshare(CLONE_NEWUSER) failed",
+            )?;
+            expect(
+                open(&handle),
+                EPERM,
+                "a user namespace's own capability opened a handle",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search
+);
+
+/// `build_open_flags`: `if (flags & O_TRUNC) acc_mode |= MAY_WRITE;`.
+/// Truncating is writing, whatever the access mode, so a file that the task
+/// may only read keeps its contents.
+fn smoke_abi_ioerrno_open_trunc_needs_write_permission() -> TestResult {
+    const O_TRUNC: u64 = 0o1000;
+    const O_WRONLY: u64 = 1;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-otr", "otr", &[("f", b"data")], || {
+        let path = b"/abi-otr/f\0";
+        expect(
+            call(
+                Syscall::Fchmodat.raw(),
+                a2(AT_FDCWD, path.as_ptr() as u64, 0o644),
+            ),
+            0,
+            "chmod setup failed",
+        )?;
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        for access in [0, O_WRONLY] {
+            expect(
+                call_open(path.as_ptr() as u64, access | O_TRUNC),
+                EACCES,
+                "open(O_TRUNC) of a file the task may not write was not EACCES",
+            )?;
+        }
+        let fd = u64::from(open_fd_flags(path, 0)?);
+        let mut buf = [0u8; 8];
+        expect(
+            call(
+                Syscall::Read.raw(),
+                a2(fd, buf.as_mut_ptr() as u64, buf.len() as u64),
+            ),
+            4,
+            "a refused open(O_TRUNC) emptied the file",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_open_trunc_needs_write_permission
+);
+
+/// `ACC_MODE(3)` is MAY_READ | MAY_WRITE and `OPEN_FMODE(3)` is neither
+/// FMODE_READ nor FMODE_WRITE: opening for ioctls alone needs permission for
+/// both and lets the descriptor do neither.
+fn smoke_abi_ioerrno_open_access_mode_three() -> TestResult {
+    const NO_ACCESS: u64 = 3;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-om3", "om3", &[("f", b"data")], || {
+        let path = b"/abi-om3/f\0";
+        let ptr = path.as_ptr() as u64;
+        expect(
+            call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, ptr, 0o644)),
+            0,
+            "chmod setup failed",
+        )?;
+        let fd = u64::from(open_fd_flags(path, NO_ACCESS)?);
+        let mut buf = [0u8; 4];
+        let at = buf.as_mut_ptr() as u64;
+        expect(
+            call(Syscall::Read.raw(), a2(fd, at, 4)),
+            EBADF,
+            "read through a descriptor of access mode 3 was not EBADF",
+        )?;
+        for write in [Syscall::Write, Syscall::Pwrite64] {
+            expect(
+                call(write.raw(), a3(fd, at, 4, 0)),
+                EBADF,
+                "write through a descriptor of access mode 3 was not EBADF",
+            )?;
+        }
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        expect(
+            call_open(ptr, NO_ACCESS),
+            EACCES,
+            "access mode 3 opened a file the task may not write",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!("syscall_abi", smoke_abi_ioerrno_open_access_mode_three);
+
+/// `link_path_walk`: `may_lookup` wants MAY_EXEC on the directory before every
+/// component, so a file behind a directory the task may not search is out of
+/// reach whatever its own mode says, and so is the answer whether it exists.
+/// A walk that starts at a descriptor or at the working directory checks from
+/// there on: what lies above was never walked.
+fn smoke_abi_ioerrno_open_needs_search_permission_on_the_way() -> TestResult {
+    const O_CREAT: u64 = 0o100;
+    const O_DIRECTORY: u64 = 0o200_000;
+    const DAC_READ_SEARCH: u64 = 1 << 2;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-way", "way", &[], || {
+        for (dir, mode) in [
+            (&b"/abi-way/priv\0"[..], 0o700),
+            (&b"/abi-way/priv/shared\0"[..], 0o777),
+            (&b"/abi-way/own\0"[..], 0o755),
+        ] {
+            expect(
+                call_mkdir(dir.as_ptr() as u64, mode),
+                0,
+                "mkdir setup failed",
+            )?;
+        }
+        // Past the umask, so that only the way there refuses.
+        expect(
+            call_chmod(c"/abi-way/priv/shared".as_ptr() as u64, 0o777),
+            0,
+            "chmod setup failed",
+        )?;
+        for file in [
+            &b"/abi-way/priv/f\0"[..],
+            &b"/abi-way/priv/shared/g\0"[..],
+            &b"/abi-way/own/h\0"[..],
+        ] {
+            let fd = open_fd_flags(file, O_CREAT | u64::from(crate::fd::O_RDWR))?;
+            let _ = call(Syscall::Close.raw(), a0(u64::from(fd)));
+            expect(
+                call(
+                    Syscall::Fchmodat.raw(),
+                    a2(AT_FDCWD, file.as_ptr() as u64, 0o666),
+                ),
+                0,
+                "chmod setup failed",
+            )?;
+        }
+        for (target, link) in [
+            (&b"/abi-way/priv/f\0"[..], &b"/abi-way/final\0"[..]),
+            (&b"priv/shared\0"[..], &b"/abi-way/middle\0"[..]),
+            (&b"/abi-way/own/h\0"[..], &b"/abi-way/priv/out\0"[..]),
+        ] {
+            expect(
+                call_symlink(target.as_ptr() as u64, link.as_ptr() as u64),
+                0,
+                "symlink setup failed",
+            )?;
+        }
+        let shared = u64::from(open_fd_flags(b"/abi-way/priv/shared\0", O_DIRECTORY)?);
+        // A descriptor whose name leads somewhere else by now.
+        let swapped = c"/abi-way/swapped".as_ptr() as u64;
+        expect(call_mkdir(swapped, 0o755), 0, "mkdir setup failed")?;
+        let stale = u64::from(open_fd_flags(b"/abi-way/swapped\0", O_DIRECTORY)?);
+        expect(call_rmdir(swapped), 0, "rmdir setup failed")?;
+        expect(
+            call_symlink(c"/abi-way/priv/shared".as_ptr() as u64, swapped),
+            0,
+            "symlink setup failed",
+        )?;
+        let openat = |dirfd: u64, path: &[u8]| {
+            let got = call(Syscall::Openat.raw(), a3(dirfd, path.as_ptr() as u64, 0, 0));
+            if let Some(fd) = got.filter(|&fd| fd >= 0) {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                return Some(0);
+            }
+            got
+        };
+
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        expect(
+            openat(AT_FDCWD, b"/abi-way/own/h\0"),
+            0,
+            "a file behind directories everyone may search could not be opened",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/f\0"),
+            EACCES,
+            "a file in another user's 0700 directory was opened",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/missing\0"),
+            EACCES,
+            "a 0700 directory told another user what it does not hold",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/shared/g\0"),
+            EACCES,
+            "a 0700 directory further up the way was not checked",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/final\0"),
+            EACCES,
+            "a final symlink led into another user's 0700 directory",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/middle/g\0"),
+            EACCES,
+            "a symlink on the way led through another user's 0700 directory",
+        )?;
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/out\0"),
+            EACCES,
+            "a symlink in another user's 0700 directory was followed",
+        )?;
+        expect(
+            call_open(
+                c"/abi-way/priv/shared/new".as_ptr() as u64,
+                O_CREAT | u64::from(crate::fd::O_RDWR),
+            ),
+            EACCES,
+            "a file was created behind another user's 0700 directory",
+        )?;
+        let link = |old: &[u8], new: &[u8]| {
+            call(
+                Syscall::Linkat.raw(),
+                a4(
+                    AT_FDCWD,
+                    old.as_ptr() as u64,
+                    AT_FDCWD,
+                    new.as_ptr() as u64,
+                    0,
+                ),
+            )
+        };
+        expect(
+            link(b"/abi-way/priv/f\0", b"/abi-way/priv/shared/l\0"),
+            EACCES,
+            "link took a file from another user's 0700 directory",
+        )?;
+        expect(
+            link(b"/abi-way/own/h\0", b"/abi-way/priv/shared/l\0"),
+            EACCES,
+            "link made a name behind another user's 0700 directory",
+        )?;
+
+        // From a descriptor, and from the working directory.
+        expect(
+            openat(shared, b"g\0"),
+            0,
+            "openat below a descriptor checked the directories above it",
+        )?;
+        expect(
+            openat(shared, b"missing\0"),
+            ENOENT,
+            "a missing name below a descriptor was not ENOENT",
+        )?;
+        expect(
+            openat(shared, b"../f\0"),
+            EACCES,
+            "openat climbed from a descriptor into a 0700 directory",
+        )?;
+        if openat(stale, b"g\0") == Some(0) {
+            return Err("the name of a removed directory led behind a 0700 directory");
+        }
+        let private = c"/abi-way/priv/shared".as_ptr() as u64;
+        expect(
+            call(Syscall::Chdir.raw(), a0(private)),
+            EACCES,
+            "chdir went through another user's 0700 directory",
+        )?;
+        expect(
+            call(Syscall::Fchdir.raw(), a0(shared)),
+            0,
+            "fchdir setup failed",
+        )?;
+        let relative = openat(AT_FDCWD, b"g\0");
+        let absolute = openat(AT_FDCWD, b"/abi-way/priv/shared/g\0");
+        let root = b"/\0";
+        let _ = call(Syscall::Chdir.raw(), a0(root.as_ptr() as u64));
+        expect(
+            relative,
+            0,
+            "open below the working directory checked the directories above it",
+        )?;
+        expect(
+            absolute,
+            EACCES,
+            "an absolute name was not checked because the working directory is there",
+        )?;
+
+        crate::handlers::__test_set_caps(task, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        expect(
+            openat(AT_FDCWD, b"/abi-way/priv/f\0"),
+            0,
+            "CAP_DAC_READ_SEARCH does not search a directory",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_open_needs_search_permission_on_the_way
+);
+
 /// O_TMPFILE must mint the anonymous inode with the CREATING task's ownership
 /// (Linux `vfs_tmpfile` → `inode_init_owner`), not a hardcoded root:0600.
 ///

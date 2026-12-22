@@ -158,6 +158,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
     // userspace equivalent of Linux's mmap write lock plus shm ids lock for
     // CLONE_VM siblings sharing this address space.
     shm_register_as_owner(as_key, lpid);
+    let _quiesced = as_ref.quiesce_swap();
     let mapping_transaction = shm_mapping_transaction(as_key);
     let _mapping_guard = mapping_transaction.lock();
 

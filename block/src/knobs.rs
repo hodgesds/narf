@@ -356,6 +356,8 @@ impl QueueKnobs {
             .store(limits.topo.rotational, Ordering::Relaxed);
         self.add_random
             .store(limits.topo.add_random, Ordering::Relaxed);
+        self.stable_writes
+            .store(limits.topo.stable_writes, Ordering::Relaxed);
         self.rq_affinity
             .store(u8::from(limits.queue.is_some()), Ordering::Relaxed);
         *self.hw.lock() = Some(limits);

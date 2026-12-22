@@ -22,7 +22,8 @@
 //! space (a fork sibling, the vDSO master) still maps.
 
 use super::{
-    lock_address_space_shared_mapping_transaction, AddressSpace, RegionPerms, StackGrowthLimits,
+    lock_address_space_shared_mapping_transaction, AddressSpace, AddressSpaceError, RegionPerms,
+    StackGrowthLimits,
 };
 use crate::{PhysAddr, VirtAddr};
 
@@ -285,13 +286,15 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
-                    // SAFETY: forwarded caller contract; the demand path is
-                    // the one a hardware fault on this page would take.
-                    // A remote access is not a fault: fault_task 0, so the
-                    // fill counts nothing.
-                    match unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) } {
-                        Ok(()) => {}
-                        Err(_) => return false,
+                    let filled = crate::reclaim::retry_at_limit(|| {
+                        // SAFETY: forwarded caller contract; the demand path is
+                        // the one a hardware fault on this page would take.
+                        // A remote access is not a fault: fault_task 0, so the
+                        // fill counts nothing.
+                        unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                    });
+                    if filled.is_err() {
+                        return false;
                     }
                 }
                 PageStep::BreakCow { prot_none } => {
@@ -303,8 +306,14 @@ impl AddressSpace {
                     // retire every CPU's cached translation of the old one).
                     // A PROT_NONE page has no leaf to repoint.
                     // SAFETY: forwarded caller contract.
-                    if !prot_none && unsafe { self.remap_page(VirtAddr::new(page)) }.is_err() {
-                        return false;
+                    if !prot_none {
+                        // SAFETY: forwarded caller contract.
+                        match unsafe { self.remap_page(VirtAddr::new(page)) } {
+                            // Reclaim already took the private copy: the next
+                            // pass faults it back in.
+                            Ok(()) | Err(AddressSpaceError::InSwap) => {}
+                            Err(_) => return false,
+                        }
                     }
                 }
                 PageStep::ExpandStack => {
@@ -312,9 +321,11 @@ impl AddressSpace {
                         return false;
                     };
                     // SAFETY: forwarded caller contract.
-                    if unsafe { self.try_grow_stack_limited(VirtAddr::new(page), limits) }.is_err()
-                    {
-                        return false;
+                    match unsafe { self.try_grow_stack_limited(VirtAddr::new(page), limits) } {
+                        // The stack grew, but there is no memory for the page
+                        // yet: the next pass waits for it.
+                        Ok(()) | Err(AddressSpaceError::ReclaimPressure(_)) => {}
+                        Err(_) => return false,
                     }
                 }
             }

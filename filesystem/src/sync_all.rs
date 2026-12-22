@@ -87,7 +87,10 @@ pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, us
 /// never received a write from this kernel, so there is nothing of ours in
 /// its cache and it is left alone. Returns `(flushed, failed)`.
 pub fn flush_block_devices() -> (usize, usize) {
-    let devices = narf_block::block_devices();
+    let mut devices = narf_block::block_devices();
+    // A disk in RAM has no cache to flush, and holding it here for as long as
+    // the others take would keep it from being reset or removed.
+    devices.retain(|entry| !entry.dev.is_ram_backed());
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
     let mut flushed = 0;
     let mut failed = 0;

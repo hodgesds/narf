@@ -418,6 +418,12 @@ pub fn reapply_aspm_policy_all() -> usize {
         if endpoints.is_empty() {
             continue;
         }
+        // `_OSC`: links under a root whose negotiation failed keep the
+        // firmware's ASPM setting (Linux `no_aspm` makes
+        // `pcie_aspm_set_policy` refuse).
+        if !crate::pci_osc::aspm_allowed(bridge.addr) {
+            continue;
+        }
         if let Ok((_, cap)) = crate::registry::claim_device_cap(&authority, bridge.addr) {
             applied += apply_aspm_policy_downstream(&cap, &bridge, &endpoints);
         }

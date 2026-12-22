@@ -2385,24 +2385,15 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
                 // A guarded kernel uaccess owns a per-CPU recovery slot (and
-                // has SMAP's AC window open). It may heal by allocating now,
-                // but does not park for reclaim: reserve pressure falls
-                // through to the probe fixup, which gives the syscall
-                // ordinary EFAULT.
-                //
-                // A file-backed page can still park the task on its read
-                // (`mapped_file::demand_frame`), and the task can come back on
-                // another CPU. The recovery travels with the task across that
-                // heal: left on this CPU it would strand — the copy's next
+                // has SMAP's AC window open). The heal can park the task, on
+                // the read of a file-backed page (`mapped_file::demand_frame`)
+                // or on reclaim, and the task can come back on another CPU.
+                // The recovery travels with the task across that heal: left on this CPU it would strand — the copy's next
                 // fault (the write-protect fault once a read-only page is in)
                 // finds nothing armed on the new CPU and panics, and this
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let r = if suspended.is_some() {
-                    crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v)
-                } else {
-                    crate::bare::reclaim_wait::demand_page(&as_arc, v)
-                };
+                let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user);
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
                 }
@@ -2421,17 +2412,22 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // whole address space outlived it (a kill storm's ~14 page
                 // tables and the pages of every such child). Should the hook
                 // return, take a fresh reference for the stack-grow attempt.
-                let as_arc =
-                    if from_user && narf_userspace::handlers::current_task_fatal_signal_pending() {
-                        drop(as_arc);
-                        let mut ctx = X86TrapContext::from_int80(frame);
-                        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
-                            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
-                        }
-                        narf_userspace::active_user_as()
-                    } else {
-                        Some(as_arc)
-                    };
+                let refused = from_user && crate::bare::reclaim_wait::refused_at_limit(r);
+                let as_arc = if refused
+                    || (from_user && narf_userspace::handlers::current_task_fatal_signal_pending())
+                {
+                    drop(as_arc);
+                    let mut ctx = X86TrapContext::from_int80(frame);
+                    if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+                        hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+                    }
+                    if refused {
+                        return;
+                    }
+                    narf_userspace::active_user_as()
+                } else {
+                    Some(as_arc)
+                };
                 file_fault_bus = r == Err(narf_memory::AddressSpaceError::Bus);
                 // A guard marker is a final SIGSEGV, never a stack grow.
                 let guard_fault = r == Err(narf_memory::AddressSpaceError::GuardPage);
@@ -2457,14 +2453,21 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     .filter(|_| !file_fault_bus && !guard_fault && (from_user || cr2_in_user_half))
                 {
                     // SAFETY: same identity-map argument.
-                    if unsafe {
+                    let grown = unsafe {
                         as_arc.try_grow_stack_with_limits(
                             v,
                             narf_userspace::handlers::current_stack_growth_limits,
                         )
+                    };
+                    // The stack grew but there is no memory for the page. The
+                    // retried access faults on it as on any other and waits.
+                    if matches!(
+                        grown,
+                        Err(narf_memory::AddressSpaceError::ReclaimPressure(_))
+                    ) {
+                        return;
                     }
-                    .is_ok()
-                    {
+                    if grown.is_ok() {
                         // Stack growth heals without I/O: a minor fault.
                         narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
@@ -2494,19 +2497,31 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // initialised at boot. AS is the active user AS by
                 // construction (cr2 in user half + active_user_as).
                 // SAFETY: Valid memory or trusted environment
-                let split_ok = unsafe { as_arc.cow_split_on_write(v) }.is_ok();
-                if split_ok {
+                let split = unsafe { as_arc.cow_split_on_write(v) };
+                // The file refused the store (`page_mkwrite`).
+                file_fault_bus |= split == Err(narf_memory::AddressSpaceError::Bus);
+                if split.is_ok() {
                     // SAFETY: same identity-map argument; the
                     // region was just touched by cow_split_on_write
                     // so it definitely exists.
                     // SAFETY: Valid memory or trusted environment
-                    let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
-                    if remap_ok {
+                    let remapped = unsafe { as_arc.remap_page(v) };
+                    // Reclaim can take the page between this fault and the
+                    // remap. Its leaf is then a swap entry: the retried
+                    // access faults again and pages it back in.
+                    if remapped == Err(narf_memory::AddressSpaceError::InSwap) {
+                        return;
+                    }
+                    if remapped.is_ok() {
                         // A COW split heals without I/O: a minor fault.
                         narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
                             false,
                         );
+                        if from_user {
+                            drop(as_arc);
+                            crate::bare::reclaim_wait::throttle_over_high();
+                        }
                         return;
                     }
                 }

@@ -282,6 +282,59 @@ fn smoke_i8042_e0_navigation_cluster() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_i8042_e0_navigation_cluster);
 
+fn smoke_i8042_keymap_matches_atkbd() -> TestResult {
+    // The keymap EVIOCGKEYCODE reads, indexed by atkbd compat scancode:
+    // the set-1 make code, plus 0x80 behind an E0 prefix. Expected values
+    // are atkbd's own (Linux `atkbd_set2_keycode`), one per key block.
+    use narf_input::evdev::key;
+
+    let keymap = crate::i8042::__default_keymap_for_test();
+    let rows = keymap.entries();
+    if rows.len() != 512 {
+        return TestResult::Fail("atkbd's table has 512 rows");
+    }
+    let expected: [(usize, u16); 17] = [
+        (0x01, key::KEY_ESC),
+        (0x1D, key::KEY_LEFTCTRL),
+        (0x1E, key::KEY_A),
+        (0x47, key::KEY_KP7),
+        (0x56, key::KEY_102ND),
+        (0x58, key::KEY_F12),
+        (0x9C, key::KEY_KPENTER),
+        (0x9D, key::KEY_RIGHTCTRL),
+        (0xB7, key::KEY_SYSRQ),
+        (0xC7, key::KEY_HOME),
+        (0xC5, key::KEY_PAUSE),
+        (0xDD, key::KEY_COMPOSE),
+        (0xB0, key::KEY_VOLUMEUP),
+        (0xDE, key::KEY_POWER),
+        (0xEF, 112),               // KEY_MACRO
+        (0xAA, key::KEY_RESERVED), // the fake shift is no key
+        (0x1FF, key::KEY_RESERVED),
+    ];
+    for (index, code) in expected {
+        if rows[index].scancode != index as u32 {
+            return TestResult::Fail("a row's index is its scancode");
+        }
+        if rows[index].keycode != code {
+            return TestResult::Fail("a scancode maps to the wrong key");
+        }
+    }
+    // Keycodes 96 and up are not their own scancodes: with a second row,
+    // remapping Right Ctrl would leave the key half there.
+    if rows
+        .iter()
+        .filter(|row| row.keycode == key::KEY_RIGHTCTRL)
+        .count()
+        != 1
+        || (0x60..=0x6F).any(|index| rows[index].keycode != key::KEY_RESERVED)
+    {
+        return TestResult::Fail("a make code past F12 has a key");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_keymap_matches_atkbd);
+
 fn smoke_i8042_e0_original_six_regression() -> TestResult {
     // The six E0 keys that already decoded before the table was
     // completed must not regress: RightCtrl E0 1D, RightAlt E0 38,
@@ -12708,6 +12761,18 @@ fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
     if pop_touch().is_some() {
         return TestResult::Fail("duplicate must not emit a second event");
     }
+    // Nor does one that says the finger is up.
+    let f = __build_ptp_decoded_full_for_test(
+        &[(5, true, 110, 200), (5, false, 110, 200)],
+        false,
+        110,
+        2,
+    );
+    let emitted = dev.pump_ptp(&f);
+    let moved = pop_touch().is_some_and(|t| t.state == TouchState::Move);
+    if emitted != 1 || !moved || pop_touch().is_some() {
+        return TestResult::Fail("a lifted duplicate must not lift the finger");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -15577,7 +15642,7 @@ kernel_test_in!(
 
 mod i2c_hid_keyboard_smokes {
     use narf_hid::keyboard::modbit;
-    use narf_input::evdev::{EventType, ROUTER};
+    use narf_input::evdev::{EventType, KeymapSelector, ROUTER};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use crate::i2c_hid_keyboard::{
@@ -15686,17 +15751,21 @@ mod i2c_hid_keyboard_smokes {
         let (id, node) = ROUTER.register_device(build_keyboard_caps());
         let reader = ROUTER.open_reader(id).expect("reader");
 
-        // Press 'a' → expect one EV_KEY(30,1) then EV_SYN.
+        // Press 'a' → MSC_SCAN(0x70004), one EV_KEY(30,1), then EV_SYN.
         let n = pump_report(&node, &mut st, &decode(&p, 0, &[0x04]));
         if n != 1 {
             return TestResult::Fail("expected one key event dispatched");
+        }
+        match reader.poll_event() {
+            Some(ev) if ev.type_ == EventType::Msc && ev.code == 4 && ev.value == 0x7_0004 => {}
+            _ => return TestResult::Fail("key press must start with its MSC_SCAN"),
         }
         let key = match reader.poll_event() {
             Some(ev) => ev,
             None => return TestResult::Fail("no EV_KEY on ring"),
         };
         if key.type_ != EventType::Key || key.code != 30 || key.value != 1 {
-            return TestResult::Fail("first event must be KEY_A press");
+            return TestResult::Fail("MSC_SCAN must be followed by the KEY_A press");
         }
         let syn = match reader.poll_event() {
             Some(ev) => ev,
@@ -15708,6 +15777,21 @@ mod i2c_hid_keyboard_smokes {
         // Device caps must advertise KEY_A.
         if !ROUTER.caps(id).expect("caps").has(EventType::Key, 30) {
             return TestResult::Fail("keyboard caps must advertise KEY_A");
+        }
+
+        // Remapped to KEY_F1, the same usage presses F1.
+        if !node.set_keycode(KeymapSelector::Scancode(0x7_0004), 59) {
+            return TestResult::Fail("KEY_A's usage must have a keymap row");
+        }
+        pump_report(&node, &mut st, &decode(&p, 0, &[]));
+        while reader.poll_event().is_some() {}
+        pump_report(&node, &mut st, &decode(&p, 0, &[0x04]));
+        let pressed = core::iter::from_fn(|| reader.poll_event())
+            .filter(|ev| ev.type_ == EventType::Key)
+            .map(|ev| (ev.code, ev.value))
+            .collect::<alloc::vec::Vec<_>>();
+        if pressed != [(59, 1)] {
+            return TestResult::Fail("remapped usage must report its new keycode");
         }
         ROUTER.unregister_device(id);
         TestResult::Pass

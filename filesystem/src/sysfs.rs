@@ -97,6 +97,7 @@ mod speculation_control;
 mod vulnerabilities;
 #[cfg(target_arch = "aarch64")]
 mod vulnerabilities_arm64;
+mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
     __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
@@ -542,6 +543,9 @@ pub struct Kobject {
     /// default (0444, or 0644 with a store; 0444 for a binary one) — a
     /// root-only 0400 one, say. Linux ref: `struct attribute::mode`.
     modes: IrqSafeSpinLock<BTreeMap<&'static str, u16>>,
+    /// Attributes whose show callback changes something
+    /// ([`kobject_add_read_effect_attr`]).
+    read_effects: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
     bin_sizes: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
@@ -575,6 +579,7 @@ impl Kobject {
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
             symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         })
@@ -594,6 +599,7 @@ impl Kobject {
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
             symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         });
@@ -938,6 +944,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
     kobj.attrs.lock().remove(name);
     kobj.store_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
+    kobj.read_effects.lock().remove(name);
     kobj.attr_events.lock().remove(name);
 }
 
@@ -957,6 +964,22 @@ where
 {
     kobj.modes.lock().insert(name, mode);
     kobject_add_attr(kobj, name, show);
+}
+
+/// An attribute that does something when it is read, like
+/// `zram-control/hot_add`: `show` runs once per read from the start of the
+/// file, and not for a `stat` or for the read that finds the end of the file
+/// (the `seq_file` Linux puts between keeps the text).
+pub(crate) fn kobject_add_read_effect_attr<F>(
+    kobj: &Kobject,
+    name: &'static str,
+    mode: u16,
+    show: F,
+) where
+    F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
+{
+    kobj.read_effects.lock().insert(name, Arc::new(show));
+    kobject_add_attr_mode(kobj, name, mode, String::new);
 }
 
 /// [`kobject_add_bin_attr`] with the `bin_attribute`'s `mode` and `size`,
@@ -1336,6 +1359,7 @@ fn block_node(
 
 /// Publish canonical disk and partition kobjects and their Linux discovery links.
 pub fn populate_block_class() {
+    zram::populate_control_class();
     refresh_block_devices();
 }
 
@@ -1343,7 +1367,6 @@ pub fn populate_block_class() {
 /// Callers release device-mapper and block-registry locks before entering here.
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
 pub fn refresh_block_devices() {
-    use crate::devfs_block::BLOCK_EXT_MAJOR;
     // A disk gets its scheduler with its limits, for which the driver is
     // asked outside the lock.
     let mut disks = narf_block::block_devices();
@@ -1375,9 +1398,7 @@ pub fn refresh_block_devices() {
                     dir: placements
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
-                    number: crate::device_mapper::device_number(dev.name)
-                        .or_else(|| crate::devfs_loop::device_number(dev.name))
-                        .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
+                    number: crate::devfs_block::device_number(dev.name, index),
                     backing: mapping.as_ref().and_then(|info| info.backing),
                     backing_id: mapping.and_then(|info| info.backing_id),
                 },
@@ -1445,8 +1466,9 @@ pub fn refresh_block_devices() {
     }
 
     block_host::materialize_controllers();
-    // Device-mapper owns major 253 and its allocated minor. Other block
-    // devices use major 259 and their current registry index, matching devfs.
+    // Device-mapper owns major 253 and its allocated minor; loop and zram
+    // devices have a major of their own. Other block devices use major 259
+    // and their current registry index, matching devfs.
     for dev in registered {
         let name: &'static str = dev.name;
         let (major, minor) = current[name].number;
@@ -1545,7 +1567,9 @@ pub fn refresh_block_devices() {
         if is_partition {
             block_queue::add_partition_attrs(&kobj, &dev);
         } else {
-            let no_part = crate::device_mapper::mapping_info(name).is_some();
+            // `GENHD_FL_NO_PART`.
+            let is_zram = crate::devfs_zram::device_number(name).is_some();
+            let no_part = is_zram || crate::device_mapper::mapping_info(name).is_some();
             block_queue::add_disk_attrs(&kobj, &dev, no_part);
         }
         kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
@@ -1555,6 +1579,9 @@ pub fn refresh_block_devices() {
         // udev's to create, on the resume CHANGE (see `dm_activated`).
         if crate::device_mapper::mapping_info(name).is_some() {
             add_dm_attrs(&kobj, name, dev.dev_id);
+        }
+        if let Some(device) = crate::devfs_zram::by_name(name) {
+            zram::add_disk_attrs(&kobj, &device);
         }
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
@@ -2324,6 +2351,31 @@ pub fn emit_block_device_add_events() -> usize {
 /// Set once boot has queued the block ADD events (the coldplug window).
 static BLOCK_ADDS_EMITTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// `device_add_disk`: tell udev about the disk `name`, which
+/// [`refresh_block_devices`] published. Before boot has queued the block ADD
+/// events, it is announced with them.
+pub(crate) fn block_device_added(name: &str) {
+    if BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire) {
+        emit_block_event(name, UeventAction::Add);
+    }
+}
+
+/// `del_gendisk`: the disk `name` is about to go.
+pub(crate) fn block_device_removed(name: &str) {
+    emit_block_event(name, UeventAction::Remove);
+}
+
+fn emit_block_event(name: &str, action: UeventAction) {
+    let registered = narf_block::block_devices();
+    if let Some(kobj) = registered
+        .iter()
+        .find(|entry| entry.name == name)
+        .and_then(block_kobject)
+    {
+        kobject_emit_uevent(&kobj, action);
+    }
+}
 
 /// The canonical `/sys/devices/...` kobject of `entry`.
 fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
@@ -3273,6 +3325,51 @@ fn fmt_cap_bitmap(words: &[u64]) -> alloc::string::String {
     s
 }
 
+/// udev's `input_id`: a sensor by its property, or by three axes and no key.
+fn is_accelerometer(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    use narf_input::{abs, evdev::prop};
+    let has_keys = caps.evbit & (1 << (narf_input::evdev::EventType::Key as u16)) != 0;
+    let axes = [abs::ABS_X, abs::ABS_Y, abs::ABS_Z];
+    caps.has_prop(prop::ACCELEROMETER)
+        || (!has_keys && axes.iter().all(|axis| caps.absbit.get(*axis)))
+}
+
+/// udev's `input_id` on a device without mouse buttons: joystick or gamepad
+/// buttons and axes beyond X, Y and Z make a joystick (pedals have no
+/// button), unless there is but one of them, the device is a sensor, a
+/// tablet or a touch device, or it is a keyboard that declares every key
+/// there is.
+pub(crate) fn is_joystick(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    use narf_input::{abs, btn, evdev::prop};
+    /// LEFTCTRL, CAPSLOCK, NUMLOCK, INSERT, MUTE, CALC, FILE, MAIL,
+    /// PLAYPAUSE and BRIGHTNESSDOWN.
+    const WELL_KNOWN_KEYBOARD_KEYS: [u16; 10] = [29, 58, 69, 110, 113, 140, 144, 155, 164, 224];
+    let keyboard_keys = WELL_KNOWN_KEYBOARD_KEYS
+        .iter()
+        .filter(|key| caps.keybit.get(**key))
+        .count();
+    // Joystick and gamepad buttons, BTN_DPAD_* and BTN_TRIGGER_HAPPY1 to 40.
+    let buttons = (btn::BTN_TRIGGER..btn::BTN_TOOL_PEN)
+        .chain(0x220..=0x223)
+        .chain(0x2c0..=0x2e7)
+        .filter(|button| caps.keybit.get(*button))
+        .count();
+    // ABS_RX to ABS_PRESSURE, that is beyond X, Y and Z.
+    let axes = (3..0x18).filter(|axis| caps.absbit.get(*axis)).count();
+    let pointer = caps.absbit.get(abs::ABS_X)
+        && caps.absbit.get(abs::ABS_Y)
+        && (caps.has_prop(prop::DIRECT)
+            || [
+                btn::BTN_STYLUS,
+                btn::BTN_TOOL_PEN,
+                btn::BTN_TOOL_FINGER,
+                btn::BTN_TOUCH,
+            ]
+            .iter()
+            .any(|tool| caps.keybit.get(*tool)));
+    !is_accelerometer(caps) && !pointer && keyboard_keys < 4 && buttons + axes >= 2
+}
+
 /// Build the `EV=`/`KEY=`/`REL=`/`ABS=` uevent lines a device's capability
 /// set contributes. udev (libudev/libudev-zero, replacing the kernel's
 /// `60-input-id` builtin) reads these to set `ID_INPUT*` — without them
@@ -3293,6 +3390,9 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     if has_abs {
         s.push_str(&format!("ABS={}\n", fmt_cap_bitmap(&caps.absbit.words)));
     }
+    if caps.evbit & (1 << (EventType::Ff as u16)) != 0 {
+        s.push_str(&format!("FF={}\n", fmt_cap_bitmap(&caps.ffbit.words)));
+    }
     // ID_INPUT* properties. On real Linux these are added by udev's
     // `input_id` builtin (reading the same capability bitmaps) and are
     // what libinput keys on to accept + classify a device. NARF has no
@@ -3312,14 +3412,28 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     // ABS axes (the heuristic below would call it a mouse or a
     // touchscreen); a DIRECT device with a tool key is a tablet, and
     // with BTN_TOUCH a touchscreen.
+    if is_accelerometer(caps) {
+        s.push_str("ID_INPUT_ACCELEROMETER=1\n");
+        return s;
+    }
     {
         use narf_input::evdev::{key, prop};
         if caps.has_prop(prop::BUTTONPAD) {
             s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
-        if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOOL_PEN) {
+        // udev's `input_id`: with X and Y, a pen or a stylus button makes a
+        // tablet and a finger off the screen a touchpad.
+        let has_position =
+            caps.absbit.get(narf_input::abs::ABS_X) && caps.absbit.get(narf_input::abs::ABS_Y);
+        let is_direct = caps.has_prop(prop::DIRECT);
+        let has_pen = caps.keybit.get(key::BTN_TOOL_PEN) || caps.keybit.get(key::BTN_STYLUS);
+        if has_pen && (has_position || is_direct) {
             s.push_str("ID_INPUT_TABLET=1\n");
+            return s;
+        }
+        if has_position && caps.keybit.get(key::BTN_TOOL_FINGER) && !is_direct {
+            s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
         if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOUCH) {
@@ -3339,6 +3453,8 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
         // position. Tagging it TOUCHSCREEN instead would route it through
         // touch handling and starve apps of pointer/click events.
         s.push_str("ID_INPUT_MOUSE=1\n");
+    } else if is_joystick(caps) {
+        s.push_str("ID_INPUT_JOYSTICK=1\n");
     } else if has_abs {
         s.push_str("ID_INPUT_TOUCHSCREEN=1\n");
     } else if has_key {
@@ -3353,6 +3469,7 @@ static INPUT_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 pub fn populate_input_class() {
     class_register("input");
+    publish_mice();
     narf_input::evdev::ROUTER.set_device_change_hook(input_device_changed);
     for id in narf_input::evdev::ROUTER.device_ids() {
         publish_input_device(id, false);
@@ -3370,11 +3487,57 @@ fn input_device_changed(
     }
 }
 
+/// A `/dev/input` node beside `eventN` as a device of its own under
+/// `parent`, `devpath` being where that is below `/sys/devices`.
+fn publish_legacy_input_node(
+    parent: &Arc<Kobject>,
+    devpath: &str,
+    node: crate::devfs_input::legacy::LegacyNode,
+) -> Arc<Kobject> {
+    let (name, minor) = (node.name(), node.minor());
+    let kobj = Kobject::new_child(parent.clone(), name.clone());
+    kobject_add_attr(&kobj, "dev", move || format!("13:{minor}\n"));
+    let uevent = format!("MAJOR=13\nMINOR={minor}\nDEVNAME=input/{name}\n");
+    let weak = alloc::sync::Arc::downgrade(&kobj);
+    kobject_add_writable_attr(
+        &kobj,
+        "uevent",
+        move || uevent.clone(),
+        move |data: &[u8]| {
+            if let Some(k) = weak.upgrade() {
+                kobject_emit_uevent_from_write(&k, data);
+            }
+            Ok(())
+        },
+    );
+    // From /sys/devices/<devpath>/<name>.
+    let up = "../".repeat(devpath.split('/').count() + 2);
+    kobj.add_symlink("subsystem", format!("{up}class/input"));
+    class_register("input").add_symlink(name.clone(), format!("../../devices/{devpath}/{name}"));
+    let dev_dir = get_or_create_child(&get_root(), "dev");
+    get_or_create_child(&dev_dir, "char").add_symlink(
+        format!("13:{minor}"),
+        format!("../../devices/{devpath}/{name}"),
+    );
+    kobj
+}
+
+/// `/sys/devices/virtual/input/mice`, which is there without any device.
+fn publish_mice() {
+    let devices = get_or_create_child(&get_root(), "devices");
+    let virtual_devices = get_or_create_child(&devices, "virtual");
+    let input = get_or_create_child(&virtual_devices, "input");
+    let mice = crate::devfs_input::legacy::LegacyNode::Mice;
+    if input.get_child(&mice.name()).is_none() {
+        publish_legacy_input_node(&input, "virtual/input", mice);
+    }
+}
+
 fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
     let _publication = INPUT_PUBLICATION.lock();
-    if narf_input::evdev::ROUTER.caps(id).is_none() {
+    let Some(device) = narf_input::evdev::ROUTER.node(id) else {
         return;
-    }
+    };
     let class_input = class_register("input");
     let root = get_root();
     // Mirror Linux's /sys/devices/.../inputN/eventN topology. This is
@@ -3613,9 +3776,23 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         format!("13:{}", minor),
         format!("../../devices/platform/narf-input/input{}/event{}", n, n),
     );
+
+    // ── …/inputN/{mouseN,jsN}, for a device that has them ──
+    let devpath = format!("platform/narf-input/input{n}");
+    let legacy: Vec<_> = crate::devfs_input::legacy::LegacyNode::of(&device)
+        .map(|node| {
+            let kobj = publish_legacy_input_node(&inputn, &devpath, node);
+            // `device_add_class_symlinks`.
+            kobj.add_symlink("device", format!("../../input{n}"));
+            kobj
+        })
+        .collect();
     if emit {
         kobject_emit_uevent(&inputn, UeventAction::Add);
         kobject_emit_uevent(&eventn, UeventAction::Add);
+        for node in &legacy {
+            kobject_emit_uevent(node, UeventAction::Add);
+        }
     }
 }
 
@@ -3633,6 +3810,26 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
     let Some(inputn) = parent.get_child(&format!("input{}", n)) else {
         return;
     };
+    let class = root
+        .get_child("class")
+        .and_then(|class| class.get_child("input"));
+    let chars = root.get_child("dev").and_then(|dev| dev.get_child("char"));
+    // The names are still the device's: they are freed after this.
+    for name in inputn.child_names() {
+        let Some(node) = crate::devfs_input::legacy::LegacyNode::parse(&name) else {
+            continue;
+        };
+        if let Some(kobj) = inputn.get_child(&name) {
+            kobject_emit_uevent(&kobj, UeventAction::Remove);
+        }
+        inputn.remove_child(&name);
+        if let Some(class) = &class {
+            class.remove_symlink(&name);
+        }
+        if let Some(chars) = &chars {
+            chars.remove_symlink(&format!("13:{}", node.minor()));
+        }
+    }
     if let Some(eventn) = inputn.get_child(&format!("event{}", n)) {
         kobject_emit_uevent(&eventn, UeventAction::Remove);
     }
@@ -3640,14 +3837,11 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
     // Children retain their parent. Break the reverse edge so detached
     // devices are reclaimed after their last open sysfs reference closes.
     inputn.remove_child(&format!("event{}", n));
-    if let Some(class) = root
-        .get_child("class")
-        .and_then(|class| class.get_child("input"))
-    {
+    if let Some(class) = &class {
         class.remove_symlink(&format!("event{}", n));
         class.remove_symlink(&format!("input{}", n));
     }
-    if let Some(chars) = root.get_child("dev").and_then(|dev| dev.get_child("char")) {
+    if let Some(chars) = &chars {
         chars.remove_symlink(&format!("13:{}", 64 + n));
     }
     parent.remove_child(&format!("input{}", n));
@@ -6900,6 +7094,9 @@ struct SysAttrFile {
     attr_name: &'static str,
     events: Arc<AttrEvents>,
     observed: AtomicU64,
+    /// What the last read from the start gave, of an attribute that does
+    /// something when it is read.
+    effect: IrqSafeSpinLock<String>,
 }
 
 impl SysAttrFile {
@@ -6920,7 +7117,22 @@ impl SysAttrFile {
             attr_name,
             events,
             observed: AtomicU64::new(0),
+            effect: IrqSafeSpinLock::new(String::new()),
         }
+    }
+
+    /// The attribute's text, for a read at `offset`.
+    fn show(&self, offset: u64) -> Result<String, FsError> {
+        let effect = self.kobj.read_effects.lock().get(self.attr_name).cloned();
+        let Some(effect) = effect else {
+            return self.kobj.attr_show_result(self.attr_name);
+        };
+        if offset == 0 {
+            let text = effect()?;
+            *self.effect.lock() = text.clone();
+            return Ok(text);
+        }
+        Ok(self.effect.lock().clone())
     }
 }
 
@@ -7003,7 +7215,7 @@ impl FileOps for SysAttrFile {
                 Ordering::Release,
             );
         }
-        let content = self.kobj.attr_show_result(self.attr_name);
+        let content = self.show(offset);
         Box::pin(async move {
             let content = content?;
             let bytes = content.as_bytes();

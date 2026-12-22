@@ -3388,7 +3388,7 @@ fn smoke_abi_fsx_mount_accepted_flags_pos() -> TestResult {
             return Err("mount with the accepted MNT_* option bits must return 0");
         }
         // Propagation-only: source, fstype and data are ignored and nothing
-        // is mounted. NARF models every mount as private, so this is 0.
+        // is mounted. The mount made above is private, and stays so.
         let prop = SyscallArgs {
             arg0: 0,
             arg1: c"/abi-mnt-flags".as_ptr() as u64,
