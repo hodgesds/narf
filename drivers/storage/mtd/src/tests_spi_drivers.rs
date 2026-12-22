@@ -158,7 +158,7 @@ impl SpiBus for FlashBus {
         }
         let value = write[1..1 + usize::from(addr)]
             .iter()
-            .fold(0u64, |v, b| v << 8 | u64::from(*b));
+            .fold(0u64, |v, b| (v << 8) | u64::from(*b));
         let data = if !read.is_empty() {
             SpiMemData::In(read)
         } else if write.len() > data_at {
