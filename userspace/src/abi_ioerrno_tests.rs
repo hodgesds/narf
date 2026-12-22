@@ -3677,6 +3677,49 @@ kernel_test_in!(
     smoke_abi_ioerrno_open_trunc_needs_write_permission
 );
 
+/// `ACC_MODE(3)` is MAY_READ | MAY_WRITE and `OPEN_FMODE(3)` is neither
+/// FMODE_READ nor FMODE_WRITE: opening for ioctls alone needs permission for
+/// both and lets the descriptor do neither.
+fn smoke_abi_ioerrno_open_access_mode_three() -> TestResult {
+    const NO_ACCESS: u64 = 3;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-om3", "om3", &[("f", b"data")], || {
+        let path = b"/abi-om3/f\0";
+        let ptr = path.as_ptr() as u64;
+        expect(
+            call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, ptr, 0o644)),
+            0,
+            "chmod setup failed",
+        )?;
+        let fd = u64::from(open_fd_flags(path, NO_ACCESS)?);
+        let mut buf = [0u8; 4];
+        let at = buf.as_mut_ptr() as u64;
+        expect(
+            call(Syscall::Read.raw(), a2(fd, at, 4)),
+            EBADF,
+            "read through a descriptor of access mode 3 was not EBADF",
+        )?;
+        for write in [Syscall::Write, Syscall::Pwrite64] {
+            expect(
+                call(write.raw(), a3(fd, at, 4, 0)),
+                EBADF,
+                "write through a descriptor of access mode 3 was not EBADF",
+            )?;
+        }
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        expect(
+            call_open(ptr, NO_ACCESS),
+            EACCES,
+            "access mode 3 opened a file the task may not write",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!("syscall_abi", smoke_abi_ioerrno_open_access_mode_three);
+
 /// `link_path_walk`: `may_lookup` wants MAY_EXEC on the directory before every
 /// component, so a file behind a directory the task may not search is out of
 /// reach whatever its own mode says, and so is the answer whether it exists.

@@ -488,6 +488,18 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 /// an `O_PATH` file has neither Linux `FMODE_READ` nor `FMODE_WRITE`.
 pub const O_PATH: u32 = 0o10000000;
 
+/// `FMODE_READ`, which `OPEN_FMODE` gives `O_RDONLY` and `O_RDWR`. Access
+/// mode 3 opens a file for ioctls: it needs read and write permission and
+/// gives neither. An `O_PATH` file has none either.
+pub(crate) fn opened_for_reading(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_RDONLY | O_RDWR)
+}
+
+/// `FMODE_WRITE`: see [`opened_for_reading`].
+pub(crate) fn opened_for_writing(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_WRONLY | O_RDWR)
+}
+
 /// Settable subset of file status flags per `F_SETFL`. Linux honours
 /// these and silently masks the rest.
 pub const O_SETFL_MASK: u32 = O_NONBLOCK | O_APPEND | O_DIRECT;

@@ -2070,10 +2070,14 @@ fn open_impl_reserved(
     } else {
         0
     };
-    // O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2. Bits 0..1 of flags.
+    // O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2. Bits 0..1 of flags. What is
+    // asked of the inode is `ACC_MODE`, "\004\002\006\006"[mode]: mode 3 asks
+    // for reading and writing, though the file it opens does neither.
     let access_mode = flags & 0o3;
-    let want_r = access_mode == 0 || access_mode == 2;
-    let want_w = access_mode == 1 || access_mode == 2;
+    let want_r = access_mode != 1;
+    let want_w = access_mode != 0;
+    let opens_r = crate::fd::opened_for_reading(access_mode as u32);
+    let opens_w = crate::fd::opened_for_writing(access_mode as u32);
     let task = current_task_id();
     // `build_open_flags`: `if (flags & O_EXCL) { ... flags |= O_NOFOLLOW; }`
     // under O_CREAT — an exclusive create never follows a final symlink, so a
@@ -2215,7 +2219,7 @@ fn open_impl_reserved(
             if name.deleted && flags & u64::from(crate::fd::O_PATH) == 0 {
                 let may_write = want_w || flags & 0o1000 != 0;
                 let mut allowed = may_open_inode(task, &*ops, want_r, may_write);
-                if allowed.is_ok() && may_write {
+                if allowed.is_ok() && (opens_w || flags & 0o1000 != 0) {
                     allowed = mnt_want_write(&name.path).map_err(|errno| -errno);
                 }
                 if allowed.is_ok() && inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
@@ -2654,7 +2658,7 @@ fn open_impl_reserved(
             // Linux checks path-based LSM policy before publishing a new
             // inode. The old order created the file and only then let
             // Landlock reject the open, leaving a forbidden side effect.
-            if let Err(denied) = crate::landlock::landlock_check_open(task, path, want_r, want_w) {
+            if let Err(denied) = crate::landlock::landlock_check_open(task, path, opens_r, opens_w) {
                 ctx.set_return(denied);
                 return;
             }
@@ -2996,7 +3000,12 @@ fn open_impl_reserved(
     // (like any sandboxed `open("/dev/null", O_RDWR)`) must still work.
     if narf_filesystem::any_restricted_mounts() {
         let mnt = current_mount_flags_at(path);
-        if may_write && mnt & narf_filesystem::mnt_flags::READONLY != 0 {
+        // `do_dentry_open` wants the mount writable for a file that writes,
+        // and `do_open` for O_TRUNC. Mode 3 does neither, though Linux still
+        // refuses it on a read-only superblock (`sb_permission`), which is
+        // not told apart here.
+        let writes = opens_w || (flags & 0o1000 != 0 && !created);
+        if writes && mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             let special = matches!(
                 ops.stat().mode.file_type,
                 narf_filesystem::FileType::Special
@@ -3024,8 +3033,7 @@ fn open_impl_reserved(
 
     // `devcgroup_inode_permission`: opening a device node needs the device
     // controller's (the caller's cgroup `BPF_CGROUP_DEVICE` programs') leave
-    // for the read/write access the open asks for. An open that asks for
-    // neither (`O_ACCMODE == 3`) is not checked, as in Linux.
+    // for the read/write access the open asks for.
     #[cfg(feature = "cgroup")]
     {
         let kind = ops.stat().mode.file_type;
@@ -3059,7 +3067,7 @@ fn open_impl_reserved(
     // Landlock: a self-restricted task's open must be permitted by its
     // active rulesets, else EACCES.
     if !created {
-        if let Err(denied) = crate::landlock::landlock_check_open(task, path, want_r, want_w) {
+        if let Err(denied) = crate::landlock::landlock_check_open(task, path, opens_r, opens_w) {
             ctx.set_return(denied);
             return;
         }
@@ -3358,6 +3366,11 @@ fn open_fifo(
     let task = current_task_id();
     let can_read = access_mode == 0 || access_mode == 2; // O_RDONLY | O_RDWR
     let can_write = access_mode == 1 || access_mode == 2; // O_WRONLY | O_RDWR
+    // `fifo_open`: `default: ret = -EINVAL;` for a file that is neither.
+    if !can_read && !can_write {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     let rdwr = access_mode == 2;
 
     // O_WRONLY | O_NONBLOCK with no reader present is -ENXIO (fifo(7)) — and
@@ -6160,13 +6173,11 @@ struct CopyFdEndpoint {
 
 impl CopyFdEndpoint {
     fn readable(&self) -> bool {
-        self.status_flags & crate::fd::O_PATH == 0
-            && self.status_flags & crate::fd::O_ACCMODE != crate::fd::O_WRONLY
+        crate::fd::opened_for_reading(self.status_flags)
     }
 
     fn writable(&self) -> bool {
-        self.status_flags & crate::fd::O_PATH == 0
-            && self.status_flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY
+        crate::fd::opened_for_writing(self.status_flags)
     }
 
     fn nonblocking(&self) -> bool {
