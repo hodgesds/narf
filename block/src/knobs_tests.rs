@@ -347,6 +347,7 @@ fn with_scheduled_disk(
     f: impl FnOnce(&Rig) -> Result<(), &'static str>,
 ) -> TestResult {
     use crate::disk_policy::{DiskPolicy, __set_policy_for_test};
+    crate::dispatch::__cancel_work_for_test();
     let snap = crate::registry::__snapshot_for_test();
     crate::registry::__reset_for_test();
     __set_policy_for_test(Some(DiskPolicy::All));
@@ -1438,21 +1439,49 @@ fn smoke_block_sched_needs_no_submitter() -> TestResult {
 }
 kernel_test_in!("block/queue-knobs", smoke_block_sched_needs_no_submitter);
 
+/// A request that is done gives back what it holds in the driver though its
+/// submitter has not looked, and though nothing waits in the stage.
+fn smoke_block_unwatched_request_is_finished() -> TestResult {
+    with_disk("kq-unwatched", 4, topo(), |rig| {
+        let mut all = Submitted::new(rig)?;
+        all.submit(BlockOp::Read, 100)?;
+        rig.q.complete(0);
+        for _ in 0..10_000 {
+            if rig.knobs.tag_snapshot() == [(0, 0)] {
+                break;
+            }
+            narf_scheduler::poll_one_round();
+        }
+        if rig.knobs.tag_snapshot() != [(0, 0)] {
+            return Err("a completion that nobody waits for must be taken");
+        }
+        if !drain(&mut all.futs, &mut all.done) {
+            return Err("the submitter must see it later");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "block/queue-knobs",
+    smoke_block_unwatched_request_is_finished
+);
+
 /// A queue without an interrupt wakes a request at each poll: submitting must
 /// not wait for it, with a scheduler or without.
 fn smoke_block_sched_polled_queue() -> TestResult {
     for scheduler in [Scheduler::MqDeadline, Scheduler::None] {
-        let result = with_scheduled_disk("kq-sched4", 1, topo(), |rig| {
+        let result = with_scheduled_disk("kq-sched4", 4, topo(), |rig| {
             rig.knobs.set_scheduler(scheduler);
             rig.q.restless.store(true, Ordering::Relaxed);
             let mut all = Submitted::new(rig)?;
-            for lba in [100, 300, 500] {
+            for lba in [100, 300, 500, 700, 900, 1100] {
                 all.submit(BlockOp::Read, lba)?;
             }
-            if rig.q.polls.load(Ordering::Relaxed) > 64 {
-                return Err("a submission must not wait for the device");
+            // Two for each of the four at the device, whoever came later.
+            if rig.q.polls.load(Ordering::Relaxed) > 8 {
+                return Err("a submission must not poll for the device");
             }
-            if !all.finish(rig) || rig.q.queued() != 3 {
+            if !all.finish(rig) || rig.q.queued() != 6 {
                 return Err("a polled request did not finish");
             }
             Ok(())

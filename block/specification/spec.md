@@ -674,8 +674,8 @@ back/front merges with waiting requests and the task's plug
 (`blk_bio_list_merge`, `blk_attempt_plug_merge`; `nomerges = 2` turns
 them off, 1 only the lookup by sector in a scheduler), counted in the
 `merged` diskstats, and per-task `Plug`s flushed at 32 requests, a
-128 KiB request, or the first wait. A tag is released when the
-submission future observes its completion or is dropped. Tags are numbered
+128 KiB request, or the first wait. A tag is released when the submission
+future or the stage observes its completion, or the future is dropped. Tags are numbered
 per hardware queue, lowest free first (`rq->tag`); `hctx_tags()` reports
 which are in use for blk-mq debugfs (filesystem §3). With the scheduler
 (§3.3) a submission instead waits for one of its hardware queue's
@@ -688,7 +688,10 @@ A driver's future sends its request when first polled and is done when
 polled again. The stage does this itself: it polls a request as it dispatches
 it, so that the device gets them in the order chosen, and polls those their
 drivers have woken before it looks for the next to dispatch. While requests
-wait, a completion queues that as work on `kblockd`, and a scheduler that holds requests back although the device has
+wait, or if no submitter waits for the request, a completion queues that as
+work on `kblockd`. The requests of a queue without an interrupt, which ask for
+another poll at each, are polled by their submitters and by one work of
+`kblockd`, not by other submitters. And a scheduler that holds requests back although the device has
 tags left is asked again after 3 ms (`BLK_MQ_BUDGET_DELAY`). No submitter
 has to run for another's request to go on. A flush is sequenced
 behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and
