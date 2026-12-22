@@ -489,6 +489,9 @@ pub(super) fn parse_numbuf(buf: &[u8], base: u32) -> Result<(i32, usize), FsErro
 }
 
 impl FileOps for PidExtFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     // Linux semantic reference (local reference HEAD
     // b90c984d615e8ce2af96f5b1411a962d83fed2ad): fs/proc/base.c
     // proc_exe_link/proc_pid_get_link. The syscall layer validates the actual
@@ -1263,6 +1266,9 @@ pub(crate) struct ProcFdFile {
 }
 
 impl FileOps for ProcFdFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1320,6 +1326,9 @@ fn readdir_fds(pid: u64, file_type: FileType, pos: u64, max: usize) -> Vec<crate
 impl DirOps for ProcFdDir {
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
+    }
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
     }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
@@ -1389,6 +1398,9 @@ struct ProcFdInfoFile {
 }
 
 impl FileOps for ProcFdInfoFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1439,6 +1451,9 @@ impl FileOps for ProcFdInfoFile {
 }
 
 impl DirOps for ProcFdInfoDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
@@ -1525,6 +1540,9 @@ struct ProcTaskTidComm {
 }
 
 impl FileOps for ProcTaskTidComm {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1594,6 +1612,9 @@ struct ProcTaskTidStat {
 }
 
 impl FileOps for ProcTaskTidStat {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1654,6 +1675,9 @@ struct ProcTaskTidSyscall {
 }
 
 impl FileOps for ProcTaskTidSyscall {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1710,6 +1734,9 @@ struct ProcTaskTidStack {
 }
 
 impl FileOps for ProcTaskTidStack {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         Ok(Some(Arc::new(Self {
             opened_by_admin: Some(ops()?.sys_admin()),
@@ -1765,6 +1792,9 @@ impl FileOps for ProcTaskTidStack {
 }
 
 impl DirOps for ProcTaskTidDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
@@ -1873,6 +1903,9 @@ impl ProcTaskDir {
 }
 
 impl DirOps for ProcTaskDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino())
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }

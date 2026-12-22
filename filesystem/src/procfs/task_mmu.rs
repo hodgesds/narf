@@ -52,6 +52,9 @@ const PAGEMAP_STAT: Stat = Stat {
 };
 
 impl FileOps for PagemapNode {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -82,6 +85,9 @@ impl FileOps for PagemapNode {
 }
 
 impl FileOps for Pagemap {
+    fn inode_key(&self) -> crate::InodeKey {
+        self.node.inode_key()
+    }
     fn ino(&self) -> u64 {
         self.node.ino
     }

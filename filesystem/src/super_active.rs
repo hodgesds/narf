@@ -48,7 +48,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{FsError, FsInstance, ModuleMountPins};
+use crate::{FsError, FsInstance, HeldInode, ModuleMountPins};
 
 /// One superblock's active state — Linux's `s_active` count is the
 /// `Arc`'s strong count.
@@ -64,6 +64,32 @@ struct Shutdown {
     /// The hold on the filesystem's (and its device's) module, released
     /// after the sync — `put_filesystem` after `kill_sb`.
     _module_pins: Option<Arc<ModuleMountPins>>,
+    /// The inodes of [`SuperActive::hold_inode`], by the id of their hold.
+    held: IrqSafeSpinLock<BTreeMap<u64, HeldInode>>,
+}
+
+/// Keeps an inode of a superblock, and so its number, from being used for
+/// another one, until this is dropped or the superblock is shut down.
+///
+/// Unlike an open file it does not keep the superblock active: an unmount goes
+/// ahead and lets the inode go first, as `security_sb_delete` does for the ones
+/// Landlock's rules are about. It does keep the address of the [`SuperActive`]
+/// from being used for another superblock.
+#[derive(Debug)]
+pub struct InodeHold {
+    superblock: Weak<SuperActive>,
+    id: u64,
+}
+
+impl Drop for InodeHold {
+    fn drop(&mut self) {
+        let Some(superblock) = self.superblock.upgrade() else {
+            return;
+        };
+        let held = (superblock.inner.as_ref()).and_then(|inner| inner.held.lock().remove(&self.id));
+        // Outside the lock: it may be the inode's last reference.
+        drop(held);
+    }
 }
 
 impl fmt::Debug for SuperActive {
@@ -95,10 +121,18 @@ pub(crate) fn activate(
         inner: Some(Shutdown {
             fs: Arc::clone(fs),
             _module_pins: module_pins,
+            held: IrqSafeSpinLock::new(BTreeMap::new()),
         }),
     });
     live.insert(identity, Arc::downgrade(&active));
     active
+}
+
+/// The [`SuperActive`] of `fs`'s superblock, if it is mounted somewhere or a
+/// file on it is open.
+pub fn active_of(fs: &dyn FsInstance) -> Option<Arc<SuperActive>> {
+    let live = ACTIVE.lock();
+    live.get(&fs.backing_identity()).and_then(Weak::upgrade)
 }
 
 /// Every superblock with an active reference: the mounted ones and those
@@ -134,6 +168,19 @@ impl SuperActive {
     /// so a remount to `sync`/`async` reaches files already open.
     pub fn sb_flags(&self) -> u64 {
         (self.inner.as_ref()).map_or(0, |inner| crate::sb_flags::of(&inner.fs))
+    }
+
+    /// Hold `inode`, which is on this superblock ([`InodeHold`]).
+    pub fn hold_inode(self: &Arc<Self>, inode: HeldInode) -> InodeHold {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(inner) = &self.inner {
+            inner.held.lock().insert(id, inode);
+        }
+        InodeHold {
+            superblock: Arc::downgrade(self),
+            id,
+        }
     }
 
     /// Forget this superblock in [`ACTIVE`]. Its slot holds this reference
@@ -196,6 +243,10 @@ pub fn shutdowns() -> u64 {
 /// `generic_shutdown_super`'s sync, the writeback context's teardown
 /// (`bdi_unregister`), then the module release.
 async fn run(shutdown: Shutdown) {
+    // `security_sb_delete`. Before the sync, which writes out what an inode
+    // whose last reference goes here leaves to be freed.
+    let held = core::mem::take(&mut *shutdown.held.lock());
+    drop(held);
     // `kill_sb`'s filesystem part comes first (`fuse_kill_sb_anon` aborts
     // the connection before `kill_anon_super` syncs).
     shutdown.fs.kill_sb();
@@ -370,6 +421,7 @@ mod tests {
     extern crate alloc;
 
     use alloc::boxed::Box;
+    use alloc::collections::BTreeMap;
     use alloc::sync::Arc;
     use core::future::poll_fn;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -378,7 +430,7 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
-    use crate::{DirEntry, DirOps, FileOps, FsFuture, FsInstance};
+    use crate::{DirEntry, DirOps, FileOps, FsFuture, FsInstance, HeldInode};
 
     #[derive(Debug, Default)]
     struct CountDir {
@@ -510,6 +562,7 @@ mod tests {
             let mut runner = super::Runner(Some(Box::pin(super::run(super::Shutdown {
                 fs: fs as Arc<dyn FsInstance>,
                 _module_pins: None,
+                held: IrqSafeSpinLock::new(BTreeMap::new()),
             }))));
             let mut cx = Context::from_waker(Waker::noop());
             runner.poll(&mut cx).is_pending()
@@ -538,6 +591,37 @@ mod tests {
     kernel_test_in!(
         "filesystem/umount",
         smoke_umount_dropped_flush_hands_its_shutdown_on
+    );
+
+    /// A held inode lives until its hold is dropped, or until the superblock is
+    /// shut down, which the hold does not keep from happening.
+    fn smoke_inode_hold_ends_with_the_superblock() -> TestResult {
+        let fs = Arc::new(CountFs::default());
+        let dynfs: Arc<dyn FsInstance> = fs.clone();
+        let active = super::activate(&dynfs, None);
+        let hold = |dir: &Arc<CountDir>| active.hold_inode(HeldInode::Dir(dir.clone()));
+        let (short, long) = (Arc::new(CountDir::default()), Arc::new(CountDir::default()));
+        let (short_hold, long_hold) = (hold(&short), hold(&long));
+        if Arc::strong_count(&short) != 2 || Arc::strong_count(&long) != 2 {
+            return TestResult::Fail("hold_inode did not keep the inode");
+        }
+        drop(short_hold);
+        if Arc::strong_count(&short) != 1 || Arc::strong_count(&long) != 2 {
+            return TestResult::Fail("dropping a hold did not let its inode go");
+        }
+        super::deactivate(active);
+        if fs.root.syncs.load(Ordering::Acquire) != 1 {
+            return TestResult::Fail("a held inode kept the superblock from its shutdown");
+        }
+        if Arc::strong_count(&long) != 1 {
+            return TestResult::Fail("a held inode outlived its superblock");
+        }
+        drop(long_hold);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/umount",
+        smoke_inode_hold_ends_with_the_superblock
     );
 
     /// `deactivate_super`: a superblock is synced when its LAST mount goes,

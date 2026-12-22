@@ -2076,7 +2076,7 @@ fn open_impl_reserved(
     mnt_ptr: u64,
     mnt_len: usize,
     create_mode: u32,
-    reservation: fd::FdReservation,
+    mut reservation: fd::FdReservation,
 ) {
     // A trailing slash makes the final component a directory lookup
     // (`open_last_lookups`: `if (nd->last.name[nd->last.len]) nd->flags |=
@@ -2109,6 +2109,11 @@ fn open_impl_reserved(
     let want_w = access_mode != 0;
     let opens_r = crate::fd::opened_for_reading(access_mode as u32);
     let opens_w = crate::fd::opened_for_writing(access_mode as u32);
+    let landlock_open = crate::landlock::OpenFor {
+        read: opens_r,
+        write: opens_w,
+        exec: false,
+    };
     let task = current_task_id();
     // `build_open_flags`: `if (flags & O_EXCL) { ... flags |= O_NOFOLLOW; }`
     // under O_CREAT — an exclusive create never follows a final symlink, so a
@@ -2262,6 +2267,16 @@ fn open_impl_reserved(
                 }
             }
         }
+        // An `O_PATH` open has no `security_file_open`.
+        if flags & crate::fd::O_PATH as u64 == 0 {
+            match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
+                Ok(denied) => reservation.deny_landlock(denied),
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
+        }
         let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
             crate::fd::FD_CLOEXEC
         } else {
@@ -2402,6 +2417,14 @@ fn open_impl_reserved(
         }
         match dir {
             Some(dir) if dir.supports_tmpfile() => {
+                // The rights to an unnamed file are those of its directory.
+                match crate::landlock::tmpfile_open(task, path, &*dir, landlock_open) {
+                    Ok(denied) => reservation.deny_landlock(denied),
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
                 // Linux `vfs_tmpfile`: the anonymous inode is born with the
                 // CALLER's requested mode (& ~umask) and `inode_init_owner`
                 // ownership — the creating task's fsuid/fsgid — NOT a hardcoded
@@ -2449,6 +2472,7 @@ fn open_impl_reserved(
                             n,
                             path,
                             current_mount_id_at(path),
+                            &dir,
                         );
                         ctx.set_return(SyscallReturn::ok(n as u64));
                     }
@@ -2659,6 +2683,17 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(EISDIR)); // -EISDIR
                 return;
             }
+            // An `O_PATH` open has no `security_file_open`.
+            if flags & O_PATH == 0 {
+                let dir = crate::landlock::Found::Dir(&*dirops);
+                match crate::landlock::file_open(task, path, dir, landlock_open) {
+                    Ok(denied) => reservation.deny_landlock(denied),
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
+            }
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
                 offset: 0,
@@ -2686,13 +2721,13 @@ fn open_impl_reserved(
     let ops = match ops {
         Some(o) => o,
         None if (flags & O_CREAT) != 0 && mnt_len == 0 => {
-            // Linux checks path-based LSM policy before publishing a new
-            // inode. The old order created the file and only then let
-            // Landlock reject the open, leaving a forbidden side effect.
-            if let Err(denied) = crate::landlock::landlock_check_open(task, path, opens_r, opens_w) {
-                ctx.set_return(denied);
-                return;
-            }
+            // `may_o_create`: `security_path_mknod` comes before the
+            // permission check and before there is a file. The rights to the
+            // file itself are checked when it is opened, below.
+            let landlock_create = |parent: &dyn narf_filesystem::DirOps| {
+                let kind = narf_filesystem::FileType::File;
+                crate::landlock::path_make(task, path, parent, kind)
+            };
             let accessor = current_accessor(task);
             // `open(O_CREAT)` -> `vfs_create` -> `shmem_create` ->
             // `simple_acl_create`. A parent with a default ACL replaces the
@@ -2732,7 +2767,8 @@ fn open_impl_reserved(
                     // `PermissionDenied` is the refusal the create-result
                     // match below already maps to EACCES, which is the
                     // errno `may_create` produces.
-                    if may_create_in(&*parent, task).is_err() {
+                    if landlock_create(&*parent).is_err() || may_create_in(&*parent, task).is_err()
+                    {
                         return Some(Err(narf_filesystem::FsError::PermissionDenied));
                     }
                     let inherited =
@@ -2754,7 +2790,9 @@ fn open_impl_reserved(
                 })
                 .or_else(|| {
                     resolve_parent_dir_async(path).map(|(parent, leaf)| {
-                        if may_create_in(&*parent, task).is_err() {
+                        if landlock_create(&*parent).is_err()
+                            || may_create_in(&*parent, task).is_err()
+                        {
                             return Some(Err(narf_filesystem::FsError::PermissionDenied));
                         }
                         let inherited = inherit_acls_from_parent(
@@ -3107,14 +3145,20 @@ fn open_impl_reserved(
         return;
     }
 
-    // Landlock: a self-restricted task's open must be permitted by its
-    // active rulesets, else EACCES.
-    if !created {
-        if let Err(denied) = crate::landlock::landlock_check_open(task, path, opens_r, opens_w) {
-            ctx.set_return(denied);
-            return;
+    // `do_dentry_open` -> `security_file_open`, for a file that this open
+    // created as well: being allowed to make files is not being allowed to
+    // write to them.
+    let landlock_denied = {
+        let file = crate::landlock::Found::File(&*ops);
+        match crate::landlock::file_open(task, path, file, landlock_open) {
+            Ok(denied) => denied,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
-    }
+    };
+    reservation.deny_landlock(landlock_denied);
 
     // `fscrypt_file_open`, which Linux runs from `->open` (`vfs_open`) before
     // `handle_truncate`: the directory the walk found an existing file in
@@ -3150,6 +3194,15 @@ fn open_impl_reserved(
     // `truncate(2)`, the size change also clears set-user/group-ID. A
     // backend without a size op (`Unsupported` — synthetic attribute files
     // written with `echo > …`) keeps opening as before.
+    if flags & 0o1000 != 0
+        && !created
+        && ops.stat().mode.file_type == narf_filesystem::FileType::File
+        && landlock_denied & crate::landlock::access_fs::TRUNCATE != 0
+    {
+        // `handle_truncate` -> `security_file_truncate`.
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     if flags & 0o1000 != 0
         && !created
         && ops.stat().mode.file_type == narf_filesystem::FileType::File
@@ -3721,9 +3774,14 @@ fn fanotify_read_to_user(
     let mut resolved = alloc::vec::Vec::with_capacity(events.len());
     let mut fd_count = 0usize;
     for (path, mask, pid) in events {
-        let ops = fanotify_resolve_object(&path);
-        fd_count += usize::from(ops.is_some());
-        resolved.push((ops, mask, pid));
+        // `create_fd` opens the object as the reader (`dentry_open`), who may
+        // not be allowed to: the event then comes without a descriptor.
+        let opened = fanotify_resolve_object(&path).and_then(|ops| {
+            let denied = fanotify_landlock(task, &path, &*ops).ok()?;
+            Some((ops, denied))
+        });
+        fd_count += usize::from(opened.is_some());
+        resolved.push((opened, mask, pid));
     }
     // Reserving the batch is `get_unused_fd_flags` repeated: if the task's
     // RLIMIT_NOFILE cannot cover every object in this drain, the read fails
@@ -3741,13 +3799,13 @@ fn fanotify_read_to_user(
     let mut installs = alloc::vec::Vec::with_capacity(fd_count);
     let mut staging =
         alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
-    for (ops, mask, pid) in resolved {
-        let fd = match ops {
-            Some(ops) => {
+    for (opened, mask, pid) in resolved {
+        let fd = match opened {
+            Some((ops, denied)) => {
                 let fd = reserved_iter
                     .next()
                     .expect("one reservation per resolved fanotify object");
-                installs.push((fd, ops));
+                installs.push((fd, ops, denied));
                 fd as i32
             }
             None => -1,
@@ -3762,16 +3820,14 @@ fn fanotify_read_to_user(
     let installed = fd::with_table(task, |table| {
         let entries = installs
             .into_iter()
-            .map(|(fd, ops)| {
-                (
-                    fd,
-                    fd::FdEntry {
-                        ops,
-                        offset: 0,
-                        flags: 0,
-                        status_flags: crate::fd::O_RDONLY,
-                    },
-                )
+            .map(|(fd, ops, denied)| {
+                let entry = fd::FdEntry {
+                    ops,
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDONLY,
+                };
+                (fd, entry, denied)
             })
             .collect();
         table.install_reserved_batch(entries)
@@ -3780,6 +3836,9 @@ fn fanotify_read_to_user(
         let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
         return Err(EFAULT as u64);
     }
+    // LINUX-GAP: these descriptors do not say which file they are
+    // (`file->f_path`). With a name they would make events of their own, which
+    // `FMODE_NONOTIFY` prevents in Linux, so Landlock lets nobody open one again.
     Ok(staging.len())
 }
 
@@ -3831,32 +3890,52 @@ fn fanotify_resolve_object(abs: &str) -> Option<Arc<dyn narf_filesystem::FileOps
     poll_blocking(narf_filesystem::resolve_async(root, &rel))?.ok()
 }
 
+/// `security_file_open` for an object of [`fanotify_resolve_object`] that `task`
+/// is to read: which optional rights the open file does not get.
+fn fanotify_landlock(
+    task: u64,
+    abs: &str,
+    ops: &dyn narf_filesystem::FileOps,
+) -> Result<u32, i64> {
+    let open = crate::landlock::OpenFor {
+        read: true,
+        ..Default::default()
+    };
+    let dir = ops.as_dir();
+    let found = match dir.as_deref() {
+        Some(dir) => crate::landlock::Found::Dir(dir),
+        None => crate::landlock::Found::File(ops),
+    };
+    crate::landlock::file_open(task, abs, found, open)
+}
+
 /// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
 /// is looked up in the caller's mount namespace, where `name_to_handle_at`
-/// found it and where the descriptor's name is read.
-fn fanotify_open_object(task: u64, abs: &str) -> i32 {
-    let Some(ops) = current_resolve_absolute(abs, |_fs, root, rel| {
+/// found it and where the descriptor's name is read. `Err` is a positive errno.
+fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
+    // Without symlinks, as the descriptor is to have it for a name.
+    let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
+    let abs = abs.as_str();
+    let ops = current_resolve_absolute(abs, |_fs, root, rel| {
         poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
     })
-    .flatten() else {
-        return -1;
+    .flatten()
+    .ok_or(ESTALE)?;
+    // `do_open_by_handle_at` opens through `path_openat`, with its
+    // `security_file_open`.
+    let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
+    let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
+    reservation.deny_landlock(landlock_denied);
+    let entry = fd::FdEntry {
+        ops,
+        offset: 0,
+        flags: 0,
+        status_flags: crate::fd::O_RDONLY,
     };
-    match fd::install(
-        task,
-        fd::FdEntry {
-            ops,
-            offset: 0,
-            flags: 0,
-            status_flags: crate::fd::O_RDONLY,
-        },
-    ) {
-        Some(n) => {
-            crate::mqueue::notify_open(abs);
-            crate::mqueue::register_fd_path(task, n, abs, current_mount_id_at(abs));
-            n as i32
-        }
-        None => -1,
-    }
+    let fd = reservation.install(entry).ok_or(EMFILE)?;
+    crate::mqueue::notify_open(abs);
+    crate::mqueue::register_fd_path(task, fd, abs, current_mount_id_at(abs));
+    Ok(fd)
 }
 
 // ── File handles: name_to_handle_at / open_by_handle_at ─────────────
@@ -4035,6 +4114,7 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
     const S_IFCHR: u64 = 0o020000;
     const S_IFBLK: u64 = 0o060000;
     const S_IFIFO: u64 = 0o010000;
+    const S_IFSOCK: u64 = 0o140000;
     if let Err(errno) = may_mknod(mode) {
         return SyscallReturn::ok(errno as u64);
     }
@@ -4079,6 +4159,16 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
     };
     if let Err(errno) = mnt_want_write(path_ref) {
         return SyscallReturn::ok(errno as u64);
+    }
+    let kind = match fmt {
+        S_IFCHR => narf_filesystem::FileType::Special,
+        S_IFBLK => narf_filesystem::FileType::Block,
+        S_IFIFO => narf_filesystem::FileType::Fifo,
+        S_IFSOCK => narf_filesystem::FileType::Socket,
+        _ => narf_filesystem::FileType::File,
+    };
+    if let Err(errno) = crate::landlock::path_make(current_task_id(), path_ref, &*parent, kind) {
+        return errno_ret(errno);
     }
     // `do_mknodat` -> `filename_create` -> `may_create(dir, ..)`: write+exec
     // on the directory gaining the node.
@@ -4260,21 +4350,27 @@ fn mknod_create(
 /// registry, independent of this node). Makes `stat`/`[ -S ]`/`ls`/
 /// `unlink`/`chmod` on the bound path behave like Linux — wayland, dbus,
 /// and shells all probe the socket path this way.
-pub(crate) fn create_unix_socket_node(path: &str) {
+///
+/// `Err` (a positive errno) when a Landlock domain forbids the node: the bind
+/// then has to fail.
+pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
-        return;
+        return Ok(());
     }
     let abs = resolve_from_pin(current_task_id(), path);
     let path_ref = abs.trim_end_matches('/');
     if path_ref.is_empty() {
-        return;
+        return Ok(());
     }
     if let Some((parent, leaf)) = resolve_parent_dir_async(path_ref) {
         // Linux unix_bind_bsd applies umask to the socket's 0777 mode before
         // vfs_mknod; inode_init_owner supplies fsuid and either the parent's
         // setgid group or fsgid. A root-owned marker makes an unprivileged
         // creator's later chmod fail with EPERM (e.g. Codex daemon startup).
+        let task = current_task_id();
+        let kind = narf_filesystem::FileType::Socket;
+        crate::landlock::path_make(task, path_ref, &*parent, kind)?;
         let mode = (0o777 & !current_umask()) as u16;
         let inherited = inherit_acls_from_parent(&*parent, mode, false);
         if let Some(Ok(file)) = poll_blocking(parent.create_socket_with_attrs(
@@ -4291,6 +4387,7 @@ pub(crate) fn create_unix_socket_node(path: &str) {
             crate::mqueue::notify_create(&abs, false);
         }
     }
+    Ok(())
 }
 
 // ── symlinkat / readlinkat — *at-keyed symlink ops ─────────────────
@@ -5450,6 +5547,31 @@ fn unix_socket_path_key_depth(
     })
 }
 
+/// The resolved path that an AF_UNIX pathname leads to, and the node there.
+/// Symlinks are followed as `connect(2)` does (see [`unix_socket_path_key`]).
+pub(crate) fn unix_socket_node(
+    path: &str,
+) -> Option<(
+    alloc::string::String,
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+)> {
+    let abs = resolve_from_pin(current_task_id(), path);
+    let resolved = resolve_vfs_symlink_path(&abs, true)?;
+    let node = current_resolve_absolute(&resolved, |fs, root, rel| {
+        if rel.is_empty() {
+            return fs.root_file();
+        }
+        narf_filesystem::resolve_dentry(root.clone(), rel)
+            .ok()
+            .or_else(|| {
+                poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
+                    .and_then(|result| result.ok())
+            })
+    })
+    .flatten()?;
+    Some((resolved, node))
+}
+
 /// Whether an AF_UNIX pathname's FINAL node currently exists in the VFS,
 /// following a final symlink the way `connect(2)`/`sendto(2)` do (Linux
 /// `unix_find_bsd` uses `kern_path(..., LOOKUP_FOLLOW, ...)`). Used to tell
@@ -5511,98 +5633,80 @@ fn unix_path_final_node_exists_depth(path: &str, depth: usize) -> bool {
 /// keep referring to one inode — which is what makes the "write a temp
 /// file, rename it into place" pattern behave.
 ///
-/// Restricted to a single mount (`resolve_two_parents_absolute` enforces
-/// it); a move across mounts is a genuine `EXDEV` and every caller falls
-/// back to copy+unlink on it.
-fn cross_dir_rename(old_abs: &str, new_abs: &str) -> u64 {
+/// Works on the parents that `rename_impl` checked, which are on one mount, and
+/// does not walk the paths again: they could lead to other directories by now.
+/// A move across mounts is a genuine `EXDEV` and every caller falls back to
+/// copy+unlink on it.
+fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &RenameSide) -> i64 {
     use crate::errno::wire::{EISDIR, ENOENT, ENOTDIR, EXDEV};
-    let res = current_resolve_two_parents_absolute(
-        old_abs,
-        new_abs,
-        |_fs, old_dir, old_leaf, new_dir, new_leaf| {
-            let old_is_dir = old_dir.lookup_dir(old_leaf).is_some();
-            let old_node = poll_blocking(old_dir.lookup_async(old_leaf));
-            let old_is_file = old_node.as_ref().is_some_and(|r| r.is_ok());
-            if !old_is_dir && !old_is_file {
-                return ENOENT;
-            }
+    let (old_dir, old_leaf) = (&*old.parent, old.leaf.as_str());
+    let (new_dir, new_leaf) = (&*new.parent, new.leaf.as_str());
+    let old_is_dir = old_dir.lookup_dir(old_leaf).is_some();
+    let old_node = poll_blocking(old_dir.lookup_async(old_leaf));
+    let old_is_file = old_node.as_ref().is_some_and(|r| r.is_ok());
+    if !old_is_dir && !old_is_file {
+        return ENOENT;
+    }
 
-            let new_is_dir = new_dir.lookup_dir(new_leaf).is_some();
-            let new_node = poll_blocking(new_dir.lookup_async(new_leaf));
-            let new_is_file = new_node.as_ref().is_some_and(|r| r.is_ok());
+    let new_is_dir = new_dir.lookup_dir(new_leaf).is_some();
+    let new_node = poll_blocking(new_dir.lookup_async(new_leaf));
+    let new_is_file = new_node.as_ref().is_some_and(|r| r.is_ok());
 
-            // Linux vfs_rename / POSIX rename:
-            // Cannot overwrite a non-directory with a directory (-ENOTDIR),
-            // and cannot overwrite a directory with a non-directory (-EISDIR).
-            if new_is_dir || new_is_file {
-                if old_is_dir && !new_is_dir {
-                    return ENOTDIR;
-                }
-                if !old_is_dir && new_is_dir {
-                    return EISDIR;
-                }
-            }
+    // Linux vfs_rename / POSIX rename:
+    // Cannot overwrite a non-directory with a directory (-ENOTDIR),
+    // and cannot overwrite a directory with a non-directory (-EISDIR).
+    if new_is_dir || new_is_file {
+        if old_is_dir && !new_is_dir {
+            return ENOTDIR;
+        }
+        if !old_is_dir && new_is_dir {
+            return EISDIR;
+        }
+    }
 
-            match poll_blocking(old_dir.rename_to(old_leaf, &*new_dir, new_leaf, 0)) {
-                Some(Ok(())) => {
-                    // `IS_DIRSYNC(dir)`: both directories commit before
-                    // returning.
-                    return match dirsync_parent(old_abs, &*old_dir)
-                        .and_then(|()| dirsync_parent(new_abs, &*new_dir))
-                    {
-                        Ok(()) => 0,
-                        Err(error) => rename_errno(error) as i64,
-                    };
-                }
-                Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
-                Some(Err(e)) => return rename_errno(e) as i64,
-            }
-            // Directories would need a DirOps-shaped `link_node` the
-            // trait doesn't have yet; report EXDEV so callers fall back
-            // to a recursive copy rather than silently doing nothing.
-            if old_is_dir {
-                return EXDEV;
-            }
-            let node = match old_node {
-                Some(Ok(n)) => n,
-                _ => return ENOENT,
-            };
-            // POSIX rename REPLACES an existing destination; `link_node`
-            // refuses to (linkat never clobbers), so clear the target
-            // first. Best-effort: if it isn't there, the unlink fails
-            // harmlessly and link_node succeeds.
+    // `IS_DIRSYNC(dir)`: both directories commit before returning.
+    let sync_both =
+        || match dirsync_parent(old_abs, old_dir).and_then(|()| dirsync_parent(new_abs, new_dir)) {
+            Ok(()) => 0,
+            Err(error) => rename_errno(error) as i64,
+        };
+    match poll_blocking(old_dir.rename_to(old_leaf, new_dir, new_leaf, 0)) {
+        Some(Ok(())) => return sync_both(),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
+        Some(Err(e)) => return rename_errno(e) as i64,
+    }
+    // Directories would need a DirOps-shaped `link_node` the
+    // trait doesn't have yet; report EXDEV so callers fall back
+    // to a recursive copy rather than silently doing nothing.
+    if old_is_dir {
+        return EXDEV;
+    }
+    let node = match old_node {
+        Some(Ok(n)) => n,
+        _ => return ENOENT,
+    };
+    // POSIX rename REPLACES an existing destination; `link_node`
+    // refuses to (linkat never clobbers), so clear the target
+    // first. Best-effort: if it isn't there, the unlink fails
+    // harmlessly and link_node succeeds.
+    let _ = poll_blocking(new_dir.unlink(new_leaf));
+    match poll_blocking(new_dir.link_node(new_leaf, node)) {
+        Some(Ok(())) => {}
+        // A filesystem that can't adopt a foreign node (read-only
+        // or block-backed) still owes the caller EXDEV so it
+        // copy+unlinks instead.
+        _ => return EXDEV,
+    }
+    match poll_blocking(old_dir.unlink(old_leaf)) {
+        Some(Ok(())) => sync_both(),
+        // The new name is live but the old one wouldn't go away.
+        // Undo the link so the move is all-or-nothing rather than
+        // leaving the file visible under both names.
+        _ => {
             let _ = poll_blocking(new_dir.unlink(new_leaf));
-            match poll_blocking(new_dir.link_node(new_leaf, node)) {
-                Some(Ok(())) => {}
-                // A filesystem that can't adopt a foreign node (read-only
-                // or block-backed) still owes the caller EXDEV so it
-                // copy+unlinks instead.
-                _ => return EXDEV,
-            }
-            match poll_blocking(old_dir.unlink(old_leaf)) {
-                Some(Ok(())) => match dirsync_parent(old_abs, &*old_dir)
-                    .and_then(|()| dirsync_parent(new_abs, &*new_dir))
-                {
-                    // `IS_DIRSYNC(dir)`: both directories commit before
-                    // returning.
-                    Ok(()) => 0,
-                    Err(error) => rename_errno(error) as i64,
-                },
-                // The new name is live but the old one wouldn't go away.
-                // Undo the link so the move is all-or-nothing rather than
-                // leaving the file visible under both names.
-                _ => {
-                    let _ = poll_blocking(new_dir.unlink(new_leaf));
-                    EXDEV
-                }
-            }
-        },
-    );
-    // `None` ⇒ a parent stopped resolving. The only caller (`rename_impl`)
-    // has already walked both parents and proved they share a mount, so this
-    // is a component removed in between — `-ENOENT`, as Linux's lookup of a
-    // vanished dentry reports, not a cross-device move.
-    res.unwrap_or(ENOENT) as u64
+            EXDEV
+        }
+    }
 }
 
 // ── link / linkat — hard links ─────────────────────────────────────
@@ -5682,6 +5786,23 @@ fn link_impl(
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
+    // From here on the two directories are the ones found now, so that what is
+    // linked is what was checked. `/` has none, and is refused as a directory.
+    let sides = probe_rename_side(&old_path).zip(probe_rename_side(&new_path));
+    // `security_path_link`, before `vfs_link`.
+    if let Some((old_side, new_side)) = &sides {
+        if !old_side.exists() {
+            ctx.set_return(errno_ret(ENOENT));
+            return;
+        }
+        let (old, new) = (old_side.name(&old_path), new_side.name(&new_path));
+        if let Err(errno) =
+            crate::landlock::path_refer(task, old, new, crate::landlock::Refer::Link)
+        {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // `vfs_link` -> `may_create(new_dir, ..)`. The OLD name is only read, so
     // it needs no directory write permission — only the directory gaining a
     // name does.
@@ -5702,90 +5823,122 @@ fn link_impl(
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
-    let (Some(old_split), Some(new_split)) = (old_path.rfind('/'), new_path.rfind('/')) else {
-        ctx.set_return(errno_ret(EINVAL)); // EINVAL
+    let Some((old_side, new_side)) = sides else {
+        ctx.set_return(errno_ret(ENOENT));
         return;
     };
-    if old_path[..old_split] != new_path[..new_split] {
-        // In the caller's mount namespace, where every check above looked.
-        let outcome = current_resolve_two_parents_absolute(
-            &old_path,
-            &new_path,
-            |_fs, old_dir, old_leaf, new_dir, new_leaf| {
-                match poll_blocking(old_dir.link_to(old_leaf, &*new_dir, new_leaf)) {
-                    // `IS_DIRSYNC(dir)`: the directory gaining the name
-                    // commits before returning.
-                    Some(Ok(())) => Some(dirsync_parent(&new_path, &*new_dir)),
-                    other => other,
-                }
-            },
-        );
+    // `IS_DIRSYNC(dir)`: the directory gaining the name commits before
+    // returning.
+    let sync = |outcome: Option<Result<(), narf_filesystem::FsError>>| match outcome {
+        Some(Ok(())) => Some(dirsync_parent(&new_path, &*new_side.parent)),
+        other => other,
+    };
+    if parent_of_abs(&old_path) != parent_of_abs(&new_path) {
+        let outcome = sync(poll_blocking(old_side.parent.link_to(
+            &old_side.leaf,
+            &*new_side.parent,
+            &new_side.leaf,
+        )));
         match outcome {
-            Some(Some(Ok(()))) => {
+            Some(Ok(())) => {
                 crate::mqueue::notify_create(&new_path, false);
                 ctx.set_return(SyscallReturn::ok(0));
             }
-            Some(Some(Err(narf_filesystem::FsError::NotFound))) => {
-                ctx.set_return(errno_ret(ENOENT))
-            }
-            Some(Some(Err(narf_filesystem::FsError::Busy))) => ctx.set_return(errno_ret(EEXIST)),
-            Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
-                ctx.set_return(errno_ret(EDQUOT))
-            }
+            Some(Err(narf_filesystem::FsError::NotFound)) => ctx.set_return(errno_ret(ENOENT)),
+            Some(Err(narf_filesystem::FsError::Busy)) => ctx.set_return(errno_ret(EEXIST)),
+            Some(Err(narf_filesystem::FsError::QuotaExceeded)) => ctx.set_return(errno_ret(EDQUOT)),
             // Same filesystem, no hard-link support: `vfs_link`'s
             // `if (!dir->i_op->link) return -EPERM;`. EXDEV is only for
             // names on different mounts (checked before the link op).
-            Some(Some(Err(narf_filesystem::FsError::Unsupported))) => {
-                ctx.set_return(errno_ret(EPERM))
-            }
+            Some(Err(narf_filesystem::FsError::Unsupported)) => ctx.set_return(errno_ret(EPERM)),
             // A read-only filesystem refusing the new name is EROFS, never
             // the EXDEV this branch's fallback reports.
-            Some(Some(Err(narf_filesystem::FsError::ReadOnly))) => ctx.set_return(errno_ret(EROFS)),
+            Some(Err(narf_filesystem::FsError::ReadOnly)) => ctx.set_return(errno_ret(EROFS)),
             // `ext4_link`'s own failures: the link limit, a full or damaged
             // filesystem, an I/O error.
-            Some(Some(Err(
+            Some(Err(
                 error @ (narf_filesystem::FsError::TooManyLinks
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
                 | narf_filesystem::FsError::Io(_)),
-            ))) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
+            )) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
             _ => ctx.set_return(errno_ret(EXDEV)),
         }
         return;
     }
-    let new_leaf = alloc::string::String::from(&new_path[new_split + 1..]);
-    let outcome = current_resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
-        match poll_blocking(parent.link(old_leaf, &new_leaf)) {
-            // `IS_DIRSYNC(dir)`: the new name commits before returning.
-            Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
-            other => other,
-        }
-    });
+    let outcome = sync(poll_blocking(
+        old_side.parent.link(&old_side.leaf, &new_side.leaf),
+    ));
     match outcome {
-        Some(Some(Ok(()))) => {
+        Some(Ok(())) => {
             crate::mqueue::notify_create(&new_path, false);
             ctx.set_return(SyscallReturn::ok(0));
         }
         // link(2) errno map: missing source → ENOENT, existing dest →
         // EEXIST, directory source / no-hard-link fs → EPERM.
-        Some(Some(Err(narf_filesystem::FsError::NotFound))) => ctx.set_return(errno_ret(ENOENT)),
-        Some(Some(Err(narf_filesystem::FsError::Busy))) => ctx.set_return(errno_ret(EEXIST)),
-        Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
-            ctx.set_return(errno_ret(EDQUOT))
-        }
+        Some(Err(narf_filesystem::FsError::NotFound)) => ctx.set_return(errno_ret(ENOENT)),
+        Some(Err(narf_filesystem::FsError::Busy)) => ctx.set_return(errno_ret(EEXIST)),
+        Some(Err(narf_filesystem::FsError::QuotaExceeded)) => ctx.set_return(errno_ret(EDQUOT)),
         // `vfs_link`: `if (!dir->i_op->link) return -EPERM;`. The generic
         // `Unsupported` -> EINVAL mapping told fontconfig's FcAtomicLock its
         // link(tmp, .LCK) was malformed instead of "no hard links here",
         // which is the errno its mkdir-lock fallback keys on.
-        Some(Some(Err(narf_filesystem::FsError::Unsupported))) => ctx.set_return(errno_ret(EPERM)),
+        Some(Err(narf_filesystem::FsError::Unsupported)) => ctx.set_return(errno_ret(EPERM)),
         // `fs/namei.c::vfs_link` surfaces the filesystem's own error rather
         // than a blanket one; the `-1` sentinel here reached userspace as
         // EPERM, which link(2) also returns legitimately (a directory source,
         // or an immutable inode), so a caller could not tell the two apart.
-        Some(Some(Err(error))) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
+        Some(Err(error)) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
         _ => ctx.set_return(errno_ret(EIO)), // -EIO
     }
+}
+
+/// `security_path_link` for a file that is linked by its descriptor: the old
+/// name is the one the file was opened by, or for `O_TMPFILE` a name in the
+/// directory it was made in.
+fn landlock_link_fd(
+    task: u64,
+    description: &crate::fd::OpenFileDescription,
+    node: &dyn narf_filesystem::FileOps,
+    new_path: &str,
+    new_dir: &dyn narf_filesystem::DirOps,
+) -> Result<(), i64> {
+    use crate::landlock::{Found, Name, Refer};
+    if !crate::landlock::restricts_files(task) {
+        return Ok(());
+    }
+    // A pipe, a socket or a memfd is on another mount than any path.
+    let old = description.name().ok_or(EXDEV)?;
+    let old_dir = resolve_dir_absolute(parent_of_abs(&old.path)).ok_or(ENOENT)?;
+    if old.deleted {
+        // The directory may be another one than the file was in.
+        let is_there = !old.orphan
+            && old
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.key == old_dir.inode_key());
+        if !is_there {
+            return Err(EACCES);
+        }
+    } else if !crate::landlock::is_at(&*old_dir, &old.path, node) {
+        // Another file, or none, has the name by now.
+        return Err(EACCES);
+    }
+    crate::landlock::path_refer(
+        task,
+        Name {
+            path: &old.path,
+            parent: &*old_dir,
+            found: Some(Found::File(node)),
+        },
+        Name {
+            path: new_path,
+            parent: new_dir,
+            found: None,
+        },
+        Refer::Link,
+    )
 }
 
 /// `path_init` under `LOOKUP_LINKAT_EMPTY`, which `linkat` sets for
@@ -5885,6 +6038,10 @@ fn link_fd_node_impl(
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -searched_lookup_errno(new_path, None);
     };
+    // `security_path_link`, before `vfs_link`.
+    if let Err(errno) = landlock_link_fd(task, &description, &*node, new_path, &*dir) {
+        return -errno;
+    }
     // `vfs_link`: `may_create_dentry(idmap, dir, new_dentry)`, asked of the
     // directory the link is made in rather than of its path a second time.
     if let Err(errno) = may_create_in(&*dir, task) {
@@ -14642,6 +14799,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                         0
                     },
                 },
+                0,
             )])
         }) == Some(true);
         assert!(installed, "reserved clone pidfd slot disappeared");
@@ -19632,7 +19790,8 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     if !crate::proc_task::dumpable(target) && !privileged {
         return false;
     }
-    true
+    // `security_ptrace_access_check`.
+    crate::landlock::may_trace(caller, target)
 }
 
 fn read_uidgid(task: u64) -> UidGid {

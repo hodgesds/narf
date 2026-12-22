@@ -2642,6 +2642,31 @@ The capability bounding set is per thread and only shrinks:
 the held sets alone, and bounds what execve and a raise of the inheritable set
 can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
 `unshare`, `setns`) starts over with a full one and default securebits.
+Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
+`landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
+layers in the task's credential, so fork, clone and exec keep it and no change
+of ids removes it. An action has to be allowed by every layer that handles it.
+File rules are kept by superblock and inode key and are looked up for the
+object and every directory above it, across mounts: opens, `O_TRUNC`,
+`truncate(2)`, exec and its interpreters, making, removing, linking and
+renaming names, and connecting to a Unix socket by path. `TRUNCATE` and
+`IOCTL_DEV` are decided by the open and stay with the open file description.
+The path is walked again for the check and has to end at the inode that the
+call acts on; the rename and link that follow act on the directories that were
+checked, and look the name up in them once more. A file that lost its name, or
+never had one, keeps the directory it was in (`fd::names` follows that
+directory when it moves) and is opened again or executed through its
+descriptor with the rights from there; once the directory is removed no rule
+applies. A file that does not say where it is, like the object of a fanotify
+event, cannot be opened again. What `fsmount` and `open_tree` return is an
+`O_PATH` descriptor. A rule holds its inode, not the superblock. A domain with
+file rules may not mount, unmount, remount, move a mount or pivot the root
+(`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP sockets. The
+scopes keep signals, `SIGIO` included, and connections to abstract Unix
+sockets inside the domain, and a tracer has to be in the tracee's domain or an
+outer one. `LANDLOCK_RESTRICT_SELF_TSYNC` gives the domain to every thread of
+the process. Denials are not written to the audit log, and the `LOG_*` flags
+change nothing.
 Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
 `security.capability` value of the file being mapped (v1/v2/v3; a v3 root id
 must map to uid 0 in the caller's user namespace or an ancestor) sets

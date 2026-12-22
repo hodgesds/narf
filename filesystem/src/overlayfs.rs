@@ -25,7 +25,7 @@ use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
     DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStatx, Stat,
+    FsMappingRange, FsStatx, InodeKey, Stat,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -1723,12 +1723,40 @@ struct OverlayDirCache {
     entries: Vec<(String, FileType)>,
 }
 
+/// The key of an inode that comes from a lower layer. The layers' inode
+/// numbers may meet each other's and the upper layer's, which keeps `dev` 0.
+fn lower_key(key: InodeKey, layer_dev: u64) -> InodeKey {
+    const LOWER: u64 = 1 << 63;
+    let dev = if key.dev == 0 { layer_dev } else { key.dev };
+    InodeKey {
+        dev: LOWER | dev,
+        ..key
+    }
+}
+
+const NO_INODE_KEY: InodeKey = InodeKey {
+    dev: 0,
+    space: 0,
+    ino: 0,
+};
+
 impl DirOps for OverlayDir {
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
             || self.lowers.first().map_or(0, |lower| lower.dir.ino()),
             |dir| dir.ino(),
         )
+    }
+
+    /// `ovl_get_inode` hashes a directory by its lower inode, which a copy-up
+    /// leaves in place, and by its upper one only when it has no lower.
+    fn inode_key(&self) -> InodeKey {
+        match self.lowers.first() {
+            Some(lower) => lower_key(lower.dir.inode_key(), lower.dir.inode_attrs().dev),
+            None => self
+                .upper_dir()
+                .map_or(NO_INODE_KEY, |upper| upper.inode_key()),
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
@@ -2392,6 +2420,13 @@ impl FileOps for OverlayFile {
 
     fn ino(&self) -> u64 {
         self.active().ino()
+    }
+
+    // LINUX-GAP: `ovl_get_inode` keeps the lower inode's identity across the
+    // copy-up of a file, through the origin the upper file records. NARF
+    // records none, so a file looked up after its copy-up is another inode.
+    fn inode_key(&self) -> InodeKey {
+        lower_key(self.lower.inode_key(), self.lower.inode_attrs().dev)
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
