@@ -7323,6 +7323,59 @@ impl Xhci {
         self.wait_bulk_in(&token, out).await
     }
 
+    /// Wait for the end of `token`, polled by `poll`, until `deadline`. One
+    /// that has not ended by then is taken off its endpoint, which can be
+    /// used again.
+    async fn finish_bulk_by(
+        &self,
+        token: &BulkToken,
+        deadline: narf_time::Deadline,
+        mut poll: impl FnMut(&Self) -> Result<Option<usize>, XhciError>,
+    ) -> Result<usize, XhciError> {
+        loop {
+            if let Some(moved) = poll(self)? {
+                return Ok(moved);
+            }
+            if deadline.expired() {
+                self.stop_bulk(token).await?;
+                return Err(XhciError::CmdTimeout);
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+
+    /// [`Self::bulk_in`] for a transfer that may take until `deadline`.
+    pub async fn bulk_in_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        out: &mut [u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, XhciError> {
+        let generation = self
+            .device_generation(slot_id)
+            .ok_or(XhciError::CmdFailed(0xFD))?;
+        let token = self.begin_bulk_in(slot_id, dci, generation, out.len())?;
+        self.finish_bulk_by(&token, deadline, |x| x.poll_bulk_in(&token, out))
+            .await
+    }
+
+    /// [`Self::bulk_out`] for a transfer that may take until `deadline`.
+    pub async fn bulk_out_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        data: &[u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, XhciError> {
+        let generation = self
+            .device_generation(slot_id)
+            .ok_or(XhciError::CmdFailed(0xFD))?;
+        let token = self.begin_bulk_out(slot_id, dci, generation, data)?;
+        self.finish_bulk_by(&token, deadline, |x| x.poll_bulk_out(&token))
+            .await
+    }
+
     /// Stage one Normal TRB on an interrupt-IN endpoint and ring the
     /// doorbell, without waiting for completion. Used to pre-arm
     /// interrupt-IN polling: the controller starts polling the

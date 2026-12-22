@@ -697,6 +697,24 @@ fn fixed_sense(info: uas::SenseInfo) -> narf_block::scsi::FixedSense {
     }
 }
 
+/// What a device answered to one command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UasReply {
+    /// The SCSI status byte.
+    pub status: u8,
+    /// Bytes moved in the data phase.
+    pub moved: usize,
+    sense: [u8; STATUS_IU_BUF],
+    sense_len: usize,
+}
+
+impl UasReply {
+    /// The sense data that came with the status, as they came.
+    pub fn sense(&self) -> &[u8] {
+        &self.sense[..self.sense_len]
+    }
+}
+
 /// One queued UAS exchange: admit, post status + data TDs on the
 /// tag's streams, send the Command IU, then poll both TDs until
 /// the Sense IU and the data phase have both landed. Returns
@@ -707,15 +725,38 @@ pub async fn uas_exchange<P: UasPipes>(
     lun: u8,
     hub_port: Option<(u8, u8)>,
     cb: &[u8],
-    mut data: UasData<'_>,
+    data: UasData<'_>,
 ) -> Result<usize, MscError> {
+    let reply = uas_command(pipes, shared, lun, hub_port, cb, data, EXCHANGE_TIMEOUT_MS).await?;
+    match reply.status {
+        STATUS_GOOD => Ok(reply.moved),
+        // Without usable sense in the IU it is a plain command
+        // failure, so the caller's REQUEST SENSE recovery runs
+        // over UAS.
+        STATUS_CHECK_CONDITION => Err(uas::parse_sense_data(reply.sense())
+            .map_or(MscError::CswStatus(1), |s| MscError::Sense(fixed_sense(s)))),
+        _ => Err(MscError::CswStatus(1)),
+    }
+}
+
+/// [`uas_exchange`] for a caller who looks at the status and the sense
+/// data, and says how long the command may take.
+pub async fn uas_command<P: UasPipes>(
+    pipes: &P,
+    shared: &UasShared,
+    lun: u8,
+    hub_port: Option<(u8, u8)>,
+    cb: &[u8],
+    mut data: UasData<'_>,
+    timeout_ms: u64,
+) -> Result<UasReply, MscError> {
     if data.len() > 4096 {
         // One TD per stream per command, staged in the stream's
         // DMA page; the MSC layer chunks to this bound already.
         return Err(MscError::BadLength);
     }
     pipes.resume_hub_port(hub_port).await;
-    let deadline = narf_time::Deadline::after_ms(EXCHANGE_TIMEOUT_MS);
+    let deadline = narf_time::Deadline::after_ms(timeout_ms);
     let tag = admit_wait(shared, lun, data.direction(), data.len() as u32, deadline).await?;
     let result = exchange_admitted(pipes, shared, lun, tag, cb, &mut data, deadline).await;
     if result.is_ok() {
@@ -732,7 +773,7 @@ async fn exchange_admitted<P: UasPipes>(
     cb: &[u8],
     data: &mut UasData<'_>,
     deadline: narf_time::Deadline,
-) -> Result<usize, MscError> {
+) -> Result<UasReply, MscError> {
     let [cmd_dci, status_dci, data_in_dci, data_out_dci] = shared.dcis;
     let slot = shared.slot_id;
     // Post the status TD first: a device may answer the Command
@@ -790,7 +831,7 @@ async fn exchange_admitted<P: UasPipes>(
     }
 
     let mut status_buf = [0u8; STATUS_IU_BUF];
-    let mut sense: Option<(u8, Option<narf_block::scsi::FixedSense>)> = None;
+    let mut reply: Option<UasReply> = None;
     let mut moved: Option<usize> = if data_token.is_none() { Some(0) } else { None };
     loop {
         if shared.state() == TransportState::Dead {
@@ -810,7 +851,7 @@ async fn exchange_admitted<P: UasPipes>(
             return Err(MscError::Xhci(xhci::XhciError::CmdTimeout));
         }
         let mut progressed = false;
-        if sense.is_none() {
+        if reply.is_none() {
             if let Some(token) = status_token.as_ref() {
                 match pipes.poll_in(token, &mut status_buf) {
                     Ok(Some(n)) => {
@@ -844,10 +885,17 @@ async fn exchange_admitted<P: UasPipes>(
                                 status,
                                 sense_len,
                             }) if u32::from(t) == tag => {
-                                let payload = &status_buf[uas::SENSE_IU_HEADER_LEN
-                                    ..uas::SENSE_IU_HEADER_LEN + sense_len as usize];
-                                let parsed = uas::parse_sense_data(payload).map(fixed_sense);
-                                sense = Some((status, parsed));
+                                let sense_len = usize::from(sense_len);
+                                let mut r = UasReply {
+                                    status,
+                                    moved: 0,
+                                    sense: [0; STATUS_IU_BUF],
+                                    sense_len,
+                                };
+                                r.sense[..sense_len].copy_from_slice(
+                                    &status_buf[uas::SENSE_IU_HEADER_LEN..][..sense_len],
+                                );
+                                reply = Some(r);
                             }
                             // Response IU for a command tag, a
                             // wrong-tag IU, or an undecodable IU:
@@ -898,21 +946,22 @@ async fn exchange_admitted<P: UasPipes>(
                 }
             }
         }
-        if let (Some((status, parsed)), Some(n)) = (sense, moved) {
+        if moved.is_none() && reply.is_some_and(|r| r.status != STATUS_GOOD) {
+            // A command that failed may never get to its data phase:
+            // take the transfer back (Linux `uas_stat_cmplt`).
+            if let Some(token) = data_token.take() {
+                if let Err(e) = pipes.stop_td(&token).await {
+                    abort_tag(pipes, shared, lun, tag, &mut status_token, &mut data_token).await;
+                    return Err(e);
+                }
+            }
+            moved = Some(0);
+        }
+        if let (Some(mut r), Some(n)) = (reply, moved) {
             let _ = shared.core.lock().data_progress(tag, n as u32);
-            shared.core.lock().complete_sense(tag, status);
-            return match status {
-                STATUS_GOOD => Ok(n),
-                STATUS_CHECK_CONDITION => match parsed {
-                    Some(sense) => Err(MscError::Sense(sense)),
-                    // No usable sense in the IU: report a plain
-                    // command failure so the caller's REQUEST
-                    // SENSE recovery runs over UAS.
-                    None => Err(MscError::CswStatus(1)),
-                },
-                STATUS_BUSY | STATUS_TASK_SET_FULL => Err(MscError::CswStatus(1)),
-                _ => Err(MscError::CswStatus(1)),
-            };
+            shared.core.lock().complete_sense(tag, r.status);
+            r.moved = n;
+            return Ok(r);
         }
         if !progressed {
             narf_scheduler::yield_now().await;
@@ -1360,10 +1409,7 @@ mod tests {
                     }
                     if let Some(sense) = st.fail_next_sense.take() {
                         let iu = Self::sense_iu(tag, STATUS_CHECK_CONDITION, &sense);
-                        // Data phase: deliver zeroes / consume out
-                        // so the exchange can finish on sense.
-                        Self::deliver(&mut st, Pipe::DataIn, u32::from(tag), alloc::vec![0u8; 512]);
-                        Self::consume_out(&mut st, u32::from(tag));
+                        // A command that fails has no data phase.
                         Self::deliver(&mut st, Pipe::Status, u32::from(tag), iu);
                         return Ok(32);
                     }
@@ -1522,6 +1568,47 @@ mod tests {
         assert_eq!(shared.state(), TransportState::Running);
     }
 
+    /// A command that fails before its data phase ends with its status, and
+    /// leaves no transfer behind.
+    fn failed_read(fixture: &Fixture, shared: &UasShared) -> Result<(), &'static str> {
+        let mut sense = [0u8; 18];
+        sense[0] = 0x70;
+        sense[2] = 0x05; // ILLEGAL REQUEST
+        sense[7] = 10;
+        sense[12] = 0x21; // out of range
+        fixture.state.lock().fail_next_sense = Some(sense);
+        let cb = [0x28, 0, 0, 0, 0x12, 0x34, 0, 0, 1, 0];
+        let mut out = [0u8; 512];
+        let reply = drive(uas_command(
+            fixture,
+            shared,
+            0,
+            None,
+            &cb,
+            UasData::In(&mut out),
+            1_000,
+        ))
+        .map_err(|_| "a command that fails has a reply")?;
+        if (reply.status, reply.moved) != (STATUS_CHECK_CONDITION, 0) {
+            return Err("status of a failed read");
+        }
+        if reply.sense() != sense {
+            return Err("the sense data must be passed on as they are");
+        }
+        let st = fixture.state.lock();
+        if !st.posted.is_empty() || !st.tmfs.is_empty() {
+            return Err("a failed command left a transfer or was aborted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_command_failing_without_data() {
+        let (fixture, shared) = fixture_shared();
+        failed_read(&fixture, &shared).unwrap();
+        assert_eq!(shared.state(), TransportState::Running);
+    }
+
     #[test]
     fn live_exchange_wrong_tag_aborts_via_tmf() {
         let (fixture, shared) = fixture_shared();
@@ -1565,6 +1652,9 @@ mod tests {
         )) {
             Ok(512) if out[0..4] == 0x1234u32.to_be_bytes() => {}
             _ => return TestResult::Fail("UAS fixture READ did not complete over streams"),
+        }
+        if let Err(e) = failed_read(&fixture, &shared) {
+            return TestResult::Fail(e);
         }
         fixture.state.lock().wrong_tag_next = true;
         let cb = [0x00, 0, 0, 0, 0, 0];
