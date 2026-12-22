@@ -2001,6 +2001,10 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,

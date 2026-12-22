@@ -594,6 +594,10 @@ impl DirOps for IdmappedDir {
         Box::pin(async move { Ok(self.file(self.inner.tmpfile(mode).await?)) })
     }
 
+    fn supports_exchange(&self) -> bool {
+        self.inner.supports_exchange()
+    }
+
     fn supports_tmpfile(&self) -> bool {
         self.inner.supports_tmpfile()
     }
@@ -678,6 +682,14 @@ impl FileOps for IdmappedFile {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         self.inner.write(offset, buf)
+    }
+
+    fn write_refers_to(&self, buf: &[u8]) -> Option<(u64, usize)> {
+        self.inner.write_refers_to(buf)
+    }
+
+    fn write_referring<'a>(&'a self, buf: &'a [u8], referred: &'a [u8]) -> FsFuture<'a, usize> {
+        self.inner.write_referring(buf, referred)
     }
 
     fn sync_io(&self) -> bool {
@@ -904,6 +916,18 @@ impl FileOps for IdmappedFile {
 
     fn bmap<'a>(&'a self, block: u64, block_size: u32) -> FsFuture<'a, u64> {
         self.inner.bmap(block, block_size)
+    }
+
+    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        self.inner.swap_device()
+    }
+
+    fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.pin_blocks()
+    }
+
+    fn unpin_blocks(&self) {
+        self.inner.unpin_blocks()
     }
 
     fn setup_mapping<'a>(

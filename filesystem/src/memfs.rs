@@ -3971,6 +3971,10 @@ impl DirOps for MemDir {
         Box::pin(async move { self.rename_entry(old_name, self, new_name, 0) })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,
@@ -4084,6 +4088,8 @@ impl DirOps for MemDir {
     fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
+            // The inode itself, not a mount's view of its owners.
+            let node = node.unmapped().unwrap_or(node);
             // `fs/namei.c::vfs_link`: `if (dir->i_sb != inode->i_sb) return
             // -EXDEV;`. A hard link cannot span filesystems, and this is the
             // only place that can tell — by the time the node arrives it is a
@@ -4110,8 +4116,6 @@ impl DirOps for MemDir {
             if !source_sb.is_anonymous() && !Arc::ptr_eq(&self.superblock, source_sb) {
                 return Err(FsError::CrossDevice);
             }
-            // The inode itself, not a mount's view of its owners.
-            let node = node.unmapped().unwrap_or(node);
             let mut g = self.entries.lock();
             // linkat NEVER replaces an existing name (like `link` above).
             if g.contains_key(name) {
