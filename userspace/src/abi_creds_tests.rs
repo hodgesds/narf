@@ -1610,6 +1610,82 @@ fn smoke_abi_caps_capset_inheritable_bounded() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_caps_capset_inheritable_bounded);
 
+/// `mk_kernel_cap`: capability bits that do not exist are dropped before any
+/// rule looks at them, so all ones asks for every capability there is.
+fn smoke_abi_caps_capset_ignores_unknown_bits() -> TestResult {
+    with_setup(|| {
+        const EVERY_CAP: u64 = (1 << 41) - 1;
+        set_caps(EVERY_CAP, EVERY_CAP);
+        if do_capset(!0, !0, !0) != Some(0) {
+            return Err("capset with all ones must not fail for a full credential");
+        }
+        match do_capget()? {
+            (EVERY_CAP, EVERY_CAP, EVERY_CAP) => Ok(()),
+            _ => Err("capset stored capability bits that do not exist"),
+        }
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_caps_capset_ignores_unknown_bits);
+
+/// `securebits_need_setpcap`: the two exec bits, which only an interpreter
+/// reads, need no CAP_SETPCAP. Their locks hold all the same, and a call that
+/// changes nothing does need it.
+fn smoke_abi_caps_exec_securebits_are_unprivileged() -> TestResult {
+    with_setup(|| {
+        const PR_GET_SECUREBITS: u64 = 27;
+        const PR_SET_SECUREBITS: u64 = 28;
+        const RESTRICT_FILE: u64 = 1 << 8;
+        const RESTRICT_FILE_LOCKED: u64 = 1 << 9;
+        const DENY_INTERACTIVE: u64 = 1 << 10;
+        let set = |bits| call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, bits));
+        drop_all_caps();
+        if set(RESTRICT_FILE | RESTRICT_FILE_LOCKED) != Some(0) {
+            return Err("the exec securebits must need no CAP_SETPCAP");
+        }
+        if set(RESTRICT_FILE | RESTRICT_FILE_LOCKED) != Some(-1) {
+            return Err("setting the same securebits needs CAP_SETPCAP");
+        }
+        if set(RESTRICT_FILE_LOCKED) != Some(-1) || set(0) != Some(-1) {
+            return Err("a locked exec securebit was changed");
+        }
+        let both = RESTRICT_FILE | RESTRICT_FILE_LOCKED | DENY_INTERACTIVE;
+        if set(both | 1) != Some(-1) {
+            return Err("SECURE_NOROOT needs CAP_SETPCAP next to an exec bit too");
+        }
+        if set(both) != Some(0) {
+            return Err("the second exec securebit must be independent of the first");
+        }
+        if call(Syscall::Prctl.raw(), a0(PR_GET_SECUREBITS)) != Some(both as i64) {
+            return Err("PR_GET_SECUREBITS did not read back the exec securebits");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_exec_securebits_are_unprivileged
+);
+
+/// Every PR_CAP_AMBIENT operation wants its unused arguments to be zero.
+fn smoke_abi_caps_ambient_rejects_extra_arguments() -> TestResult {
+    with_setup(|| {
+        const PR_CAP_AMBIENT: u64 = 47;
+        for (op, cap) in [(1, 7), (2, 7), (3, 7), (4, 0)] {
+            for (arg4, arg5) in [(1, 0), (0, 1)] {
+                let args = a4(PR_CAP_AMBIENT, op, cap, arg4, arg5);
+                if call(Syscall::Prctl.raw(), args) != Some(-22) {
+                    return Err("PR_CAP_AMBIENT with a fourth or fifth argument: want -EINVAL");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_ambient_rejects_extra_arguments
+);
+
 // ── the capability bounding set (security/commoncap.c) ───────────────
 
 const PR_CAPBSET_READ: u64 = 23;
@@ -1663,6 +1739,13 @@ fn smoke_abi_caps_bounding_set_drop_is_read_back() -> TestResult {
         match do_capget()? {
             (e, p, 0) if e == CAP_SETPCAP_BIT && p == CAP_SETPCAP_BIT | CAP_SYS_ADMIN_BIT => {}
             _ => return Err("PR_CAPBSET_DROP must leave the held sets alone"),
+        }
+        // `/proc/<pid>/status` CapBnd.
+        let query = narf_filesystem::procfs::TaskInfoQuery::Basic;
+        let info = crate::handlers::proc_task_info(FAKE_TASK, query)
+            .ok_or("no /proc entry for the test task")?;
+        if info.caps[3] != ((1 << (CAP_LAST_CAP + 1)) - 1) & !CAP_SYS_ADMIN_BIT {
+            return Err("CapBnd does not show the drop");
         }
         // copy_creds: the child is bounded as its parent is.
         const CHILD: u64 = 0xCAB5;
@@ -1755,13 +1838,30 @@ fn smoke_abi_caps_bounding_set_is_the_user_namespaces_own() -> TestResult {
     with_setup(|| {
         const CLONE_NEWUSER: u64 = 0x1000_0000;
         const PR_SET_SECUREBITS: u64 = 28;
+        const PR_GET_SECUREBITS: u64 = 27;
+        const NOROOT_AND_LOCK: u64 = 0b11;
         const CAP_SYS_ADMIN: u64 = 21;
-        drop_all_caps();
-        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, 1)) != Some(-1) {
+        set_caps(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT);
+        if capbset(PR_CAPBSET_DROP, CAP_SYS_ADMIN) != Some(0) {
+            return Err("PR_CAPBSET_DROP with CAP_SETPCAP must succeed");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, NOROOT_AND_LOCK)) != Some(0) {
+            return Err("PR_SET_SECUREBITS with CAP_SETPCAP must succeed");
+        }
+        if do_capset(0, 0, 0) != Some(0) {
+            return Err("giving up every capability failed");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, NOROOT_AND_LOCK)) != Some(-1) {
             return Err("PR_SET_SECUREBITS without CAP_SETPCAP: want -EPERM");
         }
         if call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER)) != Some(0) {
             return Err("unshare(CLONE_NEWUSER) failed");
+        }
+        if capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(1) {
+            return Err("a new user namespace must start with the full bounding set");
+        }
+        if call(Syscall::Prctl.raw(), a0(PR_GET_SECUREBITS)) != Some(0) {
+            return Err("a new user namespace must start with the default securebits");
         }
         if capbset(PR_CAPBSET_DROP, CAP_SYS_ADMIN) != Some(0)
             || capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(0)

@@ -89,7 +89,9 @@ pub(crate) fn sys_capset(ctx: &mut dyn TrapContext) {
         } else {
             0
         };
-        *slot = lo | (hi << 32);
+        // `mk_kernel_cap`: a bit past CAP_LAST_CAP is dropped, not refused, so
+        // that "everything" can be asked for as all ones.
+        *slot = (lo | (hi << 32)) & CAP_FULL_SET;
     }
     let [effective, permitted, inheritable] = requested;
     // `security/commoncap.c::cap_capset` — this call used to write whatever

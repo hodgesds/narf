@@ -242,7 +242,12 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
         PR_CAP_AMBIENT => {
             // arg_a selects the sub-operation; arg_b is the capability
             // number for RAISE / LOWER / IS_SET (unused by CLEAR_ALL,
-            // which Linux requires to be called with cap==0).
+            // which Linux requires to be called with cap==0). The last two
+            // arguments are zero for all of them.
+            if args.arg3 != 0 || args.arg4 != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
             match arg_a {
                 PR_CAP_AMBIENT_CLEAR_ALL => {
                     if arg_b != 0 {
@@ -309,7 +314,7 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(s.securebits));
         }
         PR_SET_SECUREBITS => {
-            // Stored-not-enforced. PR_SET_SECUREBITS is handled by the LSM
+            // PR_SET_SECUREBITS is handled by the LSM
             // hook, not the prctl switch — `security/commoncap.c::
             // cap_task_prctl` runs first (via `security_task_prctl`) and
             // returns -ENOSYS only for options it does not claim:
@@ -322,9 +327,9 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             //                     return -EPERM;
             //
             // Case [3] is the "unsupported bits" arm, and its errno is
-            // **EPERM**, not EINVAL. SECURE_ALL_BITS is bits 0/2/4/6 and
+            // **EPERM**, not EINVAL. SECURE_ALL_BITS is bits 0/2/4/6/8/10 and
             // SECURE_ALL_LOCKS is those shifted left one, so the union is
-            // exactly the 0xFF mask below. libcap's `cap_set_secbits()`
+            // exactly 0xFFF. libcap's `cap_set_secbits()`
             // reports EINVAL as "this kernel is too old to know that bit"
             // and EPERM as "you lack CAP_SETPCAP" — the second is what a
             // caller poking at a bit outside the mask must see, or it
@@ -333,9 +338,10 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // whose lock is set and [2] refuses CLEARING a lock — together
             // they are what makes a securebit one-way, which is the entire
             // security property: a sandbox that locks NOROOT must not be
-            // talked out of it later. [4] is CAP_SETPCAP in the own user namespace,
-            // because changing a securebit changes how every later
-            // capability decision is made.
+            // talked out of it later. [4] is CAP_SETPCAP in the own user
+            // namespace, because changing a securebit changes how every later
+            // capability decision is made. The two exec bits that only an
+            // interpreter reads change nothing in the kernel and go without.
             if securebits_change_permitted(task, arg_a) {
                 set_task_securebits(task, arg_a);
                 ctx.set_return(SyscallReturn::ok(0));
