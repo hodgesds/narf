@@ -90,7 +90,7 @@ The defaults you are most likely to override:
 | Method | Default | When to override |
 | --- | --- | --- |
 | `ino(&self) -> u64` | `0` | stable on-disk inode numbers |
-| `inode_key(&self) -> InodeKey` | `ino()` alone | filesystems with several inode number spaces |
+| `inode_key(&self) -> InodeKey` | `ino()` alone | filesystems with several inode number spaces, or that use a number again while the old inode is in use |
 | `stat_async` / `statx_async` | sync stat / `Unsupported` | disk or remote metadata |
 | `truncate` | `Unsupported` | resizable files |
 | `fsync` / `syncfs` | success | durability barriers |

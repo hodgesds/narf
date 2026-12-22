@@ -2185,14 +2185,27 @@ fn open_impl_reserved(
         // filesystem pathname to walk. The proc magic link therefore obtains
         // another reference to the same object, with a fresh per-open
         // description and the caller's requested status/fd flags.
-        let ops =
-            fd::with_table(owner, |table| table.get(n).map(|entry| entry.ops.clone())).flatten();
-        let Some(ops) = ops else {
+        let opened = fd::with_table(owner, |table| {
+            let ops = table.get(n)?.ops.clone();
+            Some((ops, table.description(n)?))
+        })
+        .flatten();
+        let Some((ops, description)) = opened else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
             ctx.set_return(errno_ret(ENOENT));
             return;
         };
+        // An `O_PATH` open has no `security_file_open`.
+        if flags & crate::fd::O_PATH as u64 == 0 {
+            match crate::landlock::reopen(task, &description, &*ops, landlock_open) {
+                Ok(denied) => reservation.deny_landlock(denied),
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
+        }
         let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
             crate::fd::FD_CLOEXEC
         } else {
@@ -2370,6 +2383,7 @@ fn open_impl_reserved(
                             n,
                             path,
                             current_mount_id_at(path),
+                            dir.inode_key(),
                         );
                         ctx.set_return(SyscallReturn::ok(n as u64));
                     }
@@ -3636,9 +3650,14 @@ fn fanotify_read_to_user(
     let mut resolved = alloc::vec::Vec::with_capacity(events.len());
     let mut fd_count = 0usize;
     for (path, mask, pid) in events {
-        let ops = fanotify_resolve_object(&path);
-        fd_count += usize::from(ops.is_some());
-        resolved.push((ops, mask, pid));
+        // `create_fd` opens the object as the reader (`dentry_open`), who may
+        // not be allowed to: the event then comes without a descriptor.
+        let opened = fanotify_resolve_object(&path).and_then(|ops| {
+            let denied = fanotify_landlock(task, &path, &*ops).ok()?;
+            Some((ops, denied))
+        });
+        fd_count += usize::from(opened.is_some());
+        resolved.push((opened, mask, pid));
     }
     // Reserving the batch is `get_unused_fd_flags` repeated: if the task's
     // RLIMIT_NOFILE cannot cover every object in this drain, the read fails
@@ -3656,13 +3675,13 @@ fn fanotify_read_to_user(
     let mut installs = alloc::vec::Vec::with_capacity(fd_count);
     let mut staging =
         alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
-    for (ops, mask, pid) in resolved {
-        let fd = match ops {
-            Some(ops) => {
+    for (opened, mask, pid) in resolved {
+        let fd = match opened {
+            Some((ops, denied)) => {
                 let fd = reserved_iter
                     .next()
                     .expect("one reservation per resolved fanotify object");
-                installs.push((fd, ops));
+                installs.push((fd, ops, denied));
                 fd as i32
             }
             None => -1,
@@ -3677,16 +3696,14 @@ fn fanotify_read_to_user(
     let installed = fd::with_table(task, |table| {
         let entries = installs
             .into_iter()
-            .map(|(fd, ops)| {
-                (
-                    fd,
-                    fd::FdEntry {
-                        ops,
-                        offset: 0,
-                        flags: 0,
-                        status_flags: crate::fd::O_RDONLY,
-                    },
-                )
+            .map(|(fd, ops, denied)| {
+                let entry = fd::FdEntry {
+                    ops,
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDONLY,
+                };
+                (fd, entry, denied)
             })
             .collect();
         table.install_reserved_batch(entries)
@@ -3746,19 +3763,33 @@ fn fanotify_resolve_object(abs: &str) -> Option<Arc<dyn narf_filesystem::FileOps
     poll_blocking(narf_filesystem::resolve_async(root, &rel))?.ok()
 }
 
+/// `security_file_open` for an object of [`fanotify_resolve_object`] that `task`
+/// is to read: which optional rights the open file does not get.
+fn fanotify_landlock(
+    task: u64,
+    abs: &str,
+    ops: &dyn narf_filesystem::FileOps,
+) -> Result<u32, i64> {
+    let open = crate::landlock::OpenFor {
+        read: true,
+        ..Default::default()
+    };
+    let dir = ops.as_dir();
+    let found = match dir.as_deref() {
+        Some(dir) => crate::landlock::Found::Dir(dir),
+        None => crate::landlock::Found::File(ops),
+    };
+    crate::landlock::file_open(task, abs, found, open)
+}
+
 /// Resolve `abs` and install a fresh read fd for open_by_handle_at. `Err` is a
 /// positive errno.
 fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
     let ops = fanotify_resolve_object(abs).ok_or(ESTALE)?;
     // `do_open_by_handle_at` opens through `path_openat`, with its
     // `security_file_open`.
-    let open = crate::landlock::OpenFor {
-        read: true,
-        ..Default::default()
-    };
-    let file = crate::landlock::Found::File(&*ops);
-    let landlock_denied = crate::landlock::file_open(task, abs, file, open)?;
-    let mut reservation = fd::reserve(task).ok_or(ESTALE)?;
+    let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
+    let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
     reservation.deny_landlock(landlock_denied);
     let entry = fd::FdEntry {
         ops,
@@ -3766,7 +3797,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         flags: 0,
         status_flags: crate::fd::O_RDONLY,
     };
-    reservation.install(entry).ok_or(ESTALE)
+    reservation.install(entry).ok_or(EMFILE)
 }
 
 // ── File handles: name_to_handle_at / open_by_handle_at ─────────────
@@ -14390,6 +14421,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                         0
                     },
                 },
+                0,
             )])
         }) == Some(true);
         assert!(installed, "reserved clone pidfd slot disappeared");

@@ -82,7 +82,9 @@ pub mod bpffs;
 pub mod caller;
 pub mod killable;
 pub mod sync_wait;
-pub use super_active::{flush_deactivations, sync_filesystem, SuperActive};
+pub use super_active::{
+    active_of, flush_deactivations, sync_filesystem, HeldInode, InodeHold, SuperActive,
+};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
@@ -3098,12 +3100,16 @@ pub const POLL_WRBAND: u32 = 0x0200;
 /// for one inode reports the same key, and two inodes of one superblock never
 /// share one. An `ino` of 0 means the filesystem cannot tell its inodes apart;
 /// such a key names nothing.
+///
+/// A key names its inode for as long as an object for the inode exists. After
+/// that, a new inode may get the same key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InodeKey {
     /// Tells apart the layers of a filesystem stacked on others, whose inode
     /// numbers come from below (overlayfs); 0 elsewhere.
     pub dev: u64,
-    /// The inode number space within the superblock: a btrfs subvolume.
+    /// The inode number space within the superblock: a btrfs subvolume, or
+    /// what tells an inode from an earlier one with the same number.
     pub space: u64,
     /// The inode number.
     pub ino: u64,
@@ -7072,10 +7078,13 @@ impl fmt::Debug for Mount {
 /// `Mount`. The pinned walk's follow-down needs `id` + `root`; the
 /// `..`-up crossing (Linux `follow_up`) needs `mountpoint` + `parent`;
 /// rendering a walked dentry back to a host path needs `path`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MountLink {
     /// This attachment's mount id.
     pub id: u64,
+    /// The filesystem as this attachment shows it: a bind mount's starts at
+    /// the bound directory ([`FsInstance::show_root`]).
+    pub fs: Arc<dyn FsInstance>,
     /// Canonical root dentry of the attachment (`vfsmount::mnt_root`).
     pub root: Arc<Dentry>,
     /// The directory dentry the attachment is grafted at
@@ -7100,10 +7109,21 @@ pub struct MountLink {
     pub root_is_file: bool,
 }
 
+impl fmt::Debug for MountLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountLink")
+            .field("id", &self.id)
+            .field("path", &self.path.as_str())
+            .field("fs", &self.fs.name())
+            .finish_non_exhaustive()
+    }
+}
+
 impl MountLink {
     fn from_mount(mount: &Mount) -> Self {
         Self {
             id: mount.id,
+            fs: Arc::clone(&mount.fs),
             root: mount.root.clone(),
             mountpoint: mount.mountpoint.clone(),
             parent: mount.parent,

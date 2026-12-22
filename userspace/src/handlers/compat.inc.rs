@@ -3906,8 +3906,14 @@ fn do_execve_resolved(
             let fs_path = fd_path_string_of(t, n).filter(|p| p.starts_with('/'));
             if let Some(real) = fs_path {
                 path_owned = real;
-            } else if let Some(bytes) = read_fd_image(t, n) {
-                image_override = Some(bytes);
+            } else {
+                if let Err(errno) = crate::landlock::reopen_to_execute(t, n) {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+                if let Some(bytes) = read_fd_image(t, n) {
+                    image_override = Some(bytes);
+                }
             }
         }
     }

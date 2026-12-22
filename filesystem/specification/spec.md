@@ -940,9 +940,15 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
 - `DirOps::inode_key` and `FileOps::inode_key` name the inode within its
   superblock, as the address of a `struct inode` does in Linux: every object
   for one inode returns the same `InodeKey { dev, space, ino }`, and two
-  inodes of one superblock never share one. `space` is a btrfs subvolume, and
+  inodes of one superblock never share one while an object for each exists.
+  `space` is a btrfs subvolume, or what tells a file from an earlier one with
+  the same number (FAT, exFAT, minix, `/proc/<pid>`), and
   `dev` tells the layers of an overlay apart. An `ino` of 0 says that the
   filesystem cannot name its inodes. Landlock rules are kept by this key.
+- `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
+  another, until the `InodeHold` is dropped. It does not keep the superblock
+  active: the shutdown lets every held inode go before its final sync, as
+  Linux's `security_sb_delete` does.
 - `dcache_case_insensitive` declares that a directory's names are
   case-insensitive: names differing only in letter case denote one entry.
   It defaults to `false` (byte-exact dcache keys) and must be wait-free.

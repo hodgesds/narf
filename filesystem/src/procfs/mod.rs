@@ -184,6 +184,16 @@ pub(crate) fn pid_entry_ino(pid: u64, name: &str) -> u64 {
     proc_pid_ino(pid_dir_ino(pid), name)
 }
 
+/// The key of the inode `ino` in the directory of the process or thread `task`:
+/// a later one with the same number has other inodes.
+fn process_inode_key(task: u64, ino: u64) -> crate::InodeKey {
+    crate::InodeKey {
+        dev: 0,
+        space: task_ops::ops().map_or(0, |ops| ops.instance(task)),
+        ino,
+    }
+}
+
 /// Inode of the registry entry at `components` (relative to `/proc`).
 fn registry_ino(components: &[&str]) -> u64 {
     components
@@ -2435,6 +2445,9 @@ impl core::fmt::Debug for ProcPidFile {
 }
 
 impl FileOps for ProcPidFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2723,6 +2736,9 @@ impl ProcPidDir {
 }
 
 impl DirOps for ProcPidDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino())
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2816,6 +2832,9 @@ const NS_NAMES: &[(&str, u8)] = &[
 ];
 
 impl DirOps for ProcNsDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2848,6 +2867,9 @@ impl DirOps for ProcNsDir {
 }
 
 impl FileOps for ProcNsLink {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2903,6 +2925,9 @@ struct ProcAttrDir {
 }
 
 impl DirOps for ProcAttrDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.pid, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2980,6 +3005,9 @@ struct ProcIdMapFile {
 }
 
 impl FileOps for ProcIdMapFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }

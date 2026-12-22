@@ -29,6 +29,7 @@ const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
 const O_TRUNC: u64 = 0o1000;
 const O_PATH: u64 = 0o1000_0000;
+const O_TMPFILE: u64 = 0o2020_0000;
 
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
@@ -543,6 +544,67 @@ kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_refer);
 
 /// `TRUNCATE` is checked by path, by `O_TRUNC`, and for `ftruncate(2)` by the
 /// open that gave the descriptor.
+/// A file without a name is opened again through its descriptor with the rights
+/// of the directory it was in, wherever that is by then.
+fn smoke_abi_landlock_reopen_nameless() -> TestResult {
+    with_tree(|| {
+        let reopen = |fd: i64| open(&format!("/proc/self/fd/{fd}"), O_RDONLY);
+        let rules = ruleset(fs::READ_FILE, 0, 0)?;
+        allow(rules, "/ll/a", fs::READ_FILE)?;
+        let shown = open_with("/ll/a/f", O_PATH);
+        let hidden = open_with("/ll/b/f", O_PATH);
+        let tmpfile = open_with("/ll/b", O_TMPFILE | O_RDWR);
+        if shown < 0 || hidden < 0 || tmpfile < 0 {
+            return Err("could not open the files");
+        }
+        restrict(rules)?;
+        for file in ["/ll/a/f", "/ll/b/f"] {
+            expect(unlink(file, 0), 0, "unlink")?;
+        }
+        expect(reopen(shown), 0, "a nameless file of an allowed directory")?;
+        expect(
+            reopen(hidden),
+            EACCES,
+            "a nameless file of another directory",
+        )?;
+        expect(reopen(tmpfile), EACCES, "a file that never had a name")?;
+        // Another directory at the old path does not change that.
+        expect(rename("/ll/b", "/ll/c"), 0, "rename")?;
+        expect(rename("/ll/a", "/ll/b"), 0, "rename")?;
+        expect(reopen(shown), 0, "after its directory moved")?;
+        expect(
+            reopen(hidden),
+            EACCES,
+            "an allowed directory has the old path",
+        )?;
+        // Nor does one that is made after the file's directory was removed.
+        expect(unlink("/ll/c", AT_REMOVEDIR), 0, "rmdir")?;
+        expect(rename("/ll/b", "/ll/c"), 0, "rename")?;
+        expect(reopen(hidden), EACCES, "a file of a removed directory")
+    })
+}
+kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_reopen_nameless);
+
+/// NARF's own `listdir` reads a directory without a descriptor.
+fn smoke_abi_landlock_listdir() -> TestResult {
+    with_tree(|| {
+        let mut buf = [0u8; 128];
+        let mut list = |path: &str| {
+            let (path, len) = (path.as_ptr() as u64, path.len() as u64);
+            let (buf, size) = (buf.as_mut_ptr() as u64, buf.len() as u64);
+            sys(Syscall::Listdir, a4(path, len, 0, buf, size))
+        };
+        let rules = ruleset(fs::READ_DIR, 0, 0)?;
+        allow(rules, "/ll/a", fs::READ_DIR)?;
+        restrict(rules)?;
+        if list("/ll/a") <= 0 {
+            return Err("an allowed directory could not be listed");
+        }
+        expect(list("/ll/b"), EACCES, "another directory")
+    })
+}
+kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_listdir);
+
 fn smoke_abi_landlock_truncate() -> TestResult {
     with_tree(|| {
         let before = open_with("/ll/b/f", O_RDWR);

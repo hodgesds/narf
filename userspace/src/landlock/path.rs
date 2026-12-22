@@ -19,7 +19,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_filesystem::{Dentry, DirOps, FileOps, InodeKey, MountLink, PinnedMountLookup};
+use narf_filesystem::{
+    Dentry, DirOps, FileOps, FsInstance, InodeKey, MountLink, PinnedMountLookup, SuperActive,
+};
 
 use super::{Found, Node};
 use crate::handlers::{
@@ -52,7 +54,7 @@ pub(super) struct Directory {
     /// The id of that mount.
     pub(super) mount: u64,
     superblock: usize,
-    /// Its path within the mount, without a trailing slash.
+    /// Its path within the filesystem, without a trailing slash.
     place: String,
 }
 
@@ -75,7 +77,7 @@ impl Directory {
     }
 }
 
-fn key_of(found: Found<'_>) -> InodeKey {
+pub(super) fn key_of(found: Found<'_>) -> InodeKey {
     match found {
         Found::Dir(dir) => dir.inode_key(),
         Found::File(file) => file.inode_key(),
@@ -97,13 +99,36 @@ fn superblock_of(mount: &MountLink) -> usize {
     Arc::as_ptr(&mount.active) as usize
 }
 
-/// Where `dentry` is within `mount`, without a trailing slash.
-fn place_of(dentry: &Dentry, mount: &MountLink) -> String {
-    let mut place = Dentry::d_path(dentry, &mount.root).unwrap_or_default();
-    if place == "/" {
-        place.clear();
+/// Where the root of the mount `fs` is within the filesystem, without a trailing
+/// slash. The mounts of one filesystem need not start at the same directory.
+fn place_of_root(fs: &dyn FsInstance) -> String {
+    let mut place = fs.show_root();
+    if place.ends_with('/') {
+        place.pop();
     }
     place
+}
+
+/// Where `dentry`, which is on `mount`, is within the filesystem, without a
+/// trailing slash.
+fn place_of(dentry: &Dentry, mount: &MountLink) -> String {
+    let mut place = place_of_root(&*mount.fs);
+    let below = Dentry::d_path(dentry, &mount.root).unwrap_or_default();
+    if below != "/" {
+        place.push_str(&below);
+    }
+    place
+}
+
+/// The node of `found`, the root of the mount `fs`.
+pub(super) fn root_node(
+    superblock: &Arc<SuperActive>,
+    fs: &dyn FsInstance,
+    found: Found<'_>,
+) -> Node {
+    node(Arc::as_ptr(superblock) as usize, key_of(found), || {
+        place_of_root(fs)
+    })
 }
 
 /// What the walk of a path came to.
@@ -200,7 +225,7 @@ fn file_nodes(path: &str, file: &dyn FileOps) -> Option<Vec<Node>> {
     if let Some(walked) = walk(path).filter(|walked| walked.file_mount) {
         let (_, mount) = walked.above.first()?;
         let mut nodes = directory_nodes(&walked.above[1..]);
-        nodes.insert(0, node(superblock_of(mount), key_of(found), String::new));
+        nodes.insert(0, root_node(&mount.active, &*mount.fs, found));
         return Some(nodes);
     }
     let name = last_of(path);
@@ -220,4 +245,41 @@ fn file_nodes(path: &str, file: &dyn FileOps) -> Option<Vec<Node>> {
     });
     nodes.insert(0, leaf);
     Some(nodes)
+}
+
+/// The nodes for the file `ops`, open as `description`, that has no name any
+/// more: the file, the directory it was in and those above that.
+pub(super) fn nodes_of_deleted(
+    description: &crate::fd::OpenFileDescription,
+    ops: &dyn FileOps,
+) -> Option<Vec<Node>> {
+    (0..ATTEMPTS).find_map(|_| {
+        let name = description.name().filter(|name| !name.orphan)?;
+        let walked = walk(parent_of(&name.path))?;
+        let (dentry, mount) = walked.above.first()?;
+        // The directory may just have moved, and another be in its place.
+        if walked.file_mount || Some(dentry.directory()?.inode_key()) != name.parent {
+            return None;
+        }
+        let mut nodes = directory_nodes(&walked.above);
+        let leaf = node(superblock_of(mount), key_of(Found::File(ops)), || {
+            alloc::format!("{}/{}", place_of(dentry, mount), last_of(&name.path))
+        });
+        nodes.insert(0, leaf);
+        Some(nodes)
+    })
+}
+
+/// The object that the resolved path `path` leads to, if that is `file`: what
+/// the filesystem has there, where opening a device, pipe or socket makes
+/// something else.
+pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<Arc<dyn FileOps>> {
+    let walked = walk(parent_of(path))?;
+    let dir = walked.above.first()?.0.directory()?;
+    let name = last_of(path);
+    let there = match dir.lookup(name) {
+        Some(there) => there,
+        None => poll_io_to_completion(dir.lookup_async(name))?.ok()?,
+    };
+    (there.ino() == file.ino()).then_some(there)
 }

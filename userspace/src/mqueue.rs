@@ -877,7 +877,13 @@ pub(crate) fn mount_reference(
 /// `fd` was just opened with `O_TMPFILE` inside the directory `dir`:
 /// `d_tmpfile` names the inode `#<ino>` there and never links it, so the
 /// file reads `<dir>/#<ino> (deleted)`.
-pub(crate) fn register_fd_tmpfile(task: u64, fd: u32, dir: &str, mount_id: Option<u64>) {
+pub(crate) fn register_fd_tmpfile(
+    task: u64,
+    fd: u32,
+    dir: &str,
+    mount_id: Option<u64>,
+    parent: narf_filesystem::InodeKey,
+) {
     let opened = crate::fd::with_table(task, |t| {
         t.get(fd).map(|e| e.ops.clone()).zip(t.description(fd))
     })
@@ -885,7 +891,7 @@ pub(crate) fn register_fd_tmpfile(task: u64, fd: u32, dir: &str, mount_id: Optio
     if let Some((ops, description)) = opened {
         let path = alloc::format!("{}/#{}", dir.trim_end_matches('/'), ops.ino());
         description.hold_mount(mount_reference(task, dir, mount_id).map(|(_, active)| active));
-        crate::fd::names::bind_unlinked(&description, path, mount_id);
+        crate::fd::names::bind_unlinked(&description, path, mount_id, parent);
     }
 }
 

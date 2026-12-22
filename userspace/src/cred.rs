@@ -233,20 +233,26 @@ fn exchange(
     next: impl FnOnce(Option<&Arc<Cred>>) -> Option<Arc<Cred>>,
 ) -> Option<Arc<Cred>> {
     let mut next = Some(next);
-    let old = crate::task::with_task_local(task, |t| {
-        let mut slot = t.cred.0.lock();
-        let next = next.take().and_then(|next| next(slot.cred.as_ref()));
-        if !slot.released {
-            count(slot.cred.as_deref(), next.as_deref());
-        }
-        let ids = next.as_deref().unwrap_or(&INIT_CRED).ids;
-        t.cache_effective_ids((ids.euid, ids.egid));
-        core::mem::replace(&mut slot.cred, next)
-    });
+    let old = crate::task::with_task_local(task, |t| exchange_of(t, next.take()));
     match (old, next) {
         (None, Some(next)) => exchange_unbound(task, next),
         (old, _) => old.flatten(),
     }
+}
+
+/// [`exchange`] for the task `t`.
+fn exchange_of(
+    t: &crate::task::Task,
+    next: Option<impl FnOnce(Option<&Arc<Cred>>) -> Option<Arc<Cred>>>,
+) -> Option<Arc<Cred>> {
+    let mut slot = t.cred.0.lock();
+    let next = next.and_then(|next| next(slot.cred.as_ref()));
+    if !slot.released {
+        count(slot.cred.as_deref(), next.as_deref());
+    }
+    let ids = next.as_deref().unwrap_or(&INIT_CRED).ids;
+    t.cache_effective_ids((ids.euid, ids.egid));
+    core::mem::replace(&mut slot.cred, next)
 }
 
 fn exchange_unbound(
@@ -294,14 +300,29 @@ pub(crate) fn with_landlock<R>(task: u64, ask: impl Fn(Option<&Arc<Domain>>) -> 
     read(task, |cred| ask(cred.landlock.as_ref()))
 }
 
-/// Put `task`, or another thread of its process, into `domain`. Returns the
-/// credential that had the domain before, to be dropped where files may be
-/// closed.
+fn in_domain(current: Option<&Arc<Cred>>, domain: Option<Arc<Domain>>) -> Option<Arc<Cred>> {
+    let mut next = current.map_or(&INIT_CRED, Arc::as_ref).clone();
+    next.landlock = domain;
+    Some(Arc::new(next))
+}
+
+/// Put the calling `task` into `domain`. Returns the credential that had the
+/// domain before, to be dropped where files may be closed.
 pub(crate) fn set_landlock(task: u64, domain: Option<Arc<Domain>>) -> Option<Arc<Cred>> {
-    exchange(task, |current| {
-        let mut next = current.map_or(&INIT_CRED, Arc::as_ref).clone();
-        next.landlock = domain;
-        Some(Arc::new(next))
+    exchange(task, |current| in_domain(current, domain))
+}
+
+/// [`set_landlock`] for another thread of the process. `None` if it is gone:
+/// then nothing is left behind for its id.
+pub(crate) fn set_thread_landlock(
+    thread: u64,
+    domain: Option<Arc<Domain>>,
+) -> Option<Option<Arc<Cred>>> {
+    crate::task::with_task_local(thread, |t| {
+        exchange_of(
+            t,
+            Some(|current: Option<&Arc<Cred>>| in_domain(current, domain)),
+        )
     })
 }
 
@@ -374,7 +395,16 @@ impl Cred {
 
 /// `copy_creds`: `to` gets `from`'s credential, the same object.
 pub(crate) fn share(from: u64, to: u64) {
-    publish(to, get(from));
+    loop {
+        let cred = get(from);
+        publish(to, cred.clone());
+        // Another thread of the process may have put both into a domain in the
+        // meantime ([`set_landlock`]), and `to` is out of it again now.
+        let now = get(from);
+        if now.as_ref().map(Arc::as_ptr) == cred.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+    }
 }
 
 /// The id `task` is gone. Only an id without a `Task` has anything left

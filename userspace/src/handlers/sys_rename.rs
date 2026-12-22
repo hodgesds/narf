@@ -408,6 +408,7 @@ fn rename_impl(
                 &open_file_name(old_path),
                 &open_file_name(new_path),
                 old_is_dir,
+                new_side.parent.inode_key(),
             );
         }
         return ret;
@@ -428,6 +429,7 @@ fn rename_impl(
                 &open_file_name(old_path),
                 &open_file_name(new_path),
                 old_is_dir,
+                new_side.parent.inode_key(),
             );
             0
         }

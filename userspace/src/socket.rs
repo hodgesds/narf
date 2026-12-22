@@ -12586,7 +12586,10 @@ impl SocketFile {
         crate::landlock::unix_find(task, self.landlock.as_ref(), || {
             // The path may lead elsewhere by now, and the rules have to be about
             // the place where this socket was found.
-            crate::handlers::unix_socket_node(path).filter(|(_, node)| node.ino() == key.parent_ino)
+            crate::handlers::unix_socket_node(path).filter(|(_, node)| {
+                UnixPathKey::for_connect_path(path) == *key
+                    && (!key.name.is_empty() || node.ino() == key.parent_ino)
+            })
         })
         .map_err(|_| SockError::Access)
     }
@@ -12603,6 +12606,9 @@ impl SocketFile {
         if !matches!(addr, UnixAddr::Abstract(_)) {
             return Ok(());
         }
+        let Err(refused) = dest.landlock_reach_abstract() else {
+            return Ok(());
+        };
         // Being connected to it already was allowed once, maybe before the
         // task restricted itself.
         let peer = match &*self.state.lock() {
@@ -12612,7 +12618,7 @@ impl SocketFile {
         if peer.is_some_and(|peer| core::ptr::eq(peer.as_ptr(), Arc::as_ptr(dest))) {
             return Ok(());
         }
-        dest.landlock_reach_abstract()
+        Err(refused)
     }
 
     fn dispatch_unix_dgram_with_fds(

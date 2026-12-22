@@ -67,6 +67,19 @@ pub(crate) fn openat_path(
         })
         .flatten();
         if let Some(ops) = mount {
+            // `O_PATH` opens nothing (`do_dentry_open`).
+            let denied = if flags & crate::fd::O_PATH as u64 != 0 {
+                Ok(0)
+            } else {
+                crate::landlock::detached_open(task, &*ops)
+            };
+            let denied = match denied {
+                Ok(denied) => denied,
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            };
             let status_flags =
                 (flags as u32) & (crate::fd::O_ACCMODE | crate::fd::O_SETFL_MASK);
             let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
@@ -74,11 +87,14 @@ pub(crate) fn openat_path(
             } else {
                 0
             };
-            let reopened = fd::install(task, crate::fd::FdEntry {
-                ops,
-                offset: 0,
-                flags: fd_flags,
-                status_flags,
+            let reopened = fd::reserve(task).and_then(|mut reservation| {
+                reservation.deny_landlock(denied);
+                reservation.install(crate::fd::FdEntry {
+                    ops,
+                    offset: 0,
+                    flags: fd_flags,
+                    status_flags,
+                })
             });
             ctx.set_return(SyscallReturn::ok(
                 reopened.map(|fd| fd as u64).unwrap_or((-EMFILE) as u64),

@@ -25,11 +25,11 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_filesystem::{DirOps, FileOps, FileType, InodeKey, SuperActive};
+use narf_filesystem::{DirOps, FileOps, FileType, InodeHold, InodeKey, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::errno::*;
@@ -104,36 +104,17 @@ enum Node {
     /// `superblock` is the address of its [`SuperActive`].
     Inode { superblock: usize, key: InodeKey },
     /// An inode of a filesystem that does not number them (the initramfs, some
-    /// device directories): its path within the mount.
+    /// device directories): its path within the filesystem.
     Named { superblock: usize, path: String },
-}
-
-/// `struct landlock_object`: keeps [`Node`] naming the inode it was made for.
-#[derive(Clone)]
-struct Pin {
-    /// Keeps the superblock's address from being used for another one. An
-    /// unmount goes ahead all the same, and the rule then matches nothing.
-    _superblock: Weak<SuperActive>,
-    /// Keeps the inode's number from being used for another inode (`ihold`).
-    _inode: PinnedInode,
-}
-
-#[derive(Clone)]
-enum PinnedInode {
-    Dir {
-        _dir: Arc<dyn DirOps>,
-    },
-    File {
-        _file: Arc<dyn FileOps>,
-    },
-    /// An open device, pipe or socket: holding one would keep it open.
-    None,
 }
 
 #[derive(Clone)]
 struct InodeRule {
     allowed: u32,
-    _pin: Pin,
+    /// `struct landlock_object`: keeps the [`Node`] naming the inode it was made
+    /// for. An unmount goes ahead all the same, and the rule then matches
+    /// nothing.
+    _object: Arc<InodeHold>,
 }
 
 #[derive(Clone, Default)]
@@ -146,7 +127,34 @@ struct Rules {
 /// to nobody yet.
 struct Ruleset {
     handled: Handled,
-    rules: IrqSafeSpinLock<Rules>,
+    /// Shared with the domains it was applied to. [`Ruleset::change`] makes a
+    /// copy when that is so.
+    rules: IrqSafeSpinLock<Arc<Rules>>,
+}
+
+impl Ruleset {
+    /// Change the rules. `change` may run more than once; only the last time
+    /// counts.
+    fn change(&self, change: impl Fn(&mut Rules)) {
+        loop {
+            let shared = {
+                let mut rules = self.rules.lock();
+                if let Some(rules) = Arc::get_mut(&mut rules) {
+                    change(rules);
+                    return;
+                }
+                Arc::clone(&rules)
+            };
+            // Without the lock: there may be many.
+            let mut changed = Rules::clone(&shared);
+            change(&mut changed);
+            let mut rules = self.rules.lock();
+            if Arc::ptr_eq(&rules, &shared) {
+                *rules = Arc::new(changed);
+                return;
+            }
+        }
+    }
 }
 
 /// `struct landlock_ruleset` once it is enforced: one layer, and the ones it was
@@ -160,7 +168,7 @@ pub(crate) struct Domain {
     /// How many layers are below this one.
     depth: usize,
     handled: Handled,
-    rules: Rules,
+    rules: Arc<Rules>,
 }
 
 impl Domain {
@@ -168,7 +176,7 @@ impl Domain {
     fn merge(
         parent: Option<Arc<Domain>>,
         handled: Handled,
-        rules: Rules,
+        rules: &Arc<Rules>,
     ) -> Result<Arc<Domain>, i64> {
         let depth = parent.as_ref().map_or(0, |parent| parent.depth + 1);
         if depth >= MAX_LAYERS {
@@ -178,7 +186,7 @@ impl Domain {
             parent,
             depth,
             handled,
-            rules,
+            rules: Arc::clone(rules),
         }))
     }
 
@@ -368,6 +376,92 @@ pub(crate) fn tmpfile_open(
     }
 }
 
+/// [`file_open`] for the file `ops` that is already open as `description` and is
+/// to be opened again through its descriptor, when no path leads to it.
+///
+/// A file that was removed, or that never had a name, still has the directory it
+/// was in (`d_parent`), and the rights that come from there. Only files that are
+/// in no directory (`is_nouser_or_private`) are free: pipes, sockets, anonymous
+/// memory and namespaces.
+pub(crate) fn reopen(
+    task: u64,
+    description: &crate::fd::OpenFileDescription,
+    ops: &dyn FileOps,
+    open: OpenFor,
+) -> Result<u32, i64> {
+    let Some(domain) = file_domain(task) else {
+        return Ok(0);
+    };
+    if description.name().is_none() || is_internal(ops) {
+        return Ok(0);
+    }
+    open_rights(&domain, ops.stat().mode.file_type, open, || {
+        path::nodes_of_deleted(description, ops)
+    })
+}
+
+/// [`reopen`] for the descriptor `fd` of the calling `task`, to execute it.
+pub(crate) fn reopen_to_execute(task: u64, fd: u32) -> Result<(), i64> {
+    let opened = crate::fd::with_table(task, |table| {
+        let ops = table.get(fd)?.ops.clone();
+        Some((ops, table.description(fd)?))
+    });
+    let Some((ops, description)) = opened.flatten() else {
+        return Ok(());
+    };
+    let open = OpenFor {
+        read: true,
+        write: false,
+        exec: true,
+    };
+    reopen(task, &description, &*ops, open).map(|_| ())
+}
+
+/// [`file_open`] to read the root of the mount that `mount` is a descriptor of
+/// (`fsmount(2)`, `open_tree(2)`). It is attached nowhere, so there is nothing
+/// above the root.
+///
+/// LINUX-GAP: the descriptor does not say where the mount is once it is
+/// attached, so no rule applies then. Linux goes on to the directories above.
+pub(crate) fn detached_open(task: u64, mount: &dyn FileOps) -> Result<u32, i64> {
+    let Some(domain) = file_domain(task) else {
+        return Ok(0);
+    };
+    let open = OpenFor {
+        read: true,
+        ..OpenFor::default()
+    };
+    open_rights(&domain, mount.stat().mode.file_type, open, || {
+        let fs = crate::mount_api::detached_mount(mount)?;
+        let superblock = narf_filesystem::active_of(&*fs)?;
+        let root = mount.as_dir()?;
+        Some(alloc::vec![path::root_node(
+            &superblock,
+            &*fs,
+            Found::Dir(&*root)
+        )])
+    })
+}
+
+/// Whether an open file is on a mount that no path leads to, whatever name it
+/// was opened by.
+fn is_internal(file: &dyn FileOps) -> bool {
+    file.anon_name().is_some() || is_namespace(file)
+}
+
+/// A namespace is on the internal mount of nsfs, though NARF opens it by a path
+/// in procfs.
+#[cfg(feature = "container")]
+fn is_namespace(file: &dyn FileOps) -> bool {
+    file.as_any()
+        .is_some_and(|file| file.is::<crate::namespaces::NsFd>())
+}
+
+#[cfg(not(feature = "container"))]
+fn is_namespace(_file: &dyn FileOps) -> bool {
+    false
+}
+
 /// Whether `task` could write to a new file at the resolved path `path`, in the
 /// directory `parent`: no rule is about the file itself.
 pub(crate) fn new_file_open(task: u64, path: &str, parent: &dyn DirOps) -> Result<(), i64> {
@@ -397,7 +491,8 @@ fn open_rights(
     let optional = access_fs::TRUNCATE | right(device, access_fs::IOCTL_DEV);
     let mut masks = LayerMasks::files(domain, required | optional);
     if !masks.is_empty() {
-        masks.unmask_path(domain, &nodes().ok_or(EACCES)?);
+        // Without a place in the tree, no rule applies.
+        masks.unmask_path(domain, &nodes().unwrap_or_default());
     }
     let denied = masks.union();
     if denied & required != 0 {

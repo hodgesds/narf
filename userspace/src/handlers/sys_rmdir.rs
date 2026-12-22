@@ -63,6 +63,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
     }
     let task = current_task_id();
     let mut refused = None;
+    let mut removed_from = None;
     let outcome = current_resolve_parent_absolute(path, |_fs, parent, leaf| {
         if let Some((victim_uid, victim_gid, _)) = entry_owner(&*parent, leaf) {
             // `security_path_rmdir`.
@@ -74,6 +75,10 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
                 refused = Some(errno);
                 return None;
             }
+        } else if crate::landlock::restricts_files(task) {
+            // Nobody checked the removal of what may be there by now.
+            refused = Some(-ENOENT);
+            return None;
         }
         // `vfs_rmdir`, after `may_delete`: `if (is_local_mountpoint(dentry))
         // -EBUSY`. NARF's mount table is flat, so the covered directory is
@@ -83,6 +88,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             refused = Some(-EBUSY);
             return None;
         }
+        removed_from = Some(parent.inode_key());
         match poll_blocking(parent.rmdir(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
             Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
@@ -97,7 +103,9 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
         Some(Some(Ok(()))) => {
             crate::mqueue::notify_delete(path, true);
             // `d_delete`: a directory still open reads `(deleted)`.
-            crate::fd::names::unlinked(&open_file_name(path));
+            let name = open_file_name(path);
+            crate::fd::names::unlinked(&name, removed_from);
+            crate::fd::names::directory_removed(&name);
             ctx.set_return(SyscallReturn::ok(0));
         }
         // The parent filesystem resolved but rmdir reported an error — map it

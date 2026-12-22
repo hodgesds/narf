@@ -658,6 +658,12 @@ impl Drop for FsContextFile {
     }
 }
 
+/// What is mounted, if `file` was returned by `fsmount(2)` or `open_tree(2)`.
+pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<Arc<dyn FsInstance>> {
+    let id = file.mount_object_id()?;
+    with_mounts(|mounts| mounts.get(&id).map(|mount| Arc::clone(&mount.fs)))
+}
+
 impl Drop for MountObjectFile {
     fn drop(&mut self) {
         let mount = with_mounts(|mounts| mounts.remove(&self.id));

@@ -11,12 +11,12 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_filesystem::{FileOps, FileType};
+use narf_filesystem::{FileOps, FileType, HeldInode, InodeHold};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    access_fs, access_net, path, scope, Domain, Found, Handled, InodeRule, Node, Pin, PinnedInode,
-    Rules, Ruleset, USED,
+    access_fs, access_net, path, scope, Domain, Found, Handled, InodeRule, Node, Rules, Ruleset,
+    USED,
 };
 use crate::cred::Cred;
 use crate::errno::{to_ret as err, *};
@@ -152,7 +152,7 @@ fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result<u64, i64> {
             net: net as u32,
             scope: scoped as u32,
         },
-        rules: IrqSafeSpinLock::new(Rules::default()),
+        rules: IrqSafeSpinLock::new(Arc::new(Rules::default())),
     });
     let entry = crate::fd::FdEntry {
         ops: Arc::new(RulesetFile { ruleset }),
@@ -240,29 +240,35 @@ fn add_path_rule(task: u64, ruleset: &Ruleset, attr: u64) -> Result<(), i64> {
     access.copy_from_slice(&bytes[..8]);
     fd.copy_from_slice(&bytes[8..]);
     let allowed = checked_rights(u64::from_ne_bytes(access), ruleset.handled.fs)?;
-    let (node, pin, is_dir) = node_from_fd(task, i32::from_ne_bytes(fd))?;
+    let (node, object, is_dir) = node_from_fd(task, i32::from_ne_bytes(fd))?;
     if !is_dir && allowed & !access_fs::FILE != 0 {
         return Err(EINVAL);
     }
-    let rule = InodeRule { allowed, _pin: pin };
-    // A second rule for the same inode adds to the first.
-    let mut rules = ruleset.rules.lock();
-    let unused = match rules.inodes.get_mut(&node) {
-        Some(existing) => {
-            existing.allowed |= allowed;
-            Some(rule)
-        }
-        None => rules.inodes.insert(node, rule),
+    let Some(object) = object else {
+        return Ok(());
     };
-    drop(rules);
-    // Outside the lock: it holds a file.
-    drop(unused);
+    // A second rule for the same inode adds to the first. `object` outlives the
+    // lock, so that no file is let go under it.
+    ruleset.change(|rules| {
+        let rule = rules
+            .inodes
+            .entry(node.clone())
+            .or_insert_with(|| InodeRule {
+                allowed: 0,
+                _object: Arc::clone(&object),
+            });
+        rule.allowed |= allowed;
+    });
     Ok(())
 }
 
+/// What keeps the inode of a rule: `None` for a device, pipe or socket whose
+/// name was removed. No path leads to one, so a rule for it is of no use.
+type Object = Option<Arc<InodeHold>>;
+
 /// `get_path_from_fd` and `get_inode_object`: what the open file `fd` is, and
 /// whether that is a directory. An `O_PATH` descriptor will do.
-fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Pin, bool), i64> {
+fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
     let (file, description) = crate::fd::with_table(task, |table| {
         let file = table.get(fd as u32)?.ops.clone();
         Some((file, table.description(fd as u32)?))
@@ -271,24 +277,43 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Pin, bool), i64> {
     .ok_or(EBADF)?;
     // Rulesets, pipes, sockets, anonymous memory and the like are on no mount
     // that a path could lead to.
-    let superblock = description.mount_reference().ok_or(EBADFD)?;
-    if file.anon_name().is_some() || is_namespace(&*file) {
+    if super::is_internal(&*file) {
         return Err(EBADFD);
     }
     let dir = file.as_dir();
     let kind = file.stat().mode.file_type;
     let is_dir = dir.is_some() || kind == FileType::Dir;
-    let found = match dir.as_deref() {
-        Some(dir) => Found::Dir(dir),
+    // What `fsmount` and `open_tree` return is on its mount, attached or not.
+    if let Some(fs) = crate::mount_api::detached_mount(&*file) {
+        let superblock = narf_filesystem::active_of(&*fs).ok_or(EBADFD)?;
+        let node = |found: Found<'_>| path::root_node(&superblock, &*fs, found);
+        let (node, inode) = match dir {
+            Some(dir) => (node(Found::Dir(&*dir)), HeldInode::Dir(dir)),
+            None => {
+                let file = fs.root_file().ok_or(EBADFD)?;
+                (node(Found::File(&*file)), HeldInode::File(file))
+            }
+        };
+        let object = Arc::new(superblock.hold_inode(inode));
+        return Ok((node, Some(object), is_dir));
+    }
+    let superblock = description.mount_reference().ok_or(EBADFD)?;
+    let name = description.name().ok_or(EBADFD)?;
+    let inode = match dir {
+        Some(dir) => Some(HeldInode::Dir(dir)),
+        None if kind == FileType::File => Some(HeldInode::File(Arc::clone(&file))),
+        // An open device, pipe or socket is not the filesystem's object, and
+        // holding it would keep it open.
+        None => path::in_filesystem(&name.path, &*file).map(HeldInode::File),
+    };
+    let found = match &inode {
+        Some(HeldInode::Dir(dir)) => Found::Dir(&**dir),
+        Some(HeldInode::File(file)) => Found::File(&**file),
         None => Found::File(&*file),
     };
-    let key = match found {
-        Found::Dir(dir) => dir.inode_key(),
-        Found::File(file) => file.inode_key(),
-    };
+    let key = path::key_of(found);
     let node = if key.ino == 0 {
         // Named by its place, so that has to be looked up.
-        let name = description.name().ok_or(EBADFD)?;
         path::nodes_of(&name.path, found)
             .and_then(|nodes| nodes.into_iter().next())
             .ok_or(EBADFD)?
@@ -298,28 +323,8 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Pin, bool), i64> {
             key,
         }
     };
-    let pin = Pin {
-        _superblock: Arc::downgrade(&superblock),
-        _inode: match dir {
-            Some(dir) => PinnedInode::Dir { _dir: dir },
-            None if kind == FileType::File => PinnedInode::File { _file: file },
-            None => PinnedInode::None,
-        },
-    };
-    Ok((node, pin, is_dir))
-}
-
-/// A namespace is on the internal mount of nsfs, though NARF opens it by a path
-/// in procfs.
-#[cfg(feature = "container")]
-fn is_namespace(file: &dyn FileOps) -> bool {
-    file.as_any()
-        .is_some_and(|file| file.is::<crate::namespaces::NsFd>())
-}
-
-#[cfg(not(feature = "container"))]
-fn is_namespace(_file: &dyn FileOps) -> bool {
-    false
+    let object = inode.map(|inode| Arc::new(superblock.hold_inode(inode)));
+    Ok((node, object, is_dir))
 }
 
 /// `add_rule_net_port`: `struct landlock_net_port_attr` is a
@@ -332,7 +337,7 @@ fn add_port_rule(ruleset: &Ruleset, attr: u64) -> Result<(), i64> {
     port.copy_from_slice(&bytes[8..]);
     let allowed = checked_rights(u64::from_ne_bytes(access), ruleset.handled.net)?;
     let port = u16::try_from(u64::from_ne_bytes(port)).map_err(|_| EINVAL)?;
-    *ruleset.rules.lock().ports.entry(port).or_default() |= allowed;
+    ruleset.change(|rules| *rules.ports.entry(port).or_default() |= allowed);
     Ok(())
 }
 
@@ -366,12 +371,13 @@ fn restrict_self(ruleset_fd: i32, flags: u32) -> Result<(), i64> {
         } else {
             Some(ruleset_from_fd(task, ruleset_fd)?)
         };
-    let layer = ruleset.map(|ruleset| (ruleset.handled, ruleset.rules.lock().clone()));
+    // Kept until the end, so that no rule is let go under a lock.
+    let layer = ruleset.map(|ruleset| (ruleset.handled, Arc::clone(&ruleset.rules.lock())));
     let replaced = {
         let _restricting = RESTRICTING.lock();
         let mut domain = super::domain_of(task);
-        if let Some((handled, rules)) = layer {
-            let merged = Domain::merge(domain, handled, rules)?;
+        if let Some((handled, rules)) = &layer {
+            let merged = Domain::merge(domain, *handled, rules)?;
             USED.store(true, core::sync::atomic::Ordering::Release);
             domain = Some(merged);
         }
@@ -416,8 +422,11 @@ fn restrict_siblings(
                 task_set_no_new_privs(thread);
             }
             if !is_same(&crate::cred::landlock(thread)) {
-                found = true;
-                replaced.push(crate::cred::set_landlock(thread, domain.clone()));
+                // Nothing to do for a thread that is gone.
+                if let Some(old) = crate::cred::set_thread_landlock(thread, domain.clone()) {
+                    found = true;
+                    replaced.push(old);
+                }
             }
         }
         if !found {

@@ -2601,7 +2601,10 @@ renaming names, and connecting to a Unix socket by path. `TRUNCATE` and
 `IOCTL_DEV` are decided by the open and stay with the open file description.
 The path is walked again for the check and has to end at the inode that the
 call acts on; the rename and link that follow act on the directories that were
-checked. A domain with file rules may not mount, unmount, remount, move a mount
+checked. A file that lost its name, or never had one, keeps the directory it was
+in (`fd::names` follows that directory when it moves) and is opened again or
+executed through its descriptor with the rights from there; once the directory
+is removed no rule applies. A rule holds its inode, not the superblock. A domain with file rules may not mount, unmount, remount, move a mount
 or pivot the root (`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP
 sockets. The scopes keep signals, `SIGIO` included, and connections to abstract
 Unix sockets inside the domain, and a tracer has to be in the tracee's domain

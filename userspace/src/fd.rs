@@ -431,7 +431,8 @@ impl OpenFileDescription {
             state.owner_type = owner_type;
             state.owner_uid = uid;
             state.owner_euid = euid;
-            core::mem::replace(&mut *self.signal_domain.lock(), signal_domain)
+            let mut domain = self.signal_domain.lock();
+            core::mem::replace(&mut *domain, signal_domain)
         };
         // Outside the locks: a domain holds files.
         drop(previous);
@@ -832,16 +833,18 @@ impl FdTable {
         true
     }
 
-    pub(crate) fn install_reserved_batch(&mut self, entries: Vec<(u32, FdEntry)>) -> bool {
-        if entries.iter().any(|(fd, _)| {
+    /// Each entry with the Landlock rights that its opener lacked.
+    pub(crate) fn install_reserved_batch(&mut self, entries: Vec<(u32, FdEntry, u32)>) -> bool {
+        if entries.iter().any(|(fd, ..)| {
             !self.reserved.contains(fd) || self.slots.get(*fd as usize).is_some_and(Option::is_some)
         }) {
             return false;
         }
-        for (fd, entry) in entries {
+        for (fd, entry, landlock_denied) in entries {
             let removed = self.reserved.remove(&fd);
             debug_assert!(removed);
-            self.set(fd, entry);
+            let description = Self::restricted_description(&entry, landlock_denied);
+            self.set_with_description(fd, entry, description);
         }
         true
     }
