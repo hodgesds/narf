@@ -324,8 +324,17 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - There is exactly one `CpuLocal` per CPU, pinned to its per-CPU page.
 - Hard-IRQ handling never allocates. The completed own-stack user-return loop
   may grow a ready queue after IRQ accounting ends and interrupts are enabled.
-- IST exceptions (NMI, double fault, machine check, and SEV-ES #VC) never enter
-  the scheduling return loop; their exception stacks cannot be suspended.
+- IST exceptions (NMI, double fault, machine check, SEV-ES #VC, and a #DB taken
+  at CPL0) never enter the scheduling return loop; their exception stacks cannot
+  be suspended. A #DB from CPL3 leaves the #DB IST stack for the task's kernel
+  stack in `debug_trap`, before anything that can sleep, and is then an ordinary
+  user trap (Linux `sync_regs`).
+- x86_64 NMI, #MC and a CPL0 #DB take the kernel GS base from the CPU's id, not
+  from the interrupted CS (`paranoid_trap`), and put the interrupted base back
+  on return. A CPL0 #DB is never fatal (Linux `exc_debug_kernel`): DR6 is read
+  and reset, hits of the task's breakpoints are recorded in its virtual DR6, and
+  the interrupted instruction resumes. DR7 is clear for its duration, so no #DB
+  nests on the #DB stack.
 - Anonymous user demand faults that hit the protected memory reserve may yield
   only after memory has retired the page claim, released address-space and
   allocator locks, and frame has cleared the active per-CPU mempolicy slot.
@@ -417,8 +426,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   branch on a boot-time static. The GICv2 `GICC` window is a TTBR1
   Device-nGnRE mapping (untagged, shared by every address space), so it is
   reachable from Frame state whichever task was interrupted.
-- **NMI / double-fault / machine-check paths have their own IST-backed
-  trap frames** and perform the same save/restore independently. They
+- **NMI / double-fault / machine-check / kernel #DB paths have their own
+  IST-backed trap frames** and perform the same save/restore independently. They
   must not assume GS / TPIDR_EL1 is valid.
 - **x86_64 `#MC` (vector 18) is dispatched before every recovery path**
   (`narf_arch::x86_64::mce_exc::do_machine_check`, Linux
@@ -461,7 +470,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   - IST2 — `#DF` (double fault).
   - IST3 — `#MC` (machine check).
   - IST4 — `#VC` (VMM communication, SEV-ES targets).
-  - IST5..7 — reserved.
+  - IST5 — `#DB` (debug exception).
+  - IST6..7 — reserved.
   Each IST slot has its own 16 KiB stack per CPU, allocated by
   `memory/` at AP bring-up time.
 - The trap-frame prefix carries a saved state plus a discriminator: inactive,
@@ -543,7 +553,7 @@ once `memory/` has domains).
 **Decision (was open):** **serialise** nested exceptions
 explicitly via IST stacks (x86_64) and SP banking (aarch64).
 
-The kernel has IST entries for NMI, #DF, #MC, #VC (per §5);
+The kernel has IST entries for NMI, #DF, #MC, #VC, #DB (per §5);
 each gets its own 16 KiB stack. A nested exception arriving
 mid-handler does not push onto the interrupted handler's
 stack — it switches to the IST-assigned stack, preventing

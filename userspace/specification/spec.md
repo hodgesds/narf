@@ -605,7 +605,11 @@ The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
 btrfs, SquashFS, exFAT, MINIX, ISO9660 and UDF constructors. Filesystem-owned
 constructors parse their options; overlay, FUSE and mqueue adapters retain
 access to the calling task's namespace or descriptors. FUSE subtype lookup is
-registry metadata and its INIT exchange still runs asynchronously. Names
+registry metadata and its INIT exchange still runs asynchronously. The overlay
+adapter looks its layers up as the caller (EACCES below a directory that may not
+be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
+a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),
+and hands the caller's credentials to the overlay. Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs
 transports, return ENODEV and are absent from `/proc/filesystems`.
 
@@ -1920,8 +1924,8 @@ and DR5 read 0 and are `EIO` to write. A breakpoint is checked as
 length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
 write that fails is undone. The breakpoints are the thread's until exec or
 exit, tracer or no, and the scheduler arms them on the CPU that runs it and
-takes them off when it stops; an NMI runs with DR7 clear. A #DB from user mode
-reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
+takes them off when it stops; an NMI and a kernel-mode #DB run with DR7 clear.
+A #DB from user mode reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
 for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
 for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
 instruction pointer. A data breakpoint the kernel hits on a user address is

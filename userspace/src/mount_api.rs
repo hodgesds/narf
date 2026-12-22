@@ -601,7 +601,8 @@ pub(crate) fn mount_error_errno(error: FsError) -> i64 {
     match error {
         FsError::NotFound => ENOENT,
         FsError::Busy => EBUSY,
-        FsError::PermissionDenied | FsError::OperationNotPermitted => EPERM,
+        FsError::PermissionDenied => EACCES,
+        FsError::OperationNotPermitted => EPERM,
         FsError::NoSpace => ENOSPC,
         FsError::Unsupported => EOPNOTSUPP,
         // A writable mount of a write-protected device: libmount retries

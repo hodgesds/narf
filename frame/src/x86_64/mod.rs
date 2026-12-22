@@ -10,6 +10,8 @@ core::arch::global_asm!(include_str!("ap_trampoline.S"));
 
 pub mod boot_stack;
 pub mod breakpoint;
+#[cfg(feature = "kernel-test")]
+mod debug_trap_tests;
 pub mod gdt;
 pub mod idt;
 mod mce;
@@ -20,7 +22,7 @@ pub mod trap;
 pub mod user;
 
 /// Install GDT (with TSS) and the IDT. After this returns, CPU exceptions
-/// route through `rust_trap_handler`; NMI / #DF / #MC / #VC land on
+/// route through `rust_trap_handler`; NMI / #DF / #MC / #VC / #DB land on
 /// dedicated IST stacks so stack-overflow recursion and re-fault
 /// scenarios don't wedge the kernel.
 ///
