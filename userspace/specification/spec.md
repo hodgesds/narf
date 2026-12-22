@@ -2637,6 +2637,11 @@ namespace (or that capability at child creation); this prevents a namespaced
 root from gaining host-root file capabilities. `setgroups(2)` requires
 CAP_SETGID in the current user namespace, an installed gid_map, and an
 allow-state that has not been disabled.
+The capability bounding set is per thread and only shrinks:
+`PR_CAPBSET_DROP` needs CAP_SETPCAP in the caller's own user namespace, leaves
+the held sets alone, and bounds what execve and a raise of the inheritable set
+can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
+`unshare`, `setns`) starts over with a full one and default securebits.
 Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
 `landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
 layers in the task's credential, so fork, clone and exec keep it and no change
