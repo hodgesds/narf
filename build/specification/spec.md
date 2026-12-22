@@ -319,9 +319,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   `build/cargo-narf/src/dev/affected.rs`. `build-module` builds the `.ko`s whose
   own build compiles a changed package. `test_arches` is what the QEMU jobs
   boot: x86_64, plus aarch64 when a changed line is in an item that names
-  `target_arch` or a devicetree match and is not for x86_64 only, when a
-  changed file is declared under `target_arch`, is named for an Arm platform or
-  belongs to a boot, trap or paging package, or when a selected job has legs
+  `target_arch` or a devicetree match or probe and is not for x86_64 only, when
+  a changed file is declared under `target_arch`, is named for an Arm platform
+  or belongs to a boot, trap or paging package, or when a selected job has legs
   only aarch64 runs; a diff confined to one architecture's directories boots
   that one. A file that another
   package compiles through `#[path]` or `include*!` counts as a change to that
