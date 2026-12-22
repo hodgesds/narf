@@ -618,7 +618,7 @@ fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
     use narf_aml::oregion::{
         register_field, register_region, FieldInfo, OpRegionInfo, RegionSpace,
     };
-    use narf_memory::frame::{alloc_frame, free_frame};
+    use narf_memory::frame::alloc_frame;
 
     // Frame-backed stand-in for the EC window: the QEMU test VM has
     // no ThinkPad EC, so the HFSP field is registered at its real
@@ -657,11 +657,12 @@ fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
         index_field: None,
         bank_field: None,
     });
+    // The field and the fan stay registered, and a later thermal event writes
+    // the level again: the frame is never freed.
     if fx_hfsp_level() != Some(0xAA) {
-        free_frame(frame);
         return TestResult::Fail("fixture HFSP sentinel missing");
     }
-    let result = 'steps: {
+    'steps: {
         crate::thinkpad_acpi::__test_reset();
         ensure_thermal_registry();
         let cap = narf_power::bootstrap_thermal_authority();
@@ -699,9 +700,7 @@ fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
             break 'steps TestResult::Fail("Normal crossing did not write HFSP auto");
         }
         TestResult::Pass
-    };
-    free_frame(frame);
-    result
+    }
 }
 kernel_test_in!(
     "drivers/platform/thermal",
