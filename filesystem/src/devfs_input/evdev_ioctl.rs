@@ -129,10 +129,7 @@ const fn bitmap_len(count: usize) -> usize {
     count.div_ceil(64) * 8
 }
 
-pub(super) fn read<const N: usize>(
-    ctx: &dyn IoctlContext,
-    address: u64,
-) -> Result<[u8; N], FsError> {
+fn read<const N: usize>(ctx: &dyn IoctlContext, address: u64) -> Result<[u8; N], FsError> {
     let mut bytes = [0u8; N];
     ctx.read(address, &mut bytes)
         .map_err(|_| FsError::BadAddress)?;

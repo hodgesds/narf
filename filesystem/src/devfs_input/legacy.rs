@@ -27,7 +27,7 @@ use narf_input::joydev::{
 use narf_input::mousedev::{MouseReader, MICE_MINOR, MOUSE_MINOR_BASE};
 use narf_lib::readiness::Readiness;
 
-use super::evdev_ioctl::{read, write};
+use super::evdev_ioctl::write;
 use super::{identity_bytes, ioc, node_meta, node_meta_update, NodeKey, NodeMeta};
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_IN};
 
@@ -289,7 +289,7 @@ impl FileOps for LegacyInputFile {
         let result = self.client().and_then(|client| match client {
             Client::Joystick(js) => joydev_ioctl(js, cmd, arg, context),
             // No `unlocked_ioctl`: `-ENOTTY`.
-            Client::Mouse(_) => Err(FsError::Unsupported),
+            Client::Mouse(_) => Err(FsError::NotATty),
         });
         Box::pin(async move { result })
     }
@@ -322,8 +322,10 @@ const SIZE_MASK: u32 = 0x3fff << 16;
 const JS_VERSION: u32 = 0x02_0100;
 
 /// Requests of version 0.x drivers, for fields of `struct
-/// JS_DATA_SAVE_TYPE`. A Linux VFS answers the one with number 2 itself, as
-/// `FIGETBSZ`.
+/// JS_DATA_SAVE_TYPE`.
+///
+/// LINUX-GAP: `JS_GET_CAL` never reaches Linux's driver, whose VFS takes
+/// number 2 for `FIGETBSZ`.
 const JS_SET_CAL: u32 = 1;
 const JS_GET_CAL: u32 = 2;
 const JS_SET_TIMEOUT: u32 = 3;

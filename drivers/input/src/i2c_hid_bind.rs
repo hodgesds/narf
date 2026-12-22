@@ -900,7 +900,7 @@ pub(crate) fn route_sensor_report(
 /// a key held across the closed→open boundary then reports its
 /// press on open, as Linux's never-having-seen-it driver does.
 fn evdev_open(node: &narf_input::evdev::DeviceNode) -> bool {
-    node.reader_count() > 0
+    node.is_open()
 }
 
 /// Push the keyboard node's LED state to the device when it moved
@@ -3358,6 +3358,20 @@ pub mod tests {
             return TestResult::Fail("evdev node must read closed after the last reader drops");
         }
         ROUTER.unregister_device(id);
+        // `mice` counts as well: Linux starts the device for any handler.
+        let mut caps = DeviceCaps::new();
+        caps.add_key(narf_input::btn::BTN_LEFT);
+        caps.add_rel(narf_input::evdev::rel::REL_X);
+        caps.add_rel(narf_input::evdev::rel::REL_Y);
+        let (id, node) = ROUTER.register_device(caps);
+        let mice = narf_input::mousedev::MouseReader::open_mice();
+        let while_open = evdev_open(&node);
+        drop(mice);
+        let after = evdev_open(&node);
+        ROUTER.unregister_device(id);
+        if !while_open || after {
+            return TestResult::Fail("evdev node must be open while mice is");
+        }
         TestResult::Pass
     }
     kernel_test_in!(

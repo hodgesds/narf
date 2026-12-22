@@ -563,7 +563,7 @@ impl Mousedev {
             if open {
                 inner.opens += 1;
             } else {
-                inner.opens = inner.opens.saturating_sub(1);
+                inner.opens -= 1;
             }
         }
         if open {
@@ -590,6 +590,10 @@ struct Mix {
     buttons: u8,
     members: Vec<Member>,
 }
+
+/// `mousedev_mix->mutex`: held from the choice to open or close a device for
+/// `mice` until that is done, and taken before every other lock here.
+static MIX_OPENS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// The innermost lock here.
 static MIX: IrqSafeSpinLock<Mix> = IrqSafeSpinLock::new(Mix {
@@ -624,6 +628,11 @@ pub(crate) fn joined(node: &Arc<DeviceNode>) {
     let Some(mouse) = node.mouse() else {
         return;
     };
+    let _opens = MIX_OPENS.lock();
+    // It may be removed already, and then [`left`] has been or waits.
+    if !node.is_alive() {
+        return;
+    }
     let open = {
         let mut mix = MIX.lock();
         let open = !mix.clients.is_empty();
@@ -645,6 +654,7 @@ pub(crate) fn left(node: &Arc<DeviceNode>) {
     let Some(mouse) = node.mouse() else {
         return;
     };
+    let _opens = MIX_OPENS.lock();
     // Linux lets go of a removed device's buttons.
     let held = core::mem::take(&mut mouse.inner.lock().buttons);
     let was_open = {
@@ -712,6 +722,7 @@ impl MouseReader {
         let readiness = Arc::new(Readiness::new(WRITABLE));
         let client = Client::new(Arc::clone(&readiness));
         let id = client.id;
+        let _opens = MIX_OPENS.lock();
         let opened = {
             let mut mix = MIX.lock();
             mix.clients.push(client);
@@ -784,11 +795,12 @@ impl Drop for MouseReader {
             Some((node, mouse)) => {
                 {
                     let mut inner = mouse.inner.lock();
-                    inner.opens = inner.opens.saturating_sub(1);
+                    inner.opens -= 1;
                 }
                 node.handler_closed();
             }
             None => {
+                let _opens = MIX_OPENS.lock();
                 let closed = {
                     let mut mix = MIX.lock();
                     if mix.clients.is_empty() {

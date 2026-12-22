@@ -1444,7 +1444,6 @@ fn gen_misc() -> Vec<u8> {
     let _ = writeln!(s, "200 tun");
     let _ = writeln!(s, "183 hw_random");
     let _ = writeln!(s, "135 watchdog");
-    let _ = writeln!(s, "  1 psaux");
     s.into_bytes()
 }
 

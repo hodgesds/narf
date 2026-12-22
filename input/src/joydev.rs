@@ -188,7 +188,7 @@ fn is_controller_sensor(caps: &DeviceCaps) -> bool {
     } = caps.id;
     let controller = match vendor {
         // Sony.
-        0x054c => matches!(product, 0x0268 | 0x05c4 | 0x09cc | 0x0ba0 | 0x0ce6 | 0x0df2),
+        0x054c => matches!(product, 0x0268 | 0x05c4 | 0x09cc | 0x0ba0),
         // THQ uDraw.
         0x20d6 => product == 0xcb17,
         // Nintendo.

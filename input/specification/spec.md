@@ -163,7 +163,7 @@ All code is derived strictly from the references below.
   every event of the device that it declares and that changes something, and
   none while an evdev client holds the grab. Nothing is followed while nobody
   has them open; the first open reads the axes afresh. Opens count as the
-  device's (`OutputSink::client_opened`).
+  device's (`OutputSink::client_opened`, `DeviceNode::is_open`).
   - `JoystickReader` is one open of a joystick: `struct js_event` records,
     one `JS_EVENT_INIT` per button and axis first and again after falling 64
     events behind, axes scaled by their `struct js_corr`, and the maps and

@@ -254,7 +254,7 @@ fn smoke_mouse_files() -> TestResult {
         check(read(&mice, 64) == Err(FsError::WouldBlock), "to one file")?;
         let mem = Memory::new();
         check(
-            wait_sync(file.ioctl_user(JSIOCGVERSION, ARG, &mem)) == Err(FsError::Unsupported),
+            wait_sync(file.ioctl_user(JSIOCGVERSION, ARG, &mem)) == Err(FsError::NotATty),
             "no requests at all",
         )?;
 
@@ -336,6 +336,17 @@ fn smoke_legacy_sysfs() -> TestResult {
         check(
             link(["dev", "char"], &device).as_deref() == Some(&*path),
             "/sys/dev/char/13:*",
+        )?;
+        check(
+            root.get_child("devices")
+                .and_then(|dir| dir.get_child("platform"))
+                .and_then(|dir| dir.get_child("narf-input"))
+                .and_then(|dir| dir.get_child(&format!("input{n}")))
+                .and_then(|dir| dir.get_child(&js))
+                .and_then(|dir| dir.get_symlink("device"))
+                .as_deref()
+                == Some(&*format!("../../input{n}")),
+            "a link to its device",
         )?;
         let mice = "../../devices/virtual/input/mice";
         check(

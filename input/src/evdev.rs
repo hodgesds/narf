@@ -1293,6 +1293,8 @@ struct DeviceNodeInner {
     keybit: CapBitmap,
     /// `dev->absinfo[]`, rewritten by `EVIOCSABS`.
     abs_info: Vec<(u16, crate::AxisInfo)>,
+    /// The frame has something in it for the handlers beside evdev.
+    frame_has_news: bool,
 }
 
 impl DeviceNodeInner {
@@ -1305,6 +1307,7 @@ impl DeviceNodeInner {
             keymap: core::mem::take(&mut caps.keymap),
             keybit: caps.keybit.clone(),
             abs_info: caps.abs_info.clone(),
+            frame_has_news: false,
         }
     }
 
@@ -1413,6 +1416,8 @@ pub struct DeviceNode {
     /// consumer (no logind), which is when the kernel falls back to an
     /// orderly power-off itself.
     readers: AtomicU32,
+    /// Opens of the handlers beside evdev.
+    handler_opens: AtomicU32,
     /// Alt / SysRq held on THIS keyboard — Linux keeps them in the per-handle
     /// `struct sysrq_state`, so a modifier held on one keyboard never arms
     /// another.
@@ -1550,6 +1555,7 @@ impl DeviceNode {
             push_count: AtomicU32::new(0),
             drop_count: AtomicU32::new(0),
             readers: AtomicU32::new(0),
+            handler_opens: AtomicU32::new(0),
             sysrq: SysrqState::new(),
             leds: AtomicU16::new(0),
             led_sink: IrqSafeSpinLock::new(None),
@@ -1578,31 +1584,41 @@ impl DeviceNode {
     /// `input_open_device` and `input_close_device`, for the handlers beside
     /// evdev.
     pub(crate) fn handler_opened(&self) {
+        self.handler_opens.fetch_add(1, Ordering::AcqRel);
         if let Some(output) = &self.outputs.event {
             output.client_opened();
         }
     }
 
     pub(crate) fn handler_closed(&self) {
+        self.handler_opens.fetch_sub(1, Ordering::AcqRel);
         if let Some(output) = &self.outputs.event {
             output.client_closed();
         }
     }
 
     /// `input_get_disposition`, as far as those handlers rely on it: is this
-    /// an event the device declares, and one that changes something? evdev
-    /// clients get what the driver sends.
-    fn is_news(&self, inner: &DeviceNodeInner, ev: EvdevEvent) -> bool {
-        match ev.type_ {
+    /// an event the device declares, and one that changes something? A
+    /// `SYN_REPORT` is one after any other. evdev clients get what the driver
+    /// sends.
+    fn is_news(&self, inner: &mut DeviceNodeInner, ev: EvdevEvent) -> bool {
+        if ev.is_report() {
+            return core::mem::take(&mut inner.frame_has_news);
+        }
+        let is_news = match ev.type_ {
             EventType::Key => {
                 let down = inner.state.key.get(ev.code);
                 inner.keybit.get(ev.code) && (ev.value == 2 || down != (ev.value != 0))
             }
             EventType::Rel => ev.value != 0 && self.caps.relbit.get(ev.code),
-            EventType::Abs => self.caps.absbit.get(ev.code),
-            EventType::Syn => true,
-            _ => false,
-        }
+            EventType::Abs => {
+                let last = inner.state.last_abs(ev.code);
+                self.caps.absbit.get(ev.code) && last != Some(ev.value)
+            }
+            _ => true,
+        };
+        inner.frame_has_news |= is_news;
+        is_news
     }
 
     /// Pass `ev` to the handlers beside evdev. A grab keeps it from them.
@@ -1804,7 +1820,7 @@ impl DeviceNode {
             });
         {
             let mut g = self.inner.lock();
-            let is_news = self.is_news(&g, ev);
+            let is_news = self.is_news(&mut g, ev);
             g.state.note(ev);
             let full = g
                 .clients
@@ -1942,6 +1958,12 @@ impl DeviceNode {
     /// `evdev->client_list` length).
     pub fn reader_count(&self) -> u32 {
         self.readers.load(Ordering::Acquire)
+    }
+
+    /// Whether anyone at all follows the device: a [`Reader`], or an open
+    /// `jsN`, `mouseN` or `mice` (`dev->users`).
+    pub fn is_open(&self) -> bool {
+        self.reader_count() != 0 || self.handler_opens.load(Ordering::Acquire) != 0
     }
 
     /// Allocate a client ring for a new Reader and return its

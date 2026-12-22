@@ -1994,8 +1994,9 @@ mod tests {
         // Push to a fresh ring and verify counts change
         narf_input::__reset_global_ring_for_test();
         let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-        let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
         xpad360_process_packet(&data, 0, false, &node);
+        narf_input::evdev::ROUTER.unregister_device(id);
         // We expect at least one A-button event and one trigger/abs event
         let mut found_a = false;
         let mut found_lt = false;
@@ -2065,8 +2066,9 @@ mod tests {
         // data[0] bit3 set = presence change; data[1] bit7 = present
         let data = [0x08u8, 0x80, 0, 0, 0, 0];
         let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-        let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
         let result = xpad360w_process_packet(&mut rx, 0, &data, 0, &node);
+        narf_input::evdev::ROUTER.unregister_device(id);
         match result {
             WirelessResult::PresenceChanged {
                 slot: 0,
@@ -2094,8 +2096,9 @@ mod tests {
         data[7] = 1 << 4; // inner[3] = A button
         narf_input::__reset_global_ring_for_test();
         let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-        let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
         let result = xpad360w_process_packet(&mut rx, 1, &data, 0, &node);
+        narf_input::evdev::ROUTER.unregister_device(id);
         if result != WirelessResult::DataDecoded {
             return TestResult::Fail("360W: expected DataDecoded");
         }
@@ -2128,8 +2131,9 @@ mod tests {
         data[4] = 1 << 4; // A
         narf_input::__reset_global_ring_for_test();
         let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-        let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
         xpadone_process_packet(&data, 18, 0, &node);
+        narf_input::evdev::ROUTER.unregister_device(id);
         let mut found_a = false;
         loop {
             match narf_input::pop_global() {
@@ -2464,8 +2468,9 @@ mod tests {
         data[2] = 0x01; // DUp bit
         narf_input::__reset_global_ring_for_test();
         let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-        let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
         xpad360_process_packet(&data, 0, false, &node);
+        narf_input::evdev::ROUTER.unregister_device(id);
         let mut found_hat_y = false;
         loop {
             match narf_input::pop_global() {
@@ -2496,8 +2501,9 @@ mod tests {
         for slot in 0..4usize {
             let data = [0x08u8, 0x80, 0, 0, 0, 0];
             let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-            let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+            let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
             let result = xpad360w_process_packet(&mut rx, slot, &data, 0, &node);
+            narf_input::evdev::ROUTER.unregister_device(id);
             match result {
                 WirelessResult::PresenceChanged {
                     slot: s,
@@ -2514,8 +2520,9 @@ mod tests {
         // Disconnect slot 2
         let disc = [0x08u8, 0x00, 0, 0, 0, 0];
         let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
-        let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
         let result = xpad360w_process_packet(&mut rx, 2, &disc, 0, &node);
+        narf_input::evdev::ROUTER.unregister_device(id);
         match result {
             WirelessResult::PresenceChanged {
                 slot: 2,

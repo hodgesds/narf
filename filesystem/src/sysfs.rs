@@ -3719,7 +3719,12 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
     // ── …/inputN/{mouseN,jsN}, for a device that has them ──
     let devpath = format!("platform/narf-input/input{n}");
     let legacy: Vec<_> = crate::devfs_input::legacy::LegacyNode::of(&device)
-        .map(|node| publish_legacy_input_node(&inputn, &devpath, node))
+        .map(|node| {
+            let kobj = publish_legacy_input_node(&inputn, &devpath, node);
+            // `device_add_class_symlinks`.
+            kobj.add_symlink("device", format!("../../input{n}"));
+            kobj
+        })
         .collect();
     if emit {
         kobject_emit_uevent(&inputn, UeventAction::Add);

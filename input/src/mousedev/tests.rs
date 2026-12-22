@@ -229,6 +229,10 @@ fn smoke_mousedev_touchpad() -> TestResult {
             packets(&file) == [vec![0x28, 0, (-11i8) as u8]],
             "and what was too small to tell before",
         )?;
+        // X as it was, which some drivers send with every Y, and a frame
+        // of nothing.
+        pad.frame_at(start + 40 * MS, &[(Abs, ABS_X, 180)]);
+        check(packets(&file).is_empty(), "no news")?;
         pad.frame_at(start + 300 * MS, &[(Key, btn::BTN_TOUCH, 0)]);
         check(packets(&file).is_empty(), "lifted after a while")?;
 
