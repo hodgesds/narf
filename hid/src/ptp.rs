@@ -184,18 +184,18 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         .map(|(page, usage)| usage_field(f, page, usage));
         // Sibling Finger collections share a usage path in the parser. A
         // repeated contact member starts the next slot, even when Confidence
-        // precedes Tip Switch or both occupy the same packed Main item.
-        if members
+        // precedes Tip Switch or both occupy the same packed Main item. Until
+        // a contact has its id and position a repeat is ignored instead
+        // (`mt_store_field`).
+        let repeats = members
             .iter()
             .zip(&current)
-            .any(|(new, old)| new.is_some() && old.is_some())
-        {
-            if let Some(contact) = finish_contact(&mut current) {
-                contacts.push(contact);
-            }
+            .any(|(new, old)| new.is_some() && old.is_some());
+        if repeats && current[1..4].iter().all(Option::is_some) {
+            contacts.extend(finish_contact(&mut current));
         }
         for (slot, member) in current.iter_mut().zip(members) {
-            if member.is_some() {
+            if slot.is_none() {
                 *slot = member;
             }
         }
