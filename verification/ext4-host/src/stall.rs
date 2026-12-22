@@ -3,7 +3,8 @@
 // Linux kernel credits: fs/ext4/fsync.c:ext4_fsync_journal,
 // fs/jbd2/journal.c:jbd2_complete_transaction and
 // jbd2_trans_will_send_data_barrier, fs/ext4/inode.c:ext4_map_blocks
-// (ordered data for newly allocated blocks only), at b90c984d615e; see
+// (ordered data for newly allocated blocks only) and ext4_setattr (no
+// commit on a shrinking truncate), at b90c984d615e; see
 // LICENSES.md#linux-kernel-credits.
 // NARF source: drivers/fs/ext2/src/volume/jbd.rs at 84787f2e98da,
 // https://github.com/hodgesds/narf (the journal commit).
@@ -19,6 +20,7 @@
 //! - While a commit's ordered-data write is held at the device, a create
 //!   and write on another thread still complete: the commit's data phase
 //!   does not hold the volume's update lock.
+//! - Shrinking a file writes no commit block of its own.
 //!
 //! After every phase the image is unmounted and checked with `e2fsck`, and
 //! the files read back with `debugfs`.
@@ -198,10 +200,15 @@ impl Mounted {
         self.dev.image.take_log()
     }
 
-    fn unmount(self) {
+    /// `generic_shutdown_super`: sync, then let go of the volume. Dirty
+    /// pages hold their inode, and through it the volume, so without the
+    /// sync the last unmount never runs.
+    fn unmount(self) -> Result<(), String> {
+        let synced = run_io("syncfs", self.dir.syncfs());
         drop(self.dir);
         drop(self.fs);
         narf_block::registry::__reset_for_test();
+        synced
     }
 }
 
@@ -330,6 +337,40 @@ fn commit_data_does_not_block_writers(m: &Mounted) -> Result<(), String> {
     Ok(())
 }
 
+/// Shrinking a file is an ordinary transaction.
+fn truncate_does_not_commit(m: &Mounted) -> Result<(), String> {
+    let t = m.create("t")?;
+    write_all(&t, 0, &fill(0xD1, 64 * 1024))?;
+    run_io("fsync t", t.fsync(false))?;
+    let _u = m.create("u")?;
+    m.take();
+    run_io("truncate t", t.truncate(10_000))?;
+    let n = commits(&m.take());
+    if n != 0 {
+        return Err(format!("a shrinking truncate wrote {n} commit block(s)"));
+    }
+    // The rest of the new last block is zeroed on the device by the
+    // commit that shrinks the file, before its commit block.
+    run_io("fsync t", t.fsync(false))?;
+    let log = m.take();
+    let Some(commit) = log.iter().position(crate::is_commit_write) else {
+        return Err("fsync after a shrinking truncate wrote no commit block".into());
+    };
+    let mut last = fill(0xD1, 10_000 % 4096);
+    last.resize(4096, 0);
+    let zeroed = log[..commit].iter().any(|e| match e {
+        Ev::Write { data, .. } => data.chunks_exact(4096).any(|c| c == &last[..]),
+        Ev::Flush => false,
+    });
+    if !zeroed {
+        return Err(
+            "the commit did not write the new last block with its tail zeroed before its commit block"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn small_spec() -> fixture::Spec {
     fixture::Spec {
         size_mib: 64,
@@ -373,6 +414,7 @@ fn expect_files(image: &std::path::Path, phase: &str) -> Result<(), String> {
             want.push(("big", fill(0xC2, 4 << 20)));
             want.push(("peer", fill(0xC3, 4096)));
         }
+        "truncate" => want.push(("t", fill(0xD1, 10_000))),
         _ => return Err(format!("no files known for phase {phase}")),
     }
     for (name, data) in want {
@@ -385,7 +427,7 @@ fn expect_files(image: &std::path::Path, phase: &str) -> Result<(), String> {
 
 pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     type Phase = fn(&Mounted) -> Result<(), String>;
-    let phases: [(&str, &str, Phase); 3] = [
+    let phases: [(&str, &str, Phase); 4] = [
         (
             "skip",
             "committed inode skips the commit",
@@ -401,6 +443,11 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
             "commit data does not block writers",
             commit_data_does_not_block_writers,
         ),
+        (
+            "truncate",
+            "truncate does not commit",
+            truncate_does_not_commit,
+        ),
     ];
     let mut failed = Vec::new();
     for (label, what, phase) in phases {
@@ -408,8 +455,11 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
         let fx = fixture::build(&o.workdir, &name, &small_spec(), seed);
         let m = Mounted::new(&fx.image)?;
         let result = phase(&m);
-        m.unmount();
-        let result = result.and_then(|()| {
+        let unmounted = m.unmount();
+        let result = result.and(unmounted).and_then(|()| {
+            if crate::sb_field(&fx.image, "Filesystem state") != "clean" {
+                return Err("the last unmount did not mark the filesystem clean".into());
+            }
             let (code, out) = check::e2fsck(&fx.image);
             if code != 0 {
                 return Err(format!("e2fsck: {out}"));
@@ -426,7 +476,10 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
         }
     }
     if failed.is_empty() {
-        Ok("commits only for uncommitted inodes; data phase lock-free".into())
+        Ok(
+            "commits only for uncommitted inodes; data phase lock-free; truncate in-transaction"
+                .into(),
+        )
     } else {
         Err(failed.join("; "))
     }

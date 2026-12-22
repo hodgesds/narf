@@ -174,7 +174,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
   spin-polling a folio owned by another task. `fsync` writes back dirty pages
   and flushes the device cache. `truncate` first publishes the smaller size
   and revokes every mapped page wholly beyond it, then zeroes the new last
-  block's tail in the cache and on disk (`block_truncate_page`) and drops
+  block's tail in the cache and on the device (`block_truncate_page`): with
+  a journal as ordered data of the running transaction, which a shrinking
+  truncate does not commit by itself; without one in place. It then drops
   every page past the new EOF (`truncate_inode_pages`); directories are read
   through the block-device mapping, where `dir_mut` maintains them.
 - **Root metadata is real inode metadata.** Mount loads inode 2 and every

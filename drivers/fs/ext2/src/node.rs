@@ -521,8 +521,21 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     }
 
     /// `block_truncate_page` + `truncate_inode_partial_folio`: zero the
-    /// bytes from `new_size` to the end of its page in the cache and write
-    /// the block(s) of that page from `new_size` on to the disk.
+    /// bytes from `new_size` to the end of its page in the cache, and on
+    /// the device the rest of the block holding `new_size`, so a later
+    /// extension reads zeros there rather than the old bytes.
+    ///
+    /// With a journal that block, when mapped, becomes dirty in the cache
+    /// and ordered data of the running transaction
+    /// (`__ext4_block_zero_page_range`: `mark_buffer_dirty` +
+    /// `ext4_jbd2_inode_add_write`), so it is on the device before the new
+    /// size commits. Written in place instead, it needed that size
+    /// committed first, a forced commit per truncate, or a crash could
+    /// leave the old size over zeroed bytes; Linux leaves that window open
+    /// only to writeback racing the commit, as for any overwrite. A size
+    /// on a block boundary, or a hole under it, leaves nothing to zero on
+    /// the device. Without a journal there is no commit to order it by:
+    /// the page is written from `new_size` on at once.
     async fn zero_tail_after(&self, inode: &mut Inode, new_size: u64) -> Result<(), FsError> {
         let in_page = (new_size % PAGE_SIZE as u64) as usize;
         if in_page == 0 {
@@ -536,6 +549,15 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             }
         };
         folio.zero(in_page, PAGE_SIZE - in_page);
+        if self.volume.journaling() {
+            let bs = self.volume.block_size() as u64;
+            if new_size % bs != 0 && self.volume.map_block(inode, new_size / bs).await? != 0 {
+                self.mapping.mark_dirty(page);
+                let start = page * PAGE_SIZE as u64;
+                self.queue_ordered_range(start, start + PAGE_SIZE as u64 - 1);
+            }
+            return Ok(());
+        }
         let inode_no = self.inode_no;
         let key = self.contents_key().await?;
         self.volume
@@ -1868,13 +1890,15 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     return Err(error);
                 }
             }
-            // A linked shrink is recorded on the orphan
-            // list before any block is freed, with the new
-            // i_size committed first (#3587, Linux
-            // ext4_truncate): a crash mid-free is finished
-            // to i_size by orphan_cleanup at the next
-            // mount, instead of leaving freed blocks still
-            // mapped. Growing needs no record.
+            // A linked shrink is recorded on the orphan list, with the new
+            // i_size, before any block is freed (#3587, Linux
+            // `ext4_setattr` -> `ext4_orphan_add`): in the transaction of
+            // the first frees, or an earlier one when a large truncate
+            // commits between chunks, so a crash mid-free is finished to
+            // i_size by orphan_cleanup at the next mount instead of leaving
+            // freed blocks still mapped. Nothing has to commit first: the
+            // tail zeroing below is ordered data of the same transaction.
+            // Growing needs no record.
             let orphaned = len < old_size && inode.links_count != 0;
             if orphaned {
                 inode.size = new_size;
@@ -1883,10 +1907,6 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     return Err(error);
                 }
                 if let Err(error) = self.volume.write_inode(inode_no, &inode).await {
-                    self.set_cached_inode(inode);
-                    return Err(error);
-                }
-                if let Err(error) = self.volume.journal_commit().await {
                     self.set_cached_inode(inode);
                     return Err(error);
                 }
@@ -1901,11 +1921,10 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 inode.size = new_size;
             }
             if len < old_size {
-                // `ext2_setsize` -> `block_truncate_page`: zero the rest of
-                // the block holding the new EOF, in the cache and on disk,
-                // so a later extension reads zeros there rather than the old
-                // bytes. Done before the size shrinks in the cached inode so
-                // the page still fills with the pre-truncate contents.
+                // `ext2_setsize` / `ext4_truncate` -> `block_truncate_page`:
+                // zero the rest of the block holding the new EOF. Done
+                // before the size shrinks in the cached inode so the page
+                // still fills with the pre-truncate contents.
                 if let Err(error) = self.zero_tail_after(&mut inode, len).await {
                     self.set_cached_inode(inode);
                     return Err(error);
