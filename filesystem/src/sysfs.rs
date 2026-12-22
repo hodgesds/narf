@@ -1386,8 +1386,7 @@ pub fn refresh_block_devices() {
         .collect();
     let current: BTreeMap<_, _> = registered
         .iter()
-        .enumerate()
-        .map(|(index, dev)| {
+        .map(|dev| {
             let mapping = crate::device_mapper::mapping_info(dev.name);
             let disk = partition_parent(dev).unwrap_or(dev.name);
             (
@@ -1398,7 +1397,7 @@ pub fn refresh_block_devices() {
                     dir: placements
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
-                    number: crate::devfs_block::device_number(dev.name, index),
+                    number: crate::devfs_block::device_number(dev.name, dev.minor),
                     backings: mapping.map_or_else(Vec::new, |info| info.backings),
                 },
             )
@@ -1465,7 +1464,7 @@ pub fn refresh_block_devices() {
     block_host::materialize_controllers();
     // Device-mapper owns major 253 and its allocated minor; loop and zram
     // devices have a major of their own. Other block devices use major 259
-    // and their current registry index, matching devfs.
+    // and their registry minor, matching devfs.
     for dev in registered {
         let name: &'static str = dev.name;
         let (major, minor) = current[name].number;
@@ -2374,12 +2373,67 @@ fn emit_block_event(name: &str, action: UeventAction) {
 
 /// The canonical `/sys/devices/...` kobject of `entry`.
 fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
-    let dir = BLOCK_PUBLICATION
+    published_block(entry.name)
+}
+
+/// The kobject of the published block device `name`.
+fn published_block(name: &str) -> Option<Arc<Kobject>> {
+    let (name, dir, parent) = BLOCK_PUBLICATION
         .lock()
-        .get(entry.name)
-        .map(|projection| projection.dir.clone())?;
+        .get_key_value(name)
+        .map(|(name, shown)| (*name, shown.dir.clone(), shown.parent))?;
     let devices = get_root().get_child("devices")?;
-    block_node(&devices, &dir, entry.name, partition_parent(entry))
+    block_node(&devices, &dir, name, parent)
+}
+
+/// The kobjects of `disk`'s partitions, to be taken before a change for
+/// [`partitions_changed`]: anyone may refresh the tree as soon as a partition
+/// is gone.
+pub(crate) fn partition_nodes(disk: &str) -> Vec<Arc<Kobject>> {
+    let names: Vec<&'static str> = BLOCK_PUBLICATION
+        .lock()
+        .iter()
+        .filter(|(_, shown)| shown.parent == Some(disk))
+        .map(|(name, _)| *name)
+        .collect();
+    names.into_iter().filter_map(published_block).collect()
+}
+
+/// The partitions of `disk` changed: REMOVE for those that went, CHANGE for
+/// the disk when it was read again and has a table, ADD for those that came
+/// (`bdev_disk_changed`). Before boot queues the block ADD events only the
+/// tree is brought up to date, and theirs go out with the others. `before` is
+/// what [`partition_nodes`] gave.
+pub(crate) fn partitions_changed(
+    disk: &str,
+    before: &[Arc<Kobject>],
+    change: &narf_block::registry::PartitionChange,
+) {
+    // The nodes in /dev go too, and with them what was set on them.
+    for entry in &change.removed {
+        crate::devfs_block::forget_block_attrs(entry.name);
+    }
+    let announce = BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire);
+    if announce {
+        let gone = |node: &&Arc<Kobject>| change.removed.iter().any(|e| e.name == node.name());
+        for kobj in before.iter().filter(gone) {
+            kobject_emit_uevent(kobj, UeventAction::Remove);
+        }
+    }
+    refresh_block_devices();
+    if !announce {
+        return;
+    }
+    if change.table {
+        if let Some(kobj) = published_block(disk) {
+            kobject_emit_uevent(&kobj, UeventAction::Change);
+        }
+    }
+    for added in &change.added {
+        if let Some(kobj) = published_block(added.name) {
+            kobject_emit_uevent(&kobj, UeventAction::Add);
+        }
+    }
 }
 
 /// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the

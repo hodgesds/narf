@@ -4310,8 +4310,8 @@ pub(crate) fn gen_partitions() -> String {
     // Keep dev_t consistent with devfs/sysfs, including mapped devices.
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
-    for (i, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::devfs_block::device_number(dev.name, i);
+    for dev in &narf_block::block_devices() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, dev.minor);
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
         // `show_partition` leaves out a disk without a size, like a zram
         // device that is not configured.

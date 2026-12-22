@@ -94,7 +94,11 @@ pub fn flush_block_devices() -> (usize, usize) {
     // Not held over the flushes: a device someone holds is in use, and
     // cannot be removed, reset or have its partitions read again. A disk in
     // RAM has no cache to flush.
-    let devices: Vec<_> = narf_block::block_devices()
+    let mut entries = narf_block::block_devices();
+    // A disk before its partitions: one of those only where the disk is
+    // read-only.
+    entries.sort_by_key(|entry| entry.partno.is_some());
+    let devices: Vec<_> = entries
         .into_iter()
         .filter(|entry| !entry.dev.is_ram_backed())
         .map(|entry| (entry.disk, Arc::downgrade(&entry.dev)))

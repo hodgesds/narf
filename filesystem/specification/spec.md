@@ -358,6 +358,24 @@ after that result remain untouched. `BLKCRYPTOIMPORTKEY`,
 `narf_block::blk_crypto::ioctl` with the device's crypto profile (a
 partition's is its disk's; `EOPNOTSUPP` without one).
 
+`BLKRRPART` reads a disk's partition table again and `BLKPG` adds, deletes or
+resizes one partition without looking at the table (block §3.5). Both need
+`CAP_SYS_ADMIN` (`EACCES`) and a whole disk (`EINVAL` on a partition). A
+partition to be removed must not be in use, and one to be added must not take
+blocks or a number of another (`EBUSY`); a range that is empty, unaligned to
+the logical block or past the end of the disk is `EINVAL`, and a partition
+that does not exist `ENXIO`, as is a disk that another has replaced since it
+was opened. A partition that is writable only by a `narf.disks` designation
+cannot grow (`EPERM`). `BLKRRPART` is `EINVAL` on a device-mapper disk, and on a loop device without `LO_FLAGS_PARTSCAN`, which `BLKPG` does not need.
+`sysfs::partitions_changed` then brings the tree up to date and emits `remove`
+for the partitions that went, `change` for the disk when it was read again and
+has a table, and `add` for those that came. Owner and mode set on a node in
+`/dev` go with its partition (LINUX-GAP: not when a driver takes a whole disk
+away, where the next one of that name has them).
+LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
+`BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
+accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
+
 A target may announce a condition of its own in a CHANGE uevent of the mapping
 (`EventSink::uevent`): `verity` names a corrupt block.
 

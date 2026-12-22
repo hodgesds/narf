@@ -1629,16 +1629,16 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         if canonical.get_child("smoke-refresh0").is_some()
             || class.get_symlink("smoke-refresh0").is_some()
             || top.get_symlink("smoke-refresh0").is_some()
-            || devnums.get_symlink("259:1").is_some()
+            || devnums.get_symlink("259:0").is_some()
         {
             return TestResult::Fail("removed block leaves stale discovery links");
         }
         if !Arc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
-            || survivor.attr_show("dev").as_deref() != Some("259:0\n")
-            || devnums.get_symlink("259:0").as_deref()
+            || survivor.attr_show("dev").as_deref() != Some("259:1\n")
+            || devnums.get_symlink("259:1").as_deref()
                 != Some("../../devices/virtual/block/smoke-refresh1")
         {
-            return TestResult::Fail("refresh lost surviving inode or its new registry number");
+            return TestResult::Fail("refresh lost surviving inode or its number");
         }
         narf_block::registry::register_block_device("smoke-refresh0", FakeBlock::new(512, 16));
         crate::sysfs::refresh_block_devices();
