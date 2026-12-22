@@ -104,8 +104,9 @@ pub const NARF_REQUEST: u32 =
 pub enum OscOutcome {
     /// Firmware committed this control mask to the OS.
     Granted(u32),
-    /// The query offered this mask, which lacks PCIe Capability control,
-    /// so the OS did not commit and firmware keeps control.
+    /// The query offered this non-empty mask, which lacks PCIe
+    /// Capability control, so the OS did not commit and firmware keeps
+    /// control.
     Refused(u32),
     /// `_OSC` exists but failed: an evaluation error, a malformed return
     /// or an error bit in the status dword.
@@ -130,7 +131,7 @@ pub enum RunError {
     /// No `_OSC` method.
     Absent,
     /// Evaluation failed or returned something other than a buffer of at
-    /// least three dwords.
+    /// exactly three dwords.
     Failed,
 }
 
@@ -188,6 +189,12 @@ pub fn negotiate_with(
     }
     if !stable {
         return OscOutcome::Failed;
+    }
+    // Nothing on offer (or nothing asked, `pcie_ports=compat`): Linux
+    // has nothing to commit and treats the negotiation as a success,
+    // so ASPM stays the OS's.
+    if offer == 0 {
+        return OscOutcome::Granted(0);
     }
     if offer & control::PCIE_CAPABILITY == 0 {
         return OscOutcome::Refused(offer);
@@ -308,16 +315,18 @@ pub fn root_bus_range(root: &str) -> Result<(u8, u8), ()> {
 }
 
 /// Negotiate `_OSC` for the PCI root at `root` (an absolute namespace
-/// path such as `\_SB.PCI0`) with NARF's support and request masks.
-/// `None` when `_SEG` or `_BBN` exists but fails to evaluate, where
-/// Linux refuses to add the root.
-pub fn negotiate_root(root: &str) -> Option<RootOsc> {
+/// path such as `\_SB.PCI0`) with NARF's support mask, asking for
+/// `request` (normally [`NARF_REQUEST`]; 0 under `pcie_ports=compat`,
+/// where Linux still queries to report support). `None` when `_SEG` or
+/// `_BBN` exists but fails to evaluate, where Linux refuses to add the
+/// root.
+pub fn negotiate_root(root: &str, request: u32) -> Option<RootOsc> {
     let segment = integer(root, "_SEG").ok()?.unwrap_or(0).min(0xffff) as u16;
     let (bus_start, bus_end) = root_bus_range(root).ok()?;
     let outcome = negotiate_with(
         |query, support, control| run_osc(root, query, support, control),
         NARF_SUPPORT,
-        NARF_REQUEST,
+        request,
     );
     Some(RootOsc {
         segment,
@@ -329,8 +338,10 @@ pub fn negotiate_root(root: &str) -> Option<RootOsc> {
 
 /// Every present ACPI PCI host bridge: a device whose `_HID` or `_CID`
 /// is `PNP0A03` or `PNP0A08` (so CXL host bridges, `ACPI0016` with a
-/// `PNP0A08` `_CID`, count too) and whose `_STA` reports it present, as
-/// Linux's scan adds only present devices.
+/// `PNP0A08` `_CID`, count too) and whose `_STA` reports it present or
+/// functional (Linux `acpi_device_is_present`). A `_STA` that fails to
+/// evaluate counts as present, as `prt_crs::evaluate_sta_for` does, so
+/// the root is negotiated rather than left fully native.
 pub fn pci_roots() -> Vec<String> {
     let is_root = |id: &str| id == "PNP0A03" || id == "PNP0A08";
     let mut paths = Vec::new();
@@ -341,7 +352,7 @@ pub fn pci_roots() -> Vec<String> {
             crate::device_hid(path).is_some_and(|h| is_root(&h))
                 || crate::device_cids(path).iter().any(|c| is_root(c))
         })
-        .filter(|path| crate::device_status(path).is_ok_and(|sta| sta & 1 != 0))
+        .filter(|path| !matches!(crate::device_status(path), Ok(sta) if sta & 0b1001 == 0))
         .collect()
 }
 

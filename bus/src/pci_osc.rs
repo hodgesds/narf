@@ -22,9 +22,10 @@
 //! - A port under no recorded root (a VMD domain, a root whose ids the
 //!   namespace doesn't expose as Names): every feature native, as before.
 //!   LINUX-GAP: Linux gives VMD child ports the parent root's flags.
-//! - `pcie_ports=native` grants everything, `pcie_ports=dpc-native`
-//!   adds DPC alone, `pcie_ports=compat` turns the port services off,
-//!   as Linux `pcie_port_setup`.
+//! - `pcie_ports=native` adds the port services (hot-plug, PME, AER,
+//!   DPC) to a root's grant but not LTR, `pcie_ports=dpc-native` adds
+//!   DPC alone, `pcie_ports=compat` turns the port services off, as
+//!   Linux `pcie_port_setup`, on ACPI and DT boots alike.
 
 extern crate alloc;
 
@@ -50,6 +51,10 @@ pub mod control {
     pub const DPC: u32 = 1 << 7;
     /// Every control bit, used when the OS owns everything.
     pub const ALL: u32 = u32::MAX;
+    /// What `pcie_ports=native` takes over (Linux
+    /// `OSC_PCIE_PORT_SERVICE_CONTROLS`); LTR and the rest stay with
+    /// the `_OSC` grant.
+    pub const PORT_SERVICES: u32 = NATIVE_HOTPLUG | PME | AER | DPC;
 }
 
 /// One ACPI PCI root's recorded outcome.
@@ -116,6 +121,16 @@ pub fn set_override(over: PortsOverride) {
     STATE.lock().over = over;
 }
 
+/// Read `pcie_ports=` from the kernel command line and apply it. Called
+/// by the ACPI `_OSC` pass and by `pcieport` registration, so the option
+/// holds on DT boots too (Linux `pcie_port_setup` is
+/// platform-independent). Idempotent.
+pub fn apply_cmdline_override() -> PortsOverride {
+    let over = PortsOverride::parse(narf_boot::args().values("pcie_ports"));
+    set_override(over);
+    over
+}
+
 /// Record one root's outcome. The first record marks negotiation as
 /// done: from then on a port's features follow its root.
 pub fn record_root(grant: RootGrant) {
@@ -152,19 +167,30 @@ pub fn control_for(
     if over.compat {
         return 0;
     }
-    if !negotiated || over.native {
-        return control::ALL;
-    }
-    let granted = root_for(roots, segment, bus).map_or(control::ALL, |r| r.control);
-    if over.dpc_native {
-        granted | control::DPC
+    let root = if negotiated {
+        root_for(roots, segment, bus)
     } else {
-        granted
+        None
+    };
+    let Some(root) = root else {
+        return control::ALL;
+    };
+    let mut granted = root.control;
+    if over.native {
+        granted |= control::PORT_SERVICES;
     }
+    if over.dpc_native {
+        granted |= control::DPC;
+    }
+    granted
 }
 
 /// Whether the OS may program ASPM and link power at `(segment, bus)`:
 /// not when the owning root's negotiation failed (Linux `no_aspm`).
+///
+/// LINUX-GAP: Linux's `pcie_no_aspm` is global (one failed root turns
+/// ASPM off everywhere) and also follows the FADT "ASPM not supported"
+/// flag; NARF applies it per root and doesn't read the FADT flag.
 pub fn aspm_for(negotiated: bool, roots: &[RootGrant], segment: u16, bus: u8) -> bool {
     !negotiated || root_for(roots, segment, bus).is_none_or(|r| r.os_controls)
 }
@@ -221,8 +247,11 @@ mod tests {
             return TestResult::Fail("no negotiation must leave every feature native");
         }
         let native = PortsOverride::parse(["native"]);
-        if control_for(true, native, &roots, 0, 0x80) != control::ALL {
-            return TestResult::Fail("pcie_ports=native must override a refusal");
+        if control_for(true, native, &roots, 0, 0x80) != control::PORT_SERVICES {
+            return TestResult::Fail("pcie_ports=native must add the port services, not LTR");
+        }
+        if control_for(false, native, &roots, 0, 0x80) != control::ALL {
+            return TestResult::Fail("pcie_ports=native leaves a DT boot native");
         }
         if control_for(true, none, &roots, 0, 0x10) != control::AER | control::PCIE_CAPABILITY {
             return TestResult::Fail("port under the first root must get its grant");

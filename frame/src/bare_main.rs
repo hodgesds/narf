@@ -918,29 +918,29 @@ fn sync_fb_console_to_active_scanout() {
 /// record the answer in `narf_bus::pci_osc`, which the `pcieport`
 /// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
 /// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
-/// and DPC with firmware on that root. `pcie_ports=compat` skips the
-/// negotiation and turns the port services off; `native` / `dpc-native`
-/// override firmware, as in Linux.
+/// and DPC with firmware on that root. Under `pcie_ports=compat` the
+/// roots are still queried, asking for nothing, as Linux does to report
+/// support; `native` / `dpc-native` override firmware for the port
+/// services.
 fn negotiate_pci_osc() {
     use narf_aml::pci_osc::OscOutcome;
-    let over = narf_bus::pci_osc::PortsOverride::parse(narf_boot::args().values("pcie_ports"));
-    narf_bus::pci_osc::set_override(over);
-    if over.compat {
-        let _ = writeln!(
-            console::Writer,
-            "  acpi: PCIe port services disabled (pcie_ports=compat); not requesting _OSC control"
-        );
-        return;
-    }
-    let note = if over.native {
-        ", overridden by pcie_ports=native"
+    let over = narf_bus::pci_osc::apply_cmdline_override();
+    let request = if over.compat {
+        0
+    } else {
+        narf_aml::pci_osc::NARF_REQUEST
+    };
+    let note = if over.compat {
+        ", port services off (pcie_ports=compat)"
+    } else if over.native {
+        ", port services overridden by pcie_ports=native"
     } else if over.dpc_native {
         ", except DPC (pcie_ports=dpc-native)"
     } else {
         ""
     };
     for root in narf_aml::pci_osc::pci_roots() {
-        let Some(osc) = narf_aml::pci_osc::negotiate_root(&root) else {
+        let Some(osc) = narf_aml::pci_osc::negotiate_root(&root, request) else {
             let _ = writeln!(
                 console::Writer,
                 "  acpi: {root}: can't evaluate _SEG or _BBN, root skipped"
@@ -957,7 +957,8 @@ fn negotiate_pci_osc() {
         let _ = match osc.outcome {
             OscOutcome::Granted(mask) => writeln!(
                 console::Writer,
-                "  acpi: {root} _OSC: OS controls {mask:#x} (domain {:04x} buses {:02x}-{:02x})",
+                "  acpi: {root} _OSC: OS controls {mask:#x} \
+                 (domain {:04x} buses {:02x}-{:02x}){note}",
                 osc.segment,
                 osc.bus_start,
                 osc.bus_end
