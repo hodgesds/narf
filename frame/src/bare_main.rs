@@ -913,6 +913,64 @@ fn sync_fb_console_to_active_scanout() {
     }
 }
 
+/// `_OSC` for every present ACPI PCI root (Linux `negotiate_os_control`):
+/// ask each root's firmware which PCIe features NARF may take over and
+/// record the answer in `narf_bus::pci_osc`, which the `pcieport`
+/// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
+/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
+/// and DPC with firmware on that root. Under `pcie_ports=compat` the
+/// roots are still queried, asking for nothing, as Linux does to report
+/// support; `native` / `dpc-native` override firmware for the port
+/// services.
+fn negotiate_pci_osc() {
+    use narf_aml::pci_osc::OscOutcome;
+    let over = narf_bus::pci_osc::apply_cmdline_override();
+    let request = if over.compat {
+        0
+    } else {
+        narf_aml::pci_osc::NARF_REQUEST
+    };
+    let note = if over.compat {
+        ", port services off (pcie_ports=compat)"
+    } else if over.native {
+        ", port services overridden by pcie_ports=native"
+    } else if over.dpc_native {
+        ", except DPC (pcie_ports=dpc-native)"
+    } else {
+        ""
+    };
+    for root in narf_aml::pci_osc::pci_roots() {
+        let Some(osc) = narf_aml::pci_osc::negotiate_root(&root, request) else {
+            let _ = writeln!(
+                console::Writer,
+                "  acpi: {root}: can't evaluate _SEG or _BBN, root skipped"
+            );
+            continue;
+        };
+        narf_bus::pci_osc::record_root(narf_bus::pci_osc::RootGrant {
+            segment: osc.segment,
+            bus_start: osc.bus_start,
+            bus_end: osc.bus_end,
+            control: osc.outcome.control(),
+            os_controls: matches!(osc.outcome, OscOutcome::Granted(_)),
+        });
+        let _ = match osc.outcome {
+            OscOutcome::Granted(mask) => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: OS controls {mask:#x} \
+                 (domain {:04x} buses {:02x}-{:02x}){note}",
+                osc.segment,
+                osc.bus_start,
+                osc.bus_end
+            ),
+            other => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: platform retains control of PCIe features ({other:?}){note}"
+            ),
+        };
+    }
+}
+
 /// Parse `stop_at=<stage>` and `safe_mode[=...]` from the structured
 /// kernel command-line ([`narf_boot::args`]). Returns the highest stage
 /// that should run; defaults to `Stage::Late` (run everything). Unknown
@@ -3248,6 +3306,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                         prt_total
                                     );
                                 }
+                                // _OSC per PCI root, before `pcieport`
+                                // probes at Stage::Device.
+                                negotiate_pci_osc();
                                 // Diagnostic 2: dump first few device
                                 // paths to see what we have.
                                 let mut shown = 0u32;
@@ -3638,6 +3699,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // live namespace can still consult the
                         // boot-time numbers.
                         narf_aml::capture_boot_snapshot();
+                        // _OSC per PCI root, as on x86_64, before
+                        // `pcieport` probes at Stage::Device.
+                        negotiate_pci_osc();
                     }
                     Err(e) => {
                         let _ = writeln!(console::Writer, "  aml: namespace parse failed: {e:?}");
