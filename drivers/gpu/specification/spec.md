@@ -1747,6 +1747,10 @@ ENOSYS, where Linux uses the binder's mm); an address + length overflow is
 EFAULT rather than -EOVERFLOW. i915 GEM_USERPTR registers the same notifier
 unless `I915_USERPTR_UNSYNCHRONIZED`. LINUX-GAP: amdgpu GEM_USERPTR does not
 yet use the notifier.
+An i915 READ_ONLY userptr shares the open's handle table on a native Xe card:
+MAP of its handle needs DRM_XE_VM_BIND_FLAG_READONLY (else EINVAL), and no
+batch builder (`ResidentBatch::from_vm`, `fault_map`, `ExecRequest`) writes a
+writable page-table entry for a read-only object.
 All handles and synchronization payloads are retained before waiting. A bind
 prepares a replacement mapping set without mutating the published VM, waits for
 its prior GPU users and then commits under an async VM mutex. Cancelled waits,
@@ -15102,7 +15106,10 @@ paths; only the tables differ.
   (`pin_user_page`) at creation, VALIDATE or not. The buffer is GTT-only,
   its entries follow each pin, READONLY maps without WRITEABLE (internal
   `BO_GPU_READONLY`, masked from GEM_OP), and GEM_MMAP, PRIME export and
-  placement moves refuse it, as Linux does. LINUX-GAP: no MMU interval
+  placement moves refuse it, as Linux does. Its handle's mmap offset has no
+  CPU mapping either (EPERM, `amdgpu_gem_object_mmap`), and a CS FENCE chunk
+  naming it is EINVAL (`amdgpu_cs_p1_user_fence`), READONLY or not:
+  `GemPlacement::frames` gives no frames of a userptr. LINUX-GAP: no MMU interval
   notifier, so the pins are a snapshot: later CPU remaps, fork-COW splits or
   munmap leave the GPU on the pinned frames (never freed memory).
 - PRT (`GEM_VA` with `AMDGPU_VM_PAGE_PRT`): MAP/REPLACE record a range

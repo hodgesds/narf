@@ -1340,13 +1340,13 @@ pub async fn dispatch_async(
         }
     }
     // amdgpu_cs_p1_user_fence: a one-page buffer of this open, with the
-    // 8-byte fence inside it. Its GPU address in this space is what the
-    // ring writes at emit time; without a mapping the CPU fallback writes
-    // on retire instead.
+    // 8-byte fence inside it, and never a userptr (EINVAL). Its GPU address
+    // in this space is what the ring writes at emit time; without a mapping
+    // the CPU fallback writes on retire instead.
     let user_fence = match submission.user_fence {
         Some((handle, offset)) => {
             let object = gem.lookup(handle).ok_or(FsError::InvalidData)?;
-            if object.byte_len != 4096 || offset > 4096 - 8 {
+            if object.byte_len != 4096 || offset > 4096 - 8 || object.is_userptr() {
                 return Err(FsError::InvalidData);
             }
             submission.user_fence_addr = vm.va_of(&object, u64::from(offset), 8);
