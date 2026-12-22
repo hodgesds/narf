@@ -400,7 +400,13 @@ fn publish(device: &Arc<LoopDevice>) {
 /// valid partition table) registers nothing, as on Linux.
 fn scan_partitions(device: &Arc<LoopDevice>) {
     let nodes = crate::sysfs::partition_nodes(device.name);
-    match narf_block::partition::rescan(device.name) {
+    let Some(disk) = narf_block::block_devices()
+        .into_iter()
+        .find(|entry| entry.name == device.name)
+    else {
+        return;
+    };
+    match narf_block::partition::rescan(&disk) {
         Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &nodes, &change),
         Err(error) => {
             let _ = writeln!(

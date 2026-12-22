@@ -386,6 +386,13 @@ fn trust_log_stick(device_name: &str, disk: DiskId) {
         && entry
             .parent
             .is_none_or(|parent| parent.starts_with("usb-msc"));
+    // Userspace runs by now: a window it made or widened itself (`BLKPG`) may
+    // cover more than the stick's own partition.
+    let unread =
+        |entry: &RegisteredBlockDevice| entry.window.as_ref().is_some_and(|w| w.is_unread());
+    if unread(&entry) {
+        return refuse_unread_stick(device_name);
+    }
     let root_disk = DESIGNATED_DISK.load(Ordering::Acquire);
     if !usb_partition || (root_disk != 0 && root_disk == disk) {
         let _ = writeln!(
@@ -403,25 +410,25 @@ fn trust_log_stick(device_name: &str, disk: DiskId) {
         return;
     }
     LOG_STICK_DISK.store(disk, Ordering::Release);
-    // Userspace runs by now: a window it made or widened itself (`BLKPG`) may
-    // cover more than the stick's own partition. Looked up again now that the
-    // choice is made: a change from here on is refused (`singled_out`, under
-    // the registry's lock).
-    let window = entry_named(device_name).and_then(|e| e.window);
-    if window.is_some_and(|w| w.is_unread()) {
+    // Again now that the choice is made: a change from here on is refused
+    // (`singled_out`, under the registry's lock).
+    if entry_named(device_name).as_ref().is_some_and(unread) {
         LOG_STICK_DEV.store(0, Ordering::Release);
-        let _ = writeln!(
-            narf_console::Writer,
-            "disks: {device_name}: not accepted as the boot-log stick: \
-             its extent does not come from the partition table"
-        );
-        return;
+        return refuse_unread_stick(device_name);
     }
     framed(&alloc::format!(
         "disks: WRITABLE (log stick): {device_name} — the boot-log USB stick whose /NARFLOG.ID \
          matches narf.bootlog= ({ARG}={}); nothing else on that stick or any other disk",
         policy().as_str()
     ));
+}
+
+fn refuse_unread_stick(device_name: &str) {
+    let _ = writeln!(
+        narf_console::Writer,
+        "disks: {device_name}: not accepted as the boot-log stick: \
+         its extent does not come from the partition table"
+    );
 }
 
 /// The boot-log stick partition guard `dev` may be written.

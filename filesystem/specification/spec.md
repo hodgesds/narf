@@ -262,7 +262,8 @@ cannot grow (`EPERM`). `BLKRRPART` is `EINVAL` on a device-mapper disk, and on a
 `sysfs::partitions_changed` then brings the tree up to date and emits `remove`
 for the partitions that went, `change` for the disk when it was read again and
 has a table, and `add` for those that came. Owner and mode set on a node in
-`/dev` go with its partition.
+`/dev` go with its partition (LINUX-GAP: not when a driver takes a whole disk
+away, where the next one of that name has them).
 LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
 `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
 accepts it, and `BLKPG` takes the 64-bit layout of its argument only.

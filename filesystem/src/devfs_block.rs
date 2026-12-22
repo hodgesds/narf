@@ -409,7 +409,7 @@ impl BlockFile {
             if !takes_partitions {
                 return Err(FsError::InvalidData);
             }
-            let (change, error) = partition::rescan(disk).map_err(map_partition)?;
+            let (change, error) = partition::rescan(&registered).map_err(map_partition)?;
             crate::sysfs::partitions_changed(disk, &nodes, &change);
             return error.map_or(Ok(0), |_| Err(FsError::Io(BlockError::IOError)));
         }
@@ -422,7 +422,7 @@ impl BlockFile {
             .ok_or(FsError::InvalidData)?;
         let op = u32::from_le_bytes(request[..4].try_into().unwrap());
         if op == DELETE {
-            let change = partition::delete_partition(disk, number).map_err(map_partition)?;
+            let change = partition::delete_partition(&registered, number).map_err(map_partition)?;
             crate::sysfs::partitions_changed(disk, &nodes, &change);
             return Ok(0);
         }
@@ -438,13 +438,12 @@ impl BlockFile {
         let (start, blocks) = (start / block, length / block);
         match op {
             ADD if takes_partitions => {
-                let change =
-                    partition::add_partition(disk, number, start, blocks).map_err(map_partition)?;
+                let change = partition::add_partition(&registered, number, start, blocks)
+                    .map_err(map_partition)?;
                 crate::sysfs::partitions_changed(disk, &nodes, &change);
             }
-            RESIZE => {
-                partition::resize_partition(disk, number, start, blocks).map_err(map_partition)?
-            }
+            RESIZE => partition::resize_partition(&registered, number, start, blocks)
+                .map_err(map_partition)?,
             _ => return Err(FsError::InvalidData),
         }
         Ok(0)

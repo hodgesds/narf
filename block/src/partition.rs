@@ -35,7 +35,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::registry::{self, BlockDeviceSync, NewPartition, PartitionChange, PartitionMetadata};
+use crate::registry::{
+    self, BlockDeviceSync, NewPartition, PartitionChange, PartitionMetadata, RegisteredBlockDevice,
+};
 use crate::BlockIoError;
 
 mod msdos;
@@ -834,15 +836,19 @@ pub enum PartitionError {
     Protected,
 }
 
-/// Read the partition table of the registered disk `disk` again and register
+/// Read the partition table of the disk `entry` again and register
 /// what it describes now (`BLKRRPART`, `bdev_disk_changed`). Refused while a
 /// partition is in use. A disk without a table loses its partitions; so does
 /// one whose first block cannot be read, and the error is in the result.
-pub fn rescan(disk: &str) -> Result<(PartitionChange, Option<BlockIoError>), PartitionError> {
-    let (id, raw) = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
+pub fn rescan(
+    entry: &RegisteredBlockDevice,
+) -> Result<(PartitionChange, Option<BlockIoError>), PartitionError> {
+    let (disk, raw) = (entry.name, entry.raw_disk()?);
     registry::check_unheld(disk)?;
     // `bdev_disk_changed` reads nothing from a disk of no size.
-    let read = (raw.capacity() != 0).then(|| read_table(&*raw)).transpose();
+    let read = (raw.capacity() != 0)
+        .then(|| read_table(raw.as_ref()))
+        .transpose();
     let (table, error) = match read {
         Ok(table) => (table, None),
         Err(ScanError::Mbr(error)) => (None, Some(error)),
@@ -851,8 +857,8 @@ pub fn rescan(disk: &str) -> Result<(PartitionChange, Option<BlockIoError>), Par
     };
     let known = table.as_ref().is_some_and(|table| table.known);
     let found = table.map_or_else(Vec::new, |table| table.partitions);
-    let new = windows(&raw, disk, found);
-    let mut change = registry::replace_partitions(disk, new, Some(id))?;
+    let new = windows(raw, disk, found);
+    let mut change = registry::replace_partitions(disk, new, Some(entry.dev_id))?;
     change.table = known;
     log_partitions(disk, &change);
     Ok((change, error))
@@ -872,16 +878,16 @@ fn on_disk(raw: &dyn BlockDeviceSync, start: u64, blocks: u64) -> Result<(), Par
     }
 }
 
-/// `BLKPG_ADD_PARTITION`: register partition `partno` of `disk`, `blocks`
+/// `BLKPG_ADD_PARTITION`: register partition `partno` of the disk `entry`, `blocks`
 /// logical blocks from `start`. The table on the disk is not looked at.
 pub fn add_partition(
-    disk: &str,
+    entry: &RegisteredBlockDevice,
     partno: u32,
     start: u64,
     blocks: u64,
 ) -> Result<PartitionChange, PartitionError> {
-    let (id, raw) = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
-    on_disk(&*raw, start, blocks)?;
+    let (disk, raw) = (entry.name, entry.raw_disk()?);
+    on_disk(raw.as_ref(), start, blocks)?;
     if registry::partitions_overlap(disk, start, blocks) {
         return Err(PartitionError::Busy);
     }
@@ -894,29 +900,31 @@ pub fn add_partition(
         blocks,
         metadata: PartitionMetadata::default(),
     };
-    let new = window(&raw, disk, found);
+    let new = window(raw, disk, found);
     new.window.mark_unread();
-    let change = registry::add_partition(disk, new, id)?;
+    let change = registry::add_partition(disk, new, entry.dev_id)?;
     log_partitions(disk, &change);
     Ok(change)
 }
 
-/// `BLKPG_DEL_PARTITION`: unregister partition `partno` of `disk`. Refused
+/// `BLKPG_DEL_PARTITION`: unregister partition `partno` of the disk `entry`. Refused
 /// while it is in use.
-pub fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChange, PartitionError> {
-    registry::delete_partition(disk, partno)
+pub fn delete_partition(
+    entry: &RegisteredBlockDevice,
+    partno: u32,
+) -> Result<PartitionChange, PartitionError> {
+    registry::delete_partition(entry, partno)
 }
 
-/// `BLKPG_RESIZE_PARTITION`: give partition `partno` of `disk`, which must
+/// `BLKPG_RESIZE_PARTITION`: give partition `partno` of the disk `entry`, which must
 /// start at `start`, `blocks` logical blocks. It may be in use, as for
 /// growing a mounted filesystem. One that is writable only because
 /// [`crate::disk_policy`] singled it out does not grow.
 pub fn resize_partition(
-    disk: &str,
+    entry: &RegisteredBlockDevice,
     partno: u32,
     start: u64,
     blocks: u64,
 ) -> Result<(), PartitionError> {
-    let (_, raw) = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
-    registry::resize_partition(disk, partno, start, blocks, raw.capacity())
+    registry::resize_partition(entry, partno, start, blocks)
 }

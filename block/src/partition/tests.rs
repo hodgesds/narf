@@ -12,13 +12,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{
-    add_partition, delete_partition, drop_partitions, rescan, resize_partition,
-    scan_and_register_partitions, PartitionError,
-};
+use super::{drop_partitions, scan_and_register_partitions, PartitionError};
 use crate::registry::{
     __reset_for_test, __restore_for_test, __snapshot_for_test, block_devices, find_block_device,
-    register_block_device, BlockDeviceSync, BlockIoError, RegisteredBlockDevice,
+    register_block_device, BlockDeviceSync, BlockIoError, PartitionChange, RegisteredBlockDevice,
 };
 
 const DISK: &str = "ptdisk0";
@@ -115,6 +112,36 @@ fn with_registry(test: fn() -> Result<(), &'static str>) -> TestResult {
 
 fn entry(name: &str) -> Option<RegisteredBlockDevice> {
     block_devices().into_iter().find(|e| e.name == name)
+}
+
+fn disk(name: &str) -> Result<RegisteredBlockDevice, PartitionError> {
+    entry(name).ok_or(PartitionError::NoDevice)
+}
+
+fn rescan(name: &str) -> Result<(PartitionChange, Option<BlockIoError>), PartitionError> {
+    super::rescan(&disk(name)?)
+}
+
+fn add_partition(
+    name: &str,
+    partno: u32,
+    start: u64,
+    blocks: u64,
+) -> Result<PartitionChange, PartitionError> {
+    super::add_partition(&disk(name)?, partno, start, blocks)
+}
+
+fn delete_partition(name: &str, partno: u32) -> Result<PartitionChange, PartitionError> {
+    super::delete_partition(&disk(name)?, partno)
+}
+
+fn resize_partition(
+    name: &str,
+    partno: u32,
+    start: u64,
+    blocks: u64,
+) -> Result<(), PartitionError> {
+    super::resize_partition(&disk(name)?, partno, start, blocks)
 }
 
 /// Name, start, length and PARTUUID of every partition, in registry order.

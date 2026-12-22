@@ -717,6 +717,14 @@ impl RegisteredBlockDevice {
         Arc::as_ptr(&self.raw).cast::<()>() as usize
     }
 
+    /// The driver's device, for a window on it. A partition has none.
+    pub(crate) fn raw_disk(&self) -> Result<&Arc<dyn BlockDeviceSync>, PartitionError> {
+        match self.partno {
+            None => Ok(&self.raw),
+            Some(_) => Err(PartitionError::NoDevice),
+        }
+    }
+
     fn is_partition_of(&self, disk: &str) -> bool {
         self.partno.is_some() && self.parent == Some(disk)
     }
@@ -728,17 +736,6 @@ impl RegisteredBlockDevice {
     fn is_held(&self) -> bool {
         Arc::strong_count(&self.dev) > 1
     }
-}
-
-/// The driver's device of the registered disk `name`, for a window on it, and
-/// the registration it is of. `None` for a partition or a name not
-/// registered.
-pub(crate) fn raw_disk(name: &str) -> Option<(DevId, Arc<dyn BlockDeviceSync>)> {
-    REGISTRY
-        .lock()
-        .iter()
-        .find(|e| e.name == name && e.partno.is_none())
-        .map(|e| (e.dev_id, e.raw.clone()))
 }
 
 /// Try `change` on the registry until it does not find a partition held, but
@@ -914,11 +911,17 @@ pub(crate) fn add_partition(
 }
 
 /// `bdev_del_partition`.
-pub(crate) fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChange, PartitionError> {
+pub(crate) fn delete_partition(
+    disk: &RegisteredBlockDevice,
+    partno: u32,
+) -> Result<PartitionChange, PartitionError> {
     let removed = unless_held(|g| {
+        if !is_disk(g, disk.name, disk.dev_id) {
+            return Err(PartitionError::NoDevice);
+        }
         let at = g
             .iter()
-            .position(|e| e.is_partition_of(disk) && e.partno == Some(partno))
+            .position(|e| e.is_partition_of(disk.name) && e.partno == Some(partno))
             .ok_or(PartitionError::NoDevice)?;
         if g[at].is_held() {
             return Err(PartitionError::Busy);
@@ -929,16 +932,19 @@ pub(crate) fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChang
 }
 
 /// `bdev_resize_partition`: give partition `partno`, which starts at `start`,
-/// `len` blocks of the disk's `capacity`. Its holders see the new size at
-/// once.
+/// `len` blocks. Its holders see the new size at once.
 pub(crate) fn resize_partition(
-    disk: &str,
+    disk: &RegisteredBlockDevice,
     partno: u32,
     start: u64,
     len: u64,
-    capacity: u64,
 ) -> Result<(), PartitionError> {
+    let capacity = disk.raw_disk()?.capacity();
     let g = REGISTRY.lock();
+    if !is_disk(&g, disk.name, disk.dev_id) {
+        return Err(PartitionError::NoDevice);
+    }
+    let disk = disk.name;
     let (entry, window) = g
         .iter()
         .find(|e| e.is_partition_of(disk) && e.partno == Some(partno))
