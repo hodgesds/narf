@@ -7751,6 +7751,7 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 #[derive(Clone)]
 pub struct MountView {
     root: Arc<Dentry>,
+    superblock: Weak<super_active::SuperActive>,
     /// The length of the mountpoint's path.
     at: usize,
 }
@@ -7768,6 +7769,7 @@ impl MountView {
     fn of(mount: &MountLookup) -> Option<Self> {
         Some(Self {
             root: mount.root.upgrade()?,
+            superblock: Weak::clone(&mount.active),
             at: mount.path.len(),
         })
     }
@@ -7779,6 +7781,12 @@ impl MountView {
     /// show at a path what is there without it.
     pub fn is_same_mount(&self, other: &Self) -> bool {
         self.at == other.at && Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    /// Whether both are mounts of one superblock (`mnt_sb`). Nothing on two is
+    /// one place.
+    pub fn is_same_superblock(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.superblock, &other.superblock)
     }
 
     /// The mount's root and the path from there to `dir`, a directory whose

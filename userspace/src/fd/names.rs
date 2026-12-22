@@ -279,21 +279,27 @@ struct Place<'a> {
 struct CallerView {
     /// The mount that covers the directory, and the mounts below the tree.
     mounts: Vec<MountView>,
-    /// The directory itself.
-    dir: Option<HeldInode>,
+    /// The directory itself, once it is needed.
+    dir: OnceCell<Option<Arc<dyn DirOps>>>,
     /// It is the initial namespace, where the files that were opened on no
     /// mount are named.
     initial: bool,
 }
 
 /// The directory `dir` on the mount `view`.
-fn directory_on(view: &MountView, dir: &str) -> Option<HeldInode> {
+fn directory_on(view: &MountView, dir: &str) -> Option<Arc<dyn DirOps>> {
     let (root, way) = view.way_to(dir)?;
     let found = narf_filesystem::resolve_directory_dentry_async(root, way);
-    crate::handlers::poll_blocking(found)?
-        .ok()?
-        .directory()
-        .map(HeldInode::Dir)
+    crate::handlers::poll_blocking(found)?.ok()?.directory()
+}
+
+/// Whether `one` and `two`, of one superblock, are one directory.
+fn is_same_directory(one: &Arc<dyn DirOps>, two: &Arc<dyn DirOps>) -> bool {
+    let (key, other) = (one.inode_key(), two.inode_key());
+    if key.ino != 0 && other.ino != 0 {
+        return key == other;
+    }
+    HeldInode::Dir(Arc::clone(one)).is(&HeldInode::Dir(Arc::clone(two)))
 }
 
 impl CallerView {
@@ -303,10 +309,9 @@ impl CallerView {
             Some(ns) => ns.store().mount_views(dir, tree),
             None => narf_filesystem::registry().mount_views(dir, tree),
         };
-        let found = mounts.first().and_then(|view| directory_on(view, dir));
         Self {
             mounts,
-            dir: found,
+            dir: OnceCell::new(),
             initial: ns.is_none(),
         }
     }
@@ -329,9 +334,13 @@ impl<'a> Place<'a> {
     /// Whether a file that is listed under a path in this place, and was opened
     /// on the mount `view`, is there: both mounts lead to one directory.
     ///
-    /// A file on a mount below the place is in it when the caller has that
-    /// mount too. One that only another namespace has keeps its path when the
-    /// tree above it is moved here, and so do the names on it.
+    /// A file on a mount below the place is in it when the caller has that very
+    /// mount, or a namespace copy of it. Any other keeps its path when the tree
+    /// above it is moved here, and so do the names on it.
+    ///
+    /// Directories are looked up on mounts of one superblock alone: another
+    /// namespace's mount at the same path may be of a filesystem whose server
+    /// does not answer.
     fn holds(&self, view: Option<&MountView>) -> bool {
         let caller = self
             .caller
@@ -342,12 +351,19 @@ impl<'a> Place<'a> {
         if caller.mounts.iter().any(|own| own.is_same_mount(view)) {
             return true;
         }
-        let theirs = directory_on(view, self.dir);
-        caller
+        let covering = caller
+            .mounts
+            .first()
+            .filter(|own| own.is_same_superblock(view));
+        let Some(covering) = covering else {
+            return false;
+        };
+        let own = caller
             .dir
-            .as_ref()
-            .zip(theirs)
-            .is_some_and(|(own, theirs)| own.is(&theirs))
+            .get_or_init(|| directory_on(covering, self.dir))
+            .as_ref();
+        own.zip(directory_on(view, self.dir))
+            .is_some_and(|(own, theirs)| is_same_directory(own, &theirs))
     }
 
     /// Unlist those of `listed` that are in this place and return them, if

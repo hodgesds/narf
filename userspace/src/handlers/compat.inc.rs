@@ -3004,7 +3004,18 @@ pub(crate) fn proc_fd_magic_target(
     if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
         return Err(EACCES);
     }
-    Ok(fd_path_for_task(owner, fd).filter(|p| p.starts_with('/')))
+    Ok(linked_fd_path(task, owner, fd))
+}
+
+/// The path, in the view of `task`, of the file that descriptor `fd` of `owner`
+/// names: `owner` may have another root. `None` for a file without a path
+/// there.
+fn linked_fd_path(task: u64, owner: u64, fd: u32) -> Option<alloc::string::String> {
+    if owner == task {
+        return fd_path_for_task(task, fd).filter(|path| path.starts_with('/'));
+    }
+    let name = crate::mqueue::fd_name(owner, fd).filter(|name| !name.deleted)?;
+    visible_path_of(task, &name.path).map(alloc::string::String::from)
 }
 
 /// `proc_pid_get_link`'s `proc_fd_access_allowed`: whether `task` may follow
@@ -4345,7 +4356,7 @@ fn do_execve_resolved(
             // into a memfd and fexecve's /proc/self/fd/N — whose recorded "path"
             // is an `anon_inode:` link, never a `/` path) must be exec'd from the
             // fd's own bytes instead.
-            let fs_path = fd_path_for_task(owner, n).filter(|p| p.starts_with('/'));
+            let fs_path = linked_fd_path(t, owner, n);
             if let Some(real) = fs_path {
                 path_owned = real;
             } else {

@@ -1356,13 +1356,14 @@ per-descriptor-number record exists. `rename`, `renameat2(RENAME_EXCHANGE)`,
 `d_delete`), so a name follows a rename of the file or of a directory above
 it, and a removed or replaced name is marked deleted. `fd::names` keeps the
 reverse map those calls need, every named open file by path, which is also
-what answers `umount(2)`'s busy check. Each entry carries the mount it was
-opened on (`MountView`: the mount's root directory and the depth of its
-mountpoint), and those calls change the entries for which that mount leads to
-the directory they changed. One path in two mount namespaces is one place when
+what answers `umount(2)`'s busy check. A name goes with the mount the file was
+opened on (`MountView`: the mount's root directory, its superblock and the
+depth of its mountpoint), and those calls change the names for which that mount
+leads to the directory they changed. One path in two mount namespaces is one place when
 both lead to one directory there, over whichever mounts, and two when they do
-not. A file on a mount that only another namespace has keeps its path when a
-directory above the mountpoint is renamed, as the mount itself does.
+not. When a directory above another mount is renamed, the files on that mount
+follow it if the caller has the mount, or its namespace copied it; otherwise
+they keep their path, as the mount itself does.
 
 `/proc/<pid>/fd/<n>` (and `/proc/<pid>/task/<tid>/fd/<n>`, so
 `/proc/thread-self/fd/<n>`) renders the name as `d_path` does: relative to the

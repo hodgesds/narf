@@ -20002,7 +20002,12 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     // by the time it reaches here.
     let c = read_uidgid(caller);
     let privileged = if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
-        c.uid == 0 && read_caps(caller).permitted & (1u64 << CAP_SYS_PTRACE) != 0
+        #[cfg(feature = "container")]
+        let initial_ns = crate::namespaces::current_user_ns(caller).is_initial();
+        #[cfg(not(feature = "container"))]
+        let initial_ns = true;
+        let permitted = read_caps(caller).permitted & (1u64 << CAP_SYS_PTRACE) != 0;
+        initial_ns && c.uid == 0 && permitted
     } else {
         task_capable(caller, CAP_SYS_PTRACE)
     };
@@ -20800,6 +20805,22 @@ fn dir_permitted(
         Some(Err(_)) => return false,
         None => None,
     };
+    #[allow(unused_mut)]
+    let mut accessor = accessor_for_inode(task, uid, gid);
+    // `capable_wrt_inode_uidgid`: in a user namespace of its own, a task's
+    // capabilities reach the directories whose owners that namespace maps.
+    #[cfg(feature = "container")]
+    {
+        let ns = crate::namespaces::current_user_ns(task);
+        if !ns.is_initial()
+            && !narf_filesystem::has_unmapped_id((uid, gid))
+            && ns.translate_uid_from_host(uid).is_some()
+            && ns.translate_gid_from_host(gid).is_some()
+        {
+            accessor.dac_override = task_capable_in_own_ns(task, CAP_DAC_OVERRIDE);
+            accessor.dac_read_search = task_capable_in_own_ns(task, CAP_DAC_READ_SEARCH);
+        }
+    }
     if narf_filesystem::posix_access_ok_with_acl(
         narf_filesystem::FileOwner {
             uid,
@@ -20807,18 +20828,10 @@ fn dir_permitted(
             perms: mode,
             is_dir: true,
         },
-        &accessor_for_inode(task, uid, gid),
+        &accessor,
         request,
         acl.as_ref(),
     ) {
-        return true;
-    }
-    // `generic_permission`: either capability, held over the namespace of a
-    // directory's owner, grants reading and searching it.
-    if [CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE]
-        .into_iter()
-        .any(|cap| capable_wrt_inode(task, uid, gid, cap))
-    {
         return true;
     }
     // `proc_fd_permission`: a process may always search and list its own `fd`

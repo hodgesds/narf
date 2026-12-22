@@ -809,11 +809,25 @@ fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
             ]
         };
         let through = c"/pf/ln".as_ptr() as u64;
-        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
-        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        // The fs ids alone change, and with them the effective capabilities.
+        let _ = call(Syscall::Setfsgid.raw(), a0(957));
+        let _ = call(Syscall::Setfsuid.raw(), a0(957));
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
         let by_name = call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o640));
         let refused = [all(link), all(through)];
-        // The real ids are root's still, and `access(2)` goes by them.
+        // `do_mount` looks its target up before it asks who may mount.
+        let mount = call(
+            Syscall::Mount.raw(),
+            a4(
+                c"tmpfs".as_ptr() as u64,
+                link,
+                c"tmpfs".as_ptr() as u64,
+                0,
+                0,
+            ),
+        );
+        // The real ids are root's still, and `access(2)` goes by them and by
+        // the permitted capabilities.
         let real = call(Syscall::Faccessat.raw(), a2(AT_FDCWD, link, R_OK));
         crate::handlers::__test_uidgid_reset();
         crate::handlers::__test_caps_reset();
@@ -823,7 +837,7 @@ fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
         if !owned || !linked || by_name != Some(0) {
             return Err("fixture: the caller does not own the file");
         }
-        if refused != [[Some(EACCES); 5]; 2] {
+        if refused != [[Some(EACCES); 5]; 2] || mount != Some(EACCES) {
             return Err("another user's /proc/<pid>/fd link was followed without ptrace access");
         }
         if allowed != [Some(0); 5] {
