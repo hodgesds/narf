@@ -289,22 +289,21 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             }
         }
         PR_CAPBSET_READ => {
+            // `security/commoncap.c::cap_task_prctl`:
+            //
+            //     if (!cap_valid(arg2)) return -EINVAL;
+            //     return !!cap_raised(old->cap_bset, arg2);
             if arg_a > CAP_LAST_CAP {
                 ctx.set_return(errno_ret(EINVAL));
             } else {
-                // Every valid cap is "in the bounding set" — NARF doesn't
-                // model one.
-                ctx.set_return(SyscallReturn::ok(1));
+                let raised = task_bounding(task) & (1u64 << arg_a) != 0;
+                ctx.set_return(SyscallReturn::ok(u64::from(raised)));
             }
         }
-        PR_CAPBSET_DROP => {
-            if arg_a > CAP_LAST_CAP {
-                ctx.set_return(errno_ret(EINVAL));
-            } else {
-                // Accept-and-ignore: nothing to drop from.
-                ctx.set_return(SyscallReturn::ok(0));
-            }
-        }
+        PR_CAPBSET_DROP => ctx.set_return(match cap_prctl_drop(task, arg_a) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(errno) => errno_ret(errno),
+        }),
         PR_GET_SECUREBITS => {
             let s = read_prctl(task);
             ctx.set_return(SyscallReturn::ok(s.securebits));
@@ -334,7 +333,7 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // whose lock is set and [2] refuses CLEARING a lock — together
             // they are what makes a securebit one-way, which is the entire
             // security property: a sandbox that locks NOROOT must not be
-            // talked out of it later. [4] is `capable(CAP_SETPCAP)`,
+            // talked out of it later. [4] is CAP_SETPCAP in the own user namespace,
             // because changing a securebit changes how every later
             // capability decision is made.
             if securebits_change_permitted(task, arg_a) {

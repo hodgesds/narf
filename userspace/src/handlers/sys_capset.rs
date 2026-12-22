@@ -97,7 +97,14 @@ pub(crate) fn sys_capset(ctx: &mut dyn TrapContext) {
     // any capability. Every `capable()` gate elsewhere in the tree depends
     // on this check: without it, a syscall guarded by CAP_SETUID is reached
     // simply by asking for CAP_SETUID first.
-    match cap_capset(read_caps(task), effective, permitted, inheritable) {
+    let inh_is_capped = !task_capable_in_own_ns(task, CAP_SETPCAP);
+    match cap_capset(
+        read_caps(task),
+        effective,
+        permitted,
+        inheritable,
+        inh_is_capped,
+    ) {
         Ok(new) => {
             write_caps(task, new);
             ctx.set_return(SyscallReturn::ok(0));

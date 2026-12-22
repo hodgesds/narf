@@ -2590,6 +2590,10 @@ namespace (or that capability at child creation); this prevents a namespaced
 root from gaining host-root file capabilities. `setgroups(2)` requires
 CAP_SETGID in the current user namespace, an installed gid_map, and an
 allow-state that has not been disabled.
+The capability bounding set is per thread and only shrinks:
+`PR_CAPBSET_DROP` needs CAP_SETPCAP in the caller's own user namespace, leaves
+the held sets alone, and bounds what execve and a raise of the inheritable set
+can grant from then on. `CLONE_NEWUSER` starts with a full one.
 Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
 `security.capability` value of the file being mapped (v1/v2/v3; a v3 root id
 must map to uid 0 in the caller's user namespace or an ancestor) sets

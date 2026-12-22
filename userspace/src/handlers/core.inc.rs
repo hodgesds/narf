@@ -7365,7 +7365,8 @@ pub(crate) fn capable_in_own_ns(cap: u32) -> bool {
 
 /// `CAP_SETPCAP` — "modify the capability sets". The gate on
 /// `PR_SET_SECUREBITS`, because changing a securebit changes how every
-/// later capability decision is made.
+/// later capability decision is made, on `PR_CAPBSET_DROP`, and on raising
+/// the inheritable set past the permitted one.
 pub(crate) const CAP_SETPCAP: u32 = 8;
 
 pub(crate) const SECURE_NOROOT: u32 = 0;
@@ -7432,7 +7433,46 @@ pub(crate) fn securebits_change_permitted(task: u64, want: u64) -> bool {
     if want & !(SECURE_ALL_LOCKS | SECURE_ALL_BITS) != 0 {
         return false;
     }
-    task_capable(task, CAP_SETPCAP)
+    // `ns_capable(current_user_ns(), CAP_SETPCAP)`: securebits belong to the
+    // caller's credential, so its own user namespace governs them.
+    task_capable_in_own_ns(task, CAP_SETPCAP)
+}
+
+/// The bounding set of `task` (`cred->cap_bset`).
+pub(crate) fn task_bounding(task: u64) -> u64 {
+    read_caps(task).bounding
+}
+
+/// `security/commoncap.c::cap_prctl_drop`:
+///
+/// ```text
+/// if (!ns_capable(current_user_ns(), CAP_SETPCAP))
+///         return -EPERM;
+/// if (!cap_valid(cap))
+///         return -EINVAL;
+/// cap_lower(new->cap_bset, cap);
+/// ```
+///
+/// The privilege check comes first. Only the bounding set changes: the
+/// capability stays in the sets that already hold it, and the next execve
+/// (`cap_bprm_creds_from_file`) or a raise of the inheritable set
+/// ([`cap_capset`]) can no longer grant it. There is no way to put it back.
+pub(crate) fn cap_prctl_drop(task: u64, cap: u64) -> Result<(), i64> {
+    if !task_capable_in_own_ns(task, CAP_SETPCAP) {
+        return Err(EPERM);
+    }
+    if cap > CAP_LAST_CAP {
+        return Err(EINVAL);
+    }
+    let caps = read_caps(task);
+    write_caps(
+        task,
+        Caps {
+            bounding: caps.bounding & !(1u64 << cap),
+            ..caps
+        },
+    );
+    Ok(())
 }
 
 /// Seed the inheritable set — the precondition `PR_CAP_AMBIENT_RAISE`
@@ -8466,12 +8506,20 @@ pub(crate) fn cred_fork(parent: u64, child: u64) {
 /// `capset` first — enforcement that looks real and is not, which is
 /// strictly worse than an honest unenforced note.
 ///
+/// `inh_is_capped` is `cap_inh_is_capped()`: whether the caller lacks
+/// CAP_SETPCAP in its own user namespace. A holder may make inheritable any
+/// capability its bounding set still has, permitted or not.
+///
 /// Returns the new credential, or `Err(EPERM)`.
-fn cap_capset(old: Caps, effective: u64, permitted: u64, inheritable: u64) -> Result<Caps, i64> {
+fn cap_capset(
+    old: Caps,
+    effective: u64,
+    permitted: u64,
+    inheritable: u64,
+    inh_is_capped: bool,
+) -> Result<Caps, i64> {
     let subset = |a: u64, b: u64| a & !b == 0;
-    // `cap_inh_is_capped()` is 1 on any kernel without SECURE_NO_CAP_AMBIENT
-    // relaxation, which is the configuration NARF models.
-    if !subset(inheritable, old.inheritable | old.permitted) {
+    if inh_is_capped && !subset(inheritable, old.inheritable | old.permitted) {
         return Err(EPERM);
     }
     if !subset(inheritable, old.inheritable | old.bounding) {
@@ -20983,12 +21031,10 @@ const PR_GET_CHILD_SUBREAPER: u64 = 37;
 // so the ambient set is POSIX surface state (like the uid/gid table):
 // tracked so a libc consumer round-trips, not consulted for enforcement.
 const PR_CAP_AMBIENT: u64 = 47;
-/// PR_CAPBSET_READ / PR_CAPBSET_DROP — capability bounding set probes.
-/// NARF doesn't model a bounding set (privilege = uid/gid), so READ
-/// reports every valid capability as present and DROP accepts-and-
-/// ignores. systemd's `capability_bounding_set_drop()` iterates all caps
-/// with these; a bare -1 made every service with CapabilityBoundingSet=
-/// exit 218/EXIT_CAPABILITIES.
+/// PR_CAPBSET_READ / PR_CAPBSET_DROP — the calling thread's capability
+/// bounding set, [`Caps::bounding`]. systemd's
+/// `capability_bounding_set_drop()` walks every capability with these for
+/// `CapabilityBoundingSet=`, reading first and dropping what is still there.
 const PR_CAPBSET_READ: u64 = 23;
 const PR_CAPBSET_DROP: u64 = 24;
 /// PR_GET/SET_SECUREBITS — see `PrctlState::securebits`.
