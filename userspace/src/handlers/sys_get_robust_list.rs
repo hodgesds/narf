@@ -47,11 +47,18 @@ pub(crate) fn sys_get_robust_list(ctx: &mut dyn TrapContext) {
         };
         task
     };
+    // `exec_update_lock` (-EINTR if killed): the list is one of the program
+    // that the check is about. Not held for the copies to the caller.
+    let Ok(update) = crate::exec_lock::UpdateGuard::share(task) else {
+        ctx.set_return(errno_ret(EINTR));
+        return;
+    };
     if !ptrace_may_access(me, task) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
     let head = crate::robust_list::head_of(task);
+    drop(update);
     // SAFETY: `len_out` is the user `size_t*` out-pointer; copy_to_user
     // range-validates the 8-byte write (a null pointer is rejected there,
     // which is exactly Linux's put_user failure).

@@ -1042,6 +1042,15 @@ fn smoke_abi_landlock_tsync() -> TestResult {
         if domain_of(SIB_TASK).is_some() {
             return Err("another thread was restricted");
         }
+        // Not a thread in the middle of an exec. Without a stack to sleep on,
+        // the wait for that ends as if killed.
+        let exec = crate::exec_lock::CredGuard::lock_killable(SIB_TASK)
+            .map_err(|_| "the credential guard is held")?;
+        expect(restrict_with(rules, TSYNC), EINTR, "TSYNC during an exec")?;
+        if domain_of(SIB_TASK).is_some() {
+            return Err("TSYNC changed a thread in the middle of an exec");
+        }
+        drop(exec);
         expect(restrict_with(rules, TSYNC), 0, "restrict_self with TSYNC")?;
         let same = match (domain_of(LEADER_TASK), domain_of(SIB_TASK)) {
             (Some(own), Some(sibling)) => Arc::ptr_eq(&own, &sibling),
