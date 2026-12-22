@@ -81,6 +81,7 @@ impl ExecRequest {
                 // A foreign dma-buf is bound only through native Xe VM_BIND,
                 // which maps its attachment first.
                 || entry.object.is_imported()
+                || (entry.writable && entry.object.is_read_only())
                 || (asynchronous && entry.object.is_userptr())
         }) {
             return Err(FsError::InvalidData);
@@ -651,6 +652,7 @@ impl ResidentBatch {
                 if m.offset
                     .checked_add(m.length)
                     .is_none_or(|end| end > object.size())
+                    || (m.writable && object.is_read_only())
                 {
                     return Err(FsError::InvalidData);
                 }
@@ -957,6 +959,7 @@ impl ResidentBatch {
                 if m.offset
                     .checked_add(m.length)
                     .is_none_or(|end| end > object.size())
+                    || (m.writable && object.is_read_only())
                     || (object.is_vram()
                         && (object.vram_page_size() == 65536 || platform.is_headless_integrated()))
                     || object

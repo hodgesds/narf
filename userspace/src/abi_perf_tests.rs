@@ -675,7 +675,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         if exec_before[0] != 0 || exec_before[1] != 0 {
             return Err("enable_on_exec event started before exec");
         }
-        crate::perf_event::on_exec(crate::handlers::current_task_id(), &[], "/test");
+        crate::perf_event::on_exec(crate::handlers::current_task_id(), &[], &[], "/test");
         let mut exec_after = [0u64; 4];
         let _ = call(
             Syscall::Read.raw(),
@@ -2000,7 +2000,7 @@ fn perf_exclusive_gate_follows_group_lifetime() -> TestResult {
         if count() != baseline + 2 {
             return Err("exclusive group leaders were not both counted");
         }
-        crate::perf_event::on_exec(FAKE_TASK, &[], "/test");
+        crate::perf_event::on_exec(FAKE_TASK, &[], &[], "/test");
         if count() != baseline + 1 {
             return Err("exec did not unpublish exactly one exclusive leader");
         }

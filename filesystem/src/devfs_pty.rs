@@ -54,6 +54,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::uaccess::{copy_in, copy_out};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
 
 // ── Terminal ioctl numbers (Linux ABI) ────────────────────────────────────────
@@ -1996,135 +1997,67 @@ pub fn pts_index_under(dir: &dyn DirOps, id: u32) -> Option<u32> {
 
 // ── User-pointer helpers ──────────────────────────────────────────────────────
 //
-// Raw memcpy across user/kernel — mirrors `drivers/gpu/src/drm_ioctl_bridge`
-// `copy_in`/`copy_out`. The SMAP/STAC bracket lives in the syscall trap
-// layer; this layer just sees an opaque usize and does a pointer load/store.
+// The ioctl syscall path passes `arg` through without looking at it, so each
+// helper goes through [`crate::uaccess`], which checks the range and survives
+// a fault. A bad pointer is `BadAddress` (EFAULT), as from Linux
+// `copy_from_user` / `copy_to_user`.
+//
+// All of them have the safety contract of [`copy_in`]: syscall context with
+// the caller's address space active. `uptr` itself may be anything.
 
-// SMAP gotcha — every load/store to user memory below has to sit
-// inside a `with_user_access` window. A bare `mov` from a user-only
-// PTE at CPL=0 faults with #PF (CR2 = user vaddr) once CR4.SMAP=1,
-// which is the case on every CPU NARF boots. See
-// `[[project_user_cstr_page_safety]]` for the broader pattern.
+/// Read `N` bytes at `uptr`.
+unsafe fn read_user_bytes<const N: usize>(uptr: usize) -> Result<[u8; N], FsError> {
+    let mut b = [0u8; N];
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_in(uptr, &mut b)? };
+    Ok(b)
+}
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn read_user_i32(uptr: usize) -> Result<i32, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user-space pointer; with_user_access
-    // temporarily enables SMAP access and read_unaligned handles any alignment.
-    // SAFETY: Valid memory or trusted environment
-    let v = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| core::ptr::read_unaligned(uptr as *const i32))
-    };
-    Ok(v)
+    // SAFETY: forwarded from the caller.
+    unsafe { read_user_bytes(uptr) }.map(i32::from_ne_bytes)
 }
 
 /// Read the single `char` a `TIOCSTI` argument points at.
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn read_user_u8(uptr: usize) -> Result<u8, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user-space pointer; the
-    // SMAP window is what makes a CPL=0 load from a user-only PTE legal.
-    // SAFETY: Valid memory or trusted environment
-    let v = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| core::ptr::read_unaligned(uptr as *const u8))
-    };
-    Ok(v)
+    // SAFETY: forwarded from the caller.
+    unsafe { read_user_bytes(uptr) }.map(u8::from_ne_bytes)
 }
 
-/// Read the single `char` a `TIOCSTI` argument points at.
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn read_user_u8(uptr: usize) -> Result<u8, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: the caller guarantees `uptr` is a valid user-space pointer
-    // and it is non-null per the check above.
-    // SAFETY: Valid memory or trusted environment
-    Ok(unsafe { core::ptr::read_unaligned(uptr as *const u8) })
-}
-
-// Not linux-compat-gated: /dev/random's RND* ioctls (always present) write an
-// int back to userspace through this helper.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
 pub(crate) unsafe fn write_user_i32(uptr: usize, v: i32) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user-space pointer; with_user_access
-    // enables SMAP and write_unaligned handles any alignment.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut i32, v);
-        });
-    }
-    Ok(())
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &v.to_ne_bytes()) }
 }
 
-#[cfg(target_arch = "x86_64")]
 unsafe fn write_user_u32(uptr: usize, v: u32) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user-space pointer; with_user_access
-    // enables SMAP and write_unaligned handles any alignment.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut u32, v);
-        });
-    }
-    Ok(())
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &v.to_ne_bytes()) }
 }
 
 // ── VT ioctl structs: vt_stat (6 bytes) / vt_mode (8 bytes) ──────────
 // `struct vt_stat { unsigned short v_active, v_signal, v_state; }` and
 // `struct vt_mode { char mode, waitv; short relsig, acqsig, frsig; }`
-// (`include/uapi/linux/vt.h`). Copied byte-for-byte through the SMAP window so
-// the on-wire layout is exact regardless of pointer alignment.
+// (`include/uapi/linux/vt.h`). Copied byte-for-byte so the on-wire layout is
+// exact regardless of pointer alignment.
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn write_user_vt_stat(
     uptr: usize,
     active: u16,
     signal: u16,
     state: u16,
 ) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
     let mut b = [0u8; 6];
     b[0..2].copy_from_slice(&active.to_le_bytes());
     b[2..4].copy_from_slice(&signal.to_le_bytes());
     b[4..6].copy_from_slice(&state.to_le_bytes());
-    // SAFETY: `uptr` is the validated user `struct vt_stat *`; with_user_access
-    // opens the SMAP window for the 6-byte copy.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(b.as_ptr(), uptr as *mut u8, 6);
-        });
-    }
-    Ok(())
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &b) }
 }
 
 /// Read a `struct vt_mode` → `(mode, waitv, relsig, acqsig, frsig)`.
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn read_user_vt_mode(uptr: usize) -> Result<(u8, u8, i16, i16, i16), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let mut b = [0u8; 8];
-    // SAFETY: `uptr` is the validated user `struct vt_mode *`.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(uptr as *const u8, b.as_mut_ptr(), 8);
-        });
-    }
+    // SAFETY: forwarded from the caller.
+    let b: [u8; 8] = unsafe { read_user_bytes(uptr)? };
     Ok((
         b[0],
         b[1],
@@ -2134,7 +2067,6 @@ pub(crate) unsafe fn read_user_vt_mode(uptr: usize) -> Result<(u8, u8, i16, i16,
     ))
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn write_user_vt_mode(
     uptr: usize,
     mode: u8,
@@ -2143,129 +2075,14 @@ pub(crate) unsafe fn write_user_vt_mode(
     acqsig: i16,
     frsig: i16,
 ) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
     let mut b = [0u8; 8];
     b[0] = mode;
     b[1] = waitv;
     b[2..4].copy_from_slice(&relsig.to_le_bytes());
     b[4..6].copy_from_slice(&acqsig.to_le_bytes());
     b[6..8].copy_from_slice(&frsig.to_le_bytes());
-    // SAFETY: `uptr` is the validated user `struct vt_mode *`.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(b.as_ptr(), uptr as *mut u8, 8);
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn write_user_vt_stat(
-    uptr: usize,
-    active: u16,
-    signal: u16,
-    state: u16,
-) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let mut b = [0u8; 6];
-    b[0..2].copy_from_slice(&active.to_le_bytes());
-    b[2..4].copy_from_slice(&signal.to_le_bytes());
-    b[4..6].copy_from_slice(&state.to_le_bytes());
-    // SAFETY: caller guarantees `uptr` is a valid 6-byte user buffer.
-    unsafe {
-        core::ptr::copy_nonoverlapping(b.as_ptr(), uptr as *mut u8, 6);
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn read_user_vt_mode(uptr: usize) -> Result<(u8, u8, i16, i16, i16), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let mut b = [0u8; 8];
-    // SAFETY: caller guarantees `uptr` is a valid 8-byte user buffer.
-    unsafe {
-        core::ptr::copy_nonoverlapping(uptr as *const u8, b.as_mut_ptr(), 8);
-    }
-    Ok((
-        b[0],
-        b[1],
-        i16::from_le_bytes([b[2], b[3]]),
-        i16::from_le_bytes([b[4], b[5]]),
-        i16::from_le_bytes([b[6], b[7]]),
-    ))
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn write_user_vt_mode(
-    uptr: usize,
-    mode: u8,
-    waitv: u8,
-    relsig: i16,
-    acqsig: i16,
-    frsig: i16,
-) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let mut b = [0u8; 8];
-    b[0] = mode;
-    b[1] = waitv;
-    b[2..4].copy_from_slice(&relsig.to_le_bytes());
-    b[4..6].copy_from_slice(&acqsig.to_le_bytes());
-    b[6..8].copy_from_slice(&frsig.to_le_bytes());
-    // SAFETY: caller guarantees `uptr` is a valid 8-byte user buffer.
-    unsafe {
-        core::ptr::copy_nonoverlapping(b.as_ptr(), uptr as *mut u8, 8);
-    }
-    Ok(())
-}
-
-// Non-x86_64 fallback — no SMAP, just raw pointer ops (aarch64 has
-// its own MTE/PAN dance but the FS layer here is still x86_64-only
-// in practice).
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn read_user_i32(uptr: usize) -> Result<i32, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: the caller guarantees `uptr` is a valid user-space pointer
-    // (its fn contract); it is non-null per the check above, and
-    // `read_unaligned` reads exactly 4 bytes regardless of alignment.
-    // SAFETY: Valid memory or trusted environment
-    Ok(unsafe { core::ptr::read_unaligned(uptr as *const i32) })
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[allow(dead_code)]
-pub(crate) unsafe fn write_user_i32(uptr: usize, v: i32) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: the caller guarantees `uptr` is a valid user-space pointer
-    // (its fn contract); it is non-null per the check above, and
-    // `write_unaligned` writes exactly 4 bytes regardless of alignment.
-    // SAFETY: Valid memory or trusted environment
-    unsafe { core::ptr::write_unaligned(uptr as *mut i32, v) };
-    Ok(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn write_user_u32(uptr: usize, v: u32) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: the caller guarantees `uptr` is a valid user-space pointer
-    // (its fn contract); it is non-null per the check above, and
-    // `write_unaligned` writes exactly 4 bytes regardless of alignment.
-    // SAFETY: Valid memory or trusted environment
-    unsafe { core::ptr::write_unaligned(uptr as *mut u32, v) };
-    Ok(())
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &b) }
 }
 
 /// POSIX `struct winsize` — mirrors `userspace::fd::Winsize` so the FS
@@ -2279,213 +2096,68 @@ pub(crate) struct WireWinsize {
     pub(crate) ws_ypixel: u16,
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn read_user_winsize(uptr: usize) -> Result<WireWinsize, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user-space pointer; with_user_access
-    // enables SMAP and read_unaligned handles any alignment.
-    // SAFETY: Valid memory or trusted environment
-    let v = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const WireWinsize)
-        })
-    };
-    Ok(v)
+    // SAFETY: forwarded from the caller.
+    let b: [u8; 8] = unsafe { read_user_bytes(uptr)? };
+    Ok(WireWinsize {
+        ws_row: u16::from_ne_bytes([b[0], b[1]]),
+        ws_col: u16::from_ne_bytes([b[2], b[3]]),
+        ws_xpixel: u16::from_ne_bytes([b[4], b[5]]),
+        ws_ypixel: u16::from_ne_bytes([b[6], b[7]]),
+    })
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn write_user_winsize(uptr: usize, v: WireWinsize) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user-space pointer; with_user_access
-    // enables SMAP and write_unaligned handles any alignment.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut WireWinsize, v);
-        });
-    }
-    Ok(())
+    let mut b = [0u8; 8];
+    b[0..2].copy_from_slice(&v.ws_row.to_ne_bytes());
+    b[2..4].copy_from_slice(&v.ws_col.to_ne_bytes());
+    b[4..6].copy_from_slice(&v.ws_xpixel.to_ne_bytes());
+    b[6..8].copy_from_slice(&v.ws_ypixel.to_ne_bytes());
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &b) }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn read_user_winsize(uptr: usize) -> Result<WireWinsize, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: the caller guarantees `uptr` is a valid user-space pointer
-    // (its fn contract); it is non-null per the check above, and
-    // `read_unaligned` reads exactly one `WireWinsize` regardless of
-    // alignment.
-    // SAFETY: Valid memory or trusted environment
-    Ok(unsafe { core::ptr::read_unaligned(uptr as *const WireWinsize) })
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn write_user_winsize(uptr: usize, v: WireWinsize) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: the caller guarantees `uptr` is a valid user-space pointer
-    // (its fn contract); it is non-null per the check above, and
-    // `write_unaligned` writes exactly one `WireWinsize` regardless of
-    // alignment.
-    // SAFETY: Valid memory or trusted environment
-    unsafe { core::ptr::write_unaligned(uptr as *mut WireWinsize, v) };
-    Ok(())
-}
-
-/// Copy a pty's `struct termios` wire image (60 bytes) out to user memory
-/// for TCGETS. Mirrors what the program last set via TCSETS, so
-/// tcgetattr(tcsetattr(x)) round-trips.
-#[cfg(target_arch = "x86_64")]
+/// Copy the first 36 bytes of a pty's internal termios image, which are the
+/// kernel `struct termios`, out to user memory for TCGETS. Mirrors what the
+/// program last set via TCSETS, so tcgetattr(tcsetattr(x)) round-trips.
 pub(crate) unsafe fn write_user_termios(
     uptr: usize,
     src: &[u8; TERMIOS_WIRE_LEN],
 ) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // Kernel ABI: write only the first 36 bytes (kernel struct termios).
-    let mut k = [0u8; KERNEL_TERMIOS_LEN];
-    k.copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
-    // SAFETY: caller guarantees uptr is a valid user pointer; with_user_access
-    // brackets the access with SMAP and write_unaligned emits inline stores
-    // (a copy_nonoverlapping memcpy libcall escapes the STAC/CLAC window).
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS_LEN], k);
-        });
-    }
-    Ok(())
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &src[..KERNEL_TERMIOS_LEN]) }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn write_user_termios(
-    uptr: usize,
-    src: &[u8; TERMIOS_WIRE_LEN],
-) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // Kernel ABI: write only the first 36 bytes (kernel struct termios).
-    // SAFETY: caller guarantees uptr is a valid user pointer; src and uptr
-    // are non-overlapping and 36 <= 60.
-    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), uptr as *mut u8, KERNEL_TERMIOS_LEN) };
-    Ok(())
-}
-
-/// Read a `struct termios` wire image (60 bytes) in from user memory for
-/// TCSETS.
-#[cfg(target_arch = "x86_64")]
+/// Read a kernel `struct termios` (36 bytes) in from user memory for TCSETS,
+/// zero-extended into the internal image.
 pub(crate) unsafe fn read_user_termios(uptr: usize) -> Result<[u8; TERMIOS_WIRE_LEN], FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // Kernel ABI: read only the first 36 bytes (kernel struct termios),
-    // zero-extended into the 60-byte internal image.
-    // SAFETY: caller guarantees uptr is a valid user pointer; with_user_access
-    // brackets the access with SMAP and read_unaligned emits inline loads (a
-    // copy_nonoverlapping memcpy libcall escapes the STAC/CLAC window and
-    // faults supervisor-reading the user page).
-    let k = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN])
-        })
-    };
     let mut out = [0u8; TERMIOS_WIRE_LEN];
-    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k);
-    Ok(out)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn read_user_termios(uptr: usize) -> Result<[u8; TERMIOS_WIRE_LEN], FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // Kernel ABI: read only the first 36 bytes (kernel struct termios).
-    let mut out = [0u8; TERMIOS_WIRE_LEN];
-    // SAFETY: caller guarantees uptr is a valid user pointer; out and uptr
-    // are non-overlapping and 36 <= 60.
-    unsafe {
-        core::ptr::copy_nonoverlapping(uptr as *const u8, out.as_mut_ptr(), KERNEL_TERMIOS_LEN)
-    };
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_in(uptr, &mut out[..KERNEL_TERMIOS_LEN])? };
     Ok(out)
 }
 
 /// TCGETS2: write a 44-byte `struct termios2` — the 36-byte kernel `termios`
 /// (first 36 bytes of our internal image) plus `c_ispeed`/`c_ospeed`.
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn write_user_termios2(
     uptr: usize,
     src: &[u8; TERMIOS_WIRE_LEN],
 ) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
     let mut k = [0u8; KERNEL_TERMIOS2_LEN];
     k[..KERNEL_TERMIOS_LEN].copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
     k[36..40].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
     k[40..44].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
-    // SAFETY: caller guarantees uptr is a valid user pointer; with_user_access
-    // brackets SMAP and write_unaligned emits inline stores.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS2_LEN], k);
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn write_user_termios2(
-    uptr: usize,
-    src: &[u8; TERMIOS_WIRE_LEN],
-) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let mut k = [0u8; KERNEL_TERMIOS2_LEN];
-    k[..KERNEL_TERMIOS_LEN].copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
-    k[36..40].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
-    k[40..44].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
-    // SAFETY: caller guarantees uptr is a valid user pointer; non-overlapping.
-    unsafe { core::ptr::copy_nonoverlapping(k.as_ptr(), uptr as *mut u8, KERNEL_TERMIOS2_LEN) };
-    Ok(())
+    // SAFETY: forwarded from the caller.
+    unsafe { copy_out(uptr, &k) }
 }
 
 /// TCSETS2: read a 44-byte `struct termios2`; keep the 36-byte `termios` part
 /// (the `c_ispeed`/`c_ospeed` speeds are meaningless for a virtual console).
-#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn read_user_termios2(uptr: usize) -> Result<[u8; TERMIOS_WIRE_LEN], FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees uptr is a valid user pointer; with_user_access
-    // brackets SMAP and read_unaligned emits inline loads.
-    let k = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN])
-        })
-    };
+    // SAFETY: forwarded from the caller.
+    let k: [u8; KERNEL_TERMIOS2_LEN] = unsafe { read_user_bytes(uptr)? };
     let mut out = [0u8; TERMIOS_WIRE_LEN];
-    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k);
-    Ok(out)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn read_user_termios2(uptr: usize) -> Result<[u8; TERMIOS_WIRE_LEN], FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let mut out = [0u8; TERMIOS_WIRE_LEN];
-    // SAFETY: caller guarantees uptr is a valid user pointer; non-overlapping.
-    unsafe {
-        core::ptr::copy_nonoverlapping(uptr as *const u8, out.as_mut_ptr(), KERNEL_TERMIOS_LEN)
-    };
+    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k[..KERNEL_TERMIOS_LEN]);
     Ok(out)
 }
 
@@ -2745,24 +2417,24 @@ impl FileOps for PtyMaster {
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         match cmd {
             TIOCGPTN => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_u32(arg, self.pty.index)? };
                 Ok(0)
             }
             TIOCSPTLCK => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let v = unsafe { read_user_i32(arg)? };
                 self.pty.locked.store(v != 0, Ordering::Release);
                 Ok(0)
             }
             TIOCGPGRP => {
                 let pgrp = self.pty.get_fg_pgrp()? as i32;
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_i32(arg, pgrp)? };
                 Ok(0)
             }
             TIOCSPGRP => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let pgrp = unsafe { read_user_i32(arg)? };
                 self.pty.set_fg_pgrp(pgrp)
             }
@@ -2778,12 +2450,12 @@ impl FileOps for PtyMaster {
                     ws_xpixel: w.xpixel,
                     ws_ypixel: w.ypixel,
                 };
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_winsize(arg, ws)? };
                 Ok(0)
             }
             TIOCSWINSZ => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let ws = unsafe { read_user_winsize(arg)? };
                 self.pty.resize(WinSize {
                     rows: ws.ws_row,
@@ -2795,14 +2467,14 @@ impl FileOps for PtyMaster {
             }
             TCGETS => {
                 let t = *self.pty.termios.lock();
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_termios(arg, &t.raw)? };
                 Ok(0)
             }
             TCSETS | TCSETSW | TCSETSF => {
                 // Store the caller's termios so it round-trips and the
                 // line-discipline knobs take effect.
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let raw = unsafe { read_user_termios(arg)? };
                 // TCSETSF additionally DISCARDS queued input
                 // (`tty_ioctl.c::set_termios` -> `tty_ldisc_flush`), which
@@ -2818,12 +2490,12 @@ impl FileOps for PtyMaster {
             }
             TCGETS2 => {
                 let t = *self.pty.termios.lock();
-                // SAFETY: arg is a validated user `struct termios2 *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 unsafe { write_user_termios2(arg, &t.raw)? };
                 Ok(0)
             }
             TCSETS2 | TCSETSW2 | TCSETSF2 => {
-                // SAFETY: arg is a validated user `struct termios2 *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 let raw = unsafe { read_user_termios2(arg)? };
                 // `set_termios`: TERMIOS_FLUSH discards input BEFORE the new
                 // modes apply, so nothing arriving in between is dropped.
@@ -2844,20 +2516,20 @@ impl FileOps for PtyMaster {
             }
             TIOCGEXCL => {
                 let v = self.pty.exclusive.load(Ordering::Acquire) as i32;
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, v)? };
                 Ok(0)
             }
             TIOCGETD => {
                 // `put_user(ld->ops->num, p)` — always N_TTY here.
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, N_TTY)? };
                 Ok(0)
             }
             TIOCSETD => {
                 // Only N_TTY exists; `tty_set_ldisc` answers EINVAL for a
                 // discipline that is not registered.
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 let want = unsafe { read_user_i32(arg)? };
                 if want != N_TTY {
                     return Err(FsError::InvalidData); // EINVAL
@@ -2866,14 +2538,14 @@ impl FileOps for PtyMaster {
             }
             TIOCSTI => {
                 // `arg` is a `char __user *`, read BEFORE the byte is fed.
-                // SAFETY: arg is a validated user `char *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`char *`) itself.
                 let b = unsafe { read_user_u8(arg)? };
                 self.pty.insert_input_byte(b)
             }
             TIOCVHANGUP => self.pty.vhangup(),
             TIOCGLCKTRMIOS => {
                 let l = *self.pty.locked_termios.lock();
-                // SAFETY: arg is a validated user `struct termios *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 unsafe { write_user_termios(arg, &l.raw)? };
                 Ok(0)
             }
@@ -2883,7 +2555,7 @@ impl FileOps for PtyMaster {
                 if !caller_capable(CAP_SYS_ADMIN) {
                     return Err(FsError::OperationNotPermitted); // EPERM
                 }
-                // SAFETY: arg is a validated user `struct termios *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 let raw = unsafe { read_user_termios(arg)? };
                 self.pty.locked_termios.lock().raw = raw;
                 Ok(0)
@@ -2899,21 +2571,21 @@ impl FileOps for PtyMaster {
                 // the slave, i.e. the slave's pending input — not the
                 // slave's output, which is what the master READS.
                 let n = self.pty.input.lock().readable() as i32;
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }
             FIONREAD => {
                 // Bytes the master can read = bytes slave has written.
                 let n = self.pty.slave_tx_to_master.len() as i32;
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }
             TIOCPKT => {
                 // Linux `pty_set_pktmode`: a non-zero int enables packet mode
                 // on the master, zero disables it.
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 let on = unsafe { read_user_i32(arg)? } != 0;
                 self.pty.packet.store(on, Ordering::Release);
                 Ok(0)
@@ -2921,7 +2593,7 @@ impl FileOps for PtyMaster {
             TIOCGPKT => {
                 // Linux `pty_get_pktmode`: report the packet-mode flag.
                 let v = self.pty.packet.load(Ordering::Acquire) as i32;
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, v)? };
                 Ok(0)
             }
@@ -2929,7 +2601,7 @@ impl FileOps for PtyMaster {
                 // Linux `pty_get_lock`: report the slave-lock flag (the value
                 // last set by TIOCSPTLCK / unlockpt).
                 let v = self.pty.locked.load(Ordering::Acquire) as i32;
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, v)? };
                 Ok(0)
             }
@@ -3260,18 +2932,18 @@ impl FileOps for PtySlave {
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         match cmd {
             TIOCGPTN => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_u32(arg, self.pty.index)? };
                 Ok(0)
             }
             TIOCGPGRP => {
                 let pgrp = self.pty.get_fg_pgrp()? as i32;
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_i32(arg, pgrp)? };
                 Ok(0)
             }
             TIOCSPGRP => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let pgrp = unsafe { read_user_i32(arg)? };
                 self.pty.set_fg_pgrp(pgrp)
             }
@@ -3287,7 +2959,7 @@ impl FileOps for PtySlave {
                 if sid == 0 {
                     return Err(FsError::Unsupported);
                 }
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_i32(arg, sid as i32)? };
                 Ok(0)
             }
@@ -3299,12 +2971,12 @@ impl FileOps for PtySlave {
                     ws_xpixel: w.xpixel,
                     ws_ypixel: w.ypixel,
                 };
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_winsize(arg, ws)? };
                 Ok(0)
             }
             TIOCSWINSZ => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let ws = unsafe { read_user_winsize(arg)? };
                 self.pty.resize(WinSize {
                     rows: ws.ws_row,
@@ -3316,12 +2988,12 @@ impl FileOps for PtySlave {
             }
             TCGETS => {
                 let t = *self.pty.termios.lock();
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_termios(arg, &t.raw)? };
                 Ok(0)
             }
             TCSETS | TCSETSW | TCSETSF => {
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 let raw = unsafe { read_user_termios(arg)? };
                 // TCSETSF discards queued input (before the new modes apply);
                 // TCSETS and TCSETSW do not.
@@ -3333,12 +3005,12 @@ impl FileOps for PtySlave {
             }
             TCGETS2 => {
                 let t = *self.pty.termios.lock();
-                // SAFETY: arg is a validated user `struct termios2 *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 unsafe { write_user_termios2(arg, &t.raw)? };
                 Ok(0)
             }
             TCSETS2 | TCSETSW2 | TCSETSF2 => {
-                // SAFETY: arg is a validated user `struct termios2 *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 let raw = unsafe { read_user_termios2(arg)? };
                 // `set_termios`: TERMIOS_FLUSH discards input BEFORE the new
                 // modes apply, so nothing arriving in between is dropped.
@@ -3359,20 +3031,20 @@ impl FileOps for PtySlave {
             }
             TIOCGEXCL => {
                 let v = self.pty.exclusive.load(Ordering::Acquire) as i32;
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, v)? };
                 Ok(0)
             }
             TIOCGETD => {
                 // `put_user(ld->ops->num, p)` — always N_TTY here.
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, N_TTY)? };
                 Ok(0)
             }
             TIOCSETD => {
                 // Only N_TTY exists; `tty_set_ldisc` answers EINVAL for a
                 // discipline that is not registered.
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 let want = unsafe { read_user_i32(arg)? };
                 if want != N_TTY {
                     return Err(FsError::InvalidData); // EINVAL
@@ -3381,14 +3053,14 @@ impl FileOps for PtySlave {
             }
             TIOCSTI => {
                 // `arg` is a `char __user *`, read BEFORE the byte is fed.
-                // SAFETY: arg is a validated user `char *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`char *`) itself.
                 let b = unsafe { read_user_u8(arg)? };
                 self.pty.insert_input_byte(b)
             }
             TIOCVHANGUP => self.pty.vhangup(),
             TIOCGLCKTRMIOS => {
                 let l = *self.pty.locked_termios.lock();
-                // SAFETY: arg is a validated user `struct termios *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 unsafe { write_user_termios(arg, &l.raw)? };
                 Ok(0)
             }
@@ -3398,7 +3070,7 @@ impl FileOps for PtySlave {
                 if !caller_capable(CAP_SYS_ADMIN) {
                     return Err(FsError::OperationNotPermitted); // EPERM
                 }
-                // SAFETY: arg is a validated user `struct termios *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 let raw = unsafe { read_user_termios(arg)? };
                 self.pty.locked_termios.lock().raw = raw;
                 Ok(0)
@@ -3412,7 +3084,7 @@ impl FileOps for PtySlave {
             TIOCOUTQ => {
                 // Bytes written but not yet consumed by the other end.
                 let n = self.pty.slave_tx_to_master.len() as i32;
-                // SAFETY: arg is a validated user `int *`.
+                // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }
@@ -3420,7 +3092,7 @@ impl FileOps for PtySlave {
                 // Bytes the slave can read now = completed line-discipline
                 // output queued in `pty.input`.
                 let n = self.pty.input.lock().readable() as i32;
-                // SAFETY: arg is a validated user pointer passed from the ioctl syscall path.
+                // SAFETY: ioctl syscall context; the helper checks `arg` itself.
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }

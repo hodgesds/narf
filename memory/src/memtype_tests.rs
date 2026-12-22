@@ -78,7 +78,7 @@ fn perm_combinations() -> alloc::vec::Vec<RegionPerms> {
     out
 }
 
-// ── The encoder exactly as it was before memory types (verbatim) ───────
+// ── The encoder without memory types ───────────────────────────────────
 
 #[cfg(target_arch = "x86_64")]
 fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::x86_64::paging::PtFlags {
@@ -101,8 +101,9 @@ fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::aarch64:
     } else {
         PtFlags::AP_RO_EL0
     };
+    flags = flags | PtFlags::PXN;
     if !perms.contains(RegionPerms::EXEC) {
-        flags = flags | PtFlags::UXN | PtFlags::PXN;
+        flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {
         flags = flags | PtFlags::GUARDED;
     }

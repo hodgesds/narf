@@ -309,6 +309,49 @@ kernel_test_in!(
     smoke_tlb_shootdown_target_mask_excludes_unselected_peer
 );
 
+/// `flush_tlb_info` has explicit bounds and no special address: a range that
+/// starts at address 0 reaches the selected peer like any other, tagged and
+/// untagged, on its own and through the memory bridge. Only a range of no
+/// pages is nothing to send.
+#[cfg(target_arch = "x86_64")]
+fn smoke_tlb_shootdown_range_at_address_zero() -> TestResult {
+    use crate::x86_64::ipi;
+    use narf_memory::tlb_shootdown::ShootdownRequest;
+
+    if narf_lib::smp::cpu_count() <= 1 {
+        return TestResult::Skip("UP boot — no peer CPUs");
+    }
+    let self_cpu = narf_lib::percpu::current_cpu();
+    let target = usize::from(self_cpu == 0);
+    if !narf_lib::smp::online_bitmap().contains(target) {
+        return TestResult::Skip("peer CPU is offline");
+    }
+    let mask = narf_lib::cpumask::CpuMask::single(target);
+    let received = || ipi::ever_received(target as u32);
+
+    for tag in [5, 0] {
+        let before = received();
+        // SAFETY: x2APIC is active and the shootdown vector is installed.
+        unsafe { ipi::shoot_range_mask(0, 1, tag, &mask) };
+        if received() == before {
+            return TestResult::Fail("a flush of the page at address 0 was not sent");
+        }
+    }
+    for request in [
+        ShootdownRequest::for_va(5, 0),
+        ShootdownRequest::for_range(5, 0, 512),
+    ] {
+        let before = received();
+        crate::ipi_fanout_bridge(request, &mask);
+        if received() == before {
+            return TestResult::Fail("the bridge dropped a range that starts at address 0");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("interrupts/ipi", smoke_tlb_shootdown_range_at_address_zero);
+
 /// Regression guard for the per-CPU-AP-trap-stack invariant (commit
 /// c97bf5b4 / e368ef22). When the APs shared the BSP's single TSS/`rsp0`
 /// and the one global `IST_STACKS` on 4 KiB stacks, a *storm* of broadcast

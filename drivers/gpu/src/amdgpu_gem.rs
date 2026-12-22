@@ -1421,9 +1421,11 @@ impl GemPlacement {
     }
 
     /// The physical frames backing `len` bytes from byte `offset`, both
-    /// page aligned and inside the buffer, for a CPU mapping.
+    /// page aligned and inside the buffer, for a CPU mapping. A userptr's
+    /// pages belong to its process's own mappings, whose permissions govern
+    /// them: `amdgpu_gem_object_mmap` answers EPERM for one.
     pub fn frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
-        if !self.cpu_visible() {
+        if !self.cpu_visible() || matches!(self.backing, Backing::User(_)) {
             return Err(FsError::OperationNotPermitted);
         }
         let len = len as u64;
@@ -2571,10 +2573,14 @@ impl GemState {
 
     /// The object an `mmap` of `len` bytes at `offset` maps, which the
     /// mapping holds until it is torn down (`FileOps::mmap_lifetime`), as
-    /// Linux's VMA holds its GEM object.
+    /// Linux's VMA holds its GEM object. None for a buffer the CPU never
+    /// maps: a userptr or a NO_CPU_ACCESS one.
     pub fn mapping_object(&self, offset: u64, len: usize) -> Option<Arc<GemMapping>> {
         let handle = mmap_handle(offset)?;
-        if self.get(handle)?.flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
+        let object = self.get(handle)?;
+        if object.is_userptr()
+            || object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0
+        {
             return None;
         }
         self.validated(handle)

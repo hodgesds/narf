@@ -606,10 +606,6 @@ pub(crate) struct MappingProvenance {
     /// shared mapping): stores through this mapping can dirty the file, so
     /// its open is one writeback can write through.
     pub(crate) writable: bool,
-    /// The file's path is `noexec` (`path_noexec`): Linux clears the
-    /// mapping's `VM_MAYEXEC`, so `mprotect` refuses `PROT_EXEC` on it with
-    /// `EACCES`.
-    pub(crate) noexec: bool,
     /// The reference `vma->vm_file`'s `f_path.mnt` holds on the mount the
     /// mapped descriptor was opened through. Shared by every split, move and
     /// fork copy of the mapping, so a lazily detached filesystem with a
@@ -939,41 +935,6 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
     let _ = MADV_DONTDUMP_RANGES.lock().remove(&address_space_id);
     let _ = MADV_DONTFORK_RANGES.lock().remove(&address_space_id);
     let _ = MADV_WIPEONFORK_RANGES.lock().remove(&address_space_id);
-}
-
-/// Device page restrictions survive fd close and VMA splitting. Resolve the
-/// file offsets under the table lock, then call FileOps after releasing it.
-pub(crate) fn protection_allowed(address_space_id: u64, base: u64, len: u64, prot: u32) -> bool {
-    let Some(bucket) = existing_mapping_owners(address_space_id) else {
-        return true;
-    };
-    let end = base.saturating_add(len);
-    let mut denied = false;
-    let files: Vec<_> = bucket
-        .lock()
-        .iter()
-        .filter(|m| m.base < end && base < m.base.saturating_add(m.len))
-        .map(|m| {
-            // Linux clears `VM_MAYWRITE` on a shared mapping of a file not
-            // open for writing, and `mprotect_fixup` refuses PROT_WRITE on
-            // it with EACCES. Allowing it here would let stores land in
-            // pages nothing will ever write back.
-            let shared = !m.private_copy && m.pfn.is_none();
-            if shared && prot & 2 != 0 && m.provenance.as_ref().is_some_and(|p| !p.writable) {
-                denied = true;
-            }
-            // Nor may it gain PROT_EXEC once `path_noexec` cleared
-            // `VM_MAYEXEC` at `mmap`.
-            if prot & 4 != 0 && m.provenance.as_ref().is_some_and(|p| p.noexec) {
-                denied = true;
-            }
-            (m.ops.clone(), m.file_offset + base.saturating_sub(m.base))
-        })
-        .collect();
-    !denied
-        && files
-            .into_iter()
-            .all(|(ops, offset)| prot & 7 & !ops.mmap_max_prot(offset) == 0)
 }
 
 /// Publish a memory VMA and its external file owner as one transaction.

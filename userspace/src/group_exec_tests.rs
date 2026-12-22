@@ -609,7 +609,7 @@ fn smoke_exec_moves_perf_contexts() -> TestResult {
         switched(THREAD);
         check(counts()? == [1, 0, 0], "wrong counts before the exec")?;
         thread_execs_with_perf()?;
-        crate::perf_event::on_exec(LEADER, &[], "/bin/true");
+        crate::perf_event::on_exec(LEADER, &[], &[], "/bin/true");
         check(counts()? == [1, 0, 0], "the exec counted as a switch")?;
         switched(LEADER);
         check(

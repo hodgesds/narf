@@ -1906,9 +1906,50 @@ fn sanitize_user_ss(frame: &mut TrapFrame) {
 }
 
 /// IST continuations must return on their exception stack without scheduling.
-/// In particular, NMI handling is not an ordinary interrupt-exit boundary.
+/// In particular, NMI handling is not an ordinary interrupt-exit boundary. A
+/// #DB (vector 1) with a user CS is not one: `debug_trap` moved it to the
+/// task's kernel stack.
 const fn scheduler_user_return_allowed(cs: u64, vector: u64) -> bool {
     cs & 3 == 3 && !matches!(vector, 2 | 8 | 18 | 29)
+}
+
+/// A #DB taken at CPL0 (`exc_debug_kernel`), on this CPU's #DB IST stack: it
+/// must not sleep, and nothing may raise another #DB until it returns.
+///
+/// It is a user task's data breakpoint, hit by the kernel's own access to the
+/// watched user address (copy to or from user memory), or by user code just
+/// before it entered the kernel. The breakpoint traps after the access
+/// completes: note it in the task's virtual DR6 for its tracer and carry on at
+/// the interrupted instruction, which may be the first of a kernel entry. The
+/// kernel uses no #DB of its own, so one with another reason, or none, has
+/// nothing to do.
+fn debug_kernel(frame: &mut TrapFrame) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_arch::x86_64::debugreg::{self, DR_STEP, DR_TRAP_BITS};
+
+    // `local_db_save`: DR7 back when it drops.
+    let _db = debugreg::NmiGuard::enter();
+    #[cfg(feature = "kernel-test")]
+    super::debug_trap_tests::observe(frame);
+    // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
+    let dr6 = unsafe { debugreg::kernel_trap() };
+    if dr6 & DR_TRAP_BITS != 0 {
+        narf_scheduler::stackful::note_current_user_breakpoints(dr6 & DR_TRAP_BITS);
+    }
+    // No kernel code runs with TF set. Were it, it would trap here on every
+    // instruction: clear it and say so once, as Linux does.
+    if dr6 & DR_STEP != 0 {
+        const TF: u64 = 1 << 8;
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        frame.rflags &= !TF;
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            let _ = writeln!(
+                TrapWriter,
+                "WARNING: single step in kernel mode at rip {:#x}",
+                frame.rip
+            );
+        }
+    }
 }
 
 fn dispatch_trap(frame: &mut TrapFrame) {
@@ -2175,18 +2216,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         return;
     }
 
-    // #DB in kernel mode from a user task's data breakpoint, which the
-    // kernel's own access to the watched user address hit (copy to or from
-    // user memory). A data breakpoint traps after the access completes: note
-    // it in the task's virtual DR6 for its tracer and carry on
-    // (`exc_debug_kernel` → `hw_breakpoint_handler` → `ptrace_triggered`).
-    // Any other kernel #DB goes on to the fatal path as before.
+    // #DB in kernel mode, on the #DB IST stack.
     if frame.vector == 1 && (frame.cs & 3) == 0 {
-        // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
-        if let Some(bits) = unsafe { narf_arch::x86_64::debugreg::kernel_trap() } {
-            let _ = narf_scheduler::stackful::with_current_user_debug(|d| d.note_triggered(bits));
-            return;
-        }
+        debug_kernel(frame);
+        return;
     }
 
     // Deferred FP/SIMD restore. The scheduler saves every live image before a
@@ -4752,7 +4785,7 @@ fn smoke_scheduler_return_excludes_ist_exceptions() -> TestResult {
             return TestResult::Fail("IST exception allowed to suspend its shared stack");
         }
     }
-    for vector in [0, 7, 14, 32, 128, 0xf0] {
+    for vector in [0, 1, 7, 14, 32, 128, 0xf0] {
         if !scheduler_user_return_allowed(0x23, vector)
             || scheduler_user_return_allowed(0x08, vector)
         {

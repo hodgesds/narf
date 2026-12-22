@@ -658,7 +658,7 @@ fn smoke_abi_perf_mmap_shm_remap() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_shm_remap);
 
-/// What [`Racer`] does from inside the `mmap(2)` or `mprotect(2)` it backs:
+/// What [`Racer`] does from inside the `mmap(2)` it backs:
 /// the perf fd and address to map a ring at, as a CLONE_VM sibling would
 /// between the call's split check and its change, and what it saw.
 static RACE_RING: narf_lib::sync::IrqSafeSpinLock<Option<(u64, u64)>> =
@@ -668,7 +668,7 @@ static RACER_FRAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u64>> =
     narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 static RACER_NO_SPLIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Whether the address space's unsplittable lock was held when the racer's
-/// `mmap_published` (bit 0) and `mmap_max_prot` (bit 1) ran.
+/// `mmap_published` (bit 0) and an [`InvalidationWatch`] (bit 1) ran.
 static LOCK_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// A device whose `f_op->mmap` stands in for a sibling thread.
@@ -744,11 +744,22 @@ impl narf_filesystem::FileOps for Racer {
             LOCK_SEEN.fetch_or(1, core::sync::atomic::Ordering::AcqRel);
         }
     }
-    fn mmap_max_prot(&self, _offset: u64) -> u32 {
-        if crate::mapped_file::unsplittable_lock_held_for_test(racer_space()) {
+}
+
+/// Called from inside an `mprotect` that removes access, as the change is
+/// made.
+struct InvalidationWatch;
+
+impl narf_memory::mmu_notifier::MmuIntervalNotifierOps for InvalidationWatch {
+    fn invalidate(
+        &self,
+        _interval: &narf_memory::mmu_notifier::MmuInterval,
+        range: &narf_memory::mmu_notifier::MmuNotifierRange,
+        _cur_seq: u64,
+    ) {
+        if crate::mapped_file::unsplittable_lock_held_for_test(range.address_space_id) {
             LOCK_SEEN.fetch_or(2, core::sync::atomic::Ordering::AcqRel);
         }
-        7
     }
 }
 
@@ -885,7 +896,17 @@ fn smoke_abi_perf_mmap_unsplittable_lock() -> TestResult {
         if LOCK_SEEN.swap(0, core::sync::atomic::Ordering::AcqRel) & 1 == 0 {
             return Err("a mapping that refuses splits was published without the lock");
         }
-        if call(Syscall::MProtect.raw(), a2(plain as u64, PAGE, PROT_READ)) != Some(0) {
+        let space = crate::handlers::current_address_space().ok_or("no address space")?;
+        let watch = narf_memory::mmu_notifier::MmuIntervalNotifier::insert(
+            &space,
+            plain as u64,
+            PAGE,
+            alloc::sync::Arc::new(InvalidationWatch),
+        )
+        .map_err(|_| "could not watch the device page")?;
+        let protected = call(Syscall::MProtect.raw(), a2(plain as u64, PAGE, PROT_READ));
+        drop(watch);
+        if protected != Some(0) {
             return Err("mprotect of a device page failed");
         }
         if LOCK_SEEN.swap(0, core::sync::atomic::Ordering::AcqRel) & 2 == 0 {

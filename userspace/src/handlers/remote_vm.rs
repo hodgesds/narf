@@ -325,10 +325,16 @@ pub(crate) fn process_vm_transfer(ctx: &mut dyn TrapContext, vm_write: bool) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
-    // `mm_access`: `get_task_mm` → -ESRCH for a task without one; then
+    // `mm_access`, with `exec_update_lock` shared (-EINTR if killed), so that
+    // the mm is that of the program the check is about; the transfer stays
+    // with it. `get_task_mm` → -ESRCH for a task without one; then
     // `may_access_mm`: the caller's own mm needs no check, otherwise
     // `ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)` (-EACCES,
     // which process_vm_rw_core reports as -EPERM).
+    let Ok(update) = crate::exec_lock::UpdateGuard::share(target) else {
+        ctx.set_return(errno_ret(EINTR));
+        return;
+    };
     let Some(mm) = task_mm(target) else {
         ctx.set_return(errno_ret(ESRCH));
         return;
@@ -338,6 +344,7 @@ pub(crate) fn process_vm_transfer(ctx: &mut dyn TrapContext, vm_write: bool) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    drop(update);
     let total_len = iter.remaining;
     let mut faulted = false;
     for &(base, len) in &remote {
@@ -411,9 +418,13 @@ impl ProcMemAccess for ProcMemMm {
 /// mm = mm_access(task, mode | PTRACE_MODE_FSCREDS);
 /// if (IS_ERR(mm)) return mm == ERR_PTR(-ESRCH) ? NULL : mm;   → -ESRCH / -EACCES
 /// ```
+///
+/// `mm_access` holds `exec_update_lock`, -EINTR if killed: the file is bound to
+/// the mm of the program that the check was about.
 pub fn proc_mem_open(pid: u64) -> Result<Arc<dyn ProcMemAccess>, FsError> {
     let caller = current_task_id();
     let task = proc_pid_to_tid(pid);
+    let _update = crate::exec_lock::UpdateGuard::share(task).map_err(|_| FsError::Interrupted)?;
     let mm = task_mm(task).ok_or(FsError::NoSuchProcess)?;
     let own_mm = current_address_space().is_some_and(|own| Arc::ptr_eq(&own, mm.arc()));
     if !own_mm && !ptrace_may_access_mode(caller, task, PtraceCreds::Fs) {

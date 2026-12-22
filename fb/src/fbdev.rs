@@ -128,66 +128,101 @@ struct WireFixScreenInfo {
     ywrapstep: u16,
     _pad0: u16,
     line_length: u32,
+    _pad1: u32,
     mmio_start: u64,
     mmio_len: u32,
     accel: u32,
     capabilities: u16,
     reserved: [u16; 2],
+    _pad2: u16,
 }
 
 // ── user-pointer helpers ──────────────────────────────────────────────
+//
+// The ioctl syscall path passes `arg` through without looking at it;
+// `narf_filesystem::uaccess` checks the range and survives a fault, and a bad
+// pointer is `BadAddress` (EFAULT).
 
-#[cfg(target_arch = "x86_64")]
-unsafe fn write_user<T: Copy>(uptr: usize, v: T) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: `uptr` is a user-space pointer validated by the ioctl
-    // syscall path before dispatch; with_user_access temporarily clears
-    // SMAP so the kernel can write to user memory.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut T, v);
-        });
-    }
-    Ok(())
-}
+/// Plain wire data: every byte of the struct belongs to a field, and every
+/// byte pattern is a valid value.
+///
+/// # Safety
+/// An implementor must be `repr(C)`, made of integers only, and free of
+/// padding.
+unsafe trait Wire: Copy + Default {}
 
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn write_user<T: Copy>(uptr: usize, v: T) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: `uptr` is the validated user pointer from the ioctl path.
-    // SAFETY: Valid memory or trusted environment
-    unsafe { core::ptr::write_unaligned(uptr as *mut T, v) };
-    Ok(())
-}
+// SAFETY: `repr(C)`, `u32` fields only.
+unsafe impl Wire for WireVarScreenInfo {}
+// SAFETY: `repr(C)`, integer fields only; the gaps Linux's struct has are the
+// explicit `_pad*` fields, as the size assertion below confirms.
+unsafe impl Wire for WireFixScreenInfo {}
 
-#[cfg(target_arch = "x86_64")]
-unsafe fn read_user<T: Copy + Default>(uptr: usize) -> Result<T, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: `uptr` is a user-space pointer validated by the ioctl path;
-    // with_user_access enables user memory reads under SMAP.
-    // SAFETY: Valid memory or trusted environment
-    let v = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| core::ptr::read_unaligned(uptr as *const T))
+const _: () = assert!(core::mem::size_of::<WireVarScreenInfo>() == 160);
+const _: () = assert!(core::mem::size_of::<WireFixScreenInfo>() == 80);
+
+/// Write a wire struct to the caller's memory.
+///
+/// # Safety
+/// As [`narf_filesystem::uaccess::copy_out`]: syscall context with the
+/// caller's address space active. `uptr` itself may be anything.
+unsafe fn write_user<T: Wire>(uptr: usize, v: T) -> Result<(), FsError> {
+    // SAFETY: `v` is live for the call and `Wire` has no padding, so all of
+    // its bytes are initialised.
+    let bytes = unsafe {
+        core::slice::from_raw_parts((&v as *const T).cast::<u8>(), core::mem::size_of::<T>())
     };
+    // SAFETY: forwarded from the caller.
+    unsafe { narf_filesystem::uaccess::copy_out(uptr, bytes) }
+}
+
+/// Read a wire struct from the caller's memory.
+///
+/// # Safety
+/// As [`write_user`].
+unsafe fn read_user<T: Wire>(uptr: usize) -> Result<T, FsError> {
+    let mut v = T::default();
+    // SAFETY: `v` is live and exclusively borrowed, and `Wire` accepts any
+    // byte pattern.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut((&mut v as *mut T).cast::<u8>(), core::mem::size_of::<T>())
+    };
+    // SAFETY: forwarded from the caller.
+    unsafe { narf_filesystem::uaccess::copy_in(uptr, bytes)? };
     Ok(v)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn read_user<T: Copy + Default>(uptr: usize) -> Result<T, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
+/// The framebuffer ioctls' copies refuse a pointer outside the user half with
+/// `EFAULT` and leave the memory behind it alone.
+#[cfg(feature = "kernel-test")]
+fn smoke_fbdev_copies_refuse_non_user_pointers() -> narf_kernel_test::TestResult {
+    use narf_filesystem::uaccess::kernel_test_buffers::{is_kernel_address, StrictUserCopies};
+    use narf_kernel_test::TestResult;
+    let mut memory = alloc::vec![0xA5u8; 160];
+    let arg = memory.as_mut_ptr() as usize;
+    if !is_kernel_address(arg) {
+        return TestResult::Skip("the heap is not in the kernel half here");
     }
-    // SAFETY: `uptr` is the validated user pointer from the ioctl path.
-    // SAFETY: Valid memory or trusted environment
-    Ok(unsafe { core::ptr::read_unaligned(uptr as *const T) })
+    let _strict = StrictUserCopies::new();
+    for bad in [arg, 0] {
+        // SAFETY: both copies refuse the pointer before touching it.
+        let results = unsafe {
+            [
+                write_user(bad, WireFixScreenInfo::default()),
+                write_user(bad, WireVarScreenInfo::default()),
+                read_user::<WireVarScreenInfo>(bad).map(|_| ()),
+            ]
+        };
+        if results.iter().any(|r| *r != Err(FsError::BadAddress)) {
+            return TestResult::Fail("a bad pointer was not refused with EFAULT");
+        }
+    }
+    if memory.iter().any(|b| *b != 0xA5) {
+        return TestResult::Fail("a refused copy wrote to kernel memory");
+    }
+    TestResult::Pass
 }
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("fb/fbdev", smoke_fbdev_copies_refuse_non_user_pointers);
 
 // ── DevFb0 ───────────────────────────────────────────────────────────
 
@@ -344,7 +379,7 @@ impl FileOps for DevFb0 {
                 };
                 // SAFETY: `arg` is the user `struct fb_var_screeninfo *` that
                 // the ioctl syscall path passed through without inspecting;
-                // write_user validates non-null and uses SMAP-safe access.
+                // write_user range-checks it and survives a fault on it.
                 // SAFETY: Valid memory or trusted environment
                 unsafe { write_user(arg, v)? };
                 Ok(0)
@@ -354,8 +389,8 @@ impl FileOps for DevFb0 {
                 // xoffset/yoffset for panning; we don't support that but tolerate
                 // the call so startup doesn't fail.
                 // SAFETY: `arg` is the user `struct fb_var_screeninfo *` passed
-                // through by the ioctl syscall path; `read_user` null-checks `arg`
-                // and SMAP-brackets the read, so a bad pointer returns Err.
+                // through by the ioctl syscall path; `read_user` checks the
+                // range and survives a fault, so a bad pointer returns Err.
                 let _: WireVarScreenInfo = unsafe { read_user(arg)? };
                 Ok(0)
             }
@@ -377,11 +412,13 @@ impl FileOps for DevFb0 {
                     ywrapstep: 0,
                     _pad0: 0,
                     line_length: info.stride_bytes,
+                    _pad1: 0,
                     mmio_start: 0,
                     mmio_len: 0,
                     accel: 0, // FB_ACCEL_NONE
                     capabilities: 0,
                     reserved: [0; 2],
+                    _pad2: 0,
                 };
                 // SAFETY: `arg` is the user `struct fb_fix_screeninfo *`.
                 // SAFETY: Valid memory or trusted environment
@@ -391,8 +428,8 @@ impl FileOps for DevFb0 {
             FBIOPAN_DISPLAY => {
                 // Single-buffer; no virtual scrolling. Accept and ignore.
                 // SAFETY: `arg` is the user `struct fb_var_screeninfo *` passed
-                // through by the ioctl syscall path; `read_user` null-checks `arg`
-                // and SMAP-brackets the read, so a bad pointer returns Err.
+                // through by the ioctl syscall path; `read_user` checks the
+                // range and survives a fault, so a bad pointer returns Err.
                 let _: WireVarScreenInfo = unsafe { read_user(arg)? };
                 Ok(0)
             }

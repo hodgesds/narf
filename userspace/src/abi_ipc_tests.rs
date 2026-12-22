@@ -4598,6 +4598,48 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_address_modes_and_remap
 );
 
+/// `do_shmat` with an address is `do_mmap(MAP_FIXED)`: one below
+/// `mmap_min_addr` is EPERM, with SHM_RND and SHM_REMAP too, and keeps no
+/// attachment. The lowest allowed address works.
+fn smoke_abi_ipc_shmat_below_mmap_min_addr() -> TestResult {
+    const FLOOR: u64 = AddressSpace::USER_FIXED_FLOOR;
+    with_setup(|| {
+        with_ipc_shm_as(|as_ref| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = |base, flags| call(Syscall::Shmat.raw(), a2(id, base, flags));
+            let before = as_ref.region_count();
+            let refused = [
+                attach(0x1000, 0),
+                attach(0x1000, SHM_REMAP),
+                attach(0x1800, SHM_RND),
+                attach(FLOOR - 4096, SHM_RDONLY),
+            ];
+            let after = as_ref.region_count();
+            let lowest = attach(FLOOR, 0);
+            let mut stat = [0u8; 112];
+            let stated = call(
+                Syscall::Shmctl.raw(),
+                a2(id, IPC_STAT, stat.as_mut_ptr() as u64),
+            );
+            let _ = call(Syscall::Shmdt.raw(), a0(FLOOR));
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if refused != [Some(EPERM); 4] || after != before {
+                return Err("shmat below mmap_min_addr was not EPERM");
+            }
+            if lowest != Some(FLOOR as i64) {
+                return Err("shmat at mmap_min_addr failed");
+            }
+            if stated != Some(0) || u64::from_ne_bytes(stat[88..96].try_into().unwrap()) != 1 {
+                return Err("a refused shmat stayed attached");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_shmat_below_mmap_min_addr);
+
 /// `do_shmat` maps a segment attached with SHM_RDONLY from a file that is open
 /// for reading, so `mprotect` cannot make the attachment writable.
 fn smoke_abi_ipc_shmat_rdonly_stays_read_only() -> TestResult {

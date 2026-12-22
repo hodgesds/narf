@@ -2237,6 +2237,11 @@ fn open_impl_reserved(
         if let Some(target) = fd_path_for_task(owner, n).filter(|p| p.starts_with('/')) {
             // `nd_jump_link` lands on the file: there is no way to it.
             let start = WalkStart::at(&target, fd_inode(owner, n));
+            // Asked again with the file in hand, as below.
+            if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
             return;
         }
@@ -2273,6 +2278,12 @@ fn open_impl_reserved(
                     return;
                 }
             }
+        }
+        // Asked again with the file in hand: `owner` may have started another
+        // program since, and the file may be one of that.
+        if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+            ctx.set_return(errno_ret(EACCES));
+            return;
         }
         // An `O_PATH` open has no `security_file_open`.
         if flags & crate::fd::O_PATH as u64 == 0 {
@@ -2447,6 +2458,15 @@ fn open_impl_reserved(
                         // memfs predates the generic tmpfile hook and can
                         // safely accept the anonymous in-memory node.
                         narf_filesystem::new_anon_memfile()
+                    }
+                    // `may_o_create`'s answers.
+                    Some(Err(
+                        error @ (narf_filesystem::FsError::PermissionDenied
+                        | narf_filesystem::FsError::OperationNotPermitted
+                        | narf_filesystem::FsError::Overflow),
+                    )) => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
                     }
                     _ => {
                         ctx.set_return(errno_ret(EOPNOTSUPP));
@@ -4307,6 +4327,22 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
     }
 }
 
+/// The node that a filesystem made, `None` for one that could not, or the
+/// errno where it says that the caller may not.
+fn made_or_refused(
+    made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
+) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
+    match made {
+        Some(Ok(node)) => Ok(Some(node)),
+        Some(Err(
+            error @ (narf_filesystem::FsError::PermissionDenied
+            | narf_filesystem::FsError::OperationNotPermitted
+            | narf_filesystem::FsError::Overflow),
+        )) => Err(copy_fs_errno(error)),
+        _ => Ok(None),
+    }
+}
+
 /// The node-creating tail of [`mknod_common`], once every `filename_create`
 /// / `vfs_mknod` check has passed.
 fn mknod_create(
@@ -4347,9 +4383,9 @@ fn mknod_create(
         } else {
             narf_filesystem::FileType::Special
         };
-        match poll_blocking(parent.mknod(&leaf, file_type, dev)) {
-            Some(Ok(n)) => Some(n),
-            _ => poll_blocking(parent.create(&leaf)).and_then(|r| r.ok()),
+        match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
+            Ok(None) => made_or_refused(poll_blocking(parent.create(&leaf))),
+            made => made,
         }
     } else if fmt == S_IFIFO {
         // A named pipe (musl `mkfifo` → `mknodat(S_IFIFO|mode, 0)`). Route to
@@ -4358,12 +4394,17 @@ fn mknod_create(
         // buffer keyed by the node identity — NOT a plain file. No device-node
         // fallback: a FIFO on a filesystem without FIFO support is a hard
         // failure, not a degraded regular file.
-        poll_blocking(parent.mknod(&leaf, narf_filesystem::FileType::Fifo, 0)).and_then(|r| r.ok())
+        made_or_refused(poll_blocking(parent.mknod(
+            &leaf,
+            narf_filesystem::FileType::Fifo,
+            0,
+        )))
     } else {
-        poll_blocking(parent.create(&leaf)).and_then(|r| r.ok())
+        made_or_refused(poll_blocking(parent.create(&leaf)))
     };
     match node {
-        Some(n) => {
+        Err(errno) => errno_ret(errno),
+        Ok(Some(n)) => {
             // Linux mknod(2)/mkfifo(3): the new node is owned by the creating
             // task's filesystem uid/gid and carries the permission bits from
             // `mode` (the caller already folded in its umask). Persist both so
@@ -4398,7 +4439,7 @@ fn mknod_create(
         // that rather than a blanket error. The sentinel reached userspace as
         // EPERM, colliding with the one genuine EPERM this syscall has
         // (S_IFDIR, screened above).
-        None => errno_ret(EIO), // -EIO
+        Ok(None) => errno_ret(EIO), // -EIO
     }
 }
 
@@ -6057,6 +6098,8 @@ fn link_impl(
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
+                | narf_filesystem::FsError::PermissionDenied
+                | narf_filesystem::FsError::OperationNotPermitted
                 | narf_filesystem::FsError::Overflow
                 | narf_filesystem::FsError::Io(_)),
             )) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
@@ -6204,6 +6247,12 @@ fn link_fd_node_impl(
     let Some((node, description)) = source else {
         return -EBADF;
     };
+    // The caller asked before it looked up the new name. Again with the file in
+    // hand: `owner` may have started another program since, and the file may be
+    // one of that.
+    if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+        return -EACCES;
+    }
     if let Err(errno) = filename_create_check(new_path, new_last) {
         return errno;
     }
@@ -7917,6 +7966,51 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// `fs/super.c::mount_capable` — may the current task make a new instance of
+/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// goes. A type that is not made for user namespaces takes the host's
+/// CAP_SYS_ADMIN, whoever owns the mount namespace.
+pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+    #[cfg(feature = "container")]
+    {
+        use narf_filesystem::MountOwner;
+        let task = current_task_id();
+        let owner = match fs_type.owner {
+            MountOwner::Host => return capable(CAP_SYS_ADMIN),
+            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            // No network namespace of its own: the host's.
+            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+                Some(net_ns) => net_ns.owner_user_ns(),
+                None => return capable(CAP_SYS_ADMIN),
+            },
+            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            #[cfg(feature = "cgroup")]
+            MountOwner::Cgroup => {
+                let pid = task_to_pid_raw(task).unwrap_or(task);
+                let cgroup_ns = narf_filesystem::cgroupfs::cgroup_namespace_of(pid);
+                return match cgroup_ns.owner().and_then(|owner| {
+                    owner
+                        .as_any()
+                        .downcast_ref::<crate::namespaces::UserNamespace>()
+                }) {
+                    Some(user_ns) => task_ns_capable(task, user_ns, CAP_SYS_ADMIN),
+                    None => capable(CAP_SYS_ADMIN),
+                };
+            }
+            #[cfg(not(feature = "cgroup"))]
+            MountOwner::Cgroup => return capable(CAP_SYS_ADMIN),
+        };
+        task_ns_capable(task, &owner, CAP_SYS_ADMIN)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Every namespace is the host's.
+        let _ = fs_type;
+        capable(CAP_SYS_ADMIN)
+    }
+}
+
 /// `capable()` for an explicit task — authority over the HOST.
 ///
 /// `capable(cap)` is `ns_capable(&init_user_ns, cap)`, and `cap_capable`
@@ -8802,24 +8896,29 @@ fn exec_file_caps_xattr(
 fn rootid_owns_currentns(task: u64, kroot: u32) -> bool {
     #[cfg(feature = "container")]
     {
-        let mut ns = crate::namespaces::current_user_ns(task);
-        loop {
-            if ns.is_initial() {
-                return kroot == 0;
-            }
-            if ns.translate_uid_from_host(kroot) == Some(0) {
-                return true;
-            }
-            let Some(parent) = ns.parent().cloned() else {
-                return kroot == 0;
-            };
-            ns = parent;
-        }
+        rootid_owns_ns(crate::namespaces::current_user_ns(task), kroot)
     }
     #[cfg(not(feature = "container"))]
     {
         let _ = task;
         kroot == 0
+    }
+}
+
+/// [`rootid_owns_currentns`] for `ns`.
+#[cfg(feature = "container")]
+fn rootid_owns_ns(mut ns: Arc<crate::namespaces::UserNamespace>, kroot: u32) -> bool {
+    loop {
+        if ns.is_initial() {
+            return kroot == 0;
+        }
+        if ns.translate_uid_from_host(kroot) == Some(0) {
+            return true;
+        }
+        let Some(parent) = ns.parent().cloned() else {
+            return kroot == 0;
+        };
+        ns = parent;
     }
 }
 
@@ -11685,6 +11784,9 @@ impl narf_filesystem::procfs::IoSource for ProcIoTarget {
     fn snapshot(&self) -> Result<narf_filesystem::procfs::ProcessIo, narf_filesystem::FsError> {
         use narf_filesystem::FsError;
         let task = self.live_task().ok_or(FsError::NoSuchProcess)?;
+        // `do_io_accounting` holds `exec_update_lock`.
+        let _update =
+            crate::exec_lock::UpdateGuard::share(task.tid).map_err(|_| FsError::Interrupted)?;
         if !ptrace_may_access_mode(current_task_id(), task.tid, PtraceCreds::Fs) {
             return Err(FsError::PermissionDenied);
         }
@@ -13052,11 +13154,13 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
 ///
-/// Linux makes those checks and changes under one `mmap_write_lock`. The
-/// address space takes its VMA transaction inside each change here, so the
-/// whole call holds [`crate::mapped_file::with_unsplittable_lock`] instead:
-/// a CLONE_VM sibling cannot map or move a perf ring into the range's ends
-/// between the check and the change that would cut it.
+/// Linux makes those checks and changes under one `mmap_write_lock`. What a
+/// mapping may never become ([`RegionPerms::may`]) is in the mapping itself,
+/// and the address space asks it under the locks that publish the change. It
+/// takes its VMA transaction inside each change here, so the whole call holds
+/// [`crate::mapped_file::with_unsplittable_lock`] instead: a CLONE_VM sibling
+/// cannot map or move a perf ring into the range's ends between the check and
+/// the change that would cut it.
 fn mprotect_core(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
@@ -13094,9 +13198,6 @@ fn mprotect_unsplit(
         if next < lo {
             mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
         }
-        if !crate::mapped_file::protection_allowed(as_ref.identity(), lo, hi - lo, prot) {
-            return Err(EACCES);
-        }
         let Some(old) = as_ref
             .perms_intersecting(VirtAddr::new(lo), hi - lo)
             .first()
@@ -13104,7 +13205,7 @@ fn mprotect_unsplit(
         else {
             return Err(ENOMEM);
         };
-        if mdwe_denies(task, old, perms.prot_only()) {
+        if !old.may(perms) || mdwe_denies(task, old, perms.prot_only()) {
             return Err(EACCES);
         }
         // `if (newflags == oldflags)`: the protection bits and, as
@@ -13167,9 +13268,6 @@ fn mprotect_apply(
     prot: u32,
     key: Option<u8>,
 ) -> Result<(), i64> {
-    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
-        return Err(EACCES);
-    }
     let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
     let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
@@ -15058,12 +15156,16 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 child_visible_pid,
             );
         }
-        // cgroup-namespace inheritance, and CLONE_NEWCGROUP → the child
-        // gets a fresh cgroup-ns rooted at its current cgroup.
+        // cgroup-namespace inheritance (by ProcessId too), and
+        // CLONE_NEWCGROUP → the child gets a fresh cgroup-ns rooted at its
+        // current cgroup.
         #[cfg(all(feature = "cgroup", feature = "container"))]
         {
             const CLONE_NEWCGROUP: u64 = 0x0200_0000;
-            narf_filesystem::cgroupfs::fork_inherit_ns(parent_pid, child_visible_pid);
+            narf_filesystem::cgroupfs::fork_inherit_ns(
+                task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+                child_visible_pid,
+            );
             if flags & CLONE_NEWCGROUP != 0 {
                 // `copy_cgroup_ns(flags, user_ns, ...)` gets the same
                 // `user_ns` as every other constructor in

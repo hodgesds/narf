@@ -137,14 +137,13 @@ impl Submitter for Instant {
     }
 }
 
-fn render_abi_user_fence_reaches_the_bo_after_completion() -> TestResult {
-    const CARD: u32 = 0xfee1;
-    let gem = GemState::new();
+/// One CS on DRM card `card` whose FENCE chunk names byte 16 of `fence_bo`,
+/// run to retirement: the ioctl's result and the handle it returned.
+fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
     let syncobjs = IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
-    let ib_bo = create(&gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
-    let fence_bo = create(&gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
+    let ib_bo = create(gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
     // GEM_VA MAP the IB buffer at a high VA, as radeonsi does.
     let mut va = [0u8; 40];
     va[0..4].copy_from_slice(&ib_bo.to_le_bytes());
@@ -152,17 +151,14 @@ fn render_abi_user_fence_reaches_the_bo_after_completion() -> TestResult {
     va[12..16].copy_from_slice(&0x0eu32.to_le_bytes());
     va[16..24].copy_from_slice(&0xffff_8001_0000_0000u64.to_le_bytes());
     va[32..40].copy_from_slice(&4096u64.to_le_bytes());
-    if crate::amdgpu_vm::dispatch(
+    crate::amdgpu_vm::dispatch(
         amd(uapi::DRM_AMDGPU_GEM_VA),
         va.as_mut_ptr() as usize,
         &vm,
-        &gem,
+        gem,
         None,
     )
-    .is_err()
-    {
-        return TestResult::Fail("GEM_VA at the high VA");
-    }
+    .expect("GEM_VA at the high VA");
     let mut c = [0u8; 16];
     c[0..4].copy_from_slice(&uapi::AMDGPU_CTX_OP_ALLOC_CTX.to_le_bytes());
     crate::amdgpu_ctx::dispatch(
@@ -195,14 +191,14 @@ fn render_abi_user_fence_reaches_the_bo_after_completion() -> TestResult {
     cs[0..4].copy_from_slice(&ctx_id.to_le_bytes());
     cs[8..12].copy_from_slice(&2u32.to_le_bytes());
     cs[16..24].copy_from_slice(&(ptrs.as_ptr() as u64).to_le_bytes());
-    crate::amdgpu_cs::register_submitter(CARD, alloc::sync::Arc::new(Instant));
+    crate::amdgpu_cs::register_submitter(card, alloc::sync::Arc::new(Instant));
     let result = narf_scheduler::block_on_spin(crate::amdgpu_cs::dispatch_async(
-        CARD,
+        card,
         amd(uapi::DRM_AMDGPU_CS),
         cs.as_mut_ptr() as usize,
         &crate::amdgpu_cs::CsOpen {
             vm: &vm,
-            gem: &gem,
+            gem,
             ctx: &ctxs,
             syncobjs: &syncobjs,
             bo_lists: &crate::amdgpu_bo_list::BoListTable::new(),
@@ -210,8 +206,15 @@ fn render_abi_user_fence_reaches_the_bo_after_completion() -> TestResult {
         },
     ));
     let ticket = u64::from_le_bytes(cs[0..8].try_into().unwrap());
-    crate::amdgpu_cs::retire(CARD, &|_| true);
-    crate::amdgpu_cs::unregister_submitter(CARD);
+    crate::amdgpu_cs::retire(card, &|_| true);
+    crate::amdgpu_cs::unregister_submitter(card);
+    (result, ticket)
+}
+
+fn render_abi_user_fence_reaches_the_bo_after_completion() -> TestResult {
+    let gem = GemState::new();
+    let fence_bo = create(&gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
+    let (result, ticket) = submit_with_user_fence(0xfee1, &gem, fence_bo);
     let object = gem.object(fence_bo).unwrap();
     // SAFETY: a live system-memory object of at least 24 bytes.
     let written = unsafe {
@@ -1330,39 +1333,35 @@ kernel_test_in!(
     userptr_ioctl_validates_like_linux
 );
 
-/// A userptr buffer is its pinned pages: GPU entries follow each pin, a
-/// READONLY one maps without WRITEABLE, and it is never CPU mapped through
-/// GEM_MMAP, exported or migrated.
-fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResult {
+/// A userptr buffer of `card` over `frames`, as GEM_USERPTR makes one;
+/// `flags` is `BO_GPU_READONLY` for a READONLY one, else 0. The frames stay
+/// the caller's, to free once the buffer is gone.
+fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u64) -> GemObject {
     use narf_memory::address_space::UserPagePin;
-    let frames: Vec<_> = (0..2)
-        .map(|_| narf_memory::alloc_frame().unwrap())
-        .collect();
     let pins: Vec<_> = frames
         .iter()
-        // SAFETY: freshly allocated frames, freed below after the pins drop.
+        // SAFETY: the caller owns these allocator frames until after the
+        // pins drop.
         .map(|f| unsafe { UserPagePin::retain_ram(f.start_address()) })
         .collect();
-    let (a, b) = (
-        frames[0].start_address().raw(),
-        frames[1].start_address().raw(),
-    );
+    let first = frames[0].start_address().raw();
+    let byte_len = frames.len() as u64 * PAGE_SIZE;
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
-    let object = Arc::new(GemObject {
+    GemObject {
         placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
-            phys: a,
-            gpu: a,
+            phys: first,
+            gpu: first,
             system: true,
-            byte_len: 2 * PAGE_SIZE,
+            byte_len,
             backing: Backing::User(pins),
         })),
-        byte_len: 2 * PAGE_SIZE,
+        byte_len,
         alignment: PAGE_SIZE,
         preferred_domains: AtomicU64::new(gtt),
         allowed_domains: AtomicU64::new(gtt),
-        flags: BO_GPU_READONLY,
+        flags,
         metadata: IrqSafeSpinLock::new(Metadata::default()),
-        card: Some(0xfee5),
+        card,
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
@@ -1370,10 +1369,28 @@ fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResul
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         stats: None,
-    });
+    }
+}
+
+/// A userptr buffer is its pinned pages: GPU entries follow each pin, a
+/// READONLY one maps without WRITEABLE, and it is never CPU mapped,
+/// exported or migrated.
+fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResult {
+    let frames: Vec<_> = (0..2)
+        .map(|_| narf_memory::alloc_frame().unwrap())
+        .collect();
+    let (a, b) = (
+        frames[0].start_address().raw(),
+        frames[1].start_address().raw(),
+    );
+    let object = Arc::new(userptr_object(Some(0xfee5), &frames, BO_GPU_READONLY));
     assert!(object.is_userptr());
-    assert_eq!(object.frames(0, 2 * 4096).unwrap(), [a, b]);
+    assert_eq!(
+        object.frames(0, 2 * 4096),
+        Err(FsError::OperationNotPermitted)
+    );
     let placement = object.placement();
+    assert_eq!(placement.gpu_at(0), Some(a));
     assert_eq!(placement.gpu_at(4096 + 8), Some(b + 8));
     assert_eq!(object.relocate(true), Err(FsError::Busy));
     assert_eq!(object.relocate(false), Err(FsError::Busy));
@@ -1392,6 +1409,88 @@ fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResul
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
     userptr_backing_follows_pins_and_refuses_mmap_export_and_moves
+);
+
+/// amdgpu_gem_object_mmap: a userptr, READONLY or not, has no CPU mapping
+/// at its handle's mmap offset (EPERM) through any of the mmap entry
+/// points, while an ordinary buffer of the same open maps its own pages.
+fn userptr_mmap_offset_is_eperm_and_ordinary_buffers_map() -> TestResult {
+    let frames: Vec<_> = (0..2)
+        .map(|_| narf_memory::alloc_frame().unwrap())
+        .collect();
+    let state = GemState::new();
+    for flags in [BO_GPU_READONLY, 0] {
+        let handle = state.insert(userptr_object(None, &frames, flags)).unwrap();
+        let offset = mmap_offset(handle);
+        for len in [4096, 8192] {
+            assert_eq!(
+                state.mmap_backing(offset, len).err(),
+                Some(FsError::OperationNotPermitted)
+            );
+            assert_eq!(
+                state.mmap_frames(offset, len),
+                Err(FsError::OperationNotPermitted)
+            );
+            assert!(state.mapping_object(offset, len).is_none());
+        }
+        assert_eq!(
+            state.map_dumb(handle),
+            Some(Err(FsError::OperationNotPermitted))
+        );
+        let mut m = [0u8; 8];
+        m[0..4].copy_from_slice(&handle.to_le_bytes());
+        assert_eq!(
+            dispatch(
+                amd(uapi::DRM_AMDGPU_GEM_MMAP),
+                m.as_mut_ptr() as usize,
+                &state
+            ),
+            Err(FsError::OperationNotPermitted)
+        );
+    }
+    let plain = create(&state, 8192, u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT));
+    let offset = mmap_offset(plain);
+    let own = state.object(plain).unwrap().frames(0, 8192).unwrap();
+    assert_eq!(own.len(), 2);
+    let mapped = state.mmap_backing(offset, 8192);
+    assert_eq!(mapped.map(|backing| backing.frames), Ok(own.clone()));
+    assert_eq!(state.mmap_frames(offset, 8192), Ok(own));
+    assert!(state.mapping_object(offset, 8192).is_some());
+    drop(state);
+    for frame in frames {
+        narf_memory::free_frame(frame);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    userptr_mmap_offset_is_eperm_and_ordinary_buffers_map
+);
+
+/// amdgpu_cs_p1_user_fence: a userptr as the FENCE chunk's buffer is EINVAL
+/// and its page keeps its contents (the ordinary buffer that takes the
+/// fence is `render_abi_user_fence_reaches_the_bo_after_completion`).
+fn userptr_user_fence_is_einval_and_leaves_the_page() -> TestResult {
+    const FILL: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+    let frame = narf_memory::alloc_frame().unwrap();
+    let word = frame.start_address().kernel_mut_ptr::<u64>();
+    for flags in [BO_GPU_READONLY, 0] {
+        // SAFETY: this test owns the frame; the slot is its third word.
+        unsafe { core::ptr::write_volatile(word.add(2), FILL) };
+        let gem = GemState::new();
+        let handle = gem.insert(userptr_object(None, &[frame], flags)).unwrap();
+        let (result, _) = submit_with_user_fence(0xfee8, &gem, handle);
+        assert_eq!(result, Err(FsError::InvalidData));
+        // SAFETY: as above.
+        let kept = unsafe { core::ptr::read_volatile(word.add(2)) };
+        assert_eq!(kept, FILL);
+    }
+    narf_memory::free_frame(frame);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    userptr_user_fence_is_einval_and_leaves_the_page
 );
 
 /// amdgpu_gem_prime_import of another card's GTT buffer attaches it as GTT

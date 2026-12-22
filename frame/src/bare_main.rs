@@ -1226,7 +1226,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
 
     // Install the IDT so any exception from here on becomes a structured
     // panic instead of a silent triple-fault. Wave 2 will extend this
-    // with GDT/TSS and per-IST stacks for NMI, #DF, #MC.
+    // with GDT/TSS and per-IST stacks for NMI, #DF, #MC, #DB.
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: first call, BSP, pre-AP.

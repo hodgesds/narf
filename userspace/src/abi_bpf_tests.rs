@@ -2845,6 +2845,63 @@ fn smoke_abi_bpf_ringbuf_create_and_reject_elem() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_create_and_reject_elem);
 
+/// `ringbuf_map_mmap_kern` allows a "writable mapping for the consumer_pos
+/// only": the first page, alone. The producer position and the records are
+/// mapped read-only, and `bpf_map_mmap` does not let `mprotect` change a
+/// read-only mapping to a writable one.
+fn smoke_abi_bpf_ringbuf_mmap_write_access() -> TestResult {
+    const PAGE: u64 = 4096;
+    const PROT_READ: u64 = 1;
+    const PROT_READ_WRITE: u64 = 3;
+    const MAP_SHARED: u64 = 1;
+    const MAP_PRIVATE: u64 = 2;
+    with_setup(|| {
+        install_test_address_space()?;
+        let fd = create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096)
+            .filter(|fd| *fd >= 0)
+            .ok_or("BPF_MAP_CREATE refused a valid ring buffer")? as u64;
+        let map = |page: u64, pages: u64, prot, flags| {
+            call(
+                Syscall::Mmap.raw(),
+                a5(0, pages * PAGE, prot, flags, fd, page * PAGE),
+            )
+        };
+        let protect = |base: i64, pages: u64, prot| {
+            call(Syscall::MProtect.raw(), a2(base as u64, pages * PAGE, prot))
+        };
+        if map(1, 2, PROT_READ_WRITE, MAP_SHARED) != Some(EPERM)
+            || map(0, 3, PROT_READ_WRITE, MAP_SHARED) != Some(EPERM)
+        {
+            return Err("the producer's pages were mapped writable");
+        }
+        if map(0, 1, PROT_READ, MAP_PRIVATE) != Some(EINVAL) {
+            return Err("a private mapping of a ring buffer was not EINVAL");
+        }
+        let mapped = |base: Option<i64>| {
+            base.filter(|base| *base > 0)
+                .ok_or("a mapping libbpf makes was refused")
+        };
+        let consumer = mapped(map(0, 1, PROT_READ_WRITE, MAP_SHARED))?;
+        let producer = mapped(map(1, 2, PROT_READ, MAP_SHARED))?;
+        let read_only_consumer = mapped(map(0, 1, PROT_READ, MAP_SHARED))?;
+        let verdicts = [
+            protect(consumer, 1, PROT_READ),
+            protect(consumer, 1, PROT_READ_WRITE),
+            protect(producer, 2, PROT_READ_WRITE),
+            protect(read_only_consumer, 1, PROT_READ_WRITE),
+        ];
+        for (base, pages) in [(consumer, 1), (producer, 2), (read_only_consumer, 1)] {
+            let _ = call(Syscall::Munmap.raw(), a1(base as u64, pages * PAGE));
+        }
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if verdicts != [Some(0), Some(0), Some(EACCES), Some(EACCES)] {
+            return Err("mprotect did not keep a ring mapping's access");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_mmap_write_access);
+
 fn smoke_abi_bpf_ringbuf_create_neg() -> TestResult {
     with_setup(|| {
         // Not a power of two, sub-page, and a non-zero key or value width are

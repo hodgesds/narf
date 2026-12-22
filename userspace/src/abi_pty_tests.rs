@@ -528,3 +528,44 @@ kernel_test_in!(
     "syscall_abi/pty",
     smoke_abi_pty_console_tcflsh_tcxonc_validate_arg
 );
+
+/// An ioctl's pointer is checked by the device it reaches, not by `sys_ioctl`:
+/// a kernel address and an unmapped user address are both `-EFAULT` on a pty,
+/// and the kernel address is not written.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_pty_ioctl_bad_pointer_is_efault() -> TestResult {
+    use narf_filesystem::uaccess::kernel_test_buffers::{is_kernel_address, StrictUserCopies};
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const EFAULT: i64 = -14;
+    /// In the user half, and mapped by nothing.
+    const UNMAPPED: u64 = 0x0000_6fff_0000_0000;
+    let mut memory = alloc::vec![0xA5u8; 64];
+    let kernel = memory.as_mut_ptr() as u64;
+    if !is_kernel_address(kernel as usize) {
+        return TestResult::Skip("the heap is not in the kernel half here");
+    }
+    let result = with_setup(|| {
+        let (master, _) = open_master()?;
+        let mut outcome = Ok(());
+        {
+            let _strict = StrictUserCopies::new();
+            for cmd in [TIOCGPTN, TCGETS, TIOCGWINSZ, TIOCSWINSZ] {
+                if call(Syscall::Ioctl.raw(), a2(master, cmd, kernel)) != Some(EFAULT) {
+                    outcome = Err("a pty ioctl with a kernel pointer must be -EFAULT");
+                }
+                if call(Syscall::Ioctl.raw(), a2(master, cmd, UNMAPPED)) != Some(EFAULT) {
+                    outcome = Err("a pty ioctl with an unmapped pointer must be -EFAULT");
+                }
+            }
+        }
+        close(master);
+        outcome
+    });
+    if memory.iter().any(|b| *b != 0xA5) {
+        return TestResult::Fail("a refused pty ioctl wrote to kernel memory");
+    }
+    result
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_ioctl_bad_pointer_is_efault);

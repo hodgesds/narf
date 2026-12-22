@@ -230,6 +230,12 @@ options, creator uid/gid and whether this is the initial mount namespace.
   callback; `register_block_fstype` also records the block-device requirement.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
+- `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
+  CAP_SYS_ADMIN a new instance takes, as Linux's `FS_USERNS_MOUNT` and
+  `fc->user_ns` do: `Host` unless the type says otherwise, `User` (tmpfs, ramfs,
+  devpts, bpf, binfmt_misc, overlay, fuse), `Pid` (proc), `Net` (sysfs), `Ipc`
+  (mqueue) or `Cgroup` (cgroup, cgroup2). An alias has its type's. The mount
+  system calls ask it; `init` does not, so a kernel caller may build any type.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,
   including unmounted types and the correct `nodev` classification.
 - Registration and lookup never probe devices or construct instances. Callback
@@ -1138,6 +1144,7 @@ pub trait FileOps {
     fn mmap_shared_backing(&self, offset: u64, len: usize, prot: u32) -> Result<MmapBacking, FsError>; // default mmap_backing
     fn validate_mmap(&self, offset: u64, len: usize, prot: u32, flags: u32) -> Result<u32, FsError>;
     fn mmap_max_prot(&self, offset: u64) -> u32;
+    fn mmap_shared_max_prot(&self, offset: u64, prot: u32) -> u32; // default mmap_max_prot
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
@@ -1516,7 +1523,22 @@ device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file. Drivers never dereference process
-addresses themselves. `BadFileState` maps to EBADFD (77), `NoDeviceAddress`
+addresses themselves.
+
+A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
+caller passed it and copies through `uaccess`:
+`unsafe fn copy_in(uptr: usize, dst: &mut [u8]) -> Result<(), FsError>` and
+`unsafe fn copy_out(uptr: usize, src: &[u8]) -> Result<(), FsError>`. The range
+must end at or below `(1 << 47) - 4096` on x86_64 and `1 << 48` on aarch64. A
+null pointer, a range outside that and a fault that cannot be resolved are all
+`BadAddress` (EFAULT). Both need syscall context with the caller's address
+space active and no spin lock held, because a fault may sleep. The tty, VT,
+random and framebuffer nodes use them. In a `kernel-test` build a range wholly
+inside the kernel half also passes, so that smokes can use a kernel buffer;
+`uaccess::kernel_test_buffers::StrictUserCopies` turns that off on the calling
+CPU.
+
+`BadFileState` maps to EBADFD (77), `NoDeviceAddress`
 to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 (32) without generating SIGPIPE.
 
@@ -1532,7 +1554,12 @@ fallback. A `MAP_SHARED` `mmap` asks `mmap_shared_backing`, which adds the
 mapping's `PROT_*` bits (as `validate_mmap` left them) for a provider whose
 `f_op->mmap` reads `vm_flags`, as Linux `perf_mmap` does to make a ring
 without `VM_WRITE` overwrite; the default calls `mmap_backing`. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
-including after fd close, fork and mapping splits. Overlay forwards these hooks.
+including after fd close, fork and mapping splits: the syscall layer asks once,
+at `mmap`, and records the write and exec limits in the mapping. For a
+`MAP_SHARED` mapping it asks `mmap_shared_max_prot`, which adds the mapping's
+`PROT_*` bits, for a file whose `f_op->mmap` clears `VM_MAYWRITE` by them (a
+BPF map) or by its own state (a write-sealed memfd); the default calls
+`mmap_max_prot`. Overlay forwards these hooks.
 `mmap_private_pfn` returning `Some(PrivatePfnMap { dont_copy })` makes a
 `MAP_PRIVATE` request that passed `validate_mmap` a read-only alias of the
 `mmap_backing` frames and lifetime, as a driver's `remap_pfn_range` into a
@@ -4345,6 +4372,36 @@ a lower object would otherwise reappear. A directory created or moved to where
 a lower one was deleted is marked opaque, so it starts without the lower one's
 contents.
 
+**The mounter's credentials** (`overlay_access.rs`). The VFS checks the caller
+against the overlay's inode. What the overlay then does in a layer is checked
+against the credentials it was mounted with (Linux `ofs->creator_cred`), which
+`OverlayFs::mounted_by` takes as an `OverlayMounter`; `None` checks nothing and
+is for the kernel's own mounts and for a mounter that none of these checks would
+refuse. With a mounter:
+
+- a lookup in a layer needs search permission on that layer's directory, and a
+  listing read permission on every one (EACCES);
+- making, renaming or removing a name needs write and search permission on the
+  upper directory (EACCES), and in a sticky one what is replaced or removed, or
+  the directory, has to be the mounter's (EPERM);
+- a copy-up needs a mapping of the lower object's owners in the mounter's user
+  namespace (EOVERFLOW) and the right to give them away, read permission on
+  the file, and the host's CAP_MKNOD for a device (EPERM);
+- a copy has the lower file's xattrs as if the mounter had read and set them:
+  a `security.capability` that is anyone else's becomes that of the mounter's
+  root, one that is malformed is left out, as is `trusted.*`, and any other
+  `security.*` refuses the copy (EPERM) unless the mounter has the host's
+  CAP_SYS_ADMIN;
+- `DirOps::can_own` says whether both ids have a mapping there.
+
+The overlay's own xattrs (`trusted.overlay.*`, or `user.overlay.*` with
+`userxattr`) are never copied. A name that turns up in the upper layer without
+the overlay having made it, where a held handle still shows the lower one, is
+used only if it is the mounter's to change and, a file, neither immutable nor
+append-only. It keeps its owners and mode.
+LINUX-GAP: opening a file asks for the caller alone, and opaque marks and
+redirects are read without asking.
+
 **Directory redirects** (`overlay_redirect.rs`) follow Linux's
 `redirect_dir=` modes. With `on`, renaming a lower or merged directory copies
 up the directory alone and stores where its lower part is in the upper
@@ -4662,7 +4719,8 @@ Who may look is Linux's: `maps`, `smaps`, `smaps_rollup`, `numa_maps`,
 file stays with that mm: after an exec it is empty. A task without an mm, such as
 a kernel thread or a zombie, has empty `maps`, `smaps` and `numa_maps`, and the
 others do not open (`ESRCH`). `syscall`, `stack` and
-`personality` ask at the read (`EPERM`). `stat` and `wchan` leave out addresses
+`personality` ask at the read (`EPERM`), after they looked at the task, so that
+nothing of a program that an exec started in between gets out. `stat` and `wchan` leave out addresses
 for who may not trace the task. `pagemap` shows frame numbers, and `stack`
 anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).
