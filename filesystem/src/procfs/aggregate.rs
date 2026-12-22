@@ -1375,6 +1375,7 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "  7 vcs");
     let _ = writeln!(s, " 10 misc");
     let _ = writeln!(s, " 13 input");
+    let _ = writeln!(s, " 21 sg");
     let _ = writeln!(s, " 29 fb");
     let _ = writeln!(s, " 89 i2c");
     let _ = writeln!(s, " 90 mtd");

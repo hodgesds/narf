@@ -240,6 +240,7 @@ mod abi_record_lock_tests;
 mod abi_remount_tests;
 mod abi_robust_list_tests;
 mod abi_sched_tests;
+mod abi_scsi_generic_tests;
 mod abi_signal_tests;
 mod abi_socket_errno_tests;
 

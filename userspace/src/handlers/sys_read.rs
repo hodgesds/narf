@@ -245,6 +245,32 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     // `eventfd_read` (fs/eventfd.c) is the same straight call. A read that
     // has to wait sleeps until the object is readable and is issued again.
     if endpoint.ops.sync_io() {
+        if let Some(io) = endpoint.ops.user_io() {
+            let status_flags = endpoint.status_flags;
+            let context = handler_sys_ioctl::DeviceIoctlContext::new(status_flags);
+            match io.read_user(user_ptr, count, &context) {
+                Ok(read) => ctx.set_return(SyscallReturn::ok(read)),
+                Err(EAGAIN) if !endpoint.nonblocking() => {
+                    if has_interrupting_signal(task) {
+                        ctx.set_return(errno_ret(EINTR));
+                        return;
+                    }
+                    // What the caller waits for may not be what is there to
+                    // read; then the readiness is no reason to look again.
+                    let parked = if endpoint.ops.poll_readiness() & narf_filesystem::POLL_IN != 0 {
+                        let deadline = narf_time::wall::monotonic_ns().saturating_add(10_000_000);
+                        park_reexecute_on_io_until(ctx, deadline, false)
+                    } else {
+                        park_blocking_read(ctx, endpoint.ops.as_ref())
+                    };
+                    if !parked {
+                        ctx.set_return(errno_ret(EAGAIN));
+                    }
+                }
+                Err(errno) => ctx.set_return(errno_ret(errno)),
+            }
+            return;
+        }
         let mut small = [0u8; narf_filesystem::SYNC_IO_MAX];
         let want = core::cmp::min(count, small.len());
         match endpoint.ops.read_now(&mut small[..want]) {

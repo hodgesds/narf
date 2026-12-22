@@ -3179,9 +3179,22 @@ fn open_impl_reserved(
     // Clone devices keep path lookup/stat side-effect free and allocate their
     // per-open state only here after permissions have passed. This covers
     // PTY masters and independent FUSE daemon connections.
-    let ops = match ops.open_instance_checked(flags & 3 != 0) {
+    let context = handler_sys_ioctl::DeviceIoctlContext::new(open_status_flags);
+    let ops = match ops.open_with(flags as u32, &context) {
         Ok(Some(instance)) => instance,
         Ok(None) => ops,
+        Err(narf_filesystem::FsError::WouldBlock) => {
+            // The device waits for others to close it (`wait_event_interruptible`
+            // in its `open`). It says nothing when they do: look again.
+            const AGAIN_NS: u64 = 20_000_000;
+            let deadline = narf_time::wall::monotonic_ns().saturating_add(AGAIN_NS);
+            if has_interrupting_signal(task) {
+                ctx.set_return(errno_ret(EINTR));
+            } else if !park_reexecute_on_io_until(ctx, deadline, false) {
+                ctx.set_return(errno_ret(EAGAIN));
+            }
+            return;
+        }
         Err(error) => {
             ctx.set_return(errno_ret(copy_fs_errno(error)));
             return;

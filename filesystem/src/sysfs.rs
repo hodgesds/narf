@@ -6338,6 +6338,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
             populate: crate::hidraw::populate_hidraw_class
         },
         SysfsProvider {
+            name: "scsi_generic",
+            populate: crate::scsi_generic::populate_scsi_generic_class
+        },
+        SysfsProvider {
             name: "tty",
             populate: populate_tty_class
         },
