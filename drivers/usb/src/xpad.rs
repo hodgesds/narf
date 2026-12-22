@@ -2275,7 +2275,9 @@ mod tests {
     fn smoke_xpad_finds_both_endpoints() -> TestResult {
         const ENDPOINT_IN: [u8; 7] = [7, 5, 0x81, 3, 32, 0, 4];
         const ENDPOINT_OUT: [u8; 7] = [7, 5, 0x01, 3, 32, 0, 8];
-        let config = |interfaces: &[(u8, [u8; 3], &[[u8; 7]])]| {
+        /// Number, class triple and endpoint descriptors.
+        type Interface<'a> = (u8, [u8; 3], &'a [[u8; 7]]);
+        let config = |interfaces: &[Interface<'_>]| {
             let mut cfg: Vec<u8> = vec![9, 2, 0, 0, 1, 1, 0, 0xa0, 250];
             for (number, [class, subclass, protocol], endpoints) in interfaces {
                 let count = endpoints.len() as u8;
@@ -2293,7 +2295,7 @@ mod tests {
         };
         const PAD_360: [u8; 3] = [0xff, 93, 1];
         const PAD_ONE: [u8; 3] = [0xff, 71, 208];
-        let audio: (u8, [u8; 3], &[[u8; 7]]) = (
+        let audio: Interface<'_> = (
             1,
             [0xff, 93, 3],
             &[[7, 5, 0x82, 3, 32, 0, 2], [7, 5, 2, 3, 32, 0, 4]],
