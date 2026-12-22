@@ -99,9 +99,10 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
     orphaned: core::sync::atomic::AtomicBool,
-    /// An active swap area (Linux `S_SWAPFILE`): neither its data nor its
-    /// block map may change. Set under the volume's inode-update lock, which
-    /// every such change holds.
+    /// An active swap area (Linux `S_SWAPFILE`): its data must not change and
+    /// its blocks must stay. Set under the volume's inode-update lock, which
+    /// every such change holds, but for a store through a mapping, which
+    /// tests this at the fault that makes the page writable.
     swapfile: core::sync::atomic::AtomicBool,
     /// An encrypted inode's key once unlocked (`i_crypt_info`); `None`
     /// while locked or for an unencrypted inode. See [`fscrypt`].
@@ -1343,6 +1344,10 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
         self.set_cached_inode(inode);
         self.wb.mark_dirty(I_DIRTY_SYNC);
     }
+
+    fn refuses_mapped_stores(&self) -> bool {
+        self.swapfile.load(core::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
@@ -1720,11 +1725,14 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 }
                 drop(guard);
             };
-            self.check_not_swapfile()?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
             if inode.is_dir() || inode.is_socket() {
                 return Err(FsError::InvalidPath);
+            }
+            // `inode_newsize_ok`: a swap file may grow, which moves no block.
+            if len <= inode.size {
+                self.check_not_swapfile()?;
             }
             let old_size = inode.size;
             if len < old_size {

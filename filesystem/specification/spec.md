@@ -4450,14 +4450,18 @@ as on Linux. `activate` pins the file, syncs it, reads the `mkswap` header, asks
 keeps the runs. A hole, a page that is not contiguous and page-aligned on the
 device, bad pages in a file's header, an encrypted file, and a filesystem
 without `bmap` and `swap_device` are `EINVAL`. ext2, ext3 and ext4 provide them;
-Btrfs, FAT and tmpfs do not. A block node is used whole.
+Btrfs, FAT and tmpfs do not. A block node is used whole. A loop device, and
+whatever lies on one, is `EINVAL` too, unlike on Linux: its I/O goes through a
+filesystem that may be waiting for the memory a page-out is to free.
 
 While an area is active its file's blocks belong to the swap code. The system
 call layer therefore refuses, with Linux's errnos, to write, shrink, `fallocate`
 or map it shared and writable (`ETXTBSY`), and to unlink or rename it (`EPERM`).
 Below that check the filesystem and the block node refuse the same changes with
 `FsError::Busy`: ext2 tests the pin under the inode-update lock, so a write that
-passed the check just before the swapon cannot move a block the area has mapped.
+passed the check just before the swapon cannot move a block the area has mapped,
+and a store through a mapping made before it is a `SIGBUS`. The file may still
+grow. A read-only remount is `EBUSY`.
 A device that is an area, or holds a swap file, cannot be opened with `O_EXCL`
 (`EBUSY`; nor can its disk or its partitions). A device that is an area cannot be
 mounted, and a mounted one cannot be activated. The mount of a swap file is busy,
@@ -4466,8 +4470,8 @@ inode, or two nodes of one device, are one area.
 
 `/proc/swaps` prints `swap_show`'s lines. Only areas `swapon(2)` activated are
 listed; `/proc/meminfo` and `sysinfo(2)` count every area that has a size, and of
-one that a `swapoff` is emptying only the pages still in it. An open file polls `POLLERR | POLLPRI` once after each swapon or swapoff
-(`swaps_poll`).
+one that a `swapoff` is emptying only the pages still in it. An open file polls
+`POLLERR | POLLPRI` once after each swapon or swapoff (`swaps_poll`).
 
 ## 4. Invariants & safety properties
 

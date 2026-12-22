@@ -2176,10 +2176,12 @@ pub trait FileOps: Send + Sync {
     }
 
     /// The file is becoming a swap area: once this returned, and until
-    /// [`Self::unpin_blocks`], whatever would write to the file or change
-    /// which blocks it has fails with [`FsError::Busy`], and nothing of the
-    /// kind is still under way (Linux sets `S_SWAPFILE` under `inode_lock`).
-    /// The caller keeps the file alive. A filesystem that implements
+    /// [`Self::unpin_blocks`], whatever would write to the file or take a
+    /// block from it fails with [`FsError::Busy`], and nothing of the kind is
+    /// still under way (Linux sets `S_SWAPFILE` under `inode_lock`). A store
+    /// to a page of a shared mapping that is not writable yet is refused too.
+    /// The caller keeps the file alive, and syncs it next, which makes the
+    /// writable pages of its mappings read-only. A filesystem that implements
     /// [`Self::swap_device`] implements this too.
     fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })

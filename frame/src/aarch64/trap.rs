@@ -723,8 +723,10 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
             let v = narf_memory::VirtAddr::new(far);
             // SAFETY: low-RAM identity map is live, frame allocator + COW
             // refcount table initialised at boot; AS is the active user AS.
-            let split_ok = unsafe { as_arc.cow_split_on_write(v) }.is_ok();
-            if split_ok {
+            let split = unsafe { as_arc.cow_split_on_write(v) };
+            // The file refused the store (`page_mkwrite`).
+            bus |= split == Err(narf_memory::AddressSpaceError::Bus);
+            if split.is_ok() {
                 // SAFETY: same identity-map argument; the region was just
                 // touched by the split.
                 let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();

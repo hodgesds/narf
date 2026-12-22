@@ -20789,7 +20789,7 @@ mod aio {
         // non-reentrant / park-with-lock-held hazard as do_pread.
         let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
         if let Some(Err(errno)) = ops.as_ref().map(|ops| super::swapfile_check(ops.as_ref())) {
-            return errno;
+            return -errno;
         }
         let stamp = crate::mapped_file::write_stamp();
         let outcome = ops.as_ref().map(|ops| {

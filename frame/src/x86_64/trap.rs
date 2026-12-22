@@ -2494,8 +2494,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // initialised at boot. AS is the active user AS by
                 // construction (cr2 in user half + active_user_as).
                 // SAFETY: Valid memory or trusted environment
-                let split_ok = unsafe { as_arc.cow_split_on_write(v) }.is_ok();
-                if split_ok {
+                let split = unsafe { as_arc.cow_split_on_write(v) };
+                // The file refused the store (`page_mkwrite`).
+                file_fault_bus |= split == Err(narf_memory::AddressSpaceError::Bus);
+                if split.is_ok() {
                     // SAFETY: same identity-map argument; the
                     // region was just touched by cow_split_on_write
                     // so it definitely exists.

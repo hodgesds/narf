@@ -483,6 +483,23 @@ fn mount_ext2(device: &str, target: &str) -> Result<(), &'static str> {
     check(mounted == Some(0), "mount of the ext2 image failed")
 }
 
+fn remount_read_only(target: &str) -> i64 {
+    const MS_RDONLY: u64 = 1;
+    const MS_REMOUNT: u64 = 32;
+    let (none, target) = (cstr("none"), cstr(target));
+    call(
+        Syscall::Mount.raw(),
+        a4(
+            none.as_ptr() as u64,
+            target.as_ptr() as u64,
+            none.as_ptr() as u64,
+            MS_REMOUNT | MS_RDONLY,
+            0,
+        ),
+    )
+    .unwrap_or(i64::MIN)
+}
+
 fn umount(target: &str) {
     let _ = path_call(Syscall::Umount2, target, 0);
 }
@@ -549,6 +566,27 @@ fn smoke_abi_swap_file_on_ext2() -> TestResult {
                     && crate::handlers::poll_blocking(ops.truncate(0))
                         == Some(Err(narf_filesystem::FsError::Busy)),
                 "the filesystem changed an active swap file",
+            )?;
+            // Growing it moves no block (`inode_newsize_ok`).
+            check(
+                path_call(Syscall::Truncate, &file, 5 * PAGE as u64) == 0,
+                "an active swap file must be allowed to grow",
+            )?;
+            // A store through a mapping made before the swapon is a SIGBUS:
+            // written back, the cached page would replace what is swapped.
+            let frame = match crate::handlers::poll_blocking(ops.mmap_fault_async(0)) {
+                Some(Ok(frame)) => frame,
+                _ => return Err("cannot map a page of the file"),
+            };
+            let accepted = crate::mapped_file::shared_page_write_fault(frame);
+            narf_filesystem::page_cache::release_mapped_folio(frame);
+            check(
+                !accepted,
+                "a store to a mapped page of an active swap file was accepted",
+            )?;
+            check(
+                remount_read_only(TARGET) == EBUSY,
+                "a read-only remount under an active swap file must be EBUSY",
             )?;
             check(
                 path_call(Syscall::Umount2, TARGET, 0) == EBUSY,

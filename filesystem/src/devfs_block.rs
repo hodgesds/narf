@@ -289,8 +289,9 @@ impl BlockFile {
                 {
                     return Err(FsError::InvalidData);
                 }
-                // `truncate_bdev_range`: an active swap area holds its device
-                // exclusively.
+                // An active swap area holds its device exclusively. Linux only
+                // fails to claim it here and goes on (`truncate_bdev_range`),
+                // which would destroy what is swapped out.
                 if crate::swapfile::is_active(self) {
                     return Err(FsError::Busy);
                 }

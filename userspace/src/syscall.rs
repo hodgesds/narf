@@ -1044,7 +1044,7 @@ pub enum Syscall {
     MLock,
 
     /// `munlock(addr, len)` — clear the LOCKED flag. Frames stay
-    /// backed (no swap exists yet to reclaim them). arg0 = base
+    /// backed, and may be swapped out from now on. arg0 = base
     /// addr, arg1 = length in bytes. Ok(0) on success, InvalidOp
     /// on no-region.
     MUnlock,

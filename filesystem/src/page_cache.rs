@@ -764,7 +764,8 @@ pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
 /// A store hit a read-only PTE that maps frame `phys` in a writable shared
 /// mapping: dirty the folio and its inode (Linux `page_mkwrite` →
 /// `folio_mark_dirty`). Returns `false` when `phys` is not a tracked page
-/// (see [`mapped_folio_write_enabled`]); after `true` that function answers
+/// (see [`mapped_folio_write_enabled`]) or its file is an active swap area,
+/// whose blocks the cached page no longer describes; after `true` that function answers
 /// `Some(true)` and the fault path installs the PTE writable.
 ///
 /// Called by the memory crate's `write_notify` hook with an address-space
@@ -774,6 +775,9 @@ pub fn mapped_folio_write_fault(phys: u64) -> bool {
     let Some((mapping, page, folio)) = mapped_owner(phys) else {
         return false;
     };
+    if (mapping.host()).is_some_and(|host| host.refuses_mapped_stores()) {
+        return false;
+    }
     mapping.dirty_folio(page, Some(&folio));
     // A store through the mapping changed the file's data without
     // `write(2)`: Linux `page_mkwrite` updates the times. The hook runs

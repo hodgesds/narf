@@ -13044,7 +13044,7 @@ impl AddressSpace {
     }
 
     /// `munlock(base, len)` — clear LOCKED on exactly the rounded range.
-    /// Frames stay backed (no swap exists yet to reclaim them). Returns
+    /// Frames stay backed, and may be swapped out from now on. Returns
     /// Unmapped if any page in the request is unmapped.
     pub fn munlock_range(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
         let (lo, hi) = Self::rounded_lock_range(base, len)?;
@@ -15525,10 +15525,11 @@ impl AddressSpace {
                     .get(page_idx)
                     .map(|phys| phys.raw())
                     .unwrap_or(0);
+                // Refused: `do_page_mkwrite`'s `VM_FAULT_SIGBUS`.
                 return if shared_page_write_notify(PhysAddr::new(phys)) {
                     Ok(())
                 } else {
-                    Err(AddressSpaceError::Unmapped)
+                    Err(AddressSpaceError::Bus)
                 };
             }
             // A store to a page that clear_refs write-protected to see it, or
@@ -17229,7 +17230,11 @@ impl AddressSpace {
             cursor = last.as_u64() + 4096;
             let mut count = 0;
             for page in &pages[..found] {
-                if child_regions.containing(page.as_u64()).is_none() {
+                // A guard marker is copied instead of what it replaces, which
+                // MADV_GUARD_INSTALL may not have dropped here yet.
+                if child_regions.containing(page.as_u64()).is_none()
+                    || regions.guard_pages.contains(&page.as_u64())
+                {
                     continue;
                 }
                 let entry = crate::swap::swap_entry_at(self.root, *page)

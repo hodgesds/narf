@@ -95,26 +95,17 @@ fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64
 }
 
 /// The registered block devices that a claim on the block node `device`
-/// covers: its own, the disk it is a partition of and the partitions of it
-/// (`bd_may_claim`).
+/// covers ([`swapfile::claimed_with`]).
 fn claimed_devices(device: &dyn FileOps) -> alloc::vec::Vec<&'static str> {
-    let registered = narf_block::block_devices();
     let rdev = device.rdev();
-    let Some(this) = registered.iter().find(|entry| {
-        narf_filesystem::devfs_block::lookup_block_file(entry.name)
-            .is_some_and(|file| file.rdev() == rdev)
-    }) else {
-        return alloc::vec::Vec::new();
-    };
-    registered
+    narf_block::block_devices()
         .iter()
-        .filter(|entry| {
-            entry.name == this.name
-                || entry.parent == Some(this.name)
-                || this.parent == Some(entry.name)
+        .find(|entry| {
+            narf_filesystem::devfs_block::lookup_block_file(entry.name)
+                .is_some_and(|file| file.rdev() == rdev)
         })
-        .map(|entry| entry.name)
-        .collect()
+        .map(|entry| swapfile::claimed_with(entry.name))
+        .unwrap_or_default()
 }
 
 /// Whether a swap area lives on the block node `device`, on its disk or on a

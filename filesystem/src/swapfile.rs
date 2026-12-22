@@ -20,6 +20,10 @@
 //! A filesystem takes part by implementing [`FileOps::bmap`],
 //! [`FileOps::swap_device`] and [`FileOps::pin_blocks`]; on any other,
 //! `swapon` is `EINVAL`.
+//!
+//! LINUX-GAP: so is one on a loop device or anything on it. Its I/O goes
+//! through the filesystem of its backing file, which may be what is waiting
+//! for the memory that a page-out is to free.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -35,7 +39,7 @@ use narf_memory::swap_block::{
 };
 use narf_memory::ActivateSwapError;
 
-use crate::{FileOps, FileType, FsError, SuperActive};
+use crate::{FileOps, FileType, FsError, FsInstance, SuperActive};
 
 const PAGE: usize = 4096;
 const SECTORS_PER_PAGE: u64 = (PAGE / SWAP_SECTOR_SIZE) as u64;
@@ -119,7 +123,7 @@ struct Area {
     device: Arc<dyn BlockDeviceSync>,
     /// Keeps the superblock of a swap file alive on a mount that is detached
     /// lazily (`si->swap_file->f_path.mnt`).
-    _mount: Option<Arc<SuperActive>>,
+    mount: Option<Arc<SuperActive>>,
 }
 
 static AREAS: IrqSafeSpinLock<Vec<Area>> = IrqSafeSpinLock::new(Vec::new());
@@ -156,11 +160,30 @@ pub fn is_active(file: &dyn FileOps) -> bool {
     AREAS.lock().iter().any(|area| area.backing == backing)
 }
 
-/// Whether the registered block device `name` is an active swap area: a
-/// filesystem on it must not be mounted.
+/// The registered block devices that a claim on the device `name` covers: its
+/// own, the disk it is a partition of and the partitions of it
+/// (`bd_may_claim`).
+pub fn claimed_with(name: &str) -> Vec<&'static str> {
+    let registered = narf_block::block_devices();
+    let parent = (registered.iter())
+        .find(|entry| entry.name == name)
+        .and_then(|entry| entry.parent);
+    registered
+        .iter()
+        .filter(|entry| {
+            entry.name == name || entry.parent == Some(name) || parent == Some(entry.name)
+        })
+        .map(|entry| entry.name)
+        .collect()
+}
+
+/// Whether the registered block device `name`, its disk or a partition of it
+/// is an active swap area: a filesystem on it must not be mounted.
 pub fn device_is_active(name: &str) -> bool {
     any_active()
-        && crate::devfs_block::lookup_block_file(name).is_some_and(|file| is_active(file.as_ref()))
+        && claimed_with(name).into_iter().any(|name| {
+            crate::devfs_block::lookup_block_file(name).is_some_and(|file| is_active(file.as_ref()))
+        })
 }
 
 /// Whether an area does its I/O on the registered block device `name`: the
@@ -191,6 +214,22 @@ pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool {
         })
 }
 
+/// Whether an active swap file is on `fs`: it must stay writable.
+pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool {
+    any_active()
+        && (AREAS.lock().iter())
+            .any(|area| (area.mount.as_ref()).is_some_and(|mount| mount.is_of(fs)))
+}
+
+/// Whether `device` is a loop device or a partition of one.
+fn on_loop_device(device: &Arc<dyn BlockDeviceSync>) -> bool {
+    let key = device_key(device);
+    narf_block::block_devices()
+        .iter()
+        .find(|entry| device_key(&entry.dev) == key)
+        .is_some_and(|entry| crate::devfs_loop::is_loop_name(entry.parent.unwrap_or(entry.name)))
+}
+
 /// An entry of [`AREAS`] that goes away again unless it is completed.
 struct Reservation {
     backing: Backing,
@@ -205,6 +244,9 @@ impl Reservation {
     ) -> Result<Self, SwapOnError> {
         let device = file.swap_device().ok_or(SwapOnError::Invalid)?;
         let backing = Backing::of(file.as_ref()).ok_or(SwapOnError::Invalid)?;
+        if on_loop_device(&device) {
+            return Err(SwapOnError::Invalid);
+        }
         let mut areas = AREAS.lock();
         if areas.iter().any(|area| area.backing == backing) {
             return Err(SwapOnError::Busy);
@@ -216,7 +258,7 @@ impl Reservation {
             swap_type: None,
             file,
             device,
-            _mount: mount,
+            mount,
         });
         AREA_COUNT.store(areas.len(), Ordering::Release);
         Ok(Self {
@@ -462,7 +504,8 @@ fn open_device(dev: Arc<dyn BlockDeviceSync>) -> Result<SwapDevice, SwapOnError>
 /// at `path`. A regular file must hold an area `mkswap` made, without holes,
 /// on a filesystem that supports it; `mount` is the reference its mount holds.
 /// `in_use` answers whether something else, like a mounted filesystem, uses a
-/// block device; it is asked once a mount of the device is refused. Sleeps.
+/// block device; it is asked once a new mount of the device is refused, though
+/// one that is under way then still goes through. Sleeps.
 pub fn activate(
     path: String,
     file: Arc<dyn FileOps>,
@@ -477,8 +520,8 @@ pub fn activate(
         return Err(SwapOnError::Busy);
     }
     let device = crate::fs_registry::mount_wait(async {
-        // And here a write that passed the check before that is over, and any
-        // other one is refused.
+        // And from here on the filesystem does, too; a write to a file that
+        // passed the check before that is over.
         file.pin_blocks().await?;
         // What `mkswap` wrote, and the allocation of the blocks, may still be
         // in memory only.
@@ -538,17 +581,24 @@ pub fn start_deactivation(file: &dyn FileOps) -> Option<u8> {
 
 /// The end of a swapoff that emptied the area `swap_type`.
 pub fn finish_deactivation(swap_type: u8) -> Result<(), RemoveSwapError> {
-    let removed = {
+    // The type first: once `narf_memory` lets go of it, the next swapon may
+    // get it.
+    let backing = {
         let mut areas = AREAS.lock();
-        // Both under the lock: once `narf_memory` lets go of the type, the
-        // next swapon may get it.
-        match narf_memory::remove_swap_area(swap_type) {
-            Ok(()) | Err(RemoveSwapError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-        take_area(&mut areas, |area| area.swap_type == Some(swap_type))
+        let Some(area) = (areas.iter_mut()).find(|area| area.swap_type == Some(swap_type)) else {
+            return Ok(());
+        };
+        area.swap_type = None;
+        area.backing
     };
-    drop(removed);
+    if let Err(error @ RemoveSwapError::Resident(_)) = narf_memory::remove_swap_area(swap_type) {
+        if let Some(area) = (AREAS.lock().iter_mut()).find(|area| area.backing == backing) {
+            area.swap_type = Some(swap_type);
+        }
+        return Err(error);
+    }
+    let area = take_area(&mut AREAS.lock(), |area| area.backing == backing);
+    drop(area);
     note_change();
     Ok(())
 }
