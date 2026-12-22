@@ -17037,6 +17037,7 @@ impl AddressSpace {
     /// The root is live, the region lock is held, and the destination range
     /// is unmapped, disjoint from the source and free of leaves apart from
     /// those of the source's resident pages.
+    #[inline(never)]
     unsafe fn copy_swap_leaves(
         &self,
         regions: &RegionTable,
@@ -17084,6 +17085,7 @@ impl AddressSpace {
 
     /// Empty leaves known to hold swap entries, whose slot references live on
     /// elsewhere.
+    #[inline(never)]
     fn clear_swap_leaves(&self, pages: &[VirtAddr]) {
         let mut entries = [crate::swap::SwapPte::NONE; SWAP_LEAF_BATCH];
         // SAFETY: callers hold the region lock over this live root, and just
@@ -17094,6 +17096,7 @@ impl AddressSpace {
 
     /// Complete the move that [`Self::copy_swap_leaves`] prepared: the
     /// records of `[lo, hi)` go to `new_lo` and the source leaves empty.
+    #[inline(never)]
     fn move_swap_records(&self, regions: &mut RegionTable, lo: u64, hi: u64, new_lo: u64) {
         let mut pages = [VirtAddr::new(0); SWAP_LEAF_BATCH];
         loop {
@@ -17122,6 +17125,7 @@ impl AddressSpace {
     /// The caller holds this address space's region lock over `regions` with
     /// no page in transit, and `child` is a fresh, unpublished fork child
     /// whose region table is `child_regions`.
+    #[inline(never)]
     unsafe fn fork_swap_pages_into(
         &self,
         regions: &RegionTable,

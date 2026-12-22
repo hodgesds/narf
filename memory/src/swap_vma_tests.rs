@@ -103,7 +103,9 @@ mod x86_64 {
         space.is_page_swapping(at) && swap_entry_at(space.root, at).is_some()
     }
 
-    /// Fault the page in and compare every byte.
+    /// Fault the page in and compare every byte. Not inlined: the page buffer
+    /// must not add up in the callers' frames.
+    #[inline(never)]
     fn reads(space: &AddressSpace, at: VirtAddr, byte: u8) -> bool {
         let mut page = [0u8; PAGE as usize];
         if space.copy_user_bytes_nofault(at, &mut page) != page.len() {
