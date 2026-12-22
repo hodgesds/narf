@@ -20,7 +20,7 @@ use narf_input::evdev::{
     led, DeviceId, EvdevEvent, EventType, InputId, KeymapSelector, Reader, ROUTER,
 };
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
-use narf_input::{abs, Modifiers};
+use narf_input::{abs, btn, Modifiers};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -268,6 +268,22 @@ fn smoke_hid_generic_keyboard_types() -> TestResult {
                 ],
             "both keys up",
         )?;
+        // A and B, then C alone: place by place, as Linux goes.
+        let _ = rig.after(&client, &[0, 0, 0x04, 0x05, 0, 0, 0, 0]);
+        check(
+            rig.after(&client, &[0, 0, 0x06, 0, 0, 0, 0, 0])
+                == [
+                    scan(0x7_0004),
+                    (EV_KEY, 30, 0),
+                    scan(0x7_0006),
+                    (EV_KEY, 46, 1),
+                    scan(0x7_0005),
+                    (EV_KEY, 48, 0),
+                    SYN,
+                ],
+            "one key for two",
+        )?;
+        let _ = rig.after(&client, &[0; 8]);
         // Bytes a report lacks are zeros.
         check(
             rig.after(&client, &[0x01]) == [scan(0x7_00e0), (EV_KEY, 29, 1), SYN],
@@ -375,7 +391,7 @@ fn smoke_hid_generic_gamepad() -> TestResult {
         let rig = Rig::new(GAMEPAD.to_vec());
         let client = rig.client(0)?;
         let caps = &client.node().caps;
-        // BTN_SOUTH and BTN_TR2, the first and the last of eight buttons.
+        // BTN_SOUTH and BTN_TR, the first and the last of eight buttons.
         check(
             caps.keybit.get(0x130) && caps.keybit.get(0x137) && !caps.keybit.get(0x120),
             "a game pad's buttons",
@@ -506,6 +522,160 @@ fn smoke_hid_generic_no_input() -> TestResult {
     })
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_no_input);
+
+/// Descriptors that ask for more than there is, or for nothing at all.
+fn smoke_hid_generic_odd_descriptors() -> TestResult {
+    run(|| {
+        // A keyboard key, and an LED of no bits.
+        let rig = Rig::new(vec![
+            0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x09, 0x53, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x05, 0x08, 0x09, 0x01, 0x75, 0x00, 0x95, 0x01,
+            0x91, 0x02, 0xc0,
+        ]);
+        let client = rig.client(0)?;
+        check(!client.node().caps.ledbit.get(led::LED_NUML), "no LED")?;
+        // NumLock, which turns one on.
+        rig.hid.report_in(&[1]);
+        rig.hid.report_in(&[0]);
+        set_led(&client, led::LED_NUML, 1);
+        for _ in 0..8 {
+            narf_scheduler::poll_one_round();
+        }
+        narf_input::__reset_modifiers_for_test();
+        check(rig.wire.0.lock().outputs.is_empty(), "nothing to send")?;
+        drop(client);
+
+        // Game pad buttons 0xff00 to 0xffff.
+        let rig = Rig::new(vec![
+            0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x09, 0x1a, 0x00, 0xff, 0x2a, 0xff, 0xff,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0xc0,
+        ]);
+        check(rig.nodes.is_empty(), "no button has such a code")?;
+
+        // Logitech's HID++ collection beside a mouse.
+        let mut receiver = mouse(Some(3));
+        receiver.extend_from_slice(&[
+            0x06, 0x43, 0xff, 0x0a, 0x02, 0x02, 0xa1, 0x01, 0x85, 0x11, 0x75, 0x08, 0x95, 0x13,
+            0x15, 0x00, 0x26, 0xff, 0x00, 0x09, 0x02, 0x81, 0x00, 0xc0,
+        ]);
+        check(
+            Rig::new(receiver).nodes.len() == 1,
+            "a vendor collection has no node",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_odd_descriptors
+);
+
+/// Usages in several ranges, and maxima that look negative.
+fn smoke_hid_generic_descriptor_as_linux_reads_it() -> TestResult {
+    run(|| {
+        // Buttons 1 to 3 and 5 to 6, with their page after them, and X from
+        // 0 to 255.
+        let rig = Rig::new(vec![
+            0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x19, 0x01, 0x29, 0x03, 0x19, 0x05, 0x29, 0x06,
+            0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x75, 0x03,
+            0x95, 0x01, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x25, 0xff, 0x75, 0x08, 0x81, 0x02,
+            0xc0,
+        ]);
+        let client = rig.client(0)?;
+        let caps = &client.node().caps;
+        check(
+            [0x110, 0x111, 0x112, 0x114, 0x115]
+                .iter()
+                .all(|&code| caps.keybit.get(code))
+                && !caps.keybit.get(0x113),
+            "both ranges are buttons",
+        )?;
+        let axis = caps.abs_info(abs::ABS_X).ok_or("no ABS_X")?;
+        check((axis.min, axis.max) == (0, 255), "an unsigned maximum")?;
+        check(
+            rig.after(&client, &[0x08, 0xc8])
+                == [
+                    scan(0x9_0005),
+                    (EV_KEY, 0x114, 1),
+                    (EV_ABS, abs::ABS_X, 200),
+                    SYN,
+                ],
+            "the fourth button is button 5",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_descriptor_as_linux_reads_it
+);
+
+/// A touch screen and its pen, in either order, are not mistaken for each
+/// other.
+fn smoke_hid_generic_touchscreen_with_pen() -> TestResult {
+    run(|| {
+        const PEN: &[u8] = &[
+            0x05, 0x0d, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x20, 0xa1, 0x00, 0x09, 0x42,
+            0x09, 0x32, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06,
+            0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95,
+            0x02, 0x81, 0x02, 0xc0, 0xc0,
+        ];
+        for pen_first in [false, true] {
+            let parts = [touchscreen(), PEN.to_vec()];
+            let descriptor = if pen_first {
+                [&parts[1][..], &parts[0][..]].concat()
+            } else {
+                parts.concat()
+            };
+            let rig = Rig::new(descriptor);
+            check(rig.nodes.len() == 2, "a node each")?;
+            let (touch, pen) = (
+                rig.client(usize::from(pen_first))?,
+                rig.client(usize::from(!pen_first))?,
+            );
+            let (touch_caps, pen_caps) = (&touch.node().caps, &pen.node().caps);
+            check(
+                touch_caps.absbit.get(abs::ABS_MT_SLOT) && touch_caps.name == "Rig Touchscreen",
+                "the touch screen",
+            )?;
+            check(
+                pen_caps.keybit.get(btn::BTN_TOOL_PEN)
+                    && !pen_caps.absbit.get(abs::ABS_MT_SLOT)
+                    && pen_caps.name == "Rig Stylus",
+                "the pen",
+            )?;
+            // Tip and in range at (0x1234, 0x2345).
+            let events = rig.after(&pen, &[2, 0x03, 0x34, 0x12, 0x45, 0x23]);
+            check(
+                events.contains(&(EV_ABS, abs::ABS_X, 0x1234))
+                    && events.contains(&(EV_ABS, abs::ABS_Y, 0x2345))
+                    && events.contains(&(EV_KEY, btn::BTN_TOUCH, 1)),
+                "the pen touches",
+            )?;
+            check(read(&touch).is_empty(), "and no finger does")?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_touchscreen_with_pen
+);
+
+fn smoke_hid_generic_volume_knob() -> TestResult {
+    run(|| {
+        let rig = Rig::new(vec![
+            0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0xe0, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08,
+            0x95, 0x01, 0x81, 0x06, 0xc0,
+        ]);
+        let client = rig.client(0)?;
+        // KEY_VOLUMEDOWN, once for each step.
+        let step: [Record; 4] = [(EV_KEY, 114, 1), SYN, (EV_KEY, 114, 0), SYN];
+        check(
+            rig.after(&client, &[0xfe]) == [step, step].concat(),
+            "two steps down",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_volume_knob);
 
 fn smoke_hid_generic_opens_with_clients() -> TestResult {
     run(|| {

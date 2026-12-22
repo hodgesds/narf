@@ -8,6 +8,15 @@
 
 /// `KEY_RFKILL`.
 pub const RFKILL: u16 = 247;
+/// `KEY_CAMERA`.
+pub const CAMERA: u16 = 212;
+/// `KEY_CAMERA_FOCUS`.
+pub const CAMERA_FOCUS: u16 = 0x210;
+/// `KEY_MACRO1`, and how many follow it.
+pub const MACRO1: u16 = 0x290;
+pub const MACROS: u16 = 0x1e;
+/// `BTN_TRIGGER_HAPPY`.
+pub const TRIGGER_HAPPY: u16 = 0x2c0;
 
 /// `KEY_UNKNOWN`: a usage the table has no key for.
 const UNK: u8 = 240;
@@ -51,8 +60,32 @@ pub fn system_control(id: u16) -> Option<u16> {
         0x8d => 108,   // KEY_DOWN
         0x8e => 0x164, // KEY_POWER2
         0x8f => 0x198, // KEY_RESTART
+        0x9b => 0x24f, // KEY_DO_NOT_DISTURB
         0xa9 => 248,   // KEY_MICMUTE
+        0xaa => 0x24e, // KEY_ACCESSIBILITY
         0xb5 => 227,   // KEY_SWITCHVIDEOMODE
+        _ => return None,
+    })
+}
+
+/// The vendor pages of HP: keys of a Dutch layout, and the second one.
+pub fn hp_vendor(second: bool, id: u16) -> Option<u16> {
+    Some(match (second, id) {
+        (false, 0x21) => 210, // KEY_PRINT
+        (false, 0x70) => 211, // KEY_HP
+        (false, 0x71) => 212, // KEY_CAMERA
+        (false, 0x72) => 213, // KEY_SOUND
+        (false, 0x73) => 214, // KEY_QUESTION
+        (false, 0x80) => 215, // KEY_EMAIL
+        (false, 0x81) => 216, // KEY_CHAT
+        (false, 0x82) => 217, // KEY_SEARCH
+        (false, 0x83) => 218, // KEY_CONNECT
+        (false, 0x84) => 219, // KEY_FINANCE
+        (false, 0x85) => 220, // KEY_SPORT
+        (false, 0x86) => 221, // KEY_SHOP
+        (true, 0x01) => 248,  // KEY_MICMUTE
+        (true, 0x03) => 224,  // KEY_BRIGHTNESSDOWN
+        (true, 0x04) => 225,  // KEY_BRIGHTNESSUP
         _ => return None,
     })
 }

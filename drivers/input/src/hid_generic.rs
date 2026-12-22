@@ -18,23 +18,35 @@
 //! Touch screens, touch pads and pens are decoded by the code I2C-HID uses
 //! ([`crate::i2c_hid_touch`]).
 //!
-//! LINUX-GAP: no battery strength, no wheel resolution multiplier (it stays
-//! at 1, the device's default), no force feedback through the PID page, and
-//! a touch pad's button type is not asked for.
+//! LINUX-GAPs:
+//! - no battery strength, no wheel resolution multiplier (it stays at 1, the
+//!   device's default) and no force feedback through the PID page;
+//! - a touch pad's button type is not asked for, and a touch screen is not
+//!   told its input mode;
+//! - a tablet decoded by fields (a Digitizer application, or a pen without
+//!   report ids) reports its switches as they are: no tool change on Invert
+//!   or Eraser, and no `BTN_TOUCH` from pressure alone;
+//! - a field of more than 32 bits, which Linux cuts to 32, is not read;
+//! - collections count by nesting, not by type: the outermost is the
+//!   application, the innermost the physical one;
+//! - each usage of a D-pad field is mapped, where Linux maps the first;
+//! - the parser takes some descriptors that Linux refuses (Report ID 0, an
+//!   unclosed collection, a maximum below the minimum).
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use narf_hid::descriptor::{Field, FieldFlags, FieldKind, ReportDescriptor};
-use narf_hid::{pen, ptp, touchscreen};
+use narf_hid::{pen, ptp, touchscreen, HidGroup};
 use narf_input::evdev::{
-    key, led, msc, rel, DeviceCaps, DeviceId, DeviceNode, DeviceOutputs, EvdevEvent, EventType,
-    InputId, Keymap, OutputSink, ROUTER,
+    key, led, msc, prop, rel, DeviceCaps, DeviceId, DeviceNode, DeviceOutputs, EvdevEvent,
+    EventType, InputId, Keymap, OutputSink, ROUTER,
 };
 use narf_input::hid_device::{self, HidDevice, HidDriver, HidInfo, HidIoError, ReportType};
 use narf_input::{abs, btn, push_key, AxisInfo, KeyCode};
@@ -42,11 +54,14 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid_mt_features::ButtonType;
-use crate::hid_multitouch::{lookup_class, MtClass};
+use crate::hid_multitouch::{
+    lookup_class, mt_class_for_device, quirks_with_confidence, MtClass, MtQuirks,
+    STICKY_FINGERS_TIMEOUT_MS,
+};
 use crate::i2c_hid_touch::{
-    build_pen_caps, build_ptp_caps, build_touchscreen_caps, pump_pen_report_to_evdev,
-    pump_ptp_report_to_evdev, pump_touchscreen_frame_to_evdev, PenPumpState, PtpPumpState,
-    TouchPumpState,
+    add_mt_distance_axis, build_pen_caps, build_ptp_caps, build_touchscreen_caps,
+    pump_pen_report_to_evdev, pump_ptp_report_to_evdev, pump_touchscreen_frame_to_evdev,
+    PenPumpState, PtpPumpState, TouchPumpState,
 };
 
 mod keys;
@@ -67,11 +82,16 @@ const GENERIC_DESKTOP: u16 = 0x01;
 const SIMULATION: u16 = 0x02;
 const KEYBOARD: u16 = 0x07;
 const LEDS: u16 = 0x08;
+const DEVICE_CONTROLS: u16 = 0x06;
 const BUTTON: u16 = 0x09;
 const TELEPHONY: u16 = 0x0b;
 const CONSUMER: u16 = 0x0c;
 const DIGITIZER: u16 = 0x0d;
 const PHYSICAL_INTERFACE: u16 = 0x0f;
+const BATTERY: u16 = 0x85;
+const CAMERA: u16 = 0x90;
+const HP_VENDOR: u16 = 0xff7f;
+const HP_VENDOR_2: u16 = 0xff01;
 
 // Collections.
 const GD_POINTER: u32 = full(GENERIC_DESKTOP, 0x01);
@@ -82,8 +102,10 @@ const GD_KEYBOARD: u32 = full(GENERIC_DESKTOP, 0x06);
 const GD_KEYPAD: u32 = full(GENERIC_DESKTOP, 0x07);
 const GD_MULTIAXIS: u32 = full(GENERIC_DESKTOP, 0x08);
 const GD_WIRELESS_RADIO: u32 = full(GENERIC_DESKTOP, 0x0c);
+const GD_SYSTEM_MULTIAXIS: u32 = full(GENERIC_DESKTOP, 0x0e);
 const GD_SYSTEM_CONTROL: u32 = full(GENERIC_DESKTOP, 0x80);
 const CONSUMER_CONTROL: u32 = full(CONSUMER, 0x01);
+const PROGRAMMABLE_BUTTONS: (u16, u16) = (CONSUMER, 0x03);
 const DG_DIGITIZER: u32 = full(DIGITIZER, 0x01);
 const DG_PEN: u32 = full(DIGITIZER, 0x02);
 const DG_TOUCHSCREEN: u32 = full(DIGITIZER, 0x04);
@@ -94,10 +116,15 @@ const DG_STYLUS: u32 = full(DIGITIZER, 0x20);
 /// `HID_UP_KEYBOARD + 1`: too many keys are down to tell which.
 const ERROR_ROLL_OVER: u32 = full(KEYBOARD, 0x01);
 
+/// The button of the wireless radio extension.
+const RADIO_BUTTON: u32 = full(GENERIC_DESKTOP, 0xc6);
+
 /// `HID_MAX_USAGES`: of one field.
 const MAX_FIELD_USAGES: usize = 12288;
 /// Of all fields together, to bound what a descriptor can ask for.
-const MAX_USAGES: usize = 1 << 16;
+const MAX_USAGES: usize = 1 << 15;
+/// `HID_MAX_BUFFER_SIZE`, without the id.
+const MAX_REPORT: u32 = 16384 - 1;
 
 /// Device Mode for a touch pad that reports its contacts.
 const MODE_TOUCHPAD: u8 = 3;
@@ -129,37 +156,20 @@ fn physical(field: &Field) -> u32 {
     }
 }
 
-/// The field's logical range. The parser reads both ends as signed, but a
-/// maximum is unsigned unless the minimum is negative.
-fn logical_range(field: &Field) -> (i32, i32) {
-    let (min, max) = (field.logical_min, field.logical_max);
-    if min >= 0 && max < 0 && field.report_size < 32 {
-        return (min, (max as u32 & ((1 << field.report_size) - 1)) as i32);
-    }
-    (min, max)
-}
-
 /// The usage each element of a variable field has, or each value of an array
 /// one can mean. "Duplicate the last usage we parsed if we have excess
-/// values."
+/// values." Usages in excess are declared all the same.
 fn usages(field: &Field) -> Vec<u32> {
     let mut list: Vec<u32> = field
-        .usages
+        .usage_ranges
         .iter()
-        .map(|&(page, id)| full(page, id))
+        .flat_map(|&(page, first, last)| (first..=last).map(move |id| full(page, id)))
+        .take(MAX_FIELD_USAGES)
         .collect();
-    if let (Some((page, min)), Some((_, max))) = (field.usage_min, field.usage_max) {
-        list.extend((min..=max).map(|id| full(page, id)).take(MAX_FIELD_USAGES));
-    }
-    let most = if field.flags.contains(FieldFlags::VARIABLE) {
-        field.report_count as usize
-    } else {
-        MAX_FIELD_USAGES
-    };
-    list.truncate(most);
-    if field.flags.contains(FieldFlags::VARIABLE) {
+    let values = field.report_count as usize;
+    if field.flags.contains(FieldFlags::VARIABLE) && list.len() < values {
         if let Some(&last) = list.last() {
-            list.resize(most, last);
+            list.resize(values, last);
         }
     }
     list
@@ -168,9 +178,10 @@ fn usages(field: &Field) -> Vec<u32> {
 /// `hidinput_calc_abs_res`: units per millimetre of a position, per radian
 /// of an angle.
 fn resolution(field: &Field, axis: u16) -> i32 {
-    let (min, max) = logical_range(field);
+    let (min, max) = field.logical_range;
     let mut logical = i64::from(max) - i64::from(min);
-    let mut physical = i64::from(field.physical_max) - i64::from(field.physical_min);
+    let (min, max) = field.physical_range;
+    let mut physical = i64::from(max) - i64::from(min);
     if logical <= 0 || physical <= 0 {
         return 0;
     }
@@ -266,17 +277,35 @@ struct Draft {
     caps: DeviceCaps,
     keymap: Keymap,
     leds: Vec<Led>,
-    keyboard: bool,
+    /// Its keys repeat (`EV_REP`).
+    repeats: bool,
 }
 
 impl Draft {
     /// `hidinput_configure_usage`, for an input field.
     fn configure(&mut self, field: &Field, hid: u32) -> Target {
+        let target = self.map(field, hid);
+        let page = (hid >> 16) as u16;
+        if target != Target::Nothing || !matches!(page, KEYBOARD | BUTTON | CONSUMER) {
+            return target;
+        }
+        // A key nobody knows can be given a code with EVIOCSKEYCODE, unless
+        // another element has the same usage and is the key.
+        let rows = self.keymap.entries().len();
+        self.keymap.push(hid, key::KEY_RESERVED);
+        if self.keymap.entries().len() > rows {
+            Target::Key(key::KEY_RESERVED)
+        } else {
+            Target::Nothing
+        }
+    }
+
+    fn map(&mut self, field: &Field, hid: u32) -> Target {
         let relative = field.flags.contains(FieldFlags::RELATIVE);
         let id = hid as u16;
         match (hid >> 16) as u16 {
             KEYBOARD => {
-                self.keyboard = true;
+                self.repeats = true;
                 match keys::KEYBOARD.get(usize::from(id)) {
                     Some(0) => Target::Nothing,
                     Some(&code) => self.key(hid, u16::from(code)),
@@ -300,6 +329,7 @@ impl Draft {
             CONSUMER => match id {
                 0 => Target::Nothing,
                 0xe0 if relative => {
+                    self.abs(field, abs::ABS_VOLUME);
                     self.caps.add_key(key::KEY_VOLUMEUP);
                     self.caps.add_key(key::KEY_VOLUMEDOWN);
                     Target::Volume
@@ -314,9 +344,26 @@ impl Draft {
                 None => Target::Nothing,
             },
             PHYSICAL_INTERFACE if id == 0xa4 => self.key(hid, btn::BTN_DEAD),
-            // Undefined, generic device controls (battery strength), force
-            // feedback, and the vendor pages of Microsoft and HP.
-            0x00 | 0x06 | PHYSICAL_INTERFACE | LEDS | 0xff00 | 0xff01 | 0xff7f => Target::Nothing,
+            CAMERA => match id {
+                0x20 => self.key(hid, keys::CAMERA_FOCUS),
+                0x21 => self.key(hid, keys::CAMERA),
+                _ => Target::Nothing,
+            },
+            page @ (HP_VENDOR | HP_VENDOR_2) => {
+                self.repeats = true;
+                match keys::hp_vendor(page == HP_VENDOR_2, id) {
+                    Some(code) => self.key(hid, code),
+                    None => Target::Nothing,
+                }
+            }
+            // Battery strength; run time to empty and charging of a battery.
+            DEVICE_CONTROLS if id == 0x20 => Target::Nothing,
+            BATTERY if matches!(id, 0x44 | 0x65) => Target::Nothing,
+            // Undefined, force feedback, custom, and the vendor pages of
+            // Microsoft and Logitech.
+            0x00 | PHYSICAL_INTERFACE | LEDS | 0xff | 0xff00 | 0xff09 | 0xff43 | 0xffbc => {
+                Target::Nothing
+            }
             _ => self.unknown(field, hid, relative),
         }
     }
@@ -328,7 +375,8 @@ impl Draft {
         }
         // "Some lazy vendors declare 255 usages for System Control, leading
         // to the creation of ABS_X|Y axis and too many others."
-        if matches!(id, 0xa0..=0xbf) || application(field) == GD_SYSTEM_CONTROL {
+        let control = matches!(id, 0x80..=0x9f);
+        if matches!(id, 0xa0..=0xbf) || (!control && application(field) == GD_SYSTEM_CONTROL) {
             return Target::Nothing;
         }
         let code = id & 0xf;
@@ -368,6 +416,11 @@ impl Draft {
     }
 
     fn digitizer(&mut self, field: &Field, hid: u32) -> Target {
+        match application(field) {
+            DG_DIGITIZER => self.caps.add_prop(prop::POINTER),
+            DG_PEN => self.caps.add_prop(prop::DIRECT),
+            _ => {}
+        }
         match hid as u16 {
             0x00 | 0x3b => Target::Nothing,
             0x30 => self.abs(field, abs::ABS_PRESSURE),
@@ -444,7 +497,7 @@ impl Draft {
 
     /// `map_abs_clear`, and the axis's range.
     fn abs(&mut self, field: &Field, code: u16) -> Target {
-        let (min, max) = logical_range(field);
+        let (min, max) = field.logical_range;
         // "(b - a) >> 8, (b - a) >> 4"
         let range = i64::from(max) - i64::from(min);
         let (fuzz, flat) = match application(field) {
@@ -497,10 +550,14 @@ impl Draft {
     /// `hidinput_configure_usage`, for an output field: "only LED usages are
     /// supported".
     fn configure_leds(&mut self, field: &Field) {
-        if !field.flags.contains(FieldFlags::VARIABLE) {
+        if !field.flags.contains(FieldFlags::VARIABLE)
+            || field.flags.contains(FieldFlags::CONSTANT)
+            || field.report_size == 0
+        {
             return;
         }
-        for (index, hid) in usages(field).into_iter().enumerate() {
+        let elements = field.report_count as usize;
+        for (index, hid) in usages(field).into_iter().enumerate().take(elements) {
             let code = match hid {
                 0x0008_0001 => led::LED_NUML,
                 0x0008_0002 => led::LED_CAPSL,
@@ -539,7 +596,14 @@ fn button_code(field: &Field, id: u16) -> Option<u16> {
     };
     let code = match application(field) {
         // The rest are BTN_TRIGGER_HAPPY1 on.
-        GD_JOYSTICK | GD_GAMEPAD if index > 0xf => 0x2c0 + (index - 0x10),
+        GD_JOYSTICK | GD_GAMEPAD if index > 0xf => keys::TRIGGER_HAPPY.checked_add(index - 0x10)?,
+        CONSUMER_CONTROL if field.collection_path.contains(&PROGRAMMABLE_BUTTONS) => {
+            if index < keys::MACROS {
+                keys::MACRO1 + index
+            } else {
+                keys::TRIGGER_HAPPY.checked_add(index - keys::MACROS)?
+            }
+        }
         application => base(application)
             .or_else(|| base(physical(field)))
             .unwrap_or(btn::BTN_0)
@@ -562,12 +626,12 @@ fn node_name(info: &HidInfo, parsed: &ReportDescriptor, application: u32) -> Str
         GD_SYSTEM_CONTROL => Some("System Control"),
         CONSUMER_CONTROL => Some("Consumer Control"),
         GD_WIRELESS_RADIO => Some("Wireless Radio Control"),
-        GD_MULTIAXIS => Some("System Multi Axis"),
+        GD_SYSTEM_MULTIAXIS => Some("System Multi Axis"),
         _ => None,
     };
     match suffix {
-        Some(suffix) => format!("{} {suffix}", info.name),
-        None => info.name.clone(),
+        Some(suffix) if !info.name.ends_with(suffix) => format!("{} {suffix}", info.name),
+        _ => info.name.clone(),
     }
 }
 
@@ -582,7 +646,7 @@ enum Decoder {
 }
 
 struct InputField {
-    /// Its place in the report, with the range as [`logical_range`] has it.
+    /// Its place in the report, with the range as Linux reads it.
     layout: Field,
     usages: Vec<Usage>,
     /// `field->value`.
@@ -598,12 +662,38 @@ struct InputReport {
     decoder: Decoder,
 }
 
+impl InputReport {
+    /// Whether fingers are down that a lost report could leave there.
+    fn holds_fingers(&self) -> bool {
+        match &self.decoder {
+            Decoder::Touchscreen(touch) => touch.1.sticky_armed(),
+            Decoder::Touchpad(touch) => touch.1.sticky_armed(),
+            Decoder::Fields(_) | Decoder::Pen(_) => false,
+        }
+    }
+}
+
+/// What decoding works on. Whoever decodes takes it out of its lock, because
+/// a report can be long and the lock keeps interrupts off.
+struct Work {
+    /// `None` while it is taken.
+    reports: Option<Vec<InputReport>>,
+    /// Reports that came meanwhile, for whoever has it.
+    waiting: VecDeque<Vec<u8>>,
+}
+
+/// Most reports kept waiting.
+const MAX_WAITING: usize = 32;
+
 /// A bound device.
 struct HidGeneric {
     /// Whether input reports start with an id.
     numbered: bool,
     nodes: Vec<(DeviceId, Arc<DeviceNode>)>,
-    reports: IrqSafeSpinLock<Vec<InputReport>>,
+    work: IrqSafeSpinLock<Work>,
+    this: Weak<Self>,
+    /// [`Self::release_lost_fingers`] runs.
+    watching: AtomicBool,
 }
 
 impl Drop for HidGeneric {
@@ -621,7 +711,8 @@ impl HidGeneric {
     /// while Shift is down does not leave it down. The nodes let go of their
     /// own keys.
     fn release_console_keys(&self) {
-        for report in self.reports.lock().iter() {
+        let reports = self.work.lock().reports.take();
+        for report in reports.iter().flatten() {
             let Decoder::Fields(fields) = &report.decoder else {
                 continue;
             };
@@ -629,6 +720,7 @@ impl HidGeneric {
                 node: &self.nodes[report.node].1,
                 time: 0,
                 open: false,
+                volume_steps: 0,
             };
             for usage in fields.iter().flat_map(|field| &field.usages) {
                 if let Target::Key(default) = usage.target {
@@ -648,7 +740,7 @@ impl HidGeneric {
 fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     let info = hid.info();
     let parsed = narf_hid::parse(&info.report_descriptor).ok()?;
-    if !parsed.within_limits()
+    if !parsed.within_limits(MAX_REPORT)
         || !parsed
             .top_level_apps
             .iter()
@@ -657,6 +749,7 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         return None;
     }
 
+    let group = narf_hid::scan_group(&parsed, info.vendor as u16, info.product as u16);
     let mut drafts: Vec<Draft> = Vec::new();
     let mut reports = Vec::new();
     let mut room = MAX_USAGES;
@@ -671,7 +764,7 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         };
         let len = parsed.report_body_bits(id, kind).div_ceil(8) as usize;
         if kind == FieldKind::Input {
-            if let Some((decoder, caps)) = touch_decoder(hid, &parsed, id) {
+            if let Some((decoder, caps)) = touch_decoder(hid, &parsed, group, first) {
                 reports.push(InputReport {
                     id,
                     len,
@@ -684,7 +777,7 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
                     caps,
                     keymap: Keymap::new(),
                     leds: Vec::new(),
-                    keyboard: false,
+                    repeats: false,
                 });
                 continue;
             }
@@ -715,13 +808,16 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
                     target: draft.configure(field, hid),
                 })
                 .collect();
-            let (logical_min, logical_max) = logical_range(field);
+            let mut layout = Field {
+                logical_max: field.logical_range.1,
+                ..field.clone()
+            };
+            if usages.iter().any(|usage| usage.hid == RADIO_BUTTON) {
+                // "We need to simulate the btn release"
+                layout.flags.insert(FieldFlags::RELATIVE);
+            }
             decoded.push(InputField {
-                layout: Field {
-                    logical_min,
-                    logical_max,
-                    ..field.clone()
-                },
+                layout,
                 usages,
                 previous: vec![0; values],
             });
@@ -737,20 +833,22 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     let mut nodes = Vec::new();
     // Where each draft went; one nothing was found for has no node.
     let mut places = Vec::new();
-    let mut keyboard = false;
+    let mut types = false;
     for mut draft in drafts {
         if draft.caps.evbit & !(1 << (EventType::Syn as u16)) == 0 {
             places.push(None);
             continue;
         }
-        if draft.keyboard {
+        let has_keys = draft.caps.evbit & (1 << (EventType::Key as u16)) != 0;
+        if draft.repeats && has_keys {
             draft.caps.add_rep();
-            keyboard = true;
         }
-        if !draft.keymap.entries().is_empty() {
+        if has_keys && !draft.keymap.entries().is_empty() {
             draft.caps.add_msc(msc::MSC_SCAN);
-            draft.caps.set_keymap(draft.keymap);
         }
+        draft.caps.set_keymap(draft.keymap);
+        // `kbd_match`: any key before BTN_MISC.
+        types |= (1..btn::BTN_0).any(|code| draft.caps.keybit.get(code));
         let output = Output {
             leds: Arc::new(Leds::new(hid.clone(), &parsed, draft.leds)),
         };
@@ -773,14 +871,20 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         }
         None => false,
     });
-    if keyboard {
-        // The console reads every keyboard, all the time.
+    if types {
+        // The console reads every device with such keys, all the time.
         hid.hw_open();
     }
-    Some(Arc::new(HidGeneric {
-        numbered: parsed.is_numbered(FieldKind::Input),
+    let numbered = parsed.is_numbered(FieldKind::Input);
+    Some(Arc::new_cyclic(|this| HidGeneric {
+        numbered,
         nodes,
-        reports: IrqSafeSpinLock::new(reports),
+        work: IrqSafeSpinLock::new(Work {
+            reports: Some(reports),
+            waiting: VecDeque::new(),
+        }),
+        this: this.clone(),
+        watching: AtomicBool::new(false),
     }))
 }
 
@@ -800,6 +904,7 @@ fn report_ids(parsed: &ReportDescriptor) -> Vec<(FieldKind, u8)> {
 
 /// The node for reports of `application`
 /// (`hidinput_match_application`), new if there is none.
+#[inline(never)]
 fn draft_for(
     drafts: &mut Vec<Draft>,
     info: &HidInfo,
@@ -820,7 +925,7 @@ fn draft_for(
             caps: identity(info, &node_name(info, parsed, application)),
             keymap: Keymap::new(),
             leds: Vec::new(),
-            keyboard: false,
+            repeats: false,
         });
         drafts.len() - 1
     })
@@ -842,40 +947,109 @@ fn identity(info: &HidInfo, name: &str) -> DeviceCaps {
     caps
 }
 
-/// What hid-multitouch binds, and pens: the decoder of report `id` and its
-/// node's capabilities.
+/// `parsed` as far as one application's input report goes. The detectors
+/// look through all fields, and another report's are not to be mistaken for
+/// these. Features stay, since a touch pad's mode may be an application of
+/// its own.
+fn only(parsed: &ReportDescriptor, id: u8, wanted: u32) -> ReportDescriptor {
+    let fields = parsed.fields.iter().filter(|field| {
+        field.kind != FieldKind::Input || (field.report_id == id && application(field) == wanted)
+    });
+    ReportDescriptor {
+        fields: fields.cloned().collect(),
+        has_report_ids: parsed.has_report_ids,
+        top_level_apps: vec![((wanted >> 16) as u16, wanted as u16)],
+        collections: Vec::new(),
+        has_sensor_collection: false,
+    }
+}
+
+/// `input_abs_set_res` for `axes`, from the field they come from.
+fn set_resolution(caps: &mut DeviceCaps, axes: &[u16], field: Option<&Field>) {
+    let Some(field) = field else {
+        return;
+    };
+    let units = resolution(field, abs::ABS_X);
+    for (_, info) in caps
+        .abs_info
+        .iter_mut()
+        .filter(|(axis, _)| axes.contains(axis))
+    {
+        info.res = units;
+    }
+}
+
+const X_AXES: [u16; 2] = [abs::ABS_X, abs::ABS_MT_POSITION_X];
+const Y_AXES: [u16; 2] = [abs::ABS_Y, abs::ABS_MT_POSITION_Y];
+
+/// What hid-multitouch binds, and pens: the decoder of the input report that
+/// begins with `first`, and its node's capabilities.
+#[inline(never)]
 fn touch_decoder(
     hid: &Arc<HidDevice>,
     parsed: &ReportDescriptor,
-    id: u8,
+    group: HidGroup,
+    first: &Field,
 ) -> Option<(Decoder, DeviceCaps)> {
     let info = hid.info();
-    let named = |application| identity(info, &node_name(info, parsed, application));
-    // These two take the first byte for the id, so there has to be one.
-    if id != 0 {
-        if let Some(profile) = pen::detect(parsed).filter(|p| p.input_report_id == id) {
-            let caps = build_pen_caps(&profile, &named(DG_PEN));
-            let decoder = Decoder::Pen(Box::new((profile, PenPumpState::default())));
-            return Some((decoder, caps));
-        }
+    let id = first.report_id;
+    let application = application(first);
+    if !matches!(
+        application,
+        DG_PEN | DG_STYLUS | DG_TOUCHSCREEN | DG_TOUCHPAD
+    ) {
+        return None;
     }
-    let group = narf_hid::scan_group(parsed, info.vendor as u16, info.product as u16);
+    let alone = only(parsed, id, application);
+    let named = identity(info, &node_name(info, parsed, application));
+    if matches!(application, DG_PEN | DG_STYLUS) {
+        // The decoder takes the first byte for the id, so there has to be one.
+        let profile = pen::detect(&alone).filter(|_| id != 0)?;
+        let mut caps = build_pen_caps(&profile, &named);
+        set_resolution(&mut caps, &X_AXES, Some(&profile.fields.x.field));
+        set_resolution(&mut caps, &Y_AXES, Some(&profile.fields.y.field));
+        let decoder = Decoder::Pen(Box::new((profile, PenPumpState::default())));
+        return Some((decoder, caps));
+    }
     if !group.is_multitouch() {
         return None;
     }
-    if id != 0 {
-        if let Some(profile) = ptp::detect(parsed).filter(|p| p.input_report_id == id) {
-            let caps = build_ptp_caps(&profile, &named(DG_TOUCHPAD), ButtonType::Unknown);
-            if let Some(mode) = ptp::build_mode_feature_report(&profile, MODE_TOUCHPAD) {
-                set_feature(hid.clone(), mode);
-            }
-            let state = PtpPumpState::new(profile.contacts_max, lookup_class(MtClass::Win8).quirks);
-            return Some((Decoder::Touchpad(Box::new((profile, state))), caps));
+    let fallback = if group == HidGroup::MultitouchWin8 {
+        MtClass::Win8
+    } else {
+        MtClass::Default
+    };
+    let class = mt_class_for_device(info.vendor as u16, info.product as u16, fallback);
+    let quirks = |confidence| {
+        quirks_with_confidence(lookup_class(class).quirks, class.is_win8_ptp(), confidence)
+    };
+    if application == DG_TOUCHPAD {
+        // As for a pen.
+        let profile = ptp::detect(&alone).filter(|_| id != 0)?;
+        let mut caps = build_ptp_caps(&profile, &named, ButtonType::Unknown);
+        let contact = profile.contacts.first();
+        set_resolution(&mut caps, &X_AXES, contact.and_then(|c| c.x.as_ref()));
+        set_resolution(&mut caps, &Y_AXES, contact.and_then(|c| c.y.as_ref()));
+        let quirks = quirks(profile.contacts.iter().any(|c| c.confidence.is_some()));
+        if quirks.contains(MtQuirks::HOVERING) {
+            add_mt_distance_axis(&mut caps);
         }
+        if let Some(mode) = ptp::build_mode_feature_report(&profile, MODE_TOUCHPAD) {
+            set_feature(hid.clone(), mode);
+        }
+        let state = PtpPumpState::new(profile.contacts_max, quirks);
+        return Some((Decoder::Touchpad(Box::new((profile, state))), caps));
     }
-    let profile = touchscreen::detect(parsed).filter(|p| p.input_report_id == id)?;
-    let caps = build_touchscreen_caps(&profile, &named(DG_TOUCHSCREEN));
-    let state = TouchPumpState::default();
+    let profile = touchscreen::detect(&alone)?;
+    let mut caps = build_touchscreen_caps(&profile, &named);
+    let contact = profile.contacts.first();
+    set_resolution(&mut caps, &X_AXES, contact.and_then(|c| c.x.as_ref()));
+    set_resolution(&mut caps, &Y_AXES, contact.and_then(|c| c.y.as_ref()));
+    let quirks = quirks(profile.contacts.iter().any(|c| c.confidence.is_some()));
+    if quirks.contains(MtQuirks::HOVERING) {
+        add_mt_distance_axis(&mut caps);
+    }
+    let state = TouchPumpState::new(quirks);
     Some((Decoder::Touchscreen(Box::new((profile, state))), caps))
 }
 
@@ -971,15 +1145,21 @@ impl Leds {
     /// `hidinput_led_worker`.
     async fn send(self: Arc<Self>) {
         let _turn = self.sending.lock().await;
-        self.queued.store(false, Ordering::Release);
+        // One operation, so that a change that saw `queued` still set is in
+        // the `lit` read after it.
+        self.queued.swap(false, Ordering::AcqRel);
         let lit = self.lit.load(Ordering::Acquire);
         for report in &self.reports {
             // `hid_output_report`: the id goes first only if there is one.
             let start = usize::from(report.id != 0);
             let mut data = vec![0u8; start + report.len];
-            data[0] = report.id;
+            if let Some(first) = data.first_mut() {
+                *first = report.id;
+            }
             for led in report.leds.iter().filter(|led| lit & (1 << led.code) != 0) {
-                data[start + led.bit / 8] |= 1 << (led.bit % 8);
+                if let Some(byte) = data.get_mut(start + led.bit / 8) {
+                    *byte |= 1 << (led.bit % 8);
+                }
             }
             let transport = self.hid.transport();
             if let Err(HidIoError::Unsupported) = transport.output_report(&data).await {
@@ -1007,7 +1187,7 @@ const HAT: [(i32, i32); 9] = [
     (-1, -1),
 ];
 
-/// Most steps of a volume knob taken from one report.
+/// Most steps of volume knobs taken from one report.
 const MAX_VOLUME_STEPS: u32 = 127;
 
 /// The events of one report, under one `SYN_REPORT`.
@@ -1015,6 +1195,8 @@ struct Frame<'a> {
     node: &'a DeviceNode,
     time: u64,
     open: bool,
+    /// Steps a volume knob may still turn in this report.
+    volume_steps: u32,
 }
 
 impl Frame<'_> {
@@ -1061,9 +1243,20 @@ impl Frame<'_> {
             }
             value = value.clamp(min, max);
         }
+        // "Ignore reports for absolute data if the data didn't change": also
+        // a usage that stays up then releases nothing of another one that is
+        // the same key.
+        let flags = layout.flags;
+        if !changed
+            && flags.contains(FieldFlags::VARIABLE)
+            && !flags.contains(FieldFlags::RELATIVE)
+            && !flags.contains(FieldFlags::BUFFERED)
+        {
+            return;
+        }
         match usage.target {
             Target::Nothing | Target::Hat => {}
-            Target::Key(code) => self.key(layout, usage.hid, code, value != 0, changed),
+            Target::Key(code) => self.key(layout, usage.hid, code, value != 0),
             Target::Rel(code) => self.emit(EventType::Rel, code, value),
             Target::Wheel { detents, hi_res } => {
                 // "Windows reports one wheel click as value 120."
@@ -1077,7 +1270,9 @@ impl Frame<'_> {
                 } else {
                     key::KEY_VOLUMEDOWN
                 };
-                for _ in 0..value.unsigned_abs().min(MAX_VOLUME_STEPS) {
+                let steps = value.unsigned_abs().min(self.volume_steps);
+                self.volume_steps -= steps;
+                for _ in 0..steps {
                     self.emit(EventType::Key, code, 1);
                     self.sync();
                     self.emit(EventType::Key, code, 0);
@@ -1099,23 +1294,25 @@ impl Frame<'_> {
         }
     }
 
-    fn key(&mut self, layout: &Field, hid: u32, default: u16, pressed: bool, changed: bool) {
+    fn key(&mut self, layout: &Field, hid: u32, default: u16, pressed: bool) {
         let code = self.node.keycode_for(hid, default);
         if code == key::KEY_RESERVED {
-            // Mapped to nothing: the scancode alone, to find it by.
-            if changed {
+            // Mapped to nothing: the scancode alone, to find it by. A usage
+            // that never was a key does not say even that.
+            if pressed && default != key::KEY_RESERVED {
                 self.emit(EventType::Msc, msc::MSC_SCAN, hid as i32);
             }
             return;
         }
-        // A usage that stays up says nothing of a key another one, remapped
-        // to the same code, holds down.
-        if self.node.is_key_down(code) == pressed || !(pressed || changed) {
+        if self.node.is_key_down(code) == pressed {
             return;
         }
         // "report the usage code as scancode if the key status has changed"
         self.emit(EventType::Msc, msc::MSC_SCAN, hid as i32);
         self.emit(EventType::Key, code, i32::from(pressed));
+        if pressed {
+            self.node.settle_press(hid, default, code);
+        }
         self.console(hid, default, pressed);
         if pressed && layout.flags.contains(FieldFlags::RELATIVE) {
             // Such a key is never reported released.
@@ -1160,11 +1357,9 @@ impl Frame<'_> {
             if values.iter().any(rolled_over) {
                 return;
             }
-            for (before, after, on) in
-                [(&field.previous, &values, 0), (&values, &field.previous, 1)]
-            {
-                for value in before.iter().filter(|value| !after.contains(value)) {
-                    if let Some(usage) = meaning(*value) {
+            for (old, new) in field.previous.iter().zip(&values) {
+                for (value, others, on) in [(old, &values, 0), (new, &field.previous, 1)] {
+                    if let Some(usage) = meaning(*value).filter(|_| !others.contains(value)) {
                         self.usage(&field.layout, usage, on, true);
                     }
                 }
@@ -1174,10 +1369,75 @@ impl Frame<'_> {
     }
 }
 
-impl HidDriver for HidGeneric {
+impl HidGeneric {
+    /// Take the decoders, or leave `report` to whoever has them.
+    fn take_reports(&self, report: Option<&[u8]>) -> Option<Vec<InputReport>> {
+        let mut work = self.work.lock();
+        let taken = work.reports.take();
+        if let (None, Some(report)) = (&taken, report) {
+            if work.waiting.len() < MAX_WAITING {
+                work.waiting.push_back(report.to_vec());
+            }
+        }
+        taken
+    }
+
+    /// Put them back, after the reports that came meanwhile.
+    fn put_back(&self, mut reports: Vec<InputReport>) {
+        let fingers = loop {
+            let fingers = reports.iter().any(InputReport::holds_fingers);
+            let mut work = self.work.lock();
+            let Some(next) = work.waiting.pop_front() else {
+                work.reports = Some(reports);
+                break fingers;
+            };
+            drop(work);
+            self.decode(&mut reports, &next);
+        };
+        if fingers && !self.watching.swap(true, Ordering::AcqRel) {
+            narf_scheduler::spawn(Self::release_lost_fingers(self.this.clone()));
+        }
+    }
+
+    /// `mt_expired_timeout`: a device may stop reporting a finger without
+    /// saying that it lifted.
+    async fn release_lost_fingers(this: Weak<Self>) {
+        loop {
+            narf_time::sleep_ms(STICKY_FINGERS_TIMEOUT_MS / 2).await;
+            let Some(device) = this.upgrade() else {
+                return;
+            };
+            let Some(mut reports) = device.take_reports(None) else {
+                continue;
+            };
+            let now = narf_time::monotonic_ns();
+            for report in &mut reports {
+                let node = device.nodes[report.node].1.as_ref();
+                match &mut report.decoder {
+                    Decoder::Touchscreen(touch) => {
+                        touch.1.expire_sticky(now, Some(node));
+                    }
+                    Decoder::Touchpad(touch) => {
+                        touch.1.expire_sticky(now, node);
+                    }
+                    Decoder::Fields(_) | Decoder::Pen(_) => {}
+                }
+            }
+            let done = !reports.iter().any(InputReport::holds_fingers);
+            if done {
+                // Before they are back: a finger after that has its own.
+                device.watching.store(false, Ordering::Release);
+            }
+            device.put_back(reports);
+            if done {
+                return;
+            }
+        }
+    }
+
     /// `hid_report_raw_event`, from the report on. Reports the descriptor
     /// does not have are not for us.
-    fn report(&self, data: &[u8]) {
+    fn decode(&self, reports: &mut [InputReport], data: &[u8]) {
         let id = if self.numbered {
             match data.first() {
                 Some(&id) => id,
@@ -1186,7 +1446,6 @@ impl HidDriver for HidGeneric {
         } else {
             0
         };
-        let mut reports = self.reports.lock();
         let Some(report) = reports.iter_mut().find(|report| report.id == id) else {
             return;
         };
@@ -1203,6 +1462,7 @@ impl HidDriver for HidGeneric {
                     node,
                     time: narf_time::monotonic_ns(),
                     open: false,
+                    volume_steps: MAX_VOLUME_STEPS,
                 };
                 for field in fields {
                     frame.field(field, &data[start..]);
@@ -1227,6 +1487,15 @@ impl HidDriver for HidGeneric {
                     pump_pen_report_to_evdev(state, &decoded, Some(node));
                 }
             }
+        }
+    }
+}
+
+impl HidDriver for HidGeneric {
+    fn report(&self, data: &[u8]) {
+        if let Some(mut reports) = self.take_reports(Some(data)) {
+            self.decode(&mut reports, data);
+            self.put_back(reports);
         }
     }
 }

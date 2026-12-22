@@ -20,6 +20,8 @@
 //! LINUX-GAPs:
 //! - a `write(2)` of no bytes returns 0 before the file sees it; Linux's
 //!   `uhid_char_write` answers `-EINVAL`.
+//! - `writev(2)` writes its segments as one event and `readv(2)` reads one,
+//!   where Linux has one for each segment.
 //! - the old `UHID_CREATE`, whose descriptor is behind a pointer, works
 //!   through `write(2)` alone; `writev(2)` and the rest get `-EFAULT`.
 //!
@@ -393,10 +395,11 @@ impl HidTransport for DeviceLink {
         kind: ReportType,
         set: bool,
     ) -> Result<usize, HidIoError> {
+        // `hid_hw_raw_request`, by the transport's `max_buffer_size`.
+        if buf.is_empty() || buf.len() > DATA_MAX {
+            return Err(HidIoError::InvalidArgs);
+        }
         if set {
-            if buf.len() > DATA_MAX {
-                return Err(HidIoError::Io);
-            }
             // struct uhid_set_report_req { __u32 id; __u8 rnum; __u8 rtype;
             // __u16 size; data[] }
             let mut event = event(kind::SET_REPORT, 8 + buf.len());
@@ -529,7 +532,7 @@ impl UhidFile {
         }
         let reports = descriptor::parse(descriptor)
             .ok()
-            .filter(ReportDescriptor::within_limits);
+            .filter(|reports| reports.within_limits(DATA_MAX as u32 - 1));
         let link = Arc::new(DeviceLink {
             channel: self.channel.clone(),
             device: self.channel.start(),

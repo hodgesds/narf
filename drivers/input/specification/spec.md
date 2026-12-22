@@ -377,13 +377,12 @@ with the report before, `ErrorRollOver` ignored, null-state values skipped, a
 hat as two axes, a report cut short read as zeros. Key usages are scancodes for
 `EVIOCSKEYCODE`. LED changes go out as one output report by a task. Touch
 screens, touch pads and pens use the decoders of `i2c_hid_touch`. A node's
-first client opens the device and its last closes it; a keyboard is open while
-it is bound, because the console reads it, and keys down when it goes away are
-released there.
-
-LINUX-GAP: no battery strength, wheel resolution multiplier or PID force
-feedback. One change from Linux: a key usage that stays up does not release a
-code that another, remapped usage holds down.
+first client opens the device and its last closes it; a device with ordinary
+keys is open while it is bound, because the console reads it, and keys down
+when it goes away are released there. A report is decoded with interrupts on;
+one that arrives meanwhile waits for it. Fingers that a touch device stops
+reporting are released after `STICKY_FINGERS_TIMEOUT_MS`, for the classes that
+have it. The differences from Linux are listed at the top of the file.
 
 ## 6. Dependencies and provenance
 

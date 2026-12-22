@@ -424,6 +424,15 @@ fn smoke_uhid_report_requests() -> TestResult {
             "any errno of the process is EIO",
         )?;
 
+        for len in [0, 4097] {
+            let mut buf = vec![0u8; len];
+            let mut get = transport.raw_request(3, &mut buf, ReportType::Feature, false);
+            check(
+                step(&mut get) == Some(Err(HidIoError::InvalidArgs)),
+                "a request of no size or too much",
+            )?;
+        }
+
         // One at a time, and the device goes away under both.
         let mut first = [1u8, 0];
         let mut second = [1u8, 0];

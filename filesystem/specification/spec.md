@@ -179,8 +179,9 @@ late, holds an error, or the device goes away.
 request points to; `sys_write` copies it in and calls `write_referring` in
 place of `write`. The old `UHID_CREATE`, which holds its descriptor's address,
 is the one user. LINUX-GAP: through `writev(2)` and the other write calls it is
-`EFAULT`, and Linux's `EACCES` for a writer whose credentials are not the
-opener's is not checked.
+`EFAULT`, Linux's `EACCES` for a writer whose credentials are not the opener's
+is not checked, and a `writev(2)` or `readv(2)` of several segments is one
+event, not one for each.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
