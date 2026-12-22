@@ -549,6 +549,23 @@ fn smoke_sysfs_prop_classification_touchpad_and_tablet() -> TestResult {
     if !pue.contains("ID_INPUT_TABLET=1") {
         return TestResult::Fail("DIRECT pen device not tagged ID_INPUT_TABLET");
     }
+    // Neither needs a property for udev.
+    for (tool, tag) in [
+        (narf_input::evdev::key::BTN_STYLUS, "ID_INPUT_TABLET=1"),
+        (
+            narf_input::evdev::key::BTN_TOOL_FINGER,
+            "ID_INPUT_TOUCHPAD=1",
+        ),
+    ] {
+        let mut caps = narf_input::evdev::DeviceCaps::new();
+        caps.add_key(tool);
+        caps.add_key(narf_input::evdev::key::BTN_TOUCH);
+        caps.add_abs(narf_input::abs::ABS_X);
+        caps.add_abs(narf_input::abs::ABS_Y);
+        if !crate::sysfs::evdev_caps_uevent(&caps).contains(tag) {
+            return TestResult::Fail("tablet or touchpad without a property is not tagged");
+        }
+    }
     TestResult::Pass
 }
 kernel_test_in!(
