@@ -46,6 +46,8 @@ struct State {
     bound: Option<Bound>,
     /// New requests wait (`DMF_BLOCK_IO_FOR_SUSPEND`).
     blocked: bool,
+    /// New requests wait and the table has none left (`DMF_SUSPENDED`).
+    suspended: bool,
     /// Requests in the table.
     in_flight: u32,
 }
@@ -197,7 +199,7 @@ impl LiveDevice {
 
     /// `dm_suspended_md`.
     pub(super) fn is_suspended(&self) -> bool {
-        self.state.lock().blocked
+        self.state.lock().suspended
     }
 
     /// [`Self::remove`] was called.
@@ -248,6 +250,7 @@ impl LiveDevice {
             self.is_removed() || self.state.lock().in_flight == 0
         })
         .await?;
+        self.state.lock().suspended = true;
         reopen.0 = None;
         Ok(())
     }
@@ -259,6 +262,7 @@ impl LiveDevice {
             return Err(FsError::InvalidData);
         }
         state.blocked = false;
+        state.suspended = false;
         drop(state);
         self.gate.wake(crate::POLL_IN);
         Ok(())
@@ -309,7 +313,6 @@ impl LiveDevice {
         };
         if let Some(old) = old {
             old.table.set_event_sink(None);
-            issue_global_event();
         }
         Ok(())
     }

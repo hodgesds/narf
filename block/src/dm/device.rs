@@ -79,6 +79,15 @@ impl TableDevice {
         self.dev.capacity().saturating_mul(self.scale())
     }
 
+    /// Whether `sectors` from `sector` lie on the device (`bio_check_eod`):
+    /// it may have shrunk since the table was made.
+    fn check_end(&self, sector: u64, sectors: u64) -> Result<(), BlockIoError> {
+        match sector.checked_add(sectors) {
+            Some(end) if end <= self.sectors() => Ok(()),
+            _ => Err(BlockIoError::OutOfRange),
+        }
+    }
+
     /// Run `io(lba, blocks, byte offset)` over `bytes` at `sector`, in the
     /// pieces one device call can carry.
     fn pieces(
@@ -92,6 +101,7 @@ impl TableDevice {
         if sector % scale != 0 || bytes % lbs != 0 {
             return Err(BlockIoError::DriverError);
         }
+        self.check_end(sector, (bytes / 512) as u64)?;
         let mut lba = sector / scale;
         let mut done = 0;
         while done < bytes {
@@ -131,6 +141,7 @@ impl TableDevice {
         if sector % scale != 0 || sectors % scale != 0 {
             return Err(BlockIoError::DriverError);
         }
+        self.check_end(sector, sectors)?;
         self.dev.trim(sector / scale, sectors / scale)
     }
 }

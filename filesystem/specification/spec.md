@@ -198,7 +198,8 @@ All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
 - TABLE_LOAD builds a table of any number of targets beside the one in use;
   the first is also checked against its devices' limits (`dm_setup_md_queue`).
   It announces the disk (ADD) the first time. A table may not map onto its own
-  device, directly or through others, and is refused (EROFS) for writing over
+  device, directly or through others, nor make a stack of more than 17 mapped
+  devices, and is refused (EROFS) for writing over
   a device that is read-only or that `narf.disks` protects.
 - DEV_SUSPEND with the suspend flag holds back new I/O and waits for what is in
   the table; without NOFLUSH or SKIP_LOCKFS it first syncs the filesystems

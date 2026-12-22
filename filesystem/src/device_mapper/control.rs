@@ -245,24 +245,50 @@ fn input_string(b: &[u8], size: usize) -> Result<&str, FsError> {
     cstr(b.get(start..size).ok_or(FsError::InvalidData)?)
 }
 
-/// Levels of mapped devices that may lie below a table.
+/// Mapped devices that may lie on one another above and below a table.
+/// Requests, and what is asked of a device, go through them by recursion.
 const MAX_STACK: usize = 16;
 
-/// Whether `name` is the device `forbidden`, or is stacked on it through
-/// mapped devices, or on more than [`MAX_STACK`] levels of them. A mapping
-/// over itself would recurse without end.
-fn maps_onto(name: &'static str, forbidden: &str) -> bool {
+/// The registry names of the devices in both of `map`'s tables.
+fn devices_below(map: &Mapping) -> Vec<&'static str> {
+    let inactive = map.metadata.lock().inactive.clone();
+    [map.live.table(), inactive]
+        .iter()
+        .flatten()
+        .flat_map(|table| table.devices().iter().map(|d| d.name))
+        .collect()
+}
+
+/// Levels of mapped devices stacked on the device `name`.
+fn levels_above(name: &'static str) -> usize {
+    let maps = DEVICES.lock().clone();
     let mut level = vec![name];
-    for _ in 0..=MAX_STACK {
+    for levels in 0..MAX_STACK {
+        let above: Vec<_> = maps
+            .iter()
+            .filter(|map| devices_below(map).iter().any(|name| level.contains(name)))
+            .map(|map| map.registry_name)
+            .collect();
+        if above.is_empty() {
+            return levels;
+        }
+        level = above;
+    }
+    MAX_STACK
+}
+
+/// Whether `name` is the device `forbidden`, or is stacked on it through
+/// mapped devices, or on more than `max` levels of them. A mapping over
+/// itself would recurse without end.
+fn maps_onto(name: &'static str, forbidden: &str, max: usize) -> bool {
+    let mut level = vec![name];
+    for _ in 0..=max {
         if level.contains(&forbidden) {
             return true;
         }
         let mut below = Vec::new();
         for map in level.iter().filter_map(|name| mapping(name)) {
-            let inactive = map.metadata.lock().inactive.clone();
-            for table in [map.live.table(), inactive].iter().flatten() {
-                below.extend(table.devices().iter().map(|d| d.name));
-            }
+            below.extend(devices_below(&map));
         }
         if below.is_empty() {
             return false;
@@ -279,7 +305,8 @@ fn maps_onto(name: &'static str, forbidden: &str) -> bool {
 /// opener per mapping (`dm_get_table_device`).
 fn table_device(map: &Mapping, path: &str, read_only: bool) -> Result<Arc<TableDevice>, i32> {
     let (entry, devt) = backing(path).map_err(|_| errno::ENODEV)?;
-    if maps_onto(entry.name, map.registry_name) {
+    let levels = MAX_STACK - levels_above(map.registry_name);
+    if maps_onto(entry.name, map.registry_name, levels) {
         return Err(errno::EINVAL);
     }
     if !read_only
@@ -402,6 +429,7 @@ fn resume(map: &Mapping, b: &mut [u8]) -> Result<(), FsError> {
             log_table_error(map, &error);
             errno_error(error.errno)
         })?;
+        live::issue_global_event();
         let new = map.live.sectors();
         resized = old != 0 && new != 0 && old != new;
         if old != new {
@@ -446,17 +474,23 @@ pub(super) async fn dev_suspend(b: &mut [u8]) -> Result<(), FsError> {
         return Err(FsError::Busy);
     }
     let _suspending = map.suspending.lock().await;
-    let stops = suspend || map.metadata.lock().inactive.is_some();
-    if stops && !map.live.is_suspended() {
+    let _control = loop {
+        let control = CONTROL.lock().await;
+        if map.live.is_removed() {
+            return Err(FsError::NoDeviceAddress);
+        }
+        // A table may be loaded until the lock is held, and no table is
+        // switched to with requests still in the old one.
+        let stops = suspend || map.metadata.lock().inactive.is_some();
+        if !stops || map.live.is_suspended() {
+            break control;
+        }
+        drop(control);
         if flags & (NOFLUSH | SKIP_LOCKFS) == 0 {
             write_back(&map).await?;
         }
         map.live.suspend().await?;
-    }
-    let _control = CONTROL.lock().await;
-    if map.live.is_removed() {
-        return Err(FsError::NoDeviceAddress);
-    }
+    };
     if !suspend {
         return resume(&map, b);
     }
@@ -471,7 +505,7 @@ fn dev_create(b: &mut [u8]) -> Result<(), FsError> {
         return Err(FsError::InvalidData);
     }
     let persistent = (u32_at(b, 28) & PERSISTENT != 0).then(|| u64_at(b, 40));
-    let live = Arc::new(LiveDevice::default());
+    let live = LiveDevice::new();
     let map = publish(name, uuid, persistent, live, |name, live| {
         narf_block::register_block_device(name, live);
         Ok(())
