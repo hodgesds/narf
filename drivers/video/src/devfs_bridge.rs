@@ -110,6 +110,10 @@ pub struct VideoDevice {
     /// [`set_controls`]) — a camera whose descriptors advertise no
     /// controls advertises none.
     pub controls: Vec<crate::v4l2_ioctl::ControlState>,
+    /// The class driver is still querying the camera for its controls
+    /// ([`set_controls_pending`]); control ioctls wait (bounded) for the
+    /// list rather than report an empty one. Cleared by [`set_controls`].
+    pub controls_pending: bool,
     /// Hardware control hooks installed by the owning class driver
     /// (see [`crate::v4l2_ioctl::ControlOps`]). `None` for synthetic
     /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
@@ -161,6 +165,7 @@ impl VideoDevice {
             formats,
             frame_interval: 0,
             controls: crate::v4l2_ioctl::default_controls(),
+            controls_pending: false,
             control_ops: None,
             streaming: false,
             stream_ops: None,
@@ -351,7 +356,24 @@ pub fn set_stream_ops(index: usize, ops: crate::v4l2_ioctl::StreamOps) -> bool {
 pub fn set_controls(index: usize, controls: Vec<crate::v4l2_ioctl::ControlState>) -> bool {
     match get_device(index) {
         Some(dev) => {
-            dev.lock().controls = controls;
+            let mut g = dev.lock();
+            g.controls = controls;
+            g.controls_pending = false;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Mark a registered video device's control list as still being queried
+/// from the camera: until [`set_controls`] installs it, control ioctls wait
+/// for it (bounded) instead of reporting no controls, because applications
+/// enumerate controls once, when they open the node. Returns `false` when
+/// no device with `index` is registered.
+pub fn set_controls_pending(index: usize) -> bool {
+    match get_device(index) {
+        Some(dev) => {
+            dev.lock().controls_pending = true;
             true
         }
         None => false,
@@ -1575,12 +1597,13 @@ pub mod v4l2_tests {
         let dev = fresh("c");
         let idx = dev.lock().index;
         let mut power_line =
-            ControlState::integer(POWER_LINE, "Power Line Frequency", 0, 2, 1, 1, 1);
+            ControlState::integer(POWER_LINE, "Power Line Frequency", 0, 3, 1, 1, 1);
         power_line.ctrl_type = 3;
         power_line.menu_mask = 0b0111;
         power_line.menu = POWER_LINE_FREQUENCY_MENU;
         // Manual and aperture priority only (V4L2 items 1 and 3).
-        let mut ae = ControlState::integer(AE_MODE, "Exposure, Auto", 1, 3, 1, 1, 1);
+        // Menus span the whole V4L2 menu; the mask says what is offered.
+        let mut ae = ControlState::integer(AE_MODE, "Exposure, Auto", 0, 3, 1, 1, 1);
         ae.ctrl_type = 3;
         ae.menu_mask = 0b1010;
         ae.menu = EXPOSURE_AUTO_MENU;
@@ -1599,7 +1622,7 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 36, 68)) != 0
             || m.get_u32(4) != 3
             || m.get_i32(40) != 0
-            || m.get_i32(44) != 2
+            || m.get_i32(44) != 3
         {
             return TestResult::Fail("QUERYCTRL must report a menu control and its items");
         }
@@ -1624,7 +1647,7 @@ pub mod v4l2_tests {
             m.put_u32(4, value as u32);
             ioctl(&dev, &m, ioc(DIR_WR, 28, 8))
         };
-        if set(AE_MODE, 2) != eno(22) || set(AE_MODE, 5) != eno(34) || set(AE_MODE, 0) != eno(34) {
+        if set(AE_MODE, 2) != eno(22) || set(AE_MODE, 5) != eno(34) || set(AE_MODE, 0) != eno(22) {
             return TestResult::Fail("S_CTRL must refuse menu items the camera does not offer");
         }
         if set(AE_MODE, 3) != 0 || m.get_i32(4) != 3 {
@@ -1769,9 +1792,9 @@ pub mod v4l2_tests {
         };
         if enum_ival(0) != 0
             || m.get_u32(16) != 2
-            || (m.get_u32(20), m.get_u32(24)) != (83_333, 5_000_000)
+            || (m.get_u32(20), m.get_u32(24)) != (1, 60)
             || (m.get_u32(28), m.get_u32(32)) != (1, 5)
-            || (m.get_u32(36), m.get_u32(40)) != (83_333, 5_000_000)
+            || (m.get_u32(36), m.get_u32(40)) != (1, 60)
         {
             return TestResult::Fail("ENUM_FRAMEINTERVALS must report the continuous range");
         }

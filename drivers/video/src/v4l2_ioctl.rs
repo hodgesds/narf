@@ -861,19 +861,65 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Convert a UVC frame interval (100 ns units per frame) to a reduced V4L2
-/// `(numerator, denominator)` seconds-per-frame fraction. 0 → 30 fps.
+/// Convert a UVC frame interval (100 ns units per frame) to a V4L2
+/// `(numerator, denominator)` seconds-per-frame fraction, simplified the way
+/// Linux reports it: `uvc_v4l2.c` passes `interval / 10_000_000` through
+/// `v4l2_simplify_fraction(…, 8, 333)`, a continued-fraction approximation
+/// that turns 333333/10000000 into 1/30. 0 → 30 fps.
 fn interval_to_fract(interval_100ns: u32) -> (u32, u32) {
     if interval_100ns == 0 {
         return (1, 30);
     }
-    let g = gcd(interval_100ns, 10_000_000);
-    (interval_100ns / g, 10_000_000 / g)
+    simplify_fraction(interval_100ns, 10_000_000, 8, 333)
+}
+
+/// Linux `v4l2_simplify_fraction()` (`v4l2-common.c`): expand
+/// `numerator / denominator` as a continued fraction of at most `n_terms`
+/// terms, stopping at the first term of `threshold` or more, and fold it
+/// back into a fraction.
+fn simplify_fraction(
+    numerator: u32,
+    denominator: u32,
+    n_terms: usize,
+    threshold: u32,
+) -> (u32, u32) {
+    let mut an = [0u32; 8];
+    let n_terms = n_terms.min(an.len());
+    let (mut x, mut y) = (numerator, denominator);
+    let mut n = 0;
+    while n < n_terms && y != 0 {
+        an[n] = x / y;
+        if an[n] >= threshold {
+            if n < 2 {
+                n += 1;
+            }
+            break;
+        }
+        let r = x - an[n] * y;
+        x = y;
+        y = r;
+        n += 1;
+    }
+    // Expand the continued fraction back to an integer fraction.
+    let (mut x, mut y) = (0u32, 1u32);
+    for &term in an[..n].iter().rev() {
+        let r = y;
+        y = term.wrapping_mul(y).wrapping_add(x);
+        x = r;
+    }
+    if x == 0 {
+        // Degenerate (numerator 0): keep the exact gcd-reduced form.
+        let g = gcd(numerator, denominator);
+        return (numerator / g, denominator / g);
+    }
+    (y, x)
 }
 
 /// A `(numerator, denominator)` seconds-per-frame fraction in 100 ns units,
-/// rounded to the nearest unit (Linux `uvc_fraction_to_interval()`). 0 for
-/// a zero fraction; saturates at `u32::MAX`.
+/// rounded to the nearest unit (Linux `v4l2_fraction_to_interval()`
+/// truncates; rounding keeps 1/30 at 333333 either way). 0 for a zero
+/// fraction, which `VIDIOC_S_PARM` takes as a request for the default
+/// rate; saturates at `u32::MAX`.
 pub fn fract_to_interval(numerator: u32, denominator: u32) -> u32 {
     if numerator == 0 || denominator == 0 {
         return 0;
@@ -890,7 +936,8 @@ pub const DEFAULT_FRAME_INTERVAL: u32 = 333_333;
 /// The interval a frame size supports nearest `want` (100 ns units), as
 /// `(interval, (numerator, denominator))` — Linux
 /// `uvc_try_frame_interval()`: a discrete list answers its closest entry
-/// (reported with that entry's own fraction), a continuous range clamps
+/// (the later one on a tie, as Linux's walk does; reported with that
+/// entry's own fraction), a continuous range clamps
 /// `want` into it and rounds to the nearest step. `want` 0 asks for
 /// [`DEFAULT_FRAME_INTERVAL`].
 pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> (u32, (u32, u32)) {
@@ -911,6 +958,7 @@ pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> (u32, (u32, u32)) 
     }
     size.intervals
         .iter()
+        .rev()
         .map(|&(n, d)| (fract_to_interval(n, d), (n, d)))
         .min_by_key(|&(iv, _)| iv.abs_diff(want))
         .unwrap_or((want, interval_to_fract(want)))
@@ -1197,6 +1245,9 @@ pub fn dispatch<'a>(
             ctx.read(arg, &mut buf[..csize])?;
         }
 
+        if is_control_request(nr) {
+            wait_for_controls(&dev).await;
+        }
         let ret = handle(&dev, nr, &mut buf, arg, ctx, &events).await?;
 
         if ret == 0 && dir & IOC_READ != 0 && csize > 0 {
@@ -1204,6 +1255,37 @@ pub fn dispatch<'a>(
         }
         Ok(ret)
     })
+}
+
+/// The requests that read or change the control list.
+fn is_control_request(nr: u32) -> bool {
+    matches!(
+        nr,
+        VIDIOC_G_CTRL
+            | VIDIOC_S_CTRL
+            | VIDIOC_QUERYCTRL
+            | VIDIOC_QUERY_EXT_CTRL
+            | VIDIOC_QUERYMENU
+            | VIDIOC_G_EXT_CTRLS
+            | VIDIOC_S_EXT_CTRLS
+            | VIDIOC_TRY_EXT_CTRLS
+            | VIDIOC_SUBSCRIBE_EVENT
+    )
+}
+
+/// How long a control ioctl waits for a camera's control list that is still
+/// being queried. A handful of control transfers takes milliseconds; this
+/// bounds the wait if the query stalls, after which the list is reported as
+/// it stands.
+const CONTROLS_WAIT_NS: u64 = 3_000_000_000;
+
+/// Wait (bounded) while the class driver is still querying the control list
+/// ([`crate::devfs_bridge::set_controls_pending`]).
+async fn wait_for_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
+    let deadline = narf_time::Deadline::after_ns(CONTROLS_WAIT_NS);
+    while dev.lock().controls_pending && !deadline.expired() {
+        narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+    }
 }
 
 /// Run one request against the staging buffer `b`, which has already been

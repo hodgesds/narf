@@ -10559,13 +10559,14 @@ fn uvc_fixture_config_blob_versioned(bcd_uvc: u16, clock_hz: u32) -> Vec<u8> {
 /// Modelled 1.5 camera with a Camera Terminal (id 1) and a
 /// Processing Unit (id 2) in its VC descriptors, for the #809
 /// control tests. The bitmaps are built from the UVC spec's own
-/// tables, not from the implementation: CT bmControls
-/// 0x14A9 = scanning(D0) + exposure-absolute(D3) + focus-absolute
-/// (D5) + focus-auto(D7) + zoom-absolute(D10) + pan/tilt-absolute
-/// (D12); PU bmControls 0x086E = brightness(D1) + contrast(D2) +
-/// gain(D3) + hue(D5) + saturation(D6) + white-balance-component
-/// (D11). The D0/D12/D11 bits have no V4L2 integer mapping and
-/// must not be advertised.
+/// tables (UVC 1.5 Table 3-6 CT, Table 3-8 PU; Linux
+/// `uvc_ctrls[].index`), not from the implementation: CT bmControls
+/// 0x020A29 = scanning(D0) + exposure-absolute(D3) + focus-absolute
+/// (D5) + zoom-absolute(D9) + pan/tilt-absolute(D11) + focus-auto
+/// (D17); PU bmControls 0x028F = brightness(D0) + contrast(D1) +
+/// hue(D2) + saturation(D3) + white-balance-component(D7) + gain
+/// (D9). The scanning, pan/tilt and white-balance-component bits
+/// have no V4L2 integer mapping and must not be advertised.
 fn uvc_fixture_config_blob_with_controls() -> Vec<u8> {
     uvc_fixture_config_blob_inner(
         0x0150,
@@ -10573,7 +10574,7 @@ fn uvc_fixture_config_blob_with_controls() -> Vec<u8> {
         0x01,
         0x0400,
         1,
-        Some((0x14A9, 0x086E)),
+        Some((0x02_0A29, 0x028F)),
         &[333_333],
     )
 }
@@ -11817,16 +11818,16 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
         control(1, 0x03, 1, (0, 1, 1), 0, 0),
     ]);
     *UVC_FIXTURE_TRANSPORT.lock() = Some(transport.clone());
-    // PU: brightness (D1), power line (D4), WB temperature auto (D10).
-    // CT: AE mode (D1), AE priority (D2). One YUYV 640x480 frame at 30,
-    // 15 and 10 fps.
+    // PU (UVC 1.5 Table 3-8): brightness (D0), power line (D10), WB
+    // temperature auto (D12). CT (Table 3-6): AE mode (D1), AE priority
+    // (D2). One YUYV 640x480 frame at 30, 15 and 10 fps.
     let blob = uvc_fixture_config_blob_inner(
         0x0150,
         48_000_000,
         0x01,
         0x0400,
         1,
-        Some((0x0006, 0x0412)),
+        Some((0x0006, 0x1401)),
         &[333_333, 666_666, 1_000_000],
     );
     let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
@@ -11871,8 +11872,9 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
         (BRIGHTNESS, 1, -64, 64, 0, 0, 0),
         (POWER_LINE, 3, 0, 3, 1, 2, 0b1111),
         (WB_AUTO, 2, 0, 1, 1, 1, 0),
-        // Aperture priority is V4L2 item 3, manual item 1.
-        (AE_MODE, 3, 1, 3, 3, 1, 0b1010),
+        // The whole menu; manual (item 1) and aperture priority (item 3)
+        // offered, aperture priority the default.
+        (AE_MODE, 3, 0, 3, 3, 1, 0b1010),
         (AE_PRIORITY, 2, 0, 1, 0, 0, 0),
     ];
     if listed != expect {

@@ -397,7 +397,9 @@ impl Device {
             };
             return;
         }
-        if state.setup_urb != 0 {
+        // New requests only between our own EP0 requests: the default
+        // pipe takes one transfer at a time.
+        if state.setup_urb != 0 || !matches!(state.phase, Phase::Idle | Phase::Streaming) {
             return;
         }
         let mut words = [0u32; 6];
@@ -535,8 +537,8 @@ impl Device {
 
     /// STREAMON: PROBE SET_CUR with the committed format.
     fn start(&self, state: &mut State, fourcc: u32, width: u32, height: u32) {
-        // The frame interval VIDIOC_S_PARM chose; 0 (or an older kernel
-        // without the export answering) streams at the frame default.
+        // The frame interval VIDIOC_S_PARM chose (30 fps by default); 0,
+        // or a refused read, streams at the frame's default interval.
         let mut interval = 0u32;
         if let Some(node) = state.node {
             // SAFETY: `interval` is a live local.
@@ -832,6 +834,11 @@ impl Device {
                 }
             }
         }
+        // A relayed control request still holds EP0; SET_INTERFACE waits
+        // for it rather than fail against the busy default pipe.
+        if state.ctrl_urb != 0 {
+            return;
+        }
         match set_interface(self.token, state.vs_iface, 0) {
             Ok(urb) => {
                 state.setup_urb = urb;
@@ -874,6 +881,11 @@ impl Device {
             let _ = unsafe { narf_usb_cancel(self.token, urb) };
         }
         state.tds.clear();
+        if state.ctrl_urb != 0 {
+            // SAFETY: this module's own pending request on `token`.
+            let _ = unsafe { narf_usb_cancel(self.token, state.ctrl_urb) };
+            state.ctrl_urb = 0;
+        }
         state.phase = Phase::Failed;
     }
 }

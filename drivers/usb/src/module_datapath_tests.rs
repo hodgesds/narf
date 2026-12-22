@@ -11,6 +11,7 @@
 //! device is `cargo narf smoke ftdi-module-serial-smoke`.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use narf_bus::module_usb::{self, Completion};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -512,15 +513,13 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
         };
         Some((len, value))
     }
+    /// SET_CUR requests the modelled camera saw, as `(unit, selector, value)`.
+    type SetLog = Vec<(u32, u32, u32)>;
     /// Poll `fut` to completion, answering every relayed control request
     /// from the modelled camera. Returns the output and the SET_CUR
     /// requests seen as `(unit, selector, value)`; `None` if it never
     /// finishes.
-    fn drive<F: Future>(
-        node: u32,
-        cur: &mut [i32; 3],
-        fut: F,
-    ) -> Option<(F::Output, Vec<(u32, u32, u32)>)> {
+    fn drive<F: Future>(node: u32, cur: &mut [i32; 3], fut: F) -> Option<(F::Output, SetLog)> {
         let mut fut = core::pin::pin!(fut);
         let mut cx = Context::from_waker(Waker::noop());
         let mut sets = Vec::new();
@@ -578,11 +577,12 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
             return TestResult::Fail("test node not published");
         };
         let mut cur = [3, 2, 2];
-        // PU unit 2: brightness (D1) + power line (D4); CT unit 1: AE mode (D1).
+        // PU unit 2: brightness (D0) + power line (D10); CT unit 1: AE
+        // mode (D1).
         if drive(
             node,
             &mut cur,
-            crate::module_video::__install_controls_for_test(node, 2, 0x12, 1, 0x02),
+            crate::module_video::__install_controls_for_test(node, 2, 0x401, 1, 0x02),
         )
         .is_none()
         {
@@ -596,9 +596,9 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
             .collect();
         let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
             (BRIGHTNESS, 1, -10, 10, 3, 0),
-            (POWER_LINE, 3, 0, 2, 2, 0b111),
+            (POWER_LINE, 3, 0, 3, 2, 0b111),
             // Auto (bit D1) is item 0, manual (D0) item 1.
-            (AE_MODE, 3, 0, 1, 0, 0b11),
+            (AE_MODE, 3, 0, 3, 0, 0b11),
         ];
         if listed != expect {
             return TestResult::Fail("relayed answers must build the node's typed controls");

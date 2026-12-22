@@ -347,34 +347,30 @@ impl ControlId {
 /// Build the [`ControlId`] list a device actually supports from the
 /// Processing Unit and Camera Terminal `bmControls` bitmaps.
 ///
-/// UVC 1.5 §3.7.2.5 Table 3-9 (PU) and §3.7.2.3 Table 3-6 (CT)
-/// number the bitmap `D0` first: bit *N* of the bitmap advertises
-/// the control whose selector is *N+1* — D0 is the least-significant
-/// bit of the first `bmControls` byte. The in-tree descriptor
-/// parsers pack the bitmap bytes little-endian into a `u32`, so
-/// `bitmap & (1 << (selector - 1))` is the support test. (The
-/// existing `uvc_tests` PU/CT smokes pin this: a PU bitmap of
-/// `0x5F` advertises brightness(bit 1)/contrast(bit 2)/gain(bit 3),
-/// and a CT bitmap of `0x0E` advertises AE mode(bit 1)/AE
-/// priority(bit 2)/exposure-absolute(bit 3).)
+/// The bitmap bit for a control is *not* its selector minus one: UVC 1.5
+/// §3.7.2.5 Table 3-8 (PU) orders the bits brightness, contrast, hue,
+/// saturation, sharpness, gamma, white-balance temperature, white-balance
+/// component, backlight compensation, gain, power-line frequency, hue
+/// auto, white-balance-temperature auto, … and §3.7.2.3 Table 3-6 (CT)
+/// puts focus auto at D17 and privacy at D18. [`ControlId::bm_controls_bit`]
+/// carries the bit of each control, the `.index` column of Linux
+/// `uvc_ctrls[]` (`drivers/media/usb/uvc/uvc_ctrl.c`). D0 is the
+/// least-significant bit of the first `bmControls` byte; the in-tree
+/// descriptor parsers pack the bitmap bytes little-endian into a `u32`.
 ///
-/// PU controls come first in selector order, then CT controls.
-/// Bitmap bits with no [`ControlId`] mapping are skipped, never
-/// advertised — a device that sets the white-balance-component,
-/// scanning-mode, or pan/tilt-absolute bit does not gain a V4L2
-/// control for it (see the [`ControlId`] docs).
+/// PU controls come first in selector order, then CT controls. Bitmap
+/// bits with no [`ControlId`] mapping are skipped, never advertised — a
+/// device that sets the white-balance-component, scanning-mode, or
+/// pan/tilt-absolute bit does not gain a V4L2 control for it (see the
+/// [`ControlId`] docs).
 pub fn supported_controls(pu_bitmap: u32, ct_bitmap: u32) -> Vec<ControlId> {
     let mut out = Vec::new();
-    for selector in 1..=18u8 {
-        if pu_bitmap & (1u32 << (selector - 1)) != 0 {
-            if let Some(id) = ControlId::from_selector(selector, false) {
-                out.push(id);
-            }
-        }
-    }
-    for selector in 1..=17u8 {
-        if ct_bitmap & (1u32 << (selector - 1)) != 0 {
-            if let Some(id) = ControlId::from_selector(selector, true) {
+    for (bitmap, is_ct) in [(pu_bitmap, false), (ct_bitmap, true)] {
+        for selector in 1..=0x13u8 {
+            let Some(id) = ControlId::from_selector(selector, is_ct) else {
+                continue;
+            };
+            if bitmap & (1u32 << id.bm_controls_bit()) != 0 {
                 out.push(id);
             }
         }
@@ -541,6 +537,34 @@ impl ControlId {
         }
     }
 
+    /// The `bmControls` bit that advertises this control in its unit's
+    /// descriptor (UVC 1.5 Table 3-8 for the Processing Unit, Table 3-6
+    /// for the Camera Terminal; Linux `uvc_ctrls[].index`).
+    pub fn bm_controls_bit(self) -> u32 {
+        match self {
+            ControlId::Brightness => 0,
+            ControlId::Contrast => 1,
+            ControlId::Hue => 2,
+            ControlId::Saturation => 3,
+            ControlId::Sharpness => 4,
+            ControlId::Gamma => 5,
+            ControlId::WhiteBalanceTemperature => 6,
+            ControlId::Backlight => 8,
+            ControlId::Gain => 9,
+            ControlId::PowerLineFrequency => 10,
+            ControlId::HueAuto => 11,
+            ControlId::WhiteBalanceAuto => 12,
+            ControlId::AeMode => 1,
+            ControlId::AePriority => 2,
+            ControlId::ExposureTimeAbsolute => 3,
+            ControlId::Focus => 5,
+            ControlId::IrisAbsolute => 7,
+            ControlId::Zoom => 9,
+            ControlId::AutoFocus => 17,
+            ControlId::Privacy => 18,
+        }
+    }
+
     /// Menu item names, indexed by V4L2 value. Empty for non-menu controls.
     pub fn menu_names(self) -> &'static [&'static str] {
         match self {
@@ -553,7 +577,8 @@ impl ControlId {
     /// Translate a value read from the device (GET_CUR/GET_DEF) into the
     /// V4L2 value. Only auto-exposure differs: the device reports one
     /// `bAutoExposureMode` bit, V4L2 a menu index. `None` for a device
-    /// value with no V4L2 meaning (no bit, or several).
+    /// value with no menu item (no bit, or several); Linux then passes the
+    /// raw value through, which callers may do too.
     pub fn uvc_to_v4l2(self, raw: i32) -> Option<i32> {
         match self {
             ControlId::AeMode => AE_MODE_BITS
@@ -606,19 +631,6 @@ pub fn power_line_menu_mask(min: i32, max: i32) -> u64 {
     mask
 }
 
-/// A menu control's V4L2 `[minimum, maximum]`: its lowest and highest
-/// usable item (Linux `uvc_query_v4l2_ctrl()` reports the same, from
-/// `ffs`/`fls` of the menu mask). `None` for an empty mask.
-pub fn menu_range(mask: u64) -> Option<(i32, i32)> {
-    if mask == 0 {
-        return None;
-    }
-    Some((
-        mask.trailing_zeros() as i32,
-        63 - mask.leading_zeros() as i32,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,8 +661,6 @@ mod tests {
         assert_eq!(ControlId::Brightness.v4l2_to_uvc(-7), Some(-7));
         // A camera with manual + aperture priority (D0 | D3).
         assert_eq!(ae_mode_menu_mask(0x09), 0b1010);
-        assert_eq!(menu_range(0b1010), Some((1, 3)));
-        assert_eq!(menu_range(0), None);
     }
 
     #[test]
@@ -660,5 +670,34 @@ mod tests {
         assert_eq!(power_line_menu_mask(1, 9), 0b1110);
         assert_eq!(ControlId::PowerLineFrequency.menu_names()[1], "50 Hz");
         assert!(ControlId::Gain.menu_names().is_empty());
+    }
+
+    #[test]
+    fn bitmap_bits_follow_the_uvc_tables_not_the_selectors() {
+        // PU D0 brightness, D1 contrast, D2 hue, D3 saturation; D9 gain,
+        // D10 power line, D12 white-balance-temperature auto.
+        assert_eq!(
+            supported_controls(0b1_0110_0000_1111, 0),
+            [
+                ControlId::Brightness,
+                ControlId::Contrast,
+                ControlId::Gain,
+                ControlId::PowerLineFrequency,
+                ControlId::Hue,
+                ControlId::Saturation,
+                ControlId::WhiteBalanceAuto,
+            ]
+        );
+        // CT D7 iris absolute, D9 zoom absolute, D17 focus auto, D18
+        // privacy; D11 pan/tilt absolute has no single-integer control.
+        assert_eq!(
+            supported_controls(0, (1 << 7) | (1 << 9) | (1 << 11) | (1 << 17) | (1 << 18)),
+            [
+                ControlId::AutoFocus,
+                ControlId::IrisAbsolute,
+                ControlId::Zoom,
+                ControlId::Privacy,
+            ]
+        );
     }
 }

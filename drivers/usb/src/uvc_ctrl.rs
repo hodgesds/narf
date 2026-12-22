@@ -18,13 +18,17 @@
 //! * **integer**: GET_MIN, GET_MAX, GET_DEF, GET_CUR, and GET_RES for the
 //!   step (a device that cannot answer GET_RES gets step 1);
 //! * **boolean** (the `*_AUTO` controls, auto-exposure priority, privacy):
-//!   GET_DEF and GET_CUR only. UVC defines no range for them, and a camera
-//!   may stall GET_MIN, which used to drop these controls altogether;
-//! * **menu**: auto exposure reads its supported modes from GET_RES (UVC
-//!   1.5 §4.2.2.1.2 has no GET_MIN/GET_MAX for it) and reports V4L2 menu
-//!   indexes instead of `bAutoExposureMode` bits; power-line frequency
-//!   reads GET_MIN/GET_MAX for its items, falling back to the UVC 1.1 set
-//!   (disabled, 50 Hz, 60 Hz) when the camera answers neither.
+//!   GET_CUR, and GET_DEF when the camera answers it (UVC makes GET_DEF
+//!   optional for auto-exposure priority and privacy; the current value
+//!   stands in). UVC defines no range for them, and a camera may stall
+//!   GET_MIN, which used to drop these controls altogether;
+//! * **menu**: the range is the whole V4L2 menu, as Linux
+//!   `__uvc_query_v4l2_ctrl()` reports it, and the items the camera offers
+//!   form the menu mask. Auto exposure reads its supported modes from
+//!   GET_RES (UVC 1.5 §4.2.2.1.2 has no GET_MIN/GET_MAX for it) and reports
+//!   V4L2 menu indexes instead of `bAutoExposureMode` bits; power-line
+//!   frequency reads GET_MIN/GET_MAX for its items, falling back to the UVC
+//!   1.1 set (disabled, 50 Hz, 60 Hz) when the camera answers neither.
 //!
 //! The payload length comes from GET_LEN when the camera answers it, and
 //! from the UVC 1.5 control tables when it does not (UVC requires GET_LEN
@@ -34,9 +38,9 @@ use alloc::vec::Vec;
 use core::future::Future;
 
 use narf_drivers_video::uvc::control::{
-    ae_mode_menu_mask, decode_control_value, encode_control_value, menu_range,
-    power_line_menu_mask, route_control, supported_controls, ControlKind, GET_CUR, GET_DEF,
-    GET_LEN, GET_MAX, GET_MIN, GET_RES,
+    ae_mode_menu_mask, decode_control_value, encode_control_value, power_line_menu_mask,
+    route_control, supported_controls, ControlKind, GET_CUR, GET_DEF, GET_LEN, GET_MAX, GET_MIN,
+    GET_RES,
 };
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::ControlState;
@@ -180,8 +184,10 @@ async fn query_one<P: UvcControlPipe>(
             state.value = cur.clamp(min, max);
         }
         ControlKind::Boolean => {
-            let def = query_value(pipe, GET_DEF, selector, unit, len).await?;
             let cur = query_value(pipe, GET_CUR, selector, unit, len).await?;
+            let def = query_value(pipe, GET_DEF, selector, unit, len)
+                .await
+                .unwrap_or(cur);
             state.max = 1;
             state.default = i32::from(def != 0);
             state.value = i32::from(cur != 0);
@@ -197,12 +203,17 @@ async fn query_one<P: UvcControlPipe>(
                     _ => power_line_menu_mask(0, 2),
                 }
             };
-            let (min, max) = menu_range(mask)?;
+            if mask == 0 {
+                return None;
+            }
+            let min = 0;
+            let max = id.menu_names().len() as i32 - 1;
             let offered =
                 |v: Option<i32>| v.filter(|&v| (min..=max).contains(&v) && mask & (1u64 << v) != 0);
             let def_raw = query_value(pipe, GET_DEF, selector, unit, len).await?;
             let cur_raw = query_value(pipe, GET_CUR, selector, unit, len).await?;
-            let def = offered(id.uvc_to_v4l2(def_raw)).unwrap_or(min);
+            // An unoffered default falls back to the first offered item.
+            let def = offered(id.uvc_to_v4l2(def_raw)).unwrap_or(mask.trailing_zeros() as i32);
             state.min = min;
             state.max = max;
             state.default = def;
@@ -227,7 +238,8 @@ pub async fn get_value<P: UvcControlPipe>(
     let raw = query_value(pipe, GET_CUR, selector, unit, len)
         .await
         .ok_or(EIO)?;
-    let value = control.uvc_to_v4l2(raw).ok_or(EIO)?;
+    // A mode with no menu item passes through raw, as on Linux.
+    let value = control.uvc_to_v4l2(raw).unwrap_or(raw);
     Ok(if control.kind() == ControlKind::Boolean {
         i32::from(value != 0)
     } else {

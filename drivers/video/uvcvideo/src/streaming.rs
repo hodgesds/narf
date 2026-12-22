@@ -108,7 +108,8 @@ impl FrameMode {
     /// The supported frame interval (100 ns units) nearest `want`.
     ///
     /// Linux `uvc_try_frame_interval()` (`uvc_v4l2.c`): a discrete list
-    /// answers its closest entry; a continuous range clamps `want` into
+    /// answers its closest entry (the later one on a tie, as Linux's walk
+    /// does); a continuous range clamps `want` into
     /// `[min, max]` and rounds it to the nearest step. A frame with neither
     /// answers its default interval.
     pub fn nearest_interval(&self, want: u32) -> u32 {
@@ -116,6 +117,7 @@ impl FrameMode {
             return self
                 .frame_intervals
                 .iter()
+                .rev()
                 .copied()
                 .min_by_key(|&iv| iv.abs_diff(want))
                 .unwrap_or(self.default_frame_interval);

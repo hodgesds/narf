@@ -1198,24 +1198,26 @@ kernel_test_in!("drivers/video/uvc", smoke_uvc_control_routing_missing_unit);
 // ── Smoke 17: descriptor-built control list (#809) ──────────────────
 //
 // The fixtures are built from the UVC spec's own bitmap tables
-// (§3.7.2.5 Table 3-9 PU, §3.7.2.3 Table 3-6 CT), never from the
-// implementation's constants: bit N advertises selector N+1.
+// (UVC 1.5 Table 3-8 PU, Table 3-6 CT; Linux `uvc_ctrls[].index`),
+// never from the implementation's constants. The bit is not the
+// selector minus one: PU D0 is brightness (selector 2), D8 backlight
+// (selector 1); CT D17 is focus auto (selector 8).
 
 fn smoke_uvc_supported_controls_from_bitmaps() -> TestResult {
     use crate::uvc::control::{supported_controls, ControlId};
 
     // PU bitmap 0x5F (the uvc_tests PU smoke's own fixture bytes):
-    // bits 0,1,2,3,4,6 → backlight, brightness, contrast, gain,
-    // power-line frequency, saturation.
+    // bits 0,1,2,3,4,6 → brightness, contrast, hue, saturation,
+    // sharpness, white-balance temperature (listed in selector order).
     // CT bitmap 0x0E: bits 1,2,3 → AE mode, AE priority, exposure.
     let ids = supported_controls(0x5F, 0x0E);
     let expect = [
-        ControlId::Backlight,
         ControlId::Brightness,
         ControlId::Contrast,
-        ControlId::Gain,
-        ControlId::PowerLineFrequency,
+        ControlId::Hue,
         ControlId::Saturation,
+        ControlId::Sharpness,
+        ControlId::WhiteBalanceTemperature,
         ControlId::AeMode,
         ControlId::AePriority,
         ControlId::ExposureTimeAbsolute,
@@ -1223,11 +1225,29 @@ fn smoke_uvc_supported_controls_from_bitmaps() -> TestResult {
     if ids != expect {
         return TestResult::Fail("bitmap 0x5F/0x0E must map to the 9 spec controls");
     }
+    // The high bits: PU D8 backlight, D9 gain, D10 power line, D11
+    // hue auto, D12 white-balance-temperature auto; CT D7 iris, D9
+    // zoom, D17 focus auto, D18 privacy.
+    let ids = supported_controls(0x1F00, 1 << 7 | 1 << 9 | 1 << 17 | 1 << 18);
+    let expect = [
+        ControlId::Backlight,
+        ControlId::Gain,
+        ControlId::PowerLineFrequency,
+        ControlId::HueAuto,
+        ControlId::WhiteBalanceAuto,
+        ControlId::AutoFocus,
+        ControlId::IrisAbsolute,
+        ControlId::Zoom,
+        ControlId::Privacy,
+    ];
+    if ids != expect {
+        return TestResult::Fail("high bitmap bits must map to the spec controls");
+    }
     // Bits with no V4L2 integer mapping are skipped, never advertised:
-    // PU bit 11 (white-balance component, a 4-byte two-field control),
-    // PU bit 13 (digital multiplier, no V4L2 CID), CT bit 0 (scanning
-    // mode, no V4L2 CID), CT bit 12 (pan/tilt absolute, 8 bytes).
-    let ids = supported_controls(1 << 11 | 1 << 13, 1 | 1 << 12);
+    // PU D7 (white-balance component, a 4-byte two-field control), D13
+    // (white-balance component auto), D14 (digital multiplier); CT D0
+    // (scanning mode), D11 (pan/tilt absolute, 8 bytes).
+    let ids = supported_controls(1 << 7 | 1 << 13 | 1 << 14, 1 | 1 << 11);
     if !ids.is_empty() {
         return TestResult::Fail("unmapped bitmap bits must advertise no controls");
     }
@@ -1249,7 +1269,7 @@ fn smoke_uvc_control_id_mappings_roundtrip() -> TestResult {
     // Every control the bitmaps can advertise round-trips through its
     // V4L2 id and its (selector, is_ct) pair — the two mappings the
     // bind path and the ioctl path respectively rely on.
-    for id in supported_controls(0xFFFF, 0x1FFFF) {
+    for id in supported_controls(0x7FFFF, 0x7FFFF) {
         let v4l2 = id.v4l2_id();
         if ControlId::from_v4l2_id(v4l2) != Some(id) {
             return TestResult::Fail("V4L2 id must round-trip to the ControlId");

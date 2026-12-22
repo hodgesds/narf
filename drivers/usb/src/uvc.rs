@@ -2524,6 +2524,7 @@ pub fn uvc_index_for_video_node(node: usize) -> Option<usize> {
 /// directly (negotiation fixtures), not through this function.
 /// `pub(crate)` so the negotiation fixture drives the production
 /// desired-construction path instead of hand-building a payload.
+#[cfg(feature = "kernel-test")]
 pub(crate) fn desired_probe_commit(
     device: &UvcDevice,
     format: narf_drivers_video::v4l2_ioctl::PixFormat,
@@ -2535,7 +2536,7 @@ pub(crate) fn desired_probe_commit(
     )
 }
 
-/// [`desired_probe_commit`] for a requested frame interval (100 ns
+/// The `desired_probe_commit` construction for a requested frame interval (100 ns
 /// units, the node's `VIDIOC_S_PARM` choice): `dwFrameInterval` is the
 /// interval the frame supports nearest it (Linux
 /// `uvc_try_frame_interval()`).

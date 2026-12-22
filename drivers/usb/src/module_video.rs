@@ -51,7 +51,9 @@
 //! likewise fails when the device refuses the committed format.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::module_usb::{self, Completion};
 use narf_drivers_video::devfs_bridge;
@@ -85,7 +87,15 @@ const CTRL_TIMEOUT_NS: u64 = 1_000_000_000;
 /// Largest payload a relayed control request carries back.
 pub const CTRL_MAX: usize = 8;
 
-/// One relayed VideoControl class request and its answer.
+/// One relayed answer: `(seq, status, data, len)`.
+type CtrlAnswer = (u32, i32, [u8; CTRL_MAX], usize);
+
+/// Answers kept for waiters that have not collected theirs yet. Each waiter
+/// removes its own; the oldest are dropped past this many (a waiter whose
+/// future was dropped never collects).
+const CTRL_ANSWERS: usize = 8;
+
+/// The control relay of one node: one request in flight at a time.
 #[derive(Default)]
 struct CtrlChannel {
     /// Sequence number of the latest request; never 0 once one was made.
@@ -94,8 +104,13 @@ struct CtrlChannel {
     words: [u32; 5],
     /// The latest request still waits for the module's answer.
     pending: bool,
-    /// `(seq, status, data, len)` of the latest answer.
-    answer: Option<(u32, i32, [u8; CTRL_MAX], usize)>,
+    /// When the latest request stops holding the channel even if the
+    /// module never answers it (its waiter may be gone).
+    expires: Option<narf_time::Deadline>,
+    /// Answers not yet collected by their waiters, oldest first. Keyed by
+    /// sequence number, so posting the next request never discards the
+    /// answer to the previous one before its waiter reads it.
+    answers: VecDeque<CtrlAnswer>,
 }
 struct Port {
     node: u32,
@@ -168,6 +183,9 @@ pub(crate) fn register(
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
     if pu_bitmap != 0 || ct_bitmap != 0 {
+        // Control ioctls wait (bounded) for the list instead of seeing an
+        // empty one: applications enumerate controls once, at open.
+        devfs_bridge::set_controls_pending(node as usize);
         narf_scheduler::spawn(async move {
             install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
         });
@@ -207,7 +225,7 @@ async fn install_controls(
     ct_unit_id: u8,
     ct_bitmap: u32,
 ) {
-    let pipe = RelayPipe { node };
+    let pipe = RelayPipe::new(node);
     let bound =
         crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
     {
@@ -328,7 +346,11 @@ pub(crate) fn ctrl_done(
         let mut bytes = [0u8; CTRL_MAX];
         bytes[..data.len()].copy_from_slice(data);
         p.ctrl.pending = false;
-        p.ctrl.answer = Some((seq, status, bytes, data.len()));
+        p.ctrl.expires = None;
+        if p.ctrl.answers.len() >= CTRL_ANSWERS {
+            p.ctrl.answers.pop_front();
+        }
+        p.ctrl.answers.push_back((seq, status, bytes, data.len()));
         Ok(())
     })
     .err()
@@ -354,7 +376,10 @@ async fn relay(
             let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
                 return Err(i64::from(-ENODEV));
             };
-            if !port.ctrl.pending {
+            // A request whose waiter gave up and that the module never
+            // answered stops holding the channel once it expires.
+            let stale = port.ctrl.expires.is_some_and(|d| d.expired());
+            if !port.ctrl.pending || stale {
                 let seq = port.ctrl.seq.wrapping_add(1).max(1);
                 port.ctrl.seq = seq;
                 port.ctrl.words = [
@@ -365,7 +390,7 @@ async fn relay(
                     data,
                 ];
                 port.ctrl.pending = true;
-                port.ctrl.answer = None;
+                port.ctrl.expires = Some(narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS));
                 break (port.owner, port.event, seq);
             }
         }
@@ -385,20 +410,24 @@ async fn relay(
             let mut ports = PORTS.lock();
             match ports.iter_mut().find(|p| p.node == node) {
                 None => Some(Err(ENODEV)),
-                Some(p) => match p.ctrl.answer {
-                    Some((s, status, bytes, n)) if s == seq => Some(if status == 0 {
-                        Ok((bytes, n))
-                    } else {
-                        Err(status)
-                    }),
-                    _ if deadline.expired() => {
-                        if p.ctrl.seq == seq {
-                            p.ctrl.pending = false;
+                Some(p) => {
+                    let mine = p.ctrl.answers.iter().position(|a| a.0 == seq);
+                    match mine.and_then(|i| p.ctrl.answers.remove(i)) {
+                        Some((_, status, bytes, n)) => Some(if status == 0 {
+                            Ok((bytes, n))
+                        } else {
+                            Err(status)
+                        }),
+                        None if deadline.expired() => {
+                            if p.ctrl.pending && p.ctrl.seq == seq {
+                                p.ctrl.pending = false;
+                                p.ctrl.expires = None;
+                            }
+                            Some(Err(ETIMEDOUT))
                         }
-                        Some(Err(ETIMEDOUT))
+                        None => None,
                     }
-                    _ => None,
-                },
+                }
             }
         };
         match state {
@@ -412,8 +441,9 @@ async fn relay(
 /// Withdraw control request `seq` that the module could not be told about.
 fn abandon_ctrl(node: u32, seq: u32) {
     if let Some(p) = PORTS.lock().iter_mut().find(|p| p.node == node) {
-        if p.ctrl.seq == seq {
+        if p.ctrl.pending && p.ctrl.seq == seq {
             p.ctrl.pending = false;
+            p.ctrl.expires = None;
         }
     }
 }
@@ -421,14 +451,45 @@ fn abandon_ctrl(node: u32, seq: u32) {
 /// The camera's VideoControl EP0 as seen through a module node's relay.
 struct RelayPipe {
     node: u32,
+    /// The module stopped answering (timeout) or the node is gone: fail
+    /// the rest of this pipe's requests at once instead of waiting out a
+    /// timeout for each.
+    dead: AtomicBool,
+}
+
+impl RelayPipe {
+    fn new(node: u32) -> Self {
+        RelayPipe {
+            node,
+            dead: AtomicBool::new(false),
+        }
+    }
+
+    async fn relay(
+        &self,
+        request: u8,
+        selector: u8,
+        unit: u8,
+        len: usize,
+        data: u32,
+    ) -> Result<([u8; CTRL_MAX], usize), ()> {
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        relay(self.node, request, selector, unit, len, data)
+            .await
+            .map_err(|e| {
+                if e == i64::from(-ENODEV) || e == i64::from(-ETIMEDOUT) {
+                    self.dead.store(true, Ordering::Relaxed);
+                }
+            })
+    }
 }
 
 impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
     async fn get(&self, request: u8, selector: u8, unit: u8, buf: &mut [u8]) -> Result<usize, ()> {
         let len = buf.len().min(CTRL_MAX);
-        let (bytes, n) = relay(self.node, request, selector, unit, len, 0)
-            .await
-            .map_err(|_| ())?;
+        let (bytes, n) = self.relay(request, selector, unit, len, 0).await?;
         let n = n.min(len);
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
@@ -440,8 +501,7 @@ impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
         }
         let mut word = [0u8; 4];
         word[..data.len()].copy_from_slice(data);
-        relay(
-            self.node,
+        self.relay(
             narf_drivers_video::uvc::control::SET_CUR,
             selector,
             unit,
@@ -450,7 +510,6 @@ impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
         )
         .await
         .map(|_| ())
-        .map_err(|_| ())
     }
 }
 
@@ -473,7 +532,7 @@ fn bound_control(node: usize, id: u32) -> Result<(ControlId, u8, u8, u8), i64> {
 fn control_get(node: usize, id: u32) -> ControlHookFuture {
     Box::pin(async move {
         let (control, len, pu, ct) = bound_control(node, id)?;
-        let pipe = RelayPipe { node: node as u32 };
+        let pipe = RelayPipe::new(node as u32);
         crate::uvc_ctrl::get_value(&pipe, control, len, pu, ct).await
     })
 }
@@ -481,7 +540,7 @@ fn control_get(node: usize, id: u32) -> ControlHookFuture {
 fn control_set(node: usize, id: u32, value: i32) -> ControlHookFuture {
     Box::pin(async move {
         let (control, len, pu, ct) = bound_control(node, id)?;
-        let pipe = RelayPipe { node: node as u32 };
+        let pipe = RelayPipe::new(node as u32);
         crate::uvc_ctrl::set_value(&pipe, control, len, pu, ct, value).await
     })
 }
