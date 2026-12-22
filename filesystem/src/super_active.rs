@@ -156,6 +156,11 @@ impl SuperActive {
         }
     }
 
+    /// Whether this is `fs`'s superblock.
+    pub(crate) fn is_of(&self, fs: &Arc<dyn FsInstance>) -> bool {
+        self.identity == fs.backing_identity()
+    }
+
     /// Linux `sb->s_iflags & SB_I_NOEXEC` of this superblock
     /// ([`crate::super_magic::sb_noexec`]); false once it is shut down.
     pub fn sb_noexec(&self) -> bool {

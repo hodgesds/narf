@@ -157,6 +157,13 @@ pub trait BlockDevice: Send + Sync {
         None
     }
 
+    /// The registered device underneath, with the same block numbers, for a
+    /// user that goes on without the filesystem (swap files). `None` (the
+    /// default) for a device that is not backed by one.
+    fn sync_device(&self) -> Option<alloc::sync::Arc<dyn BlockDeviceSync>> {
+        None
+    }
+
     /// Submit `req` for the device to en/decrypt inline: a write's payload
     /// is plaintext the device encrypts on its way to the medium, a read's
     /// is filled with plaintext. [`blk_crypto::submit`] calls it only for

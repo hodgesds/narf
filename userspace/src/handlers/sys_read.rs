@@ -92,11 +92,7 @@ fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, ()> {
 /// `mmap_fault` provider whose pages never consult this cache — are
 /// no-ops inside `populate_file_cache`, so the state is not even
 /// tracked for them.
-pub(super) fn note_read_for_readahead(
-    endpoint: &super::CopyFdEndpoint,
-    start: u64,
-    read: usize,
-) {
+pub(super) fn note_read_for_readahead(endpoint: &super::CopyFdEndpoint, start: u64, read: usize) {
     if read == 0 || endpoint.ops.is_stream() {
         return;
     }
@@ -539,9 +535,9 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         //   - the source is a `nonblock_read_eagain` one (pty, eventfd,
         //     timerfd, signalfd, evdev, mqueue), which answers a read at once
         //     — data or WouldBlock — so a pump only burns its iteration budget
-        //     before reporting the same WouldBlock. An evdev read future is
-        //     Pending-when-empty; pumping it is what once hung kwin's input
-        //     loop before its event loop could present a frame.
+        //     before reporting the same WouldBlock. Pumping an evdev read
+        //     is what once hung kwin's input loop before its event loop
+        //     could present a frame.
         // Regular files keep the pump: they never EAGAIN, and their read
         // future may need several non-parking polls to fill from the page
         // cache. The empty case below then returns EAGAIN only for an

@@ -22,9 +22,10 @@
 //! the same bit. A write to a pin the firmware left as an input is not
 //! an AML error: Linux latches the output value without changing the
 //! direction, and narf's controllers refuse it, so it is logged and
-//! skipped. A region whose controller has no driver here (Intel PCH
-//! communities register as `<path>.C<n>` without ACPI pin translation)
-//! keeps the earlier behaviour: reads return 0 and writes are dropped.
+//! skipped. A region whose controller has no driver here (Intel SoCs
+//! without a pinctrl table still register per community as
+//! `<path>.C<n>`) keeps the earlier behaviour: reads return 0 and writes
+//! are dropped.
 //!
 //! Linux takes bit `pin_index + n` of the value rather than bit `n`;
 //! with the usual one-pin unit per `Connection()` the two agree, and

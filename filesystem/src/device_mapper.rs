@@ -190,9 +190,7 @@ pub fn registry_name(alias: &str) -> Option<&'static str> {
         .map(|m| m.registry_name)
 }
 fn number(name: &str, index: usize) -> u64 {
-    let (major, minor) = device_number(name)
-        .or_else(|| crate::devfs_loop::device_number(name))
-        .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, index as u32));
+    let (major, minor) = crate::devfs_block::device_number(name, index);
     crate::devfs::linux_makedev(major, minor)
 }
 fn backing(spec: &str) -> Result<(narf_block::RegisteredBlockDevice, u64), FsError> {

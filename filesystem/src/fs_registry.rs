@@ -126,6 +126,10 @@ impl FileSystemType {
         let request = if self.requires_device {
             match block_source_name(request.source) {
                 Some(name) => {
+                    // An active swap area holds its device exclusively.
+                    if crate::swapfile::device_is_active(name) {
+                        return Err(FsError::Busy);
+                    }
                     // `blkdev_get_by_path(.., BLK_OPEN_WRITE)` on a
                     // write-protected disk is -EACCES/-EROFS on Linux and
                     // mount(8) retries read-only; the disk policy is NARF's

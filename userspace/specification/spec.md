@@ -508,6 +508,26 @@ or below its mountpoint and covers it until it is unmounted, as Linux's
 `graft_tree` does: after a tmpfs is mounted on a directory, the mounts made
 below that directory earlier are unreachable (`mkdir` of their mountpoint
 names creates in the tmpfs) and appear again once the tmpfs goes.
+Mounts and unmounts propagate between peer groups and to slaves as
+`Documentation/filesystems/sharedsubtree.rst` specifies (narf-filesystem §3,
+`propagation`). `mount(2)` with one of `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE`,
+`MS_UNBINDABLE` is `EINVAL` where nothing is mounted at the target; so are a
+bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
+shared mount, a move of a tree holding an unbindable mount onto a shared one,
+and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+A detached mount keeps the group, the `MNT_*` flags and the source of the mount
+it was cloned from, and `mount_setattr` changes them at once, with
+`AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
+root or an open file is on the mount itself, whatever has the same path, or
+while a copy it would take is in use in its own namespace. After
+`unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount
+its path reaches counts as the one in use until the next `chdir`.
+`/proc/<pid>/mountinfo` prints the optional propagation fields and `statmount(2)` fills
+`mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
+`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
+in the caller's mount namespace, and no detached source). An attach, a move or
+a bind that would leave a namespace with more than `fs.mount-max` mounts,
+propagated copies included, is `ENOSPC`.
 `mount(MS_MOVE)` and `move_mount(2)` of an attached mount take it with every
 mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
@@ -4425,6 +4445,24 @@ every map. LINUX-GAP: receive programs run only on loopback connections
 kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
 sockets cannot be added, and a socket leaves its maps on close rather
 than when its connection ends.
+
+### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
+
+x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
+yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+
+`swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
+`CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
+then the open of the path for reading and writing. The default priority is -1
+for every area, as in current Linux (older releases count down from -2), and
+areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
+once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
+
+`swapoff(path)` stops new pages, then reads every page back into the address
+spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
+(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
+Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
+dropped with it.
 
 ## 4. Invariants & safety properties
 
